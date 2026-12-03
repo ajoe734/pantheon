@@ -1340,3 +1340,284 @@ def test_postgres_approvals_list_exact_target_ref_persona_and_limit_truncation(m
         timeout=10,
     )
     assert bad.status_code == 422
+
+
+def test_trade_lesson_canary_live_promotion_real_deployment_registry_governance_postgres(
+    owner_env, tmp_path, monkeypatch
+):
+    """Full real PostgreSQL E2E: Governance + Registry + Deployment + Memory for canary/live lesson promotion.
+
+    Proves distinct trade_lesson_candidate and registry_entry Governance authorities, real Deployment owner
+    plan creation/verification, wrong-link rejections, revocation enforcement, and full canary->live->merge.
+    """
+    from fastapi.testclient import TestClient
+    from services.memory import main as memory_main
+    from services.persona.lesson_governance import TradeLessonCandidateStore, utc_now
+
+    tenant = "synthetic-tenant"
+    persona = "persona-promo-pg"
+    pool_id = "pool-promo-pg"
+    secret = owner_env["PANTHEON_GOVERNANCE_JWT_SECRET"]
+
+    with approved_registry_owners(
+        owner_env, strategy_id="strategy-promo-pg", capital_pool_id=pool_id, persona_id=persona
+    ) as owners:
+        gov_url = owners["governance_url"]
+        reg_url = owners["registry_url"]
+        reg_entry = owners["entry"]
+        reg_approval = owners["decision"]
+
+        dep_dir = tmp_path / "dep_pg_e2e"
+        dep_dir.mkdir(parents=True, exist_ok=True)
+        dep_env = dict(owner_env)
+        dep_env.update({
+            "CAPITAL_DATA_DIR": str(dep_dir),
+            "DEPLOYMENT_DATA_DIR": str(dep_dir),
+            "PANTHEON_GOVERNANCE_DATA_DIR": str(dep_dir),
+            "PANTHEON_RUNTIME_BINDING_STORE_PATH": str(dep_dir / "runtime_bindings.json"),
+            "PANTHEON_DEPLOYMENT_OUTBOX_LEASE_REQUIRED": "false",
+            "PANTHEON_DEPLOYMENT_AUTH_MODE": "strict",
+            "PANTHEON_DEPLOYMENT_JWT_SECRET": secret,
+            "PANTHEON_DEPLOYMENT_JWT_ISSUER": "isolated-governance-test",
+            "PANTHEON_DEPLOYMENT_JWT_AUDIENCE": "isolated-governance",
+            "DEPLOYMENT_REGISTRY_BASE_URL": reg_url,
+            "DEPLOYMENT_REGISTRY_SERVICE_TOKEN": owners["registry_token"],
+            "DEPLOYMENT_GOVERNANCE_BASE_URL": gov_url,
+            "DEPLOYMENT_GOVERNANCE_SERVICE_TOKEN": owners["governance_token"],
+        })
+
+        with server(dep_env, "services.deployment.service:app") as dep_url:
+            candidate_path = tmp_path / "trade_lesson_candidates.json"
+            persona_mem_path = tmp_path / "persona_memory_entries.json"
+            inst_mem_path = tmp_path / "institutional_memory_entries.json"
+
+            monkeypatch.setenv("PANTHEON_TRADE_LESSON_CANDIDATE_STORE", str(candidate_path))
+            monkeypatch.setenv("PANTHEON_PERSONA_MEMORY_STORE", str(persona_mem_path))
+            monkeypatch.setenv("PANTHEON_MEMORY_STORE", str(inst_mem_path))
+            monkeypatch.setenv("PANTHEON_MEMORY_AUTHZ_MODE", "local")
+            monkeypatch.setenv("PANTHEON_MEMORY_AUTH_MODE", "strict")
+            monkeypatch.setenv("PANTHEON_MEMORY_JWT_SECRET", secret)
+            monkeypatch.setenv("PANTHEON_MEMORY_JWT_ISSUER", "isolated-governance-test")
+            monkeypatch.setenv("PANTHEON_MEMORY_JWT_AUDIENCE", "isolated-governance")
+            monkeypatch.setenv("PANTHEON_GOVERNANCE_API_URL", gov_url)
+            monkeypatch.setenv("PANTHEON_DEPLOYMENT_API_URL", dep_url)
+
+            episodes = [
+                {"trade_episode_id": "ep-pg-1", "persona_id": persona, "tenant_id": tenant, "regime": "bull"},
+                {"trade_episode_id": "ep-pg-2", "persona_id": persona, "tenant_id": tenant, "regime": "bear"},
+                {"trade_episode_id": "ep-pg-3", "persona_id": persona, "tenant_id": tenant, "regime": "bull"},
+            ]
+
+            def _seed_candidate(cid: str) -> None:
+                TradeLessonCandidateStore(candidate_path).create({
+                    "lesson_candidate_id": cid,
+                    "reflection_id": f"ref-{cid}",
+                    "trade_episode_ids": ["ep-pg-1", "ep-pg-2", "ep-pg-3"],
+                    "persona_id": persona,
+                    "tenant_id": tenant,
+                    "scope": "strategy",
+                    "proposed_change": "Tighten risk limit after drawdown spike",
+                    "confidence": 0.85,
+                    "review_state": "proposed",
+                    "created_at": utc_now(),
+                    "updated_at": utc_now(),
+                    "expiry": "2099-01-01T00:00:00Z",
+                    "reflection_version": "v1",
+                    "target_env": "paper",
+                })
+
+            cand_ok = f"lesson-pg-promo-{uuid.uuid4().hex[:8]}"
+            cand_rev = f"lesson-pg-revoke-{uuid.uuid4().hex[:8]}"
+            _seed_candidate(cand_ok)
+            _seed_candidate(cand_rev)
+
+            op_tok = token(secret, sub="op-promo", tenant_id=tenant, roles=["operator"])
+            rev_tok = token(secret, sub="rev-promo", tenant_id=tenant, roles=["governance_reviewer", "risk_owner"])
+            mem_client = TestClient(memory_main.app, headers={"Authorization": f"Bearer {op_tok}"})
+            dep_headers = {"Authorization": f"Bearer {op_tok}", "X-Tenant-Id": tenant}
+
+            def _submit_and_approve_lesson(cid: str) -> str:
+                sub = mem_client.post(
+                    f"/api/memory/trade-lessons/{cid}/submit-review",
+                    json={"operator_id": "op-promo", "reason": "送交治理覆核。", "actor_roles": ["operator"]},
+                    headers={"Idempotency-Key": f"sub-{cid}", "X-Actor-ID": "op-promo", "X-Actor-Roles": "operator"},
+                )
+                assert sub.status_code == 200, sub.text
+                did = sub.json()["governance_decision"]["decision_id"]
+                assert did != reg_approval["decision_id"]
+                rev_hdr = {"Authorization": f"Bearer {rev_tok}", "Idempotency-Key": f"rev-{cid}"}
+                r1 = httpx.post(
+                    f"{gov_url}/api/governance/approvals/{did}/review",
+                    headers=rev_hdr,
+                    json={"expected_version": 1, "actor_id": "rev-promo", "actor_role": "governance_reviewer"},
+                    timeout=10,
+                )
+                assert r1.status_code == 200, r1.text
+                r2 = httpx.post(
+                    f"{gov_url}/api/governance/approvals/{did}/decide",
+                    headers={"Authorization": f"Bearer {rev_tok}", "Idempotency-Key": f"dec-{cid}"},
+                    json={
+                        "expected_version": 2,
+                        "actor_id": "rev-promo",
+                        "actor_role": "governance_reviewer",
+                        "outcome": "approved",
+                        "rationale": "已覆核敏感教訓候選，准予推進。",
+                    },
+                    timeout=10,
+                )
+                assert r2.status_code == 200, r2.text
+                return did
+
+            lesson_ok_did = _submit_and_approve_lesson(cand_ok)
+            lesson_rev_did = _submit_and_approve_lesson(cand_rev)
+
+            rollback_body = {
+                "target_artifact_id": reg_entry["registry_id"],
+                "target_version": "0.9.0",
+                "action_type": "replace",
+            }
+
+            # 1. Real Deployment owner rejects using the trade_lesson_candidate decision ID (incompatible target_type).
+            bad_dep = httpx.post(
+                f"{dep_url}/api/deployment/plans",
+                headers=dep_headers,
+                json={
+                    "plan_id": f"plan-bad-apv-{uuid.uuid4().hex[:8]}",
+                    "approval_decision_id": lesson_ok_did,
+                    "registry_id": reg_entry["registry_id"],
+                    "capital_pool_id": pool_id,
+                    "sponsor_persona_id": persona,
+                    "current_stage": "paper",
+                    "target_stage": "canary",
+                    "rollback": rollback_body,
+                    "metadata": {"persona_id": persona, "lesson_candidate_id": cand_ok, "reflection_version": "v1"},
+                },
+                timeout=10,
+            )
+            assert bad_dep.status_code == 422, bad_dep.text
+
+            # 2. Create real canary, live, wrong-version, and revoke-test plans on the real Deployment owner.
+            def _post_plan(pid: str, *, cid: str, ver: str, current_stage: str, target_stage: str, extra_meta: dict | None = None) -> dict:
+                meta = {"persona_id": persona, "lesson_candidate_id": cid, "reflection_version": ver}
+                if extra_meta:
+                    meta.update(extra_meta)
+                r = httpx.post(
+                    f"{dep_url}/api/deployment/plans",
+                    headers=dep_headers,
+                    json={
+                        "plan_id": pid,
+                        "approval_decision_id": reg_approval["decision_id"],
+                        "registry_id": reg_entry["registry_id"],
+                        "capital_pool_id": pool_id,
+                        "sponsor_persona_id": persona,
+                        "current_stage": current_stage,
+                        "target_stage": target_stage,
+                        "rollback": rollback_body,
+                        "schedule_window": {"start_at": utc_now(), "end_at": "2099-01-01T00:00:00Z"},
+                        "metadata": meta,
+                    },
+                    timeout=10,
+                )
+                assert r.status_code == 201, (pid, r.text)
+                return r.json()
+
+            canary_pid = f"plan-pg-canary-{uuid.uuid4().hex[:8]}"
+            live_pid = f"plan-pg-live-{uuid.uuid4().hex[:8]}"
+            wrong_ver_pid = f"plan-pg-wrongver-{uuid.uuid4().hex[:8]}"
+            revoke_canary_pid = f"plan-pg-rev-canary-{uuid.uuid4().hex[:8]}"
+
+            _post_plan(canary_pid, cid=cand_ok, ver="v1", current_stage="paper", target_stage="canary")
+            _post_plan(
+                live_pid, cid=cand_ok, ver="v1", current_stage="canary", target_stage="live",
+                extra_meta={"lesson_approval_decision_id": lesson_ok_did},
+            )
+            _post_plan(wrong_ver_pid, cid=cand_ok, ver="v2", current_stage="paper", target_stage="canary")
+            _post_plan(revoke_canary_pid, cid=cand_rev, ver="v1", current_stage="paper", target_stage="canary")
+
+            # 3. Wrong-version real DeploymentPlan is rejected without mutating cand_ok.
+            wrong = mem_client.post(
+                f"/api/memory/trade-lessons/{cand_ok}/decide",
+                json={
+                    "action": "endorse",
+                    "operator_id": "op-promo",
+                    "reason": "錯誤版本測試。",
+                    "audit_receipt_id": lesson_ok_did,
+                    "deployment_plan_ref": wrong_ver_pid,
+                    "actor_roles": ["operator"],
+                    "target_env": "canary",
+                    "episodes": episodes,
+                },
+                headers={"X-Actor-ID": "op-promo", "X-Actor-Roles": "operator"},
+            )
+            assert wrong.status_code == 422, wrong.text
+            assert wrong.json()["detail"]["error"] == "deployment_plan_invalid"
+            assert TradeLessonCandidateStore(candidate_path).get(cand_ok)["promotion_stage"] == "proposed"
+
+            # 4. Positive canary -> live -> merge using real Deployment owner + distinct real Postgres approvals.
+            c_ok = mem_client.post(
+                f"/api/memory/trade-lessons/{cand_ok}/decide",
+                json={
+                    "action": "endorse",
+                    "operator_id": "op-promo",
+                    "reason": "已確認治理核准與部署計畫，進入金絲雀階段。",
+                    "audit_receipt_id": lesson_ok_did,
+                    "deployment_plan_ref": canary_pid,
+                    "actor_roles": ["operator"],
+                    "target_env": "canary",
+                    "episodes": episodes,
+                },
+                headers={"X-Actor-ID": "op-promo", "X-Actor-Roles": "operator"},
+            )
+            assert c_ok.status_code == 200, c_ok.text
+            assert c_ok.json()["target_env"] == "canary" and c_ok.json()["promotion_stage"] == "canary_approved"
+
+            l_ok = mem_client.post(
+                f"/api/memory/trade-lessons/{cand_ok}/decide",
+                json={
+                    "action": "endorse",
+                    "operator_id": "op-promo",
+                    "reason": "已確認正式部署計畫，進入正式環境。",
+                    "audit_receipt_id": lesson_ok_did,
+                    "deployment_plan_ref": live_pid,
+                    "actor_roles": ["operator"],
+                    "target_env": "live",
+                    "episodes": episodes,
+                },
+                headers={"X-Actor-ID": "op-promo", "X-Actor-Roles": "operator"},
+            )
+            assert l_ok.status_code == 200, l_ok.text
+            assert l_ok.json()["target_env"] == "live" and l_ok.json()["promotion_stage"] == "live_approved"
+
+            m_ok = mem_client.post(
+                f"/api/memory/trade-lessons/{cand_ok}/merge",
+                params={"deployment_plan_ref": live_pid},
+                headers={"X-Actor-ID": "op-promo", "X-Actor-Roles": "operator"},
+            )
+            assert m_ok.status_code == 200, m_ok.text
+            assert m_ok.json()["review_state"] == "merged"
+
+            # 5. Revoking the registry_entry Governance approval in real Postgres immediately blocks canary endorse.
+            revoked = httpx.post(
+                f"{gov_url}/api/governance/approvals/{reg_approval['decision_id']}/revoke",
+                headers={"Authorization": f"Bearer {rev_tok}", "Idempotency-Key": f"revoke-reg-{uuid.uuid4().hex}"},
+                json={"expected_version": 3, "actor_id": "rev-promo", "actor_role": "risk_owner"},
+                timeout=10,
+            )
+            assert revoked.status_code == 200, revoked.text
+            blocked = mem_client.post(
+                f"/api/memory/trade-lessons/{cand_rev}/decide",
+                json={
+                    "action": "endorse",
+                    "operator_id": "op-promo",
+                    "reason": "撤銷後嘗試推進。",
+                    "audit_receipt_id": lesson_rev_did,
+                    "deployment_plan_ref": revoke_canary_pid,
+                    "actor_roles": ["operator"],
+                    "target_env": "canary",
+                    "episodes": episodes,
+                },
+                headers={"X-Actor-ID": "op-promo", "X-Actor-Roles": "operator"},
+            )
+            assert blocked.status_code == 422, blocked.text
+            assert blocked.json()["detail"]["error"] == "deployment_plan_invalid"
+            assert TradeLessonCandidateStore(candidate_path).get(cand_rev)["promotion_stage"] == "proposed"

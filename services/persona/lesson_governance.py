@@ -207,6 +207,7 @@ def is_sensitive_change(candidate: Dict[str, Any]) -> bool:
 PATTERN_SCOPES = frozenset({"strategy", "regime", "pattern"})
 MIN_PATTERN_EPISODES = 3
 TRADE_LESSON_APPROVAL_TARGET_TYPE = "trade_lesson_candidate"
+DEPLOYMENT_PLAN_APPROVAL_TARGET_TYPE = "registry_entry"
 TRADE_LESSON_ENDORSEMENT_PURPOSE = "trade_lesson_endorsement"
 HUMAN_APPROVAL_ROLES = frozenset({"governance_reviewer", "risk_owner", "governance_committee"})
 HUMAN_APPROVAL_RISK_LEVELS = frozenset({"medium", "high", "critical"})
@@ -215,6 +216,10 @@ APPROVED_DEPLOYMENT_PLAN_STATUSES = frozenset({"approved", "executing", "execute
 DEPLOYMENT_PLAN_ALLOWED_CURRENT_STAGES = {
     "canary": frozenset({"paper", "canary"}),
     "live": frozenset({"canary", "live"}),
+}
+DEPLOYMENT_PLAN_DEFAULT_CAPITAL_SCALE_PCT = {
+    "canary": 5.0,
+    "live": 100.0,
 }
 
 
@@ -510,16 +515,159 @@ def extract_deployment_plan_ref(
     return explicit or gov_ref, []
 
 
+def _distinct_declared_values(sources: List[Mapping[str, Any]], keys: tuple[str, ...]) -> List[str]:
+    values: List[str] = []
+    for source in sources:
+        if not isinstance(source, Mapping):
+            continue
+        for key in keys:
+            raw = source.get(key)
+            if isinstance(raw, str) and raw.strip():
+                val = raw.strip()
+                if val not in values:
+                    values.append(val)
+    return values
+
+
+def _plan_capital_scale_pct(deployment_plan: Mapping[str, Any], target_env: str) -> float:
+    scale = deployment_plan.get("scale")
+    if isinstance(scale, Mapping):
+        raw = scale.get("capital_scale_pct")
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            return float(raw)
+    return DEPLOYMENT_PLAN_DEFAULT_CAPITAL_SCALE_PCT[target_env]
+
+
+def deployment_plan_approval_errors(
+    candidate: Mapping[str, Any],
+    deployment_plan: Mapping[str, Any],
+    deployment_approval: Optional[Mapping[str, Any]],
+    *,
+    target_env: Optional[str] = None,
+    governance_approval: Optional[Mapping[str, Any]] = None,
+    now: Optional[datetime] = None,
+) -> List[str]:
+    """Verify the DeploymentPlan's distinct registry_entry Governance ApprovalDecision."""
+    from services.governance.approval_authority import ApprovalEvidence, ApprovalInvalid
+    from services.governance.paper_approval_scope import ApprovalUsageContext, current_environment
+
+    env = str(target_env or deployment_plan.get("target_stage") or candidate.get("target_env") or "paper").strip().lower()
+    if env not in {"canary", "live"}:
+        return []
+    if not isinstance(deployment_approval, Mapping) or not deployment_approval:
+        return [
+            f"DeploymentPlan for {env} promotion requires a verified {DEPLOYMENT_PLAN_APPROVAL_TARGET_TYPE} "
+            "Governance approval decision matching DeploymentPlan.approval_decision_id."
+        ]
+
+    errors: List[str] = []
+    plan_approval_id = str(deployment_plan.get("approval_decision_id") or "").strip()
+    approval_id = str(deployment_approval.get("decision_id") or "").strip()
+    if not approval_id or approval_id.lower() in FORBIDDEN_APPROVAL_PLACEHOLDERS:
+        errors.append("DeploymentPlan Governance approval decision_id is missing or uses a disallowed placeholder.")
+    elif plan_approval_id and approval_id != plan_approval_id:
+        errors.append(
+            f"DeploymentPlan Governance approval decision_id mismatch: plan cites '{plan_approval_id}', "
+            f"got '{approval_id}'."
+        )
+    if isinstance(governance_approval, Mapping):
+        lesson_gov_id = str(governance_approval.get("decision_id") or "").strip()
+        if lesson_gov_id and approval_id == lesson_gov_id:
+            errors.append(
+                f"DeploymentPlan Governance approval '{approval_id}' must be distinct from the "
+                f"trade_lesson_candidate approval '{lesson_gov_id}'."
+            )
+
+    target_type = str(deployment_approval.get("target_type") or "").strip()
+    if target_type != DEPLOYMENT_PLAN_APPROVAL_TARGET_TYPE:
+        errors.append(
+            f"DeploymentPlan Governance approval target_type must be '{DEPLOYMENT_PLAN_APPROVAL_TARGET_TYPE}', "
+            f"got '{target_type or '<missing>'}'."
+        )
+
+    metadata = deployment_plan.get("metadata") if isinstance(deployment_plan.get("metadata"), Mapping) else {}
+    plan_tenant = str(metadata.get("tenant_id") or deployment_plan.get("tenant_id") or "").strip()
+    cand_tenant = str(candidate.get("tenant_id") or "").strip()
+    expected_tenant = cand_tenant or plan_tenant
+    approval_tenant = str(deployment_approval.get("tenant_id") or "").strip()
+    if not approval_tenant or (expected_tenant and approval_tenant != expected_tenant):
+        errors.append("DeploymentPlan Governance approval tenant_id does not match candidate/plan tenant_id.")
+
+    artifact_id = str(deployment_plan.get("artifact_id") or "").strip()
+    artifact_ver = str(deployment_plan.get("artifact_version") or "").strip()
+    if not artifact_id or str(deployment_approval.get("target_id") or "").strip() != artifact_id:
+        errors.append(
+            f"DeploymentPlan Governance approval target_id '{deployment_approval.get('target_id') or '<missing>'}' "
+            f"does not match DeploymentPlan artifact_id '{artifact_id or '<missing>'}'."
+        )
+    if not artifact_ver or str(deployment_approval.get("target_version") or "").strip() != artifact_ver:
+        errors.append(
+            f"DeploymentPlan Governance approval target_version '{deployment_approval.get('target_version') or '<missing>'}' "
+            f"does not match DeploymentPlan artifact_version '{artifact_ver or '<missing>'}'."
+        )
+
+    plan_pool = str(deployment_plan.get("capital_pool_id") or "").strip()
+    approval_pool = str(deployment_approval.get("capital_pool_id") or "").strip()
+    if approval_pool and plan_pool and approval_pool != plan_pool:
+        errors.append(
+            f"DeploymentPlan Governance approval capital_pool_id '{approval_pool}' does not match "
+            f"DeploymentPlan capital_pool_id '{plan_pool}'."
+        )
+
+    plan_persona = str(deployment_plan.get("sponsor_persona_id") or metadata.get("persona_id") or "").strip()
+    approval_persona = str(deployment_approval.get("persona_id") or "").strip()
+    if approval_persona and plan_persona and approval_persona != plan_persona:
+        errors.append(
+            f"DeploymentPlan Governance approval persona_id '{approval_persona}' does not match "
+            f"DeploymentPlan persona_id '{plan_persona}'."
+        )
+
+    actor_id = str(deployment_approval.get("actor_id") or "").strip()
+    actor_role = str(deployment_approval.get("actor_role") or "").strip().lower()
+    if not actor_id or actor_role not in HUMAN_APPROVAL_ROLES:
+        errors.append(
+            f"DeploymentPlan Governance approval {approval_id or '<missing>'} requires genuine human "
+            f"governance authority for {env} promotion."
+        )
+
+    if errors:
+        return errors
+
+    now_utc = now or datetime.now(timezone.utc)
+    expected: Dict[str, Any] = {
+        "target_type": DEPLOYMENT_PLAN_APPROVAL_TARGET_TYPE,
+        "target_id": artifact_id,
+        "target_version": artifact_ver,
+    }
+    if expected_tenant:
+        expected["tenant_id"] = expected_tenant
+    usage_context = ApprovalUsageContext(
+        environment=current_environment(),
+        target_stage=env,
+        capital_scale_pct=_plan_capital_scale_pct(deployment_plan, env),
+    )
+    try:
+        ApprovalEvidence.model_validate(dict(deployment_approval)).require_valid(
+            expected=expected,
+            now=now_utc,
+            usage_context=usage_context,
+        )
+    except (ValueError, ApprovalInvalid) as exc:
+        errors.append(f"DeploymentPlan Governance approval {approval_id} is not valid authority: {exc}")
+    return errors
+
+
 def deployment_plan_errors(
     candidate: Mapping[str, Any],
     deployment_plan: Optional[Mapping[str, Any]],
     *,
     target_env: Optional[str] = None,
     governance_approval: Optional[Mapping[str, Any]] = None,
+    deployment_approval: Optional[Mapping[str, Any]] = None,
     expected_plan_id: Optional[str] = None,
     now: Optional[datetime] = None,
 ) -> List[str]:
-    """Verify an owner-resolved DeploymentPlan against tenant, persona, candidate, version, stage and policy."""
+    """Verify an owner-resolved DeploymentPlan and its distinct registry_entry approval."""
     env = str(target_env or candidate.get("target_env") or "paper").strip().lower()
     if env not in {"canary", "live"}:
         return []
@@ -563,36 +711,50 @@ def deployment_plan_errors(
     cand_ver = str(candidate.get("reflection_version") or "").strip()
     artifact_type = str(deployment_plan.get("artifact_type") or "").strip().lower()
     artifact_id = str(deployment_plan.get("artifact_id") or "").strip()
-    meta_cand_id = str(metadata.get("lesson_candidate_id") or "").strip()
-    if meta_cand_id:
-        if meta_cand_id != cand_id:
-            errors.append(
-                f"DeploymentPlan metadata.lesson_candidate_id '{meta_cand_id}' does not match candidate '{cand_id}'."
-            )
-        if artifact_type == TRADE_LESSON_APPROVAL_TARGET_TYPE and artifact_id and artifact_id != cand_id:
-            errors.append(
-                f"DeploymentPlan artifact_id '{artifact_id}' does not match candidate '{cand_id}'."
-            )
-    elif artifact_id != cand_id:
+    artifact_ver = str(deployment_plan.get("artifact_version") or "").strip()
+    if not artifact_type:
+        errors.append("DeploymentPlan is missing artifact_type.")
+    elif artifact_type == TRADE_LESSON_APPROVAL_TARGET_TYPE:
         errors.append(
-            f"DeploymentPlan artifact_id '{artifact_id or '<missing>'}' does not match candidate '{cand_id}'."
+            "DeploymentPlan must target an approved Registry artifact, not a raw trade_lesson_candidate."
+        )
+    if not artifact_id:
+        errors.append("DeploymentPlan is missing artifact_id.")
+    if not artifact_ver:
+        errors.append("DeploymentPlan is missing artifact_version.")
+
+    meta_cand_id = str(metadata.get("lesson_candidate_id") or "").strip()
+    if not meta_cand_id:
+        errors.append(
+            f"DeploymentPlan metadata.lesson_candidate_id is required and must link to candidate '{cand_id}'."
+        )
+    elif meta_cand_id != cand_id:
+        errors.append(
+            f"DeploymentPlan metadata.lesson_candidate_id '{meta_cand_id}' does not match candidate '{cand_id}'."
         )
 
-    artifact_ver = str(deployment_plan.get("artifact_version") or "").strip()
     meta_ver = str(metadata.get("reflection_version") or "").strip()
-    if meta_ver:
-        if meta_ver != cand_ver:
-            errors.append(
-                f"DeploymentPlan metadata.reflection_version '{meta_ver}' does not match candidate '{cand_ver}'."
-            )
-        if artifact_type == TRADE_LESSON_APPROVAL_TARGET_TYPE and artifact_ver and artifact_ver != cand_ver:
-            errors.append(
-                f"DeploymentPlan artifact_version '{artifact_ver}' does not match candidate '{cand_ver}'."
-            )
-    elif artifact_ver != cand_ver:
+    if not meta_ver:
         errors.append(
-            f"DeploymentPlan artifact_version '{artifact_ver or '<missing>'}' does not match candidate '{cand_ver}'."
+            f"DeploymentPlan metadata.reflection_version is required and must link to version '{cand_ver}'."
         )
+    elif meta_ver != cand_ver:
+        errors.append(
+            f"DeploymentPlan metadata.reflection_version '{meta_ver}' does not match candidate '{cand_ver}'."
+        )
+
+    plan_lesson_links = _distinct_declared_values(
+        [metadata], ("lesson_approval_decision_id", "trade_lesson_approval_decision_id")
+    )
+    if len(plan_lesson_links) > 1:
+        errors.append(f"DeploymentPlan declares conflicting lesson approval references: {plan_lesson_links}.")
+    elif plan_lesson_links and isinstance(governance_approval, Mapping):
+        gov_id = str(governance_approval.get("decision_id") or "").strip()
+        if gov_id and plan_lesson_links[0] != gov_id:
+            errors.append(
+                f"DeploymentPlan metadata lesson approval '{plan_lesson_links[0]}' does not match "
+                f"verified trade_lesson_candidate approval '{gov_id}'."
+            )
 
     target_stage = str(deployment_plan.get("target_stage") or "").strip().lower()
     if target_stage != env:
@@ -610,9 +772,42 @@ def deployment_plan_errors(
         errors.append("DeploymentPlan is missing a valid approval_decision_id.")
     elif isinstance(governance_approval, Mapping):
         gov_id = str(governance_approval.get("decision_id") or "").strip()
-        if gov_id and plan_approval_id != gov_id:
+        if gov_id and plan_approval_id == gov_id:
             errors.append(
-                f"DeploymentPlan approval_decision_id '{plan_approval_id}' does not match verified Governance approval '{gov_id}'."
+                f"DeploymentPlan approval_decision_id '{plan_approval_id}' must reference a distinct "
+                f"{DEPLOYMENT_PLAN_APPROVAL_TARGET_TYPE} Governance approval, not the "
+                f"{TRADE_LESSON_APPROVAL_TARGET_TYPE} decision '{gov_id}'."
+            )
+
+    if isinstance(governance_approval, Mapping):
+        gov_meta = governance_approval.get("metadata") if isinstance(governance_approval.get("metadata"), Mapping) else {}
+        gov_subj = gov_meta.get("subject") if isinstance(gov_meta.get("subject"), Mapping) else {}
+        gov_sources = [gov_meta, gov_subj]
+        bound_registry_ids = _distinct_declared_values(gov_sources, ("registry_id", "artifact_id"))
+        if len(bound_registry_ids) > 1:
+            errors.append(f"Governance approval declares conflicting registry/artifact references: {bound_registry_ids}.")
+        elif bound_registry_ids and artifact_id and bound_registry_ids[0] != artifact_id:
+            errors.append(
+                f"DeploymentPlan artifact_id '{artifact_id}' does not match Governance-bound registry artifact "
+                f"'{bound_registry_ids[0]}'."
+            )
+        bound_artifact_vers = _distinct_declared_values(gov_sources, ("artifact_version",))
+        if len(bound_artifact_vers) > 1:
+            errors.append(f"Governance approval declares conflicting artifact_version values: {bound_artifact_vers}.")
+        elif bound_artifact_vers and artifact_ver and bound_artifact_vers[0] != artifact_ver:
+            errors.append(
+                f"DeploymentPlan artifact_version '{artifact_ver}' does not match Governance-bound artifact_version "
+                f"'{bound_artifact_vers[0]}'."
+            )
+        bound_dep_approvals = _distinct_declared_values(gov_sources, ("deployment_approval_decision_id",))
+        if len(bound_dep_approvals) > 1:
+            errors.append(
+                f"Governance approval declares conflicting deployment_approval_decision_id values: {bound_dep_approvals}."
+            )
+        elif bound_dep_approvals and plan_approval_id and bound_dep_approvals[0] != plan_approval_id:
+            errors.append(
+                f"DeploymentPlan approval_decision_id '{plan_approval_id}' does not match Governance-bound "
+                f"deployment_approval_decision_id '{bound_dep_approvals[0]}'."
             )
 
     status = str(deployment_plan.get("status") or "").strip().lower()
@@ -642,6 +837,16 @@ def deployment_plan_errors(
             "(rollback.target_artifact_id and rollback.target_version)."
         )
 
+    errors.extend(
+        deployment_plan_approval_errors(
+            candidate,
+            deployment_plan,
+            deployment_approval,
+            target_env=env,
+            governance_approval=governance_approval,
+            now=now,
+        )
+    )
     return errors
 
 
@@ -652,6 +857,7 @@ def check_evaluation_gates(
     governance_approval: Optional[Mapping[str, Any]] = None,
     deployment_plan_ref: Optional[str] = None,
     deployment_plan: Optional[Mapping[str, Any]] = None,
+    deployment_approval: Optional[Mapping[str, Any]] = None,
     now: Optional[datetime] = None,
 ) -> List[str]:
     """Enforce sample size, cross-regime validation, and verifiable governance/promotion gates.
@@ -725,6 +931,7 @@ def check_evaluation_gates(
                         deployment_plan,
                         target_env=target_env,
                         governance_approval=governance_approval,
+                        deployment_approval=deployment_approval,
                         expected_plan_id=resolved_plan_ref,
                         now=now,
                     )
@@ -1026,6 +1233,7 @@ class LessonGovernanceService:
         governance_approval: Optional[Mapping[str, Any]] = None,
         deployment_plan_ref: Optional[str] = None,
         deployment_plan: Optional[Mapping[str, Any]] = None,
+        deployment_approval: Optional[Mapping[str, Any]] = None,
         idempotency_key: Optional[str] = None,
         content: Optional[Dict[str, Any]] = None,
         response_extras: Optional[Dict[str, Any]] = None,
@@ -1062,6 +1270,7 @@ class LessonGovernanceService:
                     governance_approval=governance_approval,
                     deployment_plan_ref=deployment_plan_ref,
                     deployment_plan=deployment_plan,
+                    deployment_approval=deployment_approval,
                 )
                 if gate_errors:
                     candidate["target_env"], candidate["promotion_stage"] = old_env, old_stage

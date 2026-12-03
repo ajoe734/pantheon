@@ -337,54 +337,52 @@ def test_api_decide_receipt_validation_sensitive(client: TestClient, monkeypatch
     assert resp.json()["governance_decision"]["decision_id"] == audit_receipt_id
 
 
-def make_owner_deployment_plan(
-    candidate: dict,
-    approval_decision_id: str,
+def make_registry_governance_decision(
+    decision_id: str,
     *,
-    plan_id: str,
-    target_stage: str,
-    current_stage: str,
+    registry_id: str,
+    registry_version: str = "1.2.0",
+    checksum: str = "sha256:" + "a" * 64,
+    tenant_id: str = "tenant-alpha",
+    persona_id: str | None = "persona-macro",
+    capital_pool_id: str = "pool-paper-1",
     overrides: dict | None = None,
 ) -> dict:
+    now = utc_now()
     base = {
-        "plan_id": plan_id,
-        "approval_decision_id": approval_decision_id,
-        "artifact_id": candidate["lesson_candidate_id"],
-        "artifact_version": candidate["reflection_version"],
-        "artifact_type": "trade_lesson_candidate",
-        "strategy_id": "strat-lesson-1",
-        "capital_pool_id": "pool-paper-1",
-        "current_stage": current_stage,
-        "target_stage": target_stage,
-        "transition_type": "promote",
-        "runtime_action": "replace_binding",
-        "status": "approved",
-        "created_at": utc_now(),
-        "sponsor_persona_id": candidate["persona_id"],
-        "rollback": {
-            "target_artifact_id": candidate["lesson_candidate_id"],
-            "target_version": "v0",
-            "action_type": "replace",
-        },
-        "schedule_window": {
-            "start_at": utc_now(),
-            "end_at": "2099-01-01T00:00:00Z",
-        },
-        "metadata": {
-            "tenant_id": candidate.get("tenant_id") or "tenant-alpha",
-            "persona_id": candidate["persona_id"],
-            "lesson_candidate_id": candidate["lesson_candidate_id"],
-            "reflection_version": candidate["reflection_version"],
-        },
+        "decision_id": decision_id,
+        "tenant_id": tenant_id,
+        "target_type": "registry_entry",
+        "target_id": registry_id,
+        "target_version": registry_version,
+        "persona_id": persona_id,
+        "capital_pool_id": capital_pool_id,
+        "risk_level": "medium",
+        "decision_state": "decided",
+        "decision": "approved",
+        "actor_id": "rev-alice",
+        "actor_role": "governance_reviewer",
+        "decided_at": now,
+        "recorded_at": now,
+        "expires_at": "2099-01-01T00:00:00Z",
+        "conditions": [],
+        "authority_status": "authoritative",
+        "controller_record_ref": f"gov-rec-{decision_id}",
+        "candidate_digest": checksum,
+        "version": 3,
+        "event_id": f"evt-{decision_id}",
     }
     if overrides:
         base.update(overrides)
     return base
 
 
-def test_api_promotion_gates(client: TestClient, monkeypatch) -> None:
+def test_api_promotion_gates(client: TestClient, tmp_path: Path, monkeypatch) -> None:
     import socket
+    import subprocess
     import threading
+    import time
+    import urllib.request
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     episodes = [
@@ -400,9 +398,9 @@ def test_api_promotion_gates(client: TestClient, monkeypatch) -> None:
     })
     client.post("/api/memory/trade-lessons", json=payload)
 
-    audit_receipt_id = str(uuid.uuid4())
-    mock_approved_decision = make_governance_decision(
-        audit_receipt_id,
+    lesson_approval_id = f"apv-tlc-{uuid.uuid4().hex[:12]}"
+    lesson_decision = make_governance_decision(
+        lesson_approval_id,
         payload,
         {
             "evidence_refs": [
@@ -410,70 +408,346 @@ def test_api_promotion_gates(client: TestClient, monkeypatch) -> None:
             ]
         },
     )
-    monkeypatch.setattr(main, "_fetch_governance_approval", lambda d_id: mock_approved_decision)
 
-    # Real local HTTP Deployment owner serving exact tenant-scoped GET /api/deployment/plans/{plan_id}
-    owner_plans: dict[str, dict] = {
-        "plan-canary-456": make_owner_deployment_plan(
-            payload, audit_receipt_id, plan_id="plan-canary-456", target_stage="canary", current_stage="paper"
-        ),
-        "plan-live-456": make_owner_deployment_plan(
-            payload, audit_receipt_id, plan_id="plan-live-456", target_stage="live", current_stage="canary"
-        ),
-        "plan-draft-456": make_owner_deployment_plan(
-            payload, audit_receipt_id, plan_id="plan-draft-456", target_stage="canary", current_stage="paper",
-            overrides={"status": "draft"},
-        ),
-        "plan-wrong-ver": make_owner_deployment_plan(
-            payload, audit_receipt_id, plan_id="plan-wrong-ver", target_stage="canary", current_stage="paper",
-            overrides={"artifact_version": "v999", "metadata": {"tenant_id": "tenant-alpha", "persona_id": "persona-macro", "lesson_candidate_id": payload["lesson_candidate_id"], "reflection_version": "v999"}},
-        ),
+    reg_checksum = "sha256:" + "b" * 64
+    reg_approval_id = f"apv-reg-{uuid.uuid4().hex[:12]}"
+    reg_approval = make_registry_governance_decision(
+        reg_approval_id,
+        registry_id="reg-strat-lesson-1",
+        registry_version="1.2.0",
+        checksum=reg_checksum,
+        tenant_id="tenant-alpha",
+        persona_id="persona-macro",
+        capital_pool_id="pool-paper-1",
+    )
+    reg_other_persona_approval_id = f"apv-reg-otherp-{uuid.uuid4().hex[:8]}"
+    reg_other_persona_approval = make_registry_governance_decision(
+        reg_other_persona_approval_id,
+        registry_id="reg-strat-otherp-1",
+        registry_version="1.2.0",
+        checksum=reg_checksum,
+        tenant_id="tenant-alpha",
+        persona_id="persona-other",
+        capital_pool_id="pool-paper-1",
+    )
+    reg_other_tenant_approval_id = f"apv-reg-othert-{uuid.uuid4().hex[:8]}"
+    reg_other_tenant_approval = make_registry_governance_decision(
+        reg_other_tenant_approval_id,
+        registry_id="reg-strat-othert-1",
+        registry_version="1.2.0",
+        checksum=reg_checksum,
+        tenant_id="tenant-beta",
+        persona_id="persona-macro",
+        capital_pool_id="pool-paper-1",
+    )
+
+    approvals_by_id: dict[str, dict] = {
+        lesson_approval_id: lesson_decision,
+        reg_approval_id: dict(reg_approval),
+        reg_other_persona_approval_id: dict(reg_other_persona_approval),
+        reg_other_tenant_approval_id: dict(reg_other_tenant_approval),
+    }
+    registry_entries: dict[str, dict] = {
+        "reg-strat-lesson-1": {
+            "owner_tenant": "tenant-alpha",
+            "registry_id": "reg-strat-lesson-1",
+            "artifact_type": "model_artifact",
+            "strategy_id": "strat-lesson-1",
+            "version": "1.2.0",
+            "artifact_state": "approved",
+            "checksum": reg_checksum,
+            "approval_decision_id": reg_approval_id,
+            "lineage": {"source_run_ids": ["run-lesson-1"]},
+            "deployment_summary": {"current_stage": "paper"},
+        },
+        "reg-strat-otherp-1": {
+            "owner_tenant": "tenant-alpha",
+            "registry_id": "reg-strat-otherp-1",
+            "artifact_type": "model_artifact",
+            "strategy_id": "strat-otherp-1",
+            "version": "1.2.0",
+            "artifact_state": "approved",
+            "checksum": reg_checksum,
+            "approval_decision_id": reg_other_persona_approval_id,
+            "lineage": {"source_run_ids": ["run-otherp-1"]},
+            "deployment_summary": {"current_stage": "paper"},
+        },
+        "reg-strat-othert-1": {
+            "owner_tenant": "tenant-beta",
+            "registry_id": "reg-strat-othert-1",
+            "artifact_type": "model_artifact",
+            "strategy_id": "strat-othert-1",
+            "version": "1.2.0",
+            "artifact_state": "approved",
+            "checksum": reg_checksum,
+            "approval_decision_id": reg_other_tenant_approval_id,
+            "lineage": {"source_run_ids": ["run-othert-1"]},
+            "deployment_summary": {"current_stage": "paper"},
+        },
     }
 
-    class DeployOwnerHandler(BaseHTTPRequestHandler):
+    reg_service_token = "registry-read-token-test"
+    gov_service_token = "governance-read-token-test"
+
+    class OwnersStubHandler(BaseHTTPRequestHandler):
         def log_message(self, *_args):
             return None
 
-        def do_GET(self):
-            prefix = "/api/deployment/plans/"
-            if not self.path.startswith(prefix):
-                self.send_response(404)
-                self.end_headers()
-                return
-            plan_id = self.path[len(prefix):]
-            plan = owner_plans.get(plan_id)
-            req_tenant = self.headers.get("X-Tenant-Id", "")
-            if not plan or plan["metadata"]["tenant_id"] != req_tenant:
-                body = json.dumps({"detail": f"DeploymentPlan '{plan_id}' not found"}).encode("utf-8")
-                self.send_response(404)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
-            body = json.dumps(plan).encode("utf-8")
-            self.send_response(200)
+        def _write_json(self, status: int, body: dict) -> None:
+            raw = json.dumps(body).encode("utf-8")
+            self.send_response(status)
             self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
-            self.wfile.write(body)
+            self.wfile.write(raw)
 
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        dep_port = sock.getsockname()[1]
-    dep_httpd = ThreadingHTTPServer(("127.0.0.1", dep_port), DeployOwnerHandler)
-    dep_thread = threading.Thread(target=dep_httpd.serve_forever, daemon=True)
-    dep_thread.start()
-    monkeypatch.setenv("PANTHEON_DEPLOYMENT_API_URL", f"http://127.0.0.1:{dep_port}")
+        def do_GET(self):
+            auth = self.headers.get("Authorization", "")
+            if self.path.startswith("/api/registry/entries/"):
+                if auth != f"Bearer {reg_service_token}":
+                    self._write_json(401, {"detail": "unauthorized"})
+                    return
+                rid = self.path[len("/api/registry/entries/"):]
+                entry = registry_entries.get(rid)
+                if not entry:
+                    self._write_json(404, {"detail": "not found"})
+                    return
+                self._write_json(200, {"entry": entry})
+                return
+            if self.path.startswith("/api/governance/approvals/"):
+                if not auth.startswith("Bearer "):
+                    self._write_json(401, {"detail": "unauthorized"})
+                    return
+                did = self.path[len("/api/governance/approvals/"):]
+                dec = approvals_by_id.get(did)
+                if not dec:
+                    self._write_json(404, {"detail": "not found"})
+                    return
+                self._write_json(200, dec)
+                return
+            self._write_json(404, {"detail": "unknown route"})
+
+    def _free_port() -> int:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            return sock.getsockname()[1]
+
+    owners_port = _free_port()
+    owners_httpd = ThreadingHTTPServer(("127.0.0.1", owners_port), OwnersStubHandler)
+    owners_thread = threading.Thread(target=owners_httpd.serve_forever, daemon=True)
+    owners_thread.start()
+    owners_base = f"http://127.0.0.1:{owners_port}"
+
+    dep_port = _free_port()
+    dep_base = f"http://127.0.0.1:{dep_port}"
+    dep_dir = tmp_path / "real_deployment_owner"
+    dep_dir.mkdir(parents=True, exist_ok=True)
+    dep_env = dict(os.environ)
+    dep_env.update({
+        "CAPITAL_DATA_DIR": str(dep_dir),
+        "DEPLOYMENT_DATA_DIR": str(dep_dir),
+        "PANTHEON_GOVERNANCE_DATA_DIR": str(dep_dir),
+        "PANTHEON_RUNTIME_BINDING_STORE_PATH": str(dep_dir / "runtime_bindings.json"),
+        "PANTHEON_DEPLOYMENT_OUTBOX_LEASE_REQUIRED": "false",
+        "PANTHEON_DEPLOYMENT_AUTH_MODE": "strict",
+        "PANTHEON_DEPLOYMENT_JWT_SECRET": JWT_SECRET,
+        "DEPLOYMENT_REGISTRY_BASE_URL": owners_base,
+        "DEPLOYMENT_REGISTRY_SERVICE_TOKEN": reg_service_token,
+        "DEPLOYMENT_GOVERNANCE_BASE_URL": owners_base,
+        "DEPLOYMENT_GOVERNANCE_SERVICE_TOKEN": gov_service_token,
+    })
+    repo_root = str(Path(__file__).resolve().parents[2])
+    dep_proc = subprocess.Popen(
+        [sys.executable, "-m", "uvicorn", "services.deployment.service:app", "--host", "127.0.0.1", "--port", str(dep_port)],
+        cwd=repo_root,
+        env=dep_env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+
+    def _create_real_plan(body: dict, *, tenant: str = "tenant-alpha") -> tuple[int, dict]:
+        jwt_tok = encode_jwt_hs256(
+            {"sub": "op-alice", "roles": ["operator"], "tenant_id": tenant, "exp": 4102444800},
+            secret=JWT_SECRET,
+        )
+        req = urllib.request.Request(
+            f"{dep_base}/api/deployment/plans",
+            data=json.dumps(body).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "Authorization": f"Bearer {jwt_tok}",
+                "X-Tenant-Id": tenant,
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode("utf-8") or "{}")
 
     try:
+        deadline = time.time() + 15.0
+        ready = False
+        while time.time() < deadline:
+            if dep_proc.poll() is not None:
+                stderr_out = dep_proc.stderr.read().decode("utf-8", "replace") if dep_proc.stderr else ""
+                raise AssertionError(f"Real Deployment service exited early: {stderr_out}")
+            try:
+                with urllib.request.urlopen(f"{dep_base}/health", timeout=1) as resp:
+                    if resp.status == 200:
+                        ready = True
+                        break
+            except Exception:
+                time.sleep(0.1)
+        assert ready, "Real Deployment service failed to start within 15s"
+
+        monkeypatch.setenv("PANTHEON_GOVERNANCE_API_URL", owners_base)
+        monkeypatch.setenv("PANTHEON_DEPLOYMENT_API_URL", dep_base)
+
+        rollback_body = {
+            "target_artifact_id": "reg-strat-lesson-0",
+            "target_version": "1.1.0",
+            "action_type": "replace",
+        }
+        base_meta = {
+            "persona_id": "persona-macro",
+            "lesson_candidate_id": payload["lesson_candidate_id"],
+            "reflection_version": payload["reflection_version"],
+        }
+
+        # 0. Prove real Deployment owner rejects the trade_lesson_candidate approval ID (incompatible target_type).
+        bad_code, bad_body = _create_real_plan({
+            "plan_id": "plan-using-lesson-approval",
+            "approval_decision_id": lesson_approval_id,
+            "registry_id": "reg-strat-lesson-1",
+            "capital_pool_id": "pool-paper-1",
+            "sponsor_persona_id": "persona-macro",
+            "current_stage": "paper",
+            "target_stage": "canary",
+            "rollback": rollback_body,
+            "metadata": base_meta,
+        })
+        assert bad_code == 422, (bad_code, bad_body)
+
+        # Create real DeploymentPlans via the real installed Deployment owner and its Registry/Governance contracts.
+        for plan_req, tenant in (
+            ({
+                "plan_id": "plan-canary-real",
+                "approval_decision_id": reg_approval_id,
+                "registry_id": "reg-strat-lesson-1",
+                "capital_pool_id": "pool-paper-1",
+                "sponsor_persona_id": "persona-macro",
+                "current_stage": "paper",
+                "target_stage": "canary",
+                "rollback": rollback_body,
+                "schedule_window": {"start_at": utc_now(), "end_at": "2099-01-01T00:00:00Z"},
+                "metadata": dict(base_meta),
+            }, "tenant-alpha"),
+            ({
+                "plan_id": "plan-live-real",
+                "approval_decision_id": reg_approval_id,
+                "registry_id": "reg-strat-lesson-1",
+                "capital_pool_id": "pool-paper-1",
+                "sponsor_persona_id": "persona-macro",
+                "current_stage": "canary",
+                "target_stage": "live",
+                "rollback": rollback_body,
+                "schedule_window": {"start_at": utc_now(), "end_at": "2099-01-01T00:00:00Z"},
+                "metadata": {**base_meta, "lesson_approval_decision_id": lesson_approval_id},
+            }, "tenant-alpha"),
+            ({
+                "plan_id": "plan-draft-real",
+                "approval_decision_id": reg_approval_id,
+                "registry_id": "reg-strat-lesson-1",
+                "capital_pool_id": "pool-paper-1",
+                "sponsor_persona_id": "persona-macro",
+                "current_stage": "paper",
+                "target_stage": "canary",
+                "status": "draft",
+                "rollback": rollback_body,
+                "metadata": dict(base_meta),
+            }, "tenant-alpha"),
+            ({
+                "plan_id": "plan-wrong-ver-real",
+                "approval_decision_id": reg_approval_id,
+                "registry_id": "reg-strat-lesson-1",
+                "capital_pool_id": "pool-paper-1",
+                "sponsor_persona_id": "persona-macro",
+                "current_stage": "paper",
+                "target_stage": "canary",
+                "rollback": rollback_body,
+                "metadata": {**base_meta, "reflection_version": "v999"},
+            }, "tenant-alpha"),
+            ({
+                "plan_id": "plan-wrong-cand-real",
+                "approval_decision_id": reg_approval_id,
+                "registry_id": "reg-strat-lesson-1",
+                "capital_pool_id": "pool-paper-1",
+                "sponsor_persona_id": "persona-macro",
+                "current_stage": "paper",
+                "target_stage": "canary",
+                "rollback": rollback_body,
+                "metadata": {**base_meta, "lesson_candidate_id": "other-cand-id"},
+            }, "tenant-alpha"),
+            ({
+                "plan_id": "plan-unlinked-real",
+                "approval_decision_id": reg_approval_id,
+                "registry_id": "reg-strat-lesson-1",
+                "capital_pool_id": "pool-paper-1",
+                "sponsor_persona_id": "persona-macro",
+                "current_stage": "paper",
+                "target_stage": "canary",
+                "rollback": rollback_body,
+                "metadata": {"persona_id": "persona-macro"},
+            }, "tenant-alpha"),
+            ({
+                "plan_id": "plan-wrong-lesson-apv-real",
+                "approval_decision_id": reg_approval_id,
+                "registry_id": "reg-strat-lesson-1",
+                "capital_pool_id": "pool-paper-1",
+                "sponsor_persona_id": "persona-macro",
+                "current_stage": "paper",
+                "target_stage": "canary",
+                "rollback": rollback_body,
+                "metadata": {**base_meta, "lesson_approval_decision_id": "apv-tlc-wrong"},
+            }, "tenant-alpha"),
+            ({
+                "plan_id": "plan-wrong-persona-real",
+                "approval_decision_id": reg_other_persona_approval_id,
+                "registry_id": "reg-strat-otherp-1",
+                "capital_pool_id": "pool-paper-1",
+                "sponsor_persona_id": "persona-other",
+                "current_stage": "paper",
+                "target_stage": "canary",
+                "rollback": rollback_body,
+                "metadata": {**base_meta, "persona_id": "persona-other"},
+            }, "tenant-alpha"),
+            ({
+                "plan_id": "plan-other-tenant-real",
+                "approval_decision_id": reg_other_tenant_approval_id,
+                "registry_id": "reg-strat-othert-1",
+                "capital_pool_id": "pool-paper-1",
+                "sponsor_persona_id": "persona-macro",
+                "current_stage": "paper",
+                "target_stage": "canary",
+                "rollback": rollback_body,
+                "metadata": dict(base_meta),
+            }, "tenant-beta"),
+        ):
+            code, created_plan = _create_real_plan(plan_req, tenant=tenant)
+            assert code == 201, (plan_req["plan_id"], code, created_plan)
+            assert created_plan["artifact_type"] == "model_artifact"
+            assert created_plan["approval_decision_id"] != lesson_approval_id
+
         # 1. Promote to live directly from paper -> 422 (stage transition block)
         decide_live_payload = {
             "action": "endorse",
             "operator_id": "op-alice",
             "reason": "已確認部署計畫與治理核准，進入正式環境。",
-            "audit_receipt_id": audit_receipt_id,
-            "deployment_plan_ref": "plan-live-456",
+            "audit_receipt_id": lesson_approval_id,
+            "deployment_plan_ref": "plan-live-real",
             "actor_roles": ["operator"],
             "target_env": "live",
             "episodes": episodes,
@@ -491,7 +765,7 @@ def test_api_promotion_gates(client: TestClient, monkeypatch) -> None:
             "action": "endorse",
             "operator_id": "op-alice",
             "reason": "Approved decision app-123 and deployment plan-456",
-            "audit_receipt_id": audit_receipt_id,
+            "audit_receipt_id": lesson_approval_id,
             "actor_roles": ["operator"],
             "target_env": "canary",
             "episodes": episodes,
@@ -505,24 +779,32 @@ def test_api_promotion_gates(client: TestClient, monkeypatch) -> None:
         assert resp.json()["detail"]["error"] == "deployment_plan_required"
         assert client.get(f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}").json()["promotion_stage"] == "proposed"
 
-        # 3. P1 regression: nonexistent client deployment_plan_ref="does-not-exist" MUST fail without mutation
-        resp = client.post(
-            f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/decide",
-            json={**decide_canary_no_plan, "deployment_plan_ref": "does-not-exist"},
-            headers={"X-Actor-ID": "op-alice", "X-Actor-Roles": "operator"}
-        )
-        assert resp.status_code == 422
-        assert resp.json()["detail"]["error"] == "deployment_plan_not_found"
-        assert client.get(f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}").json()["promotion_stage"] == "proposed"
+        # 3. Nonexistent or cross-tenant plan MUST fail without mutation
+        for missing_ref in ("does-not-exist", "plan-other-tenant-real"):
+            resp = client.post(
+                f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/decide",
+                json={**decide_canary_no_plan, "deployment_plan_ref": missing_ref},
+                headers={"X-Actor-ID": "op-alice", "X-Actor-Roles": "operator"}
+            )
+            assert resp.status_code == 422, (missing_ref, resp.text)
+            assert resp.json()["detail"]["error"] == "deployment_plan_not_found"
+            assert client.get(f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}").json()["promotion_stage"] == "proposed"
 
-        # 4. Draft or wrong-version owner plan MUST fail without mutation
-        for bad_ref in ("plan-draft-456", "plan-wrong-ver"):
+        # 4. Draft or wrong-link real DeploymentPlans MUST fail without mutation
+        for bad_ref in (
+            "plan-draft-real",
+            "plan-wrong-ver-real",
+            "plan-wrong-cand-real",
+            "plan-unlinked-real",
+            "plan-wrong-lesson-apv-real",
+            "plan-wrong-persona-real",
+        ):
             resp = client.post(
                 f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/decide",
                 json={**decide_canary_no_plan, "deployment_plan_ref": bad_ref},
                 headers={"X-Actor-ID": "op-alice", "X-Actor-Roles": "operator"}
             )
-            assert resp.status_code == 422
+            assert resp.status_code == 422, (bad_ref, resp.text)
             assert resp.json()["detail"]["error"] == "deployment_plan_invalid"
             assert client.get(f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}").json()["promotion_stage"] == "proposed"
 
@@ -530,20 +812,20 @@ def test_api_promotion_gates(client: TestClient, monkeypatch) -> None:
         monkeypatch.delenv("PANTHEON_DEPLOYMENT_API_URL", raising=False)
         resp = client.post(
             f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/decide",
-            json={**decide_canary_no_plan, "deployment_plan_ref": "plan-canary-456"},
+            json={**decide_canary_no_plan, "deployment_plan_ref": "plan-canary-real"},
             headers={"X-Actor-ID": "op-alice", "X-Actor-Roles": "operator"}
         )
         assert resp.status_code == 503
         assert resp.json()["detail"]["error"] == "deployment_owner_unconfigured"
-        monkeypatch.setenv("PANTHEON_DEPLOYMENT_API_URL", f"http://127.0.0.1:{dep_port}")
+        monkeypatch.setenv("PANTHEON_DEPLOYMENT_API_URL", dep_base)
 
-        # 6. Promote to canary with owner-verified DeploymentPlan -> 200
+        # 6. Promote to canary with real DeploymentPlan + distinct registry_entry and trade_lesson_candidate approvals -> 200
         decide_canary_payload = {
             "action": "endorse",
             "operator_id": "op-alice",
             "reason": "已確認部署計畫，核准進入金絲雀階段。",
-            "audit_receipt_id": audit_receipt_id,
-            "deployment_plan_ref": "plan-canary-456",
+            "audit_receipt_id": lesson_approval_id,
+            "deployment_plan_ref": "plan-canary-real",
             "actor_roles": ["operator"],
             "target_env": "canary",
             "episodes": episodes,
@@ -557,7 +839,7 @@ def test_api_promotion_gates(client: TestClient, monkeypatch) -> None:
         assert resp.json()["target_env"] == "canary"
         assert resp.json()["promotion_stage"] == "canary_approved"
 
-        # 7. Promote to live from canary_approved with owner-verified live DeploymentPlan -> 200
+        # 7. Promote to live from canary_approved with real live DeploymentPlan -> 200
         resp = client.post(
             f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/decide",
             json=decide_live_payload,
@@ -567,7 +849,7 @@ def test_api_promotion_gates(client: TestClient, monkeypatch) -> None:
         assert resp.json()["target_env"] == "live"
         assert resp.json()["promotion_stage"] == "live_approved"
 
-        # 8. Merge of live candidate also re-verifies DeploymentPlan at merge
+        # 8. Merge of live candidate re-verifies BOTH DeploymentPlan and its registry_entry Governance approval
         resp = client.post(
             f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/merge",
             params={"deployment_plan_ref": "does-not-exist"},
@@ -575,16 +857,40 @@ def test_api_promotion_gates(client: TestClient, monkeypatch) -> None:
         )
         assert resp.status_code == 422
         assert resp.json()["detail"]["error"] == "deployment_plan_not_found"
+
+        # Revoking the registry_entry approval behind the real DeploymentPlan blocks merge without mutating.
+        approvals_by_id[reg_approval_id] = {
+            **reg_approval,
+            "decision_state": "revoked",
+            "revoked_at": utc_now(),
+        }
         resp = client.post(
             f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/merge",
-            params={"deployment_plan_ref": "plan-live-456"},
+            params={"deployment_plan_ref": "plan-live-real"},
+            headers={"X-Actor-ID": "op-alice", "X-Actor-Roles": "operator"},
+        )
+        assert resp.status_code == 422, resp.text
+        assert resp.json()["detail"]["error"] == "deployment_plan_invalid"
+        assert client.get(f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}").json()["review_state"] == "endorsed"
+
+        # Restoring valid registry_entry approval allows merge -> 200.
+        approvals_by_id[reg_approval_id] = dict(reg_approval)
+        resp = client.post(
+            f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/merge",
+            params={"deployment_plan_ref": "plan-live-real"},
             headers={"X-Actor-ID": "op-alice", "X-Actor-Roles": "operator"},
         )
         assert resp.status_code == 200, resp.text
         assert resp.json()["review_state"] == "merged"
     finally:
-        dep_httpd.shutdown()
-        dep_httpd.server_close()
+        dep_proc.terminate()
+        try:
+            dep_proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            dep_proc.kill()
+            dep_proc.wait(timeout=5)
+        owners_httpd.shutdown()
+        owners_httpd.server_close()
 
 
 def test_api_promotion_stage_bypass_repro(client: TestClient, monkeypatch) -> None:

@@ -1165,7 +1165,7 @@ def _resolve_lesson_deployment_plan(
     requested_plan_ref: Optional[str],
     authorization: Optional[str],
     phase: str,
-) -> Dict[str, Any]:
+) -> tuple[Dict[str, Any], Dict[str, Any]]:
     suffix = " at merge" if phase == "merge" else ""
     plan_id, ref_errors = extract_deployment_plan_ref(governance_approval, requested_plan_ref)
     if ref_errors:
@@ -1198,11 +1198,46 @@ def _resolve_lesson_deployment_plan(
                 ),
             },
         )
+    plan_approval_id = str(plan.get("approval_decision_id") or "").strip()
+    if not plan_approval_id or plan_approval_id.lower() in FORBIDDEN_APPROVAL_PLACEHOLDERS:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "deployment_plan_invalid",
+                "message": f"DeploymentPlan '{plan_id}' is missing a valid approval_decision_id{suffix}.",
+            },
+        )
+    lesson_gov_id = str((governance_approval or {}).get("decision_id") or "").strip()
+    if lesson_gov_id and plan_approval_id == lesson_gov_id:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "deployment_plan_invalid",
+                "message": (
+                    f"DeploymentPlan '{plan_id}' approval_decision_id '{plan_approval_id}' must reference a "
+                    f"distinct registry_entry Governance approval, not trade_lesson_candidate approval "
+                    f"'{lesson_gov_id}'{suffix}."
+                ),
+            },
+        )
+    deployment_approval = _call_fetch_governance_approval(plan_approval_id, authorization=authorization)
+    if not isinstance(deployment_approval, dict):
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "deployment_plan_invalid",
+                "message": (
+                    f"DeploymentPlan '{plan_id}' references Governance approval '{plan_approval_id}' "
+                    f"which was not found at the Governance owner{suffix}."
+                ),
+            },
+        )
     errors = deployment_plan_errors(
         candidate,
         plan,
         target_env=target_env,
         governance_approval=governance_approval,
+        deployment_approval=deployment_approval,
         expected_plan_id=plan_id,
     )
     if errors:
@@ -1213,7 +1248,7 @@ def _resolve_lesson_deployment_plan(
                 "message": f"DeploymentPlan '{plan_id}' failed verification{suffix}: {errors}",
             },
         )
-    return dict(plan)
+    return dict(plan), dict(deployment_approval)
 
 
 def _authorize_lesson_action(
@@ -1926,6 +1961,7 @@ async def decide_trade_lesson(candidate_id: str, payload: DecidePayload, x_actor
     gov_decision: Optional[Dict[str, Any]] = None
     gov_summary: Optional[Dict[str, Any]] = None
     verified_deployment_plan: Optional[Dict[str, Any]] = None
+    verified_deployment_approval: Optional[Dict[str, Any]] = None
     effective_target_env = str(payload.target_env or candidate.get("target_env") or "paper").strip().lower()
     if payload.action == "endorse" and requires_governance_approval(candidate, payload.target_env):
         gov_decision, gov_summary = _verify_lesson_governance_approval(
@@ -1964,7 +2000,7 @@ async def decide_trade_lesson(candidate_id: str, payload: DecidePayload, x_actor
                         "message": f"Promotion to canary is blocked: candidate must transition from paper (proposed), but current state is {old_env} ({old_stage}).",
                     },
                 )
-            verified_deployment_plan = _resolve_lesson_deployment_plan(
+            verified_deployment_plan, verified_deployment_approval = _resolve_lesson_deployment_plan(
                 candidate,
                 target_env=effective_target_env,
                 tenant_id=tenant_id,
@@ -1994,6 +2030,7 @@ async def decide_trade_lesson(candidate_id: str, payload: DecidePayload, x_actor
             governance_approval=gov_decision,
             deployment_plan_ref=payload.deployment_plan_ref,
             deployment_plan=verified_deployment_plan,
+            deployment_approval=verified_deployment_approval,
             idempotency_key=idempotency_key,
             content=content,
             response_extras=response_extras,

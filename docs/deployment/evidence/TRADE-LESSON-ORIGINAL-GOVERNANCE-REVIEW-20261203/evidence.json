@@ -6,7 +6,7 @@
     "repository": "ajoe734/pantheon",
     "branch": "task/TRADE-LESSON-ORIGINAL-GOVERNANCE-REVIEW-20261203",
     "target": "dev",
-    "base_commit": "c0eb62fa6492de0881aa25644099d87600f94ece",
+    "base_commit": "7b9afe15eb442e26aef1bca2a3f8a05a1cade581",
     "source_status": "pending_independent_review_and_merge",
     "hosted_status": "not_accepted",
     "approval": "Reviewer Codex must independently review the handoff-bound exact PR head. This owner manifest is not an approval."
@@ -32,7 +32,7 @@
   "acceptance": {
     "submit_review_governance_proposal": "Human submit-review on qualifying sensitive or canary/live candidates (both proposed and pre-existing pending_review) queries Governance, reuses pending/decided work for the exact (tenant, persona, candidate, reflection_version), or proposes one deterministic pending trade_lesson_candidate decision (apv-tlc-...) with stable idempotency and 409-conflict recovery. Pending proposals never endorse or deploy anything. Zero automatic proposals filed for the 9 live candidates.",
     "caller_authority_and_scoped_reader": "Memory reuses PANTHEON_GOVERNANCE_AUTHZ_URL/API/SERVICE/APPROVAL origin aliases and forwards the authenticated caller JWT through ApprovalReader/NoOwnerRedirect. Validates tenant, persona, target_type=trade_lesson_candidate, exact target_id/target_version, subject, current decided approved state, authoritative provenance, unexpired future expires_at, and genuine human role (governance_reviewer/risk_owner/governance_committee). Eliminates gov-approval-default.",
-    "language_independent_gates_and_deployment_owner_check": "English magic words removed from check_evaluation_gates. Natural zh-TW and en-US rationales behave identically; English keywords without verified Governance approval fail closed. Canary/live promotion requires owner-resolved DeploymentPlan verification (GET /api/deployment/plans/{plan_id}) matching tenant, persona, candidate/version, target/current stage, approval_decision_id, approved status, supersession, schedule window, and rollback linkage; bare client strings (e.g. does-not-exist) and unrelated evidence_refs (e.g. evaluation_result) fail closed without mutation. Paper endorsement requires no deployment plan.",
+    "language_independent_gates_and_deployment_owner_check": "English magic words removed from check_evaluation_gates. Natural zh-TW and en-US rationales behave identically; English keywords without verified Governance approval fail closed. Canary/live promotion preserves distinct trade_lesson_candidate and registry_entry Governance approval authorities: resolves DeploymentPlan from the real Deployment owner (GET /api/deployment/plans/{plan_id}), verifies tenant, persona, Registry artifact identity, explicit metadata.lesson_candidate_id/reflection_version linkage (plus optional lesson_approval_decision_id and Governance-bound Registry refs), stage, approved status, supersession, schedule window, and rollback linkage, AND re-verifies DeploymentPlan.approval_decision_id in Governance as a distinct human-approved, unrevoked, unexpired registry_entry decision valid for the canary/live usage context (at /decide and /merge). Proven against the real installed Deployment, Registry, Governance, and Memory services on isolated PostgreSQL; bare client strings, wrong-link plans, conflated approval IDs, paper-scoped/revoked approvals, and unrelated evidence_refs fail closed without mutation. Paper endorsement requires no deployment plan.",
     "bounded_governance_readback": "BFF GET /bff/personas/{persona_id}/trade-reflections scopes Governance GET /api/governance/approvals at the owner to exact (persona_id, target_id, target_version, target_ref) for displayed sensitive candidates with limit=256 (1 HTTP call up to 64 sensitive candidates; 0 for empty/clean-paper-only pages; never N+1). Enforces 256-row and 256 KiB byte bounds plus X-Pantheon-Approvals-Truncated overflow detection failing closed as status=unavailable (never false not_requested), and isolates displayed candidates from unrelated malformed same-tenant rows while failing closed on cross-tenant rows.",
     "fe_contract_handoff": {
       "target_task": "FE-TRADE-LESSON-DECISION-READBACK-20261203",
@@ -45,11 +45,12 @@
     "hosted_probe": "probe_hosted.py"
   },
   "validation": {
-    "focused_persona_memory_bff_governance_unit": "188 passed, 3 warnings in 63.20s; exit 0",
-    "isolated_postgres_governance_targets_and_e2e": "154 passed, 3 warnings in 62.62s (real postgres:16-alpine + mounted uvicorn Governance + real installed BFF/Memory/Persona, zero mocked approval dicts, container removed); exit 0",
-    "governance_api_postgres": "44 passed, 1 warning in 9.30s (real postgres:16-alpine, container removed); exit 0",
-    "companion_regressions_reflections_memory_consultation": "104 passed, 97 warnings, 2 subtests passed in 23.19s; exit 0",
-    "architecture_and_tenant_guards": "179 passed, 1 skipped, 3 warnings in 97.78s; exit 0",
+    "focused_persona_memory_bff_governance_unit": "188 passed, 3 warnings in 65.28s (incl. real installed services.deployment.service:app HTTP canary/live proof); exit 0",
+    "isolated_postgres_governance_targets_and_e2e": "155 passed, 3 warnings in 70.21s (real postgres:16-alpine + mounted uvicorn Governance + real Registry + real Deployment + real installed BFF/Memory/Persona, zero mocked approval dicts, container removed); exit 0",
+    "governance_api_postgres": "44 passed, 1 warning in 8.36s (real postgres:16-alpine, container removed); exit 0",
+    "persona_reflection_and_deployment_service": "52 passed, 1 warning in 11.51s; exit 0",
+    "companion_regressions_reflections_memory_consultation": "104 passed, 97 warnings, 2 subtests passed in 23.39s; exit 0",
+    "architecture_and_tenant_guards": "179 passed, 1 skipped, 3 warnings in 93.80s; exit 0",
     "probe_syntax_and_cli": "py_compile and --help exit 0",
     "terminal_output": "validation.log"
   },

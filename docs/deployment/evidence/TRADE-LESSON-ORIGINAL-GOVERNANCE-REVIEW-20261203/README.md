@@ -37,25 +37,38 @@ acceptance.
    - Added canonical verifiable owner checks (`requires_governance_approval`,
      `classify_governance_decision`, `select_candidate_governance_decision`,
      `governance_approval_errors`, `extract_deployment_plan_ref`,
-     `deployment_plan_errors`) validating real tenant, persona,
-     `target_type=trade_lesson_candidate`, exact `target_id`/`target_version`,
-     unexpired future `expires_at`, unconditional decided `approved` state,
-     authoritative provenance, and genuine human role (`governance_reviewer`,
-     `risk_owner`, `governance_committee`).
+     `deployment_plan_approval_errors`, `deployment_plan_errors`) validating
+     real tenant, persona, `target_type=trade_lesson_candidate`, exact
+     `target_id`/`target_version`, unexpired future `expires_at`, unconditional
+     decided `approved` state, authoritative provenance, and genuine human role
+     (`governance_reviewer`, `risk_owner`, `governance_committee`).
    - Preserved sample size, cross-regime, and `reflection_version` checks, and
      kept ordinary clean paper decisions free of extra prerequisites.
    - For `canary`/`live` promotion only (never required for paper endorsement):
      removed acceptance of unverified client strings and untyped
-     `evidence_refs` (such as `evaluation_result`). Only explicit
-     `deployment_plan_ref`, Governance `metadata.deployment_plan_ref`, or
-     genuinely typed deployment-plan evidence (`ref_type="deployment_plan"` or
+     `evidence_refs` (such as `evaluation_result`), and preserved the distinct
+     lesson (`trade_lesson_candidate`) and deployment (`registry_entry`)
+     Governance approval authorities. Only explicit `deployment_plan_ref`,
+     Governance `metadata.deployment_plan_ref`, or genuinely typed
+     deployment-plan evidence (`ref_type="deployment_plan"` or
      `ref_type="service_handoff"` with `storage_ref={kind:"deployment_plan",
      owner:"deployment"}`) identifies a plan, which MUST be resolved from the
-     existing Deployment owner (`GET /api/deployment/plans/{plan_id}`) and pass
-     exact tenant, persona, candidate/version, target/current stage,
-     `approval_decision_id`, approved/executing/executed status, non-superseded,
-     unexpired schedule window, and rollback linkage verification before any
-     mutation (and re-verified at merge).
+     real Deployment owner (`GET /api/deployment/plans/{plan_id}`) and verified
+     against both:
+     - plan owner linkage: tenant, persona, non-`trade_lesson_candidate`
+       Registry `artifact_type`/`artifact_id`/`artifact_version`, explicit
+       `metadata.lesson_candidate_id` + `metadata.reflection_version` (and
+       optional `metadata.lesson_approval_decision_id` / Governance-bound
+       Registry refs when declared), target/current stage, approved/executing/
+       executed status, non-superseded, unexpired schedule window, and rollback
+       linkage; and
+     - distinct deployment Governance approval: re-fetched from Governance by
+       `DeploymentPlan.approval_decision_id` (must differ from the
+       `trade_lesson_candidate` decision ID) and verified as a current,
+       unrevoked, unexpired, human-approved `target_type="registry_entry"`
+       decision matching `(tenant_id, artifact_id, artifact_version,
+       capital_pool_id, persona_id)` and `canary`/`live` `ApprovalUsageContext`
+       (both at `/decide` and at `/merge`).
 
 3. **Memory ↔ Governance & Deployment owner wiring (`services/memory/main.py`)**:
    - Reused existing Governance origin aliases including

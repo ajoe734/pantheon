@@ -306,23 +306,70 @@ def test_lineage_version_regex_validation(governance_service: LessonGovernanceSe
     assert created["reflection_version"] == "v1.0.0"
 
 
+def make_valid_registry_approval(
+    candidate: dict,
+    *,
+    registry_id: str = "reg-strat-lesson-1",
+    registry_version: str = "1.2.0",
+    capital_pool_id: str = "pool-paper-1",
+    overrides: dict | None = None,
+) -> dict:
+    did = f"apv-reg-{uuid.uuid4().hex[:12]}"
+    now = utc_now()
+    base = {
+        "decision_id": did,
+        "tenant_id": candidate.get("tenant_id") or "tenant-alpha",
+        "target_type": "registry_entry",
+        "target_id": registry_id,
+        "target_version": registry_version,
+        "persona_id": candidate["persona_id"],
+        "capital_pool_id": capital_pool_id,
+        "risk_level": "medium",
+        "decision_state": "decided",
+        "decision": "approved",
+        "actor_id": "rev-alice",
+        "actor_role": "governance_reviewer",
+        "decided_at": now,
+        "recorded_at": now,
+        "expires_at": "2099-01-01T00:00:00Z",
+        "conditions": [],
+        "authority_status": "authoritative",
+        "controller_record_ref": f"gov-rec-{did}",
+        "candidate_digest": "sha256:" + "a" * 64,
+        "version": 3,
+        "event_id": f"evt-{did}",
+    }
+    if overrides:
+        base.update(overrides)
+    return base
+
+
 def make_valid_deployment_plan(
     candidate: dict,
-    approval: dict,
+    deployment_approval: dict,
     *,
     plan_id: str = "plan-canary-1",
     target_stage: str = "canary",
     current_stage: str = "paper",
+    lesson_approval_id: str | None = None,
     overrides: dict | None = None,
 ) -> dict:
+    metadata = {
+        "tenant_id": candidate.get("tenant_id") or "tenant-alpha",
+        "persona_id": candidate["persona_id"],
+        "lesson_candidate_id": candidate["lesson_candidate_id"],
+        "reflection_version": candidate["reflection_version"],
+    }
+    if lesson_approval_id:
+        metadata["lesson_approval_decision_id"] = lesson_approval_id
     base = {
         "plan_id": plan_id,
-        "approval_decision_id": approval["decision_id"],
-        "artifact_id": candidate["lesson_candidate_id"],
-        "artifact_version": candidate["reflection_version"],
-        "artifact_type": "trade_lesson_candidate",
+        "approval_decision_id": deployment_approval["decision_id"],
+        "artifact_id": deployment_approval["target_id"],
+        "artifact_version": deployment_approval["target_version"],
+        "artifact_type": "model_artifact",
         "strategy_id": "strat-lesson-1",
-        "capital_pool_id": "pool-paper-1",
+        "capital_pool_id": deployment_approval.get("capital_pool_id") or "pool-paper-1",
         "current_stage": current_stage,
         "target_stage": target_stage,
         "transition_type": "promote",
@@ -330,21 +377,21 @@ def make_valid_deployment_plan(
         "status": "approved",
         "created_at": utc_now(),
         "sponsor_persona_id": candidate["persona_id"],
+        "scale": {
+            "capital_scale_pct": 5.0 if target_stage == "canary" else 100.0,
+            "gross_scale_pct": 25.0 if target_stage == "canary" else 100.0,
+            "ramp_schedule": [],
+        },
         "rollback": {
-            "target_artifact_id": candidate["lesson_candidate_id"],
-            "target_version": "v0",
+            "target_artifact_id": "reg-strat-lesson-0",
+            "target_version": "1.1.0",
             "action_type": "replace",
         },
         "schedule_window": {
             "start_at": utc_now(),
             "end_at": "2099-01-01T00:00:00Z",
         },
-        "metadata": {
-            "tenant_id": candidate.get("tenant_id") or "tenant-alpha",
-            "persona_id": candidate["persona_id"],
-            "lesson_candidate_id": candidate["lesson_candidate_id"],
-            "reflection_version": candidate["reflection_version"],
-        },
+        "metadata": metadata,
     }
     if overrides:
         base.update(overrides)
@@ -368,8 +415,18 @@ def test_promotion_gates_fail_closed(governance_service: LessonGovernanceService
     governance_service.store.create(candidate)
 
     approval = make_valid_governance_approval(candidate)
-    canary_plan = make_valid_deployment_plan(candidate, approval, plan_id="plan-canary-1", target_stage="canary", current_stage="paper")
-    live_plan = make_valid_deployment_plan(candidate, approval, plan_id="plan-live-1", target_stage="live", current_stage="canary")
+    registry_approval = make_valid_registry_approval(candidate)
+    canary_plan = make_valid_deployment_plan(
+        candidate, registry_approval, plan_id="plan-canary-1", target_stage="canary", current_stage="paper"
+    )
+    live_plan = make_valid_deployment_plan(
+        candidate,
+        registry_approval,
+        plan_id="plan-live-1",
+        target_stage="live",
+        current_stage="canary",
+        lesson_approval_id=approval["decision_id"],
+    )
 
     # Promoting directly to live from paper must FAIL CLOSED
     with pytest.raises(TradeLessonCandidateError, match="Promotion to live is blocked"):
@@ -384,6 +441,7 @@ def test_promotion_gates_fail_closed(governance_service: LessonGovernanceService
             governance_approval=approval,
             deployment_plan_ref="plan-live-1",
             deployment_plan=live_plan,
+            deployment_approval=registry_approval,
         )
 
     # Promoting to canary without verified owner DeploymentPlan must FAIL CLOSED:
@@ -419,14 +477,37 @@ def test_promotion_gates_fail_closed(governance_service: LessonGovernanceService
         assert governance_service.store.get(candidate["lesson_candidate_id"])["target_env"] == "paper"
         assert governance_service.store.get(candidate["lesson_candidate_id"])["promotion_stage"] == "proposed"
 
-    # Wrong tenant / persona / candidate / version / stage / approval / status / stale / missing rollback fail closed.
+    # Missing deployment_approval or conflating the lesson decision with the deployment approval fails closed.
+    for dep_approval_arg in (None, approval):
+        with pytest.raises(TradeLessonCandidateError, match="Endorsement blocked by evaluation gates"):
+            governance_service.decide(
+                candidate["lesson_candidate_id"],
+                action="endorse",
+                operator_id="op-alice",
+                reason="已核對部署計畫。",
+                audit_receipt_id=approval["decision_id"],
+                target_env="canary",
+                episodes=episodes,
+                governance_approval=approval,
+                deployment_plan_ref="plan-canary-1",
+                deployment_plan=canary_plan,
+                deployment_approval=dep_approval_arg,
+            )
+        assert governance_service.store.get(candidate["lesson_candidate_id"])["promotion_stage"] == "proposed"
+
+    # Wrong tenant / persona / candidate / version / stage / approval / status / stale / missing rollback /
+    # invented trade_lesson_candidate artifact_type / missing metadata links fail closed.
     for bad_overrides in (
         {"metadata": {**canary_plan["metadata"], "tenant_id": "tenant-other"}},
         {"sponsor_persona_id": "persona-other", "metadata": {**canary_plan["metadata"], "persona_id": "persona-other"}},
-        {"artifact_id": "other-cand", "metadata": {**canary_plan["metadata"], "lesson_candidate_id": "other-cand"}},
-        {"artifact_version": "v999", "metadata": {**canary_plan["metadata"], "reflection_version": "v999"}},
+        {"metadata": {**canary_plan["metadata"], "lesson_candidate_id": "other-cand"}},
+        {"metadata": {**canary_plan["metadata"], "reflection_version": "v999"}},
+        {"metadata": {"tenant_id": "tenant-alpha", "persona_id": "persona-macro"}},
+        {"metadata": {**canary_plan["metadata"], "lesson_approval_decision_id": "apv-wrong-lesson"}},
+        {"artifact_type": "trade_lesson_candidate"},
         {"target_stage": "paper"},
         {"current_stage": "live"},
+        {"approval_decision_id": approval["decision_id"]},
         {"approval_decision_id": "apv-other-decision"},
         {"status": "draft"},
         {"status": "rejected"},
@@ -435,7 +516,7 @@ def test_promotion_gates_fail_closed(governance_service: LessonGovernanceService
         {"schedule_window": {"start_at": "2020-01-01T00:00:00Z", "end_at": "2020-01-02T00:00:00Z"}},
         {"rollback": None},
     ):
-        bad_plan = make_valid_deployment_plan(candidate, approval, plan_id="plan-canary-1", overrides=bad_overrides)
+        bad_plan = make_valid_deployment_plan(candidate, registry_approval, plan_id="plan-canary-1", overrides=bad_overrides)
         with pytest.raises(TradeLessonCandidateError, match="Endorsement blocked by evaluation gates"):
             governance_service.decide(
                 candidate["lesson_candidate_id"],
@@ -448,6 +529,45 @@ def test_promotion_gates_fail_closed(governance_service: LessonGovernanceService
                 governance_approval=approval,
                 deployment_plan_ref="plan-canary-1",
                 deployment_plan=bad_plan,
+                deployment_approval=registry_approval,
+            )
+        assert governance_service.store.get(candidate["lesson_candidate_id"])["promotion_stage"] == "proposed"
+
+    # Invalid / revoked / expired / paper-scoped / automated_gate / mismatched registry_entry approval fails closed.
+    for bad_dep_overrides in (
+        {"target_type": "trade_lesson_candidate"},
+        {"target_id": "reg-other"},
+        {"target_version": "9.9.9"},
+        {"tenant_id": "tenant-other"},
+        {"persona_id": "persona-other"},
+        {"capital_pool_id": "pool-other"},
+        {"revoked_at": utc_now(), "decision_state": "revoked"},
+        {"expires_at": "2000-01-01T00:00:00Z"},
+        {"actor_role": "automated_gate", "risk_level": "low"},
+        {
+            "authorization_scope": {
+                "environment": "dev",
+                "allowed_target_stages": ["paper"],
+                "max_capital_scale_pct": 0,
+            }
+        },
+    ):
+        bad_dep_approval = make_valid_registry_approval(
+            candidate, overrides={"decision_id": registry_approval["decision_id"], **bad_dep_overrides}
+        )
+        with pytest.raises(TradeLessonCandidateError, match="Endorsement blocked by evaluation gates"):
+            governance_service.decide(
+                candidate["lesson_candidate_id"],
+                action="endorse",
+                operator_id="op-alice",
+                reason="已核對部署計畫。",
+                audit_receipt_id=approval["decision_id"],
+                target_env="canary",
+                episodes=episodes,
+                governance_approval=approval,
+                deployment_plan_ref="plan-canary-1",
+                deployment_plan=canary_plan,
+                deployment_approval=bad_dep_approval,
             )
         assert governance_service.store.get(candidate["lesson_candidate_id"])["promotion_stage"] == "proposed"
 
@@ -477,9 +597,11 @@ def test_promotion_gates_fail_closed(governance_service: LessonGovernanceService
             governance_approval=typed_approval,
             deployment_plan_ref="plan-different",
             deployment_plan=canary_plan,
+            deployment_approval=registry_approval,
         )
 
-    # Promoting to canary with verified approval + verified owner DeploymentPlan passes in zh-TW
+    # Promoting to canary with distinct verified lesson approval + verified owner DeploymentPlan + distinct
+    # verified registry_entry Governance approval passes in zh-TW.
     endorsed_canary = governance_service.decide(
         candidate["lesson_candidate_id"],
         action="endorse",
@@ -490,11 +612,12 @@ def test_promotion_gates_fail_closed(governance_service: LessonGovernanceService
         episodes=episodes,
         governance_approval=typed_approval,
         deployment_plan=canary_plan,
+        deployment_approval=registry_approval,
     )
     assert endorsed_canary["target_env"] == "canary"
     assert endorsed_canary["promotion_stage"] == "canary_approved"
 
-    # Promoting to live from canary_approved must PASS with verified approval + verified owner live DeploymentPlan
+    # Promoting to live from canary_approved must PASS with verified distinct approvals + verified owner live plan
     endorsed_live = governance_service.decide(
         candidate["lesson_candidate_id"],
         action="endorse",
@@ -506,6 +629,7 @@ def test_promotion_gates_fail_closed(governance_service: LessonGovernanceService
         governance_approval=approval,
         deployment_plan_ref="plan-live-1",
         deployment_plan=live_plan,
+        deployment_approval=registry_approval,
     )
     assert endorsed_live["target_env"] == "live"
     assert endorsed_live["promotion_stage"] == "live_approved"
