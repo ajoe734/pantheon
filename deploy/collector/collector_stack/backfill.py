@@ -6,6 +6,7 @@ import json
 import os
 import tempfile
 import time
+from uuid import uuid4
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -77,6 +78,13 @@ def run_corporate_action_backfill(
     completed_windows: list[dict[str, Any]] = []
     for w_start, w_end in planned:
         run_id = f"capital-history-{w_start}-{w_end}"
+        # Preserve every earlier observation, including a failed window from
+        # another day. A retry uses a fresh bundle, never overwrites evidence.
+        root_dir = getattr(runner, "root_dir", None)
+        if root_dir is not None and any(
+            (Path(root_dir) / "bundles" / source_id).glob(f"*/{run_id}")
+        ):
+            run_id += f"-resume-{uuid4().hex}"
         try:
             outcome = runner.run_source(
                 source_id,
