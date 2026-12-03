@@ -214,13 +214,13 @@
     "fast_path_fallbacks": "payloads with overlapping feature keys, sparse/malformed price fields, mixed bar columns, or lagged/non-price inputs fall back to the general path (parse count stays linear via replay-scoped timestamp_memo; per-day dict lookup remains O(history))."
   },
   "validation": {
-    "dec03_rework_diff_budget": "PENDING_LOCAL_RUN",
-    "dec03_rework_scoped_batch": "PENDING_LOCAL_RUN",
-    "dec03_rework_vectorbt_adapter": "PENDING_LOCAL_RUN",
-    "dec03_rework_measure_scripts": "PENDING_LOCAL_RUN",
-    "compose_memory_contract_blocked": "PENDING_LOCAL_RUN",
-    "reader_audit_dev_baseline": "PENDING_LOCAL_RUN",
-    "prior_batches_unchanged_code": "test_hypothesis_compiler.py, test_current_artifact_signal.py, test_paper_signal_producer.py, test_screen_survivorship_gate_integration.py passed on unchanged replay/caller code in 55efce5f3",
+    "dec03_rework_diff_budget_and_runtime_mirror_guard": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD -> exit 0 (production +621/-75=+546, test +385/-9=+376, docs/evidence +847/-0=+847; evidence.json 227 lines <= 400, measure/consecutive_eval.py 331 lines <= 400); check_staged_generated_files.py --diff-name-status -> exit 0; git ls-files execute-plans empty; check_commit_trailers.py -> exit 0; test_diff_budget.py -> 4 passed in 0.35s (exit 0)",
+    "dec03_rework_scoped_batch": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_template_demand_search.py services/registry/test_candidate_pool.py services/registry/test_factor_rule.py services/registry/test_portfolio_envelope.py services/registry/test_sector_features.py services/research/tests/test_candidate_pool_parity.py services/research/tests/test_portfolio_envelope_parity.py -> 190 passed, 12 subtests passed in 127.15s (exit 0)",
+    "dec03_rework_vectorbt_adapter": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/research/vectorbt/test_adapter.py -> 61 passed, 5 subtests passed in 50.02s (exit 0)",
+    "dec03_rework_adjacent_callers": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_current_artifact_signal.py services/execution/lean_runtime/test_paper_signal_producer.py services/research/tests/test_screen_survivorship_gate_integration.py services/source_ingestion/tests/test_hypothesis_compiler.py -> 259 passed, 15 subtests passed in 54.10s (exit 0)",
+    "dec03_rework_measure_scripts": "py_compile measure/*.py -> exit 0; json.tool evidence.json -> exit 0; consecutive_eval.py --help -> exit 0; smoke consecutive_eval.py 2 100 --mode standalone --settle-seconds 0 -> exit 0 (2 evals, 35 eval keys, run_budget_exhausted -> search_completed); product files byte-identical to measured 96c6ba967",
+    "compose_memory_contract_blocked": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q scripts/test_compose_memory_limits.py -> 7 passed, 1 failed (AssertionError: 257949696 != 419430400 at line 105 in 2.53s, exit 1; awaiting separate operator decision on Compose reconciliation and dev limit)",
+    "reader_audit_dev_baseline": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q scripts/test_auto_deploy_dev_pair.py -k 'test_repository_readers_are_covered_by_build_input_inventory or test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201' -> 2 failed in 41.59s (exit 1) solely on 4 pre-existing origin/dev os.scandir sites in services/source_ingestion/connectors/collector_bundle.py (lines 2757, 2767, 2782, 2904); zero failures in task-touched files",
     "dec03_consecutive_measurement_runs": "3 bounded isolated runs at exact head 96c6ba96772736cb7179e10022941ef5d1f3e6d1: standalone 1 GiB (exit 0, both admitted with 2.07 MiB margin), service 1 GiB (exit 0, Eval 2 refused by real guard at 533.98 > 521.60 MiB), service 2 GiB diagnostic (exit 0, both completed; Eval 2 peak 560.61 MiB, +24.28 MiB over Eval 1 resting)"
   },
   "scripts": "measure/ (harness.py, eq_new.py, eq_ref.py, full_eval.py, consecutive_eval.py); read the uncommitted recorded TWSE export"
