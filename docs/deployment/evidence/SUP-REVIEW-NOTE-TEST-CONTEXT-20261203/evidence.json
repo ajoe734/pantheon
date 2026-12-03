@@ -11,7 +11,7 @@
   "delivery": {
     "repository": "ajoe734/pantheon",
     "branch": "task/SUP-REVIEW-NOTE-TEST-CONTEXT-20261203",
-    "base_sha": "50559ed95bca2a43ce5fd892f56b53a8185bae4d",
+    "base_sha": "9b411d5ab08819fed3735c8bbff36449dcff1184",
     "scope": "Development tooling shared rejection-note classifier predicate, focused regression/replay tests, WP4.3 register update, and task evidence. Source review pending; no live command-runtime promotion or operational acceptance performed."
   },
   "implementation": [
