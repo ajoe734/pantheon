@@ -78,7 +78,9 @@ def test_mt1_weekday_is_configurable_per_persona():
 
 
 @pytest.mark.parametrize("observe,persona_extra,fires", [
-    ({"pending_lesson_candidates": 3}, {}, True),
+    ({"pending_lesson_candidates": 3}, {}, False),
+    ({"pending_lesson_candidates": 4}, {}, False),
+    ({"pending_lesson_candidates": 5}, {}, False),
     ({"pending_lesson_candidates": 2}, {}, False),
     ({}, {"metadata": {"persona_harness": {"patches": {"x": {"status": "previewed"}}}}}, True),
     ({}, {"metadata": {"persona_harness": {"patches": {"x": {"status": "adopted"}}}}}, False),
@@ -92,51 +94,86 @@ def test_mt2_conditions(observe, persona_extra, fires):
         assert any(n.get("meeting_type") == "MT-2" for n in rec["not_fired"])
 
 
-def _lesson_packet(*ids, reason="human_endorsement_required"):
+def _lesson_packet(*ids, reason="human_endorsement_required", extra_results=()):
     results = [{"lesson_candidate_id": i, "status": "skipped", "reason": reason} for i in ids]
+    results.extend(extra_results)
     return {"packet_id": "p1", "persona_cycle": {"lesson_governance": {"status": "completed", "results": results}}}
 
 
-def test_mt2_links_the_pending_candidates_without_their_content():
+@pytest.mark.parametrize("ids", [
+    ("lc-qh-1", "lc-qh-2", "lc-qh-3", "lc-qh-4"),
+    ("lc-cc-1", "lc-cc-2", "lc-cc-3", "lc-cc-4", "lc-cc-5"),
+])
+def test_mt2_original_four_and_five_human_only_lesson_shapes_never_auto_open(ids):
+    op1, op2 = Opener(), Opener()
+    first = run(triggers(op1, day=at_weekday(6)),
+                observe={"pending_lesson_candidates": len(ids)}, packet=_lesson_packet(*ids))
+    second = run(triggers(op2, day=at_weekday(6) + timedelta(days=7)),
+                 observe={"pending_lesson_candidates": len(ids)}, packet=_lesson_packet(*ids))
+    assert not op1.calls and not op2.calls
+    assert "MT-2" not in types(first) and "MT-2" not in types(second)
+    expected = {"meeting_type": "MT-2", "reason": "lesson_backlog_for_persona_prompt",
+                "pending_lesson_candidates": len(ids)}
+    assert expected in first["not_fired"] and expected in second["not_fired"]
+
+
+def test_mt2_count_only_week_rollover_and_mixed_human_plus_researchable_never_auto_open():
+    # Count-only (no candidate IDs) across week rollover never auto-opens.
+    op_w1, op_w2 = Opener(), Opener()
+    r1 = run(triggers(op_w1, day=at_weekday(6)), observe={"pending_lesson_candidates": 4})
+    r2 = run(triggers(op_w2, day=at_weekday(6) + timedelta(days=7)), observe={"pending_lesson_candidates": 4})
+    assert not op_w1.calls and not op_w2.calls
+    assert {"meeting_type": "MT-2", "reason": "lesson_backlog_for_persona_prompt", "pending_lesson_candidates": 4} in r1["not_fired"]
+    assert {"meeting_type": "MT-2", "reason": "lesson_backlog_for_persona_prompt", "pending_lesson_candidates": 4} in r2["not_fired"]
+
+    # Mixed backlog (3 human-only + 1 researchable) also waits for the Persona's ordinary turn, never auto-opens.
+    op_mix = Opener()
+    mixed_pkt = _lesson_packet(
+        "lc-h1", "lc-h2", "lc-h3",
+        extra_results=[{"lesson_candidate_id": "lc-r1", "status": "deferred", "reason": "insufficient_supporting_episodes"}],
+    )
+    r_mix = run(triggers(op_mix, day=at_weekday(6)), observe={"pending_lesson_candidates": 4}, packet=mixed_pkt)
+    assert not op_mix.calls and "MT-2" not in types(r_mix)
+    assert {"meeting_type": "MT-2", "reason": "lesson_backlog_for_persona_prompt", "pending_lesson_candidates": 4} in r_mix["not_fired"]
+
+
+def test_mt2_retired_lesson_count_identity_helpers_removed_and_threshold_never_auto_opens():
+    for retired in ("_candidate_identity", "_pending_candidates", "_legacy_lesson_keys", "MAX_LESSON_REFS"):
+        assert not hasattr(mt, retired), retired
     op = Opener()
-    ids = ["lc-a", "lc-b", "lc-c", "lc-d"]
-    run(triggers(op, day=at_weekday(6)), observe={"pending_lesson_candidates": 4}, packet=_lesson_packet(*ids))
-    refs = op.calls[0]["evidence_refs"]
-    assert [r["source_id"] for r in refs] == ids
-    assert all(r["group"] == "lessons" and r["source_owner"] == "memory" and "human_endorsement_required" in r["excerpt"]
-               for r in refs)
-    assert set(refs[0]) == {"item_id", "group", "kind", "source_owner", "source_id", "excerpt"}
+    rec = run(triggers(op, day=at_weekday(6), lesson_candidate_threshold=1),
+              observe={"pending_lesson_candidates": 5})
+    assert not op.calls and "MT-2" not in types(rec)
 
 
-def test_mt2_same_candidates_next_week_do_not_reconvene_but_a_new_candidate_at_equal_count_does():
-    ids = ["lc-a", "lc-b", "lc-c", "lc-d"]
+def test_mt2_mixed_lessons_and_independent_patch_or_window_open_only_once():
+    # Lessons >= 3 plus an open harness patch: opens ONCE for the patch only; changing lesson count does not reopen.
+    persona_with_patch = {**PERSONA, "metadata": {"persona_harness": {"patches": {"p-open": {"status": "previewed"}}}}}
     op = Opener()
     t = triggers(op, day=at_weekday(6))
-    run(t, observe={"pending_lesson_candidates": 4}, packet=_lesson_packet(*ids))
-    assert len(op.calls) == 1
-    key1 = op.calls[0]["idempotency_key"]
+    first = run(t, persona=persona_with_patch, observe={"pending_lesson_candidates": 4},
+                packet=_lesson_packet("lc-a", "lc-b", "lc-c", "lc-d"))
+    assert len(op.calls) == 1 and op.calls[0]["meeting_type"] == "MT-2"
+    assert op.calls[0]["evidence_refs"] == ["harness-patch:p-open"]
+    assert "lessons:" not in first["convened"][0]["trigger"]
+    snaps = {"p1": {"packet_id": "p1", "tenant_id": "t1", "persona_ids": ["persona-b"],
+                    "persona_cycle": {"meetings": first}}}
     op2 = Opener()
-    next_week = triggers(op2, day=at_weekday(6) + timedelta(days=7))
-    run(next_week, observe={"pending_lesson_candidates": 4}, packet=_lesson_packet(*ids))
-    assert op2.calls[0]["idempotency_key"] == key1  # owner idempotency returns the original meeting
-    op3 = Opener()
-    run(triggers(op3, day=at_weekday(6) + timedelta(days=1)), observe={"pending_lesson_candidates": 4},
-        packet=_lesson_packet("lc-a", "lc-b", "lc-c", "lc-e"))
-    assert op3.calls[0]["idempotency_key"] != key1
+    second = run(triggers(op2, day=at_weekday(6)), persona=persona_with_patch,
+                 observe={"pending_lesson_candidates": 5}, snapshots=snaps)
+    assert not op2.calls and any(n.get("reason") == "already_convened" for n in second["not_fired"])
 
-
-def test_mt2_without_candidate_ids_keeps_the_week_identity():
-    op, op2 = Opener(), Opener()
-    run(triggers(op, day=at_weekday(6)), observe={"pending_lesson_candidates": 3})
-    run(triggers(op2, day=at_weekday(6) + timedelta(days=7)), observe={"pending_lesson_candidates": 3})
-    assert op.calls[0]["idempotency_key"] != op2.calls[0]["idempotency_key"]
-    assert all(not [r for r in c["evidence_refs"] if isinstance(r, dict)] for c in (op.calls[0], op2.calls[0]))
-
-
-def test_mt2_threshold_comes_from_config():
-    rec = run(triggers(Opener(), day=at_weekday(6), lesson_candidate_threshold=2),
-              observe={"pending_lesson_candidates": 2})
-    assert "MT-2" in types(rec)
+    # Lessons >= 3 plus a completed counterfactual window: opens ONCE keyed by window_id, even across weeks.
+    op_w = Opener()
+    win_obs = {"pending_lesson_candidates": 4, "counterfactual_window": {"window_id": "w-20", "trading_days": 20}}
+    w1 = run(triggers(op_w, day=at_weekday(6)), observe=win_obs)
+    assert len(op_w.calls) == 1 and w1["convened"][0]["trigger"] == "counterfactual_window:w-20"
+    w_snaps = {"pw": {"packet_id": "pw", "tenant_id": "t1", "persona_ids": ["persona-b"],
+                      "persona_cycle": {"meetings": w1}}}
+    op_w2 = Opener()
+    w2 = run(triggers(op_w2, day=at_weekday(6) + timedelta(days=7)),
+             observe={**win_obs, "pending_lesson_candidates": 6}, snapshots=w_snaps)
+    assert not op_w2.calls and any(n.get("reason") == "already_convened" for n in w2["not_fired"])
 
 
 def test_mt3_and_weekly_outlier_run_only_for_the_first_enrolled_persona_once_per_week():
@@ -266,7 +303,8 @@ def test_gate_panel_consult_request_and_other_kinds_are_left_alone():
 def test_cycle_and_day_budgets_cap_meetings_and_record_why():
     wd = evolution_weekday(PERSONA)
     rec = run(triggers(Opener(), day=at_weekday(wd), max_meetings_per_cycle=1,
-                       attribution=Attribution(RECORDS[:1])), observe={"pending_lesson_candidates": 5})
+                       attribution=Attribution(RECORDS[:1])),
+              observe={"counterfactual_window": {"window_id": "w-cap", "trading_days": 20}})
     assert len(rec["convened"]) == 1
     assert {r["reason"] for r in rec["refused"]} == {"cycle_meeting_budget_spent"}
     rec = run(triggers(Opener(), day=at_weekday(wd), max_meetings_per_day=0))
@@ -692,16 +730,14 @@ def test_mt5_case_file_and_consultation_execution_writes_participant_interpretat
 
 
 
-def test_mt2_three_pending_fire_once_per_week_key_and_two_do_not():
+def test_mt2_zero_pending_reports_no_condition_and_positive_pending_delegates_to_prompt():
     op = Opener()
     t = triggers(op, day=at_weekday(6))
     first = run(t, observe={"pending_lesson_candidates": 3})
-    second = run(t, observe={"pending_lesson_candidates": 3})
-    assert "MT-2" in types(first) and "MT-2" not in types(second)
-    assert any(n.get("meeting_type") == "MT-2" and n["reason"] == "already_convened" for n in second["not_fired"])
-    assert len([c for c in op.calls if c.get("meeting_type") == "MT-2"]) == 1
-    rec = run(triggers(Opener(), day=at_weekday(6)), observe={"pending_lesson_candidates": 2})
-    assert {"meeting_type": "MT-2", "reason": "no_optimisation_condition", "pending_lesson_candidates": 2} in rec["not_fired"]
+    second = run(t, observe={"pending_lesson_candidates": 0})
+    assert not op.calls
+    assert {"meeting_type": "MT-2", "reason": "lesson_backlog_for_persona_prompt", "pending_lesson_candidates": 3} in first["not_fired"]
+    assert {"meeting_type": "MT-2", "reason": "no_optimisation_condition", "pending_lesson_candidates": 0} in second["not_fired"]
 
 
 def test_mt2_names_unavailable_pending_count():
@@ -726,7 +762,7 @@ def _reader(states):
 
 def _mt2_run(opener, reader, snapshots):
     t = MeetingTriggers(config=MeetingTriggerConfig(), opener=opener, reader=reader, now=lambda: at_weekday(6))
-    return run(t, observe={"pending_lesson_candidates": 4}, snapshots=snapshots)
+    return run(t, observe={"counterfactual_window": {"window_id": "w-dl", "trading_days": 20}}, snapshots=snapshots)
 
 
 def test_meeting_dead_lettered_with_exhausted_budget_is_not_already_convened():
@@ -784,7 +820,7 @@ def test_not_held_meeting_does_not_spend_the_weekly_budget():
     state = {entry["meeting_id"]: {"status": "dead_letter", "recovery_exhausted": True}}
     t = MeetingTriggers(config=MeetingTriggerConfig(max_meetings_per_persona_per_week=len(first["convened"])),
                         opener=Opener(), reader=_reader(state), now=lambda: at_weekday(6))
-    record = run(t, observe={"pending_lesson_candidates": 4}, snapshots=snaps)
+    record = run(t, observe={"counterfactual_window": {"window_id": "w-dl", "trading_days": 20}}, snapshots=snaps)
     assert [c for c in record["convened"] if c["meeting_type"] == "MT-2"]
 
 
@@ -1072,44 +1108,419 @@ def test_readback_recovered_meeting_counts_in_budgets_and_unknown_does_not():
     assert {r["reason"] for r in rec2["refused"]} == {"owner_write_outcome_unknown"}
 
 
-def _preupgrade_history(ids, *, reason="human_endorsement_required", week="2026-W47"):
-    """A packet recorded before candidate identity existed: week-keyed opening plus its retained governance."""
-    packet = _lesson_packet(*ids, reason=reason)
-    packet.update(packet_id="old", tenant_id="t1", persona_ids=["persona-b"])
-    packet["persona_cycle"]["meetings"] = {"convened": [{
-        "meeting_type": "MT-2", "trigger": f"lessons:{len(ids)}", "meeting_id": "mtg-old", "iso_week": week,
-        "idempotency_key": mt._key("MT-2", "t1", "persona-b", [f"lessons:{len(ids)}"], week)}]}
-    return {"old": packet}
+def _historical_mt2_snapshot(trigger_str, *, week="2026-W47", meeting_id="mtg-old", key=None):
+    key = key or mt._key("MT-2", "t1", "persona-b", sorted(trigger_str.split(";")), week)
+    return {"old": {
+        "packet_id": "old", "tenant_id": "t1", "persona_ids": ["persona-b"],
+        "persona_cycle": {"meetings": {"convened": [{
+            "meeting_type": "MT-2", "trigger": trigger_str, "meeting_id": meeting_id,
+            "iso_week": week, "idempotency_key": key,
+        }]}},
+    }}
 
 
-def _later_run(ids, *, reason="human_endorsement_required"):
+def test_historical_lessons_only_dead_letter_is_not_auto_redriven():
     op = Opener()
-    t = triggers(op, day=at_weekday(6) + timedelta(days=14), max_meetings_per_persona_per_week=3)
-    t._reader = lambda mid: {"meeting_id": mid, "execution_state": {"status": "completed"}}
-    rec = run(t, observe={"pending_lesson_candidates": len(ids)}, packet=_lesson_packet(*ids, reason=reason),
-              snapshots=_preupgrade_history(["lc-a", "lc-b", "lc-c", "lc-d"]))
-    return op, rec
-
-
-def test_mt2_same_unresolved_obligation_recorded_before_the_upgrade_is_not_reopened():
-    op, rec = _later_run(["lc-a", "lc-b", "lc-c", "lc-d"])
-    assert not [c for c in op.calls if c["meeting_type"] == "MT-2"]
-    assert any(n.get("meeting_type") == "MT-2" and n["reason"] == "already_convened" for n in rec["not_fired"])
-
-
-def test_mt2_changed_reason_or_candidate_after_the_upgrade_still_convenes():
-    for ids, reason in ((["lc-a", "lc-b", "lc-c", "lc-d"], "insufficient_supporting_episodes"),
-                        (["lc-a", "lc-b", "lc-c", "lc-e"], "human_endorsement_required")):
-        op, _ = _later_run(ids, reason=reason)
-        assert len([c for c in op.calls if c["meeting_type"] == "MT-2"]) == 1
-
-
-def test_mt2_preupgrade_dead_lettered_opening_is_still_recovered():
-    op = Opener()
-    t = triggers(op, day=at_weekday(6) + timedelta(days=14), max_meetings_per_persona_per_week=3)
+    t = triggers(op, day=at_weekday(6), max_meetings_per_persona_per_week=3)
     t._reader = lambda mid: {"execution_state": {"status": "dead_letter", "recovery_exhausted": True}}
-    ids = ["lc-a", "lc-b", "lc-c", "lc-d"]
-    rec = run(t, observe={"pending_lesson_candidates": 4}, packet=_lesson_packet(*ids),
-              snapshots=_preupgrade_history(ids))
-    assert len([c for c in op.calls if c["meeting_type"] == "MT-2"]) == 1
-    assert rec["not_held"][0]["meeting_id"] == "mtg-old"
+    rec = run(t, observe={"pending_lesson_candidates": 4},
+              packet=_lesson_packet("lc-a", "lc-b", "lc-c", "lc-d"),
+              snapshots=_historical_mt2_snapshot("lessons:4", meeting_id="mtg-4aa14e1dff8715bf"))
+    assert not op.calls and "MT-2" not in types(rec)
+    assert "not_held" not in rec
+
+
+def test_historical_mixed_patch_or_window_failed_open_still_redrives_and_held_is_not_reopened():
+    # Historical mixed lessons:4;counterfactual_window:w1 that succeeded is aliased -> not reopened.
+    win_obs = {"pending_lesson_candidates": 4, "counterfactual_window": {"window_id": "w1", "trading_days": 20}}
+    snaps = _historical_mt2_snapshot(
+        "lessons:4;counterfactual_window:w1",
+        key=mt._key("MT-2", "t1", "persona-b", ["counterfactual_window:w1", "lessons:4"], "w1"),
+    )
+    op_ok = Opener()
+    t_ok = triggers(op_ok, day=at_weekday(6))
+    t_ok._reader = lambda mid: {"execution_state": {"status": "completed"}}
+    rec_ok = run(t_ok, observe=win_obs, snapshots=snaps)
+    assert not op_ok.calls and any(n.get("reason") == "already_convened" for n in rec_ok["not_fired"])
+
+    # Historical mixed lessons:4;counterfactual_window:w1 that dead-lettered (recovery_exhausted) -> redrives cleanly.
+    op_dl = Opener()
+    t_dl = triggers(op_dl, day=at_weekday(6), max_meetings_per_persona_per_week=1)
+    t_dl._reader = lambda mid: {"execution_state": {"status": "dead_letter", "recovery_exhausted": True}}
+    rec_dl = run(t_dl, observe=win_obs, snapshots=snaps)
+    assert len(op_dl.calls) == 1 and op_dl.calls[0]["meeting_type"] == "MT-2"
+    assert rec_dl["not_held"][0]["meeting_id"] == "mtg-old"
+    assert rec_dl["convened"][0]["idempotency_key"].endswith(":retry-1")
+
+
+# --- PERSONA-MEETING-LESSON-AGENDA-20261203: discretionary consult_request, daily precedence,
+#     and deterministic owner binding for intentional prior-work continuations.
+
+def _work_case_file(entries):
+    items = []
+    for e in entries:
+        kind = e.get("kind", "meeting_action_result")
+        tid = e["ticket_id"]
+        sf = {
+            "ticket_id": tid,
+            "revision": e.get("revision", 1),
+            "state": e.get("state", "submitted"),
+            "accepted": e.get("accepted", False),
+            "meeting_id": e.get("meeting_id", "mtg-origin"),
+            "meeting_type": e.get("meeting_type"),
+            "subject_ref": e.get("subject_ref"),
+        }
+        if e.get("tenant_id"):
+            sf["tenant_id"] = e["tenant_id"]
+        items.append({
+            "item_id": f"facts:{kind}:{tid}",
+            "group": "facts",
+            "kind": kind,
+            "source_owner": "research-svc",
+            "source_id": tid,
+            "retrieval_mode": "owner_link",
+            "subject_fields": sf,
+        })
+    return {"cf-1": {"case_file_id": "cf-1", "groups": {"facts": {"items": items}}}}
+
+
+def test_discretionary_consult_request_with_and_without_backlog_and_no_action_and_precedence():
+    # 1. Genuine consult_request below threshold (1 lesson) opens 1 MT-2 with permitted lesson status ref.
+    lesson_item = {"item_id": "facts:lesson_candidate_status:lc-1", "group": "facts",
+                   "kind": "lesson_candidate_status", "source_owner": "memory", "source_id": "lc-1"}
+    pkt_below = proposal_packet({"meeting_type": "MT-2", "question": "Does the 20-day exit rule drift in chop?"})
+    pkt_below["persona_cycle"]["case_files"] = {"c1": {"groups": {"facts": {"items": [lesson_item]}}}}
+    pkt_below["persona_cycle"]["output"]["proposals"][0]["case_file_item_ids"] = [lesson_item["item_id"]]
+    op1 = Opener()
+    rec1 = run(triggers(op1, day=at_weekday(6)), observe={"pending_lesson_candidates": 1}, packet=pkt_below)
+    assert len(op1.calls) == 1 and op1.calls[0]["meeting_type"] == "MT-2"
+    assert op1.calls[0]["evidence_refs"] == ["facts:lesson_candidate_status:lc-1"]
+    assert rec1["requests"][0]["status"] == "meeting_opened"
+
+    # 2. Genuine consult_request WITH >=3 backlog opens ONLY that 1 request (no second auto MT-2).
+    op2 = Opener()
+    rec2 = run(triggers(op2, day=at_weekday(6)), observe={"pending_lesson_candidates": 5}, packet=pkt_below)
+    assert len(op2.calls) == 1 and len(rec2["convened"]) == 1
+    assert {"meeting_type": "MT-2", "reason": "lesson_backlog_for_persona_prompt", "pending_lesson_candidates": 5} in rec2["not_fired"]
+
+    # 3. no_action with 5 pending lessons opens 0 meetings.
+    op3 = Opener()
+    pkt_no = proposal_packet({}, kind="no_action")
+    rec3 = run(triggers(op3, day=at_weekday(6)), observe={"pending_lesson_candidates": 5}, packet=pkt_no)
+    assert not op3.calls and rec3["convened"] == [] and rec3["requests"] == []
+
+    # 4. Daily precedence: consult_request outranks MT-1 / MT-2 patch / MT-4 under max_meetings_per_cycle=1.
+    wd = evolution_weekday(PERSONA)
+    op4 = Opener()
+    persona_patch = {**PERSONA, "metadata": {"persona_harness": {"patches": {"p-1": {"status": "previewed"}}}}}
+    rec4 = run(
+        triggers(op4, day=at_weekday(wd), max_meetings_per_cycle=1, attribution=Attribution(RECORDS[:1])),
+        persona=persona_patch,
+        observe={"pending_lesson_candidates": 4},
+        packet=pkt_below,
+    )
+    assert len(rec4["convened"]) == 1 and rec4["convened"][0]["trigger"] == "persona_consult_request"
+    assert {r["meeting_type"] for r in rec4["refused"]} >= {"MT-1", "MT-2", "MT-4"}
+
+
+def test_mixed_consult_request_covering_patch_does_not_double_open_while_unrelated_preserves_distinct():
+    persona_patch = {**PERSONA, "metadata": {"persona_harness": {"patches": {"p-1": {"status": "previewed"}}}}}
+    # Request explicitly covering harness-patch:p-1 suppresses duplicate automatic MT-2 for p-1.
+    pkt_cov = proposal_packet({"meeting_type": "MT-2", "question": "Review harness patch p-1 shadow diffs",
+                               "subject_ref": "harness-patch:p-1"})
+    op_cov = Opener()
+    rec_cov = run(triggers(op_cov, day=at_weekday(6)), persona=persona_patch, packet=pkt_cov)
+    assert len(op_cov.calls) == 1
+    assert {"meeting_type": "MT-2", "reason": "covered_by_consult_request"} in rec_cov["not_fired"]
+
+    # Unrelated consult_request preserves independent harness_patch trigger.
+    pkt_other = proposal_packet({"meeting_type": "MT-2", "question": "Should exit stops change for low vol?"})
+    op_other = Opener()
+    rec_other = run(triggers(op_other, day=at_weekday(6)), persona=persona_patch, packet=pkt_other)
+    assert len(op_other.calls) == 2
+    assert {c["trigger"] for c in rec_other["convened"]} == {"persona_consult_request", "harness_patch:p-1"}
+
+    # Duplicate identical consult_request in the same packet opens only once.
+    pkt_dup = {
+        "packet_id": "p-dup",
+        "persona_cycle": {
+            "output": {"proposals": [
+                {"kind": "consult_request", "reason": "r", "parameters": {"meeting_type": "MT-2", "question": "Same Q?"}},
+                {"kind": "consult_request", "reason": "r", "parameters": {"meeting_type": "MT-2", "question": "Same Q?"}},
+            ]},
+            "decisions": [{"kind": "consult_request", "status": "requires_owner_gate"},
+                          {"kind": "consult_request", "status": "requires_owner_gate"}],
+        },
+    }
+    op_dup = Opener()
+    rec_dup = run(triggers(op_dup, day=at_weekday(6)), packet=pkt_dup)
+    assert len(op_dup.calls) == 1
+    assert [r["status"] for r in rec_dup["requests"]] == ["meeting_opened", "meeting_refused"]
+    assert rec_dup["requests"][1]["reason"] == "duplicate_consult_request"
+
+
+@pytest.mark.parametrize("params_extra", [
+    {"continue_ticket_id": "rt-action-ac71eba28b4007b1941a4c4adceab910"},
+    {"continue_series": True},
+    {"meeting_type": "MT-2", "continue_ticket_id": "rt-action-ac71eba28b4007b1941a4c4adceab910"},
+    {"meeting_type": "MT-2", "continue_series": True},
+    {"meeting_type": "MT-2", "subject_ref": "persona:persona-b", "continue_series": True},
+])
+def test_explicit_continuation_binds_exact_original_series_deterministically(params_extra):
+    tid = "rt-action-ac71eba28b4007b1941a4c4adceab910"
+    pkt = proposal_packet({"question": "Review submitted rev1 baseline note", **params_extra})
+    pkt["persona_cycle"]["case_files"] = _work_case_file([
+        {"ticket_id": tid, "meeting_type": "MT-2", "subject_ref": "persona:persona-b", "state": "submitted"},
+    ])
+    pkt["persona_cycle"]["output"]["proposals"][0]["case_file_item_ids"] = [f"facts:meeting_action_result:{tid}"]
+    op = Opener()
+    rec = run(triggers(op, day=at_weekday(6)), packet=pkt)
+    assert len(op.calls) == 1
+    assert op.calls[0]["meeting_type"] == "MT-2"
+    assert op.calls[0]["subject_ref"] == "persona:persona-b"
+    assert op.calls[0]["evidence_refs"] == [f"facts:meeting_action_result:{tid}"]
+    assert rec["requests"][0]["bound_series"] == {"meeting_type": "MT-2", "subject_ref": "persona:persona-b"}
+
+
+def test_background_citation_and_independent_question_do_not_guess_or_bind_series():
+    tid = "rt-action-ac71eba28b4007b1941a4c4adceab910"
+    # Background citation: cites prior result without continue_ticket_id / continue_series / subject_ref.
+    # Even if question prose mentions the ticket, subject_ref is NOT guessed from prose.
+    pkt_bg = proposal_packet({"meeting_type": "MT-2", "question": f"Using {tid} as background, test new stop rule?"})
+    pkt_bg["persona_cycle"]["case_files"] = _work_case_file([
+        {"ticket_id": tid, "meeting_type": "MT-2", "subject_ref": "persona:persona-b"},
+    ])
+    pkt_bg["persona_cycle"]["output"]["proposals"][0]["case_file_item_ids"] = [f"facts:meeting_action_result:{tid}"]
+    op_bg = Opener()
+    rec_bg = run(triggers(op_bg, day=at_weekday(6)), packet=pkt_bg)
+    assert len(op_bg.calls) == 1
+    assert op_bg.calls[0]["subject_ref"] is None
+    assert op_bg.calls[0]["evidence_refs"] == [f"facts:meeting_action_result:{tid}"]
+    assert "bound_series" not in rec_bg["requests"][0]
+
+    # Independent ad hoc question without any work citation.
+    op_ind = Opener()
+    pkt_ind = proposal_packet({"meeting_type": "MT-2", "question": "Which risk method deserves independent study?"})
+    rec_ind = run(triggers(op_ind, day=at_weekday(6)), packet=pkt_ind)
+    assert len(op_ind.calls) == 1 and op_ind.calls[0]["subject_ref"] is None
+    assert "evidence_refs" not in op_ind.calls[0] and rec_ind["requests"][0]["status"] == "meeting_opened"
+
+
+@pytest.mark.parametrize("params,cited_ids,case_entries,expected_reason", [
+    # Conflicting meeting_type vs cited original
+    ({"meeting_type": "MT-1", "question": "q", "continue_ticket_id": "rt-1"},
+     ["facts:meeting_action_result:rt-1"],
+     [{"ticket_id": "rt-1", "meeting_type": "MT-2", "subject_ref": "persona:persona-b"}],
+     "continuation_target_conflict"),
+    # Conflicting subject_ref vs cited original
+    ({"meeting_type": "MT-2", "subject_ref": "pool:persona-b", "question": "q", "continue_ticket_id": "rt-1"},
+     ["facts:meeting_action_result:rt-1"],
+     [{"ticket_id": "rt-1", "meeting_type": "MT-2", "subject_ref": "persona:persona-b"}],
+     "continuation_target_conflict"),
+    # continue_series=False conflicts with continue_ticket_id
+    ({"meeting_type": "MT-2", "question": "q", "continue_ticket_id": "rt-1", "continue_series": False},
+     ["facts:meeting_action_result:rt-1"],
+     [{"ticket_id": "rt-1", "meeting_type": "MT-2", "subject_ref": "persona:persona-b"}],
+     "continuation_target_conflict"),
+    # Uncited target ticket refused
+    ({"meeting_type": "MT-2", "question": "q", "continue_ticket_id": "rt-uncited"},
+     [],
+     [{"ticket_id": "rt-uncited", "meeting_type": "MT-2", "subject_ref": "persona:persona-b"}],
+     "continuation_target_not_cited_or_permitted"),
+    # Cross-tenant target ticket refused
+    ({"meeting_type": "MT-2", "question": "q", "continue_ticket_id": "rt-foreign"},
+     ["facts:meeting_action_result:rt-foreign"],
+     [{"ticket_id": "rt-foreign", "meeting_type": "MT-2", "subject_ref": "persona:persona-b", "tenant_id": "t-other"}],
+     "continuation_target_not_cited_or_permitted"),
+    # Ambiguous continue_series=True citing two tickets from different series
+    ({"question": "q", "continue_series": True},
+     ["facts:meeting_action_result:rt-1", "facts:meeting_action_result:rt-2"],
+     [{"ticket_id": "rt-1", "meeting_type": "MT-2", "subject_ref": "persona:persona-b"},
+      {"ticket_id": "rt-2", "meeting_type": "MT-1", "subject_ref": "pool:persona-b"}],
+     "continuation_target_ambiguous"),
+    # Missing stable series on cited original
+    ({"question": "q", "continue_ticket_id": "rt-noseries"},
+     ["facts:meeting_action_result:rt-noseries"],
+     [{"ticket_id": "rt-noseries", "meeting_type": "MT-2", "subject_ref": "week:2026-W49"}],
+     "continuation_series_unavailable"),
+])
+def test_continuation_conflicts_ambiguity_and_foreign_targets_refuse_fail_closed(
+    params, cited_ids, case_entries, expected_reason
+):
+    pkt = proposal_packet(params)
+    pkt["persona_cycle"]["case_files"] = _work_case_file(case_entries)
+    pkt["persona_cycle"]["output"]["proposals"][0]["case_file_item_ids"] = cited_ids
+    op = Opener()
+    rec = run(triggers(op, day=at_weekday(6)), packet=pkt)
+    assert not op.calls
+    assert rec["requests"][0]["status"] == "meeting_refused"
+    assert rec["requests"][0]["reason"] == expected_reason
+    assert pkt["persona_cycle"]["decisions"][0]["status"] == "meeting_refused"
+    assert pkt["persona_cycle"]["decisions"][0]["reason"] == expected_reason
+
+
+def test_persisted_voluntary_continuation_meeting_reads_submitted_original_revision_and_note(tmp_path, monkeypatch):
+    """End-to-end persisted proof (reproducer shape): ordinary registered PersonaToolBroker ->
+    output_from_tool_record -> MeetingTriggers -> persisted ConsultationStore -> reloaded store ->
+    meeting_outputs.read_meeting_actions verifies exact submitted revision and Research note body."""
+    import sys
+    from pathlib import Path
+    from services.knowledge import case_file
+    from services.consultation import meetings, meeting_outputs
+    from services.consultation.store import ConsultationStore
+    from services.consultation.workflow_state import WorkflowStateStore
+    from services.persona.persona_cycle_controller import _action_case_file, output_from_tool_record
+
+    adapter_dir = str(Path(__file__).resolve().parents[1] / "openclaw-gateway-adapter")
+    if adapter_dir not in sys.path:
+        sys.path.insert(0, adapter_dir)
+    from test_persona_tool_broker import ALPHA, env as broker_env, call as broker_call, register as broker_register
+
+    person = {"persona_id": ALPHA, "tenant_id": "tenant-a", "lifecycle_state": "paper_owner"}
+    subject = f"persona:{ALPHA}"
+    tid = "rt-action-ac71eba28b4007b1941a4c4adceab910"
+    nid = "note-action-e9828a0f33fb33dedea2861719268a51"
+    note_body = "The measured window covers six observations out of twenty."
+    note_digest = "a" * 64
+    submitted_ticket = {
+        "ticket_id": tid,
+        "action_id": tid,
+        "tenant_id": "tenant-a",
+        "owner": person["persona_id"],
+        "revision": 1,
+        "action_state": "submitted",
+        "required_actor": "consultation-svc",
+        "meeting_action": {
+            "meeting_id": "mtg-e585f6a827ede4d4",
+            "meeting_type": "MT-2",
+            "subject_ref": subject,
+            "source_action_id": "mtg-e585f6a827ede4d4-baseline-health-note",
+            "assignee_kind": "persona",
+            "deliverable": "One read-only research_note covering baseline lookup and pool health.",
+            "acceptance_criterion": "Baseline lookup and pool version health verified.",
+            "next_review": f"Next MT-2 optimisation review for {person['persona_id']}",
+        },
+        "evidence_refs": [{"kind": "research_note", "artifact_id": nid, "checksum": note_digest}],
+    }
+    saved_note = {
+        "note_id": nid,
+        "tenant_id": "tenant-a",
+        "title": "Baseline lookup note",
+        "body": note_body,
+        "source_refs": ["facts:strategy_pool:p@6"],
+        "_meeting_binding": {"tenant_id": "tenant-a", "ticket_id": tid, "actor_id": "persona-pool-cycle"},
+        "_meeting_digest": note_digest,
+    }
+    observe_row = {
+        "ticket_id": tid,
+        "revision": 1,
+        "state": "submitted",
+        "review_status": "submitted",
+        "accepted": False,
+        "owner": person["persona_id"],
+        "assignee": person["persona_id"],
+        "assignee_kind": "persona",
+        "meeting_id": "mtg-e585f6a827ede4d4",
+        "meeting_type": "MT-2",
+        "subject_ref": subject,
+        "deliverable": submitted_ticket["meeting_action"]["deliverable"],
+        "next_review": submitted_ticket["meeting_action"]["next_review"],
+        "evidence_refs": [{"kind": "research_note", "artifact_id": nid, "checksum": note_digest, "excerpt": note_body}],
+    }
+    observe = {"meeting_actions": {"runnable": [], "verified_results": [observe_row]}}
+    case = _action_case_file({"groups": {"facts": {"items": [], "status": "empty"}}, "budgets": {}}, observe)
+    anchor = f"facts:meeting_action_result:{tid}"
+    # Verify Observe/CaseFile surfaces original meeting_type, subject_ref, and submitted-vs-adopted state
+    case_item = next(i for i in case["groups"]["facts"]["items"] if i["item_id"] == anchor)
+    assert case_item["subject_fields"]["meeting_type"] == "MT-2"
+    assert case_item["subject_fields"]["subject_ref"] == subject
+    assert case_item["subject_fields"]["accepted"] is False
+    assert case_item["subject_fields"]["awaiting_chair_review"] is True
+
+    monkeypatch.setattr(case_file.Owners, "from_env", staticmethod(lambda *a, **kw: case_file.Owners()))
+    monkeypatch.setenv("PANTHEON_RESEARCH_API_URL", "http://research.local")
+    monkeypatch.setenv("CONSULTATION_RESEARCH_SERVICE_TOKEN", "tok-test")
+    calls = []
+
+    def research_http(method, url, headers=None, body=None):
+        calls.append((method, url))
+        if "/api/research/tickets?" in url:
+            if "action_state=submitted" in url and f"subject_ref={subject.replace(':', '%3A')}" in url:
+                return 200, {"data": [submitted_ticket], "page_info": {"has_more": False, "next_page_token": None}}
+            return 200, {"data": [], "page_info": {"has_more": False, "next_page_token": None}}
+        if url.endswith(f"/api/research/notes/{nid}"):
+            return 200, saved_note
+        return 404, {"detail": "not_found"}
+
+    def brokered_packet(packet_id, proposal):
+        broker, _, _ = broker_env.__wrapped__()
+        run_ref = broker_register(broker)
+        assert broker_call(broker, "persona_memory_recall", {"query": "prior research"}).status_code == 200
+        assert broker_call(broker, "persona_proposal_submit", proposal).status_code == 200
+        out, _ = output_from_tool_record(broker.run_record(run_ref), ALPHA, run_ref)
+        return {
+            "packet_id": packet_id,
+            "tenant_id": "tenant-a",
+            "persona_ids": [ALPHA],
+            "persona_cycle": {
+                "output": out.model_dump(mode="json"),
+                "case_files": {case["case_file_id"]: case},
+                "decisions": [{"kind": "consult_request", "status": "requires_owner_gate"}],
+            },
+        }
+
+    store = ConsultationStore(str(tmp_path / "meetings"))
+    wf = WorkflowStateStore(tmp_path / "workflow.sqlite3")
+    opened = []
+
+    def open_case(**body):
+        opened.append(body)
+        row, _ = meetings.convene_persona_meeting(store=store, workflow_state=wf, tenant_id="tenant-a", payload=body)
+        return row
+
+    # 1. Explicit continuation (omitting subject_ref) via real broker -> binds series, survives reload, reads rev1 + note!
+    pkt_cont = brokered_packet("pkt-cont", {
+        "kind": "consult_request",
+        "reason": "Ask for peer review of our submitted rev1 baseline note.",
+        "parameters": {
+            "meeting_type": "MT-2",
+            "question": "Does the submitted rev1 baseline note answer our original MT-2 question?",
+            "continue_ticket_id": tid,
+        },
+        "case_file_item_ids": [anchor],
+        "evidence_refs": [],
+    })
+    rec = run(triggers(open_case, day=at_weekday(6)), persona=person, observe=observe, packet=pkt_cont,
+              enrolled=(ALPHA, "persona-beta"))
+    assert rec["requests"][0]["status"] == "meeting_opened"
+    mid = rec["requests"][0]["meeting_id"]
+    reloaded = ConsultationStore(str(tmp_path / "meetings")).get_meeting(mid)
+    assert reloaded["meeting_series"] == {"meeting_type": "MT-2", "subject_ref": subject}
+    intake = meeting_outputs.read_meeting_actions(reloaded, transport=research_http)
+    assert intake["status"] == "ok" and len(calls) == 4
+    assert any(r["action_id"] == tid and r["state"] == "submitted" and r["revision"] == 1
+               and r.get("evidence_available") for r in intake["items"])
+    assert any(e["action_id"] == tid and e["artifact_id"] == nid and e["status"] == "ok"
+               and e["checksum"] == note_digest and (e.get("content") or {}).get("body") == note_body
+               for e in intake.get("evidence", []))
+
+    # 2. Background citation via real broker (no continue_ticket_id / continue_series, no subject_ref) stays unbound!
+    calls.clear()
+    pkt_bg = brokered_packet("pkt-bg", {
+        "kind": "consult_request",
+        "reason": "Ask a new question using the prior note as background only.",
+        "parameters": {
+            "meeting_type": "MT-2",
+            "question": "Using the prior note as background, should we study a new stop rule?",
+        },
+        "case_file_item_ids": [anchor],
+        "evidence_refs": [],
+    })
+    rec_bg = run(triggers(open_case, day=at_weekday(6)), persona=person, observe=observe, packet=pkt_bg,
+                 enrolled=(ALPHA, "persona-beta"))
+    reloaded_bg = ConsultationStore(str(tmp_path / "meetings")).get_meeting(rec_bg["requests"][0]["meeting_id"])
+    assert reloaded_bg.get("meeting_series") is None
+    bg_open = next(c for c in reversed(opened) if c["meeting_type"] == "MT-2")
+    assert anchor in (bg_open.get("evidence_refs") or [])
+    intake_bg = meeting_outputs.read_meeting_actions(reloaded_bg, transport=research_http)
+    assert intake_bg["status"] == "unavailable" and intake_bg["reason"] == "stable_series_unavailable" and calls == []

@@ -4,10 +4,11 @@ No scheduler is added. A meeting is opened through the consultation route
 (``open_persona_meeting``); this module only decides *whether the cycle should ask*,
 records why it did not, and never executes anything the meeting proposes.
 
-Triggers (SD_PERSONA_MEETINGS_2026-11-15 sections 5, 6, 12):
+Triggers (SD_PERSONA_MEETINGS_2026-11-15 sections 5, 6, 12; MT-2 revised 2026-12-03):
   MT-1  the persona's weekly evolution day
-  MT-2  >=3 pending lesson candidates, a recorded harness patch candidate, or a completed
-        20-trading-day counterfactual window
+  MT-2  a recorded open harness patch candidate or a completed 20-trading-day counterfactual
+        window; pending lesson candidates (including >=3) are Observe/CaseFile prompt inputs
+        and never auto-convene MT-2 (discretionary lesson reviews come from consult_request)
   MT-3  first enrolled persona's cycle of the ISO week; also requests the weekly outlier
         run from the attribution owner (idempotent per ISO week)
   MT-4  each attribution record without a meeting (including records raised by a drawdown
@@ -16,7 +17,8 @@ Triggers (SD_PERSONA_MEETINGS_2026-11-15 sections 5, 6, 12):
         enrolled pool (never from a missing or proposed record)
   MT-6  quarter end, before the paper allocation run (``quarterly_review``)
   consult_request proposals for a deliberative type are opened within the budget, otherwise
-  the refusal reason is recorded.
+  the refusal reason is recorded. Explicit continuations of cited prior Research work carry
+  the exact original meeting_type and stable subject_ref via deterministic owner binding.
 
 Every threshold comes from ``MeetingTriggerConfig`` (design values as defaults, env override).
 No number here is computed by a language model; attribution numbers belong to the owner.
@@ -29,6 +31,7 @@ import json
 import logging
 import math
 import os
+import re
 import urllib.error
 from dataclasses import dataclass, fields
 from datetime import date, datetime, timedelta, timezone
@@ -46,7 +49,7 @@ _OPEN_PATCH = {"draft", "previewed"}
 @dataclass(frozen=True)
 class MeetingTriggerConfig:
     enabled: bool = True
-    lesson_candidate_threshold: int = 3          # MT-2: pending lesson candidates
+    lesson_candidate_threshold: int = 3          # retired for MT-2 auto-convening; retained for env/config compat
     counterfactual_window_days: int = 20         # MT-2: expression-layer window (trading days)
     max_meetings_per_persona_per_week: int = 3   # M9
     max_meetings_per_cycle: int = 3              # one cycle never floods the route
@@ -509,7 +512,7 @@ class MeetingTriggers:
             cycle = packet.get("persona_cycle") or {}
             pid = persona["persona_id"]
             # consult_request proposals first: the persona's own ask outranks the schedule inside the budget
-            self._requests(ctx, cycle)
+            self._requests(ctx, cycle, observe)
             self._mt1(ctx, observe, pid)
             self._mt2(ctx, observe, cycle, persona)
             first = sorted(enrolled)[0] if enrolled else None
@@ -534,65 +537,70 @@ class MeetingTriggers:
     def _mt2(self, ctx, observe, cycle, persona):
         cfg, pid = self.config, persona["persona_id"]
         pending = observe.get("pending_lesson_candidates")
-        reasons = []
-        if type(pending) is int and pending >= cfg.lesson_candidate_threshold:
-            reasons.append(f"lessons:{pending}")
         patches = ((persona.get("metadata") or {}).get("persona_harness") or {}).get("patches") or {}
         open_patches = sorted(k for k, v in patches.items() if (v or {}).get("status") in _OPEN_PATCH)
-        if open_patches:
-            reasons.append("harness_patch:" + ",".join(open_patches[:3]))
+        covered_patches = ctx.get("request_covered_patches") or set()
+        remaining_patches = [p for p in open_patches if p not in covered_patches]
         window = observe.get("counterfactual_window")
         window_id = None
         if isinstance(window, Mapping) and type(window.get("trading_days")) is int \
                 and window["trading_days"] >= cfg.counterfactual_window_days and window.get("window_id"):
             window_id = str(window["window_id"])
-            reasons.append("counterfactual_window:" + window_id)
+        covered_windows = ctx.get("request_covered_windows") or set()
+        remaining_window = window_id if window_id and window_id not in covered_windows else None
+        reasons: list[str] = []
+        if remaining_patches:
+            reasons.append("harness_patch:" + ",".join(remaining_patches[:3]))
+        if remaining_window:
+            reasons.append("counterfactual_window:" + remaining_window)
         if not reasons:
-            if type(pending) is int:
+            if (open_patches and not remaining_patches) or (window_id and not remaining_window):
+                ctx["record"]["not_fired"].append({"meeting_type": "MT-2", "reason": "covered_by_consult_request"})
+            elif type(pending) is int and pending > 0:
+                # Pending lesson candidates (including >=3) are Observe/CaseFile inputs to the
+                # ordinary Persona prompt, never an automatic first-week or count-only MT-2 trigger.
+                ctx["record"]["not_fired"].append({"meeting_type": "MT-2", "reason": "lesson_backlog_for_persona_prompt",
+                                                   "pending_lesson_candidates": pending})
+            elif type(pending) is int:
                 ctx["record"]["not_fired"].append({"meeting_type": "MT-2", "reason": "no_optimisation_condition",
                                                    "pending_lesson_candidates": pending})
             else:  # name the missing input instead of carrying null
                 ctx["record"]["not_fired"].append({"meeting_type": "MT-2", "reason": "pending_lesson_count_unavailable"})
             return
-        # one meeting per distinct condition set, never one per day while a patch stays open
-        candidates = _pending_candidates(cycle) if type(pending) is int and pending >= cfg.lesson_candidate_threshold else []
-        identity = window_id
-        if not identity and candidates:
-            # The same unresolved obligation is not a new reason each week; a changed candidate set,
-            # status or governance reason is.
-            identity = _candidate_identity(candidates)
-        refs: list[Any] = [f"harness-patch:{p}" for p in open_patches[:5]]
-        refs += [{"item_id": f"lessons:lesson_candidate:{c['lesson_candidate_id']}", "group": "lessons",
-                  "kind": "lesson_candidate", "source_owner": "memory", "source_id": c["lesson_candidate_id"],
-                  "excerpt": f"Pending lesson candidate {c['lesson_candidate_id']}: {c['status']}"
-                             + (f" ({c['reason']})" if c["reason"] else "") + "; content not shared."}
-                 for c in candidates[:MAX_LESSON_REFS]]
-        key = _key("MT-2", persona["tenant_id"], pid, sorted(reasons), identity or ctx["week"])
-        if identity and identity != window_id:
-            # Openings recorded before this identity existed carry week-based keys. Read their own retained
-            # governance in the same tenant/persona history so the same obligation is not opened again.
-            legacy = self._legacy_lesson_keys(ctx, persona, ";".join(reasons), identity)
-            if legacy:
-                ctx.setdefault("key_aliases", {})[key] = legacy
+        # One meeting per distinct independent optimisation condition (patch and/or counterfactual window),
+        # never duplicated by changing lesson counts or a week rollover on unchanged lessons.
+        refs: list[Any] = [f"harness-patch:{p}" for p in remaining_patches[:5]]
+        key = _key("MT-2", persona["tenant_id"], pid, sorted(reasons), remaining_window or ctx["week"])
+        legacy = self._legacy_mixed_mt2_keys(ctx, persona, reasons, remaining_window)
+        if legacy:
+            ctx.setdefault("key_aliases", {})[key] = legacy
         self._convene(ctx, "MT-2", ";".join(reasons), f"Optimisation review for {pid}: {'; '.join(reasons)}",
                       key, subject_ref=f"persona:{pid}", evidence_refs=refs)
 
-    def _legacy_lesson_keys(self, ctx, persona, trigger: str, identity: str) -> list[str]:
+    def _legacy_mixed_mt2_keys(
+        self,
+        ctx: Mapping[str, Any],
+        persona: Mapping[str, Any],
+        reasons: Sequence[str],
+        window_id: str | None,
+    ) -> list[str]:
+        """Compatibility for historical MT-2 openings that combined a legitimate patch/window trigger
+        with a retired lessons:<N> token (including failed-open redrive). Never matches lessons-only records."""
+        wanted = sorted(reasons)
         keys: list[str] = []
         for p in ctx["snapshots"].values():
             if p.get("tenant_id") != persona["tenant_id"] or persona["persona_id"] not in p.get("persona_ids", []):
                 continue
             cycle = p.get("persona_cycle") or {}
-            opened = [c for c in (cycle.get("meetings") or {}).get("convened", [])
-                      if c.get("meeting_type") == "MT-2" and c.get("trigger") == trigger and c.get("idempotency_key")]
-            if not opened:
-                continue
-            try:
-                old = _pending_candidates(cycle)
-            except Exception:
-                continue
-            if old and _candidate_identity(old) == identity:
-                keys += [str(c["idempotency_key"]).split(":retry-")[0] for c in opened]
+            for entry in (cycle.get("meetings") or {}).get("convened", []):
+                if entry.get("meeting_type") != "MT-2" or not entry.get("idempotency_key"):
+                    continue
+                if window_id is None and entry.get("iso_week") != ctx["week"]:
+                    continue
+                parts = [s for s in str(entry.get("trigger") or "").split(";") if s]
+                non_lesson = sorted(s for s in parts if not s.startswith("lessons:"))
+                if non_lesson == wanted and len(non_lesson) != len(parts):
+                    keys.append(str(entry["idempotency_key"]).split(":retry-")[0])
         return list(dict.fromkeys(keys))
 
     def _mt3(self, ctx, pid, first, enrolled=()):
@@ -899,30 +907,78 @@ class MeetingTriggers:
             },
         )
 
-    def _requests(self, ctx, cycle):
+    def _requests(self, ctx, cycle, observe=None):
         proposals = (cycle.get("output") or {}).get("proposals") or []
         decisions = cycle.get("decisions") or []
+        tenant_id = str(ctx["persona"].get("tenant_id") or "")
+        seen_in_cycle: set[tuple[str, str | None, str]] = set()
         for index, proposal in enumerate(proposals):
             if proposal.get("kind") != "consult_request":
                 continue
             params = proposal.get("parameters") or {}
-            mtype = canonical_type(params.get("meeting_type"))
-            if mtype is None:
-                continue  # a gate-panel consult request (e.g. harness patch) stays with its own loop
             pid = ctx["persona"]["persona_id"]
-            key = _key("request", ctx["persona"]["tenant_id"], ctx["packet"]["packet_id"], index)
+            key = _key("request", tenant_id, ctx["packet"]["packet_id"], index)
+            refs = _permitted_refs(proposal, cycle, tenant_id=tenant_id)
+            action, mtype, subject_ref, detail = _resolve_request_target(
+                params, refs, cycle, observe or {}, tenant_id
+            )
+            if action == "skip":
+                continue  # a gate-panel consult request (e.g. harness patch) stays with its own loop
+            if action == "refuse":
+                reason = str(detail)
+                ctx["record"]["refused"].append({
+                    "meeting_type": mtype,
+                    "trigger": "persona_consult_request",
+                    "idempotency_key": key,
+                    "reason": reason,
+                })
+                ctx["record"]["requests"].append({
+                    "proposal_index": index,
+                    "meeting_type": mtype,
+                    "status": "meeting_refused",
+                    "reason": reason,
+                })
+                if index < len(decisions):
+                    decisions[index].update(status="meeting_refused", reason=reason)
+                continue
             question = params.get("question") if isinstance(params.get("question"), str) else ""
             topic = (" ".join(question.split()) or str(params.get("topic") or proposal.get("reason") or ""))[:500] \
                 or f"{mtype} requested by {pid}"
+            dedupe_sig = (mtype, subject_ref, topic)
+            if dedupe_sig in seen_in_cycle:
+                ctx["record"]["refused"].append({
+                    "meeting_type": mtype,
+                    "trigger": "persona_consult_request",
+                    "idempotency_key": key,
+                    "reason": "duplicate_consult_request",
+                })
+                ctx["record"]["requests"].append({
+                    "proposal_index": index,
+                    "meeting_type": mtype,
+                    "status": "meeting_refused",
+                    "reason": "duplicate_consult_request",
+                })
+                if index < len(decisions):
+                    decisions[index].update(status="meeting_refused", reason="duplicate_consult_request")
+                continue
             before = len(ctx["record"]["refused"])
-            refs = _permitted_refs(proposal, cycle)
             entry = self._convene(ctx, mtype, "persona_consult_request", topic, key,
-                                  subject_ref=params.get("subject_ref"),
+                                  subject_ref=subject_ref,
                                   participants=params.get("participants"),
                                   **({"evidence_refs": refs} if refs else {}))
-            outcome = ({"status": "meeting_opened", "meeting_id": entry["meeting_id"]} if entry else
-                       {"status": "meeting_refused", "reason": (ctx["record"]["refused"][-1]["reason"]
-                        if len(ctx["record"]["refused"]) > before else "already_convened")})
+            if entry:
+                seen_in_cycle.add(dedupe_sig)
+                if mtype == "MT-2":
+                    _record_covered_mt2_targets(ctx, proposal, subject_ref, refs)
+                outcome: dict[str, Any] = {"status": "meeting_opened", "meeting_id": entry["meeting_id"]}
+                if isinstance(detail, Mapping):
+                    outcome["bound_series"] = {"meeting_type": mtype, "subject_ref": subject_ref}
+            else:
+                outcome = {
+                    "status": "meeting_refused",
+                    "reason": (ctx["record"]["refused"][-1]["reason"]
+                               if len(ctx["record"]["refused"]) > before else "already_convened"),
+                }
             ctx["record"]["requests"].append({"proposal_index": index, "meeting_type": mtype, **outcome})
             if index < len(decisions):
                 decisions[index].update(status=outcome["status"], reason=outcome.get("reason") or "meeting_opened",
@@ -930,23 +986,165 @@ class MeetingTriggers:
 
 
 MAX_REQUEST_EVIDENCE_REFS = 8
-MAX_LESSON_REFS = 12
+_ISO_WEEK_RE = re.compile(r"\d{4}-W\d{2}")
 
 
-def _candidate_identity(candidates: Sequence[Mapping[str, str]]) -> str:
-    rows = sorted(f"{c['lesson_candidate_id']}|{c['status']}|{c['reason']}" for c in candidates)
-    return hashlib.sha256("\n".join(rows).encode()).hexdigest()[:16]
+def _is_stable_subject_ref(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    ref = value.strip()
+    if not ref or len(ref) > 256:
+        return False
+    if ref.startswith(("meeting:", "mtg-", "week:", "trigger:")):
+        return False
+    return not _ISO_WEEK_RE.search(ref)
 
 
-def _pending_candidates(cycle: Mapping[str, Any]) -> list[dict[str, str]]:
-    """The same governed readback the pending count came from (this cycle's own, already produced)."""
-    from services.persona.persona_cycle_controller import pending_lesson_candidates
-    return pending_lesson_candidates(cycle.get("lesson_governance")) or []
+def _record_covered_mt2_targets(
+    ctx: dict[str, Any],
+    proposal: Mapping[str, Any],
+    subject_ref: str | None,
+    refs: Sequence[str],
+) -> None:
+    tokens = [*(refs or ()), *(proposal.get("evidence_refs") or ()), *(proposal.get("case_file_item_ids") or ())]
+    if isinstance(subject_ref, str) and subject_ref:
+        tokens.append(subject_ref)
+    for tok in tokens:
+        if not isinstance(tok, str):
+            continue
+        if tok.startswith("harness-patch:"):
+            ctx.setdefault("request_covered_patches", set()).add(tok.split(":", 1)[1])
+        elif tok.startswith("counterfactual-window:"):
+            ctx.setdefault("request_covered_windows", set()).add(tok.split(":", 1)[1])
+        elif tok.startswith("counterfactual_window:"):
+            ctx.setdefault("request_covered_windows", set()).add(tok.split(":", 1)[1])
 
 
-def _permitted_refs(proposal: Mapping[str, Any], cycle: Mapping[str, Any]) -> list[str]:
-    """Bounded references a consult_request may share: only item ids of the shared case file the
-    persona was shown (never private memory items), cited by the proposal itself."""
+def _cited_research_work(
+    refs: Sequence[str],
+    cycle: Mapping[str, Any],
+    observe: Mapping[str, Any],
+    tenant_id: str,
+) -> dict[str, dict[str, Any]]:
+    """Scoped, permitted Research work items explicitly cited by this consult_request.
+
+    Reads only trusted owner metadata already placed in the cycle's CaseFile (and matching Observe
+    meeting_actions rows when a legacy CaseFile omitted meeting_type). Never guesses from prose."""
+    obs_by_ticket: dict[str, Mapping[str, Any]] = {}
+    actions = observe.get("meeting_actions") if isinstance(observe, Mapping) else None
+    if isinstance(actions, Mapping):
+        for lane in ("runnable", "verified_results"):
+            for row in actions.get(lane) or ():
+                if isinstance(row, Mapping) and isinstance(row.get("ticket_id"), str) and row["ticket_id"]:
+                    obs_by_ticket.setdefault(row["ticket_id"], row)
+    cited_set = set(refs)
+    work: dict[str, dict[str, Any]] = {}
+    for case in (cycle.get("case_files") or {}).values():
+        for group in ((case or {}).get("groups") or {}).values():
+            for item in (group or {}).get("items") or []:
+                if not isinstance(item, Mapping):
+                    continue
+                item_id = item.get("item_id")
+                if not isinstance(item_id, str) or item_id not in cited_set:
+                    continue
+                if item.get("kind") not in {"meeting_action_result", "meeting_action_ticket"}:
+                    continue
+                sf = item.get("subject_fields") if isinstance(item.get("subject_fields"), Mapping) else {}
+                item_tenant = item.get("tenant_id") or sf.get("tenant_id")
+                if item_tenant and tenant_id and str(item_tenant) != tenant_id:
+                    continue
+                tid = str(sf.get("ticket_id") or item.get("source_id") or "").strip()
+                if not tid:
+                    continue
+                obs_row = obs_by_ticket.get(tid) or {}
+                mtype = canonical_type(sf.get("meeting_type") or obs_row.get("meeting_type"))
+                raw_sref = sf.get("subject_ref") if sf.get("subject_ref") is not None else obs_row.get("subject_ref")
+                sref = raw_sref.strip() if _is_stable_subject_ref(raw_sref) else None
+                work[tid] = {
+                    "item_id": item_id,
+                    "ticket_id": tid,
+                    "meeting_type": mtype,
+                    "subject_ref": sref,
+                    "state": sf.get("state") or obs_row.get("state"),
+                }
+    return work
+
+
+def _resolve_request_target(
+    params: Mapping[str, Any],
+    refs: Sequence[str],
+    cycle: Mapping[str, Any],
+    observe: Mapping[str, Any],
+    tenant_id: str,
+) -> tuple[str, str | None, str | None, Any]:
+    """Resolve (action, meeting_type, subject_ref, detail) for a consult_request.
+
+    - Independent or background-citation requests keep model-supplied meeting_type/subject_ref (never guessed from prose).
+    - Explicit continuations (continue_ticket_id or continue_series=True) deterministically bind the exact
+      original (meeting_type, subject_ref) from permitted cited Research work and fail closed on conflicts,
+      ambiguity, missing series, or uncited/unpermitted targets.
+    """
+    raw_ticket = params.get("continue_ticket_id")
+    continue_series = params.get("continue_series")
+    explicit = (raw_ticket is not None) or (continue_series is True)
+    raw_mtype = params.get("meeting_type")
+    mtype = canonical_type(raw_mtype)
+    raw_subject = params.get("subject_ref")
+    req_subject = raw_subject.strip() if isinstance(raw_subject, str) and raw_subject.strip() else None
+
+    if not explicit:
+        if mtype is None:
+            return ("skip", None, None, None)
+        return ("open", mtype, raw_subject, None)
+
+    if continue_series is False:
+        return ("refuse", mtype, None, "continuation_target_conflict")
+    if raw_mtype is not None and str(raw_mtype).strip() != "" and mtype is None:
+        return ("refuse", None, None, "continuation_target_conflict")
+    if raw_subject is not None and not isinstance(raw_subject, str):
+        return ("refuse", mtype, None, "continuation_target_conflict")
+
+    cited_work = _cited_research_work(refs, cycle, observe, tenant_id)
+    if raw_ticket is not None:
+        if not isinstance(raw_ticket, str) or not raw_ticket.strip():
+            return ("refuse", mtype, None, "continuation_target_not_cited_or_permitted")
+        tid = raw_ticket.strip().removeprefix("meeting_action:")
+        work = cited_work.get(tid)
+        if work is None:
+            return ("refuse", mtype, None, "continuation_target_not_cited_or_permitted")
+        orig_type, orig_subject = work["meeting_type"], work["subject_ref"]
+        if not orig_type or not orig_subject:
+            return ("refuse", mtype or orig_type, None, "continuation_series_unavailable")
+        if mtype is not None and mtype != orig_type:
+            return ("refuse", mtype, None, "continuation_target_conflict")
+        if req_subject is not None and req_subject != orig_subject:
+            return ("refuse", orig_type, None, "continuation_target_conflict")
+        return ("open", orig_type, orig_subject, {"ticket_id": tid, "item_id": work["item_id"]})
+
+    # continue_series is True without naming a single continue_ticket_id
+    if not cited_work:
+        return ("refuse", mtype, None, "continuation_target_not_cited_or_permitted")
+    if any(not w["meeting_type"] or not w["subject_ref"] for w in cited_work.values()):
+        return ("refuse", mtype, None, "continuation_series_unavailable")
+    series = {(w["meeting_type"], w["subject_ref"]) for w in cited_work.values()}
+    if len(series) > 1:
+        return ("refuse", mtype, None, "continuation_target_ambiguous")
+    orig_type, orig_subject = next(iter(series))
+    if mtype is not None and mtype != orig_type:
+        return ("refuse", mtype, None, "continuation_target_conflict")
+    if req_subject is not None and req_subject != orig_subject:
+        return ("refuse", orig_type, None, "continuation_target_conflict")
+    return ("open", orig_type, orig_subject, {"ticket_ids": sorted(cited_work)})
+
+
+def _permitted_refs(
+    proposal: Mapping[str, Any],
+    cycle: Mapping[str, Any],
+    *,
+    tenant_id: str | None = None,
+) -> list[str]:
+    """Bounded references a consult_request may share: only same-tenant item ids of the shared case file
+    the persona was shown (never private memory items), cited by the proposal itself."""
     allowed: set[str] = set()
     for case in (cycle.get("case_files") or {}).values():
         for group in ((case or {}).get("groups") or {}).values():
@@ -954,6 +1152,10 @@ def _permitted_refs(proposal: Mapping[str, Any], cycle: Mapping[str, Any]) -> li
                 if not isinstance(item, Mapping) or not isinstance(item.get("item_id"), str):
                     continue
                 if item.get("memory_layer") == "persona_private" or item.get("relevance_scope") == "persona_private":
+                    continue
+                sf = item.get("subject_fields") if isinstance(item.get("subject_fields"), Mapping) else {}
+                item_tenant = item.get("tenant_id") or sf.get("tenant_id")
+                if tenant_id and item_tenant and str(item_tenant) != tenant_id:
                     continue
                 allowed.add(item["item_id"])
     cited = [*(proposal.get("case_file_item_ids") or []), *(proposal.get("evidence_refs") or [])]

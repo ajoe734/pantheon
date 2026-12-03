@@ -236,6 +236,41 @@ def evaluate_persona_day(persona_id: str, *, lifecycle_state: Optional[str], cro
             "no_consultation_in_7_days": last is None or last < now - timedelta(days=CONSULT_WINDOW_DAYS)}
 
 
+_PENDING_LESSON_STATUS = frozenset({
+    "skipped", "deferred", "risk_review_unavailable", "risk_review_not_recorded",
+    "memory_owner_unavailable", "endorse_refused",
+})
+_MEETING_TYPE_SLUGS = {
+    "pool_evolution_review": "MT-1",
+    "optimisation_review": "MT-2",
+    "optimization_review": "MT-2",
+    "strategy_ideation": "MT-3",
+    "performance_attribution_review": "MT-4",
+    "regime_interpretation": "MT-5",
+    "quarterly_review": "MT-6",
+}
+
+
+def _canonical_meeting_type(value: Any) -> Optional[str]:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    upper = text.upper()
+    if upper in {"MT-1", "MT-2", "MT-3", "MT-4", "MT-5", "MT-6"}:
+        return upper
+    return _MEETING_TYPE_SLUGS.get(text.lower())
+
+
+def _is_controlled_or_test_packet(packet: Mapping[str, Any]) -> bool:
+    """Controlled/synthetic/test packets must never be counted as new live openings."""
+    producer = packet.get("producer") if isinstance(packet.get("producer"), Mapping) else {}
+    if producer.get("fabricated") is True:
+        return True
+    if str(producer.get("channel") or "").lower() in _TEST_SCOPES:
+        return True
+    return is_probe_or_test_row(packet)
+
+
 def classify_meeting_origin(meeting: Mapping[str, Any], packets: Iterable[Mapping[str, Any]],
                             registered_persona_ids: Iterable[str]) -> dict[str, Any]:
     """Read-only provenance of one meeting: a registered Persona's own consult_request that opened it and the
@@ -294,10 +329,20 @@ def classify_meeting_origin(meeting: Mapping[str, Any], packets: Iterable[Mappin
             # Delivery of a citation is not relevance. Relevance stays unproven unless the opening's real
             # question, scope and the cited item's own sourced retrieval all line up; no wording is judged.
             question = norm(params.get("question"))
+            req_type = _canonical_meeting_type(params.get("meeting_type"))
+            mtg_types = {
+                t for t in (
+                    meeting.get("meeting_type"),
+                    meeting.get("meeting_code"),
+                    _canonical_meeting_type(meeting.get("meeting_type")),
+                    _canonical_meeting_type(meeting.get("meeting_code")),
+                ) if t
+            }
             question_checks = {
                 "question_recorded_and_asked": bool(question) and norm(meeting.get("topic"))[:len(question)] == question[:500],
-                "scope_matches": (not params.get("meeting_type") or params.get("meeting_type") in
-                                  {meeting.get("meeting_type"), meeting.get("meeting_code")})
+                "scope_matches": (not params.get("meeting_type")
+                                  or params.get("meeting_type") in mtg_types
+                                  or (req_type is not None and req_type in mtg_types))
                                  and (not params.get("subject_ref") or params.get("subject_ref") == meeting.get("subject_ref")),
             }
 
@@ -323,7 +368,7 @@ def classify_meeting_origin(meeting: Mapping[str, Any], packets: Iterable[Mappin
                             "cited_item_sourced": sourced and bool(i.get("citations")),
                             "retrieved_with_the_question": bool(question) and question[:200] in used,
                             "not_test_or_unavailable": not tested and search.get("status") in (None, "ok")}
-                owner_fact = sourced and i.get("retrieval_mode") == "owner_read"
+                owner_fact = sourced and i.get("retrieval_mode") in {"owner_read", "owner_link"}
                 return {"persona_assessed_same_question_and_item": assessed,
                         "cited_item_sourced": sourced,
                         "retrieved_with_the_question": owner_fact,
@@ -351,6 +396,176 @@ def classify_meeting_origin(meeting: Mapping[str, Any], packets: Iterable[Mappin
                 return out
     out["unproven"].append("no_matching_persona_cycle_receipt")
     return out
+
+
+def classify_meeting_initiative(
+    persona_id: str,
+    packets: Optional[Iterable[Mapping[str, Any]]],
+    *,
+    meetings: Iterable[Mapping[str, Any]] = (),
+    registered_persona_ids: Optional[Iterable[str]] = None,
+    baseline_packet_ids: Iterable[str] = (),
+    read_error: Optional[str] = None,
+) -> dict[str, Any]:
+    """Read-only initiative state for one persona:
+    - ``genuine_model_receipt``: a live registered Persona consult_request opened a meeting (never a scheduled
+      trigger, manual opening, or controlled/test check; historical ``baseline_packet_ids`` preserved separately)
+    - ``human_waiting``: no new model meeting opened, and pending ``human_endorsement_required`` lesson candidates
+      await operator Trade Journal review
+    - ``no_new_occurrence``: cycle/lesson/meeting data is readable and healthy with no new model meeting and no
+      human-only lesson wait
+    - ``unavailable_data``: required packets, meeting step, or lesson governance data is missing or unreadable
+    """
+    base_out: dict[str, Any] = {"persona_id": persona_id}
+    if read_error or packets is None:
+        return {**base_out, "state": "unavailable_data", "reason": str(read_error or "packets_unavailable")[:120]}
+
+    baseline_set = {str(pid) for pid in baseline_packet_ids if pid}
+    registered = set(registered_persona_ids) if registered_persona_ids is not None else {persona_id}
+    meetings_by_id = {
+        str(m.get("meeting_id")): m for m in meetings
+        if isinstance(m, Mapping) and m.get("meeting_id")
+    }
+
+    mine = [p for p in packets if isinstance(p, Mapping) and persona_id in (p.get("persona_ids") or [])]
+    excluded_controlled = sum(1 for p in mine if _is_controlled_or_test_packet(p))
+    live = [
+        p for p in mine
+        if not _is_controlled_or_test_packet(p)
+        and (p.get("persona_cycle") or {}).get("phase") == "terminal"
+    ]
+    preserved_baseline = sum(1 for p in live if str(p.get("packet_id") or "") in baseline_set)
+    ordered = sorted(
+        live,
+        key=lambda p: ((p.get("producer") or {}).get("cron_run_at_ms") or 0,
+                       str(p.get("updated_at") or ""),
+                       str(p.get("packet_id") or "")),
+        reverse=True,
+    )
+    new_packets = [p for p in ordered if str(p.get("packet_id") or "") not in baseline_set]
+    meta = {
+        "excluded_controlled_count": excluded_controlled,
+        "preserved_baseline_count": preserved_baseline,
+        "new_packets_count": len(new_packets),
+    }
+
+    if not ordered:
+        return {**base_out, "state": "unavailable_data", "reason": "no_terminal_packet", **meta}
+
+    if persona_id in registered:
+        for pkt in new_packets:
+            cycle = pkt.get("persona_cycle") or {}
+            mtgs = cycle.get("meetings") if isinstance(cycle.get("meetings"), Mapping) else {}
+            proposals = (cycle.get("output") or {}).get("proposals") or []
+            for req in mtgs.get("requests") or []:
+                if not isinstance(req, Mapping) or req.get("status") != "meeting_opened" or not req.get("meeting_id"):
+                    continue
+                idx = req.get("proposal_index")
+                prop = proposals[idx] if type(idx) is int and 0 <= idx < len(proposals) else None
+                if not isinstance(prop, Mapping) or prop.get("kind") != "consult_request":
+                    continue
+                mid = str(req["meeting_id"])
+                origin_info = None
+                if mid in meetings_by_id:
+                    origin_info = classify_meeting_origin(meetings_by_id[mid], live, registered)
+                    if origin_info.get("origin") != "persona_consult_request":
+                        continue
+                out: dict[str, Any] = {
+                    **base_out,
+                    "state": "genuine_model_receipt",
+                    "packet_id": pkt.get("packet_id"),
+                    "meeting_id": mid,
+                    "meeting_type": req.get("meeting_type"),
+                    "proposal_index": idx,
+                    **meta,
+                }
+                if req.get("bound_series"):
+                    out["bound_series"] = req["bound_series"]
+                if origin_info is not None:
+                    out["meeting_origin"] = origin_info
+                return out
+
+    latest = new_packets[0] if new_packets else ordered[0]
+    cycle = latest.get("persona_cycle") or {}
+    pkt_id = latest.get("packet_id")
+    if cycle.get("failure_reason"):
+        return {**base_out, "state": "unavailable_data", "packet_id": pkt_id,
+                "reason": str(cycle["failure_reason"])[:120], **meta}
+
+    mtgs = cycle.get("meetings")
+    if not isinstance(mtgs, Mapping):
+        return {**base_out, "state": "unavailable_data", "packet_id": pkt_id,
+                "reason": "meetings_record_missing", **meta}
+    if mtgs.get("status") in {"unavailable", "not_run"} or mtgs.get("error"):
+        return {**base_out, "state": "unavailable_data", "packet_id": pkt_id,
+                "reason": str(mtgs.get("reason") or mtgs.get("error") or mtgs.get("status"))[:120], **meta}
+
+    lg = cycle.get("lesson_governance")
+    waiting = (cycle.get("observe_bundle") or {}).get("lesson_endorsement_waiting")
+    if isinstance(lg, Mapping) and lg.get("status") != "completed":
+        return {**base_out, "state": "unavailable_data", "packet_id": pkt_id,
+                "reason": str(lg.get("reason") or "lesson_governance_unavailable")[:120], **meta}
+    if lg is None and isinstance(waiting, Mapping) and waiting.get("status") == "unavailable":
+        return {**base_out, "state": "unavailable_data", "packet_id": pkt_id,
+                "reason": str(waiting.get("reason") or "lesson_governance_unavailable")[:120], **meta}
+    if lg is None and any(
+        isinstance(n, Mapping) and n.get("meeting_type") == "MT-2" and n.get("reason") == "pending_lesson_count_unavailable"
+        for n in (mtgs.get("not_fired") or [])
+    ):
+        return {**base_out, "state": "unavailable_data", "packet_id": pkt_id,
+                "reason": "pending_lesson_count_unavailable", **meta}
+
+    human_ids: list[str] = []
+    pending_count = 0
+    other_pending = 0
+    if isinstance(lg, Mapping) and lg.get("status") == "completed" and isinstance(lg.get("results"), list):
+        pending_rows = [
+            r for r in lg["results"]
+            if isinstance(r, Mapping) and r.get("status") in _PENDING_LESSON_STATUS
+            and r.get("reason") != "foreign_candidate"
+        ]
+        pending_count = len(pending_rows)
+        human_ids = sorted(
+            str(r["lesson_candidate_id"]) for r in pending_rows
+            if r.get("reason") == "human_endorsement_required" and r.get("lesson_candidate_id")
+        )
+        human_count = sum(1 for r in pending_rows if r.get("reason") == "human_endorsement_required")
+        other_pending = pending_count - human_count
+    elif isinstance(waiting, Mapping) and type(waiting.get("human_endorsement_required_count")) is int:
+        human_count = waiting["human_endorsement_required_count"]
+        pending_count = waiting.get("pending_count") if type(waiting.get("pending_count")) is int else human_count
+        other_pending = max(0, pending_count - human_count)
+        human_ids = list(waiting.get("human_endorsement_candidate_ids") or waiting.get("candidate_ids") or [])[:8]
+    else:
+        human_count = 0
+
+    if human_count > 0:
+        return {
+            **base_out,
+            "state": "human_waiting",
+            "packet_id": pkt_id,
+            "pending_count": pending_count,
+            "human_endorsement_required_count": human_count,
+            "other_pending_count": other_pending,
+            "candidate_ids": human_ids[:8],
+            "next_action": "operator_trade_journal_review",
+            **meta,
+        }
+
+    proposals = (cycle.get("output") or {}).get("proposals") or []
+    scheduled = [
+        {"meeting_type": c.get("meeting_type"), "trigger": c.get("trigger"), "meeting_id": c.get("meeting_id")}
+        for c in (mtgs.get("convened") or [])
+        if isinstance(c, Mapping)
+    ]
+    return {
+        **base_out,
+        "state": "no_new_occurrence",
+        "packet_id": pkt_id,
+        "proposal_kinds": [p.get("kind") for p in proposals if isinstance(p, Mapping) and p.get("kind")],
+        "scheduled_triggers": scheduled,
+        **meta,
+    }
 
 
 def aggregate(results: list[dict[str, Any]], left_out: Optional[list] = None) -> dict[str, Any]:
@@ -416,7 +631,52 @@ def meeting_origins(fetch, meeting_ids: Iterable[str], registered: Iterable[str]
     return rows
 
 
-def run(fetch, now: Optional[datetime] = None, meeting_ids: Iterable[str] = ()) -> dict[str, Any]:
+def meeting_initiative(
+    fetch,
+    persona_ids: Iterable[str],
+    *,
+    registered: Optional[Iterable[str]] = None,
+    baseline_packet_ids: Iterable[str] = (),
+) -> list[dict[str, Any]]:
+    """Read-only: classify each persona's meeting-initiative state from existing BFF GETs only."""
+    from urllib.parse import quote
+    pids = [str(p) for p in persona_ids if p]
+    reg = list(registered) if registered is not None else pids
+    try:
+        listing = fetch("/bff/ooda/packets?page_size=200")
+        packets = listing.get("items") or listing.get("data") or []
+    except Exception as exc:
+        return [
+            classify_meeting_initiative(pid, None, read_error="read_failed:" + type(exc).__name__)
+            for pid in pids
+        ]
+    rows: list[dict[str, Any]] = []
+    for pid in pids:
+        row = classify_meeting_initiative(
+            pid, packets, registered_persona_ids=reg, baseline_packet_ids=baseline_packet_ids
+        )
+        if row.get("state") == "genuine_model_receipt" and row.get("meeting_id"):
+            try:
+                meeting = fetch("/bff/management/meetings/" + quote(str(row["meeting_id"]), safe=""))
+                meeting = meeting.get("data") if isinstance(meeting.get("data"), Mapping) else meeting
+                row = classify_meeting_initiative(
+                    pid, packets, meetings=[meeting], registered_persona_ids=reg,
+                    baseline_packet_ids=baseline_packet_ids,
+                )
+            except Exception as exc:
+                row["meeting_detail_unavailable"] = "read_failed:" + type(exc).__name__
+        rows.append(row)
+    return rows
+
+
+def run(
+    fetch,
+    now: Optional[datetime] = None,
+    meeting_ids: Iterable[str] = (),
+    *,
+    include_meeting_initiative: bool = False,
+    baseline_packet_ids: Iterable[str] = (),
+) -> dict[str, Any]:
     """``fetch(path)`` performs a GET and returns decoded JSON; the probe issues no other verb."""
     now = now or datetime.now(timezone.utc)
     listing = fetch("/bff/personas?page_size=200")
@@ -436,10 +696,18 @@ def run(fetch, now: Optional[datetime] = None, meeting_ids: Iterable[str] = ()) 
                        {"persona_id": pid, "passed": False, "first_failed_precondition": "terminal_packet_today",
                         "preconditions": [], "reason": "day_status_unavailable"})
     report = aggregate(results, left_out)
+    all_registered = [p.get("persona_id") or p.get("id") for p in items]
     ids = [m for m in meeting_ids if m]
     if ids:  # a separate, read-only section; unproven origin never changes the daily-cycle verdict
-        report["meeting_origins"] = meeting_origins(
-            fetch, ids, [p.get("persona_id") or p.get("id") for p in items])
+        report["meeting_origins"] = meeting_origins(fetch, ids, all_registered)
+    if include_meeting_initiative:
+        # Read-only initiative classification: never forces any pilot to open a meeting or alters verdict.
+        report["meeting_initiative"] = meeting_initiative(
+            fetch,
+            [p.get("persona_id") or p.get("id") for p in trading],
+            registered=all_registered,
+            baseline_packet_ids=baseline_packet_ids,
+        )
     return report
 
 
@@ -459,8 +727,12 @@ def main() -> int:
         return _fail("credential_missing:viewer_client")  # never green, never skipped
     try:
         token = _login(base, client_id, client_secret)
+        include_init = os.environ.get("ACCEPTANCE_MEETING_INITIATIVE", "").strip().lower() in {"1", "true", "yes"}
+        baseline_ids = os.environ.get("ACCEPTANCE_BASELINE_PACKET_IDS", "").replace(",", " ").split()
         report = run(lambda path: _get(base, path, token),
-                     meeting_ids=os.environ.get("ACCEPTANCE_MEETING_IDS", "").replace(",", " ").split())
+                     meeting_ids=os.environ.get("ACCEPTANCE_MEETING_IDS", "").replace(",", " ").split(),
+                     include_meeting_initiative=include_init,
+                     baseline_packet_ids=baseline_ids)
     except ProbeHttpError as exc:
         return _fail(str(exc))
     except Exception as exc:  # never echo bodies or headers
