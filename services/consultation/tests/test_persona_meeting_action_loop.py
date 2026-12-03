@@ -1857,3 +1857,492 @@ def test_formal_late_chair_evidence_reuses_consolidated_public_source_policy(
         assert (completed.get('evidence_outcome') or {}).get('reason') == 'meeting_source_content_missing'
         with pytest.raises(ValueError, match='^meeting_source_content_missing$'):
             mo.public_meeting_source(completed, late_item['item_id'], TENANT)
+
+
+@pytest.mark.parametrize('mode', ['supplied_at_open', 'stored_resume'])
+def test_formal_secondary_references_cannot_reauthorize_denied_source_opening_and_stored_resume(
+    archived_search_owner,
+    tmp_path,
+    mode,
+):
+    """Eligible items carrying secondary cited_refs/citations to a denied source never re-authorize or expose it."""
+    from types import SimpleNamespace
+    from services.consultation import meetings
+    from services.consultation.store import ConsultationStore
+    from services.consultation.workflow_state import WorkflowStateStore
+
+    cp = _load_consultation_provider()
+    denied = {
+        **copy.deepcopy(archived_search_owner.items[0]),
+        'group': 'evidence',
+        'excerpt': 'Denied archived fixture excerpt body.',
+    }
+    eligible = {**copy.deepcopy(archived_search_owner.items[-1]), 'group': 'evidence'}
+    independent_fact = {
+        'item_id': 'facts:strategy_pool:persona-alpha@8',
+        'group': 'facts',
+        'kind': 'strategy_pool',
+        'source_owner': 'persona',
+        'source_id': 'persona-alpha@8',
+        'excerpt': 'Independent pool fact survives even when cited by a denied Search item.',
+        'subject_fields': {},
+    }
+    # Eligible item carries secondary refs pointing to the separately denied Search fixture
+    # (string IDs + mapping refs) alongside a legitimate independent primary fact.
+    eligible['cited_refs'] = [denied['item_id'], denied['source_id'], independent_fact['item_id']]
+    eligible['citations'] = [
+        denied['item_id'],
+        {'artifact_id': denied['item_id']},
+        {'evidence_bundle_id': denied['evidence_bundle_id']},
+        independent_fact['item_id'],
+    ]
+    # Denied item's secondary refs naming independent primary items must not block those items.
+    denied['citations'] = [independent_fact['item_id'], eligible['item_id']]
+
+    store = ConsultationStore(str(tmp_path / 'meetings'))
+    chair_id = 'persona-alpha'
+    case_payload = {
+        'groups': {
+            'facts': {'status': 'ok', 'items': [copy.deepcopy(independent_fact)]},
+            'evidence': {'status': 'ok', 'items': [copy.deepcopy(denied), copy.deepcopy(eligible)]},
+        }
+    }
+    created, _ = meetings.convene_persona_meeting(
+        store=store,
+        workflow_state=WorkflowStateStore(tmp_path / 'wf.sqlite'),
+        tenant_id=TENANT,
+        payload={
+            'meeting_id': f'mtg-sec-alias-{mode}',
+            'meeting_type': 'MT-2',
+            'topic': 'Secondary alias cannot reauthorize denied source',
+            'subject_ref': f'persona:{chair_id}',
+            'participants': [chair_id, 'persona-risk-officer'],
+            'convened_by': {'kind': 'persona', 'id': chair_id},
+            'iso_week': '2026-W49',
+            **({'case_file': case_payload} if mode == 'supplied_at_open' else {}),
+        },
+        persona_directory={chair_id: {'status': 'active', 'strategy_family': 'momentum'}},
+    )
+    mid = created['meeting_id']
+    if mode == 'stored_resume':
+        stored = store.get_meeting(mid)
+        stored['case_file']['groups']['facts']['items'] = [copy.deepcopy(independent_fact)]
+        stored['case_file']['groups']['evidence']['status'] = 'ok'
+        stored['case_file']['groups']['evidence']['items'] = [copy.deepcopy(denied), copy.deepcopy(eligible)]
+        stored['case_file']['items'] = [
+            copy.deepcopy(independent_fact),
+            copy.deepcopy(denied),
+            copy.deepcopy(eligible),
+        ]
+        stored['case_file_items'] = [
+            copy.deepcopy(independent_fact),
+            copy.deepcopy(denied),
+            copy.deepcopy(eligible),
+        ]
+        store.put_meeting(stored)
+
+    stored_before = store.get_meeting(mid)
+    original_digest = stored_before['case_file']['digest']
+    with pytest.raises(ValueError, match='^test_source_forbidden$'):
+        mo.public_meeting_source(stored_before, denied['item_id'], TENANT, env=archived_search_owner.env)
+    assert (
+        mo.public_meeting_source(stored_before, eligible['item_id'], TENANT, env=archived_search_owner.env)[
+            'artifact_id'
+        ]
+        == eligible['item_id']
+    )
+
+    prompts_checked = 0
+
+    class _SecondaryAliasProvider:
+        def obtain(self, *, tenant_id, request, participant_scope):
+            nonlocal prompts_checked
+            pid = request['participant']['persona_id']
+            turn = cp._validate_meeting_turn(request, pid)
+            payload = cp.ConsultationContributionRequest(
+                tenant_id=tenant_id,
+                request_id=mid,
+                request=request,
+                required_output='qualified_contribution',
+            )
+            prompt = cp._meeting_persona_prompt(payload, pid, turn, [])
+            prompts_checked += 1
+
+            # Denied source and all its primary aliases must never leak into any prompt.
+            assert denied['item_id'] not in prompt
+            assert denied['source_id'] not in prompt
+            assert denied['evidence_bundle_id'] not in prompt
+            assert denied['excerpt'] not in prompt
+            # Legitimate independent primary items remain visible and their non-blocked refs survive.
+            assert eligible['item_id'] in prompt
+            assert eligible['excerpt'] in prompt
+            assert independent_fact['item_id'] in prompt
+            ev_items = request['case_file']['groups']['evidence']['items']
+            assert [i['item_id'] for i in ev_items] == [eligible['item_id']]
+            assert ev_items[0]['cited_refs'] == [independent_fact['item_id']]
+            assert ev_items[0]['citations'] == [independent_fact['item_id']]
+
+            if participant_scope.endswith(':synthesis'):
+                return SimpleNamespace(
+                    tenant_id=tenant_id,
+                    request_id=mid,
+                    participant_type='persona',
+                    participant_ref=pid,
+                    summary='Synthesis after secondary alias stripping',
+                    recommendation='approve',
+                    confidence=0.8,
+                    event_content={
+                        'claims': [{'claim': 'Valid only', 'evidence_refs': [eligible['item_id']]}],
+                        'summary_evidence_refs': [eligible['item_id']],
+                        'synthesis': {
+                            'summary': 'Synthesis after secondary alias stripping',
+                            'outcome': 'proposals_issued',
+                            'proposals': [
+                                {
+                                    'proposal_id': 'prop-denied-item-id',
+                                    'kind': 'research_demand',
+                                    'sponsor_persona_id': chair_id,
+                                    'citations': [denied['item_id']],
+                                    'payload': {'summary': 'Must be rejected'},
+                                },
+                                {
+                                    'proposal_id': 'prop-denied-source-id',
+                                    'kind': 'research_demand',
+                                    'sponsor_persona_id': chair_id,
+                                    'citations': [denied['source_id']],
+                                    'payload': {'summary': 'Must be rejected'},
+                                },
+                                {
+                                    'proposal_id': 'prop-valid-primary',
+                                    'kind': 'research_demand',
+                                    'sponsor_persona_id': chair_id,
+                                    'citations': [eligible['item_id'], independent_fact['item_id']],
+                                    'payload': {'summary': 'Legitimate primary citations'},
+                                },
+                            ],
+                        },
+                    },
+                    evidence=[],
+                )
+
+            rnd = turn['round']
+            if pid == chair_id:
+                bad_ref = denied['item_id'] if rnd == 1 else denied['source_id']
+                return SimpleNamespace(
+                    summary='Attempting denied secondary citation',
+                    recommendation='approve',
+                    confidence=0.7,
+                    event_content={
+                        'stance': 'approve',
+                        'confidence': 0.7,
+                        'citations': [bad_ref],
+                        'claims': [{'claim': 'Denied claim', 'evidence_refs': [bad_ref]}],
+                    },
+                    evidence=[],
+                )
+            return SimpleNamespace(
+                summary='Valid primary citations',
+                recommendation='approve',
+                confidence=0.8,
+                event_content={
+                    'stance': 'approve',
+                    'confidence': 0.8,
+                    'citations': [eligible['item_id'], independent_fact['item_id']],
+                    'claims': [{'claim': 'Valid claim', 'evidence_refs': [eligible['item_id']]}],
+                },
+                evidence=[],
+            )
+
+    completed = meetings.execute_persona_meeting(
+        store=store,
+        meeting_id=mid,
+        tenant_id=TENANT,
+        provider=_SecondaryAliasProvider(),
+    )
+    assert completed['status'] == 'closed'
+    assert completed['synthesis']['outcome'] == 'proposals_issued'
+    assert prompts_checked == 5
+    assert completed['case_file']['digest'] == original_digest
+    # Every attempt to cite the denied source across Rounds 1-2 is rejected.
+    assert len(completed['rejected_positions']) == 2
+    assert all(
+        denied['item_id'] not in (pos.get('citations') or [])
+        and denied['source_id'] not in (pos.get('citations') or [])
+        for rec in completed['rounds']
+        for pos in rec['positions']
+    )
+    assert all(len(rec['positions']) == 1 for rec in completed['rounds'])
+    assert [p['proposal_id'] for p in completed['synthesis']['proposals']] == ['prop-valid-primary']
+    assert [p['proposal_id'] for p in completed['synthesis']['rejected_proposals']] == [
+        'prop-denied-item-id',
+        'prop-denied-source-id',
+    ]
+    # Stored historical record remains unmutated.
+    stored_ev_items = completed['case_file']['groups']['evidence']['items']
+    stored_elig = next(i for i in stored_ev_items if i['item_id'] == eligible['item_id'])
+    assert denied['item_id'] in stored_elig['cited_refs']
+
+
+@pytest.mark.parametrize(
+    'late_case',
+    [
+        'late_eligible_refs_opening_denied',
+        'late_eligible_refs_late_denied',
+        'opening_eligible_refs_late_denied_only',
+    ],
+)
+def test_formal_secondary_references_cannot_reauthorize_denied_source_late_chair(
+    archived_search_owner,
+    tmp_path,
+    late_case,
+):
+    """Late chair evidence cannot re-authorize denied opening/late sources via secondary refs or leak them to prompts."""
+    from types import SimpleNamespace
+    from services.consultation import meetings
+    from services.consultation.store import ConsultationStore
+    from services.consultation.workflow_state import WorkflowStateStore
+    from services.knowledge.evidence import EvidenceBundleBuilder, EvidenceItem
+    from services.source_ingestion.connectors import SourceRecord
+
+    cp = _load_consultation_provider()
+    builder = EvidenceBundleBuilder(archived_search_owner.repo)
+    late_text = 'Legitimate late research note update for secondary-alias regression.'
+    late_src = SourceRecord(
+        source_id='source-ko-ordinary-late-alias',
+        connector_id='research-desk',
+        source_type='news',
+        title='Late ordinary earnings update (alias test)',
+        content_ref='note:ordinary-late-alias',
+        status='normalized',
+        metadata={'tenant_id': TENANT, 'license_scope': 'internal', 'access_scope': ['research']},
+    )
+    late_evi = EvidenceItem(
+        evidence_item_id='evi-ko-ordinary-late-alias',
+        source_id=late_src.source_id,
+        item_type='text_chunk',
+        content_ref='note:ordinary-late-alias',
+        citation_label='ko-ordinary-late-alias',
+        body=late_text,
+        access_scope=['research'],
+        metadata={'tenant_id': TENANT},
+    )
+    late_bundle = builder.build_bundle(
+        source_records=[late_src],
+        evidence_items=[late_evi],
+        summary=late_text,
+        created_by='research-desk',
+        evidence_bundle_id='bundle-ordinary-late-alias',
+    )
+    builder.build_knowledge_object(
+        knowledge_object_id='ko-ordinary-late-alias',
+        source_record=late_src,
+        evidence_item=late_evi,
+        evidence_bundle=late_bundle,
+        title=late_src.title,
+        text=late_text,
+        metadata={'connector_id': 'research-desk', 'content_ref': 'note:ordinary-late-alias'},
+    )
+
+    denied = {
+        **copy.deepcopy(archived_search_owner.items[0]),
+        'group': 'evidence',
+        'excerpt': 'Denied archived late fixture excerpt body.',
+    }
+    opening_eligible = {**copy.deepcopy(archived_search_owner.items[-1]), 'group': 'evidence'}
+    independent_fact = {
+        'item_id': 'facts:strategy_pool:persona-alpha@8',
+        'group': 'facts',
+        'kind': 'strategy_pool',
+        'source_owner': 'persona',
+        'source_id': 'persona-alpha@8',
+        'excerpt': 'Independent opening fact preserved across late chair screening.',
+        'subject_fields': {},
+    }
+    late_eligible = {
+        'item_id': 'evidence:search_excerpt:ko-ordinary-late-alias',
+        'group': 'evidence',
+        'kind': 'search_excerpt',
+        'source_owner': 'search',
+        'source_id': 'ko-ordinary-late-alias',
+        'evidence_bundle_id': 'bundle-ordinary-late-alias',
+        'excerpt': late_text,
+        'cited_refs': [denied['item_id'], denied['source_id'], independent_fact['item_id']],
+        'citations': [denied['item_id'], {'evidence_bundle_id': denied['evidence_bundle_id']}],
+        'subject_fields': {},
+    }
+
+    if late_case == 'late_eligible_refs_opening_denied':
+        opening_eligible['cited_refs'] = [denied['item_id'], independent_fact['item_id']]
+        opening_ev = [copy.deepcopy(denied), copy.deepcopy(opening_eligible)]
+        initial_new_evidence = [copy.deepcopy(late_eligible)]
+    elif late_case == 'late_eligible_refs_late_denied':
+        denied['citations'] = [independent_fact['item_id'], late_eligible['item_id']]
+        opening_ev = [copy.deepcopy(opening_eligible)]
+        initial_new_evidence = [copy.deepcopy(denied), copy.deepcopy(late_eligible)]
+    else:
+        opening_eligible['cited_refs'] = [denied['item_id'], independent_fact['item_id']]
+        opening_ev = [copy.deepcopy(opening_eligible)]
+        initial_new_evidence = []
+
+    store = ConsultationStore(str(tmp_path / 'meetings'))
+    chair_id = 'persona-alpha'
+    created, _ = meetings.convene_persona_meeting(
+        store=store,
+        workflow_state=WorkflowStateStore(tmp_path / 'wf.sqlite'),
+        tenant_id=TENANT,
+        payload={
+            'meeting_id': f'mtg-late-sec-alias-{late_case}',
+            'meeting_type': 'MT-2',
+            'topic': 'Late chair secondary alias screening check',
+            'subject_ref': f'persona:{chair_id}',
+            'participants': [chair_id, 'persona-risk-officer'],
+            'convened_by': {'kind': 'persona', 'id': chair_id},
+            'iso_week': '2026-W49',
+            'case_file': {
+                'groups': {
+                    'facts': {'status': 'ok', 'items': [copy.deepcopy(independent_fact)]},
+                    'evidence': {'status': 'ok', 'items': opening_ev},
+                }
+            },
+            **({'new_evidence': initial_new_evidence} if initial_new_evidence else {}),
+        },
+        persona_directory={chair_id: {'status': 'active', 'strategy_family': 'momentum'}},
+    )
+    mid = created['meeting_id']
+    posted_late_only = False
+    r3_and_synth_prompts = 0
+
+    class _LateAliasProvider:
+        def obtain(self, *, tenant_id, request, participant_scope):
+            nonlocal posted_late_only, r3_and_synth_prompts
+            pid = request['participant']['persona_id']
+            turn = cp._validate_meeting_turn(request, pid)
+            payload = cp.ConsultationContributionRequest(
+                tenant_id=tenant_id,
+                request_id=mid,
+                request=request,
+                required_output='qualified_contribution',
+            )
+            prompt = cp._meeting_persona_prompt(payload, pid, turn, [])
+            rnd = turn.get('round')
+
+            if late_case == 'opening_eligible_refs_late_denied_only' and rnd == 2 and not posted_late_only:
+                posted_late_only = True
+                meetings.record_chair_new_evidence(
+                    store=store,
+                    tenant_id=TENANT,
+                    meeting_id=mid,
+                    chair_persona_id=chair_id,
+                    evidence_items=[denied],
+                )
+
+            if rnd in (1, 2):
+                if late_case == 'late_eligible_refs_opening_denied':
+                    assert denied['item_id'] not in prompt
+                    assert denied['source_id'] not in prompt
+                    assert denied['evidence_bundle_id'] not in prompt
+                return SimpleNamespace(
+                    summary='Opening valid citation',
+                    recommendation='approve',
+                    confidence=0.8,
+                    event_content={
+                        'stance': 'approve',
+                        'confidence': 0.8,
+                        'citations': [opening_eligible['item_id'], independent_fact['item_id']],
+                        'claims': [{'claim': 'Opening', 'evidence_refs': [opening_eligible['item_id']]}],
+                    },
+                    evidence=[],
+                )
+
+            r3_and_synth_prompts += 1
+            # In Round 3 and Chair Synthesis, denied IDs must never appear anywhere in prompt,
+            # neither in case_file nor in meeting.new_evidence.
+            assert denied['item_id'] not in prompt
+            assert denied['source_id'] not in prompt
+            assert denied['evidence_bundle_id'] not in prompt
+            assert denied['excerpt'] not in prompt
+            assert independent_fact['item_id'] in prompt
+
+            if rnd == 3:
+                assert late_case != 'opening_eligible_refs_late_denied_only'
+                assert late_eligible['item_id'] in prompt
+                r3_ne = turn.get('new_evidence') or []
+                assert [i['item_id'] for i in r3_ne] == [late_eligible['item_id']]
+                assert r3_ne[0]['cited_refs'] == [independent_fact['item_id']]
+                assert r3_ne[0]['citations'] == []
+                chosen = [denied['item_id']] if pid == chair_id else [late_eligible['item_id'], independent_fact['item_id']]
+                return SimpleNamespace(
+                    summary='Round 3 late alias test',
+                    recommendation='approve',
+                    confidence=0.8,
+                    event_content={
+                        'stance': 'approve',
+                        'confidence': 0.8,
+                        'citations': chosen,
+                        'claims': [{'claim': 'Round 3', 'evidence_refs': chosen}],
+                    },
+                    evidence=[],
+                )
+
+            # Chair synthesis
+            valid_cite = (
+                opening_eligible['item_id']
+                if late_case == 'opening_eligible_refs_late_denied_only'
+                else late_eligible['source_id']
+            )
+            return SimpleNamespace(
+                tenant_id=tenant_id,
+                request_id=mid,
+                participant_type='persona',
+                participant_ref=pid,
+                summary='Late chair secondary alias synthesis',
+                recommendation='approve',
+                confidence=0.8,
+                event_content={
+                    'claims': [{'claim': 'Synth', 'evidence_refs': [valid_cite]}],
+                    'summary_evidence_refs': [valid_cite],
+                    'synthesis': {
+                        'summary': 'Late chair secondary alias synthesis',
+                        'outcome': 'proposals_issued',
+                        'proposals': [
+                            {
+                                'proposal_id': 'prop-denied',
+                                'kind': 'research_demand',
+                                'sponsor_persona_id': chair_id,
+                                'citations': [denied['item_id']],
+                                'payload': {'summary': 'Denied late ref'},
+                            },
+                            {
+                                'proposal_id': 'prop-valid',
+                                'kind': 'research_demand',
+                                'sponsor_persona_id': chair_id,
+                                'citations': [valid_cite, independent_fact['item_id']],
+                                'payload': {'summary': 'Valid primary ref'},
+                            },
+                        ],
+                    },
+                },
+                evidence=[],
+            )
+
+    completed = meetings.execute_persona_meeting(
+        store=store,
+        meeting_id=mid,
+        tenant_id=TENANT,
+        provider=_LateAliasProvider(),
+    )
+    assert completed['status'] == 'closed'
+    assert completed['synthesis']['outcome'] == 'proposals_issued'
+    assert [p['proposal_id'] for p in completed['synthesis']['proposals']] == ['prop-valid']
+    assert [p['proposal_id'] for p in completed['synthesis']['rejected_proposals']] == ['prop-denied']
+    if late_case == 'opening_eligible_refs_late_denied_only':
+        assert [r['round'] for r in completed['rounds']] == [1, 2]
+        assert r3_and_synth_prompts == 1
+        assert (completed.get('evidence_outcome') or {}).get('status') == 'not_used'
+        assert (completed.get('evidence_outcome') or {}).get('reason') == 'test_source_forbidden'
+    else:
+        assert [r['round'] for r in completed['rounds']] == [1, 2, 3]
+        assert r3_and_synth_prompts == 3
+        assert [p['persona_id'] for p in completed['rounds'][2]['positions']] == ['persona-risk-officer']
+        assert len(completed['rejected_positions']) == 1
+        assert completed['rejected_positions'][0]['round'] == 3
