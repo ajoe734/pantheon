@@ -1,0 +1,182 @@
+{
+  "task_id": "DEV-ROOT-RETIRE-ORIGINAL-PAIRED-QA-20261202",
+  "title": "Retire the per-Root original paired four-role read-only QA that can never pass",
+  "owner": "Antigravity",
+  "reviewer": "Claude2",
+  "coordinator": "f4c32790",
+  "register_reference": {
+    "file": "docs/operations/problem-register.md",
+    "row": "WP1.2 Original paired four-role Dev read-only QA (line 231; brief ref row 226)",
+    "register_modified_by_this_task": false
+  },
+  "operator_decision": {
+    "date": "2026-12-02",
+    "summary": "Retire the per-Root original paired four-role read-only QA step and hosted capture writer while keeping the Trading Pulse read-only QA checkout, preparation, and execution intact.",
+    "prior_hosted_cleanup": "57 run directories (248 MB) under ~/pantheon-acceptance-captures/DEV-ORIGINAL-PAIRED-READONLY-QA deleted on hosted by d10d818c at ~20:1xZ and verified gone by f4c32790. Baseline directory STRAT-DATASRC-HOSTED-ACCEPT-20261110 (57 MB) remains on hosted until operator decides."
+  },
+  "delivery_state": "source_verified_review_and_ci_pending",
+  "delivery_state_note": "Functional source evidence only; not yet merged, deployed, or accepted. Once merged to dev, report as merged until the first Root after merge satisfies hosted acceptance.",
+  "origin_dev_base_sha": "61046bd01bead95fa84aff1bfc37f2f676f61e84",
+  "scoped_changes": {
+    ".github/workflows/nonprod-deploy.yml": {
+      "removed": "Step id original_paired_readonly_qa (Original paired four-role read-only QA (supplementary, non-gating)), its SSH credential preparation, run_dev_paired_readonly_qa.py invocation, original-paired-readonly-qa.json output, and retired DEV_ORIGINAL_QA_* env bindings.",
+      "kept_unchanged": [
+        "Step id original_qa_frontend (checkout ajoe734/execute-plans at needs.deploy-dev.outputs.frontend_sha into .original-qa-frontend)",
+        "Step id original_qa_prepare (credential-free npm ci --ignore-scripts + playwright chromium install in .original-qa-frontend)",
+        "All Root release admit, frontend_release, final_artifact_verify, compensation, upload, verdict, and Enforce accepted or proven compensated outcome steps and conditions"
+      ],
+      "updated": "Step id trading_pulse_readonly_qa condition changed from `${{ always() && steps.original_qa_prepare.outcome == 'success' && steps.original_paired_readonly_qa.outcome != 'skipped' }}` to `${{ always() && steps.frontend_release.outcome == 'success' && steps.final_artifact_verify.outcome == 'success' && !inputs.run_exact_artifact_roundtrip && steps.original_qa_prepare.outcome == 'success' }}`, preserving exact boolean equivalence across all 16 truth-table combinations for a release reaching it without referencing the removed step."
+    },
+    "scripts/run_dev_paired_readonly_qa.py": {
+      "action": "deleted",
+      "reason": "Retired paired four-role read-only QA caller and its hosted retainer (RETAIN_ROOT = $HOME/pantheon-acceptance-captures/DEV-ORIGINAL-PAIRED-READONLY-QA)."
+    },
+    "scripts/test_run_dev_paired_readonly_qa.py": {
+      "action": "deleted",
+      "justification": "Dedicated unit test file exclusively testing the deleted scripts/run_dev_paired_readonly_qa.py caller and retainer. Tests for the shared helpers retained by Trading Pulse (default_cli_runner and _check_origin) were migrated into scripts/test_run_dev_trading_pulse_readonly_qa.py."
+    },
+    "scripts/run_dev_trading_pulse_readonly_qa.py": {
+      "action": "modified",
+      "detail": "Inlined the 11 shared helpers previously imported from run_dev_paired_readonly_qa as base (Unproven, CLI_RELATIVE, Http, CliRunner, default_http, default_cli_runner, SHA40, _check_origin, READY_SCRIPT, READY_TIMEOUT_SECONDS, CLI_TIMEOUT_SECONDS, plus HOST_SUFFIX) verbatim so the Trading Pulse caller has zero dependency on the retired script and retains identical behavior."
+    },
+    "scripts/test_run_dev_trading_pulse_readonly_qa.py": {
+      "action": "modified",
+      "detail": "All 85 pre-existing Trading Pulse tests remain completely unchanged (lines 1-590). Added 8 tests (lines 591-715): test_default_runner_missing_node_returns_127, 5 parametrized test_check_origin_rejects_non_canonical_origin cases, test_workflow_retires_original_paired_qa_and_keeps_trading_pulse_contract (asserting step removal, shared checkout/prepare retention, exact 16-row truth-table equivalence for trading_pulse_readonly_qa.if, DEV_ORIGINAL_QA_TENANT_ID retention, and untouched outcome gate), and test_no_repo_writer_targets_retired_paired_qa_capture_dir."
+    },
+    "scripts/test_deploy_nonprod_bff_strict_auth_default_contract.py": {
+      "action": "modified",
+      "contract_revision": "Declared in task artifacts by Human/Ops at 2026-12-02T23:10:41Z.",
+      "justification": "Updated only the three hardcoded literal workflow.count(secret_ref) assertions and inline comments in test_auth_gate_checks_all_dedicated_identities_and_distinct_subjects (lines 486, 492, 499-502) that explicitly added +1 for the retired supplementary original_paired_readonly_qa step: OPERATOR_A 7->6, VIEWER 8->7 (retaining +1 for dev acceptance stage probe step), OPERATOR_B 6->5 (matching APPROVER and RISK_OWNER at 5). All strict bootstrap, deploy auth floor, viewer-only artifact readback, and release gate checks are untouched."
+    },
+    "docs/deployment/evidence/DEV-ROOT-RETIRE-ORIGINAL-PAIRED-QA-20261202/evidence.json": {
+      "action": "added",
+      "detail": "Task-scoped functional evidence manifest."
+    }
+  },
+  "repository_variables": {
+    "modified_by_this_task": false,
+    "no_longer_read_by_nonprod_deploy_yml": [
+      "DEV_ORIGINAL_QA_BASELINE_PATH",
+      "DEV_ORIGINAL_QA_BASELINE_SHA256",
+      "DEV_ORIGINAL_QA_EXPECTED_ROLES_JSON",
+      "DEV_ORIGINAL_QA_PERSONA_ID"
+    ],
+    "still_read_by_nonprod_deploy_yml": [
+      {
+        "variable": "DEV_ORIGINAL_QA_TENANT_ID",
+        "step_id": "trading_pulse_readonly_qa",
+        "env_key": "QA_TENANT_ID"
+      }
+    ]
+  },
+  "runtime_budget": {
+    "adds_writer": false,
+    "adds_recurring_job": false,
+    "adds_emitter": false,
+    "removes_writer": {
+      "target_path_on_dev_vm": "$HOME/pantheon-acceptance-captures/DEV-ORIGINAL-PAIRED-READONLY-QA",
+      "previous_writer": "scripts/run_dev_paired_readonly_qa.py::default_retainer invoked by .github/workflows/nonprod-deploy.yml step original_paired_readonly_qa",
+      "cadence_removed": "Once per Dev Root release",
+      "disk_growth_removed": "About 5 MB per Root on the dev VM (previously unbounded with no cap or cleanup; 57 runs / 248 MB previously accumulated and cleared by d10d818c)",
+      "admit_wall_time_removed": "About 4 minutes per Root admit (e.g., Root 47: 19:39:58Z to 19:43:46Z)",
+      "new_growth_per_day": "0 B (no writer added)"
+    },
+    "storage_manifest_check": {
+      "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py --output /tmp/storage-manifest-report-retire-qa.json",
+      "exit_status": 0,
+      "passed": true,
+      "entries": 386,
+      "failures": []
+    }
+  },
+  "acceptance_checklist": {
+    "1_step_removed_shared_prep_kept": "met_in_source (verified by nonprod-deploy.yml diff and test_workflow_retires_original_paired_qa_and_keeps_trading_pulse_contract)",
+    "2_trading_pulse_condition_equivalent_and_tested": "met_in_source (16-state truth table verified in test_workflow_retires_original_paired_qa_and_keeps_trading_pulse_contract)",
+    "3_no_repo_writer_and_trading_pulse_helpers_intact": "met_in_source (run_dev_paired_readonly_qa.py removed, all 11 helpers inlined verbatim, 85 unchanged + 8 new tests pass, test_no_repo_writer_targets_retired_paired_qa_capture_dir passes)",
+    "4_repo_variables_untouched_and_documented": "met_in_source (no repo variable changed; 4 retired variables and 1 retained variable DEV_ORIGINAL_QA_TENANT_ID documented above)",
+    "5_release_behaviour_unchanged": "met_in_source (admit/outcome/verdict steps untouched; restore, pair-controller, strict-auth, and workflow tests pass)",
+    "6_runtime_budget_stated": "met_in_source (removes ~5 MB/Root VM writer and ~4 min admit; adds no writer)",
+    "7_hosted_acceptance_criterion": "pending_operator_hosted_acceptance_after_merge (accepted when the first Root after merge has no original-paired-readonly-qa.json in its release artifact, still has trading-pulse-readonly-qa.json, and ~/pantheon-acceptance-captures/DEV-ORIGINAL-PAIRED-READONLY-QA is not recreated; until then report as merged)",
+    "8_no_test_weakened_changes_justified": "met_in_source (only deleted retired script's own test file after migrating shared-helper tests and updated the 3 retired-step secret counts in test_deploy_nonprod_bff_strict_auth_default_contract.py)"
+  },
+  "constraints_verified": [
+    "No VM or SSH access performed; no operator keys read",
+    "No repository variables modified",
+    "No hosted files modified",
+    "docs/operations/problem-register.md not modified",
+    "scripts/test_nonprod_restore_accepted_baseline.py untouched and still forbids run_dev_paired_readonly_qa.py in the restore job"
+  ],
+  "validation": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_nonprod_bff_strict_auth_default_contract.py scripts/test_run_dev_trading_pulse_readonly_qa.py scripts/test_nonprod_restore_accepted_baseline.py scripts/test_cross_repo_release_controller.py",
+      "exit_status": 0,
+      "result": "254 passed in 25.75s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q tests/test_release_gate_contract.py tests/test_openclaw_credential_probe.py scripts/test_deploy_nonprod_bff_strict_auth_default_contract.py scripts/git/test_check_commit_trailers_independent_review.py",
+      "exit_status": 0,
+      "result": "80 passed in 15.47s (exact Stage 0 baseline auth and release gate command)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_auto_deploy_dev_pair.py",
+      "exit_status": 0,
+      "result": "249 passed in 65.59s (includes build-input reader inventory guard)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m unittest scripts.test_check_storage_manifest && .venv-pantheon/bin/python3 scripts/check_storage_manifest.py --output /tmp/storage-manifest-report-retire-qa.json",
+      "exit_status": 0,
+      "result": "Ran 11 tests in 3.746s OK; passed=true, entries=386, failures=[]"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py",
+      "exit_status": 0,
+      "result": "56 passed, 1 warning in 7.68s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_direct_ssh_workflow_contract.py scripts/test_dev_deploy_worktree_isolation_contract.py scripts/test_dev_environment_lease_deploy_contract.py (286 + 1 deselected run individually)",
+      "exit_status": 0,
+      "result": "287 passed (286 passed in 63.52s + 1 passed in 0.50s)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_release_artifact_retention.py scripts/test_nonprod_dev_artifact_workflow.py",
+      "exit_status": 0,
+      "result": "270 passed in 25.02s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 scripts/ci_stage0.py validate",
+      "exit_status": 0,
+      "result": "schema_version=1, global_path_rules=12, target_count=22"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m py_compile scripts/run_dev_trading_pulse_readonly_qa.py scripts/test_run_dev_trading_pulse_readonly_qa.py scripts/test_deploy_nonprod_bff_strict_auth_default_contract.py && yaml.safe_load('.github/workflows/nonprod-deploy.yml') && git diff --check origin/dev",
+      "exit_status": 0,
+      "result": "py_compile ok; yaml ok (jobs: 6); git diff --check clean"
+    }
+  ],
+  "residual_findings": [
+    {
+      "scope": "outside_task_scope",
+      "files": [
+        "scripts/test_deploy_nonprod_bootstrap_contract.py",
+        "scripts/test_deploy_nonprod_env_parity.py"
+      ],
+      "detail": "While sweeping all scripts/test_*.py referencing nonprod-deploy.yml against untouched scripts/deploy_nonprod_vm.sh, 5 pre-existing deploy_nonprod_vm.sh contract tests failed on origin/dev (unrelated to this task's diff; all nonprod-deploy.yml assertions in both files passed): (1) scripts/test_deploy_nonprod_bootstrap_contract.py::test_bounded_source_rpc_budget_is_exported_and_capped[1800-120] and [3600-120] expected budget=120 while deploy_nonprod_vm.sh currently caps at budget=300; (2) scripts/test_deploy_nonprod_env_parity.py::test_deploy_script_syntax_and_shared_function_contract rejected 'while IFS= read -r bridge_line; do'; (3) scripts/test_deploy_nonprod_env_parity.py::test_openclaw_anthropic_env_parity_across_root_and_bff_compose_paths and test_openclaw_anthropic_env_optional_omission_and_transport_contracts hit 'DEV_AGORA_PAPER_EXECUTION_SERVICE_TOKEN: unbound variable'."
+    },
+    {
+      "scope": "outside_task_scope",
+      "files": [
+        "scripts/test_isolated_l12_provider_workflow.py",
+        "scripts/test_ppl_alloc_009_deploy_proof_gate.py",
+        "scripts/test_source_ingest_deploy_diagnostics_contract.py"
+      ],
+      "detail": "During the broad non-CI nonprod-deploy.yml test sweep (450 passed, 9 failed), 9 pre-existing tests in untouched files failed on origin/dev (unrelated to this task's diff): 3 in test_isolated_l12_provider_workflow.py (COMPENSATION_DRILL: unbound variable in Validate protected exact dev source), 2 in test_ppl_alloc_009_deploy_proof_gate.py (deploy script assertions), and 4 in test_source_ingest_deploy_diagnostics_contract.py (search worker and TAIFEX preflight tests)."
+    },
+    {
+      "scope": "outside_task_scope_informational",
+      "files": [
+        "docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json"
+      ],
+      "detail": "Lines 295-296 retain two inert audited_non_reader entries for the deleted scripts/run_dev_paired_readonly_qa.py. Build-input reader inventory guard (test_auto_deploy_dev_pair.py, 249/249 passed) intentionally treats stale non_reader_sites rows for deleted files as harmless; noted for the build-input inventory owner to prune on next refresh."
+    }
+  ]
+}

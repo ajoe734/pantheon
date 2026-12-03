@@ -16,6 +16,90 @@ class _Empty:
         return []
 
 
+class CompletePaperAccountHistoryTest(unittest.TestCase):
+    def setUp(self):
+        from services.execution.lean_runtime.test_paper_runtime import PaperAccountCarryTest
+        self.fixture = PaperAccountCarryTest
+        self.bindings = self.fixture.bindings()
+
+    def reader(self, rows=None, result=None, error=None):
+        def snapshot(ids, tenant):
+            self.assertEqual(ids, ['old', 'new'])
+            self.assertEqual(tenant, 'tenant-a')
+            if error:
+                raise error
+            return result if result is not None else {'complete': True, 'events': rows}
+        def binding_events(*args, **kwargs):
+            raise AssertionError('legacy partial reader must never be used')
+        binding_events.paper_account_snapshot = snapshot
+        return CanonicalFillHistoryReader(_Empty(), binding_events)
+
+    def fills(self):
+        old = self.fixture.fill('old:1', 'old', 1, 6, 100, 1)
+        new = self.fixture.fill('new:1', 'new', 1, -6, 110, 2)
+        old['metadata']['ledger_initial_cash'] = 100000
+        return [new, old]
+
+    def test_distinct_binding_counters_stably_ordered_and_replayed(self):
+        history = self.reader(self.fills()).complete_paper_account_history(self.bindings[-1], self.bindings)
+        self.assertTrue(history['complete'], history)
+        self.assertEqual([e['event_id'] for e in history['events']], ['old:1', 'new:1'])
+        self.assertEqual(history['binding_lineage'], ['old', 'new'])
+        self.assertEqual(history['initial_cash'], 100000)
+
+    def test_failure_partial_exhaustion_duplicates_gaps_and_foreign_identity_refuse(self):
+        import copy
+        fills = self.fills()
+        cases = [self.reader(error=RuntimeError('database unavailable')),
+                 self.reader(result={'complete': False, 'reason': 'paper_account_history_page_limit', 'events': fills}),
+                 self.reader(fills + [fills[0]]),
+                 CanonicalFillHistoryReader(_Empty(), None)]
+        for key, value in [('runtime_id', 'foreign'), ('tenant_id', 'foreign'),
+                           ('capital_pool_id', 'foreign'), ('deployment_stage', 'live')]:
+            bad = copy.deepcopy(fills)
+            bad[0][key] = value
+            cases.append(self.reader(bad))
+        for metadata in ({'ledger_fill_count': 2}, {'kind': 'stock_future'}, {'ledger_committed': False},
+                         {'kind': 'cash_share', 'instrument_id': 'ssf:2330:202612'},
+                         {'ledger_initial_cash': True}):
+            bad = copy.deepcopy(fills)
+            bad[0]['metadata'].update(metadata)
+            cases.append(self.reader(bad))
+        for reader in cases:
+            with self.subTest(reader=reader):
+                result = reader.complete_paper_account_history(self.bindings[-1], self.bindings)
+                self.assertFalse(result['complete'], result)
+                self.assertTrue(result['reason'].startswith('paper_account_'))
+                self.assertNotIn('events', result)
+
+    def test_terminal_gap_and_unavailable_settlement_refuse(self):
+        fills = self.fills()
+        checkpoint = dict(fills[0], event_type='pnl_snapshot', event_id='checkpoint',
+                          metrics={'initial_cash': 100000, 'fill_count': 2})
+        settled = dict(fills[0], event_type='paper_futures_settled', event_id='settled')
+        for rows, reason in ((fills + [checkpoint], 'paper_account_committed_fill_history_gap'),
+                             (fills + [settled], 'paper_account_futures_recovery_requires_settlement_history')):
+            result = self.reader(rows).complete_paper_account_history(self.bindings[-1], self.bindings)
+            self.assertEqual(result, {'complete': False, 'reason': reason})
+
+    def test_unverified_forward_lineage_refuses_before_durable_read(self):
+        from unittest.mock import Mock
+        source = Mock()
+        source.paper_account_snapshot = Mock(side_effect=AssertionError('unverified source read'))
+        bad = [self.bindings[0], dict(self.bindings[1], metadata={})]
+        result = CanonicalFillHistoryReader(_Empty(), source).complete_paper_account_history(bad[-1], bad)
+        self.assertFalse(result['complete'])
+        source.paper_account_snapshot.assert_not_called()
+
+    def test_account_wide_page_limit_and_retention_exception_are_explicit(self):
+        result = self.reader([self.fills()[0]] * 5000).complete_paper_account_history(self.bindings[-1], self.bindings)
+        self.assertEqual(result, {'complete': False, 'reason': 'paper_account_history_page_limit'})
+        for binding in self.bindings:
+            binding['tenant_id'] = 'tenant-capacity'
+        result = self.reader(error=AssertionError('must not read')).complete_paper_account_history(self.bindings[-1], self.bindings)
+        self.assertEqual(result, {'complete': False, 'reason': 'paper_account_history_retention_not_guaranteed'})
+
+
 class CanonicalCostRecoveryTest(unittest.TestCase):
     def _setup(self, tmp):
         path, fill, _ = _T()._legacy_file(tmp, retained=False)

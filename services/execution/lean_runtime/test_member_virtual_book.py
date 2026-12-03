@@ -658,7 +658,8 @@ def test_admission_fill_requests_only_member_symbols_and_needed_sessions(tmp_pat
 
 def test_reconciler_retired_sweep_before_first_new_mark_keeps_legacy_book_files_for_three_hosted_personas(tmp_path):
     """Hosted race (2026-11-27 10:00Z republish vs ~23:35Z mark): retiring the three hosted bindings
-    removes their state and outbox files but keeps rb-{2b0df305,a2cb762c,eb74118d}*.member-books.json so
+    removes drained outboxes but preserves unadopted ledgers and
+    rb-{2b0df305,a2cb762c,eb74118d}*.member-books.json so
     the 3 recorded marks (2026-11-20..2026-11-24) are carried in at the new runtime's first mark."""
     from services.execution.lean_runtime.member_virtual_book import governed_admission_replay_source
     from services.paper_fleet_reconciler.paper_fleet_reconciler import (
@@ -677,6 +678,7 @@ def test_reconciler_retired_sweep_before_first_new_mark_keeps_legacy_book_files_
     all_days = _weekdays("2026-10-15", "2026-11-27")
     entries = {}
     legacy_book_files = []
+    legacy_state_bytes = {}
     excluded_bindings = []
 
     for persona_id, old_bid, _new_bid, sym in hosted_personas:
@@ -691,6 +693,7 @@ def test_reconciler_retired_sweep_before_first_new_mark_keeps_legacy_book_files_
         outbox_file = state_file.with_name(f"{state_file.name}.lifecycle-outbox.json")
         book_file = outbox_file.with_name(f"{outbox_file.name}.member-books.json")
         state_file.write_text(_json.dumps({"pending_fill_publications": []}))
+        legacy_state_bytes[old_bid] = state_file.read_bytes()
         outbox_file.write_text(_json.dumps({"pending": []}))
 
         legacy_books = MemberVirtualBooks(book_file)
@@ -719,7 +722,10 @@ def test_reconciler_retired_sweep_before_first_new_mark_keeps_legacy_book_files_
         st = tmp_path / _binding_state_filename(old_bid)
         ob = st.with_name(f"{st.name}.lifecycle-outbox.json")
         bk = ob.with_name(f"{ob.name}.member-books.json")
-        assert not st.exists() and not ob.exists()
+        # No account ledger has adopted this predecessor yet; retirement alone
+        # cannot discard the account's recovery source. Drained outboxes still go.
+        assert st.read_bytes() == legacy_state_bytes[old_bid]
+        assert not ob.exists()
         assert bk.exists()  # legacy book file survives retirement sweep
 
     # ~23:35Z: each persona's new runtime observes its first mark with joined_at carried in the envelope.
