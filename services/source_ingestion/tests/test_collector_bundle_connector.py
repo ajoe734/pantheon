@@ -2911,3 +2911,89 @@ def test_nonmarket_bundle_with_all_items_rejected_is_acknowledged(tmp_path):
     result = adapter.pull()
     assert result.records == () and result.observed["rejected_item_count"] == 2
     assert result.next_cursor.endswith("#run-g")
+
+
+def _all_rejected(files):
+    base = "bundles/collector-gdelt/2026-11-13/run-g"
+    rows = [json.loads(x) for x in files[f"{base}/items.jsonl"].splitlines()]
+    for r in rows:
+        r["published_at"] = "2026-11-13T15:15:00Z"
+    files[f"{base}/items.jsonl"] = "\n".join(json.dumps(r) for r in rows).encode()
+    return files
+
+
+def _gdelt_scheduled(tmp_path, monkeypatch, *, all_rejected=False):
+    # Real provider adapter -> ConfiguredConnectorFetcher -> scheduler, as deployed.
+    import services.source_ingestion.connectors.collector_bundle as module
+    from services.source_ingestion.connectors.collector_bundle import CollectorBundleAdapter
+    files, entry = _gdelt_bundle()
+    if all_rejected:
+        _all_rejected(files)
+    files["status.json"] = json.dumps({"sources": {"collector-gdelt": {
+        "status": "ok", "last_run_at": entry["finished_at"], "last_run_id": entry["run_id"]}}}).encode()
+    adapter = replace(adapter_for(files, [entry], tmp_path, source_id="collector-gdelt", source_type="news",
+                                  platform=None, publisher="gdelt"), connector_id="conn-truth")
+    real = module.observed_from_collector_status
+    monkeypatch.setattr(module, "observed_from_collector_status", lambda *a, **kw: real(
+        *a, **{**kw, "now": datetime(2026, 11, 13, 15, 21, tzinfo=timezone.utc)}))
+    monkeypatch.setenv("SOURCE_INGEST_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(CollectorBundleAdapter, "_transport", lambda self: adapter.transport)
+    store = JsonlConfiguredConnectorStore(tmp_path / "configured.jsonl")
+    store.upsert_config(adapter.connector(), {
+        "mode": "provider_owned_adapter", "adapter": COLLECTOR_BUNDLE_ADAPTER_TOKEN,
+        "adapter_config": {"source_id": "collector-gdelt", "source_type": "news", "publisher": "gdelt",
+                           "host": adapter.host, "raw_root": adapter.raw_root}, "max_records": 100})
+    return adapter, store
+
+
+@pytest.mark.parametrize("all_rejected", [False, True])
+def test_nonmarket_rejection_scheduler_ticks_never_dead_letter(tmp_path, monkeypatch, all_rejected):
+    from services.source_ingestion.tests.test_collector_outcome_truth import run_scheduler
+    _, store = _gdelt_scheduled(tmp_path, monkeypatch, all_rejected=all_rejected)
+    for tick in range(3):
+        result = run_scheduler(tmp_path, store)
+        assert result.run.status.value == "completed" and not result.dlq_entries, tick
+        assert result.watermark.value.endswith("#run-g")
+        outcome = JsonlConfiguredConnectorStore(store.path).get_fetch_state("conn-truth")["collector_outcome"]
+        if tick == 0:
+            assert [r["item_id"] for r in outcome["observed"]["rejected_items"]] == (
+                ["a", "b"] if all_rejected else ["a"])
+            assert outcome["no_new_data"] is all_rejected
+        else:
+            assert outcome["no_new_data"] is True and outcome["observed"]["health_state"] == "healthy"
+
+
+def test_nonmarket_rejected_item_raw_is_still_hash_verified_and_never_stored(tmp_path):
+    files, entry = _gdelt_bundle()
+    raw_a = next(k for k, v in files.items() if v == b"<html>post a</html>")
+    good = adapter_for(dict(files), [entry], tmp_path / "ok", source_id="collector-gdelt", source_type="news",
+                       platform=None, publisher="gdelt")
+    good.pull()
+    stored = {p.read_bytes() for p in Path(good.raw_root).rglob("*.html")}
+    assert stored == {b"<html>post b</html>"}  # rejected raw is never stored
+    files[raw_a] = b"tampered"
+    bad = adapter_for(files, [entry], tmp_path / "bad", source_id="collector-gdelt", source_type="news",
+                      platform=None, publisher="gdelt")
+    with pytest.raises(SourceEvidenceError, match="hash mismatch"):
+        bad.pull()
+
+
+def test_nonmarket_rejection_overflow_records_every_rejection_across_pulls(tmp_path):
+    files, entries = {}, []
+    for n in range(26):
+        part, entry = _gdelt_bundle()
+        run = f"run-g-{n:02d}"
+        entries.append({**entry, "run_id": run})
+        for name, data in _all_rejected(part).items():
+            if name.endswith("/manifest.json"):
+                data = json.dumps({**json.loads(data), "run_id": run}).encode()
+            files[name.replace("/run-g/", f"/{run}/")] = data
+    adapter = adapter_for(files, entries, tmp_path, source_id="collector-gdelt", source_type="news",
+                          platform=None, publisher="gdelt")
+    first = adapter.pull()
+    assert first.observed["rejected_item_count"] == len(first.observed["rejected_items"]) == 50
+    assert first.next_cursor.endswith("#run-g-24") and first.no_new_data and not first.complete
+    second = adapter.pull(cursor=first.next_cursor)
+    assert [(r["run_id"], r["item_id"]) for r in second.observed["rejected_items"]] == [
+        ("run-g-25", "a"), ("run-g-25", "b")]
+    assert second.next_cursor.endswith("#run-g-25") and second.complete

@@ -108,7 +108,9 @@ class NonMarketItemRejected(SourceEvidenceError):
         super().__init__(f"collector item {item_id} rejected: {detail}")
 
 
-# Per-pull bound on recorded non-market rejection details (the count stays exact).
+# Per-pull bound on non-market item rejections. Nothing is truncated: a pull stops before
+# a bundle whose rejections would exceed it and that bundle continues on the next pull
+# (one bundle's own rejections are always recorded whole, so progress never stalls).
 NON_MARKET_REJECTED_ITEMS_PER_PULL = 50
 
 # Configured ingestion owns persistence; tuple adapter callers retain their
@@ -1580,6 +1582,7 @@ class CollectorBundleAdapter:
         rejected: list[Mapping[str, Any]] = []
         rejected_keys: set[str] = set()
         rejected_items: list[Mapping[str, Any]] = []
+        rejection_bound_hit = False
         window_stops: dict[str, int] = {}
         remaining = max(total_cap, 1)
         unverified_pending = False
@@ -1686,19 +1689,31 @@ class CollectorBundleAdapter:
                     # One item that fails the PIT/record contract is rejected alone with its reason;
                     # it is never stored and the rest of the bundle and the cursor still advance.
                     candidate = self._verified_metadata(transport, entry)
-                    kept_rows = []
-                    for row in candidate.items:
-                        try:
-                            self._record(candidate, row, trace_id=trace_id)
-                        except NonMarketItemRejected as exc:
-                            rejected_items.append({
+                    kept_rows, rejections = self._nonmarket_rejections(candidate, trace_id=trace_id)
+                    if rejections:
+                        if (skip == 0 and rejected_items
+                                and len(rejected_items) + len(rejections) > NON_MARKET_REJECTED_ITEMS_PER_PULL):
+                            # Every rejection is recorded: this bundle waits for the next pull.
+                            rejection_bound_hit = unverified_pending = True
+                            break
+                        # Rejected raw is still transport/hash verified (never stored).
+                        checked = _verify_raw_window(
+                            transport, replace(candidate, items=tuple(row for row, _ in rejections)),
+                            item_window=None, deadline=deadline, raw_read_concurrency=1)
+                        if checked.verified_through is not None:
+                            raise TimeoutError("collector rejected item raw verification deadline")
+                        if skip == 0:  # a continued bundle recorded its rejections on its first pull
+                            rejected_items.extend({
                                 "source_id": self.source_id, "run_id": candidate.run_id, "cursor": candidate.cursor,
                                 "item_id": exc.item_id, "reason": exc.reason,
                                 "fetched_at": str(row.get("fetched_at")), "published_at": str(row.get("published_at")),
-                                "detail": str(exc)[:300]})
+                                "detail": str(exc)[:300]} for row, exc in rejections)
+                        if not kept_rows and candidate.status == "complete":
+                            # All rejected: acknowledged (traversal only), never retried forever.
+                            verified.append(replace(candidate, items=()))
+                            acknowledged_only_keys.add(key)
+                            window_stops[key] = 0
                             continue
-                        kept_rows.append(row)
-                    if len(kept_rows) != len(candidate.items):
                         metadata_bundle = replace(candidate, items=tuple(kept_rows))
                 if self._priority_latest_enabled() and priority_state.get("items") and key <= str(priority_state.get("key") or ""):
                     metadata_bundle = metadata_bundle or self._verify_ordered_bundle(
@@ -1851,12 +1866,19 @@ class CollectorBundleAdapter:
         if closures and not _DEFER_ACK.get():
             self._record_market_closures(closures)
         if rejected_items:
-            observed = {**observed, "rejected_items": rejected_items[:NON_MARKET_REJECTED_ITEMS_PER_PULL],
-                        "rejected_item_count": len(rejected_items)}
+            observed = {**observed, "rejected_items": rejected_items, "rejected_item_count": len(rejected_items)}
         no_new_data = bool(verified and boundary is not None
                            and all(b.cursor in acknowledged_only_keys | rejected_keys for b in verified) and complete
                            and not records and not feature_records and not feature_rejected
                            and observed["health_state"] == "healthy")
+        if (rejection_bound_hit and verified and not records and not feature_records and not feature_rejected
+                and all(b.cursor in acknowledged_only_keys for b in verified)
+                and next_cursor == verified[-1].cursor):
+            # Only rejected items were consumed before the per-pull rejection bound: the
+            # consumed range holds no deliverable data and the rest continues next pull.
+            no_new_data = True
+            observed = {**observed, "continuation_pending": True,
+                        "reasons": (*observed["reasons"], "collector_rejection_bound_continuation")}
         if not records and not feature_records and not verified and source_entries and cursor and not partial_cursor:
             # Revalidate the exact consumed boundary over the guarded transport. No raw
             # rows are fetched here: the acknowledged cursor represents their previous
@@ -2182,6 +2204,21 @@ class CollectorBundleAdapter:
         tmp = path.with_name(path.name + ".tmp")
         tmp.write_text(json.dumps({"source_id": self.source_id, "cursor": result.next_cursor}), encoding="utf-8")
         os.replace(tmp, path)
+
+    def _nonmarket_rejections(
+        self, bundle: VerifiedBundle, *, trace_id: str,
+    ) -> tuple[list[Mapping[str, Any]], list[tuple[Mapping[str, Any], NonMarketItemRejected]]]:
+        """Split verified metadata rows into kept rows and individually rejected rows (deterministic)."""
+        kept: list[Mapping[str, Any]] = []
+        rejections: list[tuple[Mapping[str, Any], NonMarketItemRejected]] = []
+        for row in bundle.items:
+            try:
+                self._record(bundle, row, trace_id=trace_id)
+            except NonMarketItemRejected as exc:
+                rejections.append((row, exc))
+                continue
+            kept.append(row)
+        return kept, rejections
 
     # -- mapping ---------------------------------------------------------------
     def _record(self, bundle: VerifiedBundle, row: Mapping[str, Any], *, trace_id: str) -> SourceRecord:
@@ -2939,7 +2976,12 @@ class CollectorBundleAdapter:
             allow_earlier = self._priority_latest_enabled()
             own_names = {entry.name for entry in os.scandir(root)} if allow_earlier else None
             missing: dict[str, tuple[str, str, int | None]] = {}
+            # Individually rejected non-market items were hash-verified but never stored.
+            rejected_ids = ({str(exc.item_id) for _, exc in self._nonmarket_rejections(bundle, trace_id="")[1]}
+                            if self.source_type != "market" else set())
             for item_id, item in bundle.manifest_items.items():
+                if item_id in rejected_ids:
+                    continue
                 raw_name = PurePosixPath(_safe_raw_path(str(item["raw_path"]))).name
                 expected_sha = str(item["content_sha256"]).lower()
                 expected_bytes = int(item["bytes"]) if "bytes" in item else None
@@ -2953,7 +2995,7 @@ class CollectorBundleAdapter:
             if not missing:
                 return True
             return self._verify_priority_latest_inherited_raw_files(bundle, root=root, missing=missing)
-        except (OSError, ValueError, TypeError, SourceEvidenceError):
+        except (OSError, ValueError, TypeError, KeyError, SourceEvidenceError):
             return False
 
     def _raw_root(self) -> Path:

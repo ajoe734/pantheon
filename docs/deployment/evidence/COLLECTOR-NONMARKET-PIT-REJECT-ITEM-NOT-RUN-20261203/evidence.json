@@ -1,18 +1,21 @@
 {
   "task": "COLLECTOR-NONMARKET-PIT-REJECT-ITEM-NOT-RUN-20261203",
-  "owner": "Claude",
+  "owner": "Claude2",
   "reviewer": "Codex2",
-  "change": "collector_bundle.py: non-market items failing validate_external_source_record (e.g. published_at after fetched_at) raise NonMarketItemRejected in _record; _pull_ordered pre-filters them from verified metadata before raw windowing and reports them in observed.rejected_items (max 50 per pull) with exact rejected_item_count. PIT rule and event_time unchanged; market paths unchanged; no new writer/file.",
+  "change": "collector_bundle.py: non-market items failing validate_external_source_record (e.g. published_at after fetched_at) raise NonMarketItemRejected in _record; _pull_ordered splits verified metadata into kept and rejected rows (_nonmarket_rejections), hash-verifies the rejected rows' raw over the transport (never stores it), and reports every rejection in observed.rejected_items with an exact rejected_item_count (no truncation). A bundle with every item rejected is acknowledged (traversal only, no_new_data) and _has_verified_boundary skips only the recomputed rejected items, so repeated scheduler ticks on all-rejected and mixed bundles complete without a dead letter. Per-pull bound: a pull stops before a bundle whose rejections would exceed 50 and that bundle continues next pull (one bundle's rejections are always recorded whole); a rejection-only range is no_new_data with continuation_pending. PIT rule and event_time unchanged; market paths and market output unchanged; no new writer/file; transport, manifest and hash failures still fail the pull.",
   "tests": {
     "added": [
       "test_nonmarket_pit_violating_item_is_rejected_alone_and_cursor_advances",
-      "test_nonmarket_bundle_with_all_items_rejected_is_acknowledged"
+      "test_nonmarket_bundle_with_all_items_rejected_is_acknowledged",
+      "test_nonmarket_rejection_scheduler_ticks_never_dead_letter[False,True] (real provider adapter, ConfiguredConnectorFetcher, scheduler, repeated ticks)",
+      "test_nonmarket_rejected_item_raw_is_still_hash_verified_and_never_stored",
+      "test_nonmarket_rejection_overflow_records_every_rejection_across_pulls"
     ],
     "updated_to_new_contract": [
       "test_rss_published_after_fetch_time_keeps_pit_failure",
       "test_recorded_rss_bundle_negatives_future_time_order_and_hash"
     ],
-    "results": "test_collector_bundle_connector.py 128 passed 4 skipped; source_ingestion -k 'collector or market or suspension' 747 passed, only failures are test_finmind_broker_backfill (16 fail identically on base, unrelated)"
+    "results": "4 new tests fail on prior head afbc7fa8 and pass now; reviewer repro (4 tests) passes; collector suites (bundle connector, outcome truth, empty attempt recovery, market early fetch, paused recovery, partial bundle resolution) 335 passed 1 skipped; priority/provenance/index/raw-pool/alignment/held suites 101 passed 3 skipped; git diff --check clean"
   },
   "hosted_proof": "pending: cb4f6795 read-only after first serving Root; 283+ dead letters disposed only after acceptance with operator approval"
 }
