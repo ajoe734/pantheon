@@ -1427,6 +1427,23 @@ def read_meeting_actions(meeting: Mapping[str, Any], *, transport: HttpTransport
     return result
 
 
+def action_source_identity_error(source: Any, meeting: Mapping[str, Any]) -> str | None:
+    """Compare only the tenant/series-scoped owner identities already loaded.
+
+    Evidence citations remain valid support for distinct work. A ticket identity
+    itself is a continuation, never an independent source of new work.
+    """
+    if not isinstance(source, str) or not source.strip() or len(source) > 256:
+        return "invalid_source_action_id"
+    identities = {row[key] for row in meeting.get("prior_actions") or []
+                  if isinstance(row, Mapping) for key in ("action_id", "ticket_id")
+                  if isinstance(row.get(key), str) and row[key]}
+    source = source.strip()
+    if source in identities or source.removeprefix("meeting_action:") in identities:
+        return "source_action_id_is_prior_ticket_use_action_reviews"
+    return None
+
+
 def dispatch_meeting_actions(meeting: dict[str, Any], *, store_path: str | Path | None = None,
                              transport: HttpTransport | None = None) -> list[dict[str, Any]]:
     """Reserve work at its existing owner, with an unchanged source on ambiguous retries."""
@@ -1437,6 +1454,31 @@ def dispatch_meeting_actions(meeting: dict[str, Any], *, store_path: str | Path 
         raise ValueError("at most 8 adopted actions per meeting")
     results = []
     for action in actions:
+        source = action.get("source_action_id")
+        error = action_source_identity_error(source, meeting)
+        key = f"meeting-action:{tenant}:{mid}:{source}"
+        saved = ledger.get(key) or {}
+        if saved.get("receipt"):
+            # Delivered history is evidence, including historical duplicates.
+            # Never erase it or silently claim its Research ticket was resolved.
+            action.update(copy.deepcopy(saved["receipt"]))
+            results.append(action)
+            continue
+        if error:
+            delivered = next((r for r in [action, *(meeting.get("actions") or [])]
+                              if r.get("source_action_id") == source and r.get("ticket_id")
+                              and r.get("action_id") == r["ticket_id"]
+                              and not r.get("dispatch_error")
+                              and (r.get("downstream") or {}).get("id") == r["ticket_id"]
+                              and (r.get("downstream") or {}).get("target") == "research_tickets"), None)
+            if delivered is not None:
+                results.append(copy.deepcopy(delivered))
+                continue
+            # Terminal refusal, not an owner outage. In particular do not block
+            # the valid action_reviews in this same frozen chair response.
+            results.append({**action, "state": "rejected", "rejection_reason": error,
+                            "dispatch_error": None})
+            continue
         # Also guard frozen decisions from older producers/retries. A model's
         # username is not delivery evidence; leave it visibly unresolved and
         # do not create an unreachable ticket or reuse a misleading receipt.
@@ -1451,13 +1493,6 @@ def dispatch_meeting_actions(meeting: dict[str, Any], *, store_path: str | Path 
                 action.update(state="dispatch_pending", dispatch_error=error)
                 results.append(action)
                 continue
-        source = str(action["source_action_id"])
-        key = f"meeting-action:{tenant}:{mid}:{source}"
-        saved = ledger.get(key) or {}
-        if saved.get("receipt"):
-            action.update(copy.deepcopy(saved["receipt"]))
-            results.append(action)
-            continue
         origin = {"meeting_id": mid, "source_action_id": source, **meeting["meeting_series"],
                   "assignee_kind": action["assignee_kind"], "deliverable": action["deliverable"],
                   "acceptance_criterion": action["acceptance_criterion"], "reviewer_id": "consultation-svc",

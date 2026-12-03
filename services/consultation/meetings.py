@@ -2437,7 +2437,8 @@ def _validate_adopted_actions(raw: Mapping[str, Any], meeting: Mapping[str, Any]
     prior = {a["action_id"]: a for a in meeting.get("prior_actions") or []}
     raw_actions = raw.get("actions") or []
     if not isinstance(raw_actions, list) or len(raw_actions) > 8:
-        return [], [], [{"reason": "actions_must_be_bounded_list"}]
+        rejected.append({"reason": "actions_must_be_bounded_list"})
+        raw_actions = []
     for idx, item in enumerate(raw_actions):
         reason = None
         if not isinstance(item, Mapping):
@@ -2453,6 +2454,11 @@ def _validate_adopted_actions(raw: Mapping[str, Any], meeting: Mapping[str, Any]
         # Normalize before identity/capability checks and decision freezing so
         # every dispatch attempt carries exactly the same canonical origin.
         action = {k: v.strip() for k, v in action.items()}
+        from .meeting_outputs import action_source_identity_error
+        identity_error = action_source_identity_error(action["source_action_id"], meeting)
+        if identity_error:
+            rejected.append({"index": idx, "reason": identity_error})
+            continue
         if "required_data" in item:
             datasets = item["required_data"]
             if (not isinstance(datasets, list) or len(datasets) > 8
