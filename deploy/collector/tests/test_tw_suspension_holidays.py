@@ -16,7 +16,7 @@ from collector_stack.config import (
     load_collector_config,
     validate_collector_config,
 )
-from collector_stack.fetchers import FixtureTransport
+from collector_stack.fetchers import FetchBackendUnavailableError, FixtureTransport
 from collector_stack.privacy import AuthorHasher
 from collector_stack.runner import CollectorRunner, SourceDisabledError
 from collector_stack.spiders import (
@@ -626,7 +626,7 @@ def test_two_year_recovery_plan_and_policy_and_readme_contracts() -> None:
 from datetime import datetime, timedelta, timezone  # noqa: E402
 
 from collector_stack.runner import (  # noqa: E402
-    POST_CLOSE_SUSPENSION_MAX_ATTEMPTS,
+    POST_CLOSE_SUSPENSION_MAX_REQUESTS,
     capture_post_close_suspension,
 )
 from collector_stack.spiders import latest_published_trading_date  # noqa: E402
@@ -713,22 +713,67 @@ def test_post_close_capture_makes_no_request_before_publish_rule_or_off_session(
     assert result.state == state and transport.calls == []
 
 
-def test_post_close_capture_is_bounded_and_venues_are_independent(tmp_path: Path) -> None:
+def _run_ticks(runner, ticks, day="2026-11-10"):
+    return [capture_post_close_suspension(runner, now=_taipei_dt(day, t), sleep_fn=lambda _s: None) for t in ticks]
+
+
+_ALL_TICKS = ["15:00", "15:10", "15:20", "15:30", "15:40", "17:20", "23:00"]
+
+
+def test_post_close_capture_total_cap_is_two_requests_when_one_venue_fails(tmp_path: Path) -> None:
     transport = FixtureTransport()
-    # TWSE answers; TPEx keeps failing (format change) -> TWSE is captured, TPEx retried at most 3 times
+    # TWSE answers; TPEx keeps failing (format change): TWSE captured, TPEx not retried past the cap
     _register_suspension_fixtures(transport, end_yyyymmdd="20261110")
     transport.register(TwTradingSuspensionSpider.build_tpex_url(2026), b'{"stat": "error"}')
     runner = _enabled_suspension_runner(tmp_path, transport)
-    ticks = ["15:00", "15:10", "15:20", "15:30", "15:40", "17:20", "23:00"]
-    results = [capture_post_close_suspension(runner, now=_taipei_dt("2026-11-10", t), sleep_fn=lambda _s: None)
-               for t in ticks]
+    results = _run_ticks(runner, _ALL_TICKS)
     assert results[0].sources[f"{_SUSPENSION_ID}:TWSE"] == "captured"
-    assert results[0].sources[f"{_SUSPENSION_ID}:TPEX"].startswith("retry:") and results[0].retry_needed
-    twtawu = [u for u in _urls(transport) if "TWTAWU" in u]
-    sprchis = [u for u in _urls(transport) if "sprcHis" in u]
-    assert len(twtawu) == 1 and len(sprchis) == POST_CLOSE_SUSPENSION_MAX_ATTEMPTS == 3
-    assert results[-1].sources == {f"{_SUSPENSION_ID}:TWSE": "already_captured", f"{_SUSPENSION_ID}:TPEX": "gave_up"}
+    assert results[0].sources[f"{_SUSPENSION_ID}:TPEX"].startswith("retry:")
+    assert POST_CLOSE_SUSPENSION_MAX_REQUESTS == 2
+    assert len(transport.calls) == 2  # whole day, both venues, failures included
+    assert results[1].sources == {f"{_SUSPENSION_ID}:TWSE": "already_captured", f"{_SUSPENSION_ID}:TPEX": "gave_up"}
     assert not results[-1].retry_needed
+
+
+def test_post_close_capture_total_cap_is_two_requests_when_both_venues_fail(tmp_path: Path) -> None:
+    transport = FixtureTransport()
+    transport.register(TwTradingSuspensionSpider.build_twse_url(end_yyyymmdd="20261110"), b'{"stat": "error"}')
+    transport.register(TwTradingSuspensionSpider.build_tpex_url(2026), b'{"stat": "error"}')
+    runner = _enabled_suspension_runner(tmp_path, transport)
+    results = _run_ticks(runner, _ALL_TICKS)
+    assert len(transport.calls) == 2
+    assert set(results[-1].sources.values()) == {"gave_up"} and not results[-1].retry_needed
+
+
+def test_post_close_capture_cap_holds_when_fetch_raises(tmp_path: Path, monkeypatch) -> None:
+    transport = _post_close_transport("20261110")
+    runner = _enabled_suspension_runner(tmp_path, transport)
+    calls: list[str] = []
+
+    def boom(source_id, **kwargs):
+        calls.append(kwargs["run_id"])
+        raise FetchBackendUnavailableError("http", "down")
+
+    monkeypatch.setattr(runner, "run_source", boom)
+    _run_ticks(runner, _ALL_TICKS)
+    assert len(calls) == POST_CLOSE_SUSPENSION_MAX_REQUESTS
+
+
+def test_post_close_capture_reuses_existing_close_capture_state_and_status_writer(tmp_path: Path) -> None:
+    transport = _post_close_transport("20261110")
+    runner = _enabled_suspension_runner(tmp_path, transport)
+    capture_post_close_suspension(runner, now=_taipei_dt("2026-11-10", "15:00"), sleep_fn=lambda _s: None)
+    # no independently persisted ledger file
+    assert not (tmp_path / "state" / "same-day-close").exists() or not any(
+        "post-close" in p.name for p in (tmp_path / "state" / "same-day-close").iterdir())
+    snap = runner.state_store.close_capture_state(_SUSPENSION_ID, "2026-11-10")
+    assert snap["state"] == "captured" and snap["attempt_count"] == 2
+    assert snap["venues"] == {"TWSE": "captured", "TPEX": "captured"}
+    status = json.loads((tmp_path / "status.json").read_text(encoding="utf-8"))
+    assert status["close_capture"][_SUSPENSION_ID] == snap
+    # next trading day starts a fresh budget
+    snap_next = runner.state_store.close_capture_state(_SUSPENSION_ID, "2026-11-11")
+    assert snap_next == {}
 
 
 def test_post_close_capture_respects_disabled_policy(tmp_path: Path) -> None:

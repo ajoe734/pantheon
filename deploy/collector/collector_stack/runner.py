@@ -828,30 +828,17 @@ def capture_same_day_close(
 # when the existing publish rule already names D (`latest_published_trading_date(now) == D`), so a
 # fetch before the D publish rule never claims D.  Every request goes through the source's
 # PolicyEnforcedFetcher (allowed hosts, one connection, shared per-host gate, >= min_interval).
-# At most POST_CLOSE_SUSPENSION_MAX_ATTEMPTS attempts per venue per day (the 15:00/15:10/15:20
-# ticks); afterwards the regular 6-hourly runs remain the fallback.
+# Hard cap: at most POST_CLOSE_SUSPENSION_MAX_REQUESTS (2) post-close requests per trading day in
+# total, failures included (each venue run is exactly one request).  A venue that failed after the
+# cap is reached is not retried; the regular 6-hourly runs remain the fallback.
+# State: the existing close-capture state store entry for the source (`record_close_capture`) and
+# the existing `publish_close_capture` status writer -- no separate ledger file.
 
 POST_CLOSE_SUSPENSION_SOURCE = "collector-tw-trading-suspension"
 POST_CLOSE_SUSPENSION_START = dtime(15, 0)
 POST_CLOSE_SUSPENSION_TWSE_START_DATE = "2024-01-01"
-POST_CLOSE_SUSPENSION_MAX_ATTEMPTS = 3
+POST_CLOSE_SUSPENSION_MAX_REQUESTS = 2
 POST_CLOSE_SUSPENSION_VENUES = ("TWSE", "TPEX")
-
-
-def _post_close_ledger_path(root: Path) -> Path:
-    return root / "state" / "same-day-close" / f"{POST_CLOSE_SUSPENSION_SOURCE}.post-close.json"
-
-
-def _load_post_close(path: Path) -> dict[str, Any]:
-    if not path.is_file():
-        return {}
-    raw = json.loads(path.read_text(encoding="utf-8"))
-    return dict(raw.get("days", {})) if isinstance(raw, Mapping) else {}
-
-
-def _store_post_close(path: Path, days: Mapping[str, Any]) -> None:
-    kept = {day: days[day] for day in sorted(days)[-CLOSE_LEDGER_LIMIT:]}
-    _atomic_write_json(path, {"days": kept})
 
 
 def post_close_suspension_collect_kwargs(venue: str, trade_date: str) -> dict[str, Any]:
@@ -885,30 +872,38 @@ def capture_post_close_suspension(
         return CloseCaptureResult(trade_date, "outside_window")
 
     result = CloseCaptureResult(trade_date, "attempted")
-    ledger = _post_close_ledger_path(runner.root_dir)
-    days = _load_post_close(ledger)
-    today = dict(days.get(trade_date) or {})
+    snapshot = runner.state_store.close_capture_state(POST_CLOSE_SUSPENSION_SOURCE, trade_date)
+    snapshot.update(trade_date=trade_date)
+    snapshot.setdefault("attempt_count", 0)
+    snapshot.setdefault("first_failure_at", None)
+    venues = dict(snapshot.get("venues") or {})
+    changed = False
     requested = after_requests
     for venue in POST_CLOSE_SUSPENSION_VENUES:
         key = f"{POST_CLOSE_SUSPENSION_SOURCE}:{venue}"
-        entry = dict(today.get(venue) or {})
-        if entry.get("captured_run_id"):
+        if venues.get(venue) == "captured":
             result.sources[key] = "already_captured"
             continue
-        if int(entry.get("attempts") or 0) >= POST_CLOSE_SUSPENSION_MAX_ATTEMPTS:
-            # Bounded: the regular 6-hourly runs stay the fallback; no retry storm through 23:00.
+        if int(snapshot["attempt_count"]) >= POST_CLOSE_SUSPENSION_MAX_REQUESTS:
+            # Total daily cap reached (failures included); the 6-hourly runs stay the fallback.
             result.sources[key] = "gave_up"
+            if venues.get(venue) != "gave_up":
+                venues[venue] = "gave_up"
+                changed = True
             continue
         run_id = f"postclose-{venue.lower()}-{trade_date}-{local.strftime('%H%M')}"
         try:
             policy = runner.config.get_source(POST_CLOSE_SUSPENSION_SOURCE)
-            if policy.enabled:
-                interval = float(policy.min_interval_seconds)
-                if requested and interval > 0:
-                    sleep_fn(interval)
-                requested = True
-            entry["attempts"] = int(entry.get("attempts") or 0) + 1
-            entry["last_attempt_at"] = utc_iso(now)
+            if not policy.enabled:
+                raise SourceDisabledError(POST_CLOSE_SUSPENSION_SOURCE)
+            interval = float(policy.min_interval_seconds)
+            if requested and interval > 0:
+                sleep_fn(interval)
+            requested = True
+            # Counted before the request so a crash or exception can never exceed the cap.
+            snapshot["attempt_count"] = int(snapshot["attempt_count"]) + 1
+            snapshot["last_attempt_at"] = utc_iso(now)
+            changed = True
             outcome = runner.run_source(
                 POST_CLOSE_SUSPENSION_SOURCE, run_id=run_id, started_at=now, finished_at=now,
                 collect_kwargs=post_close_suspension_collect_kwargs(venue, trade_date),
@@ -920,11 +915,24 @@ def capture_post_close_suspension(
             result.sources[key] = f"failed:{type(exc).__name__}"
         else:
             if outcome.status == "complete":
-                entry["captured_run_id"] = run_id
                 result.sources[key] = "captured"
+                snapshot.setdefault("captured_run_ids", {})
+                snapshot["captured_run_ids"] = {**snapshot["captured_run_ids"], venue: run_id}
             else:
                 result.sources[key] = f"retry:{outcome.bundle.manifest.get('reason') or outcome.status}"
-        today[venue] = entry
-        days[trade_date] = today
-        _store_post_close(ledger, days)
+        venues[venue] = "captured" if result.sources[key] == "captured" else result.sources[key]
+        if result.sources[key] != "captured":
+            snapshot["first_failure_at"] = snapshot["first_failure_at"] or utc_iso(now)
+            snapshot["last_reason"] = result.sources[key]
+        # Persist after every request so the cap survives a crash between venues.
+        snapshot["venues"] = dict(venues)
+        runner.state_store.record_close_capture(POST_CLOSE_SUSPENSION_SOURCE, snapshot)
+    if changed:
+        snapshot["venues"] = dict(venues)
+        done = all(v == "captured" for v in venues.values()) and len(venues) == len(POST_CLOSE_SUSPENSION_VENUES)
+        snapshot["state"] = "captured" if done else (
+            "gave_up" if int(snapshot["attempt_count"]) >= POST_CLOSE_SUSPENSION_MAX_REQUESTS else "retrying")
+        runner.state_store.record_close_capture(POST_CLOSE_SUSPENSION_SOURCE, snapshot)
+        # Reuse the existing close-capture status publication (no new writer).
+        runner.bundle_writer.publish_close_capture(now=utc_iso(now))
     return result

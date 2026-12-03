@@ -601,11 +601,14 @@ first bundle that named session D was therefore D's 12:15Z run, and hosted only 
   `startDate=20240101&endDate=<D>` and one TPEx `sprcHis?date=<D's year>` request, each its own bundle
   (`postclose-twse-<D>-HHMM`, `postclose-tpex-<D>-HHMM`). Each request goes through the source's fetcher: allowed
   hosts only, one connection, the shared per-host gate and `min_interval_seconds` (5 s) spacing.
-- At most 3 attempts per venue per day (the 15:00, 15:10 and 15:20 ticks); afterwards the 6-hourly runs remain the
-  fallback. Ledger: `state/same-day-close/collector-tw-trading-suspension.post-close.json`.
+- Hard cap: at most 2 post-close requests per trading day in total, failures included (each venue run is one
+  request, counted before it is made). A venue that failed is retried on a later tick only while the daily total is
+  below 2; otherwise the 6-hourly runs remain the fallback. State lives in the existing close-capture state entry
+  (`close_capture["collector-tw-trading-suspension"]` in the collector state store, published to `status.json` by the
+  existing close-capture status writer); there is no separate ledger file.
 - Disabled while `collector-tw-trading-suspension` is `"enabled": false`; no request is made before 15:00 Taipei,
   on weekends or on listed closures. The 6-hourly runs and the 15:00 publish rule are unchanged.
-- Extra requests per day: 2 (about 181 KB TWSE + about 2.4 KB TPEx, the sizes of the recorded responses).
+- Extra requests per day: at most 2, also on a degraded day (about 181 KB TWSE + about 2.4 KB TPEx, the sizes of the recorded responses).
 
 Hosted: `collector-tw-trading-suspension` keeps its persisted `interval_seconds` 86400 (due at
 `last_success + 86400`, about 00:16Z each UTC day, then continuations while the bundle cursor is behind) and is
