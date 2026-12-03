@@ -105,14 +105,22 @@ def _action_case_file(case, observe):
                         "owner", "assignee", "assignee_kind", "accountable_persona_id",
                         "reviewer_id", "review_decision",
                         "acceptance_criterion", "prior_submission", "return_feedback_unavailable",
+                        "reviewer_sources",
                         "meeting_id", "subject_ref", "human_input", "source_unavailable",
                         "original_source_unavailable", "missing_sources",
                     ) if k in row},
-                "evidence_refs": [{k: r[k] for k in ("kind", "artifact_id", "checksum")}
+                "evidence_refs": [{k: r[k] for k in ("kind", "artifact_id", "checksum", "meeting_id", "case_file_id") if k in r}
                                   for r in row["evidence_refs"]]})
     if not items:
         return case
     if len(json.dumps(items, ensure_ascii=False).encode()) > MEETING_ACTION_CASE_BYTES:
+        # Observe retains full bounded prior work. The citation anchor may shorten
+        # that duplicate preview while preserving every note identity and digest.
+        max_prior = _prior_submission_excerpt_max_bytes(observe)
+        if max_prior:
+            bounded = _bound_prior_submission_excerpts(observe, max_prior // 2)
+            if bounded != observe:
+                return _action_case_file(case, bounded)
         raise case_files.CaseFileError("meeting_action_case_budget_exceeded")
     case = copy.deepcopy(case)
     group = case["groups"]["facts"]
@@ -156,7 +164,7 @@ class CaseFileTurnOutput(BaseModel):
     memory_candidates: list[dict[str, Any]] = Field(default_factory=list, max_length=20)
 
 
-_DUPLICATED_ACTION_CASE_FIELDS = ("review_decision", "prior_submission")
+_DUPLICATED_ACTION_CASE_FIELDS = ("review_decision", "prior_submission", "reviewer_sources")
 
 
 def _prompt_json(value: Any) -> str:
@@ -175,8 +183,8 @@ def _truncate_utf8(text: str, max_bytes: int) -> str:
 def _project_case_file_for_prompt(case_file: Mapping[str, Any], observe: Mapping[str, Any]) -> dict[str, Any]:
     """Replace byte-identical CaseFile copies of Observe meeting_actions fields with citation anchors.
 
-    Persisted case files are never mutated; only duplicate review_decision / prior_submission
-    copies that match Observe verbatim become anchors pointing back to Observe.
+    Persisted case files are never mutated. Matching review metadata, source
+    identities and prior-work previews become anchors pointing back to Observe.
     """
     projected = dict(case_file)
     actions = observe.get("meeting_actions")
@@ -208,16 +216,44 @@ def _project_case_file_for_prompt(case_file: Mapping[str, Any], observe: Mapping
             continue
         lane, obs_row = match
         new_sf = dict(sf)
+        new_item = dict(item)
         item_changed = False
+        matching_fields = {k for k in sf if k in obs_row and sf[k] == obs_row[k]}
+        # Source identities are repeated in the case anchor; full bounded text
+        # and all snapshot fields already occur in Observe.
+        from services.consultation.meeting_outputs import source_identity
+        if item.get("evidence_refs") == [source_identity(r) for r in obs_row.get("evidence_refs", [])]:
+            anchor = {"observe_ref": f"Observe.meeting_actions.{lane}[ticket_id={tid}].evidence_refs"}
+            if len(_prompt_json(anchor)) < len(_prompt_json(item.get("evidence_refs"))):
+                new_item["evidence_refs"] = anchor
+                item_changed = True
         for field in _DUPLICATED_ACTION_CASE_FIELDS:
-            if field in new_sf and field in obs_row and new_sf[field] == obs_row[field]:
+            same = field in new_sf and field in obs_row and new_sf[field] == obs_row[field]
+            if field == "prior_submission" and not same:
+                # A large persisted anchor can carry a shorter duplicate note
+                # preview. Only collapse explicit truncation of the same text.
+                a, b = new_sf.get(field) or {}, obs_row.get(field) or {}
+                ar, br = a.get("evidence_refs") or [], b.get("evidence_refs") or []
+                same = (a.get("status") == b.get("status") and a.get("revision") == b.get("revision")
+                        and len(ar) == len(br) and bool(ar) and all(
+                            source_identity(x) == source_identity(y)
+                            and (x.get("excerpt") == y.get("excerpt") or (x.get("excerpt_truncated")
+                                 and str(y.get("excerpt") or "").startswith(x.get("excerpt") or "")))
+                            for x, y in zip(ar, br)))
+            if same:
+                matching_fields.add(field)
                 anchor = {"observe_ref": f"Observe.meeting_actions.{lane}[ticket_id={tid}].{field}"}
                 if len(_prompt_json(anchor).encode("utf-8")) < len(_prompt_json(new_sf[field]).encode("utf-8")):
                     new_sf[field] = anchor
                     item_changed = True
+        if "reviewer_sources" in obs_row and set(sf) <= matching_fields:
+            new_sf = {"observe_ref": f"Observe.meeting_actions.{lane}[ticket_id={tid}]"}
+            item_changed = True
+            # The original source-preview excerpt is also repeated in Observe.
+            new_item["excerpt"] = f"[{obs_row.get('state')}] {obs_row.get('deliverable', '')}"[:400]
         if item_changed:
             changed = True
-            new_items.append({**item, "subject_fields": new_sf})
+            new_items.append({**new_item, "subject_fields": new_sf})
         else:
             new_items.append(item)
     if not changed:
@@ -277,7 +313,7 @@ def _bound_prior_submission_excerpts(observe: Mapping[str, Any], max_excerpt_byt
                 **ref,
                 "excerpt": kept,
                 "excerpt_truncated": True,
-                "excerpt_original_bytes": orig_bytes,
+                "excerpt_original_bytes": ref.get("excerpt_original_bytes", orig_bytes),
                 "excerpt_kept_bytes": kept_bytes,
             }
             if len(_prompt_json(candidate).encode("utf-8")) >= len(_prompt_json(ref).encode("utf-8")):
@@ -295,9 +331,58 @@ def _bound_prior_submission_excerpts(observe: Mapping[str, Any], max_excerpt_byt
     return {**observe, "meeting_actions": {**actions, "runnable": new_runnable}}
 
 
+def _bound_action_source_excerpts(observe: Mapping[str, Any], limit: int) -> dict:
+    """Prompt previews only; every selectable snapshot identity and stored Observe survive."""
+    result = copy.deepcopy(observe)
+    for lane in ("runnable", "verified_results"):
+        for row in (result.get("meeting_actions") or {}).get(lane, []):
+            for ref in row.get("evidence_refs", []):
+                text = ref.get("excerpt")
+                if isinstance(text, str) and len(text.encode()) > limit:
+                    if limit:
+                        ref.update(excerpt=_truncate_utf8(text, limit), excerpt_truncated=True)
+                    else:
+                        ref.pop("excerpt", None)
+                        ref.pop("excerpt_truncated", None)
+                        row["source_excerpts_omitted"] = True
+    return result
+
+
+def _compact_action_snapshot_fields(observe: Mapping[str, Any]) -> dict:
+    """Group repeated snapshot fields in a large prompt; keep exact digests on every reference.
+
+    A checksum with multiple meeting identities stays expanded. Selection still
+    resolves against the full stored allowlist, never against a model lookup.
+    """
+    result = copy.deepcopy(observe)
+    for lane in ("runnable", "verified_results"):
+        for row in (result.get("meeting_actions") or {}).get(lane, []):
+            refs = row.get("evidence_refs", [])
+            snapshots = {}
+            for ref in refs:
+                if ref.get("kind") == "meeting_case_item":
+                    identity = {k: ref[k] for k in ("meeting_id", "case_file_id") if k in ref}
+                    snapshots.setdefault(ref["checksum"], []).append(identity)
+            grouped = {checksum: values[0] for checksum, values in snapshots.items()
+                       if all(v == values[0] for v in values)}
+            if grouped:
+                row["source_snapshots"] = grouped
+                for ref in refs:
+                    if ref.get("kind") == "meeting_case_item" and ref.get("checksum") in grouped:
+                        ref.pop("meeting_id", None)
+                        ref.pop("case_file_id", None)
+            prior = row.get("prior_submission") or {}
+            for ref in prior.get("evidence_refs", []):
+                if ref.get("excerpt_truncated") and not ref.get("excerpt"):
+                    prior["excerpts_omitted"] = True
+                    for key in ("excerpt_original_bytes", "excerpt_kept_bytes", "excerpt", "excerpt_truncated"):
+                        ref.pop(key, None)
+    return result
+
+
 def _fit_prompt_within_budget(render: Callable[[Mapping[str, Any]], str], observe: Mapping[str, Any],
                               budget: int = TURN_INPUT_BYTES_BUDGET) -> str:
-    """Fit prompt under budget by bounding only prior_submission preview excerpts when needed.
+    """Fit prompt under budget by bounding duplicate prior-work and source previews when needed.
 
     Never cuts mandate, case file, review_decision reasons, ticket obligations, or artifact IDs/checksums.
     If immutable inputs still exceed budget even with zero preview bytes, returns the original prompt
@@ -307,11 +392,24 @@ def _fit_prompt_within_budget(render: Callable[[Mapping[str, Any]], str], observ
     if len(prompt.encode("utf-8")) <= budget:
         return prompt
     max_excerpt = _prior_submission_excerpt_max_bytes(observe)
-    if max_excerpt <= 0:
-        return prompt
     best = render(_bound_prior_submission_excerpts(observe, 0))
     if len(best.encode("utf-8")) > budget:
-        return prompt
+        # New reviewer snapshots share the existing turn ceiling. Bound their
+        # source previews as well, without shortening corrections or identities.
+        base = _bound_prior_submission_excerpts(observe, 0)
+        base = _compact_action_snapshot_fields(base)
+        best = render(_bound_action_source_excerpts(base, 0))
+        if len(best.encode("utf-8")) > budget:
+            return prompt
+        lo, hi = 0, 800
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            candidate = render(_bound_action_source_excerpts(base, mid))
+            if len(candidate.encode("utf-8")) <= budget:
+                best, lo = candidate, mid + 1
+            else:
+                hi = mid - 1
+        return best
     lo, hi = 0, max_excerpt - 1
     while lo <= hi:
         mid = (lo + hi) // 2
@@ -329,7 +427,12 @@ def _render_case_file_prompt(persona: Mapping[str, Any], observe_for_prompt: Map
     returned_context = (
         "For returned meeting actions, review_decision describes the correction to the same ticket. "
         "prior_submission is returned work to correct, never an accepted result or approved source. "
-        "Use only the ticket's evidence_refs as supplied source support.\n"
+        "Use only the ticket's evidence_refs as supplied source support. Issuing sources retain their meeting_id; "
+        "reviewer_sources describes the verified reviewing snapshot and unavailable items. Select whichever sources "
+        "bear on the correction and copy their full reference objects, including checksum and meeting_id; an equal "
+        "artifact_id may describe different snapshots. source_snapshots, when present, groups the repeated "
+        "meeting_id/case_file_id by checksum; use that exact snapshot. Explicit omitted-preview flags mean "
+        "no content preview was supplied, never infer its contents.\n"
         if any(r.get("state") == "returned" or r.get("prior_submission")
                for r in (observe_for_prompt.get("meeting_actions") or {}).get("runnable", []))
         else "")
@@ -1522,21 +1625,16 @@ class CycleOwners:
                     or mtype == "MT-2" and assignee_kind == "human")
         return False
 
-    def _action_evidence(self, persona, ref, tid, meeting_id=None, cache=None, *, allow_chair_string=True):
-        if isinstance(ref, str):
-            if not allow_chair_string:
-                raise ValueError("unsupported_evidence_reference")
-            # Chair source_refs are actual case item IDs, not Research result refs.
-            # The shared meeting case forbids private memory at its producer.
-            # Resolve the frozen public item, never a URL or another private bank.
-            cache = {} if cache is None else cache
-            if meeting_id not in cache:
+    def _action_meeting(self, persona, meeting_id, cache):
+        # One bounded scoped GET per distinct owner meeting per Observe, including failures.
+        if meeting_id not in cache:
+            try:
                 from services.consultation.client import ConsultationServiceClient
                 from services.service_token_file import configured_service_token
                 base = self.env.get("PANTHEON_CONSULTATION_API_URL", "").strip()
                 token = configured_service_token("CONSULTATION_SERVICE_TOKEN", self.env)
                 if not base or not token:
-                    raise RuntimeError("consultation_owner_unconfigured")
+                    raise ValueError("consultation_owner_unconfigured")
                 client = ConsultationServiceClient(base_url=base, token=token, timeout_seconds=10,
                     tenant_id=persona["tenant_id"], service_actor=f"persona:{persona['persona_id']}")
                 meeting = client.get_meeting(quote(meeting_id or "", safe=""), max_response_bytes=1048576)
@@ -1544,22 +1642,21 @@ class CycleOwners:
                     raise ValueError("meeting_source_not_resolved")
                 if meeting.get("tenant_id") != persona["tenant_id"] or meeting.get("meeting_id") != meeting_id:
                     raise ValueError("meeting_source_scope_mismatch")
-                cache[meeting_id] = meeting.get("case_file") or {}
-            case = cache[meeting_id]
-            items = [i for g in case.get("groups", {}).values() for i in g.get("items", [])]
-            item = next((i for i in items if i.get("item_id") == ref), None)
-            if not item or not case.get("digest") or item.get("status") == "unavailable":
-                raise ValueError("meeting_source_not_resolved")
-            if item.get("memory_layer") == "persona_private" or item.get("relevance_scope") == "persona_private":
-                raise ValueError("private_source_forbidden")
-            if item.get("source_owner") == "memory" and item.get("memory_layer") != "institutional" \
-                    and item.get("relevance_scope") != "persona_and_committee":
-                raise ValueError("unproven_memory_sharing_scope")
-            excerpt = str(item.get("excerpt") or "")
-            if not excerpt or excerpt in {ref, item.get("source_id")}:
-                raise ValueError("meeting_source_content_missing")
-            return {"kind": "meeting_case_item", "artifact_id": ref, "checksum": case["digest"],
-                    "excerpt": excerpt.encode()[:800].decode(errors="ignore")}
+                cache[meeting_id] = meeting
+            except Exception as exc:
+                cache[meeting_id] = exc
+        if isinstance(cache[meeting_id], Exception):
+            raise cache[meeting_id]
+        return cache[meeting_id]
+
+    def _action_evidence(self, persona, ref, tid, meeting_id=None, cache=None, *, allow_chair_string=True):
+        if isinstance(ref, str):
+            if not allow_chair_string:
+                raise ValueError("unsupported_evidence_reference")
+            from services.consultation.meeting_outputs import public_meeting_source
+            meeting = self._action_meeting(persona, meeting_id, {} if cache is None else cache)
+            return public_meeting_source(meeting, ref, persona["tenant_id"], source_cache=cache,
+                                         env=self.env, persona_reader=True)
         if not isinstance(ref, dict):
             raise ValueError("unresolved_source_reference")
         if ref.get("tenant_id") and ref["tenant_id"] != persona["tenant_id"]:
@@ -1798,6 +1895,13 @@ class CycleOwners:
                             and raw["review_decision"].get("decision") == "return"):
                         try:
                             row.update(self._returned_action_context(persona, raw, action, source_cases))
+                            # Independent reviewer evidence supplements the issuing sources, never prior work.
+                            reviewer_refs = row.get("reviewer_sources", {}).pop("evidence_refs", [])
+                            if reviewer_refs and not blocking_reason and source_unavailable in _REPLACEABLE_ORIGIN_REASONS:
+                                # An unavailable issuing item cannot erase independently verified sources.
+                                row["evidence_refs"] = human_evidence + origin_evidence
+                                source_unavailable = None
+                            row["evidence_refs"].extend(reviewer_refs)
                         except Exception as exc:
                             reason = self._evidence_failure_reason(exc)
                             row["return_feedback_unavailable"] = reason
@@ -1950,8 +2054,38 @@ class CycleOwners:
                 context.update(return_feedback_unavailable=reason, source_unavailable=reason)
                 prior["evidence_refs"] = []
                 break
+        if "review_decision" in context:
+            context["reviewer_sources"] = self._returned_review_sources(persona, raw, source_cases)
         context["prior_submission"] = prior
         return context
+
+    def _returned_review_sources(self, persona, raw, source_cases):
+        from services.consultation.meeting_outputs import public_meeting_source, validate_return_source
+        review = raw["review_decision"]
+        result = {"meeting_id": review["review_source"], "submission_revision": review["submission_revision"],
+                  "status": "unavailable", "evidence_refs": [], "unavailable": []}
+        try:
+            meeting = self._action_meeting(persona, review["review_source"], source_cases)
+            validate_return_source(raw, review, meeting)
+            case = meeting.get("case_file") or {}
+            result.update(checksum=case.get("digest"), case_file_id=case.get("case_file_id"))
+            items = [i for g in (case.get("groups") or {}).values() for i in g.get("items", [])]
+            # The existing shared case order and eight-reference bound; no model-selected lookups.
+            for item in items[:8]:
+                ref = item.get("item_id")
+                try:
+                    result["evidence_refs"].append(public_meeting_source(meeting, ref, persona["tenant_id"],
+                        source_cache=source_cases, env=self.env, persona_reader=True))
+                except ValueError as exc:
+                    result["unavailable"].append({"source_ref": ref, "reason": str(exc)})
+            if len(items) > 8:
+                result["has_more"] = True
+            result["status"] = "partial" if result["unavailable"] else "ok"
+            if not result["evidence_refs"]:
+                result.update(status="unavailable", reason="review_source_evidence_unavailable")
+        except Exception as exc:
+            result["reason"] = self._evidence_failure_reason(exc)
+        return result
 
     def meeting_action_plan(self, persona, ticket, proposal, packet):
         params = proposal.parameters
@@ -1987,34 +2121,38 @@ class CycleOwners:
                 raise ValueError("concrete_bounded_analysis_required")
             if not isinstance(title, str) or not title.strip() or len(title) > 256:
                 raise ValueError("analysis_title_required")
-            approved = {(r["kind"], r["artifact_id"]): r for r in ticket["evidence_refs"]}
+            from services.consultation.meeting_outputs import select_action_source
+            approved = ticket["evidence_refs"]
             human_approved = {(r["kind"], r["artifact_id"]) for r in (
                 ticket.get("human_evidence_refs")
                 or [r for r in ticket["evidence_refs"] if r.get("kind") in {"research_note", "research_artifact"}]
             )} if ticket.get("human_input") else set()
+            reviewer = ticket.get("reviewer_sources") or {}
+            replacements = [r for r in approved if (r["kind"], r["artifact_id"]) in human_approved]
+            if reviewer.get("status") in {"ok", "partial"}:
+                replacements.extend(r for r in approved if r.get("meeting_id") == reviewer.get("meeting_id")
+                                    and r.get("checksum") == reviewer.get("checksum"))
+            replacement_keys = {(r["kind"], r["artifact_id"], r.get("checksum")) for r in replacements}
             source_unavail = ticket.get("source_unavailable")
             if source_unavail and (
                     source_unavail not in _REPLACEABLE_ORIGIN_REASONS
-                    or not human_approved):
+                    or not replacement_keys):
                 raise ValueError("approved_source_unavailable:" + source_unavail)
             refs = params.get("evidence_refs") or []
-            if not isinstance(refs, list) or len(refs) > 6 or any(
-                    not isinstance(r, dict)
-                    or (r.get("kind"), r.get("artifact_id")) not in approved
-                    or (r.get("checksum") and r["checksum"] != approved[(r.get("kind"), r.get("artifact_id"))]["checksum"])
-                    for r in refs):
+            if not isinstance(refs, list) or len(refs) > 6 or any(not isinstance(r, dict) for r in refs):
                 raise ValueError("unapproved_analysis_reference")
+            refs = [select_action_source(r, approved) for r in refs]
             if approved and not refs:
                 raise ValueError("analysis_must_link_supplied_evidence")
             missing_origin = ticket.get("original_source_unavailable") or source_unavail
             if missing_origin and (
-                    not human_approved
-                    or not any((r.get("kind"), r.get("artifact_id")) in human_approved for r in refs)):
+                    not replacement_keys
+                    or not any((r.get("kind"), r.get("artifact_id"), r.get("checksum")) in replacement_keys for r in refs)):
                 raise ValueError("approved_source_unavailable:" + missing_origin)
             provenance = f"persona:{persona['persona_id']};packet:{packet['packet_id']};run:{run['run_id']}"
             plan["note"] = {"meeting_ticket_id": tid, "idempotency_key": key, "title": title,
                 "body": text + "\n\nExecution: " + provenance,
-                "source_refs": [{"kind": r["kind"], "artifact_id": r["artifact_id"]} for r in refs] + [provenance]}
+                "source_refs": refs + [provenance]}
             if len(json.dumps(plan["note"]).encode()) > 14000:
                 raise ValueError("analysis_owner_record_budget_exceeded")
         return plan

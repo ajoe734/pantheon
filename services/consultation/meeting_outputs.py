@@ -1314,6 +1314,246 @@ def action_snapshot(ticket: Mapping[str, Any]) -> dict[str, Any]:
     return row
 
 
+SOURCE_IDENTITY_FIELDS = ("kind", "artifact_id", "checksum", "meeting_id", "case_file_id")
+
+
+def source_identity(ref: Mapping[str, Any]) -> dict:
+    return {k: ref[k] for k in SOURCE_IDENTITY_FIELDS if k in ref}
+
+
+def select_action_source(ref: Mapping[str, Any], available: Sequence[Mapping[str, Any]]) -> dict:
+    """Resolve only supplied identities. A bare mutable ID must never pick the last snapshot."""
+    matches = [r for r in available if all(r.get(k) == ref.get(k) for k in ("kind", "artifact_id"))
+               and all(ref[k] == r.get(k) for k in SOURCE_IDENTITY_FIELDS[2:] if k in ref)]
+    unique = {json.dumps(source_identity(r), sort_keys=True): r for r in matches}
+    if len(unique) != 1:
+        raise ValueError("ambiguous_analysis_reference" if unique else "unapproved_analysis_reference")
+    return source_identity(next(iter(unique.values())))
+
+
+def _archived_search_source(item: Mapping[str, Any], tenant: str, cache: dict,
+                            env: Mapping[str, str], *, persona_reader: bool) -> None:
+    """Check frozen Search provenance at its existing tenant-scoped Source owner.
+
+    Minutes remain immutable. Neither an excerpt's wording nor absence of test
+    flags in an old case proves that its upstream record is eligible.
+    """
+    from services.knowledge.evidence.models import KnowledgeObject
+    from services.search.filters import is_test_origin_record
+
+    sid = item.get("source_id")
+    bundle_id = item.get("evidence_bundle_id")
+    if (not isinstance(sid, str) or not 0 < len(sid) <= 256
+            or not isinstance(bundle_id, str) or not 0 < len(bundle_id) <= 256):
+        raise ValueError("search_source_identity_unavailable")
+    key = ("search_source", tenant, sid)
+    if key not in cache:
+        if sum(isinstance(k, tuple) and k[0] == "search_source" for k in cache) >= 64:
+            raise ValueError("search_source_read_budget_exceeded")
+        try:
+            deadline = cache.setdefault(("search_deadline", tenant), time.monotonic() + 10)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ValueError("search_source_read_budget_exceeded")
+            base = next((env[k].strip() for k in ("PANTHEON_SOURCE_INGEST_API_URL",
+                "PANTHEON_SOURCE_INGEST_URL", "SOURCE_INGEST_URL") if env.get(k, "").strip()), "")
+            keys = (("PERSONA_SOURCE_INGEST_SERVICE_TOKEN", "PERSONA_POOL_SOURCE_READ_TOKEN")
+                    if persona_reader else ("PANTHEON_SOURCE_INGEST_SERVICE_TOKEN", "SOURCE_INGEST_SERVICE_TOKEN"))
+            token = next((configured_service_token(k, env) for k in keys
+                          if env.get(k, "").strip() or env.get(k + "_FILE", "").strip()), "")
+            if not base or not token:
+                raise ValueError("search_source_owner_unconfigured")
+            request = urllib.request.Request(base.rstrip("/") + "/api/source-ingest/evidence/knowledge-objects/"
+                + urllib.parse.quote(sid, safe=""), headers={"Authorization": "Bearer " + token,
+                "X-Tenant-Id": tenant, "Accept": "application/json"}, method="GET")
+            with urllib.request.urlopen(request, timeout=min(10, remaining)) as response:
+                raw = response.read(1048577)
+            if len(raw) > 1048576:
+                raise ValueError("search_source_response_budget_exceeded")
+            saved = KnowledgeObject.from_dict(json.loads(raw)["knowledge_object"])
+            if saved.knowledge_object_id != sid or saved.tenant_id != tenant:
+                raise ValueError("search_source_scope_mismatch")
+            if len(saved.evidence_bundle_id) > 256:
+                raise ValueError("search_source_owner_invalid_response")
+            # Cache only the eligibility receipt, never another copy of Source text.
+            cache[key] = {"bundle_id": saved.evidence_bundle_id, "test_origin": is_test_origin_record(saved),
+                          "public": "public" in saved.access_scope and not saved.persona_scope and not saved.workspace_scope}
+        except urllib.error.HTTPError as exc:
+            cache[key] = ValueError(f"search_source_owner_http_{exc.code}")
+        except ValueError as exc:
+            # Only our fixed reasons may reach the public case, never JSON/error bodies.
+            cache[key] = ValueError(str(exc) if str(exc).startswith("search_source_")
+                                    else "search_source_owner_invalid_response")
+        except Exception:
+            cache[key] = ValueError("search_source_owner_unavailable")
+    saved = cache[key]
+    if isinstance(saved, Exception):
+        raise saved
+    if saved["bundle_id"] != bundle_id:
+        raise ValueError("search_source_bundle_mismatch")
+    if saved["test_origin"]:
+        raise ValueError("test_source_forbidden")
+    if not saved["public"]:
+        raise ValueError("private_source_forbidden")
+
+
+def public_meeting_source(meeting: Mapping[str, Any], item_id: str, tenant: str, *,
+                          source_cache: dict | None = None, env: Mapping[str, str] | None = None,
+                          persona_reader: bool = False) -> dict:
+    """The frozen shared case, never a live URL, private bank or prior submitted note."""
+    if meeting.get("tenant_id") != tenant:
+        raise ValueError("meeting_source_scope_mismatch")
+    case = meeting.get("case_file") or {}
+    items = [i for g in (case.get("groups") or {}).values() for i in g.get("items", [])
+             if isinstance(i, Mapping) and i.get("item_id") == item_id]
+    if len(items) != 1 or not case.get("digest") or items[0].get("status") in {"unavailable", "denied", "missing", "error"}:
+        raise ValueError("meeting_source_not_resolved")
+    item = items[0]
+    for value in (meeting, case, case.get("subject") or {}, item, item.get("subject_fields") or {}):
+        if value.get("tenant_id", tenant) != tenant:
+            raise ValueError("meeting_source_scope_mismatch")
+        if (value.get("memory_layer") == "persona_private" or value.get("relevance_scope") == "persona_private"
+                or value.get("visibility") == "private" or value.get("private") is True):
+            raise ValueError("private_source_forbidden")
+        if (value.get("is_test") is True or value.get("test_only") is True
+                or value.get("data_origin") in {"test", "fixture", "synthetic"}):
+            raise ValueError("test_source_forbidden")
+    if (item.get("source_owner") == "memory" and item.get("memory_layer") != "institutional"
+            and item.get("relevance_scope") != "persona_and_committee"):
+        raise ValueError("unproven_memory_sharing_scope")
+    if (item.get("kind") in {"meeting_action_ticket", "meeting_action_result"}
+            or item.get("source_kind") == "meeting_action" or item_id.startswith("meeting_action:")):
+        raise ValueError("prior_submission_not_source_support")
+    excerpt = str(item.get("excerpt") or "")
+    if not excerpt or excerpt in {item_id, item.get("source_id")}:
+        raise ValueError("meeting_source_content_missing")
+    if item.get("source_owner") == "search" or item.get("kind") == "search_excerpt":
+        _archived_search_source(item, tenant, {} if source_cache is None else source_cache,
+                                os.environ if env is None else env, persona_reader=persona_reader)
+    ref = {"kind": "meeting_case_item", "artifact_id": item_id, "checksum": case["digest"],
+           "meeting_id": meeting["meeting_id"], "excerpt": excerpt.encode()[:800].decode(errors="ignore")}
+    if case.get("case_file_id"):
+        ref["case_file_id"] = case["case_file_id"]
+    return ref
+
+
+def validate_return_source(ticket: Mapping[str, Any], review: Mapping[str, Any], meeting: Mapping[str, Any]) -> None:
+    """Join Research's actual return to Consultation's submitted snapshot and structured chair decision."""
+    origin = ticket["meeting_action"]
+    series = meeting.get("meeting_series") or {}
+    tid, rev = ticket["ticket_id"], review.get("submission_revision")
+    snapshots = [s for s in meeting.get("prior_actions") or [] if s.get("action_id") == tid]
+    decisions = [r for r in (meeting.get("synthesis") or {}).get("action_reviews") or []
+                 if r.get("action_id") == tid]
+    if (meeting.get("meeting_id") != review.get("review_source")
+            or meeting.get("tenant_id") != ticket["tenant_id"] or meeting.get("status") != "closed"
+            or any(series.get(k) != origin.get(k) for k in ("meeting_type", "subject_ref"))):
+        raise ValueError("review_source_scope_mismatch")
+    if (review.get("decision") != "return" or review.get("reviewed_by") == ticket.get("owner")
+            or review.get("reviewed_by") != (ticket.get("reviewer_id") or origin.get("reviewer_id"))
+            or type(rev) is not int or rev < 1 or len(snapshots) != 1 or len(decisions) != 1):
+        raise ValueError("review_source_return_unbound")
+    snapshot, decision = snapshots[0], decisions[0]
+    refs = lambda rows: {(r.get("kind"), r.get("artifact_id"), r.get("checksum"), r.get("tenant_id"))
+                         for r in rows or [] if isinstance(r, Mapping)}
+    if (snapshot.get("ticket_id") != tid or snapshot.get("meeting_id") != origin["meeting_id"]
+            or snapshot.get("state") != "submitted" or snapshot.get("revision") != rev
+            or snapshot.get("owner") != ticket["owner"] or snapshot.get("assignee") != ticket["owner"]
+            or snapshot.get("assignee_kind") != origin.get("assignee_kind")
+            or snapshot.get("evidence_available") is not True
+            or not refs(ticket.get("evidence_refs"))
+            or refs(snapshot.get("evidence_refs")) != refs(ticket.get("evidence_refs"))
+            or decision.get("decision") != "return" or decision.get("submitted_revision") != rev
+            or decision.get("reason") != review.get("reason")
+            or any(s.get("acceptance_criterion") != origin.get("acceptance_criterion") for s in (snapshot, decision))
+            or refs(decision.get("evidence_refs")) != refs(ticket.get("evidence_refs"))):
+        raise ValueError("review_source_return_unbound")
+
+
+def _source_meeting(mid: str, tenant: str, cache: dict) -> dict:
+    if mid not in cache:
+        if sum(isinstance(k, str) for k in cache) >= 8:
+            raise ValueError("source_meeting_read_budget_exceeded")
+        try:
+            from services.consultation.client import ConsultationServiceClient
+            client = ConsultationServiceClient(
+                base_url=ConsultationServiceClient.resolve_base_url() or "http://consultation-svc:8096",
+                token=configured_service_token("CONSULTATION_SERVICE_TOKEN"),
+                tenant_id=tenant, service_actor="consultation-svc", timeout_seconds=10)
+            meeting = client.get_meeting(urllib.parse.quote(mid, safe=""), max_response_bytes=1048576)
+            if not meeting or meeting.get("meeting_id") != mid or meeting.get("tenant_id") != tenant:
+                raise ValueError("meeting_source_scope_mismatch")
+            cache[mid] = meeting
+        except Exception as exc:
+            cache[mid] = exc
+    if isinstance(cache[mid], Exception):
+        raise cache[mid]
+    return cache[mid]
+
+
+def _note_meeting_sources(note: Mapping[str, Any], ticket: Mapping[str, Any], tenant: str,
+                          cache: dict) -> list[dict]:
+    """Read only the issuing case and the return preceding this note's actual submission.
+
+    The model cannot choose an owner lookup. Historical notes keep their own
+    return even after a later chair replaces the current review_decision.
+    """
+    refs = note.get("source_refs") or []
+    selected = [r for r in refs if isinstance(r, Mapping) and r.get("kind") == "meeting_case_item"]
+    if not selected:
+        return []
+    if len(refs) > 8:
+        raise ValueError("evidence_reference_budget_exceeded")
+    origin = ticket["meeting_action"]
+    events = ticket.get("lifecycle_history") or []
+    submitted = next((e for e in events if e.get("action") == "submit"
+                      and any(r.get("artifact_id") == note.get("note_id")
+                              and r.get("checksum") == note.get("_meeting_digest")
+                              for r in e.get("evidence_refs") or [])), {})
+    returned = next((e for e in reversed(events) if e.get("action") == "return"
+                     and e.get("revision", 0) < submitted.get("revision", 0)), {})
+    meetings, failures = [], []
+    # Always derive the IDs from Research, including for legacy bare citations.
+    for mid, review in ((origin["meeting_id"], None),
+                        ((returned.get("review_decision") or {}).get("review_source"),
+                         returned.get("review_decision"))):
+        if not mid:
+            continue
+        try:
+            source = _source_meeting(mid, tenant, cache)
+            if review:
+                validate_return_source({**ticket, "evidence_refs": returned["evidence_refs"]}, review, source)
+            meetings.append(source)
+        except Exception as exc:
+            failures.append({"meeting_id": mid, "reason": str(exc) if isinstance(exc, ValueError)
+                             else "consultation_owner_unavailable"})
+    results = []
+    for ref in selected:
+        record = {"reference": source_identity(ref), "status": "unavailable"}
+        candidates, rejected = [], []
+        for source in meetings:
+            try:
+                candidates.append(public_meeting_source(source, ref.get("artifact_id"), tenant,
+                                                        source_cache=cache))
+            except ValueError as exc:
+                rejected.append(str(exc))
+        try:
+            # Missing a candidate case must not make an ambiguous legacy ID look unique.
+            if failures and not ref.get("meeting_id"):
+                raise ValueError("source_snapshot_unavailable")
+            identity = select_action_source(ref, candidates)
+            resolved = next(r for r in candidates if source_identity(r) == identity)
+            record.update(status="ok", **resolved)
+        except ValueError as exc:
+            record["reason"] = str(exc)
+            if rejected:
+                record["source_reasons"] = sorted(set(rejected))
+            if failures:
+                record["unavailable"] = failures
+        results.append(record)
+    return results
+
+
 def read_meeting_actions(meeting: Mapping[str, Any], *, transport: HttpTransport | None = None) -> dict:
     """Three bounded owner queries; no meeting archive or semantic-memory scan.
 
@@ -1377,6 +1617,7 @@ def read_meeting_actions(meeting: Mapping[str, Any], *, transport: HttpTransport
     # Each lane has an independent eight-read allocation. No ticket is deferred
     # merely because another lane used its allocation; at most 24 owner reads.
     evidence = []
+    source_meetings, source_tickets = {}, {}
     for item in sorted(items, key=lambda a: a["state"] != "submitted"):
         refs = item.get("evidence_refs") or []
         item["evidence_available"] = bool(refs)
@@ -1409,6 +1650,25 @@ def read_meeting_actions(meeting: Mapping[str, Any], *, transport: HttpTransport
                 if len(json.dumps(content).encode()) > 16384:
                     raise MeetingOutputRoutingError("evidence_content_exceeds_budget", status_code=502)
                 record.update(status="ok", content=content, checksum=checksum)
+                if kind == "research_note" and any(isinstance(r, Mapping) and r.get("kind") == "meeting_case_item"
+                                                    for r in saved.get("source_refs") or []):
+                    tid = item["action_id"]
+                    if tid not in source_tickets:
+                        try:
+                            source_tickets[tid] = _ticket_receipt(_action_request(
+                                "GET", "/api/research/tickets/" + urllib.parse.quote(tid, safe=""),
+                                tenant, transport=transport), tenant, ticket_id=tid,
+                                origin={**series, "meeting_id": item["meeting_id"]})
+                            if source_tickets[tid].get("owner") != item.get("owner"):
+                                raise MeetingOutputRoutingError("evidence_owner_mismatch", status_code=502)
+                        except Exception as exc:
+                            source_tickets[tid] = exc
+                    if isinstance(source_tickets[tid], Exception):
+                        record["source_status"] = "unavailable"
+                        raise source_tickets[tid]
+                    sources = _note_meeting_sources(saved, source_tickets[tid], tenant, source_meetings)
+                    record["source_evidence"] = sources
+                    record["source_status"] = "ok" if all(r["status"] == "ok" for r in sources) else "partial"
             except Exception as exc:
                 item["evidence_available"] = False
                 record["reason"] = str(exc) if isinstance(exc, MeetingOutputRoutingError) else type(exc).__name__
