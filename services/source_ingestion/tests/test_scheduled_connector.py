@@ -2989,6 +2989,259 @@ def test_host_offering_readback_skips_without_failure_or_dlq_and_recovers(steady
     assert resumed["ran"][0]["receipt"]["normalized_count"] == 2
 
 
+def test_not_installed_collector_source_makes_zero_frontiers_and_dlq_then_readmits(steady_stack, monkeypatch):
+    import json
+    from services.source_ingestion import controller_worker as cw
+    from services.source_ingestion.connectors.base import SourceEvidenceError
+    from services.source_ingestion.tests.test_collector_bundle_connector import _INTAKE_SIZES
+
+    http, module, _ = steady_stack
+    spec = _INTAKE_SIZES[2]
+    source = spec[0]
+    files = _intake_files(monkeypatch, spec, ["2024-11-12"], count=2)
+    full_index = files["bundles/index.json"]
+    full_status = json.loads(files["status.json"])
+
+    files["bundles/index.json"] = json.dumps({"bundles": []}).encode()
+    files["status.json"] = json.dumps(
+        {
+            "collector_version": "1.0.0",
+            "sources": {
+                "collector-other-installed": {
+                    "status": "complete",
+                    "offered": True,
+                    "offered_reason": None,
+                }
+            },
+        }
+    ).encode()
+
+    assert http.post("/api/source-ingest/connectors", json=_intake_config(source)).status_code == 201
+    assert http.put(
+        f"/api/source-ingest/connectors/{source}/schedule",
+        json={"enabled": True, "interval_seconds": 86400},
+    ).status_code == 200
+
+    actual = cw.read_actual_state_with_fetch_bindings(api_url="http://source-ingest.test:8097")
+    item = next(i for i in actual["connectors"] if i["connector_id"] == source)
+    assert item["collector_offering"] == {"offered": False, "reason": "collector_source_not_installed"}
+    assert item["freshness"]["status"] == "never_ingested"
+    assert item["source_health"] is None
+    assert cw.select_collector_pull_connectors(actual, _steady_reconcile([source])) == []
+
+    for _ in range(3):
+        sweep = http.post("/api/source-ingest/run-scheduled")
+        assert sweep.status_code == 200, sweep.text
+        body = sweep.json()
+        assert body["summary"]["total_enqueued"] == 0
+        assert body["summary"]["total_ran"] == 0
+        assert body["summary"]["total_failed"] == 0
+        assert source in body["skipped"]
+        tick = cw.run_schedule_tick(
+            api_url="http://source-ingest.test:8097",
+            max_concurrency=1,
+            exclusive_connector_ids=[source],
+            force_connector_ids=[],
+            controller_token=module.runtime.controller_token,
+        )
+        assert tick["summary"]["total_enqueued"] == 0
+        assert tick["summary"]["total_ran"] == 0
+        assert tick["summary"]["total_failed"] == 0
+
+    assert module.runtime.store.list_frontier() == []
+    assert module.runtime.store.list_runs() == []
+    assert module.runtime.store.list_receipts() == []
+    assert module.runtime.dead_letter_queue.entries() == []
+    assert module.runtime.source_health_store.get(source) is None
+
+    # Direct/manual pull retains the fail-closed empty-outcome rule.
+    with pytest.raises(SourceEvidenceError, match="collector empty outcome is not verified no-new-data:.*collector_status_missing_source"):
+        module.runtime.configured_fetcher.fetch_batch(source, None, trace_id="manual-direct-pull")
+
+    # Adding the source to status.json re-admits it on the next snapshot without a restart.
+    files["bundles/index.json"] = full_index
+    files["status.json"] = json.dumps(full_status).encode()
+    resumed_actual = cw.read_actual_state_with_fetch_bindings(api_url="http://source-ingest.test:8097")
+    resumed_item = next(i for i in resumed_actual["connectors"] if i["connector_id"] == source)
+    assert resumed_item["collector_offering"] == {"offered": True, "reason": None}
+    selected, resumed = _steady_step(_steady_reconcile([source]))
+    assert selected == [source]
+    assert resumed["summary"]["total_failed"] == 0
+    assert resumed["ran"][0]["receipt"]["normalized_count"] == 2
+
+
+@pytest.mark.parametrize("prior_state", ["watermark", "completed_receipt", "fetch_request_cursor", "fetch_state_cursor"])
+def test_missing_collector_source_after_prior_consumption_still_fails_closed(steady_stack, monkeypatch, prior_state):
+    import json
+    from services.source_ingestion import controller_worker as cw
+    from services.source_ingestion.scheduler import IngestReceipt, SourceWatermark
+    from services.source_ingestion.tests.test_collector_bundle_connector import _INTAKE_SIZES
+
+    http, module, _ = steady_stack
+    spec = _INTAKE_SIZES[2]
+    source = spec[0]
+    files = _intake_files(monkeypatch, spec, ["2024-11-12"], count=2)
+    files["bundles/index.json"] = json.dumps({"bundles": []}).encode()
+    files["status.json"] = json.dumps(
+        {"sources": {"collector-other-installed": {"status": "complete", "offered": True, "offered_reason": None}}}
+    ).encode()
+
+    cfg_payload = _intake_config(source)
+    if prior_state == "fetch_request_cursor":
+        cfg_payload["fetch"] = {
+            **cfg_payload["fetch"],
+            "request": {**cfg_payload["fetch"].get("request", {}), "cursor": "2024-11-12T00:00:00Z#run1"},
+        }
+    assert http.post("/api/source-ingest/connectors", json=cfg_payload).status_code == 201
+    assert http.put(
+        f"/api/source-ingest/connectors/{source}/schedule",
+        json={"enabled": True, "interval_seconds": 86400},
+    ).status_code == 200
+
+    if prior_state == "watermark":
+        module.runtime.store.update_watermark(
+            SourceWatermark(
+                connector_id=source,
+                source_type="market",
+                value="2024-11-12T00:00:00Z#run1",
+                updated_at="2020-01-01T00:00:00Z",
+                last_ingest_run_id="ingest-prior-wm",
+            )
+        )
+    elif prior_state == "completed_receipt":
+        module.runtime.store.upsert_receipt(
+            IngestReceipt(
+                ingest_run_id="ingest-prior-completed",
+                connector_id=source,
+                status="completed",
+                trigger_type="scheduled",
+                trace_id="trace-prior",
+                started_at="2020-01-01T00:00:00Z",
+                finished_at="2020-01-01T00:00:05Z",
+                created_at="2020-01-01T00:00:05Z",
+                source_timestamp="2020-01-01T00:00:00Z",
+                source_timestamp_status="valid",
+                raw_count=1,
+                normalized_count=1,
+                rejected_count=0,
+                watermark=None,
+                evidence_refs={},
+            )
+        )
+    elif prior_state == "fetch_state_cursor":
+        module.runtime.connector_store.record_fetch_attempt(
+            source,
+            success=False,
+            error="prior partial",
+            collector_outcome={"next_cursor": "2024-11-12T00:00:00Z#run1"},
+        )
+
+    actual = cw.read_actual_state_with_fetch_bindings(api_url="http://source-ingest.test:8097")
+    item = next(i for i in actual["connectors"] if i["connector_id"] == source)
+    assert item["collector_offering"] == {"offered": None, "reason": "collector_offering_unverified"}
+    assert cw.select_collector_pull_connectors(actual, _steady_reconcile([source])) == [source]
+
+    sweep = http.post("/api/source-ingest/run-scheduled")
+    assert sweep.status_code == 200, sweep.text
+    body = sweep.json()
+    assert body["summary"]["total_enqueued"] == 1
+    assert body["summary"]["total_failed"] == 1
+    assert "collector_status_missing_source" in body["failed"][0]["error"]
+    assert len(module.runtime.store.list_frontier()) == 1
+    assert len(module.runtime.dead_letter_queue.entries()) == 1
+
+
+@pytest.mark.parametrize("bad_status", ["missing_file", "invalid_json", "missing_sources_key", "entry_without_offered"])
+def test_unreadable_or_malformed_collector_status_still_fails_closed(steady_stack, monkeypatch, bad_status):
+    import json
+    from services.source_ingestion import controller_worker as cw
+    from services.source_ingestion.tests.test_collector_bundle_connector import _INTAKE_SIZES
+
+    http, module, _ = steady_stack
+    spec = _INTAKE_SIZES[2]
+    source = spec[0]
+    files = _intake_files(monkeypatch, spec, ["2024-11-12"], count=2)
+    files["bundles/index.json"] = json.dumps({"bundles": []}).encode()
+    if bad_status == "missing_file":
+        files.pop("status.json", None)
+    elif bad_status == "invalid_json":
+        files["status.json"] = b"{not-json"
+    elif bad_status == "missing_sources_key":
+        files["status.json"] = json.dumps({"collector_version": "1.0.0"}).encode()
+    elif bad_status == "entry_without_offered":
+        files["status.json"] = json.dumps({"sources": {source: {"status": "ok"}}}).encode()
+
+    assert http.post("/api/source-ingest/connectors", json=_intake_config(source)).status_code == 201
+    assert http.put(
+        f"/api/source-ingest/connectors/{source}/schedule",
+        json={"enabled": True, "interval_seconds": 86400},
+    ).status_code == 200
+
+    actual = cw.read_actual_state_with_fetch_bindings(api_url="http://source-ingest.test:8097")
+    item = next(i for i in actual["connectors"] if i["connector_id"] == source)
+    assert item["collector_offering"] == {"offered": None, "reason": "collector_offering_unverified"}
+    assert cw.select_collector_pull_connectors(actual, _steady_reconcile([source])) == [source]
+
+    sweep = http.post("/api/source-ingest/run-scheduled")
+    assert sweep.status_code == 200, sweep.text
+    body = sweep.json()
+    assert body["summary"]["total_enqueued"] == 1
+    assert body["summary"]["total_failed"] == 1
+    assert len(module.runtime.store.list_frontier()) == 1
+    assert len(module.runtime.dead_letter_queue.entries()) == 1
+
+
+def test_not_installed_collector_with_prior_failed_attempts_only_stops_growth_and_keeps_accumulated_dlq(
+    steady_stack, monkeypatch
+):
+    import json
+    from services.source_ingestion import controller_worker as cw
+    from services.source_ingestion.tests.test_collector_bundle_connector import _INTAKE_SIZES
+
+    http, module, _ = steady_stack
+    spec = _INTAKE_SIZES[2]
+    source = spec[0]
+    files = _intake_files(monkeypatch, spec, ["2024-11-12"], count=2)
+    files["bundles/index.json"] = json.dumps({"bundles": []}).encode()
+    # First sweep with unreadable status produces one failed frontier and one accumulated DLQ entry.
+    files.pop("status.json", None)
+
+    assert http.post("/api/source-ingest/connectors", json=_intake_config(source)).status_code == 201
+    assert http.put(
+        f"/api/source-ingest/connectors/{source}/schedule",
+        json={"enabled": True, "interval_seconds": 86400},
+    ).status_code == 200
+
+    initial = http.post("/api/source-ingest/run-scheduled")
+    assert initial.status_code == 200, initial.text
+    assert initial.json()["summary"]["total_failed"] == 1
+    frontiers_before = len(module.runtime.store.list_frontier())
+    runs_before = len(module.runtime.store.list_runs())
+    dlq_before = len(module.runtime.dead_letter_queue.entries())
+    assert frontiers_before == 1 and runs_before == 1 and dlq_before == 1
+
+    # Once status.json is readable without the source (and still no watermark/completed receipt),
+    # further sweeps create zero new frontiers/runs/DLQ while leaving accumulated rows untouched.
+    files["status.json"] = json.dumps(
+        {"sources": {"collector-other-installed": {"status": "complete", "offered": True, "offered_reason": None}}}
+    ).encode()
+    actual = cw.read_actual_state_with_fetch_bindings(api_url="http://source-ingest.test:8097")
+    item = next(i for i in actual["connectors"] if i["connector_id"] == source)
+    assert item["collector_offering"] == {"offered": False, "reason": "collector_source_not_installed"}
+    assert item["source_health"]["status"] == "failed"
+
+    for _ in range(3):
+        sweep = http.post("/api/source-ingest/run-scheduled")
+        assert sweep.status_code == 200, sweep.text
+        assert sweep.json()["summary"]["total_enqueued"] == 0
+        assert sweep.json()["summary"]["total_ran"] == 0
+        assert sweep.json()["summary"]["total_failed"] == 0
+
+    assert len(module.runtime.store.list_frontier()) == frontiers_before
+    assert len(module.runtime.store.list_runs()) == runs_before
+    assert len(module.runtime.dead_letter_queue.entries()) == dlq_before
+
+
 def test_real_controller_real_size_backfill_fits_timeout_and_shared_48h_budget(steady_stack, monkeypatch, tmp_path):
     """Cold latest rows plus a full 6000-row TPEx historical day through native persistence."""
     import json
