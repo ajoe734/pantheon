@@ -286,7 +286,7 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
         eligible_keys = set()
         for key, raw in raw_by_key.items():
             value = ((by_key.get(key, {}).get("telemetry_summary") or {}).get("metrics") or {}).get(metric)
-            stale_source = source_stale(raw)
+            stale_source = source_stale(raw, binding_id=key[1])
             comparable = pnl_scope(raw, expected[key].get("deployment_stage") or expected[key].get("deployment_mode"), key[1]) is not None if metric == "pnl" else bool(raw.get(metric + "_at") and (raw.get("window") or raw.get(metric + "_period_start_at") or (raw.get("pnl_period_start_at") if metric == "drawdown" else None)))
             if metric == "fill_rate":
                 window = (raw.get("fill_rate_details") or {}).get("window") or {}
@@ -319,6 +319,9 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
                 ctx = item.get("performance_context") or {}
                 if ctx.get("pnl_at") != raw.get("pnl_at"):
                     raise Unverifiable("ranking_sample_changed_during_read")
+                if source_stale(raw, binding_id=key[1]):
+                    failures.append("ranked_comparison_scope_mismatch")
+                    continue
                 ratio = capital_return(raw, stage, key[1])
                 uses_return = rank_scope.get("basis") == "return_on_capital"
                 if uses_return and ratio is None:

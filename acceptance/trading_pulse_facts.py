@@ -112,14 +112,6 @@ def pnl_definition(raw):
     return None
 
 
-def source_stale(raw):
-    stale = raw.get("staleness") or {}
-    age, threshold = number(stale.get("age_seconds")), number(stale.get("threshold_seconds"))
-    return bool(raw.get("_valuation_failure") or stale.get("is_stale")
-                or stale.get("status") == "stale"
-                or (age is not None and threshold is not None and age > threshold))
-
-
 def _time(value):
     try:
         result = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -128,12 +120,82 @@ def _time(value):
         return None
 
 
+def _heartbeat_stale(raw):
+    stale = raw.get("staleness")
+    if not isinstance(stale, dict):
+        return False
+    age, threshold = number(stale.get("age_seconds")), number(stale.get("threshold_seconds"))
+    return bool(
+        stale.get("is_stale")
+        or str(stale.get("status") or "").strip().lower() == "stale"
+        or (age is not None and threshold is not None and age > threshold)
+    )
+
+
+def _known_valued_sample_at_pnl_at(raw, binding_id=None):
+    """True when raw holds a reconciled known quarter_equity sample at raw['pnl_at']."""
+    pnl = number(raw.get("pnl"))
+    pnl_time = _time(raw.get("pnl_at"))
+    bid = binding_id or raw.get("binding_id") or raw.get("runtime_binding_id")
+    if pnl is None or pnl_time is None or not bid:
+        return False
+    pnl_bid = raw.get("pnl_binding_id")
+    if pnl_bid and pnl_bid != bid:
+        return False
+    rid = raw.get("runtime_id")
+    period_start = _time(raw.get("pnl_period_start_at"))
+    raw_def = raw.get("pnl_definition")
+    for obs in raw.get("quarter_equity_observations") or []:
+        if not isinstance(obs, dict):
+            continue
+        method = obs.get("valuation_method")
+        if (obs.get("status") != "known"
+                or obs.get("binding_id") != bid
+                or (rid and obs.get("runtime_id", rid) != rid)
+                or _time(obs.get("as_of")) != pnl_time
+                or method != "fill_cash_ledger_mark_to_market"
+                or (raw_def and raw_def != method)):
+            continue
+        obs_start = obs.get("period_start_at")
+        if period_start is not None and obs_start is not None and _time(obs_start) != period_start:
+            continue
+        capital = number(obs.get("initial_cash"))
+        equity = number(obs.get("equity") if obs.get("equity") is not None else obs.get("portfolio_value"))
+        observed_pnl = number(obs.get("pnl"))
+        if (capital is not None and capital > 0 and equity is not None and observed_pnl is not None
+                and math.isclose(observed_pnl, pnl, rel_tol=1e-9, abs_tol=1e-6)
+                and math.isclose(equity, capital + pnl, rel_tol=1e-9, abs_tol=1e-6)):
+            return True
+    return False
+
+
+def last_valued_sample_after_failure(raw, binding_id=None):
+    """True when _valuation_failure is strictly after pnl_at and a known sample exists at pnl_at."""
+    failure = raw.get("_valuation_failure")
+    if not isinstance(failure, dict) or not failure:
+        return False
+    pnl_time = _time(raw.get("pnl_at"))
+    failure_time = _time(failure.get("at"))
+    if pnl_time is None or failure_time is None or failure_time <= pnl_time:
+        return False
+    return _known_valued_sample_at_pnl_at(raw, binding_id=binding_id)
+
+
+def source_stale(raw, binding_id=None):
+    if _heartbeat_stale(raw):
+        return True
+    failure = raw.get("_valuation_failure")
+    if not failure:
+        return False
+    return not last_valued_sample_after_failure(raw, binding_id=binding_id)
+
+
 def pnl_scope(raw, stage, binding_id):
     currency, conflict = ledger_currency(raw, binding_id)
     start, end = raw.get("pnl_period_start_at"), raw.get("pnl_at")
     definition = pnl_definition(raw)
     first, last = _time(start), _time(end)
-    if (conflict or source_stale(raw) or not all((stage, currency, definition))
+    if (conflict or source_stale(raw, binding_id=binding_id) or not all((stage, currency, definition))
             or first is None or last is None or last < first):
         return None
     return stage, currency, start, end, definition
