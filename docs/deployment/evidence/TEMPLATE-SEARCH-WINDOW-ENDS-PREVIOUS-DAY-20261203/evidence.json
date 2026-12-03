@@ -1,0 +1,100 @@
+{
+  "task_id": "TEMPLATE-SEARCH-WINDOW-ENDS-PREVIOUS-DAY-20261203",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "register_class": "RC2",
+  "coordination_owner": "discovery class row (owner 2dc972b7); operator decision 2026-12-03",
+  "delivery_state": "source_ready_for_exact_head_review",
+  "source_anchor_commit": "583ba746a19a748e22abd7611be968053226b4af",
+  "change": {
+    "shared_rule": "Added public settled_end_day(as_of) (UTC date of as_of minus one day) and refuse_stale_boundary(boundary, end_day) (refuses with daily_bars_store_stale when newest stored session is older than policy.max_stale_calendar_days before end_day) in services/research/governed_market_dataset.py.",
+    "card_binding": "Removed _binding_end_day from services/source_ingestion/distillation_controller.py; resolve_card_dataset_binding now calls governed.settled_end_day(as_of) and governed.refuse_stale_boundary(boundary, end). Card binding behavior and all existing tests are unchanged.",
+    "template_search": "services/research/main.py::_load_template_search_governed_dataset takes as_of from the run's own clock (_template_search_as_of -> utc_now), passes end_date=settled_end_day(as_of) to build_market_boundary, enforces refuse_stale_boundary(boundary, end_day), and sets dataset['market_boundary']['end_day'] = end_day. services/research/template_demand_search.py::TemplateDemandSearch._run copies market_boundary.end_day into record['survivorship']['end_day'] right next to survivorship.window, so both the research demand store and the rrun-* record carry it.",
+    "unchanged": "_RETRAIN_DATASET_LOADER test path is unchanged; docs/operations/problem-register.md was not edited; no other build_market_boundary/resolve_governed_dataset caller was changed.",
+    "runtime_budget": "No new writer, file, table, job, cadence, or cache. The governed market boundary is still built once per run."
+  },
+  "validation": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_governed_market_dataset.py services/source_ingestion/tests/test_distillation_controller.py",
+      "exit_code": 0,
+      "result": "82 passed, 2 warnings in 45.81s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_template_demand_search.py services/research/tests/test_persona_cycle_demand_integration.py services/research/tests/test_hypothesis_card_gate_candidate.py",
+      "exit_code": 0,
+      "result": "88 passed, 798 warnings in 278.19s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_card_admission_production_integration.py",
+      "exit_code": 0,
+      "result": "6 passed, 102 warnings in 176.34s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m py_compile services/research/governed_market_dataset.py services/research/main.py services/research/template_demand_search.py services/research/tests/test_governed_market_dataset.py services/research/tests/test_template_demand_search.py services/source_ingestion/distillation_controller.py services/source_ingestion/tests/test_distillation_controller.py",
+      "exit_code": 0,
+      "result": "PY_COMPILE_OK"
+    }
+  ],
+  "new_tests_cover": [
+    "At 10:00Z on weekday D with D's bars stored, template search window ends at D-1 (end_day=D-1, window_end=D-1).",
+    "At 00:30Z on D+1, template search window ends at D.",
+    "On Monday 10:00Z with Monday's bars stored, window ends at the previous Friday's session; on the day after a holiday, window ends at the last trading session.",
+    "A store whose newest session is older than policy.max_stale_calendar_days before end_day is refused with daily_bars_store_stale (11 days refused, 7 days accepted).",
+    "Card binding resolves the exact same end day as before for the same as_of (UTC and UTC+09:00), now from governed_market_dataset.settled_end_day.",
+    "Survivorship attestation (attest_daily_bars_window) is asked for exactly the trimmed window sessions (excluding D), and both the demand store row and rrun-* record survivorship.end_day next to survivorship.window with includes_delisted=True and includes_suspended=True.",
+    "_RETRAIN_DATASET_LOADER override path remains unchanged."
+  ],
+  "residual_callers_taking_newest_stored_session_not_changed_here": [
+    {
+      "caller": "services/control-plane/persona/persona_strategy_pool.py:47 (governed_market_boundary -> governed.build_market_boundary())",
+      "takes_newest_stored_session": true,
+      "needs_survivorship_attestation": false,
+      "why": "Checks pool candidate symbol membership against boundary.symbols and records boundary.snapshot_id; does not run a survivorship-gated screen or call market_from_dataset."
+    },
+    {
+      "caller": "services/research/main.py:3286 (now line 3298, _load_template_search_governed_dataset)",
+      "takes_newest_stored_session": false,
+      "needs_survivorship_attestation": true,
+      "why": "Fixed in this task: now passes end_date=settled_end_day(as_of) and enforces refuse_stale_boundary(boundary, end_day); template_demand_search.market_from_dataset requires full survivorship attestation over the trimmed window."
+    },
+    {
+      "caller": "services/research/alpha_templates/schedule.py:163,200 (TemplateEvaluationScheduler._due -> _boundary() -> gmd.build_market_boundary(end_date=None, now=self._clock))",
+      "takes_newest_stored_session": true,
+      "needs_survivorship_attestation": false,
+      "why": "Starts a new standalone template evaluation cycle at the newest stored session (subsequent batches pin end_date=cycle['window_end']); reads bars via universe_from_dataset without calling market_from_dataset or requiring survivorship attestation."
+    },
+    {
+      "caller": "services/research/governed_market_dataset.py:496 (now line 516, probe_selection -> build_market_boundary(root, end_date=end) when snapshot_id is None)",
+      "takes_newest_stored_session": true,
+      "needs_survivorship_attestation": false,
+      "why": "Read-only selection probe. Note: line 525 calls market_from_dataset(dataset, root=root) (which executes attest_daily_bars_window), but _market(...) only validates candidate_pool_market.v1 structure and does not gate on market_survivorship_attested."
+    },
+    {
+      "caller": "services/persona/pool_dataset_authority.py:218 (_load_price -> governed.resolve_governed_dataset(symbols=..., now=now, env=source) without snapshot_id or end_date)",
+      "takes_newest_stored_session": true,
+      "needs_survivorship_attestation": false,
+      "why": "Pool admission price-dataset loader evaluates candidate or mandate symbols; does not build candidate_pool_market or require survivorship attestation."
+    },
+    {
+      "caller": "services/research/alpha_replication/card_production_wiring.py:339 (build_dataset_resolver -> resolve -> governed.resolve_governed_dataset(snapshot_id=pinned, ...))",
+      "takes_newest_stored_session": true,
+      "needs_survivorship_attestation": true,
+      "why": "Pinned gmd- snapshots written by distillation_controller are already bound to settled_end_day, so they do not read the newest session; however, an unpinned logical id (governed-market:tw-daily) passes snapshot_id=None and resolves the newest stored session, and whole-market bindings call market_from_dataset (line 351), which requires survivorship attestation and would hit the same D+1 01:00Z TWSE suspension coverage gap."
+    },
+    {
+      "caller": "services/execution/lean_runtime/member_virtual_book.py:407 (governed_admission_replay_source -> build -> resolve_governed_dataset(symbols=..., sessions=..., min_instruments=1, ...) without snapshot_id or end_date)",
+      "takes_newest_stored_session": true,
+      "needs_survivorship_attestation": false,
+      "why": "Uses newest stored day as upper bound of _window_manifests before slicing to requested sessions plus warmup; replays already-admitted pool members via pool_admission._replay with no survivorship attestation read."
+    }
+  ],
+  "other_caller_audit_note": "services/control-plane/bff/agora/research/dispatcher.py:6 defines an unrelated Agora BFF dataset-store lookup helper also named resolve_governed_dataset (not governed_market_dataset.resolve_governed_dataset).",
+  "hosted_proof": {
+    "status": "pending_after_first_serving_root",
+    "merged": false,
+    "deployed": false,
+    "accepted": false,
+    "to_verify_after_research_switch": "Read the first natural 10:00Z persona template-search run on a trading day after the research-service switch from the research demand store and its rrun-* record: template_search.survivorship.end_day == previous day, survivorship.window.last == that day, includes_delisted == true, includes_suspended == true, templates_attempted and excluded_by_reason recorded; report release, SHAs, and research container start time.",
+    "read_timeout_note": "If preflight fails only with survivorship_read_timeout, record elapsed seconds and timeout and repeat on the next trading day; read timeout is a separate register instance."
+  }
+}
