@@ -3220,8 +3220,9 @@ def record_chair_new_evidence(
     for idx, raw in enumerate(evidence_items):
         if not isinstance(raw, Mapping):
             continue
-        if any(str(raw.get(k) or "").lower() in _PRIVATE_EVIDENCE_MARKERS
-               for k in ("memory_layer", "relevance_scope", "visibility_scope", "scope", "memory_scope")):
+        if _is_private_meeting_item(raw) or any(
+                str(raw.get(k) or "").lower() in _PRIVATE_EVIDENCE_MARKERS
+                for k in ("memory_layer", "relevance_scope", "visibility_scope", "scope", "memory_scope")):
             raise MeetingRefusedError(
                 "private_memory_forbidden",
                 "private memory cannot be recorded as meeting evidence",
@@ -4221,7 +4222,37 @@ def execute_persona_meeting(
         # retry's content (idempotency key) is unchanged.
         meeting["memory_read_refusals"] = dict(memory_refusals)
     meeting["status"] = "in_round"
+    # Rounds 1-2 always replay the immutable opening inputs (same provider idempotency
+    # content on an execution retry); chair evidence that arrived mid-run joins only round 3.
+    if "opening_item_ids" not in meeting:
+        meeting["opening_item_ids"] = sorted(
+            {str(i.get("item_id") or i.get("id")) for i in case_file_items if isinstance(i, Mapping)}
+            | {str(i.get("item_id") or i.get("id"))
+               for i in (((case_file.get("groups") or {}).get("evidence") or {}).get("items") or [])
+               if isinstance(i, Mapping)}
+        )
+        _og = ((case_file.get("groups") or {}).get("evidence") or {})
+        if _og.get("status"):
+            meeting["opening_evidence_status"] = str(_og["status"])
     store.put_meeting(meeting)
+    _opening_ids = set(meeting["opening_item_ids"])
+    _late_ids = {
+        str(i.get("item_id")) for i in meeting.get("new_evidence") or []
+        if isinstance(i, Mapping) and str(i.get("item_id")) not in _opening_ids
+    }
+    if _late_ids:
+        full_case_file, full_case_file_items = case_file, case_file_items
+        case_file_items = [i for i in full_case_file_items if str(i.get("item_id") or i.get("id")) not in _late_ids]
+        case_file = copy.deepcopy(dict(full_case_file))
+        _g = dict((case_file.get("groups") or {}))
+        if isinstance(_g.get("evidence"), Mapping):
+            _eg = dict(_g["evidence"])
+            _eg["items"] = [i for i in _eg.get("items") or []
+                            if str(i.get("item_id") or i.get("id")) not in _late_ids]
+            if meeting.get("opening_evidence_status"):
+                _eg["status"] = meeting["opening_evidence_status"]
+            _g["evidence"] = _eg
+            case_file["groups"] = _g
 
     allowed_case_ids = {
         str(cid)

@@ -4410,3 +4410,51 @@ def test_review_before_execution_return_honors_original_call_budget(stack):
     assert record['status'] == 'closed', record
     assert [r['round'] for r in record['rounds']] == [1, 2]
     assert record['evidence_outcome']['status'] == 'not_used'
+
+
+def test_chair_evidence_round_three_execution_retry_replays_frozen_inputs(stack, monkeypatch):
+    """A blocked round-3 call retries with immutable round 1-2 inputs and the frozen round-3 evidence."""
+    from services.consultation.provider import ContributionBlocked
+
+    mid = _open_chair_timing_meeting(stack, new_evidence=[])
+    double = stack["double"]
+    invoke = double.invoke
+    state = {"posted": False, "blocked": False}
+
+    def observe(prompt, **kwargs):
+        request = json.loads(prompt.split("Consultation envelope JSON: ", 1)[1].splitlines()[0])["request"]
+        ctx = request.get("meeting") or (request.get("metadata") or {}).get("meeting") or {}
+        if ctx.get("round") == 2 and not state["posted"]:
+            _post_chair_evidence(stack, mid, [_CHAIR_LATE_ITEM])
+            state["posted"] = True
+        if ctx.get("round") == 3 and not state["blocked"]:
+            state["blocked"] = True
+            raise ContributionBlocked("injected one-time block before first round3 obtain")
+        return invoke(prompt, **kwargs)
+
+    monkeypatch.setattr(double, "invoke", observe)
+    for _ in range(4):
+        _tick(stack)
+        if consultation_main.store.get_meeting(mid)["status"] == "closed":
+            break
+    record = consultation_main.store.get_meeting(mid)
+    assert state["blocked"] is True
+    assert record["status"] == "closed"
+    assert [r["round"] for r in record["rounds"]] == [1, 2, 3]
+    assert [i["item_id"] for i in record["new_evidence"]] == [_CHAIR_LATE_ITEM["item_id"]]
+    assert sum(1 for i in record["case_file_items"] if i["item_id"] == _CHAIR_LATE_ITEM["item_id"]) == 1
+
+
+@pytest.mark.parametrize("marker", [
+    {"visibility_scope": "private_user"},
+    {"is_private": True},
+    {"kind": "persona_private_memory"},
+    {"memory_layer": "persona_private"},
+])
+def test_chair_evidence_rejects_private_items_without_writing(stack, marker):
+    mid = _open_chair_timing_meeting(stack, new_evidence=[])
+    before = consultation_main.store.get_meeting(mid)
+    with pytest.raises(ConsultationClientError) as exc:
+        _post_chair_evidence(stack, mid, [{**_CHAIR_LATE_ITEM, **marker}])
+    assert str(exc.value) == "private_memory_forbidden"
+    assert consultation_main.store.get_meeting(mid) == before

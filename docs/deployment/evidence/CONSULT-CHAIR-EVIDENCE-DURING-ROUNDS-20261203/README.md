@@ -33,3 +33,10 @@ Natural hosted same-meeting return: executable GET-only check = `acceptance/meet
 - Existing read-only probe `acceptance/probes/meeting-action-followthrough` accepts optional `ACCEPTANCE_MEETING_ACTION_INROUND=<meeting_id>`. `check_in_round_evidence` reads the operator BFF projection (`case_file_items[].received_after_round`, round 3 positions); owner-only `new_evidence`/`evidence_cutoff` are optional. Preloaded-only or unrelated items stay pending; a missing round 3 is a violation.
 - Storage: `docs/operations/storage-manifest.json` `consult_lifecycle_events.jsonl` covers the event-driven upserts (no new cadence).
 - Hosted natural in-round observation remains pending; no served-pair claim.
+
+## Review round 2 fixes
+
+- Execution retry: the first run persists `opening_item_ids` (and `opening_evidence_status`) on the meeting. Rounds 1-2 always rebuild their provider request from these immutable opening inputs, so a retry after e.g. a blocked round-3 call replays the same idempotency content; chair evidence that arrived mid-run joins only round 3 (frozen set). No fresh idempotency keys. Size: one id list (~tens of ids) plus one short string per meeting; no new writer or cadence.
+- Privacy: chair evidence is refused with `private_memory_forbidden` when the existing `_is_private_meeting_item` predicate matches before normalization (`visibility_scope=private_user`, `is_private`, `kind=persona_private_memory`, etc.), with no write.
+- Tests: `test_chair_evidence_round_three_execution_retry_replays_frozen_inputs` (HTTP fixture, one injected ContributionBlocked before first round-3 obtain) and `test_chair_evidence_rejects_private_items_without_writing`; 317 passed across the three acceptance files.
+- Hosted natural in-round observation remains pending; no deployed/accepted claim.

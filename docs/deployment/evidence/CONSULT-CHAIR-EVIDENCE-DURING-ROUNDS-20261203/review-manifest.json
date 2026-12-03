@@ -1,10 +1,10 @@
 {
   "task_id": "CONSULT-CHAIR-EVIDENCE-DURING-ROUNDS-20261203",
   "pr": 8301,
-  "source_commit": "c8af7dc6a",
+  "source_commit": "ac952c4ef",
   "verification": {
     "command": "pytest services/consultation/tests/test_persona_meetings.py services/consultation/tests/test_persona_meeting_routes.py acceptance/test_meeting_action_followthrough.py",
-    "result": "312 passed",
+    "result": "317 passed",
     "scope": "local isolated Consultation HTTP fixture with model double"
   },
   "cases": [
@@ -21,7 +21,9 @@
     "owner_body_authoritative_in_all_views",
     "pre_execution_return_honors_call_budget_not_used",
     "round3_shared_case_file",
-    "operator_bff_projection_in_round_probe_positive_preloaded_unrelated"
+    "operator_bff_projection_in_round_probe_positive_preloaded_unrelated",
+    "round3_execution_retry_replays_frozen_inputs",
+    "private_markers_refused_no_write"
   ],
   "pending": "hosted naturally observed in-round return (Persona hosted acceptance)",
   "probe": "acceptance/probes/meeting-action-followthrough (ACCEPTANCE_MEETING_ACTION_INROUND) -> check_in_round_evidence"
