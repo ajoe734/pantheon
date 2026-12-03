@@ -4,21 +4,22 @@
   "reviewer": "Codex2",
   "register_class": "RC2 WP2.3 (with RC6 WP6.4 cross-link for FE-MEETING-ACTION-ORIGINAL-REVIEW-READABILITY-20261203)",
   "merge_target": "dev",
-  "base_sha": "ca49a017fc2a5e356662bc0554a205be06a37d27",
+  "base_sha": "9dc09f7d60a231b5abf1065ba8efc34409b640ac",
   "delivery_state": {
     "source_and_tests": "completed",
-    "independent_review": "pending assigned reviewer Codex2 exact-head decision in canonical TaskStore after addressing R1, R2, and R3; no approval manufactured",
+    "independent_review": "pending assigned reviewer Codex2 exact-head decision in canonical TaskStore after addressing R1, R2, R3, and R4; no approval manufactured",
     "dev_deployment_pair": "not_deployed",
     "natural_hosted_outcome": "not_claimed; natural hosted observation belongs to PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112"
   },
   "narrative": "evidence.md",
-  "scope": "Retire automatic lessons-only MT-2 triggering and lesson-count identity code, preserve and reconstruct exact consult_request MT-2 patch/window coverage across cycles/restarts/retries, keep duplicate consult_request proposals idempotent across same-instance and restart/snapshot replays without suppressing legitimate refused retries, dead-letter redrive, or distinct requests, surface bounded lesson status/provenance and submitted-vs-adopted Research work series before the ordinary Persona turn, direct human-only lesson endorsements to operator Trade Journal review (restricting meeting_action.request_input to real Research tickets), deterministically bind explicit prior-work continuations in MeetingTriggers._requests with fail-closed conflict/ambiguity refusal while preserving background/independent requests, extend read-only acceptance/persona_day.py initiative classification with fail-closed unavailable_data handling for missing/malformed inputs, and update specs and problem-register attachments.",
+  "scope": "Retire automatic lessons-only MT-2 triggering and lesson-count identity code, preserve and reconstruct exact consult_request and held scheduled/historical-mixed MT-2 patch/window coverage across cycles/restarts/retries (without suppressing legitimate refused/dead-letter redrive or unrelated new targets), keep duplicate consult_request proposals idempotent across same-instance and restart/snapshot replays without suppressing legitimate refused retries, dead-letter redrive, or distinct requests, surface bounded lesson status/provenance and submitted-vs-adopted Research work series before the ordinary Persona turn, direct human-only lesson endorsements to operator Trade Journal review (restricting meeting_action.request_input to real Research tickets), deterministically bind explicit prior-work continuations in MeetingTriggers._requests with fail-closed conflict/ambiguity refusal while preserving background/independent requests, extend read-only acceptance/persona_day.py initiative classification with fail-closed unavailable_data handling for missing/malformed inputs, and update specs and problem-register attachments.",
   "proven_in_source": [
     "Original Nov 30 4-lesson (Qinghe) and 5-lesson (Chengchuan) pure human_endorsement_required shapes never auto-open MT-2 (first week or week rollover)",
     "Count-only week rollover (no candidate IDs) and mixed human-plus-researchable backlogs never auto-open MT-2",
     "Retired lesson-count identity helpers (_candidate_identity, _pending_candidates, _legacy_lesson_keys, MAX_LESSON_REFS) removed while preserving historical mixed patch/window failed-open redrive compatibility and never auto-redriving historical lessons-only dead-letters",
     "Genuine registered consult_request opens MT-2 with and without a lesson backlog (including below threshold), no_action opens 0 meetings, and consult_request outranks scheduled triggers under daily cycle precedence",
     "Independent harness_patch and 20-trading-day counterfactual_window MT-2 triggers plus MT-1/MT-3/MT-4/MT-5/MT-6, budgets, rosters, and idempotent retries preserved; mixed inputs never double-open a single occurrence across same-cycle, cross-day/restart (persisted covered_targets and legacy requests/proposals reconstruction), or already_convened replays while dead-lettered/refused requests do not suppress and unrelated patches/windows/personas remain distinct (R1 addressed)",
+    "Held scheduled and historical mixed MT-2 patch/window target coverage is preserved across next-cycle same-instance and restart/snapshot runs when deriving remaining automatic work after partial consult_request subtraction (patch-only, window-only, and multi-patch partial coverage), preventing duplicate openings on already-covered targets while preserving refused/dead-letter redrive (with same-week budget release via _prior_mt2_key_aliases) and unrelated new patch/window/persona targets (R4 addressed)",
     "Duplicate identical consult_request proposals in the same packet remain idempotent (0 opener calls) across same-instance replay, fresh-instance restart/snapshot replay, out-of-order held replay, post-redrive healthy replay (distinguishing already_convened from replacement_budget_spent), and replacement_budget_spent cap while preserving legitimately refused retries, dead-letter redrive, and distinct requests (R3 addressed)",
     "Bounded lesson_endorsement_waiting (IDs, status, reason, provenance, identical_to_previous, unavailable without fabrication) and CaseFile facts:lesson_candidate_status:<id> anchors reach the next ordinary model turn with Trade Journal review guidance and zero private content",
     "meeting_action.request_input rejected for lesson candidate IDs (Research tickets only)",
@@ -36,7 +37,7 @@
       "brokered_prompt_with_8_waiting_lessons_bytes": 8662,
       "turn_input_budget_bytes": 65536
     },
-    "added_daily_growth_worst_case": "<= 8,837 bytes/packet (<= 26.5 KB/day across 3 pilot personas when all 3 have >=8 pending lessons); optional covered_targets on MT-2 consult_request convened entries is bounded to <=9 target IDs (~30-250 bytes only when a patch/window is explicitly covered); net Consultation/Memory write volume decreases because lessons-only MT-2 auto-openings are retired",
+    "added_daily_growth_worst_case": "<= 8,837 bytes/packet (<= 26.5 KB/day across 3 pilot personas when all 3 have >=8 pending lessons); optional covered_targets on MT-2 consult_request entries (or scheduled MT-2 entries with >3 open patches) is bounded to <=9 target IDs (~30-250 bytes); net Consultation/Memory write volume decreases because lessons-only MT-2 auto-openings are retired",
     "retention_and_cleanup": "Existing compact_ooda_packet_store (services/persona/cron_ooda_closure.py): DEFAULT_RETENTION_DAYS=30, DEFAULT_MAX_RECORDS=1000 with per-job watermarks (<= 795 KB worst-case retained overhead over 30 days)"
   },
   "validation": [
@@ -44,25 +45,25 @@
       "batch": "triggers_runtime_persona_day_harness",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_meeting_triggers.py integrations/openclaw/test_persona_ooda_runtime.py acceptance/test_persona_day.py services/persona/test_harness_cycle.py",
       "exit_status": 0,
-      "result": "190 passed, 1 warning in 39.43s"
+      "result": "191 passed, 1 warning in 38.86s"
     },
     {
       "batch": "persona_cycle_controller_python",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py -k \"not test_cron_dispatched_cycle_turn_through_gateway_plugin_and_broker\"",
       "exit_status": 0,
-      "result": "131 passed, 1 deselected, 1 warning in 110.86s"
+      "result": "131 passed, 1 deselected, 1 warning in 118.43s"
     },
     {
       "batch": "meeting_action_execution",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_meeting_action_execution.py",
       "exit_status": 0,
-      "result": "123 passed, 1 skipped, 1 warning in 111.90s"
+      "result": "123 passed, 1 skipped, 1 warning in 115.84s"
     },
     {
       "batch": "consultation_series_and_search_query",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_persona_meetings.py -k \"meeting_series or evidence_search or search_query\"",
       "exit_status": 0,
-      "result": "3 passed, 194 deselected, 1 warning in 2.69s"
+      "result": "3 passed, 194 deselected, 1 warning in 2.61s"
     },
     {
       "batch": "isolated_stdlib_probe",

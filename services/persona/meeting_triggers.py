@@ -364,7 +364,10 @@ class MeetingTriggers:
         self.now = now or (lambda: datetime.now(timezone.utc))
         self._day_counts: dict[str, int] = {}
         self._convened_keys: set[tuple[str, str]] = set()
-        self._covered_mt2_targets: dict[tuple[str, str, str], tuple[frozenset[str], frozenset[str], str, str | None]] = {}
+        self._covered_mt2_targets: dict[
+            tuple[str, str, str],
+            tuple[frozenset[str], frozenset[str], str, str | None, str],
+        ] = {}
         self._weekly_runs_requested: dict[tuple[str, str], dict[str, Any]] = {}
 
     # ------------------------------------------------------------- helpers
@@ -376,6 +379,17 @@ class MeetingTriggers:
             meetings = (p.get("persona_cycle") or {}).get("meetings") or {}
             n += sum(1 for c in meetings.get("convened", []) if c.get("iso_week") == week)
         return n
+
+    def _week_meeting_ids(self, snapshots: Mapping[str, Mapping[str, Any]], persona: Mapping[str, Any], week: str) -> set[str]:
+        ids: set[str] = set()
+        for p in snapshots.values():
+            if p.get("tenant_id") != persona["tenant_id"] or persona["persona_id"] not in p.get("persona_ids", []):
+                continue
+            meetings = (p.get("persona_cycle") or {}).get("meetings") or {}
+            for c in meetings.get("convened", []):
+                if c.get("iso_week") == week and c.get("meeting_id"):
+                    ids.add(str(c["meeting_id"]))
+        return ids
 
     def _convened_entries(self, snapshots: Mapping[str, Mapping[str, Any]], persona: Mapping[str, Any], key: str) -> list[dict]:
         out: list[dict] = []
@@ -443,7 +457,9 @@ class MeetingTriggers:
         label = {"meeting_type": meeting_type, "trigger": trigger, "idempotency_key": key}
         resolved, not_held, already_held = self._resolve_key(ctx, key)
         released = ctx.setdefault("released_meetings", set())
-        released.update(not_held)  # a meeting that never ran does not spend the weekly budget
+        week_ids = ctx.get("week_meeting_ids")
+        # a meeting that never ran does not spend this week's budget
+        released.update(mid for mid in not_held if week_ids is None or mid in week_ids)
         for meeting_id in not_held:
             record.setdefault("not_held", []).append(
                 {**label, "meeting_id": meeting_id, "reason": "execution_failed_recovery_exhausted"})
@@ -509,7 +525,9 @@ class MeetingTriggers:
             today = self.now().astimezone(timezone.utc).date()
             week = iso_week(today)
             ctx = {"persona": persona, "record": record, "snapshots": snapshots, "today": today, "week": week,
-                   "week_used": self._opened_this_week(snapshots, persona, week), "packet": packet}
+                   "week_used": self._opened_this_week(snapshots, persona, week),
+                   "week_meeting_ids": self._week_meeting_ids(snapshots, persona, week),
+                   "packet": packet}
             cycle = packet.get("persona_cycle") or {}
             pid = persona["persona_id"]
             # consult_request proposals first: the persona's own ask outranks the schedule inside the budget
@@ -545,10 +563,17 @@ class MeetingTriggers:
         if isinstance(window, Mapping) and type(window.get("trading_days")) is int \
                 and window["trading_days"] >= cfg.counterfactual_window_days and window.get("window_id"):
             window_id = str(window["window_id"])
-        retained_patches, retained_windows = self._retained_covered_mt2_targets(ctx, persona, open_patches, window_id)
-        covered_patches = set(ctx.get("request_covered_patches") or ()) | retained_patches
+        (
+            retained_req_patches,
+            retained_req_windows,
+            retained_sched_patches,
+            retained_sched_windows,
+        ) = self._retained_covered_mt2_targets(ctx, persona, open_patches, window_id)
+        request_covered_patches = set(ctx.get("request_covered_patches") or ()) | retained_req_patches
+        request_covered_windows = set(ctx.get("request_covered_windows") or ()) | retained_req_windows
+        covered_patches = request_covered_patches | retained_sched_patches
         remaining_patches = [p for p in open_patches if p not in covered_patches]
-        covered_windows = set(ctx.get("request_covered_windows") or ()) | retained_windows
+        covered_windows = request_covered_windows | retained_sched_windows
         remaining_window = window_id if window_id and window_id not in covered_windows else None
         reasons: list[str] = []
         if remaining_patches:
@@ -557,7 +582,12 @@ class MeetingTriggers:
             reasons.append("counterfactual_window:" + remaining_window)
         if not reasons:
             if (open_patches and not remaining_patches) or (window_id and not remaining_window):
-                ctx["record"]["not_fired"].append({"meeting_type": "MT-2", "reason": "covered_by_consult_request"})
+                all_by_request = (
+                    all(p in request_covered_patches for p in open_patches)
+                    and (window_id is None or window_id in request_covered_windows)
+                )
+                reason = "covered_by_consult_request" if all_by_request else "already_convened"
+                ctx["record"]["not_fired"].append({"meeting_type": "MT-2", "reason": reason})
             elif type(pending) is int and pending > 0:
                 # Pending lesson candidates (including >=3) are Observe/CaseFile inputs to the
                 # ordinary Persona prompt, never an automatic first-week or count-only MT-2 trigger.
@@ -573,11 +603,23 @@ class MeetingTriggers:
         # never duplicated by changing lesson counts or a week rollover on unchanged lessons.
         refs: list[Any] = [f"harness-patch:{p}" for p in remaining_patches[:5]]
         key = _key("MT-2", persona["tenant_id"], pid, sorted(reasons), remaining_window or ctx["week"])
-        legacy = self._legacy_mixed_mt2_keys(ctx, persona, reasons, remaining_window)
-        if legacy:
-            ctx.setdefault("key_aliases", {})[key] = legacy
-        self._convene(ctx, "MT-2", ";".join(reasons), f"Optimisation review for {pid}: {'; '.join(reasons)}",
-                      key, subject_ref=f"persona:{pid}", evidence_refs=refs)
+        aliases = self._prior_mt2_key_aliases(ctx, persona, remaining_patches, remaining_window, key)
+        if aliases:
+            ctx.setdefault("key_aliases", {})[key] = aliases
+        entry = self._convene(ctx, "MT-2", ";".join(reasons), f"Optimisation review for {pid}: {'; '.join(reasons)}",
+                              key, subject_ref=f"persona:{pid}", evidence_refs=refs)
+        if entry:
+            covered_p = set(remaining_patches[:5])
+            covered_w = {remaining_window} if remaining_window else set()
+            if len(remaining_patches) > 3:
+                entry["covered_targets"] = _format_covered_mt2_targets(covered_p, covered_w)
+            self._covered_mt2_targets[(str(persona.get("tenant_id") or ""), pid, entry["idempotency_key"])] = (
+                frozenset(covered_p),
+                frozenset(covered_w),
+                ctx["week"],
+                str(entry["meeting_id"]) if entry.get("meeting_id") else None,
+                "scheduled",
+            )
 
     def _retained_covered_mt2_targets(
         self,
@@ -585,17 +627,23 @@ class MeetingTriggers:
         persona: Mapping[str, Any],
         open_patches: Sequence[str],
         window_id: str | None,
-    ) -> tuple[set[str], set[str]]:
-        """Reconstruct MT-2 patch/window targets already covered by a held persona_consult_request
-        across cycles, restarts, and retries (same ISO week for patches; exact window_id across weeks)."""
+    ) -> tuple[set[str], set[str], set[str], set[str]]:
+        """Reconstruct MT-2 patch/window targets already covered by a held MT-2 meeting
+        (persona_consult_request or scheduled/historical mixed MT-2) across cycles, restarts,
+        and retries (same ISO week for patches; exact window_id across weeks).
+
+        Returns ``(request_patches, request_windows, scheduled_patches, scheduled_windows)``.
+        """
         if not open_patches and not window_id:
-            return set(), set()
+            return set(), set(), set(), set()
         open_set = set(open_patches)
         tenant_id = str(persona.get("tenant_id") or "")
         pid = str(persona.get("persona_id") or "")
         week = str(ctx.get("week") or "")
-        covered_patches: set[str] = set()
-        covered_windows: set[str] = set()
+        req_patches: set[str] = set()
+        req_windows: set[str] = set()
+        sched_patches: set[str] = set()
+        sched_windows: set[str] = set()
 
         for p in (ctx.get("snapshots") or {}).values():
             if not isinstance(p, Mapping):
@@ -614,32 +662,38 @@ class MeetingTriggers:
                 bound = req.get("bound_series") if isinstance(req.get("bound_series"), Mapping) else {}
                 req_by_mid[str(req["meeting_id"])] = (prop, bound.get("subject_ref"))
             for entry in p_meetings.get("convened") or ():
-                if not isinstance(entry, Mapping):
+                if not isinstance(entry, Mapping) or entry.get("meeting_type") != "MT-2":
                     continue
-                if entry.get("meeting_type") != "MT-2" or entry.get("trigger") != "persona_consult_request":
-                    continue
-                mid = str(entry.get("meeting_id") or "")
-                linked_prop, bound_sref = req_by_mid.get(mid, (None, None))
-                linked_refs = (
-                    _permitted_refs(linked_prop, p_cycle, tenant_id=tenant_id)
-                    if isinstance(linked_prop, Mapping) else ()
-                )
-                c_patches, c_windows = _extract_mt2_covered_targets(
-                    proposal=linked_prop,
-                    subject_ref=entry.get("subject_ref") or bound_sref,
-                    refs=[*(entry.get("evidence_refs") or ()), *linked_refs],
-                    covered_targets=entry.get("covered_targets") or (),
-                )
+                is_request = entry.get("trigger") == "persona_consult_request"
+                if is_request:
+                    mid = str(entry.get("meeting_id") or "")
+                    linked_prop, bound_sref = req_by_mid.get(mid, (None, None))
+                    linked_refs = (
+                        _permitted_refs(linked_prop, p_cycle, tenant_id=tenant_id)
+                        if isinstance(linked_prop, Mapping) else ()
+                    )
+                    c_patches, c_windows = _extract_mt2_covered_targets(
+                        proposal=linked_prop,
+                        subject_ref=entry.get("subject_ref") or bound_sref,
+                        refs=[*(entry.get("evidence_refs") or ()), *linked_refs],
+                        covered_targets=entry.get("covered_targets") or (),
+                    )
+                else:
+                    c_patches, c_windows = _extract_scheduled_mt2_targets(entry)
                 matched_patches = (c_patches & open_set) if entry.get("iso_week") == week else set()
                 matched_windows = ({window_id} if window_id and window_id in c_windows else set())
                 if not matched_patches and not matched_windows:
                     continue
                 if self._not_held(persona, [entry]):
                     continue
-                covered_patches.update(matched_patches)
-                covered_windows.update(matched_windows)
+                if is_request:
+                    req_patches.update(matched_patches)
+                    req_windows.update(matched_windows)
+                else:
+                    sched_patches.update(matched_patches)
+                    sched_windows.update(matched_windows)
 
-        for (t_id, p_id, _), (c_patches, c_windows, entry_week, mid) in self._covered_mt2_targets.items():
+        for (t_id, p_id, _), (c_patches, c_windows, entry_week, mid, source) in self._covered_mt2_targets.items():
             if t_id != tenant_id or p_id != pid:
                 continue
             matched_patches = (set(c_patches) & open_set) if entry_week == week else set()
@@ -648,35 +702,51 @@ class MeetingTriggers:
                 continue
             if mid and self._not_held(persona, [{"meeting_id": mid}]):
                 continue
-            covered_patches.update(matched_patches)
-            covered_windows.update(matched_windows)
+            if source == "consult_request":
+                req_patches.update(matched_patches)
+                req_windows.update(matched_windows)
+            else:
+                sched_patches.update(matched_patches)
+                sched_windows.update(matched_windows)
 
-        return covered_patches, covered_windows
+        return req_patches, req_windows, sched_patches, sched_windows
 
-    def _legacy_mixed_mt2_keys(
+    def _prior_mt2_key_aliases(
         self,
         ctx: Mapping[str, Any],
         persona: Mapping[str, Any],
-        reasons: Sequence[str],
-        window_id: str | None,
+        remaining_patches: Sequence[str],
+        remaining_window: str | None,
+        current_key: str,
     ) -> list[str]:
-        """Compatibility for historical MT-2 openings that combined a legitimate patch/window trigger
-        with a retired lessons:<N> token (including failed-open redrive). Never matches lessons-only records."""
-        wanted = sorted(reasons)
+        """Compatibility aliases for prior scheduled or historical mixed MT-2 openings that covered all
+        remaining patch/window targets (including failed-open redrive and weekly budget release).
+        Never matches lessons-only records."""
+        wanted_patches = set(remaining_patches)
         keys: list[str] = []
-        for p in ctx["snapshots"].values():
-            if p.get("tenant_id") != persona["tenant_id"] or persona["persona_id"] not in p.get("persona_ids", []):
+        for p in (ctx.get("snapshots") or {}).values():
+            if not isinstance(p, Mapping):
+                continue
+            if p.get("tenant_id") != persona["tenant_id"] or persona["persona_id"] not in (p.get("persona_ids") or []):
                 continue
             cycle = p.get("persona_cycle") or {}
             for entry in (cycle.get("meetings") or {}).get("convened", []):
+                if not isinstance(entry, Mapping):
+                    continue
                 if entry.get("meeting_type") != "MT-2" or not entry.get("idempotency_key"):
                     continue
-                if window_id is None and entry.get("iso_week") != ctx["week"]:
+                if entry.get("trigger") == "persona_consult_request":
                     continue
-                parts = [s for s in str(entry.get("trigger") or "").split(";") if s]
-                non_lesson = sorted(s for s in parts if not s.startswith("lessons:"))
-                if non_lesson == wanted and len(non_lesson) != len(parts):
-                    keys.append(str(entry["idempotency_key"]).split(":retry-")[0])
+                c_patches, c_windows = _extract_scheduled_mt2_targets(entry)
+                if not c_patches and not c_windows:
+                    continue
+                if wanted_patches and (entry.get("iso_week") != ctx["week"] or not (wanted_patches <= c_patches)):
+                    continue
+                if remaining_window is not None and remaining_window not in c_windows:
+                    continue
+                base_key = str(entry["idempotency_key"]).split(":retry-")[0]
+                if base_key and base_key != current_key:
+                    keys.append(base_key)
         return list(dict.fromkeys(keys))
 
     def _mt3(self, ctx, pid, first, enrolled=()):
@@ -1093,6 +1163,7 @@ class MeetingTriggers:
                             frozenset(covered_windows),
                             ctx["week"],
                             str(entry["meeting_id"]) if entry.get("meeting_id") else None,
+                            "consult_request",
                         )
                 outcome: dict[str, Any] = {"status": "meeting_opened", "meeting_id": entry["meeting_id"]}
                 if isinstance(detail, Mapping):
@@ -1160,6 +1231,30 @@ def _extract_mt2_covered_targets(
             val = cleaned.split(":", 1)[1].strip()
             if val:
                 windows.add(val)
+    return patches, windows
+
+
+def _extract_scheduled_mt2_targets(entry: Mapping[str, Any]) -> tuple[set[str], set[str]]:
+    """Extract harness patch and counterfactual window targets from a scheduled or historical mixed MT-2
+    convened entry, ignoring retired ``lessons:<N>`` tokens."""
+    patches, windows = _extract_mt2_covered_targets(
+        refs=entry.get("evidence_refs") or (),
+        covered_targets=entry.get("covered_targets") or (),
+    )
+    raw_trigger = entry.get("trigger")
+    if isinstance(raw_trigger, str) and raw_trigger:
+        for part in raw_trigger.split(";"):
+            cleaned = part.strip()
+            if cleaned.startswith(("harness_patch:", "harness-patch:")):
+                val = cleaned.split(":", 1)[1].strip()
+                for item in val.split(","):
+                    pid_item = item.strip()
+                    if pid_item:
+                        patches.add(pid_item)
+            elif cleaned.startswith(("counterfactual_window:", "counterfactual-window:")):
+                val = cleaned.split(":", 1)[1].strip()
+                if val:
+                    windows.add(val)
     return patches, windows
 
 

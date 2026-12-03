@@ -1408,6 +1408,229 @@ def test_consult_request_patch_and_window_coverage_persists_across_days_restarts
     assert any(r["trigger"] == "harness_patch:p-1" for r in rec_ref["refused"])
 
 
+def test_held_scheduled_and_mixed_mt2_coverage_prevents_duplicate_on_partial_consult_request():
+    tue = at_weekday(1)  # Tuesday of 2026-W47
+    wed = at_weekday(2)  # Wednesday of 2026-W47
+    completed = lambda mid: {"meeting_id": mid, "execution_state": {"status": "completed"}}
+    persona_p1 = {
+        **PERSONA,
+        "metadata": {"meeting_evolution_weekday": 0, "persona_harness": {"patches": {"p-1": {"status": "previewed"}}}},
+    }
+    obs_w20 = {"counterfactual_window": {"window_id": "w-20", "trading_days": 20}}
+
+    def _snap(pkt_id, rec, persona_id="persona-b"):
+        return {
+            pkt_id: {
+                "packet_id": pkt_id,
+                "tenant_id": "t1",
+                "persona_ids": [persona_id],
+                "persona_cycle": {"meetings": rec},
+            }
+        }
+
+    def _req_pkt(pkt_id, subject_ref, question="Review target?"):
+        pkt = proposal_packet({"meeting_type": "MT-2", "question": question, "subject_ref": subject_ref})
+        pkt["packet_id"] = pkt_id
+        return pkt
+
+    # 1. Exact R4 reproducer (restart with retained snapshot + same-instance next-cycle):
+    #    Tuesday held scheduled MT-2 covers harness_patch:p-1;counterfactual_window:w-20.
+    #    Wednesday consult_request covering harness-patch:p-1 opens ONLY the request (1 call, no duplicate w-20).
+    op_tue = Opener()
+    clock = [tue]
+    t_same = MeetingTriggers(config=MeetingTriggerConfig(), opener=op_tue, reader=completed, now=lambda: clock[0])
+    rec_tue = run(t_same, persona=persona_p1, observe=obs_w20, packet={"packet_id": "pkt-tue", "persona_cycle": {}})
+    assert len(op_tue.calls) == 1
+    assert rec_tue["convened"][0]["trigger"] == "harness_patch:p-1;counterfactual_window:w-20"
+    snaps_tue = _snap("pkt-tue", rec_tue)
+
+    # Restart (fresh MeetingTriggers + retained snapshot)
+    op_wed_restart = Opener()
+    t_wed_restart = MeetingTriggers(config=MeetingTriggerConfig(), opener=op_wed_restart, reader=completed, now=lambda: wed)
+    rec_wed_restart = run(
+        t_wed_restart,
+        persona=persona_p1,
+        observe=obs_w20,
+        packet=_req_pkt("pkt-wed-p1", "harness-patch:p-1"),
+        snapshots=snaps_tue,
+    )
+    assert len(op_wed_restart.calls) == 1
+    assert [c["trigger"] for c in rec_wed_restart["convened"]] == ["persona_consult_request"]
+    assert {"meeting_type": "MT-2", "reason": "already_convened"} in rec_wed_restart["not_fired"]
+
+    # Same-instance next-cycle (no snapshots passed)
+    clock[0] = wed
+    rec_wed_same = run(
+        t_same,
+        persona=persona_p1,
+        observe=obs_w20,
+        packet=_req_pkt("pkt-wed-p1-same", "harness-patch:p-1"),
+        snapshots={},
+    )
+    assert len(op_tue.calls) == 2  # 1 Tue scheduled + 1 Wed consult_request; no duplicate w-20
+    assert [c["trigger"] for c in rec_wed_same["convened"]] == ["persona_consult_request"]
+    assert {"meeting_type": "MT-2", "reason": "already_convened"} in rec_wed_same["not_fired"]
+
+    # 2. Symmetric partial window coverage: consult_request covers counterfactual-window:w-20,
+    #    held Tuesday scheduled MT-2 already covered p-1 -> opens ONLY the request (restart + same-instance).
+    op_wed_win = Opener()
+    t_wed_win = MeetingTriggers(config=MeetingTriggerConfig(), opener=op_wed_win, reader=completed, now=lambda: wed)
+    rec_wed_win = run(
+        t_wed_win,
+        persona=persona_p1,
+        observe=obs_w20,
+        packet=_req_pkt("pkt-wed-w20", "counterfactual-window:w-20"),
+        snapshots=snaps_tue,
+    )
+    assert len(op_wed_win.calls) == 1
+    assert [c["trigger"] for c in rec_wed_win["convened"]] == ["persona_consult_request"]
+    assert {"meeting_type": "MT-2", "reason": "already_convened"} in rec_wed_win["not_fired"]
+
+    op_same_win = Opener()
+    clock_win = [tue]
+    t_same_win = MeetingTriggers(config=MeetingTriggerConfig(), opener=op_same_win, reader=completed, now=lambda: clock_win[0])
+    rec_tue_win = run(t_same_win, persona=persona_p1, observe=obs_w20, packet={"packet_id": "pkt-tue-win", "persona_cycle": {}})
+    assert len(op_same_win.calls) == 1 and rec_tue_win["convened"][0]["trigger"] == "harness_patch:p-1;counterfactual_window:w-20"
+    clock_win[0] = wed
+    rec_wed_win_same = run(
+        t_same_win,
+        persona=persona_p1,
+        observe=obs_w20,
+        packet=_req_pkt("pkt-wed-w20-same", "counterfactual-window:w-20"),
+        snapshots={},
+    )
+    assert len(op_same_win.calls) == 2  # 1 Tue scheduled + 1 Wed consult_request; no duplicate p-1
+    assert [c["trigger"] for c in rec_wed_win_same["convened"]] == ["persona_consult_request"]
+    assert {"meeting_type": "MT-2", "reason": "already_convened"} in rec_wed_win_same["not_fired"]
+
+    # 3. Symmetric multi-patch partial coverage: Tuesday held harness_patch:p-1,p-2;counterfactual_window:w-20.
+    #    Wednesday consult_request for p-1 does not duplicate p-2 or w-20.
+    persona_p12 = {
+        **PERSONA,
+        "metadata": {
+            "meeting_evolution_weekday": 0,
+            "persona_harness": {"patches": {"p-1": {"status": "previewed"}, "p-2": {"status": "previewed"}}},
+        },
+    }
+    op_m1 = Opener()
+    rec_m1 = run(
+        MeetingTriggers(config=MeetingTriggerConfig(), opener=op_m1, reader=completed, now=lambda: tue),
+        persona=persona_p12,
+        observe=obs_w20,
+        packet={"packet_id": "pkt-tue-p12", "persona_cycle": {}},
+    )
+    assert rec_m1["convened"][0]["trigger"] == "harness_patch:p-1,p-2;counterfactual_window:w-20"
+    op_m2 = Opener()
+    rec_m2 = run(
+        MeetingTriggers(config=MeetingTriggerConfig(), opener=op_m2, reader=completed, now=lambda: wed),
+        persona=persona_p12,
+        observe=obs_w20,
+        packet=_req_pkt("pkt-wed-p12", "harness-patch:p-1"),
+        snapshots=_snap("pkt-tue-p12", rec_m1),
+    )
+    assert len(op_m2.calls) == 1
+    assert [c["trigger"] for c in rec_m2["convened"]] == ["persona_consult_request"]
+    assert {"meeting_type": "MT-2", "reason": "already_convened"} in rec_m2["not_fired"]
+
+    # 4. Held historical mixed lessons:4;harness_patch:p-1;counterfactual_window:w-20 also prevents duplicates.
+    hist_snaps = _historical_mt2_snapshot(
+        "lessons:4;harness_patch:p-1;counterfactual_window:w-20",
+        week="2026-W47",
+        meeting_id="mtg-hist-mix",
+        key=mt._key("MT-2", "t1", "persona-b", ["counterfactual_window:w-20", "harness_patch:p-1", "lessons:4"], "w-20"),
+    )
+    for idx, sref in enumerate(("harness-patch:p-1", "counterfactual-window:w-20")):
+        op_h = Opener()
+        rec_h = run(
+            MeetingTriggers(config=MeetingTriggerConfig(), opener=op_h, reader=completed, now=lambda: wed),
+            persona=persona_p1,
+            observe={**obs_w20, "pending_lesson_candidates": 4},
+            packet=_req_pkt(f"pkt-hist-{idx}", sref),
+            snapshots=hist_snaps,
+        )
+        assert len(op_h.calls) == 1
+        assert [c["trigger"] for c in rec_h["convened"]] == ["persona_consult_request"]
+        assert {"meeting_type": "MT-2", "reason": "already_convened"} in rec_h["not_fired"]
+
+    # 5. Unrelated new patch p-2 or new window w-21 is NOT suppressed (and another persona is isolated).
+    op_new_p = Opener()
+    rec_new_p = run(
+        MeetingTriggers(config=MeetingTriggerConfig(), opener=op_new_p, reader=completed, now=lambda: wed),
+        persona=persona_p12,
+        observe=obs_w20,
+        packet=_req_pkt("pkt-wed-new-p2", "harness-patch:p-1"),
+        snapshots=snaps_tue,
+    )
+    assert len(op_new_p.calls) == 2
+    assert [c["trigger"] for c in rec_new_p["convened"]] == ["persona_consult_request", "harness_patch:p-2"]
+
+    op_new_w = Opener()
+    rec_new_w = run(
+        MeetingTriggers(config=MeetingTriggerConfig(), opener=op_new_w, reader=completed, now=lambda: wed),
+        persona=persona_p1,
+        observe={"counterfactual_window": {"window_id": "w-21", "trading_days": 20}},
+        packet=_req_pkt("pkt-wed-new-w21", "harness-patch:p-1"),
+        snapshots=snaps_tue,
+    )
+    assert len(op_new_w.calls) == 2
+    assert [c["trigger"] for c in rec_new_w["convened"]] == ["persona_consult_request", "counterfactual_window:w-21"]
+
+    other_p1 = {
+        **OTHER,
+        "metadata": {"meeting_evolution_weekday": 0, "persona_harness": {"patches": {"p-1": {"status": "previewed"}}}},
+    }
+    op_iso = Opener()
+    rec_iso = run(
+        MeetingTriggers(config=MeetingTriggerConfig(), opener=op_iso, reader=completed, now=lambda: wed),
+        persona=other_p1,
+        observe=obs_w20,
+        packet=_req_pkt("pkt-wed-other", "harness-patch:p-1"),
+        snapshots=snaps_tue,
+    )
+    assert any(c["trigger"] == "counterfactual_window:w-20" for c in rec_iso["convened"])
+
+    # 6. Dead-lettered (recovery_exhausted) Tuesday scheduled MT-2 does NOT suppress redrive of the remaining target,
+    #    and releases its weekly budget slot (both patch-covered -> window redrive and window-covered -> patch redrive).
+    tue_mid = rec_tue["convened"][0]["meeting_id"]
+    dead_reader = _reader({tue_mid: {"status": "dead_letter", "recovery_exhausted": True}})
+    for sref, expected_trigger in (
+        ("harness-patch:p-1", "counterfactual_window:w-20"),
+        ("counterfactual-window:w-20", "harness_patch:p-1"),
+    ):
+        op_dl = Opener()
+        t_dl = MeetingTriggers(
+            config=MeetingTriggerConfig(max_meetings_per_persona_per_week=2),
+            opener=op_dl,
+            reader=dead_reader,
+            now=lambda: wed,
+        )
+        rec_dl = run(t_dl, persona=persona_p1, observe=obs_w20, packet=_req_pkt(f"pkt-dl-{sref}", sref), snapshots=snaps_tue)
+        assert len(op_dl.calls) == 2
+        assert [c["trigger"] for c in rec_dl["convened"]] == ["persona_consult_request", expected_trigger]
+        assert rec_dl["convened"][1]["idempotency_key"].endswith(":retry-1")
+        assert any(nh["meeting_id"] == tue_mid for nh in rec_dl.get("not_held", []))
+
+    # Refused Tuesday scheduled MT-2 (never opened) does NOT suppress Wednesday remaining target either.
+    op_ref_tue = Opener(refuse="meeting_budget_exhausted")
+    rec_ref_tue = run(
+        MeetingTriggers(config=MeetingTriggerConfig(), opener=op_ref_tue, reader=completed, now=lambda: tue),
+        persona=persona_p1,
+        observe=obs_w20,
+        packet={"packet_id": "pkt-tue-ref", "persona_cycle": {}},
+    )
+    assert rec_ref_tue["convened"] == []
+    op_after_ref = Opener()
+    rec_after_ref = run(
+        MeetingTriggers(config=MeetingTriggerConfig(), opener=op_after_ref, reader=completed, now=lambda: wed),
+        persona=persona_p1,
+        observe=obs_w20,
+        packet=_req_pkt("pkt-wed-after-ref", "harness-patch:p-1"),
+        snapshots=_snap("pkt-tue-ref", rec_ref_tue),
+    )
+    assert len(op_after_ref.calls) == 2
+    assert [c["trigger"] for c in rec_after_ref["convened"]] == ["persona_consult_request", "counterfactual_window:w-20"]
+
+
 def test_duplicate_consult_request_replay_is_idempotent_across_same_instance_restart_redrive_and_distinct():
     def _dup_packet(packet_id="p-dup", extra_proposals=()):
         props = [
