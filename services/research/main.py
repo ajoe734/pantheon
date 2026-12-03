@@ -3319,6 +3319,22 @@ def _active_template_search_run_for_demand(demand: Mapping[str, Any]) -> Optiona
     return matching[0]
 
 
+def _template_search_market_policy():
+    """Replication-gate PIT history thresholds applied to template search only.
+
+    TEMPLATE-SEARCH-PIT-HISTORY-ELIGIBILITY-20261203: applies the existing replication gate minimums
+    (480 observed PIT bars and 730 calendar days) before liquidity ranking so newly listed high-liquidity
+    securities do not enter the 60-symbol dataset and fail every candidate before numerical evaluation.
+    Other governed-dataset consumers retain the default ``MarketPolicy()``."""
+    from services.research import governed_market_dataset as _governed
+    from services.research.replication.gate_config import GateConfig
+
+    return _governed.MarketPolicy(
+        min_history_days=GateConfig.DEFAULT_MIN_PIT_HISTORY_BARS,
+        min_history_calendar_days=GateConfig.DEFAULT_MIN_PIT_HISTORY_DAYS,
+    )
+
+
 def _load_template_search_governed_dataset(
     demand: Dict[str, Any],
     *,
@@ -3337,7 +3353,11 @@ def _load_template_search_governed_dataset(
     clock (``governed_market_dataset.settled_end_day``, the rule card bindings use), preserving the run's
     persisted ``created_at`` across restarts so a search never shifts window across UTC midnight or screens a
     session whose suspension coverage has not landed yet; ``market_boundary.end_day`` records it. A store whose
-    newest session is too old for that end day is still refused with ``daily_bars_store_stale``."""
+    newest session is too old for that end day is still refused with ``daily_bars_store_stale``.
+
+    TEMPLATE-SEARCH-PIT-HISTORY-ELIGIBILITY-20261203: enforces the replication gate minimums (480 bars and
+    730 calendar days) before liquidity ranking within the existing 60-symbol full-bar read cap, and verifies
+    each selected symbol's harvested PIT bars after the ``available_time`` filter before any trial is spent."""
     if _RETRAIN_DATASET_LOADER in (None, _default_retrain_dataset_loader):
         from services.research import governed_market_dataset as _governed
 
@@ -3353,9 +3373,14 @@ def _load_template_search_governed_dataset(
                 else:
                     resolved_as_of = _template_search_as_of(_active_template_search_run_for_demand(demand))
             end_day = _governed.settled_end_day(resolved_as_of)
-            boundary = _governed.build_market_boundary(end_date=end_day, now=resolved_as_of)
+            policy = _template_search_market_policy()
+            boundary = _governed.build_market_boundary(end_date=end_day, now=resolved_as_of, policy=policy)
             _governed.refuse_stale_boundary(boundary, end_day)
-            dataset = _governed.dataset_for(boundary, strategy_id=str(demand["demand_id"]))
+            dataset = _governed.dataset_for(
+                boundary,
+                strategy_id=str(demand["demand_id"]),
+                verify_pit_history=True,
+            )
             dataset["market_boundary"]["end_day"] = end_day
             dataset["boundary_exclusions"] = dict(boundary.exclusions)
             return dataset
