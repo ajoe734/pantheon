@@ -76,6 +76,19 @@ service applies an approved decision through its own route. Propose-time rules (
 route `POST /api/personas/{persona_id}/lesson-rule-proposals` is the only producer; harness patches
 from the same route go through the existing harness pipeline instead.
 
+**Trade-lesson candidate endorsement approvals (TRADE-LESSON-ORIGINAL-GOVERNANCE-REVIEW-20261203)**:
+`target_type` may be `trade_lesson_candidate` for a human-initiated endorsement review of a
+qualifying sensitive or canary/live trade lesson candidate (never mislabeled as an already endorsed
+rule proposal or strategy asset). It is a pending decision record only: proposing or approving one
+never endorses, merges, or deploys anything by itself; Memory re-reads and validates the exact
+decided approval before endorsing or merging the candidate. Propose-time rules (`422` otherwise):
+`persona_id` is set, `risk_level` is `medium`, `high`, or `critical` (so an `automated_gate` cannot
+decide), and any `subject` fields supplied (`purpose=trade_lesson_endorsement`,
+`lesson_candidate_id`, `reflection_version`, `persona_id`) must match `target_id`, `target_version`,
+and `persona_id`. Operators (`operator`) or `approval_proposer` may propose and read back within
+their tenant; authorized human reviewers decide through `/review` and `/decide` under the existing
+write-authority matrix.
+
 ---
 
 ### `GET /api/governance/approvals`

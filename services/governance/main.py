@@ -1498,6 +1498,31 @@ LESSON_RULE_TARGETS: Dict[str, str] = {
     "pool_policy_parameter_proposal": "pool_policy",
 }
 LESSON_RULE_SUBJECT_FIELDS = ("proposal_kind", "lesson_ids", "case_file_id", "proposal_digest")
+TRADE_LESSON_CANDIDATE_TARGET = "trade_lesson_candidate"
+TRADE_LESSON_ENDORSEMENT_PURPOSE = "trade_lesson_endorsement"
+
+
+def lesson_candidate_proposal_errors(body: Any) -> List[str]:
+    """Fail-closed shape check for sensitive trade-lesson endorsement proposals."""
+    target = str(getattr(body.target_type, "value", body.target_type))
+    if target != TRADE_LESSON_CANDIDATE_TARGET:
+        return []
+    errors: List[str] = []
+    if not str(body.persona_id or "").strip():
+        errors.append("persona_id is required")
+    if str(getattr(body.risk_level, "value", body.risk_level)) not in ("medium", "high", "critical"):
+        errors.append("risk_level must be medium, high, or critical so an automated gate cannot decide")
+    subject = body.subject or {}
+    if subject:
+        if subject.get("purpose") is not None and str(subject.get("purpose")).strip() != TRADE_LESSON_ENDORSEMENT_PURPOSE:
+            errors.append(f"subject.purpose must be {TRADE_LESSON_ENDORSEMENT_PURPOSE}")
+        if subject.get("lesson_candidate_id") is not None and str(subject.get("lesson_candidate_id")).strip() != body.target_id:
+            errors.append("subject.lesson_candidate_id must match target_id")
+        if subject.get("reflection_version") is not None and str(subject.get("reflection_version")).strip() != body.target_version:
+            errors.append("subject.reflection_version must match target_version")
+        if subject.get("persona_id") is not None and str(subject.get("persona_id")).strip() != str(body.persona_id or ""):
+            errors.append("subject.persona_id must match persona_id")
+    return errors
 
 
 def lesson_rule_proposal_errors(body: Any) -> List[str]:
@@ -1534,7 +1559,7 @@ def _approval_command(operation, decision_id, body, authorization, idempotency_k
             raise HTTPException(403, 'Proposal owner and tenant must match verified principal')
         if body.expected_version != 0:
             raise HTTPException(409, 'Proposal expected_version must be zero')
-        rule_errors = lesson_rule_proposal_errors(body)
+        rule_errors = lesson_rule_proposal_errors(body) + lesson_candidate_proposal_errors(body)
         if rule_errors:
             raise HTTPException(422, '; '.join(rule_errors))
     elif role not in ctx.roles or body.actor_id != ctx.actor_id:

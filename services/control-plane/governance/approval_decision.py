@@ -70,6 +70,7 @@ class TargetType(str, Enum):
     EVOLUTION_EXECUTE = "evolution_execute"
     LESSON_GATE_CHECK_PROPOSAL = "lesson_gate_check_proposal"
     POOL_POLICY_PARAMETER_PROPOSAL = "pool_policy_parameter_proposal"
+    TRADE_LESSON_CANDIDATE = "trade_lesson_candidate"
 
 
 class RiskLevel(str, Enum):
@@ -515,6 +516,22 @@ class ApprovalDecision:
                     or subject.get("ranking_snapshot_id") != self.target_version
                     or subject.get("proposal_content_digest") != self.proposal_content_digest):
                 errors.append("candidacy subject must match target, snapshot and proposal digest")
+
+        if approval_targets.target_name(self.target_type) == "trade_lesson_candidate":
+            if not isinstance(self.persona_id, str) or not self.persona_id.strip():
+                errors.append("persona_id is required for trade_lesson_candidate")
+            if approval_targets.target_name(self.risk_level) not in ("medium", "high", "critical"):
+                errors.append("risk_level must be medium, high, or critical for trade_lesson_candidate")
+            subject = approval_targets.subject_of(self.metadata)
+            if subject:
+                if subject.get("purpose") is not None and str(subject.get("purpose")).strip() != "trade_lesson_endorsement":
+                    errors.append("subject.purpose must be trade_lesson_endorsement")
+                if subject.get("lesson_candidate_id") is not None and str(subject.get("lesson_candidate_id")).strip() != self.target_id:
+                    errors.append("subject.lesson_candidate_id must match target_id")
+                if subject.get("reflection_version") is not None and str(subject.get("reflection_version")).strip() != self.target_version:
+                    errors.append("subject.reflection_version must match target_version")
+                if subject.get("persona_id") is not None and str(subject.get("persona_id")).strip() != str(self.persona_id or ""):
+                    errors.append("subject.persona_id must match persona_id")
 
         # Structural scope check plus the dedicated paper subject binding:
         # that subject can never hold an unscoped or broadened decision.

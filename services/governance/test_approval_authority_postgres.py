@@ -954,3 +954,293 @@ def test_dual_auth_internal_hs256_accepted_when_jwks_and_discovery_configured(du
         json={"expected_version": 3, "actor_id": "svc-rev-1", "actor_role": "risk_owner"},
         headers=hs_hdr("k-hs-rev", sub="svc-rev-1", roles=["governance_reviewer"]),
     ).status_code == 403
+
+
+def test_original_sensitive_lesson_end_to_end_real_postgres_governance_bff_memory(
+    mounted, owner_env, monkeypatch, tmp_path
+):
+    """Full disposable BFF/Memory/Persona + mounted real-PostgreSQL Governance proof (zero mocked approval dicts)."""
+    import io
+    from urllib.error import HTTPError
+    from fastapi.testclient import TestClient
+    from services.control_plane.bff import trade_journal
+    from services.memory import main as memory_main
+    from services.persona.lesson_governance import TradeLessonCandidateStore
+    from services.persona.write_owner import CreatePersonaRequest, PersistentPersonaOwner, create_app
+
+    secret = owner_env["PANTHEON_GOVERNANCE_JWT_SECRET"]
+    issuer = owner_env["PANTHEON_GOVERNANCE_JWT_ISSUER"]
+    audience = owner_env["PANTHEON_GOVERNANCE_JWT_AUDIENCE"]
+    tenant = "tenant-pg-lesson"
+
+    for prefix in ("PANTHEON_BFF", "PANTHEON_RUNTIME", "PANTHEON_MEMORY", "PERSONA"):
+        monkeypatch.setenv(prefix + "_AUTH_MODE", "strict")
+        monkeypatch.setenv(prefix + "_JWT_SECRET", secret)
+        monkeypatch.setenv(prefix + "_JWT_ISSUER", issuer)
+        monkeypatch.setenv(prefix + "_JWT_AUDIENCE", audience)
+    monkeypatch.delenv("PANTHEON_BFF_AUTH_STUB", raising=False)
+    monkeypatch.delenv("PANTHEON_TRADE_JOURNAL_COMMAND_OWNER_URL", raising=False)
+    monkeypatch.delenv("PANTHEON_GOVERNANCE_AUTH_TOKEN", raising=False)
+    # Match hosted dev Memory wiring: ONLY PANTHEON_GOVERNANCE_AUTHZ_URL (no separate API/service URL or static token).
+    monkeypatch.setenv("PANTHEON_MEMORY_AUTHZ_MODE", "remote")
+    monkeypatch.setenv("PANTHEON_GOVERNANCE_AUTHZ_URL", mounted)
+    monkeypatch.delenv("PANTHEON_GOVERNANCE_API_URL", raising=False)
+    monkeypatch.delenv("PANTHEON_GOVERNANCE_SERVICE_URL", raising=False)
+    monkeypatch.setenv("PANTHEON_GOVERNANCE_APPROVAL_API_URL", mounted)
+    monkeypatch.setenv("PANTHEON_MEMORY_API_URL", "http://test-memory")
+    monkeypatch.setenv("PERSONA_URL", "http://test-persona")
+    monkeypatch.setenv("PANTHEON_BFF_DATA_DIR", str(tmp_path / "bff"))
+    candidate_path = tmp_path / "trade_lesson_candidates.json"
+    monkeypatch.setenv("PANTHEON_TRADE_LESSON_CANDIDATE_STORE", str(candidate_path))
+    monkeypatch.setenv("PANTHEON_PERSONA_MEMORY_STORE", str(tmp_path / "persona_memory.json"))
+    monkeypatch.setenv("PANTHEON_MEMORY_STORE", str(tmp_path / "institutional_memory.json"))
+
+    def jwt_hdr(sub="op-human", roles=("operator",), tid=tenant, key=None):
+        tok = token(secret, sub=sub, roles=list(roles), tenant_id=tid, iss=issuer, aud=audience)
+        h = {"Authorization": f"Bearer {tok}", "X-Tenant-Id": tid}
+        if key:
+            h["Idempotency-Key"] = key
+        return h
+
+    persona_path = tmp_path / "personas.json"
+    persona_owner = PersistentPersonaOwner.from_json_path(persona_path)
+    lesson_specs = [
+        ("lesson-sens-1", "position sizing", "Reduce max exposure per trade", "proposed"),
+        ("lesson-sens-pre-pending", "pre-trade governance", "Add pre-trade risk check", "pending_review"),
+        ("lesson-sens-sibling", "scheduled_pattern/position sizing", "Cap overnight leverage", "proposed"),
+        ("lesson-sens-rejected", "risk", "Increase drawdown threshold", "proposed"),
+    ]
+    reflection = {
+        "reflection_id": "refl-pg-1",
+        "persona_id": "p-chengchuan",
+        "trigger": "scheduled_pattern",
+        "environment": "paper",
+        "review_state": "proposed",
+        "mistakes": [],
+        "counterfactuals": [],
+        "lesson_candidates": [
+            {"lesson_candidate_id": cid, "scope": scope, "proposed_change": change, "confidence": 0.85, "review_state": "proposed"}
+            for cid, scope, change, _ in lesson_specs
+        ],
+    }
+    persona_owner.create(CreatePersonaRequest(
+        actor_id="fixture", persona_id="p-chengchuan", name="Chengchuan", mandate="Paper",
+        tenant_id=tenant, metadata={"trade_reflections": [reflection]},
+    ))
+
+    import urllib.request as _urllib_request
+    _real_urlopen = _urllib_request.urlopen
+
+    def build_stack():
+        p_client = TestClient(create_app(PersistentPersonaOwner.from_json_path(persona_path)))
+        m_client = TestClient(memory_main.app)
+
+        def transport(req, timeout=5):
+            if req.full_url.startswith("http://127.0.0.1:"):
+                return _real_urlopen(req, timeout=timeout)
+            if req.full_url.startswith("http://test-memory"):
+                resp = m_client.request(req.get_method(), req.full_url.removeprefix("http://test-memory"),
+                                        content=req.data, headers=dict(req.header_items()))
+            else:
+                assert req.full_url.startswith("http://test-persona"), req.full_url
+                resp = p_client.request(req.get_method(), req.full_url.removeprefix("http://test-persona"),
+                                        content=req.data, headers=dict(req.header_items()))
+            if resp.status_code >= 400:
+                raise HTTPError(req.full_url, resp.status_code, "owner rejection", {}, io.BytesIO(resp.content))
+            out = io.BytesIO(resp.content)
+            out.status = resp.status_code
+            return out
+
+        monkeypatch.setattr(trade_journal.urllib_request, "urlopen", transport)
+        from services.control_plane.bff import main as bff_main
+        return TestClient(bff_main.app), m_client
+
+    bff, mem = build_stack()
+    for cid, scope, change, initial_state in lesson_specs:
+        cand = {
+            "lesson_candidate_id": cid, "reflection_id": "refl-pg-1", "persona_id": "p-chengchuan",
+            "tenant_id": tenant, "trade_episode_ids": ["ep-1"], "scope": scope, "proposed_change": change,
+            "confidence": 0.85, "review_state": initial_state, "created_at": "2026-12-01T00:00:00Z",
+            "updated_at": "2026-12-01T00:00:00Z", "expiry": "2099-01-01T00:00:00Z", "reflection_version": "v1",
+        }
+        r = mem.post("/api/memory/trade-lessons", json=cand, headers=jwt_hdr())
+        assert r.status_code == 201, r.text
+
+    base_path = "/bff/personas/p-chengchuan"
+    # 1. Pre-submit readback: all 4 candidates show not_requested, 0 Governance records exist.
+    pre_rows = {c["id"]: c for c in bff.get(base_path + "/trade-reflections", headers=jwt_hdr()).json()["data"][0]["lesson_candidates"]}
+    assert pre_rows["lesson-sens-1"]["governance_review"]["status"] == "not_requested"
+    assert pre_rows["lesson-sens-pre-pending"]["review_state"] == "pending_review"
+    assert pre_rows["lesson-sens-pre-pending"]["governance_review"]["status"] == "not_requested"
+
+    # 2. English magic words or gov-approval-default cannot endorse without a real Governance approval.
+    for extra in ({}, {"facts_snapshot_ref": "gov-approval-default"}):
+        denied = bff.post(
+            base_path + "/trade-lessons/lesson-sens-1:decide",
+            headers=jwt_hdr(key="deny-before-" + uuid.uuid4().hex),
+            json={"reason": "Approval app-100 reviewed with deployment plan-200.", "decision": "endorsed", **extra},
+        )
+        assert denied.status_code == 403, denied.text
+        assert "gov-approval-default" not in denied.json()["error"]["message"] or extra.get("facts_snapshot_ref") == "gov-approval-default"
+
+    # 3. Concurrent submit-review on proposed candidate creates exactly ONE pending Governance decision.
+    def submit_one(idx):
+        return bff.post(
+            base_path + "/trade-lessons/lesson-sens-1:submit-review",
+            headers=jwt_hdr(sub=f"op-human-{idx}", key=f"sub-conc-{idx}"),
+            json={"reason": "請治理審核此次倉位規則調整。"},
+        )
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        conc_results = list(pool.map(submit_one, range(3)))
+    assert all(r.status_code == 202 for r in conc_results), [r.text for r in conc_results]
+    decision_ids = {r.json()["data"]["governance_decision_id"] for r in conc_results}
+    assert len(decision_ids) == 1
+    dec_id = decision_ids.pop()
+    assert dec_id and dec_id.startswith("apv-tlc-")
+    assert all(r.json()["data"]["review_state"] == "pending_review" and r.json()["data"]["receipt"] is None for r in conc_results)
+    gov_list = httpx.get(
+        mounted + "/api/governance/approvals",
+        params={"target_type": "trade_lesson_candidate", "target_id": "lesson-sens-1"},
+        headers=jwt_hdr(), timeout=5,
+    ).json()
+    assert len(gov_list) == 1 and gov_list[0]["decision_id"] == dec_id and gov_list[0]["decision_state"] == "proposed"
+
+    # 4. Pre-existing pending_review candidate from before this change also creates its Governance decision.
+    pre_pending_sub = bff.post(
+        base_path + "/trade-lessons/lesson-sens-pre-pending:submit-review",
+        headers=jwt_hdr(key="sub-pre-pending"),
+        json={"reason": "補送既有待審核項目至治理系統。"},
+    )
+    assert pre_pending_sub.status_code == 202, pre_pending_sub.text
+    pre_pending_dec_id = pre_pending_sub.json()["data"]["governance_decision_id"]
+    assert pre_pending_dec_id and pre_pending_dec_id != dec_id
+
+    # 5. Operator and automated_gate cannot decide in Governance; endorse while pending fails closed.
+    assert httpx.post(
+        f"{mounted}/api/governance/approvals/{dec_id}/decide",
+        headers=jwt_hdr(roles=("operator",), key="op-cannot-decide"),
+        json={"expected_version": 1, "actor_role": "governance_reviewer", "actor_id": "op-human", "outcome": "approved", "rationale": "forged"},
+        timeout=5,
+    ).status_code == 403
+    assert httpx.post(
+        f"{mounted}/api/governance/approvals/{dec_id}/decide",
+        headers=jwt_hdr(sub="bot-1", roles=("automated_gate",), key="bot-cannot-decide"),
+        json={"expected_version": 1, "actor_role": "automated_gate", "actor_id": "bot-1", "outcome": "approved", "rationale": "auto"},
+        timeout=5,
+    ).status_code == 400
+    still_pending = bff.post(
+        base_path + "/trade-lessons/lesson-sens-1:decide",
+        headers=jwt_hdr(key="endorse-while-pending"),
+        json={"reason": "Approval app-1 with deployment plan-2", "decision": "endorsed"},
+    )
+    assert still_pending.status_code == 403 and still_pending.json()["error"]["code"] == "governance_approval_pending"
+
+    # 6. Authorized existing human reviewer decides in Governance; owner re-reads; operator endorses in zh-TW.
+    decided_gov = httpx.post(
+        f"{mounted}/api/governance/approvals/{dec_id}/decide",
+        headers=jwt_hdr(sub="human-rev-1", roles=("governance_reviewer",), key="gov-approve-1"),
+        json={"expected_version": 1, "actor_role": "governance_reviewer", "actor_id": "human-rev-1", "outcome": "approved", "rationale": "核准此紙上規則候選。"},
+        timeout=5,
+    )
+    assert decided_gov.status_code == 200, decided_gov.text
+    assert decided_gov.json()["decision_state"] == "decided" and decided_gov.json()["decision"] == "approved"
+
+    mid_rows = {c["id"]: c for c in bff.get(base_path + "/trade-reflections", headers=jwt_hdr()).json()["data"][0]["lesson_candidates"]}
+    assert mid_rows["lesson-sens-1"]["governance_review"]["status"] == "approved"
+    assert mid_rows["lesson-sens-1"]["governance_review"]["endorsement_ready"] is True
+    assert mid_rows["lesson-sens-1"]["governance_review"]["decision_id"] == dec_id
+    assert mid_rows["lesson-sens-sibling"]["review_state"] == "proposed"
+    assert mid_rows["lesson-sens-sibling"]["governance_review"]["status"] == "not_requested"
+
+    endorsed = bff.post(
+        base_path + "/trade-lessons/lesson-sens-1:decide",
+        headers=jwt_hdr(key="endorse-zh-tw-1"),
+        json={"reason": "已確認治理核准紀錄，同意於模擬盤採納此規則調整。", "decision": "endorsed"},
+    )
+    assert endorsed.status_code == 202, endorsed.text
+    endorsed_data = endorsed.json()["data"]
+    assert endorsed_data["review_state"] == "endorsed"
+    assert endorsed_data["receipt"]["audit_receipt_id"] == dec_id
+    assert endorsed_data["governance_decision_id"] == dec_id
+    assert endorsed_data["governance_decision"]["status"] == "approved"
+
+    # 7. Untouched sibling stays proposed and cannot borrow lesson-sens-1's decision_id.
+    borrow_denied = bff.post(
+        base_path + "/trade-lessons/lesson-sens-sibling:decide",
+        headers=jwt_hdr(key="borrow-sibling"),
+        json={"reason": "試圖借用他筆核准。", "decision": "endorsed", "approval_decision_id": dec_id},
+    )
+    assert borrow_denied.status_code == 403 and borrow_denied.json()["error"]["code"] == "governance_approval_mismatch"
+    assert TradeLessonCandidateStore(candidate_path).get("lesson-sens-sibling")["review_state"] == "proposed"
+
+    # 8. Rejected Governance decision: submit-review reuses it without duplicating; endorse is refused.
+    sub_rej = bff.post(
+        base_path + "/trade-lessons/lesson-sens-rejected:submit-review",
+        headers=jwt_hdr(key="sub-rej-1"),
+        json={"reason": "請審核。"},
+    )
+    assert sub_rej.status_code == 202
+    rej_dec_id = sub_rej.json()["data"]["governance_decision_id"]
+    assert httpx.post(
+        f"{mounted}/api/governance/approvals/{rej_dec_id}/decide",
+        headers=jwt_hdr(sub="human-rev-1", roles=("governance_reviewer",), key="gov-reject-1"),
+        json={"expected_version": 1, "actor_role": "governance_reviewer", "actor_id": "human-rev-1", "outcome": "rejected", "rationale": "風控上限不可放寬。"},
+        timeout=5,
+    ).status_code == 200
+    resub_rej = bff.post(
+        base_path + "/trade-lessons/lesson-sens-rejected:submit-review",
+        headers=jwt_hdr(key="sub-rej-2"),
+        json={"reason": "重複送審。"},
+    )
+    assert resub_rej.status_code == 202
+    assert resub_rej.json()["data"]["governance_decision_id"] == rej_dec_id
+    assert resub_rej.json()["data"]["governance_decision"]["status"] == "rejected"
+    assert resub_rej.json()["data"]["governance_decision"]["reused"] is True
+    endorse_rej = bff.post(
+        base_path + "/trade-lessons/lesson-sens-rejected:decide",
+        headers=jwt_hdr(key="endorse-rej-1"),
+        json={"reason": "嘗試採納已拒絕項目。", "decision": "endorsed"},
+    )
+    assert endorse_rej.status_code == 403 and endorse_rej.json()["error"]["code"] == "governance_approval_refused"
+
+    # 9. Cross-tenant isolation: another tenant cannot read or act on this tenant's candidate or decision.
+    assert httpx.get(f"{mounted}/api/governance/approvals/{dec_id}", headers=jwt_hdr(tid="other-tenant"), timeout=5).status_code == 404
+    assert bff.post(
+        base_path + "/trade-lessons/lesson-sens-sibling:submit-review",
+        headers=jwt_hdr(tid="other-tenant", key="cross-t"),
+        json={"reason": "cross tenant"},
+    ).status_code == 404
+
+    # 10. Restart Governance against the same PostgreSQL DB + fresh BFF/Memory/Persona + readback + idempotent retry.
+    with server(owner_env) as restarted_gov:
+        monkeypatch.setenv("PANTHEON_GOVERNANCE_AUTHZ_URL", restarted_gov)
+        monkeypatch.setenv("PANTHEON_GOVERNANCE_APPROVAL_API_URL", restarted_gov)
+        bff2, _ = build_stack()
+        after_restart = {c["id"]: c for c in bff2.get(base_path + "/trade-reflections", headers=jwt_hdr()).json()["data"][0]["lesson_candidates"]}
+        assert after_restart["lesson-sens-1"]["review_state"] == "endorsed"
+        assert after_restart["lesson-sens-1"]["receipt"] == endorsed_data["receipt"]
+        assert after_restart["lesson-sens-1"]["governance_review"]["decision_id"] == dec_id
+        assert after_restart["lesson-sens-1"]["governance_review"]["status"] == "approved"
+        assert after_restart["lesson-sens-sibling"]["review_state"] == "proposed"
+        assert after_restart["lesson-sens-sibling"]["governance_review"]["status"] == "not_requested"
+        replay = bff2.post(
+            base_path + "/trade-lessons/lesson-sens-1:decide",
+            headers=jwt_hdr(key="endorse-zh-tw-1"),
+            json={"reason": "已確認治理核准紀錄，同意於模擬盤採納此規則調整。", "decision": "endorsed"},
+        )
+        assert replay.status_code == 202 and replay.json()["meta"]["idempotent_replay"] is True
+        assert replay.json()["data"] == endorsed_data
+
+    # 11. Unavailable Governance upstream fails closed with 503 without changing candidate state.
+    monkeypatch.setenv("PANTHEON_GOVERNANCE_AUTHZ_URL", "http://127.0.0.1:1")
+    monkeypatch.setenv("PANTHEON_GOVERNANCE_APPROVAL_API_URL", "http://127.0.0.1:1")
+    unavail = bff.post(
+        base_path + "/trade-lessons/lesson-sens-sibling:submit-review",
+        headers=jwt_hdr(key="unavail-sub"),
+        json={"reason": "上游斷線測試。"},
+    )
+    assert unavail.status_code == 503 and unavail.json()["error"]["code"] == "governance_owner_unavailable"
+    assert TradeLessonCandidateStore(candidate_path).get("lesson-sens-sibling")["review_state"] == "proposed"
+    unavail_read = {c["id"]: c for c in bff.get(base_path + "/trade-reflections", headers=jwt_hdr()).json()["data"][0]["lesson_candidates"]}
+    assert unavail_read["lesson-sens-sibling"]["governance_review"]["status"] == "unavailable"

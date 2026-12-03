@@ -1,0 +1,67 @@
+# Validation Log — TRADE-LESSON-ORIGINAL-GOVERNANCE-REVIEW-20261203
+Base commit: d012459b8f2b0b0d46b680382360f60269603fe4 (origin/dev, PR #8382 merged)
+Branch: task/TRADE-LESSON-ORIGINAL-GOVERNANCE-REVIEW-20261203
+Python: .venv-pantheon/bin/python3 (provisioned via scripts/dev/provision_python_distribution.py)
+
+## 1. Unit + BFF + Memory + Persona + Control-Plane Governance
+Command:
+  .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider \
+    services/persona/test_lesson_governance.py \
+    services/persona/test_trade_reflection_contracts.py \
+    services/persona/test_lesson_rule_proposals.py \
+    services/memory/test_lesson_governance_api.py \
+    services/control-plane/bff/test_trade_journal_owner_reads.py \
+    services/control-plane/bff/test_ptj_004_trade_journal.py \
+    services/control-plane/governance/test_approval_decision.py \
+    services/governance/test_lesson_rule_targets.py
+Result: 190 passed, 3 warnings in 54.84s (exit 0)
+
+## 2. Real Isolated PostgreSQL (postgres:16-alpine) + Mounted Uvicorn Governance + BFF/Memory/Persona E2E
+Command:
+  GOV_APPROVAL_TEST_DSN="host=<tmp>/socket dbname=gov_approval_test user=postgres connect_timeout=3" \
+  RANKING_STORE_DSN="$GOV_APPROVAL_TEST_DSN" RANKING_STORE_BOOTSTRAP=0 \
+  .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider \
+    services/governance/test_approval_targets.py \
+    services/governance/test_approval_authority_postgres.py
+Result: 153 passed, 3 warnings in 63.99s (exit 0)
+Verified end-to-end (zero scripted approved-dict overrides):
+- Memory configured with only PANTHEON_GOVERNANCE_AUTHZ_URL (matching hosted dev compose)
+- Human submit-review on proposed and pre-existing pending_review sensitive candidates
+- Concurrent submit-review creates exactly 1 pending trade_lesson_candidate decision
+- Operator and automated_gate cannot decide in Governance; pending/English-word/gov-approval-default endorse refused
+- Authorized governance_reviewer decides approved; bounded reflections readback confirms status=approved
+- Operator endorses in Traditional Chinese (zh-TW) with distinct Memory receipt and Governance decision link
+- Untouched sibling stays proposed and cannot borrow another candidate's decision_id
+- Rejected Governance decision is reused on re-submit without duplicate and refuses endorse
+- Cross-tenant reads/writes denied (404)
+- Governance uvicorn process restart against same PostgreSQL DB + fresh stores + readback + idempotent replay
+- Unavailable Governance upstream fails closed (503) without mutating candidate
+
+## 3. Governance API (isolated Postgres) & Approval Authority Unit Suite
+Command:
+  GOV_APPROVAL_TEST_DSN=... .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/governance/test_governance_api.py
+Result: 44 passed, 1 warning in 6.59s (exit 0)
+Command:
+  .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/governance/test_approval_authority.py
+Result: 40 passed (exit 0)
+
+## 4. Memory Main & Consultation Regression Suites
+Command:
+  .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/memory/test_main.py
+Result: 53 passed, 1 warning, 2 subtests passed in 8.21s (exit 0)
+Command:
+  .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/consultation/tests/test_meeting_outputs.py
+Result: 8 passed, 97 warnings in 9.72s (exit 0)
+
+## 5. BFF Architecture & Tenant Fallback Audit Guards
+Command:
+  .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider \
+    services/control-plane/bff/tests/test_bff_test_architecture.py \
+    services/control-plane/bff/tests/test_tenant_fallback_audit.py
+Result: 179 passed, 1 skipped, 3 warnings in 103.95s (exit 0)
+
+## 6. Offline Read-Only Hosted Probe Check
+Command:
+  probe_hosted.py --expect-bff-commit bff1 (with PANTHEON_BFF_TOKEN unset)
+Result: JSON report status=not_run, reason=legitimate_operator_session_not_supplied, exit 77 (OFFLINE_PROBE_EXIT_77_OK)
+Hosted writes: 0

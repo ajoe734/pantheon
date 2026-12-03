@@ -216,7 +216,13 @@ def test_sensitive_evidence_errors_and_access_checks(lesson_owners):
     before = candidate_path.read_bytes()
     denied = _decide(client, "lesson-4", "endorsed")
     assert denied.status_code == 403, denied.text
-    assert "Governance decision gov-approval-default not found" in denied.json()["error"]["message"]
+    assert denied.json()["error"]["code"] == "governance_approval_missing"
+    assert "gov-approval-default" not in denied.json()["error"]["message"]
+    assert "Submit the candidate for Governance review first" in denied.json()["error"]["message"]
+    assert candidate_path.read_bytes() == before
+    # Explicit placeholder gov-approval-default is rejected as invalid authority.
+    placeholder = _decide(client, "lesson-4", "endorsed", key="placeholder-key", facts_snapshot_ref="gov-approval-default")
+    assert placeholder.status_code == 403 and placeholder.json()["error"]["code"] == "governance_approval_invalid"
     assert candidate_path.read_bytes() == before
     for candidate_id in ("other-persona", "other-tenant", "missing"):
         assert _decide(client, candidate_id, "rejected").status_code == 404
@@ -290,7 +296,136 @@ def test_memory_read_failure_never_reuses_snapshot_state(lesson_owners, monkeypa
             monkeypatch.delenv(key, raising=False)
     candidates = _candidates(client)
     assert all(c["review_state"] == "unknown" and c["receipt"] is None
-               and c["memory_review"]["status"] == "unavailable" for c in candidates.values())
+               and c["memory_review"]["status"] == "unavailable"
+               and c["governance_review"]["status"] == "unknown" for c in candidates.values())
+
+
+def test_sensitive_lesson_governance_submit_review_decide_and_bounded_readback(lesson_owners, monkeypatch, tmp_path):
+    """Mounted BFF + Memory + Persona + real HTTP Governance server: submit, decide, zh-TW endorse, bounded reads."""
+    import socket
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from services.governance import main as gov_main
+    from services.governance.pg_store import JsonlGovernanceAuditStore
+
+    client, calls, candidate_path, _ = lesson_owners
+    issuer, audience = "bff-lesson-gov-test", "bff-lesson-gov-aud"
+    for prefix in ("PANTHEON_BFF", "PANTHEON_RUNTIME", "PANTHEON_MEMORY", "PANTHEON_GOVERNANCE", "PERSONA"):
+        monkeypatch.setenv(prefix + "_JWT_SECRET", SECRET)
+        monkeypatch.setenv(prefix + "_JWT_ISSUER", issuer)
+        monkeypatch.setenv(prefix + "_JWT_AUDIENCE", audience)
+        monkeypatch.setenv(prefix + "_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_MEMORY_AUTHZ_MODE", "remote")
+    monkeypatch.setattr(gov_main, "store", gov_main.ApprovalDecisionStore(str(tmp_path / "gov_decisions.json")))
+    monkeypatch.setattr(gov_main, "audit_store", JsonlGovernanceAuditStore(str(tmp_path / "gov_audit.jsonl")))
+    gov_client = TestClient(gov_main.app)
+    gov_calls: list[tuple[str, str]] = []
+
+    class GovBridgeHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return None
+
+        def _handle(self):
+            length = int(self.headers.get("Content-Length") or "0")
+            body = self.rfile.read(length) if length else None
+            gov_calls.append((self.command, self.path))
+            resp = gov_client.request(self.command, self.path, content=body, headers=dict(self.headers.items()))
+            self.send_response(resp.status_code)
+            self.send_header("Content-Type", resp.headers.get("content-type", "application/json"))
+            self.send_header("Content-Length", str(len(resp.content)))
+            self.end_headers()
+            self.wfile.write(resp.content)
+
+        do_GET = _handle
+        do_POST = _handle
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    httpd = ThreadingHTTPServer(("127.0.0.1", port), GovBridgeHandler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    gov_url = f"http://127.0.0.1:{port}"
+    monkeypatch.setenv("PANTHEON_GOVERNANCE_AUTHZ_URL", gov_url)
+    monkeypatch.setenv("PANTHEON_GOVERNANCE_APPROVAL_API_URL", gov_url)
+    monkeypatch.delenv("PANTHEON_GOVERNANCE_API_URL", raising=False)
+    monkeypatch.delenv("PANTHEON_GOVERNANCE_SERVICE_URL", raising=False)
+    # Allow real HTTP to the local Governance server (e.g. /api/governance/authz/check) alongside in-process Memory/Persona.
+    prev_urlopen = trade_journal.urllib_request.urlopen
+    real_opener = trade_journal.urllib_request.build_opener()
+    monkeypatch.setattr(
+        trade_journal.urllib_request,
+        "urlopen",
+        lambda req, timeout=5: real_opener.open(req, timeout=timeout)
+        if str(getattr(req, "full_url", req)).startswith(gov_url)
+        else prev_urlopen(req, timeout=timeout),
+    )
+
+    def auth(sub="test-operator", roles=("operator",), tenant="alpha", key=None):
+        h = headers(tenant=tenant, sub=sub, roles=list(roles), iss=issuer, aud=audience)
+        if key:
+            h["Idempotency-Key"] = key
+        return h
+
+    try:
+        # 1. Submit sensitive lesson-4 creates 1 pending Governance decision.
+        sub = client.post(
+            PATH + "/trade-lessons/lesson-4:submit-review",
+            headers=auth(key="sub-4"),
+            json={"reason": "請審核部位配置調整。"},
+        )
+        assert sub.status_code == 202, sub.text
+        dec_id = sub.json()["data"]["governance_decision_id"]
+        assert dec_id and sub.json()["data"]["review_state"] == "pending_review"
+        assert sub.json()["data"]["governance_decision"]["status"] == "pending"
+
+        # 2. Bounded reflections readback: exactly 1 Memory read + 1 Governance list read for the entire page.
+        calls.clear()
+        gov_calls.clear()
+        page_rows = {
+            c["id"]: c
+            for c in client.get(PATH + "/trade-reflections", headers=auth()).json()["data"][0]["lesson_candidates"]
+        }
+        assert sum(url.startswith("http://test-memory") for _, url, _ in calls) == 1
+        assert len([p for m, p in gov_calls if m == "GET" and p.startswith("/api/governance/approvals")]) == 1
+        assert page_rows["lesson-4"]["governance_review"]["status"] == "pending"
+        assert page_rows["lesson-4"]["governance_review"]["decision_id"] == dec_id
+        assert page_rows["lesson-1"]["governance_review"]["status"] == "not_required"
+
+        # 3. Reviewer approves in Governance; operator endorses in zh-TW without English magic words.
+        decided = gov_client.post(
+            f"/api/governance/approvals/{dec_id}/decide",
+            headers=auth(sub="reviewer-1", roles=("governance_reviewer",), key="gov-decide-4"),
+            json={
+                "expected_version": 1,
+                "actor_role": "governance_reviewer",
+                "actor_id": "reviewer-1",
+                "outcome": "approved",
+                "rationale": "同意紙上測試。",
+            },
+        )
+        assert decided.status_code == 200, decided.text
+
+        endorsed = client.post(
+            PATH + "/trade-lessons/lesson-4:decide",
+            headers=auth(key="endorse-4"),
+            json={"reason": "已確認核准紀錄，同意於模擬盤採納。", "decision": "endorsed"},
+        )
+        assert endorsed.status_code == 202, endorsed.text
+        assert endorsed.json()["data"]["review_state"] == "endorsed"
+        assert endorsed.json()["data"]["receipt"]["audit_receipt_id"] == dec_id
+        assert endorsed.json()["data"]["governance_decision"]["status"] == "approved"
+        # Clean paper sibling remains untouched and unaffected.
+        after = {
+            c["id"]: c
+            for c in client.get(PATH + "/trade-reflections", headers=auth()).json()["data"][0]["lesson_candidates"]
+        }
+        assert after["lesson-4"]["review_state"] == "endorsed"
+        assert after["lesson-4"]["governance_review"]["status"] == "approved"
+        assert after["lesson-1"]["review_state"] == "proposed"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
 
 
 @pytest.fixture

@@ -95,20 +95,116 @@ def _memory_base() -> str:
     return (os.getenv("PANTHEON_MEMORY_API_URL") or os.getenv("PANTHEON_MEMORY_SERVICE_URL") or os.getenv("MEMORY_URL") or "").strip().rstrip("/")
 
 
+def _governance_base() -> str:
+    return (
+        os.getenv("PANTHEON_GOVERNANCE_APPROVAL_API_URL")
+        or os.getenv("PANTHEON_GOVERNANCE_API_URL")
+        or os.getenv("PANTHEON_GOVERNANCE_SERVICE_URL")
+        or ""
+    ).strip().rstrip("/")
+
+
+def _read_lesson_governance_approvals(
+    tenant: str, authorization: str | None
+) -> tuple[list[dict[str, Any]], str]:
+    """One bounded tenant-scoped Governance list for trade_lesson_candidate decisions."""
+    base = _governance_base()
+    if not base:
+        return [], "governance_owner_unconfigured"
+    if not authorization or not authorization.strip():
+        return [], "governance_owner_http_401"
+    from services.governance.approval_authority import ApprovalEvidence, NoOwnerRedirect
+    from services.persona.lesson_governance import TRADE_LESSON_APPROVAL_TARGET_TYPE
+
+    url = f"{base}/api/governance/approvals?{urlencode({'target_type': TRADE_LESSON_APPROVAL_TARGET_TYPE})}"
+    req = urllib_request.Request(
+        url,
+        headers={
+            "Accept": "application/json",
+            "Authorization": authorization,
+            "X-Tenant-Id": tenant,
+        },
+        method="GET",
+    )
+    opener = urllib_request.build_opener(NoOwnerRedirect())
+    try:
+        with opener.open(req, timeout=5) as response:
+            if response.status != 200 or response.headers.get_content_type() != "application/json":
+                return [], "governance_owner_unavailable"
+            raw = json.loads(response.read().decode("utf-8"))
+    except urllib_error.HTTPError as exc:
+        if exc.code in {401, 403}:
+            return [], f"governance_owner_http_{exc.code}"
+        return [], f"governance_owner_http_{exc.code}"
+    except (OSError, ValueError, RuntimeError):
+        return [], "governance_owner_unavailable"
+    if not isinstance(raw, list):
+        return [], "invalid_governance_approvals_payload"
+    validated: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, Mapping):
+            return [], "invalid_governance_approvals_payload"
+        try:
+            evidence = ApprovalEvidence.model_validate(dict(item))
+        except ValueError:
+            return [], "invalid_governance_approvals_payload"
+        if evidence.tenant_id != tenant or evidence.target_type != TRADE_LESSON_APPROVAL_TARGET_TYPE:
+            return [], "invalid_governance_approval_scope"
+        validated.append(evidence.model_dump())
+    return validated, ""
+
+
 def _caller_authorization(request: Request) -> str | None:
     return request.headers.get("Authorization") or (
         f"Bearer {request.cookies['pantheon_session']}" if request.cookies.get("pantheon_session") else None
     )
 
 
+def _governance_review_placeholder(
+    *,
+    required: bool | None,
+    status: str,
+    target_id: Any,
+    target_version: Any,
+    reason: str | None,
+    endorsement_ready: bool = False,
+) -> dict[str, Any]:
+    return {
+        "required": required,
+        "status": status,
+        "source": "governance_approvals",
+        "decision_id": None,
+        "decision_state": None,
+        "decision": None,
+        "target_type": "trade_lesson_candidate",
+        "target_id": target_id,
+        "target_version": target_version,
+        "risk_level": None,
+        "actor_id": None,
+        "actor_role": None,
+        "created_at": None,
+        "decided_at": None,
+        "expires_at": None,
+        "version": None,
+        "endorsement_ready": endorsement_ready,
+        "reason": reason,
+    }
+
+
 def _enrich_lesson_reviews(page: list[dict[str, Any]], persona_id: str, tenant: str, authorization: str | None) -> None:
-    """One scoped Memory list per nonempty page, never a read per candidate.
+    """One scoped Memory list and at most one scoped Governance list per nonempty page.
 
     Reflection state describes the reflection, not all of its siblings. Only
-    exact candidate identities get the owner's current state and receipt.
+    exact candidate identities get the owner's current state, receipt and
+    Governance approval decision reference/status.
     """
     if not any(row["lesson_candidates"] for row in page):
         return
+    from services.persona.lesson_governance import (
+        requires_governance_approval,
+        select_candidate_governance_decision,
+    )
+
     current: dict[str, Mapping[str, Any]] = {}
     reason = "memory_owner_unconfigured"
     if _memory_base():
@@ -138,6 +234,22 @@ def _enrich_lesson_reviews(page: list[dict[str, Any]], persona_id: str, tenant: 
         except (RuntimeError, ValueError) as exc:
             current = {}
             reason = str(exc) if isinstance(exc, ValueError) else "memory_owner_unavailable"
+
+    page_candidate_ids = {
+        c.get("id")
+        for row in page
+        for c in row["lesson_candidates"]
+        if isinstance(c.get("id"), str)
+    }
+    needs_governance_read = any(
+        cid in current and requires_governance_approval(current[cid])
+        for cid in page_candidate_ids
+    )
+    gov_decisions: list[dict[str, Any]] = []
+    gov_reason = ""
+    if needs_governance_read:
+        gov_decisions, gov_reason = _read_lesson_governance_approvals(tenant, authorization)
+
     for row in page:
         for candidate in row["lesson_candidates"]:
             candidate_id = candidate.get("id")
@@ -149,6 +261,44 @@ def _enrich_lesson_reviews(page: list[dict[str, Any]], persona_id: str, tenant: 
                 "source": "memory_trade_lessons",
                 "reason": reason or (None if owner else "candidate_not_found"),
             }
+            if owner is None:
+                candidate["governance_review"] = _governance_review_placeholder(
+                    required=None,
+                    status="unknown",
+                    target_id=candidate_id,
+                    target_version=candidate.get("reflection_version"),
+                    reason=reason or "candidate_not_found",
+                )
+            else:
+                if owner.get("reflection_version") is not None:
+                    candidate["reflection_version"] = owner["reflection_version"]
+                if owner.get("target_env") is not None:
+                    candidate["target_env"] = owner["target_env"]
+                if not requires_governance_approval(owner):
+                    candidate["governance_review"] = _governance_review_placeholder(
+                        required=False,
+                        status="not_required",
+                        target_id=owner["lesson_candidate_id"],
+                        target_version=owner.get("reflection_version"),
+                        reason=None,
+                        endorsement_ready=True,
+                    )
+                elif gov_reason:
+                    gov_status = (
+                        "unconfigured"
+                        if gov_reason == "governance_owner_unconfigured"
+                        else ("unauthorized" if gov_reason in {"governance_owner_http_401", "governance_owner_http_403"} else "unavailable")
+                    )
+                    candidate["governance_review"] = _governance_review_placeholder(
+                        required=True,
+                        status=gov_status,
+                        target_id=owner["lesson_candidate_id"],
+                        target_version=owner.get("reflection_version"),
+                        reason=gov_reason,
+                    )
+                else:
+                    summary, _, _ = select_candidate_governance_decision(owner, gov_decisions)
+                    candidate["governance_review"] = summary
 
 
 def _decode_command_owner_body(raw: bytes) -> dict[str, Any]:
@@ -503,7 +653,26 @@ def _dispatch_command(payload: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
         decision = payload.get("decision") or "endorse"
         if isinstance(decision, str):
             decision = {"endorsed": "endorse", "rejected": "reject", "quarantined": "quarantine"}.get(decision, decision)
-        body = {"reason": payload.get("reason")} if sub else {"action": decision, "operator_id": payload.get("actor") or "operator", "reason": payload.get("reason"), "audit_receipt_id": payload.get("facts_snapshot_ref") or "gov-approval-default", "episodes": payload.get("episodes"), "target_env": payload.get("target_env"), "promotion_stage": payload.get("promotion_stage")}
+        explicit_ref = (
+            payload.get("approval_decision_id")
+            or payload.get("audit_receipt_id")
+            or payload.get("facts_snapshot_ref")
+        )
+        body = (
+            {"reason": payload.get("reason")}
+            if sub
+            else {
+                "action": decision,
+                "operator_id": payload.get("actor") or "operator",
+                "reason": payload.get("reason"),
+                "audit_receipt_id": explicit_ref,
+                "approval_decision_id": payload.get("approval_decision_id"),
+                "deployment_plan_ref": payload.get("deployment_plan_ref"),
+                "episodes": payload.get("episodes"),
+                "target_env": payload.get("target_env"),
+                "promotion_stage": payload.get("promotion_stage"),
+            }
+        )
         st, res = _http_call(path, body, headers)
         if st not in (200, 202): return st, res
         rev = res.get("review_state")
@@ -512,7 +681,25 @@ def _dispatch_command(payload: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
                     "proposed", "pending_review", "endorsed", "rejected", "quarantined", "expired", "merged"}
                 or (not sub and not isinstance(res.get("receipt"), Mapping))):
             raise RuntimeError("Memory command result is missing scoped state or receipt")
-        return 202, {"data": {"receipt_id": f"lesson-{r_id}", "commandId": f"lesson-{r_id}", "action": act, "persona_id": res.get("persona_id", p_id), "resource_id": r_id, "status": "accepted", "review_state": rev, "receipt": res.get("receipt")}, "audit": {"durable": True, "record_ref": f"memory:trade-lesson:{r_id}:{rev}"}, "meta": res.get("meta", {})}
+        gov_decision = res.get("governance_decision") if isinstance(res.get("governance_decision"), Mapping) else None
+        gov_decision_id = gov_decision.get("decision_id") if gov_decision else None
+        data_out: dict[str, Any] = {
+            "receipt_id": f"lesson-{r_id}",
+            "commandId": f"lesson-{r_id}",
+            "action": act,
+            "persona_id": res.get("persona_id", p_id),
+            "resource_id": r_id,
+            "status": "accepted",
+            "review_state": rev,
+            "receipt": res.get("receipt"),
+        }
+        if gov_decision is not None:
+            data_out["governance_decision"] = dict(gov_decision)
+            data_out["governance_decision_id"] = gov_decision_id
+        audit_out: dict[str, Any] = {"durable": True, "record_ref": f"memory:trade-lesson:{r_id}:{rev}"}
+        if gov_decision_id:
+            audit_out["governance_decision_id"] = gov_decision_id
+        return 202, {"data": data_out, "audit": audit_out, "meta": res.get("meta", {})}
     raise RuntimeError(f"unsupported action: {act}")
 
 
@@ -647,6 +834,13 @@ def create_trade_journal_router(*, extract_identity: Callable[..., Any], require
         payload = {
             "action": action, "persona_id": persona_id, "resource_id": resource_id,
             "reason": body["reason"], "facts_snapshot_ref": body.get("facts_snapshot_ref"),
+            "approval_decision_id": (
+                body.get("approval_decision_id")
+                or body.get("governance_decision_id")
+                or body.get("decision_id")
+            ),
+            "audit_receipt_id": body.get("audit_receipt_id"),
+            "deployment_plan_ref": body.get("deployment_plan_ref") or body.get("deployment_plan_id"),
             "decision": body.get("decision"), "variance_attribution": body.get("variance_attribution"),
             "actor": who.operator_id, "idempotency_key": idempotency_key,
             "authorization": _caller_authorization(request),

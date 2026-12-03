@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import hashlib
+import inspect
 import os
 import uuid
 import json
@@ -9,7 +11,7 @@ from pathlib import Path
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 from fastapi import FastAPI, HTTPException, Query, Response, Header
 from pydantic import BaseModel, ConfigDict
@@ -40,10 +42,18 @@ from .persona_memory_store import (
     build_persona_memory_store,
 )
 from services.persona.lesson_governance import (
+    FORBIDDEN_APPROVAL_PLACEHOLDERS,
+    TRADE_LESSON_APPROVAL_TARGET_TYPE,
+    TRADE_LESSON_ENDORSEMENT_PURPOSE,
     TradeLessonCandidateStore,
     LessonGovernanceService,
     TradeLessonCandidateError,
+    classify_governance_decision,
+    is_expired,
     is_sensitive_change,
+    matches_candidate_governance_decision,
+    requires_governance_approval,
+    select_candidate_governance_decision,
     RiskReviewStore,
 )
 
@@ -363,44 +373,623 @@ def _governance_service() -> LessonGovernanceService:
     return LessonGovernanceService(_candidate_store())
 
 
-def _fetch_governance_approval(decision_id: str) -> Optional[Dict[str, Any]]:
-    # In local mode, read the json file directly
-    if os.getenv("PANTHEON_MEMORY_AUTHZ_MODE", "").strip().lower() == "local":
-        gov_dir = os.getenv("PANTHEON_GOVERNANCE_DATA_DIR") or "/tmp/pantheon/governance"
-        store_path = Path(gov_dir) / "approval_decisions.json"
-        if not store_path.exists():
-            workspace_path = Path(__file__).resolve().parents[2] / "services" / "governance" / "data" / "approval_decisions.json"
-            if workspace_path.exists():
-                store_path = workspace_path
-        if store_path.exists():
-            try:
-                decisions = json.loads(store_path.read_text(encoding="utf-8"))
-                for d in decisions:
-                    if d.get("decision_id") == decision_id:
-                        return d
-            except Exception:
-                pass
-        return None
-
-    # In live mode, query the governance API
+def _governance_base_url() -> str:
     base = (
-        os.getenv("PANTHEON_GOVERNANCE_API_URL")
+        os.getenv("PANTHEON_GOVERNANCE_APPROVAL_API_URL")
+        or os.getenv("PANTHEON_GOVERNANCE_API_URL")
         or os.getenv("PANTHEON_GOVERNANCE_SERVICE_URL")
+        or os.getenv("PANTHEON_GOVERNANCE_AUTHZ_URL")
         or ""
     ).strip().rstrip("/")
-    if not base:
-        return None
-    url = f"{base}/api/governance/approvals/{decision_id}"
-    headers = {}
-    token = os.getenv("PANTHEON_GOVERNANCE_AUTH_TOKEN", "").strip()
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    request = urllib.request.Request(url, headers=headers, method="GET")
+    if base.endswith("/api/governance/authz/check"):
+        base = base[: -len("/api/governance/authz/check")].rstrip("/")
+    return base
+
+
+def _governance_bearer_token(authorization: Optional[str]) -> str:
+    raw = str(authorization or "").strip()
+    if raw.lower().startswith("bearer "):
+        raw = raw[7:].strip()
+    if raw:
+        return raw
+    return os.getenv("PANTHEON_GOVERNANCE_AUTH_TOKEN", "").strip()
+
+
+def _governance_timeout() -> float:
+    return float(os.getenv("PANTHEON_MEMORY_GOVERNANCE_TIMEOUT", "5"))
+
+
+def _local_governance_decisions() -> List[Dict[str, Any]]:
+    gov_dir = os.getenv("PANTHEON_GOVERNANCE_DATA_DIR") or "/tmp/pantheon/governance"
+    store_path = Path(gov_dir) / "approval_decisions.json"
+    if not store_path.exists():
+        workspace_path = Path(__file__).resolve().parents[2] / "services" / "governance" / "data" / "approval_decisions.json"
+        if workspace_path.exists():
+            store_path = workspace_path
+    if not store_path.exists():
+        return []
     try:
-        with urllib.request.urlopen(request, timeout=2.0) as response:
-            return json.loads(response.read().decode("utf-8") or "{}")
+        parsed = json.loads(store_path.read_text(encoding="utf-8"))
+        return [d for d in parsed if isinstance(d, dict)] if isinstance(parsed, list) else []
     except Exception:
-        return None
+        return []
+
+
+def _fetch_governance_approval(
+    decision_id: str, *, authorization: Optional[str] = None
+) -> Optional[Dict[str, Any]]:
+    base = _governance_base_url()
+    if not base:
+        if os.getenv("PANTHEON_MEMORY_AUTHZ_MODE", "").strip().lower() == "local":
+            for d in _local_governance_decisions():
+                if d.get("decision_id") == decision_id:
+                    return d
+            return None
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": "governance_owner_unconfigured",
+                "message": "Governance approval owner is not configured.",
+                "retryable": True,
+            },
+        )
+
+    from services.governance.approval_authority import (
+        ApprovalInvalid,
+        ApprovalReader,
+        ApprovalUnavailable,
+    )
+
+    token = _governance_bearer_token(authorization)
+    if not token:
+        raise HTTPException(
+            status_code=401,
+            detail={
+                "error": "governance_authorization_denied",
+                "message": "Authenticated bearer token is required to read Governance approval decisions.",
+            },
+        )
+    try:
+        reader = ApprovalReader(base_url=base, service_token=token, timeout_seconds=_governance_timeout())
+        evidence = reader.get(decision_id)
+        return evidence.model_dump()
+    except ApprovalUnavailable as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": "governance_owner_unavailable",
+                "message": "Governance approval owner is unavailable.",
+                "retryable": True,
+            },
+        ) from exc
+    except ApprovalInvalid as exc:
+        cause = exc.__cause__
+        if isinstance(cause, urllib.error.HTTPError):
+            if cause.code == 404:
+                return None
+            if cause.code in {401, 403}:
+                raise HTTPException(
+                    status_code=403,
+                    detail={
+                        "error": "governance_authorization_denied",
+                        "message": f"Governance denied reading approval decision {decision_id} (HTTP {cause.code}).",
+                    },
+                ) from exc
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": "governance_approval_invalid",
+                "message": f"Governance decision {decision_id} is malformed or invalid: {exc}",
+            },
+        ) from exc
+
+
+def _call_fetch_governance_approval(
+    decision_id: str, *, authorization: Optional[str] = None
+) -> Optional[Dict[str, Any]]:
+    """Invoke _fetch_governance_approval, tolerating 1-arg test hooks cleanly."""
+    fn = _fetch_governance_approval
+    try:
+        sig = inspect.signature(fn)
+        if "authorization" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        ):
+            return fn(decision_id, authorization=authorization)
+    except (TypeError, ValueError):
+        pass
+    return fn(decision_id)
+
+
+def _list_governance_approvals_for_candidate(
+    candidate_id: str, *, authorization: Optional[str] = None
+) -> List[Dict[str, Any]]:
+    base = _governance_base_url()
+    if not base:
+        if os.getenv("PANTHEON_MEMORY_AUTHZ_MODE", "").strip().lower() == "local":
+            return [
+                d for d in _local_governance_decisions()
+                if d.get("target_type") == TRADE_LESSON_APPROVAL_TARGET_TYPE
+                and d.get("target_id") == candidate_id
+            ]
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": "governance_owner_unconfigured",
+                "message": "Governance approval owner is not configured.",
+                "retryable": True,
+            },
+        )
+
+    from services.governance.approval_authority import (
+        ApprovalInvalid,
+        ApprovalReader,
+        ApprovalUnavailable,
+    )
+
+    token = _governance_bearer_token(authorization)
+    if not token:
+        raise HTTPException(
+            status_code=401,
+            detail={
+                "error": "governance_authorization_denied",
+                "message": "Authenticated bearer token is required to query Governance approval decisions.",
+            },
+        )
+    try:
+        reader = ApprovalReader(base_url=base, service_token=token, timeout_seconds=_governance_timeout())
+        items = reader.list_for_target(
+            target_type=TRADE_LESSON_APPROVAL_TARGET_TYPE,
+            target_id=candidate_id,
+            decision_state=None,
+            history=True,
+        )
+        return [item.model_dump() for item in items]
+    except ApprovalUnavailable as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": "governance_owner_unavailable",
+                "message": "Governance approval owner is unavailable.",
+                "retryable": True,
+            },
+        ) from exc
+    except ApprovalInvalid as exc:
+        cause = exc.__cause__
+        if isinstance(cause, urllib.error.HTTPError):
+            if cause.code == 404:
+                return []
+            if cause.code in {401, 403}:
+                raise HTTPException(
+                    status_code=403,
+                    detail={
+                        "error": "governance_authorization_denied",
+                        "message": f"Governance denied querying approvals for {candidate_id} (HTTP {cause.code}).",
+                    },
+                ) from exc
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": "governance_owner_unavailable",
+                "message": f"Governance approval list response was invalid: {exc}",
+                "retryable": True,
+            },
+        ) from exc
+
+
+def _propose_governance_approval(
+    candidate: Dict[str, Any],
+    *,
+    ctx: AuthContext,
+    tenant_id: str,
+    authorization: Optional[str],
+    reason: str,
+    attempt: int,
+) -> tuple[Dict[str, Any], bool]:
+    from services.governance.approval_authority import ApprovalEvidence, NoOwnerRedirect
+
+    base = _governance_base_url()
+    token = _governance_bearer_token(authorization)
+    if not base:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": "governance_owner_unconfigured",
+                "message": "Governance approval owner is not configured.",
+                "retryable": True,
+            },
+        )
+    if not token:
+        raise HTTPException(
+            status_code=401,
+            detail={
+                "error": "governance_authorization_denied",
+                "message": "Authenticated bearer token is required to propose a Governance approval.",
+            },
+        )
+
+    target_env = str(candidate.get("target_env") or "paper").strip().lower()
+    risk_level = "high" if target_env in {"canary", "live"} else "medium"
+    seed = json.dumps(
+        [
+            TRADE_LESSON_APPROVAL_TARGET_TYPE,
+            tenant_id,
+            candidate["persona_id"],
+            candidate["lesson_candidate_id"],
+            candidate["reflection_version"],
+            int(attempt),
+        ],
+        separators=(",", ":"),
+    )
+    decision_id = "apv-tlc-" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:32]
+    gov_idempotency_key = (
+        f"trade-lesson-review:{tenant_id}:{candidate['persona_id']}:"
+        f"{candidate['lesson_candidate_id']}:{candidate['reflection_version']}:{int(attempt)}"
+    )
+    subject: Dict[str, Any] = {
+        "purpose": TRADE_LESSON_ENDORSEMENT_PURPOSE,
+        "lesson_candidate_id": candidate["lesson_candidate_id"],
+        "reflection_id": candidate["reflection_id"],
+        "reflection_version": candidate["reflection_version"],
+        "persona_id": candidate["persona_id"],
+        "scope": candidate["scope"],
+        "target_env": target_env,
+    }
+    if reason:
+        subject["submit_reason"] = reason
+    proposal_body = {
+        "decision_id": decision_id,
+        "expected_version": 0,
+        "target_type": TRADE_LESSON_APPROVAL_TARGET_TYPE,
+        "target_id": candidate["lesson_candidate_id"],
+        "target_version": candidate["reflection_version"],
+        "risk_level": risk_level,
+        "persona_id": candidate["persona_id"],
+        "tenant_id": tenant_id,
+        "owner_user_id": ctx.actor_id,
+        "expires_at": candidate["expiry"],
+        "subject": subject,
+    }
+    opener = urllib.request.build_opener(NoOwnerRedirect())
+    req = urllib.request.Request(
+        f"{base}/api/governance/approvals",
+        data=json.dumps(proposal_body).encode("utf-8"),
+        headers={
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {token}",
+            "Idempotency-Key": gov_idempotency_key,
+        },
+        method="POST",
+    )
+    try:
+        with opener.open(req, timeout=_governance_timeout()) as response:
+            if response.status not in {200, 201} or response.headers.get_content_type() != "application/json":
+                raise HTTPException(
+                    status_code=503,
+                    detail={
+                        "error": "governance_owner_unavailable",
+                        "message": "Governance did not return a valid JSON proposal response.",
+                        "retryable": True,
+                    },
+                )
+            body = json.loads(response.read().decode("utf-8"))
+        evidence = ApprovalEvidence.model_validate(body)
+        return evidence.model_dump(), False
+    except urllib.error.HTTPError as exc:
+        raw_err = ""
+        try:
+            raw_err = exc.read().decode("utf-8", "replace")
+        except Exception:
+            pass
+        if exc.code == 409:
+            # Concurrent submit-review already created this deterministic decision; recover it.
+            existing = _call_fetch_governance_approval(decision_id, authorization=authorization)
+            if existing is not None:
+                return existing, True
+            listed = _list_governance_approvals_for_candidate(
+                candidate["lesson_candidate_id"], authorization=authorization
+            )
+            _, recovered, _ = select_candidate_governance_decision(candidate, listed)
+            if recovered is not None:
+                return recovered, True
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": "governance_proposal_conflict",
+                    "message": "Competing Governance approval proposal conflict; retry to read back current decision.",
+                    "retryable": True,
+                },
+            ) from exc
+        if exc.code in {401, 403}:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error": "governance_authorization_denied",
+                    "message": f"Caller is not authorized to propose a Governance approval (HTTP {exc.code}).",
+                },
+            ) from exc
+        if exc.code in {400, 422}:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error": "governance_proposal_rejected",
+                    "message": f"Governance rejected the lesson endorsement proposal: {raw_err[:240]}",
+                },
+            ) from exc
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": "governance_owner_unavailable",
+                "message": f"Governance approval owner returned HTTP {exc.code}.",
+                "retryable": True,
+            },
+        ) from exc
+    except HTTPException:
+        raise
+    except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": "governance_owner_unavailable",
+                "message": "Governance approval owner is unavailable.",
+                "retryable": True,
+            },
+        ) from exc
+
+
+def _ensure_lesson_governance_proposal(
+    candidate: Dict[str, Any],
+    *,
+    ctx: AuthContext,
+    tenant_id: str,
+    authorization: Optional[str],
+    reason: str,
+) -> Dict[str, Any]:
+    if is_expired(candidate):
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "candidate_expired",
+                "message": f"Cannot submit review for expired candidate {candidate['lesson_candidate_id']}.",
+            },
+        )
+    if not _governance_base_url():
+        if os.getenv("PANTHEON_MEMORY_AUTHZ_MODE", "").strip().lower() == "local":
+            return {
+                "required": True,
+                "status": "unconfigured",
+                "source": "governance_approvals",
+                "decision_id": None,
+                "decision_state": None,
+                "decision": None,
+                "target_type": TRADE_LESSON_APPROVAL_TARGET_TYPE,
+                "target_id": candidate["lesson_candidate_id"],
+                "target_version": candidate.get("reflection_version"),
+                "risk_level": None,
+                "actor_id": None,
+                "actor_role": None,
+                "created_at": None,
+                "decided_at": None,
+                "expires_at": None,
+                "version": None,
+                "endorsement_ready": False,
+                "reused": False,
+                "reason": "governance_owner_unconfigured",
+            }
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": "governance_owner_unconfigured",
+                "message": "Governance approval owner is not configured.",
+                "retryable": True,
+            },
+        )
+    existing = _list_governance_approvals_for_candidate(
+        candidate["lesson_candidate_id"], authorization=authorization
+    )
+    summary, _raw, match_count = select_candidate_governance_decision(candidate, existing)
+    if summary["status"] in {"approved", "pending", "rejected", "conditional"}:
+        return {**summary, "reused": True}
+    created, recovered = _propose_governance_approval(
+        candidate,
+        ctx=ctx,
+        tenant_id=tenant_id,
+        authorization=authorization,
+        reason=reason,
+        attempt=match_count,
+    )
+    classified = classify_governance_decision(candidate, created)
+    return {**classified, "reused": recovered}
+
+
+def _raise_governance_denial(
+    summary: Mapping[str, Any], *, candidate: Mapping[str, Any], phase: str
+) -> None:
+    suffix = " at merge" if phase == "merge" else ""
+    did = summary.get("decision_id")
+    status = summary.get("status")
+    state = summary.get("decision_state")
+    if status == "not_requested":
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": "governance_approval_missing",
+                "message": (
+                    f"No Governance approval decision exists for candidate {candidate['lesson_candidate_id']} "
+                    f"({candidate.get('reflection_version')}){suffix}. Submit the candidate for Governance review first."
+                ),
+            },
+        )
+    if status == "pending":
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": "governance_approval_pending",
+                "message": f"Governance decision {did} is still pending human review ({state}){suffix}.",
+            },
+        )
+    if status in {"rejected", "revoked", "superseded", "conditional"}:
+        reason_text = {
+            "rejected": "was rejected",
+            "revoked": "was revoked",
+            "superseded": "was superseded",
+            "conditional": "is conditional (approved_with_conditions) and cannot authorize unconditional endorsement",
+        }[status]
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": "governance_approval_refused",
+                "message": f"Governance decision {did} {reason_text}{suffix}.",
+            },
+        )
+    if status == "expired":
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": "governance_approval_expired",
+                "message": f"Governance decision {did} is expired or lacks a valid future expiry{suffix}.",
+            },
+        )
+    if status == "unauthorized_actor":
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": "governance_approval_human_required",
+                "message": f"Governance decision {did} requires an authorized human governance role{suffix}.",
+            },
+        )
+    raise HTTPException(
+        status_code=403,
+        detail={
+            "error": "governance_approval_invalid",
+            "message": f"Governance decision {did} is not valid approval authority ({summary.get('reason')}){suffix}.",
+        },
+    )
+
+
+def _verify_lesson_governance_approval(
+    candidate: Dict[str, Any],
+    *,
+    tenant_id: str,
+    requested_decision_id: Optional[str],
+    authorization: Optional[str],
+    phase: str,
+) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    suffix = " at merge" if phase == "merge" else ""
+    clean_id = str(requested_decision_id or "").strip() or None
+    if clean_id and clean_id.lower() in FORBIDDEN_APPROVAL_PLACEHOLDERS:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": "governance_approval_invalid",
+                "message": (
+                    f"Placeholder '{clean_id}' is not a Governance approval decision{suffix}. "
+                    "Submit the candidate for Governance review and obtain a genuine human approval decision."
+                ),
+            },
+        )
+    if clean_id is not None:
+        decision = _call_fetch_governance_approval(clean_id, authorization=authorization)
+        if not decision:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error": "governance_approval_missing",
+                    "message": f"Governance decision {clean_id} not found{suffix}.",
+                },
+            )
+        if str(decision.get("tenant_id") or "").strip() != tenant_id:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error": "governance_approval_mismatch",
+                    "message": f"Governance decision tenant mismatch{suffix}.",
+                },
+            )
+        target_type = str(decision.get("target_type") or "").strip()
+        if target_type != TRADE_LESSON_APPROVAL_TARGET_TYPE:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error": "governance_approval_mismatch",
+                    "message": (
+                        f"Governance decision target_type mismatch{suffix}. "
+                        f"Expected {TRADE_LESSON_APPROVAL_TARGET_TYPE}, got {target_type or '<missing>'}."
+                    ),
+                },
+            )
+        if decision.get("persona_id") != candidate["persona_id"]:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error": "governance_approval_mismatch",
+                    "message": (
+                        f"Governance decision persona mismatch{suffix}. "
+                        f"Candidate: {candidate['persona_id']}, Decision: {decision.get('persona_id')}."
+                    ),
+                },
+            )
+        target_id = decision.get("target_id")
+        if not target_id or not str(target_id).strip():
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error": "governance_approval_mismatch",
+                    "message": f"Governance decision target_id is missing or empty{suffix}.",
+                },
+            )
+        if str(target_id).strip() != candidate["lesson_candidate_id"]:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error": "governance_approval_mismatch",
+                    "message": (
+                        f"Governance decision target_id mismatch{suffix}. "
+                        f"Candidate: {candidate['lesson_candidate_id']}, Decision: {target_id}."
+                    ),
+                },
+            )
+        target_version = decision.get("target_version")
+        if not target_version or not str(target_version).strip():
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error": "governance_approval_mismatch",
+                    "message": f"Governance decision target_version is missing or empty{suffix}.",
+                },
+            )
+        if str(target_version).strip() != candidate.get("reflection_version"):
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error": "governance_approval_mismatch",
+                    "message": (
+                        f"Governance decision target_version mismatch{suffix}. "
+                        f"Candidate: {candidate.get('reflection_version')}, Decision: {target_version}."
+                    ),
+                },
+            )
+        if not matches_candidate_governance_decision(candidate, decision):
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error": "governance_approval_mismatch",
+                    "message": f"Governance decision subject metadata mismatch{suffix}.",
+                },
+            )
+        summary = classify_governance_decision(candidate, decision)
+        if summary["status"] != "approved":
+            _raise_governance_denial(summary, candidate=candidate, phase=phase)
+        return dict(decision), summary
+
+    # No explicit decision ID supplied: discover via scoped exact-target read from Governance.
+    existing = _list_governance_approvals_for_candidate(
+        candidate["lesson_candidate_id"], authorization=authorization
+    )
+    summary, raw, _ = select_candidate_governance_decision(candidate, existing)
+    if summary["status"] != "approved" or raw is None:
+        _raise_governance_denial(summary, candidate=candidate, phase=phase)
+    return dict(raw), summary
 
 
 def _authorize_lesson_action(
@@ -463,10 +1052,13 @@ def _governance_authz_url() -> str:
         os.getenv("PANTHEON_GOVERNANCE_AUTHZ_URL")
         or os.getenv("PANTHEON_GOVERNANCE_API_URL")
         or os.getenv("PANTHEON_GOVERNANCE_SERVICE_URL")
+        or os.getenv("PANTHEON_GOVERNANCE_APPROVAL_API_URL")
         or ""
     ).strip().rstrip("/")
     if not base:
         return ""
+    if base.endswith("/api/governance/authz/check"):
+        return base
     return f"{base}/api/governance/authz/check"
 
 
@@ -995,11 +1587,61 @@ class SubmitReviewPayload(BaseModel):
 @app.post("/api/memory/trade-lessons/{candidate_id}/submit-review")
 async def submit_trade_lesson_review(candidate_id: str, payload: Optional[SubmitReviewPayload] = None, idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"), authorization: Optional[str] = Header(None, alias="Authorization")):
     ctx, tenant_id = _lesson_identity(authorization, write=True)
-    _owned_lesson(candidate_id, tenant_id)
+    candidate = _owned_lesson(candidate_id, tenant_id)
     reason = str(getattr(payload, "reason", None) or "").strip()
     content = {"candidate_id": candidate_id, "action": "submit_review", "tenant_id": tenant_id, "actor_id": ctx.actor_id, "reason": reason}
+    service = _governance_service()
     try:
-        updated, replayed = _governance_service().submit_review(candidate_id, idempotency_key=idempotency_key, content=content, return_replayed=True)
+        replayed_resp = service.store.peek_idempotency(idempotency_key, content)
+    except TradeLessonCandidateError as exc:
+        if "IDEMPOTENCY_CONFLICT" in str(exc):
+            raise HTTPException(status_code=409, detail={"error": "IDEMPOTENCY_CONFLICT", "message": "different request", "retryable": False})
+        raise HTTPException(status_code=422, detail={"error": "submit_review_failed", "message": str(exc)}) from exc
+    if replayed_resp is not None:
+        return {**replayed_resp, "meta": {**replayed_resp.get("meta", {}), "idempotent_replay": True}}
+
+    needs_gov = requires_governance_approval(candidate)
+    current_state = candidate.get("review_state")
+    allowed_states = {"proposed", "pending_review"} if needs_gov else {"proposed"}
+    if current_state not in allowed_states:
+        expected_msg = "'proposed' or 'pending_review'" if needs_gov else "'proposed'"
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "submit_review_failed",
+                "message": f"Cannot submit review for candidate in state '{current_state}'. Must be {expected_msg}.",
+            },
+        )
+
+    gov_summary: Dict[str, Any]
+    if needs_gov:
+        gov_summary = _ensure_lesson_governance_proposal(
+            candidate,
+            ctx=ctx,
+            tenant_id=tenant_id,
+            authorization=authorization,
+            reason=reason,
+        )
+    else:
+        gov_summary = {
+            "required": False,
+            "status": "not_required",
+            "source": "governance_approvals",
+            "decision_id": None,
+            "endorsement_ready": True,
+            "reused": False,
+            "reason": None,
+        }
+
+    try:
+        updated, replayed = service.submit_review(
+            candidate_id,
+            idempotency_key=idempotency_key,
+            content=content,
+            allow_pending=needs_gov,
+            response_extras={"governance_decision": gov_summary},
+            return_replayed=True,
+        )
         if replayed:
             return {**updated, "meta": {**updated.get("meta", {}), "idempotent_replay": True}}
         return updated
@@ -1014,7 +1656,9 @@ class DecidePayload(BaseModel):
     action: str
     operator_id: str
     reason: str
-    audit_receipt_id: str
+    audit_receipt_id: Optional[str] = None
+    approval_decision_id: Optional[str] = None
+    deployment_plan_ref: Optional[str] = None
     episodes: Optional[List[Dict[str, Any]]] = None
     actor_roles: Optional[List[str]] = None
     target_env: Optional[str] = None
@@ -1030,92 +1674,65 @@ async def decide_trade_lesson(candidate_id: str, payload: DecidePayload, x_actor
     _authorize_lesson_action(actor_id, actor_roles, action="lesson.decide")
 
     candidate = _owned_lesson(candidate_id, tenant_id)
+    requested_decision_id = (
+        str(payload.approval_decision_id or "").strip()
+        or str(payload.audit_receipt_id or "").strip()
+        or None
+    )
     content = {
         "candidate_id": candidate_id, "action": "decide", "tenant_id": tenant_id, "actor_id": actor_id,
         "decision": payload.action, "reason": payload.reason, "audit_receipt_id": payload.audit_receipt_id,
         "target_env": payload.target_env, "promotion_stage": payload.promotion_stage, "episodes": payload.episodes,
     }
+    if payload.approval_decision_id is not None:
+        content["approval_decision_id"] = payload.approval_decision_id
+    if payload.deployment_plan_ref is not None:
+        content["deployment_plan_ref"] = payload.deployment_plan_ref
 
-    req_env = payload.target_env or candidate.get("target_env", "paper")
-    is_sensitive = is_sensitive_change(candidate)
-
-    if payload.action == "endorse" and (is_sensitive or req_env in {"canary", "live"}):
-        decision = _fetch_governance_approval(payload.audit_receipt_id)
-        if not decision:
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "error": "unauthorized",
-                    "message": f"Governance decision {payload.audit_receipt_id} not found."
-                }
-            )
-        is_approved = (
-            str(decision.get("decision")).lower() == "approved" or
-            str(decision.get("decision_state")).lower() == "decided" and str(decision.get("decision")).lower() == "approved"
-        )
-        if not is_approved:
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "error": "unauthorized",
-                    "message": f"Governance decision {payload.audit_receipt_id} is not approved."
-                }
-            )
-        if decision.get("persona_id") != candidate["persona_id"]:
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "error": "unauthorized",
-                    "message": f"Governance decision persona mismatch. Candidate: {candidate['persona_id']}, Decision: {decision.get('persona_id')}."
-                }
-            )
-        target_id = decision.get("target_id")
-        if not target_id or not str(target_id).strip():
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "error": "unauthorized",
-                    "message": "Governance decision target_id is missing or empty."
-                }
-            )
-        if str(target_id).strip() != candidate["lesson_candidate_id"]:
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "error": "unauthorized",
-                    "message": f"Governance decision target_id mismatch. Candidate: {candidate['lesson_candidate_id']}, Decision: {target_id}."
-                }
-            )
-        target_version = decision.get("target_version")
-        if not target_version or not str(target_version).strip():
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "error": "unauthorized",
-                    "message": "Governance decision target_version is missing or empty."
-                }
-            )
-        if str(target_version).strip() != candidate.get("reflection_version"):
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "error": "unauthorized",
-                    "message": f"Governance decision target_version mismatch. Candidate: {candidate.get('reflection_version')}, Decision: {target_version}."
-                }
-            )
-
+    service = _governance_service()
     try:
-        updated, replayed = _governance_service().decide(
+        replayed_resp = service.store.peek_idempotency(idempotency_key, content)
+    except TradeLessonCandidateError as exc:
+        if "IDEMPOTENCY_CONFLICT" in str(exc):
+            raise HTTPException(status_code=409, detail={"error": "IDEMPOTENCY_CONFLICT", "message": "different request", "retryable": False})
+        raise HTTPException(status_code=422, detail={"error": "decision_failed", "message": str(exc)}) from exc
+    if replayed_resp is not None:
+        return {**replayed_resp, "meta": {**replayed_resp.get("meta", {}), "idempotent_replay": True}}
+
+    gov_decision: Optional[Dict[str, Any]] = None
+    gov_summary: Optional[Dict[str, Any]] = None
+    if payload.action == "endorse" and requires_governance_approval(candidate, payload.target_env):
+        gov_decision, gov_summary = _verify_lesson_governance_approval(
+            candidate,
+            tenant_id=tenant_id,
+            requested_decision_id=requested_decision_id,
+            authorization=authorization,
+            phase="endorse",
+        )
+        effective_audit_receipt_id = str(gov_decision["decision_id"])
+    else:
+        raw_receipt_id = str(payload.audit_receipt_id or "").strip()
+        if not raw_receipt_id or raw_receipt_id.lower() in FORBIDDEN_APPROVAL_PLACEHOLDERS:
+            effective_audit_receipt_id = str(uuid.uuid4())
+        else:
+            effective_audit_receipt_id = raw_receipt_id
+
+    response_extras = {"governance_decision": gov_summary} if gov_summary is not None else None
+    try:
+        updated, replayed = service.decide(
             candidate_id,
             action=payload.action,
             operator_id=actor_id,
             reason=payload.reason,
-            audit_receipt_id=payload.audit_receipt_id,
+            audit_receipt_id=effective_audit_receipt_id,
             episodes=payload.episodes,
             target_env=payload.target_env,
             promotion_stage=payload.promotion_stage,
+            governance_approval=gov_decision,
+            deployment_plan_ref=payload.deployment_plan_ref,
             idempotency_key=idempotency_key,
             content=content,
+            response_extras=response_extras,
             return_replayed=True,
         )
         if replayed:
@@ -1256,82 +1873,24 @@ async def merge_trade_lesson(
     candidate = _owned_lesson(candidate_id, tenant_id)
 
     # Revalidate approved receipt at merge for sensitive changes or canary/live target_env
-    is_sensitive = is_sensitive_change(candidate)
-    req_env = candidate.get("target_env", "paper")
-    if is_sensitive or req_env in {"canary", "live"}:
-        receipt = candidate.get("receipt", {})
-        audit_receipt_id = receipt.get("audit_receipt_id")
+    if requires_governance_approval(candidate):
+        receipt = candidate.get("receipt") or {}
+        audit_receipt_id = str(receipt.get("audit_receipt_id") or "").strip()
         if not audit_receipt_id:
             raise HTTPException(
                 status_code=403,
                 detail={
-                    "error": "unauthorized",
-                    "message": "Missing audit_receipt_id for sensitive change at merge."
-                }
+                    "error": "governance_approval_missing",
+                    "message": "Missing audit_receipt_id for sensitive change at merge.",
+                },
             )
-        decision = _fetch_governance_approval(audit_receipt_id)
-        if not decision:
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "error": "unauthorized",
-                    "message": f"Governance decision {audit_receipt_id} not found at merge."
-                }
-            )
-        is_approved = (
-            str(decision.get("decision")).lower() == "approved" or
-            str(decision.get("decision_state")).lower() == "decided" and str(decision.get("decision")).lower() == "approved"
+        _verify_lesson_governance_approval(
+            candidate,
+            tenant_id=tenant_id,
+            requested_decision_id=audit_receipt_id,
+            authorization=authorization,
+            phase="merge",
         )
-        if not is_approved:
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "error": "unauthorized",
-                    "message": f"Governance decision {audit_receipt_id} is not approved at merge."
-                }
-            )
-        if decision.get("persona_id") != candidate["persona_id"]:
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "error": "unauthorized",
-                    "message": f"Governance decision persona mismatch at merge. Candidate: {candidate['persona_id']}, Decision: {decision.get('persona_id')}."
-                }
-            )
-        target_id = decision.get("target_id")
-        if not target_id or not str(target_id).strip():
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "error": "unauthorized",
-                    "message": "Governance decision target_id is missing or empty at merge."
-                }
-            )
-        if str(target_id).strip() != candidate["lesson_candidate_id"]:
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "error": "unauthorized",
-                    "message": f"Governance decision target_id mismatch at merge. Candidate: {candidate['lesson_candidate_id']}, Decision: {target_id}."
-                }
-            )
-        target_version = decision.get("target_version")
-        if not target_version or not str(target_version).strip():
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "error": "unauthorized",
-                    "message": "Governance decision target_version is missing or empty at merge."
-                }
-            )
-        if str(target_version).strip() != candidate.get("reflection_version"):
-            raise HTTPException(
-                status_code=403,
-                detail={
-                    "error": "unauthorized",
-                    "message": f"Governance decision target_version mismatch at merge. Candidate: {candidate.get('reflection_version')}, Decision: {target_version}."
-                }
-            )
 
     try:
         updated = _governance_service().merge_to_memory(candidate_id, _persona_store())

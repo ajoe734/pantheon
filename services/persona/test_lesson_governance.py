@@ -136,38 +136,98 @@ def test_gate_check_pattern_cross_regime() -> None:
     assert not any("at least 2 distinct market regimes" in e for e in errors)
 
 
+def make_valid_governance_approval(candidate: dict, overrides: dict | None = None) -> dict:
+    decision_id = str(uuid.uuid4())
+    base = {
+        "decision_id": decision_id,
+        "tenant_id": candidate.get("tenant_id") or "tenant-alpha",
+        "target_type": "trade_lesson_candidate",
+        "target_id": candidate["lesson_candidate_id"],
+        "target_version": candidate["reflection_version"],
+        "persona_id": candidate["persona_id"],
+        "decision_state": "decided",
+        "decision": "approved",
+        "actor_id": "human-reviewer-1",
+        "actor_role": "governance_reviewer",
+        "risk_level": "medium",
+        "decided_at": utc_now(),
+        "expires_at": "2099-01-01T00:00:00Z",
+        "recorded_at": utc_now(),
+        "authority_status": "authoritative",
+        "controller_record_ref": f"governance-controller://approval-{decision_id}",
+        "version": 3,
+        "event_id": f"evt-{decision_id}",
+        "conditions": [],
+        "metadata": {
+            "subject": {
+                "purpose": "trade_lesson_endorsement",
+                "lesson_candidate_id": candidate["lesson_candidate_id"],
+                "reflection_version": candidate["reflection_version"],
+                "persona_id": candidate["persona_id"],
+            }
+        },
+    }
+    if overrides:
+        base.update(overrides)
+    return base
+
+
 def test_gate_check_sensitive_changes() -> None:
     candidate = make_valid_candidate({
         "scope": "risk",
         "proposed_change": "Change leverage limit from 2x to 3x",
+        "tenant_id": "tenant-alpha",
     })
     assert is_sensitive_change(candidate)
 
     # 1. No receipt -> fails
     errors = check_evaluation_gates(candidate, [])
-    assert any("Sensitive changes (policy/risk/capital/live) require an endorsement receipt" in e for e in errors)
+    assert any("verified Governance approval decision" in e for e in errors)
 
-    # 2. Receipt lacks approval/deployment refs -> fails
+    # 2. English magic words alone without verified governance approval -> fails
+    approval = make_valid_governance_approval(candidate)
     candidate["receipt"] = {
         "operator_id": "op-alice",
         "decided_at": utc_now(),
         "action": "endorse",
-        "reason": "We should increase limit",
-        "audit_receipt_id": str(uuid.uuid4()),
+        "reason": "Approval app-123 reviewed with deployment plan-456.",
+        "audit_receipt_id": approval["decision_id"],
     }
     errors = check_evaluation_gates(candidate, [])
-    assert any("Sensitive changes require both approval decision and deployment plan references" in e for e in errors)
+    assert any("verified Governance approval decision" in e for e in errors)
 
-    # 3. Valid references in reason but missing audit_receipt_id -> fails
-    candidate["receipt"]["reason"] = "Approved via decision app-123 and deployment plan plan-456."
-    del candidate["receipt"]["audit_receipt_id"]
-    errors = check_evaluation_gates(candidate, [])
+    # 3. Placeholder gov-approval-default -> fails even with an approval dict
+    candidate["receipt"]["audit_receipt_id"] = "gov-approval-default"
+    errors = check_evaluation_gates(candidate, [], governance_approval=approval)
     assert any("audit_receipt_id" in e for e in errors)
 
-    # 4. Valid references and audit_receipt_id -> passes
-    candidate["receipt"]["audit_receipt_id"] = str(uuid.uuid4())
-    errors = check_evaluation_gates(candidate, [])
-    assert not errors
+    # 4. Verified Governance approval passes with natural zh-TW and en-US rationale (no magic words)
+    candidate["receipt"]["audit_receipt_id"] = approval["decision_id"]
+    for rationale in (
+        "已確認治理核准紀錄，同意於模擬盤採納此規則調整。",
+        "Reviewed and accepted for paper observation.",
+    ):
+        candidate["receipt"]["reason"] = rationale
+        errors = check_evaluation_gates(candidate, [], governance_approval=approval)
+        assert not errors, (rationale, errors)
+
+    # 5. Automated gate cannot satisfy human-required sensitive lesson endorsement
+    auto_approval = make_valid_governance_approval(
+        candidate, {"decision_id": approval["decision_id"], "actor_role": "automated_gate", "risk_level": "low"}
+    )
+    errors = check_evaluation_gates(candidate, [], governance_approval=auto_approval)
+    assert any("unauthorized_actor" in e for e in errors)
+
+    # 6. Wrong version / expired / conditional approval fails closed
+    for bad in (
+        {"target_version": "v999"},
+        {"expires_at": "2000-01-01T00:00:00Z"},
+        {"decision": "approved_with_conditions", "conditions": ["pending"]},
+        {"target_type": "lesson_gate_check_proposal"},
+    ):
+        bad_approval = make_valid_governance_approval(candidate, {"decision_id": approval["decision_id"], **bad})
+        errors = check_evaluation_gates(candidate, [], governance_approval=bad_approval)
+        assert errors, bad
 
 
 def test_endorse_gated_fail_closed(governance_service: LessonGovernanceService) -> None:
@@ -261,6 +321,8 @@ def test_promotion_gates_fail_closed(governance_service: LessonGovernanceService
     })
     governance_service.store.create(candidate)
 
+    approval = make_valid_governance_approval(candidate)
+
     # Promoting directly to live from paper must FAIL CLOSED
     with pytest.raises(TradeLessonCandidateError, match="Promotion to live is blocked"):
         governance_service.decide(
@@ -268,33 +330,52 @@ def test_promotion_gates_fail_closed(governance_service: LessonGovernanceService
             action="endorse",
             operator_id="op-alice",
             reason="Approved directly to live",
-            audit_receipt_id=str(uuid.uuid4()),
+            audit_receipt_id=approval["decision_id"],
             target_env="live",
             episodes=episodes,
+            governance_approval=approval,
+            deployment_plan_ref="plan-live-1",
         )
 
-    # Promoting to canary must PASS
+    # Promoting to canary without deployment_plan_ref must FAIL CLOSED (even with English magic words)
+    with pytest.raises(TradeLessonCandidateError, match="deployment plan reference"):
+        governance_service.decide(
+            candidate["lesson_candidate_id"],
+            action="endorse",
+            operator_id="op-alice",
+            reason="Approval app-1 with deployment plan-1",
+            audit_receipt_id=approval["decision_id"],
+            target_env="canary",
+            episodes=episodes,
+            governance_approval=approval,
+        )
+
+    # Promoting to canary with verified approval + structured deployment_plan_ref passes in zh-TW
     endorsed_canary = governance_service.decide(
         candidate["lesson_candidate_id"],
         action="endorse",
         operator_id="op-alice",
-        reason="Approved to canary",
-        audit_receipt_id=str(uuid.uuid4()),
+        reason="已完成核對，核准進入金絲雀階段。",
+        audit_receipt_id=approval["decision_id"],
         target_env="canary",
         episodes=episodes,
+        governance_approval=approval,
+        deployment_plan_ref="plan-canary-1",
     )
     assert endorsed_canary["target_env"] == "canary"
     assert endorsed_canary["promotion_stage"] == "canary_approved"
 
-    # Promoting to live from canary_approved must PASS
+    # Promoting to live from canary_approved must PASS with verified approval + deployment_plan_ref
     endorsed_live = governance_service.decide(
         candidate["lesson_candidate_id"],
         action="endorse",
         operator_id="op-alice",
-        reason="Approved to live",
-        audit_receipt_id=str(uuid.uuid4()),
+        reason="已核對部署計畫，核准進入正式環境。",
+        audit_receipt_id=approval["decision_id"],
         target_env="live",
         episodes=episodes,
+        governance_approval=approval,
+        deployment_plan_ref="plan-live-1",
     )
     assert endorsed_live["target_env"] == "live"
     assert endorsed_live["promotion_stage"] == "live_approved"
