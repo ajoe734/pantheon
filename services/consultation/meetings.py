@@ -3103,8 +3103,8 @@ def merge_owner_chair_evidence(stored: Optional[Mapping[str, Any]], incoming: Di
     """
     if not stored:
         return incoming
-    if stored.get("evidence_cutoff") and not incoming.get("evidence_cutoff"):
-        incoming["evidence_cutoff"] = dict(stored["evidence_cutoff"])  # the cutoff is owner-held
+    if stored.get("evidence_cutoff"):
+        incoming["evidence_cutoff"] = dict(stored["evidence_cutoff"])  # the stored cutoff always wins
     stored_new = [dict(i) for i in stored.get("new_evidence") or [] if isinstance(i, Mapping)]
     if not stored_new:
         return incoming
@@ -3115,16 +3115,38 @@ def merge_owner_chair_evidence(stored: Optional[Mapping[str, Any]], incoming: Di
             seen.add(str(item.get("item_id")))
             merged_new.append(dict(item))
     incoming["new_evidence"] = merged_new
-    stored_ids = {str(i.get("item_id")) for i in stored_new}
-    case_items = [dict(i) for i in incoming.get("case_file_items") or [] if isinstance(i, Mapping)]
-    case_items = [i for i in case_items if str(i.get("item_id")) not in stored_ids]
-    case_items.extend(i for i in merged_new if str(i.get("item_id")) in stored_ids)
-    incoming["case_file_items"] = case_items
-    if isinstance(incoming.get("case_file"), Mapping):
-        cf = dict(incoming["case_file"])
+    by_id = {str(i.get("item_id")): i for i in merged_new}
+
+    def _merge_by_identity(*lists: Any) -> List[Dict[str, Any]]:
+        """Original items first (kept as-is); owner-held chair items fill in or append."""
+        out: List[Dict[str, Any]] = []
+        index: Dict[str, int] = {}
+        for lst in lists:
+            for i in lst or []:
+                if not isinstance(i, Mapping):
+                    continue
+                key = str(i.get("item_id") or i.get("id"))
+                if key in index:
+                    continue
+                index[key] = len(out)
+                out.append(dict(i))
+        for key, item in by_id.items():
+            if key not in index:
+                out.append(dict(item))
+        return out
+
+    incoming["case_file_items"] = _merge_by_identity(
+        incoming.get("case_file_items"), stored.get("case_file_items"))
+    incoming_cf = incoming.get("case_file") if isinstance(incoming.get("case_file"), Mapping) else None
+    stored_cf = stored.get("case_file") if isinstance(stored.get("case_file"), Mapping) else None
+    if incoming_cf is not None or stored_cf is not None:
+        cf = dict(incoming_cf or stored_cf or {})
         groups = dict(cf.get("groups") or {})
-        ev_group = dict(groups.get("evidence") or {"status": "ok", "items": [], "truncated": False, "unavailable": []})
-        ev_group["items"] = merged_new
+        default_group = {"status": "ok", "items": [], "truncated": False, "unavailable": []}
+        ev_group = dict(groups.get("evidence") or default_group)
+        stored_group = ((stored_cf or {}).get("groups") or {}).get("evidence") or {}
+        # Original evidence group items (opening research) stay; budget/metadata stay too.
+        ev_group["items"] = _merge_by_identity(ev_group.get("items"), stored_group.get("items"))
         ev_group["status"] = "ok"
         groups["evidence"] = ev_group
         cf["groups"] = groups
@@ -3178,6 +3200,14 @@ def record_chair_new_evidence(
     normalized_new: List[Dict[str, Any]] = list(meeting.get("new_evidence") or [])
     case_items: List[Dict[str, Any]] = list(meeting.get("case_file_items") or [])
     existing_by_id = {str(i.get("item_id") or i.get("id")): i for i in normalized_new}
+    new_ids = set(existing_by_id)
+    original_by_id: Dict[str, Mapping[str, Any]] = {}
+    _cf_group = ((meeting.get("case_file") or {}).get("groups") or {}).get("evidence") or {}
+    for _i in list(case_items) + list(_cf_group.get("items") or []):
+        if isinstance(_i, Mapping):
+            _k = str(_i.get("item_id") or _i.get("id"))
+            if _k not in new_ids:
+                original_by_id.setdefault(_k, _i)
     staged: List[Dict[str, Any]] = []
     for idx, raw in enumerate(evidence_items):
         if not isinstance(raw, Mapping):
@@ -3202,7 +3232,27 @@ def record_chair_new_evidence(
             "recorded_by": chair_persona_id,
             "subject_fields": dict(raw.get("subject_fields") or {}),
         }
+        original = original_by_id.get(item_id)
+        if original is not None:
+            # An id owned by the original case evidence is never reused or replaced.
+            raise MeetingRefusedError(
+                "evidence_identity_conflict",
+                f"evidence {item_id} collides with original case evidence",
+                status_code=409,
+                meeting_id=meeting_id,
+            )
         prior = existing_by_id.get(item_id)
+        if prior is None:
+            prior = next((s_ for s_ in staged if s_["item_id"] == item_id), None)
+            if prior is not None and _evidence_body(prior, chair_persona_id) != _evidence_body(item, chair_persona_id):
+                raise MeetingRefusedError(
+                    "evidence_identity_conflict",
+                    f"evidence {item_id} appears twice in one batch with different bodies",
+                    status_code=409,
+                    meeting_id=meeting_id,
+                )
+            if prior is not None:
+                continue
         if prior is not None:
             if _evidence_body(prior, chair_persona_id) != _evidence_body(item, chair_persona_id):
                 raise MeetingRefusedError(
@@ -3253,7 +3303,9 @@ def record_chair_new_evidence(
         cf = dict(meeting["case_file"])
         groups = dict(cf.get("groups") or {})
         ev_group = dict(groups.get("evidence") or {"status": "ok", "items": [], "truncated": False, "unavailable": []})
-        ev_group["items"] = list(normalized_new)
+        kept = [dict(i) for i in ev_group.get("items") or [] if isinstance(i, Mapping)
+                and str(i.get("item_id") or i.get("id")) not in new_ids | {s_["item_id"] for s_ in staged}]
+        ev_group["items"] = kept + [dict(i) for i in normalized_new]
         ev_group["status"] = "ok"
         groups["evidence"] = ev_group
         cf["groups"] = groups

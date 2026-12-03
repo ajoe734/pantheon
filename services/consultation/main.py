@@ -1826,6 +1826,10 @@ def sync_persona_meeting_from_executor(
 ) -> Dict[str, Any]:
     identity = _require_actor("service", "operator")
     with _REQUEST_COMMAND_LOCK:
+        # Tenant is validated against the stored record before any write.
+        stored_meeting = store.get_meeting(meeting_id)
+        if stored_meeting and stored_meeting.get("tenant_id") != identity.tenant_id:
+            raise HTTPException(status_code=404, detail="Persona meeting not found")
         meeting_data = payload.get("meeting")
         if isinstance(meeting_data, dict):
             if str(meeting_data.get("tenant_id") or identity.tenant_id) != identity.tenant_id:
@@ -1833,10 +1837,10 @@ def sync_persona_meeting_from_executor(
             meeting_data["meeting_id"] = meeting_id
             meeting_data["tenant_id"] = identity.tenant_id
             # Owner guard: never overwrite chair evidence acknowledged after the executor's snapshot.
-            store.put_meeting(merge_owner_chair_evidence(store.get_meeting(meeting_id), meeting_data))
+            store.put_meeting(merge_owner_chair_evidence(stored_meeting, meeting_data))
         if payload.get("freeze_evidence"):
             frozen = freeze_chair_evidence(store, meeting_id)
-            if frozen is None or frozen.get("tenant_id") != identity.tenant_id:
+            if frozen is None:
                 raise HTTPException(status_code=404, detail="Persona meeting not found")
             return {"status": "ok", "meeting_id": meeting_id, "meeting": frozen}
         recovery = payload.get("action_review_recovery")

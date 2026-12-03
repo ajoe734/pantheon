@@ -1695,11 +1695,6 @@ class _HttpMeetingStoreProxy:
             return dict(resp)
         return None
 
-    def get_meeting_authoritative(self, meeting_id: str) -> dict[str, Any] | None:
-        """Bypass the cache: read the owner's current record at a round boundary."""
-        resp = _api_get(self.config, f"/api/consult/meetings/{meeting_id}")
-        return dict(resp) if isinstance(resp, Mapping) else None
-
     def freeze_evidence(self, meeting_id: str) -> dict[str, Any] | None:
         """Ask the owner to freeze the evidence set at the cutoff and return its record."""
         self._cached_meeting = None

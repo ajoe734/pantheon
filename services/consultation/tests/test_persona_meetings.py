@@ -4280,3 +4280,59 @@ def test_chair_evidence_during_synthesis_is_refused_not_silently_acknowledged(st
     assert record["status"] == "closed" and [r["round"] for r in record["rounds"]] == [1, 2]
     assert not record.get("new_evidence")
     assert record["evidence_cutoff"]["item_ids"] == []
+
+
+class _MemStore:
+    def __init__(self, meeting):
+        self.meeting = meeting
+
+    def get_meeting(self, _mid):
+        return self.meeting
+
+    def put_meeting(self, meeting):
+        self.meeting = meeting
+
+
+def _evidence_meeting(**over):
+    base = {"meeting_id": "m", "tenant_id": "t", "chair_persona_id": "chair", "round": 1, "rounds": [],
+            "new_evidence": [], "case_file_items": [{"item_id": "orig", "excerpt": "original body", "source_owner": "research"}],
+            "case_file": {"groups": {"evidence": {"status": "ok", "truncated": False, "unavailable": [],
+                                                  "items": [{"item_id": "orig", "excerpt": "original body"}]}}}}
+    base.update(over)
+    return base
+
+
+def _record(store, items):
+    return meetings_mod.record_chair_new_evidence(
+        store=store, tenant_id="t", meeting_id="m", chair_persona_id="chair", evidence_items=items)
+
+
+def test_original_evidence_group_survives_chair_return_and_stale_sync():
+    store = _MemStore(_evidence_meeting())
+    _record(store, [{"item_id": "late", "excerpt": "late body"}])
+    ids = [i["item_id"] for i in store.meeting["case_file"]["groups"]["evidence"]["items"]]
+    assert ids == ["orig", "late"]
+    stale = _evidence_meeting(round=2)
+    merged = meetings_mod.merge_owner_chair_evidence(store.meeting, stale)
+    assert [i["item_id"] for i in merged["case_file"]["groups"]["evidence"]["items"]] == ["orig", "late"]
+    assert merged["case_file"]["groups"]["evidence"]["truncated"] is False
+    assert [i["item_id"] for i in merged["case_file_items"]] == ["orig", "late"]
+
+
+def test_chair_return_cannot_reuse_original_case_item_id_or_conflict_in_batch():
+    store = _MemStore(_evidence_meeting())
+    before = copy.deepcopy(store.meeting)
+    with pytest.raises(meetings_mod.MeetingRefusedError) as exc:
+        _record(store, [{"item_id": "orig", "excerpt": "replacement"}])
+    assert exc.value.status_code == 409
+    with pytest.raises(meetings_mod.MeetingRefusedError) as exc:
+        _record(store, [{"item_id": "x", "excerpt": "a"}, {"item_id": "x", "excerpt": "b"}])
+    assert exc.value.status_code == 409
+    assert store.meeting == before
+
+
+def test_stale_sync_cannot_drop_or_replace_stored_cutoff():
+    stored = {"new_evidence": [], "evidence_cutoff": {"item_ids": ["a"], "frozen_at": "t0"}}
+    merged = meetings_mod.merge_owner_chair_evidence(
+        stored, {"evidence_cutoff": {"item_ids": [], "frozen_at": "t1"}})
+    assert merged["evidence_cutoff"] == stored["evidence_cutoff"]
