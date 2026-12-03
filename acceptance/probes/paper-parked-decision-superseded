@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # acceptance-owner: PAPER-PARKED-DECISION-SUPERSEDED-ON-BINDING-RETIRE-20261130
+# acceptance-compose-service: paper-signal-producer
 """Read-only runtime-manager, Redis GET and exact accepted-event readback.
 
 Run in the deployed paper producer environment with SIGNAL_STORE_URL,
@@ -117,21 +118,39 @@ def check(bindings, store_for, event_for, *, now, since):
             "failures": failures, "waiting": waits}
 
 
+def _telemetry_config():
+    url = (os.environ.get("PANTHEON_TELEMETRY_URL") or os.environ.get("PANTHEON_TELEMETRY_API_URL") or "").strip()
+    token = os.environ.get("ACCEPTANCE_TELEMETRY_READ_TOKEN", "").strip()
+    if not token:
+        from services.service_token_file import configured_service_token
+        token = configured_service_token("PANTHEON_TELEMETRY_SERVICE_TOKEN")
+    tenant = (os.environ.get("PANTHEON_TENANT_ID") or "default").strip() or "default"
+    return url, token, tenant
+
+
 def main():
-    required = ("SIGNAL_STORE_URL", "PANTHEON_RUNTIME_MANAGER_URL", "PANTHEON_TELEMETRY_URL", "ACCEPTANCE_TELEMETRY_READ_TOKEN")
-    if any(not os.environ.get(key) for key in required):
+    signal_store_url = os.environ.get("SIGNAL_STORE_URL", "").strip()
+    runtime_manager_url = os.environ.get("PANTHEON_RUNTIME_MANAGER_URL", "").strip()
+    try:
+        telemetry_url, telemetry_token, tenant = _telemetry_config()
+    except RuntimeError:
+        print(json.dumps({"exit_code": 1, "failure": "RuntimeError"}, sort_keys=True))
+        return 1
+    if not all((signal_store_url, runtime_manager_url, telemetry_url, telemetry_token)):
         print(json.dumps({"exit_code": 77, "waiting": ["missing read-only probe configuration"]}))
         return 77
     now = datetime.now(timezone.utc)
     try:
-        bindings = fetch_eligible_paper_bindings(os.environ[required[1]], raise_on_error=True,
+        bindings = fetch_eligible_paper_bindings(runtime_manager_url, raise_on_error=True,
             now_iso=now.isoformat(), require_retired_complete=True)
         def event_for(eid):
-            req = Request(os.environ[required[2]].rstrip("/") + "/api/telemetry/events/" + quote(eid, safe=""),
-                          headers={"Authorization": "Bearer " + os.environ[required[3]]})
+            req = Request(telemetry_url.rstrip("/") + "/api/telemetry/events/" + quote(eid, safe=""),
+                          headers={"Accept": "application/json",
+                                   "Authorization": "Bearer " + telemetry_token,
+                                   "X-Tenant-Id": tenant})
             with urlopen(req, timeout=20) as response:
                 return json.load(response)
-        report = check(bindings, lambda bid: RedisPendingSignalStore(os.environ[required[0]], queue_key=binding_queue_key(bid)),
+        report = check(bindings, lambda bid: RedisPendingSignalStore(signal_store_url, queue_key=binding_queue_key(bid)),
                        event_for, now=now, since=parse_ts(os.getenv("ACCEPTANCE_RETIREMENTS_SINCE", "2026-12-01T00:00:00Z")))
     except Exception as exc:
         # Never print credential-bearing Redis URLs, request objects or response bodies.
