@@ -32,6 +32,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import tempfile
 import time
 import urllib.request
@@ -2703,12 +2704,195 @@ class CollectorBundleAdapter:
         tmp.write_text(json.dumps(self._boundary_ack(bundle), sort_keys=True), encoding="utf-8")
         os.replace(tmp, path)
 
+    @staticmethod
+    def _verify_local_raw_file(path: Path, *, expected_sha: str, expected_bytes: int | None) -> bytes | None:
+        try:
+            st = path.stat()
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            size = st.st_size
+            if size > MAX_RAW_BYTES or (expected_bytes is not None and size != expected_bytes):
+                return None
+            data = path.read_bytes()
+        except OSError:
+            return None
+        if len(data) != size or _sha256(data) != expected_sha:
+            return None
+        return data
+
+    @staticmethod
+    def _raw_record_trade_date(data: bytes) -> str | None:
+        if not data.lstrip().startswith(b"{"):
+            return None
+        try:
+            doc = json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return None
+        if not isinstance(doc, Mapping):
+            return None
+        record = doc.get("record")
+        raw_day = record.get("trade_date") if isinstance(record, Mapping) else doc.get("trade_date")
+        text = str(raw_day or "").strip()
+        if not text:
+            compact = str(doc.get("date") or "").strip()
+            if re.fullmatch(r"\d{8}", compact):
+                text = f"{compact[:4]}-{compact[4:6]}-{compact[6:8]}"
+        return text or None
+
+    def _verify_priority_latest_inherited_raw_files(
+        self,
+        bundle: VerifiedBundle,
+        *,
+        root: Path,
+        missing: Mapping[str, tuple[str, str, int | None]],
+    ) -> bool:
+        bundle_trade_date = _bundle_trade_date(bundle.manifest, bundle.items)
+        date.fromisoformat(bundle.date)
+        raw_base = self._raw_root() / "raw" / _slug(self.connector_id) / _slug(self.dataset)
+        if not raw_base.is_dir():
+            return False
+        missing_names = {raw_name for raw_name, _, _ in missing.values()}
+        missing_shas = {sha for _, sha, _ in missing.values()}
+        candidates: list[tuple[str, Path, Mapping[str, Mapping[str, Any]], set[str], bool]] = []
+        for date_entry in os.scandir(raw_base):
+            if not date_entry.is_dir() or not date_entry.name.startswith("date="):
+                continue
+            dir_date = date_entry.name[len("date="):]
+            try:
+                date.fromisoformat(dir_date)
+            except ValueError:
+                continue
+            if dir_date < bundle_trade_date or dir_date > bundle.date:
+                continue
+            for bundle_entry in os.scandir(date_entry.path):
+                if not bundle_entry.is_dir() or not bundle_entry.name.startswith("bundle-"):
+                    continue
+                candidate_dir = Path(bundle_entry.path)
+                if candidate_dir == root:
+                    continue
+                dir_run_id = bundle_entry.name[len("bundle-"):]
+                if dir_run_id.startswith("status-recollect-"):
+                    continue
+                dir_run_day = _run_trade_date(dir_run_id)
+                if dir_run_day is not None and dir_run_day != bundle_trade_date:
+                    continue
+                try:
+                    present_files = {
+                        f.name
+                        for f in os.scandir(candidate_dir)
+                        if not f.name.startswith(".") and f.name not in ("manifest.json", "persisted_boundary.json")
+                    }
+                except OSError:
+                    continue
+                if not present_files or (
+                    not (present_files & missing_names)
+                    and not any(name.partition(".")[0].lower() in missing_shas for name in present_files)
+                ):
+                    continue
+                manifest_path = candidate_dir / "manifest.json"
+                try:
+                    mst = manifest_path.stat()
+                    if not stat.S_ISREG(mst.st_mode) or mst.st_size > MAX_MANIFEST_BYTES:
+                        continue
+                    other_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(other_manifest, dict):
+                    continue
+                if (
+                    str(other_manifest.get("source_id") or "") != self.source_id
+                    or str(other_manifest.get("status") or "") != "complete"
+                    or str(other_manifest.get("schema_version") or "") not in SUPPORTED_BUNDLE_SCHEMA_VERSIONS
+                ):
+                    continue
+                other_run_id = str(other_manifest.get("run_id") or "").strip()
+                if not other_run_id or bundle_entry.name != f"bundle-{other_run_id}":
+                    continue
+                try:
+                    other_finished = _utc(other_manifest.get("finished_at"), "finished_at")
+                    _utc(other_manifest.get("started_at"), "started_at")
+                except SourceEvidenceError:
+                    continue
+                other_cursor = _cursor_key(other_finished, other_run_id)
+                if other_cursor >= bundle.cursor:
+                    continue
+                manifest_day = str(other_manifest.get("trade_date") or "").strip()
+                if manifest_day and manifest_day != bundle_trade_date:
+                    continue
+                other_run_day = _run_trade_date(other_run_id)
+                if other_run_day is not None and other_run_day != bundle_trade_date:
+                    continue
+                other_items_raw = other_manifest.get("items")
+                if not isinstance(other_items_raw, list) or not other_items_raw:
+                    continue
+                other_items: dict[str, Mapping[str, Any]] = {}
+                shas: list[str] = []
+                valid_manifest = True
+                for raw_item in other_items_raw:
+                    if not isinstance(raw_item, Mapping):
+                        valid_manifest = False
+                        break
+                    oid = str(raw_item.get("item_id") or "").strip()
+                    osha = str(raw_item.get("content_sha256") or "").strip().lower()
+                    if not oid or oid in other_items or not re.fullmatch(r"[0-9a-f]{64}", osha):
+                        valid_manifest = False
+                        break
+                    other_items[oid] = raw_item
+                    shas.append(osha)
+                if not valid_manifest:
+                    continue
+                if compute_bundle_sha256(shas) != str(other_manifest.get("bundle_sha256") or "").lower():
+                    continue
+                day_proven_by_header = bool(manifest_day == bundle_trade_date or other_run_day == bundle_trade_date)
+                candidates.append((other_cursor, candidate_dir, other_items, present_files, day_proven_by_header))
+
+        candidates.sort(key=lambda c: c[0], reverse=True)
+        remaining = dict(missing)
+        for _, candidate_dir, other_items, present_files, day_proven_by_header in candidates:
+            if not remaining:
+                break
+            resolved_ids: list[str] = []
+            for item_id, (_, expected_sha, expected_bytes) in remaining.items():
+                other_item = other_items.get(item_id)
+                if other_item is None:
+                    continue
+                if str(other_item.get("content_sha256") or "").strip().lower() != expected_sha:
+                    continue
+                try:
+                    other_bytes = int(other_item["bytes"]) if "bytes" in other_item else None
+                    other_raw_name = PurePosixPath(_safe_raw_path(str(other_item.get("raw_path") or ""))).name
+                except (ValueError, TypeError, SourceEvidenceError):
+                    continue
+                if other_bytes is not None and expected_bytes is not None and other_bytes != expected_bytes:
+                    continue
+                if other_raw_name not in present_files:
+                    continue
+                check_bytes = expected_bytes if expected_bytes is not None else other_bytes
+                data = self._verify_local_raw_file(
+                    candidate_dir / other_raw_name,
+                    expected_sha=expected_sha,
+                    expected_bytes=check_bytes,
+                )
+                if data is None:
+                    return False
+                if not day_proven_by_header:
+                    raw_day = self._raw_record_trade_date(data)
+                    if raw_day is not None and raw_day != bundle_trade_date:
+                        continue
+                resolved_ids.append(item_id)
+            for item_id in resolved_ids:
+                del remaining[item_id]
+        return not remaining
+
     def _has_verified_boundary(self, bundle: VerifiedBundle, *, persisted_only: bool = False) -> bool:
         """A supplied cursor alone cannot prove that this exact bundle was consumed.
 
         Reuse the raw evidence written only after verification. The manifest and
         local raw hashes must still match. Configured ingestion also requires
-        the native persistence acknowledgement. No network raw reads are made.
+        the native persistence acknowledgement. For priority-latest bundles, items
+        whose content was unchanged from an earlier verified bundle of this
+        connector for the same trade date are matched by content_sha256 and size
+        against that earlier bundle's local raw file. No network raw reads are made.
         """
         root = self._raw_bundle_path(bundle)
         try:
@@ -2716,15 +2900,24 @@ class CollectorBundleAdapter:
                 return False
             if json.loads((root / "manifest.json").read_text(encoding="utf-8")) != bundle.manifest:
                 return False
-            for item in bundle.manifest_items.values():
-                path = root / PurePosixPath(_safe_raw_path(str(item["raw_path"]))).name
-                size = path.stat().st_size
-                if size > MAX_RAW_BYTES or ("bytes" in item and size != int(item["bytes"])):
-                    return False
-                if _sha256(path.read_bytes()) != str(item["content_sha256"]).lower():
-                    return False
-            return True
-        except (OSError, ValueError):
+            allow_earlier = self._priority_latest_enabled()
+            own_names = {entry.name for entry in os.scandir(root)} if allow_earlier else None
+            missing: dict[str, tuple[str, str, int | None]] = {}
+            for item_id, item in bundle.manifest_items.items():
+                raw_name = PurePosixPath(_safe_raw_path(str(item["raw_path"]))).name
+                expected_sha = str(item["content_sha256"]).lower()
+                expected_bytes = int(item["bytes"]) if "bytes" in item else None
+                if own_names is None or raw_name in own_names:
+                    if self._verify_local_raw_file(
+                        root / raw_name, expected_sha=expected_sha, expected_bytes=expected_bytes
+                    ) is None:
+                        return False
+                else:
+                    missing[item_id] = (raw_name, expected_sha, expected_bytes)
+            if not missing:
+                return True
+            return self._verify_priority_latest_inherited_raw_files(bundle, root=root, missing=missing)
+        except (OSError, ValueError, TypeError, SourceEvidenceError):
             return False
 
     def _raw_root(self) -> Path:

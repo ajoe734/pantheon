@@ -586,3 +586,130 @@ def test_both_release_entrypoints_load_shared_facts_without_pythonpath(tmp_path)
                            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30)
     assert stage.returncode == 77, stage.stderr
     assert json.loads(stage.stdout)["unverifiable"] == "missing_environment"
+
+
+def test_default_runner_missing_node_returns_127():
+    code, _, err = qa.default_cli_runner(["/nonexistent/node"], b"", 5)
+    assert code == 127 and "SECRET" not in err
+
+
+@pytest.mark.parametrize("url", [
+    "http://app.dev.mvl-cap.tw",
+    "https://evil.example.com",
+    "https://other.dev.mvl-cap.tw",
+    "https://app.dev.mvl-cap.tw/extra",
+    "https://app.dev.mvl-cap.tw:8443",
+])
+def test_check_origin_rejects_non_canonical_origin(url):
+    assert qa._check_origin("DEV_FE_URL", "https://app.dev.mvl-cap.tw", "https://app.dev.mvl-cap.tw") == (
+        "https://app.dev.mvl-cap.tw"
+    )
+    with pytest.raises(qa.Unproven) as exc:
+        qa._check_origin("DEV_FE_URL", url, "https://app.dev.mvl-cap.tw")
+    assert exc.value.code == "wrong_origin"
+
+
+def _eval_gh_qa_expr(expr: str, *, frontend_release_ok: bool, final_artifact_verify_ok: bool,
+                     roundtrip: bool, prepare_ok: bool) -> bool:
+    """Evaluate the exact GitHub Actions boolean terms used by the supplementary QA steps."""
+    raw = expr.strip()
+    assert raw.startswith("${{") and raw.endswith("}}")
+    body = raw[3:-2].strip()
+    terms = [t.strip() for t in body.split("&&")]
+    mapping = {
+        "always()": True,
+        "steps.frontend_release.outcome == 'success'": frontend_release_ok,
+        "steps.final_artifact_verify.outcome == 'success'": final_artifact_verify_ok,
+        "!inputs.run_exact_artifact_roundtrip": not roundtrip,
+        "steps.original_qa_prepare.outcome == 'success'": prepare_ok,
+    }
+    assert all(t in mapping for t in terms), f"unexpected condition term in {expr!r}"
+    return all(mapping[t] for t in terms)
+
+
+def test_workflow_retires_original_paired_qa_and_keeps_trading_pulse_contract():
+    import itertools
+    import yaml
+
+    wf_path = Path(__file__).resolve().parents[1] / ".github/workflows/nonprod-deploy.yml"
+    wf_text = wf_path.read_text(encoding="utf-8")
+    wf = yaml.safe_load(wf_text)
+    steps = wf["jobs"]["coordinate-dev-release"]["steps"]
+    by_id = {s.get("id"): s for s in steps if isinstance(s, dict) and s.get("id")}
+
+    # 1. Retired step and its caller/artifact/variables are gone from nonprod-deploy.yml.
+    assert "original_paired_readonly_qa" not in by_id
+    for retired in (
+        "original_paired_readonly_qa",
+        "run_dev_paired_readonly_qa.py",
+        "original-paired-readonly-qa.json",
+        "DEV_ORIGINAL_QA_BASELINE_PATH",
+        "DEV_ORIGINAL_QA_BASELINE_SHA256",
+        "DEV_ORIGINAL_QA_EXPECTED_ROLES_JSON",
+        "DEV_ORIGINAL_QA_PERSONA_ID",
+    ):
+        assert retired not in wf_text
+
+    # 2. Shared frontend checkout + credential-free preparation stay intact for Trading Pulse.
+    fe_step = by_id["original_qa_frontend"]
+    assert fe_step["continue-on-error"] is True
+    assert fe_step["with"]["path"] == ".original-qa-frontend"
+    assert fe_step["with"]["repository"] == "ajoe734/execute-plans"
+    assert fe_step["with"]["ref"] == "${{ needs.deploy-dev.outputs.frontend_sha }}"
+    assert fe_step["if"] == (
+        "${{ always() && steps.frontend_release.outcome == 'success' "
+        "&& steps.final_artifact_verify.outcome == 'success' "
+        "&& !inputs.run_exact_artifact_roundtrip }}"
+    )
+
+    prep = by_id["original_qa_prepare"]
+    assert prep["continue-on-error"] is True
+    assert "env" not in prep and "secrets." not in yaml.safe_dump(prep)
+    assert "npm ci --ignore-scripts" in prep["run"] and "playwright install" in prep["run"]
+    assert prep["working-directory"] == ".original-qa-frontend"
+    assert prep["if"] == "${{ always() && steps.original_qa_frontend.outcome == 'success' }}"
+
+    # 3. trading_pulse_readonly_qa no longer names the removed step and matches the exact prior truth table.
+    pulse = by_id["trading_pulse_readonly_qa"]
+    assert pulse["continue-on-error"] is True
+    assert "original_paired_readonly_qa" not in pulse["if"]
+    assert pulse["if"] == (
+        "${{ always() && steps.frontend_release.outcome == 'success' "
+        "&& steps.final_artifact_verify.outcome == 'success' "
+        "&& !inputs.run_exact_artifact_roundtrip "
+        "&& steps.original_qa_prepare.outcome == 'success' }}"
+    )
+    for fe_ok, verify_ok, rt, prep_ok in itertools.product((False, True), repeat=4):
+        prior_removed_step_ran = fe_ok and verify_ok and (not rt)
+        prior_pulse_ran = prep_ok and prior_removed_step_ran
+        new_pulse_ran = _eval_gh_qa_expr(
+            pulse["if"],
+            frontend_release_ok=fe_ok,
+            final_artifact_verify_ok=verify_ok,
+            roundtrip=rt,
+            prepare_ok=prep_ok,
+        )
+        assert new_pulse_ran is prior_pulse_ran
+
+    # 4. DEV_ORIGINAL_QA_TENANT_ID is still read by Trading Pulse; release outcome gate is untouched.
+    assert pulse["env"]["QA_TENANT_ID"] == "${{ vars.DEV_ORIGINAL_QA_TENANT_ID }}"
+    assert "--frontend-checkout \"${GITHUB_WORKSPACE}/.original-qa-frontend\"" in pulse["run"]
+    outcome_step = next(s for s in steps if s.get("name") == "Enforce accepted or proven compensated outcome")
+    assert outcome_step["if"] == "${{ always() }}"
+    assert "original_paired_readonly_qa" not in outcome_step["run"]
+    assert "trading_pulse_readonly_qa" not in outcome_step["run"]
+
+
+def test_no_repo_writer_targets_retired_paired_qa_capture_dir():
+    root = Path(__file__).resolve().parents[1]
+    assert not (root / "scripts/run_dev_paired_readonly_qa.py").exists()
+    retired_dir = "pantheon-acceptance-captures/" + "DEV-ORIGINAL-PAIRED-READONLY-QA"
+    this_file = Path(__file__).resolve()
+    for base_dir in (root / ".github/workflows", root / "scripts"):
+        for path in base_dir.rglob("*"):
+            if not path.is_file() or path.resolve() == this_file:
+                continue
+            if path.suffix in {".pyc", ".png", ".jpg", ".gif", ".gz", ".zip"}:
+                continue
+            text = path.read_text(encoding="utf-8", errors="ignore")
+            assert retired_dir not in text, f"unexpected reference to {retired_dir} in {path}"
