@@ -37,9 +37,21 @@ reason. `actions` is reserved for distinct work. The schema documents that
 identity boundary; syntactically valid mixed output reaches the normal validator,
 which can refuse one action without dropping the valid review.
 
-Adoption and dispatch compare `source_action_id` against the IDs in the already
+Adoption and dispatch reserve Research's exact canonical ticket namespace:
+`rt-action-` plus 32 lowercase hexadecimal digits, plain or prefixed with
+`meeting_action:`. This is the deterministic identity issued by
+`ResearchWriteOwner._create_meeting_ticket`; no shared identifier validator
+exists to import. A reference outside the loaded page receives
+`source_action_id_is_unresolved_research_ticket_reference`, whether the page
+has more rows or its read is unavailable/denied. No ticket existence lookup,
+continuation scan, cross-tenant read or invented review is performed. Foreign
+and nonexistent canonical IDs receive the same diagnostic. Noncanonical source
+IDs remain available for independent work, and prior ticket citations remain
+valid evidence when actually read.
+
+The same boundary also compares `source_action_id` against the IDs in the already
 tenant/series-scoped Research snapshots (including the existing `meeting_action:`
-context identity). They never infer intent from prose. Prior research may remain
+context identity), preserving legacy loaded IDs. It never infers intent from prose. Prior research may remain
 in `source_refs`, and distinct work may have the same assignee. Malformed action
 collections are reported without suppressing independently valid reviews. Existing
 revision/criterion/evidence/duplicate-review checks continue to refuse unread or
@@ -64,6 +76,19 @@ one return event, one distinct new ticket, and no further POST/PATCH once the
 receipt is acknowledged. A lost response can require replay of an independent
 request under its unchanged idempotency key; it cannot create a second ticket.
 No async preparation, native child, P0-B rollout, trading or capital path changes.
+
+The supplied `8340-paged-prior-identity.json` and
+`replay-chair-paged-prior-identity.py` captured a controlled counterexample at
+`a1fde34752f55e829c2615f79b0c9849cb543572`: the same actual original was refused
+when loaded but adopted as new work on a later page in both plain and typed
+forms. This continuation retains the historical followthrough verifier improvement
+at that head. `replay.py` now covers both forms with ok/unavailable/denied page
+reads, alongside valid independent work and refusal of an unread review.
+The real-Research integration controls create two submitted tickets and read
+the actual one-ticket page. An old frozen response cannot reissue the hidden
+ticket; the loaded review and separate new work still dispatch once. Only after
+the continuation page and evidence are read may the hidden original be returned.
+Restart replay leaves one return per original and one independent ticket.
 
 ## Existing read-only acceptance and hosted handoff
 
@@ -99,6 +124,12 @@ historical duplicate with an explicit authorized disposition. They must preserve
 the genuine return, receipts, minutes and note provenance. This task neither
 mutates hosted records nor calls an open duplicate completed. This residual is
 attached to the existing WP2.3 register row and carried in the review handoff.
+The supplied `qinghe-ordinary-runnable-preview.json` also shows the original
+returned row and the open historical duplicate together on the ordinary Observe
+path. Keeping that historical work on the original in ordinary prompt/read
+context belongs to P0-C; blocking new duplicate adoption does not dispose of the
+existing duplicate. The supplied `qinghe-8340-on-original-owner-history.json`
+is historical owner-read evidence, not a fresh hosted fix observation.
 
 ## Runtime budget
 

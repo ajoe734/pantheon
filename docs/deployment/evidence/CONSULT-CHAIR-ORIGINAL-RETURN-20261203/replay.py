@@ -51,9 +51,27 @@ def main():
     assert not output["original_return_only"]["adopted_source_ids"]
     assert output["independent_work_with_return"]["adopted_source_ids"] == ["independent-paper-valuation"]
     assert output["repeated_new_action"]["rejections"][0]["reason"] == "duplicate_source_action_id"
+    paged = {}
+    for status in ("ok", "unavailable", "denied"):
+        unloaded = {**meeting, "prior_actions": [], "prior_action_evidence": [],
+                    "prior_actions_source": {"status": status, "pages": {
+                        "submitted": {"status": status, "has_more": True}}}}
+        for typed in (False, True):
+            source = ("meeting_action:" if typed else "") + tid
+            adopted, reviews, rejected = _validate_adopted_actions(
+                {"actions": [{**action, "source_action_id": source}, unrelated],
+                 "action_reviews": [review]}, unloaded, {case_ref})
+            assert [r["source_action_id"] for r in adopted] == [unrelated["source_action_id"]]
+            assert not reviews  # The unseen original cannot be reviewed from an ID alone.
+            assert rejected[0] == {"index": 0,
+                "reason": "source_action_id_is_unresolved_research_ticket_reference"}
+            paged[f"{status}_{'typed' if typed else 'plain'}"] = {
+                "adopted_source_ids": [r["source_action_id"] for r in adopted],
+                "reviewed_ids": [], "rejections": rejected}
     print(json.dumps({"scope": "local validation replay, no Research write, sample evidence envelope",
                       "historical_production_blob": "ee2f18f9bfa71ef4da0f93c43ec4600881e380b4",
-                      "historical_backend": data["release"]["bff"], "cases": output}, indent=2))
+                      "historical_backend": data["release"]["bff"], "cases": output,
+                      "unloaded_original_cases": paged}, indent=2))
 
 if __name__ == "__main__":
     main()

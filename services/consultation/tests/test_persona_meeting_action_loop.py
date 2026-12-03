@@ -118,12 +118,9 @@ def test_original_on_next_owner_page_cannot_be_reissued(world, tmp_path, monkeyp
     import jsonschema
     from services.consultation.meetings import _validate_adopted_actions
     # This schema is also exercised by the ordinary adapter tests.
-    import importlib.util
     from pathlib import Path
-    spec = importlib.util.spec_from_file_location('paged_chair_provider',
-        Path(__file__).resolve().parents[2] / 'openclaw-gateway-adapter/consultation_provider.py')
-    provider = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(provider)
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / 'openclaw-gateway-adapter'))
+    from consultation_provider import _meeting_event_content_schema
     monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", "meeting-action-test-only-secret")
     originals = sorted([create(world, assignment(index="page-a")),
                         create(world, assignment(index="page-b"))], key=lambda t: t["ticket_id"])
@@ -149,7 +146,7 @@ def test_original_on_next_owner_page_cannot_be_reissued(world, tmp_path, monkeyp
            'actions': [collision, independent], 'action_reviews': [review(visible), review(hidden)]}
     event = {'claims': [{'claim': 'Compare evidence', 'evidence_refs': ['facts:source']}],
              'summary_evidence_refs': ['facts:source'], 'synthesis': raw}
-    jsonschema.validate(event, provider._meeting_event_content_schema({'round': 'synthesis'}))
+    jsonschema.validate(event, _meeting_event_content_schema({'round': 'synthesis'}))
     before = len(calls)
     actions, reviews, rejected = _validate_adopted_actions(raw, meeting, {'facts:source'})
     assert len(calls) == before

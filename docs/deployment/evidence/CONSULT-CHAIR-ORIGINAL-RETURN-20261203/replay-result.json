@@ -45,5 +45,109 @@
         }
       ]
     }
+  },
+  "unloaded_original_cases": {
+    "ok_plain": {
+      "adopted_source_ids": [
+        "independent-paper-valuation"
+      ],
+      "reviewed_ids": [],
+      "rejections": [
+        {
+          "index": 0,
+          "reason": "source_action_id_is_unresolved_research_ticket_reference"
+        },
+        {
+          "action_id": "rt-action-978778a2e816de5292558b64c31fb79e",
+          "reason": "invalid_review_criterion_or_evidence",
+          "detail": "not_the_submitted_revision"
+        }
+      ]
+    },
+    "ok_typed": {
+      "adopted_source_ids": [
+        "independent-paper-valuation"
+      ],
+      "reviewed_ids": [],
+      "rejections": [
+        {
+          "index": 0,
+          "reason": "source_action_id_is_unresolved_research_ticket_reference"
+        },
+        {
+          "action_id": "rt-action-978778a2e816de5292558b64c31fb79e",
+          "reason": "invalid_review_criterion_or_evidence",
+          "detail": "not_the_submitted_revision"
+        }
+      ]
+    },
+    "unavailable_plain": {
+      "adopted_source_ids": [
+        "independent-paper-valuation"
+      ],
+      "reviewed_ids": [],
+      "rejections": [
+        {
+          "index": 0,
+          "reason": "source_action_id_is_unresolved_research_ticket_reference"
+        },
+        {
+          "action_id": "rt-action-978778a2e816de5292558b64c31fb79e",
+          "reason": "invalid_review_criterion_or_evidence",
+          "detail": "not_the_submitted_revision"
+        }
+      ]
+    },
+    "unavailable_typed": {
+      "adopted_source_ids": [
+        "independent-paper-valuation"
+      ],
+      "reviewed_ids": [],
+      "rejections": [
+        {
+          "index": 0,
+          "reason": "source_action_id_is_unresolved_research_ticket_reference"
+        },
+        {
+          "action_id": "rt-action-978778a2e816de5292558b64c31fb79e",
+          "reason": "invalid_review_criterion_or_evidence",
+          "detail": "not_the_submitted_revision"
+        }
+      ]
+    },
+    "denied_plain": {
+      "adopted_source_ids": [
+        "independent-paper-valuation"
+      ],
+      "reviewed_ids": [],
+      "rejections": [
+        {
+          "index": 0,
+          "reason": "source_action_id_is_unresolved_research_ticket_reference"
+        },
+        {
+          "action_id": "rt-action-978778a2e816de5292558b64c31fb79e",
+          "reason": "invalid_review_criterion_or_evidence",
+          "detail": "not_the_submitted_revision"
+        }
+      ]
+    },
+    "denied_typed": {
+      "adopted_source_ids": [
+        "independent-paper-valuation"
+      ],
+      "reviewed_ids": [],
+      "rejections": [
+        {
+          "index": 0,
+          "reason": "source_action_id_is_unresolved_research_ticket_reference"
+        },
+        {
+          "action_id": "rt-action-978778a2e816de5292558b64c31fb79e",
+          "reason": "invalid_review_criterion_or_evidence",
+          "detail": "not_the_submitted_revision"
+        }
+      ]
+    }
   }
 }
