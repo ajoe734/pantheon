@@ -85,10 +85,70 @@ def _reflection_view(row: Mapping[str, Any]) -> dict[str, Any]:
             for item in row.get("counterfactuals", [])
         ],
         "lesson_candidates": [
-            {**item, "id": item.get("id", item.get("lesson_candidate_id"))}
+            {**item, "id": item.get("lesson_candidate_id") or item.get("id")}
             for item in row.get("lesson_candidates", [])
         ],
     }
+
+
+def _memory_base() -> str:
+    return (os.getenv("PANTHEON_MEMORY_API_URL") or os.getenv("PANTHEON_MEMORY_SERVICE_URL") or os.getenv("MEMORY_URL") or "").strip().rstrip("/")
+
+
+def _caller_authorization(request: Request) -> str | None:
+    return request.headers.get("Authorization") or (
+        f"Bearer {request.cookies['pantheon_session']}" if request.cookies.get("pantheon_session") else None
+    )
+
+
+def _enrich_lesson_reviews(page: list[dict[str, Any]], persona_id: str, tenant: str, authorization: str | None) -> None:
+    """One scoped Memory list per nonempty page, never a read per candidate.
+
+    Reflection state describes the reflection, not all of its siblings. Only
+    exact candidate identities get the owner's current state and receipt.
+    """
+    if not any(row["lesson_candidates"] for row in page):
+        return
+    current: dict[str, Mapping[str, Any]] = {}
+    reason = "memory_owner_unconfigured"
+    if _memory_base():
+        try:
+            status, body = _http_call(
+                f"{_memory_base()}/api/memory/trade-lessons?{urlencode({'persona_id': persona_id})}",
+                None, {"Authorization": authorization or "", "X-Tenant-Id": tenant}, method="GET",
+            )
+            if status != 200:
+                raise ValueError(f"memory_owner_http_{status}")
+            candidates = body.get("candidates")
+            if not isinstance(candidates, list):
+                raise ValueError("invalid_memory_candidates")
+            for candidate in candidates:
+                if (not isinstance(candidate, Mapping) or candidate.get("tenant_id") != tenant
+                        or candidate.get("persona_id") != persona_id
+                        or not isinstance(candidate.get("lesson_candidate_id"), str)
+                        or not candidate["lesson_candidate_id"]
+                        or candidate["lesson_candidate_id"] in current
+                        or not isinstance(candidate.get("review_state"), str)
+                        or candidate["review_state"] not in {
+                            "proposed", "pending_review", "endorsed", "rejected", "quarantined", "expired", "merged"}
+                        or (candidate.get("receipt") is not None and not isinstance(candidate["receipt"], Mapping))):
+                    raise ValueError("invalid_memory_candidate_scope_or_evidence")
+                current[candidate["lesson_candidate_id"]] = candidate
+            reason = ""
+        except (RuntimeError, ValueError) as exc:
+            current = {}
+            reason = str(exc) if isinstance(exc, ValueError) else "memory_owner_unavailable"
+    for row in page:
+        for candidate in row["lesson_candidates"]:
+            candidate_id = candidate.get("id")
+            owner = current.get(candidate_id) if isinstance(candidate_id, str) else None
+            candidate["review_state"] = owner["review_state"] if owner else "unknown"
+            candidate["receipt"] = owner.get("receipt") if owner else None
+            candidate["memory_review"] = {
+                "status": "unavailable" if reason else ("ok" if owner else "unknown"),
+                "source": "memory_trade_lessons",
+                "reason": reason or (None if owner else "candidate_not_found"),
+            }
 
 
 def _decode_command_owner_body(raw: bytes) -> dict[str, Any]:
@@ -427,15 +487,27 @@ def _dispatch_command(payload: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
         if not url: raise RuntimeError("persona owner is not configured")
         return _http_call(f"{url}/api/personas/{p_id}/trade-journal/{r_id}/reflection:retry", {"reason": payload.get("reason"), "facts_snapshot_ref": payload.get("facts_snapshot_ref")}, {"Content-Type": "application/json", **idemp_hdr, **auth_hdr})
     if act in {"lesson.submit_review", "lesson.decide"}:
-        url = (os.getenv("PANTHEON_MEMORY_API_URL") or os.getenv("PANTHEON_MEMORY_SERVICE_URL") or os.getenv("MEMORY_URL") or "").strip().rstrip("/")
+        url = _memory_base()
         if not url: raise RuntimeError("memory owner is not configured")
+        tenant = bound_tenant({}, payload.get("tenant_id"), payload.get("authorization"))
+        headers = {"Content-Type": "application/json", "X-Tenant-Id": tenant, **idemp_hdr, **auth_hdr}
+        candidate_path = f"{url}/api/memory/trade-lessons/{quote(str(r_id), safe='')}"
+        st, candidate = _http_call(candidate_path, None, headers, method="GET")
+        if st != 200:
+            return st, candidate
+        if (candidate.get("lesson_candidate_id") != r_id or candidate.get("persona_id") != p_id
+                or candidate.get("tenant_id") != tenant):
+            return 404, {"error": {"code": "RESOURCE_NOT_FOUND", "message": "Lesson candidate not found"}}
         sub = act == "lesson.submit_review"
-        path = f"{url}/api/memory/trade-lessons/{r_id}/" + ("submit-review" if sub else "decide")
-        body = {"reason": payload.get("reason")} if sub else {"action": payload.get("decision") or "endorse", "operator_id": payload.get("actor") or "operator", "reason": payload.get("reason"), "audit_receipt_id": payload.get("facts_snapshot_ref") or "gov-approval-default", "episodes": payload.get("episodes"), "target_env": payload.get("target_env"), "promotion_stage": payload.get("promotion_stage")}
-        st, res = _http_call(path, body, {"Content-Type": "application/json", **idemp_hdr, **auth_hdr})
+        path = candidate_path + ("/submit-review" if sub else "/decide")
+        decision = payload.get("decision") or "endorse"
+        if isinstance(decision, str):
+            decision = {"endorsed": "endorse", "rejected": "reject", "quarantined": "quarantine"}.get(decision, decision)
+        body = {"reason": payload.get("reason")} if sub else {"action": decision, "operator_id": payload.get("actor") or "operator", "reason": payload.get("reason"), "audit_receipt_id": payload.get("facts_snapshot_ref") or "gov-approval-default", "episodes": payload.get("episodes"), "target_env": payload.get("target_env"), "promotion_stage": payload.get("promotion_stage")}
+        st, res = _http_call(path, body, headers)
         if st not in (200, 202): return st, res
         rev = res.get("review_state", "accepted")
-        return 202, {"data": {"receipt_id": f"lesson-{r_id}", "action": act, "persona_id": res.get("persona_id", p_id), "resource_id": r_id, "status": "accepted", "review_state": rev}, "audit": {"durable": True, "record_ref": f"memory:trade-lesson:{r_id}:{rev}"}, "meta": res.get("meta", {})}
+        return 202, {"data": {"receipt_id": f"lesson-{r_id}", "action": act, "persona_id": res.get("persona_id", p_id), "resource_id": r_id, "status": "accepted", "review_state": rev, "receipt": res.get("receipt")}, "audit": {"durable": True, "record_ref": f"memory:trade-lesson:{r_id}:{rev}"}, "meta": res.get("meta", {})}
     raise RuntimeError(f"unsupported action: {act}")
 
 
@@ -450,9 +522,7 @@ def create_trade_journal_router(*, extract_identity: Callable[..., Any], require
         require_read_role(who)
         if not _allowed(who, persona_id):
             return who, None, _err(403, "FORBIDDEN", "Cross-persona access denied")
-        authorization = request.headers.get("Authorization")
-        if not authorization and request.cookies.get("pantheon_session"):
-            authorization = f"Bearer {request.cookies['pantheon_session']}"
+        authorization = _caller_authorization(request)
         try:
             tenant = bound_tenant({}, request.headers.get("X-Tenant-Id"), authorization)
         except ActionUnavailableError:
@@ -543,6 +613,7 @@ def create_trade_journal_router(*, extract_identity: Callable[..., Any], require
             page = [_reflection_view(row) for row in rows[cursor:cursor + limit]]
         except (TypeError, ValueError):
             return _err(503, "DEPENDENCY_UNAVAILABLE", "Invalid Persona reflection evidence", retryable=True)
+        _enrich_lesson_reviews(page, persona_id, tenant, _caller_authorization(request))
         return {"data": _mask(page, who), "page_info": {"next_cursor": cursor + limit if cursor + limit < len(rows) else None}, "meta": {"source": "persona_reflection"}}
 
     @router.get("/bff/personas/{persona_id}/trade-patterns")
@@ -573,13 +644,15 @@ def create_trade_journal_router(*, extract_identity: Callable[..., Any], require
             "reason": body["reason"], "facts_snapshot_ref": body.get("facts_snapshot_ref"),
             "decision": body.get("decision"), "variance_attribution": body.get("variance_attribution"),
             "actor": who.operator_id, "idempotency_key": idempotency_key,
-            "authorization": request.headers.get("Authorization"),
-            "tenant_id": getattr(who, "tenant_id", None),
+            "authorization": _caller_authorization(request),
+            "tenant_id": request.headers.get("X-Tenant-Id") or getattr(who, "tenant_id", None),
             "episodes": body.get("episodes"), "target_env": body.get("target_env"),
             "promotion_stage": body.get("promotion_stage"),
         }
         try:
             status, downstream = dispatch_command(payload)
+        except ActionUnavailableError:
+            return _err(403, "FORBIDDEN", "A verified caller tenant is required")
         except RuntimeError:
             return _err(503, "DEPENDENCY_UNAVAILABLE", "Durable trade journal command owner is unavailable", retryable=True)
         if status not in (200, 202):
