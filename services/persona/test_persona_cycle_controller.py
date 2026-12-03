@@ -1488,6 +1488,80 @@ process.stdout.write(JSON.stringify(out));
 """
 
 
+_NPM_TAIL_CHARS = 4000
+
+
+def _npm_attempt_report(label, cmd, result):
+    return (
+        f"[{label}] command={cmd!r} exit_code={result.returncode}\n"
+        f"--- stdout (last {_NPM_TAIL_CHARS} chars) ---\n{(result.stdout or '')[-_NPM_TAIL_CHARS:]}\n"
+        f"--- stderr (last {_NPM_TAIL_CHARS} chars) ---\n{(result.stderr or '')[-_NPM_TAIL_CHARS:]}"
+    )
+
+
+def _prepare_plugin_build(plugin_dir, run):
+    """Run npm ci (retried once after removing a partial node_modules) and npm run build.
+
+    Failures surface command, exit code and the output tails in the pytest failure message.
+    """
+    import shutil
+
+    def attempt(label, cmd):
+        result = run(cmd, cwd=plugin_dir, capture_output=True, text=True)
+        return result, _npm_attempt_report(label, cmd, result)
+
+    if not (plugin_dir / "node_modules" / ".bin" / "tsc").exists():
+        ci = ["npm", "ci", "--no-audit", "--no-fund"]
+        result, report = attempt("npm ci attempt 1", ci)
+        if result.returncode != 0:
+            shutil.rmtree(plugin_dir / "node_modules", ignore_errors=True)
+            result2, report2 = attempt("npm ci attempt 2", ci)
+            if result2.returncode != 0:
+                pytest.fail("npm ci failed twice\n" + report + "\n" + report2)
+    build = ["npm", "run", "build"]
+    result, report = attempt("npm run build", build)
+    if result.returncode != 0:
+        pytest.fail("npm run build failed\n" + report)
+
+
+def test_prepare_plugin_build_retries_npm_ci_once(tmp_path):
+    calls = []
+
+    def fake(cmd, **kw):
+        calls.append(cmd)
+        rc = 1 if len(calls) == 1 else 0
+        return SimpleNamespace(returncode=rc, stdout="out", stderr="boom" if rc else "")
+
+    (tmp_path / "node_modules").mkdir()
+    _prepare_plugin_build(tmp_path, fake)
+    assert [c[1] for c in calls] == ["ci", "ci", "run"]
+    assert not (tmp_path / "node_modules").exists()
+
+
+def test_prepare_plugin_build_fails_after_second_npm_ci_failure(tmp_path):
+    def fake(cmd, **kw):
+        return SimpleNamespace(returncode=7, stdout="", stderr="ENOTFOUND registry")
+
+    with pytest.raises(pytest.fail.Exception) as exc:
+        _prepare_plugin_build(tmp_path, fake)
+    msg = str(exc.value)
+    assert "ENOTFOUND registry" in msg and "attempt 1" in msg and "attempt 2" in msg and "exit_code=7" in msg
+
+
+def test_prepare_plugin_build_does_not_retry_build(tmp_path):
+    calls = []
+    (tmp_path / "node_modules" / ".bin").mkdir(parents=True)
+    (tmp_path / "node_modules" / ".bin" / "tsc").write_text("")
+
+    def fake(cmd, **kw):
+        calls.append(cmd)
+        return SimpleNamespace(returncode=2, stdout="", stderr="TS2322")
+
+    with pytest.raises(pytest.fail.Exception) as exc:
+        _prepare_plugin_build(tmp_path, fake)
+    assert len(calls) == 1 and "TS2322" in str(exc.value)
+
+
 @pytest.fixture
 def brokered(system, memory_service, monkeypatch, tmp_path):
     import shutil
@@ -1498,9 +1572,7 @@ def brokered(system, memory_service, monkeypatch, tmp_path):
     import uvicorn
     if not shutil.which("node") or not shutil.which("npm"):
         pytest.fail("node and npm are required for the plugin leg of this integration test")
-    if not (_PLUGIN_DIR / "node_modules" / ".bin" / "tsc").exists():
-        subprocess.run(["npm", "ci", "--no-audit", "--no-fund"], cwd=_PLUGIN_DIR, check=True, capture_output=True, text=True)
-    subprocess.run(["npm", "run", "build"], cwd=_PLUGIN_DIR, check=True, capture_output=True, text=True)
+    _prepare_plugin_build(_PLUGIN_DIR, subprocess.run)
     monkeypatch.syspath_prepend(str(_ADAPTER_DIR))
     monkeypatch.setenv("PANTHEON_OPENCLAW_AGENT_REGISTRY_LOCK", str(tmp_path / "registry.lock"))
     import main as adapter
