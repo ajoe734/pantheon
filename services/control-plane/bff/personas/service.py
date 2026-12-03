@@ -10083,8 +10083,11 @@ def _pm12_aggregate_runtime_ledger_perf(
     out = dict(primary_perf)
     compatible = (
         all(p["has_valued_sample"] and p["pnl"] is not None and (p["initial_cash"] or 0) > 0 for p in perfs)
-        and len({(p["as_of"], p["period_start_at"], p["currency"]) for p in perfs}) == 1
-        and bool(perfs[0]["currency"] and perfs[0]["as_of"])
+        and len({
+            (_audit_datetime(p["as_of"]), _audit_datetime(p["period_start_at"]), p["currency"])
+            for p in perfs
+        }) == 1
+        and bool(perfs[0]["currency"] and _audit_datetime(perfs[0]["as_of"]))
     )
     if not compatible:
         out.update(

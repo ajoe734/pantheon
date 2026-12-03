@@ -151,6 +151,17 @@ def test_multi_runtime_absent_series_matches_league(monkeypatch, tmp_path):
     assert q["summary"]["ranked_count"] == 2 and q["summary"]["top_persona_id"] == "multi"
 
 
+def test_multi_runtime_equivalent_offset_period_start_matches_league(monkeypatch, tmp_path):
+    a = _gap_only(100.0); a["initial_cash"] = 1000.0
+    b = _gap_only(900.0); b["initial_cash"] = 1000.0
+    a["pnl_period_start_at"] = "2026-10-01T00:00:00Z"
+    b["pnl_period_start_at"] = "2026-10-01T08:00:00+08:00"
+    with _client(monkeypatch, tmp_path, [("multi", [a, b])]) as client:
+        item = _quarterly(client)["items"][0]
+        league = _league_ranks(client)
+    assert item["rank"] == league["multi"] == 1
+
+
 def test_multi_runtime_absent_series_incompatible_or_missing_fails_closed(monkeypatch, tmp_path):
     def build(second):
         a = _gap_only(100.0); a["initial_cash"] = 1000.0
