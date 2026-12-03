@@ -2,7 +2,7 @@
   "task_id": "MARKET-DATA-BUDGET-TIMING-OFF-REQUIRED-PATH-20261203",
   "owner": "Codex2",
   "reviewer": "Claude",
-  "base_dev_commit": "ab2f662952695f51762d3cbfad24bad3cfda2c9c",
+  "base_dev_commit": "1bccff40a73d2ac984a0799c47c33403cb6775df",
   "problem_class": "RC1 / Same class, writer-transaction timing on the required path (market-data owner cb4f6795)",
   "delivery": {
     "state": "source prepared for independent review; not merged, deployed or accepted",
@@ -273,5 +273,89 @@
     "reason": "First re-handoff rejected because dev advanced during validation (behind_by=8).",
     "changes": "Incoming BFF quarterly rank implementation and its evidence/tests merged without conflict; no changes to budget checker, tests, workflow, register or measurement input stores.",
     "validation": "Reuse collected terminal exit-0 focused results above; git diff --check rerun after integration. No new change justifies repeating full-volume tests."
+  },
+  "register_conflict_refresh": {
+    "previous_head": "a50f8aba4e7927d513d54ed76d59dff0a7a89386",
+    "base_dev_commit": "1bccff40a73d2ac984a0799c47c33403cb6775df",
+    "anchor_commit": "b7e5628da39c3fe3e573f6d276e2a1211273bd1e",
+    "reason": "DEC03_8380_REGISTER_CONFLICT_CURRENT_DEV; refresh the existing PR #8380 by non-rewriting merge.",
+    "resolution": "Sole conflict was docs/operations/problem-register.md: preserve task timing/diagnostic/explicit-opt-in classification and retain the incoming background-writer fixture-cleanup row. Every other current-dev register line is identical to dev. All other incoming dev files merged unchanged.",
+    "scope_check": "Diff against current dev remains the original five scoped files. Checker, focused tests, branch-ci workflow and daily_bars_store blobs match the previous task head exactly.",
+    "approval": "Fresh independent Claude review must bind the refreshed exact head and manifest; no prior approval reuse. Only the canonical integrator may merge after approval and required checks; no done before merge.",
+    "validation": [
+      {
+        "command": "timeout 300 /tmp/codex2-src-observed-review-venv/bin/python -m pytest -q scripts/test_check_market_data_budget.py",
+        "exit_code": 0,
+        "result": ".....................                                                  [100%]\n21 passed, 2 subtests passed in 77.07s (0:01:17)",
+        "log_sha256": "2b9db4d737f43cf495939cec8d68aac44dfffc066dedb060c759066f3b47e2b6"
+      },
+      {
+        "command": "timeout 60 /tmp/market-data-budget-20261203-venv/bin/python -m pytest -q scripts/test_branch_ci_gate_selection.py",
+        "exit_code": 0,
+        "result": "............................                                        [100%]\n28 passed, 5 subtests passed in 8.24s",
+        "log_sha256": "c41bd34abdd9b3102fb371f51fef3db6af5a1ad7412f4e2a714b900c592b478d"
+      },
+      {
+        "command": "timeout 300 /tmp/codex2-src-observed-review-venv/bin/python scripts/check_market_data_budget.py --output /tmp/market-budget-register-refresh-report.json",
+        "exit_code": 0,
+        "summary": {
+          "ok": true,
+          "checks": 46,
+          "passed": 35,
+          "measured": 3,
+          "waived": 8,
+          "failed": 0,
+          "elapsed_seconds": 68.6,
+          "timing_enforced": false
+        },
+        "timings": [
+          {
+            "blocking": false,
+            "limit": 500.0,
+            "measured": 42.723,
+            "metric": "writer_txn_ms_max",
+            "op": "<=",
+            "reason": null,
+            "source": "sec6 alarm",
+            "status": "measured",
+            "store": "market_snapshot_current",
+            "unit": "ms",
+            "within_bound": true
+          },
+          {
+            "blocking": false,
+            "limit": 100.0,
+            "measured": 20.695,
+            "metric": "reader_call_ms_max",
+            "op": "<=",
+            "reason": null,
+            "source": "sec6 alarm",
+            "status": "measured",
+            "store": "market_snapshot_current",
+            "unit": "ms",
+            "within_bound": true
+          },
+          {
+            "blocking": false,
+            "limit": 120,
+            "measured": 68.57,
+            "metric": "elapsed_seconds",
+            "op": "<",
+            "reason": null,
+            "source": "historical hosted-shaped test budget",
+            "status": "measured",
+            "store": "budget_check",
+            "unit": "s",
+            "within_bound": true
+          }
+        ],
+        "report_sha256": "7d348162781d212b985534a253f9a82c422d8bb287802828566ef25c78b08b37"
+      },
+      {
+        "command": "git diff --check",
+        "exit_code": 0
+      }
+    ],
+    "residual_findings": []
   }
 }
