@@ -4,8 +4,8 @@
   "title": "Run release probes that need hosted-internal inputs inside their hosted container",
   "owner": "Antigravity",
   "reviewer": "Codex2",
-  "generated_at": "2026-12-03T17:44:00Z",
-  "base_commit_sha": "8f3739ce9187626b6a3bd468adbfc8a716e226a7",
+  "generated_at": "2026-12-03T18:39:00Z",
+  "base_commit_sha": "5b34a9eb106421a98ccd71c37d783c5093766ef6",
   "delivery_state": "source_ready_for_review",
   "hosted_acceptance": {
     "claimed": false,
@@ -79,7 +79,7 @@
           "SIGNAL_STORE_URL": "redis://signal-store:6379 (line 3086)",
           "PANTHEON_RUNTIME_MANAGER_URL": "http://runtime-manager:8081 (line 3088; plus existing runtime-manager auth lines 3089-3095 and PANTHEON_TENANT_ID line 3111)"
         },
-        "probe_code_changes": "header_only (preserves clean rebase compatibility with PAPER-PAUSED-PARKED-RETENTION-20261203)"
+        "probe_code_changes": "header_only (merged with PAPER-PAUSED-PARKED-RETENTION-20261203 #8371; retains PAPER-PAUSED-PARKED-RETENTION-20261203 owner and all deadline, frozen-window, receipt, and no-fill checks alongside acceptance-compose-service: paper-signal-producer)"
       },
       "probe:daily-bars-volume": {
         "file": "acceptance/probes/daily-bars-volume",
@@ -169,7 +169,7 @@
       "changed_assertions": [
         {
           "test": "scripts/test_dev_acceptance_stage.py::test_replay_root_44247825979_daily_probe_failure_does_not_fail_release",
-          "justification": "All existing assertions (full probe id list including probe:cockpit-roster-under-concurrent-reads, exit 77 skips, paper_account_read_only_inputs_unavailable detail, persona-day excluded, verdict_status == 'passed') remain intact and an assertion verifying the 4 compose services dispatched was added. The test now supplies a local container_transport shim executing CONTAINER_PYTHON_BOOTSTRAP with the test's stripped env because container-declared probes intentionally fail closed with probe_transport_failed when SSH transport is unconfigured (tested directly by test_container_probe_without_configured_ssh_transport_fails_closed_never_skips)."
+          "justification": "All existing assertions (full probe id list including probe:cockpit-roster-under-concurrent-reads, exit 77 skips, ledger owner, pause_probe owner PAPER-PAUSED-PARKED-RETENTION-20261203 merged from #8371, paper_account_read_only_inputs_unavailable detail, persona-day excluded, verdict_status == 'passed') remain intact and an assertion verifying the 4 compose services dispatched was added. The test now supplies a local container_transport shim executing CONTAINER_PYTHON_BOOTSTRAP with the test's stripped env because container-declared probes intentionally fail closed with probe_transport_failed when SSH transport is unconfigured (tested directly by test_container_probe_without_configured_ssh_transport_fails_closed_never_skips)."
         },
         {
           "test": "acceptance/test_daily_bars_volume.py::test_main_skips_when_the_service_url_is_unset",
@@ -183,17 +183,17 @@
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py acceptance/test_daily_bars_volume.py services/execution/lean_runtime/test_paper_parked_operator_pause.py scripts/test_acceptance_workflows_truthful.py",
         "exit_code": 0,
-        "result": "98 passed, 1 warning in 20.39s"
+        "result": "110 passed, 1 warning in 23.02s"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_signal_producer.py -k retirement_hosted_probe",
         "exit_code": 0,
-        "result": "1 passed, 180 deselected in 0.86s"
+        "result": "1 passed, 180 deselected in 0.93s"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_runtime.py -k \"test_probe_reads_account_bytes_and_detects_a_reset or test_verified_closed_ancestor_segments_rebuild_all_three_hosted_shapes_and_pass_probe\"",
         "exit_code": 0,
-        "result": "2 passed, 175 deselected in 0.96s"
+        "result": "2 passed, 175 deselected in 0.99s"
       },
       {
         "command": "python3 scripts/dev_acceptance_stage.py plan",
@@ -201,7 +201,7 @@
         "result": "{\"checks\": 0, \"probes\": 22, \"container_probes\": 4, \"redacts_output\": true, \"mutating\": false}"
       },
       {
-        "command": "Real-Docker verification on redis:7-alpine (BusyBox ash) and pgvector/pgvector:0.8.0-pg16 (Debian dash) using build_container_remote_command(timeout=1, exec_argv=['sh','-c','sleep 20']), SIGTERM-ignoring grandchild, stdin+exit77 with timeout=30, docker top, docker diff, and docker rm -f",
+        "command": "Real-Docker verification on redis:7-alpine (BusyBox ash) and pgvector/pgvector:0.8.0-pg16 (Debian dash) using build_container_remote_command(timeout=1, exec_argv=['sh','-c','sleep 20']), SIGTERM-ignoring grandchild, stdin+exit77 with timeout=30, docker top, docker diff, and docker rm -f (verified at commit 37a39fd54; scripts/dev_acceptance_stage.py unchanged across #8371 merge)",
         "exit_code": 0,
         "result": "Both Alpine and Debian containers returned exit 124 on sleep 20 (1.21-1.23s) and SIGTERM-ignoring grandchild (3.14-3.16s) with docker top showing zero leftover sleep/watchdog processes and docker diff unchanged; stdin+exit77 returned 77 in 0.12s with timer cleaned up; temporary container cleanup exited 0 for both."
       }
