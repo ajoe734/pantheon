@@ -1,0 +1,177 @@
+{
+  "task": "TW-REFRESH-TAIFEX-BROKER-PREPARE-PAYLOAD-MARKER-20261203",
+  "class": "RC2",
+  "owner": "Antigravity",
+  "reviewer": "Claude2",
+  "owner_reassignment_note": "Supervisor reassigned owner from Codex to Antigravity after durable terminal_quota:codex1-1; cross-family reviewer Claude2 retained.",
+  "follow_up_of": [
+    "TW-FINMIND-VALUATION-CONTRACT-CONFLICT-20261125 (#7812, f57b1a7f0)",
+    "TW-FINMIND-FUNDAMENTALS-BARE-REGISTRATION-DROPS-MARKER-20261202 (#8265, 26a2ba2f6)"
+  ],
+  "source_baseline": "c1e5259d9be9fe6c438ad237cd9f780ee8a7f797",
+  "review": {
+    "status": "pending",
+    "manifest_role": "owner evidence for independent exact-head review"
+  },
+  "cause": {
+    "hosted_failure": "Nightly refresh run 46995182052 (2026-12-02 23:30Z, first run on #8265 / 26a2ba2f6) succeeded for fundamentals, price, official chip, and TAIFEX daily profiles, but failed tw-taifex-futures-options-chip / taifex_ssf_contracts with HTTP 400 Connector already registered with different contract.",
+    "two_writer_conflict": "PREPARE_DATASET_PY in scripts/deploy_nonprod_vm.sh (L3915-3927) still wrote its own persona_source_reconciliation marker for non-fundamentals (tw-taifex-futures-options-chip and tw-finmind-broker-daily-report), plus approval_status/approval_authority on FinMind broker. Before #8265, a cold bounded runtime's empty manager overwrote the persisted config; after #8265, _register_or_validate_connector compares against the persisted connector_config record first and refuses incoming payloads carrying a differing persona_source_reconciliation marker.",
+    "authoritative_retirement_interaction": "Because neither tw-taifex-futures-options-chip nor tw-finmind-broker-daily-report is in default_desired_state.json, the steady reconciler's _retire_removed_requirement_bindings (services/source_ingestion/runtime.py:2404-2412) marks their persisted controller-owned configs status=disabled with retired_by_authoritative_snapshot=True after each bounded refresh. On hosted, tw-finmind-broker-daily-report also carries the legacy deploy-script approval_status/approval_authority keys from prior runs. A bare POST /connectors alone against a retired status=disabled config (or against a fresh empty store without controller ownership) would still fail contract comparison or auth unless reconciled first through the reconciler."
+  },
+  "approval_decision": {
+    "placement": "Exact connector-id allowlist in SourceProvisioningReconciler.provider_factories (services/source_ingestion/persona_source_reconciler.py), identical to FinMind fundamentals after #7812/#8265.",
+    "admitted_ids_added": [
+      "tw-taifex-futures-options-chip (TW, datasets in {taifex_futures_chip, taifex_options_chip, taifex_ssf_contracts, taifex_tx_daily})",
+      "tw-finmind-broker-daily-report (TW, dataset == tw_broker_top, FinMind token required)"
+    ],
+    "gate_unchanged": "SourceProvisioningReconciler._policy_gate_results('require_connector_approved') is untouched. Approval is never inferred from provider name ('FinMind' or 'TAIFEX'): custom connectors with those provider names outside provider_factories and without explicit approval metadata remain rejected with failed_policy_gates=['require_connector_approved'].",
+    "adapter_metadata": "TaifexDerivativesChipAdapter retains its existing adapter-owned code_reviewed_public_official_reference metadata; FinMindTaiwanBrokerDailyReportAdapter stays bare with no forged approval_status/approval_authority in the prepare payload."
+  },
+  "change": {
+    "reconciler": "Register exact-id provider factories for tw-taifex-futures-options-chip and tw-finmind-broker-daily-report in services/source_ingestion/persona_source_reconciler.py; enforce exact market/dataset support in _provider_supports; enforce FinMind credential gating for tw-finmind-broker-daily-report in _reconcile_requirement and _select_connector_id; set allow_empty=False (and max_records=1000 for broker) in _fetch_for_requirement; allow _same_fetch_adapter to adopt bare taifex_ssf_contracts registrations differing only in run-bounded adapter_config.contracts when desired contracts is None.",
+    "deploy_script": "Remove persona_source_reconciliation and FinMind approval_status/approval_authority injection from PREPARE_DATASET_PY in scripts/deploy_nonprod_vm.sh so all bounded connectors register their bare adapter contract. For non-fundamentals (TAIFEX SSF and FinMind broker), build desired_payload first and POST a non-authoritative single-requirement reconcile to /api/source-ingest/persona-source-provisioning/reconcile (failing closed on conflicts/unsupported/skipped) before bare POST /api/source-ingest/connectors, PUT /schedule, and POST /active-universe/schedule. Fundamentals prepare path from #8265 is unchanged.",
+    "tests_added_and_aligned": [
+      "services/source_ingestion/tests/test_refresh_connector_reregistration.py: added 38 new tests covering bare payloads and reconcile-first ordering, both registration/reconcile orders, two consecutive cold nightly cycles starting from exact hosted retired legacy configs (status=disabled + retired_by_authoritative_snapshot=True + legacy broker approval metadata) with steady authoritative retirement in between, all 6 TAIFEX/official chip profiles re-registering bare warm and cold, strict contract-difference refusal (including forged approval_status on broker), and fail-closed operator-owned conflict; all 84 fundamentals tests from #8265 untouched.",
+      "services/source_ingestion/tests/test_persona_source_reconciler.py: added exact-id allowlist, unrelated dataset/market refusal, provider-name non-inference refusal for FinMind/TAIFEX custom connectors, and missing FinMind token skip tests.",
+      "scripts/test_deploy_nonprod_vm.py: aligned test_finmind_prepared_connector_passes_real_reconciler_approval_gate (formerly asserted tw-finmind-broker-daily-report not in provider_factories) with the reconciler-owned path.",
+      "scripts/test_dev_tw_market_refresh.py: added /api/source-ingest/persona-source-provisioning/reconcile route to the local HTTP test stub used by TAIFEX entrypoint tests.",
+      "scripts/test_source_ingest_deploy_diagnostics_contract.py: aligned preparation_urls expectation in test_prepare_bounded_source_refresh_dataset_wires_ssf_through_scheduler_and_adapter to include the leading /persona-source-provisioning/reconcile request."
+    ],
+    "unchanged": [
+      "services/source_ingestion/runtime.py contract comparison and retirement logic",
+      "services/source_ingestion/default_desired_state.json",
+      "FinMind fundamentals prepare path and #8265 regressions",
+      "require_connector_approved gate predicate and tenant/controller authorization fences",
+      "hosted VM, collector host, and refresh workflow dispatch"
+    ]
+  },
+  "validation": {
+    "environment": {
+      "provision": "python3 scripts/dev/provision_python_distribution.py",
+      "dependency_python": "supervisor-provided PANTHEON_DEPENDENCY_PYTHON",
+      "interpreter": ".venv-pantheon/bin/python3"
+    },
+    "origin_dev_baseline": {
+      "baseline_sha": "976cc4878a2750346f773123a4d1fd7c31b4acdb",
+      "method": "git archive origin/dev into isolated temp dir, copy new services/source_ingestion/tests/test_refresh_connector_reregistration.py, run with PYTHONPATH=<tmp> $PANTHEON_DEPENDENCY_PYTHON -m pytest -q",
+      "exit_code": 1,
+      "result": "26 failed, 96 passed in 37.33s (all 84 original fundamentals tests and 12 chip-profile tests passed; all 26 new TAIFEX SSF / FinMind broker regression tests failed on origin/dev)"
+    },
+    "post_change_suites": [
+      {
+        "command": "env -u PYTHONPATH timeout 300 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_refresh_connector_reregistration.py services/source_ingestion/tests/test_persona_source_reconciler.py scripts/test_deploy_nonprod_vm.py::test_finmind_prepared_connector_passes_real_reconciler_approval_gate scripts/test_source_ingest_deploy_diagnostics_contract.py::test_prepare_bounded_source_refresh_dataset_wires_ssf_through_scheduler_and_adapter scripts/test_source_ingest_deploy_diagnostics_contract.py::test_prepare_bounded_source_refresh_dataset_re_resolves_cid_and_fails_closed_on_exec_failures",
+        "exit_code": 0,
+        "result": "193 passed in 55.44s"
+      },
+      {
+        "command": "env -u PYTHONPATH timeout 300 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_reconcile_tolerates_newer_state.py services/source_ingestion/tests/test_finmind_fundamentals.py services/source_ingestion/tests/test_bounded_ingestion.py services/source_ingestion/tests/test_external_source_connectors.py services/source_ingestion/tests/test_multi_process_source_reconciliation.py services/source_ingestion/tests/test_source_observed_from_runs.py",
+        "exit_code": 0,
+        "result": "89 passed in 38.69s"
+      },
+      {
+        "command": "env -u PYTHONPATH timeout 300 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/test_service.py",
+        "exit_code": 0,
+        "result": "40 passed, 2 skipped in 23.34s"
+      },
+      {
+        "command": "env -u PYTHONPATH timeout 300 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_finmind_taiwan_connectors.py services/source_ingestion/tests/test_taiwan_official_connectors.py services/source_ingestion/tests/test_provider_management_coverage.py services/source_ingestion/tests/test_scheduled_connector.py",
+        "exit_code": 0,
+        "result": "195 passed, 2 skipped in 155.56s"
+      },
+      {
+        "command": "env -u PYTHONPATH timeout 300 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_controller_worker.py",
+        "exit_code": 0,
+        "result": "223 passed in 39.46s"
+      },
+      {
+        "command": "env -u PYTHONPATH timeout 900 .venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_nonprod_vm.py",
+        "exit_code": 0,
+        "result": "293 passed, 2 skipped in 435.22s"
+      },
+      {
+        "command": "env -u PYTHONPATH timeout 600 .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_tw_market_refresh.py services/source_ingestion/tests/test_refresh_connector_reregistration.py services/source_ingestion/tests/test_persona_source_reconciler.py",
+        "exit_code": 0,
+        "result": "381 passed in 370.15s (exact rebased head 7bd07dc3d on origin/dev c1e5259d9)"
+      },
+      {
+        "command": "env -u PYTHONPATH timeout 180 .venv-pantheon/bin/python3 -m pytest -q scripts/test_source_ingest_deploy_diagnostics_contract.py --deselect test_search_worker_failure_retained_before_compensation_without_payloads --deselect test_taifex_preflight_does_not_skip_on_fresh_twse_snapshot_when_ssf_missing_or_stale --deselect test_taifex_preflight_skips_weekend_holiday_and_recovers_latest_closed_session",
+        "exit_code": 0,
+        "result": "32 passed, 4 pre-existing ci-test-inventory.json failures deselected in 18.63s"
+      },
+      {
+        "command": "env -u PYTHONPATH .venv-pantheon/bin/python3 -m unittest scripts.test_check_storage_manifest scripts/test_ci_stage0.py scripts/test_check_service_lock_shared_deps.py && .venv-pantheon/bin/python3 scripts/check_storage_manifest.py --output /tmp/tw-refresh-storage-manifest-report.json && .venv-pantheon/bin/python3 -m pytest -q scripts/test_check_market_data_budget.py scripts/test_ci_test_inventory.py scripts/test_auto_deploy_dev_pair.py (CI subset) tests/test_release_gate_contract.py tests/test_openclaw_credential_probe.py scripts/test_deploy_nonprod_bff_strict_auth_default_contract.py scripts/git/test_check_commit_trailers_independent_review.py scripts/test_agora_bundle_digests.py scripts/test_dev_paper_diagnostics_failure_path.py services/source_ingestion/test_compose_activation.py",
+        "exit_code": 0,
+        "result": "11 storage manifest + 35 stage0 unittests OK; storage manifest check passed (386 entries, 0 failures); 18 market-data budget, 18 CI inventory, 247 dev-pair CI subset, 80 stage0 contracts, 37 smoke contracts, and 3 compose activation tests passed"
+      }
+    ]
+  },
+  "runtime_budget": {
+    "new_writers": 0,
+    "new_jobs_or_timers": 0,
+    "cadence_and_hosted_count": "Existing daily Taiwan market refresh; 2 non-fundamentals connectors (tw-taifex-futures-options-chip and tw-finmind-broker-daily-report) plus existing chip/fundamentals profiles. No cadence change.",
+    "measured_rows": {
+      "method": "Real PREPARE_DATASET_PY (3-symbol sample) + real SourceIngestionRuntime + real SourceProvisioningReconciler + steady default_desired_state authoritative retirement across two consecutive cold nights starting from the hosted retired record shape.",
+      "tw-taifex-futures-options-chip": [
+        {
+          "night": 1,
+          "prepare_appended_rows": 2,
+          "prepare_appended_bytes": 6356,
+          "full_cycle_appended_rows": 4,
+          "full_cycle_appended_bytes": 12718,
+          "all_rows_carry_reconciler_marker": true
+        },
+        {
+          "night": 2,
+          "prepare_appended_rows": 2,
+          "prepare_appended_bytes": 6356,
+          "full_cycle_appended_rows": 4,
+          "full_cycle_appended_bytes": 12718,
+          "all_rows_carry_reconciler_marker": true
+        }
+      ],
+      "tw-finmind-broker-daily-report": [
+        {
+          "night": 1,
+          "prepare_appended_rows": 2,
+          "prepare_appended_bytes": 7164,
+          "full_cycle_appended_rows": 4,
+          "full_cycle_appended_bytes": 14328,
+          "all_rows_carry_reconciler_marker": true
+        },
+        {
+          "night": 2,
+          "prepare_appended_rows": 2,
+          "prepare_appended_bytes": 7164,
+          "full_cycle_appended_rows": 4,
+          "full_cycle_appended_bytes": 14328,
+          "all_rows_carry_reconciler_marker": true
+        }
+      ]
+    },
+    "growth_per_day": "8 connector_config.jsonl rows / ~27.0 KB per daily refresh across both connectors in the 3-symbol sample (~9.9 MB/year; hosted active symbol count affects only the run-scoped fetch.request symbols/contracts list on the prepare row). Zero unmarked connector_config writes.",
+    "cap_and_cleanup": "Existing connector_config.jsonl journal has no verified total cap or cleanup in code; remains registered and tracked under RC3 WP3.1 / WP3.3 in docs/operations/storage-manifest.json (entries connector_config.jsonl and /data/source-ingest/connector_config.jsonl). This task adds 0 new writers."
+  },
+  "hosted_acceptance": {
+    "status": "pending",
+    "owner": "market-data coordinator cb4f6795",
+    "worker_boundary": "Worker never touches the collector host, hosted VM, or refresh dispatch.",
+    "required": [
+      "First Root serves the merged fix with expected source-ingest service identity",
+      "Next two consecutive nightly refreshes complete every TAIFEX profile (including taifex_ssf_contracts), FinMind broker, and chip profile with zero Connector already registered with different contract errors",
+      "Read-only hosted connector_config.jsonl check confirms the stored marker remains the reconciler's (with desired_state_sha256 and policy_gate_results) and zero unmarked writes occurred"
+    ],
+    "delivery_state": "source implementation only; neither merged, deployed, nor accepted"
+  },
+  "residual_findings": [
+    {
+      "owner": "RC3 WP3.1 / WP3.3 storage owner",
+      "class": "RC3 connector_config.jsonl journal retention",
+      "finding": "Existing connector_config.jsonl has no verified total cap/cleanup in code; already tracked in docs/operations/storage-manifest.json. This change adds 0 new writers."
+    },
+    {
+      "owner": "domain:delivery-scripts / RC1 ci-test-inventory",
+      "class": "RC1 pre-existing test inventory exemptions",
+      "finding": "scripts/test_source_ingest_deploy_diagnostics_contract.py still has the 4 pre-existing failing tests listed in docs/operations/ci-test-inventory.json (lines 356-361), and the advisory build-input reader guard reports 8 pre-existing sites in scripts/security/oss_weekly_inventory.py and services/source_ingestion/connectors/collector_bundle.py; none are touched or introduced by this task."
+    }
+  ]
+}
