@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import logging
 import math
@@ -8119,6 +8120,7 @@ class PaperRuntimeService:
         self._algo._after_signal_context_hook = self._maybe_process_futures_lifecycle
         self._account_ledger_enabled = _as_bool(os.getenv("PANTHEON_PAPER_ACCOUNT_LEDGER"))
         self._account_adoption_attempt: tuple[str, bool] | None = None
+        self._account_adoption_retry: tuple[str, int, float] | None = None
         self._algo._member_virtual_books = self._member_virtual_books
         self._performance_state_restore_error: str | None = None
         try:
@@ -8199,10 +8201,14 @@ class PaperRuntimeService:
         if not self._account_ledger_enabled:
             return self._algo.BindPerformanceBinding(binding_id)
         if self._account_adoption_attempt is not None and self._account_adoption_attempt[0] == binding_id:
-            return self._account_adoption_attempt[1]
-        # At most one recovery read per boot/adoption. A failed recovery is a
-        # named refusal until restart, never a database scan on each drain tick.
+            retry = getattr(self, '_account_adoption_retry', None)
+            if (self._account_adoption_attempt[1] or retry is None
+                    or retry[0] != binding_id or time.monotonic() < retry[2]):
+                return self._account_adoption_attempt[1]
+        # Successful adoption and semantic refusals are final per binding.
+        # Transient owner reads retry on drain ticks, with no sleeping or writes.
         self._account_adoption_attempt = (binding_id, False)
+        transient_read = False
         try:
             identity = paper_account_identity(binding)
             if (identity['runtime_id'] != self._identity.runtime_id
@@ -8239,15 +8245,38 @@ class PaperRuntimeService:
                 response = urllib.request.urlopen(request, timeout=35)
             except urllib.error.HTTPError as exc:
                 if exc.code != 503:
+                    transient_read = exc.code in (500, 502, 504)
                     raise
                 response = exc
+            except (TimeoutError, ConnectionError, urllib.error.URLError):
+                transient_read = True
+                raise
+            transient_read = getattr(response, 'code', None) == 503
             with response:
-                raw = response.read(32 * 1024 * 1024 + 1)
+                try:
+                    raw = response.read(32 * 1024 * 1024 + 1)
+                except (TimeoutError, ConnectionError, urllib.error.URLError, http.client.IncompleteRead):
+                    transient_read = True
+                    raise
+                remaining = getattr(response, 'length', None)
             if len(raw) > 32 * 1024 * 1024:
+                transient_read = False
                 raise ValueError('paper_account_history_byte_limit')
+            # HTTPResponse.read(amt) returns short fixed-length bodies at EOF
+            # without raising IncompleteRead. Its remaining length proves the
+            # interrupted transport, even if the received prefix is valid JSON.
+            if isinstance(remaining, int) and remaining > 0:
+                transient_read = True
+                raise http.client.IncompleteRead(raw, remaining)
             history = json.loads(raw)
             if history.get('complete') is not True:
-                raise ValueError(history.get('reason') or 'paper_account_fill_history_incomplete')
+                reason = history.get('reason') or 'paper_account_fill_history_incomplete'
+                transient_read = reason in {
+                    'paper_account_durable_history_read_failed', 'paper_account_durable_history_unavailable',
+                    'paper_account_history_deadline', 'paper_account_history_page_timeout',
+                } or (transient_read and reason == 'paper_account_fill_history_incomplete')
+                raise ValueError(reason)
+            transient_read = False
             if (history.get('paper_account') != identity
                     or history.get('binding_lineage') != [item['binding_id'] for item in lineage]):
                 raise ValueError('paper_account_history_lineage_mismatch')
@@ -8266,11 +8295,23 @@ class PaperRuntimeService:
                     history['initial_cash'] = funding._initial_cash
             ok = self._algo.BindPerformanceAccount(binding, catalog, history=history)
             self._account_adoption_attempt = (binding_id, ok)
+            self._account_adoption_retry = None
             return ok
         except Exception as exc:
             self._algo._state_binding_error = (str(exc) if isinstance(exc, ValueError)
                                                and str(exc).startswith('paper_account_')
                                                else 'paper_account_history_owner_unavailable')
+            if transient_read:
+                previous = getattr(self, '_account_adoption_retry', None)
+                failures = min(previous[1] + 1, 7) if previous and previous[0] == binding_id else 1
+                delay = min(5 * 2 ** (failures - 1), 300)
+                self._account_adoption_retry = (binding_id, failures, time.monotonic() + delay)
+                log.warning('paper account adoption refused binding=%s reason=%s error_type=%s retry_in_seconds=%s',
+                            binding_id, self._algo._state_binding_error, type(exc).__name__, delay)
+            else:
+                self._account_adoption_retry = None
+                log.warning('paper account adoption refused binding=%s reason=%s retryable=false',
+                            binding_id, self._algo._state_binding_error)
             return False
 
     def drain_once(self) -> dict[str, Any]:

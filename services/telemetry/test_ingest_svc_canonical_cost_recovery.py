@@ -118,6 +118,60 @@ class CompletePaperAccountHistoryTest(unittest.TestCase):
         self.assertEqual(result, {'complete': False, 'reason': 'paper_account_history_retention_not_guaranteed'})
 
 
+class AccountCursorFailureTest(unittest.TestCase):
+    def test_timeout_on_second_batch_returns_no_partial_book_and_can_recover(self):
+        import asyncio
+        import sys
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from services.telemetry.ingest_svc import build_postgres_event_reader
+        fixture = CompletePaperAccountHistoryTest()
+        fixture.setUp()
+        fills = fixture.fills()
+        # Decoder sees a whole first batch before the next database fetch fails.
+        rows = [{'event_id': f'row-{i}', 'payload': json.dumps({'event_id': f'row-{i}'})}
+                for i in range(100)]
+        captured = []
+
+        class Context:
+            async def __aenter__(self): return conn
+            async def __aexit__(self, *exc): return False
+
+        class Connection:
+            def transaction(self, **kwargs):
+                captured.append(kwargs)
+                return Context()
+
+            async def cursor(self, sql, *args, timeout):
+                captured.append((sql, args, timeout))
+                return SimpleNamespace(fetch=AsyncMock(side_effect=batches.pop(0)))
+
+        conn = Connection()
+        batches = [[rows, asyncio.TimeoutError()], [[
+            {'event_id': fill['event_id'], 'payload': json.dumps(fill)} for fill in fills]]]
+        pool = SimpleNamespace(acquire=lambda **kwargs: Context())
+        with patch.dict(sys.modules, {'asyncpg': SimpleNamespace(create_pool=AsyncMock(return_value=pool))}):
+            _, source = build_postgres_event_reader('postgresql://unused/db')
+            reader = CanonicalFillHistoryReader(None, source)
+            refused = reader.complete_paper_account_history(fixture.bindings[-1], fixture.bindings)
+            self.assertEqual(refused, {'complete': False, 'reason': 'paper_account_history_page_timeout'})
+            recovered = reader.complete_paper_account_history(fixture.bindings[-1], fixture.bindings)
+        self.assertTrue(recovered['complete'], recovered)
+        self.assertEqual(len(recovered['events']), 2)
+        self.assertEqual(captured[0], {'isolation': 'repeatable_read', 'readonly': True})
+        sql, args, timeout = captured[1]
+        self.assertNotIn('OFFSET', sql)
+        self.assertEqual(args, (['old', 'new'], 'tenant-a'))
+        self.assertEqual(timeout, 5.0)
+
+    def test_outer_deadline_is_named_without_partial_history(self):
+        fixture = CompletePaperAccountHistoryTest()
+        fixture.setUp()
+        refused = fixture.reader(error=TimeoutError('slow database')).complete_paper_account_history(
+            fixture.bindings[-1], fixture.bindings)
+        self.assertEqual(refused, {'complete': False, 'reason': 'paper_account_history_deadline'})
+
+
 class CanonicalCostRecoveryTest(unittest.TestCase):
     def _setup(self, tmp):
         path, fill, _ = _T()._legacy_file(tmp, retained=False)
