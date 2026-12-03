@@ -2,7 +2,7 @@
 
 ## Scope & Root Cause Class
 - **Register Class:** RC2 Search E2E exclusion / CaseFile source eligibility work package (rows 509–510 of `docs/operations/problem-register.md`, continuing `#8217`, `#8373`, `#8392`, and `MEMORY-KNOWLEDGE-HOSTED-ACCEPTANCE-20261113`).
-- **Owner / Reviewer:** `Antigravity2` / `Codex2` (independent review).
+- **Owner / Reviewer:** `Antigravity2` / `Codex` (independent review).
 - **Retained Separation:** `#8392` (`CONSULT-MEETING-SEARCH-SOURCE-READBACK-20261203`) retains its separate archived exact-ID path (`POST /api/search/v2/citations/resolve`) and its own independently tracked hosted chair readback.
 
 ## Summary of Source Changes
@@ -26,7 +26,7 @@
 
 4. **Verified Token License & Source Policy Alignment (`services/search/main.py`, `services/search/filters.py`, `services/knowledge/case_file.py`)**
    - `_resolve_search_access_context` enforces verified JWT ceilings for both `license_scopes` (default baseline `{"internal", "open"}` when absent from JWT) and `entitlements` (default `{}` when absent), rejecting caller-supplied escalation with HTTP 403.
-   - `SearchAccessContext.permits()` enforces `entitlement_tags` (across `EvidenceBundle` and metadata layers) plus source `license_policy` (`allowed_use` vs `purpose`, `redistribution_allowed=False` / `collector_public_web` internal-research-only and non-external audience, and `attribution_required` + `require_citations`).
+   - `SearchAccessContext.permits()` enforces per-kind `entitlement_tags` on `collector_public_web` records (`record_requires_entitlement_tags`, preserving legacy non-collector Search defaults such as `vendor`, `community_admitted`, and `official_reference` whose callers authorize via `access_scopes` + `license_scopes`) plus source `license_policy` (`allowed_use` vs `purpose`, `redistribution_allowed=False` / `collector_public_web` internal-research-only and non-external audience, and `attribution_required` + `require_citations`).
    - `services/knowledge/case_file.py` aligns both ranked `_evidence()` (`POST /api/search/v2/query`) and exact `resolve_search_citation()` (`POST /api/search/v2/citations/resolve`) via `_search_caller_grants()` to present the token's own `license_scopes` and `entitlements` while preserving `CASE_FILE_SEARCH_ACCESS_SCOPES` (so under-scoped `access_scopes` tokens still fail with HTTP 403 as required by `#8392`) and keeping legacy/ungranted callers on `["internal", "open"]` and `[]`.
    - `collector_public_web` is never equated with `open`/`public`, no tenant grant is changed, and Q/C's named `strategy_seed_metadata` denial remains honestly reported when ungranted.
 

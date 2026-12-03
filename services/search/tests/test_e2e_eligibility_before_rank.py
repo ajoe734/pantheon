@@ -463,6 +463,54 @@ def test_source_license_policy_entitlement_redistribution_attribution_and_audien
         False, "attribution_required",
     )
 
+    # 6. Legacy non-collector license scopes carrying descriptive entitlement_tags stay
+    # accessible to existing callers authorizing via access_scopes + license_scopes alone
+    # (no global change to product-wide Search defaults), while bundle-only
+    # collector_public_web still strictly requires matching entitlements.
+    for legacy_license, legacy_tag in (
+        ("vendor", "news-e2e-search-smoke-research"),
+        ("community_admitted", "social-research"),
+        ("official_reference", "official_reference"),
+    ):
+        legacy_ko = _seed_doc(
+            repo,
+            ko_id=f"legacy-{legacy_license}",
+            bundle_id=f"b-legacy-{legacy_license}",
+            tenant_id="tenant-a",
+            source_type="news",
+            license_scope=legacy_license,
+            entitlement_tags=(legacy_tag,),
+            title=f"{legacy_license} legacy source",
+        )
+        legacy_ctx = SearchAccessContext(
+            persona_id="operator-workbench",
+            workspace_id="research-workbench",
+            tenant_id="tenant-a",
+            access_scopes=("research",),
+            license_scopes=(legacy_license,),
+            entitlements=(),
+        )
+        assert legacy_ctx.permits(
+            legacy_ko,
+            repo.get_evidence_item(legacy_ko.evidence_item_id, tenant_id="tenant-a"),
+            repo.get_bundle(legacy_ko.evidence_bundle_id, tenant_id="tenant-a"),
+            purpose="research",
+        ) == (True, None)
+
+    ko_mixed = KnowledgeObject(
+        knowledge_object_id="mixed-bundle-collector",
+        source_id=src.source_id,
+        evidence_item_id=item.evidence_item_id,
+        evidence_bundle_id=bundle.evidence_bundle_id,
+        title="2330",
+        text=item.body,
+        source_type="paper",
+        license_scope="internal",
+        access_scope=["research"],
+        metadata={"tenant_id": "tenant-a", "attribution": "arXiv isolated local fixture"},
+    )
+    assert no_ent.permits(ko_mixed, item, bundle, purpose="decision_case_file") == (False, "entitlement")
+
 
 def test_strict_http_rejects_forged_license_and_entitlement_and_honors_verified_jwt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -712,7 +760,7 @@ def test_pg_pre_ranking_excludes_legacy_and_upstream_e2e_across_all_modes() -> N
     )
     rec_foreign = _knowledge_object_to_retrieval_record(ko_foreign, repo)
 
-    # 6. Unentitled collector_public_web news row vs entitled collector_public_web paper row
+    # 6. Unentitled collector_public_web news row vs legacy vendor row with descriptive entitlement_tags
     ko_news_unent = _seed_doc(
         repo,
         ko_id="collector-news-2330",
@@ -726,9 +774,30 @@ def test_pg_pre_ranking_excludes_legacy_and_upstream_e2e_across_all_modes() -> N
     )
     rec_news_unent = _knowledge_object_to_retrieval_record(ko_news_unent, repo)
 
+    ko_vendor_legacy = _seed_doc(
+        repo,
+        ko_id="legacy-vendor-2330",
+        bundle_id="b-legacy-vendor-2330",
+        tenant_id=tenant,
+        source_type="news",
+        license_scope="vendor",
+        entitlement_tags=("news-e2e-search-smoke-research",),
+        title="2330 momentum baseline vendor feed",
+        body="2330 Taiwan equities daily momentum vendor news feed.",
+    )
+    rec_vendor_legacy = _knowledge_object_to_retrieval_record(ko_vendor_legacy, repo)
+
     assert backend.index_documents(
-        [*legacy_records, rec_upstream_indexed, rec_upstream_legacy, rec_paper, rec_foreign, rec_news_unent]
-    ) == 8
+        [
+            *legacy_records,
+            rec_upstream_indexed,
+            rec_upstream_legacy,
+            rec_paper,
+            rec_foreign,
+            rec_news_unent,
+            rec_vendor_legacy,
+        ]
+    ) == 9
 
     gw = SearchGateway(repo, retrieval_backend=backend)
     ctx = SearchAccessContext(
@@ -750,6 +819,24 @@ def test_pg_pre_ranking_excludes_legacy_and_upstream_e2e_across_all_modes() -> N
             )
             resp = gw.search(req, ctx)
             assert [r.result_id for r in resp.results] == ["paper-2330"], (mode, top_k, resp.results)
+
+    # Legacy non-collector vendor record carrying descriptive entitlement_tags remains
+    # queryable in PostgreSQL by callers authorized via license_scopes without entitlements.
+    vendor_ctx = SearchAccessContext(
+        persona_id="p-2330", workspace_id=tenant, tenant_id=tenant,
+        access_scopes=("research",), license_scopes=("vendor",), entitlements=(),
+    )
+    for mode in ("keyword", "full_text", "semantic", "hybrid"):
+        vendor_req = SearchRequest(
+            query="2330 momentum baseline vendor",
+            retrieval_mode=mode,
+            purpose="research",
+            persona_id="p-2330",
+            workspace_id=tenant,
+            source_types=("news",),
+            top_k=3,
+        )
+        assert [r.result_id for r in gw.search(vendor_req, vendor_ctx).results] == ["legacy-vendor-2330"], mode
 
     # Restricted l12_e2e_readback with explicit opt-in includes E2E rows; without opt-in still excludes them.
     opt_in_req = SearchRequest(

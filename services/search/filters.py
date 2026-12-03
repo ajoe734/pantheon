@@ -40,6 +40,24 @@ INTERNAL_RESEARCH_PURPOSES = frozenset({"research", "decision_case_file", "exper
 _EXTERNAL_AUDIENCE_ROLE_PREFIXES = ("external", "agora_external", "guest", "public")
 
 
+def record_requires_entitlement_tags(
+    knowledge_object: KnowledgeObject,
+    evidence_item: EvidenceItem | None = None,
+    bundle: EvidenceBundle | None = None,
+) -> bool:
+    """True when the record's license scope requires explicit caller entitlements.
+
+    Enforces per-kind entitlement_tags on the collector_public_web category
+    without globally changing legacy non-collector Search defaults (vendor,
+    community_admitted, official_reference, internal, open) whose existing
+    callers authorize via access_scopes and license_scopes.
+    """
+    return any(
+        str(raw or "").strip() == COLLECTOR_RESEARCH_LICENSE_SCOPE
+        for raw in (knowledge_object.license_scope, getattr(bundle, "license_scope", None))
+    )
+
+
 def extract_record_entitlement_tags(
     knowledge_object: KnowledgeObject,
     evidence_item: EvidenceItem | None = None,
@@ -605,10 +623,12 @@ class SearchAccessContext:
                 if filters and filters.license_scopes and object_license not in set(filters.license_scopes):
                     return False, "license_scope"
 
-        # 3b. Entitlement tags (EvidenceBundle plus metadata layers)
-        required_entitlements = extract_record_entitlement_tags(knowledge_object, evidence_item, bundle)
-        if required_entitlements and not required_entitlements.issubset(set(self.entitlements)):
-            return False, "entitlement"
+        # 3b. Entitlement tags (collector_public_web per-kind rights without
+        # altering legacy non-collector Search defaults)
+        if record_requires_entitlement_tags(knowledge_object, evidence_item, bundle):
+            required_entitlements = extract_record_entitlement_tags(knowledge_object, evidence_item, bundle)
+            if required_entitlements and not required_entitlements.issubset(set(self.entitlements)):
+                return False, "entitlement"
 
         # 3c. Source license policy (allowed_use, redistribution, attribution, audience)
         policy_ok, policy_reason = _check_source_license_policy(
