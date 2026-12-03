@@ -59,6 +59,12 @@
         "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider acceptance/test_trading_pulse_operator.py",
         "exit_code": 0,
         "result": "107 passed in 4.87s"
+      },
+      {
+        "name": "refresh_combined_before_directory_helper_composition",
+        "command": "timeout 600 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_cockpit_idle_and_routes_cpu.py services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py services/control-plane/bff/tests/test_cockpit_fanout_cpu.py services/control-plane/bff/tests/test_cockpit_directory_timeout_roster.py",
+        "exit_code": 143,
+        "result": "Stopped with SIGTERM after 64 progress dots and no terminal summary: not passed. First directory helper deadlocked at Barrier(2) because health/pulse are intentionally sequential after revert. Superseded by reruns after helper composition fix."
       }
     ],
     "static_checks": [
@@ -103,7 +109,7 @@
       "tests/test_cockpit_fanout_cpu.py"
     ],
     "hosted_scale_test_delta": "Pre-#8287 fixture and assertions restored byte-for-byte, plus one new ten-round identity regression test.",
-    "pr_8355": "Merged as c747bd01de9a23fb553c0afc2879e792aee4388b; its directory timeout fix, registered regression test, hosted acceptance probe, acceptance tests and original evidence retained unchanged.",
+    "pr_8355": "Merged as c747bd01de9a23fb553c0afc2879e792aee4388b; directory timeout source fix, registered test entry, hosted probe, acceptance tests and original evidence retained. Regression helper adapted to sequential sections: remove Barrier(2), retain event-controlled owner and every assertion.",
     "unreverted_source_or_test_hunks": []
   },
   "test_change_justifications": [
@@ -130,6 +136,10 @@
     {
       "path": "tests/bff_test_architecture_inventory.json",
       "change": "Remove only the deleted start-order test entry and decrement total/router counts; existing migration/import ceilings remain unchanged."
+    },
+    {
+      "path": "tests/test_cockpit_directory_timeout_roster.py",
+      "change": "#8355 helper blocked health at Barrier(2), which requires health and pulse to run concurrently and deadlocks after the required #8287 revert. Remove only this scheduling precondition and unused import. Keep owner start/release events, one-directory-call assertion, all three error cases, genuine-empty-tenant and byte-identical success assertions unchanged."
     }
   ],
   "local_roster_evidence": {

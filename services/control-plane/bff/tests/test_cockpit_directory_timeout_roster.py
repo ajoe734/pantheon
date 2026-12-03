@@ -8,7 +8,6 @@ from types import SimpleNamespace
 import pytest
 
 from services.control_plane.bff.core import owner_reads as reads
-from services.control_plane.bff.management_read_models import service as management
 from services.control_plane.bff.management_read_models.service import ManagementService
 from services.control_plane.bff.ports.persona_capital_runtime import PersonaFleetPort
 
@@ -43,17 +42,9 @@ def cockpit(monkeypatch, directory, bindings=None):
                             list_approval_queue_items=lambda: [],
                             get_kill_switch_status=lambda: {"status": "armed", "active": False})
     svc = ManagementService(read_store=store)
-    if any(b.get("persona_id") for b in bindings):
-        # Both real sections reach the shared directory before either owner
-        # read proceeds; no assertion depends on scheduling or elapsed time.
-        entered = threading.Barrier(2)
-        shared = reads.shared_persona_directory_list
-
-        def concurrent_directory(*args):
-            entered.wait()
-            return shared(*args)
-
-        monkeypatch.setattr(management, "shared_persona_directory_list", concurrent_directory)
+    # Cockpit health and pulse read the same request snapshot sequentially
+    # after reverting #8287. The owner event below still controls the read;
+    # do not require two sections to enter concurrently before it can start.
     for method in ("get_human_inbox", "get_operator_alerts", "get_management_anomalies",
                    "_build_cockpit_attention_section"):
         monkeypatch.setattr(svc, method, lambda **kw: {})
@@ -68,7 +59,7 @@ def cockpit(monkeypatch, directory, bindings=None):
             body = future.result()
     finally:
         reads.selected_tenant.reset(token)
-    assert calls == ["directory"]  # both concurrent sections share the read
+    assert calls == ["directory"]  # both sections share the request snapshot
     return body
 
 
