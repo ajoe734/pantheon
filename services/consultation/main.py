@@ -60,6 +60,7 @@ from .meetings import (
     list_meeting_proposals_view,
     list_meetings_view,
     merge_owner_chair_evidence,
+    freeze_chair_evidence,
     record_chair_new_evidence,
     record_meeting_operator_review,
     resolve_meeting_type_spec,
@@ -1833,6 +1834,11 @@ def sync_persona_meeting_from_executor(
             meeting_data["tenant_id"] = identity.tenant_id
             # Owner guard: never overwrite chair evidence acknowledged after the executor's snapshot.
             store.put_meeting(merge_owner_chair_evidence(store.get_meeting(meeting_id), meeting_data))
+        if payload.get("freeze_evidence"):
+            frozen = freeze_chair_evidence(store, meeting_id)
+            if frozen is None or frozen.get("tenant_id") != identity.tenant_id:
+                raise HTTPException(status_code=404, detail="Persona meeting not found")
+            return {"status": "ok", "meeting_id": meeting_id, "meeting": frozen}
         recovery = payload.get("action_review_recovery")
         if recovery is not None:
             # Narrow owner merge onto the authoritative stored record; never a

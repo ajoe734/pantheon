@@ -4254,3 +4254,29 @@ def test_owner_sync_never_overwrites_acknowledged_chair_evidence():
     assert merged["new_evidence"] == [{"item_id": "e1", "excerpt": "owner"}]
     assert [i["item_id"] for i in merged["case_file_items"]] == ["c0", "e1"]
     assert meetings_mod.merge_owner_chair_evidence(None, {"x": 1}) == {"x": 1}
+
+
+def test_chair_evidence_during_synthesis_is_refused_not_silently_acknowledged(stack, monkeypatch):
+    mid = _open_chair_timing_meeting(stack, new_evidence=[])
+    double = stack["double"]
+    invoke = double.invoke
+    calls: list[int] = []
+    outcomes: list[Any] = []
+
+    def observe(prompt, **kwargs):
+        calls.append(1)
+        if len(calls) == 7:  # 3 personas x rounds 1-2, then chair synthesis (round 3 was skipped)
+            try:
+                outcomes.append(_post_chair_evidence(stack, mid, [_CHAIR_LATE_ITEM]))
+            except ConsultationClientError as exc:
+                outcomes.append(exc)
+        return invoke(prompt, **kwargs)
+
+    monkeypatch.setattr(double, "invoke", observe)
+    _tick(stack)
+    record = consultation_main.store.get_meeting(mid)
+    assert len(outcomes) == 1 and isinstance(outcomes[0], ConsultationClientError)
+    assert outcomes[0].status_code == 409 and str(outcomes[0]) == "evidence_cutoff_passed"
+    assert record["status"] == "closed" and [r["round"] for r in record["rounds"]] == [1, 2]
+    assert not record.get("new_evidence")
+    assert record["evidence_cutoff"]["item_ids"] == []

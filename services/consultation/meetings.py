@@ -3103,6 +3103,8 @@ def merge_owner_chair_evidence(stored: Optional[Mapping[str, Any]], incoming: Di
     """
     if not stored:
         return incoming
+    if stored.get("evidence_cutoff") and not incoming.get("evidence_cutoff"):
+        incoming["evidence_cutoff"] = dict(stored["evidence_cutoff"])  # the cutoff is owner-held
     stored_new = [dict(i) for i in stored.get("new_evidence") or [] if isinstance(i, Mapping)]
     if not stored_new:
         return incoming
@@ -3128,6 +3130,25 @@ def merge_owner_chair_evidence(stored: Optional[Mapping[str, Any]], incoming: Di
         cf["groups"] = groups
         incoming["case_file"] = cf
     return incoming
+
+
+def freeze_chair_evidence(store: Any, meeting_id: str) -> Optional[Dict[str, Any]]:
+    """Atomically (under the owner's command lock) freeze the evidence set for round 3.
+
+    The first call records the accepted item ids at the cutoff; retries return the same
+    frozen record. Items arriving afterwards are refused, never silently acknowledged.
+    """
+    meeting = store.get_meeting(meeting_id)
+    if not meeting:
+        return None
+    if not meeting.get("evidence_cutoff"):
+        meeting["evidence_cutoff"] = {
+            "frozen_at": utc_now(),
+            "item_ids": [str(i.get("item_id")) for i in meeting.get("new_evidence") or []
+                         if isinstance(i, Mapping)],
+        }
+        store.put_meeting(meeting)
+    return meeting
 
 
 def record_chair_new_evidence(
@@ -3207,6 +3228,14 @@ def record_chair_new_evidence(
             "meeting_closed_evidence_not_usable",
             "meeting can no longer use new evidence; keep it on the existing Research ticket "
             "or the next same-series review",
+            status_code=409,
+            meeting_id=meeting_id,
+        )
+    if meeting.get("evidence_cutoff"):
+        raise MeetingRefusedError(
+            "evidence_cutoff_passed",
+            "the meeting already fixed the evidence it discussed; keep this item on the existing "
+            "Research ticket or the next same-series review",
             status_code=409,
             meeting_id=meeting_id,
         )
@@ -4366,8 +4395,9 @@ def execute_persona_meeting(
     # Read the owner's authoritative record at the round boundary: the chair may have
     # delivered evidence while rounds 1-2 were running.
     opening_ids = {str(i.get("item_id")) for i in meeting.get("new_evidence") or [] if isinstance(i, Mapping)}
-    fresh_reader = getattr(store, "get_meeting_authoritative", None) or store.get_meeting
-    fresh = fresh_reader(meeting_id)
+    # The owner freezes exactly the evidence set at this cutoff; later arrivals are refused.
+    freezer = getattr(store, "freeze_evidence", None) or (lambda mid: freeze_chair_evidence(store, mid))
+    fresh = freezer(meeting_id)
     if isinstance(fresh, Mapping):
         merge_owner_chair_evidence(fresh, meeting)
     new_evidence = list(meeting.get("new_evidence") or [])
