@@ -1314,6 +1314,90 @@ def action_snapshot(ticket: Mapping[str, Any]) -> dict[str, Any]:
     return row
 
 
+SOURCE_IDENTITY_FIELDS = ("kind", "artifact_id", "checksum", "meeting_id", "case_file_id")
+
+
+def source_identity(ref: Mapping[str, Any]) -> dict:
+    return {k: ref[k] for k in SOURCE_IDENTITY_FIELDS if k in ref}
+
+
+def select_action_source(ref: Mapping[str, Any], available: Sequence[Mapping[str, Any]]) -> dict:
+    """Resolve only supplied identities. A bare mutable ID must never pick the last snapshot."""
+    matches = [r for r in available if all(r.get(k) == ref.get(k) for k in ("kind", "artifact_id"))
+               and all(ref[k] == r.get(k) for k in SOURCE_IDENTITY_FIELDS[2:] if k in ref)]
+    unique = {json.dumps(source_identity(r), sort_keys=True): r for r in matches}
+    if len(unique) != 1:
+        raise ValueError("ambiguous_analysis_reference" if unique else "unapproved_analysis_reference")
+    return source_identity(next(iter(unique.values())))
+
+
+def public_meeting_source(meeting: Mapping[str, Any], item_id: str, tenant: str) -> dict:
+    """The frozen shared case, never a live URL, private bank or prior submitted note."""
+    if meeting.get("tenant_id") != tenant:
+        raise ValueError("meeting_source_scope_mismatch")
+    case = meeting.get("case_file") or {}
+    items = [i for g in (case.get("groups") or {}).values() for i in g.get("items", [])
+             if isinstance(i, Mapping) and i.get("item_id") == item_id]
+    if len(items) != 1 or not case.get("digest") or items[0].get("status") == "unavailable":
+        raise ValueError("meeting_source_not_resolved")
+    item = items[0]
+    for value in (meeting, case.get("subject") or {}, item, item.get("subject_fields") or {}):
+        if value.get("tenant_id", tenant) != tenant:
+            raise ValueError("meeting_source_scope_mismatch")
+        if (value.get("memory_layer") == "persona_private" or value.get("relevance_scope") == "persona_private"
+                or value.get("visibility") == "private" or value.get("private") is True):
+            raise ValueError("private_source_forbidden")
+        if (value.get("is_test") is True or value.get("test_only") is True
+                or value.get("data_origin") in {"test", "fixture", "synthetic"}):
+            raise ValueError("test_source_forbidden")
+    if (item.get("source_owner") == "memory" and item.get("memory_layer") != "institutional"
+            and item.get("relevance_scope") != "persona_and_committee"):
+        raise ValueError("unproven_memory_sharing_scope")
+    if item.get("kind") in {"meeting_action_ticket", "meeting_action_result"}:
+        raise ValueError("prior_submission_not_source_support")
+    excerpt = str(item.get("excerpt") or "")
+    if not excerpt or excerpt in {item_id, item.get("source_id")}:
+        raise ValueError("meeting_source_content_missing")
+    ref = {"kind": "meeting_case_item", "artifact_id": item_id, "checksum": case["digest"],
+           "meeting_id": meeting["meeting_id"], "excerpt": excerpt.encode()[:800].decode(errors="ignore")}
+    if case.get("case_file_id"):
+        ref["case_file_id"] = case["case_file_id"]
+    return ref
+
+
+def validate_return_source(ticket: Mapping[str, Any], review: Mapping[str, Any], meeting: Mapping[str, Any]) -> None:
+    """Join Research's actual return to Consultation's submitted snapshot and structured chair decision."""
+    origin = ticket["meeting_action"]
+    series = meeting.get("meeting_series") or {}
+    tid, rev = ticket["ticket_id"], review.get("submission_revision")
+    snapshots = [s for s in meeting.get("prior_actions") or [] if s.get("action_id") == tid]
+    decisions = [r for r in (meeting.get("synthesis") or {}).get("action_reviews") or []
+                 if r.get("action_id") == tid]
+    if (meeting.get("meeting_id") != review.get("review_source")
+            or meeting.get("tenant_id") != ticket["tenant_id"] or meeting.get("status") != "closed"
+            or any(series.get(k) != origin.get(k) for k in ("meeting_type", "subject_ref"))):
+        raise ValueError("review_source_scope_mismatch")
+    if (review.get("decision") != "return" or review.get("reviewed_by") == ticket.get("owner")
+            or review.get("reviewed_by") != (ticket.get("reviewer_id") or origin.get("reviewer_id"))
+            or type(rev) is not int or rev < 1 or len(snapshots) != 1 or len(decisions) != 1):
+        raise ValueError("review_source_return_unbound")
+    snapshot, decision = snapshots[0], decisions[0]
+    refs = lambda rows: {(r.get("kind"), r.get("artifact_id"), r.get("checksum"), r.get("tenant_id"))
+                         for r in rows or [] if isinstance(r, Mapping)}
+    if (snapshot.get("ticket_id") != tid or snapshot.get("meeting_id") != origin["meeting_id"]
+            or snapshot.get("state") != "submitted" or snapshot.get("revision") != rev
+            or snapshot.get("owner") != ticket["owner"] or snapshot.get("assignee") != ticket["owner"]
+            or snapshot.get("assignee_kind") != origin.get("assignee_kind")
+            or snapshot.get("evidence_available") is not True
+            or not refs(ticket.get("evidence_refs"))
+            or refs(snapshot.get("evidence_refs")) != refs(ticket.get("evidence_refs"))
+            or decision.get("decision") != "return" or decision.get("submitted_revision") != rev
+            or decision.get("reason") != review.get("reason")
+            or any(s.get("acceptance_criterion") != origin.get("acceptance_criterion") for s in (snapshot, decision))
+            or refs(decision.get("evidence_refs")) != refs(ticket.get("evidence_refs"))):
+        raise ValueError("review_source_return_unbound")
+
+
 def read_meeting_actions(meeting: Mapping[str, Any], *, transport: HttpTransport | None = None) -> dict:
     """Three bounded owner queries; no meeting archive or semantic-memory scan.
 

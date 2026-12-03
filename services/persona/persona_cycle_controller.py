@@ -105,10 +105,11 @@ def _action_case_file(case, observe):
                         "owner", "assignee", "assignee_kind", "accountable_persona_id",
                         "reviewer_id", "review_decision",
                         "acceptance_criterion", "prior_submission", "return_feedback_unavailable",
+                        "reviewer_sources",
                         "meeting_id", "subject_ref", "human_input", "source_unavailable",
                         "original_source_unavailable", "missing_sources",
                     ) if k in row},
-                "evidence_refs": [{k: r[k] for k in ("kind", "artifact_id", "checksum")}
+                "evidence_refs": [{k: r[k] for k in ("kind", "artifact_id", "checksum", "meeting_id", "case_file_id") if k in r}
                                   for r in row["evidence_refs"]]})
     if not items:
         return case
@@ -329,7 +330,10 @@ def _render_case_file_prompt(persona: Mapping[str, Any], observe_for_prompt: Map
     returned_context = (
         "For returned meeting actions, review_decision describes the correction to the same ticket. "
         "prior_submission is returned work to correct, never an accepted result or approved source. "
-        "Use only the ticket's evidence_refs as supplied source support.\n"
+        "Use only the ticket's evidence_refs as supplied source support. Issuing sources retain their meeting_id; "
+        "reviewer_sources describes the verified reviewing snapshot and unavailable items. Select whichever sources "
+        "bear on the correction and copy their full reference objects, including checksum and meeting_id; an equal "
+        "artifact_id may describe different snapshots.\n"
         if any(r.get("state") == "returned" or r.get("prior_submission")
                for r in (observe_for_prompt.get("meeting_actions") or {}).get("runnable", []))
         else "")
@@ -1522,21 +1526,16 @@ class CycleOwners:
                     or mtype == "MT-2" and assignee_kind == "human")
         return False
 
-    def _action_evidence(self, persona, ref, tid, meeting_id=None, cache=None, *, allow_chair_string=True):
-        if isinstance(ref, str):
-            if not allow_chair_string:
-                raise ValueError("unsupported_evidence_reference")
-            # Chair source_refs are actual case item IDs, not Research result refs.
-            # The shared meeting case forbids private memory at its producer.
-            # Resolve the frozen public item, never a URL or another private bank.
-            cache = {} if cache is None else cache
-            if meeting_id not in cache:
+    def _action_meeting(self, persona, meeting_id, cache):
+        # One bounded scoped GET per distinct owner meeting per Observe, including failures.
+        if meeting_id not in cache:
+            try:
                 from services.consultation.client import ConsultationServiceClient
                 from services.service_token_file import configured_service_token
                 base = self.env.get("PANTHEON_CONSULTATION_API_URL", "").strip()
                 token = configured_service_token("CONSULTATION_SERVICE_TOKEN", self.env)
                 if not base or not token:
-                    raise RuntimeError("consultation_owner_unconfigured")
+                    raise ValueError("consultation_owner_unconfigured")
                 client = ConsultationServiceClient(base_url=base, token=token, timeout_seconds=10,
                     tenant_id=persona["tenant_id"], service_actor=f"persona:{persona['persona_id']}")
                 meeting = client.get_meeting(quote(meeting_id or "", safe=""), max_response_bytes=1048576)
@@ -1544,22 +1543,20 @@ class CycleOwners:
                     raise ValueError("meeting_source_not_resolved")
                 if meeting.get("tenant_id") != persona["tenant_id"] or meeting.get("meeting_id") != meeting_id:
                     raise ValueError("meeting_source_scope_mismatch")
-                cache[meeting_id] = meeting.get("case_file") or {}
-            case = cache[meeting_id]
-            items = [i for g in case.get("groups", {}).values() for i in g.get("items", [])]
-            item = next((i for i in items if i.get("item_id") == ref), None)
-            if not item or not case.get("digest") or item.get("status") == "unavailable":
-                raise ValueError("meeting_source_not_resolved")
-            if item.get("memory_layer") == "persona_private" or item.get("relevance_scope") == "persona_private":
-                raise ValueError("private_source_forbidden")
-            if item.get("source_owner") == "memory" and item.get("memory_layer") != "institutional" \
-                    and item.get("relevance_scope") != "persona_and_committee":
-                raise ValueError("unproven_memory_sharing_scope")
-            excerpt = str(item.get("excerpt") or "")
-            if not excerpt or excerpt in {ref, item.get("source_id")}:
-                raise ValueError("meeting_source_content_missing")
-            return {"kind": "meeting_case_item", "artifact_id": ref, "checksum": case["digest"],
-                    "excerpt": excerpt.encode()[:800].decode(errors="ignore")}
+                cache[meeting_id] = meeting
+            except Exception as exc:
+                cache[meeting_id] = exc
+        if isinstance(cache[meeting_id], Exception):
+            raise cache[meeting_id]
+        return cache[meeting_id]
+
+    def _action_evidence(self, persona, ref, tid, meeting_id=None, cache=None, *, allow_chair_string=True):
+        if isinstance(ref, str):
+            if not allow_chair_string:
+                raise ValueError("unsupported_evidence_reference")
+            from services.consultation.meeting_outputs import public_meeting_source
+            meeting = self._action_meeting(persona, meeting_id, {} if cache is None else cache)
+            return public_meeting_source(meeting, ref, persona["tenant_id"])
         if not isinstance(ref, dict):
             raise ValueError("unresolved_source_reference")
         if ref.get("tenant_id") and ref["tenant_id"] != persona["tenant_id"]:
@@ -1798,6 +1795,8 @@ class CycleOwners:
                             and raw["review_decision"].get("decision") == "return"):
                         try:
                             row.update(self._returned_action_context(persona, raw, action, source_cases))
+                            # Independent reviewer evidence supplements the issuing sources, never prior work.
+                            row["evidence_refs"].extend(row.get("reviewer_sources", {}).get("evidence_refs", []))
                         except Exception as exc:
                             reason = self._evidence_failure_reason(exc)
                             row["return_feedback_unavailable"] = reason
@@ -1950,8 +1949,37 @@ class CycleOwners:
                 context.update(return_feedback_unavailable=reason, source_unavailable=reason)
                 prior["evidence_refs"] = []
                 break
+        if "review_decision" in context:
+            context["reviewer_sources"] = self._returned_review_sources(persona, raw, source_cases)
         context["prior_submission"] = prior
         return context
+
+    def _returned_review_sources(self, persona, raw, source_cases):
+        from services.consultation.meeting_outputs import public_meeting_source, validate_return_source
+        review = raw["review_decision"]
+        result = {"meeting_id": review["review_source"], "submission_revision": review["submission_revision"],
+                  "status": "unavailable", "evidence_refs": [], "unavailable": []}
+        try:
+            meeting = self._action_meeting(persona, review["review_source"], source_cases)
+            validate_return_source(raw, review, meeting)
+            case = meeting.get("case_file") or {}
+            result.update(checksum=case.get("digest"), case_file_id=case.get("case_file_id"))
+            items = [i for g in (case.get("groups") or {}).values() for i in g.get("items", [])]
+            # The existing shared case order and eight-reference bound; no model-selected lookups.
+            for item in items[:8]:
+                ref = item.get("item_id")
+                try:
+                    result["evidence_refs"].append(public_meeting_source(meeting, ref, persona["tenant_id"]))
+                except ValueError as exc:
+                    result["unavailable"].append({"source_ref": ref, "reason": str(exc)})
+            if len(items) > 8:
+                result["has_more"] = True
+            result["status"] = "partial" if result["unavailable"] else "ok"
+            if not result["evidence_refs"]:
+                result.update(status="unavailable", reason="review_source_evidence_unavailable")
+        except Exception as exc:
+            result["reason"] = self._evidence_failure_reason(exc)
+        return result
 
     def meeting_action_plan(self, persona, ticket, proposal, packet):
         params = proposal.parameters
@@ -1987,7 +2015,8 @@ class CycleOwners:
                 raise ValueError("concrete_bounded_analysis_required")
             if not isinstance(title, str) or not title.strip() or len(title) > 256:
                 raise ValueError("analysis_title_required")
-            approved = {(r["kind"], r["artifact_id"]): r for r in ticket["evidence_refs"]}
+            from services.consultation.meeting_outputs import select_action_source
+            approved = ticket["evidence_refs"]
             human_approved = {(r["kind"], r["artifact_id"]) for r in (
                 ticket.get("human_evidence_refs")
                 or [r for r in ticket["evidence_refs"] if r.get("kind") in {"research_note", "research_artifact"}]
@@ -1998,12 +2027,9 @@ class CycleOwners:
                     or not human_approved):
                 raise ValueError("approved_source_unavailable:" + source_unavail)
             refs = params.get("evidence_refs") or []
-            if not isinstance(refs, list) or len(refs) > 6 or any(
-                    not isinstance(r, dict)
-                    or (r.get("kind"), r.get("artifact_id")) not in approved
-                    or (r.get("checksum") and r["checksum"] != approved[(r.get("kind"), r.get("artifact_id"))]["checksum"])
-                    for r in refs):
+            if not isinstance(refs, list) or len(refs) > 6 or any(not isinstance(r, dict) for r in refs):
                 raise ValueError("unapproved_analysis_reference")
+            refs = [select_action_source(r, approved) for r in refs]
             if approved and not refs:
                 raise ValueError("analysis_must_link_supplied_evidence")
             missing_origin = ticket.get("original_source_unavailable") or source_unavail
@@ -2014,7 +2040,7 @@ class CycleOwners:
             provenance = f"persona:{persona['persona_id']};packet:{packet['packet_id']};run:{run['run_id']}"
             plan["note"] = {"meeting_ticket_id": tid, "idempotency_key": key, "title": title,
                 "body": text + "\n\nExecution: " + provenance,
-                "source_refs": [{"kind": r["kind"], "artifact_id": r["artifact_id"]} for r in refs] + [provenance]}
+                "source_refs": refs + [provenance]}
             if len(json.dumps(plan["note"]).encode()) > 14000:
                 raise ValueError("analysis_owner_record_budget_exceeded")
         return plan
