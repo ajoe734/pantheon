@@ -8,18 +8,25 @@
   "parent_task_id": "PERSONA-TOOL-P0-B-20261201",
   "parent_pr": "https://github.com/ajoe734/pantheon/pull/8242",
   "parent_residual_id": "RES-P0B-005",
-  "base_dev_sha": "900169d0ff9f6c33869abd0ccd1029d583c1af88",
+  "base_dev_sha": "4686b0c816501819a651e2fa93841a3b0c40f611",
   "anchor_commits": [
     "0c0486e39",
-    "e4d1ca9c9"
+    "e4d1ca9c9",
+    "b2ee381f9"
   ],
+  "review_remediation": {
+    "pr_number": 8300,
+    "reviewed_head_sha": "a1e27e7643011a5dafbae0bda83e7cc92c75210a",
+    "p1_diff_budget_fix": "Moved executable probe out of docs/deployment/evidence/ (915 lines > 400 cap) to declared task artifact services/openclaw-gateway-adapter/tests/persona_tool_runtime_schema_probe.py; diff_budget.py exits 0 with docs/evidence files well under 400 lines.",
+    "p2_hosted_readonly_fix": "Extended --mode hosted-readonly to verify expected served identities (/bff/version source_commit_sha/image_digest, FE /deployment.json HTTP 200 + deploymentState + bffCommit/frontendSha parity), bound session runtime schema/version/digest (pantheon-persona-tools, llm_input_observed, recomputed canonical SHA-256, core tools never falsely verified), independent Persona owner action-capability readback, and optional broker run_record readback. Fails closed (exit 1) on unavailable or mismatched configured targets and explicitly skips (exit 77) when required evidence is unavailable; version-only HTTP 200 can never pass. Covered by 8 focused unit tests in test_persona_tool_runtime_schema_probe.py."
+  },
   "delivery_states": {
     "merged": false,
     "deployed": false,
     "accepted": false,
     "real_pinned_gateway_e2e_verified": true,
     "hosted_dev_verified": false,
-    "note": "Delivery states merged, deployed, and accepted are tracked separately. Source implementation, focused tests, and real pinned OpenClaw 2026.7.1 Gateway container E2E proof are verified locally on top of origin/dev 900169d0f. Hosted dev deployment and post-deploy pilot readback occur only after independent review, merge, and ordinary dev deployment; parent PERSONA-TOOL-P0-B-20261201 is NOT marked accepted here."
+    "note": "Delivery states merged, deployed, and accepted are tracked separately. Source implementation, focused tests, and real pinned OpenClaw 2026.7.1 Gateway container E2E proof are verified locally on top of origin/dev 4686b0c81. Hosted dev deployment and post-deploy pilot readback occur only after independent review, merge, and ordinary dev deployment; parent PERSONA-TOOL-P0-B-20261201 is NOT marked accepted here."
   },
   "baseline_hosted_observations": {
     "root_run_id": "46939789344",
@@ -105,11 +112,26 @@
       ]
     },
     {
-      "path": "docs/deployment/evidence/PREREQ-P0B-GW-RUNTIME-SCHEMA-2D2DDC43/probe.py",
-      "sha256": "89196d1017a026a27d17e46cd54ccaab47df6cd6b1350c98840199ecd1bcf156",
+      "path": "services/openclaw-gateway-adapter/tests/persona_tool_runtime_schema_probe.py",
+      "sha256": "2ff76ed62212e8c506e64ff96e46918e42ea5426c2c5fd5b0ac810f2469e3b93",
       "symbols": [
         "run_local_gateway_e2e",
-        "run_hosted_readonly"
+        "run_hosted_readonly",
+        "_validate_session_snapshot",
+        "_validate_owner_readback"
+      ]
+    },
+    {
+      "path": "services/openclaw-gateway-adapter/tests/test_persona_tool_runtime_schema_probe.py",
+      "sha256": "aeb8c817f2e3b4227fc6749d9c855a1b6fe5ef1f2881ce607f61aa63d678389d",
+      "symbols": [
+        "test_hosted_readonly_skips_when_unconfigured",
+        "test_hosted_readonly_fails_on_reviewer_repro_stale_bff_and_fe_503",
+        "test_hosted_readonly_never_passes_on_version_only_http_200",
+        "test_hosted_readonly_fails_on_served_identity_mismatches",
+        "test_hosted_readonly_passes_with_full_served_identity_session_owner_and_broker",
+        "test_hosted_readonly_fails_on_tampered_session_schema_and_owner_mismatch",
+        "test_hosted_readonly_fails_on_owner_http_503_and_broker_snapshot_mismatch"
       ]
     }
   ],
@@ -130,7 +152,7 @@
     "cap_and_cleanup": "Authorizations row (including runtime_meta) is deleted immediately on first use by consume_authorization_with_runtime, expired after AUTHORIZATION_TTL_SECONDS = 600s, and capped at MAX_AUTHORIZATIONS = 2000 (oldest evicted first). Plugin in-memory map expires entries at PLUGIN_RUNTIME_TTL_MS = 300000ms and LRU-evicts above 500 entries. check_storage_manifest.py passed with 386 entries, 0 failures."
   },
   "real_gateway_e2e_proof": {
-    "command": ".venv-pantheon/bin/python3 docs/deployment/evidence/PREREQ-P0B-GW-RUNTIME-SCHEMA-2D2DDC43/probe.py --mode local-gateway-e2e",
+    "command": ".venv-pantheon/bin/python3 services/openclaw-gateway-adapter/tests/persona_tool_runtime_schema_probe.py --mode local-gateway-e2e",
     "exit_code": 0,
     "pinned_openclaw_image": "ghcr.io/openclaw/openclaw:2026.7.1@sha256:6a31d44b2944e7adcd2b582bf6fb463111264ebca97a0201795b799135bd102c",
     "openclaw_version": "OpenClaw 2026.7.1",
@@ -183,46 +205,51 @@
   "verification": {
     "commands": [
       {
-        "command": "cd integrations/openclaw/plugins/pantheon-persona-tools && npm run typecheck && npm test",
+        "command": "cd integrations/openclaw/plugins/pantheon-persona-tools && npm run typecheck && npm run build && npm test",
         "exit_code": 0,
         "result": "24/24 passed, tsc --noEmit clean."
       },
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py services/openclaw-gateway-adapter/tests/test_persona_tool_broker_memory_credential.py services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py integrations/openclaw/test_persona_agent_sync.py integrations/openclaw/test_persona_ooda_runtime.py integrations/openclaw/test_trading_persona_agent_adapter.py scripts/test_openclaw_gateway_plugin_rollback_contract.py",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/tests/test_persona_tool_runtime_schema_probe.py services/openclaw-gateway-adapter/test_persona_tool_broker.py",
         "exit_code": 0,
-        "result": "197 passed, 8 skipped in 40.80s (including JS<->Python digest parity, positive 2d2ddc43 readback, runner schema transform, version bump, stale/missing/split-version/tampered/revocation/concurrent-panel/gw-down/legacy negatives)."
+        "result": "53 passed, 4 skipped in 12.51s (including all 8 hosted-readonly fail-closed/skip/pass probe tests and full broker runtime schema/negative matrix)."
       },
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_main.py services/openclaw-gateway-adapter/test_tool_workflow_bridge.py services/openclaw-gateway-adapter/test_compose_activation.py services/openclaw-gateway-adapter/test_consult_agent_provisioning.py services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py services/openclaw-gateway-adapter/tests/test_persona_tool_broker_memory_credential.py",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/openclaw-gateway-adapter/tests/test_persona_tool_runtime_schema_probe.py services/openclaw-gateway-adapter/tests/test_persona_tool_broker_memory_credential.py services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py",
         "exit_code": 0,
-        "result": "293 passed, 35 subtests passed in 82.44s."
+        "result": "72 passed in 12.95s."
       },
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_owner_read_roles.py services/persona/test_owner_port_health.py services/control-plane/bff/tests/test_risk_runtime_capability.py services/control-plane/bff/tests/test_bff_consol_skills_mcp_registry_contract.py services/control-plane/bff/tests/test_tools_integrations_router.py",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider integrations/openclaw/test_persona_agent_sync.py integrations/openclaw/test_persona_ooda_runtime.py integrations/openclaw/test_trading_persona_agent_adapter.py scripts/test_openclaw_gateway_plugin_rollback_contract.py",
         "exit_code": 0,
-        "result": "83 passed (25 + 13 + 45)."
+        "result": "88 passed, 4 skipped in 17.09s."
       },
       {
-        "command": ".venv-pantheon/bin/python3 docs/deployment/evidence/PREREQ-P0B-GW-RUNTIME-SCHEMA-2D2DDC43/probe.py --mode local-gateway-e2e",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/persona/test_persona_owner_read_roles.py services/persona/test_owner_port_health.py services/control-plane/bff/tests/test_risk_runtime_capability.py services/control-plane/bff/tests/test_bff_consol_skills_mcp_registry_contract.py services/control-plane/bff/tests/test_tools_integrations_router.py",
         "exit_code": 0,
-        "result": "All 4 real OpenClaw 2026.7.1 Gateway E2E scenarios passed (standard daily session, Gemini compat schema transformation, concurrent panel refusal, live 1.0.0 -> 1.0.1 plugin version bump)."
+        "result": "83 passed (25 + 58)."
       },
       {
-        "command": ".venv-pantheon/bin/python3 docs/deployment/evidence/PREREQ-P0B-GW-RUNTIME-SCHEMA-2D2DDC43/probe.py --mode hosted-readonly",
+        "command": "timeout 180s .venv-pantheon/bin/python3 services/openclaw-gateway-adapter/tests/persona_tool_runtime_schema_probe.py --mode local-gateway-e2e",
+        "exit_code": 0,
+        "result": "All 4 real OpenClaw 2026.7.1 Gateway E2E scenarios passed from relocated probe path."
+      },
+      {
+        "command": "env -u PANTHEON_DEV_BFF_URL -u PANTHEON_DEV_FE_URL -u ACCEPTANCE_BFF_URL -u ACCEPTANCE_FE_URL .venv-pantheon/bin/python3 services/openclaw-gateway-adapter/tests/persona_tool_runtime_schema_probe.py --mode hosted-readonly",
         "exit_code": 77,
-        "result": "Skipped cleanly with exit 77 when PANTHEON_DEV_BFF_URL is unset."
+        "result": "Explicitly skipped with exit 77 and missing_required_evidence list when hosted targets/evidence are unconfigured."
       },
       {
-        "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 -m unittest scripts.test_check_storage_manifest && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && git diff --check",
+        "command": "python3 scripts/git/diff_budget.py --base 4686b0c816501819a651e2fa93841a3b0c40f611 --head HEAD && .venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 -m unittest scripts.test_check_storage_manifest && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && git diff --check",
         "exit_code": 0,
-        "result": "storage_manifest passed (386 entries, 0 failures; bounded=36, unreviewed=331), 11 unittest OK, ci_test_inventory OK, git diff --check exit 0."
+        "result": "diff_budget passed (0 evidence-cap violations), storage_manifest passed (386 entries, 0 failures), 11 unittest OK, ci_test_inventory OK, git diff --check exit 0."
       }
     ]
   },
   "handoff_to_p0b_hosted_owner": {
     "target_owner_task": "PERSONA-TOOL-P0-B-20261201",
     "post_deploy_steps": [
-      "After this PR is reviewed, merged to dev, and deployed via ordinary dev deployment, record exact served BFF/FE/Gateway image identities via probe.py --mode hosted-readonly.",
+      "After this PR is reviewed, merged to dev, and deployed via ordinary dev deployment, run services/openclaw-gateway-adapter/tests/persona_tool_runtime_schema_probe.py --mode hosted-readonly with expected BFF/FE SHAs, bound pilot session snapshot readback, independent Persona owner action-capability readback, and broker run_record readback.",
       "Exercise the existing pilot profile/owner session on hosted dev once the ordinary agent profile is synced via the existing owner sync path (preserving natural cycles; do not start a second scheduler or create live trading/Research work).",
       "Complete the remaining full two-tenant and multi-revision hosted acceptance under PERSONA-TOOL-P0-B-20261201."
     ]
@@ -232,7 +259,7 @@
       "id": "RES-PREREQ-P0B-001",
       "severity": "post_merge_hosted_verification",
       "summary": "Hosted dev readback of the repaired runtime schema reader awaits PR merge and ordinary dev deployment; as observed at Root 46939789344, the three ordinary hosted agent profiles also remain legacy 3-tool profiles until refreshed through existing owner sync.",
-      "required_action": "After merge and ordinary dev deploy, run probe.py --mode hosted-readonly and hand the verified runtime reader back to the existing PERSONA-TOOL-P0-B-20261201 hosted owner for full two-tenant/revision hosted acceptance."
+      "required_action": "After merge and ordinary dev deploy, run services/openclaw-gateway-adapter/tests/persona_tool_runtime_schema_probe.py --mode hosted-readonly with served identity and session/owner readback inputs, then hand the verified runtime reader back to the existing PERSONA-TOOL-P0-B-20261201 hosted owner for full two-tenant/revision hosted acceptance."
     },
     {
       "id": "RES-PREREQ-P0B-002",
