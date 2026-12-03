@@ -300,8 +300,20 @@ def test_screen_symbol_rejects_other_shapes(raw):
 # --- one shared multi-day replay equals the unindexed per-day evaluation ---------------------
 
 from services.registry.candidate_pool import (  # noqa: E402
-    ScreenReplay, reference_screened_views, replay_screened_views,
+    ScreenReplay, _market, _member_view, canonical_symbol, replay_screened_views,
 )
+
+
+def reference_screened_views(artifact, market, decision_time, *, positions=None):
+    """Independent unindexed per-day evaluation (re-parses every bar); test/evidence parity oracle."""
+    snapshot = build_candidate_pool_snapshot(artifact, market, decision_time)
+    _, symbols = _market(market)
+    positions = {canonical_symbol(s): p for s, p in (positions or {}).items()}
+    keys = set(symbols) | positions.keys()
+    return {s: _member_view(
+        artifact, symbols, snapshot, s, decision_time,
+        positions.get(s, {}).get("current_direction"), positions.get(s, {}).get("holding_bars"),
+    ) for s in sorted(keys)}
 
 TWSE_DAILY = Path(__file__).parents[1] / "research/tests/fixtures/persona_cycle_twse_daily_recorded.json"
 

@@ -77,8 +77,18 @@ def _read_int_or_str(path: Path) -> int | str | None:
         return raw
 
 
-def _cgroup_mem(root: Path) -> dict[str, int | str | None]:
-    return {f"memory_{k}": _read_int_or_str(root / f"memory.{k}") for k in ("max", "current", "peak")}
+def _cgroup_mem(root: Path) -> dict[str, object]:
+    out: dict[str, object] = {f"memory_{k}": _read_int_or_str(root / f"memory.{k}") for k in ("max", "current", "peak")}
+    try:
+        events = {}
+        for line in (root / "memory.events").read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0] in ("max", "oom", "oom_kill"):
+                events[parts[0]] = int(parts[1])
+        out["memory_events"] = events
+    except (OSError, ValueError):
+        out["memory_events"] = None
+    return out
 
 
 def cgroup_snapshot() -> dict[str, object]:

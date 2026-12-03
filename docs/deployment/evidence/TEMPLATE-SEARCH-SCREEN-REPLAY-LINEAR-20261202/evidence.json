@@ -3,11 +3,11 @@
   "owner": "Antigravity2",
   "prior_owner": "Claude",
   "reviewer": "Codex",
-  "scope": "local source, CI regression fixes, DEC03_8269_CONSECUTIVE_MEASUREMENT, and DEC03_8269_REWORK_READY_WHILE_MEMORY_DECISION_PENDING diff-budget rework; no hosted claim; Compose reconciliation and dev memory limit/cold-reserve decision remain awaiting a separate operator decision",
+  "scope": "DEC03_8269_DEV_MEMORY_SCOPE & DEC03_8269_RUNTIME_SURFACE_SCOPE_REVIEW: linear screen replay, test-only parity oracle moved out of product runtime, 448 MiB cold-service guard reserve with 1024 MiB conservative non-Dev fallback, Dev-only 1536m research-orchestrator-svc cap with staging pinned at 1024m, and reconciled Compose memory contract; no hosted mutation or hosted acceptance claim",
   "hosted_acceptance": {
     "status": "not_run_here",
     "owner": "coordinator",
-    "requirement": "SCREEN_REPLAY_EXISTING_HOSTED_ACCEPTANCE_R42_20261202: after a genuine exact Dev pair serves this replay and its governed dataset and the market is attested, probe:discovery-pipeline (read-only) shows a template search reaching evaluate_template_candidate without market_evaluation_over_limit; fixture equality, time/RSS and 60x500 admission reporting retained."
+    "requirement": "SCREEN_REPLAY_EXISTING_HOSTED_ACCEPTANCE_R42_20261202: after a genuine exact Dev pair serves this replay, its governed dataset, and the 1536m Dev cap and the market is attested, probe:discovery-pipeline (read-only) shows a template search reaching evaluate_template_candidate without market_evaluation_over_limit; check hosted cgroup memory.peak; fixture equality, time/RSS and 60x500/60x501 admission reporting retained."
   },
   "data": {
     "export": "~/pantheon-collector-real-fixtures-20261110/twse_daily_2y_20241111_20261113/twse_daily_2y.json.gz",
@@ -29,20 +29,55 @@
     "python": "3.12.3",
     "cores": 12,
     "packages": {"vectorbt": "1.1.1", "numba": "0.68.1", "pandas": "3.0.6", "numpy": "2.4.6", "pydantic": "2.13.5"},
-    "note": "dev VM; single-process standalone runs unless noted"
+    "note": "dev VM; isolated single-process runs"
   },
   "implementation": {
-    "replay": "services/registry/candidate_pool.py ScreenReplay + replay_screened_views; evaluate_screened_views/evaluate_screened_view are one-day ScreenReplay calls; reference_screened_views keeps the unindexed per-day oracle",
+    "replay": "services/registry/candidate_pool.py ScreenReplay + replay_screened_views; evaluate_screened_views/evaluate_screened_view are one-day ScreenReplay calls; build_candidate_pool_snapshot preserved; test-only reference_screened_views moved out of product runtime into services/registry/test_candidate_pool.py (imported by test_portfolio_envelope_parity.py and measure/eq_ref.py)",
     "index": "_BarIndex parses event_time/available_time once per bar per replay. Chronological unique-event symbols answer via bisect prefix; revised/out-of-order symbols use forward _Cursor per slot over visibility-sorted rows. First malformed-row error is stored and raised on every query",
     "ci_regression_fixes_20261203": [
-      "candidate_pool.py (_BarIndex.at): guard bad_values lookup when fields is None (mixed bar columns, e.g., missing volume on one bar) so general-path fallback runs and preserves missing-input exclusion instead of raising IndexError (fixes Smoke job 143490358420 test_screen_only_default_holds_in_pool_and_exits_removed_member_on_recorded_tw_data; regression added in test_candidate_pool.py)",
-      "factor_rule.py (trailing_bars_required): rename inner helper walk -> _required_bars so scripts/test_auto_deploy_dev_pair.py repository-reader audit does not flag walk(...) calls (fixes Smoke job 143490358420 reader-audit failures)"
+      "candidate_pool.py (_BarIndex.at): guard bad_values lookup when fields is None (mixed bar columns, e.g., missing volume on one bar) so general-path fallback runs and preserves missing-input exclusion instead of raising IndexError",
+      "factor_rule.py (trailing_bars_required): rename inner helper walk -> _required_bars so repository-reader audit does not flag walk(...) calls"
     ],
     "stage_reuse": "boundary results per cutoff day and stage results per (step, anchor) are shared across days of one replay and deep-copied on read",
     "fast_env": "daily-bar payloads build PIT input env from index state cut to trailing_bars_required; overlapping features, sparse/malformed values, or lagged/non-price inputs fall back to the unchanged general path with replay-scoped timestamp_memo",
     "callers": "vectorbt _screened_artifact_view_sequence and portfolio_envelope.screened_member_history both call replay_screened_views",
-    "memory": "index, cursors, memo, and stage results live only on ScreenReplay and are released on return; no persistent writer, job, emitter, file, queue, or process cache",
-    "product_files_unchanged_since_measured_head": "96c6ba96772736cb7179e10022941ef5d1f3e6d1"
+    "compose_and_fallback": "docker-compose.yml sets DEV_MEM_LIMIT_RESEARCH_ORCHESTRATOR_SVC:-1536m; docker-compose.staging-full.yml pins mem_limit: 1024m (no DEV_MEM_LIMIT_ reference); DEFAULT_MEMORY_LIMIT_BYTES remains 1024 MiB conservative non-Dev fallback when cgroup memory.max is unreadable/unbounded",
+    "memory": "index, cursors, memo, and stage results live only on ScreenReplay and are released on return; no persistent writer, job, emitter, file, queue, or process cache"
+  },
+  "limit": {
+    "service": "research-orchestrator-svc",
+    "limit_mib": 1536,
+    "old_limit_mib": 1024,
+    "prior_historical_limit_mib": 384,
+    "added_mib": 512,
+    "added_over_384_mib": 1152,
+    "staging_pinned_limit_mib": 1024,
+    "conservative_fallback_limit_bytes": 1073741824,
+    "guard_increment_bytes": 469762048,
+    "guard_increment_mib": 448,
+    "measured_idle_rss_bytes": 133214208,
+    "measured_eval1_peak_rss_bytes": 572538880,
+    "measured_eval2_peak_rss_bytes": 587440128,
+    "ols_delta_58x487_to_60x501_bytes": 4916666,
+    "ols_delta_58x487_to_60x520_bytes": 8006522,
+    "screened_plus_control_delta_bytes": 10764288,
+    "projected_60x520_cold_screened_plus_control_increment_bytes": 460635002,
+    "hosted_post_load_rss_bytes": 346726400,
+    "projected_hosted_peak_bytes": 800952320,
+    "projected_hosted_60x501_peak_bytes": 805868986,
+    "projected_hosted_60x520_peak_bytes": 808958842,
+    "required_cap_bytes": 1420800989,
+    "hosted_available_mib": 17314,
+    "hosted_headroom_source": "DEC03_8269_DEV_MEMORY_SCOPE hosted readback 2026-12-03 02:54-02:56Z: 32,086.8 MiB total / 17,314.5 MiB available; actual current Research cgroup 1,024 MiB (#8298/Root48); worker did not access hosted.",
+    "formula": "Round up to 256 MiB: max(1.5 * projected 60x520 peak = 1157.22 MiB, (projected 60x520 peak + 448 MiB cold-service guard reserve) / 0.9 = 1354.98 MiB) -> 1536 MiB in Dev only; staging pinned at 1024m; archived #8063 receipt preserved.",
+    "rendered_compose_verification": {
+      "dev_profile_root_mem_limit_bytes": 1610612736,
+      "dev_profile_research_mem_limit_bytes": 1610612736,
+      "dev_env_override_2048m_mem_limit_bytes": 2147483648,
+      "staging_control_profile_research_mem_limit_bytes": 1073741824,
+      "staging_control_with_dev_env_override_mem_limit_bytes": 1073741824,
+      "control_and_exec_define_research_service": false
+    }
   },
   "equality": {
     "recorded_top60_60x485": {
@@ -57,14 +92,13 @@
   "parse_count_test": "test_replay_parses_each_bar_once... (240 vs 480 sessions <= 2.2x) and test_replay_parse_calls_stay_linear_for_revised_delayed_and_feature_bearing_payloads (<= 2.5x); no wall-clock threshold in any required check",
   "reproducible_commands": {
     "diff_budget": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
-    "equality_60x485": ".venv-pantheon/bin/python3 docs/deployment/evidence/TEMPLATE-SEARCH-SCREEN-REPLAY-LINEAR-20261202/measure/eq_new.py 60 485 /tmp/eq_new.pkl && for s in $(seq 0 11); do .venv-pantheon/bin/python3 docs/deployment/evidence/TEMPLATE-SEARCH-SCREEN-REPLAY-LINEAR-20261202/measure/eq_ref.py /tmp/eq_new.pkl $s 12; done",
+    "equality_60x485": ".venv-pantheon/bin/python3 docs/deployment/evidence/TEMPLATE-SEARCH-SCREEN-REPLAY-LINEAR-20261202/measure/eq_new.py 60 485 /tmp/eq_new.pkl && for s in $(seq 0 11); do .venv-pantheon/bin/python3 docs/deployment/evidence/TEMPLATE-SEARCH-SCREEN-REPLAY-LINEAR-20261202/measure/eq_ref.py 60 485 /tmp/eq_new.pkl $s 12; done",
     "full_eval_scaling": "for n in 20 40 50 58; do .venv-pantheon/bin/python3 docs/deployment/evidence/TEMPLATE-SEARCH-SCREEN-REPLAY-LINEAR-20261202/measure/full_eval.py $n 487; done",
-    "consecutive_standalone_1gib": ".venv-pantheon/bin/python3 docs/deployment/evidence/TEMPLATE-SEARCH-SCREEN-REPLAY-LINEAR-20261202/measure/consecutive_eval.py 58 487 --mode standalone --memory-limit-bytes default",
-    "consecutive_service_1gib": ".venv-pantheon/bin/python3 docs/deployment/evidence/TEMPLATE-SEARCH-SCREEN-REPLAY-LINEAR-20261202/measure/consecutive_eval.py 58 487 --mode service --memory-limit-bytes default",
-    "consecutive_service_2gib_diagnostic": ".venv-pantheon/bin/python3 docs/deployment/evidence/TEMPLATE-SEARCH-SCREEN-REPLAY-LINEAR-20261202/measure/consecutive_eval.py 58 487 --mode service --memory-limit-bytes 2147483648",
-    "scoped_pytest": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_template_demand_search.py services/registry/test_candidate_pool.py services/registry/test_factor_rule.py services/registry/test_portfolio_envelope.py services/registry/test_sector_features.py services/research/tests/test_candidate_pool_parity.py services/research/tests/test_portfolio_envelope_parity.py",
-    "vectorbt_adapter_pytest": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/research/vectorbt/test_adapter.py",
-    "compose_memory_limits_check": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q scripts/test_compose_memory_limits.py"
+    "consecutive_service_1536mib_dev": "timeout 300 .venv-pantheon/bin/python3 docs/deployment/evidence/TEMPLATE-SEARCH-SCREEN-REPLAY-LINEAR-20261202/measure/consecutive_eval.py 58 487 --mode service --memory-limit-bytes 1610612736",
+    "consecutive_service_1024mib_fallback": "timeout 240 .venv-pantheon/bin/python3 docs/deployment/evidence/TEMPLATE-SEARCH-SCREEN-REPLAY-LINEAR-20261202/measure/consecutive_eval.py 58 487 --mode service --memory-limit-bytes default",
+    "compose_render_check": "docker compose --profile root -f docker-compose.yml config --format json && PANTHEON_PERSONA_SERVICE_TOKEN=validate-only docker compose --profile research --env-file env/prod-control.env.example -f docker-compose.control.yml -f docker-compose.staging-full.yml config --no-consistency --format json",
+    "scoped_pytest": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_template_demand_search.py services/registry/test_candidate_pool.py services/registry/test_factor_rule.py services/registry/test_portfolio_envelope.py services/registry/test_sector_features.py services/research/tests/test_candidate_pool_parity.py services/research/tests/test_portfolio_envelope_parity.py scripts/test_compose_memory_limits.py",
+    "vectorbt_adapter_pytest": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/research/vectorbt/test_adapter.py"
   },
   "measurement": {
     "dropped_prior_refusal_runs": "Prior 13 s / ~322-324 MiB runs on 60x487/61x487 stopped at VectorbtWorkflowError (0050.TW lacks execution bar on 2025-06-11) and are dropped from guard derivation.",
@@ -85,126 +119,88 @@
       ],
       "ols_fit": {
         "time_seconds": "3.28 + 0.001757 * symbol_days (60x500 projected 55.99 s, hosted 60x501 projected 56.10 s, 60x520 ceiling projected 58.10 s screened)",
-        "memory_increment_bytes": "322456645 + 2710.4 * symbol_days (307.52 MiB + 2.65 KiB/symbol-day; +4.53 MiB to 60x500 -> 380.59/390.78 MiB; +4.69 MiB to hosted 60x501 = 30,060 -> 380.75/390.93 MiB; +7.64 MiB to 60x520 = 31,200 -> 383.69/393.88 MiB screened / screened+control)"
+        "memory_increment_bytes": "322456645 + 2710.4 * symbol_days (+4.53 MiB to 60x500; +4.69 MiB to hosted 60x501 = 30,060; +7.64 MiB to 60x520 = 31,200)"
       },
       "supplementary_screened_plus_control_58x487": {
-        "purpose": "Direct back-to-back screened_protocol + _whole_boundary_control_artifact entry_control_protocol in one process at 58x487 (what runs when tw_0050 benchmark is present)",
+        "purpose": "Direct back-to-back screened_protocol + _whole_boundary_control_artifact entry_control_protocol in one process at 58x487",
         "statuses": {"screened": "completed", "control": "completed"},
         "seconds": {"screened": 98.03, "control": 59.55, "total": 157.57, "load1_before_after": [5.87, 9.58]},
-        "rss_bytes": {"baseline": 119713792, "peak_screened": 513957888, "peak_both": 524722176, "increment_screened": 394244096, "increment_both": 405008384},
-        "increment_mib": {"measured_58x487_both": 386.25, "extrapolated_60x500": 390.78, "extrapolated_60x501": 390.93, "extrapolated_60x520": 393.88}
+        "rss_bytes": {"baseline": 119713792, "peak_screened": 513957888, "peak_both": 524722176, "increment_screened": 394244096, "increment_both": 405008384, "control_delta": 10764288}
       }
     },
     "consecutive_two_evaluations_same_process_dec03": {
-      "directive": "DEC03_8269_CONSECUTIVE_MEASUREMENT; 533.98 MiB first-resting and Eval 2 refusal accepted as measured findings only under DEC03_8269_REWORK_READY_WHILE_MEMORY_DECISION_PENDING",
-      "measured_head_sha": "96c6ba96772736cb7179e10022941ef5d1f3e6d1",
-      "harness_and_semantics": "measure/consecutive_eval.py calling measure/harness.py dataset_and_market(58, 487, exclude_symbols=OFFICIAL_NON_TRADED_SYMBOLS) and real TemplateDemandSearch(run_budget=1) twice consecutively in one isolated .venv-pantheon Python 3.12 process over real templates qlib_alpha158:KMID then qlib_alpha158:KLEN with real SharedReplicationGate and unchanged guards (MAX_EVALUATION_SYMBOL_DAYS=31200, EVALUATION_MEMORY_INCREMENT_BYTES=419430400, DEFAULT_MEMORY_LIMIT_BYTES=1073741824, 90% threshold -> 521.60 MiB max resting RSS). Zero hosted writes, model calls, or deployment.",
+      "directive": "DEC03_8269_DEV_MEMORY_SCOPE: two consecutive completed service-mode evaluations on 58x487 (4 exact benchmark-only exclusions) under the real 1536 MiB Dev cap and 448 MiB guard reserve; prior 1 GiB/400 MiB refusal and 2 GiB diagnostic retained for history",
+      "harness_and_semantics": "measure/consecutive_eval.py calling measure/harness.py dataset_and_market(58, 487, exclude_symbols=OFFICIAL_NON_TRADED_SYMBOLS) and real TemplateDemandSearch(run_budget=1) twice consecutively in one isolated .venv-pantheon Python 3.12 process over real templates qlib_alpha158:KMID then qlib_alpha158:KLEN with real SharedReplicationGate and exact guards (MAX_EVALUATION_SYMBOL_DAYS=31200, EVALUATION_MEMORY_INCREMENT_BYTES=469762048, DEFAULT_MEMORY_LIMIT_BYTES=1073741824, 90% threshold). Zero hosted writes, model calls, or deployment.",
       "measured_vs_projected_dimensions": {
         "measured": {"symbols": 58, "days": 487, "symbol_days": 28246, "excluded_symbols": ["0050", "00631L", "2317", "3665"]},
-        "real_60x501_availability": "NOT available as bar records in this task's authorized read-only evidence (/tmp/pantheon-discovery-20261203.Eno5Olag/research-after-source.json holds summary counts/digests only, not bar rows). All 60x501, 60x520, and hosted-idle numbers below are explicitly separated projections.",
+        "real_60x501_availability": "NOT available as bar records in authorized read-only evidence; all 60x501, 60x520, and hosted-idle values are explicitly separated projections.",
         "projection_deltas_from_58x487": {"ols_slope_bytes_per_symbol_day": 2710.4, "to_60x501_bytes": 4916666, "to_60x501_mib": 4.69, "to_60x520_bytes": 8006522, "to_60x520_mib": 7.64, "hosted_reported_idle_rss_bytes": 346726400, "hosted_reported_idle_rss_mib": 330.66}
       },
       "cgroup_vs_host_readings_note": {
         "host_process_readings": "/proc/self/statm sampled every 20 ms, /proc/self/status (VmRSS, VmHWM, RssAnon, RssFile, RssShmem), and resource.getrusage(RUSAGE_SELF).ru_maxrss.",
-        "cgroup_readings": "/sys/fs/cgroup/memory.{max,current,peak} are absent (null) on this non-containerized dev VM worker (per_process_isolated_cgroup_available=false; systemd-run --user has no user dbus). /proc/self/cgroup resolves to shared host user session cgroup /sys/fs/cgroup/user.slice/user-1802994780.slice/session-2014.scope (memory.max=max, shared session memory.current 12.86-21.87 GB, shared session memory.peak 32,183,476,224 B), NOT an isolated per-process container cgroup reading. Hosted container cgroup memory.peak remains pending coordinator hosted acceptance."
+        "cgroup_readings": "/sys/fs/cgroup/memory.{max,current,peak,events} are null on this non-containerized dev VM worker (per_process_isolated_cgroup_available=false). Shared host session cgroup /sys/fs/cgroup/user.slice/user-1802994780.slice/session-2014.scope reports memory.max=max and memory.events={max:0,oom:0,oom_kill:0} (NOT an isolated per-process container cgroup reading). Hosted container cgroup memory.peak/events remain pending coordinator hosted acceptance."
       },
       "runs": {
-        "standalone_1gib_real_guard": {
-          "mode": "standalone", "configured_limit_bytes": 1073741824, "idle_loaded_rss_bytes": 113528832, "idle_loaded_rss_mib": 108.27,
-          "idle_proc_status_bytes": {"VmRSS": 113528832, "VmHWM": 113528832, "RssAnon": 94846976, "RssFile": 18681856, "RssShmem": 0},
+        "service_1536mib_dev_cap": {
+          "mode": "service (loads services/research/main.py into TemporaryDirectory)", "configured_limit_bytes": 1610612736, "guard_increment_bytes": 469762048, "guard_90pct_bytes": 1449551462, "guard_max_resting_rss_bytes": 979789414, "guard_max_resting_rss_mib": 934.4,
+          "idle_loaded_rss_bytes": 133214208, "idle_loaded_rss_mib": 127.04, "idle_proc_status_bytes": {"VmRSS": 133214208, "VmHWM": 133214208, "RssAnon": 111628288, "RssFile": 21585920, "RssShmem": 0},
+          "cgroup_isolated_available": false, "shared_session_memory_events": {"max": 0, "oom": 0, "oom_kill": 0},
           "eval_1": {
-            "template": "qlib_alpha158:KMID", "precheck_rss_bytes": 113561600, "precheck_rss_mib": 108.3, "guard_admitted": true, "reason": "run_budget_exhausted", "runtime_seconds": 51.49, "load_average_before_after": [[3.06, 3.52, 4.11], [3.11, 3.44, 4.06]],
-            "peak_rss_bytes": 546091008, "peak_rss_mib": 520.79, "peak_vmhwm_bytes": 546242560, "increment_over_idle_bytes": 432562176, "increment_over_idle_mib": 412.52,
-            "immediate_rss_bytes": 544763904, "immediate_rss_mib": 519.53, "resting_before_precheck2_rss_bytes": 544759808, "resting_before_precheck2_rss_mib": 519.52,
-            "resting_proc_status_bytes": {"VmRSS": 544759808, "VmHWM": 546242560, "RssAnon": 392208384, "RssFile": 152551424, "RssShmem": 0}, "screened_protocol_status": "completed"
+            "template": "qlib_alpha158:KMID", "precheck_rss_bytes": 133283840, "precheck_rss_mib": 127.11, "guard_admitted": true, "reason": "run_budget_exhausted", "templates_attempted_this_run": 1, "runtime_seconds": 101.14, "load_average_before_after": [[3.95, 3.9, 4.2], [5.91, 4.68, 4.46]],
+            "peak_rss_bytes": 572538880, "peak_rss_mib": 546.02, "peak_vmhwm_bytes": 573227008, "ru_maxrss_bytes": 573227008, "increment_over_idle_bytes": 439324672, "increment_over_idle_mib": 418.97,
+            "immediate_rss_bytes": 562151424, "resting_rss_bytes": 562147328, "resting_rss_mib": 536.11, "resting_proc_status_bytes": {"VmRSS": 562147328, "VmHWM": 573227008, "RssAnon": 407060480, "RssFile": 155086848, "RssShmem": 0}, "screened_protocol_status": "completed", "backend": "vectorbt_portfolio"
           },
           "eval_2": {
-            "template": "qlib_alpha158:KLEN", "precheck_rss_bytes": 544763904, "precheck_rss_mib": 519.53, "guard_max_resting_rss_bytes": 546937241, "guard_max_resting_rss_mib": 521.6, "guard_margin_bytes": 2173337, "guard_margin_mib": 2.07, "guard_admitted": true, "reason": "search_completed", "runtime_seconds": 47.2, "load_average_before_after": [[3.11, 3.44, 4.06], [3.82, 3.56, 4.06]],
-            "peak_rss_bytes": 569192448, "peak_rss_mib": 542.82, "peak_vmhwm_bytes": 569188352, "increment_over_idle_bytes": 455663616, "increment_over_idle_mib": 434.55, "increment_over_eval1_resting_bytes": 24432640, "increment_over_eval1_resting_mib": 23.3,
-            "immediate_rss_bytes": 569192448, "immediate_rss_mib": 542.82, "resting_rss_bytes": 569188352, "resting_rss_mib": 542.82, "post_final_gc_rss_bytes": 568156160, "post_final_gc_rss_mib": 541.84, "screened_protocol_status": "completed",
-            "note": "Admitted with only 2.07 MiB margin below 521.60 MiB max resting RSS; Eval 2 then rests at 542.82 MiB (>521.60 MiB), so a 3rd evaluation or 60x501 (+4.69 MiB) would be refused under 1 GiB."
+            "template": "qlib_alpha158:KLEN", "precheck_rss_bytes": 562151424, "precheck_rss_mib": 536.11, "guard_margin_bytes": 417637990, "guard_margin_mib": 398.29, "guard_admitted": true, "reason": "search_completed", "cumulative_attempts_count": 2, "templates_attempted_this_run": 1, "runtime_seconds": 51.72, "load_average_before_after": [[5.91, 4.68, 4.46], [5.04, 4.65, 4.46]],
+            "peak_rss_bytes": 587440128, "peak_rss_mib": 560.23, "peak_vmhwm_bytes": 586313728, "ru_maxrss_bytes": 586043392, "increment_over_idle_bytes": 454225920, "increment_over_idle_mib": 433.18, "increment_over_eval1_resting_bytes": 25292800, "increment_over_eval1_resting_mib": 24.12,
+            "immediate_rss_bytes": 586317824, "resting_rss_bytes": 586313728, "resting_rss_mib": 559.15, "post_final_gc_rss_bytes": 586313728, "post_final_gc_rss_mib": 559.15, "resting_proc_status_bytes": {"VmRSS": 586313728, "VmHWM": 586313728, "RssAnon": 431255552, "RssFile": 155058176, "RssShmem": 0}, "screened_protocol_status": "completed", "backend": "vectorbt_portfolio"
           }
         },
-        "service_1gib_real_guard": {
-          "mode": "service (loads services/research/main.py into TemporaryDirectory)", "configured_limit_bytes": 1073741824, "idle_loaded_rss_bytes": 133169152, "idle_loaded_rss_mib": 127.0,
-          "idle_proc_status_bytes": {"VmRSS": 133169152, "VmHWM": 133169152, "RssAnon": 111620096, "RssFile": 21549056, "RssShmem": 0},
-          "eval_1": {
-            "template": "qlib_alpha158:KMID", "precheck_rss_bytes": 133246976, "precheck_rss_mib": 127.07, "guard_admitted": true, "reason": "run_budget_exhausted", "runtime_seconds": 94.69, "load_average_before_after": [[4.44, 3.73, 4.09], [4.66, 4.01, 4.16]],
-            "peak_rss_bytes": 570908672, "peak_rss_mib": 544.46, "peak_vmhwm_bytes": 571498496, "increment_over_idle_bytes": 437739520, "increment_over_idle_mib": 417.46,
-            "immediate_rss_bytes": 559919104, "immediate_rss_mib": 533.98, "resting_before_precheck2_rss_bytes": 559915008, "resting_before_precheck2_rss_mib": 533.98,
-            "resting_proc_status_bytes": {"VmRSS": 559915008, "VmHWM": 571498496, "RssAnon": 404557824, "RssFile": 155357184, "RssShmem": 0}, "screened_protocol_status": "completed"
-          },
-          "eval_2": {
-            "template": "qlib_alpha158:KLEN", "precheck_rss_bytes": 559919104, "precheck_rss_mib": 533.98, "guard_max_resting_rss_bytes": 546937241, "guard_max_resting_rss_mib": 521.6, "guard_overage_bytes": 12981863, "guard_overage_mib": 12.38, "guard_admitted": false,
-            "reason": "template_search_unavailable:market_evaluation_over_memory:559919104+419430400:1073741824", "templates_attempted_this_run": 0, "runtime_seconds": 0.05,
-            "immediate_rss_bytes": 559919104, "resting_rss_bytes": 559915008, "post_final_gc_rss_bytes": 555769856, "post_final_gc_rss_mib": 530.02, "refusal_preserved": true
-          }
+        "historical_1gib_400mib_service_refusal": {
+          "note": "Prior 1024 MiB / 400 MiB run at 96c6ba967 proving why 1024 MiB refuses Eval 2 in service mode",
+          "idle_loaded_rss_bytes": 133169152, "eval1_peak_rss_bytes": 570908672, "eval1_increment_mib": 417.46, "eval1_resting_rss_bytes": 559915008, "eval1_resting_mib": 533.98,
+          "eval2_guard_admitted": false, "eval2_reason": "template_search_unavailable:market_evaluation_over_memory:559919104+419430400:1073741824", "eval2_templates_attempted": 0
         },
-        "service_2gib_diagnostic_for_eval2_measurements": {
-          "mode": "service (diagnostic limit 2 GiB to measure actual Eval 2 peak/resting/runtime while preserving service_1gib_real_guard refusal)", "configured_limit_bytes": 2147483648, "idle_loaded_rss_bytes": 133238784, "idle_loaded_rss_mib": 127.07,
-          "eval_1": {
-            "template": "qlib_alpha158:KMID", "precheck_rss_bytes": 133308416, "precheck_rss_mib": 127.13, "guard_admitted": true, "reason": "run_budget_exhausted", "runtime_seconds": 51.68, "load_average_before_after": [[4.17, 3.95, 4.13], [3.87, 3.88, 4.1]],
-            "peak_rss_bytes": 575102976, "peak_rss_mib": 548.46, "peak_vmhwm_bytes": 573976576, "increment_over_idle_bytes": 441864192, "increment_over_idle_mib": 421.39,
-            "immediate_rss_bytes": 562388992, "immediate_rss_mib": 536.34, "resting_before_precheck2_rss_bytes": 562384896, "resting_before_precheck2_rss_mib": 536.33, "screened_protocol_status": "completed"
-          },
-          "eval_2": {
-            "template": "qlib_alpha158:KLEN", "precheck_rss_bytes": 562388992, "precheck_rss_mib": 536.34, "guard_admitted": true, "reason": "search_completed", "runtime_seconds": 49.03, "load_average_before_after": [[4.12, 3.93, 4.12], [4.4, 3.99, 4.12]],
-            "peak_rss_bytes": 587841536, "peak_rss_mib": 560.61, "peak_vmhwm_bytes": 586874880, "increment_over_idle_bytes": 454602752, "increment_over_idle_mib": 433.54, "increment_over_eval1_resting_bytes": 25456640, "increment_over_eval1_resting_mib": 24.28,
-            "immediate_rss_bytes": 585777152, "immediate_rss_mib": 558.64, "resting_rss_bytes": 585773056, "resting_rss_mib": 558.64, "post_final_gc_rss_bytes": 583708672, "post_final_gc_rss_mib": 556.67, "screened_protocol_status": "completed"
-          }
+        "historical_2gib_400mib_service_diagnostic": {
+          "note": "Prior 2 GiB / 400 MiB diagnostic run at 96c6ba967 (highest observed cold-service Eval 1 increment +421.39 MiB)",
+          "idle_loaded_rss_bytes": 133238784, "eval1_peak_rss_bytes": 575102976, "eval1_increment_bytes": 441864192, "eval1_increment_mib": 421.39, "eval1_resting_rss_bytes": 562384896,
+          "eval2_peak_rss_bytes": 587841536, "eval2_increment_over_idle_mib": 433.54, "eval2_increment_over_eval1_resting_mib": 24.28, "eval2_resting_rss_bytes": 585773056
         }
       },
-      "verdict_and_smallest_limit_analysis": {
-        "can_both_start_under_1gib_90pct_400mib": "NO in service mode: Eval 1 rests at 533.98 MiB > 521.60 MiB max resting RSS and the real unchanged guard refuses Eval 2 (template_search_unavailable:market_evaluation_over_memory:559919104+419430400:1073741824). In minimal standalone mode (108.27 MiB idle), Eval 2 barely started at 519.53 MiB (2.07 MiB margin) and then rested at 542.82 MiB (>521.60 MiB); any 60x501 increment (+4.69 MiB) or hosted idle offset (+203.6 MiB) refuses Eval 2.",
-        "arena_reuse_finding": "Eval 2 does NOT double RSS: arenas and numba/vectorbt shared objects (~148 MiB RssFile + ~386 MiB RssAnon) are retained after Eval 1 and reused, so Eval 2 adds only +23.30 MiB (standalone) to +24.28 MiB (service) above Eval 1 resting RSS. The 1 GiB failure occurs because the unchanged precheck guard adds a full 400 MiB reserve onto current resting RSS.",
-        "cold_import_increment_finding": "When TemplateDemandSearch.run() runs in a fresh process that has not yet imported vectorbt/numba/pandas, Eval 1 peak minus idle is 412.52 MiB (standalone) to 417.46-421.39 MiB (service) at 58x487 (projected 426.08 MiB at 60x501 / 429.03 MiB at 60x520), exceeding the 400 MiB EVALUATION_MEMORY_INCREMENT_BYTES derived from post-compile full_eval.py (376.06-393.88 MiB). Guard constant kept intact at 400 MiB pending operator cap/reserve decision; preserved as an open residual finding.",
-        "smallest_limit_local_measured_service_58x487": {"basis": "Actual local service-mode 58x487 measurements only (no hosted-idle projection): Eval 1 resting 536.33 MiB, Eval 2 peak 560.61 MiB", "criteria_1_5x_eval2_peak_mib": 840.91, "criteria_90pct_guard_precheck2_mib": 1040.37, "criteria_compose_test_line106_eval2_peak_plus_400_over_0_9_mib": 1067.34, "smallest_128m_step": "1152m", "smallest_256m_step": "1280m"},
-        "smallest_limit_with_hosted_idle_projection_and_60x501_60x520": {
-          "basis": "Projection following scripts/test_compose_memory_limits.py:107-109 and dev-container-memory-budget.md: hosted idle 330.66 MiB (346,726,400 B) + measured service delta + OLS symbol-day delta (+4.69 MiB for 60x501; +7.64 MiB for 60x520); projections only, not hosted proof or cap authorization",
-          "projected_60x501": {"eval1_peak_mib": 756.75, "eval1_resting_mib": 744.62, "eval2_peak_mib": 768.9, "eval2_resting_mib": 766.92, "criteria_1_5x_eval2_peak_mib": 1153.34, "criteria_90pct_guard_precheck2_with_400_mib": 1271.8, "criteria_compose_test_line109_projected_peak_plus_400_over_0_9_mib": 1298.77, "criteria_compose_test_line109_if_increment_raised_to_448_mib": 1352.11, "smallest_128m_step_for_all_criteria": "1408m", "smallest_256m_step_for_all_criteria": "1536m"},
-          "projected_60x520": {"eval1_peak_mib": 759.69, "eval1_resting_mib": 747.57, "eval2_peak_mib": 771.84, "eval2_resting_mib": 769.87, "criteria_1_5x_eval2_peak_mib": 1157.76, "criteria_90pct_guard_precheck2_with_400_mib": 1275.07, "criteria_compose_test_line109_projected_peak_plus_400_over_0_9_mib": 1302.05, "criteria_compose_test_line109_if_increment_raised_to_448_mib": 1355.38, "smallest_128m_step_for_all_criteria": "1408m", "smallest_256m_step_for_all_criteria": "1536m"}
-        },
-        "approval_surfaced_after_measurement": "Keep cap (1024m), guard (400 MiB / 90%), existing assertions, artifact scope, and Docker/deployment settings unchanged in this pass. Operator decision remains pending on research-orchestrator-svc dev cap (1280m only covers local measured service + tight 7.4 MiB margin on projected 60x501 precheck 2 and fails scripts/test_compose_memory_limits.py:109 at 1298.77 MiB; 1536m is the smallest 256 MiB compose step covering 1.5x peak, 90% precheck 2, line 109 at 60x501/60x520, and an optional 448 MiB cold-import reserve) and Compose/evidence/contract reconciliation path."
+      "sizing_and_hosted_projection_agreement": {
+        "cold_reserve_derivation_448_mib": "Max observed cold-service Eval 1 increment at 58x487 is 441,864,192 B (421.39 MiB; 418.97 MiB on 1536 MiB run, 417.46 MiB on 1 GiB run). Adding OLS delta to 60x520 (+8,006,522 B / +7.64 MiB) and back-to-back screened+control delta (+10,764,288 B / +10.27 MiB) gives 460,635,002 B (439.30 MiB); Eval 2 total over idle extrapolated to 60x520 is 462,232,442 B (440.82 MiB). Rounding up to 448 MiB (469,762,048 B) covers all measured and extrapolated cold-service full-scope increments.",
+        "dev_1536_mib_contract_agreement": "Local Eval 2 peak 560.23 MiB: 1.5x = 840.35 MiB (2.74x), 90% check (560.23+448)/0.9 = 1120.25 MiB. Hosted-idle projection (330.66 MiB + 433.18 MiB = 763.85 MiB at 58x487; 768.54 MiB at 60x501; 771.48 MiB at 60x520): 1.5x 60x520 = 1157.22 MiB (1.99x), 90% check (771.48+448)/0.9 = 1354.98 MiB -> smallest 256 MiB step is 1536 MiB (headroom at hosted 60x501 precheck 1: +603.74 MiB; projected precheck 2 at 744.42 MiB resting: +189.98 MiB). Projections only, not hosted proof."
       }
     }
   },
   "guards": {
-    "MAX_EVALUATION_SYMBOL_DAYS": {"before": 5200, "after": 31200, "derivation": "Largest measured size is 58x487 = 28,246 symbol-days. Observed hosted boundary in /tmp/pantheon-discovery-20261203.Eno5Olag/research-after-source.json (sha256 e268c97789680248385dcd8412f277b974623e811812cad78b5bacb6d02db5d2, dataset gmd-2026-12-02-d016f2ef0f88eafdd40a7a70119ca5c902a1d2c3, 2024-11-11..2026-12-02) is 60 usable x 501 sessions = 30,060 symbol-days (includes_delisted=true, includes_suspended=true), exceeding the prior 30,000 cap. Setting 60x520 = 31,200 (+10.5% above measured 58x487, matching the 520-session 2-year ceiling of 10x520) admits 60x500, observed hosted 60x501, and natural 2-year calendar variance. Fitted time slope 1.757 ms/symbol-day projects 56.10 s at 60x501 and 58.10 s at 60x520 (~116-174 s with entry-only control), well within 287 s. Fitted memory slope +2.65 KiB/symbol-day adds +4.69 MiB to 60x501 (390.93 MiB screened+control) and +7.64 MiB to 60x520 (393.88 MiB screened+control), leaving +6.12 MiB margin below 400 MiB (post-compile full_eval.py basis; cold-import reserve exceedance preserved in residual_findings)."},
-    "EVALUATION_MEMORY_INCREMENT_BYTES": {"before": 257949696, "after": 419430400, "after_mib": 400, "derivation": "Largest observed post-compile increment in 12 complete runs is 394,326,016 B (376.06 MiB at 58x487); largest observed including back-to-back screened+control diagnostic is 405,008,384 B (386.25 MiB). Extrapolating to 60x501 gives 390.93 MiB and to 60x520 gives 393.88 MiB; rounding with +6.12 MiB margin gives 400 MiB (419,430,400 B). Cold-import first-eval delta (417.46-421.39 MiB at 58x487) exceeds 400 MiB and remains an open residual finding awaiting operator cap/reserve decision."},
+    "MAX_EVALUATION_SYMBOL_DAYS": {"before": 5200, "after": 31200, "derivation": "60x520 (+10.5% above measured 58x487 = 28,246), admitting 60x500, observed hosted 60x501 (30,060), and 2-year calendar variance. Fitted time slope 1.757 ms/symbol-day projects 56.10 s at 60x501 and 58.10 s at 60x520 (~116-174 s with entry-only control), well within 287 s."},
+    "EVALUATION_MEMORY_INCREMENT_BYTES": {"before": 257949696, "after": 469762048, "after_mib": 448, "derivation": "Derived from cold-service full-gate Eval 1 measurements (+417.46..+421.39 MiB at 58x487) + OLS delta to 60x520 (+7.64 MiB) + screened/control delta (+10.27 MiB) = 439.30 MiB (Eval 2 total over idle at 60x520: 440.82 MiB), rounded up to 448 MiB (469,762,048 B)."},
+    "DEFAULT_MEMORY_LIMIT_BYTES": {"value": 1073741824, "mib": 1024, "policy": "Kept at conservative 1024 MiB (matching staging pin) when cgroup memory.max is unreadable/unbounded outside Dev; Dev container reads 1536 MiB directly from /sys/fs/cgroup/memory.max."},
     "ordering_unchanged": "survivorship preflight runs first; both resource guards refuse before compile_template or spending a family trial; boundary is never truncated",
     "hosted_60x501_admission": {
       "observed_hosted_boundary_snapshot": {"path": "/tmp/pantheon-discovery-20261203.Eno5Olag/research-after-source.json", "sha256": "e268c97789680248385dcd8412f277b974623e811812cad78b5bacb6d02db5d2", "dataset_id": "gmd-2026-12-02-d016f2ef0f88eafdd40a7a70119ca5c902a1d2c3", "usable_symbols": 60, "evaluation_sessions": 501, "evaluation_symbol_days": 30060, "includes_delisted": true, "includes_suspended": true},
-      "symbol_day_guard": "PASS (30000 <= 31200 and observed hosted 60x501 = 30060 <= 31200; above-cap 60x521 = 31260 fails closed before compile or trial)",
-      "memory_guard_at_1024_mib_90pct_and_330_mib_idle": "PASS on first evaluation: 330.66 MiB (346,726,400 B reported idle RSS) + 400.00 MiB (419,430,400 B) = 730.66 MiB (766,156,800 B) <= 921.60 MiB (966,367,641.6 B = 90% of 1024 MiB), headroom 190.94 MiB (service must stay below 521.60 MiB RSS before starting). Arithmetic on reported hosted idle RSS, not a hosted measurement.",
-      "second_evaluation_rss_retention_residual": "Empirically confirmed in service mode: Eval 1 rests at 533.98 MiB > 521.60 MiB max resting RSS, refusing Eval 2 under 1024 MiB / 90% / 400 MiB. Standalone post_gc_rss stayed +360-363 MiB above baseline (glibc/numba/pandas arenas); if hosted retains ~360 MiB (~691 MiB RSS), a 2nd eval checks 691 + 400 = 1091 MiB > 921.6 MiB at 1024 MiB limit (passes at >=1280 MiB limit where 90% is 1152 MiB)."
+      "symbol_day_guard": "PASS (60x500=30000 and 60x501=30060 <= 31200; above-cap 60x521=31260 fails closed before compile or trial)",
+      "memory_guard_dev_1536_mib": "PASS on Eval 1 (330.66 + 448.00 = 778.66 <= 1382.40 MiB, +603.74 MiB headroom) and projected Eval 2 (744.42 + 448.00 = 1192.42 <= 1382.40 MiB, +189.98 MiB headroom). Arithmetic/projection on reported hosted idle RSS, not a hosted measurement.",
+      "memory_guard_conservative_1024_mib_fallback": "Eval 1 passes at 330.66 MiB idle (778.66 <= 921.60 MiB); Eval 2 fails closed at resting RSS (>=536 MiB + 448 = 984 > 921.60 MiB) before compile or trial."
     }
   },
   "runtime_budget": {
-    "production_runtime": "no new persistent writer, job, emitter, file, queue, cache file or process-level cache; replay memory is bounded by one market and released on return",
+    "production_runtime": "no new persistent writer, job, emitter, file, queue, cache file or process-level cache; replay memory is bounded by one market and released on return; Dev research-orchestrator-svc mem_limit +512 MiB over 1024m (+1152 MiB over 384m) vs 17,314.5 MiB hosted available",
     "measurement_scripts": {
       "cadence": "manual developer one-off evidence runs only; never scheduled, never imported by production services, never executed in CI",
-      "full_eval.py": {"files": "t.json and r.json inside tempfile.TemporaryDirectory(prefix='pantheon-full-eval-')", "count_and_size": "2 JSON files (< 1 MiB combined)", "growth_per_day": "0 B/day", "cap_and_cleanup": "1 temp dir per invocation, removed on exit"},
-      "eq_new.py": {"files": "1 caller-selected output pickle path (sys.argv[3])", "count_and_size": "1 file (~2-5 MiB for 60x485 digests)", "growth_per_day": "0 B/day", "cap_and_cleanup": "caller scratch path (e.g. /tmp), removed by caller"},
-      "consecutive_eval.py": {"files": "demands.json, trials.json, backtest_runs.json, template_search.lock (+ research_service_data in --mode service) inside tempfile.TemporaryDirectory(prefix='pantheon-consecutive-eval-')", "count_and_size": "4-6 local JSON/lock files (< 2 MiB combined)", "growth_per_day": "0 B/day", "cap_and_cleanup": "1 temp dir per invocation, removed on exit"}
+      "full_eval.py": {"files": "t.json and r.json inside tempfile.TemporaryDirectory", "count_and_size": "2 JSON files (< 1 MiB)", "growth_per_day": "0 B/day", "cap_and_cleanup": "removed on exit"},
+      "eq_new.py": {"files": "1 caller-selected output pickle path", "count_and_size": "1 file (~2-5 MiB)", "growth_per_day": "0 B/day", "cap_and_cleanup": "removed by caller"},
+      "consecutive_eval.py": {"files": "demands/trials/backtest_runs/lock (+ research_service_data in service mode) inside tempfile.TemporaryDirectory", "count_and_size": "4-6 local JSON/lock files (< 2 MiB)", "growth_per_day": "0 B/day", "cap_and_cleanup": "removed on exit"}
     }
   },
   "residual_findings": {
-    "cold_service_first_eval_reserve_exceedance": {
-      "where": "services/research/template_demand_search.py (EVALUATION_MEMORY_INCREMENT_BYTES = 400 MiB and guard comment derivation) vs measure/consecutive_eval.py cold-service Eval 1 delta",
-      "finding": "Cold-service Eval 1 peak minus idle is 417.46-421.39 MiB at 58x487 (standalone 412.52 MiB; projected 426.08 MiB at 60x501 / 429.03 MiB at 60x520), exceeding the 400 MiB reserve derived from post-compile full_eval.py (376.06-393.88 MiB) and contradicting the source comment derivation.",
-      "disposition": "Preserved from Codex re-review; guard constant/comment and cold-import reserve resolution await the separate operator cap/memory decision under DEC03_8269_REWORK_READY_WHILE_MEMORY_DECISION_PENDING."
-    },
-    "blocked_compose_memory_limit_contract_reconciliation": {
-      "where": "scripts/test_compose_memory_limits.py::ComposeMemoryLimits::test_research_limit_covers_hosted_shape_evaluation_and_guard (CI required check Test sweep shard 1)",
-      "local_failure": "FAILED: line 105 asserts budget['guard_increment_bytes'] (257949696 in TEMPLATE-SEARCH-HOSTED-REFUSALS-20261129/evidence.json) == EVALUATION_MEMORY_INCREMENT_BYTES (419430400); line 109 asserts 0.9*1024 MiB (921.60 MiB) >= projected + EVALUATION_MEMORY_INCREMENT_BYTES. With DEC03_8269_CONSECUTIVE_MEASUREMENT service-mode runs (Eval 1 resting 536.33 MiB, Eval 2 peak 560.61 MiB), local measured service requires >=1067.34 MiB (1152m/1280m), and hosted-idle 60x501/60x520 projections (768.90/771.84 MiB Eval 2 peak) require >=1298.77/1302.05 MiB for line 109 -> 1408m (128m step) or 1536m (256m step, also covering optional 448 MiB cold-import increment).",
-      "disposition": "Awaiting separate operator decision on research-orchestrator-svc dev limit and Compose/evidence/contract reconciliation path; cap, guard, existing assertions, artifact scope, and Docker/deployment settings remain unchanged in this pass."
-    },
     "dev_baseline_reader_audit_collector_bundle": {
-      "where": "scripts/test_auto_deploy_dev_pair.py (test_repository_readers_are_covered_by_build_input_inventory & test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201)",
-      "local_failure": "FAILED on 4 unaudited os.scandir sites in services/source_ingestion/connectors/collector_bundle.py (lines 2757, 2767, 2782, 2904) from origin/dev (touched by COLLECTOR-INTAKE-* commits 414bc8583/ca26cc86f/5f34a2ead); zero failures in any file touched by this task.",
+      "where": "scripts/test_auto_deploy_dev_pair.py",
+      "local_failure": "Pre-existing origin/dev failure on 4 unaudited os.scandir sites in services/source_ingestion/connectors/collector_bundle.py (lines 2757, 2767, 2782, 2904); zero failures in task-touched files.",
       "disposition": "Pre-existing origin/dev defect outside this task scope; recorded as residual finding for collector/CI owner."
     },
-    "post_evaluation_rss_retention": "Empirically confirmed by DEC03_8269_CONSECUTIVE_MEASUREMENT (accepted as measured findings only): in service mode at 58x487 (127.00 MiB idle), Eval 1 rested at 533.98 MiB and the real unchanged 1 GiB / 90% / 400 MiB guard refused Eval 2 (533.98 > 521.60 MiB max resting). In the 2 GiB diagnostic run, Eval 2 reused retained arenas and added only +24.28 MiB (560.61 MiB peak, 558.64 MiB resting). Raising the cap to 1280m covers local measured service only; 1536m is the smallest 256 MiB step covering hosted-idle 60x501/60x520 projection under both 1.5x peak and scripts/test_compose_memory_limits.py:109.",
+    "post_evaluation_rss_retention": "After Eval 1, glibc/numba/vectorbt arenas stay resident (~536 MiB local service resting) and are reused by Eval 2 (+24.12 MiB incremental, 560.23 MiB peak). Dev 1536m cap covers consecutive evaluations and 90% contract; hosted container cgroup memory.peak remains coordinator-owned post-release acceptance.",
     "non_traded_session_and_price_adjustment": "Execution semantics for a screen decision on an officially non-traded session (0050/00631L/2317/3665) and corporate-action price adjustments remain separate registered work; ETF split interval source coverage stays with market-data owner cb4f6795 under SURVIVORSHIP-DATA-COLLECTOR-DEPLOY-20261115.",
     "per_bar_member_history": {
       "where": "vectorbt _portfolio_target_sequence -> evaluate_portfolio_bar -> screened_member_history (one full replay per bar; template demand search does not call it)",
@@ -214,14 +210,13 @@
     "fast_path_fallbacks": "payloads with overlapping feature keys, sparse/malformed price fields, mixed bar columns, or lagged/non-price inputs fall back to the general path (parse count stays linear via replay-scoped timestamp_memo; per-day dict lookup remains O(history))."
   },
   "validation": {
-    "dec03_rework_diff_budget_and_runtime_mirror_guard": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD -> exit 0 (production +621/-75=+546, test +385/-9=+376, docs/evidence +847/-0=+847; evidence.json 227 lines <= 400, measure/consecutive_eval.py 331 lines <= 400); check_staged_generated_files.py --diff-name-status -> exit 0; git ls-files execute-plans empty; check_commit_trailers.py -> exit 0; test_diff_budget.py -> 4 passed in 0.35s (exit 0)",
-    "dec03_rework_scoped_batch": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_template_demand_search.py services/registry/test_candidate_pool.py services/registry/test_factor_rule.py services/registry/test_portfolio_envelope.py services/registry/test_sector_features.py services/research/tests/test_candidate_pool_parity.py services/research/tests/test_portfolio_envelope_parity.py -> 190 passed, 12 subtests passed in 127.15s (exit 0)",
-    "dec03_rework_vectorbt_adapter": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/research/vectorbt/test_adapter.py -> 61 passed, 5 subtests passed in 50.02s (exit 0)",
-    "dec03_rework_adjacent_callers": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_current_artifact_signal.py services/execution/lean_runtime/test_paper_signal_producer.py services/research/tests/test_screen_survivorship_gate_integration.py services/source_ingestion/tests/test_hypothesis_compiler.py -> 259 passed, 15 subtests passed in 54.10s (exit 0)",
-    "dec03_rework_measure_scripts": "py_compile measure/*.py -> exit 0; json.tool evidence.json -> exit 0; consecutive_eval.py --help -> exit 0; smoke consecutive_eval.py 2 100 --mode standalone --settle-seconds 0 -> exit 0 (2 evals, 35 eval keys, run_budget_exhausted -> search_completed); product files byte-identical to measured 96c6ba967",
-    "compose_memory_contract_blocked": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q scripts/test_compose_memory_limits.py -> 7 passed, 1 failed (AssertionError: 257949696 != 419430400 at line 105 in 2.53s, exit 1; awaiting separate operator decision on Compose reconciliation and dev limit)",
-    "reader_audit_dev_baseline": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q scripts/test_auto_deploy_dev_pair.py -k 'test_repository_readers_are_covered_by_build_input_inventory or test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201' -> 2 failed in 41.59s (exit 1) solely on 4 pre-existing origin/dev os.scandir sites in services/source_ingestion/connectors/collector_bundle.py (lines 2757, 2767, 2782, 2904); zero failures in task-touched files",
-    "dec03_consecutive_measurement_runs": "3 bounded isolated runs at exact head 96c6ba96772736cb7179e10022941ef5d1f3e6d1: standalone 1 GiB (exit 0, both admitted with 2.07 MiB margin), service 1 GiB (exit 0, Eval 2 refused by real guard at 533.98 > 521.60 MiB), service 2 GiB diagnostic (exit 0, both completed; Eval 2 peak 560.61 MiB, +24.28 MiB over Eval 1 resting)"
+    "consecutive_service_1536mib_dev": "timeout 300 .venv-pantheon/bin/python3 .../measure/consecutive_eval.py 58 487 --mode service --memory-limit-bytes 1610612736 -> exit 0 (idle 127.04 MiB; Eval 1 KMID completed 101.14s, peak 546.02 MiB / +418.97 MiB, resting 536.11 MiB; Eval 2 KLEN completed 51.72s, peak 560.23 MiB / +433.18 MiB over idle / +24.12 MiB over Eval 1 resting, resting 559.15 MiB; shared session memory.events max=0/oom=0/oom_kill=0)",
+    "compose_render_and_contract": "docker compose --profile root -f docker-compose.yml config -> research-orchestrator-svc mem_limit=1610612736 (1536m; override 2048m -> 2147483648); staging+control --profile research -> 1073741824 (1024m even with DEV_MEM_LIMIT_RESEARCH_ORCHESTRATOR_SVC=2048m); scripts/test_compose_memory_limits.py + research/policy-learning compose activation -> 12 passed in 2.63s (exit 0); persona provisioning compose + assistant flags + diff_budget -> 20 passed in 5.15s (exit 0)",
+    "scoped_core_and_compose_batch": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_template_demand_search.py services/registry/test_candidate_pool.py services/registry/test_factor_rule.py services/registry/test_portfolio_envelope.py services/registry/test_sector_features.py services/research/tests/test_candidate_pool_parity.py services/research/tests/test_portfolio_envelope_parity.py scripts/test_compose_memory_limits.py -> 198 passed, 12 subtests passed in 140.67s (exit 0)",
+    "vectorbt_adapter_batch": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/research/vectorbt/test_adapter.py -> 61 passed, 5 subtests passed in 52.40s (exit 0)",
+    "adjacent_callers_batch": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_current_artifact_signal.py services/execution/lean_runtime/test_paper_signal_producer.py services/research/tests/test_screen_survivorship_gate_integration.py services/source_ingestion/tests/test_hypothesis_compiler.py -> 259 passed, 15 subtests passed in 61.66s (exit 0); test_candidate_registration.py -> 4 passed in 11.57s (exit 0)",
+    "oracle_and_measure_scripts": "py_compile measure/*.py -> exit 0; json.tool evidence.json -> exit 0; eq_new.py 5 60 + eq_ref.py 5 60 -> 60/60 days, 0 mismatches (exit 0); reference_screened_views absent from services/registry/candidate_pool.py",
+    "guards_and_diff_budget": "scripts/git/diff_budget.py --base origin/dev --head HEAD -> exit 0 (evidence.json <= 400 lines, consecutive_eval.py <= 400 lines); check_staged_generated_files.py -> exit 0; git ls-files execute-plans empty"
   },
   "scripts": "measure/ (harness.py, eq_new.py, eq_ref.py, full_eval.py, consecutive_eval.py); read the uncommitted recorded TWSE export"
 }

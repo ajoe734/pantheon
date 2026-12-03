@@ -845,19 +845,6 @@ def evaluate_screened_view(artifact: Mapping, market: Mapping, symbol: str, deci
         symbol, decision_time, current_direction=current_direction, holding_bars=holding_bars)
 
 
-def reference_screened_views(artifact: Mapping, market: Mapping, decision_time: Any,
-                             *, positions: Mapping[str, Mapping] | None = None) -> dict[str, dict]:
-    """The unindexed per-day evaluation (re-parses every bar); the equality oracle for replays."""
-    snapshot = build_candidate_pool_snapshot(artifact, market, decision_time)
-    _, symbols = _market(market)
-    positions = {canonical_symbol(s): p for s, p in (positions or {}).items()}
-    keys = set(symbols) | positions.keys()
-    return {s: _member_view(
-        artifact, symbols, snapshot, s, decision_time,
-        positions.get(s, {}).get("current_direction"), positions.get(s, {}).get("holding_bars"),
-    ) for s in sorted(keys)}
-
-
 def replay_screened_views(artifact: Mapping, market: Mapping, decisions: Iterable[Any],
                           positions: dict[str, dict], *,
                           before_day: Callable[[Any], None] | None = None,

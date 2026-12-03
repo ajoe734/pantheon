@@ -872,7 +872,7 @@ def test_evaluation_memory_guard_tests_both_sides_cgroup_fallback_and_unreadable
     search.cgroup_memory_max_path = cgroup
 
     # 1. In research-orchestrator-svc (384 MiB cgroup memory.max), the service baseline after loading the governed
-    #    dataset (192 MiB) plus the measured 400 MiB evaluation increment (592 MiB) exceeds 90% of 384 MiB (345.6 MiB).
+    #    dataset (192 MiB) plus the measured 448 MiB evaluation increment (640 MiB) exceeds 90% of 384 MiB (345.6 MiB).
     rss_192 = (192 * 1024 * 1024 // page_size) * page_size
     statm.write_text(f'{rss_192 // page_size} {rss_192 // page_size} 0 0 0 0 0\n', encoding='utf-8')
     old_hosted_limit = 384 * 1024**2
@@ -1126,8 +1126,8 @@ def test_dataset_refusal_precedes_every_template_guard_and_trial(
 
 @pytest.mark.parametrize('demand_id,persona_id', HOSTED_DEMANDS)
 @pytest.mark.parametrize('rss,limit,attested,reason', [
-    (339406848, 402653184, True, 'market_evaluation_over_memory:339406848+419430400:402653184'),
-    (346726400, 402653184, True, 'market_evaluation_over_memory:346726400+419430400:402653184'),
+    (339406848, 402653184, True, 'market_evaluation_over_memory:339406848+469762048:402653184'),
+    (346726400, 402653184, True, 'market_evaluation_over_memory:346726400+469762048:402653184'),
     (346726400, 1073741824, True, 'market_evaluation_over_limit:61x520:31200'),
     (339406848, 402653184, False, 'survivorship_unattested:includes_delisted,includes_suspended'),
 ])
@@ -1199,7 +1199,7 @@ def test_guard_after_an_attempt_keeps_the_existing_partial_run_reason(tmp_path, 
     monkeypatch.setattr(search_module, 'evaluation_cost', lambda *a: next(costs))
     result = search.run(demand)['discovery']['template_search']
     assert result['templates_attempted'] == len(result['attempts']) == 1
-    expected = ('market_evaluation_over_memory:1099511627776+419430400:1073741824' if guard == 'memory'
+    expected = ('market_evaluation_over_memory:1099511627776+469762048:1073741824' if guard == 'memory'
                 else 'market_evaluation_over_limit:61x520:31200')
     assert result['reason'] == expected
     assert sum(search.gate.counts.values()) == 1
@@ -1224,12 +1224,16 @@ def test_guard_after_an_attempt_keeps_the_existing_partial_run_reason(tmp_path, 
 def test_hosted_sixty_by_five_hundred_one_boundary_is_admitted_and_above_cap_fails_closed(tmp_path, monkeypatch):
     import services.research.template_demand_search as search_module
     from services.research.alpha_replication import admission
-    from services.research.template_demand_search import EVALUATION_MEMORY_INCREMENT_BYTES, MAX_EVALUATION_SYMBOL_DAYS
+    from services.research.template_demand_search import (
+        DEFAULT_MEMORY_LIMIT_BYTES, EVALUATION_MEMORY_INCREMENT_BYTES, MAX_EVALUATION_SYMBOL_DAYS,
+    )
     assert 60 * 501 <= MAX_EVALUATION_SYMBOL_DAYS  # observed hosted 60x501 = 30,060 is admitted
     assert MAX_EVALUATION_SYMBOL_DAYS == 60 * 520  # two-year 60x520 ceiling (+10.5% above measured 58x487)
-    assert EVALUATION_MEMORY_INCREMENT_BYTES >= 405_008_384  # covers largest observed 58x487 screened+control peak
+    assert EVALUATION_MEMORY_INCREMENT_BYTES == 448 * 1024 * 1024  # covers cold-service + 60x520 + control margin
+    assert EVALUATION_MEMORY_INCREMENT_BYTES >= 441_864_192  # exceeds observed cold-service 58x487 Eval 1 increment
+    assert DEFAULT_MEMORY_LIMIT_BYTES == 1024 * 1024 * 1024  # conservative non-Dev fallback when cgroup is unreadable
 
-    # Exact hosted 60x501 cost with reported idle RSS (346,726,400 B) and 1024 MiB cap passes both guards.
+    # Exact hosted 60x501 cost with Dev 1536 MiB cgroup cap passes both guards at idle (330.66 MiB) and post-eval-1 resting.
     search, store, demand, _ = setup_search(tmp_path / 'admit', templates=entries('qlib_alpha158:KMID'))
     compiled, evaluated = [], []
     real_compile = search_module.compile_template
@@ -1241,7 +1245,7 @@ def test_hosted_sixty_by_five_hundred_one_boundary_is_admitted_and_above_cap_fai
         return SimpleNamespace(passed=False, admission_status=SimpleNamespace(value='rejected'),
                                to_dict=lambda: {'reason': 'stub_after_guards'})
     monkeypatch.setattr(search_module, 'process_rss_bytes', lambda *a: 346_726_400)
-    monkeypatch.setattr(search_module, 'container_memory_limit_bytes', lambda *a: 1024 * 1024 * 1024)
+    monkeypatch.setattr(search_module, 'container_memory_limit_bytes', lambda *a: 1536 * 1024 * 1024)
     monkeypatch.setattr(search_module, 'evaluation_cost', lambda *a: (60, 501))
     monkeypatch.setattr(search_module, 'compile_template', spy_compile)
     monkeypatch.setattr(admission, 'evaluate_template_candidate', fake_evaluate)
@@ -1250,10 +1254,27 @@ def test_hosted_sixty_by_five_hundred_one_boundary_is_admitted_and_above_cap_fai
     assert admitted['templates_attempted'] == 1
     assert compiled == ['qlib_alpha158:KMID'] and len(evaluated) == 1
 
-    # Above-cap boundary (60x521 = 31,260 > 31,200) fails closed before compile or trial without truncation.
+    # Conservative 1024 MiB fallback outside Dev refuses a 2nd eval at 536 MiB resting before compile or trial.
+    search_mem, _, demand_mem, _ = setup_search(tmp_path / 'refuse_mem', templates=entries('qlib_alpha158:KMID'))
+    compiled.clear()
+    evaluated.clear()
+    resting_536 = 536 * 1024 * 1024
+    monkeypatch.setattr(search_module, 'process_rss_bytes', lambda *a: resting_536)
+    monkeypatch.setattr(search_module, 'container_memory_limit_bytes', lambda *a: DEFAULT_MEMORY_LIMIT_BYTES)
+    refused_mem = search_mem.run(demand_mem)['discovery']['template_search']
+    assert refused_mem['reason'] == (
+        f'template_search_unavailable:market_evaluation_over_memory:{resting_536}+{EVALUATION_MEMORY_INCREMENT_BYTES}:{DEFAULT_MEMORY_LIMIT_BYTES}'
+    )
+    assert refused_mem['templates_attempted'] == 0 and refused_mem['attempts'] == {}
+    assert compiled == [] and evaluated == []
+    assert not (tmp_path / 'refuse_mem' / 'trials.json').exists()
+
+    # Above-cap symbol-day boundary (60x521 = 31,260 > 31,200) fails closed before compile or trial without truncation.
     search_over, _, demand_over, _ = setup_search(tmp_path / 'refuse', templates=entries('qlib_alpha158:KMID'))
     compiled.clear()
     evaluated.clear()
+    monkeypatch.setattr(search_module, 'process_rss_bytes', lambda *a: 346_726_400)
+    monkeypatch.setattr(search_module, 'container_memory_limit_bytes', lambda *a: 1536 * 1024 * 1024)
     monkeypatch.setattr(search_module, 'evaluation_cost', lambda *a: (60, 521))
     refused = search_over.run(demand_over)['discovery']['template_search']
     assert refused['reason'] == f'template_search_unavailable:market_evaluation_over_limit:60x521:{MAX_EVALUATION_SYMBOL_DAYS}'

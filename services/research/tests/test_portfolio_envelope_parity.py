@@ -175,9 +175,10 @@ def test_multi_member_target_position_policy_is_byte_identical_after_notional_ex
 
 def _reference_member_history(artifact, market, decision_time):
     """The pre-replay screened_member_history: one unindexed evaluation per day."""
-    from services.registry.candidate_pool import _market, reference_screened_views
+    from services.registry.candidate_pool import _market
     from services.registry.factor_rule import _parse_timestamp_utc
     from services.registry.portfolio_envelope import _target_view
+    from services.registry.test_candidate_pool import reference_screened_views
 
     _, symbols = _market(market)
     cutoff = _parse_timestamp_utc(decision_time, is_decision_time=True)
