@@ -872,7 +872,7 @@ def test_evaluation_memory_guard_tests_both_sides_cgroup_fallback_and_unreadable
     search.cgroup_memory_max_path = cgroup
 
     # 1. In research-orchestrator-svc (384 MiB cgroup memory.max), the service baseline after loading the governed
-    #    dataset (192 MiB) plus the measured 326 MiB evaluation increment (518 MiB) exceeds 90% of 384 MiB (345.6 MiB).
+    #    dataset (192 MiB) plus the measured 400 MiB evaluation increment (592 MiB) exceeds 90% of 384 MiB (345.6 MiB).
     rss_192 = (192 * 1024 * 1024 // page_size) * page_size
     statm.write_text(f'{rss_192 // page_size} {rss_192 // page_size} 0 0 0 0 0\n', encoding='utf-8')
     old_hosted_limit = 384 * 1024**2
@@ -1126,8 +1126,8 @@ def test_dataset_refusal_precedes_every_template_guard_and_trial(
 
 @pytest.mark.parametrize('demand_id,persona_id', HOSTED_DEMANDS)
 @pytest.mark.parametrize('rss,limit,attested,reason', [
-    (339406848, 402653184, True, 'market_evaluation_over_memory:339406848+341835776:402653184'),
-    (346726400, 402653184, True, 'market_evaluation_over_memory:346726400+341835776:402653184'),
+    (339406848, 402653184, True, 'market_evaluation_over_memory:339406848+419430400:402653184'),
+    (346726400, 402653184, True, 'market_evaluation_over_memory:346726400+419430400:402653184'),
     (346726400, 1073741824, True, 'market_evaluation_over_limit:61x500:30000'),
     (339406848, 402653184, False, 'survivorship_unattested:includes_delisted,includes_suspended'),
 ])
@@ -1199,7 +1199,7 @@ def test_guard_after_an_attempt_keeps_the_existing_partial_run_reason(tmp_path, 
     monkeypatch.setattr(search_module, 'evaluation_cost', lambda *a: next(costs))
     result = search.run(demand)['discovery']['template_search']
     assert result['templates_attempted'] == len(result['attempts']) == 1
-    expected = ('market_evaluation_over_memory:1099511627776+341835776:1073741824' if guard == 'memory'
+    expected = ('market_evaluation_over_memory:1099511627776+419430400:1073741824' if guard == 'memory'
                 else 'market_evaluation_over_limit:61x500:30000')
     assert result['reason'] == expected
     assert sum(search.gate.counts.values()) == 1
@@ -1224,5 +1224,5 @@ def test_guard_after_an_attempt_keeps_the_existing_partial_run_reason(tmp_path, 
 def test_hosted_sixty_by_five_hundred_boundary_is_admitted_and_one_more_session_is_not_silently_truncated():
     from services.research.template_demand_search import EVALUATION_MEMORY_INCREMENT_BYTES, MAX_EVALUATION_SYMBOL_DAYS
     assert 60 * 500 <= MAX_EVALUATION_SYMBOL_DAYS  # the hosted market no longer trips market_evaluation_over_limit
-    assert MAX_EVALUATION_SYMBOL_DAYS <= 61 * 487 * 1.02  # not above the largest boundary whose memory was measured
-    assert EVALUATION_MEMORY_INCREMENT_BYTES >= 338_949_000  # measured 61x487 increment (evidence.json)
+    assert MAX_EVALUATION_SYMBOL_DAYS <= int(58 * 487 * 1.07)  # within stated +6.2% slope extrapolation above 58x487
+    assert EVALUATION_MEMORY_INCREMENT_BYTES >= 405_008_384  # covers largest observed 58x487 screened & control peak (evidence.json)

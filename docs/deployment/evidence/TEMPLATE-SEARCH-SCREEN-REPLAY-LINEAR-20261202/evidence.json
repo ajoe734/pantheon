@@ -1,8 +1,9 @@
 {
   "task_id": "TEMPLATE-SEARCH-SCREEN-REPLAY-LINEAR-20261202",
-  "owner": "Claude",
+  "owner": "Antigravity2",
+  "prior_owner": "Claude",
   "reviewer": "Codex",
-  "scope": "local source and measurement only; no hosted claim",
+  "scope": "local source, CI regression fixes, and operator-scoped complete measurement only; no hosted claim",
   "hosted_acceptance": {
     "status": "not_run_here",
     "owner": "coordinator",
@@ -12,218 +13,158 @@
     "export": "~/pantheon-collector-real-fixtures-20261110/twse_daily_2y_20241111_20261113/twse_daily_2y.json.gz",
     "sha256": "7af9415dfb654492d5b09ba18b143f6868dbb1b96d6f58de07275b9f08d74c43",
     "not_committed": true,
-    "filter": "4-6 digit numeric codes only (00631L excluded, separate task)",
-    "symbols_numeric": 61,
-    "bars": "open/high/low/close/volume_shares/turnover_twd; available_time = date 08:00Z; suspended = volume<=0",
+    "sessions": "487 (2024-11-11..2026-11-12); prices unchanged",
+    "replay_equality_filter": "4-6 digit numeric codes only (60 of 61 numeric symbols; 00631L excluded by numeric regex)",
+    "full_eval_exclusion_scope": "SCREEN_REPLAY_OPERATOR_MEASUREMENT_SCOPE_20261202: exclude exactly the 4 symbols with official non-traded sessions in the window (58x487 = 28,246 symbol-days); nothing else excluded and no other 'lacks an execution bar' occurred",
+    "excluded_official_non_traded_symbols": [
+      {
+        "symbol": "0050",
+        "non_traded_sessions": ["2025-06-11", "2025-06-12", "2025-06-13", "2025-06-16", "2025-06-17"],
+        "reason": "ETF split halt; resumed 2025-06-18 (absent from TWTAWU 20250601-20250630)",
+        "official_references": [
+          "https://www.twse.com.tw/staticFiles/news/news/tsecnews/8a8216d696b406fc0196ce27c2e90063.pdf",
+          "https://wwwc.twse.com.tw/zh/ETFortune/announcement?company=A00005&date=20250509&fund=0050&seq=1&type=other",
+          "https://wwwc.twse.com.tw/zh/ETFortune/announcement?company=A00005&date=20250617&fund=0050&seq=1&type=other",
+          "TWSE TWTCAU 20241111-20261113 (resumed ROC 114/06/18, sha256 194da6edb65ba96a809960709fc35ad836eecb1c2d60bfb498edb58dd932ddcf)"
+        ]
+      },
+      {
+        "symbol": "00631L",
+        "non_traded_sessions": ["2026-03-25", "2026-03-26", "2026-03-27", "2026-03-30"],
+        "reason": "ETF split halt; resumed 2026-03-31 (also outside 4-6 digit numeric filter)",
+        "official_references": [
+          "TWSE TWTCAU 20241111-20261113 (resumed ROC 115/03/31, sha256 194da6edb65ba96a809960709fc35ad836eecb1c2d60bfb498edb58dd932ddcf)"
+        ]
+      },
+      {
+        "symbol": "2317",
+        "non_traded_sessions": ["2025-07-30"],
+        "reason": "TWTAWU full-day trading halt",
+        "official_references": [
+          "TWSE TWTAWU 20250701-20250731 row 881 (verified by coordinator 5724fc3b)"
+        ]
+      },
+      {
+        "symbol": "3665",
+        "non_traded_sessions": ["2026-06-10"],
+        "reason": "TWTAWU full-day trading halt",
+        "official_references": [
+          "TWSE TWTAWU 20260601-20260630 row 246 (verified by coordinator 5724fc3b)"
+        ]
+      }
+    ],
     "committed_cases": "candidate_pool_tw_recorded.json and persona_cycle_twse_daily_recorded.json only"
   },
   "host": {
     "cpu": "AMD EPYC 7B12",
     "python": "3.12.3",
     "cores": 12,
-    "note": "dev VM; timings are single-process unless stated"
+    "packages": {"vectorbt": "1.1.1", "numba": "0.68.1", "pandas": "3.0.6", "numpy": "2.4.6", "pydantic": "2.13.5"},
+    "note": "dev VM; single-process standalone runs unless noted"
   },
   "implementation": {
-    "replay": "services/registry/candidate_pool.py ScreenReplay + replay_screened_views; evaluate_screened_views/evaluate_screened_view are one-day ScreenReplay calls; reference_screened_views keeps the unindexed per-day path as the equality oracle",
-    "index": "_BarIndex parses event_time/available_time once per bar per replay. A symbol with unique event times and non-decreasing visibility times answers each cutoff by bisect over pre-sorted keys. Any other symbol (late revision, delayed availability) is answered by a forward _Cursor per slot (boundary, each stage, member view) over rows pre-sorted by visibility time: bisect gives the visible count and only newly visible rows are applied (keep-latest-version per event time, incremental price arrays and bad-row counters), a backwards cutoff rebuilds. First malformed-row error is stored and raised on every query exactly as before",
-    "stage_reuse": "boundary results per cutoff day and stage results per (step, anchor) are shared across days of one replay; deep-copied on read as before",
-    "fast_env": "daily-bar payloads, including revised/late bars, build the point-in-time input environment from the index state (factor_rule.FloatSeries cut to trailing_bars_required). Payload features that no declared input, built-in price field or vwap source can read are inert and keep the fast path; payloads whose features overlap those keys, malformed or sparse values, lagged or non-price inputs take the unchanged general path",
-    "factor_rule_changes": [
-      "FloatSeries marker skips re-casting known floats",
-      "trailing_bars_required(): upper bound on trailing bars deciding an expression's last value (all operators are bounded windows; unknown -> None -> full history)",
-      "evaluate_factor_rule_view replays only the final bar of the state machine when current_direction and holding_bars are supplied (they overwrite the state at that bar), plus a private _resolved_env hook"
+    "replay": "services/registry/candidate_pool.py ScreenReplay + replay_screened_views; evaluate_screened_views/evaluate_screened_view are one-day ScreenReplay calls; reference_screened_views keeps the unindexed per-day oracle",
+    "index": "_BarIndex parses event_time/available_time once per bar per replay. Chronological unique-event symbols answer via bisect prefix; revised/out-of-order symbols use forward _Cursor per slot over visibility-sorted rows. First malformed-row error is stored and raised on every query",
+    "ci_regression_fixes_20261203": [
+      "candidate_pool.py (_BarIndex.at): guard bad_values lookup when fields is None (mixed bar columns, e.g., missing volume on one bar) so general-path fallback runs and preserves missing-input exclusion instead of raising IndexError (fixes Smoke job 143490358420 test_screen_only_default_holds_in_pool_and_exits_removed_member_on_recorded_tw_data; regression added in test_candidate_pool.py)",
+      "factor_rule.py (trailing_bars_required): rename inner helper walk -> _required_bars so scripts/test_auto_deploy_dev_pair.py repository-reader audit does not flag walk(...) calls (fixes Smoke job 143490358420 reader-audit failures)"
     ],
+    "stage_reuse": "boundary results per cutoff day and stage results per (step, anchor) are shared across days of one replay and deep-copied on read",
+    "fast_env": "daily-bar payloads build PIT input env from index state cut to trailing_bars_required; overlapping features, sparse/malformed values, or lagged/non-price inputs fall back to the unchanged general path with replay-scoped timestamp_memo",
     "callers": "vectorbt _screened_artifact_view_sequence and portfolio_envelope.screened_member_history both call replay_screened_views",
-    "memory": "index and stage results live on the ScreenReplay object and are freed when replay_screened_views returns; no process cache, file, queue, writer or job",
-    "timestamp_memo": "factor_rule.timestamp_memo/_timestamp_utc: while a ScreenReplay evaluates a day, string timestamps in _filter_point_in_time_series and _latest_visible_versions are parsed once per replay (memo owned by the ScreenReplay, released with it)"
+    "memory": "index, cursors, memo, and stage results live only on ScreenReplay and are released on return; no persistent writer, job, emitter, file, queue, or process cache"
   },
   "equality": {
     "recorded_top60_60x485": {
-      "method": "replay with evolving virtual holdings (60 symbols, 485 days, 423 days with open positions) recorded per-day positions and sha256 of every day's full views dict; 12 parallel shards re-ran reference_screened_views (old per-day path) for every day with identical positions",
+      "method": "replay with evolving virtual holdings (60 numeric symbols, 485 days, 423 days with open positions) verified against 12 parallel shards of reference_screened_views with identical per-day positions",
       "days": 485,
       "mismatches": 0,
-      "reference_cpu_seconds": 1309.8,
-      "reference_note": "user CPU summed over 12 contended shards (wall 129.8 s); the coordinator's single-process figure is about 815 s",
-      "after_review_fix": "re-run: 485 days, 12 shards of reference_screened_views, 0 mismatches"
+      "reverified_after_ci_fixes": "eq_new.py (6.23 s) + 12 shards eq_ref.py: 485/485 days, 0 mismatches"
     },
-    "recorded_fixture_cases": "services/registry/test_candidate_pool.py: plain, late revision of a visible bar, bar available after its decision day, suspended day, symbol starting mid-window, weekly+monthly refresh (and with revision): per-day views and candidate_pool digests equal at every day; recorded year (140 sessions of persona_cycle_twse_daily_recorded.json) with a windowed screen",
-    "screened_member_history": "services/research/tests/test_portfolio_envelope_parity.py: equal to the pre-replay algorithm at five decision times including intraday finals"
+    "recorded_fixture_cases": "test_candidate_pool.py: plain, late revision, delayed availability, suspended day, mid-window start, weekly+monthly refresh (+revision), feature-bearing payloads, mixed bar columns (missing volume), and 140-session recorded year",
+    "screened_member_history": "test_portfolio_envelope_parity.py: equal to pre-replay oracle across 5 decision times including intraday finals"
   },
-  "parse_count_test": "test_replay_parses_each_bar_once...: _parse_timestamp_utc calls 2030 at 240 sessions (715 bars) vs 4190 at 480 sessions (1435 bars), ratio 2.06 (limit 2.2); the per-day path costs 43,614 calls at 60 sessions and 982,554 at 120. No wall-clock threshold in any check.",
+  "parse_count_test": "test_replay_parses_each_bar_once... (240 vs 480 sessions <= 2.2x) and test_replay_parse_calls_stay_linear_for_revised_delayed_and_feature_bearing_payloads (<= 2.5x); no wall-clock threshold in any required check",
   "measurement": {
-    "replay_60x485_seconds": [
-      6.16,
-      6.08,
-      6.08,
-      6.12
-    ],
-    "replay_60x485_before_seconds": "about 815 (coordinator); this task's sharded reference run used 1309.8 CPU-s under 12-way contention",
-    "limit_seconds": 60,
-    "replay_60x240_seconds": [
-      2.67,
-      2.71,
-      2.62
-    ],
-    "per_symbol_day_ms": {
-      "240_days": 0.1854,
-      "485_days": 0.2096,
-      "ratio_485_over_240": 1.13,
-      "limit_ratio": 1.3
-    },
-    "full_evaluate_template_candidate": {
-      "template": "qlib_alpha158:KMID, compile_template, whole_governed_tw_boundary.v1, real SharedReplicationGate",
-      "note_485_days": "60x485 spans fewer than 730 calendar days and the gate answers insufficient_history in 0.1 s, so the full evaluation is measured at the whole 487-session export",
-      "runs": [
-        {
-          "symbols": 60,
-          "days": 487,
-          "seconds": 13.79,
-          "baseline_rss_bytes": 115527680,
-          "peak_rss_bytes": 454479872,
-          "increment_bytes": 338952192
-        },
-        {
-          "symbols": 61,
-          "days": 487,
-          "seconds": 13.86,
-          "baseline_rss_bytes": 116731904,
-          "peak_rss_bytes": 454832128,
-          "increment_bytes": 338100224
-        },
-        {
-          "symbols": 61,
-          "days": 487,
-          "seconds": 13.08,
-          "baseline_rss_bytes": 116588544,
-          "peak_rss_bytes": 455536640,
-          "increment_bytes": 338948096
-        },
-        {
-          "symbols": 60,
-          "days": 487,
-          "seconds": 13.15,
-          "baseline_rss_bytes": 115261440,
-          "peak_rss_bytes": 453591040,
-          "increment_bytes": 338329600
-        }
+    "dropped_prior_refusal_runs": "Prior 13 s / ~322-324 MiB runs on 60x487/61x487 stopped at VectorbtWorkflowError (0050.TW lacks execution bar on 2025-06-11) and are dropped from guard derivation.",
+    "replay_60x240_seconds": [2.235, 2.339, 2.168],
+    "replay_60x485_seconds": [5.209, 5.289, 5.190],
+    "replay_load1": {"60x240": [2.50, 2.50, 2.50], "60x485": [2.46, 2.74, 2.68]},
+    "replay_60x485_before_seconds": "about 815 (coordinator); limit <= 60 s",
+    "per_symbol_day_ms": {"240_days": 0.1561, "485_days": 0.1797, "ratio_485_over_240": 1.15, "limit_ratio": 1.3},
+    "complete_full_evaluate_template_candidate": {
+      "template": "qlib_alpha158:KMID, compile_template, whole_governed_tw_boundary.v1, real SharedReplicationGate, standalone fresh Python process per run",
+      "rss_method": "/proc/self/statm sampled every 20 ms during evaluate_template_candidate minus post-load gc RSS",
+      "protocol_completion": "All 12 runs completed screened_protocol (full + IS + OOS + 3 WF folds, backend=vectorbt_portfolio, status=completed, zero exceptions). Because 0050 is one of the 4 operator-excluded symbols, gate.py rejected real_backtest_validation at the missing tw_0050 benchmark check before running entry_control_protocol.",
+      "runs_by_size": [
+        {"symbols": 20, "days": 487, "symbol_days": 9740, "seconds": [20.07, 19.84, 22.20], "load1_before_after": [[6.41, 5.58], [5.58, 4.71], [4.57, 4.12]], "increment_bytes": [345767936, 345956352, 345669632], "max_increment_mib": 329.93, "post_gc_rss_mib": [398.2, 399.5, 401.3]},
+        {"symbols": 40, "days": 487, "symbol_days": 19480, "seconds": [37.14, 37.75, 36.11], "load1_before_after": [[4.12, 5.00], [5.00, 4.43], [4.43, 3.87]], "increment_bytes": [380272640, 380321792, 380710912], "max_increment_mib": 363.07, "post_gc_rss_mib": [445.3, 447.9, 450.3]},
+        {"symbols": 50, "days": 487, "symbol_days": 24350, "seconds": [45.15, 45.27, 46.68], "load1_before_after": [[3.69, 4.16], [4.16, 4.75], [4.69, 5.15]], "increment_bytes": [390270976, 391532544, 392134656], "max_increment_mib": 373.97, "post_gc_rss_mib": [463.5, 465.0, 466.0]},
+        {"symbols": 58, "days": 487, "symbol_days": 28246, "seconds": [54.07, 52.61, 53.68], "load1_before_after": [[5.54, 4.98], [4.98, 5.60], [5.60, 4.95]], "increment_bytes": [393781248, 393981952, 394326016], "max_increment_mib": 376.06, "post_gc_rss_mib": [477.3, 477.7, 475.3]}
       ],
-      "rss_method": "/proc/self/statm sampled every 20 ms during the call minus RSS after data load and gc",
-      "runs_after_review_fix": [
-        {
-          "symbols": 60,
-          "days": 487,
-          "seconds": 29.53,
-          "increment_bytes": 340389888,
-          "note": "load average 12"
-        },
-        {
-          "symbols": 60,
-          "days": 487,
-          "seconds": 13.06,
-          "increment_bytes": 338046976
-        },
-        {
-          "symbols": 60,
-          "days": 487,
-          "seconds": 12.74,
-          "increment_bytes": 337641472
-        }
-      ]
-    },
-    "review_fix": {
-      "revision_240_480_parse_calls": [
-        2032,
-        4192
-      ],
-      "revision_240_480_seconds": [
-        0.13,
-        0.29
-      ],
-      "before": "1157003/4266445 calls, 3.413/12.665 s",
-      "replay_60x485_seconds_quiet_host": [
-        6.11,
-        6.25,
-        6.24
-      ],
-      "replay_60x240_seconds_quiet_host": [
-        2.75,
-        2.75,
-        2.75
-      ],
-      "per_symbol_day_ms": {
-        "240": 0.191,
-        "485": 0.213,
-        "ratio": 1.12
+      "ols_fit": {
+        "time_seconds": "3.28 + 0.001757 * symbol_days (60x500 projected 56.0 s screened)",
+        "memory_increment_bytes": "322456645 + 2710.4 * symbol_days (307.52 MiB + 2.65 KiB/symbol-day; +4.53 MiB from 28,246 to 30,000 symbol-days -> 380.59 MiB from 12-run max)"
       },
-      "note": "runs at load average >8 were 3.5-5.6 s at 240 and 29.5 s full evaluation; excluded as host contention"
+      "supplementary_screened_plus_control_58x487": {
+        "purpose": "Direct back-to-back screened_protocol + _whole_boundary_control_artifact entry_control_protocol in one process at 58x487 (what runs when tw_0050 benchmark is present)",
+        "screened_status": "completed",
+        "control_status": "completed",
+        "screened_seconds": 98.03,
+        "control_seconds": 59.55,
+        "total_seconds": 157.57,
+        "load1_before_after": [5.87, 9.58],
+        "baseline_rss_bytes": 119713792,
+        "peak_screened_rss_bytes": 513957888,
+        "peak_both_rss_bytes": 524722176,
+        "increment_screened_bytes": 394244096,
+        "increment_both_bytes": 405008384,
+        "increment_both_mib": 386.25,
+        "extrapolated_60x500_mib": 390.78
+      }
     }
   },
   "guards": {
     "MAX_EVALUATION_SYMBOL_DAYS": {
       "before": 5200,
       "after": 30000,
-      "derivation": "one evaluation takes 13.1-13.9 s at 29,220-29,707 symbol-days (0.45-0.47 ms each) against 287 s: time alone would allow about 600,000; the memory increment is measured only up to 29,707, so the bound stops at 30,000 (+1.0%)"
+      "derivation": "Largest measured size is 58x487 = 28,246 symbol-days. Fitted time slope 1.757 ms/symbol-day projects 56.0 s at 30,000 symbol-days (~112-167 s with entry-only control), well within 287 s. Fitted memory slope +2.65 KiB/symbol-day adds +4.53 MiB over the +1,754 symbol-day (+6.2%) step to 30,000, covered with margin by EVALUATION_MEMORY_INCREMENT_BYTES = 400 MiB."
     },
     "EVALUATION_MEMORY_INCREMENT_BYTES": {
       "before": 257949696,
-      "after": 341835776,
-      "derivation": "largest measured increment 340,389,888 B (324.6 MiB, one run under load) rounded up to 326 MiB; quiet runs 322.0-322.4 MiB"
+      "after": 419430400,
+      "after_mib": 400,
+      "derivation": "Largest observed increment in 12 complete runs is 394,326,016 B (376.06 MiB at 58x487); largest observed including back-to-back screened+control diagnostic is 405,008,384 B (386.25 MiB). Adding +4.53 MiB slope to 30,000 symbol-days (390.78 MiB) plus +9.22 MiB margin rounds to 400 MiB (419,430,400 B)."
     },
-    "ordering_unchanged": "both guards still refuse before compile_template and before a family trial; the boundary is never truncated",
-    "hosted_60x500_admitted_by_symbol_day_guard": true,
-    "hosted_60x500": "30000 symbol-days <= 30000; estimated about 14 s",
-    "hosted_memory_guard": "rss + 324 MiB must stay under 90% of the 1024 MiB limit, so the Research service must idle below about 597 MiB RSS; the problem register reports about 330 MiB after loading the governed dataset (admitted if that holds). This is arithmetic on a reported figure, not a hosted measurement."
+    "ordering_unchanged": "survivorship preflight runs first; both resource guards refuse before compile_template or spending a family trial; boundary is never truncated",
+    "hosted_60x500_admission": {
+      "symbol_day_guard": "PASS (30000 <= 30000)",
+      "memory_guard_at_1024_mib_90pct_and_330_mib_idle": "PASS on first evaluation: 330.66 MiB (346,726,400 B reported idle RSS) + 400.00 MiB (419,430,400 B) = 730.66 MiB (766,156,800 B) <= 921.60 MiB (966,367,641.6 B = 90% of 1024 MiB), headroom 190.94 MiB (service must stay below 521.60 MiB RSS before starting). Arithmetic on reported hosted idle RSS, not a hosted measurement.",
+      "second_evaluation_rss_retention_residual": "Standalone post_gc_rss stayed +360-363 MiB above baseline after one 58x487 run (glibc/numba/pandas arenas). If hosted research-orchestrator-svc retains ~360 MiB (~691 MiB RSS), a second evaluation in the same process would check 691 + 400 = 1091 MiB > 921.6 MiB and be refused market_evaluation_over_memory unless RSS drops or the container limit rises."
+    }
   },
-  "runtime_budget": "no new persistent writer, job, emitter, file, queue, cache file or process-level cache; replay memory is one market's index and is released on return",
+  "runtime_budget": "no new persistent writer, job, emitter, file, queue, cache file or process-level cache; replay memory is bounded by one market and released on return",
   "residual_findings": {
-    "per_bar_member_history": {
-      "where": "vectorbt _portfolio_target_sequence -> evaluate_portfolio_bar -> screened_member_history, one full replay per bar (portfolio target-position backtests with a screened member only; the template demand search does not use it)",
-      "measured_recorded_3_symbols": "one history replay 0.012 s at 60 bars, 0.124 s at 240, 0.277 s at 480; one replay per bar over 480 bars totals about 61.5 s (trapezoid over eight points) vs 0.28 s for a single replay; roughly 20x that at 60 symbols. Still quadratic in days; not changed here.",
-      "suggested_fix": "carry virtual holdings across bars in _portfolio_target_sequence instead of rebuilding history per bar (needs the portfolio envelope's netting contract; separate task)"
+    "out_of_scope_compose_memory_limit_contract": {
+      "where": "scripts/test_compose_memory_limits.py::ComposeMemoryLimits::test_research_limit_covers_hosted_shape_evaluation_and_guard (CI required check Service suites / Test sweep shard 1)",
+      "local_failure": "FAILED: line 105 asserts budget['guard_increment_bytes'] (257949696 in TEMPLATE-SEARCH-HOSTED-REFUSALS-20261129/evidence.json) == EVALUATION_MEMORY_INCREMENT_BYTES (419430400); line 109 also asserts 0.9*1024 MiB (921.6 MiB) >= projected 575.27 MiB + EVALUATION_MEMORY_INCREMENT_BYTES (975.27 MiB, needing >=1280m under that formula).",
+      "disposition": "Out of task artifact scope (docker-compose.yml, docs/deployment/dev-container-memory-budget.md, TEMPLATE-SEARCH-HOSTED-REFUSALS-20261129/evidence.json, scripts/test_compose_memory_limits.py not in artifacts; operator has not authorized changing 1024m here). Reported transparently; requires coordinator/Human/Ops decision on Dev cap / contract test alignment."
     },
-    "remaining_in_replay": "no super-linear step: per symbol-day cost ratio 1.13 from 240 to 485 days. cProfile of 60x485 shows per-member-day constant work: fr.validate_factor_rule_logic 35% cumulative (6.56 of 18.6 s), parse_factor_expression about 17%, bisect_right 2.6%; the remaining O(n) pieces are C-speed tuple slices",
-    "fast_path_fallbacks": "only payloads whose features overlap a key an input can read, sparse/malformed price fields or lagged/non-price inputs still pay per-day O(history) point-in-time work on the unchanged general path; its timestamp parses are memoised per replay (parse count linear) but per-day dict lookups remain O(history). Not exercised by the default screen. Measured (3-symbol recorded year, one 2330.TW late revision): parse calls 2032 at 240 days, 4192 at 480 (2.06x); delayed availability 2030/4190; feature-bearing but unread features 2030/4190; time 0.13/0.29 s (was 3.4/12.7 s with the late revision)"
+    "post_evaluation_rss_retention": "Standalone 58x487 post-gc RSS remained ~475-478 MiB (+360 MiB above post-load baseline). Under 1024 MiB limit (921.6 MiB 90% threshold), first hosted evaluation passes from ~330 MiB idle, but a second back-to-back evaluation in the same process may trip market_evaluation_over_memory if arenas are not returned to the OS.",
+    "non_traded_session_and_price_adjustment": "Execution semantics for a screen decision on an officially non-traded session (0050/00631L/2317/3665) and corporate-action price adjustments remain separate registered work; ETF split interval source coverage stays with market-data owner cb4f6795 under SURVIVORSHIP-DATA-COLLECTOR-DEPLOY-20261115.",
+    "per_bar_member_history": {
+      "where": "vectorbt _portfolio_target_sequence -> evaluate_portfolio_bar -> screened_member_history (one full replay per bar; template demand search does not call it)",
+      "measured_recorded_3_symbols": "one history replay 0.012 s at 60 bars, 0.124 s at 240, 0.277 s at 480; per-bar over 480 bars totals ~61.5 s vs 0.28 s for one replay (~20x at 60 symbols). Quadratic in days; separate task."
+    },
+    "remaining_in_replay": "no super-linear step: per symbol-day cost ratio 1.15 from 240 to 485 days (limit 1.3).",
+    "fast_path_fallbacks": "payloads with overlapping feature keys, sparse/malformed price fields, mixed bar columns, or lagged/non-price inputs fall back to the general path (parse count stays linear via replay-scoped timestamp_memo; per-day dict lookup remains O(history))."
   },
   "validation": {
-    "commands": [
-      "pytest services/registry/test_candidate_pool.py services/registry/test_factor_rule.py services/registry/test_sector_features.py services/registry/test_portfolio_envelope.py services/research/tests/test_candidate_pool_parity.py services/research/tests/test_portfolio_envelope_parity.py",
-      "pytest services/research/vectorbt/test_adapter.py services/research/tests/test_template_demand_search.py"
-    ],
-    "review_fix_commands": [
-      "pytest services/registry/test_candidate_pool.py (57 passed)",
-      "pytest factor_rule, portfolio_envelope, sector_features, candidate_pool_parity, portfolio_envelope_parity, template_demand_search, vectorbt test_adapter (193 passed + 17 subtests, then template_demand_search 64 passed after guard change)"
-    ]
+    "batch_a": "pytest services/registry/test_candidate_pool.py services/registry/test_factor_rule.py services/registry/test_portfolio_envelope.py services/registry/test_sector_features.py services/research/tests/test_candidate_pool_parity.py services/research/tests/test_portfolio_envelope_parity.py services/source_ingestion/tests/test_hypothesis_compiler.py -> 184 passed, 12 subtests passed (exit 0)",
+    "batch_b": "pytest services/research/vectorbt/test_adapter.py services/research/tests/test_template_demand_search.py services/execution/lean_runtime/test_current_artifact_signal.py -> 135 passed, 5 subtests passed (exit 0)",
+    "batch_c": "pytest services/execution/lean_runtime/test_paper_signal_producer.py services/research/tests/test_screen_survivorship_gate_integration.py -> 191 passed, 15 subtests passed (exit 0)",
+    "reader_audit": "pytest scripts/test_auto_deploy_dev_pair.py -k 'test_repository_readers_are_covered_by_build_input_inventory or test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201' -> 2 passed (exit 0)",
+    "compose_memory_contract_out_of_scope": "pytest scripts/test_compose_memory_limits.py -> 7 passed, 1 failed (AssertionError: 257949696 != 419430400; out-of-scope contract residual documented above)"
   },
-  "scripts": "measure/ (harness.py, eq_new.py, eq_ref.py, full_eval.py); they read the uncommitted export",
-  "full_gate_evidence_repair": {
-    "status": "blocked_on_suspension_execution_contract",
-    "reproduced_on": "a14a96d474709d8f31d26819f5747181cb88f90f, vectorbt 1.1.1 / numba 0.68.1, export sha256 7af9415dfb654492d5b09ba18b143f6868dbb1b96d6f58de07275b9f08d74c43",
-    "warning": "the 13 s / ~338 MB 'full_evaluate_template_candidate' runs above measured the refusal path (VectorbtWorkflowError, outer status rejected); they are NOT a completed screened + control measurement and must not be used to derive MAX_EVALUATION_SYMBOL_DAYS or EVALUATION_MEMORY_INCREMENT_BYTES",
-    "replay_itself": "replay_screened_views over 60 symbols x 487 sessions completes without error; the raise comes from the vectorbt record() callback",
-    "missing_bars_in_60x487": {
-      "0050.TW": [
-        "2025-06-11",
-        "2025-06-12",
-        "2025-06-13",
-        "2025-06-16",
-        "2025-06-17"
-      ],
-      "2317.TW": [
-        "2025-07-30"
-      ],
-      "3665.TW": [
-        "2026-06-10"
-      ]
-    },
-    "0050_decisions": {
-      "2025-06-10": "BUY/LONG",
-      "2025-06-11": "BUY/LONG (no execution bar: raises)",
-      "2025-06-12": "SELL left_candidate_pool (missing_prior_session; no execution bar)",
-      "2025-06-18": "HOLD outside_candidate_pool"
-    },
-    "contract_finding": "The governed contract learns suspensions from per-session official non-traded lists (candidate_pool_market_feed._suspension_captures / survivorship_attestation), not from bars. market_from_dataset and the exported fixture carry bars only; STOCK_DAY has no row for a suspended session. The screen's 'suspended' reason only fires on a present zero-volume prior-session bar, so an absent session leaves the member eligible and emits a non-HOLD decision that _screened_artifact_view_sequence fail-closes on (lacks an execution bar). No governed rule says how a decision on an officially non-tradable day is executed or deferred.",
-    "not_done": "No semantics change, symbol removal, invented bar, memory cap, Docker or hosted change. Guards unchanged. Original 60-symbol requirement not counted as passed.",
-    "owner_dependency": "Research/Discovery coordinator 2dc972b7: decide the governed handling of a screen decision on a session where a member has an official non-traded status and no bar (and supply the per-session non-traded list to the dataset/market, or amend the adapter contract). Then this task re-runs the full gate, records screened + control window/fold outcomes, and derives the cap.",
-    "diagnostic_scripts": "measure/full_eval.py should also assert the screened and control stages completed, not only record admission_status."
-  }
+  "scripts": "measure/ (harness.py, eq_new.py, eq_ref.py, full_eval.py); read the uncommitted recorded TWSE export"
 }
