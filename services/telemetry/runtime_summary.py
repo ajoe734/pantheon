@@ -1210,7 +1210,7 @@ class RuntimeSummaryProjectionStore:
                     ca_events_by_id[aid] = {
                         "event_id": f"replay-ca:{aid}",
                         "event_type": "paper_corporate_action_adjusted",
-                        "created_at": f"{eff}T00:00:00Z",
+                        "created_at": f"{eff}T00:00:00+08:00",
                         "tenant_id": identity["tenant_id"],
                         "runtime_id": identity["runtime_id"],
                         "capital_pool_id": identity["capital_pool_id"],
@@ -1231,7 +1231,7 @@ class RuntimeSummaryProjectionStore:
             timeline: list[tuple[datetime, int, str, str, dict[str, Any]]] = []
             for aid, ca_ev in ca_events_by_id.items():
                 eff = str((ca_ev.get("metadata") or {}).get("effective_date") or "").strip()
-                eff_dt = _parse_rfc3339(f"{eff}T00:00:00Z") if eff else _parse_rfc3339(ca_ev.get("created_at"))
+                eff_dt = _parse_rfc3339(f"{eff}T00:00:00+08:00") if eff else _parse_rfc3339(ca_ev.get("created_at"))
                 if eff_dt is not None:
                     timeline.append((eff_dt, 0, aid, "ca", ca_ev))
             for ordinal, row in enumerate(ordered_fills, 1):

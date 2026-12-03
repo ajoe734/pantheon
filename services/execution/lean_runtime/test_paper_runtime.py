@@ -10277,9 +10277,27 @@ class TestPaperCorporateActionQuantityAdjustment(unittest.TestCase):
         )
         algo = PaperExecutionAlgorithm(initial_cash=20_000_000.0)
         algo.BindPerformanceBinding("rb-multi")
-        algo._commit_fill("6669.TW", next_quantity=1000.0, next_cash=algo._cash - 7_800_000.0, execution_price=7800.0)
-        algo._commit_fill("2327.TW", next_quantity=1000.0, next_cash=algo._cash - 546_000.0, execution_price=546.0)
-        algo._commit_fill("2317.TW", next_quantity=1000.0, next_cash=algo._cash - 200_000.0, execution_price=200.0)
+        algo._commit_fill(
+            "6669.TW",
+            next_quantity=1000.0,
+            next_cash=algo._cash - 7_800_000.0,
+            execution_price=7800.0,
+            price_as_of="2026-09-01T01:05:00Z",
+        )
+        algo._commit_fill(
+            "2327.TW",
+            next_quantity=1000.0,
+            next_cash=algo._cash - 546_000.0,
+            execution_price=546.0,
+            price_as_of="2025-08-13T01:05:00Z",
+        )
+        algo._commit_fill(
+            "2317.TW",
+            next_quantity=1000.0,
+            next_cash=algo._cash - 200_000.0,
+            execution_price=200.0,
+            price_as_of="2025-07-29T01:05:00Z",
+        )
         cash_before = algo._cash
 
         res_div = algo.ApplyCorporateAction(stock_div, as_of_session="2026-09-02")
@@ -10337,7 +10355,13 @@ class TestPaperCorporateActionQuantityAdjustment(unittest.TestCase):
         # Missing quantity_factor / price_factor / reference_price on held cash_share.
         algo2 = PaperExecutionAlgorithm(initial_cash=1_000_000.0)
         algo2.BindPerformanceBinding("rb-bad")
-        algo2._commit_fill("0050.TW", next_quantity=100.0, next_cash=1_000_000.0 - 18_865.0, execution_price=188.65)
+        algo2._commit_fill(
+            "0050.TW",
+            next_quantity=100.0,
+            next_cash=1_000_000.0 - 18_865.0,
+            execution_price=188.65,
+            price_as_of="2025-06-10T01:05:00Z",
+        )
         for field_name, expected_reason in (
             ("quantity_factor", "corporate_action_missing_quantity_factor"),
             ("price_factor", "corporate_action_missing_price_factor"),
@@ -10497,4 +10521,346 @@ class TestPaperCorporateActionQuantityAdjustment(unittest.TestCase):
             self.assertEqual(code_ok, 0, payload_ok)
             self.assertEqual(payload_ok["status"], "passed")
             self.assertEqual(payload_ok["accounts"][0]["applied_corporate_action_ids"], [split_0050["action_id"]])
+
+    def test_post_event_first_buy_and_same_day_ex_date_buy_are_not_split_and_match_replay(self):
+        """Regression for PR #8401 P1: post-event acquisitions must never receive past splits."""
+        from services.execution.lean_runtime.paper_runtime import paper_account_identity
+        from services.execution.lean_runtime.signal_producer import build_decision_signals
+        from services.source_ingestion.corporate_action_reader import persist_verified_actions
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ca_root = tmp_path / "market_data_store"
+            split_0050 = _ca_row()
+            persist_verified_actions(ca_root, [split_0050])
+
+            binding = self._account_binding(binding_id="rb-post-buy")
+            identity = paper_account_identity(binding)
+            runtime_id = RuntimeIdentity.from_env(
+                {
+                    "PANTHEON_RUNTIME_ROLE": "pantheon-paper-execution-runtime",
+                    "PANTHEON_RUNTIME_MODE": "paper",
+                    "PANTHEON_RUNTIME_ID": binding["runtime_id"],
+                    "PANTHEON_RUNTIME_BINDING_ID": binding["binding_id"],
+                    "PANTHEON_CAPITAL_POOL_ID": binding["capital_pool_id"],
+                    "PANTHEON_PERSONA_ID": binding["persona_id"],
+                }
+            )
+            [buy_signal] = build_decision_signals(
+                {
+                    "decision_id": "dec-post-buy-0050",
+                    "signal_id": "sig-post-buy-0050",
+                    "strategy_id": "strategy-paper",
+                    "timestamp": "2025-06-19T01:05:00Z",
+                    "tenant_id": binding["tenant_id"],
+                    "environment": "paper",
+                    "symbol": "0050.TW",
+                    "action": "BUY",
+                    "direction": "LONG",
+                    "quantity": 1000,
+                    "quantity_type": "SHARES",
+                    "capital_pool_id": binding["capital_pool_id"],
+                    "metadata": {
+                        "market_data": {
+                            "market_price": 47.57,
+                            "as_of": "2025-06-19T01:05:00Z",
+                            "source_ref": "source-ingest://twse/0050",
+                        },
+                    },
+                },
+                binding_id=binding["binding_id"],
+                runtime_id=binding["runtime_id"],
+            )
+            buy_signal.pop("run_id", None)
+            emitter = _FakeTelemetryEmitter()
+            service = PaperRuntimeService(
+                store=InMemoryPendingSignalStore([buy_signal]),
+                identity=runtime_id,
+                runtime_manager_client=_FakeRuntimeManagerClient([binding]),
+                telemetry_emitter=emitter,
+                lifecycle_outbox_path=tmp_path / "lifecycle.json",
+                corporate_action_root=ca_root,
+                capital_pool_reader=lambda _pid: {
+                    **TEST_POOL_RECORD,
+                    "pool_id": binding["capital_pool_id"],
+                    "budget": 1_000_000.0,
+                },
+            )
+            service._algo._in_process_broker = True
+            current_now = [datetime(2025, 6, 19, 1, 5, tzinfo=timezone.utc)]
+            service._valuation_now = lambda: current_now[0]
+            service._algo.Time = current_now[0]
+            service._algo._initial_cash = 1_000_000.0
+            service._algo._cash = 1_000_000.0
+            service._algo._starting_cash_resolved = True
+            service._algo.SetSecurityPrice(
+                "0050.TW",
+                47.57,
+                as_of="2025-06-19T01:05:00Z",
+                source="test_post_split_open",
+                authoritative=True,
+            )
+
+            # Drain 1: buys 1000 shares on 2025-06-19 (after 2025-06-18 split).
+            service.drain_once()
+            self.assertEqual(service._algo.Portfolio["0050.TW"].Quantity, 1000.0)
+            self.assertAlmostEqual(service._algo.Securities["0050.TW"].Price, 47.57, places=6)
+            self.assertEqual(service._algo.performance_ledger()["applied_corporate_action_ids"], [])
+
+            # Drain 2 on 2025-06-19 and Drain 3 on 2025-06-20 must leave 1000 shares untouched!
+            service.drain_once()
+            current_now[0] = datetime(2025, 6, 20, 1, 5, tzinfo=timezone.utc)
+            service._algo.Time = current_now[0]
+            service.drain_once()
+            self.assertEqual(service._algo.Portfolio["0050.TW"].Quantity, 1000.0)
+            self.assertAlmostEqual(service._algo.Securities["0050.TW"].Price, 47.57, places=6)
+            self.assertEqual(service._algo.performance_ledger()["applied_corporate_action_ids"], [])
+
+            # Direct ApplyCorporateAction with the historical split must also be not_entitled.
+            direct_res = service._algo.ApplyCorporateAction(
+                split_0050,
+                as_of_session="2025-06-20",
+                applied_at="2025-06-20T01:05:00Z",
+                emit_event=False,
+            )
+            self.assertEqual(direct_res["status"], "not_entitled")
+            self.assertEqual(service._algo.Portfolio["0050.TW"].Quantity, 1000.0)
+            self.assertEqual(service._algo.performance_ledger()["applied_corporate_action_ids"], [])
+
+            # Live == ordered replay equality (using the real emitted fee/tax).
+            emitted_fill = next(
+                ev for ev in emitter.events if ev.get("event_type") == "paper_fill_simulated"
+            )
+            fill_ev = self._fill_event(
+                event_id="f-post-buy-1",
+                binding_id=binding["binding_id"],
+                runtime_id=binding["runtime_id"],
+                symbol="0050.TW",
+                fill_qty=1000.0,
+                fill_price=47.57,
+                created_at="2025-06-19T01:05:00Z",
+                ledger_fill_count=1,
+                paper_account=identity,
+                fee=float(emitted_fill["metadata"].get("fee", 0.0)),
+                tax=float(emitted_fill["metadata"].get("tax", 0.0)),
+            )
+            replay = PaperExecutionAlgorithm._replay_account_fills(
+                identity,
+                [binding["binding_id"]],
+                [fill_ev],
+                1_000_000.0,
+                corporate_actions=[split_0050],
+                as_of_session="2025-06-20",
+            )
+            self.assertEqual(replay.Portfolio["0050.TW"].Quantity, service._algo.Portfolio["0050.TW"].Quantity)
+            self.assertAlmostEqual(replay._cash, service._algo._cash, places=6)
+            self.assertEqual(
+                replay.performance_ledger()["applied_corporate_action_ids"],
+                service._algo.performance_ledger()["applied_corporate_action_ids"],
+            )
+
+            # Same-day ex-date first buy (2025-06-18 09:05 TST = 01:05Z) is also post-split.
+            algo_same_day = PaperExecutionAlgorithm(initial_cash=1_000_000.0)
+            algo_same_day.BindPerformanceBinding("rb-same-day")
+            algo_same_day._commit_fill(
+                "0050.TW",
+                next_quantity=1000.0,
+                next_cash=1_000_000.0 - 47_570.0,
+                execution_price=47.57,
+                price_as_of="2025-06-18T01:05:00Z",
+                filled_at="2025-06-18T01:05:00Z",
+            )
+            same_day_res = algo_same_day.ApplyCorporateAction(
+                split_0050, as_of_session="2025-06-18", applied_at="2025-06-18T01:10:00Z"
+            )
+            self.assertEqual(same_day_res["status"], "not_entitled")
+            self.assertEqual(algo_same_day.Portfolio["0050.TW"].Quantity, 1000.0)
+            self.assertEqual(algo_same_day.performance_ledger()["applied_corporate_action_ids"], [])
+
+            # Pre-event BUY -> pre-event SELL to flat -> post-event re-BUY must not be split!
+            algo_flat = PaperExecutionAlgorithm(initial_cash=1_000_000.0)
+            algo_flat.BindPerformanceBinding("rb-flat-rebuy")
+            algo_flat._commit_fill(
+                "0050.TW",
+                next_quantity=1000.0,
+                next_cash=1_000_000.0 - 188_650.0,
+                execution_price=188.65,
+                filled_at="2025-06-10T01:05:00Z",
+            )
+            algo_flat._commit_fill(
+                "0050.TW",
+                next_quantity=0.0,
+                next_cash=1_000_000.0 - 188_650.0 + 190_000.0,
+                execution_price=190.0,
+                filled_at="2025-06-11T01:05:00Z",
+            )
+            algo_flat._commit_fill(
+                "0050.TW",
+                next_quantity=1000.0,
+                next_cash=1_000_000.0 - 188_650.0 + 190_000.0 - 47_570.0,
+                execution_price=47.57,
+                filled_at="2025-06-19T01:05:00Z",
+            )
+            flat_res = algo_flat.ApplyCorporateAction(
+                split_0050, as_of_session="2025-06-19", applied_at="2025-06-19T01:10:00Z"
+            )
+            self.assertEqual(flat_res["status"], "not_entitled")
+            self.assertEqual(algo_flat.Portfolio["0050.TW"].Quantity, 1000.0)
+            self.assertEqual(algo_flat.performance_ledger()["applied_corporate_action_ids"], [])
+
+            replay_flat = PaperExecutionAlgorithm._replay_account_fills(
+                identity,
+                [binding["binding_id"]],
+                [
+                    self._fill_event(
+                        event_id="rf1",
+                        binding_id=binding["binding_id"],
+                        runtime_id=binding["runtime_id"],
+                        symbol="0050.TW",
+                        fill_qty=1000.0,
+                        fill_price=188.65,
+                        created_at="2025-06-10T01:05:00Z",
+                        ledger_fill_count=1,
+                        paper_account=identity,
+                    ),
+                    self._fill_event(
+                        event_id="rf2",
+                        binding_id=binding["binding_id"],
+                        runtime_id=binding["runtime_id"],
+                        symbol="0050.TW",
+                        fill_qty=-1000.0,
+                        fill_price=190.0,
+                        created_at="2025-06-11T01:05:00Z",
+                        ledger_fill_count=2,
+                        paper_account=identity,
+                    ),
+                    self._fill_event(
+                        event_id="rf3",
+                        binding_id=binding["binding_id"],
+                        runtime_id=binding["runtime_id"],
+                        symbol="0050.TW",
+                        fill_qty=1000.0,
+                        fill_price=47.57,
+                        created_at="2025-06-19T01:05:00Z",
+                        ledger_fill_count=3,
+                        paper_account=identity,
+                    ),
+                ],
+                1_000_000.0,
+                corporate_actions=[split_0050],
+                as_of_session="2025-06-19",
+            )
+            self.assertEqual(replay_flat.Portfolio["0050.TW"].Quantity, 1000.0)
+            self.assertAlmostEqual(replay_flat._cash, algo_flat._cash, places=6)
+            self.assertEqual(replay_flat.performance_ledger()["applied_corporate_action_ids"], [])
+
+    def test_delayed_pre_event_fill_is_entitled_and_mixed_post_ex_date_fill_refused(self):
+        from services.execution.lean_runtime.paper_runtime import paper_account_identity
+        from services.source_ingestion.corporate_action_reader import persist_verified_actions
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ca_root = tmp_path / "market_data_store"
+            split_0050 = _ca_row()
+            persist_verified_actions(ca_root, [split_0050])
+
+            binding = self._account_binding(binding_id="rb-delayed-pre")
+            identity = paper_account_identity(binding)
+            runtime_id = RuntimeIdentity.from_env(
+                {
+                    "PANTHEON_RUNTIME_ROLE": "pantheon-paper-execution-runtime",
+                    "PANTHEON_RUNTIME_MODE": "paper",
+                    "PANTHEON_RUNTIME_ID": binding["runtime_id"],
+                    "PANTHEON_RUNTIME_BINDING_ID": binding["binding_id"],
+                    "PANTHEON_CAPITAL_POOL_ID": binding["capital_pool_id"],
+                    "PANTHEON_PERSONA_ID": binding["persona_id"],
+                }
+            )
+            emitter = _FakeTelemetryEmitter()
+            service = PaperRuntimeService(
+                store=InMemoryPendingSignalStore(),
+                identity=runtime_id,
+                runtime_manager_client=_FakeRuntimeManagerClient([binding]),
+                telemetry_emitter=emitter,
+                lifecycle_outbox_path=tmp_path / "lifecycle.json",
+                corporate_action_root=ca_root,
+            )
+            service._valuation_now = lambda: datetime(2025, 6, 19, 1, 5, tzinfo=timezone.utc)
+            service._algo._initial_cash = 1_000_000.0
+            service._algo._cash = 1_000_000.0
+            service._algo._starting_cash_resolved = True
+
+            # Flat drain on 2025-06-19 -> no position, split not recorded.
+            service.drain_once()
+            self.assertEqual(service._algo.performance_ledger()["applied_corporate_action_ids"], [])
+
+            # Delayed pre-event fill (filled_at 2025-06-17 < 2025-06-18) arrives -> next drain splits 1000 -> 4000!
+            service._algo._commit_fill(
+                "0050.TW",
+                next_quantity=1000.0,
+                next_cash=1_000_000.0 - 188_650.0,
+                execution_price=188.65,
+                price_as_of="2025-06-17T01:05:00Z",
+                filled_at="2025-06-17T01:05:00Z",
+            )
+            service.drain_once()
+            self.assertEqual(service._algo.Portfolio["0050.TW"].Quantity, 4000.0)
+            self.assertEqual(
+                service._algo.performance_ledger()["applied_corporate_action_ids"],
+                [split_0050["action_id"]],
+            )
+            replay = PaperExecutionAlgorithm._replay_account_fills(
+                identity,
+                [binding["binding_id"]],
+                [
+                    self._fill_event(
+                        event_id="f-delayed-1",
+                        binding_id=binding["binding_id"],
+                        runtime_id=binding["runtime_id"],
+                        symbol="0050.TW",
+                        fill_qty=1000.0,
+                        fill_price=188.65,
+                        created_at="2025-06-17T01:05:00Z",
+                        ledger_fill_count=1,
+                        paper_account=identity,
+                    ),
+                ],
+                1_000_000.0,
+                corporate_actions=[split_0050],
+                as_of_session="2025-06-19",
+            )
+            self.assertEqual(replay.Portfolio["0050.TW"].Quantity, service._algo.Portfolio["0050.TW"].Quantity)
+            self.assertAlmostEqual(replay._cash, service._algo._cash, places=6)
+            self.assertEqual(
+                replay.performance_ledger()["applied_corporate_action_ids"],
+                service._algo.performance_ledger()["applied_corporate_action_ids"],
+            )
+
+            # Mixed pre-event + post-event fill BEFORE delayed split arrives -> refused without mutating holdings!
+            algo_mixed = PaperExecutionAlgorithm(initial_cash=1_000_000.0)
+            algo_mixed.BindPerformanceBinding("rb-mixed")
+            algo_mixed._commit_fill(
+                "0050.TW",
+                next_quantity=1000.0,
+                next_cash=1_000_000.0 - 188_650.0,
+                execution_price=188.65,
+                filled_at="2025-06-10T01:05:00Z",
+            )
+            algo_mixed._commit_fill(
+                "0050.TW",
+                next_quantity=1500.0,
+                next_cash=1_000_000.0 - 188_650.0 - 500.0 * 47.57,
+                execution_price=47.57,
+                filled_at="2025-06-19T01:05:00Z",
+            )
+            mixed_res = algo_mixed.ApplyCorporateAction(
+                split_0050, as_of_session="2025-06-20", applied_at="2025-06-20T01:00:00Z"
+            )
+            self.assertEqual(mixed_res["status"], "refused")
+            self.assertEqual(
+                mixed_res["reason"], "corporate_action_post_ex_date_fill_preceded_adjustment"
+            )
+            self.assertEqual(algo_mixed.Portfolio["0050.TW"].Quantity, 1500.0)
+            self.assertEqual(algo_mixed.performance_ledger()["applied_corporate_action_ids"], [])
+
 

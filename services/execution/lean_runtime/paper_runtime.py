@@ -876,6 +876,7 @@ class PaperExecutionAlgorithm:
         self._settled_futures_contracts: set[str] = set()
         self._applied_corporate_action_ids: list[str] = []
         self._corporate_action_refusals: list[dict[str, Any]] = []
+        self._session_clock: Callable[[], datetime] | None = None
         self._broker_fee_per_contract_per_side: float = float(
             broker_fee_per_contract_per_side
         )
@@ -3759,6 +3760,10 @@ class PaperExecutionAlgorithm:
                 execution_price=resolved_fill_price,
                 price_as_of=market_price_as_of if is_market else _iso_now(),
                 price_source=market_price_source if is_market else "paper_limit_fill",
+                filled_at=(
+                    str(pending.get("filled_at") or pending.get("submitted_at") or "").strip()
+                    or (market_price_as_of if is_market else self._current_clock_iso())
+                ),
             )
             fill_metadata: dict[str, Any] = {
                 **base_metadata,
@@ -4821,6 +4826,14 @@ class PaperExecutionAlgorithm:
                     else str(order.get("filled_at") or order.get("updated_at") or _iso_now())
                 ),
                 price_source=market_price_source if is_market else "paper_limit_fill",
+                filled_at=(
+                    self._current_clock_iso()
+                    if is_market
+                    else (
+                        str(order.get("filled_at") or order.get("updated_at") or "").strip()
+                        or self._current_clock_iso()
+                    )
+                ),
             )
             fill_metadata = {
                 **base_metadata,
@@ -5502,6 +5515,92 @@ class PaperExecutionAlgorithm:
                     break
         return sorted(symbols)
 
+    def _current_clock_iso(self) -> str:
+        clock = getattr(self, "_session_clock", None)
+        if callable(clock):
+            now_dt = clock()
+            if isinstance(now_dt, datetime):
+                if now_dt.tzinfo is None:
+                    now_dt = now_dt.replace(tzinfo=timezone.utc)
+                return (
+                    now_dt.astimezone(timezone.utc)
+                    .replace(microsecond=0)
+                    .isoformat()
+                    .replace("+00:00", "Z")
+                )
+        return _iso_now()
+
+    @staticmethod
+    def _taiwan_session_date(value: Any) -> str | None:
+        if isinstance(value, datetime):
+            dt = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+            return (dt.astimezone(timezone.utc) + timedelta(hours=8)).date().isoformat()
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return None
+            if len(text) == 10:
+                try:
+                    return date.fromisoformat(text).isoformat()
+                except ValueError:
+                    return None
+            dt = _parse_iso_utc(text)
+            if dt is not None:
+                return (dt + timedelta(hours=8)).date().isoformat()
+        return None
+
+    def _find_cash_share_position(self, holding_symbol: str) -> tuple[tuple[str, str, str], dict[str, Any] | None]:
+        binding_id = self._resolve_persona_binding_id()
+        norm_u = self._normalise_underlying_symbol(holding_symbol)
+        eq_inst_id = f"eq:{norm_u}"
+        eq_key = (binding_id, norm_u, eq_inst_id)
+        eq_pos = self._instrument_positions.get(eq_key)
+        if eq_pos is None:
+            for existing_key, existing_pos in list(self._instrument_positions.items()):
+                if (
+                    existing_pos.get("kind") == "cash_share"
+                    and existing_pos.get("normalised_underlying") == norm_u
+                    and abs(float(existing_pos.get("quantity", 0.0))) > 1e-12
+                ):
+                    return existing_key, existing_pos
+        return eq_key, eq_pos
+
+    def _held_corporate_action_entitlements(self) -> dict[str, str | None]:
+        """Return currently held Taiwan symbols mapped to their earliest open session."""
+        entitlements: dict[str, str | None] = {}
+
+        def _merge(mapped_sym: str, opened: str | None) -> None:
+            if mapped_sym not in entitlements:
+                entitlements[mapped_sym] = opened
+                return
+            existing = entitlements[mapped_sym]
+            if existing is None or opened is None:
+                entitlements[mapped_sym] = None
+            else:
+                entitlements[mapped_sym] = min(existing, opened)
+
+        for sym, holding in self.Portfolio.items():
+            if abs(float(holding.Quantity)) <= 1e-12:
+                continue
+            mapped = taiwan_corporate_action_symbol(sym)
+            if not mapped:
+                continue
+            resolved = self._resolve_holding_symbol(sym)
+            _key, eq_pos = self._find_cash_share_position(resolved)
+            opened = self._taiwan_session_date(eq_pos.get("opened_session")) if eq_pos else None
+            _merge(mapped, opened)
+
+        for pos in self._instrument_positions.values():
+            if abs(float(pos.get("quantity", 0.0))) <= 1e-12:
+                continue
+            for candidate in (pos.get("symbol"), pos.get("normalised_underlying")):
+                mapped = taiwan_corporate_action_symbol(candidate)
+                if mapped:
+                    opened = self._taiwan_session_date(pos.get("opened_session"))
+                    _merge(mapped, opened)
+                    break
+        return entitlements
+
     def ApplyCorporateAction(  # noqa: N802
         self,
         action: Mapping[str, Any],
@@ -5512,9 +5611,12 @@ class PaperExecutionAlgorithm:
     ) -> dict[str, Any]:
         """Apply one official Taiwan corporate action to held cash_share positions.
 
-        Idempotent per ``action_id``; skips ``cash_dividend``; refuses malformed
-        rows or non-``cash_share`` positions (e.g. stock futures) with a named
-        reason while leaving the account unchanged.
+        Idempotent per ``action_id``; skips ``cash_dividend``; enforces the
+        ex-date entitlement boundary so positions acquired on or after
+        ``effective_date`` are never adjusted by historical actions; refuses
+        malformed rows, mixed pre/post-ex-date positions, or non-``cash_share``
+        positions (e.g. stock futures) with a named reason while leaving the
+        account unchanged.
         """
         action_id_val = str(action.get("action_id") or "").strip() if isinstance(action, Mapping) else ""
         action_type = str(action.get("action_type") or "").strip() if isinstance(action, Mapping) else ""
@@ -5540,8 +5642,27 @@ class PaperExecutionAlgorithm:
             except ValueError:
                 pass
 
+        effective_session = self._taiwan_session_date(effective_date)
+        account_first_session = self._taiwan_session_date(self._first_fill_at)
+
+        def _entitlement_state(pos: Mapping[str, Any] | None) -> str:
+            if not effective_session:
+                return "entitled"
+            opened = self._taiwan_session_date(pos.get("opened_session")) if pos else None
+            last_fill = self._taiwan_session_date(pos.get("last_fill_session")) if pos else None
+            if opened is not None:
+                if opened >= effective_session:
+                    return "not_entitled"
+                if last_fill is not None and last_fill >= effective_session:
+                    return "post_ex_date_fill_preceded"
+                return "entitled"
+            if account_first_session is not None and account_first_session >= effective_session:
+                return "not_entitled"
+            return "entitled"
+
         # Locate open positions matching this corporate action's (symbol, venue).
         non_cash_matches: list[dict[str, Any]] = []
+        not_entitled_count = 0
         for pos in self._instrument_positions.values():
             qty = float(pos.get("quantity", 0.0))
             if abs(qty) <= 1e-12:
@@ -5552,9 +5673,13 @@ class PaperExecutionAlgorithm:
             if symbol_matches_corporate_action(pos.get("symbol"), action) or symbol_matches_corporate_action(
                 pos.get("normalised_underlying"), action
             ):
+                if _entitlement_state(pos) == "not_entitled":
+                    not_entitled_count += 1
+                    continue
                 non_cash_matches.append(pos)
 
         cash_symbols: list[str] = []
+        mixed_post_ex_refusals: list[dict[str, Any]] = []
         seen_resolved: set[str] = set()
         for sym, holding in sorted(self.Portfolio.items()):
             if abs(float(holding.Quantity)) <= 1e-12:
@@ -5562,11 +5687,42 @@ class PaperExecutionAlgorithm:
             if not symbol_matches_corporate_action(sym, action):
                 continue
             resolved = self._resolve_holding_symbol(sym)
-            if resolved not in seen_resolved:
-                seen_resolved.add(resolved)
-                cash_symbols.append(resolved)
+            if resolved in seen_resolved:
+                continue
+            seen_resolved.add(resolved)
+            _eq_key, eq_pos = self._find_cash_share_position(resolved)
+            entitlement = _entitlement_state(eq_pos)
+            if entitlement == "not_entitled":
+                not_entitled_count += 1
+                continue
+            if entitlement == "post_ex_date_fill_preceded":
+                mixed_post_ex_refusals.append(
+                    {
+                        "action_id": action_id_val,
+                        "symbol": resolved,
+                        "instrument_id": str((eq_pos or {}).get("instrument_id") or f"eq:{self._normalise_underlying_symbol(resolved)}"),
+                        "kind": "cash_share",
+                        "action_type": action_type,
+                        "effective_date": effective_date,
+                        "opened_session": (eq_pos or {}).get("opened_session"),
+                        "last_fill_session": (eq_pos or {}).get("last_fill_session"),
+                        "reason": "corporate_action_post_ex_date_fill_preceded_adjustment",
+                        "detail": (
+                            f"Refused corporate action {action_id_val or '<missing>'} on {resolved}: "
+                            "position already received a fill on or after effective_date before adjustment"
+                        ),
+                    }
+                )
+                continue
+            cash_symbols.append(resolved)
 
-        if not cash_symbols and not non_cash_matches:
+        if not cash_symbols and not non_cash_matches and not mixed_post_ex_refusals:
+            if not_entitled_count > 0:
+                return {
+                    "status": "not_entitled",
+                    "reason": "corporate_action_position_acquired_on_or_after_ex_date",
+                    "action_id": action_id_val,
+                }
             return {
                 "status": "no_position",
                 "action_id": action_id_val,
@@ -5588,6 +5744,19 @@ class PaperExecutionAlgorithm:
             non_cash_refusals.append(refusal)
             if self._record_corporate_action_refusal(refusal):
                 refusal_mutated = True
+
+        if mixed_post_ex_refusals:
+            for refusal in mixed_post_ex_refusals:
+                if self._record_corporate_action_refusal(refusal):
+                    refusal_mutated = True
+            if refusal_mutated:
+                self._persist_state()
+            return {
+                "status": "refused",
+                "reason": "corporate_action_post_ex_date_fill_preceded_adjustment",
+                "action_id": action_id_val,
+                "refusals": [*mixed_post_ex_refusals, *non_cash_refusals],
+            }
 
         if not cash_symbols:
             if refusal_mutated:
@@ -5946,7 +6115,11 @@ class PaperExecutionAlgorithm:
         if self._event_sink is None:
             self._reversal_info = None
             return
-        event_metadata = dict(self._current_signal_metadata)
+        event_metadata = (
+            {}
+            if event_type == CORPORATE_ACTION_ADJUSTED_EVENT_TYPE
+            else dict(self._current_signal_metadata)
+        )
         if metadata:
             event_metadata.update(metadata)
         price_lookup_symbol = (
@@ -6006,9 +6179,11 @@ class PaperExecutionAlgorithm:
             order_event_kwargs["event_id"] = str(event_id)
         if created_at is not None:
             order_event_kwargs["created_at"] = str(created_at)
+        elif callable(getattr(self, "_session_clock", None)):
+            order_event_kwargs["created_at"] = self._current_clock_iso()
         order_event = OrderEvent(**order_event_kwargs)
         if (
-            event_type == "paper_fill_simulated"
+            event_type in {"paper_fill_simulated", CORPORATE_ACTION_ADJUSTED_EVENT_TYPE}
             and self._durable_fill_publication
             and not self._stage_fill_publication(order_event)
         ):
@@ -6083,6 +6258,7 @@ class PaperExecutionAlgorithm:
             str(symbol),
             next_quantity=target_quantity,
             next_cash=next_cash,
+            filled_at=self._current_clock_iso(),
         )
         self._publish(
             "paper_fill_simulated", symbol, delta, "set_holdings",
@@ -6123,6 +6299,7 @@ class PaperExecutionAlgorithm:
             str(symbol),
             next_quantity=next_quantity,
             next_cash=next_cash,
+            filled_at=self._current_clock_iso(),
         )
         self._publish("paper_fill_simulated", symbol, fill_quantity, "market_order")
 
@@ -6156,13 +6333,15 @@ class PaperExecutionAlgorithm:
                 metadata={"diagnostic": str(exc)},
             )
             return
+        limit_filled_at = self._current_clock_iso()
         self._commit_fill(
             str(symbol),
             next_quantity=next_quantity,
             next_cash=next_cash,
             execution_price=fill_price,
-            price_as_of=_iso_now(),
+            price_as_of=limit_filled_at,
             price_source="paper_limit_fill",
+            filled_at=limit_filled_at,
         )
         self._publish("paper_fill_simulated", symbol, fill_quantity, "limit_order")
 
@@ -6228,6 +6407,7 @@ class PaperExecutionAlgorithm:
             str(symbol),
             next_quantity=0.0,
             next_cash=next_cash,
+            filled_at=self._current_clock_iso(),
         )
         self._publish("paper_fill_simulated", symbol, -quantity, "liquidate")
 
@@ -6908,7 +7088,9 @@ class PaperExecutionAlgorithm:
                 except ValueError:
                     pass
             try:
-                eff_dt = datetime.fromisoformat(f"{date.fromisoformat(eff).isoformat()}T00:00:00+00:00")
+                eff_dt = datetime.fromisoformat(
+                    f"{date.fromisoformat(eff).isoformat()}T00:00:00+08:00"
+                ).astimezone(timezone.utc)
             except ValueError:
                 eff_dt = datetime.max.replace(tzinfo=timezone.utc)
             timeline.append((eff_dt, 0, aid, "corporate_action", act))
@@ -6969,6 +7151,7 @@ class PaperExecutionAlgorithm:
                 next_cash=replay._cash - quantity * price - costs,
                 cost_delta=costs, execution_price=price,
                 price_as_of=event["created_at"], price_source="committed_paper_fill_replay",
+                filled_at=event["created_at"],
             )
             replay._first_fill_at = ordered[0][2]["created_at"]
             replay._last_fill_at = event["created_at"]
@@ -7221,12 +7404,12 @@ class PaperExecutionAlgorithm:
             return False
         return True
 
-    def _record_fill(self) -> None:
-        filled_at = _iso_now()
-        if self._fill_count == 0:
-            self._first_fill_at = filled_at
+    def _record_fill(self, *, filled_at: str | None = None) -> None:
+        effective_filled_at = str(filled_at).strip() if filled_at else self._current_clock_iso()
+        if self._fill_count == 0 or self._first_fill_at is None:
+            self._first_fill_at = effective_filled_at
         self._fill_count += 1
-        self._last_fill_at = filled_at
+        self._last_fill_at = effective_filled_at
         if not self._persist_state():
             raise RuntimeError(
                 "paper fill ledger persistence failed: "
@@ -7243,6 +7426,7 @@ class PaperExecutionAlgorithm:
         execution_price: float | None = None,
         price_as_of: str | None = None,
         price_source: str = "paper_fill",
+        filled_at: str | None = None,
     ) -> None:
         """Atomically mutate and persist a fill before any fill event is published."""
         holding_symbol = self._resolve_holding_symbol(symbol)
@@ -7362,6 +7546,37 @@ class PaperExecutionAlgorithm:
                 realized_delta_eq = closed_c * (eff_price - avg_prev_eq) * sign_prev
                 avg_next_eq = eff_price
 
+            fill_session = (
+                self._taiwan_session_date(filled_at)
+                or self._taiwan_session_date(price_as_of)
+                or (
+                    self._taiwan_session_date(self._session_clock())
+                    if callable(getattr(self, "_session_clock", None))
+                    else None
+                )
+            )
+            prev_opened_session = self._taiwan_session_date(
+                eq_pos.get("opened_session") if eq_pos else None
+            )
+            prev_last_fill_session = self._taiwan_session_date(
+                eq_pos.get("last_fill_session") if eq_pos else None
+            )
+            if abs(new_qty) <= 1e-12:
+                next_opened_session = None
+                next_last_fill_session = None
+            elif abs(prev_qty) <= 1e-12 or (prev_qty > 0 and new_qty < 0) or (prev_qty < 0 and new_qty > 0):
+                next_opened_session = fill_session
+                next_last_fill_session = fill_session
+            else:
+                if prev_opened_session and fill_session:
+                    next_opened_session = min(prev_opened_session, fill_session)
+                else:
+                    next_opened_session = prev_opened_session or fill_session
+                if prev_last_fill_session and fill_session:
+                    next_last_fill_session = max(prev_last_fill_session, fill_session)
+                else:
+                    next_last_fill_session = fill_session or prev_last_fill_session
+
             eq_record = dict(eq_pos or {})
             eq_record.update(
                 {
@@ -7378,6 +7593,8 @@ class PaperExecutionAlgorithm:
                     "mark_price": eff_price,
                     "mark_as_of": price_as_of,
                     "mark_source": price_source,
+                    "opened_session": next_opened_session,
+                    "last_fill_session": next_last_fill_session,
                     "initial_margin_reserved": 0.0,
                     "maintenance_margin_required": 0.0,
                     "unrealized_pnl": 0.0,
@@ -7432,7 +7649,7 @@ class PaperExecutionAlgorithm:
             if len(self._ledger_fill_history) > 256:
                 self._ledger_fill_history = self._ledger_fill_history[-256:]
             try:
-                self._record_fill()
+                self._record_fill(filled_at=filled_at)
             except Exception:
                 self._ledger_fill_history = self._ledger_fill_history[:prev_hist_len]
                 raise
@@ -9099,6 +9316,8 @@ class PaperRuntimeService:
             capital_pool_reader=capital_pool_reader,
         )
         self._algo._after_signal_context_hook = self._maybe_process_futures_lifecycle
+        self._algo._session_clock = lambda: self._valuation_now()
+        self._last_ca_tick_queried = False
         self._account_ledger_enabled = _as_bool(os.getenv("PANTHEON_PAPER_ACCOUNT_LEDGER"))
         self._account_adoption_attempt: tuple[str, bool] | None = None
         self._account_adoption_retry: tuple[str, int, float] | None = None
@@ -9362,7 +9581,10 @@ class PaperRuntimeService:
                     self._last_skipped_status = None
                     self._algo._drained_signal_contexts.clear()
                     self._maybe_apply_corporate_actions()
+                    fills_before = self._algo._fill_count
                     self._consumer.drain(algo=self._algo)
+                    if not self._last_ca_tick_queried and self._algo._fill_count > fills_before:
+                        self._maybe_apply_corporate_actions()
                     self._maybe_process_futures_lifecycle()
                     self._last_drain_at = _iso_now()
                     self._last_error = None
@@ -9439,19 +9661,32 @@ class PaperRuntimeService:
             return None
 
     def _maybe_apply_corporate_actions(self) -> list[dict[str, Any]]:
-        """Query governed ``tw_corporate_action`` once per tick for held Taiwan symbols only."""
-        held_symbols = self._algo._held_corporate_action_symbols()
-        if not held_symbols or not self._corporate_action_store_available():
+        """Query governed ``tw_corporate_action`` once per tick for eligible held Taiwan symbols only."""
+        self._last_ca_tick_queried = False
+        entitlements = self._algo._held_corporate_action_entitlements()
+        if not entitlements or not self._corporate_action_store_available():
             return []
         valuation_now = getattr(self, "_valuation_now", None)
         now_dt = valuation_now() if callable(valuation_now) else datetime.now(timezone.utc)
         end_day = (now_dt + timedelta(hours=8)).date()
-        start_day = end_day - timedelta(days=30)
-        first_fill = _parse_iso_utc(self._algo._first_fill_at)
-        if first_fill is not None:
-            first_day = (first_fill + timedelta(hours=8)).date()
-            if first_day < start_day:
-                start_day = first_day
+        account_first_session = self._algo._taiwan_session_date(self._algo._first_fill_at)
+        eligible_symbols: list[str] = []
+        eligible_starts: list[date] = []
+        for sym, opened_session in sorted(entitlements.items()):
+            basis_session = opened_session or account_first_session
+            if basis_session is not None:
+                try:
+                    sym_start = date.fromisoformat(basis_session) + timedelta(days=1)
+                except ValueError:
+                    sym_start = end_day - timedelta(days=30)
+            else:
+                sym_start = end_day - timedelta(days=30)
+            if sym_start <= end_day:
+                eligible_symbols.append(sym)
+                eligible_starts.append(sym_start)
+        if not eligible_symbols:
+            return []
+        start_day = min(eligible_starts)
         from services.source_ingestion.corporate_action_reader import (
             CorporateActionUnavailable,
             MAX_SPAN_DAYS,
@@ -9462,9 +9697,10 @@ class PaperRuntimeService:
         if start_day > end_day:
             start_day = end_day
         as_of_iso = now_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        self._last_ca_tick_queried = True
         try:
             result = read_governed_corporate_actions(
-                held_symbols,
+                eligible_symbols,
                 start_day.isoformat(),
                 end_day.isoformat(),
                 root=getattr(self, "_corporate_action_root", None),
@@ -9472,7 +9708,7 @@ class PaperRuntimeService:
                 reader=getattr(self, "_corporate_action_reader", None),
             )
         except CorporateActionUnavailable as exc:
-            log.warning("corporate action reader unavailable for held symbols %s: %s", held_symbols, exc)
+            log.warning("corporate action reader unavailable for held symbols %s: %s", eligible_symbols, exc)
             return []
         actions = result.get("actions") or []
         if not actions:
@@ -9979,8 +10215,8 @@ class PaperRuntimeService:
         return exact_payload
 
     def _on_order_event(self, event: OrderEvent) -> None:
-        """Event sink: a committed paper fill is never undone by publication."""
-        if event.event_type != "paper_fill_simulated":
+        """Event sink: a committed paper fill or corporate action is never undone by publication."""
+        if event.event_type not in {"paper_fill_simulated", CORPORATE_ACTION_ADJUSTED_EVENT_TYPE}:
             self._handle_order_event(event)
             return
         try:
@@ -10479,7 +10715,15 @@ class PaperRuntimeService:
                     created_at=event.created_at,
                 )
                 if built is not None:
-                    sender(built)
+                    delivered = sender(built)
+                    if (
+                        delivered is False
+                        and getattr(self._telemetry, "enabled", False)
+                        and self._algo._durable_fill_publication
+                    ):
+                        raise RuntimeError(
+                            f"corporate action telemetry delivery deferred for {event.event_id}"
+                        )
                 else:
                     self._telemetry.emit(event.event_type, metrics, metadata=telemetry_metadata)
             else:
