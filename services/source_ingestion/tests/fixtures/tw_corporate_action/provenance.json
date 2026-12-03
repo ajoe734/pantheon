@@ -176,5 +176,131 @@
     "fetched_at": "2026-12-02T23:50:41.721754+00:00",
     "sha256": "e3ed340892dc290fc70a8567fb955e2f6568cac25a86f61d26718316f3e2f31d",
     "path": "tpex-dividend-full.json"
+  },
+  {
+    "url": "https://www.twse.com.tw/rwd/zh/announcement/announcement?startDate=<YYYYMMDD>&endDate=<YYYYMMDD>&keyword=8476&response=json",
+    "status": 200,
+    "fetched_at": "2026-12-03T00:29:00+00:00",
+    "sha256": "7ec1c97670749f328d2ef2f3fba85c149f4ebc953a8d712dd9c036d64ff4cf9e",
+    "path": "twse-announcement-8476.json",
+    "source_digest_manifest": "twse-par-official-sha256.txt",
+    "query_note": "Bounded TWSE公文公告 date search preceding TWTB8U resumption 2024-11-11 for keyword=8476; unmodified official response verified by twse-par-official-sha256.txt."
+  },
+  {
+    "url": "https://www.twse.com.tw/rwd/zh/announcement/announcement_detail?id=BF9D9A298D1D11EFAC832D9568472C08&response=json",
+    "status": 200,
+    "fetched_at": "2026-12-03T00:31:00+00:00",
+    "sha256": "3b8738b13da0f46499aabc1cfdc9e55302f584c66f28c723fe150e6cc5c6a856",
+    "path": "twse-notice-8476.json",
+    "source_digest_manifest": "twse-par-official-sha256.txt",
+    "official_notice_id": "BF9D9A298D1D11EFAC832D9568472C08"
+  },
+  {
+    "url": "https://www.twse.com.tw/rwd/zh/announcement/announcement?startDate=<YYYYMMDD>&endDate=<YYYYMMDD>&keyword=4763&response=json",
+    "status": 200,
+    "fetched_at": "2026-12-03T00:28:00+00:00",
+    "sha256": "848f31c25c71ad12d6f7182cdce02cb955adf2e39a8dfff17066e2c15a7e4398",
+    "path": "twse-announcement-4763.json",
+    "source_digest_manifest": "twse-par-official-sha256.txt",
+    "query_note": "Bounded TWSE公文公告 date search preceding TWTB8U resumption 2025-06-30 for keyword=4763; unmodified official response verified by twse-par-official-sha256.txt."
+  },
+  {
+    "url": "https://www.twse.com.tw/rwd/zh/announcement/announcement_detail?id=2D588C48527B11F0AC832D9568472C08&response=json",
+    "status": 200,
+    "fetched_at": "2026-12-03T00:30:00+00:00",
+    "sha256": "33116fef9d83a263a03908697c399d1edcc9b1cb030efb7a09e647180c2d96f9",
+    "path": "twse-notice-4763.json",
+    "source_digest_manifest": "twse-par-official-sha256.txt",
+    "official_notice_id": "2D588C48527B11F0AC832D9568472C08"
+  },
+  {
+    "url": "https://www.twse.com.tw/rwd/zh/announcement/announcement?startDate=<YYYYMMDD>&endDate=<YYYYMMDD>&keyword=6919&response=json",
+    "status": 200,
+    "fetched_at": "2026-12-03T00:29:00+00:00",
+    "sha256": "fbfa69ac9175ed02f876778d1cc37214a97179581e55f0412327e37252080bb9",
+    "path": "twse-announcement-6919.json",
+    "source_digest_manifest": "twse-par-official-sha256.txt",
+    "query_note": "Bounded TWSE公文公告 date search preceding TWTB8U resumption 2025-07-21 for keyword=6919; unmodified official response verified by twse-par-official-sha256.txt."
+  },
+  {
+    "url": "https://www.twse.com.tw/rwd/zh/announcement/announcement_detail?id=C0BD2493555611F0AC832D9568472C08&response=json",
+    "status": 200,
+    "fetched_at": "2026-12-03T00:31:00+00:00",
+    "sha256": "bb4bb7fd9ed287fe70156c009fcff8d34a61c0c3b10abfffb6b0fba9fe5ed50c",
+    "path": "twse-notice-6919.json",
+    "source_digest_manifest": "twse-par-official-sha256.txt",
+    "official_notice_id": "C0BD2493555611F0AC832D9568472C08"
+  },
+  {
+    "url": "https://www.twse.com.tw/rwd/zh/announcement/announcement?startDate=<YYYYMMDD>&endDate=<YYYYMMDD>&keyword=2327&response=json",
+    "status": 200,
+    "fetched_at": "2026-12-03T00:29:00+00:00",
+    "sha256": "8aac9981d8fa9ecc1dcbeb0620d7a1f8a18369c957ae80e2f52f8e980be1be4c",
+    "path": "twse-announcement-2327.json",
+    "source_digest_manifest": "twse-par-official-sha256.txt",
+    "query_note": "Bounded TWSE公文公告 date search preceding TWTB8U resumption 2025-08-25 for keyword=2327; unmodified official response verified by twse-par-official-sha256.txt."
+  },
+  {
+    "url": "https://www.twse.com.tw/rwd/zh/announcement/announcement_detail?id=802A52346DF311F0AC832D9568472C08&response=json",
+    "status": 200,
+    "fetched_at": "2026-12-03T00:31:00+00:00",
+    "sha256": "ce757c88f17ab306fd58f1f459ce3c0be352f02a129ac2f06ae3ad3e2265329d",
+    "path": "twse-notice-2327.json",
+    "source_digest_manifest": "twse-par-official-sha256.txt",
+    "official_notice_id": "802A52346DF311F0AC832D9568472C08"
+  },
+  {
+    "url": "https://www.twse.com.tw/rwd/zh/announcement/announcement?startDate=<YYYYMMDD>&endDate=<YYYYMMDD>&keyword=8422&response=json",
+    "status": 200,
+    "fetched_at": "2026-12-03T00:29:00+00:00",
+    "sha256": "041159cc89d2afbb6e7b62f5366fb140505fe555eaeff475bd35fae9d3bf715e",
+    "path": "twse-announcement-8422.json",
+    "source_digest_manifest": "twse-par-official-sha256.txt",
+    "query_note": "Bounded TWSE公文公告 date search preceding TWTB8U resumption 2025-11-17 for keyword=8422; unmodified official response verified by twse-par-official-sha256.txt."
+  },
+  {
+    "url": "https://www.twse.com.tw/rwd/zh/announcement/announcement_detail?id=A77058ADAE5711F0AC832D9568472C08&response=json",
+    "status": 200,
+    "fetched_at": "2026-12-03T00:31:00+00:00",
+    "sha256": "f97a7cd9abd7d99751efe67ad49a96dcf6b0ee190fa10b1251b59d320b599cc0",
+    "path": "twse-notice-8422.json",
+    "source_digest_manifest": "twse-par-official-sha256.txt",
+    "official_notice_id": "A77058ADAE5711F0AC832D9568472C08"
+  },
+  {
+    "url": "https://www.twse.com.tw/rwd/zh/announcement/announcement?startDate=<YYYYMMDD>&endDate=<YYYYMMDD>&keyword=7780&response=json",
+    "status": 200,
+    "fetched_at": "2026-12-03T00:29:00+00:00",
+    "sha256": "cc05fd917efdc52b2d047d98b169eca0f0d55be6a6c376cbb3b4477f8d5cfe78",
+    "path": "twse-announcement-7780.json",
+    "source_digest_manifest": "twse-par-official-sha256.txt",
+    "query_note": "Bounded TWSE公文公告 date search preceding TWTB8U resumption 2026-01-19 for keyword=7780; unmodified official response verified by twse-par-official-sha256.txt."
+  },
+  {
+    "url": "https://www.twse.com.tw/rwd/zh/announcement/announcement_detail?id=0CD98E55E0AD11F0AC832D9568472C08&response=json",
+    "status": 200,
+    "fetched_at": "2026-12-03T00:31:00+00:00",
+    "sha256": "30fbe04bd0f63de664be454d47db7f6efa1b8adcbf7e9ac59c58f64d09d1818c",
+    "path": "twse-notice-7780.json",
+    "source_digest_manifest": "twse-par-official-sha256.txt",
+    "official_notice_id": "0CD98E55E0AD11F0AC832D9568472C08"
+  },
+  {
+    "url": "https://www.twse.com.tw/rwd/zh/announcement/announcement?startDate=<YYYYMMDD>&endDate=<YYYYMMDD>&keyword=6949&response=json",
+    "status": 200,
+    "fetched_at": "2026-12-03T00:29:00+00:00",
+    "sha256": "e28296997facdcc49ae049d3119801afee879e652949bb230fc321a57b3236b2",
+    "path": "twse-announcement-6949.json",
+    "source_digest_manifest": "twse-par-official-sha256.txt",
+    "query_note": "Bounded TWSE公文公告 date search preceding TWTB8U resumption 2026-09-07 for keyword=6949; unmodified official response verified by twse-par-official-sha256.txt."
+  },
+  {
+    "url": "https://www.twse.com.tw/rwd/zh/announcement/announcement_detail?id=A14AFFB3A5B611F19A80005056BE3760&response=json",
+    "status": 200,
+    "fetched_at": "2026-12-03T00:31:00+00:00",
+    "sha256": "f9fe34ce4cdaa771e2f1663b8ad11c4dfd014991ca6fef2eafecc0b648ff587d",
+    "path": "twse-notice-6949.json",
+    "source_digest_manifest": "twse-par-official-sha256.txt",
+    "official_notice_id": "A14AFFB3A5B611F19A80005056BE3760"
   }
 ]

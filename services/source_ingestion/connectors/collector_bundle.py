@@ -433,6 +433,7 @@ CORPORATE_ACTION_RAW_CACHE_RETENTION_DAYS = 90
 CORPORATE_ACTION_KEYS = (
     "action_id", "venue", "action_type", "effective_date", "halt_start", "halt_end_inclusive", "resume_date",
     "previous_close", "reference_price", "ratio_as_published", "price_factor", "quantity_factor",
+    "old_par_value", "new_par_value", "official_notice_id", "official_notice_no", "official_notice_date",
     "cash_dividend", "capital_return", "adjustment_eligible", "api_endpoint", "response_sha256", "provenance",
     "coverage_start", "coverage_end", "report",
 )
@@ -2337,7 +2338,7 @@ class CollectorBundleAdapter:
                                          str(row.get("action_type", "")), str(row.get("effective_date", "")))
                     if row.get("action_id") != expected:
                         raise SourceEvidenceError("invalid official corporate-action identity")
-                    for key in ("price_factor", "quantity_factor", "previous_close", "reference_price"):
+                    for key in ("price_factor", "quantity_factor", "previous_close", "reference_price", "old_par_value", "new_par_value"):
                         value = row.get(key)
                         if value is not None and (isinstance(value, bool) or not isinstance(value, (float,int))
                                                   or not 0 < value < float("inf")):

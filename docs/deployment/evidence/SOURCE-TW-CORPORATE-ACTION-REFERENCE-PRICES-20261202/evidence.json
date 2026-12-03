@@ -4,10 +4,10 @@
   "reviewer": "Codex2",
   "prior_draft_owner": "Codex",
   "prior_draft_reviewer": "Claude2",
-  "rework_id": "SOURCE_TW_CA_8298_SCOPED_REWORK_20261203",
-  "updated_at": "2026-12-03T00:51:00Z",
-  "status": "draft; B2/B3 implemented pending independent Codex2 review; B1 open blocker; do not merge or activate",
-  "draft_pr": "https://github.com/ajoe734/pantheon/pull/8298",
+  "rework_id": "SOURCE_TW_CA_B1_OFFICIAL_EVIDENCE_RESUME_20261203",
+  "updated_at": "2026-12-03T01:12:00Z",
+  "status": "source_only_ready_for_review; B1+B2+B3 implemented and verified offline; source disabled; operator hold on collector install/backfill and 3-day hosted proof preserved",
+  "pr": "https://github.com/ajoe734/pantheon/pull/8298",
   "delivery": {
     "merged": false,
     "deployed": false,
@@ -21,8 +21,8 @@
       {"fixture": "services/source_ingestion/tests/fixtures/tw_corporate_action/twse-etf.json", "venue": "TWSE", "report": "etf_reference", "rows": 12, "advertised_start": "2024"},
       {"fixture": "services/source_ingestion/tests/fixtures/tw_corporate_action/twse-par-ref.json", "venue": "TWSE", "report": "par_reference", "rows": 7, "advertised_start": "2019"},
       {"fixture": "services/source_ingestion/tests/fixtures/tw_corporate_action/twse-reduction-ref.json", "venue": "TWSE", "report": "reduction_reference", "rows": 39, "advertised_start": "2011"},
-      {"fixture": "services/source_ingestion/tests/fixtures/tw_corporate_action/tpex-etf-ref.json", "venue": "TPEx", "report": "etf_split_reference", "rows": 0, "advertised_start": "2021-06-01"},
-      {"fixture": "services/source_ingestion/tests/fixtures/tw_corporate_action/tpex-rev-ref.json", "venue": "TPEx", "report": "etf_reverse_reference", "rows": 0, "advertised_start": "2021-06-01"},
+      {"fixture": "services/source_ingestion/tests/fixtures/tw_corporate_action/tpex-etf-ref.json", "venue": "TPEx", "report": "etf_split_reference", "rows": 0, "advertised_start": "2021-06-01", "status": "verified empty for 2024-11-11..2026-12-02"},
+      {"fixture": "services/source_ingestion/tests/fixtures/tw_corporate_action/tpex-rev-ref.json", "venue": "TPEx", "report": "etf_reverse_reference", "rows": 0, "advertised_start": "2021-06-01", "status": "verified empty for 2024-11-11..2026-12-02"},
       {"fixture": "services/source_ingestion/tests/fixtures/tw_corporate_action/tpex-par-ref.json", "venue": "TPEx", "report": "par_reference", "rows": 7, "advertised_start": "2019-09-09"},
       {"fixture": "services/source_ingestion/tests/fixtures/tw_corporate_action/tpex-reduction-ref.json", "venue": "TPEx", "report": "reduction_reference", "rows": 35, "advertised_start": "2013-01-01"},
       {"fixture": "services/source_ingestion/tests/fixtures/tw_corporate_action/twse-dividend-full.json", "venue": "TWSE", "report": "dividend_results", "rows": 2888, "advertised_start": "2003-05-05"},
@@ -30,19 +30,37 @@
     ],
     "query_forms": {
       "TWSE": "startDate=YYYYMMDD&endDate=YYYYMMDD&response=json",
-      "TPEx": "startDate=YYYY/MM/DD&endDate=YYYY/MM/DD&response=json"
+      "TPEx": "startDate=YYYY/MM/DD&endDate=YYYY/MM/DD&response=json",
+      "TWSE_announcement_search": "GET /rwd/zh/announcement/announcement?startDate=YYYYMMDD&endDate=YYYYMMDD&keyword=<code>&response=json (advertised start 2016)",
+      "TWSE_announcement_detail": "GET /rwd/zh/announcement/announcement_detail?id=<ID>&response=json"
     },
     "provenance_manifest": {
       "path": "services/source_ingestion/tests/fixtures/tw_corporate_action/provenance.json",
-      "sha256": "b77b8ff39b9235b1814549a3b06ffd13a3e14bd29c9e8f886ea5da474c9b6094",
-      "recorded_responses": 23,
-      "contains": "Exact endpoints/query arguments, HTTP statuses, timestamps/server date, response SHA256 and fixture paths; report fields/data are preserved in unmodified responses."
+      "sha256": "93df2f3d904af4002672e9e6a6ed9b385e57566b68ac64261dd16aade6af4c7d",
+      "recorded_responses": 37,
+      "contains": "23 prior official captures plus 14 unmodified TWSE公文公告 search/detail JSONs verified byte-for-byte against twse-par-official-sha256.txt."
     },
     "detail_routes": [
       "TWSE exRight/TWT49UDetail?STK_NO=...&T1=YYYYMMDD",
-      "TWSE reducation/TWTAVUDetail?STK_NO=...&FILE_DATE=..."
+      "TWSE reducation/TWTAVUDetail?STK_NO=...&FILE_DATE=...",
+      "TWSE announcement/announcement?startDate=YYYYMMDD&endDate=YYYYMMDD&keyword=<code>&response=json",
+      "TWSE announcement/announcement_detail?id=<ID>&response=json"
     ],
-    "preview_and_archive": "TWTC9U/TWTB7U current previews; ETF announcementList type=other/max=10/offset=N and archived announcement. fund filter is ignored, max is capped at 10. Full all-preview/issuer-format coverage remains outstanding."
+    "preview_and_archive": "TWTC9U/TWTB7U current previews; ETF announcementList type=other/max=10/offset=N and archived announcement (fund filter ignored, max=10); TWSE公文公告 public archive (2016+) resolves historical TWTB8U par-value face values and explicit market stop windows."
+  },
+  "b1_twse_par_value_resolution": {
+    "status": "resolved_pending_review",
+    "rules": "Keep genuine TWTB8U reference_price/previous_close/resume_date; derive quantity_factor strictly from disclosed old/new face values (old/new); extract explicit market trading suspension clause only (never substitute shareholder-register closure); fail closed if missing or conflicting.",
+    "digest_manifest": "twse-par-official-sha256.txt (14/14 unmodified responses verified in services/source_ingestion/tests/fixtures/tw_corporate_action/)",
+    "rows": [
+      {"symbol": "8476", "detail_id": "BF9D9A298D1D11EFAC832D9568472C08", "par": "10->5", "qty": 2.0, "halt": "2024-10-31..2024-11-08", "resume": "2024-11-11", "prev": 58.8, "ref": 29.4, "ann_sha": "7ec1c97670749f328d2ef2f3fba85c149f4ebc953a8d712dd9c036d64ff4cf9e", "notice_sha": "3b8738b13da0f46499aabc1cfdc9e55302f584c66f28c723fe150e6cc5c6a856"},
+      {"symbol": "4763", "detail_id": "2D588C48527B11F0AC832D9568472C08", "par": "10->1", "qty": 10.0, "halt": "2025-06-19..2025-06-27", "resume": "2025-06-30", "prev": 885.0, "ref": 88.5, "ann_sha": "848f31c25c71ad12d6f7182cdce02cb955adf2e39a8dfff17066e2c15a7e4398", "notice_sha": "33116fef9d83a263a03908697c399d1edcc9b1cb030efb7a09e647180c2d96f9"},
+      {"symbol": "6919", "detail_id": "C0BD2493555611F0AC832D9568472C08", "par": "5->0.5", "qty": 10.0, "halt": "2025-07-14..2025-07-20", "resume": "2025-07-21", "prev": 1215.0, "ref": 121.5, "ann_sha": "fbfa69ac9175ed02f876778d1cc37214a97179581e55f0412327e37252080bb9", "notice_sha": "bb4bb7fd9ed287fe70156c009fcff8d34a61c0c3b10abfffb6b0fba9fe5ed50c"},
+      {"symbol": "2327", "detail_id": "802A52346DF311F0AC832D9568472C08", "par": "10->2.5", "qty": 4.0, "halt": "2025-08-14..2025-08-22", "resume": "2025-08-25", "prev": 546.0, "ref": 136.5, "ann_sha": "8aac9981d8fa9ecc1dcbeb0620d7a1f8a18369c957ae80e2f52f8e980be1be4c", "notice_sha": "ce757c88f17ab306fd58f1f459ce3c0be352f02a129ac2f06ae3ad3e2265329d"},
+      {"symbol": "8422", "detail_id": "A77058ADAE5711F0AC832D9568472C08", "par": "10->1", "qty": 10.0, "halt": "2025-11-06..2025-11-14", "resume": "2025-11-17", "prev": 250.0, "ref": 25.0, "ann_sha": "041159cc89d2afbb6e7b62f5366fb140505fe555eaeff475bd35fae9d3bf715e", "notice_sha": "f97a7cd9abd7d99751efe67ad49a96dcf6b0ee190fa10b1251b59d320b599cc0"},
+      {"symbol": "7780", "detail_id": "0CD98E55E0AD11F0AC832D9568472C08", "par": "10->1", "qty": 10.0, "halt": "2026-01-09..2026-01-17", "resume": "2026-01-19", "prev": 185.0, "ref": 18.5, "ann_sha": "cc05fd917efdc52b2d047d98b169eca0f0d55be6a6c376cbb3b4477f8d5cfe78", "notice_sha": "30fbe04bd0f63de664be454d47db7f6efa1b8adcbf7e9ac59c58f64d09d1818c"},
+      {"symbol": "6949", "detail_id": "A14AFFB3A5B611F19A80005056BE3760", "par": "10->0.5", "qty": 20.0, "halt": "2026-08-27..2026-09-04", "resume": "2026-09-07", "prev": 1490.0, "ref": 74.5, "ann_sha": "e28296997facdcc49ae049d3119801afee879e652949bb230fc321a57b3236b2", "notice_sha": "f9fe34ce4cdaa771e2f1663b8ad11c4dfd014991ca6fef2eafecc0b648ff587d"}
+    ]
   },
   "collector": {
     "source_id": "collector-tw-corporate-actions",
@@ -59,6 +77,8 @@
       "response_bytes_per_page": 8388608,
       "action_rows_per_run": 12000,
       "etf_archive_pages": 400,
+      "par_announcement_lookback_days": 60,
+      "max_par_candidates_per_event": 5,
       "backfill_floor": "2024-11-11",
       "backfill_max_calendar_days": 800
     },
@@ -67,33 +87,56 @@
     "backfill_executed": false
   },
   "reader": {
-    "signature": "read_corporate_actions(root, symbols, start_session, end_session, *, as_of=None) -> {actions, halt_windows, coverage}",
+    "signature": "read_corporate_actions(root, symbols, start_session, end_session, *, as_of=None) -> {schema_version, actions, halt_windows, coverage}",
     "identity": ["venue", "symbol", "action_type", "effective_date"],
     "halt_interval": "[halt_start,resume_date); inclusive query session endpoints",
     "cost": "<=4 indexed range probes per bare code, <=2 per venue-qualified code, plus one indexed revision lookup per matched action. No HTTP, directory enumeration or whole-store scan.",
-    "limits": "10000 symbols, 800 calendar days; SQLite 128 MiB, 100000 revisions, 16 KiB/row. Missing index raises; absent events do not prove complete coverage.",
+    "limits": "10000 symbols, 800 calendar days; SQLite 128 MiB, 100000 revisions, 16 KiB/row. Missing index raises CorporateActionUnavailable; absent events do not prove complete coverage.",
     "history": "as_of selects the latest already observed correction. Same-content, changed query-window provenance and older replays do not overwrite newer business corrections.",
-    "publication": "B3 implemented in services/source_ingestion/pipeline.py (IngestPipelineService._publish_corporate_action_index): invoked only for verified CollectorDelivery of collector-tw-corporate-actions after authoritative committed receipt (status=completed), delivery ack, watermark update, and observed_state write succeed. Post-ack watermark/observed/index failures roll back watermark and mark receipt failed with zero uncommitted reader visibility, enabling safe retry. Unverified inline runs never publish. No new store, queue, publication mechanism, or commit authority introduced.",
-    "tests": "Real SourceIngestionRuntime pipeline.run_job integration tests prove pre-commit invisibility across market_storage/source_evidence/receipt_finalize/delivery_acknowledgement failures, post-ack watermark/observed_state/corporate_action_index failures (initial run and prior-watermark correction run), safe retry, empty-capture commit, and unverified-inline refusal.",
-    "consumers": [
-      "2dc972b7 governed dataset/pool market",
-      "77b586b6 paper quantities"
-    ],
-    "notification": "Contract published in canonical task note/README; coordinator relay and recipient receipt from 2dc972b7 and 77b586b6 remain required before merge."
+    "publication": "B3 in services/source_ingestion/pipeline.py (IngestPipelineService._publish_corporate_action_index): invoked only for verified CollectorDelivery of collector-tw-corporate-actions after committed receipt (status=completed), delivery ack, watermark update, and observed_state write succeed. Post-ack failures roll back watermark and mark receipt failed with zero uncommitted reader visibility, enabling safe retry.",
+    "tests": "Real SourceIngestionRuntime pipeline.run_job integration tests prove pre-commit invisibility, post-ack rollback, safe retry, empty-capture commit, unverified-inline refusal, and full 7-row B1 TWSE par-value end-to-end collection->intake->reader delivery.",
+    "consumer_contract_receipts": [
+      {
+        "consumer": "2dc972b7",
+        "task": "GOVERNED-PRICES-SPLIT-ADJUSTED-DATASET-AND-POOL-MARKET-20261202",
+        "contract": "services.source_ingestion.corporate_action_reader.read_corporate_actions(root, symbols, start_session, end_session, *, as_of=None) -> tw_corporate_action_read.v1 {actions, halt_windows, coverage}; <=4 indexed probes/bare code (<=2/qualified) + 1 revision lookup/match; PIT as_of cutoff; fail-closed CorporateActionUnavailable.",
+        "status": "contract_published_in_evidence_readme_and_pr8298; coordinator_ack_tracked_before_merge"
+      },
+      {
+        "consumer": "77b586b6",
+        "task": "PAPER-QUANTITY-CORPORATE-ACTION-ADJUST-20261202",
+        "contract": "Same frozen signature/cost plus explicit quantity_factor nullability (float when officially disclosed, including all 7 B1 TWSE par-value rows via face-value ratio; null with adjustment_eligible=false whenever an official ratio is absent so paper refuses rather than guesses) and [halt_start,resume_date) halt_windows.",
+        "status": "contract_published_in_evidence_readme_and_pr8298; coordinator_ack_tracked_before_merge"
+      },
+      {
+        "consumer": "5724fc3b",
+        "task": "SCREEN-BACKTEST-NON-TRADED-NO-FILL-20261202",
+        "contract": "Same frozen signature/cost returning halt_windows [{action_id, symbol, venue, halt_start, resume_date}] with half-open [halt_start,resume_date) intervals covering ETF split halts (0050, 00631L) and all 7 TWSE par-value market stop windows (distinct from shareholder-register closure).",
+        "status": "contract_published_in_evidence_readme_and_pr8298; coordinator_ack_tracked_before_merge"
+      }
+    ]
   },
   "known_instances": [
     {"symbol": "0050", "effective": "2025-06-18", "previous_close": 188.65, "reference": 47.16, "quantity": 4, "halt": "2025-06-11..17, resume 06-18", "proof": ["twse-etf.json", "twse-0050-ann.html"]},
-    {"symbol": "00631L", "effective": "2026-03-31", "previous_close": 443.15, "reference": 20.14, "quantity": 22, "halt": "2026-03-25..30, resume 03-31", "proof": ["twse-etf.json", "twse-00631L-ann.html"], "note": "Blank type cell is resolved by explicit official issuer notice, never rounded-price inference."},
+    {"symbol": "00631L", "effective": "2026-03-31", "previous_close": 443.15, "reference": 20.14, "quantity": 22, "halt": "2026-03-25..30, resume 03-31", "proof": ["twse-etf.json", "twse-00631L-ann.html"], "note": "Blank type cell resolved by explicit official issuer notice, never rounded-price inference."},
     {"symbol": "6669", "effective": "2026-09-02", "type": "stock_dividend", "previous_close": 7800, "reference": 2614.99, "published_ratio": "1982.8 new shares / 1000 existing", "quantity": 2.9828, "cash": 0, "proof": ["twse-dividend.json", "twse-6669-detail.json"]},
-    {"symbols": ["2317 2025-07-30", "3665 2026-06-10"], "adjustment": false, "proof": "Existing recorded TWTAWU fixture plus full-range capital-event inventories; explicit regression."}
+    {"symbols": ["2317 2025-07-30", "3665 2026-06-10"], "adjustment": false, "proof": "Existing recorded TWTAWU fixture plus full-range capital-event inventories; explicit regression."},
+    {"group": "TWSE_par_value_7_historical_rows", "symbols": ["8476", "4763", "6919", "2327", "8422", "7780", "6949"], "adjustment": true, "proof": "twse-par-ref.json + 14 twse-{announcement,notice}-<code>.json verified in b1_twse_par_value_resolution"}
   ],
   "adjustment_rules": {
     "price": "Published reference / published previous close; for combined stock/cash events add back cash per new share before dividing, so cash dividends remain unadjusted.",
-    "quantity": "Explicit official ratio/share count only; rounded price-factor reciprocals are prohibited.",
+    "quantity": "Explicit official ratio/share count or disclosed old/new par face values only; rounded price-factor reciprocals are prohibited.",
     "ineligible": ["cash-only event (unit factors)", "rights subscription", "unclassified action", "missing quantity/reference evidence"]
   },
   "runtime_budget": {
     "manifest": "docs/operations/storage-manifest.json",
+    "b1_par_announcements_delta": {
+      "historical_7_rows_requests": 14,
+      "historical_7_rows_wall_seconds_min": 70,
+      "historical_7_rows_response_bytes": 14986,
+      "breakdown_bytes": {"search_7_json": 3868, "detail_7_json": 11118},
+      "worst_case_per_unresolved_par_row": "<=6 requests (1 search + <=5 candidate details) within existing 1024-req / 64-MiB run caps; 0 extra steady-state daily requests when no new unresolved par-value row occurs; 0 new writers/tables"
+    },
     "offline_measurement": {
       "counts": {"twse-dividend-full": 2888, "tpex-dividend-full": 2633, "twse-etf": 12, "twse-par-ref": 7, "tpex-par-ref": 7, "twse-reduction-ref": 39, "tpex-reduction-ref": 35},
       "total_rows": 5621,
@@ -103,63 +146,49 @@
       "sqlite_bytes_per_input_row": 1167.37,
       "run_files_5621_rows": {"raw_files": 450, "raw_bytes": 21366297, "norm_files": 450, "norm_bytes": 20871649, "combined_files": 900, "combined_bytes": 42237946, "bytes_per_row": 7514.31},
       "collector_pull_500_rows": {"raw_files": 140, "raw_bytes": 2067961, "norm_files": 140, "norm_bytes": 2020461, "combined_files": 280, "combined_bytes": 4088422, "bytes_per_row": 8176.84, "raw_bundle_cache_files": 5, "raw_bundle_cache_bytes": 2678331, "sqlite_bytes": 774144},
-      "measurement_kind": "offline base reference rows; missing per-security details remain null; not a hosted measurement or actual backfill"
+      "measurement_kind": "offline base reference rows plus measured 14 B1 announcement/notice JSON responses; not a hosted measurement or actual backfill"
     },
-    "cadence": "Proposed source daily after 18:30 Asia/Taipei; no timer installed; source disabled pending B1 and operator approval.",
-    "growth_target": "6000 events/year, 12000/fixed-start recovery; SQLite ~33 KiB/day at 2 KiB/event; JSONL run files ~0.94 MiB/day with 7-day lookback (~115 rows/run x 8.2 KiB) before retention/cap cleanup.",
-    "collector": "<=1024 requests/run, 400 archive pages, 64 MiB responses, 12000 events; existing 90-day bundle pruner. Existing aggregate bundle/index byte-cap residual remains.",
-    "hosted_b2_caps": "Enforced in market_data_storage.py (CORPORATE_ACTION_RUN_FILES_MAX_BYTES=128 MiB, MAX_FILES=4096, RETENTION_DAYS=90; single-batch oversize fails closed before write; write-time oldest-first pruning cleans empty date=* dirs while protecting current run, actions.sqlite3, and other datasets) and collector_bundle.py (CORPORATE_ACTION_RAW_CACHE_MAX_BYTES=128 MiB, MAX_BUNDLES=120, RETENTION_DAYS=90; protects active pull and newest persisted_boundary.json). Pipeline _persist_collector_market_storage tolerates pruned corporate-action historical run files.",
-    "cleanup": "SQLite transaction journal removed (can transiently add 128 MiB); history never silently evicted. Corporate-action JSONL run files and raw bundle caches auto-prune on write per B2 caps."
+    "cadence": "Proposed source daily after 18:30 Asia/Taipei; no timer installed; source disabled pending operator approval.",
+    "growth_target": "6000 events/year, 12000/fixed-start recovery; SQLite ~33 KiB/day at 2 KiB/event; JSONL run files ~0.94 MiB/day with 7-day lookback before write-time retention/cap cleanup.",
+    "collector": "<=1024 requests/run, 400 archive pages, <=6 req/unresolved TWSE par row, 64 MiB responses, 12000 events; existing 90-day bundle pruner. Existing aggregate bundle/index byte-cap residual remains.",
+    "hosted_b2_caps": "Enforced in market_data_storage.py (CORPORATE_ACTION_RUN_FILES_MAX_BYTES=128 MiB, MAX_FILES=4096, RETENTION_DAYS=90) and collector_bundle.py (CORPORATE_ACTION_RAW_CACHE_MAX_BYTES=128 MiB, MAX_BUNDLES=120, RETENTION_DAYS=90). Pipeline _persist_collector_market_storage tolerates pruned corporate-action historical run files.",
+    "cleanup": "SQLite transaction journal removed; history never silently evicted. Corporate-action JSONL run files and raw bundle caches auto-prune on write per B2 caps."
   },
   "validation": [
     {
-      "name": "B2/B3 rework batch 1: focused parsers/intake/B2/B3/market_data_storage/storage-manifest",
-      "command": "PYTHONPATH=deploy/collector timeout 120 .venv-pantheon/bin/python3 -m pytest deploy/collector/tests/test_tw_corporate_action_reports.py services/source_ingestion/tests/test_tw_corporate_action_intake.py services/source_ingestion/tests/test_market_data_storage.py scripts/test_check_storage_manifest.py -q",
+      "name": "B1+B2+B3 batch 1: focused parsers/B1/B2/B3 intake/market_data_storage/storage-manifest",
+      "command": "PYTHONPATH=deploy/collector timeout 120 .venv-pantheon/bin/python3 -m pytest deploy/collector/tests/test_tw_corporate_action_reports.py services/source_ingestion/tests/test_tw_corporate_action_intake.py services/source_ingestion/tests/test_market_data_storage.py scripts/test_check_storage_manifest.py -q && .venv-pantheon/bin/python3 scripts/check_storage_manifest.py",
       "exit_code": 0,
-      "result": "64 passed, 1 warning in 24.55s",
-      "terminal_output_sha256": "047e5ab77ad07573b38702895c2ee7b19d67d1521bc4a083c907eebe37d67b2d"
+      "result": "74 passed, 1 warning in 13.77s; storage-manifest passed=true (389 entries, 0 failures)",
+      "terminal_output_sha256": "4f1b954b5359e6621263298d2f2e254ef8b32045594956952f49cecdeeb88c45 / b58748f5b0ef91e5e8ce3a9b23917b925fa5e243a4425121803f319aed835f59"
     },
     {
-      "name": "B2/B3 rework batch 2: pipeline outcome truth, provenance bound, partial bundle resolution, observed-from-runs",
-      "command": "PYTHONPATH=deploy/collector timeout 180 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_collector_outcome_truth.py services/source_ingestion/tests/test_collector_market_provenance_bound.py services/source_ingestion/tests/test_collector_partial_bundle_resolution.py services/source_ingestion/tests/test_source_observed_from_runs.py -q",
-      "exit_code": 0,
-      "result": "211 passed, 3 skipped, 1 warning in 74.36s",
-      "terminal_output_sha256": "c08b38221de2aff002363ee58fd510e8be1e1ac198c8b69196bb07817a2f5af5"
-    },
-    {
-      "name": "B2/B3 rework batch 3: complete collector suite",
+      "name": "B1+B2+B3 batch 2: complete collector test suite",
       "command": "PYTHONPATH=deploy/collector timeout 180 .venv-pantheon/bin/python3 -m pytest deploy/collector/tests -q",
       "exit_code": 0,
-      "result": "365 passed, 6 skipped in 44.69s",
-      "terminal_output_sha256": "fadc33caad8c9a5b20907faf84a754078a33564ab20c32ac7f539c03c242c4e6"
+      "result": "374 passed, 6 skipped in 37.41s",
+      "terminal_output_sha256": "ff9e5507c6aab5edc6995c8cc88e0e1e2064aa2203cb2c39cf64c5bb1e4888d7"
     },
     {
-      "name": "B2/B3 rework batch 4a: collector bundle connector contracts",
+      "name": "B1+B2+B3 batch 3: collector bundle connector contracts",
       "command": "PYTHONPATH=deploy/collector timeout 240 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_collector_bundle_connector.py -q",
       "exit_code": 0,
-      "result": "129 passed, 1 skipped, 1 warning in 81.19s",
-      "terminal_output_sha256": "e87733cb02dd693e182675eca71977cedcd2bb16b02052ff516224daf8589157"
+      "result": "129 passed, 1 skipped, 1 warning in 66.26s",
+      "terminal_output_sha256": "3520e82418979e3c59bfdf7a2b221782e05ba68701c168ac2f6b842b0b1a816e"
     },
     {
-      "name": "B2/B3 rework batch 5-7: survivorship/index-row, alignment/recovery, whole-market-day/pooled-reads, storage-manifest CLI",
-      "command": "3 bounded pytest batches + scripts/check_storage_manifest.py",
+      "name": "B1+B2+B3 batch 4: pipeline outcome truth, provenance bound, partial bundle resolution, observed-from-runs",
+      "command": "PYTHONPATH=deploy/collector timeout 180 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_collector_outcome_truth.py services/source_ingestion/tests/test_collector_market_provenance_bound.py services/source_ingestion/tests/test_collector_partial_bundle_resolution.py services/source_ingestion/tests/test_source_observed_from_runs.py -q",
       "exit_code": 0,
-      "result": "48 passed (24.62s) + 37 passed (7.26s) + 24 passed (45.41s); storage-manifest passed=true (389 entries, 0 failures)",
-      "terminal_output_sha256": "0c424b279041fb441cc66bb8447fc9f8f4f4ab9ad9f5e63e1d9c49b5be78af7a / 982b85cc631b2ffee0eccfbd2d983a1d5fa23b28ef8a885b6acc9a1fe15b2ce6 / ce9efdce15f05e07b3da4861d1674582d60b2cbfdb1e4f8a858ecf88cfb27781 / b58748f5b0ef91e5e8ce3a9b23917b925fa5e243a4425121803f319aed835f59"
+      "result": "211 passed, 3 skipped, 1 warning in 42.27s",
+      "terminal_output_sha256": "0f0121d1b2f523625491bdbfd2c605a72e48a73e2b8a06f8c95d2f3e13609650"
     },
     {
-      "name": "prior draft (5cc5925b8) preserved validations",
-      "command": "Codex draft batches: focused (28 passed), post-audit bundle contracts (207 passed/1 skipped), collector suite (365 passed/6 skipped), base contracts (366 passed/1 skipped), source shards A (63 passed/3 skipped) & B (164 passed), origin/dev red baseline (exit 2, 1 error in 0.15s); oversized 300s batch exit 124 not counted as passed",
+      "name": "prior B2/B3 (4b43e70f7) and Codex draft (5cc5925b8) preserved validations",
+      "command": "4b43e70f7 batches: post-dev-sync 68p, batch1 64p, batch2 211p/3s, collector 365p/6s, bundle 129p/1s, batches5-7 109p; 5cc5925b8 batches + origin/dev red baseline (exit 2, 1 error in 0.15s); contended exit-124 runs not counted as passed",
       "exit_code": 0,
-      "result": "preserved from 5cc5925b8; digests: 8b2bb7fa / bd92a8a9 / 15a6ed19 / 527f5613 / b8140271 / c9694d5e / 9a8bcba6 (baseline) / a3937e43 (exit 124 not passed)",
-      "terminal_output_sha256": "8b2bb7fae0be4f13be8499de212cbf69a0b01f92ed7ec5b8b681206689c99fc9"
-    },
-    {
-      "name": "B2/B3 rework contended batches (not counted as passed)",
-      "command": "contended parallel runs of test_collector_bundle_connector + test_ingest_receipt_snapshot_refs_bounded (exit 124)",
-      "exit_code": 124,
-      "result": "timeout under parallel CPU contention; not counted as passed (re-ran test_collector_bundle_connector cleanly in batch 4a: 129 passed, 1 skipped)",
-      "terminal_output_sha256": "0e4c171d2b15b9cc9b03290fae38c1658f710ffb1b77b08452cc1748a7d67e99 / ab5df625bc76dbd4e163bed2dd888df828f90159bb93556525c31821b6541d46"
+      "result": "preserved; digests: 047e5ab7 / c08b3822 / fadc33ca / e87733cb / 0c424b27 / 982b85cc / ce9efdce / 8b2bb7fa / 9a8bcba6 (origin/dev red baseline)",
+      "terminal_output_sha256": "047e5ab77ad07573b38702895c2ee7b19d67d1521bc4a083c907eebe37d67b2d"
     }
   ],
   "independent_candidate_finding": {
@@ -183,28 +212,21 @@
   "blockers": [
     {
       "id": "B1",
-      "status": "open",
-      "owner": "market-data owner cb4f6795",
-      "reason": "Historical TWSE par reference lacks explicit ratio/halt start; historical detail is empty and dated preview returns latest 6949. Dated official TWSE par-value ratio and halt-start records are still missing; never invent quantities/halt dates. Keep PR #8298 as draft until source evidence is present and all original source criteria are met.",
-      "proof": [
-        "twse-par-ref.json",
-        "twse-par-ann-detail.json",
-        "twse-par-historical-detail-stop.json",
-        "twse-par-dated-preview.json",
-        "twse-par-current-detail.json"
-      ]
+      "status": "resolved_pending_review",
+      "owner": "Antigravity (implemented from cb4f6795 official TWSE letters) / Codex2 (independent review)",
+      "reason": "All 7 historical TWSE TWTB8U par-reference rows resolved via official TWSE公文公告 search+detail endpoints with exact face-value ratios, explicit market stop windows (never register closure), TWTB8U reference/resumption preservation, 14 byte-verified fixtures, fetch-policy routes, measured +14 req / 14,986 B budget delta, and end-to-end tests."
     },
     {
       "id": "B2",
       "status": "implemented_pending_review",
       "owner": "Antigravity (implemented) / Codex2 (independent review)",
-      "reason": "Human/Ops extended artifact contract with market_data_storage.py; bounded run-file caps/cleanup (128 MiB / 4096 files / 90d) and raw bundle cache pruning (128 MiB / 120 bundles / 90d) implemented, measured offline, tested, and registered in storage-manifest.json."
+      "reason": "Bounded run-file caps/cleanup (128 MiB / 4096 files / 90d) and raw bundle cache pruning (128 MiB / 120 bundles / 90d) implemented, measured offline, tested, and registered in storage-manifest.json."
     },
     {
       "id": "B3",
       "status": "implemented_pending_review",
       "owner": "Antigravity (implemented) / Codex2 (independent review)",
-      "reason": "Human/Ops extended artifact contract with pipeline.py; consumer index published at existing authoritative committed source receipt with pre-commit invisibility, post-ack failure rollback, and safe retry proven."
+      "reason": "Consumer index published at existing authoritative committed source receipt in pipeline.py with pre-commit invisibility, post-ack failure rollback, and safe retry proven."
     }
   ],
   "residual_findings": [
@@ -212,8 +234,8 @@
       "id": "R1",
       "class": "RC3",
       "owner": "cb4f6795",
-      "finding": "Corporate-action hosted raw cache and JSONL run-file caps/cleanup are now enforced (B2); existing collector bundle/index aggregate byte cap and non-corporate-action generic run files remain in the existing RC3 storage chain.",
-      "disposition": "Corporate-action hosted writers are bounded and registered in storage-manifest.json; remaining collector-wide / generic store RC3 work stays with existing RC3 storage chain."
+      "finding": "Corporate-action hosted raw cache and JSONL run-file caps/cleanup are enforced (B2); existing collector bundle/index aggregate byte cap and non-corporate-action generic run files remain in the existing RC3 storage chain.",
+      "disposition": "Registered in storage-manifest.json; remaining collector-wide / generic store RC3 work stays with existing RC3 storage chain."
     },
     {
       "id": "R2",
@@ -226,8 +248,8 @@
       "id": "R3",
       "class": "RC2",
       "owner": "cb4f6795",
-      "finding": "Recorded TPEx ETF tables are empty for 2024-11-11..2026-12-02; other issuer prose/future positive TPEx records and all preview pages need full coverage validation.",
-      "disposition": "Partial inventory only; no complete-coverage or consumer switch claim."
+      "finding": "TPEx ETF split/reverse-split tables are verified empty for 2024-11-11..2026-12-02; future positive TPEx ETF records and additional preview/issuer prose formats remain to be validated when published.",
+      "disposition": "Verified empty for validated range; explicit fail-closed parser guards stay in place with no false complete-future-format claim."
     }
   ],
   "hosted_acceptance": {
@@ -243,10 +265,9 @@
     "probe_test": "Offline test requires all three positive events, proves fail before 6669 evidence and success after, and verifies database mtime/size unchanged. Not hosted evidence."
   },
   "acceptance_remaining": [
-    "B1 open source acceptance blocker (cb4f6795): dated official TWSE par-value ratio and halt-start records and remaining preview/notice coverage",
-    "Independent Codex2 review of exact reworked head (B2 + B3) and required CI checks",
-    "Consumer contract delivery/receipt from 2dc972b7 (governed dataset/pool market) and 77b586b6 (paper quantities)",
-    "Operator approval/install/backfill, first serving Root, known-instance read-only probe, three trading days without dead letters"
+    "Independent Codex2 review of exact B1+B2+B3 head and required CI checks",
+    "Coordinator relay/acknowledgement of frozen consumer contract from 2dc972b7, 77b586b6, and 5724fc3b before merge",
+    "Separate explicit operator hold: collector install/backfill, first serving Root, known-instance read-only probe, three trading days without dead letters"
   ],
-  "ci_note": "Kept strictly under the 400-added-line Runtime mirror guard diff_budget cap with exact digests and preserved prior validations."
+  "ci_note": "Strictly under the 400-added-line Runtime mirror guard diff_budget cap with exact digests and preserved prior validations."
 }

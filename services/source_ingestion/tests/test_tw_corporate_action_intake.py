@@ -732,3 +732,126 @@ def test_b3_unverified_inline_batch_never_publishes_corporate_action_index(tmp_p
     assert result.run.status.value == "completed"
     with pytest.raises(CorporateActionUnavailable, match="not been ingested"):
         read_corporate_actions(root, ["0050.TWSE"], "2025-06-11", "2025-06-18")
+
+
+def test_b1_twse_par_value_seven_rows_end_to_end_pipeline_and_reader(tmp_path, monkeypatch):
+    from collector_stack.privacy import AuthorHasher
+    from services.source_ingestion.connectors import collector_bundle as cb_mod
+    from services.source_ingestion.runtime import create_runtime
+
+    cases = [
+        ("8476", "BF9D9A298D1D11EFAC832D9568472C08", 10.0, 5.0, 2.0, "2024-10-31", "2024-11-08", "2024-11-11", 58.80, 29.40),
+        ("4763", "2D588C48527B11F0AC832D9568472C08", 10.0, 1.0, 10.0, "2025-06-19", "2025-06-27", "2025-06-30", 885.00, 88.50),
+        ("6919", "C0BD2493555611F0AC832D9568472C08", 5.0, 0.5, 10.0, "2025-07-14", "2025-07-20", "2025-07-21", 1215.00, 121.50),
+        ("2327", "802A52346DF311F0AC832D9568472C08", 10.0, 2.5, 4.0, "2025-08-14", "2025-08-22", "2025-08-25", 546.00, 136.50),
+        ("8422", "A77058ADAE5711F0AC832D9568472C08", 10.0, 1.0, 10.0, "2025-11-06", "2025-11-14", "2025-11-17", 250.00, 25.00),
+        ("7780", "0CD98E55E0AD11F0AC832D9568472C08", 10.0, 1.0, 10.0, "2026-01-09", "2026-01-17", "2026-01-19", 185.00, 18.50),
+        ("6949", "A14AFFB3A5B611F19A80005056BE3760", 10.0, 0.5, 20.0, "2026-08-27", "2026-09-04", "2026-09-07", 1490.00, 74.50),
+    ]
+    par_report = next(r for r in TwCorporateActionSpider.REPORTS if r[:2] == ("TWSE", "par"))
+    monkeypatch.setattr(TwCorporateActionSpider, "REPORTS", (par_report,))
+    transport = FixtureTransport()
+    par_url = TwCorporateActionSpider.report_url("TWSE", par_report[2], "2024-11-11", "2026-12-02")
+    transport.register(par_url, (FIXTURES / "twse-par-ref.json").read_bytes())
+    transport.register(
+        "https://www.twse.com.tw/rwd/zh/split/TWTC9U?response=json",
+        json.dumps({"stat": "OK", "fields": ["停止買賣日期", "恢復買賣日期", "ETF代號", "分割(反分割)比率"], "data": []}).encode(),
+    )
+    transport.register(
+        "https://www.twse.com.tw/rwd/zh/change/TWTB7U?response=json",
+        json.dumps({"stat": "OK", "fields": ["停止買賣日期", "股票代號", "名稱", "恢復買賣日期", "變更股票面額換股率"], "data": []}).encode(),
+    )
+    for symbol, detail_id, *_rest in cases:
+        resume = _rest[5]
+        transport.register(
+            TwCorporateActionSpider.par_announcement_search_url(symbol, resume),
+            (FIXTURES / f"twse-announcement-{symbol}.json").read_bytes(),
+        )
+        transport.register(
+            TwCorporateActionSpider.par_announcement_detail_url(detail_id),
+            (FIXTURES / f"twse-notice-{symbol}.json").read_bytes(),
+        )
+
+    host = tmp_path / "collector"
+    data = tmp_path / "data"
+    salt = tmp_path / "salt"
+    salt.write_bytes(b"corporate-action-b1-e2e-test-salt-12345678901234567890")
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    runner = CollectorRunner(load_collector_config(env={}), root_dir=host, hasher=AuthorHasher.from_file(salt), transport=transport)
+    outcome = runner.run_source(
+        SOURCE,
+        run_id="b1-par-official",
+        allow_disabled=True,
+        started_at="2026-12-03T00:45:00Z",
+        finished_at="2026-12-03T00:46:00Z",
+        collect_kwargs={"start_date": "2024-11-11", "end_date": "2026-12-02"},
+    )
+    assert outcome.status == "complete"
+    (host / "status.json").write_text(
+        json.dumps({"sources": {SOURCE: {"status": "complete", "last_run_at": "2026-12-03T00:46:00Z", "last_run_id": "b1-par-official", "cadence_seconds": 86400}}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SOURCE_INGEST_DATA_DIR", str(data))
+    monkeypatch.setenv("SEARCH_INGEST_NOTIFY_URL", "")
+    monkeypatch.setattr(CollectorBundleAdapter, "_transport", lambda self: LocalDirectoryBundleTransport(host))
+    real_observed = cb_mod.observed_from_collector_status
+    monkeypatch.setattr(
+        cb_mod,
+        "observed_from_collector_status",
+        lambda *a, **kw: real_observed(*a, **{**kw, "now": datetime(2026, 12, 3, 1, tzinfo=timezone.utc)}),
+    )
+    runtime = create_runtime(data_dir=data)
+    root = data / "market_data_store"
+    adapter = CollectorBundleAdapter(
+        connector_id=SOURCE, source_id=SOURCE, source_type="market", dataset="tw_corporate_action",
+        attribution_required=True, raw_root=root, license_scope="collector_restricted", cadence_seconds=86400,
+    )
+    connector_data = adapter.connector().to_dict()
+    connector_data["metadata"]["tenant_id"] = "tenant-ca"
+    connector = SourceConnector.from_dict(connector_data)
+    runtime.manager.register_connector(connector)
+    runtime.connector_store.upsert_config(
+        connector,
+        {
+            "mode": "provider_owned_adapter",
+            "adapter": COLLECTOR_BUNDLE_ADAPTER_TOKEN,
+            "adapter_config": {
+                "source_id": SOURCE,
+                "source_type": "market",
+                "dataset": "tw_corporate_action",
+                "attribution_required": True,
+                "license_scope": "collector_restricted",
+                "cadence_seconds": 86400,
+            },
+            "max_records": 1000,
+        },
+    )
+    result, _, _ = runtime.pipeline.run_job(
+        connector=connector,
+        trace_id="trace-b1-par",
+        trigger_type="scheduled",
+        fetch_batch=runtime.pipeline.configured_fetch(connector.connector_id, trace_id="trace-b1-par"),
+    )
+    assert result.run.status.value == "completed"
+
+    symbols = [f"{c[0]}.TWSE" for c in cases]
+    read = read_corporate_actions(root, symbols, "2024-10-31", "2026-09-07")
+    by_sym = {r["symbol"]: r for r in read["actions"]}
+    assert set(by_sym) == {c[0] for c in cases}
+    for symbol, detail_id, old_par, new_par, qty, halt_start, halt_end, resume, prev_close, ref_price in cases:
+        row = by_sym[symbol]
+        assert row["old_par_value"] == pytest.approx(old_par)
+        assert row["new_par_value"] == pytest.approx(new_par)
+        assert row["quantity_factor"] == pytest.approx(qty)
+        assert row["price_factor"] == pytest.approx(ref_price / prev_close)
+        assert (row["halt_start"], row["halt_end_inclusive"], row["resume_date"]) == (halt_start, halt_end, resume)
+        assert row["official_notice_id"] == detail_id
+        assert row["adjustment_eligible"] is True
+        assert len(row["provenance"]) == 3
+        assert row["bundle_run_id"] == "b1-par-official"
+
+    # Market stop (not register closure) explains pre-closure halt sessions.
+    halt_8476 = read_corporate_actions(root, ["8476.TWSE"], "2024-10-31", "2024-11-01")
+    assert halt_8476["halt_windows"] == [{"action_id": "TWSE:8476:par_value_change:2024-11-11", "symbol": "8476", "venue": "TWSE", "halt_start": "2024-10-31", "resume_date": "2024-11-11"}]
+    halt_2327 = read_corporate_actions(root, ["2327.TWSE"], "2025-08-14", "2025-08-15")
+    assert halt_2327["halt_windows"] == [{"action_id": "TWSE:2327:par_value_change:2025-08-25", "symbol": "2327", "venue": "TWSE", "halt_start": "2025-08-14", "resume_date": "2025-08-25"}]

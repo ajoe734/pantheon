@@ -763,7 +763,9 @@
         "https://www.twse.com.tw/rwd/zh/reducation/TWTAVUDetail",
         "https://www.twse.com.tw/rwd/zh/exRight/TWT49UDetail",
         "https://www.twse.com.tw/zh/ETFortune/announcementList",
-        "https://www.twse.com.tw/zh/ETFortune/announcement?"
+        "https://www.twse.com.tw/zh/ETFortune/announcement?",
+        "https://www.twse.com.tw/rwd/zh/announcement/announcement?",
+        "https://www.twse.com.tw/rwd/zh/announcement/announcement_detail?"
       ],
       "max_connections": 1,
       "cadence": "daily",

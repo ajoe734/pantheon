@@ -40,6 +40,8 @@ class TwCorporateActionSpider:
     dataset = "tw_corporate_action"
     HISTORY_START = "2024-11-11"
     MAX_ANNOUNCEMENT_PAGES = 400
+    PAR_ANNOUNCEMENT_LOOKBACK_DAYS = 60
+    MAX_PAR_CANDIDATES_PER_EVENT = 5
     MAX_RESPONSE_BYTES_PER_RUN = 64 * 1024 * 1024
     MAX_ACTION_ROWS = 12000
     REPORTS = (
@@ -66,6 +68,27 @@ class TwCorporateActionSpider:
         fmt = (lambda d: d.replace("-", "")) if venue == "TWSE" else (lambda d: d.replace("-", "/"))
         return endpoint + "?" + urlencode({"startDate": fmt(start), "endDate": fmt(end), "response": "json"})
 
+    @classmethod
+    def par_announcement_search_url(cls, symbol: str, resume_date: str) -> str:
+        from datetime import date
+        from urllib.parse import urlencode
+        resume = date.fromisoformat(resume_date)
+        search_start = (resume - timedelta(days=cls.PAR_ANNOUNCEMENT_LOOKBACK_DAYS)).strftime("%Y%m%d")
+        return "https://www.twse.com.tw/rwd/zh/announcement/announcement?" + urlencode({
+            "startDate": search_start,
+            "endDate": resume.strftime("%Y%m%d"),
+            "keyword": symbol,
+            "response": "json",
+        })
+
+    @classmethod
+    def par_announcement_detail_url(cls, detail_id: str) -> str:
+        from urllib.parse import urlencode
+        return "https://www.twse.com.tw/rwd/zh/announcement/announcement_detail?" + urlencode({
+            "id": detail_id,
+            "response": "json",
+        })
+
     def collect(self, *, start_date: str | None = None, end_date: str | None = None,
                 fetched_at: datetime | str | None = None) -> list[CollectedItem]:
         from datetime import date
@@ -73,7 +96,8 @@ class TwCorporateActionSpider:
         from urllib.parse import parse_qs, urljoin, urlsplit
         from .real_parsers import (CorporateActionParseError, corporate_action_table, corporate_action_number,
                                    corporate_action_date, finalize_corporate_action,
-                                   parse_corporate_action_report, parse_twse_etf_split_announcement)
+                                   parse_corporate_action_report, parse_twse_etf_split_announcement,
+                                   parse_twse_par_announcement_ids, parse_twse_par_value_announcement)
 
         fetched_iso = fetched_at if isinstance(fetched_at, str) else utc_iso(fetched_at)
         today = datetime.fromisoformat(fetched_iso.replace("Z", "+00:00")).astimezone(timezone(timedelta(hours=8))).date()
@@ -197,6 +221,40 @@ class TwCorporateActionSpider:
                 raise CorporateActionParseError("ETF archive exceeds 400 pages; backfill is incomplete")
 
         for row in pending:
+            if (row["venue"] == "TWSE" and row["action_type"] == "par_value_change"
+                    and (not row.get("quantity_factor") or not row.get("halt_start"))):
+                symbol = row["symbol"]
+                search_url = self.par_announcement_search_url(symbol, row["effective_date"])
+                search_resp, search_proof = fetch(search_url, "TWSE:par:announcement_search")
+                candidates = parse_twse_par_announcement_ids(json.loads(search_resp.text), symbol)
+                matched = False
+                for cand in candidates[:self.MAX_PAR_CANDIDATES_PER_EVENT]:
+                    detail_url = self.par_announcement_detail_url(cand["id"])
+                    detail_resp, detail_proof = fetch(detail_url, "TWSE:par:announcement_detail")
+                    try:
+                        parsed = parse_twse_par_value_announcement(json.loads(detail_resp.text), symbol)
+                    except CorporateActionParseError:
+                        continue
+                    if parsed["resume_date"] != row["effective_date"]:
+                        continue
+                    row.update(
+                        old_par_value=parsed["old_par_value"],
+                        new_par_value=parsed["new_par_value"],
+                        ratio_as_published=parsed["ratio_as_published"],
+                        quantity_factor=parsed["quantity_factor"],
+                        halt_start=parsed["halt_start"],
+                        halt_end_inclusive=parsed["halt_end_inclusive"],
+                        official_notice_id=cand["id"],
+                        official_notice_no=parsed["official_notice_no"],
+                        official_notice_date=parsed["official_notice_date"],
+                    )
+                    row["provenance"].extend((search_proof, detail_proof))
+                    matched = True
+                    break
+                if not matched:
+                    raise CorporateActionParseError(
+                        f"missing official TWSE par-value announcement for {symbol} {row['effective_date']}"
+                    )
             if row["venue"] == "TWSE" and row["action_type"] in {"capital_reduction", "stock_dividend"}:
                 symbol, effective = row["symbol"], row["effective_date"].replace("-", "")
                 if row["action_type"] == "capital_reduction":

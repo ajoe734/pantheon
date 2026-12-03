@@ -212,6 +212,110 @@ def parse_twse_etf_split_announcement(page: str, symbol: str) -> dict:
             "action_type": "reverse_split" if "辦理受益憑證：反分割" in text else "split"}
 
 
+def parse_twse_par_announcement_ids(payload: dict, symbol: str) -> list[dict[str, str]]:
+    """Extract par-value official letter IDs from TWSE公文公告 search JSON."""
+    fields, rows = corporate_action_table(payload, "TWSE")
+    if "total" in payload and payload["total"] != len(rows):
+        raise CorporateActionParseError("truncated TWSE announcement search result")
+    required = ("發文日期", "發文字號", "主旨", "id")
+    if not all(k in fields for k in required):
+        raise CorporateActionParseError("changed TWSE announcement search columns")
+    sym_re = re.compile(rf"(?:代號[:：]\s*|(?<![0-9A-Za-z])){re.escape(symbol)}(?![0-9A-Za-z])")
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for raw in rows:
+        src = dict(zip(fields, raw))
+        subject = str(src["主旨"]).strip()
+        detail_id = str(src["id"]).strip()
+        if not sym_re.search(subject):
+            continue
+        if not ("面額變更" in subject or "變更股票面額" in subject):
+            continue
+        if not re.fullmatch(r"[0-9A-Za-z]{8,64}", detail_id):
+            raise CorporateActionParseError(f"invalid TWSE announcement detail id: {detail_id!r}")
+        if detail_id in seen:
+            continue
+        seen.add(detail_id)
+        out.append({
+            "id": detail_id,
+            "notice_date": corporate_action_date(str(src["發文日期"])),
+            "notice_no": str(src["發文字號"]).strip(),
+            "subject": subject,
+        })
+    return out
+
+
+def parse_twse_par_value_announcement(payload: dict, symbol: str) -> dict[str, Any]:
+    """Parse official TWSE公文公告 par-value letter for face values and market stop.
+
+    Derives quantity_factor strictly from disclosed old/new face values and
+    extracts the explicit market trading suspension clause only; never
+    substitutes shareholder-register closure dates or rounded price ratios.
+    """
+    from decimal import Decimal
+
+    fields, rows = corporate_action_table(payload, "TWSE")
+    required = ("發文日期", "發文字號", "主旨", "公告事項")
+    if len(rows) != 1 or not all(k in fields for k in required):
+        raise CorporateActionParseError("invalid TWSE par-value announcement detail shape")
+    src = dict(zip(fields, rows[0]))
+    subject = str(src["主旨"]).strip()
+    body = str(src["公告事項"]).strip()
+    combined = f"{subject}\n{body}"
+    if not re.search(rf"(?:公司)?代號[:：]\s*{re.escape(symbol)}(?![0-9A-Za-z])", combined):
+        raise CorporateActionParseError(f"TWSE announcement detail does not match symbol {symbol}")
+    if "面額" not in combined:
+        raise CorporateActionParseError("TWSE announcement detail is not a par-value change letter")
+
+    face_patterns = (
+        r"(?:股票面額|變更股票面額[（(]?)由每股(?:新[臺台]幣)?(\d+(?:\.\d+)?)元變更為(?:每股)?(?:新[臺台]幣)?(\d+(?:\.\d+)?)元",
+        r"變更前股票每股面額(?:新[臺台]幣)?(\d+(?:\.\d+)?)元[^。\n]*?變更後股票面額為每股(?:新[臺台]幣)?(\d+(?:\.\d+)?)元",
+    )
+    face_pairs: list[tuple[Decimal, Decimal, str, str]] = []
+    for pat in face_patterns:
+        for m in re.finditer(pat, combined):
+            old_s, new_s = m.group(1), m.group(2)
+            face_pairs.append((Decimal(old_s), Decimal(new_s), old_s, new_s))
+    if not face_pairs:
+        raise CorporateActionParseError("TWSE par-value letter lacks explicit old/new face values")
+    old_par, new_par, old_s, new_s = face_pairs[0]
+    if any((o, n) != (old_par, new_par) for o, n, _, _ in face_pairs):
+        raise CorporateActionParseError("TWSE par-value letter contains conflicting face values")
+    if old_par <= 0 or new_par <= 0 or old_par == new_par:
+        raise CorporateActionParseError("TWSE par-value letter has invalid face values")
+
+    # Match explicit market trading halt ONLY; never substitute 停止股東名簿記載變更.
+    halt = (
+        re.search(r"停止股票市場買賣日期[:：]\s*(?:民國)?(\d+年\d+月\d+日)起至(?:民國)?(\d+年\d+月\d+日)止", body)
+        or re.search(r"自(?:民國)?(\d+年\d+月\d+日)起至(?:民國)?(\d+年\d+月\d+日)止[，,]?\s*停止該股票市場買賣交易", body)
+    )
+    if not halt:
+        raise CorporateActionParseError("TWSE par-value letter lacks explicit market trading suspension clause")
+    halt_start = corporate_action_date(halt.group(1))
+    halt_end = corporate_action_date(halt.group(2))
+    if halt_start > halt_end:
+        raise CorporateActionParseError("TWSE par-value letter has inverted market halt range")
+
+    resume = re.search(r"上市開始買賣[，,]?(?:暨|日期及)舊股票終止上市日期[:：]\s*(?:民國)?(\d+年\d+月\d+日)", body)
+    if not resume:
+        raise CorporateActionParseError("TWSE par-value letter lacks resumption listing date")
+    resume_date = corporate_action_date(resume.group(1))
+    if not halt_end < resume_date:
+        raise CorporateActionParseError("TWSE par-value letter resumption date must follow market halt")
+
+    return {
+        "old_par_value": float(old_par),
+        "new_par_value": float(new_par),
+        "ratio_as_published": f"{old_s}->{new_s}",
+        "quantity_factor": float(old_par / new_par),
+        "halt_start": halt_start,
+        "halt_end_inclusive": halt_end,
+        "resume_date": resume_date,
+        "official_notice_no": str(src["發文字號"]).strip(),
+        "official_notice_date": corporate_action_date(str(src["發文日期"])),
+    }
+
+
 # ---------------------------------------------------------------- Threads
 _THREADS_POST = re.compile(r'href="/@([A-Za-z0-9._]+)/post/([A-Za-z0-9_-]+)"[^>]*>\s*<time[^>]*datetime="([^"]+)"')
 _THREADS_TEXT = re.compile(r'<div lang="[^"]*"[^>]*>(.*?)</div></div>', re.S)
