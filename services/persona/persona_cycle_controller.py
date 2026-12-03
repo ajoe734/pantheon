@@ -1718,8 +1718,6 @@ class CycleOwners:
         pid = persona["persona_id"]
         source_cases = {}
         seen_results = set()
-        duplicate_cache: dict[str, Any] = {}
-        superseded: dict[str, list[str]] = {}
         specs = (
             ("runnable", "runnable", "open,in_progress,returned", {"owner": pid}),
             ("verified_results", "verified_results", "submitted,accepted", {"subject_ref": "pool:" + pid}),
@@ -1748,36 +1746,7 @@ class CycleOwners:
                         raise ValueError("ticket_scope_mismatch")
                     if not isinstance(tid, str) or not tid.strip() or raw.get("action_id") != tid:
                         raise ValueError("ticket_identity_mismatch")
-                    dup_note = None
                     if lane == "runnable":
-                        resolved = self._resolve_historical_duplicate(persona, raw, action, duplicate_cache)
-                        if resolved is not None:
-                            outcome, original, detail = resolved
-                            if outcome == "unavailable":
-                                # Neither run the duplicate nor hide it: name the temporary gap, retry next cycle.
-                                out["unavailable"].append({"lane": lane, "ticket_id": tid, "reason": detail})
-                                out["status"] = "partial"
-                                continue
-                            if outcome == "covered":
-                                # The original was returned by this meeting and has since moved on (waiting for
-                                # the chair, a human, or accepted). Neither ticket is a new correction.
-                                out.setdefault("superseded_duplicates", []).append(
-                                    {"ticket_id": tid, "original_ticket_id": original["ticket_id"],
-                                     "meeting_id": action.get("meeting_id"),
-                                     "original_state": original.get("action_state")})
-                                continue
-                            if outcome == "duplicate":
-                                out.setdefault("superseded_duplicates", []).append(
-                                    {"ticket_id": tid, "original_ticket_id": original["ticket_id"],
-                                     "meeting_id": action.get("meeting_id")})
-                                superseded.setdefault(original["ticket_id"], []).append(tid)
-                                raw = original
-                                action, tid = raw.get("meeting_action") or {}, raw.get("ticket_id")
-                                owner_id, kind = raw.get("owner"), action.get("assignee_kind")
-                            else:
-                                dup_note = detail
-                        if tid in {r["ticket_id"] for r in out[lane]}:
-                            continue  # the original is already listed (original-first page)
                         if owner_id != pid:
                             raise ValueError("ticket_scope_mismatch")
                         if kind != "persona":
@@ -1910,8 +1879,6 @@ class CycleOwners:
                             reason = row["return_feedback_unavailable"]
                             out["unavailable"].append({"lane": lane, "ticket_id": tid, "reason": reason})
                             out["status"] = "partial"
-                    if dup_note:
-                        row["cited_ticket_check"] = dup_note
                     if raw.get("reviewer_id") or action.get("reviewer_id"):
                         row["reviewer_id"] = raw.get("reviewer_id") or action["reviewer_id"]
                     if action.get("required_data"):
@@ -1946,65 +1913,7 @@ class CycleOwners:
                 out["unavailable"].append({"lane": lane, "reason": reason})
                 if isinstance(exc, HTTPError) and exc.code in {400, 409}:
                     out["cursors"][cursor_key] = None  # expired/invalid keyset: restart, never discard owner work
-        for row in out["runnable"]:
-            if row["ticket_id"] in superseded:
-                row["superseded_duplicate_ids"] = superseded[row["ticket_id"]]
         return out
-
-    _CANONICAL_TICKET = re.compile(r"rt-action-[0-9a-f]{32}")
-
-    def _resolve_historical_duplicate(self, persona, raw, action, cache):
-        """Structured identity only: a runnable ticket whose source_action_id is a canonical Research ticket
-        id. Returns None (not a reference), ("duplicate", original_raw, None) while the original is runnable,
-        ("covered", original_raw, None) once the original, still returned by this meeting in its lifecycle
-        history, waits or is accepted, ("independent", None, reason) or ("unavailable", None, reason).
-        The identity is read from the owner's history, never from the original's current state or from
-        prose; never writes."""
-        sid = action.get("source_action_id")
-        if not isinstance(sid, str):
-            return None
-        sid = sid.removeprefix("meeting_action:")
-        if not self._CANONICAL_TICKET.fullmatch(sid) or sid == raw.get("ticket_id"):
-            return None
-        if sid not in cache:
-            try:
-                cache[sid] = self._action_payload(self._action_http(persona, "/api/research/tickets/" + quote(sid, safe="")))
-            except HTTPError as exc:
-                cache[sid] = {"_error": "original_ticket_not_found" if exc.code == 404
-                              else f"original_ticket_unavailable:http_{exc.code}"}
-            except Exception as exc:
-                cache[sid] = {"_error": "original_ticket_unavailable:" + type(exc).__name__}
-        original = cache[sid]
-        if not isinstance(original, Mapping):
-            return ("unavailable", None, "original_ticket_unavailable:invalid_response")
-        if original.get("_error"):
-            error = original["_error"]
-            return ("independent", None, error) if error == "original_ticket_not_found" else ("unavailable", None, error)
-        origin, review = original.get("meeting_action") or {}, original.get("review_decision")
-        meeting_id = action.get("meeting_id")
-        events = original.get("lifecycle_history")
-        returned_here = (isinstance(review, Mapping) and review.get("decision") == "return"
-                         and review.get("review_source") == meeting_id) or any(
-            isinstance(e, Mapping) and e.get("action") == "return"
-            and isinstance(e.get("review_decision"), Mapping)
-            and e["review_decision"].get("decision") == "return"
-            and e["review_decision"].get("review_source") == meeting_id
-            for e in (events if isinstance(events, list) else []))
-        checks = (
-            ("original_identity_mismatch", original.get("ticket_id") == sid and original.get("action_id") == sid),
-            ("original_tenant_mismatch", original.get("tenant_id") == persona["tenant_id"] == raw.get("tenant_id")),
-            ("original_assignee_mismatch", original.get("owner") == raw.get("owner")
-             and origin.get("assignee_kind") == action.get("assignee_kind")),
-            ("original_series_mismatch", origin.get("subject_ref") == action.get("subject_ref")
-             and origin.get("meeting_type") == action.get("meeting_type")),
-            ("original_not_returned_by_this_meeting", returned_here),
-        )
-        for reason, ok in checks:
-            if not ok:
-                return ("independent", None, reason)
-        if original.get("action_state") in {"open", "in_progress", "returned"}:
-            return ("duplicate", original, None)
-        return ("covered", original, None)
 
     def _returned_action_context(self, persona, raw, action, source_cases):
         """Read the current scoped owner's return, separate from approved source support."""
