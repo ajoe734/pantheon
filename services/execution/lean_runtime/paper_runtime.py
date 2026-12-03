@@ -139,8 +139,10 @@ def paper_account_state_filename(binding: Mapping[str, Any]) -> str:
 def verified_paper_account_lineage(
     binding: Mapping[str, Any], bindings: Iterable[Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Require both ends of every forward edge from the authoritative catalog.
+    """Verify unique child-to-parent forward edges in the authoritative catalog.
 
+    RuntimeBindingStore.cutover persists the child's forward metadata and the
+    parent's retirement atomically; it does not persist an inverse pointer.
     Matching a pool or runtime alone does not confer permission to adopt a book.
     A truncated catalog, rollback, cycle, or disconnected account fails closed.
     """
@@ -154,6 +156,12 @@ def verified_paper_account_lineage(
     current = by_id.get(str(binding.get("binding_id") or ""))
     if current is None or paper_account_identity(current) != identity:
         raise ValueError("paper_account_binding_catalog_missing")
+    children: dict[str, list[str]] = {}
+    for item in by_id.values():
+        metadata = item.get('metadata') or {}
+        if isinstance(metadata, Mapping) and metadata.get('replacement_parent_binding_id'):
+            parent_id = str(metadata['replacement_parent_binding_id'])
+            children.setdefault(parent_id, []).append(item['binding_id'])
     lineage: list[dict[str, Any]] = []
     seen: set[str] = set()
     while current is not None:
@@ -165,6 +173,8 @@ def verified_paper_account_lineage(
             raise ValueError("paper_account_lineage_identity_mismatch")
         lineage.append(current)
         metadata = current.get("metadata") or {}
+        if current.get('rollback_parent') or current.get('rollback_action_type'):
+            raise ValueError('paper_account_forward_lineage_unverified')
         parent_id = metadata.get("replacement_parent_binding_id")
         if not parent_id:
             if metadata.get('replacement_kind'):
@@ -173,7 +183,9 @@ def verified_paper_account_lineage(
         parent = by_id.get(str(parent_id))
         if (metadata.get("replacement_kind") != "forward" or parent is None
                 or parent.get("status") != "retired"
-                or parent.get("replacement_binding_id") != bid):
+                or children.get(str(parent_id)) != [bid]
+                or (parent.get("replacement_binding_id")
+                    and parent["replacement_binding_id"] != bid)):
             raise ValueError("paper_account_forward_lineage_unverified")
         old_persona = parent.get("persona_id") or (parent.get("metadata") or {}).get("persona_id")
         new_persona = current.get("persona_id") or metadata.get("persona_id")
