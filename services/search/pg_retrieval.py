@@ -39,6 +39,47 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def _test_origin_sql_predicate() -> str:
+    """Canonical SQL predicate matching filters.is_test_origin_record on indexed rows."""
+    return """
+        COALESCE((metadata -> %(index_test_origin_key)s::text) = 'true'::jsonb, FALSE)
+        OR EXISTS (
+            SELECT 1
+            FROM unnest(%(e2e_connector_id_prefixes)s::text[]) AS p
+            WHERE starts_with(btrim(COALESCE(metadata ->> 'connector_id', '')), p)
+        )
+        OR EXISTS (
+            SELECT 1
+            FROM unnest(%(e2e_content_ref_prefixes)s::text[]) AS p
+            WHERE starts_with(btrim(COALESCE(metadata ->> 'content_ref', '')), p)
+               OR starts_with(btrim(COALESCE(metadata ->> 'canonical_url', '')), p)
+               OR starts_with(COALESCE(content_ref, ''), p)
+        )
+        OR EXISTS (
+            SELECT 1
+            FROM unnest(%(e2e_metadata_keys)s::text[]) AS k
+            WHERE metadata ? k
+              AND metadata -> k IS NOT NULL
+              AND metadata -> k NOT IN ('null'::jsonb, 'false'::jsonb, '""'::jsonb, '0'::jsonb, '[]'::jsonb, '{}'::jsonb)
+        )
+        OR strpos(lower(COALESCE(metadata ->> 'provider', '')), %(e2e_provider_marker)s::text) > 0
+        OR COALESCE((metadata -> 'is_test') = 'true'::jsonb, FALSE)
+        OR COALESCE((metadata -> 'test_only') = 'true'::jsonb, FALSE)
+        OR lower(btrim(COALESCE(metadata ->> 'data_origin', ''))) = ANY(%(e2e_data_origins)s::text[])
+    """
+
+
+def _test_origin_sql_params() -> dict[str, Any]:
+    return {
+        "index_test_origin_key": INDEX_TEST_ORIGIN_METADATA_KEY,
+        "e2e_connector_id_prefixes": list(E2E_CONNECTOR_ID_PREFIXES),
+        "e2e_content_ref_prefixes": list(E2E_CONTENT_REF_PREFIXES),
+        "e2e_metadata_keys": list(E2E_METADATA_KEYS),
+        "e2e_provider_marker": E2E_PROVIDER_MARKER,
+        "e2e_data_origins": sorted(E2E_DATA_ORIGINS),
+    }
+
+
 def _parse_iso(value: Any) -> datetime | None:
     if value in (None, ""):
         return None
@@ -409,6 +450,61 @@ class PostgresRetrievalBackend:
                 )
                 return {row["id"]: bool(row["is_active"]) for row in cur.fetchall()}
 
+    def indexed_document_eligibility_states(
+        self, tenant_id: str, document_ids: Sequence[str]
+    ) -> dict[str, tuple[bool, bool, tuple[str, ...], str]]:
+        """Return {id: (is_active, effective_test_origin, entitlement_tags, license_scope)}
+        for ids already indexed (embedded) for tenant_id (RLS-scoped).
+
+        Lets IncrementalIndexPipeline detect upstream EvidenceItem / EvidenceBundle
+        provenance or entitlement corrections in bounded batches without full rebuilds.
+        """
+        tenant = tenant_id or "default"
+        ids = list(document_ids)
+        if not ids:
+            return {}
+        params: dict[str, Any] = {
+            "tenant_id": tenant,
+            "ids": ids,
+            **_test_origin_sql_params(),
+        }
+        sql = f"""
+            SELECT id,
+                   is_active,
+                   ({_test_origin_sql_predicate()}) AS effective_test_origin,
+                   CASE
+                       WHEN (metadata ? 'entitlement_tags')
+                        AND jsonb_typeof(metadata -> 'entitlement_tags') = 'array'
+                       THEN ARRAY(
+                           SELECT DISTINCT btrim(v)
+                           FROM jsonb_array_elements_text(metadata -> 'entitlement_tags') AS v
+                           WHERE btrim(v) <> ''
+                           ORDER BY 1
+                       )
+                       ELSE ARRAY[]::text[]
+                   END AS projected_entitlement_tags,
+                   license_scope
+            FROM search_retrieval_index
+            WHERE tenant_id = %(tenant_id)s::text
+              AND (NOT is_active OR embedding IS NOT NULL)
+              AND id = ANY(%(ids)s::text[])
+        """
+        with self._get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT set_config('pantheon.current_tenant', %s, true)", (tenant,))
+                cur.execute(sql, params)
+                out: dict[str, tuple[bool, bool, tuple[str, ...], str]] = {}
+                for row in cur.fetchall():
+                    raw_tags = row["projected_entitlement_tags"] or ()
+                    tags = tuple(sorted({str(v).strip() for v in raw_tags if str(v).strip()}))
+                    out[row["id"]] = (
+                        bool(row["is_active"]),
+                        bool(row["effective_test_origin"]),
+                        tags,
+                        str(row["license_scope"] or "internal"),
+                    )
+                return out
+
     def delete_document(
         self,
         document_id: str,
@@ -597,21 +693,16 @@ class PostgresRetrievalBackend:
             "record_kind": record_kind,
             "exclude_ids": excluded or None,
             "include_test_origin": bool(filters and filters.include_test_origin),
-            "index_test_origin_key": INDEX_TEST_ORIGIN_METADATA_KEY,
-            "e2e_connector_id_prefixes": list(E2E_CONNECTOR_ID_PREFIXES),
-            "e2e_content_ref_prefixes": list(E2E_CONTENT_REF_PREFIXES),
-            "e2e_metadata_keys": list(E2E_METADATA_KEYS),
-            "e2e_provider_marker": E2E_PROVIDER_MARKER,
-            "e2e_data_origins": sorted(E2E_DATA_ORIGINS),
+            **_test_origin_sql_params(),
             "top_k": actual_top_k,
         }
 
-        where_clause = """
+        where_clause = f"""
             is_active = TRUE
             AND tenant_id = %(tenant_id)s::text
             AND (%(record_kind)s::text IS NULL OR record_kind = %(record_kind)s::text)
             AND (%(exclude_ids)s::text[] IS NULL OR NOT (id = ANY(%(exclude_ids)s::text[])))
-            AND (%(environment)s::text = ANY(environment_scope) OR environment_scope = '{}')
+            AND (%(environment)s::text = ANY(environment_scope) OR environment_scope = '{{}}')
             AND ('public' = ANY(access_scope) OR access_scope && %(allowed_access_scopes)s::text[])
             AND (license_scope = ANY(%(license_scopes)s::text[]))
             AND (
@@ -639,32 +730,7 @@ class PostgresRetrievalBackend:
             AND (available_time IS NULL OR available_time <= %(available_time_cutoff)s::timestamptz)
             AND (
                 %(include_test_origin)s::boolean = TRUE
-                OR NOT (
-                    COALESCE((metadata -> %(index_test_origin_key)s::text) = 'true'::jsonb, FALSE)
-                    OR EXISTS (
-                        SELECT 1
-                        FROM unnest(%(e2e_connector_id_prefixes)s::text[]) AS p
-                        WHERE starts_with(btrim(COALESCE(metadata ->> 'connector_id', '')), p)
-                    )
-                    OR EXISTS (
-                        SELECT 1
-                        FROM unnest(%(e2e_content_ref_prefixes)s::text[]) AS p
-                        WHERE starts_with(btrim(COALESCE(metadata ->> 'content_ref', '')), p)
-                           OR starts_with(btrim(COALESCE(metadata ->> 'canonical_url', '')), p)
-                           OR starts_with(COALESCE(content_ref, ''), p)
-                    )
-                    OR EXISTS (
-                        SELECT 1
-                        FROM unnest(%(e2e_metadata_keys)s::text[]) AS k
-                        WHERE metadata ? k
-                          AND metadata -> k IS NOT NULL
-                          AND metadata -> k NOT IN ('null'::jsonb, 'false'::jsonb, '""'::jsonb, '0'::jsonb, '[]'::jsonb, '{}'::jsonb)
-                    )
-                    OR strpos(lower(COALESCE(metadata ->> 'provider', '')), %(e2e_provider_marker)s::text) > 0
-                    OR COALESCE((metadata -> 'is_test') = 'true'::jsonb, FALSE)
-                    OR COALESCE((metadata -> 'test_only') = 'true'::jsonb, FALSE)
-                    OR lower(btrim(COALESCE(metadata ->> 'data_origin', ''))) = ANY(%(e2e_data_origins)s::text[])
-                )
+                OR NOT ({_test_origin_sql_predicate()})
             )
         """
 

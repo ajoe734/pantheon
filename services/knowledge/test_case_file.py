@@ -1319,7 +1319,7 @@ class CaseFileSearchCitationResolutionTests(unittest.TestCase):
                 lic_only_jwt = encode_jwt_hs256({
                     "sub": "lic-only-reader", "roles": ["researcher"], "tenant_id": tenant,
                     "allowed_personas": ["p-2330"], "allowed_workspaces": [tenant],
-                    "access_scopes": ["research"],
+                    "access_scopes": ["operator", "research", "public"],
                     "license_scopes": ["internal", "open", "collector_public_web"],
                     "entitlements": [],
                     "exp": int(time.time()) + 600,
@@ -1338,3 +1338,105 @@ class CaseFileSearchCitationResolutionTests(unittest.TestCase):
                     )
                 self.assertEqual(lic_only_exact["eligible"], False)
                 self.assertEqual(lic_only_exact["reason"], "search_source_not_accessible")
+
+    def test_incomplete_search_refill_maps_to_unavailable_or_partial_and_preserves_true_empty(self):
+        """Bounded unfinished Search refill never renders as a complete empty evidence group."""
+        sub = cf.Subject("consult", "p-2330", "tenant-a", "momentum", ("2330",), question="2330 momentum")
+        caller = cf.Caller("reader-1", ("researcher",), "sess-incomplete")
+        ep = cf.OwnerEndpoint("http://search.invalid", "tok")
+
+        def _search_only(payload: dict):
+            def _call(endpoint, path, **kwargs):
+                if endpoint is None:
+                    raise cf.OwnerUnavailable("owner_unconfigured")
+                return payload
+            return _call
+
+        # 1. Incomplete with 0 results -> status=unavailable, truncated=True, schema-valid
+        with mock.patch.object(
+            cf,
+            "http_json",
+            side_effect=_search_only({
+                "retrieval_mode": "hybrid",
+                "results": [],
+                "results_incomplete": True,
+                "incomplete_reason": "refill_time_budget_exceeded",
+            }),
+        ):
+            view = cf.compose_case_file(sub, caller, cf.Owners(search=ep), record_search_request=False)
+        jsonschema.validate(view, SCHEMA)
+        ev = view["groups"]["evidence"]
+        self.assertEqual(ev["status"], "unavailable")
+        self.assertTrue(ev["truncated"])
+        self.assertEqual(
+            ev["unavailable"],
+            [{"owner": "search_gateway", "reason": "search_incomplete:refill_time_budget_exceeded"}],
+        )
+        self.assertIn("search_incomplete:refill_time_budget_exceeded", ev["reason"])
+
+        # 2. Incomplete with admissible partial result -> status=partial, truncated=True, item preserved
+        with mock.patch.object(
+            cf,
+            "http_json",
+            side_effect=_search_only({
+                "retrieval_mode": "hybrid",
+                "results": [
+                    {
+                        "result_id": "paper-2330",
+                        "evidence_bundle_id": "b-2330",
+                        "relevance_score": 0.9,
+                        "answer_context": "2330 momentum note",
+                        "citations": ["cite:paper-2330"],
+                        "matched_items": [{"object_id": "paper-2330", "excerpt": "2330 momentum note"}],
+                    }
+                ],
+                "results_incomplete": True,
+                "incomplete_reason": "refill_round_limit_reached",
+            }),
+        ):
+            partial_view = cf.compose_case_file(sub, caller, cf.Owners(search=ep), record_search_request=False)
+        jsonschema.validate(partial_view, SCHEMA)
+        pev = partial_view["groups"]["evidence"]
+        self.assertEqual(pev["status"], "partial")
+        self.assertTrue(pev["truncated"])
+        self.assertEqual([i["source_id"] for i in pev["items"]], ["paper-2330"])
+        self.assertEqual(
+            pev["unavailable"],
+            [{"owner": "search_gateway", "reason": "search_incomplete:refill_round_limit_reached"}],
+        )
+
+        # 3. Unknown upstream reason collapses to closed fallback code (no raw leak)
+        with mock.patch.object(
+            cf,
+            "http_json",
+            side_effect=_search_only({
+                "retrieval_mode": "hybrid",
+                "results": [],
+                "results_incomplete": True,
+                "incomplete_reason": "SECRET_RAW_LEAK_42",
+            }),
+        ):
+            sanitized = cf.compose_case_file(sub, caller, cf.Owners(search=ep), record_search_request=False)
+        jsonschema.validate(sanitized, SCHEMA)
+        self.assertEqual(
+            sanitized["groups"]["evidence"]["unavailable"],
+            [{"owner": "search_gateway", "reason": "search_incomplete:search_refill_incomplete"}],
+        )
+
+        # 4. True exhausted empty -> status=empty, truncated=False, unavailable=[]
+        with mock.patch.object(
+            cf,
+            "http_json",
+            side_effect=_search_only({
+                "retrieval_mode": "hybrid",
+                "results": [],
+                "results_incomplete": False,
+                "incomplete_reason": None,
+            }),
+        ):
+            empty_view = cf.compose_case_file(sub, caller, cf.Owners(search=ep), record_search_request=False)
+        jsonschema.validate(empty_view, SCHEMA)
+        eev = empty_view["groups"]["evidence"]
+        self.assertEqual(eev["status"], "empty")
+        self.assertFalse(eev["truncated"])
+        self.assertEqual(eev["unavailable"], [])

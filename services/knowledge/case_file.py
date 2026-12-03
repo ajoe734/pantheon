@@ -971,21 +971,16 @@ def _search_caller_identity(endpoint: Optional[OwnerEndpoint], caller: Caller) -
 
 
 def _search_caller_grants(endpoint: Optional[OwnerEndpoint]) -> tuple[list[str], list[str], list[str]]:
-    """Return (access_scopes, license_scopes, entitlements) presented by the endpoint's token.
+    """Return (access_scopes, license_scopes, entitlements) for CaseFile Search calls.
 
-    Never widens beyond CASE_FILE_SEARCH_LICENSE_SCOPES or invents entitlements
-    when the token omits those claims; Search cryptographically enforces the
-    verified token as an upper bound on every request.
+    Keeps the standard CaseFile access_scopes request so Search cryptographically
+    rejects under-scoped tokens with HTTP 403. Presents the token's own
+    license_scopes/entitlements when explicitly claimed, staying on the baseline
+    internal/open + [] ceiling when omitted; Search enforces the verified token
+    as an upper bound on every request.
     """
     claims = _search_token_claims(endpoint)
-    raw_access = claims.get("access_scopes") if claims.get("access_scopes") is not None else claims.get("scope")
-    if raw_access is not None:
-        token_access = _claim_strings(raw_access)
-        token_access_set = set(token_access)
-        narrowed = [s for s in CASE_FILE_SEARCH_ACCESS_SCOPES if s in token_access_set]
-        access_scopes = narrowed or token_access
-    else:
-        access_scopes = list(CASE_FILE_SEARCH_ACCESS_SCOPES)
+    access_scopes = list(CASE_FILE_SEARCH_ACCESS_SCOPES)
 
     if claims.get("license_scopes") is not None:
         license_scopes = _claim_strings(claims.get("license_scopes"))
@@ -998,6 +993,13 @@ def _search_caller_grants(endpoint: Optional[OwnerEndpoint]) -> tuple[list[str],
         entitlements = []
 
     return access_scopes, license_scopes, entitlements
+
+
+_ALLOWED_SEARCH_INCOMPLETE_REASONS = frozenset({
+    "refill_time_budget_exceeded",
+    "refill_round_limit_reached",
+    "refill_excluded_id_cap_reached",
+})
 
 
 _MAX_SOURCE_EVENT_CHARS = 256
@@ -1221,6 +1223,15 @@ def _evidence(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets
                                  evidence_bundle_id=res.get("evidence_bundle_id"),
                                  # The query actually sent; only when a question drove it, so questionless digests are unchanged.
                                  subject_fields={"search_query": query} if subject.question else None))
+    if resp.get("results_incomplete") is True:
+        raw_reason = str(resp.get("incomplete_reason") or "").strip()
+        reason_code = (
+            raw_reason
+            if raw_reason in _ALLOWED_SEARCH_INCOMPLETE_REASONS
+            else "search_refill_incomplete"
+        )
+        g.truncated = True
+        g.missing("search_gateway", f"search_incomplete:{reason_code}")
 
 
 # ---- composer ----------------------------------------------------------------
@@ -1258,6 +1269,8 @@ def compose_case_file(subject: Subject, caller: Caller, owners: Owners, *,
     for g in rendered.values():  # re-derive status after trimming
         if not g["items"] and g["status"] in {"ok", "partial"}:
             g["status"] = "unavailable" if g["unavailable"] else "empty"
+            if g["status"] == "unavailable" and "reason" not in g:
+                g["reason"] = "; ".join(f"{u['owner']}:{u['reason']}" for u in g["unavailable"])
     query, tags = lesson_query(subject)
     body = {
         "schema_version": SCHEMA_VERSION,

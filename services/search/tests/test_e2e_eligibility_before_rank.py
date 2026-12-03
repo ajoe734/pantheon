@@ -14,8 +14,10 @@ Covers:
 
 from __future__ import annotations
 
+import json
 import os
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Sequence
@@ -777,3 +779,290 @@ def test_pg_pre_ranking_excludes_legacy_and_upstream_e2e_across_all_modes() -> N
         top_k=10,
     )
     assert [r.result_id for r in gw.search(no_flag_req, ctx).results] == ["paper-2330"]
+
+
+def test_bounded_refill_incomplete_reports_time_round_and_excluded_caps_without_false_empty():
+    """Stopping refill before exhausting the backend reports results_incomplete with a fixed
+    reason while preserving admissible partial results and true exhausted empty semantics."""
+    repo = InMemoryEvidenceRepository()
+    tenant = "tenant-incomplete"
+    for idx in range(6):
+        _seed_doc(
+            repo,
+            ko_id=f"legacy-{idx}",
+            bundle_id=f"b-legacy-{idx}",
+            tenant_id=tenant,
+            source_type="paper",
+            bundle_metadata={"data_origin": "fixture"},
+            title="2330 momentum baseline",
+        )
+    _seed_doc(
+        repo,
+        ko_id="paper-good-1",
+        bundle_id="b-paper-good-1",
+        tenant_id=tenant,
+        source_type="paper",
+        title="2330 momentum baseline",
+    )
+    _seed_doc(
+        repo,
+        ko_id="paper-good-2",
+        bundle_id="b-paper-good-2",
+        tenant_id=tenant,
+        source_type="paper",
+        title="2330 momentum baseline",
+    )
+
+    class _OrderedBackend:
+        def __init__(self, ordered_ids: list[str]) -> None:
+            self.ordered_ids = ordered_ids
+
+        def search(self, query, context, filters, top_k=10, mode="hybrid", record_kind=None, exclude_ids=None):
+            excluded = set(exclude_ids or ())
+            remaining = [doc_id for doc_id in self.ordered_ids if doc_id not in excluded][:top_k]
+            return [
+                RetrievalHitItem(
+                    id=doc_id,
+                    record_kind="knowledge_object",
+                    title="2330 momentum baseline",
+                    search_text="2330 momentum baseline",
+                    content_ref=f"note://{doc_id}",
+                    citation_label=f"cite:{doc_id}",
+                    evidence_bundle_id=f"b-{doc_id}",
+                    evidence_item_id=f"evi-{doc_id}",
+                    score=round(1.0 - i * 0.01, 3),
+                    component_scores={"rrf": round(1.0 - i * 0.01, 3)},
+                    ranker_version="postgres-hybrid-v1",
+                    matched_terms=["2330"],
+                    metadata={},
+                    updated_at="",
+                )
+                for i, doc_id in enumerate(remaining)
+            ]
+
+    ctx = SearchAccessContext(persona_id="p1", workspace_id=tenant, tenant_id=tenant, access_scopes=("research",))
+    req1 = SearchRequest(
+        query="2330 momentum", retrieval_mode="hybrid", purpose="decision_case_file",
+        persona_id="p1", workspace_id=tenant, source_types=("paper",), top_k=1,
+    )
+
+    # 1. Time budget expires on slow owner read before refill can reach paper-good-1.
+    class _SlowRepo(InMemoryEvidenceRepository):
+        def get_knowledge_object(self, object_id, *args, **kwargs):
+            if object_id == "legacy-0":
+                time.sleep(0.05)
+            return super().get_knowledge_object(object_id, *args, **kwargs)
+
+    slow_repo = _SlowRepo()
+    for ko in repo.list_knowledge_objects(tenant_id=tenant):
+        slow_repo.add_source_record(repo.get_source_record(ko.source_id, tenant_id=tenant))
+        slow_repo.add_evidence_item(repo.get_evidence_item(ko.evidence_item_id, tenant_id=tenant))
+        slow_repo.add_bundle(repo.get_bundle(ko.evidence_bundle_id, tenant_id=tenant))
+        slow_repo.add_knowledge_object(ko)
+
+    gw_time = SearchGateway(slow_repo, retrieval_backend=_OrderedBackend(["legacy-0", "legacy-1", "paper-good-1"]))
+    gw_time._BACKEND_REFILL_TIME_BUDGET_SECONDS = 0.02
+    resp_time = gw_time.search(req1, ctx)
+    assert resp_time.results == []
+    assert resp_time.results_incomplete is True
+    assert resp_time.incomplete_reason == "refill_time_budget_exceeded"
+    assert resp_time.to_dict()["results_incomplete"] is True
+    assert resp_time.to_dict()["incomplete_reason"] == "refill_time_budget_exceeded"
+
+    # 2. Time budget expires mid-round AFTER accepting 1 admissible hit -> preserves partial hit!
+    req2 = SearchRequest(
+        query="2330 momentum", retrieval_mode="hybrid", purpose="decision_case_file",
+        persona_id="p1", workspace_id=tenant, source_types=("paper",), top_k=2,
+    )
+    gw_partial = SearchGateway(
+        slow_repo,
+        retrieval_backend=_OrderedBackend(["paper-good-1", "legacy-0", "legacy-1", "paper-good-2"]),
+    )
+    gw_partial._BACKEND_REFILL_TIME_BUDGET_SECONDS = 0.02
+    resp_partial = gw_partial.search(req2, ctx)
+    assert [r.result_id for r in resp_partial.results] == ["paper-good-1"]
+    assert resp_partial.results_incomplete is True
+    assert resp_partial.incomplete_reason == "refill_time_budget_exceeded"
+
+    # 3. Round limit cap reached before exhaustion.
+    gw_rounds = SearchGateway(repo, retrieval_backend=_OrderedBackend(["legacy-0", "legacy-1", "paper-good-1"]))
+    gw_rounds._MAX_BACKEND_REFILL_ROUNDS = 0
+    resp_rounds = gw_rounds.search(req1, ctx)
+    assert resp_rounds.results == []
+    assert resp_rounds.results_incomplete is True
+    assert resp_rounds.incomplete_reason == "refill_round_limit_reached"
+
+    # 4. Excluded-ID cap reached before exhaustion.
+    gw_cap = SearchGateway(repo, retrieval_backend=_OrderedBackend(["legacy-0", "legacy-1", "paper-good-1"]))
+    gw_cap._MAX_BACKEND_EXCLUDED_IDS = 1
+    resp_cap = gw_cap.search(req1, ctx)
+    assert resp_cap.results == []
+    assert resp_cap.results_incomplete is True
+    assert resp_cap.incomplete_reason == "refill_excluded_id_cap_reached"
+
+    # 5. True exhausted empty corpus -> results_incomplete=False, incomplete_reason=None.
+    gw_empty = SearchGateway(repo, retrieval_backend=_OrderedBackend(["legacy-0", "legacy-1"]))
+    resp_empty = gw_empty.search(req1, ctx)
+    assert resp_empty.results == []
+    assert resp_empty.results_incomplete is False
+    assert resp_empty.incomplete_reason is None
+
+
+@pytest.mark.skipif(
+    not os.getenv("PANTHEON_SEARCH_POSTGRES_DSN"),
+    reason="Requires real PostgreSQL + pgvector via PANTHEON_SEARCH_POSTGRES_DSN",
+)
+def test_pg_incremental_pipeline_refreshes_bundle_correction_and_probe_verdicts(tmp_path):
+    """Real PG + IncrementalIndexPipeline + read_hosted_search_eligibility.py regression:
+    1. In-place bundle provenance/entitlement corrections refresh on normal incremental pipeline.run()
+       without force_full and immediately update ordinary PG pre-ranked Search.
+    2. Read-only probe checks entitlements/ACL/exact-read/receipts honestly and never claims
+       ok_readonly_verified from license-only cohort counts or after an exact-read rejection.
+    """
+    import dataclasses
+    import importlib.util
+    import io
+    from contextlib import redirect_stdout
+    from services.knowledge.evidence import JsonlEvidenceRepository
+    from services.search.index_pipeline import IncrementalIndexPipeline, JsonlIndexPipelineStore
+    from services.search.pg_retrieval import PostgresRetrievalBackend
+
+    dsn = os.environ["PANTHEON_SEARCH_POSTGRES_DSN"]
+    backend = PostgresRetrievalBackend(dsn=dsn)
+    backend.setup_schema()
+
+    suffix = uuid.uuid4().hex[:8]
+    tenant = f"pg-corr-{suffix}"
+    repo = JsonlEvidenceRepository(tmp_path / "source.jsonl")
+    _seed_doc(
+        repo,
+        ko_id="corrected-2330",
+        bundle_id="corrected-b",
+        tenant_id=tenant,
+        source_type="paper",
+        bundle_metadata={"data_origin": "fixture"},
+        title="2330 momentum corrected baseline",
+        body="2330 momentum strategy note",
+    )
+    pipeline = IncrementalIndexPipeline(
+        repo, JsonlIndexPipelineStore(tmp_path / "pipeline.jsonl"), retrieval_backend=backend
+    )
+    first = pipeline.run(triggered_by="initial")
+    assert first.incremental_count == 1
+
+    gw = SearchGateway(repo, retrieval_backend=backend)
+    ctx = SearchAccessContext(persona_id="p1", workspace_id=tenant, tenant_id=tenant, access_scopes=("research",))
+    req = SearchRequest(
+        query="2330 momentum", retrieval_mode="keyword", purpose="decision_case_file",
+        persona_id="p1", workspace_id=tenant, source_types=("paper",), top_k=1,
+    )
+    assert [r.result_id for r in gw.search(req, ctx).results] == []
+
+    # Remove only bundle fixture marker -> normal incremental (NOT force_full) restores corrected-2330!
+    bundle = repo.get_bundle("corrected-b", tenant_id=tenant)
+    assert bundle is not None
+    repo.add_bundle(dataclasses.replace(bundle, metadata={"tenant_id": tenant}))
+    second = pipeline.run(triggered_by="bundle_corrected")
+    assert second.incremental_count == 1
+    assert [r.result_id for r in gw.search(req, ctx).results] == ["corrected-2330"]
+
+    # Unchanged incremental run converges back to 0.
+    assert pipeline.run(triggered_by="converged").incremental_count == 0
+
+    # Read-only probe: licensed but unentitled collector row -> missing_accessible_positive
+    unent_tenant = f"pg-unent-{suffix}"
+    collector = _seed_doc(
+        repo,
+        ko_id="collector-only-2330",
+        bundle_id="collector-only-b",
+        tenant_id=unent_tenant,
+        source_type="paper",
+        license_scope="collector_public_web",
+        entitlement_tags=("paper-research",),
+        title="2330 collector paper",
+        body="2330 collector paper study",
+    )
+    backend.index_documents([_knowledge_object_to_retrieval_record(collector, repo)])
+
+    probe_path = (
+        Path(__file__).resolve().parents[3]
+        / "docs/deployment/evidence/SEARCH-E2E-ELIGIBILITY-BEFORE-RANK-20261203/read_hosted_search_eligibility.py"
+    )
+    spec = importlib.util.spec_from_file_location("read_hosted_search_eligibility", probe_path)
+    assert spec is not None and spec.loader is not None
+    probe = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(probe)
+
+    orig_owner = probe.search_owner_from_env
+    orig_grants = probe._search_caller_grants
+    orig_resolve = probe.resolve_search_citation
+    try:
+        # (a) collector_public_web without paper-research entitlement -> missing_accessible_positive
+        probe.search_owner_from_env = lambda *a, **kw: None
+        probe._search_caller_grants = lambda ep: (["operator", "research", "public"], ["internal", "open", "collector_public_web"], [])
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = probe.main(["--tenant-id", unent_tenant, "--dsn", dsn])
+        report = json.loads(buf.getvalue())
+        assert rc == 0
+        assert report["index_candidate_non_test_row_count"] == 0
+        assert report["blocked_by_entitlement_row_count"] == 1
+        assert report["status"] == "missing_accessible_positive"
+        assert report["missing_positive_reason"] == "reader_missing_required_entitlement"
+        assert "reader_presented_grants" not in report  # redacted booleans only
+
+        # (b) Entitled reader with 0 post-release receipts -> no_post_release_positive_evidence (NOT ok_readonly_verified!)
+        from services.knowledge.case_file import OwnerEndpoint
+        secret = "probe-test-secret-32-bytes-minimum-key"
+        ent_tok = encode_jwt_hs256(
+            {
+                "sub": "probe-reader",
+                "roles": ["researcher"],
+                "tenant_id": unent_tenant,
+                "license_scopes": ["internal", "open", "collector_public_web"],
+                "entitlements": ["paper-research"],
+                "exp": int(time.time()) + 300,
+            },
+            secret=secret,
+        )
+        probe.search_owner_from_env = lambda *a, **kw: OwnerEndpoint("http://search.invalid", ent_tok)
+        probe._search_caller_grants = orig_grants
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = probe.main(["--tenant-id", unent_tenant, "--dsn", dsn])
+        report_no_rcpt = json.loads(buf.getvalue())
+        assert rc == 0
+        assert report_no_rcpt["index_candidate_non_test_row_count"] == 1
+        assert report_no_rcpt["status"] == "no_post_release_positive_evidence"
+
+        # (c) Optional exact ordinary citation visibly rejects -> exact_ordinary_citation_rejected + exit 1!
+        probe.resolve_search_citation = lambda *a, **kw: {"eligible": False, "reason": "search_source_not_accessible"}
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = probe.main([
+                "--tenant-id", unent_tenant, "--dsn", dsn,
+                "--ordinary-source-id", "collector-only-2330", "--ordinary-bundle-id", "collector-only-b",
+            ])
+        report_rej = json.loads(buf.getvalue())
+        assert rc == 1
+        assert report_rej["status"] == "exact_ordinary_citation_rejected"
+
+        # (d) Optional exact ordinary citation succeeds -> ok_readonly_verified + exit 0
+        probe.resolve_search_citation = lambda *a, **kw: {
+            "eligible": True, "knowledge_object_id": "collector-only-2330",
+            "evidence_bundle_id": "collector-only-b", "source_type": "paper",
+        }
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = probe.main([
+                "--tenant-id", unent_tenant, "--dsn", dsn,
+                "--ordinary-source-id", "collector-only-2330", "--ordinary-bundle-id", "collector-only-b",
+            ])
+        report_ok = json.loads(buf.getvalue())
+        assert rc == 0
+        assert report_ok["status"] == "ok_readonly_verified"
+        assert report_ok["verification_basis"] == "owner_exact_ordinary_citation"
+    finally:
+        probe.search_owner_from_env = orig_owner
+        probe._search_caller_grants = orig_grants
+        probe.resolve_search_citation = orig_resolve

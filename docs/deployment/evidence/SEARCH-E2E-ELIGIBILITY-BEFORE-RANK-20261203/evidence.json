@@ -1,20 +1,20 @@
 {
   "task_id": "SEARCH-E2E-ELIGIBILITY-BEFORE-RANK-20261203",
   "owner": "Antigravity2",
-  "reviewer": "Codex",
+  "reviewer": "Codex2",
   "recorded_utc": "2026-12-03",
   "register_class": "RC2 Search E2E exclusion & CaseFile source eligibility work package (rows 509-510; continues #8217, #8373, #8392, and MEMORY-KNOWLEDGE-HOSTED-ACCEPTANCE-20261113)",
   "merge_target": "dev",
-  "base_sha": "68a5c8c172b89b60a11e9d5fc6ab3fae1e7fb949",
+  "base_sha": "1bccff40a73d2ac984a0799c47c33403cb6775df",
   "prerequisite_source_merge_sha": "1980373579c5047e79420c9ab0b63f5dc6b92bdd",
-  "scope": "Prevent E2E test-origin records (and unentitled collector cohorts) from occupying ordinary PostgreSQL Search result slots ahead of eligible documents across keyword, full_text, semantic, and hybrid modes; keep final per-source permits() and bounded exclude_ids refill for legacy upstream-only or newly disallowed/corrected records with single retrieval_query_log receipt semantics; enforce verified JWT license_scopes and entitlements ceilings plus source license_policy (entitlement_tags, allowed_use, redistribution_allowed=False, attribution_required, external audience denial); align CaseFile ranked (_evidence) and exact (resolve_search_citation) Search consumption with the reader token's verified grants without equating collector_public_web with open or widening legacy callers.",
+  "scope": "Prevent E2E test-origin records (and unentitled collector cohorts) from occupying ordinary PostgreSQL Search result slots ahead of eligible documents across keyword, full_text, semantic, and hybrid modes; detect and refresh in-place EvidenceItem/EvidenceBundle provenance and entitlement corrections in bounded incremental/audit batches without force_full; keep final per-source permits() and bounded exclude_ids refill with single retrieval_query_log receipt semantics while conveying unfinished refill bounds (time/rounds/excluded-ID cap) through Search -> CaseFile -> persona/formal prompt evidence group without false empty or hidden metadata/count leaks; enforce verified JWT license_scopes and entitlements ceilings plus source license_policy; align CaseFile ranked (_evidence) and exact (resolve_search_citation) Search consumption with the reader token's verified license/entitlement grants while preserving HTTP 403 on under-scoped access_scopes; and harden the read-only hosted eligibility probe to require authenticated owner exact or verified post-release ordinary receipt evidence with redacted claim presentation.",
   "delivery_states": {
     "source": "implemented_and_locally_verified",
     "merged": "not_yet_merged",
     "deployed": "not_yet_deployed",
     "hosted_acceptance": "pending_post_deploy_on_exact_fe_bff_pair"
   },
-  "independent_review": "Pending assigned independent reviewer Codex exact-head decision in canonical TaskStore; no approval manufactured.",
+  "independent_review": "Pending assigned independent reviewer Codex2 exact-head decision in canonical TaskStore; no approval manufactured.",
   "narrative": "docs/deployment/evidence/SEARCH-E2E-ELIGIBILITY-BEFORE-RANK-20261203/README.md",
   "read_only_hosted_script": "docs/deployment/evidence/SEARCH-E2E-ELIGIBILITY-BEFORE-RANK-20261203/read_hosted_search_eligibility.py",
   "retained_separate_paths": {
@@ -23,15 +23,24 @@
   "pre_deploy_hosted_observations_cited": {
     "source_capacity_reproducer": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/persona-meeting-openclaw-20261203.LFTW4k9a/original-search-source-types-9d5fc9f3/search-capacity.json",
     "collector_licence_evidence": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/persona-meeting-openclaw-20261203.LFTW4k9a/original-search-collector-licence-322714d9/",
+    "bounded_read_reproducer": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/persona-meeting-openclaw-20261203.LFTW4k9a/original-search-rank-8395-028d52cf/bounded_read.py",
+    "hosted_reader_claim_presentation_root_47182018543": {
+      "root": "47182018543",
+      "fe": "c3e036c5a1b462a501679b81a518a51c3c15dd82",
+      "bff": "8090f759484aee1559fc1ffd09168edc09dbe10d",
+      "persona_evidence": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/persona-meeting-openclaw-20261203.LFTW4k9a/original-search-rank-8395-028d52cf/hosted-persona-named-scope.json",
+      "consultation_evidence": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/persona-meeting-openclaw-20261203.LFTW4k9a/original-search-rank-8395-028d52cf/hosted-consultation-named-scope.json",
+      "observation": "Redacted in-process claim presentation inspection of both live readers' ordinary ranked CaseFile credential selections and Persona's ordinary exact-source credential selection shows no license_scopes or entitlements claim (neither collector_public_web nor paper-research). This is a claim presentation observation only, not an owner approval or inferred whole-tenant access rule; no credentials, content, or claim values are exported."
+    },
     "tenant_dev_index_cohorts_20261203_2002z": {
       "internal_note_internal": 3,
       "news_collector_public_web": 4818,
       "social_collector_public_web": 2410,
       "macro_collector_public_web": 534,
       "paper_collector_public_web": 304,
-      "note": "Read-only pre-existing observations cited without executing synthetic hosted queries; all 3 internal_note rows are archived E2E records and all 8,066 non-test rows are collector_public_web."
+      "note": "Read-only pre-existing observations cited without executing synthetic hosted queries; all 3 internal_note rows are archived E2E records and all 8,066 non-test rows are collector_public_web. Cohort counts alone never establish Search owner access."
     },
-    "named_paper_dataset_denial_note": "On hosted dev (backend 8090f759484aee1559fc1ffd09168edc09dbe10d), arXiv/OpenAlex/NBER paper sources publish strategy_seed_metadata under collector_public_web with redistribution_allowed=false; both original tenant-dev personas receive explicit restricted_data/deliverable_data_not_accessible for strategy_seed_metadata. This task never reclassifies collector_public_web as open, never converts generic research_note allowance into a data entitlement, and never changes tenant grants."
+    "named_paper_dataset_denial_note": "On hosted dev (backend 8090f759484aee1559fc1ffd09168edc09dbe10d), arXiv/OpenAlex/NBER paper sources publish strategy_seed_metadata under collector_public_web with redistribution_allowed=false; both original tenant-dev personas receive explicit restricted_data/deliverable_data_not_accessible for strategy_seed_metadata. The original two human cases have no declared restricted dataset, so a specific missing license matters only when research actually needs it. This task never reclassifies collector_public_web as open, never converts generic research_note allowance into a data entitlement, and never changes tenant grants."
   },
   "runtime_budget": {
     "new_recurring_job": false,
@@ -67,44 +76,50 @@
     ]
   },
   "source_proofs": [
-    "PostgresRetrievalBackend.search excludes known E2E test-origin records in SQL WHERE before ranking/LIMIT across keyword, full_text, semantic, and both lexical_raw/semantic_raw CTEs of hybrid using the exact canonical constants imported from services/search/filters.py (no second classifier), compatible with previously indexed hosted rows without requiring reindex.",
-    "_knowledge_object_to_retrieval_record reuses is_test_origin_record(ko, evidence_item, bundle) and extract_record_entitlement_tags(ko, evidence_item, bundle) with tenant-scoped lookups to project _index_test_origin and entitlement_tags into the disposable index metadata copy, clearing _index_test_origin on correction and never mutating ko.metadata.",
-    "SearchGateway.search keeps the final per-source permits() check in effect and runs bounded exclude_ids refill (<=8 rounds, <=512 excluded IDs, <=5.0s deadline) plus clean top_k re-rank for legacy upstream-only or newly disallowed sources while _CapturingBackend preserves single retrieval_query_log receipt semantics in served order.",
-    "Meaningful natural-language wording resembling E2E test records without test provenance is preserved; foreign-tenant negatives remain isolated; only purpose='l12_e2e_readback' with explicit filters.include_test_origin=True includes test-origin rows.",
-    "Stored November MT-2 query shapes (Qinghe 2330 mtg-b6daec0bc86b1651 and Chengchuan 2317 mtg-c7bc36c4e4522551) verified on real PostgreSQL 16 + pgvector 0.8.0 + offline intfloat/multilingual-e5-large (1024-dim, integrity-verified) with 3 legacy archived E2E shapes and 5 extra local E2E fixtures (8 total, including legacy upstream-only markers) at limits 1, 3, and 8: both cases match eligible-only control in exact result IDs and scores (paper-2330 / paper-2317, score 0.5), test-only corpus returns empty, restricted opt-in returns test origins, and retrieval_query_log records one matching receipt per query.",
-    "Verified JWT ceilings in services/search/main.py bound license_scopes (default {'internal', 'open'} when omitted) and entitlements (default {} when omitted), returning HTTP 403 on caller-supplied escalation; permits() enforces entitlement_tags, allowed_use, redistribution_allowed=False / collector_public_web internal-research-only & non-external audience, and attribution_required + require_citations.",
-    "services/knowledge/case_file.py aligns both ranked _evidence and exact resolve_search_citation via _search_caller_grants() so an explicitly granted collector_public_web + paper-research internal research principal succeeds on both paths at limit=1 (with 3 active E2E rows and unentitled news-research rows present), while legacy/ungranted callers stay on internal/open and reject collector_public_web cleanly."
+    "PostgresRetrievalBackend.search excludes known E2E test-origin records in SQL WHERE before ranking/LIMIT across keyword, full_text, semantic, and both lexical_raw/semantic_raw CTEs of hybrid using shared _test_origin_sql_predicate() built from services/search/filters.py constants (no second classifier), compatible with previously indexed hosted rows without requiring reindex.",
+    "_knowledge_object_to_retrieval_record reuses is_test_origin_record(ko, evidence_item, bundle) and extract_record_entitlement_tags(ko, evidence_item, bundle) with tenant-scoped lookups to project _index_test_origin and entitlement_tags into the disposable index metadata copy without mutating ko.metadata.",
+    "Codex2 P1 fix: PostgresRetrievalBackend.indexed_document_eligibility_states() + IncrementalIndexPipeline (_objects_missing_from_backend, streaming Phase C rolling page audit, and upstream timestamp check in _object_effective_time) detect and refresh in-place EvidenceItem/EvidenceBundle provenance and entitlement corrections in bounded batches/pages without force_full, broad per-request reindex, or new storage/checkpoints.",
+    "DEC03_8395_UNFINISHED_SEARCH_IS_NOT_EMPTY fix: SearchGateway.search keeps final per-source permits(), bounded exclude_ids refill (<=8 rounds, <=512 excluded IDs, <=5.0s deadline), and single retrieval_query_log receipt semantics (_CapturingBackend), and when refill stops before exhausting the backend conveys results_incomplete=True + closed incomplete_reason through case_file.py into groups.evidence (status=unavailable/partial, truncated=True, unavailable=[{owner:'search_gateway',reason:'search_incomplete:<code'}]) while preserving admissible partial results and true exhausted empty semantics, zero hidden metadata/count leaks, and decision_case_file.v1 schema validity.",
+    "Stored November MT-2 query shapes (Qinghe 2330 mtg-b6daec0bc86b1651 and Chengchuan 2317 mtg-c7bc36c4e4522551) verified on real PostgreSQL 16 + pgvector 0.8.0 + offline intfloat/multilingual-e5-large across bounded_read.py, compare_case_licence.py, and search_capacity.py (limits 1/3/8, 3 and 8 test-origin rows, collector_public_web + paper-research scoped principal, and slow-owner-read refill budget).",
+    "Verified JWT ceilings in services/search/main.py bound license_scopes (default {'internal', 'open'} when omitted) and entitlements (default {} when omitted), returning HTTP 403 on caller-supplied escalation; case_file.py aligns ranked _evidence and exact resolve_search_citation to present the reader token's verified license_scopes/entitlements while preserving CASE_FILE_SEARCH_ACCESS_SCOPES so under-scoped access_scopes tokens still fail with HTTP 403 as required by #8392.",
+    "Codex2 P2 & probe hardening: read_hosted_search_eligibility.py exports redacted claim-presentation booleans only, applies full index pre-ranking predicates (entitlement_tags, ACL, external audience, test-origin), never calls raw cohort counts accessible or ok_readonly_verified, propagates optional exact-citation rejection (exit 1), distinguishes missing_accessible_positive / no_post_release_positive_evidence / reader_unconfigured / reader_ineligible_role_or_audience / failed_e2e_leak_in_receipts, preserves pre-since receipt history, and credits ok_readonly_verified only from authenticated Search owner exact eligibility or verified post-release ordinary positive receipts."
   ],
   "validation": [
     {
       "batch": "focused-unit-search-index-casefile",
-      "command": "PANTHEON_SEARCH_BACKEND=jsonl .venv-pantheon/bin/python3 -m pytest -q services/search/tests/test_e2e_eligibility_before_rank.py services/search/tests/test_e2e_record_exclusion.py services/search/tests/test_citation_resolve.py services/search/test_index_pipeline.py services/knowledge/test_case_file.py",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/search/tests/test_e2e_eligibility_before_rank.py services/search/tests/test_e2e_record_exclusion.py services/search/tests/test_citation_resolve.py services/search/test_index_pipeline.py services/knowledge/test_case_file.py",
       "exit_status": 0,
-      "result": "109 passed, 1 skipped (PG-only test run in PG Docker batch below), 7 subtests passed, 0 failed in 12.90s"
+      "result": "113 passed, 2 skipped (PG-only tests executed in real PG Docker batch below), 7 subtests passed, 0 failed in 13.87s"
     },
     {
-      "batch": "real-postgres-pgvector-offline-e5-reproducer",
-      "command": "pgvector/pgvector:0.8.0-pg16 (--network none) + pantheon-search-r2-test:local (--read-only, offline intfloat/multilingual-e5-large, strict JWT loopback): verify_pg_e2e_before_rank.py",
+      "batch": "persona-ci-regression-archived-search-source-cache",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_meeting_action_execution.py -k test_archived_search_source_cache_binds_persona_and_reader_principal (and full services/persona/test_meeting_action_execution.py in combined batch)",
       "exit_status": 0,
-      "result": "PASSED: archived_only empty (2/2), three_legacy_e2e_active exact match with eligible_only_control at limits 1/3/8 (6/6), eight_e2e_active exact match with eligible_only_control at limits 1/3/8 (6/6), l12_e2e_readback opt-in returned 4 (3 archived + paper-2330), collector_public_web+paper-research legacy empty/rejected vs granted collector-paper-2330/2317 at limit=1 ranked+exact ok vs forged body HTTP 403 (2/2); single matching retrieval_query_log receipt verified on every query"
+      "result": "PASSED: test_archived_search_source_cache_binds_persona_and_reader_principal 1/1 OK in 3.51s; all 129+ tests in services/persona/test_meeting_action_execution.py passed with 0 failures"
     },
     {
-      "batch": "real-postgres-pgvector-backend-4modes-and-readonly-probe",
-      "command": "pgvector/pgvector:0.8.0-pg16 (--network none) + pantheon-search-r2-test:local: TestPostgresRetrievalBackend (7 tests) + test_pg_pre_ranking_excludes_legacy_and_upstream_e2e_across_all_modes (keyword/full_text/semantic/hybrid x top_k 1/3/8) + read_hosted_search_eligibility.py smoke",
+      "batch": "real-postgres-pgvector-offline-e5-reproducers-r2",
+      "command": "pgvector/pgvector:0.8.0-pg16 (--network none) + pantheon-search-r2-test:local (--read-only, offline intfloat/multilingual-e5-large, strict JWT loopback): bounded_read.py + compare_case_licence.py + search_capacity.py",
       "exit_status": 0,
-      "result": "PASSED: TestPostgresRetrievalBackend 7/7 OK in 6.654s; ALL_4_MODES_PG_PRE_RANKING_TEST_PASSED; read_hosted_search_eligibility.py exited 0 with writes_performed=0, synthetic_queries_logged=0, status=missing_accessible_positive"
+      "result": "PASSED: bounded_read.py (normal_before ok ['paper-2330'] 0.62s 1 log; one_slow_owner_read unavailable [] truncated=true reason=search_incomplete:refill_time_budget_exceeded 5.33s 1 log; normal_after ok ['paper-2330'] 0.13s 1 log); compare_case_licence.py (2330/2317 ranked+exact ok); search_capacity.py (2330/2317 limits 1/3/8 across 3 and 8 test-origin rows match eligible-only control with 0 test leaks and matching query log)"
     },
     {
-      "batch": "broader-search-casefile-consultation-acceptance-regression",
-      "command": "PANTHEON_SEARCH_BACKEND=jsonl .venv-pantheon/bin/python3 -m pytest -q services/search/tests/ --ignore=services/search/tests/test_qdrant_backend.py --ignore=services/search/tests/test_zh_segmentation.py services/search/test_index_pipeline.py services/knowledge/test_case_file.py acceptance/test_meeting_action_followthrough.py services/consultation/tests/test_panel_case_file.py",
+      "batch": "real-postgres-pgvector-4modes-p1-p2-and-pg-retrieval-suite",
+      "command": "pgvector/pgvector:0.8.0-pg16 (--network none) + pantheon-search-r2-test:local: test_pg_pre_ranking_excludes_legacy_and_upstream_e2e_across_all_modes + test_pg_incremental_pipeline_refreshes_bundle_correction_and_probe_verdicts + services.search.tests.test_pg_retrieval (7 tests)",
       "exit_status": 0,
-      "result": "496 passed, 25 skipped (PG-only tests), 11 subtests passed, 0 failed in 107.57s"
+      "result": "PASSED: PG_4_MODE_PRE_RANK (keyword/full_text/semantic/hybrid x top_k 1/3/8); PG_P1_INCREMENTAL_AND_P2_PROBE (bundle fixture removal refreshed on normal incremental without force_full -> ordinary keyword returns ['corrected-2330'] -> next run converges to 0; unentitled probe reports missing_accessible_positive/reader_missing_required_entitlement; zero-receipt entitled probe reports no_post_release_positive_evidence; rejected exact citation returns exit 1 exact_ordinary_citation_rejected; permitted exact citation returns exit 0 ok_readonly_verified); TestPostgresRetrievalBackend 7/7 OK in 12.481s"
+    },
+    {
+      "batch": "broader-search-consultation-acceptance-regression",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/search/tests/ --ignore=services/search/tests/test_qdrant_backend.py --ignore=services/search/tests/test_zh_segmentation.py services/consultation/tests/test_meeting_outputs.py && .venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_panel_case_file.py acceptance/test_meeting_action_followthrough.py",
+      "exit_status": 0,
+      "result": "PASSED: 256 + 188 = 444 passed, 26 skipped (PG-only), 4 subtests passed, 0 failed"
     }
   ],
   "residual_findings": [
     {
       "owner": "MEMORY-KNOWLEDGE-HOSTED-ACCEPTANCE-20261113",
-      "finding": "Post-deploy read-only hosted acceptance on an exact served FE/BFF pair (running docs/deployment/evidence/SEARCH-E2E-ELIGIBILITY-BEFORE-RANK-20261203/read_hosted_search_eligibility.py against hosted tenant-dev without synthetic writes) remains pending independent Codex review, merge to dev, and deployment. On current hosted dev, all 8,066 non-test rows in the 6 CaseFile source types carry license_scope=collector_public_web and both original personas have an explicit owner denial for strategy_seed_metadata; unless the reader token and persona/source grants explicitly authorize a dataset/license scope, the read-only probe will honestly report missing_accessible_positive rather than fabricating a positive."
+      "finding": "Post-deploy read-only hosted acceptance on an exact served FE/BFF pair (running docs/deployment/evidence/SEARCH-E2E-ELIGIBILITY-BEFORE-RANK-20261203/read_hosted_search_eligibility.py against hosted tenant-dev without synthetic writes) remains pending independent Codex2 review, merge to dev, and deployment. On current paired Root 47182018543 (FE c3e036c5a1b462a501679b81a518a51c3c15dd82, BFF 8090f759484aee1559fc1ffd09168edc09dbe10d), both live readers' ordinary ranked CaseFile credential selections and Persona's ordinary exact-source credential selection present no license_scopes or entitlements claim (neither collector_public_web nor paper-research), while all 8,066 indexed non-test rows in the 6 CaseFile source types carry license_scope=collector_public_web and both original personas receive explicit owner denial for strategy_seed_metadata. Unless a reader token and persona/source grants explicitly authorize a needed license/entitlement, the read-only probe honestly reports missing_accessible_positive rather than crediting cohort counts as access."
     },
     {
       "owner": "CONSULT-MEETING-SEARCH-SOURCE-READBACK-20261203",

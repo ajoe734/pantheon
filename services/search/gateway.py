@@ -75,6 +75,8 @@ class GovernedSearchResponse:
     rejected_by_reason: Mapping[str, int] = field(default_factory=dict)
     capabilities: Mapping[str, Any] = field(default_factory=dict)
     fingerprints: Mapping[str, Any] = field(default_factory=dict)
+    results_incomplete: bool = False
+    incomplete_reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -87,6 +89,8 @@ class GovernedSearchResponse:
             "filters_applied": dict(self.filters_applied),
             "capabilities": dict(self.capabilities),
             "fingerprints": dict(self.fingerprints),
+            "results_incomplete": bool(self.results_incomplete),
+            "incomplete_reason": self.incomplete_reason,
             "created_at": self.created_at,
         }
 
@@ -359,6 +363,8 @@ class SearchGateway:
             ranker_ver = f"postgres-{mode}-v1"
             fetch_k = request.top_k
             discovery_step = 0
+            results_incomplete = False
+            incomplete_reason: str | None = None
 
             for round_idx in range(self._MAX_BACKEND_REFILL_ROUNDS + 1):
                 search_kwargs: dict[str, Any] = {
@@ -378,7 +384,11 @@ class SearchGateway:
 
                 round_accepted: list[tuple[Any, Any, Any, Any]] = []
                 round_new_rejections = 0
-                for hit in hits:
+                round_hit_deadline = False
+                for hit_idx, hit in enumerate(hits):
+                    if hit_idx > 0 and time.monotonic() >= refill_deadline:
+                        round_hit_deadline = True
+                        break
                     allowed, reason, records = _validate_hit(hit.id)
                     if not allowed:
                         if hit.id not in rejected_ids:
@@ -393,9 +403,15 @@ class SearchGateway:
                     if len(round_accepted) >= request.top_k:
                         break
 
-                accepted_pairs = round_accepted
-                exhausted = len(hits) < fetch_k
+                if not round_hit_deadline or len(round_accepted) >= len(accepted_pairs):
+                    accepted_pairs = round_accepted
+                exhausted = (not round_hit_deadline) and (len(hits) < fetch_k)
 
+                if round_hit_deadline:
+                    if len(accepted_pairs) < request.top_k:
+                        results_incomplete = True
+                        incomplete_reason = "refill_time_budget_exceeded"
+                    break
                 if not supports_exclude_ids:
                     break
                 if round_new_rejections == 0:
@@ -413,11 +429,20 @@ class SearchGateway:
                     break
                 if not accepted_pairs and exhausted:
                     break
-                if (
-                    round_idx >= self._MAX_BACKEND_REFILL_ROUNDS
-                    or len(rejected_ids) >= self._MAX_BACKEND_EXCLUDED_IDS
-                    or time.monotonic() >= refill_deadline
-                ):
+                if time.monotonic() >= refill_deadline:
+                    if not exhausted and len(accepted_pairs) < request.top_k:
+                        results_incomplete = True
+                        incomplete_reason = "refill_time_budget_exceeded"
+                    break
+                if len(rejected_ids) >= self._MAX_BACKEND_EXCLUDED_IDS:
+                    if not exhausted and len(accepted_pairs) < request.top_k:
+                        results_incomplete = True
+                        incomplete_reason = "refill_excluded_id_cap_reached"
+                    break
+                if round_idx >= self._MAX_BACKEND_REFILL_ROUNDS:
+                    if not exhausted and len(accepted_pairs) < request.top_k:
+                        results_incomplete = True
+                        incomplete_reason = "refill_round_limit_reached"
                     break
 
                 if len(accepted_pairs) >= request.top_k or exhausted:
@@ -468,6 +493,8 @@ class SearchGateway:
                     "query_fingerprint": query_fp,
                     "ranker_fingerprint": ranker_ver,
                 },
+                results_incomplete=results_incomplete,
+                incomplete_reason=incomplete_reason,
                 created_at=created_at,
             )
             if self.index_store is not None:
