@@ -1,0 +1,65 @@
+{
+  "task_id": "BFF-TRADE-LESSON-DECISION-ACTIONS-20261203",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "delivery": {
+    "repository": "ajoe734/pantheon",
+    "branch": "task/BFF-TRADE-LESSON-DECISION-ACTIONS-20261203",
+    "target": "dev",
+    "source_status": "pending_independent_review_and_merge",
+    "hosted_status": "not_accepted",
+    "approval": "Reviewer must independently review the handoff-bound exact PR head. This owner manifest is not an approval."
+  },
+  "scope": {
+    "owned": ["BFF direct Memory adapter", "per-candidate Memory readback on ordinary reflection page", "focused route/owner integration tests", "task evidence and GET-only hosted probe"],
+    "unchanged": ["Memory state machine and Governance policy", "Persona reflection writer", "legacy command owner vocabulary", "meeting trigger", "execute-plans source", "hosted candidate records"],
+    "problem_class": "RC2 WP2.3 original human-only lesson incident",
+    "satisfied_dependency": "TRADE-LESSON-LOOP-CALLERS-20261115"
+  },
+  "acceptance": {
+    "browser_decisions": {"endorsed": "endorse", "rejected": "reject", "quarantined": "quarantine"},
+    "owner_verbs_preserved": ["endorse", "reject", "quarantine", "expire"],
+    "direct_and_legacy": "Normalization and scoped Memory result validation are direct-only; legacy original payload/receipt/replay fields remain unchanged.",
+    "access": "Signed tenant-bound actual-owner tests cover unauthenticated/viewer/cross-persona/cross-tenant denial, session-cookie forwarding and actual sensitive Governance evidence denial.",
+    "durability": "Real disposable Memory stores hold one response per new idempotency key. Separate interpreter reloads actual Persona, Memory and mounted BFF; old key returns original receipt after later endorsement.",
+    "readback": "Exact canonical ID join, sibling states/receipts remain independent; legacy id-only snapshots and receipts without audit_receipt_id retained; failures and missing candidates never use snapshot state as confirmation.",
+    "response_contract": "README.md",
+    "hosted_probe": "probe_hosted.py"
+  },
+  "validation": {
+    "focused_command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_ptj_004_trade_journal.py services/control-plane/bff/test_trade_journal_owner_reads.py services/memory/test_lesson_governance_api.py",
+    "focused_result": "83 passed, 3 warnings in 47.67s; exit 0",
+    "architecture_and_tenant_guards": "pending bounded 240-second batch; first 60-second batch timed out with exit 124 and was not counted as passed",
+    "probe_offline_cases": "passed: nine-candidate join, mismatch denial and missing-session exit 77; exit 0",
+    "baseline": "baseline.log: three failures reproduced using pre-change BFF code; fixture repairs documented in README.md",
+    "terminal_output": "validation.log"
+  },
+  "hosted_evidence": {
+    "historical_only": ["historical-read-surfaces.json", "historical-decision-contract.json", "historical-direct-route.json"],
+    "historical_release": {"frontend": "eac1960aed795b79984425f20b51e761230a4e48", "bff": "9a9694fa87e0456eefedd2c674b80a0afbee919d", "root": "47120806065"},
+    "original_candidates": {"persona-6507750312870d03a241": 5, "persona-2448c7053e33ea48da47": 4},
+    "current_public_check": "hosted-public-check.json: GET-only probe failed owner_http_502 at 2026-12-03T17:24:24Z; subsequent HEAD BFF /bff/version also 502, FE manifest 200 at 17:24:50Z",
+    "authenticated_current_check": "not run: no legitimate hosted operator token supplied to worker; no current candidate acceptance claimed",
+    "writes": 0
+  },
+  "runtime_budget": {
+    "cadence": "operator driven; no new scheduled job/emitter/service/queue",
+    "additional_memory_reads_per_reflection_request_max": 1,
+    "additional_memory_reads_per_direct_lesson_command": 1,
+    "read_count_proof": "zero, one and 100 reflection rows plus exhausted-page tests; one list only, no candidate fanout/retries",
+    "read_byte_cap": "existing Memory list is unpaginated; no verified total candidate/byte cap; this patch bounds call count only",
+    "new_persistent_writers": 0,
+    "new_persistent_growth_bytes_per_day": 0,
+    "current_original_candidate_count": 9,
+    "existing_receipt_writer": "Memory trade_lesson_candidates.json current candidate receipt plus original response/content per idempotency key; identical replay adds zero rows",
+    "measured_fixture": {"candidate_count": 7, "unique_command_keys": 4, "compact_receipt_bytes": [176, 180], "compact_idempotency_entry_bytes": [875, 886]},
+    "existing_growth_per_day": "C response/content entries for C new operator command keys plus in-place candidate receipt changes; hosted C/payload sizes not bounded by this change",
+    "existing_cap_and_cleanup": "No verified global byte/count/age cap or automatic cleanup in the unchanged owner writer; RC3 WP3.1 residual",
+    "storage_manifest": "No new or modified persistent writer registration; existing owner writer unchanged"
+  },
+  "residual_findings": [
+    {"class": "RC6", "owner": "frontend coordinator", "finding": "Shipped frontend gates sibling controls using parent reflection state and does not render candidate state/receipt. Consume the documented candidate fields in execute-plans; BFF task does not claim UI presentation fixed."},
+    {"class": "RC3 WP3.1", "owner": "storage coordinator", "finding": "Existing Memory candidate/idempotency writer lacks global retention cap/cleanup and list response is unpaginated. Attach inherited budget limitation to storage class."},
+    {"class": "RC1", "owner": "Release and hosted operations coordinator", "finding": "Current public BFF version read returned 502. Establish healthy exact served identity, then run GET-only probe with legitimate operator session; original nine records must remain untouched."}
+  ]
+}
