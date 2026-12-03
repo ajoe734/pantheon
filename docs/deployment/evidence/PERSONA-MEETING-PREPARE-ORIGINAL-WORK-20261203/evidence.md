@@ -29,3 +29,8 @@ Scope: source-level proof through the actual controller / trigger / case-file / 
 - 0 model opening receipts exist in the baseline (25 packets, 20 proposal lists, nine other openings); none are claimed here.
 - Whether a real model now proposes with `question` and cited items, the Search queries on hosted, Qinghe's resubmission of `rt-action-978778a2e816de5292558b64c31fb79e`, and later decision use await fresh events (`PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112`).
 - The historical open duplicate `rt-action-5ee04f8ab2ab649d87a377035cdac83e` is left untouched; its disposition stays with the Research owner.
+
+## Operator BFF retention (third round)
+- `services/control-plane/bff/meetings/client.py::_shape_evidence_search` projects `evidence_search` (status, bounded query, request_ref, result_count, bounded unavailable reasons) from the stored `groups.evidence` through the existing `shape_meeting_detail`. No second endpoint, no hit rows added, raw `case_file` not exposed.
+- Test: `test_operator_detail_keeps_actual_search_query_and_request_ref[hit|empty|unavailable]` through both real operator detail routes (`services/control-plane/bff/tests/test_meetings_views.py`; 43 passed).
+- Relevance remains unproven without an attributable model/chair or Research-owner evaluation (aa9ae5f3a).
