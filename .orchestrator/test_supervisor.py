@@ -22733,5 +22733,655 @@ class ClaudeQuotaResetEnvelopeTests(unittest.TestCase):
             self.assertIsNone(supervisor.detect_worker_failure(unstructured))
 
 
+class TaskBriefDispatchPersistenceTests(unittest.TestCase):
+    """Verify worker brief and dispatch payload keep `brief` next to `next` across dispatches."""
+
+    def test_creation_start_note_second_dispatch_and_review_keep_brief(self) -> None:
+        import scripts.ai_status as ai_status_mod
+
+        creation_brief = (
+            "Operator decision 2026-12-02: keep this creation brief visible on every "
+            "owner dispatch, re-dispatch, and reviewer dispatch even after start and notes."
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            status_root = root / "status"
+            (status_root / ".orchestrator").mkdir(parents=True)
+            config = config_fixture(status_root)
+            journal = root / "runtime" / "task-state-events-v2.jsonl"
+            config["task_state_store"] = {
+                "mode": "authoritative",
+                "event_log": str(journal),
+            }
+
+            # Create task via ai_status.command_assign using TASK_NEXT (real coordinator path).
+            state = ai_status_mod.default_state()
+            state["tasks"] = []
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "AI_NAME": "Human/Ops",
+                    "TASK_NEXT": creation_brief,
+                    "TASK_PHASE": "Implementation",
+                    "TASK_ARTIFACTS": "scripts/ai_status.py,.orchestrator/supervisor.py",
+                    "TASK_ACCEPTANCE": "brief survives every dispatch",
+                },
+                clear=False,
+            ), mock.patch.object(ai_status_mod, "append_log"), mock.patch.object(
+                ai_status_mod, "load_config", return_value={}
+            ), mock.patch.object(
+                ai_status_mod, "load_archived_snapshot", return_value=None
+            ):
+                ai_status_mod.command_assign(
+                    state,
+                    [
+                        "BRIEF-DISPATCH-001",
+                        "Antigravity2",
+                        "Codex2",
+                        "Brief survives dispatch",
+                    ],
+                )
+            task = state["tasks"][0]
+            self.assertEqual(task.get("brief"), creation_brief)
+            self.assertEqual(task.get("next"), creation_brief)
+
+            # Commit status to authoritative TaskStore for supervisor._generated_worker_task_brief.
+            def commit_state(source: str) -> None:
+                ai_status_mod.append_state_commit(journal, state, source=source)
+                Path(config["paths"]["status_file"]).write_text(
+                    json.dumps(state), encoding="utf-8"
+                )
+
+            commit_state("Human/Ops")
+
+            clean_env = {
+                k: v
+                for k, v in os.environ.items()
+                if not k.startswith(("PANTHEON_", "ORCH_"))
+            }
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                # First dispatch (owner, status=todo).
+                first_event = supervisor.build_dispatch_event(
+                    task,
+                    "Antigravity2",
+                    supervisor.REASON_OWNED_READY,
+                    {"BRIEF-DISPATCH-001": task},
+                    config=config,
+                )
+                self.assertEqual(first_event["task"].get("brief"), creation_brief)
+                self.assertEqual(first_event["task"].get("next"), creation_brief)
+                first_brief_md = supervisor._generated_worker_task_brief(
+                    config, "BRIEF-DISPATCH-001"
+                )
+                self.assertIn("## Brief", first_brief_md)
+                self.assertIn(creation_brief, first_brief_md)
+
+                # Supervisor auto-start + coordinator note overwrite `next`.
+                start_note = (
+                    "Supervisor auto-started BRIEF-DISPATCH-001 after successful dispatch."
+                )
+                followup_note = (
+                    "Second dispatch after worker retry; inspect failing assertion."
+                )
+                with mock.patch.dict(
+                    os.environ, {"AI_NAME": "Antigravity2"}, clear=False
+                ), mock.patch.object(ai_status_mod, "append_log"):
+                    ai_status_mod.command_start(
+                        state, ["BRIEF-DISPATCH-001", start_note]
+                    )
+                    ai_status_mod.command_note(
+                        state, ["BRIEF-DISPATCH-001", followup_note]
+                    )
+                commit_state("Antigravity2")
+
+                # Second dispatch (owner, status=in_progress): both payload and worker brief carry `brief` next to `next`.
+                second_event = supervisor.build_dispatch_event(
+                    task,
+                    "Antigravity2",
+                    supervisor.REASON_OWNED_IN_PROGRESS,
+                    {"BRIEF-DISPATCH-001": task},
+                    config=config,
+                )
+                self.assertEqual(second_event["task"].get("brief"), creation_brief)
+                self.assertEqual(second_event["task"].get("next"), followup_note)
+                second_brief_md = supervisor._generated_worker_task_brief(
+                    config, "BRIEF-DISPATCH-001"
+                )
+                self.assertIn("## Brief", second_brief_md)
+                self.assertIn(creation_brief, second_brief_md)
+                self.assertIn(f"- Next: {followup_note}", second_brief_md)
+
+                # Reviewer dispatch (reviewer, status=review): both payload and worker brief carry `brief` next to `next`.
+                task["status"] = "review"
+                task["next"] = "PR #9999 ready for independent review"
+                commit_state("Antigravity2")
+                review_event = supervisor.build_dispatch_event(
+                    task,
+                    "Codex2",
+                    supervisor.REASON_REVIEW_READY,
+                    {"BRIEF-DISPATCH-001": task},
+                    config=config,
+                )
+                self.assertEqual(review_event["task"].get("brief"), creation_brief)
+                self.assertEqual(
+                    review_event["task"].get("next"),
+                    "PR #9999 ready for independent review",
+                )
+                review_brief_md = supervisor._generated_worker_task_brief(
+                    config, "BRIEF-DISPATCH-001"
+                )
+                self.assertIn("## Brief", review_brief_md)
+                self.assertIn(creation_brief, review_brief_md)
+                self.assertIn(
+                    "- Next: PR #9999 ready for independent review", review_brief_md
+                )
+
+                # Finalize dispatch also preserves creation brief without transcribing dynamic approval.
+                task["status"] = "review_approved"
+                task["next"] = "dynamic approval text"
+                commit_state("Codex2")
+                finalize_brief_md = supervisor._generated_worker_task_brief(
+                    config, "BRIEF-DISPATCH-001", finalization_context=True
+                )
+                self.assertIn("## Brief", finalize_brief_md)
+                self.assertIn(creation_brief, finalize_brief_md)
+                self.assertNotIn("dynamic approval text", finalize_brief_md)
+
+    @staticmethod
+    def _git(cwd: Path, *args: str) -> str:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return proc.stdout.strip()
+
+    def _worktree_fixture(
+        self,
+        root: Path,
+        task_id: str,
+        brief_path: str,
+        *,
+        tracked_brief: str | None = None,
+        status_root_brief: str | None = None,
+    ) -> tuple[dict[str, object], Path, Path]:
+        status_root = root / "status"
+        source_root = root / "pantheon"
+        status_root.mkdir()
+        source_root.mkdir()
+        self._git(source_root, "init", "-b", "dev")
+        self._git(source_root, "config", "user.name", "Test")
+        self._git(source_root, "config", "user.email", "test@example.com")
+        (source_root / ".gitignore").write_text(
+            ".orchestrator/worker-runtime/\n", encoding="utf-8"
+        )
+        (source_root / "AI_COLLABORATION_GUIDE.md").write_text(
+            "worker instructions\n", encoding="utf-8"
+        )
+        if tracked_brief is not None:
+            tracked = source_root / brief_path
+            tracked.parent.mkdir(parents=True, exist_ok=True)
+            tracked.write_text(tracked_brief, encoding="utf-8")
+        self._git(source_root, "add", ".gitignore", "AI_COLLABORATION_GUIDE.md")
+        if tracked_brief is not None:
+            self._git(source_root, "add", brief_path)
+        self._git(source_root, "commit", "-m", "initial")
+        head = self._git(source_root, "rev-parse", "HEAD")
+        self._git(
+            source_root,
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/ajoe734/pantheon.git",
+        )
+        self._git(source_root, "update-ref", "refs/remotes/origin/dev", head)
+        if status_root_brief is not None:
+            src_brief = status_root / brief_path
+            src_brief.parent.mkdir(parents=True, exist_ok=True)
+            src_brief.write_text(status_root_brief, encoding="utf-8")
+
+        config = config_fixture(status_root)
+        config.update(
+            {
+                "branch_workflow": {
+                    "task_branch_prefix": "task/",
+                    "dev_branch": "dev",
+                },
+                "worker_worktrees": {
+                    "enabled": True,
+                    "root": str(root / "worker-worktrees"),
+                    "base_ref": "origin/dev",
+                    "reuse_existing": True,
+                    "execution_reasons": [
+                        supervisor.REASON_OWNED_READY,
+                        supervisor.REASON_OWNED_IN_PROGRESS,
+                        supervisor.REASON_REVIEW_READY,
+                        supervisor.REASON_OWNED_FINALIZE,
+                    ],
+                },
+                "coordination": {
+                    "repositories": {
+                        "pantheon": {"local_path": str(source_root)},
+                    }
+                },
+            }
+        )
+        return config, status_root, source_root
+
+    def _prepare_materialized_request(
+        self,
+        config: dict[str, object],
+        runtime_state: dict[str, object],
+        task: dict[str, object],
+        brief_path: str,
+        *,
+        agent_id: str,
+        reason: str,
+        queue_event_id: str,
+    ) -> supervisor.DeliveryRequest:
+        event = supervisor.build_dispatch_event(
+            task,
+            agent_id,
+            reason,
+            {str(task["id"]): task},
+            config=config,
+        )
+        request = supervisor.DeliveryRequest(
+            agent_id=agent_id.lower(),
+            provider=agent_id.lower(),
+            delivery_mode="codex",
+            message=f"wake\n\n- {brief_path}\n",
+            task_id=str(task["id"]),
+            reason=reason,
+            context_files=[brief_path],
+            target_files=list(task.get("artifacts") or []),
+            metadata={"task": event["task"], "task_generation": 1},
+        )
+        with (
+            mock.patch.object(
+                worker_workspace, "_fetch_worker_base_ref", return_value=(True, None)
+            ),
+            mock.patch.object(supervisor, "write_activity_log"),
+            mock.patch.object(
+                supervisor, "load_status", return_value={"tasks": [task]}
+            ),
+        ):
+            ok, error = supervisor.prepare_worker_workspace(
+                config,
+                runtime_state,
+                request,
+                queue_event_id=queue_event_id,
+                target_agent=agent_id,
+            )
+        self.assertTrue(ok, error)
+        return request
+
+    def test_materialized_tracked_brief_carries_canonical_brief_without_mutating_tracked_file(
+        self,
+    ) -> None:
+        import scripts.ai_status as ai_status_mod
+
+        task_id = "BRIEF-TRACKED-CTX-001"
+        brief_path = ".orchestrator/task-briefs/brief_tracked_ctx_001.md"
+        tracked_bytes = "# Tracked Brief\nImmutable reviewed static content.\n"
+        initial_brief = "canonical original task requirements"
+        replaced_brief = "coordinator clarified canonical brief via set-brief"
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config, _status_root, _source_root = self._worktree_fixture(
+                root, task_id, brief_path, tracked_brief=tracked_bytes
+            )
+            board = ai_status_mod.default_state()
+            board["tasks"] = []
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "AI_NAME": "Human/Ops",
+                    "TASK_NEXT": initial_brief,
+                    "TASK_ARTIFACTS": ".orchestrator/supervisor.py",
+                },
+                clear=False,
+            ), mock.patch.object(ai_status_mod, "append_log"), mock.patch.object(
+                ai_status_mod, "load_config", return_value={}
+            ), mock.patch.object(
+                ai_status_mod, "load_archived_snapshot", return_value=None
+            ):
+                ai_status_mod.command_assign(
+                    board, [task_id, "Antigravity2", "Codex2", "Tracked brief test"]
+                )
+            task = board["tasks"][0]
+            runtime_state: dict[str, object] = {"worker_worktrees": {"leases": {}}}
+            companion_path = supervisor._generated_worker_task_brief_path(task_id)
+
+            # 1. Owner dispatch: tracked file stays read-only, companion carries canonical brief + next.
+            owner_req = self._prepare_materialized_request(
+                config,
+                runtime_state,
+                task,
+                brief_path,
+                agent_id="Antigravity2",
+                reason=supervisor.REASON_OWNED_READY,
+                queue_event_id="evt-tracked-1",
+            )
+            workspace = Path(str(owner_req.metadata["workspace_path"]))
+            self.assertEqual(
+                (workspace / brief_path).read_text(encoding="utf-8"), tracked_bytes
+            )
+            self.assertEqual(owner_req.context_files, [brief_path, companion_path])
+            self.assertIn(f"- {companion_path}", owner_req.message)
+            companion_text = (workspace / companion_path).read_text(encoding="utf-8")
+            self.assertIn(initial_brief, companion_text)
+            self.assertIn(f"- Next: {initial_brief}", companion_text)
+            self.assertEqual(self._git(workspace, "status", "--porcelain"), "")
+
+            # 2. start + note overwrite `next`; second dispatch preserves canonical brief next to new next.
+            with mock.patch.dict(
+                os.environ, {"AI_NAME": "Antigravity2"}, clear=False
+            ), mock.patch.object(ai_status_mod, "append_log"):
+                ai_status_mod.command_start(
+                    board, [task_id, "Supervisor auto-started task"]
+                )
+                ai_status_mod.command_note(board, [task_id, "Redispatch follow-up note"])
+            redispatch_req = self._prepare_materialized_request(
+                config,
+                runtime_state,
+                task,
+                brief_path,
+                agent_id="Antigravity2",
+                reason=supervisor.REASON_OWNED_IN_PROGRESS,
+                queue_event_id="evt-tracked-2",
+            )
+            self.assertEqual(
+                (workspace / brief_path).read_text(encoding="utf-8"), tracked_bytes
+            )
+            companion_text = (workspace / companion_path).read_text(encoding="utf-8")
+            self.assertIn(initial_brief, companion_text)
+            self.assertIn("- Next: Redispatch follow-up note", companion_text)
+            self.assertEqual(redispatch_req.metadata["task"]["brief"], initial_brief)
+            self.assertEqual(self._git(workspace, "status", "--porcelain"), "")
+
+            # 3. Explicit set-brief updates canonical brief on subsequent owner/reviewer/finalize dispatches.
+            with mock.patch.dict(
+                os.environ,
+                {"AI_NAME": "Human/Ops", ai_status_mod.LOCAL_HUMAN_OPS_ENV: "1"},
+                clear=False,
+            ), mock.patch.object(ai_status_mod, "append_log"), mock.patch.object(
+                ai_status_mod, "load_archived_snapshot", return_value=None
+            ):
+                ai_status_mod.command_set_brief(
+                    board, [task_id, replaced_brief, "Clarified requirements"]
+                )
+            task["status"] = "review"
+            task["next"] = "PR ready for independent review"
+            review_req = self._prepare_materialized_request(
+                config,
+                runtime_state,
+                task,
+                brief_path,
+                agent_id="Codex2",
+                reason=supervisor.REASON_REVIEW_READY,
+                queue_event_id="evt-tracked-3",
+            )
+            self.assertEqual(
+                (workspace / brief_path).read_text(encoding="utf-8"), tracked_bytes
+            )
+            companion_text = (workspace / companion_path).read_text(encoding="utf-8")
+            self.assertIn(replaced_brief, companion_text)
+            self.assertNotIn(initial_brief, companion_text)
+            self.assertIn("- Next: PR ready for independent review", companion_text)
+            self.assertEqual(review_req.metadata["task"]["brief"], replaced_brief)
+            self.assertEqual(self._git(workspace, "status", "--porcelain"), "")
+
+            # 4. Finalize dispatch carries updated brief without transcribing dynamic approval text.
+            task["status"] = "review_approved"
+            task["next"] = "dynamic approval text must stay out of context"
+            finalize_req = self._prepare_materialized_request(
+                config,
+                runtime_state,
+                task,
+                brief_path,
+                agent_id="Antigravity2",
+                reason=supervisor.REASON_OWNED_FINALIZE,
+                queue_event_id="evt-tracked-4",
+            )
+            self.assertEqual(finalize_req.context_files, [brief_path, companion_path])
+            self.assertEqual(
+                (workspace / brief_path).read_text(encoding="utf-8"), tracked_bytes
+            )
+            finalize_text = (workspace / companion_path).read_text(encoding="utf-8")
+            self.assertIn(replaced_brief, finalize_text)
+            self.assertNotIn("dynamic approval text", finalize_text)
+            self.assertEqual(self._git(workspace, "status", "--porcelain"), "")
+
+    def test_materialized_status_root_static_brief_carries_canonical_brief_across_dispatches(
+        self,
+    ) -> None:
+        import scripts.ai_status as ai_status_mod
+
+        task_id = "BRIEF-STATIC-SRC-001"
+        brief_path = ".orchestrator/task-briefs/brief_static_src_001.md"
+        static_bytes = "# Static Status-Root Brief\nLegacy packet summary.\n"
+        initial_brief = "canonical original task requirements"
+        replaced_brief = "updated canonical requirements from set-brief"
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config, status_root, _source_root = self._worktree_fixture(
+                root,
+                task_id,
+                brief_path,
+                tracked_brief=None,
+                status_root_brief=static_bytes,
+            )
+            board = ai_status_mod.default_state()
+            board["tasks"] = []
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "AI_NAME": "Human/Ops",
+                    "TASK_NEXT": initial_brief,
+                    "TASK_ARTIFACTS": ".orchestrator/supervisor.py",
+                },
+                clear=False,
+            ), mock.patch.object(ai_status_mod, "append_log"), mock.patch.object(
+                ai_status_mod, "load_config", return_value={}
+            ), mock.patch.object(
+                ai_status_mod, "load_archived_snapshot", return_value=None
+            ):
+                ai_status_mod.command_assign(
+                    board, [task_id, "Antigravity2", "Codex2", "Static source brief test"]
+                )
+            task = board["tasks"][0]
+            runtime_state: dict[str, object] = {"worker_worktrees": {"leases": {}}}
+            generated_path = supervisor._generated_worker_task_brief_path(task_id)
+
+            # Owner dispatch enriches the ignored runtime copy without modifying status_root.
+            owner_req = self._prepare_materialized_request(
+                config,
+                runtime_state,
+                task,
+                brief_path,
+                agent_id="Antigravity2",
+                reason=supervisor.REASON_OWNED_READY,
+                queue_event_id="evt-static-1",
+            )
+            workspace = Path(str(owner_req.metadata["workspace_path"]))
+            self.assertEqual(owner_req.context_files, [generated_path])
+            materialized_text = (workspace / generated_path).read_text(encoding="utf-8")
+            self.assertIn("Legacy packet summary.", materialized_text)
+            self.assertIn("## Brief", materialized_text)
+            self.assertIn(initial_brief, materialized_text)
+            self.assertIn(f"- Next: {initial_brief}", materialized_text)
+            self.assertEqual(
+                (status_root / brief_path).read_text(encoding="utf-8"), static_bytes
+            )
+            self.assertEqual(self._git(workspace, "status", "--porcelain"), "")
+
+            # start + note then second dispatch keeps original brief next to new next.
+            with mock.patch.dict(
+                os.environ, {"AI_NAME": "Antigravity2"}, clear=False
+            ), mock.patch.object(ai_status_mod, "append_log"):
+                ai_status_mod.command_start(board, [task_id, "Supervisor auto-started"])
+                ai_status_mod.command_note(board, [task_id, "Second dispatch note"])
+            self._prepare_materialized_request(
+                config,
+                runtime_state,
+                task,
+                brief_path,
+                agent_id="Antigravity2",
+                reason=supervisor.REASON_OWNED_IN_PROGRESS,
+                queue_event_id="evt-static-2",
+            )
+            materialized_text = (workspace / generated_path).read_text(encoding="utf-8")
+            self.assertIn("Legacy packet summary.", materialized_text)
+            self.assertIn(initial_brief, materialized_text)
+            self.assertIn("- Next: Second dispatch note", materialized_text)
+            self.assertEqual(
+                (status_root / brief_path).read_text(encoding="utf-8"), static_bytes
+            )
+
+            # Explicit set-brief then reviewer dispatch reflects updated canonical brief.
+            with mock.patch.dict(
+                os.environ,
+                {"AI_NAME": "Human/Ops", ai_status_mod.LOCAL_HUMAN_OPS_ENV: "1"},
+                clear=False,
+            ), mock.patch.object(ai_status_mod, "append_log"), mock.patch.object(
+                ai_status_mod, "load_archived_snapshot", return_value=None
+            ):
+                ai_status_mod.command_set_brief(
+                    board, [task_id, replaced_brief, "Updated brief"]
+                )
+            task["status"] = "review"
+            task["next"] = "Review static-source task"
+            self._prepare_materialized_request(
+                config,
+                runtime_state,
+                task,
+                brief_path,
+                agent_id="Codex2",
+                reason=supervisor.REASON_REVIEW_READY,
+                queue_event_id="evt-static-3",
+            )
+            materialized_text = (workspace / generated_path).read_text(encoding="utf-8")
+            self.assertIn(replaced_brief, materialized_text)
+            self.assertNotIn(initial_brief, materialized_text)
+            self.assertIn("- Next: Review static-source task", materialized_text)
+
+            # Finalize dispatch keeps updated brief without dynamic approval next.
+            task["status"] = "review_approved"
+            task["next"] = "dynamic approval text"
+            self._prepare_materialized_request(
+                config,
+                runtime_state,
+                task,
+                brief_path,
+                agent_id="Antigravity2",
+                reason=supervisor.REASON_OWNED_FINALIZE,
+                queue_event_id="evt-static-4",
+            )
+            finalize_text = (workspace / generated_path).read_text(encoding="utf-8")
+            self.assertIn(replaced_brief, finalize_text)
+            self.assertNotIn("dynamic approval text", finalize_text)
+            self.assertEqual(self._git(workspace, "status", "--porcelain"), "")
+
+    def test_external_repo_static_brief_inlines_canonical_brief_without_dirtying_worktree(
+        self,
+    ) -> None:
+        task_id = "FE-BRIEF-STATIC-001"
+        brief_path = ".orchestrator/task-briefs/fe_brief_static_001.md"
+        static_bytes = "# External Static Brief\nOriginal static notes.\n"
+        canonical_brief = "canonical execute-plans original task requirements"
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            status_root = root / "pantheon"
+            execute_root = root / "execute-plans"
+            status_root.mkdir()
+            execute_root.mkdir()
+            (status_root / brief_path).parent.mkdir(parents=True, exist_ok=True)
+            (status_root / brief_path).write_text(static_bytes, encoding="utf-8")
+            self._git(execute_root, "init", "-b", "dev")
+            self._git(execute_root, "config", "user.name", "Test")
+            self._git(execute_root, "config", "user.email", "test@example.com")
+            (execute_root / "README.md").write_text("execute plans\n", encoding="utf-8")
+            self._git(execute_root, "add", "README.md")
+            self._git(execute_root, "commit", "-m", "initial")
+            self._git(
+                execute_root,
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/ajoe734/execute-plans.git",
+            )
+            self._git(execute_root, "update-ref", "refs/remotes/origin/dev", "HEAD")
+
+            config = config_fixture(status_root)
+            config.update(
+                {
+                    "branch_workflow": {
+                        "task_branch_prefix": "task/",
+                        "dev_branch": "dev",
+                    },
+                    "worker_worktrees": {
+                        "enabled": True,
+                        "root": str(root / "worker-worktrees"),
+                        "base_ref": "origin/dev",
+                        "reuse_existing": True,
+                        "execution_reasons": [supervisor.REASON_OWNED_READY],
+                    },
+                    "coordination": {
+                        "repositories": {
+                            "execute_plans": {"local_path": str(execute_root)}
+                        }
+                    },
+                }
+            )
+            task = task_fixture(task_id)
+            task["brief"] = canonical_brief
+            task["next"] = "Supervisor auto-started FE task"
+            task["artifacts"] = ["execute-plans/src/App.tsx"]
+            request = supervisor.DeliveryRequest(
+                agent_id="codex",
+                provider="codex",
+                delivery_mode="codex",
+                message=f"wake\n- {brief_path}\n",
+                task_id=task_id,
+                reason=supervisor.REASON_OWNED_READY,
+                context_files=[brief_path],
+                target_files=list(task["artifacts"]),
+                metadata={"task": task, "task_generation": 1},
+            )
+            runtime_state: dict[str, object] = {"worker_worktrees": {"leases": {}}}
+            with (
+                mock.patch.object(
+                    worker_workspace,
+                    "_fetch_worker_base_ref",
+                    return_value=(True, None),
+                ),
+                mock.patch.object(supervisor, "write_activity_log"),
+                mock.patch.object(
+                    supervisor, "load_status", return_value={"tasks": [task]}
+                ),
+            ):
+                ok, error = supervisor.prepare_worker_workspace(
+                    config,
+                    runtime_state,
+                    request,
+                    queue_event_id="evt-ext-static",
+                    target_agent="Codex",
+                )
+            self.assertTrue(ok, error)
+            workspace = Path(str(request.metadata["workspace_path"]))
+            self.assertIn(canonical_brief, request.message)
+            self.assertIn("- Next: Supervisor auto-started FE task", request.message)
+            self.assertEqual(
+                (status_root / brief_path).read_text(encoding="utf-8"), static_bytes
+            )
+            self.assertEqual(self._git(workspace, "status", "--porcelain"), "")
+
+
 if __name__ == "__main__":
     unittest.main()
