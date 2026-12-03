@@ -505,19 +505,6 @@ def test_replay_parse_calls_stay_linear_for_revised_delayed_and_feature_bearing_
     assert long <= 2.5 * short, (short, long)
 
 
-def _featured_read_year_market(days):
-    """A feature key the general path reads, so the unchanged fallback (memoised parses) serves it."""
-    market = recorded_year_market(days=days)
-    payload = market["symbols"]["2883.TW"]
-    payload["features"] = {"volume": [
-        {"event_time": b["event_time"], "available_time": b["available_time"], "value": b["volume"]}
-        for b in payload["bars"]]}
-    return market
-
-
-_BUILDS = [_revised_year_market, _delayed_year_market, _featured_year_market, _featured_read_year_market]
-
-
 @pytest.mark.parametrize("build", _BUILDS)
 def test_replay_matches_per_day_for_revised_delayed_and_feature_bearing_payloads(build):
     artifact = screen_artifact()
@@ -525,3 +512,19 @@ def test_replay_matches_per_day_for_revised_delayed_and_feature_bearing_payloads
     market = build(150)
     seen = assert_replay_matches_per_day(artifact, market, market["trading_sessions"][50:])
     assert seen["days"] == 100
+
+
+def test_replay_mixed_bar_columns_preserves_missing_input_exclusion_and_matches_per_day():
+    artifact = screen_artifact()
+    artifact["strategy_logic"]["inputs"].append(
+        {"name": "volume", "dataset": "tw_price_daily", "field": "volume", "availability_lag_days": 0}
+    )
+    artifact["strategy_logic"]["screen"]["steps"][0]["expression"] = {"ref": "volume"}
+    market = recorded_market()
+    del market["symbols"]["2317.TW"]["bars"][0]["volume"]
+    views = evaluate_screened_views(artifact, market, "2026-09-02")
+    ref = reference_screened_views(artifact, market, "2026-09-02")
+    assert views == ref
+    assert "2317.TW" not in views["2317.TW"]["candidate_pool_snapshot"]["members"]
+    seen = assert_replay_matches_per_day(artifact, market, market["trading_sessions"][20:])
+    assert seen["days"] == len(market["trading_sessions"]) - 20

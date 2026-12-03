@@ -1931,7 +1931,7 @@ def trailing_bars_required(
     whole history whenever N is at least this bound. ``None`` means no bound is known
     (unknown operator, non-integer window, a ``signal`` ref without ``signal_bars``).
     """
-    def walk(n: Any) -> int | None:
+    def _required_bars(n: Any) -> int | None:
         if not isinstance(n, Mapping):
             return None
         if "const_param" in n or "const" in n:
@@ -1945,7 +1945,7 @@ def trailing_bars_required(
         if op not in TIME_SERIES_OPERATORS or len(args) != OPERATOR_ARITY.get(op, -1):
             return None
         if op in _ELEMENTWISE_OPERATORS:
-            parts = [walk(a) for a in args]
+            parts = [_required_bars(a) for a in args]
             return None if any(p is None for p in parts) else max(parts)
         if op in _LAG_OPERATORS or op in _ROLLING_OPERATORS or op in {"ts_corr", "ts_cov"}:
             window_arg = args[2] if op in {"ts_corr", "ts_cov"} else args[1]
@@ -1959,13 +1959,13 @@ def trailing_bars_required(
                 return None
             size = int(value)
             series_args = args[:2] if op in {"ts_corr", "ts_cov"} else args[:1]
-            parts = [walk(a) for a in series_args]
+            parts = [_required_bars(a) for a in series_args]
             if any(p is None for p in parts):
                 return None
             return max(parts) + (size if op in _LAG_OPERATORS else size - 1)
         return None
 
-    return walk(node)
+    return _required_bars(node)
 
 
 def evaluate_factor_expression(

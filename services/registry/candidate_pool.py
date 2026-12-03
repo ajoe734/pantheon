@@ -285,8 +285,9 @@ class _BarIndex:
             raise self.error
         if self.simple:
             count = bisect.bisect_right(self.keys, cutoff)
+            bad_values = self.bad_values[count] if self.fields is not None else 0
             return _Prefix(self.rows, self.event_days, self.arrays, self.bad_close[count],
-                           self.bad_values[count], count)
+                           bad_values, count)
         cursor = self._cursors.get(slot)
         if cursor is None:
             cursor = self._cursors[slot] = _Cursor(self)
