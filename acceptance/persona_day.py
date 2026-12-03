@@ -303,15 +303,21 @@ def classify_meeting_origin(meeting: Mapping[str, Any], packets: Iterable[Mappin
                     i.get("item_id") in shared and question[:200] in norm((i.get("subject_fields") or {}).get("search_query"))
                     for i in items),
             }
-            # Matching retrieval metadata only proves delivery. A positive needs a substantive, attributable
-            # evaluation (chair/model or Research owner) of this same question and this same cited item.
-            evaluators = {"chair", "model", "persona", "research_owner"}
-            checks["attributable_evaluation_of_same_question_and_item"] = bool(question) and any(
-                isinstance(a, Mapping) and a.get("item_id") in shared and a.get("verdict") == "relevant"
-                and norm(a.get("question"))[:200] == question[:200]
-                and norm(a.get("summary")) and isinstance(a.get("evaluator"), Mapping)
-                and a["evaluator"].get("kind") in evaluators and a["evaluator"].get("id")
-                for a in meeting.get("evidence_assessments") or [])
+            # Matching retrieval metadata only proves delivery. The Persona's own recorded consult_request
+            # parameters say which permitted item bears on which question (support/comparator; "unresolved" is
+            # not a relevance claim). The same item, the same question and the matched opening receipt must agree.
+            def _same_item_assessed(a: Any) -> bool:
+                return (isinstance(a, Mapping) and a.get("item_id") in shared
+                        and a.get("role") in {"support", "comparator"} and bool(norm(a.get("summary")))
+                        and (not a.get("question") or norm(a.get("question"))[:200] == question[:200]))
+            checks["persona_assessed_same_question_and_item"] = bool(question) and any(
+                _same_item_assessed(a) for a in params.get("evidence_assessments") or [])
+            # Test-origin material and an explicitly empty/unavailable Search outcome never qualify.
+            search = meeting.get("evidence_search") if isinstance(meeting.get("evidence_search"), Mapping) else {}
+            checks["not_test_or_unavailable"] = (search.get("status") in (None, "ok") and not any(
+                i.get("item_id") in shared and "test" in {
+                    str(i.get("origin") or "").lower(),
+                    str((i.get("subject_fields") or {}).get("origin") or "").lower()} for i in items))
             out["relevance_checks"] = checks
             if all(checks.values()):
                 out["cites_relevant_evidence"] = True

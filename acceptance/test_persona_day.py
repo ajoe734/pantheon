@@ -433,14 +433,13 @@ ITEM = "evidence:search_excerpt:s1"
 
 
 def _assessment(**kw):
-    a = {"item_id": ITEM, "question": QUESTION, "verdict": "relevant", "summary": "Supports the exit-change question.",
-         "evaluator": {"kind": "chair", "id": "chair-1"}}
+    a = {"item_id": ITEM, "question": QUESTION, "role": "support", "summary": "Supports the exit-change question."}
     a.update(kw)
     return a
 
 
 def _meeting(**kw):
-    base = {"evidence_assessments": [_assessment()], "meeting_id": "m-1", "convened_by": {"kind": "persona", "id": PID}, "topic": QUESTION,
+    base = {"meeting_id": "m-1", "convened_by": {"kind": "persona", "id": PID}, "topic": QUESTION,
             "meeting_type": "MT-1", "subject_ref": "persona:" + PID,
             "evidence_refs": ["facts:strategy_pool:p@6"],
             "case_file_items": [{"item_id": "facts:strategy_pool:p@6", "source_owner": "persona", "source_id": "p@6"},
@@ -453,7 +452,8 @@ def _meeting(**kw):
 
 def _meeting_packet(requests=(), convened=(), proposal=None):
     prop = {"kind": "consult_request", "case_file_item_ids": ["facts:strategy_pool:p@6", ITEM, "x"],
-            "parameters": {"meeting_type": "MT-1", "question": QUESTION, "subject_ref": "persona:" + PID}}
+            "parameters": {"meeting_type": "MT-1", "question": QUESTION, "subject_ref": "persona:" + PID,
+                           "evidence_assessments": [_assessment()]}}
     prop.update(proposal or {})
     pkt = packet(output={"proposals": [prop]})
     pkt["persona_cycle"]["meetings"] = {"requests": list(requests), "convened": list(convened)}
@@ -471,14 +471,23 @@ def test_model_proposed_opening_with_cited_evidence_is_distinguished():
     assert got["cited_item_ids"] == [ITEM, "facts:strategy_pool:p@6"]
 
 
-def test_complete_retrieval_metadata_without_an_attributable_evaluation_is_unproven():
-    for assessments in ([], [_assessment(evaluator={"kind": "system", "id": "x"})], [_assessment(summary="")],
-                        [_assessment(question="Another question")], [_assessment(item_id="other")],
-                        [_assessment(verdict="unassessed")]):
-        got = pd.classify_meeting_origin(_meeting(evidence_assessments=assessments),
-                                         [_meeting_packet(requests=OPENED)], [PID])
+def test_complete_retrieval_metadata_without_the_personas_own_assessment_is_unproven():
+    for assessments in ([], [_assessment(role="unresolved")], [_assessment(summary="")],
+                        [_assessment(question="Another question")], [_assessment(item_id="other")]):
+        params = {"meeting_type": "MT-1", "question": QUESTION, "subject_ref": "persona:" + PID,
+                  "evidence_assessments": assessments}
+        got = pd.classify_meeting_origin(_meeting(), [_meeting_packet(requests=OPENED, proposal={"parameters": params})], [PID])
         assert got["citation_delivered"] is True and got["cites_relevant_evidence"] is None, assessments
-        assert "attributable_evaluation_of_same_question_and_item" in got["unproven"][-1]
+        assert "persona_assessed_same_question_and_item" in got["unproven"][-1]
+
+
+def test_test_origin_or_unavailable_search_never_qualifies_even_with_an_assessment():
+    base = _meeting()
+    tested = _meeting(case_file_items=[{**i, "origin": "test"} for i in base["case_file_items"]])
+    for meeting in (tested, _meeting(evidence_search={"status": "unavailable"}),
+                    _meeting(evidence_search={"status": "empty"})):
+        got = pd.classify_meeting_origin(meeting, [_meeting_packet(requests=OPENED)], [PID])
+        assert got["cites_relevant_evidence"] is None and "not_test_or_unavailable" in got["unproven"][-1]
 
 
 def test_scheduled_manual_and_replayed_openings_are_not_counted_as_model_proposals():
