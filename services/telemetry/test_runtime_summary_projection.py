@@ -5492,3 +5492,262 @@ class TestValuationFailureReasonWithoutQuote(unittest.TestCase):
                 (row,) = summary["positions"]
                 self.assertEqual(row["mark_unavailable_reason"], status)
                 self._assert_no_quote_fields(row)
+
+
+class CorporateActionRuntimeSummaryProjectionTest(unittest.TestCase):
+    """AC6 & AC8: runtime_summary reflects adjusted quantities/costs/cash across corporate actions."""
+
+    def test_runtime_summary_projects_split_reverse_split_cap_reduction_idempotently(self) -> None:
+        store = RuntimeSummaryProjectionStore()
+        base = {
+            "tenant_id": "default",
+            "runtime_id": "rt-ca-proj",
+            "capital_pool_id": "pool-ca-proj",
+            "binding_id": "rb-ca-proj",
+            "runtime_binding_id": "rb-ca-proj",
+            "deployment_stage": "paper",
+        }
+        store.project_event(
+            {
+                **base,
+                "event_id": "fill-0050-1",
+                "event_type": "paper_fill_simulated",
+                "created_at": "2025-06-10T01:05:00Z",
+                "metrics": {"fill_quantity": 1000.0, "fill_price": 188.65, "action": "BUY", "submitted_to_broker": False},
+                "metadata": {
+                    "symbol": "0050.TW",
+                    "kind": "cash_share",
+                    "instrument_id": "eq:0050",
+                    "ledger_committed": True,
+                    "ledger_fill_count": 1,
+                    "ledger_cash": 811_350.0,
+                    "fee": 0.0,
+                    "tax": 0.0,
+                },
+            }
+        )
+        store.project_event(
+            {
+                **base,
+                "event_id": "pnl-pre-split",
+                "event_type": "pnl_snapshot",
+                "created_at": "2025-06-10T05:30:00Z",
+                "metrics": {"pnl": 0.0, "fill_count": 1, "initial_cash": 1_000_000.0},
+                "metadata": {
+                    "mark_refs": [
+                        {
+                            "symbol": "0050.TW",
+                            "price": 188.65,
+                            "as_of": "2025-06-10T05:30:00Z",
+                            "source_ref": "source-ingest://snapshots/pre-split",
+                        }
+                    ]
+                },
+            }
+        )
+        ca_event = {
+            **base,
+            "event_id": "ca-0050-split",
+            "event_type": "paper_corporate_action_adjusted",
+            "created_at": "2025-06-18T01:00:00Z",
+            "metrics": {
+                "action": "corporate_action_adjusted",
+                "quantity_before": 1000.0,
+                "quantity_after": 4000.0,
+                "quantity_factor": 4.0,
+                "price_factor": 47.16 / 188.65,
+                "cash_delta": 0.0,
+            },
+            "metadata": {
+                "action_id": "TWSE:0050:split:2025-06-18",
+                "action_type": "split",
+                "venue": "TWSE",
+                "symbol": "0050",
+                "effective_date": "2025-06-18",
+                "kind": "cash_share",
+                "quantity_factor": 4.0,
+                "price_factor": 47.16 / 188.65,
+                "reference_price": 47.16,
+                "capital_return": 0.0,
+                "ledger_cash": 811_350.0,
+            },
+        }
+        summary = store.project_event(ca_event)
+        self.assertIsNotNone(summary)
+        (pos,) = summary["positions"]
+        self.assertEqual(pos["symbol"], "0050.TW")
+        self.assertEqual(pos["quantity"], 4000.0)
+        self.assertAlmostEqual(pos["average_price"], 47.16, places=5)
+        self.assertEqual(summary["positions_by_underlying"]["0050.TW"]["net_delta_units"], 4000.0)
+        self.assertEqual(summary["ledger_fill_count"], 1)
+
+        # Second projection of same event is a no-op.
+        summary_again = store.project_event(ca_event)
+        self.assertEqual(summary_again["positions"][0]["quantity"], 4000.0)
+
+        # Reverse split with fractional remainder credits cash and floors quantity.
+        store.project_event(
+            {
+                **base,
+                "event_id": "fill-rev-2",
+                "event_type": "paper_fill_simulated",
+                "created_at": "2025-12-03T01:05:00Z",
+                "metrics": {"fill_quantity": 1003.0, "fill_price": 10.0, "action": "BUY", "submitted_to_broker": False},
+                "metadata": {
+                    "symbol": "00632R.TW",
+                    "kind": "cash_share",
+                    "instrument_id": "eq:00632R",
+                    "ledger_committed": True,
+                    "ledger_fill_count": 2,
+                    "ledger_cash": 801_320.0,
+                    "fee": 0.0,
+                    "tax": 0.0,
+                },
+            }
+        )
+        summary_rev = store.project_event(
+            {
+                **base,
+                "event_id": "ca-00632R-rev",
+                "event_type": "paper_corporate_action_adjusted",
+                "created_at": "2025-12-11T01:00:00Z",
+                "metrics": {"action": "corporate_action_adjusted"},
+                "metadata": {
+                    "action_id": "TWSE:00632R:reverse_split:2025-12-11",
+                    "action_type": "reverse_split",
+                    "venue": "TWSE",
+                    "symbol": "00632R",
+                    "effective_date": "2025-12-11",
+                    "kind": "cash_share",
+                    "quantity_factor": 0.25,
+                    "price_factor": 4.0,
+                    "reference_price": 48.0,
+                    "capital_return": 0.0,
+                    "ledger_cash": 801_356.0,
+                },
+            }
+        )
+        rev_pos = next(p for p in summary_rev["positions"] if p["symbol"] == "00632R.TW")
+        self.assertEqual(rev_pos["quantity"], 250.0)
+        self.assertAlmostEqual(rev_pos["average_price"], 40.0, places=5)
+        self.assertAlmostEqual(summary_rev["ledger_cash"], 801_356.0, places=6)
+
+    def test_account_recovery_replays_fills_and_corporate_actions_in_ex_date_order(self) -> None:
+        from services.execution.lean_runtime.paper_runtime import paper_account_identity
+
+        old_b = {
+            "binding_id": "rb-old-ca",
+            "runtime_binding_id": "rb-old-ca",
+            "runtime_id": "rt-rec-ca",
+            "capital_pool_id": "pool-rec-ca",
+            "tenant_id": "default",
+            "deployment_mode": "paper",
+            "status": "retired",
+            "persona_id": "persona-1",
+            "replacement_binding_id": "rb-new-ca",
+            "metadata": {"tenant_id": "default", "runtime_id": "rt-rec-ca", "capital_pool_id": "pool-rec-ca", "deployment_mode": "paper", "persona_id": "persona-1"},
+        }
+        new_b = {
+            "binding_id": "rb-new-ca",
+            "runtime_binding_id": "rb-new-ca",
+            "runtime_id": "rt-rec-ca",
+            "capital_pool_id": "pool-rec-ca",
+            "tenant_id": "default",
+            "deployment_mode": "paper",
+            "status": "active",
+            "persona_id": "persona-1",
+            "metadata": {
+                "tenant_id": "default",
+                "runtime_id": "rt-rec-ca",
+                "capital_pool_id": "pool-rec-ca",
+                "deployment_mode": "paper",
+                "persona_id": "persona-1",
+                "replacement_parent_binding_id": "rb-old-ca",
+                "replacement_kind": "forward",
+            },
+        }
+        identity = paper_account_identity(new_b)
+        split_0050 = {
+            "action_id": "TWSE:0050:split:2025-06-18",
+            "action_type": "split",
+            "venue": "TWSE",
+            "symbol": "0050",
+            "effective_date": "2025-06-18",
+            "quantity_factor": 4.0,
+            "price_factor": 47.16 / 188.65,
+            "reference_price": 47.16,
+            "capital_return": 0.0,
+            "adjustment_eligible": True,
+        }
+        fills = [
+            {
+                "event_id": "f-old-1",
+                "event_type": "paper_fill_simulated",
+                "created_at": "2025-06-10T01:05:00Z",
+                "tenant_id": "default",
+                "runtime_id": "rt-rec-ca",
+                "capital_pool_id": "pool-rec-ca",
+                "binding_id": "rb-old-ca",
+                "runtime_binding_id": "rb-old-ca",
+                "deployment_stage": "paper",
+                "metrics": {"fill_quantity": 1000.0, "fill_price": 188.65, "action": "BUY", "submitted_to_broker": False},
+                "metadata": {"symbol": "0050.TW", "kind": "cash_share", "ledger_committed": True, "ledger_fill_count": 1, "fee": 0.0, "tax": 0.0, "paper_account": identity},
+            },
+            {
+                "event_id": "f-new-2",
+                "event_type": "paper_fill_simulated",
+                "created_at": "2025-06-18T01:10:00Z",
+                "tenant_id": "default",
+                "runtime_id": "rt-rec-ca",
+                "capital_pool_id": "pool-rec-ca",
+                "binding_id": "rb-new-ca",
+                "runtime_binding_id": "rb-new-ca",
+                "deployment_stage": "paper",
+                "metrics": {"fill_quantity": -1000.0, "fill_price": 47.57, "action": "SELL", "submitted_to_broker": False},
+                "metadata": {"symbol": "0050.TW", "kind": "cash_share", "ledger_committed": True, "ledger_fill_count": 2, "fee": 0.0, "tax": 0.0, "paper_account": identity},
+            },
+        ]
+
+        class _FakeBindingStore:
+            def get_binding(self, bid):
+                return new_b if bid == "rb-new-ca" else old_b
+
+            def list_by_pool(self, _pid):
+                return [old_b, new_b]
+
+        class _FakeHistoryReader:
+            def complete_paper_account_history(self, _b, _cat):
+                return {
+                    "complete": True,
+                    "initial_cash": 1_000_000.0,
+                    "paper_account": identity,
+                    "binding_lineage": ["rb-old-ca", "rb-new-ca"],
+                    "events": fills,
+                    "corporate_actions": [split_0050],
+                }
+
+        store = RuntimeSummaryProjectionStore()
+        store.set_paper_account_history_source(_FakeBindingStore(), _FakeHistoryReader())
+        summary = store.project_event(
+            {
+                "event_id": "hb-new-1",
+                "event_type": "heartbeat",
+                "created_at": "2025-06-18T02:00:00Z",
+                "tenant_id": "default",
+                "runtime_id": "rt-rec-ca",
+                "capital_pool_id": "pool-rec-ca",
+                "binding_id": "rb-new-ca",
+                "runtime_binding_id": "rb-new-ca",
+                "deployment_stage": "paper",
+                "metrics": {"heartbeat": 1},
+                "metadata": {"paper_account": identity},
+            }
+        )
+        self.assertIsNotNone(summary)
+        (pos,) = summary["positions"]
+        self.assertEqual(pos["symbol"], "0050.TW")
+        # 1000 pre-split -> 4000 post-split -> -1000 SELL = 3000 shares!
+        self.assertEqual(pos["quantity"], 3000.0)
+        self.assertAlmostEqual(pos["average_price"], 47.16, places=5)
+        self.assertAlmostEqual(summary["ledger_cash"], 1_000_000.0 - 188_650.0 + 47_570.0, places=6)
+

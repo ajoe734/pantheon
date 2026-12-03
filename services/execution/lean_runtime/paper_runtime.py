@@ -26,10 +26,10 @@ except Exception:  # pragma: no cover - fallback if package path differs at runt
         suffix = s.rsplit(".", 1)[1] if "." in s else "TW"
         return ticker, {"TPEX": "OTC", "TWO": "OTC"}.get(suffix, "TSE")
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping, Sequence
 from urllib.parse import parse_qs, urlparse, quote, urlencode
 
 _THIS_DIR = Path(__file__).resolve().parent
@@ -204,6 +204,256 @@ def verified_paper_account_lineage(
 
 
 _HALT_BINDING_STATUSES = frozenset({"paused", "pending_pause", "failed", "retired"})
+CORPORATE_ACTION_ADJUSTED_EVENT_TYPE = "paper_corporate_action_adjusted"
+ADJUSTABLE_CORPORATE_ACTION_KINDS = frozenset(
+    {
+        "split",
+        "reverse_split",
+        "par_value_change",
+        "capital_reduction",
+        "stock_dividend",
+    }
+)
+DEFAULT_CORPORATE_ACTION_STORE_ROOT = "/data/source-ingest/market_data_store"
+_TW_CORP_ACTION_CODE_RE = re.compile(r"^[0-9][0-9A-Za-z]{3,5}$")
+_TW_CORP_ACTION_SUFFIX_VENUE = {
+    "TW": "TWSE",
+    "TSE": "TWSE",
+    "TWSE": "TWSE",
+    "TWO": "TPEx",
+    "OTC": "TPEx",
+    "TPEX": "TPEx",
+}
+
+
+def resolve_corporate_action_store_root(
+    root: str | os.PathLike[str] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    if root is not None and str(root).strip():
+        return Path(str(root).strip())
+    source = os.environ if env is None else env
+    for key in (
+        "PANTHEON_CORPORATE_ACTION_STORE_ROOT",
+        "GOVERNED_MARKET_STORE_ROOT",
+        "PANTHEON_TAIFEX_SSF_NORMALIZED_ROOT",
+    ):
+        value = str(source.get(key) or "").strip()
+        if value:
+            return Path(value)
+    return Path(DEFAULT_CORPORATE_ACTION_STORE_ROOT)
+
+
+def taiwan_corporate_action_symbol(symbol: Any) -> str | None:
+    """Map an execution/book symbol to a governed ``tw_corporate_action`` code."""
+    raw = str(symbol or "").strip()
+    if not raw or raw.startswith("ssf:"):
+        return None
+    if raw.startswith("eq:"):
+        raw = raw[3:].strip()
+    if "." in raw:
+        code, suffix = raw.rsplit(".", 1)
+        code = code.strip().upper()
+        venue = _TW_CORP_ACTION_SUFFIX_VENUE.get(suffix.strip().upper())
+        if not venue or not _TW_CORP_ACTION_CODE_RE.fullmatch(code):
+            return None
+        return f"{code}.{venue}"
+    code = raw.upper()
+    if _TW_CORP_ACTION_CODE_RE.fullmatch(code):
+        return code
+    return None
+
+
+def symbol_matches_corporate_action(symbol: Any, action: Mapping[str, Any]) -> bool:
+    """Whether ``symbol`` (e.g. ``0050.TW`` or ``0050``) matches an official action row."""
+    mapped = taiwan_corporate_action_symbol(symbol)
+    if not mapped:
+        return False
+    action_symbol = str(action.get("symbol") or "").strip().upper()
+    action_venue = str(action.get("venue") or "").strip()
+    if not action_symbol:
+        return False
+    if "." in mapped:
+        sym_code, sym_venue = mapped.split(".", 1)
+        if sym_code != action_symbol:
+            return False
+        if action_venue and sym_venue != action_venue:
+            return False
+        return True
+    return mapped == action_symbol
+
+
+def validate_corporate_action_row(
+    action: Mapping[str, Any],
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Validate an official ``tw_corporate_action`` row fail-closed.
+
+    ``tw_corporate_action`` (SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202)
+    publishes ``quantity_factor = new_shares / old_shares`` (e.g. 4.0 for a
+    1-for-4 split, 0.25 for a 4-for-1 reverse split) and
+    ``price_factor = (reference_price + cash_dividend / quantity_factor) / previous_close``
+    (e.g. ~0.25 for a 1-for-4 split, 4.0 for a 4-for-1 reverse split), matching
+    ``services/source_ingestion/price_adjustment.py``.
+    """
+    if not isinstance(action, Mapping):
+        return None, "corporate_action_invalid_identity"
+    action_type = str(action.get("action_type") or "").strip()
+    if action_type == "cash_dividend":
+        return None, "cash_dividend_not_adjusted"
+    if action_type not in ADJUSTABLE_CORPORATE_ACTION_KINDS:
+        return None, "corporate_action_unsupported_kind"
+    if action.get("adjustment_eligible") is False:
+        return None, "corporate_action_not_adjustment_eligible"
+    action_id_val = str(action.get("action_id") or "").strip()
+    symbol = str(action.get("symbol") or "").strip().upper()
+    effective_date = str(action.get("effective_date") or "").strip()
+    venue = str(action.get("venue") or "").strip()
+    if not action_id_val or not symbol or not effective_date:
+        return None, "corporate_action_invalid_identity"
+    try:
+        if date.fromisoformat(effective_date).isoformat() != effective_date:
+            return None, "corporate_action_invalid_identity"
+    except ValueError:
+        return None, "corporate_action_invalid_identity"
+
+    def _pos_num(raw: Any) -> float | None:
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return None
+        val = float(raw)
+        return val if math.isfinite(val) and val > 0.0 else None
+
+    qf = _pos_num(action.get("quantity_factor"))
+    if qf is None:
+        return None, "corporate_action_missing_quantity_factor"
+    pf = _pos_num(action.get("price_factor"))
+    if pf is None:
+        return None, "corporate_action_missing_price_factor"
+    ref_price = _pos_num(action.get("reference_price"))
+    if ref_price is None:
+        return None, "corporate_action_missing_reference_price"
+
+    capital_return = 0.0
+    if action_type == "capital_reduction":
+        raw_ret = action.get("capital_return")
+        if isinstance(raw_ret, bool) or not isinstance(raw_ret, (int, float)):
+            return None, "corporate_action_missing_capital_return"
+        ret_val = float(raw_ret)
+        if not math.isfinite(ret_val) or ret_val < 0.0:
+            return None, "corporate_action_missing_capital_return"
+        raw_fields = action.get("raw_fields")
+        if (
+            isinstance(raw_fields, Mapping)
+            and str(raw_fields.get("減資原因") or "").strip() == "退還股款"
+            and ret_val <= 0.0
+        ):
+            return None, "corporate_action_missing_capital_return"
+        capital_return = ret_val
+
+    return {
+        "action_id": action_id_val,
+        "venue": venue,
+        "symbol": symbol,
+        "action_type": action_type,
+        "effective_date": effective_date,
+        "quantity_factor": qf,
+        "price_factor": pf,
+        "reference_price": ref_price,
+        "capital_return": capital_return,
+        "halt_start": action.get("halt_start"),
+        "resume_date": action.get("resume_date"),
+    }, None
+
+
+def compute_corporate_action_quantity(
+    quantity: float, quantity_factor: float
+) -> tuple[float, float, float]:
+    """Return ``(exact_qty, whole_qty, fractional_remainder)`` rounding down to whole shares."""
+    exact = float(quantity) * float(quantity_factor)
+    nearest = round(exact)
+    if abs(exact - nearest) <= 1e-9:
+        exact = float(nearest)
+    if exact >= 0.0:
+        whole = float(math.floor(exact))
+    else:
+        whole = -float(math.floor(abs(exact)))
+    remainder = exact - whole
+    if abs(remainder) <= 1e-12:
+        remainder = 0.0
+    return exact, whole, remainder
+
+
+def compute_corporate_action_adjustment(
+    quantity: float,
+    average_entry_price: float,
+    execution_price: float,
+    validated: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Deterministic position/cost/cash adjustment preserving ledger reconciliation."""
+    q0 = float(quantity)
+    c0 = float(average_entry_price)
+    p0 = float(execution_price)
+    qf = float(validated["quantity_factor"])
+    pf = float(validated["price_factor"])
+    ref_price = float(validated["reference_price"])
+    cap_return = float(validated.get("capital_return") or 0.0)
+    q_exact, q1, q_frac = compute_corporate_action_quantity(q0, qf)
+    cash_frac = q_frac * ref_price
+    cash_return = q0 * cap_return
+    cash_delta = cash_frac + cash_return
+    c1 = (c0 * pf) if abs(q1) > 1e-12 else 0.0
+    p1 = p0 * pf
+    realized_delta = cash_delta + (q1 * c1 - q0 * c0)
+    return {
+        "quantity_before": q0,
+        "quantity_exact": q_exact,
+        "quantity_after": q1,
+        "fractional_remainder": q_frac,
+        "average_entry_price_before": c0,
+        "average_entry_price_after": c1,
+        "execution_price_before": p0,
+        "execution_price_after": p1,
+        "fractional_cash_credit": cash_frac,
+        "capital_return_cash_credit": cash_return,
+        "cash_delta": cash_delta,
+        "realized_pnl_delta": realized_delta,
+    }
+
+
+def read_governed_corporate_actions(
+    symbols: Sequence[str],
+    start_session: str,
+    end_session: str,
+    *,
+    root: str | os.PathLike[str] | None = None,
+    as_of: str | None = None,
+    reader: Callable[..., Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Query the governed ``tw_corporate_action`` reader once for Taiwan symbols only."""
+    tw_symbols = sorted(
+        {
+            mapped
+            for sym in symbols
+            for mapped in (taiwan_corporate_action_symbol(sym),)
+            if mapped is not None
+        }
+    )
+    if not tw_symbols:
+        return {
+            "schema_version": "tw_corporate_action_read.v1",
+            "actions": [],
+            "halt_windows": [],
+            "coverage": "no_taiwan_symbols",
+        }
+    if reader is not None:
+        return dict(reader(tw_symbols, start_session, end_session, as_of=as_of))
+    from services.source_ingestion.corporate_action_reader import read_corporate_actions
+
+    store_root = resolve_corporate_action_store_root(root)
+    return read_corporate_actions(
+        store_root, tw_symbols, start_session, end_session, as_of=as_of
+    )
+
+
 _CANONICAL_LIFECYCLE_EVENT_TYPES = frozenset(
     {
         "signal_generation",
@@ -218,6 +468,7 @@ _CANONICAL_LIFECYCLE_EVENT_TYPES = frozenset(
         "paper_futures_settled",
         "paper_margin_call",
         "paper_forced_liquidation",
+        CORPORATE_ACTION_ADJUSTED_EVENT_TYPE,
     }
 )
 _LIFECYCLE_CHAIN_RETENTION_DEFAULT_SECONDS = 35 * 24 * 3600.0
@@ -623,6 +874,8 @@ class PaperExecutionAlgorithm:
         self._margin_call_since: str | None = None
         self._last_futures_mark_session_date: str | None = None
         self._settled_futures_contracts: set[str] = set()
+        self._applied_corporate_action_ids: list[str] = []
+        self._corporate_action_refusals: list[dict[str, Any]] = []
         self._broker_fee_per_contract_per_side: float = float(
             broker_fee_per_contract_per_side
         )
@@ -5212,6 +5465,396 @@ class PaperExecutionAlgorithm:
             holidays=holidays,
         )
 
+    def _record_corporate_action_refusal(self, entry: Mapping[str, Any]) -> bool:
+        key = (
+            str(entry.get("action_id") or ""),
+            str(entry.get("instrument_id") or entry.get("symbol") or ""),
+            str(entry.get("reason") or ""),
+        )
+        for existing in self._corporate_action_refusals:
+            existing_key = (
+                str(existing.get("action_id") or ""),
+                str(existing.get("instrument_id") or existing.get("symbol") or ""),
+                str(existing.get("reason") or ""),
+            )
+            if existing_key == key:
+                return False
+        self._corporate_action_refusals.append(dict(entry))
+        if len(self._corporate_action_refusals) > 256:
+            self._corporate_action_refusals = self._corporate_action_refusals[-256:]
+        return True
+
+    def _held_corporate_action_symbols(self) -> list[str]:
+        """Distinct Taiwan symbols for currently held cash_share and non-cash_share positions."""
+        symbols: set[str] = set()
+        for sym, holding in self.Portfolio.items():
+            if abs(float(holding.Quantity)) > 1e-12:
+                mapped = taiwan_corporate_action_symbol(sym)
+                if mapped:
+                    symbols.add(mapped)
+        for pos in self._instrument_positions.values():
+            if abs(float(pos.get("quantity", 0.0))) <= 1e-12:
+                continue
+            for candidate in (pos.get("symbol"), pos.get("normalised_underlying")):
+                mapped = taiwan_corporate_action_symbol(candidate)
+                if mapped:
+                    symbols.add(mapped)
+                    break
+        return sorted(symbols)
+
+    def ApplyCorporateAction(  # noqa: N802
+        self,
+        action: Mapping[str, Any],
+        *,
+        as_of_session: str | None = None,
+        applied_at: str | None = None,
+        emit_event: bool = True,
+    ) -> dict[str, Any]:
+        """Apply one official Taiwan corporate action to held cash_share positions.
+
+        Idempotent per ``action_id``; skips ``cash_dividend``; refuses malformed
+        rows or non-``cash_share`` positions (e.g. stock futures) with a named
+        reason while leaving the account unchanged.
+        """
+        action_id_val = str(action.get("action_id") or "").strip() if isinstance(action, Mapping) else ""
+        action_type = str(action.get("action_type") or "").strip() if isinstance(action, Mapping) else ""
+        effective_date = str(action.get("effective_date") or "").strip() if isinstance(action, Mapping) else ""
+        if action_type == "cash_dividend":
+            return {
+                "status": "skipped",
+                "reason": "cash_dividend_not_adjusted",
+                "action_id": action_id_val,
+            }
+        if action_id_val and action_id_val in self._applied_corporate_action_ids:
+            return {
+                "status": "already_applied",
+                "action_id": action_id_val,
+            }
+        if as_of_session is not None and effective_date:
+            try:
+                if date.fromisoformat(effective_date) > date.fromisoformat(str(as_of_session)[:10]):
+                    return {
+                        "status": "not_yet_effective",
+                        "action_id": action_id_val,
+                    }
+            except ValueError:
+                pass
+
+        # Locate open positions matching this corporate action's (symbol, venue).
+        non_cash_matches: list[dict[str, Any]] = []
+        for pos in self._instrument_positions.values():
+            qty = float(pos.get("quantity", 0.0))
+            if abs(qty) <= 1e-12:
+                continue
+            kind = str(pos.get("kind") or "cash_share")
+            if kind == "cash_share":
+                continue
+            if symbol_matches_corporate_action(pos.get("symbol"), action) or symbol_matches_corporate_action(
+                pos.get("normalised_underlying"), action
+            ):
+                non_cash_matches.append(pos)
+
+        cash_symbols: list[str] = []
+        seen_resolved: set[str] = set()
+        for sym, holding in sorted(self.Portfolio.items()):
+            if abs(float(holding.Quantity)) <= 1e-12:
+                continue
+            if not symbol_matches_corporate_action(sym, action):
+                continue
+            resolved = self._resolve_holding_symbol(sym)
+            if resolved not in seen_resolved:
+                seen_resolved.add(resolved)
+                cash_symbols.append(resolved)
+
+        if not cash_symbols and not non_cash_matches:
+            return {
+                "status": "no_position",
+                "action_id": action_id_val,
+            }
+
+        non_cash_refusals: list[dict[str, Any]] = []
+        refusal_mutated = False
+        for pos in non_cash_matches:
+            refusal = {
+                "action_id": action_id_val,
+                "symbol": str(pos.get("symbol") or pos.get("instrument_id") or ""),
+                "instrument_id": str(pos.get("instrument_id") or ""),
+                "kind": str(pos.get("kind") or "unknown"),
+                "action_type": action_type,
+                "effective_date": effective_date,
+                "reason": "corporate_action_non_cash_share_unsupported",
+                "detail": "Only cash_share positions are adjusted; TAIFEX adjusted contracts and non-cash_share positions are out of scope",
+            }
+            non_cash_refusals.append(refusal)
+            if self._record_corporate_action_refusal(refusal):
+                refusal_mutated = True
+
+        if not cash_symbols:
+            if refusal_mutated:
+                self._persist_state()
+            return {
+                "status": "refused",
+                "reason": "corporate_action_non_cash_share_unsupported",
+                "action_id": action_id_val,
+                "refusals": non_cash_refusals,
+            }
+
+        validated, err_reason = validate_corporate_action_row(action)
+        if validated is None:
+            refusal = {
+                "action_id": action_id_val,
+                "symbol": str(action.get("symbol") or "") if isinstance(action, Mapping) else "",
+                "instrument_id": f"eq:{str(action.get('symbol') or '').strip().upper()}" if isinstance(action, Mapping) else "",
+                "kind": "cash_share",
+                "action_type": action_type,
+                "effective_date": effective_date,
+                "reason": err_reason or "corporate_action_invalid_identity",
+                "detail": f"Refused corporate action {action_id_val or '<missing>'}: {err_reason}",
+            }
+            if self._record_corporate_action_refusal(refusal) or refusal_mutated:
+                self._persist_state()
+            return {
+                "status": "refused",
+                "reason": err_reason or "corporate_action_invalid_identity",
+                "action_id": action_id_val,
+                "refusals": [refusal, *non_cash_refusals],
+            }
+
+        self.resolve_starting_cash()
+        event_created_at = str(applied_at or _iso_now())
+        checkpoint = {
+            "portfolio": {sym: float(h.Quantity) for sym, h in self.Portfolio.items()},
+            "securities": {
+                sym: (
+                    float(sec.Price),
+                    sec.MarkAsOf,
+                    sec.MarkSource,
+                    bool(sec.MarkAuthoritative),
+                )
+                for sym, sec in self.Securities.items()
+            },
+            "cash": float(self._cash),
+            "realized_pnl": float(self._realized_pnl),
+            "injected_equity_capital": float(self._injected_equity_capital),
+            "active_episodes": dict(self._active_episodes),
+            "last_fill_episode_id": self._last_fill_episode_id,
+            "reversal_info": self._reversal_info,
+            "instrument_positions": {k: dict(v) for k, v in self._instrument_positions.items()},
+            "applied_ids": list(self._applied_corporate_action_ids),
+        }
+
+        adjusted_records: list[dict[str, Any]] = []
+        try:
+            binding_id = self._resolve_persona_binding_id()
+            for holding_symbol in cash_symbols:
+                holding = self._holding(holding_symbol)
+                tw_key = self._taiwan_underlying_key(holding_symbol)
+                alias_symbols = [
+                    sym
+                    for sym, h in self.Portfolio.items()
+                    if sym != holding_symbol
+                    and tw_key is not None
+                    and self._taiwan_underlying_key(sym) == tw_key
+                ]
+                q0 = float(holding.Quantity) + sum(
+                    float(self.Portfolio[s].Quantity) for s in alias_symbols
+                )
+                if abs(q0) <= 1e-12:
+                    continue
+                holding_sec = self._security(holding_symbol)
+                p0 = float(holding_sec.Price)
+                norm_u = self._normalise_underlying_symbol(holding_symbol)
+                eq_inst_id = f"eq:{norm_u}"
+                eq_key = (binding_id, norm_u, eq_inst_id)
+                eq_pos = self._instrument_positions.get(eq_key)
+                if eq_pos is None:
+                    for existing_key, existing_pos in list(self._instrument_positions.items()):
+                        if (
+                            existing_pos.get("kind") == "cash_share"
+                            and existing_pos.get("normalised_underlying") == norm_u
+                            and abs(float(existing_pos.get("quantity", 0.0))) > 1e-12
+                        ):
+                            eq_key = existing_key
+                            eq_pos = existing_pos
+                            break
+                if eq_pos is None:
+                    eq_pos = {
+                        "persona_binding_id": binding_id,
+                        "normalised_underlying": norm_u,
+                        "instrument_id": eq_inst_id,
+                        "symbol": holding_symbol,
+                        "kind": "cash_share",
+                        "contract": None,
+                        "contract_month": None,
+                        "quantity": q0,
+                        "multiplier": 1.0,
+                        "average_entry_price": p0,
+                        "mark_price": p0,
+                        "initial_margin_reserved": 0.0,
+                        "maintenance_margin_required": 0.0,
+                        "unrealized_pnl": 0.0,
+                        "realized_pnl": 0.0,
+                        "costs": 0.0,
+                        "status": "open",
+                    }
+                    self._instrument_positions[eq_key] = eq_pos
+                c0 = float(eq_pos.get("average_entry_price") or p0)
+                if not math.isfinite(p0) or p0 <= 0.0:
+                    p0 = float(eq_pos.get("mark_price") or c0)
+                calc = compute_corporate_action_adjustment(q0, c0, p0, validated)
+                q1 = calc["quantity_after"]
+                c1 = calc["average_entry_price_after"]
+                p1 = calc["execution_price_after"]
+                cash_delta = calc["cash_delta"]
+                realized_delta = calc["realized_pnl_delta"]
+
+                self._advance_episode_state(holding_symbol, q0, q1)
+                for alias_sym in alias_symbols:
+                    self.Portfolio[alias_sym].Quantity = 0.0
+                holding.Quantity = q1
+                self._cash += cash_delta
+                self._realized_pnl += realized_delta
+
+                eq_record = dict(eq_pos)
+                eq_record.update(
+                    {
+                        "quantity": q1,
+                        "average_entry_price": c1,
+                        "mark_price": p1,
+                        "mark_as_of": event_created_at,
+                        "mark_source": f"corporate_action:{validated['action_id']}",
+                        "realized_pnl": float(eq_record.get("realized_pnl", 0.0)) + realized_delta,
+                        "status": "open" if abs(q1) > 1e-12 else "closed",
+                    }
+                )
+                self._instrument_positions[eq_key] = eq_record
+
+                self.SetSecurityPrice(
+                    holding_symbol,
+                    p1,
+                    as_of=event_created_at,
+                    source=f"corporate_action:{validated['action_id']}",
+                    authoritative=False,
+                )
+                for alias_sym in alias_symbols:
+                    if alias_sym in self.Securities:
+                        self.SetSecurityPrice(
+                            alias_sym,
+                            p1,
+                            as_of=event_created_at,
+                            source=f"corporate_action:{validated['action_id']}",
+                            authoritative=False,
+                        )
+
+                adjusted_records.append(
+                    {
+                        "symbol": holding_symbol,
+                        "instrument_id": eq_record["instrument_id"],
+                        "kind": "cash_share",
+                        **validated,
+                        **calc,
+                        "ledger_cash": float(self._cash),
+                        "ledger_fill_count": int(self._fill_count),
+                    }
+                )
+
+            self._applied_corporate_action_ids.append(validated["action_id"])
+            self.assert_ledger_reconciliation()
+            if not self._persist_state():
+                raise RuntimeError(
+                    f"paper corporate action persistence failed: {self._state_error or 'unknown persistence error'}"
+                )
+        except Exception:
+            self.Portfolio = {sym: _Holding(qty) for sym, qty in checkpoint["portfolio"].items()}
+            self.Securities = {}
+            for sym, (px, as_of, src, auth) in checkpoint["securities"].items():
+                sec = _Security(price=px)
+                sec.MarkAsOf = as_of
+                sec.MarkSource = src
+                sec.MarkAuthoritative = auth
+                self.Securities[sym] = sec
+            self._cash = checkpoint["cash"]
+            self._realized_pnl = checkpoint["realized_pnl"]
+            self._injected_equity_capital = checkpoint["injected_equity_capital"]
+            self._active_episodes = dict(checkpoint["active_episodes"])
+            self._last_fill_episode_id = checkpoint["last_fill_episode_id"]
+            self._reversal_info = checkpoint["reversal_info"]
+            self._instrument_positions = checkpoint["instrument_positions"]
+            self._applied_corporate_action_ids = checkpoint["applied_ids"]
+            raise
+
+        account_scope = (
+            json.dumps(self._paper_account, sort_keys=True)
+            if self._paper_account
+            else str(self._performance_binding_id or "default")
+        )
+        for rec in adjusted_records:
+            det_event_id = str(
+                uuid.uuid5(
+                    _LIFECYCLE_UUID_NAMESPACE,
+                    f"{CORPORATE_ACTION_ADJUSTED_EVENT_TYPE}:{account_scope}:{validated['action_id']}:{rec['symbol']}",
+                )
+            )
+            rec["event_id"] = det_event_id
+            if emit_event:
+                event_meta = {
+                    **rec,
+                    "ledger_committed": True,
+                    "applied_corporate_action_ids": list(self._applied_corporate_action_ids),
+                    "decision_status": "no_order",
+                    "order_status": "not_submitted",
+                    "risk_status": "skipped",
+                }
+                if self._paper_account is not None:
+                    event_meta["paper_account"] = dict(self._paper_account)
+                    event_meta["ledger_initial_cash"] = float(self._initial_cash)
+                if non_cash_refusals:
+                    event_meta["non_cash_refusals"] = list(non_cash_refusals)
+                self._publish(
+                    CORPORATE_ACTION_ADJUSTED_EVENT_TYPE,
+                    rec["symbol"],
+                    rec["quantity_after"],
+                    "corporate_action_adjusted",
+                    broker_submission_status="not_submitted_corporate_action",
+                    submitted_to_broker=False,
+                    metadata=event_meta,
+                    event_id=det_event_id,
+                    created_at=event_created_at,
+                )
+
+        return {
+            "status": "applied",
+            "action_id": validated["action_id"],
+            "adjustments": adjusted_records,
+            "refusals": non_cash_refusals,
+        }
+
+    def ApplyCorporateActions(  # noqa: N802
+        self,
+        actions: Sequence[Mapping[str, Any]],
+        *,
+        as_of_session: str | None = None,
+        applied_at: str | None = None,
+        emit_event: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Apply corporate actions in deterministic ``(effective_date, action_id)`` order."""
+        ordered = sorted(
+            actions,
+            key=lambda row: (
+                str(row.get("effective_date") or ""),
+                str(row.get("action_id") or ""),
+            ),
+        )
+        return [
+            self.ApplyCorporateAction(
+                row,
+                as_of_session=as_of_session,
+                applied_at=applied_at,
+                emit_event=emit_event,
+            )
+            for row in ordered
+        ]
+
     def _taiwan_capital_pool_id(self) -> str:
         binding = getattr(self, "_cached_binding", None) or {}
         return str(binding.get("capital_pool_id") or "pool-tw-equity-paper")
@@ -5297,6 +5940,8 @@ class PaperExecutionAlgorithm:
         broker_submission_status: str | None = None,
         submitted_to_broker: bool = False,
         metadata: dict[str, Any] | None = None,
+        event_id: str | None = None,
+        created_at: str | None = None,
     ) -> None:
         if self._event_sink is None:
             self._reversal_info = None
@@ -5347,16 +5992,21 @@ class PaperExecutionAlgorithm:
                 event_metadata["trade_episode_id"] = self._last_fill_episode_id
             else:
                 event_metadata.pop("trade_episode_id", None)
-        order_event = OrderEvent(
-            event_type=event_type,
-            symbol=str(symbol),
-            quantity=event_quantity,
-            fill_price=event_price,
-            action=action,
-            submitted_to_broker=submitted_to_broker,
-            broker_submission_status=broker_submission_status,
-            metadata=event_metadata,
-        )
+        order_event_kwargs: dict[str, Any] = {
+            "event_type": event_type,
+            "symbol": str(symbol),
+            "quantity": event_quantity,
+            "fill_price": event_price,
+            "action": action,
+            "submitted_to_broker": submitted_to_broker,
+            "broker_submission_status": broker_submission_status,
+            "metadata": event_metadata,
+        }
+        if event_id is not None:
+            order_event_kwargs["event_id"] = str(event_id)
+        if created_at is not None:
+            order_event_kwargs["created_at"] = str(created_at)
+        order_event = OrderEvent(**order_event_kwargs)
         if (
             event_type == "paper_fill_simulated"
             and self._durable_fill_publication
@@ -5859,6 +6509,8 @@ class PaperExecutionAlgorithm:
             "paper_account": self._paper_account,
             "binding_lineage": list(self._binding_lineage),
             "fill_replay": self._fill_replay,
+            "applied_corporate_action_ids": list(self._applied_corporate_action_ids),
+            "corporate_action_refusals": list(self._corporate_action_refusals),
         }
 
     def BindPerformanceAccount(  # noqa: N802
@@ -5891,9 +6543,13 @@ class PaperExecutionAlgorithm:
             pnl_snapshots = history.get("pnl_snapshots")
             if pnl_snapshots is not None and not isinstance(pnl_snapshots, Mapping):
                 raise ValueError("paper_account_fill_history_unreadable")
+            corporate_actions = history.get("corporate_actions")
+            if corporate_actions is not None and not isinstance(corporate_actions, Sequence):
+                raise ValueError("paper_account_fill_history_unreadable")
             replay = self._replay_account_fills(
                 identity, ids, events, history.get("initial_cash"),
                 pnl_snapshots=pnl_snapshots,
+                corporate_actions=corporate_actions,
             )
             if self._starting_cash_resolved and not math.isclose(
                 self._initial_cash, replay._initial_cash, abs_tol=1e-9, rel_tol=0.0
@@ -5932,6 +6588,7 @@ class PaperExecutionAlgorithm:
                     "_first_fill_at", "_last_fill_at", "_ledger_started_at", "_active_episodes",
                     "_paper_account", "_binding_lineage", "_performance_binding_id", "_fill_replay",
                     "_performance_window_state",
+                    "_applied_corporate_action_ids", "_corporate_action_refusals",
                 ):
                     setattr(self, field, getattr(replay, field))
             else:
@@ -6130,15 +6787,21 @@ class PaperExecutionAlgorithm:
         cls, identity: dict[str, str], binding_ids: list[str],
         events: list[Any], initial_cash: Any,
         *, pnl_snapshots: Mapping[str, Any] | None = None,
+        corporate_actions: Sequence[Mapping[str, Any]] | None = None,
+        as_of_session: str | None = None,
     ) -> PaperExecutionAlgorithm:
         if isinstance(initial_cash, bool):
             raise ValueError("paper_account_recorded_starting_cash_invalid")
         starting_cash = _finite_float(initial_cash, field="paper_account_recorded_starting_cash", positive=True)
         replay = cls(initial_cash=starting_cash)
         ordered: list[tuple[datetime, str, dict[str, Any]]] = []
+        event_actions: list[dict[str, Any]] = []
         seen: set[str] = set()
         for event in events:
-            if not isinstance(event, dict) or event.get("event_type") != "paper_fill_simulated":
+            if not isinstance(event, dict):
+                raise ValueError("paper_account_unreadable_fill_event")
+            ev_type = event.get("event_type")
+            if ev_type not in {"paper_fill_simulated", CORPORATE_ACTION_ADJUSTED_EVENT_TYPE}:
                 raise ValueError("paper_account_unreadable_fill_event")
             metadata = event.get("metadata")
             if not isinstance(metadata, dict) or not isinstance(event.get("metrics"), dict):
@@ -6148,12 +6811,19 @@ class PaperExecutionAlgorithm:
                 event.get(key) != value for key, value in identity.items() if key != "deployment_mode"
             ) or event.get("deployment_stage") != "paper":
                 raise ValueError("paper_account_fill_identity_mismatch")
-            if event.get("runtime_binding_id", bid) != bid or metadata.get("ledger_committed") is not True:
+            if event.get("runtime_binding_id", bid) != bid:
                 raise ValueError("paper_account_uncommitted_or_conflicting_fill")
             eid = event.get("event_id")
             if not isinstance(eid, str) or not eid.strip() or eid in seen:
                 raise ValueError("paper_account_duplicate_or_missing_fill_event_id")
             seen.add(eid)
+            if ev_type == CORPORATE_ACTION_ADJUSTED_EVENT_TYPE:
+                if metadata.get("paper_account") not in (None, identity):
+                    raise ValueError("paper_account_fill_account_mismatch")
+                event_actions.append(dict(metadata))
+                continue
+            if metadata.get("ledger_committed") is not True:
+                raise ValueError("paper_account_uncommitted_or_conflicting_fill")
             _, stamp = _parse_ledger_timestamp(event.get("created_at"), field="paper_account_fill_time")
             ordered.append((stamp, eid, event))
         ordered.sort(key=lambda item: (item[0], item[1]))
@@ -6213,7 +6883,53 @@ class PaperExecutionAlgorithm:
             replay._verified_closed_segments.append(closed_bid)
             local_counts[closed_bid] = len(seg_events)
             start_index = len(seg_events)
-        for _at, eid, event in ordered[start_index:]:
+
+        # Deduplicate corporate actions (governed reader rows + any lifecycle
+        # corporate-action events) and interleave in ex-date order between fills.
+        dedup_actions: dict[str, dict[str, Any]] = {}
+        raw_action_inputs: list[Mapping[str, Any]] = []
+        if corporate_actions:
+            raw_action_inputs.extend(corporate_actions)
+        raw_action_inputs.extend(event_actions)
+        for idx, act in enumerate(raw_action_inputs):
+            if not isinstance(act, Mapping):
+                continue
+            aid = str(act.get("action_id") or "").strip() or f"__invalid_action_{idx}"
+            if aid not in dedup_actions:
+                dedup_actions[aid] = dict(act)
+
+        timeline: list[tuple[datetime, int, str, str, Any]] = []
+        for aid, act in dedup_actions.items():
+            eff = str(act.get("effective_date") or "").strip()
+            if as_of_session is not None and eff:
+                try:
+                    if date.fromisoformat(eff) > date.fromisoformat(str(as_of_session)[:10]):
+                        continue
+                except ValueError:
+                    pass
+            try:
+                eff_dt = datetime.fromisoformat(f"{date.fromisoformat(eff).isoformat()}T00:00:00+00:00")
+            except ValueError:
+                eff_dt = datetime.max.replace(tzinfo=timezone.utc)
+            timeline.append((eff_dt, 0, aid, "corporate_action", act))
+        for stamp, eid, event in ordered[start_index:]:
+            timeline.append((stamp, 1, eid, "fill", event))
+        timeline.sort(key=lambda item: (item[0], item[1], item[2]))
+
+        for _ts, _prio, item_id, kind, item_payload in timeline:
+            if kind == "corporate_action":
+                replay._performance_binding_id = binding_ids[-1]
+                replay._paper_account = identity
+                eff = str(item_payload.get("effective_date") or "").strip()
+                replay.ApplyCorporateAction(
+                    item_payload,
+                    as_of_session=as_of_session,
+                    applied_at=f"{eff}T01:00:00Z" if eff else _iso_now(),
+                    emit_event=False,
+                )
+                continue
+            eid = item_id
+            event = item_payload
             metadata, metrics = event["metadata"], event.get("metrics") or {}
             bid = event.get("binding_id") or event.get("runtime_binding_id")
             local_counts[bid] = local_counts.get(bid, 0) + 1
@@ -6879,6 +7595,19 @@ class PaperExecutionAlgorithm:
                 isinstance(item, str) for item in raw_settled_contracts
             ):
                 raise ValueError("paper performance ledger settled_futures_contracts must be a list of strings")
+            raw_applied_ca_ids = payload.get("applied_corporate_action_ids", [])
+            if not isinstance(raw_applied_ca_ids, list) or not all(
+                isinstance(item, str) and item.strip() for item in raw_applied_ca_ids
+            ):
+                raise ValueError("paper performance ledger applied_corporate_action_ids must be a list of strings")
+            if len(set(raw_applied_ca_ids)) != len(raw_applied_ca_ids):
+                raise ValueError("paper performance ledger applied_corporate_action_ids contains duplicates")
+            raw_ca_refusals = payload.get("corporate_action_refusals", [])
+            if not isinstance(raw_ca_refusals, list) or not all(
+                isinstance(item, dict) for item in raw_ca_refusals
+            ):
+                raise ValueError("paper performance ledger corporate_action_refusals must be a list of objects")
+            json.dumps(raw_ca_refusals, allow_nan=False)
 
             if fill_count == 0:
                 if first_fill_at_raw is not None or last_fill_at_raw is not None:
@@ -7030,6 +7759,8 @@ class PaperExecutionAlgorithm:
             else:
                 self._last_futures_mark_diagnostic = None
             self._settled_futures_contracts = set(raw_settled_contracts)
+            self._applied_corporate_action_ids = [str(item).strip() for item in raw_applied_ca_ids]
+            self._corporate_action_refusals = [dict(item) for item in raw_ca_refusals]
             self._active_episodes = restored_episodes
             self.Securities = {}
             for symbol, price in restored_prices.items():
@@ -7127,6 +7858,10 @@ class PaperExecutionAlgorithm:
             "futures_mark_diagnostic": self._last_futures_mark_diagnostic,
             "settled_futures_contracts": sorted(self._settled_futures_contracts),
         }
+        if self._applied_corporate_action_ids:
+            payload["applied_corporate_action_ids"] = list(self._applied_corporate_action_ids)
+        if self._corporate_action_refusals:
+            payload["corporate_action_refusals"] = list(self._corporate_action_refusals)
         if self._paper_account is not None:
             payload.update(paper_account=self._paper_account, binding_lineage=self._binding_lineage,
                            fill_replay=self._fill_replay)
@@ -8167,7 +8902,13 @@ class PaperRuntimeService:
         lifecycle_outbox_path: str | os.PathLike[str] | None = None,
         final_settlement_source: Any = None,
         capital_pool_reader: Callable[[str], Mapping[str, Any] | None] | None = None,
+        corporate_action_reader: Callable[..., Mapping[str, Any]] | None = None,
+        corporate_action_root: str | os.PathLike[str] | None = None,
     ) -> None:
+        self._corporate_action_reader = corporate_action_reader
+        self._corporate_action_root = (
+            Path(corporate_action_root) if corporate_action_root is not None else None
+        )
         if final_settlement_source is None:
             from services.execution.lean_runtime.futures_session_inputs import (
                 final_settlement_source_from_env,
@@ -8297,6 +9038,21 @@ class PaperRuntimeService:
             # written before this release are completed on the first pass after deploy
             # (MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201).
             member_book_options["official_open_source"] = governed_official_open_source()
+        if self._corporate_action_reader is not None or self._corporate_action_root is not None:
+            from services.execution.lean_runtime.member_virtual_book import (
+                governed_corporate_action_source,
+            )
+
+            member_book_options["corporate_action_source"] = governed_corporate_action_source(
+                root=self._corporate_action_root,
+                reader=self._corporate_action_reader,
+            )
+        elif (not configured_lifecycle_path or _as_bool(os.getenv('PANTHEON_PAPER_ACCOUNT_LEDGER'))) and self._identity.persona_id:
+            from services.execution.lean_runtime.member_virtual_book import (
+                governed_corporate_action_source,
+            )
+
+            member_book_options["corporate_action_source"] = governed_corporate_action_source()
         self._member_virtual_books = MemberVirtualBooks(member_book_path, **member_book_options)
         try:
             self._member_virtual_books.complete_official_opens()
@@ -8518,6 +9274,10 @@ class PaperRuntimeService:
                     funding.BindRuntimeBinding(binding)
                     funding._ensure_starting_cash()
                     history['initial_cash'] = funding._initial_cash
+            if 'corporate_actions' not in history and history.get('events'):
+                ca_rows = self._read_corporate_actions_for_events(history['events'])
+                if ca_rows is not None:
+                    history['corporate_actions'] = ca_rows
             ok = self._algo.BindPerformanceAccount(binding, catalog, history=history)
             self._account_adoption_attempt = (binding_id, ok)
             self._account_adoption_retry = None
@@ -8601,6 +9361,7 @@ class PaperRuntimeService:
                 else:
                     self._last_skipped_status = None
                     self._algo._drained_signal_contexts.clear()
+                    self._maybe_apply_corporate_actions()
                     self._consumer.drain(algo=self._algo)
                     self._maybe_process_futures_lifecycle()
                     self._last_drain_at = _iso_now()
@@ -8621,6 +9382,107 @@ class PaperRuntimeService:
                 # failure through the normal heartbeat diagnostics path.
                 self._maybe_emit_heartbeat()
             return self.snapshot()
+
+    def _corporate_action_store_available(self) -> bool:
+        if getattr(self, "_corporate_action_reader", None) is not None:
+            return True
+        from services.source_ingestion.corporate_action_reader import _path as _ca_db_path
+
+        root = resolve_corporate_action_store_root(getattr(self, "_corporate_action_root", None))
+        return _ca_db_path(root).is_file()
+
+    def _read_corporate_actions_for_events(
+        self, events: Sequence[Mapping[str, Any]]
+    ) -> list[dict[str, Any]] | None:
+        if not self._corporate_action_store_available():
+            return None
+        symbols: set[str] = set()
+        dates: list[date] = []
+        for ev in events:
+            if not isinstance(ev, Mapping):
+                continue
+            meta = ev.get("metadata")
+            if isinstance(meta, Mapping):
+                mapped = taiwan_corporate_action_symbol(meta.get("symbol"))
+                if mapped:
+                    symbols.add(mapped)
+            dt = _parse_iso_utc(ev.get("created_at"))
+            if dt is not None:
+                dates.append((dt + timedelta(hours=8)).date())
+        if not symbols:
+            return []
+        valuation_now = getattr(self, "_valuation_now", None)
+        now_dt = valuation_now() if callable(valuation_now) else datetime.now(timezone.utc)
+        end_day = (now_dt + timedelta(hours=8)).date()
+        start_day = min(dates) if dates else end_day
+        if start_day > end_day:
+            start_day = end_day
+        from services.source_ingestion.corporate_action_reader import (
+            CorporateActionUnavailable,
+            MAX_SPAN_DAYS,
+        )
+
+        if (end_day - start_day).days > MAX_SPAN_DAYS:
+            start_day = end_day - timedelta(days=MAX_SPAN_DAYS)
+        try:
+            res = read_governed_corporate_actions(
+                sorted(symbols),
+                start_day.isoformat(),
+                end_day.isoformat(),
+                root=getattr(self, "_corporate_action_root", None),
+                as_of=now_dt.isoformat().replace("+00:00", "Z"),
+                reader=getattr(self, "_corporate_action_reader", None),
+            )
+            return list(res.get("actions") or [])
+        except CorporateActionUnavailable as exc:
+            log.warning("corporate action store unavailable during account recovery: %s", exc)
+            return None
+
+    def _maybe_apply_corporate_actions(self) -> list[dict[str, Any]]:
+        """Query governed ``tw_corporate_action`` once per tick for held Taiwan symbols only."""
+        held_symbols = self._algo._held_corporate_action_symbols()
+        if not held_symbols or not self._corporate_action_store_available():
+            return []
+        valuation_now = getattr(self, "_valuation_now", None)
+        now_dt = valuation_now() if callable(valuation_now) else datetime.now(timezone.utc)
+        end_day = (now_dt + timedelta(hours=8)).date()
+        start_day = end_day - timedelta(days=30)
+        first_fill = _parse_iso_utc(self._algo._first_fill_at)
+        if first_fill is not None:
+            first_day = (first_fill + timedelta(hours=8)).date()
+            if first_day < start_day:
+                start_day = first_day
+        from services.source_ingestion.corporate_action_reader import (
+            CorporateActionUnavailable,
+            MAX_SPAN_DAYS,
+        )
+
+        if (end_day - start_day).days > MAX_SPAN_DAYS:
+            start_day = end_day - timedelta(days=MAX_SPAN_DAYS)
+        if start_day > end_day:
+            start_day = end_day
+        as_of_iso = now_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        try:
+            result = read_governed_corporate_actions(
+                held_symbols,
+                start_day.isoformat(),
+                end_day.isoformat(),
+                root=getattr(self, "_corporate_action_root", None),
+                as_of=as_of_iso,
+                reader=getattr(self, "_corporate_action_reader", None),
+            )
+        except CorporateActionUnavailable as exc:
+            log.warning("corporate action reader unavailable for held symbols %s: %s", held_symbols, exc)
+            return []
+        actions = result.get("actions") or []
+        if not actions:
+            return []
+        return self._algo.ApplyCorporateActions(
+            actions,
+            as_of_session=end_day.isoformat(),
+            applied_at=as_of_iso,
+            emit_event=True,
+        )
 
     def _maybe_process_futures_lifecycle(self) -> None:
         contexts = list(self._algo._drained_signal_contexts)
@@ -9456,6 +10318,16 @@ class PaperRuntimeService:
                 or bool(telemetry_metadata.get("noop_reason"))
             ):
                 telemetry_metadata.setdefault("risk_status", "skipped")
+        elif event.event_type == CORPORATE_ACTION_ADJUSTED_EVENT_TYPE:
+            metrics = {
+                "action": event.action,
+                "quantity_before": event.metadata.get("quantity_before"),
+                "quantity_after": event.metadata.get("quantity_after"),
+                "quantity_factor": event.metadata.get("quantity_factor"),
+                "price_factor": event.metadata.get("price_factor"),
+                "cash_delta": event.metadata.get("cash_delta"),
+                "submitted_to_broker": False,
+            }
         else:
             metrics = {
                 "fill_quantity": event.quantity,
@@ -9592,7 +10464,26 @@ class PaperRuntimeService:
                 batch=batch,
             )
         if lifecycle_payload is None and not canonical_lifecycle:
-            self._telemetry.emit(event.event_type, metrics, metadata=telemetry_metadata)
+            builder = getattr(self._telemetry, "build_event", None)
+            sender = getattr(self._telemetry, "emit_payload", None)
+            if (
+                event.event_type == CORPORATE_ACTION_ADJUSTED_EVENT_TYPE
+                and callable(builder)
+                and callable(sender)
+            ):
+                built = builder(
+                    event.event_type,
+                    metrics,
+                    metadata=telemetry_metadata,
+                    event_id=event.event_id,
+                    created_at=event.created_at,
+                )
+                if built is not None:
+                    sender(built)
+                else:
+                    self._telemetry.emit(event.event_type, metrics, metadata=telemetry_metadata)
+            else:
+                self._telemetry.emit(event.event_type, metrics, metadata=telemetry_metadata)
 
         if (
             committed_fill

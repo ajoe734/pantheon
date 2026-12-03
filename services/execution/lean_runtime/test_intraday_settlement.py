@@ -528,3 +528,472 @@ def test_retirement_acceptance_report_accepts_real_runtime_empty_ledger_close_le
     assert at_target_report["exit_code"] == 0, at_target_report
     assert at_target_report["decisions"][0]["no_trade_reason"] == "already_at_target"
     assert at_target_report["decisions"][0]["quantity"] == 0.0
+
+
+# --- PAPER-QUANTITY-CORPORATE-ACTION-ADJUST-20261202 -------------------------
+
+from services.execution.lean_runtime.intraday_settlement import (
+    PENDING_RECORD_SUFFIX as _CA_PENDING_SUFFIX,
+    SETTLEMENT_RECORD_SUFFIX as _CA_SETTLEMENT_SUFFIX,
+    STATUS_EXPIRED as _CA_STATUS_EXPIRED,
+    STATUS_PENDING as _CA_STATUS_PENDING,
+    STATUS_SETTLED as _CA_STATUS_SETTLED,
+    index_slot_id as _ca_index_slot_id,
+)
+
+
+def _parked_daily_record(
+    *,
+    decision_id: str,
+    binding_id: str,
+    symbol: str = "0050.TW",
+    action: str = "SELL",
+    direction: str = "LONG",
+    quantity: float = 1000,
+    decision_day: str = "2025-06-10",
+    target_day: str = "2025-06-18",
+    expires_at: str = "2025-06-19T08:55:00+08:00",
+    kind: str = "cash_share",
+    instrument_id: str | None = None,
+) -> dict:
+    inst = instrument_id or f"eq:{symbol.split('.')[0]}"
+    return {
+        "decision_id": decision_id,
+        "symbol": symbol,
+        "direction": direction,
+        "status": _CA_STATUS_PENDING,
+        "settlement_mode": "delayed_simulated",
+        "binding_id": binding_id,
+        "plan": {
+            "bar_frequency": "1d",
+            "horizon_bars": 1,
+            "decision_day": decision_day,
+            "target_day": target_day,
+            "decision_time": f"{decision_day}T17:00:00+08:00",
+            "bar_event_time": f"{decision_day}T13:30:00+08:00",
+            "bar_availability_ts": f"{decision_day}T16:00:00+08:00",
+            "window_closes_at": f"{target_day}T08:55:00+08:00",
+            "execution_target_bar_start": f"{target_day}T09:00:00+08:00",
+            "expires_at": expires_at,
+        },
+        "fill": None,
+        "decision_out": {
+            "decision_id": decision_id,
+            "signal_id": f"sig-{decision_id}",
+            "strategy_id": "strat-ca",
+            "timestamp": f"{decision_day}T09:00:00Z",
+            "symbol": symbol,
+            "action": action,
+            "direction": direction,
+            "quantity": quantity,
+            "quantity_type": "SHARES",
+            "binding_id": binding_id,
+            "runtime_id": "rt-ca-park",
+            "capital_pool_id": "pool-ca-park",
+            "run_id": f"run-{decision_id}",
+            "tenant_id": "default",
+            "environment": "paper",
+            "metadata": {
+                "tenant_id": "default",
+                "environment": "paper",
+                "kind": kind,
+                "instrument_id": inst,
+                "units": quantity,
+                "market_input_ref": "source-ingest://snapshots/ca-test",
+                "market_input_event_time": f"{decision_day}T13:30:00+08:00",
+                "expression_decision": {
+                    "decision_id": decision_id,
+                    "instrument_id": inst,
+                    "side": action.lower(),
+                    "units": quantity,
+                    "reason_code": "close_leg" if action == "SELL" else "open_leg",
+                },
+            },
+        },
+    }
+
+
+def _ca_split_0050() -> dict:
+    from services.source_ingestion.corporate_action_reader import DATASET, action_id
+
+    return {
+        "dataset": DATASET,
+        "action_id": action_id("TWSE", "0050", "split", "2025-06-18"),
+        "venue": "TWSE",
+        "symbol": "0050",
+        "action_type": "split",
+        "effective_date": "2025-06-18",
+        "halt_start": "2025-06-11",
+        "resume_date": "2025-06-18",
+        "previous_close": 188.65,
+        "reference_price": 47.16,
+        "quantity_factor": 4.0,
+        "price_factor": 47.16 / 188.65,
+        "capital_return": None,
+        "cash_dividend": None,
+        "adjustment_eligible": True,
+        "available_time": "2025-06-10T10:00:00Z",
+    }
+
+
+def test_parked_sell_0050_converted_by_1_for_4_split_and_drains_against_adjusted_long(tmp_path):
+    from datetime import datetime, timezone
+    from services.execution.lean_runtime.paper_runtime import PaperExecutionAlgorithm, PaperRuntimeService
+    from services.execution.lean_runtime.paper_signal_producer import PaperSignalProducer
+    from services.execution.lean_runtime.pending_signal_store import InMemoryPendingSignalStore
+    from services.execution.lean_runtime.runtime_identity import RuntimeIdentity
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions, read_corporate_actions
+
+    ca_root = tmp_path / "market_data_store"
+    split_0050 = _ca_split_0050()
+    persist_verified_actions(ca_root, [split_0050])
+
+    store = InMemoryPendingSignalStore()
+    binding = {
+        "binding_id": "rb-ca-park",
+        "runtime_binding_id": "rb-ca-park",
+        "runtime_id": "rt-ca-park",
+        "capital_pool_id": "pool-ca-park",
+        "artifact_id": "art-ca-park",
+        "artifact_version": "1.0.0",
+        "plan_id": "plan-ca-park",
+        "persona_capital_binding_id": "pcb-ca-park",
+        "tenant_id": "default",
+        "deployment_mode": "paper",
+        "deployment_stage": "paper",
+        "status": "active",
+        "metadata": {"tenant_id": "default", "runtime_id": "rt-ca-park", "capital_pool_id": "pool-ca-park"},
+    }
+    did = "dec-0050-sell-split"
+    pending = _parked_daily_record(
+        decision_id=did,
+        binding_id=binding["binding_id"],
+        symbol="0050.TW",
+        action="SELL",
+        direction="LONG",
+        quantity=1000,
+        decision_day="2025-06-10",
+        target_day="2025-06-18",
+    )
+    store.put_decision_record(_ca_index_slot_id(binding["binding_id"], "2025-06-10", 0), {"decision_id": did})
+    store.put_decision_record(did + _CA_PENDING_SUFFIX, pending)
+
+    reader_calls = []
+
+    def spy_ca_reader(symbols, start_session, end_session, *, as_of=None):
+        reader_calls.append((list(symbols), start_session, end_session))
+        return read_corporate_actions(ca_root, symbols, start_session, end_session, as_of=as_of)
+
+    def daily_bar_reader(symbol, session_date, now):
+        assert symbol == "0050.TW" and session_date == "2025-06-18"
+        return [{
+            "symbol": "0050.TW",
+            "bar_frequency": "1d",
+            "bar_start": "2025-06-18T09:00:00+08:00",
+            "bar_availability_ts": "2025-06-18T16:00:00+08:00",
+            "open": 47.57,
+            "close": 47.60,
+        }]
+
+    producer = PaperSignalProducer(
+        store_for=lambda _b: store,
+        strategy=lambda _b, _now: [],
+        daily_bar_reader=daily_bar_reader,
+        telemetry_for=lambda b: _NoopTelemetry(b),
+        corporate_action_reader=spy_ca_reader,
+    )
+    released = producer.settle_pending_intraday(binding, "2025-06-18T17:00:00+08:00")
+    assert released == 1
+    assert len(reader_calls) == 1
+    assert reader_calls[0][0] == ["0050.TWSE"]
+
+    settled = store.get_decision_record(did + _CA_SETTLEMENT_SUFFIX)
+    assert settled["status"] == _CA_STATUS_SETTLED
+    assert settled["original_quantity"] == 1000
+    assert settled["converted_quantity"] == 4000
+    assert settled["corporate_action_adjustment"]["quantity_factor"] == 4.0
+
+    # Verify the released order carries converted quantity 4000 and closes an adjusted 1000->4000 long.
+    queued = list(store._pending)
+    assert len(queued) == 1
+    assert queued[0]["quantity"] == 4000
+    assert queued[0]["metadata"]["original_quantity"] == 1000
+    assert queued[0]["metadata"]["converted_quantity"] == 4000
+    assert queued[0]["metadata"]["units"] == 4000
+    assert queued[0]["metadata"]["expression_decision"]["units"] == 4000
+
+    # End-to-end: runtime adjusts held 1000 -> 4000 before draining the 4000 SELL.
+    class _FakeRM:
+        def resolve(self):
+            return dict(binding)
+
+        def get_binding(self, _bid):
+            return dict(binding)
+
+        def list_by_runtime(self, _rid):
+            return [dict(binding)]
+
+        def list_by_pool(self, _pid):
+            return [dict(binding)]
+
+        def list_all(self):
+            return [dict(binding)]
+
+    class _FakeEmit:
+        def __init__(self):
+            from types import SimpleNamespace
+            from services.execution.lean_runtime.paper_runtime import RuntimeTelemetryEmitter
+
+            self._inner = RuntimeTelemetryEmitter(
+                identity,
+                SimpleNamespace(resolve=lambda: dict(binding)),
+            )
+            self.enabled = False
+            self.last_delivery_lag_ms = None
+            self.events = []
+
+        def emit(self, event_type, metrics, metadata=None):
+            payload = self._inner.build_event(event_type, metrics, metadata=metadata)
+            if payload is not None:
+                self.events.append(payload)
+            return True
+
+        def build_event(self, *args, **kwargs):
+            return self._inner.build_event(*args, **kwargs)
+
+        def emit_payload(self, payload):
+            self.events.append(dict(payload))
+            return True
+
+        def snapshot(self):
+            return {"enabled": False}
+
+    identity = RuntimeIdentity.from_env({
+        "PANTHEON_RUNTIME_ROLE": "pantheon-paper-execution-runtime",
+        "PANTHEON_RUNTIME_MODE": "paper",
+        "PANTHEON_RUNTIME_ID": binding["runtime_id"],
+        "PANTHEON_RUNTIME_BINDING_ID": binding["binding_id"],
+        "PANTHEON_CAPITAL_POOL_ID": binding["capital_pool_id"],
+        "PANTHEON_TELEMETRY_URL": "http://telemetry.local",
+    })
+    service = PaperRuntimeService(
+        store=store,
+        identity=identity,
+        runtime_manager_client=_FakeRM(),
+        telemetry_emitter=_FakeEmit(),
+        lifecycle_outbox_path=tmp_path / "lifecycle.json",
+        corporate_action_root=ca_root,
+    )
+    service._valuation_now = lambda: datetime(2025, 6, 18, 9, 0, tzinfo=timezone.utc)
+    service._algo._initial_cash = 1_000_000.0
+    service._algo._cash = 1_000_000.0
+    service._algo._starting_cash_resolved = True
+    service._algo._in_process_broker = True
+    service._algo.Time = datetime(2025, 6, 18, 9, 0, tzinfo=timezone.utc)
+    service._algo.SetRiskPolicy(
+        {
+            "risk_policy_id": "rp-ca-test",
+            "version": "1.0",
+            "status": "active",
+            "allowed_stages": ["paper"],
+            "allowed_asset_classes": ["equity", "etf", "future"],
+            "gross_limit": 2.0,
+            "net_limit": 2.0,
+            "max_leverage": 2.0,
+            "max_single_name_weight": 1.0,
+            "min_cash_reserve_pct": 0.0,
+            "turnover_limit": 1.0,
+        }
+    )
+    service._algo._commit_fill(
+        "0050.TW",
+        next_quantity=1000.0,
+        next_cash=1_000_000.0 - 188_650.0,
+        execution_price=188.65,
+        price_as_of="2025-06-10T01:05:00Z",
+    )
+    service.drain_once()
+    assert service._algo.Portfolio["0050.TW"].Quantity == 0.0
+    assert service._algo.performance_ledger()["applied_corporate_action_ids"] == [split_0050["action_id"]]
+
+
+class _NoopTelemetry:
+    def __init__(self, binding=None):
+        self._binding = binding
+
+    def build_event(self, event_type, metrics, metadata=None, event_id=None, created_at=None):
+        if self._binding is not None:
+            from types import SimpleNamespace
+            from services.execution.lean_runtime.paper_runtime import RuntimeTelemetryEmitter
+            from services.execution.lean_runtime.runtime_identity import RuntimeIdentity
+
+            emitter = RuntimeTelemetryEmitter(
+                RuntimeIdentity.from_env({
+                    "PANTHEON_RUNTIME_ROLE": "paper-signal-producer",
+                    "PANTHEON_RUNTIME_MODE": "paper",
+                    "PANTHEON_RUNTIME_ID": str(self._binding.get("runtime_id") or "rt"),
+                    "PANTHEON_RUNTIME_BINDING_ID": str(self._binding.get("binding_id") or "rb"),
+                    "PANTHEON_CAPITAL_POOL_ID": str(self._binding.get("capital_pool_id") or "pool"),
+                    "PANTHEON_TELEMETRY_URL": "http://telemetry.local",
+                }),
+                SimpleNamespace(resolve=lambda: dict(self._binding)),
+            )
+            return emitter.build_event(
+                event_type, metrics, metadata=metadata, event_id=event_id, created_at=created_at
+            )
+        return {
+            "event_id": event_id or "ev-1",
+            "event_type": event_type,
+            "metrics": metrics,
+            "metadata": metadata or {},
+            "created_at": created_at or "2025-06-10T09:00:00Z",
+        }
+
+    def emit_payload(self, _payload):
+        return True
+
+
+def test_parked_decision_inside_official_halt_window_expires_corporate_action_halt(tmp_path):
+    from services.execution.lean_runtime.paper_signal_producer import PaperSignalProducer
+    from services.execution.lean_runtime.pending_signal_store import InMemoryPendingSignalStore
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
+
+    ca_root = tmp_path / "market_data_store"
+    persist_verified_actions(ca_root, [_ca_split_0050()])
+
+    store = InMemoryPendingSignalStore()
+    binding = {
+        "binding_id": "rb-halt",
+        "runtime_binding_id": "rb-halt",
+        "runtime_id": "rt-halt",
+        "capital_pool_id": "pool-halt",
+        "tenant_id": "default",
+        "deployment_mode": "paper",
+        "status": "active",
+    }
+    did = "dec-0050-halt"
+    pending = _parked_daily_record(
+        decision_id=did,
+        binding_id=binding["binding_id"],
+        symbol="0050.TW",
+        action="SELL",
+        quantity=1000,
+        decision_day="2025-06-10",
+        target_day="2025-06-11",  # inside official halt window [2025-06-11, 2025-06-18)
+        expires_at="2025-06-12T08:55:00+08:00",
+    )
+    store.put_decision_record(_ca_index_slot_id(binding["binding_id"], "2025-06-10", 0), {"decision_id": did})
+    store.put_decision_record(did + _CA_PENDING_SUFFIX, pending)
+
+    bar_calls = []
+    producer = PaperSignalProducer(
+        store_for=lambda _b: store,
+        strategy=lambda _b, _now: [],
+        daily_bar_reader=lambda *a: bar_calls.append(a) or [],
+        telemetry_for=lambda _b: _NoopTelemetry(),
+        corporate_action_root=ca_root,
+    )
+    released = producer.settle_pending_intraday(binding, "2025-06-11T17:00:00+08:00")
+    assert released == 0
+    assert bar_calls == []
+    settled = store.get_decision_record(did + _CA_SETTLEMENT_SUFFIX)
+    assert settled["status"] == _CA_STATUS_EXPIRED
+    assert settled["reason"] == "corporate_action_halt"
+    assert settled["fill"] is None
+    assert settled["corporate_action_halt"]["halt_start"] == "2025-06-11"
+    assert settled["corporate_action_halt"]["resume_date"] == "2025-06-18"
+
+
+def test_parked_decision_reverse_split_floor_and_stock_future_refused(tmp_path):
+    from services.execution.lean_runtime.paper_signal_producer import PaperSignalProducer
+    from services.execution.lean_runtime.pending_signal_store import InMemoryPendingSignalStore
+    from services.source_ingestion.corporate_action_reader import DATASET, action_id, persist_verified_actions
+
+    ca_root = tmp_path / "market_data_store"
+    rev = {
+        "dataset": DATASET,
+        "action_id": action_id("TWSE", "00632R", "reverse_split", "2025-12-11"),
+        "venue": "TWSE",
+        "symbol": "00632R",
+        "action_type": "reverse_split",
+        "effective_date": "2025-12-11",
+        "halt_start": "2025-12-04",
+        "resume_date": "2025-12-11",
+        "previous_close": 12.0,
+        "reference_price": 48.0,
+        "quantity_factor": 0.25,
+        "price_factor": 4.0,
+        "capital_return": None,
+        "cash_dividend": None,
+        "adjustment_eligible": True,
+        "available_time": "2025-12-03T10:00:00Z",
+    }
+    persist_verified_actions(ca_root, [rev, _ca_split_0050()])
+
+    store = InMemoryPendingSignalStore()
+    binding = {
+        "binding_id": "rb-rev-park",
+        "runtime_binding_id": "rb-rev-park",
+        "runtime_id": "rt-rev-park",
+        "capital_pool_id": "pool-rev-park",
+        "tenant_id": "default",
+        "deployment_mode": "paper",
+        "status": "active",
+    }
+    did_rev = "dec-rev-1003"
+    p_rev = _parked_daily_record(
+        decision_id=did_rev,
+        binding_id=binding["binding_id"],
+        symbol="00632R.TW",
+        action="SELL",
+        quantity=1003,
+        decision_day="2025-12-03",
+        target_day="2025-12-11",
+        expires_at="2025-12-12T08:55:00+08:00",
+    )
+    did_fut = "dec-fut-0050"
+    p_fut = _parked_daily_record(
+        decision_id=did_fut,
+        binding_id=binding["binding_id"],
+        symbol="0050.TW",
+        action="SELL",
+        quantity=2,
+        decision_day="2025-06-10",
+        target_day="2025-06-18",
+        kind="stock_future",
+        instrument_id="ssf:SRF:202506",
+    )
+    store.put_decision_record(_ca_index_slot_id(binding["binding_id"], "2025-12-03", 0), {"decision_id": did_rev})
+    store.put_decision_record(did_rev + _CA_PENDING_SUFFIX, p_rev)
+    store.put_decision_record(_ca_index_slot_id(binding["binding_id"], "2025-06-10", 0), {"decision_id": did_fut})
+    store.put_decision_record(did_fut + _CA_PENDING_SUFFIX, p_fut)
+
+    def daily_reader(symbol, session_date, now):
+        return [{
+            "symbol": symbol,
+            "bar_frequency": "1d",
+            "bar_start": f"{session_date}T09:00:00+08:00",
+            "bar_availability_ts": f"{session_date}T16:00:00+08:00",
+            "open": 48.0,
+            "close": 48.5,
+        }]
+
+    producer = PaperSignalProducer(
+        store_for=lambda _b: store,
+        strategy=lambda _b, _now: [],
+        daily_bar_reader=daily_reader,
+        telemetry_for=lambda _b: _NoopTelemetry(),
+        corporate_action_root=ca_root,
+    )
+    released_rev = producer.settle_pending_intraday(binding, "2025-12-11T17:00:00+08:00", decision_ids=[did_rev])
+    assert released_rev == 1
+    settled_rev = store.get_decision_record(did_rev + _CA_SETTLEMENT_SUFFIX)
+    assert settled_rev["original_quantity"] == 1003
+    assert settled_rev["converted_quantity"] == 250
+
+    released_fut = producer.settle_pending_intraday(binding, "2025-06-18T17:00:00+08:00", decision_ids=[did_fut])
+    assert released_fut == 0
+    settled_fut = store.get_decision_record(did_fut + _CA_SETTLEMENT_SUFFIX)
+    assert settled_fut["status"] == _CA_STATUS_EXPIRED
+    assert settled_fut["reason"] == "corporate_action_non_cash_share_unsupported"
+
