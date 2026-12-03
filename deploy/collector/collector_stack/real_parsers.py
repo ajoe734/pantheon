@@ -87,6 +87,43 @@ def corporate_action_number(value: str | float | int | None) -> float | None:
     return float(match[1])
 
 
+_TWSE_DIV_CASH = "(每股配發現金股利)除息"
+_TWSE_DIV_COMMON = ("A. 按普通股股東持股比例每千股無償配股", "按股東持股比例每千股認購")
+_TWSE_DIV_PREFERRED = ("F. 按特別股股東持股比例每千股無償配股", "G. 按特別股股東持股比例每千股有償認股", "每股認購金額")
+
+
+def parse_twse_stock_dividend_detail(src: Mapping[str, Any], symbol: str, effective_date: str) -> dict[str, Any]:
+    """Read a TWSE TWT49UDetail row by its published labels.
+
+    Two layouts are known: the common-share layout (A. ... and the per-thousand
+    subscription) and the preferred-share layout (F./G. and the subscription
+    price). Anything else fails closed with the symbol, date and missing label.
+    """
+    def need(label: str) -> Any:
+        if label not in src:
+            raise CorporateActionParseError(
+                f"TWSE TWT49UDetail {symbol} {effective_date}: missing label {label!r}; unknown detail layout")
+        return src[label]
+
+    cash = corporate_action_number(need(_TWSE_DIV_CASH))
+    if _TWSE_DIV_COMMON[0] in src:
+        shares = str(src[_TWSE_DIV_COMMON[0]])
+        out = {"ratio_as_published": shares, "quantity_factor": 1 + corporate_action_number(shares) / 1000,
+               "cash_dividend": cash, "rights": bool(corporate_action_number(need(_TWSE_DIV_COMMON[1])))}
+        return out
+    if _TWSE_DIV_PREFERRED[0] in src:
+        shares = str(src[_TWSE_DIV_PREFERRED[0]])
+        rights_text = str(need(_TWSE_DIV_PREFERRED[1]))
+        price_text = str(need(_TWSE_DIV_PREFERRED[2]))
+        return {"ratio_as_published": shares, "quantity_factor": 1 + corporate_action_number(shares) / 1000,
+                "cash_dividend": cash, "rights": bool(corporate_action_number(rights_text)),
+                "rights_subscription_per_thousand_as_published": rights_text,
+                "subscription_price_as_published": price_text}
+    raise CorporateActionParseError(
+        f"TWSE TWT49UDetail {symbol} {effective_date}: missing label {_TWSE_DIV_COMMON[0]!r} "
+        f"or {_TWSE_DIV_PREFERRED[0]!r}; unknown detail layout")
+
+
 def _payload_confirms_no_data(payload: Mapping[str, Any]) -> bool:
     """True when an exchange page positively says there is no data for the date (holiday / closure)."""
     stat = str(payload.get("stat") or "")
