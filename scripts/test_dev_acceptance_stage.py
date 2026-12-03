@@ -152,6 +152,7 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
     # Feature probes shipped in acceptance/probes skip without viewer credentials (exit 77).
     assert [r["id"] for r in results] == [
         "check:deployed-pair-identity",
+        "probe:cockpit-roster-under-concurrent-reads",
         "probe:daily-bars-volume",
         "probe:discovery-pipeline",
         "probe:meeting-action-followthrough",
@@ -174,7 +175,8 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
         "probe:trade-journey-readable",
         "probe:trading-pulse-operator",
     ]
-    for probe_id in ("probe:paper-ledger-carry-across-bindings",
+    for probe_id in ("probe:cockpit-roster-under-concurrent-reads",
+                     "probe:paper-ledger-carry-across-bindings",
                      "probe:paper-parked-decision-superseded", "probe:paper-parked-operator-pause", "probe:paper-producer-functional",
                      "probe:paper-risk-journey", "probe:paper-risk-policy-binding",
                      "probe:persona-member-book-official-open",

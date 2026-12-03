@@ -1904,6 +1904,11 @@ def _pulse_operator_scope(store: Any, bindings: List[Dict[str, Any]], directory:
             directory = shared_persona_directory_list(store, lambda: store.list_personas())
         if not isinstance(directory, list):
             raise ValueError("invalid persona directory")
+        # Narrow persona ports can return [] after an owner failure. Bindings
+        # that still reference personas make that empty directory unverifiable,
+        # rather than evidence of an empty trading roster.
+        if not directory and any(isinstance(b, dict) and b.get("persona_id") for b in bindings):
+            raise ValueError("persona directory missing for runtime bindings")
     except Exception:
         return [], {}, {"status": "unavailable", "persona_count": None, "runtime_count": None,
                         "by_stage": {}, "reason": "persona_directory_unavailable", "tenant_id": tenant}
@@ -4137,6 +4142,7 @@ class ManagementService:
             )
             admitted_health_bindings: List[Dict[str, Any]] = []
             health_personas_by_id: Dict[str, Dict[str, Any]] = {}
+            persona_directory_unavailable = False
             if has_persona_runtime_scope:
                 try:
                     fetched = shared_persona_directory_list(store, lambda: store.list_personas())
@@ -4173,9 +4179,15 @@ class ManagementService:
                     admitted_health_bindings = scope_res["admitted_bindings"]
                     health_personas_by_id = scope_res["personas_by_id"]
                 else:
-                    has_persona_runtime_scope = False
+                    # Do not substitute all-population bindings for an unknown
+                    # trading roster when the directory timed out or failed.
+                    persona_directory_unavailable = True
+                    group_surfaces["runtime"] = {
+                        "status": "degraded", "source": "persona_directory",
+                        "reason": "persona_directory_unavailable",
+                    }
 
-            if runtime_failed:
+            if runtime_failed or persona_directory_unavailable:
                 runtime_group = {
                     "group_id": "runtime",
                     "label": _HEALTH_GROUP_LABELS["runtime"],
@@ -6120,6 +6132,10 @@ class ManagementService:
                 },
                 "latest_decision": latest_decision,
             })
+
+        if operator_scope.get("status") in {"unavailable", "partial"}:
+            cycle_surface_status = "unavailable" if operator_scope["status"] == "unavailable" else "degraded"
+            cycle_surface_reason = operator_scope.get("reason") or "operator_scope_unverified"
 
         surface: Dict[str, Any] = {
             "status": cycle_surface_status,
