@@ -1,0 +1,103 @@
+{
+  "task_id": "RESEARCH-CANCELED-SEARCH-TYPED-REASON-20261203",
+  "owner": "Antigravity",
+  "reviewer": "Codex2",
+  "source_base": "abff386b6b8631c4731c6543380902ffb020c990",
+  "delivery": {
+    "state": "source_ready_for_review",
+    "review": "pending independent Codex2 review",
+    "merge": "pending",
+    "hosted": "pending deployment and coordinator read-only verification on rrun-20261203-051; no hosted write performed"
+  },
+  "changed_fields": {
+    "research_run_record": {
+      "store_file": "research_runs.json (existing record; no new writer)",
+      "field": "cancellation",
+      "shape": {
+        "code": "run_canceled",
+        "reason": "<trimmed caller reason or startup recovery reason; fallback 'Run canceled'>",
+        "actor": "<trimmed caller actor_id or 'startup_recovery'; fallback 'operator'>",
+        "canceled_at": "<ISO-8601 UTC timestamp>"
+      },
+      "unchanged_fields": [
+        "status ('canceled')",
+        "cancellation_fence",
+        "completed_at"
+      ],
+      "write_paths": [
+        "POST /api/research-orchestrator/runs/{run_id}/cancel writes cancellation dict in addition to existing run_canceled event and exposes cancellation on GET /runs/{run_id}/status",
+        "POST /api/research-orchestrator/tasks/{task_id}/cancel writes the same cancellation dict and appends a run_canceled event on every active run it cancels",
+        "resume_queued_plan_stages startup recovery writes the same cancellation dict (actor='startup_recovery', reason naming 'startup recovery') and run_canceled event when turning a fenced queued or running run into canceled while preserving an existing cancellation_fence"
+      ]
+    },
+    "alpha_factory_board_projection": {
+      "file": "services/control-plane/bff/console_gap/alpha_factory.py",
+      "changes": [
+        "reason_code(raw) returns 'run_canceled' whenever raw is 'run_canceled' or starts with 'run_canceled:' before matching other known reason substrings",
+        "_run_reason(run) falls back to run['cancellation'] after rejection.detail and template_search.reason, formatting as 'run_canceled: <reason>' (or 'run_canceled' when detail is blank)",
+        "_run_reason(run) falls back to the latest 'run_canceled' event summary when cancellation is absent, allowing legacy hosted event-only runs such as rrun-20261203-051 to project reason_code='run_canceled' and reason carrying the event summary without a data migration",
+        "Runs with no rejection.detail, template_search.reason, cancellation dict, or run_canceled event still return None so unrecorded reasons stay unrecorded"
+      ]
+    },
+    "discovery_probe": {
+      "file": "acceptance/discovery_pipeline_day.py",
+      "changes": [
+        "stage_template_search trims whitespace-only reason_code before falling back to reason or 'reason_not_recorded', reporting 'last_search_attempted_nothing:run_canceled' for canceled zero-attempt template searches and retaining 'last_search_attempted_nothing:reason_not_recorded' when no reason is recorded"
+      ]
+    }
+  },
+  "runtime_budget": {
+    "new_writers_or_jobs": false,
+    "hosted_writes": false,
+    "cadence": "Only on explicit run/task cancel or startup recovery of a fenced queued/running run; no recurring schedule or emitter",
+    "size_and_growth": "One small JSON dict (~150-300 bytes) per canceled run inside the existing research_runs.json record plus the existing run_canceled event",
+    "cap_and_cleanup": "Bounded by existing research_runs.json lifecycle; storage manifest check passed with 389 unchanged entries"
+  },
+  "validation": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_research_orchestrator_http_service.py",
+      "exit_code": 0,
+      "result": "37 passed in 22.70s (covers run cancel, task cancel, startup recovery for queued and running fenced/parent-canceled runs, and existing HTTP service contracts)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_alpha_factory_contract.py",
+      "exit_code": 0,
+      "result": "40 passed in 6.70s (covers _run_reason precedence, reason_code normalization, typed cancel board projection, legacy rrun-20261203-051 event-only projection, unrecorded reason, and end-to-end cancel_task -> board -> probe)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_discovery_pipeline_day.py",
+      "exit_code": 0,
+      "result": "83 passed in 25.13s (covers last_search_attempted_nothing:run_canceled for typed and legacy event-only runs, plus last_search_attempted_nothing:reason_not_recorded for unrecorded/blank reasons)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_research_single_owner_routes.py -k 'cancel or resume'",
+      "exit_code": 0,
+      "result": "8 passed, 50 deselected in 3.65s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_retrain_executor_real_auth.py -k 'cancel or repair'",
+      "exit_code": 0,
+      "result": "2 passed, 20 deselected in 10.16s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_template_demand_search.py -k 'cancel'",
+      "exit_code": 0,
+      "result": "3 passed, 79 deselected in 2.96s"
+    },
+    {
+      "command": "python3 scripts/check_storage_manifest.py && git diff --check",
+      "exit_code": 0,
+      "result": "passed=true, failures=[], 389 entries; no whitespace errors"
+    }
+  ],
+  "residual_findings": [
+    {
+      "location": "services/control-plane/bff/research/routes/tasks.py:_run_reason_code",
+      "finding": "The Research tasks demand-join helper only reads rejection.detail and template_search.reason, so GET /bff/research/tasks last_reason_code does not yet fall back to run.cancellation or legacy run_canceled events (outside this task's scoped artifacts)."
+    },
+    {
+      "location": "services/research/store.py:ResearchOrchestratorStore.put_run",
+      "finding": "When fencing a stale non-canceled put_run over an already-canceled run, the merge block preserves status, cancellation_fence, and completed_at from existing, but does not copy existing['cancellation'] into the merged dict (outside this task's scoped artifacts)."
+    }
+  ]
+}

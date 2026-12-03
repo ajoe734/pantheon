@@ -298,6 +298,58 @@ def _event(timestamp: str, event_type: str, summary: str, actor: str, run_id: st
     }
 
 
+def _cancellation_record(
+    reason: Optional[str],
+    actor_id: Optional[str],
+    timestamp: str,
+    *,
+    default_reason: str = "Run canceled",
+) -> Dict[str, str]:
+    clean_reason = str(reason or "").strip() or default_reason
+    clean_actor = str(actor_id or "").strip() or "operator"
+    return {
+        "code": "run_canceled",
+        "reason": clean_reason,
+        "actor": clean_actor,
+        "canceled_at": timestamp,
+    }
+
+
+def _apply_run_cancellation(
+    run: Dict[str, Any],
+    *,
+    reason: Optional[str],
+    actor_id: Optional[str],
+    timestamp: str,
+    preserve_fence: bool = False,
+) -> Dict[str, Any]:
+    cancellation = _cancellation_record(reason, actor_id, timestamp)
+    events = list(run.get("events") or [])
+    run_id = str(run.get("run_id") or run.get("id") or "") or None
+    event = _event(
+        timestamp,
+        "run_canceled",
+        cancellation["reason"],
+        cancellation["actor"],
+        run_id,
+        events,
+    )
+    events.append(event)
+    fence = (run.get("cancellation_fence") or timestamp) if preserve_fence else timestamp
+    completed_at = (run.get("completed_at") or timestamp) if preserve_fence else timestamp
+    run.update(
+        {
+            "status": "canceled",
+            "completed_at": completed_at,
+            "cancellation_fence": fence,
+            "updated_at": timestamp,
+            "cancellation": cancellation,
+            "events": events,
+        }
+    )
+    return event
+
+
 def _idempotent_match(records: List[Dict[str, Any]], key: str | None) -> Optional[Dict[str, Any]]:
     if not key:
         return None
@@ -588,14 +640,30 @@ def resume_queued_plan_stages() -> None:
         if status not in {"queued", "running", "completed", "succeeded"} or not isinstance(plan, dict) or not isinstance(stage, dict):
             continue
         if status in {"queued", "running"} and record.get("cancellation_fence"):
-            record["status"] = "canceled"
+            now = utc_now()
+            event = _apply_run_cancellation(
+                record,
+                reason="Run canceled during startup recovery after cancellation fence was set.",
+                actor_id="startup_recovery",
+                timestamp=now,
+                preserve_fence=True,
+            )
             store.put_run(record)
+            store.append_event(event)
             continue
         task = store.get_task(str(record.get("task_id") or "")) if record.get("task_id") else None
         if (task and (str(task.get("status") or "").lower() in {"canceled", "cancelled"} or task.get("cancellation_fence"))) or str(plan.get("status") or "").lower() in {"canceled", "cancelled"}:
             if status in {"queued", "running"}:
-                record.update({"status": "canceled", "cancellation_fence": record.get("cancellation_fence") or utc_now()})
+                now = utc_now()
+                event = _apply_run_cancellation(
+                    record,
+                    reason="Run canceled during startup recovery because parent task or plan was canceled.",
+                    actor_id="startup_recovery",
+                    timestamp=now,
+                    preserve_fence=True,
+                )
                 store.put_run(record)
+                store.append_event(event)
             continue
         if status == "running":
             record.update({"status": "queued", "updated_at": utc_now()})
@@ -1265,8 +1333,14 @@ def cancel_task(task_id: str, body: Optional[CancelRunBody] = None) -> Dict[str,
         canceled_run_ids = set()
         for r in store.list_runs():
             if str(r.get("task_id")) == task_id and str(r.get("status") or "").lower() in ACTIVE_STATUSES:
-                r.update({"status": "canceled", "cancellation_fence": timestamp, "completed_at": timestamp, "updated_at": timestamp})
+                event = _apply_run_cancellation(
+                    r,
+                    reason=b.reason,
+                    actor_id=b.actor_id,
+                    timestamp=timestamp,
+                )
                 store.put_run(r)
+                store.append_event(event)
                 canceled_run_ids.add(str(r.get("run_id") or ""))
         _cancel_stage_claims(canceled_run_ids, timestamp)
     return task
@@ -3901,6 +3975,7 @@ def get_run_status(run_id: str) -> Dict[str, Any]:
         "parent_run_id": run.get("parent_run_id"),
         "root_run_id": run.get("root_run_id"),
         "cancellation_fence": run.get("cancellation_fence"),
+        "cancellation": run.get("cancellation"),
         "adapter": run["adapter"],
         "requested_mode": run["requested_mode"],
         "dispatch_mode": run["dispatch_mode"],
@@ -4078,19 +4153,13 @@ def cancel_run(run_id: str, body: Optional[CancelRunBody] = None) -> Dict[str, A
         )
     b = body or CancelRunBody()
     timestamp = b.canceled_at or utc_now()
-    events = list(run.get("events") or [])
-    events.append(
-        _event(
-            timestamp,
-            "run_canceled",
-            b.reason or "Run canceled",
-            b.actor_id,
-            run_id,
-            events,
-        )
-    )
     with _plan_progress_lock:
-        run.update({"status": "canceled", "completed_at": timestamp, "cancellation_fence": timestamp, "updated_at": timestamp, "events": events})
+        event = _apply_run_cancellation(
+            run,
+            reason=b.reason,
+            actor_id=b.actor_id,
+            timestamp=timestamp,
+        )
         task = store.get_task(run["task_id"])
         if task:
             sibling_runs = [r for r in store.list_runs() if r.get("task_id") == run["task_id"] and r.get("run_id") != run_id]
@@ -4099,7 +4168,7 @@ def cancel_run(run_id: str, body: Optional[CancelRunBody] = None) -> Dict[str, A
                 store.put_task(task)
 
         store.put_run(run)
-        store.append_event(events[-1])
+        store.append_event(event)
         _cancel_stage_claims({run_id}, timestamp)
     return run
 
