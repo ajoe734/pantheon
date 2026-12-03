@@ -1070,9 +1070,9 @@ class MeetingTriggers:
             str | None,
             Any,
             str | None,
-            tuple[str, str | None, str] | None,
+            _ConsultRequestDedupeSig | None,
         ]] = []
-        sig_counts: dict[tuple[str, str | None, str], int] = {}
+        sig_counts: dict[_ConsultRequestDedupeSig, int] = {}
         for index, proposal in enumerate(proposals):
             if proposal.get("kind") != "consult_request":
                 continue
@@ -1089,27 +1089,36 @@ class MeetingTriggers:
                 topic = (" ".join(question.split()) or str(params.get("topic") or proposal.get("reason") or ""))[:500] \
                     or f"{mtype} requested by {pid}"
                 norm_subject = subject_ref.strip() if isinstance(subject_ref, str) and subject_ref.strip() else None
-                dedupe_sig: tuple[str, str | None, str] | None = (mtype, norm_subject, topic)
+                dedupe_sig: _ConsultRequestDedupeSig | None = _consult_request_dedupe_sig(
+                    mtype, norm_subject, topic, detail, refs
+                )
                 sig_counts[dedupe_sig] = sig_counts.get(dedupe_sig, 0) + 1
             else:
                 topic = None
                 dedupe_sig = None
             resolved_items.append((index, proposal, params, key, refs, action, mtype, subject_ref, detail, topic, dedupe_sig))
 
-        # When identical proposals appear more than once in the same packet, check whether any
-        # duplicate index is already held (in-memory or in retained snapshots) so replaying the
-        # packet never opens a second meeting under a different proposal-index idempotency key.
-        held_sig_index: dict[tuple[str, str | None, str], int] = {}
+        # When truly identical proposals (same meeting_type, subject_ref, question/topic, target
+        # ticket identity, and permitted evidence refs) appear more than once in the same packet,
+        # pin any already-held, replacement-exhausted, or existing redrive lineage index so
+        # replaying the packet never opens a second meeting or bypasses replacement caps under a
+        # different proposal-index idempotency key.
+        held_sig_index: dict[_ConsultRequestDedupeSig, int] = {}
+        redrive_sig_index: dict[_ConsultRequestDedupeSig, int] = {}
         for index, _, _, key, _, action, _, _, _, _, dedupe_sig in resolved_items:
             if action != "open" or dedupe_sig is None or sig_counts.get(dedupe_sig, 0) < 2:
                 continue
             if dedupe_sig in held_sig_index:
                 continue
-            resolved_key, _, already_held = self._resolve_key(ctx, key)
-            if resolved_key is None and already_held:
+            resolved_key, not_held, _ = self._resolve_key(ctx, key)
+            if resolved_key is None:
                 held_sig_index[dedupe_sig] = index
+            elif not_held and dedupe_sig not in redrive_sig_index:
+                redrive_sig_index[dedupe_sig] = index
+        for dedupe_sig, index in redrive_sig_index.items():
+            held_sig_index.setdefault(dedupe_sig, index)
 
-        seen_in_cycle: set[tuple[str, str | None, str]] = set()
+        seen_in_cycle: set[_ConsultRequestDedupeSig] = set()
         for index, proposal, params, key, refs, action, mtype, subject_ref, detail, topic, dedupe_sig in resolved_items:
             if action == "refuse":
                 reason = str(detail)
@@ -1190,6 +1199,32 @@ class MeetingTriggers:
 
 MAX_REQUEST_EVIDENCE_REFS = 8
 _ISO_WEEK_RE = re.compile(r"\d{4}-W\d{2}")
+_ConsultRequestDedupeSig = tuple[str, str | None, str, tuple[str, ...], tuple[str, ...]]
+
+
+def _consult_request_dedupe_sig(
+    mtype: str,
+    norm_subject: str | None,
+    topic: str,
+    detail: Any,
+    refs: Sequence[str],
+) -> _ConsultRequestDedupeSig:
+    """Canonical identity of a consult_request for intra-packet dedupe and replay suppression.
+
+    Preserves resolved continuation target tickets and canonical permitted evidence refs so
+    distinct Research tickets or evidence targets in the same series with an identical question
+    are never dropped, while truly identical duplicate proposals collapse to one meeting.
+    """
+    target_tickets: tuple[str, ...] = ()
+    if isinstance(detail, Mapping):
+        tid = detail.get("ticket_id")
+        tids = detail.get("ticket_ids")
+        if isinstance(tid, str) and tid:
+            target_tickets = (tid,)
+        elif isinstance(tids, Sequence) and not isinstance(tids, (str, bytes)):
+            target_tickets = tuple(sorted({t for t in tids if isinstance(t, str) and t}))
+    norm_refs = tuple(sorted(dict.fromkeys(r for r in refs if isinstance(r, str) and r)))
+    return (mtype, norm_subject, topic, target_tickets, norm_refs)
 
 
 def _is_stable_subject_ref(value: Any) -> bool:
