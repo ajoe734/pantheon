@@ -1,4 +1,4 @@
-FFFFFF.......F..........F.                                               [100%]
+FFFFFF.......F........FF..........F.                                     [100%]
 =================================== FAILURES ===================================
 _ test_current_session_then_backfill_keeps_current_data_and_latest_run[False] __
 
@@ -130,6 +130,50 @@ E         - missing
 E         + valid
 
 services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py:119: AssertionError
+____ test_absent_timestamp_preserves_failure_diagnostic[valid-missing-None] ____
+
+timestamp = None, receipt_status = 'valid', expected_status = 'missing'
+
+    @pytest.mark.parametrize("timestamp", [None, ""])
+    @pytest.mark.parametrize("receipt_status,expected_status", [
+        ("invalid", "invalid"), ("future", "future"), ("unknown", "unknown"),
+        ("missing", "missing"), ("valid", "missing"),
+    ])
+    def test_absent_timestamp_preserves_failure_diagnostic(timestamp, receipt_status, expected_status):
+        # The ingestion pipeline clears an unparseable timestamp but keeps its
+        # invalid diagnostic. Readback must not relabel that failure as missing.
+        item = replace(receipt("invalid", timestamp, "2026-12-02T16:05:00Z"),
+                       source_timestamp_status=receipt_status)
+        result = summary([item])
+>       assert result["source_timestamp_status"] == expected_status
+E       AssertionError: assert 'valid' == 'missing'
+E
+E         - missing
+E         + valid
+
+services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py:134: AssertionError
+______ test_absent_timestamp_preserves_failure_diagnostic[valid-missing-] ______
+
+timestamp = '', receipt_status = 'valid', expected_status = 'missing'
+
+    @pytest.mark.parametrize("timestamp", [None, ""])
+    @pytest.mark.parametrize("receipt_status,expected_status", [
+        ("invalid", "invalid"), ("future", "future"), ("unknown", "unknown"),
+        ("missing", "missing"), ("valid", "missing"),
+    ])
+    def test_absent_timestamp_preserves_failure_diagnostic(timestamp, receipt_status, expected_status):
+        # The ingestion pipeline clears an unparseable timestamp but keeps its
+        # invalid diagnostic. Readback must not relabel that failure as missing.
+        item = replace(receipt("invalid", timestamp, "2026-12-02T16:05:00Z"),
+                       source_timestamp_status=receipt_status)
+        result = summary([item])
+>       assert result["source_timestamp_status"] == expected_status
+E       AssertionError: assert 'valid' == 'missing'
+E
+E         - missing
+E         + valid
+
+services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py:134: AssertionError
 ________ test_uses_parsed_time_not_lexical_order_and_revalidates_status ________
 
     def test_uses_parsed_time_not_lexical_order_and_revalidates_status():
@@ -143,7 +187,7 @@ E
 E         - 2026-12-02T14:00:00+08:00
 E         + 2026-12-02T05:59:59Z
 
-services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py:154: AssertionError
+services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py:170: AssertionError
 =============================== warnings summary ===============================
 ../../../../home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/_pytest/config/__init__.py:1507
   /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/e470f33558462c32/lib/python3.12/site-packages/_pytest/config/__init__.py:1507: PytestAssertRewriteWarning: Module already imported so cannot be rewritten; anyio
@@ -158,5 +202,7 @@ FAILED services/source_ingestion/tests/test_source_freshness_newest_valid_receip
 FAILED services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py::test_invalid_or_future_completed_timestamp_cannot_hide_valid_history[None]
 FAILED services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py::test_chooses_maximum_timestamp_across_all_successes_not_first_valid
 FAILED services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py::test_no_valid_receipt_keeps_diagnostic_and_does_not_claim_fresh[None-missing]
+FAILED services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py::test_absent_timestamp_preserves_failure_diagnostic[valid-missing-None]
+FAILED services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py::test_absent_timestamp_preserves_failure_diagnostic[valid-missing-]
 FAILED services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py::test_uses_parsed_time_not_lexical_order_and_revalidates_status
-8 failed, 18 passed, 1 warning in 1.96s
+10 failed, 26 passed, 1 warning in 1.91s

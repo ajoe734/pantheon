@@ -4,7 +4,7 @@
   "reviewer": "Claude",
   "problem_class": "RC2: health that lies / source freshness; market-data owner cb4f6795",
   "root_cause": "Freshness conflated completion order with source-data recency, so a later backfill hid current-session completed receipts.",
-  "change": "Select the maximum parsed, future-tolerance-valid source timestamp across completed receipts in one reverse pass. Keep latest-success, latest-run, receipt, failure, watermark and scheduling semantics. No valid timestamp remains stale, including a missing timestamp incorrectly labelled valid. Publication-based chip and FinMind paths retain their latest-completed-receipt contract.",
+  "change": "Select the maximum parsed, future-tolerance-valid source timestamp across completed receipts in one reverse pass. Keep latest-success, latest-run, receipt, failure, watermark and scheduling semantics. No valid timestamp remains stale, including a missing timestamp incorrectly labelled valid. Preserve upstream invalid/future/unknown diagnostics when the provider timestamp has been normalized to None or empty. Publication-based chip and FinMind paths retain their latest-completed-receipt contract.",
   "scope": {
     "shared_callers": 4,
     "extra_store_reads": 0,
@@ -18,7 +18,7 @@
       "runtime_sha256": "0229e1bbe6b5454e0421cc4d0987623cab37480c438be1a5fdcfc246b72e81f3",
       "method": "Load the SHA-pinned original method via replay_hosted.baseline_method, replace only SourceIngestionRuntime._connector_freshness_summary_from_snapshot in the isolated pytest process, and run the new regression file.",
       "command": ".venv-pantheon/bin/python3 -c 'import runpy,sys; from pathlib import Path; import pytest; from services.source_ingestion.runtime import SourceIngestionRuntime; probe=runpy.run_path(\"docs/deployment/evidence/SOURCE-FRESHNESS-NEWEST-VALID-RECEIPT-20261202/replay_hosted.py\"); SourceIngestionRuntime._connector_freshness_summary_from_snapshot=probe[\"baseline_method\"](Path(\"/tmp/source-freshness-baseline-runtime.py\")); sys.exit(pytest.main([\"-q\",\"services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py\"]))'",
-      "result": "8 failed, 18 passed (expected regression failures)",
+      "result": "10 failed, 26 passed (expected regression failures against the complete current regression file)",
       "exit_code": 1,
       "output": "baseline-regression.log (terminal text with trailing whitespace removed)"
     },
@@ -33,6 +33,26 @@
       "result": "Passed actual executable exits 0/1/77, historical cutoff, unchanged snapshot bytes; audit hook rejects file writes and network sockets. Synthetic local inputs only.",
       "exit_code": 0,
       "output": "synthetic-replay.log"
+    },
+    "ci_return_repair": {
+      "failed_head": "8835cb99bbf26ff4d7b6361702fcafb00fb9ec4c",
+      "ci_run": "https://github.com/ajoe734/pantheon/actions/runs/46996433168",
+      "failure": "Smoke acceptance: test_unknown_or_future_source_time_is_never_reported_fresh[conn-source-time-invalid-metadata2-invalid] expected invalid, got missing. Ingestion clears the unparseable provider timestamp but retains its invalid diagnostic; readback must preserve that diagnostic.",
+      "repair": "Only relabel an absent timestamp as missing when its receipt incorrectly claims valid. Ten regression cases cover None/empty values with all receipt statuses; all remain stale and keep age_seconds null.",
+      "regression_before": {
+        "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py -k absent_timestamp",
+        "result": "6 failed, 4 passed, 26 deselected against pre-repair runtime",
+        "exit_code": 1,
+        "output": "diagnostic-regression-before.log"
+      },
+      "focused_after": {
+        "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py services/source_ingestion/tests/test_finmind_fundamentals_freshness.py services/source_ingestion/tests/test_chip_readback_published_session_freshness.py services/source_ingestion/tests/test_receipt_tie_order.py services/source_ingestion/tests/test_registry_receipt_summary.py services/source_ingestion/tests/test_scheduled_connector.py::test_unknown_or_future_source_time_is_never_reported_fresh",
+        "result": "107 passed, 1 existing Starlette deprecation warning",
+        "exit_code": 0,
+        "output": "diagnostic-focused-after.log"
+      },
+      "composed_dev_commit": "1f099df3c34cea08be785ba9b0d860f6798730ba",
+      "review": "Prior review is invalidated. A new exact-head handoff to assigned reviewer Claude is required."
     },
     "diff_check": {"command": "git diff --check origin/dev...HEAD", "exit_code": 0}
   },
