@@ -850,6 +850,8 @@ def run_controller_tick(
             )
             # catch_up admits every selected source before processing jobs.
             # On exceptions, pending fingerprints remain unconfirmed for retry.
+            # Discovery cursors/dirty ids are independent: a canceled source
+            # page can still admit its completed pages in this successful tick.
             config.source_admission_cache.confirm_admitted()
             # Lease-expired dead letters (e.g. an OOM burst) are redriven only
             # after this process completed normal work, bounded per tick/job.
