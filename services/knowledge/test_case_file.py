@@ -932,3 +932,76 @@ class CaseFileQueryAttributionTests(unittest.TestCase):
         self.assertEqual(cf.source_event_ref("  rd-abc  "), "rd-abc")
         self.assertEqual(cf.source_event_ref("x" * 256), "x" * 256)
         self.assertIsNone(cf.source_event_ref("x" * 257))
+
+
+class CaseFileSearchSourceTypesTests(unittest.TestCase):
+    """KNOWLEDGE-CASE-FILE-SEARCH-SOURCE-TYPES-20261203: composer requests only valid narrative SourceTypes."""
+
+    def _captured_search_body(self, sub=None, caller=OP):
+        bodies = []
+        base = fake()
+
+        def call(endpoint, path, **kw):
+            if path == "/api/search/v2/query":
+                bodies.append(kw.get("body"))
+            return base(endpoint, path, **kw)
+
+        from datetime import datetime, timezone
+        fixed = lambda: datetime(2026, 12, 3, tzinfo=timezone.utc)
+        with mock.patch.object(cf, "http_json", call):
+            out = cf.compose_case_file(sub or subject(), caller, OWNERS, now=fixed)
+        self.assertEqual(len(bodies), 1)
+        return bodies[0], out
+
+    def test_every_composer_source_type_is_a_valid_search_source_type(self):
+        from services.source_ingestion.connectors.base import SourceType
+
+        body, _ = self._captured_search_body()
+        sent = body["source_types"]
+        valid = {st.value for st in SourceType}
+        self.assertTrue(sent)
+        self.assertEqual(len(sent), len(set(sent)), f"duplicate source_types: {sent}")
+        invalid = set(sent) - valid
+        self.assertEqual(
+            invalid,
+            set(),
+            f"case_file composer sent source_types unknown to Search SourceType: {sorted(invalid)}",
+        )
+
+    def test_composer_requests_exact_narrative_evidence_source_types(self):
+        body, out = self._captured_search_body()
+        sent = body["source_types"]
+        expected = {"news", "social", "paper", "filing", "macro", "internal_note"}
+        self.assertEqual(len(sent), len(set(sent)))
+        self.assertEqual(set(sent), expected)
+        for removed in ("research_finding", "source_document"):
+            self.assertNotIn(removed, sent)
+        for owner_fact_type in ("market", "telemetry", "alpha_db", "repo"):
+            self.assertNotIn(owner_fact_type, sent)
+        # Other evidence request fields and questionless digest remain unchanged.
+        self.assertEqual(body["query"], cf.lesson_query(subject())[0])
+        self.assertEqual(body["top_k"], cf.Budgets().max_items_per_group)
+        self.assertIs(body["require_citations"], True)
+        self.assertEqual(body["caller_decision_type"], subject().decision_type)
+        self.assertIsNone(body["source_event_id"])
+        self.assertNotIn("search_query", out["groups"]["evidence"])
+        self.assertEqual(
+            out["digest"],
+            "3077faeb867f242f9fcadd907091fbd7d9e9cc6b794c39c412dc2ae15c5e98f4",
+        )
+
+    def test_case_file_production_module_does_not_import_source_ingestion(self):
+        import ast
+
+        tree = ast.parse(Path(cf.__file__).read_text(encoding="utf-8"))
+        ingestion_imports = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if "source_ingestion" in alias.name:
+                        ingestion_imports.append(alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if "source_ingestion" in mod or any("source_ingestion" in a.name for a in node.names):
+                    ingestion_imports.append(mod or ",".join(a.name for a in node.names))
+        self.assertEqual(ingestion_imports, [])
