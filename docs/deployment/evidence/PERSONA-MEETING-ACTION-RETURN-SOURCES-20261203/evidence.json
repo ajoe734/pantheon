@@ -64,6 +64,12 @@
       "command": "timeout 40s env PYTHONPATH=\"$PWD\" \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest services/consultation/tests/test_persona_meeting_action_loop.py -q --tb=short -k ticket_failure",
       "exit_status": 0,
       "result": "1 passed, 4.05 seconds; two notes retain content and explicit source failure after exactly one failed detail read."
+    },
+    {
+      "batch": "final-independent-reader-scope",
+      "command": "timeout 60s env RESEARCH_MEETING_TEST_DSN=<disposable-local-postgres> PYTHONPATH=\"$PWD\" \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest services/consultation/tests/test_persona_meeting_action_loop.py -q --tb=short -k \"reviewer_snapshot or ticket_failure or consumer_resolves\"",
+      "exit_status": 0,
+      "result": "14 passed, 8.56 seconds; final code checks detail owner and series against the original list receipt, caches rejected details once, preserves note content and explicit unavailable source status."
     }
   ],
   "superseded_validation_attempts": [

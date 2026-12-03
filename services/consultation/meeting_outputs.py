@@ -1585,7 +1585,10 @@ def read_meeting_actions(meeting: Mapping[str, Any], *, transport: HttpTransport
                         try:
                             source_tickets[tid] = _ticket_receipt(_action_request(
                                 "GET", "/api/research/tickets/" + urllib.parse.quote(tid, safe=""),
-                                tenant, transport=transport), tenant, ticket_id=tid)
+                                tenant, transport=transport), tenant, ticket_id=tid,
+                                origin={**series, "meeting_id": item["meeting_id"]})
+                            if source_tickets[tid].get("owner") != item.get("owner"):
+                                raise MeetingOutputRoutingError("evidence_owner_mismatch", status_code=502)
                         except Exception as exc:
                             source_tickets[tid] = exc
                     if isinstance(source_tickets[tid], Exception):
