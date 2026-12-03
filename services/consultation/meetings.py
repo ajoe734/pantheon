@@ -1261,6 +1261,7 @@ def compose_meeting_case_file(
         caller,
         eff_owners,
         budgets=eff_budgets,
+        record_search_request=True,
     )
 
     for grp in (shared_case.get("groups") or {}).values():

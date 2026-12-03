@@ -326,7 +326,7 @@ class _Group:
     def missing(self, owner: str, reason: str) -> None:
         self.unavailable.append({"owner": owner, "reason": reason})
 
-    def render(self, budgets: Budgets) -> dict:
+    def render(self, budgets: Budgets, with_search: bool = False) -> dict:
         items = self.items[: budgets.max_items_per_group]
         truncated = self.truncated or len(self.items) > len(items)
         if self.unavailable and not items:
@@ -339,7 +339,7 @@ class _Group:
                "unavailable": list(self.unavailable)}
         if status == "unavailable":
             out["reason"] = "; ".join(f"{u['owner']}:{u['reason']}" for u in self.unavailable)
-        if self.search:
+        if with_search and self.search:
             out.update(self.search)
         return out
 
@@ -1020,15 +1020,19 @@ def _digest(body: dict) -> str:
 
 def compose_case_file(subject: Subject, caller: Caller, owners: Owners, *,
                       budgets: Budgets = Budgets(),
-                      now: Optional[Callable[[], datetime]] = None) -> dict:
-    """Compose a schema-valid case file; raises CaseFileError when the subject is unusable."""
+                      now: Optional[Callable[[], datetime]] = None,
+                      record_search_request: bool = False) -> dict:
+    """Compose a schema-valid case file; raises CaseFileError when the subject is unusable.
+
+    ``record_search_request`` (meeting composer only) adds the bounded Search request actually sent to the
+    evidence group even when it returned nothing; the default output stays exactly schema-conformant."""
     _validate(subject, caller)
     groups = {n: _Group(n) for n in GROUPS}
     subject = _facts(subject, owners, budgets, groups["facts"]) or subject
     _history(subject, caller, owners, budgets, groups["similar_history"])
     _lessons(subject, caller, owners, budgets, groups["lessons"])
     _evidence(subject, caller, owners, budgets, groups["evidence"])
-    rendered = {n: g.render(budgets) for n, g in groups.items()}
+    rendered = {n: g.render(budgets, record_search_request) for n, g in groups.items()}
     # total character budget: trim tail items from the largest group until it fits
     def size() -> int:
         return sum(_item_char_size(i) for g in rendered.values() for i in g["items"])

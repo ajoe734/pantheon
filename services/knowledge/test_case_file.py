@@ -891,14 +891,18 @@ class CaseFileQueryAttributionTests(unittest.TestCase):
                 return base(endpoint, path, **kw)
 
             with mock.patch.object(cf, "http_json", call):
-                out = cf.compose_case_file(replace(subject(), question="Why did exits lag in March?"), OP, OWNERS)
+                out = cf.compose_case_file(replace(subject(), question="Why did exits lag in March?"), OP, OWNERS,
+                                           record_search_request=True)
             group = out["groups"]["evidence"]
             self.assertEqual(group["status"], mode)
             self.assertEqual(group["search_query"], sent[0]["query"])
             self.assertEqual(group["search_request_id"], sent[0]["request_id"])
             self.assertNotEqual(group["search_query"], out["lesson_query"]["query"])  # not the Memory lesson query
             self.assertFalse(group["items"])  # no fabricated hit
-            jsonschema.validate(out, schema)
+            with mock.patch.object(cf, "http_json", call):
+                default = cf.compose_case_file(replace(subject(), question="Why did exits lag in March?"), OP, OWNERS)
+            self.assertNotIn("search_query", default["groups"]["evidence"])
+            jsonschema.validate(default, schema)  # the schema-conformant default is unchanged
             with mock.patch.object(cf, "http_json", call):
                 plain = cf.compose_case_file(subject(), OP, OWNERS)
             self.assertNotIn("search_query", plain["groups"]["evidence"])
