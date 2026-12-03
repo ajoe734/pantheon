@@ -22,9 +22,20 @@ from services.source_ingestion.scheduler import IngestReceipt, SourceWatermark
 
 CONNECTOR = "collector-tw-twse-price-history"
 INCIDENT_RUN = "ingest-3ec22b9a1f2f"
+INCIDENT_RUN_LABEL = "status-recollect-2025-12-02"
 BASELINE_COMMIT = "61046bd01bead95fa84aff1bfc37f2f676f61e84"
 BASELINE_SHA256 = "0229e1bbe6b5454e0421cc4d0987623cab37480c438be1a5fdcfc246b72e81f3"
 METHOD = "_connector_freshness_summary_from_snapshot"
+
+
+def _watermark_run_label(watermark):
+    """Return the collector bundle run label after the final '#', or None if absent."""
+    if not isinstance(watermark, str):
+        return None
+    _, sep, label = watermark.rpartition("#")
+    if not sep:
+        return None
+    return label
 
 
 def read_snapshot(root, now):
@@ -100,7 +111,7 @@ def main():
     inputs, hashes = read_snapshot(args.snapshot_dir, now)
     incident = next((r for r in inputs["receipts"] if r.ingest_run_id == INCIDENT_RUN), None)
     if (incident is None or incident.status != "completed"
-            or incident.watermark != "status-recollect-2025-12-02"
+            or _watermark_run_label(incident.watermark) != INCIDENT_RUN_LABEL
             or inputs["connector_metadata"] is None or inputs["schedule"] is None):
         print(json.dumps({"verdict": "unavailable", "exit_code": 77, "snapshot_sha256": hashes,
                           "reason": "Retained snapshot lacks incident receipt/config/schedule; use the incident snapshot, do not trigger a backfill."}))
