@@ -23,7 +23,6 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from harness import OFFICIAL_NON_TRADED_SYMBOLS, dataset_and_market, export_sha256  # noqa: E402
-
 from services.registry.alpha_template import (  # noqa: E402
     build_alpha_template_registry_payload,
     load_library_templates,
@@ -40,6 +39,10 @@ PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
 MIB = 1024 * 1024
 
 
+def _mib(value: int | None) -> float | None:
+    return round(value / MIB, 2) if value is not None else None
+
+
 def rss_bytes() -> int:
     return int(Path("/proc/self/statm").read_text(encoding="utf-8").split()[1]) * PAGE_SIZE
 
@@ -49,11 +52,11 @@ def proc_status_bytes() -> dict[str, int | None]:
     out: dict[str, int | None] = {k: None for k in wanted}
     try:
         for line in Path("/proc/self/status").read_text(encoding="utf-8").splitlines():
-            for key in wanted:
-                if line.startswith(f"{key}:"):
-                    parts = line.split()
-                    if len(parts) >= 2:
-                        out[key] = int(parts[1]) * 1024
+            key = line.split(":", 1)[0]
+            if key in out:
+                parts = line.split()
+                if len(parts) >= 2:
+                    out[key] = int(parts[1]) * 1024
     except OSError:
         pass
     return out
@@ -74,33 +77,23 @@ def _read_int_or_str(path: Path) -> int | str | None:
         return raw
 
 
+def _cgroup_mem(root: Path) -> dict[str, int | str | None]:
+    return {f"memory_{k}": _read_int_or_str(root / f"memory.{k}") for k in ("max", "current", "peak")}
+
+
 def cgroup_snapshot() -> dict[str, object]:
-    proc_cgroup = None
     try:
         proc_cgroup = Path("/proc/self/cgroup").read_text(encoding="utf-8").strip()
     except OSError:
-        pass
-
-    root_files = {
-        "memory_max": _read_int_or_str(Path("/sys/fs/cgroup/memory.max")),
-        "memory_current": _read_int_or_str(Path("/sys/fs/cgroup/memory.current")),
-        "memory_peak": _read_int_or_str(Path("/sys/fs/cgroup/memory.peak")),
-    }
-    session_path = None
-    session_files = None
-    if proc_cgroup:
-        for line in proc_cgroup.splitlines():
-            if line.startswith("0::"):
-                rel = line[3:].lstrip("/")
-                candidate = Path("/sys/fs/cgroup") / rel
-                if candidate.is_dir():
-                    session_path = str(candidate)
-                    session_files = {
-                        "memory_max": _read_int_or_str(candidate / "memory.max"),
-                        "memory_current": _read_int_or_str(candidate / "memory.current"),
-                        "memory_peak": _read_int_or_str(candidate / "memory.peak"),
-                    }
-                break
+        proc_cgroup = None
+    root_files = _cgroup_mem(Path("/sys/fs/cgroup"))
+    session_path, session_files = None, None
+    for line in (proc_cgroup or "").splitlines():
+        if line.startswith("0::"):
+            candidate = Path("/sys/fs/cgroup") / line[3:].lstrip("/")
+            if candidate.is_dir():
+                session_path, session_files = str(candidate), _cgroup_mem(candidate)
+            break
     return {
         "proc_self_cgroup": proc_cgroup,
         "container_cgroup_root": root_files,
@@ -112,23 +105,20 @@ def cgroup_snapshot() -> dict[str, object]:
 
 def _load_research_service_module(data_dir: Path) -> object:
     service_dir = Path(__file__).resolve().parents[5] / "services" / "research"
-    with mock.patch.dict(
-        "os.environ",
-        {
-            "RESEARCH_ORCHESTRATOR_DATA_DIR": str(data_dir),
-            "RESEARCH_ORCHESTRATOR_MAX_ACTIVE_RUNS": "8",
-            "RESEARCH_ORCHESTRATOR_ENABLE_PRODUCTION_ADAPTERS": "false",
-            "PANTHEON_OFFLINE_GATE_ENABLED": "false",
-            "RESEARCH_WORKER_GATEWAY_URL": "http://research-worker-gateway-svc:8103",
-            "REGISTRY_STORE_BACKEND": "memory",
-        },
-    ):
+    env = {
+        "RESEARCH_ORCHESTRATOR_DATA_DIR": str(data_dir),
+        "RESEARCH_ORCHESTRATOR_MAX_ACTIVE_RUNS": "8",
+        "RESEARCH_ORCHESTRATOR_ENABLE_PRODUCTION_ADAPTERS": "false",
+        "PANTHEON_OFFLINE_GATE_ENABLED": "false",
+        "RESEARCH_WORKER_GATEWAY_URL": "http://research-worker-gateway-svc:8103",
+        "REGISTRY_STORE_BACKEND": "memory",
+    }
+    with mock.patch.dict("os.environ", env):
         sys.modules.pop("store", None)
         sys.path.insert(0, str(service_dir))
         try:
             spec = importlib.util.spec_from_file_location(
-                "research_orchestrator_consecutive_measure_main",
-                service_dir / "main.py",
+                "research_orchestrator_consecutive_measure_main", service_dir / "main.py"
             )
             assert spec and spec.loader
             module = importlib.util.module_from_spec(spec)
@@ -137,29 +127,24 @@ def _load_research_service_module(data_dir: Path) -> object:
             return module
         finally:
             sys.modules.pop("store", None)
-            try:
+            if str(service_dir) in sys.path:
                 sys.path.remove(str(service_dir))
-            except ValueError:
-                pass
 
 
 def build_template_entries(template_ids: list[str]) -> list[dict]:
     by_id = {t["template_id"]: t for t in load_library_templates()}
     result = []
     for tid in template_ids:
-        tpl = by_id[tid]
-        rid, payload = build_alpha_template_registry_payload(tpl)
-        result.append(
-            {
-                "entry": {
-                    "registry_id": rid,
-                    "artifact_type": "alpha_template",
-                    "owner_tenant": "__builtin__",
-                    "checksum": payload.checksum,
-                    "metadata": payload.metadata,
-                }
+        rid, payload = build_alpha_template_registry_payload(by_id[tid])
+        result.append({
+            "entry": {
+                "registry_id": rid,
+                "artifact_type": "alpha_template",
+                "owner_tenant": "__builtin__",
+                "checksum": payload.checksum,
+                "metadata": payload.metadata,
             }
-        )
+        })
     return result
 
 
@@ -175,23 +160,13 @@ def main() -> None:
 
     template_ids = [t.strip() for t in args.templates.split(",") if t.strip()]
     assert len(template_ids) == 2, template_ids
-
-    if args.memory_limit_bytes == "default":
-        configured_limit = tds.DEFAULT_MEMORY_LIMIT_BYTES
-    else:
-        configured_limit = int(args.memory_limit_bytes)
+    configured_limit = tds.DEFAULT_MEMORY_LIMIT_BYTES if args.memory_limit_bytes == "default" else int(args.memory_limit_bytes)
 
     with tempfile.TemporaryDirectory(prefix="pantheon-consecutive-eval-") as tmpdir:
         tmp = Path(tmpdir)
-        service_module = None
-        if args.mode == "service":
-            service_module = _load_research_service_module(tmp / "research_service_data")
+        service_module = _load_research_service_module(tmp / "research_service_data") if args.mode == "service" else None
 
-        ds, market = dataset_and_market(
-            args.symbols,
-            args.days,
-            exclude_symbols=OFFICIAL_NON_TRADED_SYMBOLS,
-        )
+        ds, market = dataset_and_market(args.symbols, args.days, exclude_symbols=OFFICIAL_NON_TRADED_SYMBOLS)
         assert len(market["symbols"]) == args.symbols, (len(market["symbols"]), args.symbols)
         assert len(market["trading_sessions"]) == args.days, (len(market["trading_sessions"]), args.days)
 
@@ -216,19 +191,17 @@ def main() -> None:
             backtest_run_store=SharedBacktestRunStore(tmp / "backtest_runs.json"),
         )
 
-        # Capture idle loaded RSS before any evaluation runs (no post-eval GC suppression).
+        idle_rss = rss_bytes()
         idle_loaded = {
-            "rss_bytes": rss_bytes(),
-            "rss_mib": round(rss_bytes() / MIB, 2),
+            "rss_bytes": idle_rss,
+            "rss_mib": _mib(idle_rss),
             "proc_status_bytes": proc_status_bytes(),
             "ru_maxrss_bytes": ru_maxrss_bytes(),
             "cgroup": cgroup_snapshot(),
             "load_average": [round(x, 2) for x in os.getloadavg()],
         }
 
-        original_protocol = gate_module.run_replication_backtest_protocol
-        original_rss_fn = tds.process_rss_bytes
-
+        original_protocol, original_rss_fn = gate_module.run_replication_backtest_protocol, tds.process_rss_bytes
         evaluations = []
 
         for eval_index in (1, 2):
@@ -237,58 +210,39 @@ def main() -> None:
 
             @wraps(original_protocol)
             def tracked_protocol(*p_args, **p_kwargs):
-                run_id = str(p_kwargs.get("run_id") or "")
-                stage = "entry_control_protocol" if run_id.endswith("-entry-only") else "screened_protocol"
+                stage = "entry_control_protocol" if str(p_kwargs.get("run_id") or "").endswith("-entry-only") else "screened_protocol"
                 before = rss_bytes()
                 try:
                     result = original_protocol(*p_args, **p_kwargs)
-                    protocols.append(
-                        {
-                            "stage": stage,
-                            "status": result.get("status"),
-                            "backend": result.get("backend"),
-                            "before_rss_bytes": before,
-                            "after_rss_bytes": rss_bytes(),
-                            "dataset_rows": len((p_kwargs.get("dataset") or {}).get("records", ())),
-                        }
-                    )
+                    protocols.append({
+                        "stage": stage, "status": result.get("status"), "backend": result.get("backend"),
+                        "before_rss_bytes": before, "after_rss_bytes": rss_bytes(),
+                        "dataset_rows": len((p_kwargs.get("dataset") or {}).get("records", ())),
+                    })
                     return result
                 except Exception as exc:
-                    protocols.append(
-                        {
-                            "stage": stage,
-                            "exception": type(exc).__name__,
-                            "message": str(exc)[:400],
-                            "before_rss_bytes": before,
-                            "after_rss_bytes": rss_bytes(),
-                        }
-                    )
+                    protocols.append({
+                        "stage": stage, "exception": type(exc).__name__, "message": str(exc)[:400],
+                        "before_rss_bytes": before, "after_rss_bytes": rss_bytes(),
+                    })
                     raise
 
             @wraps(original_rss_fn)
             def observed_rss(statm_path=tds.PROC_STATM_PATH):
                 val = original_rss_fn(statm_path)
-                precheck_observations.append(
-                    {
-                        "rss_bytes": val,
-                        "rss_mib": round(val / MIB, 2) if val is not None else None,
-                    }
-                )
+                precheck_observations.append({"rss_bytes": val, "rss_mib": _mib(val)})
                 return val
 
-            pre_call_rss = rss_bytes()
-            pre_call_status = proc_status_bytes()
+            pre_call_rss, pre_call_status = rss_bytes(), proc_status_bytes()
             load_before = [round(x, 2) for x in os.getloadavg()]
-            peak = [pre_call_rss]
-            stop = threading.Event()
+            peak, stop = [pre_call_rss], threading.Event()
 
             def sample():
                 while not stop.is_set():
                     peak[0] = max(peak[0], rss_bytes())
                     stop.wait(0.02)
 
-            gate_module.run_replication_backtest_protocol = tracked_protocol
-            tds.process_rss_bytes = observed_rss
+            gate_module.run_replication_backtest_protocol, tds.process_rss_bytes = tracked_protocol, observed_rss
             th = threading.Thread(target=sample, daemon=True)
             th.start()
             t0 = time.monotonic()
@@ -296,11 +250,7 @@ def main() -> None:
                 search = tds.TemplateDemandSearch(
                     store=demand_store,
                     gate=gate,
-                    context_loader=lambda _d: {
-                        "dataset": gds,
-                        "universe": universe,
-                        "templates": template_entries,
-                    },
+                    context_loader=lambda _d: {"dataset": gds, "universe": universe, "templates": template_entries},
                     lock_path=tmp / "template_search.lock",
                     run_budget=1,
                     memory_limit_bytes=configured_limit,
@@ -312,102 +262,69 @@ def main() -> None:
                 elapsed = time.monotonic() - t0
                 stop.set()
                 th.join()
-                gate_module.run_replication_backtest_protocol = original_protocol
-                tds.process_rss_bytes = original_rss_fn
+                gate_module.run_replication_backtest_protocol, tds.process_rss_bytes = original_protocol, original_rss_fn
 
             load_after = [round(x, 2) for x in os.getloadavg()]
-            immediate_status = proc_status_bytes()
-            immediate_ru_maxrss = ru_maxrss_bytes()
-
+            immediate_status, immediate_ru_maxrss = proc_status_bytes(), ru_maxrss_bytes()
             if args.settle_seconds > 0:
                 time.sleep(args.settle_seconds)
-            resting_rss = rss_bytes()
-            resting_status = proc_status_bytes()
+            resting_rss, resting_status = rss_bytes(), proc_status_bytes()
 
             ts_record = (row.get("discovery") or {}).get("template_search") or {}
             attempts = ts_record.get("attempts") or {}
             exceptions = [p for p in protocols if "exception" in p]
             assert not exceptions, f"protocol exception in eval {eval_index}: {exceptions}"
 
-            max_resting_allowed = (configured_limit * 9) // 10 - tds.EVALUATION_MEMORY_INCREMENT_BYTES
-            first_obs_rss = precheck_observations[0]["rss_bytes"] if precheck_observations else None
-            evaluations.append(
-                {
-                    "evaluation_index": eval_index,
-                    "pre_call_rss_bytes": pre_call_rss,
-                    "pre_call_rss_mib": round(pre_call_rss / MIB, 2),
-                    "pre_call_proc_status_bytes": pre_call_status,
-                    "precheck_observations": precheck_observations,
-                    "precheck_rss_bytes": first_obs_rss,
-                    "precheck_rss_mib": round(first_obs_rss / MIB, 2) if first_obs_rss is not None else None,
-                    "guard_limit_bytes": configured_limit,
-                    "guard_increment_bytes": tds.EVALUATION_MEMORY_INCREMENT_BYTES,
-                    "guard_90pct_bytes": (configured_limit * 9) // 10,
-                    "guard_max_resting_rss_bytes": max_resting_allowed,
-                    "guard_max_resting_rss_mib": round(max_resting_allowed / MIB, 2),
-                    "guard_admitted": len(protocols) > 0,
-                    "reason": ts_record.get("reason"),
-                    "cumulative_attempts_count": len(attempts),
-                    "templates_attempted_this_run": ts_record.get("templates_attempted"),
-                    "runtime_seconds": round(elapsed, 2),
-                    "load_average_before": load_before,
-                    "load_average_after": load_after,
-                    "peak_rss_bytes": peak[0],
-                    "peak_rss_mib": round(peak[0] / MIB, 2),
-                    "increment_over_idle_bytes": peak[0] - idle_loaded["rss_bytes"],
-                    "increment_over_idle_mib": round((peak[0] - idle_loaded["rss_bytes"]) / MIB, 2),
-                    "increment_over_pre_call_bytes": peak[0] - pre_call_rss,
-                    "increment_over_pre_call_mib": round((peak[0] - pre_call_rss) / MIB, 2),
-                    "immediate_rss_bytes": immediate_rss,
-                    "immediate_rss_mib": round(immediate_rss / MIB, 2),
-                    "immediate_proc_status_bytes": immediate_status,
-                    "immediate_ru_maxrss_bytes": immediate_ru_maxrss,
-                    "settle_seconds": args.settle_seconds,
-                    "resting_rss_bytes": resting_rss,
-                    "resting_rss_mib": round(resting_rss / MIB, 2),
-                    "resting_proc_status_bytes": resting_status,
-                    "cgroup_after": cgroup_snapshot(),
-                    "protocols": protocols,
-                }
-            )
+            max_resting = (configured_limit * 9) // 10 - tds.EVALUATION_MEMORY_INCREMENT_BYTES
+            first_obs = precheck_observations[0]["rss_bytes"] if precheck_observations else None
+            evaluations.append({
+                "evaluation_index": eval_index,
+                "pre_call_rss_bytes": pre_call_rss, "pre_call_rss_mib": _mib(pre_call_rss),
+                "pre_call_proc_status_bytes": pre_call_status,
+                "precheck_observations": precheck_observations,
+                "precheck_rss_bytes": first_obs, "precheck_rss_mib": _mib(first_obs),
+                "guard_limit_bytes": configured_limit, "guard_increment_bytes": tds.EVALUATION_MEMORY_INCREMENT_BYTES,
+                "guard_90pct_bytes": (configured_limit * 9) // 10,
+                "guard_max_resting_rss_bytes": max_resting, "guard_max_resting_rss_mib": _mib(max_resting),
+                "guard_admitted": len(protocols) > 0, "reason": ts_record.get("reason"),
+                "cumulative_attempts_count": len(attempts),
+                "templates_attempted_this_run": ts_record.get("templates_attempted"),
+                "runtime_seconds": round(elapsed, 2),
+                "load_average_before": load_before, "load_average_after": load_after,
+                "peak_rss_bytes": peak[0], "peak_rss_mib": _mib(peak[0]),
+                "increment_over_idle_bytes": peak[0] - idle_rss, "increment_over_idle_mib": _mib(peak[0] - idle_rss),
+                "increment_over_pre_call_bytes": peak[0] - pre_call_rss,
+                "increment_over_pre_call_mib": _mib(peak[0] - pre_call_rss),
+                "immediate_rss_bytes": immediate_rss, "immediate_rss_mib": _mib(immediate_rss),
+                "immediate_proc_status_bytes": immediate_status, "immediate_ru_maxrss_bytes": immediate_ru_maxrss,
+                "settle_seconds": args.settle_seconds,
+                "resting_rss_bytes": resting_rss, "resting_rss_mib": _mib(resting_rss),
+                "resting_proc_status_bytes": resting_status,
+                "cgroup_after": cgroup_snapshot(), "protocols": protocols,
+            })
             del search, row, ts_record, attempts
 
         gc.collect()
-        post_final_gc_rss = rss_bytes()
-        post_final_gc_status = proc_status_bytes()
+        post_final_gc_rss, post_final_gc_status = rss_bytes(), proc_status_bytes()
         del service_module
 
-    print(
-        json.dumps(
-            {
-                "mode": args.mode,
-                "symbols": args.symbols,
-                "days": args.days,
-                "symbol_days": args.symbols * args.days,
-                "templates": template_ids,
-                "excluded_symbols": sorted(OFFICIAL_NON_TRADED_SYMBOLS),
-                "export_sha256": export_sha256(),
-                "guard_constants": {
-                    "MAX_EVALUATION_SYMBOL_DAYS": tds.MAX_EVALUATION_SYMBOL_DAYS,
-                    "EVALUATION_MEMORY_INCREMENT_BYTES": tds.EVALUATION_MEMORY_INCREMENT_BYTES,
-                    "DEFAULT_MEMORY_LIMIT_BYTES": tds.DEFAULT_MEMORY_LIMIT_BYTES,
-                    "configured_limit_bytes": configured_limit,
-                },
-                "idle_loaded": idle_loaded,
-                "evaluations": evaluations,
-                "post_final_gc": {
-                    "rss_bytes": post_final_gc_rss,
-                    "rss_mib": round(post_final_gc_rss / MIB, 2),
-                    "proc_status_bytes": post_final_gc_status,
-                },
-                "versions": {
-                    pkg: importlib.metadata.version(pkg)
-                    for pkg in ("vectorbt", "numba", "pandas", "numpy", "pydantic")
-                },
-            },
-            indent=2,
-        )
-    )
+    print(json.dumps({
+        "mode": args.mode, "symbols": args.symbols, "days": args.days, "symbol_days": args.symbols * args.days,
+        "templates": template_ids, "excluded_symbols": sorted(OFFICIAL_NON_TRADED_SYMBOLS),
+        "export_sha256": export_sha256(),
+        "guard_constants": {
+            "MAX_EVALUATION_SYMBOL_DAYS": tds.MAX_EVALUATION_SYMBOL_DAYS,
+            "EVALUATION_MEMORY_INCREMENT_BYTES": tds.EVALUATION_MEMORY_INCREMENT_BYTES,
+            "DEFAULT_MEMORY_LIMIT_BYTES": tds.DEFAULT_MEMORY_LIMIT_BYTES,
+            "configured_limit_bytes": configured_limit,
+        },
+        "idle_loaded": idle_loaded, "evaluations": evaluations,
+        "post_final_gc": {
+            "rss_bytes": post_final_gc_rss, "rss_mib": _mib(post_final_gc_rss),
+            "proc_status_bytes": post_final_gc_status,
+        },
+        "versions": {p: importlib.metadata.version(p) for p in ("vectorbt", "numba", "pandas", "numpy", "pydantic")},
+    }, indent=2))
 
 
 if __name__ == "__main__":
