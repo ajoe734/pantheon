@@ -1852,6 +1852,134 @@ def test_archived_search_source_bounds(archived_search_owner, monkeypatch, budge
     assert not source.calls
 
 
+def test_archived_search_source_cache_binds_persona_and_reader_principal(archived_search_owner):
+    """Shared cache must isolate authorization by effective persona, reader mode, and principal."""
+    from services.consultation import meeting_outputs as mo
+    import time
+    source = archived_search_owner
+    ordinary = copy.deepcopy(source.items[-1])
+    token_allowed = encode_jwt_hs256(
+        {
+            'sub': 'consultation-svc',
+            'service': 'consultation-svc',
+            'roles': ['researcher', 'persona_session'],
+            'tenant_id': 'tenant-a',
+            'allowed_tenants': ['tenant-a'],
+            'access_scopes': ['operator', 'research', 'public'],
+            'allowed_personas': ['persona-allowed'],
+            'exp': int(time.time()) + 600,
+        },
+        secret=source.secret,
+    )
+    token_narrow = encode_jwt_hs256(
+        {
+            'sub': 'persona_cycle_controller',
+            'service': 'persona_cycle_controller',
+            'roles': ['researcher', 'persona_session'],
+            'tenant_id': 'tenant-a',
+            'allowed_tenants': ['tenant-a'],
+            'access_scopes': ['public'],
+            'allowed_personas': ['persona-allowed'],
+            'exp': int(time.time()) + 600,
+        },
+        secret=source.secret,
+    )
+
+    def _meeting(mid: str, persona_id: str) -> dict:
+        return {
+            'meeting_id': mid,
+            'tenant_id': 'tenant-a',
+            'case_file': {
+                'case_file_id': 'cf-' + mid,
+                'digest': 'digest-' + mid,
+                'subject': {'tenant_id': 'tenant-a', 'persona_id': persona_id},
+                'groups': {'evidence': {'items': [copy.deepcopy(ordinary)]}},
+            },
+        }
+
+    mtg_allowed = _meeting('mtg-allowed', 'persona-allowed')
+    mtg_denied = _meeting('mtg-denied', 'persona-denied')
+    env_scoped = {
+        'PANTHEON_SEARCH_API_URL': source.env['PANTHEON_SEARCH_API_URL'],
+        'PANTHEON_SEARCH_SERVICE_TOKEN': token_allowed,
+        'PERSONA_SEARCH_SERVICE_TOKEN': token_allowed,
+    }
+
+    # 1. Mixed-subject reuse: allowed persona populates cache, same persona hits cache,
+    #    denied persona on the SAME cache and citation must still be rejected (403).
+    cache = {}
+    resolved = mo.public_meeting_source(
+        mtg_allowed, ordinary['item_id'], 'tenant-a',
+        source_cache=cache, env=env_scoped, persona_reader=False,
+    )
+    assert resolved['artifact_id'] == ordinary['item_id']
+    assert len(source.calls) == 1
+    # Identical persona/reader/principal hits cache without another HTTP call.
+    resolved_again = mo.public_meeting_source(
+        mtg_allowed, ordinary['item_id'], 'tenant-a',
+        source_cache=cache, env=env_scoped, persona_reader=False,
+    )
+    assert resolved_again == resolved
+    assert len(source.calls) == 1
+    # Denied persona with the same citation and shared cache must NOT inherit approval.
+    with pytest.raises(ValueError, match='^search_source_owner_http_403$'):
+        mo.public_meeting_source(
+            mtg_denied, ordinary['item_id'], 'tenant-a',
+            source_cache=cache, env=env_scoped, persona_reader=False,
+        )
+    assert len(source.calls) == 2
+
+    # 2. Mixed-reader reuse: chair (persona_reader=False) allowed vs persona reader
+    #    (persona_reader=True) narrower token sharing the same cache.
+    env_mixed = {
+        'PANTHEON_SEARCH_API_URL': source.env['PANTHEON_SEARCH_API_URL'],
+        'PANTHEON_SEARCH_SERVICE_TOKEN': token_allowed,
+        'PERSONA_SEARCH_SERVICE_TOKEN': token_narrow,
+    }
+    cache_mixed = {}
+    resolved_chair = mo.public_meeting_source(
+        mtg_allowed, ordinary['item_id'], 'tenant-a',
+        source_cache=cache_mixed, env=env_mixed, persona_reader=False,
+    )
+    assert resolved_chair['artifact_id'] == ordinary['item_id']
+    with pytest.raises(ValueError, match='^search_source_owner_http_403$'):
+        mo.public_meeting_source(
+            mtg_allowed, ordinary['item_id'], 'tenant-a',
+            source_cache=cache_mixed, env=env_mixed, persona_reader=True,
+        )
+
+    # 3. Changed principal credentials (same reader flag & persona) cannot reuse cached approval.
+    env_unconfigured = {
+        'PANTHEON_SEARCH_API_URL': source.env['PANTHEON_SEARCH_API_URL'],
+        'PANTHEON_SEARCH_SERVICE_TOKEN': '',
+    }
+    with pytest.raises(ValueError, match='^search_source_owner_unconfigured$'):
+        mo.public_meeting_source(
+            mtg_allowed, ordinary['item_id'], 'tenant-a',
+            source_cache=cache_mixed, env=env_unconfigured, persona_reader=False,
+        )
+
+    # Raw bearer tokens must never be stored in cache keys.
+    for key in (*cache.keys(), *cache_mixed.keys()):
+        assert token_allowed not in str(key)
+        assert token_narrow not in str(key)
+
+    # 4. Shared 64-entry count cap still applies across mixed personas/readers.
+    capped_cache = {('search_source', 'tenant-a', str(i), 'bundle', 'p', False, 'fp'): {'eligible': True} for i in range(63)}
+    calls_before = len(source.calls)
+    mo.public_meeting_source(
+        mtg_allowed, ordinary['item_id'], 'tenant-a',
+        source_cache=capped_cache, env=env_scoped, persona_reader=False,
+    )
+    assert len(source.calls) == calls_before + 1
+    with pytest.raises(ValueError, match='^search_source_read_budget_exceeded$'):
+        mo.public_meeting_source(
+            mtg_denied, ordinary['item_id'], 'tenant-a',
+            source_cache=capped_cache, env=env_scoped, persona_reader=False,
+        )
+    assert len(source.calls) == calls_before + 1
+
+
 def local_review_sources(research, persona, row):
     """Same public snapshots with isolated test tenant/ticket bindings for execution tests."""
     fixture = hosted_return_sources()

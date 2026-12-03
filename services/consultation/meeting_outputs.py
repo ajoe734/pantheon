@@ -1352,7 +1352,24 @@ def _archived_search_source(item: Mapping[str, Any], tenant: str, cache: dict,
     if (not isinstance(sid, str) or not 0 < len(sid) <= 256
             or not isinstance(bundle_id, str) or not 0 < len(bundle_id) <= 256):
         raise ValueError("search_source_identity_unavailable")
-    key = ("search_source", tenant, sid, bundle_id)
+    effective_persona = str(persona_id or "").strip() or "committee"
+    endpoint = search_owner_from_env(env, persona_reader=persona_reader)
+    endpoint_base = endpoint.base_url if endpoint is not None else ""
+    raw_token = endpoint.token.strip() if endpoint is not None and endpoint.token else ""
+    if raw_token.lower().startswith("bearer "):
+        raw_token = raw_token[7:].strip()
+    principal_fp = hashlib.sha256(
+        f"{int(bool(persona_reader))}\x00{endpoint_base}\x00{raw_token}".encode("utf-8")
+    ).hexdigest()
+    key = (
+        "search_source",
+        tenant,
+        sid,
+        bundle_id,
+        effective_persona,
+        bool(persona_reader),
+        principal_fp,
+    )
     if key not in cache:
         if sum(isinstance(k, tuple) and k[0] == "search_source" for k in cache) >= 64:
             raise ValueError("search_source_read_budget_exceeded")
@@ -1362,13 +1379,12 @@ def _archived_search_source(item: Mapping[str, Any], tenant: str, cache: dict,
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise ValueError("search_source_read_budget_exceeded")
-            endpoint = search_owner_from_env(env, persona_reader=persona_reader)
             receipt = resolve_search_citation(
                 endpoint,
                 knowledge_object_id=sid,
                 evidence_bundle_id=bundle_id,
                 tenant_id=tenant,
-                persona_id=persona_id or "committee",
+                persona_id=effective_persona,
                 timeout=remaining,
                 env=env,
             )

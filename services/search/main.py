@@ -1149,8 +1149,9 @@ def create_app(
     ) -> dict[str, Any]:
         """Exact bounded per-tenant citation eligibility check without ranking or logging."""
         auth_ctx = _authenticate_search_request(authorization, required_roles=_SEARCH_READ_ROLES)
+        # Validate caller request/policy before touching the evidence repository so
+        # owner-read parsing errors can never be echoed as HTTP 400 details.
         try:
-            _refresh_evidence()
             context = _resolve_search_access_context(body, auth_ctx)
             request = CitationResolutionRequest(
                 schema_version=body.schema_version,
@@ -1169,12 +1170,15 @@ def create_app(
                 require_citations=body.require_citations,
                 shared_visibility_only=body.shared_visibility_only,
             )
-            gateway = _build_gateway(durable_repository)
-            return gateway.resolve_citation(request, context).to_dict()
         except HTTPException:
             raise
-        except (EvidenceValidationError, SearchPolicyError, ValueError) as exc:
+        except (SearchPolicyError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        try:
+            _refresh_evidence()
+            gateway = _build_gateway(durable_repository)
+            return gateway.resolve_citation(request, context).to_dict()
         except Exception as exc:
             raise HTTPException(status_code=503, detail="search_evidence_repository_unavailable") from exc
 

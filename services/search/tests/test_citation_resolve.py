@@ -446,3 +446,83 @@ def test_credentials_and_scope_refused_and_repo_failure_does_not_leak_exception(
     assert err.status_code == 503
     assert err.json() == {"detail": "search_evidence_repository_unavailable"}
     assert "secret-pass" not in err.text
+
+
+def test_owner_read_parsing_failures_return_sanitized_503_without_leaking_private_values(
+    citation_env, monkeypatch
+):
+    """Owner deserialization errors must never return HTTP 400 or leak stored private values."""
+    client, repo, headers, _index_path = citation_env
+    ko = _seed_record(
+        repo,
+        ko_id="ko-private-malformed",
+        bundle_id="evbundle-private-malformed",
+        persona_scope=("private-owner",),
+        ko_metadata={"visibility": "private"},
+    )
+    stored_bundle = repo.get_bundle(ko.evidence_bundle_id, tenant_id="tenant-a")
+    assert stored_bundle is not None
+
+    # 1. Invalid caller request still returns HTTP 400 before touching the repository.
+    repo.point_reads.clear()
+    bad_req = client.post(
+        "/api/search/v2/citations/resolve",
+        json=_body("   ", "evbundle-private-malformed"),
+        headers=headers,
+    )
+    assert bad_req.status_code == 400
+    assert repo.point_reads == []
+
+    # 2. Private KnowledgeObject with malformed upstream EvidenceBundle confidence:
+    # EvidenceBundle.from_dict raises ValueError containing the raw stored value.
+    malformed_bundle_dict = {**stored_bundle.to_dict(), "confidence": "PRIVATE_SOURCE_VALUE_REVIEW_SENTINEL"}
+    monkeypatch.setattr(repo, "get_bundle", lambda *a, **k: EvidenceBundle.from_dict(malformed_bundle_dict))
+    resp_bundle = client.post(
+        "/api/search/v2/citations/resolve",
+        json=_body("ko-private-malformed", "evbundle-private-malformed"),
+        headers=headers,
+    )
+    assert resp_bundle.status_code == 503
+    assert resp_bundle.json() == {"detail": "search_evidence_repository_unavailable"}
+    assert "PRIVATE_SOURCE_VALUE_REVIEW_SENTINEL" not in resp_bundle.text
+    assert "private" not in resp_bundle.text.lower()
+
+    # 3. Repository EvidenceValidationError / ValueError on item, KO, or refresh also returns sanitized 503.
+    def _bad_item(*_a: Any, **_k: Any):
+        raise ValueError("PRIVATE_ITEM_VALUE_SENTINEL")
+
+    monkeypatch.setattr(repo, "get_evidence_item", _bad_item)
+    resp_item = client.post(
+        "/api/search/v2/citations/resolve",
+        json=_body("ko-private-malformed", "evbundle-private-malformed"),
+        headers=headers,
+    )
+    assert resp_item.status_code == 503
+    assert resp_item.json() == {"detail": "search_evidence_repository_unavailable"}
+    assert "PRIVATE_ITEM_VALUE_SENTINEL" not in resp_item.text
+
+    def _bad_ko(*_a: Any, **_k: Any):
+        raise EvidenceValidationError("PRIVATE_KO_VALIDATION_SENTINEL")
+
+    monkeypatch.setattr(repo, "get_knowledge_object", _bad_ko)
+    resp_ko = client.post(
+        "/api/search/v2/citations/resolve",
+        json=_body("ko-private-malformed", "evbundle-private-malformed"),
+        headers=headers,
+    )
+    assert resp_ko.status_code == 503
+    assert resp_ko.json() == {"detail": "search_evidence_repository_unavailable"}
+    assert "PRIVATE_KO_VALIDATION_SENTINEL" not in resp_ko.text
+
+    def _bad_refresh(*_a: Any, **_k: Any):
+        raise EvidenceValidationError("PRIVATE_REFRESH_SENTINEL")
+
+    monkeypatch.setattr(repo, "reload", _bad_refresh)
+    resp_refresh = client.post(
+        "/api/search/v2/citations/resolve",
+        json=_body("ko-private-malformed", "evbundle-private-malformed"),
+        headers=headers,
+    )
+    assert resp_refresh.status_code == 503
+    assert resp_refresh.json() == {"detail": "search_evidence_repository_unavailable"}
+    assert "PRIVATE_REFRESH_SENTINEL" not in resp_refresh.text
