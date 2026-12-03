@@ -60,9 +60,14 @@ from .external_sources import (
     validate_external_source_record,
 )
 from .ingest_manager import IngestManager
-from .market_data_storage import MarketDataStorageWriter
+from .corporate_action_reader import (
+    DATASET as CORPORATE_ACTION_DATASET,
+    SOURCE_ID as CORPORATE_ACTION_SOURCE_ID,
+    persist_verified_actions,
+)
+from .market_data_storage import CORPORATE_ACTION_RUN_FILE_DATASETS, MarketDataStorageWriter
 from .requirement_state import LatestMarketSnapshotStore
-from .scheduler import IngestBatch, IngestReceipt, IngestionScheduler, JsonlIngestScheduleStore
+from .scheduler import IngestBatch, IngestReceipt, IngestionScheduler, JsonlIngestScheduleStore, SourceWatermark
 from .source_health import (
     SourceHealth,
     SourceHealthStatus,
@@ -633,9 +638,10 @@ def persist_latest_market_snapshots(
     # SD_INTRADAY_MINUTE_BARS §4/§6: tw_price_1m never enters the daily latest-close
     # projection (a minute close would masquerade as the day's close). Permanent
     # exclusion; K4's reconciled-only projection is a separate frequency-keyed writer.
-    records = [record for record in result.records
+    non_corporate = [record for record in result.records if not is_corporate_action_record(record)]
+    records = [record for record in non_corporate
                if not is_minute_bar_record(record) and not is_index_breadth_record(record)]
-    excluded = len(result.records) - len(records)
+    excluded = len(non_corporate) - len(records)
     if connector is not None and _connector_declares_minute_dataset(connector):
         records, excluded = [], len(result.records)
     projected = latest_market_snapshot_store.append_normalized_records(
@@ -709,6 +715,21 @@ def is_index_breadth_record(record: Any) -> bool:
     if isinstance(normalized, Mapping):
         candidates.append(normalized.get("dataset"))
     return bool(INDEX_BREADTH_DATASETS & {str(c) for c in candidates if c})
+
+
+def is_corporate_action_record(record: Any) -> bool:
+    """True for official corporate-action records, which never enter daily-close snapshots."""
+    if getattr(record, "connector_id", None) == CORPORATE_ACTION_SOURCE_ID:
+        return True
+    metadata = getattr(record, "metadata", None)
+    if not isinstance(metadata, Mapping):
+        return False
+    normalized = metadata.get("normalized_row")
+    candidates = [metadata.get("dataset"), metadata.get("normalized_target"), metadata.get("normalized_dataset"),
+                  metadata.get("storage_dataset")]
+    if isinstance(normalized, Mapping):
+        candidates.append(normalized.get("dataset"))
+    return bool(CORPORATE_ACTION_RUN_FILE_DATASETS & {str(c) for c in candidates if c})
 
 
 MINUTE_BAR_DATASET = "tw_price_1m"
@@ -1254,6 +1275,7 @@ class IngestPipelineService:
             future_tolerance_seconds=self.runtime.SOURCE_TIMESTAMP_FUTURE_TOLERANCE_SECONDS,
         )
         post_processing_stage = "audit"
+        watermark_updated = False
         try:
             self.runtime._append_audit_actions(result.audit_actions)
             post_processing_stage = "market_storage"
@@ -1290,16 +1312,38 @@ class IngestPipelineService:
                 post_processing_stage = "delivery_acknowledgement"
                 if result.collector_delivery is not None:
                     result.collector_delivery.acknowledge()
+                post_processing_stage = "watermark"
                 if result.watermark is not None:
                     self.store.update_watermark(result.watermark)
+                    watermark_updated = True
             # One observed write per final outcome: only after delivery ack and watermark succeeded.
+            post_processing_stage = "observed_state"
             self.runtime.record_run_observed_state(
                 connector.connector_id,
                 run_status=result.run.status.value,
                 records=result.records,
                 run_id=result.run.ingest_run_id,
             )
+            if result.run.status.value == "completed" and connector.connector_id == CORPORATE_ACTION_SOURCE_ID:
+                post_processing_stage = "corporate_action_index"
+                self._publish_corporate_action_index(
+                    connector=connector,
+                    result=result,
+                    receipt=self.store.get_receipt(result.run.ingest_run_id),
+                )
         except Exception as exc:
+            if watermark_updated:
+                rollback_watermark = starting_watermark or SourceWatermark(
+                    connector_id=connector.connector_id,
+                    source_type=connector.source_type.value,
+                    value=None,
+                    updated_at="1970-01-01T00:00:00Z",
+                    last_ingest_run_id=None,
+                )
+                try:
+                    self.store.update_watermark(rollback_watermark)
+                except Exception:  # noqa: BLE001 - preserve the original post-processing failure
+                    pass
             persist_ingest_receipt(
                 self.store,
                 replace(result, watermark=starting_watermark),
@@ -1324,6 +1368,37 @@ class IngestPipelineService:
             record_search_refresh_event(self.store, result.run, source_search_refresh)
         return result, evidence_refs, source_search_refresh
 
+    def _publish_corporate_action_index(
+        self,
+        *,
+        connector: SourceConnector,
+        result: Any,
+        receipt: IngestReceipt | None,
+    ) -> int:
+        """Publish verified corporate actions to the in-process index only after committed receipt."""
+        if (
+            connector.connector_id != CORPORATE_ACTION_SOURCE_ID
+            or result.run.status.value != "completed"
+            or not isinstance(getattr(result, "collector_delivery", None), CollectorDelivery)
+            or receipt is None
+            or receipt.status != "completed"
+            or receipt.ingest_run_id != result.run.ingest_run_id
+        ):
+            return 0
+        accepted = [
+            record for record in result.records
+            if not record.is_rejected and record.metadata.get("dataset") in CORPORATE_ACTION_RUN_FILE_DATASETS
+        ]
+        if not accepted:
+            return 0
+        rows = [
+            record.metadata["normalized_row"]
+            for record in accepted
+            if record.metadata.get("dataset") == CORPORATE_ACTION_DATASET
+        ]
+        persist_verified_actions(self.market_data_storage_writer.root, rows)
+        return len(rows)
+
     def _persist_collector_market_storage(self, result: Any) -> dict[str, Any]:
         """Replay verified market rows through their completed persisted receipt.
 
@@ -1347,10 +1422,15 @@ class IngestPipelineService:
                 key = (str(ref.get("dataset") or ""), str(ref.get("date") or ""))
                 refs_by_partition.setdefault(key, {})[str(ref["uri"])] = receipt.storage_refs
         for record in result.records:
-            key = (str(record.metadata.get("dataset") or ""), str(record.metadata.get("event_time") or "")[:10])
+            key = (
+                str(record.metadata.get("dataset") or ""),
+                str(record.metadata.get("trade_date") or record.metadata.get("event_time") or "")[:10],
+            )
             if key not in partitions:
                 partitions[key] = {}
                 for uri, stored in refs_by_partition.get(key, {}).items():
+                    if key[0] in CORPORATE_ACTION_RUN_FILE_DATASETS and not Path(uri).exists():
+                        continue
                     try:
                         with Path(uri).open() as handle:
                             for line in handle:

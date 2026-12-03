@@ -6319,6 +6319,64 @@
     "measurement_ref": "docs/deployment/evidence/BFF-PERSONA-LEDGER-SLIM-DIRECTORY-20261128/evidence.json"
    },
    "measurement_ref": "docs/deployment/evidence/BFF-PERSONA-LEDGER-READ-REUSE-20261127/evidence.json"
+  },
+  {
+   "bound_proof": {
+    "contains": "MAX_REVISIONS = 100_000",
+    "file": "services/source_ingestion/corporate_action_reader.py"
+   },
+   "bound_status": "bounded",
+   "cap": "128 MiB database (PRAGMA max_page_count=32768 x 4096-byte pages), 100000 revisions (MAX_REVISIONS = 100_000), 16 KiB/row (MAX_ROW_BYTES = 16 * 1024); capacity refusal fails closed atomically and rolls back watermark/receipt",
+   "cleanup": "SQLite removes rollback journal on commit; history is never silently evicted (capacity requires owner-approved archive/rebuild preserving prior revisions as evidence)",
+   "growth_driver": "official Taiwan corporate-action revision rows published by IngestPipelineService._publish_corporate_action_index after committed source receipt (identical/older replays add zero revisions)",
+   "growth_per_day": "about 33 KiB/calendar day at 6000 events/year and ~2 KiB/event including indexes; offline measurement 6,561,792 B for 5,621 base reference rows (1,167.37 B/row)",
+   "kind": "sqlite",
+   "name": "actions.sqlite3",
+   "owner": "source_ingestion",
+   "readers": [
+    "services/source_ingestion/corporate_action_reader.py"
+   ],
+   "register_class": "RC2 / RC3",
+   "task": "SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202"
+  },
+  {
+   "bound_proof": {
+    "contains": "MAX_REVISIONS = 100_000",
+    "file": "services/source_ingestion/corporate_action_reader.py"
+   },
+   "bound_status": "bounded",
+   "cap": "opens normalized/tw_corporate_action/actions.sqlite3 with PRAGMA max_page_count=32768 (128 MiB), MAX_REVISIONS = 100_000, MAX_ROW_BYTES = 16 KiB; readers open URI mode=ro and never create files or journals",
+   "cleanup": "SQLite rollback journal removed on transaction completion; history preserved without silent eviction",
+   "growth_driver": "in-process SQLite revision index writer invoked only after authoritative committed source receipt in services/source_ingestion/pipeline.py",
+   "growth_per_day": "about 33 KiB/calendar day steady-state (6000 events/year); 0 bytes on duplicate or older replays",
+   "kind": "sqlite_connect",
+   "name": "services/source_ingestion/corporate_action_reader.py",
+   "owner": "source_ingestion",
+   "readers": [
+    "services/source_ingestion/corporate_action_reader.py",
+    "services/source_ingestion/pipeline.py"
+   ],
+   "register_class": "RC2 / RC3",
+   "task": "SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202"
+  },
+  {
+   "bound_proof": {
+    "contains": "MAX_REVISIONS = 100_000",
+    "file": "services/source_ingestion/corporate_action_reader.py"
+   },
+   "bound_status": "bounded",
+   "cap": "MAX_REVISIONS = 100_000 rows, MAX_ROW_BYTES = 16 KiB/row, 128 MiB SQLite database (PRAGMA max_page_count=32768)",
+   "cleanup": "no silent history eviction; capacity refuses atomically so owner archives/rebuilds while preserving audit history",
+   "growth_driver": "append-only business revisions keyed by (venue, symbol, action_type, effective_date) with supersession links; duplicate or older-timestamp replays add zero rows",
+   "growth_per_day": "about 16.4 rows/calendar day at 6000 events/year (~33 KiB/day including indexes); 5,621 base rows offline = 6,561,792 B",
+   "kind": "table",
+   "name": "revisions",
+   "owner": "source_ingestion",
+   "readers": [
+    "services/source_ingestion/corporate_action_reader.py"
+   ],
+   "register_class": "RC2 / RC3",
+   "task": "SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202"
   }
  ],
  "generated_from": "scripts/check_storage_manifest.py discover() at origin/dev 922594b2d",
@@ -7139,15 +7197,16 @@
    "kind": "sqlite",
    "register_class": "RC2 / RC3",
    "bound_status": "bounded",
-   "writer": "corporate_action_reader.persist_verified_actions library API; production accepted-ingest hook intentionally unwired pending pipeline.py artifact scope",
-   "cadence": "Zero production index publication from adapter. Proposed per accepted ingest prefix only after existing Source receipt/commit authority; no new index job/emitter.",
+   "writer": "IngestPipelineService._publish_corporate_action_index -> corporate_action_reader.persist_verified_actions; invoked only after authoritative committed source receipt, delivery ack, watermark, and observed-state write in services/source_ingestion/pipeline.py",
+   "cadence": "Per committed collector-tw-corporate-actions ingest run (intended once daily after 18:30 Asia/Taipei once enabled); source remains disabled pending B1 and operator install/backfill approval; no new timer, queue, or second commit authority.",
    "count_at_hosted_scale": "One database; <=100000 distinct revisions. Budget 6000 new events/year, 12000/fixed-start two-year recovery; recorded base inventory 5621 events.",
-   "size": "Offline base-only: 6561792 B / 5621 rows = 1167.37 B/input row including indexes; median base JSON 719 B, max 779 B. Detail/provenance expansion excluded. Plan <=24 MiB/two-year index; no hosted measurement.",
+   "size": "Offline base-only: 6561792 B / 5621 rows = 1167.37 B/input row including indexes; median base JSON 719 B, max 779 B; 500-event collector pull SQLite 774144 B. Detail/provenance expansion excluded. Plan <=24 MiB/two-year index; no hosted measurement.",
    "growth_per_day": "At 6000 events/year and 2 KiB/event including indexes: about 33 KiB/calendar day plus corrections. Identical/old replays add zero revisions.",
-   "cap": "128 MiB database (32768 x 4096-byte pages), 100000 revisions, 16 KiB/row; failure leaves cursor pending. Rollback journal may transiently add another 128 MiB; no WAL.",
+   "cap": "128 MiB database (32768 x 4096-byte pages), 100000 revisions, 16 KiB/row; failure rolls back watermark/receipt atomically and leaves no partial reader visibility. Rollback journal may transiently add another 128 MiB; no WAL.",
    "cleanup": "SQLite removes the transaction journal. History never silently expires: capacity requires owner-approved archive/rebuild preserving the old database as evidence. No archive writer is added.",
    "readers": [
-    "services/source_ingestion/corporate_action_reader.py"
+    "services/source_ingestion/corporate_action_reader.py",
+    "services/source_ingestion/pipeline.py"
    ],
    "bound_proof": {
     "file": "services/source_ingestion/corporate_action_reader.py",
@@ -7174,22 +7233,27 @@
    }
   },
   {
-   "name": "Corporate-action hosted raw cache and JSONL run files: activation blocked",
+   "name": "Corporate-action hosted raw cache and JSONL run files",
    "task": "SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202",
    "owner": "source_ingestion / cb4f6795",
    "kind": "raw cache and JSONL",
    "register_class": "RC2 / RC3",
-   "bound_status": "unreviewed",
-   "writer": "Existing CollectorBundleAdapter raw cache plus MarketDataStorageWriter raw/normalized runs for tw_corporate_action and tw_corporate_action_capture",
-   "cadence": "Proposed one collector run/day; existing 1000-record intake prefixes. Source disabled and task blocked before activation.",
-   "count_at_hosted_scale": "Budget 6000 new events/year; repeat lookbacks/corrections/captures also write run files. Recovery <=12000 events plus <=1024 captures grouped by event date/ingest run. No verified retained run-file count cap.",
-   "size": "Proposed raw/normalized budget <=4 MiB/day and <=128 MiB/recovery needs integration and measurement. Not a hosted measurement or enforced bound.",
-   "growth_per_day": "Every ingest run repeats raw/normalized records; retained growth currently has no verified ceiling for these datasets.",
-   "cap": "NONE VERIFIED for retained hosted cache/run files. Release blocker. Required market_data_storage.py artifact extension was rejected: Only Human/Ops can revise task artifact contracts.",
-   "cleanup": "No automatic cleanup claimed. Extend artifact contract and implement bounded storage/cleanup or keyed-only integration preserving history before review, merge or activation.",
+   "bound_status": "bounded",
+   "writer": "MarketDataStorageWriter raw/normalized JSONL run files (tw_corporate_action, tw_corporate_action_capture) plus CollectorBundleAdapter._write_raw bundle cache",
+   "cadence": "Per collector-tw-corporate-actions ingest run (intended once daily after 18:30 Asia/Taipei; 1000-record prefixes). Source remains disabled pending B1 source evidence, operator install/backfill approval, and hosted proof.",
+   "count_at_hosted_scale": "Offline base recovery (5,621 events, 450 effective dates): 450 raw + 450 normalized = 900 JSONL run files; 500-event collector pull: 140 raw + 140 normalized = 280 run files + 5 raw bundle cache files. Capped at <=4,096 run files and <=120 cached bundle directories.",
+   "size": "Offline measurements (not hosted): 5,621 base rows = 21,366,297 B raw + 20,871,649 B normalized = 42,237,946 B combined (7,514.31 B/row); 500-event collector pull = 2,067,961 B raw + 2,020,461 B normalized = 4,088,422 B combined (8,176.84 B/row) plus 2,678,331 B raw bundle cache.",
+   "growth_per_day": "Steady-state ~16.4 new events/calendar day (~115 events/run with 7-day lookback) = ~0.94 MiB/day combined raw+normalized JSONL before write-time retention/cap pruning; net retained size capped at <=128 MiB JSONL run files and <=128 MiB raw bundle cache.",
+   "cap": "Run files (market_data_storage.py): CORPORATE_ACTION_RUN_FILES_MAX_BYTES = 128 MiB, CORPORATE_ACTION_RUN_FILES_MAX_FILES = 4096, CORPORATE_ACTION_RUN_FILES_RETENTION_DAYS = 90; oversized single batch fails closed before write. Raw bundle cache (collector_bundle.py): CORPORATE_ACTION_RAW_CACHE_MAX_BYTES = 128 MiB, CORPORATE_ACTION_RAW_CACHE_MAX_BUNDLES = 120, CORPORATE_ACTION_RAW_CACHE_RETENTION_DAYS = 90.",
+   "cleanup": "Write-time oldest-first pruning in MarketDataStorageWriter._cleanup_corporate_action_run_files removes corporate-action run files older than 90 days or above byte/file caps and cleans empty date=* dirs, protecting current-run files, actions.sqlite3, and all other datasets. CollectorBundleAdapter._prune_corporate_action_raw_bundles prunes expired/oldest bundle-* dirs while protecting active pull bundles and newest persisted_boundary.json.",
+   "readers": [
+    "services/source_ingestion/market_data_storage.py",
+    "services/source_ingestion/connectors/collector_bundle.py",
+    "services/source_ingestion/pipeline.py"
+   ],
    "bound_proof": {
-    "file": "deploy/collector/fetch-policy.json",
-    "contains": "Requires market-data owner operator approval for collector installation and bounded history run"
+    "file": "services/source_ingestion/market_data_storage.py",
+    "contains": "CORPORATE_ACTION_RUN_FILES_MAX_BYTES = 128 * 1024 * 1024"
    }
   }
  ]

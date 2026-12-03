@@ -50,6 +50,14 @@ KEYED_DATASETS_WRITE_ENV = "PANTHEON_KEYED_DATASETS_WRITE"  # dual (default) | k
 KEYED_DATASET_READER_ENV = "PANTHEON_KEYED_DATASET_READER"  # run_files (default, old read) | keyed
 FEATURE_FILES_ENV = "PANTHEON_FEATURE_FILES"  # off (default: derived on read, not stored) | on (old write)
 
+# SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202 (B2): bounded raw/normalized
+# run-file cache and write-time cleanup for the official Taiwan corporate-action
+# datasets only; other datasets and the revision SQLite index are untouched.
+CORPORATE_ACTION_RUN_FILE_DATASETS = frozenset({"tw_corporate_action", "tw_corporate_action_capture"})
+CORPORATE_ACTION_RUN_FILES_MAX_BYTES = 128 * 1024 * 1024
+CORPORATE_ACTION_RUN_FILES_MAX_FILES = 4096
+CORPORATE_ACTION_RUN_FILES_RETENTION_DAYS = 90
+
 
 def _env_choice(name: str, allowed: Sequence[str], default: str, env: Mapping[str, str] | None) -> str:
     import os
@@ -186,6 +194,16 @@ def _feature_targets(records: Sequence[SourceRecord], connector: SourceConnector
     return targets
 
 
+def _encode_jsonl_bytes(rows: Sequence[Mapping[str, Any]], *, compression: str = "none") -> bytes:
+    payload = "".join(
+        json.dumps(dict(row), ensure_ascii=False, sort_keys=True, separators=(",", ":")) + "\n"
+        for row in rows
+    ).encode("utf-8")
+    if compression == "gzip":
+        return gzip.compress(payload)
+    return payload
+
+
 def _append_jsonl(path: Path, rows: Sequence[Mapping[str, Any]], *, compression: str = "none") -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     opener = gzip.open if compression == "gzip" or path.suffix == ".gz" else Path.open
@@ -306,6 +324,144 @@ class MarketDataStorageWriter:
         self.last_daily_bars_completion: dict[str, Any] | None = None
         self.keyed_errors: dict[str, str] = {}
         self.keyed_counters: dict[str, int] = {"partitions_written": 0, "partitions_unchanged": 0, "rejected_no_key": 0}
+        self.corporate_action_run_file_cleanup: dict[str, int] | None = None
+
+    def _corporate_action_run_file_entries(self, *, source: str) -> list[tuple[int, int, Path]]:
+        """List existing corporate-action raw/normalized JSONL run files only (never SQLite or bundles)."""
+        entries: list[tuple[int, int, Path]] = []
+        bases = [
+            *(self.root / "raw" / source / ds for ds in sorted(CORPORATE_ACTION_RUN_FILE_DATASETS)),
+            *(self.root / "normalized" / ds for ds in sorted(CORPORATE_ACTION_RUN_FILE_DATASETS)),
+        ]
+        for base in bases:
+            if not base.is_dir():
+                continue
+            for path in base.glob("date=*/*"):
+                if not path.is_file():
+                    continue
+                if not (path.name.endswith(".jsonl") or path.name.endswith(".jsonl.gz")):
+                    continue
+                try:
+                    st = path.stat()
+                except OSError:
+                    continue
+                entries.append((st.st_mtime_ns, st.st_size, path))
+        return entries
+
+    def _check_corporate_action_batch_budget(
+        self,
+        grouped: Mapping[tuple[str, str], Sequence[SourceRecord]],
+        *,
+        source: str,
+        ingest_run_id: str,
+        connector: SourceConnector,
+    ) -> None:
+        """Fail closed before writing if a single corporate-action batch exceeds the retained cap."""
+        batch_bytes = 0
+        batch_files = 0
+        for (dataset, run_date), dataset_records in sorted(grouped.items()):
+            dataset_slug = _slug(dataset)
+            if dataset_slug not in CORPORATE_ACTION_RUN_FILE_DATASETS:
+                continue
+            raw_policy = _raw_storage_policy(dataset_records, connector, dataset)
+            compression = str(raw_policy.get("compression") or "none")
+            raw_suffix = ".jsonl.gz" if compression == "gzip" else ".jsonl"
+            raw_path = self.root / "raw" / source / dataset_slug / f"date={run_date}" / f"{ingest_run_id}{raw_suffix}"
+            normalized_path = self.root / "normalized" / dataset_slug / f"date={run_date}" / (f"{ingest_run_id}" + ".jsonl")
+            raw_existing = raw_path.stat().st_size if raw_path.is_file() else 0
+            norm_existing = normalized_path.stat().st_size if normalized_path.is_file() else 0
+            raw_payload = _encode_jsonl_bytes([r.to_dict() for r in dataset_records], compression=compression)
+            norm_payload = _encode_jsonl_bytes([
+                {
+                    "source_id": record.source_id,
+                    "connector_id": record.connector_id,
+                    "dataset": dataset,
+                    "content_ref": record.content_ref,
+                    "metadata": dict(record.metadata),
+                }
+                for record in dataset_records
+            ])
+            batch_bytes += raw_existing + len(raw_payload) + norm_existing + len(norm_payload)
+            batch_files += 2
+        if batch_bytes > CORPORATE_ACTION_RUN_FILES_MAX_BYTES:
+            raise ValueError(
+                f"corporate-action run-file byte cap exceeded: {batch_bytes} > {CORPORATE_ACTION_RUN_FILES_MAX_BYTES}"
+            )
+        if batch_files > CORPORATE_ACTION_RUN_FILES_MAX_FILES:
+            raise ValueError(
+                f"corporate-action run-file count cap exceeded: {batch_files} > {CORPORATE_ACTION_RUN_FILES_MAX_FILES}"
+            )
+
+    def _cleanup_corporate_action_run_files(self, *, source: str, protected: set[Path]) -> dict[str, int]:
+        """Enforce age, file-count, and total-byte caps on corporate-action JSONL run files.
+
+        Never removes protected current-run files, SQLite revision history, or other datasets.
+        """
+        protected_resolved = {p.resolve() for p in protected}
+        entries = self._corporate_action_run_file_entries(source=source)
+        total_bytes = sum(size for _, size, _ in entries)
+        total_files = len(entries)
+        removed_files = 0
+        removed_bytes = 0
+        touched_dirs: set[Path] = set()
+        cutoff_ns = (
+            int((time.time() - CORPORATE_ACTION_RUN_FILES_RETENTION_DAYS * 86400) * 1_000_000_000)
+            if CORPORATE_ACTION_RUN_FILES_RETENTION_DAYS > 0
+            else None
+        )
+        remaining_unprotected: list[tuple[int, int, Path]] = []
+        for mtime_ns, size, path in entries:
+            if path.resolve() in protected_resolved:
+                continue
+            if cutoff_ns is not None and mtime_ns < cutoff_ns:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    remaining_unprotected.append((mtime_ns, size, path))
+                    continue
+                total_bytes -= size
+                total_files -= 1
+                removed_files += 1
+                removed_bytes += size
+                touched_dirs.add(path.parent)
+            else:
+                remaining_unprotected.append((mtime_ns, size, path))
+        remaining_unprotected.sort(key=lambda item: (item[0], item[2].as_posix()))
+        for _mtime_ns, size, path in remaining_unprotected:
+            if total_bytes <= CORPORATE_ACTION_RUN_FILES_MAX_BYTES and total_files <= CORPORATE_ACTION_RUN_FILES_MAX_FILES:
+                break
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                continue
+            total_bytes -= size
+            total_files -= 1
+            removed_files += 1
+            removed_bytes += size
+            touched_dirs.add(path.parent)
+        for parent in touched_dirs:
+            try:
+                if parent.is_dir() and not any(parent.iterdir()):
+                    parent.rmdir()
+            except OSError:
+                pass
+        if total_bytes > CORPORATE_ACTION_RUN_FILES_MAX_BYTES or total_files > CORPORATE_ACTION_RUN_FILES_MAX_FILES:
+            raise ValueError(
+                f"corporate-action run-file cap exceeded after cleanup: "
+                f"bytes={total_bytes}/{CORPORATE_ACTION_RUN_FILES_MAX_BYTES} "
+                f"files={total_files}/{CORPORATE_ACTION_RUN_FILES_MAX_FILES}"
+            )
+        summary = {
+            "removed_files": removed_files,
+            "removed_bytes": removed_bytes,
+            "retained_files": total_files,
+            "retained_bytes": total_bytes,
+            "max_bytes": CORPORATE_ACTION_RUN_FILES_MAX_BYTES,
+            "max_files": CORPORATE_ACTION_RUN_FILES_MAX_FILES,
+            "retention_days": CORPORATE_ACTION_RUN_FILES_RETENTION_DAYS,
+        }
+        self.corporate_action_run_file_cleanup = summary
+        return summary
 
     def _write_keyed(self, dataset: str, run_date: str, dataset_records: Sequence[SourceRecord], *, ingest_run_id: str) -> None:
         """Write one declared 6A dataset through the keyed partition writer. In dual mode a failure is
@@ -438,6 +594,14 @@ class MarketDataStorageWriter:
         normalized_refs: list[dict[str, Any]] = []
         feature_refs: list[dict[str, Any]] = []
         source = _slug(connector.connector_id)
+        has_corporate_action = any(
+            _slug(dataset) in CORPORATE_ACTION_RUN_FILE_DATASETS for dataset, _ in grouped
+        )
+        if has_corporate_action:
+            self._check_corporate_action_batch_budget(
+                grouped, source=source, ingest_run_id=result.run.ingest_run_id, connector=connector
+            )
+        protected_corporate_action_paths: set[Path] = set()
         skip_daily_run_files = not tw_price_daily_run_files_enabled()
         for (dataset, run_date), dataset_records in sorted(grouped.items()):
             dataset_slug = _slug(dataset)
@@ -478,6 +642,9 @@ class MarketDataStorageWriter:
                     for record in dataset_records
                 ],
             )
+            if dataset_slug in CORPORATE_ACTION_RUN_FILE_DATASETS:
+                protected_corporate_action_paths.add(raw_path)
+                protected_corporate_action_paths.add(normalized_path)
             raw_refs.append(
                 {
                     "ref_type": "raw_object",
@@ -539,6 +706,8 @@ class MarketDataStorageWriter:
                     }
                 )
 
+        if protected_corporate_action_paths:
+            self._cleanup_corporate_action_run_files(source=source, protected=protected_corporate_action_paths)
         self._dual_write_daily_bars(grouped, result=result, connector=connector)
         return MarketDataStorageManifest(
             ingest_run_id=result.run.ingest_run_id,

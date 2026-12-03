@@ -1,11 +1,13 @@
 """Indexed, in-process Taiwan capital events. No network or run-file enumeration.
 
-The accepted ingest owner must publish this projection after durable commit.
-Adapter verification and acknowledgement alone never publish it. That production
-hook is withheld pending the task's artifact-contract extension; no timer or
-second commit authority is introduced here. Normalized run files remain evidence; SQLite retains business
-corrections under a stable event id. A missing projection is unavailable, never
-evidence that a symbol had no corporate action.
+The accepted ingest owner (``services.source_ingestion.pipeline``) publishes this
+projection only after the authoritative committed source receipt, delivery
+acknowledgement, watermark update, and observed-state write all succeed.
+Adapter verification, raw caching, run-file writes, and delivery acknowledgement
+alone never publish it; no timer or second commit authority is introduced here.
+Normalized run files remain bounded evidence; SQLite retains business corrections
+under a stable event id. A missing projection is unavailable, never evidence that
+a symbol had no corporate action.
 """
 from __future__ import annotations
 
@@ -58,8 +60,9 @@ def _timestamp(value: str) -> str:
 def persist_verified_actions(root: str | Path, rows: Sequence[Mapping[str, Any]]) -> None:
     """Publish accepted rows in one transaction; replay does not add revisions.
 
-    Internal index writer, not a receipt/commit authority. The production
-    pipeline hook is deliberately not wired until its artifact scope is admitted.
+    Internal index writer invoked by ``IngestPipelineService`` only after the
+    existing authoritative committed source receipt succeeds; not a separate
+    commit authority.
 
     Retains all distinct corrections; no history eviction. Capacity refuses a
     write so the controller cannot acknowledge it. No writer timer or thread.

@@ -426,6 +426,9 @@ TW_TRADING_HOLIDAYS_DATASET = "tw_trading_holidays"
 TW_TRADING_SUSPENSION_DATASET = "tw_trading_suspension"
 SURVIVORSHIP_EVIDENCE_DATASETS = frozenset({TW_TRADING_HOLIDAYS_DATASET, TW_TRADING_SUSPENSION_DATASET})
 CORPORATE_ACTION_DATASET = "tw_corporate_action"
+CORPORATE_ACTION_RAW_CACHE_MAX_BYTES = 128 * 1024 * 1024
+CORPORATE_ACTION_RAW_CACHE_MAX_BUNDLES = 120
+CORPORATE_ACTION_RAW_CACHE_RETENTION_DAYS = 90
 CORPORATE_ACTION_KEYS = (
     "action_id", "venue", "action_type", "effective_date", "halt_start", "halt_end_inclusive", "resume_date",
     "previous_close", "reference_price", "ratio_as_published", "price_factor", "quantity_factor",
@@ -2800,9 +2803,94 @@ class CollectorBundleAdapter:
                 os.replace(tmp, manifest_path)
         # Verification/raw caching is not accepted-ingest authority. In
         # particular, do not publish corporate actions here or from the delivery
-        # acknowledgement: the pipeline can still fail receipt/watermark work.
-        # The source remains disabled pending an admitted post-commit index hook
-        # in the existing pipeline owner (outside this task's artifact contract).
+        # acknowledgement: the pipeline publishes the consumer index only after
+        # the authoritative committed source receipt in pipeline.py.
+        if self.dataset == CORPORATE_ACTION_DATASET:
+            protected = {self._raw_bundle_path(bundle).resolve() for bundle, _ in plan}
+            self._prune_corporate_action_raw_bundles(protected)
+
+    def _prune_corporate_action_raw_bundles(self, protected: set[Path]) -> None:
+        """Bound and clean cached corporate-action raw bundle directories only.
+
+        Keeps every bundle in the active pull plus the newest persisted boundary
+        bundle so verified no-new-data boundary checks remain intact.
+        """
+        base = self._raw_root() / "raw" / _slug(self.connector_id) / _slug(self.dataset)
+        if not base.is_dir():
+            return
+        bundles: list[tuple[int, int, str, Path, bool]] = []
+        for date_dir in sorted(base.glob("date=*")):
+            if not date_dir.is_dir():
+                continue
+            for bundle_dir in sorted(date_dir.glob("bundle-*")):
+                if not bundle_dir.is_dir():
+                    continue
+                size = 0
+                mtime_ns = 0
+                for item in bundle_dir.rglob("*"):
+                    if not item.is_file():
+                        continue
+                    try:
+                        st = item.stat()
+                    except OSError:
+                        continue
+                    size += st.st_size
+                    mtime_ns = max(mtime_ns, st.st_mtime_ns)
+                if mtime_ns == 0:
+                    try:
+                        mtime_ns = bundle_dir.stat().st_mtime_ns
+                    except OSError:
+                        continue
+                has_boundary = (bundle_dir / "persisted_boundary.json").is_file()
+                bundles.append((mtime_ns, size, date_dir.name, bundle_dir, has_boundary))
+        if not bundles:
+            return
+        protected_resolved = set(protected)
+        persisted = [b for b in bundles if b[4]]
+        if persisted:
+            newest_persisted = max(persisted, key=lambda b: (b[2], b[0], b[3].name))
+            protected_resolved.add(newest_persisted[3].resolve())
+        total_bytes = sum(b[1] for b in bundles)
+        total_bundles = len(bundles)
+        touched_dates: set[Path] = set()
+        cutoff_ns = (
+            int((time.time() - CORPORATE_ACTION_RAW_CACHE_RETENTION_DAYS * 86400) * 1_000_000_000)
+            if CORPORATE_ACTION_RAW_CACHE_RETENTION_DAYS > 0
+            else None
+        )
+        unprotected: list[tuple[int, int, Path]] = []
+        for mtime_ns, size, _date_name, bundle_dir, _has_boundary in bundles:
+            if bundle_dir.resolve() in protected_resolved:
+                continue
+            if cutoff_ns is not None and mtime_ns < cutoff_ns:
+                shutil.rmtree(bundle_dir, ignore_errors=True)
+                total_bytes -= size
+                total_bundles -= 1
+                touched_dates.add(bundle_dir.parent)
+            else:
+                unprotected.append((mtime_ns, size, bundle_dir))
+        unprotected.sort(key=lambda b: (b[0], b[2].as_posix()))
+        for _mtime_ns, size, bundle_dir in unprotected:
+            if (total_bytes <= CORPORATE_ACTION_RAW_CACHE_MAX_BYTES
+                    and total_bundles <= CORPORATE_ACTION_RAW_CACHE_MAX_BUNDLES):
+                break
+            shutil.rmtree(bundle_dir, ignore_errors=True)
+            total_bytes -= size
+            total_bundles -= 1
+            touched_dates.add(bundle_dir.parent)
+        for date_dir in touched_dates:
+            try:
+                if date_dir.is_dir() and not any(date_dir.iterdir()):
+                    date_dir.rmdir()
+            except OSError:
+                pass
+        if (total_bytes > CORPORATE_ACTION_RAW_CACHE_MAX_BYTES
+                or total_bundles > CORPORATE_ACTION_RAW_CACHE_MAX_BUNDLES):
+            raise SourceEvidenceError(
+                f"corporate-action raw bundle cache cap exceeded: "
+                f"bytes={total_bytes}/{CORPORATE_ACTION_RAW_CACHE_MAX_BYTES} "
+                f"bundles={total_bundles}/{CORPORATE_ACTION_RAW_CACHE_MAX_BUNDLES}"
+            )
 
 
 @dataclass(frozen=True)

@@ -846,10 +846,14 @@ the probe output. Broader hosted intake acceptance stays with
 
 SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202 adds the disabled source
 `collector-tw-corporate-actions`. **Do not activate or merge this draft.**
-Historical TWSE par-value ratios/halt starts, hosted run-file capacity/cleanup
-and accepted-ingest index publication remain unresolved. The production index
-hook is deliberately unwired: raw verification, run files and delivery ack do
-not publish consumer-visible actions. Pipeline work after ack can still fail.
+B2 (bounded raw/normalized run-file and raw bundle cache caps/cleanup) and B3
+(post-commit consumer index publication at the authoritative committed source
+receipt in `services/source_ingestion/pipeline.py`) are implemented and tested
+pending independent Codex2 review. Raw verification, run files and delivery ack
+alone never publish consumer-visible actions; post-ack watermark/observed/index
+failures roll back the watermark/receipt and retry safely. **B1 remains an open
+source acceptance blocker** with market-data owner `cb4f6795`: dated official
+TWSE par-value share ratios and halt-start records are still missing.
 Exact responses, hashes, query forms, runtime budget and
 remaining acceptance are in the task's `docs/deployment/evidence/.../evidence.json`.
 The worker has not installed anything on the collector host or hosted.
@@ -926,15 +930,22 @@ Local fixtures satisfy neither hosted gate.
 
 Storage is registered in `docs/operations/storage-manifest.json`. Offline base
 reference measurement: 5621 rows, median 719 B/row (max 779 B), SQLite 6561792 B
-including indexes. This excludes per-security detail/provenance expansion and
-is not a hosted measurement. Budget 6000 new events/year and 12000/two-year
-recovery, plus corrections. The index refuses above 100000 revisions, 16 KiB/row
-or 128 MiB; its rollback journal can transiently add another 128 MiB and is
-removed on transaction completion. History is never silently evicted: capacity
-requires an owner-approved archive/rebuild. Collector bundles reuse the existing
-90-day pruner (<=90 daily runs plus approved recovery at the intended cadence,
-<=64 MiB raw responses/run). Hosted raw caches and raw/normalized JSONL run files
-still need a verified per-source cap/cleanup. The governed artifact extension
-for the necessary storage-writer integration was rejected. The accepted-ingest
-publication hook also needs the existing pipeline owner's artifact scope; keep this source
-disabled until that contract is extended and the integration is reviewed.
+including indexes; raw+normalized JSONL run files 42237946 B across 900 files
+(450 raw 21366297 B + 450 normalized 20871649 B; 7514.31 B/row), and a 500-event
+collector pull measures 4088422 B across 280 run files plus 2678331 B raw bundle
+cache. This excludes per-security detail/provenance expansion and is not a hosted
+measurement. Budget 6000 new events/year and 12000/two-year recovery, plus
+corrections. The index refuses above 100000 revisions, 16 KiB/row or 128 MiB; its
+rollback journal can transiently add another 128 MiB and is removed on transaction
+completion. History is never silently evicted: capacity requires an owner-approved
+archive/rebuild. Collector bundles reuse the existing 90-day pruner (<=90 daily
+runs plus approved recovery at the intended cadence, <=64 MiB raw responses/run).
+Hosted JSONL run files (`tw_corporate_action`, `tw_corporate_action_capture`) are
+capped at 128 MiB / 4096 files / 90 days with write-time oldest-first pruning in
+`MarketDataStorageWriter` (never touching `actions.sqlite3` or other datasets);
+hosted raw bundle caches are capped at 128 MiB / 120 bundles / 90 days in
+`CollectorBundleAdapter`. Consumer index publication runs only after the
+authoritative committed source receipt in `services/source_ingestion/pipeline.py`.
+Keep this source disabled and the PR as draft until B1 source evidence,
+independent review, consumer receipt, and operator-gated install/hosted proof are
+complete.
