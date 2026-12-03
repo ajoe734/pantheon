@@ -603,13 +603,16 @@ def test_return_reviewer_snapshot_correction_and_independent_readback_pg(
         count = conn.execute(f'SELECT count(*) FROM {fresh._notes_store.table}').fetchone()[0]
         assert count==2  # original and exactly one correction, including lost-response retry
     # The normal chair reader independently resolves each cited snapshot from its owner.
-    def source_read(mid, tenant, cache):
-        return controller.owners._action_meeting(persona,mid,cache)
-    monkeypatch.setattr(mo,'_source_meeting',source_read)
+    research['allowed_consult_actors'].add('consultation-svc')
+    monkeypatch.setenv('PANTHEON_CONSULTATION_API_URL',controller.owners.env['PANTHEON_CONSULTATION_API_URL'])
+    monkeypatch.setenv('CONSULTATION_SERVICE_TOKEN_FILE',controller.owners.env['CONSULTATION_SERVICE_TOKEN_FILE'])
+    before_source_reads=len(research['consult_identities'])
     readback = mo.read_meeting_actions({'tenant_id':TENANT,'meeting_id':'mtg-next-independent',
         'meeting_series':reviewing['meeting_series']},transport=transport)
     result = next(e for e in readback['evidence'] if e['artifact_id']==notes[0]['note_id'])
     assert result['status']=='ok' and result['source_status']=='ok',result
+    independent=research['consult_identities'][before_source_reads:]
+    assert len(independent)==2 and all(i.actor_id=='consultation-svc' and i.tenant_id==TENANT for i in independent)
     assert [mo.source_identity(r) for r in result['source_evidence']] == [mo.source_identity(r) for r in selected]
     assert len([r for r in result['source_evidence'] if r['meeting_id']==reviewing['meeting_id']])==2
     # An owner note is immutable; ref digests cannot be swapped by replay.

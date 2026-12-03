@@ -52,7 +52,8 @@ def action_system(system, tmp_path, monkeypatch):
     controller.owners._action_capability_owner = cap
     state = {"tickets": {ticket()["ticket_id"]: ticket()}, "notes": {}, "artifacts": {}, "commands": {}, "calls": [],
              "meetings": {}, "patch_outage": False, "lose_submit_reply": False, "consult_outage": False,
-             "notes_outage": False, "consult_status": 200, "consult_identities": []}
+             "notes_outage": False, "consult_status": 200, "consult_identities": [],
+             "allowed_consult_actors": {"persona:persona-cycle-test"}}
     # Consultation is a different owner: exercise its actual required-tenant and
     # service-token authenticator instead of accepting Research's tenant header.
     from services.consultation.auth import authenticate, ConsultationAuthError
@@ -84,7 +85,7 @@ def action_system(system, tmp_path, monkeypatch):
                     return
                 state["consult_identities"].append(identity)
                 assert identity.actor_type == "service"
-                assert identity.actor_id == "persona:persona-cycle-test"
+                assert identity.actor_id in state["allowed_consult_actors"]
                 assert identity.tenant_id == "tenant-a"
                 code = 503 if state["consult_outage"] else state["consult_status"]
                 self.reply(code, state["meetings"].get(self.path.rsplit("/", 1)[1], {}) if code == 200

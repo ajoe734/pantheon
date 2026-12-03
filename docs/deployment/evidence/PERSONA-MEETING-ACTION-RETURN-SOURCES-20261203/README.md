@@ -41,7 +41,9 @@ second registry, service, queue or writer.
   PostgreSQL execution tests use the same public snapshots with isolated local
   tenant/persona/ticket bindings, the real Research HTTP routes and owner, the
   ordinary Persona broker-record/controller path and independent Consultation
-  readback. The model and Consultation HTTP fixture are doubles; these tests do
+  readback. The production Consultation source reader uses `consultation-svc`
+  for both snapshot GETs, authenticated separately from the Persona principal.
+  The model and Consultation HTTP fixture are doubles; these tests do
   not claim a natural model event or hosted product acceptance.
 * The read-only followthrough report adds `return_sources`: accessible evidence
   in ordinary Observe is distinct from a natural same-ticket resubmission whose
