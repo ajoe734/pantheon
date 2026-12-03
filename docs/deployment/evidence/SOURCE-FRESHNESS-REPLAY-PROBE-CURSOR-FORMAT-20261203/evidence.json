@@ -1,0 +1,85 @@
+{
+  "task_id": "SOURCE-FRESHNESS-REPLAY-PROBE-CURSOR-FORMAT-20261203",
+  "parent_task_id": "SOURCE-FRESHNESS-NEWEST-VALID-RECEIPT-20261202",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "problem_class": "RC2: Same class, health that lies: source freshness (market-data owner cb4f6795)",
+  "root_cause": "The committed replay_hosted.py matched incident.watermark whole-string against 'status-recollect-2025-12-02', but the hosted incident receipt ingest-3ec22b9a1f2f stores a collector cursor watermark ('2026-12-02T16:04:55Z#status-recollect-2025-12-02'), causing exit 77. README.md also omitted '-w /workspace' and '-e PYTHONPATH=/workspace', causing ModuleNotFoundError for 'services' when executing the script by path inside the served source-ingest image.",
+  "change": {
+    "replay_hosted.py": "Added _watermark_run_label(watermark) using rpartition('#') and matched incident receipt ingest-3ec22b9a1f2f (status 'completed') by the bundle run label after the final '#' ('status-recollect-2025-12-02'). Any other label, non-string, or missing '#' still returns exit 77. Baseline commit/SHA-256 and all verdict logic are unchanged.",
+    "verify_replay_local.py": "Updated synthetic journals to use the real hosted collector cursor form ('2026-12-02T16:04:55Z#status-recollect-2025-12-02') and proved exit 0 (real cursor passes), exit 77 (wrong label, missing '#', missing incident receipt), and exit 1 (baseline-fresh and candidate-stale), while keeping the write/network audit hook, clock cutoff, and snapshot byte-immutability checks.",
+    "README.md": "Updated the documented docker run command to set -w /workspace and -e PYTHONPATH=/workspace (alongside --pull never --network none --read-only --memory 1g --cpus 1 --cap-drop ALL --security-opt no-new-privileges -e PYTHONDONTWRITEBYTECODE=1 and read-only mounts) and documented the cursor run-label match and local verifier coverage.",
+    "problem-register.md": "Registered SOURCE-FRESHNESS-REPLAY-PROBE-CURSOR-FORMAT-20261203 in the RC2 row 'Same class, health that lies: source freshness (market-data owner cb4f6795)'."
+  },
+  "scope": {
+    "docs_only": true,
+    "services_changed": false,
+    "verdict_logic_changed": false,
+    "runtime_writer_changes": false,
+    "hosted_access_by_worker": false,
+    "baseline_commit": "61046bd01bead95fa84aff1bfc37f2f676f61e84",
+    "baseline_runtime_sha256": "0229e1bbe6b5454e0421cc4d0987623cab37480c438be1a5fdcfc246b72e81f3",
+    "files": [
+      "docs/deployment/evidence/SOURCE-FRESHNESS-NEWEST-VALID-RECEIPT-20261202/replay_hosted.py",
+      "docs/deployment/evidence/SOURCE-FRESHNESS-NEWEST-VALID-RECEIPT-20261202/verify_replay_local.py",
+      "docs/deployment/evidence/SOURCE-FRESHNESS-NEWEST-VALID-RECEIPT-20261202/README.md",
+      "docs/operations/problem-register.md",
+      "docs/deployment/evidence/SOURCE-FRESHNESS-REPLAY-PROBE-CURSOR-FORMAT-20261203/evidence.json"
+    ]
+  },
+  "validation": {
+    "pre_fix_reproduction": {
+      "command": ".venv-pantheon/bin/python3 docs/deployment/evidence/SOURCE-FRESHNESS-NEWEST-VALID-RECEIPT-20261202/verify_replay_local.py --baseline-runtime /tmp/source-freshness-baseline-runtime.py",
+      "target": "Unmodified replay_hosted.py against updated verify_replay_local.py using real collector cursor form",
+      "result": "replay_hosted.py exited 77 (unavailable) on watermark '2026-12-02T16:04:55Z#status-recollect-2025-12-02'; verify_replay_local.py asserted returncode == 0 and exited 1",
+      "exit_code": 1
+    },
+    "synthetic_replay_after_fix": {
+      "command": ".venv-pantheon/bin/python3 docs/deployment/evidence/SOURCE-FRESHNESS-NEWEST-VALID-RECEIPT-20261202/verify_replay_local.py --baseline-runtime /tmp/source-freshness-baseline-runtime.py",
+      "result": "SYNTHETIC_REPLAY_CHECKS=passed (real cursor 0, wrong-label/missing-#/missing-receipt 77, baseline-fresh/candidate-stale 1, clock cutoff, no file writes, no network, unchanged snapshots)",
+      "cases": {
+        "real_cursor_form": {"exit_code": 0, "verdict": "passed", "receipt_count": 2, "before_stale": true, "after_stale": false},
+        "wrong_label": {"exit_code": 77, "verdict": "unavailable"},
+        "missing_hash": {"exit_code": 77, "verdict": "unavailable"},
+        "missing_incident_receipt": {"exit_code": 77, "verdict": "unavailable"},
+        "baseline_fresh": {"exit_code": 1, "verdict": "failed", "before_stale": false, "after_stale": false},
+        "candidate_stale": {"exit_code": 1, "verdict": "failed", "before_stale": true, "after_stale": true}
+      },
+      "exit_code": 0
+    },
+    "pythonpath_importability": {
+      "command": "(\"$PANTHEON_DEPENDENCY_PYTHON\" docs/deployment/evidence/SOURCE-FRESHNESS-NEWEST-VALID-RECEIPT-20261202/replay_hosted.py --help || echo WITHOUT_PYTHONPATH_EXIT=$?) && (PYTHONPATH=\"$PWD\" \"$PANTHEON_DEPENDENCY_PYTHON\" docs/deployment/evidence/SOURCE-FRESHNESS-NEWEST-VALID-RECEIPT-20261202/replay_hosted.py --help >/dev/null && echo WITH_PYTHONPATH_EXIT=0)",
+      "result": "Without PYTHONPATH: ModuleNotFoundError: No module named 'services' (exit 1); with PYTHONPATH=$PWD: exit 0",
+      "exit_code": 0
+    },
+    "watermark_label_edge_cases": {
+      "command": ".venv-pantheon/bin/python3 -c 'import runpy; fn=runpy.run_path(\"docs/deployment/evidence/SOURCE-FRESHNESS-NEWEST-VALID-RECEIPT-20261202/replay_hosted.py\")[\"_watermark_run_label\"]; assert fn(\"2026-12-02T16:04:55Z#status-recollect-2025-12-02\")==\"status-recollect-2025-12-02\"; assert fn(\"2026-12-02T16:04:55Z#prefix#status-recollect-2025-12-02\")==\"status-recollect-2025-12-02\"; assert fn(\"2026-12-02T16:04:55Z#status-recollect-2025-12-02#extra\")==\"extra\"; assert fn(\"status-recollect-2025-12-02\") is None; assert fn(\"\") is None; assert fn(None) is None; print(\"WATERMARK_LABEL_EDGE_CASES=passed\")'",
+      "result": "WATERMARK_LABEL_EDGE_CASES=passed",
+      "exit_code": 0
+    },
+    "diff_check": {
+      "command": "git diff --check",
+      "result": "clean; zero files modified under services/",
+      "exit_code": 0
+    }
+  },
+  "hosted_acceptance": {
+    "status": "pending",
+    "owner": "market-data coordinator cb4f6795",
+    "served_reference": "Root 47025250067, served source-ingest image sha256:15be5753",
+    "trigger": "After this PR merges into origin/dev",
+    "required_result": "cb4f6795 runs the committed replay_hosted.py from origin/dev read-only in the served source-ingest image on the hosted snapshot with --network none and read-only mounts, obtains exit 0, and records the parent SOURCE-FRESHNESS-NEWEST-VALID-RECEIPT-20261202 hosted milestone.",
+    "evidence_refs": []
+  },
+  "runtime_budget": {
+    "new_writer": false,
+    "recurring_cadence": "none",
+    "persistent_size_bytes": 0,
+    "persistent_count": 0,
+    "growth_bytes_per_day": 0,
+    "cap_bytes": 0,
+    "cleanup": "Docs and read-only replay probe repair only; zero runtime files, jobs, or persistent writers added. Local synthetic verification removes its TemporaryDirectory in a finally block."
+  },
+  "residual_findings": [],
+  "remaining_delivery": "Independent Claude exact-head review, required CI checks, and canonical supervisor integration remain pending; read-only hosted proof is owned by cb4f6795 after merge. Local results do not claim merged, deployed, or accepted."
+}
