@@ -397,5 +397,33 @@
     "path": "twse-reduction-empty-20260214-20260516.json",
     "sha256": "2bc084ac1baf83d0dcbfd05912fa194882fa4364bf03d32dfbf56a0bcd3f9098",
     "fetched_at": "2026-12-03T13:04:22.998395+00:00"
+  },
+  {
+    "url": "https://www.twse.com.tw/rwd/zh/exRight/TWT49UDetail?STK_NO=1312A&T1=20260611&response=json",
+    "status": 200,
+    "fetched_at": "2026-12-03T16:33:26+00:00",
+    "sha256": "a9b606c7e8a273f03a27f8580a3dea4bac40870f9e96ba1c7ca90d438188165b",
+    "path": "twse-1312A-20260611-detail.json"
+  },
+  {
+    "url": "https://www.twse.com.tw/rwd/zh/exRight/TWT49UDetail?STK_NO=8112A&T1=20260706&response=json",
+    "status": 200,
+    "fetched_at": "2026-12-03T16:33:31+00:00",
+    "sha256": "7cd487a6fe43b98b09a8d0b42c9fdaa21847bebe8cbd73bc5fc88fa768dff777",
+    "path": "twse-8112A-20260706-detail.json"
+  },
+  {
+    "url": "https://www.twse.com.tw/rwd/zh/exRight/TWT49UDetail?STK_NO=1312&T1=20260611&response=json",
+    "status": 200,
+    "fetched_at": "2026-12-03T16:33:36+00:00",
+    "sha256": "1ddfe8e7b48a1882fe0bbb38c89ab686f12b790be2cbfa4685e9443e4b3aa3c3",
+    "path": "twse-1312-20260611-detail.json"
+  },
+  {
+    "url": "https://www.twse.com.tw/rwd/zh/exRight/TWT49UDetail?STK_NO=3717&T1=20260528&response=json",
+    "status": 200,
+    "fetched_at": "2026-12-03T16:33:42+00:00",
+    "sha256": "432902cf97c5a6355025afb06302b86780d76e4a046c12a9013606d59bdf901c",
+    "path": "twse-3717-20260528-detail.json"
   }
 ]

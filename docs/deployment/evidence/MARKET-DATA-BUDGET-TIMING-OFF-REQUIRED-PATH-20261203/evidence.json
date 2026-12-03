@@ -2,7 +2,7 @@
   "task_id": "MARKET-DATA-BUDGET-TIMING-OFF-REQUIRED-PATH-20261203",
   "owner": "Codex2",
   "reviewer": "Claude",
-  "base_dev_commit": "3c70c5bdbd501652784479a1e6ff2ff51c8e391d",
+  "base_dev_commit": "d012459b8f2b0b0d46b680382360f60269603fe4",
   "problem_class": "RC1 / Same class, writer-transaction timing on the required path (market-data owner cb4f6795)",
   "delivery": {
     "state": "source prepared for independent review; not merged, deployed or accepted",
@@ -185,5 +185,12 @@
   "validation_notes": [
     "Initial injected-clock test failed on unrelated file/live ratio for a two-key SQLite fixture; normalized only the tiny timing fixture file_bytes. Full-volume capacity measurement passed.",
     "The existing test venv has pytest and pyarrow 26.0.1; a separate task venv supplies pytest/PyYAML for workflow selection validation. Initial combined collection lacked PyYAML and was rerun separately; no skips count as passes."
-  ]
+  ],
+  "integration_refresh": {
+    "previous_head": "65f130fe86c245825cc7f1a53e95c00d046f2b46",
+    "base_dev_commit": "d012459b8f2b0b0d46b680382360f60269603fe4",
+    "reason": "Auto-integrator returned PR #8380 for a real problem-register conflict.",
+    "resolution": "Keep dev incident wording and all unrelated dev entries; retain task implementation classification, explicit opt-in and pending review status. Checker, tests and workflow merge without conflict.",
+    "approval": "New head requires fresh independent Claude exact-head review; prior approval is not reused."
+  }
 }
