@@ -102,9 +102,7 @@ _OFFICIAL_TW_DATASETS = {
     and str(endpoint.get("status") or "").startswith("implemented")
 }
 _TAIFEX_CHIP_CONNECTOR_ID = "tw-taifex-futures-options-chip"
-_TAIFEX_CHIP_DATASETS = frozenset(
-    {"taifex_futures_chip", "taifex_options_chip", "taifex_ssf_contracts", "taifex_tx_daily"}
-)
+_TAIFEX_SSF_DATASET = "taifex_ssf_contracts"
 _FINMIND_BROKER_CONNECTOR_ID = "tw-finmind-broker-daily-report"
 _FINMIND_BROKER_DATASET = "tw_broker_top"
 _FINMIND_BROKER_MAX_RECORDS = 1000
@@ -681,7 +679,7 @@ class SourceProvisioningReconciler:
         if definition is not None:
             return collector_host_configured() and requirement.dataset in definition.datasets
         if connector_id == _TAIFEX_CHIP_CONNECTOR_ID:
-            return requirement.market.upper() == "TW" and requirement.dataset in _TAIFEX_CHIP_DATASETS
+            return requirement.market.upper() == "TW" and requirement.dataset == _TAIFEX_SSF_DATASET
         if connector_id == _FINMIND_BROKER_CONNECTOR_ID:
             return requirement.market.upper() == "TW" and requirement.dataset == _FINMIND_BROKER_DATASET
         if connector_id == "tw-finmind-datasets":
@@ -730,11 +728,9 @@ class SourceProvisioningReconciler:
             return payload
         if connector_id == _TAIFEX_CHIP_CONNECTOR_ID:
             adapter_cfg = dict(payload.get("adapter_config") or {})
-            adapter_cfg["dataset"] = requirement.dataset
+            adapter_cfg["dataset"] = _TAIFEX_SSF_DATASET
             payload["adapter_config"] = adapter_cfg
-            request["dataset"] = requirement.dataset
-            if requirement.dataset != "taifex_ssf_contracts" and request.get("contracts") is None:
-                request["contracts"] = ["TX", "MTX"]
+            request["dataset"] = _TAIFEX_SSF_DATASET
             payload["request"] = request
             payload["allow_empty"] = False
             payload.pop("empty_reason", None)

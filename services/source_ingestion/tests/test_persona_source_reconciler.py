@@ -1037,6 +1037,28 @@ def test_taifex_and_broker_connectors_are_reconciler_allowlisted_by_exact_id(
 
 
 @pytest.mark.parametrize(
+    "other_taifex_dataset",
+    ["taifex_futures_chip", "taifex_options_chip", "taifex_tx_daily"],
+)
+def test_taifex_ssf_connector_rejects_other_taifex_datasets(
+    tmp_path: Path, other_taifex_dataset: str,
+) -> None:
+    """N1: tw-taifex-futures-options-chip is allowlisted solely for taifex_ssf_contracts;
+    futures/options/TX daily have their own dedicated profile connectors."""
+    reconciler, connectors, schedules = _reconciler(tmp_path)
+    result = reconciler.reconcile_persona(
+        _persona(
+            connector_candidates=["tw-taifex-futures-options-chip"],
+            dataset=other_taifex_dataset,
+        )
+    )
+    assert result.summary["unsupported"] == 1
+    assert result.actions[0].status == "unsupported"
+    assert connectors.get_config("tw-taifex-futures-options-chip") is None
+    assert schedules.get_schedule("tw-taifex-futures-options-chip") is None
+
+
+@pytest.mark.parametrize(
     ("custom_id", "provider_name", "dataset"),
     [
         ("tw-finmind-unapproved-custom", "FinMind", "tw_broker_top"),
