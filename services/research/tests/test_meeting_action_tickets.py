@@ -914,3 +914,20 @@ def test_operator_inbox_alias_requires_a_real_human_operator_for_input(world, ac
     denied = command(world, waiting, "provide_input", actor=actor, roles=roles, evidence_note=inline_report())
     assert denied.status_code == 403, denied.text
     assert world[2]._tickets_store.get(waiting["ticket_id"]) == before and note_count(world) == 0
+
+
+def test_meeting_note_retains_exact_equal_id_snapshot_references(world):
+    ticket=create(world)
+    refs=[{'kind':'meeting_case_item','artifact_id':'facts:member_book:equal-id',
+        'meeting_id':mid,'case_file_id':'case-'+digest[:8],'checksum':digest}
+        for mid,digest in [('mtg-origin','a'*64),('mtg-review','b'*64)]]
+    payload={'meeting_ticket_id':ticket['ticket_id'],'idempotency_key':'exact-snapshots',
+             'title':'Comparison','body':'Compare the two owner snapshots.','source_refs':refs}
+    response=world[1].post('/api/research/notes',json=payload,headers=headers('persona-1',('persona',)))
+    saved=advance(response)
+    readback=advance(world[1].get('/api/research/notes/'+saved['note_id'],headers=headers('consultation-svc',('service',))))
+    assert readback['source_refs']==refs and readback['_meeting_digest']==saved['_meeting_digest']
+    assert advance(world[1].post('/api/research/notes',json=payload,headers=headers('persona-1',('persona',))))==saved
+    swapped=copy.deepcopy(payload)
+    swapped['source_refs'][1]['checksum']=refs[0]['checksum']
+    assert world[1].post('/api/research/notes',json=swapped,headers=headers('persona-1',('persona',))).status_code==409
