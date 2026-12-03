@@ -278,8 +278,12 @@ def classify_meeting_origin(meeting: Mapping[str, Any], packets: Iterable[Mappin
             opened = {str(r.get("item_id") if isinstance(r, Mapping) else r) for r in meeting.get("evidence_refs") or []}
             opened |= {str(i.get("item_id")) for i in items}
             shared = sorted(cited & opened)
+            search = meeting.get("evidence_search") if isinstance(meeting.get("evidence_search"), Mapping) else {}
+            public_query = norm(search.get("query"))
             queries = sorted({str((i.get("subject_fields") or {}).get("search_query"))
                               for i in items if (i.get("subject_fields") or {}).get("search_query")})
+            if public_query and public_query not in queries:
+                queries.insert(0, public_query)
             out.update(origin="persona_consult_request", persona_id=persona_id, packet_id=packet.get("packet_id"),
                        citation_delivered=bool(shared), cited_item_ids=shared[:8],
                        evidence_query=queries[0] if queries else None)
@@ -290,34 +294,46 @@ def classify_meeting_origin(meeting: Mapping[str, Any], packets: Iterable[Mappin
             # Delivery of a citation is not relevance. Relevance stays unproven unless the opening's real
             # question, scope and the cited item's own sourced retrieval all line up; no wording is judged.
             question = norm(params.get("question"))
-            checks = {
+            question_checks = {
                 "question_recorded_and_asked": bool(question) and norm(meeting.get("topic"))[:len(question)] == question[:500],
                 "scope_matches": (not params.get("meeting_type") or params.get("meeting_type") in
                                   {meeting.get("meeting_type"), meeting.get("meeting_code")})
                                  and (not params.get("subject_ref") or params.get("subject_ref") == meeting.get("subject_ref")),
-                "cited_item_sourced": any(
-                    i.get("item_id") in shared and i.get("source_owner") and i.get("source_id")
-                    and (i.get("kind") != "search_excerpt" or bool(i.get("citations")))
-                    for i in items),
-                "retrieved_with_the_question": bool(question) and any(
-                    i.get("item_id") in shared and question[:200] in norm((i.get("subject_fields") or {}).get("search_query"))
-                    for i in items),
             }
-            # Matching retrieval metadata only proves delivery. The Persona's own recorded consult_request
-            # parameters say which permitted item bears on which question (support/comparator; "unresolved" is
-            # not a relevance claim). The same item, the same question and the matched opening receipt must agree.
-            def _same_item_assessed(a: Any) -> bool:
-                return (isinstance(a, Mapping) and a.get("item_id") in shared
-                        and a.get("role") in {"support", "comparator"} and bool(norm(a.get("summary")))
-                        and (not a.get("question") or norm(a.get("question"))[:200] == question[:200]))
-            checks["persona_assessed_same_question_and_item"] = bool(question) and any(
-                _same_item_assessed(a) for a in params.get("evidence_assessments") or [])
-            # Test-origin material and an explicitly empty/unavailable Search outcome never qualify.
-            search = meeting.get("evidence_search") if isinstance(meeting.get("evidence_search"), Mapping) else {}
-            checks["not_test_or_unavailable"] = (search.get("status") in (None, "ok") and not any(
-                i.get("item_id") in shared and "test" in {
-                    str(i.get("origin") or "").lower(),
-                    str((i.get("subject_fields") or {}).get("origin") or "").lower()} for i in items))
+
+            # The Persona's own recorded consult_request parameters say which permitted item bears on which
+            # question (support/comparator; "unresolved" is not a relevance claim). Each assessed shared item
+            # is then judged on its own origin: a search excerpt on its own usable source and the query that
+            # retrieved it (an empty/unavailable Search outcome describes Search only), a versioned owner fact
+            # on the original owner read. Test-origin material never qualifies. No wording is judged.
+            def _same_item_assessed(item_id: Any) -> bool:
+                return any(isinstance(a, Mapping) and a.get("item_id") == item_id
+                           and a.get("role") in {"support", "comparator"} and bool(norm(a.get("summary")))
+                           and (not a.get("question") or norm(a.get("question"))[:200] == question[:200])
+                           for a in params.get("evidence_assessments") or [])
+
+            def _item_checks(i: Mapping[str, Any]) -> dict[str, bool]:
+                fields = i.get("subject_fields") if isinstance(i.get("subject_fields"), Mapping) else {}
+                sourced = bool(i.get("source_owner") and i.get("source_id"))
+                tested = "test" in {str(i.get("origin") or "").lower(), str(fields.get("origin") or "").lower()}
+                assessed = bool(question) and _same_item_assessed(i.get("item_id"))
+                if i.get("kind") == "search_excerpt":
+                    used = norm(fields.get("search_query")) or public_query
+                    return {"persona_assessed_same_question_and_item": assessed,
+                            "cited_item_sourced": sourced and bool(i.get("citations")),
+                            "retrieved_with_the_question": bool(question) and question[:200] in used,
+                            "not_test_or_unavailable": not tested and search.get("status") in (None, "ok")}
+                owner_fact = sourced and i.get("retrieval_mode") == "owner_read" and "@" in str(i.get("source_id"))
+                return {"persona_assessed_same_question_and_item": assessed,
+                        "cited_item_sourced": sourced,
+                        "retrieved_with_the_question": owner_fact,
+                        "not_test_or_unavailable": not tested}
+
+            candidates = [_item_checks(i) for i in items if i.get("item_id") in shared]
+            best = max(candidates, key=lambda c: (all(c.values()), sum(c.values())),
+                       default={"persona_assessed_same_question_and_item": False, "cited_item_sourced": False,
+                                "retrieved_with_the_question": False, "not_test_or_unavailable": False})
+            checks = {**question_checks, **best}
             out["relevance_checks"] = checks
             if all(checks.values()):
                 out["cites_relevant_evidence"] = True

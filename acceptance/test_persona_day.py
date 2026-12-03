@@ -554,3 +554,43 @@ def test_entry_point_reads_a_named_meeting_and_stays_get_only():
     unregistered = pd.run(lambda path: fetch(path) if "personas?" not in path else {"items": []}, NOW, meeting_ids=["m-1"])
     assert unregistered["meeting_origins"][0]["origin"] == "unproven"
     assert "meeting_origins" not in pd.run(fetch, NOW)
+
+
+DIRECT = "facts:strategy_pool:persona-alpha@6"
+
+
+def _direct_meeting(**kw):
+    item = {"item_id": DIRECT, "kind": "strategy_pool", "source_owner": "persona",
+            "source_id": "persona-alpha@6", "retrieval_mode": "owner_read"}
+    base = _meeting(evidence_refs=[DIRECT], case_file_items=[item])
+    base.update(kw)
+    return base
+
+
+def _direct_packet(item_id=DIRECT, role="support"):
+    params = {"meeting_type": "MT-1", "question": QUESTION, "subject_ref": "persona:" + PID,
+              "evidence_assessments": [_assessment(item_id=item_id, role=role)]}
+    return _meeting_packet(requests=OPENED, proposal={"case_file_item_ids": [item_id], "parameters": params})
+
+
+def test_assessed_direct_owner_fact_is_relevant_whatever_search_returned():
+    for search in ({}, {"status": "empty", "query": QUESTION + " strategy-p"}, {"status": "unavailable", "query": QUESTION + " strategy-p"}):
+        got = pd.classify_meeting_origin(_direct_meeting(evidence_search=search), [_direct_packet()], [PID])
+        assert got["cites_relevant_evidence"] is True, (search, got["unproven"])
+        if search:  # the public query is read from evidence_search, not reported missing
+            assert got["evidence_query"] == QUESTION + " strategy-p" and got["unproven"] == []
+
+
+def test_direct_owner_fact_controls_stay_unproven():
+    for packet, meeting in (
+            (_direct_packet(role="unresolved"), _direct_meeting()),
+            (_direct_packet(item_id="other"), _direct_meeting()),
+            (_direct_packet(), _direct_meeting(case_file_items=[{"item_id": DIRECT, "kind": "strategy_pool", "source_owner": "persona",
+                                                               "source_id": "persona-alpha", "retrieval_mode": "owner_read"}])),
+            (_direct_packet(), _direct_meeting(case_file_items=[{"item_id": DIRECT, "kind": "strategy_pool", "source_owner": "persona",
+                                                               "source_id": "persona-alpha@6", "retrieval_mode": "search"}])),
+            (_direct_packet(), _direct_meeting(case_file_items=[{"item_id": DIRECT, "kind": "strategy_pool", "source_owner": "persona",
+                                                               "source_id": "persona-alpha@6", "retrieval_mode": "owner_read",
+                                                               "origin": "test"}]))):
+        got = pd.classify_meeting_origin(meeting, [packet], [PID])
+        assert got["cites_relevant_evidence"] is None
