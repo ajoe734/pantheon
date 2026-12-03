@@ -117,6 +117,110 @@ class CompletePaperAccountHistoryTest(unittest.TestCase):
         result = self.reader(error=AssertionError('must not read')).complete_paper_account_history(self.bindings[-1], self.bindings)
         self.assertEqual(result, {'complete': False, 'reason': 'paper_account_history_retention_not_guaranteed'})
 
+    def test_verified_closed_ancestor_segments_agree_between_telemetry_and_runtime(self):
+        from services.execution.lean_runtime.paper_runtime import (
+            PaperExecutionAlgorithm, paper_account_identity,
+        )
+        fixtures = self.fixture.hosted_closed_segment_fixtures()
+        for runtime_id, case in fixtures.items():
+            with self.subTest(runtime_id=runtime_id):
+                rows = list(reversed(case['fills'])) + [case['snapshot']]
+
+                def _make_source(expected_ids, snapshot_rows):
+                    def _src(*_a, **_kw):
+                        raise AssertionError('legacy partial reader must never be used')
+                    def _snap(ids, tenant):
+                        self.assertEqual(ids, expected_ids)
+                        self.assertEqual(tenant, 'tenant-dev')
+                        return {'complete': True, 'events': snapshot_rows}
+                    _src.paper_account_snapshot = _snap
+                    return _src
+
+                expected_ids = [b['binding_id'] for b in case['bindings']]
+                history = CanonicalFillHistoryReader(
+                    _Empty(), _make_source(expected_ids, rows),
+                ).complete_paper_account_history(case['bindings'][-1], case['bindings'])
+                self.assertTrue(history['complete'], history)
+                self.assertEqual(history['initial_cash'], 100000.0)
+                self.assertEqual(history['binding_lineage'], expected_ids)
+                self.assertEqual(len(history['events']), case['expected_fill_count'])
+                self.assertEqual(
+                    history['pnl_snapshots'][expected_ids[0]]['event_id'],
+                    case['snapshot']['event_id'],
+                )
+                replay = PaperExecutionAlgorithm._replay_account_fills(
+                    paper_account_identity(case['bindings'][-1]),
+                    expected_ids,
+                    history['events'],
+                    history['initial_cash'],
+                    pnl_snapshots=history.get('pnl_snapshots'),
+                )
+                self.assertEqual(replay._fill_count, len(history['events']))
+                self.assertAlmostEqual(replay._cash, case['expected_cash'], places=6)
+
+    def test_closed_segment_refusals_and_agora_unfunded_path(self):
+        import copy
+        fixtures = self.fixture.hosted_closed_segment_fixtures()
+        qh = fixtures['rt-ad81501b']
+        hy = fixtures['rt-3b65a843']
+
+        def _run(bindings, rows):
+            def _src(*_a, **_kw):
+                raise AssertionError('legacy partial reader must never be used')
+            _src.paper_account_snapshot = lambda _ids, _tenant: {'complete': True, 'events': rows}
+            return CanonicalFillHistoryReader(_Empty(), _src).complete_paper_account_history(
+                bindings[-1], bindings,
+            )
+
+        # Open at retirement (legacy cash-share & stock-future)
+        open_qh = copy.deepcopy(qh['fills'])
+        open_qh[3]['metrics']['fill_quantity'] = -0.5
+        self.assertEqual(
+            _run(qh['bindings'], open_qh + [copy.deepcopy(qh['snapshot'])]),
+            {'complete': False, 'reason': 'paper_account_closed_segment_open_position'},
+        )
+        open_hy = copy.deepcopy(hy['fills'])
+        open_hy[3]['metrics']['fill_quantity'] = -1.0
+        self.assertEqual(
+            _run(hy['bindings'], open_hy + [copy.deepcopy(hy['snapshot'])]),
+            {'complete': False, 'reason': 'paper_account_closed_segment_open_position'},
+        )
+        # ledger_cash mismatch
+        bad_cash = copy.deepcopy(qh['snapshot'])
+        bad_cash['metrics']['cash'] = 102200.0
+        self.assertEqual(
+            _run(qh['bindings'], copy.deepcopy(qh['fills']) + [bad_cash]),
+            {'complete': False, 'reason': 'paper_account_closed_segment_ledger_cash_mismatch'},
+        )
+        # snapshot fill_count mismatch
+        for bad_count in (3, 5):
+            bad_cnt = copy.deepcopy(qh['snapshot'])
+            bad_cnt['metrics']['fill_count'] = bad_count
+            self.assertEqual(
+                _run(qh['bindings'], copy.deepcopy(qh['fills']) + [bad_cnt]),
+                {'complete': False, 'reason': 'paper_account_closed_segment_snapshot_fill_count_mismatch'},
+            )
+        # missing snapshot
+        self.assertEqual(
+            _run(qh['bindings'], copy.deepcopy(qh['fills'])),
+            {'complete': False, 'reason': 'paper_account_closed_segment_snapshot_missing'},
+        )
+        self.assertEqual(
+            _run(hy['bindings'], copy.deepcopy(hy['fills'])),
+            {'complete': False, 'reason': 'paper_account_closed_segment_snapshot_missing'},
+        )
+        # Agora rb-95ca4efd single binding, no fills -> unfunded path
+        agora = {
+            'binding_id': 'rb-95ca4efd', 'runtime_id': 'rt-agora-01',
+            'capital_pool_id': 'pool-agora', 'deployment_mode': 'paper', 'status': 'active',
+            'metadata': {'tenant_id': 'tenant-dev', 'persona_id': 'persona-agora'},
+        }
+        unfunded = _run([agora], [])
+        self.assertTrue(unfunded['complete'], unfunded)
+        self.assertTrue(unfunded.get('unfunded'))
+        self.assertIsNone(unfunded['initial_cash'])
+        self.assertEqual(unfunded['events'], [])
+
 
 class AccountCursorFailureTest(unittest.TestCase):
     def test_timeout_on_second_batch_returns_no_partial_book_and_can_recover(self):

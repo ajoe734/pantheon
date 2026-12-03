@@ -1,15 +1,15 @@
 {
   "task_id": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
-  "owner": "Codex2",
+  "owner": "Antigravity",
   "reviewer": "Claude",
   "register_class": "RC2",
   "coordination_owner": "persona-loop owner 77b586b6",
-  "implementation_stage": "generation_3_indexed_history_transient_retry_ready_for_independent_review",
+  "implementation_stage": "generation_5_closed_ancestor_segment_ready_for_independent_review",
   "delivery": {
-    "source": "Generation 3 repairs indexed complete-account reads and retries transient adoption reads without restart. Generations 1 and 2 are merged; this generation requires a fresh exact-head Claude review and canonical integration.",
-    "anchor": "1b81decf9baef8d5a4910f7134d26e57daf3c5e8",
+    "source": "Generation 5 adds verified closed retired-ancestor segment support for legacy no-cost cash-share fills and closed stock-future round trips across runtime adoption, Telemetry complete_paper_account_history, RuntimeSummaryProjectionStore, and acceptance/probes/paper-ledger-carry-across-bindings, plus paper_account metadata on post-rebuild pnl_snapshot emission. Generations 1-3 are merged; Generation 5 requires a fresh exact-head Claude review and canonical integration.",
+    "anchor": "52441e042",
     "merged": false,
-    "hosted": "Generation 3 has no deployment or hosted acceptance receipt. Dispatch reports Root 48/49 durable reads timing out; no new hosted operation was performed by this worker.",
+    "hosted": "Generation 5 has no deployment or hosted acceptance receipt. No hosted ledger edits, hand replay, or live hosted reads were performed by this worker.",
     "no_hosted_mutation_performed": true,
     "source_anchors": [
       "4e1077f0d",
@@ -24,7 +24,8 @@
       "978814a36",
       "a39f8a946",
       "1b81decf9baef8d5a4910f7134d26e57daf3c5e8",
-      "9880fb936"
+      "9880fb936",
+      "52441e042"
     ],
     "previous_delivery": {
       "pr": 8274,
@@ -38,6 +39,13 @@
       "pr": 8302,
       "approved_head": "0ac3e7e80f800d0ca0b4c2b6840a42ed42f0bdf1",
       "merge_commit": "7f6aaa6fc6e887f9aefd7ad63ebc981b35219ff1",
+      "status": "merged",
+      "hosted_acceptance": "pending; retained by existing owner"
+    },
+    "prior_generation_3": {
+      "pr": 8311,
+      "approved_head": "114fbd70d0718de38435179002b006500c52a9cc",
+      "merge_commit": "a4dd368cee1409399a065959caab7316184a24e5",
       "status": "merged",
       "hosted_acceptance": "pending; retained by existing owner"
     }
@@ -612,5 +620,115 @@
     },
     "review_required": "Fresh exact-head review by original independent reviewer Claude, including the original short chunked/fixed HTTP reproduction. The old 1f3239760 approval remains historical only.",
     "hosted_obligations": "Unchanged three-account signed fill/count/holdings reconciliation, BFF trading-pulse and portfolio-book readbacks, and next natural successor cash/holdings equality after an authorized Root serves the change. Existing RC2 owner 77b586b6 and release coordinator retain follow-through; hosted remains external_wait, no acceptance claim."
+  },
+  "closed_ancestor_segment_rework_20261203": {
+    "generation": 5,
+    "owner": "Antigravity",
+    "reviewer": "Claude",
+    "source_base": "58473fd5e",
+    "anchor": "52441e042",
+    "scope": "Shared PaperExecutionAlgorithm._replay_account_fills and BindPerformanceAccount, post-rebuild pnl_snapshot paper_account metadata, Telemetry CanonicalFillHistoryReader.complete_paper_account_history, RuntimeSummaryProjectionStore._recover_paper_account_book, acceptance/probes/paper-ledger-carry-across-bindings, hosted-shape fixture/refusal tests, and this evidence manifest. No hosted ledger edits, hand replay, live hosted reads, Postgres SQL/index changes, or storage-manifest changes.",
+    "fill_count_convention": "Verified closed ancestor segment fills ARE counted in fill_count. Runtime BindPerformanceAccount/_replay_account_fills, Telemetry complete_paper_account_history, RuntimeSummaryProjectionStore._recover_paper_account_book, and acceptance/probes/paper-ledger-carry-across-bindings all agree on fill_count == len(events) (7 for 青禾, 5 for 澄川, 7 for 衡岳). Post-rebuild pnl_snapshot emission attaches metadata.paper_account so subsequent complete_paper_account_history reads validate fill_count against account-wide len(fills) rather than binding-local fills.",
+    "contract": [
+      "A retired ancestor segment that strict cash replay cannot rebuild (legacy Taiwan cash-share fills lacking fee/tax keys or stock-future round trips without paper_futures_settled rows) may enter an account only as a verified closed segment when all seven conditions hold: (1) every instrument nets to zero (futures keyed by contract instrument_id so distinct contracts or future-vs-share cannot net); (2) ledger_fill_count is contiguous 1..n; (3) every fill has ledger_committed=true and finite non-boolean ledger_cash; (4) the binding's latest pnl_snapshot matches account/binding identity and has fill_count == n and open_position_count == 0 (and timestamp >= last segment fill when present); (5) snapshot cash equals the last fill's ledger_cash; (6) snapshot initial_cash equals the account's recorded starting cash; (7) the segment is a retired initial ancestor followed by a verified forward child (no prior fills and no interleaved child fills).",
+      "After verifying the closed segment, replay continues from snapshot cash with realized_pnl = cash - initial_cash, total_costs = 0.0 (preserving assert_ledger_reconciliation: equity - initial_cash == realized_pnl + unrealized_pnl - total_costs), fill_count = n, and all subsequent bindings replay strictly.",
+      "Active/tail bindings lacking a verified forward child still refuse strictly with paper_account_fill_costs_missing or paper_account_futures_recovery_requires_settlement_history. paper_futures_settled rows still refuse with paper_account_futures_recovery_requires_settlement_history.",
+      "All refusal cases fail closed with typed paper_account_* reasons and preserve existing ledger bytes: open at retirement (paper_account_closed_segment_open_position), ledger_cash mismatch (paper_account_closed_segment_ledger_cash_mismatch), missing ledger_cash (paper_account_closed_segment_ledger_cash_missing), snapshot fill_count mismatch high/low (paper_account_closed_segment_snapshot_fill_count_mismatch), missing snapshot (paper_account_closed_segment_snapshot_missing), initial_cash mismatch (paper_account_closed_segment_initial_cash_mismatch), fill_count gap (paper_account_committed_fill_sequence_gap), predated snapshot (paper_account_closed_segment_snapshot_predates_fill), and non-initial/interleaved segment (paper_account_closed_segment_not_initial).",
+      "complete_paper_account_history returns pnl_snapshots keyed by binding_id alongside ordered events; BindPerformanceAccount, RuntimeSummaryProjectionStore._recover_paper_account_book, and acceptance/probes/paper-ledger-carry-across-bindings all pass pnl_snapshots into the same _replay_account_fills verifier.",
+      "Agora rb-95ca4efd (single binding, zero rows/fills) continues to return complete=true, unfunded=true, initial_cash=null, events=[] and adopts via PaperRuntimeService._bind_performance_ledger's isolated capital-pool unfunded path."
+    ],
+    "hosted_shape_fixtures": {
+      "source": "Offline deterministic unit-test fixtures in PaperAccountCarryTest.hosted_closed_segment_fixtures matching the dispatched Generation 5 hosted evidence; zero live hosted reads.",
+      "accounts": [
+        {
+          "name": "青禾",
+          "runtime_id": "rt-ad81501b",
+          "lineage": ["rb-3823397e", "rb-eb74118d", "rb-4da67abc"],
+          "closed_segment_kind": "legacy_no_cost_cash_share",
+          "closed_segment_fills": "4 fills of 2330.TWSE (+43, -43, +1, -1), ledger_committed=true, ledger_fill_count=1..4, no fee/tax keys, terminal ledger_cash=102230.0, pnl_snapshot at 2026-11-16T06:52:00Z (cash=102230.0, fill_count=4, open_position_count=0, initial_cash=100000.0)",
+          "rebuilt_result": {"fill_count": 7, "cash": 88674.09, "holdings": {"2330.TWSE": 6.0}, "reconciliation_passed": true}
+        },
+        {
+          "name": "澄川",
+          "runtime_id": "rt-3252fa75",
+          "lineage": ["rb-7f3c1be5", "rb-a2cb762c", "rb-8d0d3156"],
+          "closed_segment_kind": "legacy_no_cost_cash_share",
+          "closed_segment_fills": "4 fills of 2317.TWSE (+414, -414, +1, -1), ledger_committed=true, ledger_fill_count=1..4, no fee/tax keys, terminal ledger_cash=99356.5, pnl_snapshot (cash=99356.5, fill_count=4, open_position_count=0, initial_cash=100000.0)",
+          "rebuilt_result": {"fill_count": 5, "cash": 89555.05, "holdings": {"2317.TWSE": 45.0}, "reconciliation_passed": true}
+        },
+        {
+          "name": "衡岳",
+          "runtime_id": "rt-3b65a843",
+          "lineage": ["rb-3516fc86", "rb-2b0df305", "rb-d2ad01c5"],
+          "closed_segment_kind": "closed_stock_future_round_trip",
+          "closed_segment_fills": "4 fills of stock_future ssf:SRF:202611 (0050 futures, multiplier=1000, +2, -2, +2, -2) with fee/tax present, 0 paper_futures_settled rows, terminal ledger_cash=115619.83, pnl_snapshot (cash=115619.83, fill_count=4, open_position_count=0, initial_cash=100000.0)",
+          "rebuilt_result": {"fill_count": 7, "cash": 102555.94, "holdings": {"0050.TWSE": 215.0}, "reconciliation_passed": true}
+        },
+        {
+          "name": "Agora",
+          "runtime_id": "rt-agora-01",
+          "lineage": ["rb-95ca4efd"],
+          "closed_segment_kind": "unfunded_single_binding",
+          "rebuilt_result": {"unfunded": true, "fill_count": 0, "cash": 100000.0, "holdings": {}}
+        }
+      ],
+      "refusal_cases_tested": [
+        "open_at_retirement_legacy_cash_share",
+        "open_at_retirement_stock_future",
+        "open_at_retirement_distinct_futures_contract_months",
+        "snapshot_open_position_count_nonzero",
+        "ledger_cash_mismatch",
+        "missing_fill_ledger_cash",
+        "snapshot_fill_count_mismatch_low_and_high",
+        "missing_pnl_snapshot_legacy_and_futures",
+        "active_tail_binding_without_verified_forward_child",
+        "snapshot_initial_cash_mismatch",
+        "closed_segment_fill_count_gap",
+        "snapshot_predates_last_fill",
+        "interleaved_non_initial_closed_segment"
+      ]
+    },
+    "validation": [
+      {
+        "command": "timeout 60s .venv-pantheon/bin/python3 -m pytest -q -rs -p no:cacheprovider services/execution/lean_runtime/test_paper_runtime.py::PaperAccountCarryTest services/telemetry/test_ingest_svc_canonical_cost_recovery.py services/telemetry/test_runtime_summary_projection.py::TestPaperAccountSummaryCarry",
+        "exit_code": 0,
+        "result": "52 passed, 73 subtests passed in 4.64s. Covers all three hosted account shapes through Telemetry complete_paper_account_history, runtime BindPerformanceAccount, RuntimeSummaryProjectionStore, and acceptance/probes/paper-ledger-carry-across-bindings, all refusal cases, Agora rb-95ca4efd unfunded adoption, and post-rebuild pnl_snapshot round-trip. Bounded foreground batch; terminal output and exit status collected."
+      },
+      {
+        "command": "timeout 180s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/paper_fleet_reconciler/test_paper_fleet_reconciler.py services/telemetry/test_main_routes.py services/telemetry/test_ingest_svc_canonical_cost_recovery.py services/telemetry/test_runtime_summary_projection.py scripts/test_dev_acceptance_stage.py",
+        "exit_code": 0,
+        "result": "389 passed, 2 skipped, 1 warning, 84 subtests passed in 47.23s. Bounded foreground batch; terminal output and exit status collected. Skipped tests are not counted as passing proof."
+      },
+      {
+        "command": "timeout 300s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/execution/lean_runtime/test_paper_runtime.py services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py services/execution/lean_runtime/test_member_virtual_book.py",
+        "exit_code": 0,
+        "result": "413 passed, 47 warnings, 116 subtests passed in 58.38s. Bounded foreground batch; terminal output and exit status collected."
+      },
+      {
+        "command": "python3 scripts/check_storage_manifest.py --output /tmp/paper-gen5-storage-check.json; .venv-pantheon/bin/python3 acceptance/probes/paper-ledger-carry-across-bindings --help; git diff --check",
+        "exit_code": 0,
+        "result": "Storage manifest passed=true, failures=[]; probe CLI valid; clean whitespace. No new storage writer or manifest edit."
+      },
+      {
+        "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory scripts/test_auto_deploy_dev_pair.py::test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201 scripts/test_auto_deploy_dev_pair.py::test_non_reader_rows_are_per_site_and_unrelated_rows_are_independent",
+        "exit_code": 1,
+        "result": "2 failed, 1 passed in 35.84s. All 15 unaudited reader sites are pre-existing outside this task's files (scripts/security/oss_weekly_inventory.py, services/source_ingestion/connectors/collector_bundle.py, services/source_ingestion/market_data_storage.py); zero reader-guard errors on any file modified by this task. Recorded in residual_findings; not claimed as passing."
+      }
+    ],
+    "runtime_budget": {
+      "new_jobs_emitters_writers": 0,
+      "cadence": "Unchanged: existing boot/adoption and Telemetry first-event recovery boundaries; zero additional database queries or HTTP calls (Postgres _account_snapshot already fetched the latest pnl_snapshot per binding).",
+      "size_and_count": "pnl_snapshots in the /api/telemetry/paper-accounts/<runtime_id>/history payload adds at most one terminal pnl_snapshot per binding in lineage (~1 KB each for flat closed ancestors, ~3 KB/account across 3 bindings); verified_closed_segments adds <=1 short binding ID (~20 B) inside existing fill_replay; paper_account metadata on post-rebuild pnl_snapshot adds ~120 B to existing snapshot events.",
+      "growth_per_day": "0 additional persistent files or bytes per day.",
+      "cap_and_cleanup": "Existing registered storage-manifest budget, 8 MiB/account ledger cap, <5000-row / 32 MiB history cap, and 4096-member lineage cap remain unchanged."
+    },
+    "residual_findings": [
+      {
+        "finding": "scripts/test_auto_deploy_dev_pair.py reader inventory guard reports 15 pre-existing unaudited reader sites outside this task's scope: 4 in scripts/security/oss_weekly_inventory.py, 8 in services/source_ingestion/connectors/collector_bundle.py, and 3 in services/source_ingestion/market_data_storage.py. Zero sites in paper_runtime.py, ingest_svc.py, runtime_summary.py, or acceptance/probes/paper-ledger-carry-across-bindings.",
+        "disposition": "Route to RC1 WP1.4 pipeline owner f4c32790 and respective security/source-ingestion domain owners for governed inventory audit; no out-of-scope inventory edits performed here."
+      }
+    ],
+    "review_required": "Fresh exact-head independent review by Claude (different model family from Antigravity).",
+    "hosted_obligations": "Unchanged three-account signed fill/count/holdings reconciliation (rt-3b65a843, rt-3252fa75, rt-ad81501b), Agora rb-95ca4efd unfunded adoption, BFF trading-pulse and portfolio-book readbacks, and next natural binding replacement continuity after an authorized publish cut and Root deployment. Owned by RC2 persona-loop owner 77b586b6; no hosted mutation performed."
   }
 }
