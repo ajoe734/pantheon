@@ -1815,3 +1815,252 @@ def test_b2_run_file_cleanup_unreadable_parent_fails_closed(tmp_path, monkeypatc
         blocked.chmod(0o755)
     assert old_file.is_file()
     assert active_file.is_file()
+
+
+@pytest.mark.parametrize(
+    ("failure_point", "sqlite_error_message"),
+    [
+        ("begin_immediate", "database is locked"),
+        ("insert", "database or disk is full"),
+        ("connect", "disk I/O error"),
+    ],
+)
+def test_startup_recovery_sqlite_operational_error_leaves_pipeline_constructed_and_receipt_pending(
+    tmp_path, monkeypatch, failure_point, sqlite_error_message
+):
+    from services.source_ingestion import corporate_action_reader as reader_mod
+    from services.source_ingestion.runtime import create_runtime
+
+    runtime, connector, root, _ = setup_corporate_action_pipeline(tmp_path, monkeypatch)
+    real_upsert = runtime.store.upsert_receipt
+    failed: list[str] = []
+
+    # Simulate a committed run whose receipt remains pending after SQLite commit
+    # (for example _mark_corporate_action_receipt_status failing on a full disk).
+    def fail_publication_mark_once(receipt):
+        state = receipt.evidence_refs.get("corporate_action_index", {})
+        if state.get("status") == "published" and not failed:
+            failed.append(receipt.ingest_run_id)
+            raise OSError("simulated full-disk receipt status write failure")
+        return real_upsert(receipt)
+
+    monkeypatch.setattr(runtime.store, "upsert_receipt", fail_publication_mark_once)
+    with pytest.raises(OSError, match="full-disk receipt status write failure"):
+        runtime.pipeline.run_job(
+            connector=connector,
+            trace_id="trace-sqlite-recovery-setup",
+            trigger_type="scheduled",
+            fetch_batch=runtime.pipeline.configured_fetch(connector.connector_id, trace_id="trace-sqlite-recovery-setup"),
+        )
+    assert len(failed) == 1
+    run_id = failed[0]
+    pending_receipt = runtime.store.get_receipt(run_id)
+    assert pending_receipt is not None and pending_receipt.status == "completed"
+    assert pending_receipt.evidence_refs["corporate_action_index"]["status"] == "pending"
+
+    monkeypatch.setattr(runtime.store, "upsert_receipt", real_upsert)
+
+    # On restart, SQLite raises OperationalError on the corporate-action index during startup recovery:
+    # IngestPipelineService construction must succeed, record corporate_action_recovery_error,
+    # close the SQLite handle cleanly, and keep the receipt pending for a later retry.
+    real_connect = reader_mod.sqlite3.connect
+    actions_db = (root / "normalized/tw_corporate_action/actions.sqlite3").resolve()
+    closed_handles: list[bool] = []
+
+    class FailingSqliteConn:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return self._inner.__exit__(exc_type, exc, tb)
+
+        def execute(self, sql, *args, **kwargs):
+            if failure_point == "begin_immediate" and sql.strip().upper() == "BEGIN IMMEDIATE":
+                raise sqlite3.OperationalError(sqlite_error_message)
+            if failure_point == "insert" and sql.strip().upper().startswith("SELECT COUNT(*) FROM REVISIONS"):
+                raise sqlite3.OperationalError(sqlite_error_message)
+            return self._inner.execute(sql, *args, **kwargs)
+
+        def executescript(self, sql):
+            return self._inner.executescript(sql)
+
+        def close(self):
+            closed_handles.append(True)
+            return self._inner.close()
+
+    def fail_corporate_action_sqlite_connect(database, *args, **kwargs):
+        if Path(str(database)).resolve() == actions_db:
+            if failure_point == "connect":
+                raise sqlite3.OperationalError(sqlite_error_message)
+            return FailingSqliteConn(real_connect(database, *args, **kwargs))
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(reader_mod.sqlite3, "connect", fail_corporate_action_sqlite_connect)
+    restarted = create_runtime(data_dir=tmp_path / "data")
+    assert restarted.pipeline.corporate_action_recovery_error is not None
+    assert "CorporateActionUnavailable" in restarted.pipeline.corporate_action_recovery_error
+    assert sqlite_error_message in restarted.pipeline.corporate_action_recovery_error
+    if failure_point != "connect":
+        assert closed_handles == [True]
+    still_pending = restarted.store.get_receipt(run_id)
+    assert still_pending is not None and still_pending.status == "completed"
+    assert still_pending.evidence_refs["corporate_action_index"]["status"] == "pending"
+
+    # Once SQLite recovers, the next verified run (including no_new_data) idempotently finishes recovery.
+    monkeypatch.setattr(reader_mod.sqlite3, "connect", real_connect)
+    restarted._register_or_validate_connector(connector)
+    next_run, _, _ = restarted.pipeline.run_job(
+        connector=connector,
+        trace_id="trace-sqlite-recovery-retry",
+        trigger_type="scheduled",
+        fetch_batch=restarted.pipeline.configured_fetch(connector.connector_id, trace_id="trace-sqlite-recovery-retry"),
+    )
+    assert next_run.run.status.value == "completed" and next_run.run.normalized_count == 0
+    assert restarted.pipeline.corporate_action_recovery_error is None
+    assert restarted.store.get_receipt(run_id).evidence_refs["corporate_action_index"]["status"] == "published"
+    read = read_corporate_actions(root, ["0050.TWSE", "00631L"], "2025-06-11", "2026-03-31")
+    assert {r["symbol"]: r["quantity_factor"] for r in read["actions"]} == {"0050": 4, "00631L": 22}
+    with sqlite3.connect(root / "normalized/tw_corporate_action/actions.sqlite3") as conn:
+        assert conn.execute("SELECT COUNT(*) FROM revisions").fetchone()[0] == 2
+
+
+@pytest.mark.parametrize(
+    ("exc_cls", "message"),
+    [
+        (sqlite3.OperationalError, "database is locked"),
+        (sqlite3.OperationalError, "database or disk is full"),
+        (sqlite3.OperationalError, "disk I/O error"),
+        (sqlite3.DatabaseError, "database disk image is malformed"),
+    ],
+)
+def test_persist_verified_actions_converts_sqlite_errors_with_cause(tmp_path, monkeypatch, exc_cls, message):
+    from services.source_ingestion import corporate_action_reader as reader_mod
+
+    root, result = write_and_pull(tmp_path, official_items(), seed_projection=False)
+    rows = [r.metadata["normalized_row"] for r in result.records if r.metadata["dataset"] == "tw_corporate_action"]
+
+    def fail_connect(*args, **kwargs):
+        raise exc_cls(message)
+
+    monkeypatch.setattr(reader_mod.sqlite3, "connect", fail_connect)
+    with pytest.raises(CorporateActionUnavailable, match=message) as exc_info:
+        persist_verified_actions(root, rows)
+    assert isinstance(exc_info.value.__cause__, exc_cls)
+    assert str(exc_info.value.__cause__) == message
+
+
+def test_persist_verified_actions_converts_corrupt_db_and_max_page_count_refusal_atomically(tmp_path, monkeypatch):
+    from services.source_ingestion import corporate_action_reader as reader_mod
+
+    # 1. Corrupt SQLite file raises CorporateActionUnavailable from sqlite3.DatabaseError.
+    corrupt_root, result = write_and_pull(tmp_path / "corrupt", official_items(), seed_projection=False)
+    rows = [r.metadata["normalized_row"] for r in result.records if r.metadata["dataset"] == "tw_corporate_action"]
+    db_path = corrupt_root / "normalized/tw_corporate_action/actions.sqlite3"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    db_path.write_bytes(b"not a valid sqlite database header" * 32)
+    with pytest.raises(CorporateActionUnavailable) as exc_info:
+        persist_verified_actions(corrupt_root, rows)
+    assert isinstance(exc_info.value.__cause__, sqlite3.DatabaseError)
+
+    # 2. Real SQLite max_page_count refusal converts OperationalError and rolls back atomically.
+    cap_root, _ = write_and_pull(tmp_path / "cap", official_items(), seed_projection=True)
+    before = read_corporate_actions(cap_root, ["0050.TWSE", "00631L"], "2025-06-11", "2026-03-31")
+    assert {r["symbol"]: r["reference_price"] for r in before["actions"]} == {"0050": 47.16, "00631L": 20.14}
+
+    real_connect = reader_mod.sqlite3.connect
+
+    class LowPageCapConn:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return self._inner.__exit__(exc_type, exc, tb)
+
+        def execute(self, sql, *args, **kwargs):
+            if sql == "PRAGMA max_page_count=32768":
+                page_count = self._inner.execute("PRAGMA page_count").fetchone()[0]
+                return self._inner.execute(f"PRAGMA max_page_count={page_count}")
+            return self._inner.execute(sql, *args, **kwargs)
+
+        def executescript(self, sql):
+            return self._inner.executescript(sql)
+
+        def close(self):
+            return self._inner.close()
+
+    # Build a multi-row correction batch large enough to require allocating a new 4 KiB page.
+    large_batch = []
+    for idx in range(12):
+        revised = copy.deepcopy(rows[0])
+        revised.update(
+            available_time=f"2026-12-03T12:{idx:02d}:00Z",
+            reference_price=round(47.20 + idx * 0.01, 2),
+            raw_note="x" * 1024,
+        )
+        large_batch.append(revised)
+
+    monkeypatch.setattr(reader_mod.sqlite3, "connect", lambda *a, **kw: LowPageCapConn(real_connect(*a, **kw)))
+    with pytest.raises(CorporateActionUnavailable, match="database or disk is full") as cap_exc:
+        persist_verified_actions(cap_root, large_batch)
+    assert isinstance(cap_exc.value.__cause__, sqlite3.OperationalError)
+
+    # Restore normal connect and verify atomicity: zero partial rows committed and original data intact.
+    monkeypatch.setattr(reader_mod.sqlite3, "connect", real_connect)
+    after = read_corporate_actions(cap_root, ["0050.TWSE", "00631L"], "2025-06-11", "2026-03-31")
+    assert {r["symbol"]: r["reference_price"] for r in after["actions"]} == {"0050": 47.16, "00631L": 20.14}
+    with sqlite3.connect(cap_root / "normalized/tw_corporate_action/actions.sqlite3") as conn:
+        assert conn.execute("SELECT COUNT(*) FROM revisions").fetchone()[0] == 2
+
+
+def test_publish_path_sqlite_operational_error_stays_fail_closed_and_atomic(tmp_path, monkeypatch):
+    from services.source_ingestion import corporate_action_reader as reader_mod
+    from services.source_ingestion.runtime import create_runtime
+
+    runtime, connector, root, _ = setup_corporate_action_pipeline(tmp_path, monkeypatch)
+    real_connect = reader_mod.sqlite3.connect
+    actions_db = (root / "normalized/tw_corporate_action/actions.sqlite3").resolve()
+
+    def fail_connect(database, *args, **kwargs):
+        if Path(str(database)).resolve() == actions_db:
+            raise sqlite3.OperationalError("database or disk is full")
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(reader_mod.sqlite3, "connect", fail_connect)
+    with pytest.raises(CorporateActionUnavailable, match="database or disk is full") as exc_info:
+        runtime.pipeline.run_job(
+            connector=connector,
+            trace_id="trace-publish-sqlite-full",
+            trigger_type="scheduled",
+            fetch_batch=runtime.pipeline.configured_fetch(connector.connector_id, trace_id="trace-publish-sqlite-full"),
+        )
+    assert isinstance(exc_info.value.__cause__, sqlite3.OperationalError)
+
+    failed_receipt = runtime.store.list_receipts(connector_id=SOURCE)[-1]
+    assert failed_receipt.status == "failed"
+    assert failed_receipt.typed_failure["stage"] == "corporate_action_index"
+    wm = runtime.store.get_watermark(connector.connector_id)
+    assert wm is None or wm.value is None
+    with pytest.raises(CorporateActionUnavailable, match="not been ingested"):
+        read_corporate_actions(root, ["0050.TWSE", "00631L"], "2025-06-11", "2026-03-31")
+
+    monkeypatch.setattr(reader_mod.sqlite3, "connect", real_connect)
+    retry_runtime = create_runtime(data_dir=tmp_path / "data")
+    retry_runtime._register_or_validate_connector(connector)
+    recovered, _, _ = retry_runtime.pipeline.run_job(
+        connector=connector,
+        trace_id="trace-publish-sqlite-retry",
+        trigger_type="scheduled",
+        fetch_batch=retry_runtime.pipeline.configured_fetch(connector.connector_id, trace_id="trace-publish-sqlite-retry"),
+    )
+    assert recovered.run.status.value == "completed"
+    assert retry_runtime.store.get_receipt(recovered.run.ingest_run_id).evidence_refs["corporate_action_index"]["status"] == "published"
+    read = read_corporate_actions(root, ["0050.TWSE", "00631L"], "2025-06-11", "2026-03-31")
+    assert {r["symbol"]: r["quantity_factor"] for r in read["actions"]} == {"0050": 4, "00631L": 22}

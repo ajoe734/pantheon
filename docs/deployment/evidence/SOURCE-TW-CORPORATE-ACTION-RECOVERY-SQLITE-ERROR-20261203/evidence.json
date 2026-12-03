@@ -1,0 +1,121 @@
+{
+  "task_id": "SOURCE-TW-CORPORATE-ACTION-RECOVERY-SQLITE-ERROR-20261203",
+  "title": "Corporate-action startup recovery: convert SQLite errors so one optional source can never stop source-ingest from starting; correct the parent evidence attribution",
+  "owner": "Antigravity",
+  "reviewer": "Codex2",
+  "base_ref": "origin/dev",
+  "base_sha": "aec6ccbf0614165aa3b461a734b38b48de4a3668",
+  "parent_pr": "https://github.com/ajoe734/pantheon/pull/8298",
+  "parent_task_id": "SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202",
+  "updated_at": "2026-12-03T06:47:30Z",
+  "delivery": {
+    "merged": false,
+    "deployed": false,
+    "accepted": false,
+    "review_requested": true,
+    "collector_or_hosted_touched": false
+  },
+  "problem_register": {
+    "file": "docs/operations/problem-register.md",
+    "row": "RC2 raw governed daily prices (corporate-action source instance)",
+    "registered": true
+  },
+  "changes": [
+    {
+      "path": "services/source_ingestion/corporate_action_reader.py",
+      "summary": "Wrapped SQLite connection/transaction/close operations in persist_verified_actions with try/finally(close)/except sqlite3.Error raising CorporateActionUnavailable(f'official corporate-action index write failed: {exc}') from exc. Preserves atomic rollback inside 'with conn:', preserves CorporateActionUnavailable validation/cap refusals without masking, and leaves read_corporate_actions and main AST-identical to origin/dev."
+    },
+    {
+      "path": "services/source_ingestion/tests/test_tw_corporate_action_intake.py",
+      "summary": "Added 9 regression test cases (proven red on origin/dev aec6ccbf0, green after fix): startup recovery OperationalError across begin_immediate ('database is locked'), insert ('database or disk is full'), and connect ('disk I/O error') leaving SourceIngestionRuntime/IngestPipelineService construction successful with corporate_action_recovery_error set, SQLite handle closed, and receipt pending until retry; direct persist_verified_actions sqlite3.Error conversion preserving __cause__; corrupt DB DatabaseError conversion and real SQLite max_page_count OperationalError atomic rollback; publish-path fail-closed atomic rollback and recovery."
+    },
+    {
+      "path": "docs/deployment/evidence/SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202/evidence.json",
+      "summary": "Corrected reader.consumer_contract_delivery.relayed_by from 'market-data coordinator cb4f6795 (Human/Ops)' to 'Human/Ops (local_human_ops; coordinator unattributed)' per PR #8298 pre-review N5 and canonical task-state event log seqs 96078/96080/96082."
+    },
+    {
+      "path": "docs/operations/problem-register.md",
+      "summary": "Registered SOURCE-TW-CORPORATE-ACTION-RECOVERY-SQLITE-ERROR-20261203 on the RC2 raw governed daily prices row (corporate-action source instance) and updated parent PR #8298 merged status (aec6ccbf0) while preserving operator hold on collector install/backfill."
+    }
+  ],
+  "attribution_audit": {
+    "event_log": "canonical task-state-events-v2.jsonl (2026-12-03T03:14Z)",
+    "records": [
+      {
+        "sequence": 96078,
+        "ts": "2026-12-03T03:14:33Z",
+        "task_id": "GOVERNED-PRICES-SPLIT-ADJUSTED-DATASET-AND-POOL-MARKET-20261202",
+        "agent": "Human/Ops",
+        "operator_mode": "local_human_ops",
+        "event_id": "ai-status-event-cf15fcc961148a4acc96e08db4a6a0e5cee0706d9381a2b7a0603ac122f56b1d"
+      },
+      {
+        "sequence": 96080,
+        "ts": "2026-12-03T03:14:40Z",
+        "task_id": "PAPER-QUANTITY-CORPORATE-ACTION-ADJUST-20261202",
+        "agent": "Human/Ops",
+        "operator_mode": "local_human_ops",
+        "event_id": "ai-status-event-c002f8083c2e5b6ec963e4cd87d70fc11d2b70259168ba7fafcce2eb7191c732"
+      },
+      {
+        "sequence": 96082,
+        "ts": "2026-12-03T03:14:47Z",
+        "task_id": "SCREEN-BACKTEST-NON-TRADED-NO-FILL-20261202",
+        "agent": "Human/Ops",
+        "operator_mode": "local_human_ops",
+        "event_id": "ai-status-event-5ef9c4d07a2d569c008a087d08cbcc532eb69ed763448fea0e290262b80a8682"
+      }
+    ],
+    "corrected_value": "Human/Ops (local_human_ops; coordinator unattributed)"
+  },
+  "acceptance_verification": {
+    "A1_convert_sqlite3_errors": "persist_verified_actions converts every sqlite3.Error (OperationalError locked/disk full/disk I/O/max_page_count, DatabaseError corrupt DB, etc.) into CorporateActionUnavailable raised from the original error; verified by unit tests checking isinstance(exc.__cause__, sqlite3.Error).",
+    "A2_red_on_dev_green_after": "9 new tests fail on unmodified origin/dev (aec6ccbf0) with unhandled sqlite3.OperationalError escaping IngestPipelineService.__init__ -> recover_pending_corporate_action_index -> persist_verified_actions (exit 1, digest 30ac3c7194a750d959eb07878933b2af67590fc3243a19069c4f11582d7a21cb), and pass after the fix with IngestPipelineService construction succeeding, corporate_action_recovery_error populated, receipt remaining pending, and retry succeeding idempotently.",
+    "A3_publish_and_reader_unchanged": "Publish path stays fail-closed and atomic (rolls back watermark, marks receipt failed at stage corporate_action_index, zero uncommitted visibility, clean retry); AST verification confirms read_corporate_actions and main in corporate_action_reader.py are byte-identical to origin/dev; changes strictly limited to the 5 declared artifacts.",
+    "A4_parent_evidence_attribution": "docs/deployment/evidence/SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202/evidence.json reader.consumer_contract_delivery.relayed_by no longer names cb4f6795 and states 'Human/Ops (local_human_ops; coordinator unattributed)'.",
+    "A5_runtime_budget": "No new writer, file, table, queue, cache, job, cadence, or cap change. Existing SQLite 128 MiB / 100000 revisions / 16 KiB per row caps and storage-manifest.json remain unchanged (check_storage_manifest.py passed=true, 389 entries, 0 failures).",
+    "A6_problem_register": "Registered in docs/operations/problem-register.md on the RC2 raw governed daily prices row (corporate-action source instance)."
+  },
+  "runtime_budget": {
+    "new_writer": false,
+    "new_file_or_table": false,
+    "new_job_or_cadence": false,
+    "cap_change": false,
+    "storage_manifest_check": "passed=true (389 entries, 0 failures, waivers=4)"
+  },
+  "validation": [
+    {
+      "name": "Red baseline on unmodified origin/dev (aec6ccbf0)",
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q --tb=line services/source_ingestion/tests/test_tw_corporate_action_intake.py -k 'startup_recovery_sqlite or persist_verified_actions_converts or publish_path_sqlite'",
+      "exit_code": 1,
+      "result": "9 failed, 54 deselected in 2.59s (unhandled sqlite3.OperationalError / sqlite3.DatabaseError)",
+      "terminal_output_sha256": "30ac3c7194a750d959eb07878933b2af67590fc3243a19069c4f11582d7a21cb"
+    },
+    {
+      "name": "Corporate-action intake suite after fix",
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_tw_corporate_action_intake.py",
+      "exit_code": 0,
+      "result": "63 passed in 9.62s",
+      "terminal_output_sha256": "62e1d6d8815a89147798976fa8b8ccf7ff1ed574966b96d3875d15e8688ed6b0"
+    },
+    {
+      "name": "Focused reports, intake, storage, and manifest test batch + check_storage_manifest",
+      "command": "PYTHONPATH=.:deploy/collector timeout 180 .venv-pantheon/bin/python3 -m pytest -q deploy/collector/tests/test_tw_corporate_action_reports.py services/source_ingestion/tests/test_tw_corporate_action_intake.py services/source_ingestion/tests/test_market_data_storage.py scripts/test_check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/check_storage_manifest.py",
+      "exit_code": 0,
+      "result": "114 passed, 1 warning in 17.24s; check_storage_manifest.py passed=true (389 entries, 0 failures, waivers=4); read_corporate_actions & main AST source identical to origin/dev",
+      "terminal_output_sha256": "2f6768c7fb8127b4a36cf8a5dcda65c4a21fad48998da16858fb65317eb523ea"
+    },
+    {
+      "name": "No-PYTHONPATH intake + source_management_import + reconcile regression batch",
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_tw_corporate_action_intake.py services/source_ingestion/tests/test_source_management_import.py services/source_ingestion/tests/test_reconcile_tolerates_newer_state.py",
+      "exit_code": 0,
+      "result": "88 passed, 1 warning in 38.26s",
+      "terminal_output_sha256": "95368ecc922728187abdab16543eac909665a6d243bb595c992d7b223aa3282a"
+    }
+  ],
+  "residual_findings": [],
+  "acceptance_remaining": [
+    "Green required Branch CI Gate checks on the task PR head and independent Codex2 review approval",
+    "Separate explicit operator approval for collector installation and two-year backfill (waits for this task to merge)"
+  ]
+}

@@ -99,7 +99,7 @@
     "tests": "Real SourceIngestionRuntime pipeline.run_job integration tests prove pre-commit invisibility, caught pre-SQLite post-ack rollback/retry (market_storage/source_evidence/receipt_finalize/delivery_acknowledgement/watermark/observed_state/corporate_action_index), post-SQLite publication-mark OSError preservation and idempotent retry/restart recovery across first ingest (Codex2 reproducer), business corrections with PIT as_of history, and empty captures, uncaught crash-boundary recovery on restart/no_new_data (including transient startup cap refusal, pre-watermark invisibility/supersession, B2 cap protection, post-SQLite-commit idempotency, missing normalized file fail-closed refusal), unverified-inline refusal, and full 7-row B1 TWSE par-value end-to-end delivery.",
     "consumer_contract_delivery": {
       "marker": "DEC03_8298_READER_CONTRACT_DELIVERED",
-      "relayed_by": "market-data coordinator cb4f6795 (Human/Ops)",
+      "relayed_by": "Human/Ops (local_human_ops; coordinator unattributed)",
       "delivery_method": "canonical audited Human/Ops note on each existing recipient task",
       "source_pr": 8298,
       "source_candidate_head": "ae88f6ffed7411b21658d3ed445172d4407a2028",
