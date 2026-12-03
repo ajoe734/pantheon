@@ -101,3 +101,21 @@ def test_genuine_empty_tenant_remains_healthy(monkeypatch):
     assert body["meta"]["surfaces"]["today"]["status"] == "ok"
     assert data["system_health"]["status"] == "ok"
     assert data["system_health"]["trading_runtimes_total"] == 0
+
+
+def test_successful_directory_keeps_all_three_sections_byte_identical(monkeypatch):
+    import hashlib
+    import json
+
+    body = cockpit(monkeypatch, [{"persona_id": "p1", "tenant_id": TENANT,
+                                 "name": "Trader", "lifecycle_state": "active"}])
+    # Captured on e501fc167 before service.py changes, fixed snapshot timestamp.
+    expected = {
+        "trading_pulse": "512200b0e0e21ad20dc18b8fe7fd9da78f35b842f3c23513b46eb4d534bbaa04",
+        "today": "354840ce406149e212a7bf44817d3fba1f489ef44cb3c808abe18d9d32bdf2b8",
+        "runtime_health": "5c17da9c963b7187281903b6c7fa4fd3c6ff3909cdf447b4f42ca88e544346ee",
+        "system_health": "adfd762ab3803910516656081b1699af2973c55d05b33c5f6103a4ad1cf3352f",
+    }
+    for section, digest in expected.items():
+        raw = json.dumps(body["data"][section], sort_keys=True, separators=(",", ":")).encode()
+        assert hashlib.sha256(raw).hexdigest() == digest, section
