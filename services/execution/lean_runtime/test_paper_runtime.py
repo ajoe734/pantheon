@@ -3133,6 +3133,7 @@ class PaperAccountCarryTest(unittest.TestCase):
         bindings = self.native_bindings()
         fills = [self.fill('old:1', 'old', 1, 6, 100, 1),
                  self.fill('new:1', 'new', 1, -6, 110, 2)]
+        fills[1]['created_at'] = '2026-12-02T10:02:00Z'
         fills[0]['metadata']['ledger_initial_cash'] = 100000
         reads = []
 
