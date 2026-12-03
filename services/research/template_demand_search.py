@@ -130,7 +130,8 @@ def _validated_survivorship(owner: Mapping, sessions: list[str], memo: dict) -> 
     return result
 
 
-def _read_survivorship(root: Path, sessions: list[str], timeout_seconds: float, *, symbols: list[str]) -> tuple[dict, dict]:
+def _read_survivorship(root: Path, sessions: list[str], timeout_seconds: float, *,
+                      symbols: list[str] | None = None) -> tuple[dict, dict]:
     started = time.monotonic()
     output: Queue = Queue(maxsize=1)
     abandoned = threading.Event()
@@ -139,7 +140,8 @@ def _read_survivorship(root: Path, sessions: list[str], timeout_seconds: float, 
         try:
             try:
                 result = _validated_survivorship(
-                    attest_daily_bars_window(root, sessions, symbols=symbols), sessions, _SURVIVORSHIP_MEMO)
+                    attest_daily_bars_window(root, sessions, **({"symbols": symbols} if symbols is not None else {})),
+                    sessions, _SURVIVORSHIP_MEMO)
             except Exception as exc:
                 result = _survivorship_failure(sessions, "survivorship_read_error:" + type(exc).__name__)
             if not abandoned.is_set():
@@ -319,12 +321,15 @@ def _corporate_action_halts(root: Path, symbols: list[str], sessions: list[str],
 
 
 def market_from_dataset(dataset: Mapping, *, root: str | Path | None = None,
-                        timeout_seconds: float = SURVIVORSHIP_READ_TIMEOUT_SECONDS) -> dict:
+                        timeout_seconds: float = SURVIVORSHIP_READ_TIMEOUT_SECONDS,
+                        project_non_traded: bool = False) -> dict:
     """``candidate_pool_market.v1`` of the governed boundary, from the dataset's own stored bars only.
 
     The source owner attests the exact sessions carried by this payload once,
     before any template is evaluated. Errors and mismatched windows fail closed.
     A bar without a stored ``available_time`` is left out; nothing is invented or imputed.
+    Template search opts into non-traded code projection; other shared callers
+    retain the full owner response by default.
     """
     if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
         raise ValueError("invalid_survivorship_read_timeout")
@@ -352,7 +357,8 @@ def market_from_dataset(dataset: Mapping, *, root: str | Path | None = None,
     from services.research.governed_market_dataset import store_root
 
     attestation, measurement = _read_survivorship(
-        Path(root) if root is not None else store_root(), ordered, timeout_seconds, symbols=sorted(symbols))
+        Path(root) if root is not None else store_root(), ordered, timeout_seconds,
+        symbols=sorted(symbols) if project_non_traded else None)
     return {"schema_version": "candidate_pool_market.v1", "scope": "all_governed_tw",
             "source_refs": list(dataset["source_dataset_refs"]), "trading_sessions": ordered,
             "calendar_coverage_through": ordered[-1], "symbols": symbols,
@@ -557,7 +563,7 @@ class TemplateDemandSearch:
             # A market supplied by the dataset owner is retained. Otherwise read
             # its exact-window attestation once before any template or trial.
             gate_dataset = {**dataset, "candidate_pool_market": dataset.get("candidate_pool_market")
-                            or market_from_dataset(dataset)}
+                            or market_from_dataset(dataset, project_non_traded=True)}
             market = gate_dataset["candidate_pool_market"]
             record["survivorship"] = {
                 "window": (market.get("survivorship_attestation") or {}).get("window"),

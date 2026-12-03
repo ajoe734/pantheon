@@ -103,12 +103,12 @@ def test_source_owner_attests_exact_screened_sessions(tmp_path, monkeypatch, fla
     dataset['records'].append({**dataset['records'][0], 'date': '2099-01-01', 'available_time': None})
     calls = []
     owner = _owner_window(days, flag=flag)
-    def attest(root, sessions, *, symbols):
+    def attest(root, sessions, *, symbols=None):
         calls.append((root, sessions))
         assert symbols == sorted({r["instrument"] for r in dataset["records"] if r["available_time"]})
         return owner
     monkeypatch.setattr(module, 'attest_daily_bars_window', attest)
-    market = market_from_dataset(dataset, root=tmp_path)
+    market = market_from_dataset(dataset, root=tmp_path, project_non_traded=True)
     assert calls == [(tmp_path, days)]
     assert market['trading_sessions'] == days
     assert market['includes_delisted'] is (flag is True)
@@ -120,7 +120,7 @@ def test_source_owner_attests_exact_screened_sessions(tmp_path, monkeypatch, fla
 @pytest.mark.parametrize('changed', ['first', 'last', 'sessions'])
 def test_source_owner_true_for_different_window_fails_closed(monkeypatch, changed):
     import services.research.template_demand_search as module
-    def attest(root, sessions, *, symbols):
+    def attest(root, sessions, *, symbols=None):
         result = _owner_window(sessions)
         result['window'][changed] = 0 if changed == 'sessions' else '2000-01-01'
         return result
@@ -157,7 +157,7 @@ def test_owner_gaps_reach_one_bounded_search_refusal_before_any_trial(tmp_path, 
     search.context_loader = lambda d: {'dataset': dataset, 'universe': ['2330.TW', '0050.TW'],
                                        'templates': entries()}
     calls = []
-    def attest(root, sessions, *, symbols):
+    def attest(root, sessions, *, symbols=None):
         calls.append(list(sessions))
         result = _owner_window(sessions, flag=False)
         # Ensure refusal bounds survive full-window gap arrays.
@@ -182,7 +182,7 @@ def test_attested_owner_read_is_shared_by_multiple_template_gate_attempts(tmp_pa
     assert len(context['templates']) == 2
     context['dataset'].pop('candidate_pool_market')
     calls, gates = [], []
-    def attest(root, sessions, *, symbols):
+    def attest(root, sessions, *, symbols=None):
         calls.append(list(sessions))
         return _owner_window(sessions)
     def evaluate(**kwargs):
@@ -1431,7 +1431,7 @@ def test_template_search_attests_exactly_the_trimmed_window(tmp_path, monkeypatc
     dataset = _load_at(monkeypatch, tmp_path, datetime(2026, 12, 2, 10, 0, tzinfo=timezone.utc))
     calls = []
 
-    def attest(root, sessions, *, symbols):
+    def attest(root, sessions, *, symbols=None):
         calls.append((root, list(sessions)))
         return _owner_window(sessions)
 
@@ -1459,7 +1459,7 @@ def test_template_search_records_the_end_day_next_to_the_survivorship_window(tmp
         if kw['service'] == 'persona' else []))
     attested_sessions = []
 
-    def attest(root, sessions, *, symbols):
+    def attest(root, sessions, *, symbols=None):
         attested_sessions.append(list(sessions))
         return _owner_window(sessions)
 
@@ -2021,7 +2021,7 @@ def test_real_source_projection_matches_full_status_on_the_exact_market(window_s
     dataset.pop('candidate_pool_market', None)
     monkeypatch.setattr(module, '_corporate_action_halts', lambda *args: {
         'schema_version': 'corporate_action_halts.v1', 'status': 'known', 'windows': []})
-    market = module.market_from_dataset(dataset, root=window_store)
+    market = module.market_from_dataset(dataset, root=window_store, project_non_traded=True)
     assert market['includes_delisted'] and market['includes_suspended']
     reference = module._non_traded_sessions(full)
     reference['sessions'] = {d: {s: v for s, v in items.items() if s in market['symbols']}
@@ -2035,7 +2035,7 @@ def test_real_source_projection_matches_full_status_on_the_exact_market(window_s
         return compile_template(template, universe=sorted(market['symbols']), demand={
             'tenant_id': 't', 'demand_id': 'd'}, source_ref='registry:recorded', dataset=dataset)
     artifact = compiled()
-    monkeypatch.setattr(module, 'attest_daily_bars_window', lambda *args, **kwargs: full)
     market_full = module.market_from_dataset(dataset, root=window_store)
+    assert market_full['survivorship_attestation'] == full
     assert market_full['symbols'] == market['symbols']
     assert compiled() == artifact
