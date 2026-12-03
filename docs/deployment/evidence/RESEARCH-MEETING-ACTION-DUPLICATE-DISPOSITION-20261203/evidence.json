@@ -7,8 +7,9 @@
     "merged": false,
     "deployed": false,
     "accepted": false,
-    "source": "awaiting exact-head independent review and supervisor merge",
-    "binding": "Canonical review_binding records exact PR, base, head and this manifest blob; no self-referential head claim."
+    "source": "PR #8374 pushed, locally validated; canonical handoff admission rejected by artifact-contract scope guard before review.",
+    "binding": "Canonical review_binding records exact PR, base, head and this manifest blob; no self-referential head claim.",
+    "pr": "https://github.com/ajoe734/pantheon/pull/8374"
   },
   "scope": {
     "owner": "Existing Research ticket PATCH action retire_duplicate; same owner table, transaction, CAS, history and projections.",
@@ -180,5 +181,20 @@
   "prior_validation_corrections": [
     "The initial broad batch failed (13 failures) because QuantLib was absent in the local test environment; pinned temporary install resolved all 13 in the final batch.",
     "A first budget assertion expected updated_at to differ even within the same timestamp second; the fixture now fixes a later command time, and the budget/full batches pass."
-  ]
+  ],
+  "governance_hold": {
+    "stage": "owner handoff admission; no review or approval recorded",
+    "rejected_head": "6b08ded4a28c4e5edba5200d92dd0f20c7d57663",
+    "guard_message": "changed file 'acceptance/meeting_action_followthrough.py' is outside the task artifact contract for repository 'pantheon'",
+    "required_actor": "Human/Ops",
+    "required_artifact_additions": [
+      "acceptance/meeting_action_followthrough.py",
+      "acceptance/test_meeting_action_followthrough.py",
+      "docs/operations/storage-manifest.json",
+      "services/consultation/meeting_outputs.py"
+    ],
+    "reason": "Acceptance explicitly needs a read-only terminal-disposition probe, existing writer registration and owner receipt compatibility. The original artifact contract listed only Research/BFF source/tests and this evidence manifest.",
+    "remedy": "Use governed artifact-contract add for these four existing-task support paths while blocked, then reopen this same task and admit the updated exact PR/head/manifest to Claude2. Do not create a replacement task, hand-edit canonical JSON, impersonate Human/Ops or bypass review.",
+    "authority": "scripts/ai_status.py::command_artifact_contract restricts artifact-contract changes to Human/Ops and pre-dispatch todo/blocked rows."
+  }
 }
