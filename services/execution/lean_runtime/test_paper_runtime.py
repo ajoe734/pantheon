@@ -3676,6 +3676,582 @@ class PaperAccountCarryTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "paper_account_probe_cash_mismatch"):
                 probe["audit"](snapshot, directory, ["runtime-a"])
 
+    @staticmethod
+    def hosted_lineage(runtime_id, pool_id, persona_id, binding_ids):
+        """Three-binding native forward lineage matching hosted catalog shape."""
+        rows = []
+        for idx, bid in enumerate(binding_ids):
+            meta = {"tenant_id": "tenant-dev", "persona_id": persona_id}
+            if idx > 0:
+                meta.update(
+                    replacement_kind="forward",
+                    replacement_parent_binding_id=binding_ids[idx - 1],
+                )
+            rows.append({
+                "binding_id": bid,
+                "runtime_id": runtime_id,
+                "capital_pool_id": pool_id,
+                "deployment_mode": "paper",
+                "status": "active" if idx == len(binding_ids) - 1 else "retired",
+                "effective_at": f"2026-11-{10 + idx * 10:02d}T01:00:00Z",
+                "metadata": meta,
+            })
+        return rows
+
+    @classmethod
+    def hosted_closed_segment_fixtures(cls):
+        """Deterministic fixtures matching the three real hosted trading accounts."""
+        def _base_event(eid, event_type, bid, rid, pid, at, metadata, metrics):
+            return {
+                "event_id": eid,
+                "event_type": event_type,
+                "binding_id": bid,
+                "tenant_id": "tenant-dev",
+                "runtime_id": rid,
+                "capital_pool_id": pid,
+                "deployment_stage": "paper",
+                "created_at": at,
+                "metadata": metadata,
+                "metrics": metrics,
+            }
+
+        # 1. 青禾 rt-ad81501b: legacy no-cost cash-share ancestor (2330.TWSE +43 -43 +1 -1)
+        qinghe_bindings = cls.hosted_lineage(
+            "rt-ad81501b", "pool-qinghe", "persona-qinghe",
+            ["rb-3823397e", "rb-eb74118d", "rb-4da67abc"],
+        )
+        qinghe_fills = [
+            _base_event(
+                "qh-1", "paper_fill_simulated", "rb-3823397e", "rt-ad81501b", "pool-qinghe",
+                "2026-11-10T02:00:00Z",
+                {"symbol": "2330.TWSE", "ledger_committed": True, "ledger_fill_count": 1, "ledger_cash": 54850.0},
+                {"fill_quantity": 43.0, "fill_price": 1050.0},
+            ),
+            _base_event(
+                "qh-2", "paper_fill_simulated", "rb-3823397e", "rt-ad81501b", "pool-qinghe",
+                "2026-11-12T02:00:00Z",
+                {"symbol": "2330.TWSE", "ledger_committed": True, "ledger_fill_count": 2, "ledger_cash": 102150.0},
+                {"fill_quantity": -43.0, "fill_price": 1100.0},
+            ),
+            _base_event(
+                "qh-3", "paper_fill_simulated", "rb-3823397e", "rt-ad81501b", "pool-qinghe",
+                "2026-11-14T02:00:00Z",
+                {"symbol": "2330.TWSE", "ledger_committed": True, "ledger_fill_count": 3, "ledger_cash": 101050.0},
+                {"fill_quantity": 1.0, "fill_price": 1100.0},
+            ),
+            _base_event(
+                "qh-4", "paper_fill_simulated", "rb-3823397e", "rt-ad81501b", "pool-qinghe",
+                "2026-11-16T02:00:00Z",
+                {"symbol": "2330.TWSE", "ledger_committed": True, "ledger_fill_count": 4, "ledger_cash": 102230.0},
+                {"fill_quantity": -1.0, "fill_price": 1180.0},
+            ),
+            _base_event(
+                "qh-5", "paper_fill_simulated", "rb-eb74118d", "rt-ad81501b", "pool-qinghe",
+                "2026-11-21T02:00:00Z",
+                {"symbol": "2330.TWSE", "kind": "cash_share", "ledger_committed": True, "ledger_fill_count": 1,
+                 "ledger_cash": 92215.75, "fee": 14.25, "tax": 0.0, "ledger_initial_cash": 100000.0},
+                {"fill_quantity": 10.0, "fill_price": 1000.0},
+            ),
+            _base_event(
+                "qh-6", "paper_fill_simulated", "rb-eb74118d", "rt-ad81501b", "pool-qinghe",
+                "2026-11-25T02:00:00Z",
+                {"symbol": "2330.TWSE", "kind": "cash_share", "ledger_committed": True, "ledger_fill_count": 2,
+                 "ledger_cash": 101673.71, "fee": 13.54, "tax": 28.50, "ledger_initial_cash": 100000.0},
+                {"fill_quantity": -10.0, "fill_price": 950.0},
+            ),
+            _base_event(
+                "qh-7", "paper_fill_simulated", "rb-4da67abc", "rt-ad81501b", "pool-qinghe",
+                "2026-12-01T02:00:00Z",
+                {"symbol": "2330.TWSE", "kind": "cash_share", "ledger_committed": True, "ledger_fill_count": 1,
+                 "ledger_cash": 88674.09, "fee": 21.62, "tax": 0.0, "ledger_initial_cash": 100000.0},
+                {"fill_quantity": 6.0, "fill_price": 2163.0},
+            ),
+        ]
+        qinghe_snap = _base_event(
+            "qh-snap-1", "pnl_snapshot", "rb-3823397e", "rt-ad81501b", "pool-qinghe",
+            "2026-11-16T06:52:00Z",
+            {"runtime_binding_id": "rb-3823397e"},
+            {"initial_cash": 100000.0, "cash": 102230.0, "fill_count": 4, "open_position_count": 0, "pnl": 2230.0},
+        )
+
+        # 2. 澄川 rt-3252fa75: legacy no-cost cash-share ancestor (2317.TWSE +414 -414 +1 -1)
+        chengchuan_bindings = cls.hosted_lineage(
+            "rt-3252fa75", "pool-chengchuan", "persona-chengchuan",
+            ["rb-7f3c1be5", "rb-a2cb762c", "rb-8d0d3156"],
+        )
+        chengchuan_fills = [
+            _base_event(
+                "cc-1", "paper_fill_simulated", "rb-7f3c1be5", "rt-3252fa75", "pool-chengchuan",
+                "2026-11-10T02:00:00Z",
+                {"symbol": "2317.TWSE", "ledger_committed": True, "ledger_fill_count": 1, "ledger_cash": 10990.0},
+                {"fill_quantity": 414.0, "fill_price": 215.0},
+            ),
+            _base_event(
+                "cc-2", "paper_fill_simulated", "rb-7f3c1be5", "rt-3252fa75", "pool-chengchuan",
+                "2026-11-12T02:00:00Z",
+                {"symbol": "2317.TWSE", "ledger_committed": True, "ledger_fill_count": 2, "ledger_cash": 99379.0},
+                {"fill_quantity": -414.0, "fill_price": 213.5},
+            ),
+            _base_event(
+                "cc-3", "paper_fill_simulated", "rb-7f3c1be5", "rt-3252fa75", "pool-chengchuan",
+                "2026-11-14T02:00:00Z",
+                {"symbol": "2317.TWSE", "ledger_committed": True, "ledger_fill_count": 3, "ledger_cash": 99164.0},
+                {"fill_quantity": 1.0, "fill_price": 215.0},
+            ),
+            _base_event(
+                "cc-4", "paper_fill_simulated", "rb-7f3c1be5", "rt-3252fa75", "pool-chengchuan",
+                "2026-11-16T02:00:00Z",
+                {"symbol": "2317.TWSE", "ledger_committed": True, "ledger_fill_count": 4, "ledger_cash": 99356.5},
+                {"fill_quantity": -1.0, "fill_price": 192.5},
+            ),
+            _base_event(
+                "cc-5", "paper_fill_simulated", "rb-a2cb762c", "rt-3252fa75", "pool-chengchuan",
+                "2026-12-01T02:00:00Z",
+                {"symbol": "2317.TWSE", "kind": "cash_share", "ledger_committed": True, "ledger_fill_count": 1,
+                 "ledger_cash": 89555.05, "fee": 13.95, "tax": 0.0, "ledger_initial_cash": 100000.0},
+                {"fill_quantity": 45.0, "fill_price": 217.5},
+            ),
+        ]
+        chengchuan_snap = _base_event(
+            "cc-snap-1", "pnl_snapshot", "rb-7f3c1be5", "rt-3252fa75", "pool-chengchuan",
+            "2026-11-16T06:52:00Z",
+            {"runtime_binding_id": "rb-7f3c1be5"},
+            {"initial_cash": 100000.0, "cash": 99356.5, "fill_count": 4, "open_position_count": 0, "pnl": -643.5},
+        )
+
+        # 3. 衡岳 rt-3b65a843: closed stock-future ancestor (ssf:SRF:202611 +2 -2 +2 -2, multiplier 1000)
+        hengyue_bindings = cls.hosted_lineage(
+            "rt-3b65a843", "pool-hengyue", "persona-hengyue",
+            ["rb-3516fc86", "rb-2b0df305", "rb-d2ad01c5"],
+        )
+        hengyue_fills = [
+            _base_event(
+                "hy-1", "paper_fill_simulated", "rb-3516fc86", "rt-3b65a843", "pool-hengyue",
+                "2026-11-10T02:00:00Z",
+                {"symbol": "0050.TWSE", "instrument_id": "ssf:SRF:202611", "kind": "stock_future",
+                 "multiplier": 1000.0, "fee": 40.0, "tax": 2.40,
+                 "ledger_committed": True, "ledger_fill_count": 1, "ledger_cash": 99957.60},
+                {"fill_quantity": 2.0, "fill_price": 60.0},
+            ),
+            _base_event(
+                "hy-2", "paper_fill_simulated", "rb-3516fc86", "rt-3b65a843", "pool-hengyue",
+                "2026-11-12T02:00:00Z",
+                {"symbol": "0050.TWSE", "instrument_id": "ssf:SRF:202611", "kind": "stock_future",
+                 "multiplier": 1000.0, "fee": 40.0, "tax": 2.56,
+                 "ledger_committed": True, "ledger_fill_count": 2, "ledger_cash": 107915.04},
+                {"fill_quantity": -2.0, "fill_price": 64.0},
+            ),
+            _base_event(
+                "hy-3", "paper_fill_simulated", "rb-3516fc86", "rt-3b65a843", "pool-hengyue",
+                "2026-11-14T02:00:00Z",
+                {"symbol": "0050.TWSE", "instrument_id": "ssf:SRF:202611", "kind": "stock_future",
+                 "multiplier": 1000.0, "fee": 40.0, "tax": 2.52,
+                 "ledger_committed": True, "ledger_fill_count": 3, "ledger_cash": 107872.52},
+                {"fill_quantity": 2.0, "fill_price": 63.0},
+            ),
+            _base_event(
+                "hy-4", "paper_fill_simulated", "rb-3516fc86", "rt-3b65a843", "pool-hengyue",
+                "2026-11-16T02:00:00Z",
+                {"symbol": "0050.TWSE", "instrument_id": "ssf:SRF:202611", "kind": "stock_future",
+                 "multiplier": 1000.0, "fee": 40.0, "tax": 2.69,
+                 "ledger_committed": True, "ledger_fill_count": 4, "ledger_cash": 115619.83},
+                {"fill_quantity": -2.0, "fill_price": 66.895},
+            ),
+            _base_event(
+                "hy-5", "paper_fill_simulated", "rb-2b0df305", "rt-3b65a843", "pool-hengyue",
+                "2026-11-21T02:00:00Z",
+                {"symbol": "0050.TWSE", "kind": "cash_share", "ledger_committed": True, "ledger_fill_count": 1,
+                 "ledger_cash": 103602.73, "fee": 17.10, "tax": 0.0, "ledger_initial_cash": 100000.0},
+                {"fill_quantity": 200.0, "fill_price": 60.0},
+            ),
+            _base_event(
+                "hy-6", "paper_fill_simulated", "rb-2b0df305", "rt-3b65a843", "pool-hengyue",
+                "2026-11-25T02:00:00Z",
+                {"symbol": "0050.TWSE", "kind": "cash_share", "ledger_committed": True, "ledger_fill_count": 2,
+                 "ledger_cash": 108764.78, "fee": 7.39, "tax": 15.56, "ledger_initial_cash": 100000.0},
+                {"fill_quantity": -85.0, "fill_price": 61.0},
+            ),
+            _base_event(
+                "hy-7", "paper_fill_simulated", "rb-d2ad01c5", "rt-3b65a843", "pool-hengyue",
+                "2026-12-01T02:00:00Z",
+                {"symbol": "0050.TWSE", "kind": "cash_share", "ledger_committed": True, "ledger_fill_count": 1,
+                 "ledger_cash": 102555.94, "fee": 8.84, "tax": 0.0, "ledger_initial_cash": 100000.0},
+                {"fill_quantity": 100.0, "fill_price": 62.0},
+            ),
+        ]
+        hengyue_snap = _base_event(
+            "hy-snap-1", "pnl_snapshot", "rb-3516fc86", "rt-3b65a843", "pool-hengyue",
+            "2026-11-16T06:52:00Z",
+            {"runtime_binding_id": "rb-3516fc86"},
+            {"initial_cash": 100000.0, "cash": 115619.83, "fill_count": 4, "open_position_count": 0, "pnl": 15619.83},
+        )
+        return {
+            "rt-ad81501b": {
+                "bindings": qinghe_bindings, "fills": qinghe_fills, "snapshot": qinghe_snap,
+                "expected_cash": 88674.09, "expected_holdings": {"2330.TWSE": 6.0},
+                "expected_fill_count": 7, "expected_closed": ["rb-3823397e"],
+            },
+            "rt-3252fa75": {
+                "bindings": chengchuan_bindings, "fills": chengchuan_fills, "snapshot": chengchuan_snap,
+                "expected_cash": 89555.05, "expected_holdings": {"2317.TWSE": 45.0},
+                "expected_fill_count": 5, "expected_closed": ["rb-7f3c1be5"],
+            },
+            "rt-3b65a843": {
+                "bindings": hengyue_bindings, "fills": hengyue_fills, "snapshot": hengyue_snap,
+                "expected_cash": 102555.94, "expected_holdings": {"0050.TWSE": 215.0},
+                "expected_fill_count": 7, "expected_closed": ["rb-3516fc86"],
+            },
+        }
+
+    def test_verified_closed_ancestor_segments_rebuild_all_three_hosted_shapes_and_pass_probe(self):
+        import runpy
+        from services.execution.lean_runtime.paper_runtime import paper_account_state_filename
+        from services.telemetry.ingest_svc import CanonicalFillHistoryReader
+
+        fixtures = self.hosted_closed_segment_fixtures()
+        probe = runpy.run_path(str(Path(__file__).resolve().parents[3]
+                                   / "acceptance/probes/paper-ledger-carry-across-bindings"))
+        all_bindings = []
+        histories = {}
+        with tempfile.TemporaryDirectory() as directory:
+            for runtime_id, case in fixtures.items():
+                all_bindings.extend(case["bindings"])
+                rows = list(case["fills"]) + [case["snapshot"]]
+
+                def _make_source(snapshot_rows):
+                    def _src(*_a, **_kw):
+                        raise AssertionError("partial reader must not be used")
+                    _src.paper_account_snapshot = lambda _ids, _tenant: {"complete": True, "events": list(snapshot_rows)}
+                    return _src
+
+                history = CanonicalFillHistoryReader(None, _make_source(rows)).complete_paper_account_history(
+                    case["bindings"][-1], case["bindings"],
+                )
+                self.assertTrue(history["complete"], (runtime_id, history))
+                self.assertEqual(len(history["events"]), case["expected_fill_count"])
+                self.assertIn(case["bindings"][0]["binding_id"], history["pnl_snapshots"])
+                histories[runtime_id] = history
+
+                path = Path(directory) / paper_account_state_filename(case["bindings"][-1])
+                algo = PaperExecutionAlgorithm(state_path=str(path))
+                self.assertTrue(
+                    algo.BindPerformanceAccount(case["bindings"][-1], case["bindings"], history=history),
+                    (runtime_id, algo.performance_ledger()),
+                )
+                ledger = algo.performance_ledger()
+                self.assertAlmostEqual(ledger["cash"], case["expected_cash"], places=6)
+                self.assertEqual(ledger["fill_count"], case["expected_fill_count"])
+                self.assertEqual(
+                    {item["symbol"]: item["quantity"] for item in ledger["positions"]},
+                    case["expected_holdings"],
+                )
+                self.assertEqual(ledger["fill_replay"]["verified_closed_segments"], case["expected_closed"])
+                # Reconciliation invariant: equity - initial_cash == realized + unrealized - costs
+                algo.assert_ledger_reconciliation()
+                # Reload from disk cleanly without load errors.
+                reloaded = PaperExecutionAlgorithm(state_path=str(path))
+                self.assertIsNone(reloaded.performance_ledger()["state_load_error"])
+                self.assertEqual(reloaded.performance_ledger()["fill_count"], case["expected_fill_count"])
+
+            # Run the read-only probe across all three accounts using the exact same rule.
+            before = {item.name: item.read_bytes() for item in Path(directory).iterdir()}
+            audit_rows = probe["audit"](
+                {"bindings": all_bindings, "histories": histories},
+                directory,
+                list(fixtures.keys()),
+            )
+            self.assertEqual([r["status"] for r in audit_rows], ["passed", "passed", "passed"])
+            self.assertEqual([r["fill_count"] for r in audit_rows], [7, 5, 7])
+            self.assertEqual(before, {item.name: item.read_bytes() for item in Path(directory).iterdir()})
+
+    def test_closed_ancestor_segment_refusals_stay_fail_closed_and_preserve_bytes(self):
+        import copy
+        from services.execution.lean_runtime.paper_runtime import paper_account_identity
+        from services.telemetry.ingest_svc import CanonicalFillHistoryReader
+
+        fixtures = self.hosted_closed_segment_fixtures()
+        qh = fixtures["rt-ad81501b"]
+        hy = fixtures["rt-3b65a843"]
+
+        def _check_refused(bindings, fills, snap, expected_reason):
+            rows = list(fills) + ([snap] if snap is not None else [])
+            def _src(*_a, **_kw):
+                raise AssertionError("partial reader must not be used")
+            _src.paper_account_snapshot = lambda _ids, _tenant: {"complete": True, "events": rows}
+            hist = CanonicalFillHistoryReader(None, _src).complete_paper_account_history(bindings[-1], bindings)
+            self.assertFalse(hist["complete"], hist)
+            self.assertEqual(hist["reason"], expected_reason)
+
+            # Direct runtime adoption must also refuse with the exact same reason and preserve disk bytes.
+            pnl_snaps = {snap["binding_id"]: snap} if snap is not None else None
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "account.json"
+                algo = PaperExecutionAlgorithm(initial_cash=100000.0, state_path=str(path))
+                seed_fill = self.fill("seed", bindings[0]["binding_id"], 1, 1, 100.0, 1)
+                seed_fill.update(
+                    tenant_id="tenant-dev",
+                    runtime_id=bindings[0]["runtime_id"],
+                    capital_pool_id=bindings[0]["capital_pool_id"],
+                )
+                self.assertTrue(algo.BindPerformanceAccount(
+                    bindings[0], [bindings[0]],
+                    history={"complete": True, "initial_cash": 100000.0, "events": [seed_fill]},
+                ))
+                original = path.read_bytes()
+                candidate = PaperExecutionAlgorithm(state_path=str(path))
+                self.assertFalse(candidate.BindPerformanceAccount(
+                    bindings[-1], bindings,
+                    history={"complete": True, "initial_cash": 100000.0, "events": fills, "pnl_snapshots": pnl_snaps},
+                ))
+                self.assertEqual(candidate.performance_ledger()["state_binding_error"], expected_reason)
+                self.assertEqual(path.read_bytes(), original)
+
+        # 1. Open at retirement: legacy cash-share segment does not net to zero.
+        open_legacy = copy.deepcopy(qh["fills"])
+        open_legacy[3]["metrics"]["fill_quantity"] = -0.5  # leaves +0.5 open
+        _check_refused(qh["bindings"], open_legacy, copy.deepcopy(qh["snapshot"]), "paper_account_closed_segment_open_position")
+
+        # 2. Open at retirement: stock-future segment leaves open contract.
+        open_fut = copy.deepcopy(hy["fills"])
+        open_fut[3]["metrics"]["fill_quantity"] = -1.0  # leaves +1 ssf:SRF:202611 open
+        _check_refused(hy["bindings"], open_fut, copy.deepcopy(hy["snapshot"]), "paper_account_closed_segment_open_position")
+
+        # 3. Open at retirement: distinct futures contract months cannot net against each other.
+        split_month = copy.deepcopy(hy["fills"])
+        split_month[3]["metadata"]["instrument_id"] = "ssf:SRF:202612"
+        _check_refused(hy["bindings"], split_month, copy.deepcopy(hy["snapshot"]), "paper_account_closed_segment_open_position")
+
+        # 4. Snapshot reports open_position_count > 0 even when fills sum to zero.
+        snap_open = copy.deepcopy(qh["snapshot"])
+        snap_open["metrics"]["open_position_count"] = 1
+        _check_refused(qh["bindings"], copy.deepcopy(qh["fills"]), snap_open, "paper_account_closed_segment_open_position")
+
+        # 5. ledger_cash mismatch between snapshot cash and last fill's ledger_cash.
+        snap_cash_bad = copy.deepcopy(qh["snapshot"])
+        snap_cash_bad["metrics"]["cash"] = 102200.0
+        _check_refused(qh["bindings"], copy.deepcopy(qh["fills"]), snap_cash_bad, "paper_account_closed_segment_ledger_cash_mismatch")
+
+        # 6. Missing ledger_cash on a closed-segment fill.
+        missing_cash_fill = copy.deepcopy(qh["fills"])
+        del missing_cash_fill[1]["metadata"]["ledger_cash"]
+        _check_refused(qh["bindings"], missing_cash_fill, copy.deepcopy(qh["snapshot"]), "paper_account_closed_segment_ledger_cash_missing")
+
+        # 7. Snapshot fill_count mismatch (both low and high).
+        for bad_count in (3, 5):
+            snap_count_bad = copy.deepcopy(qh["snapshot"])
+            snap_count_bad["metrics"]["fill_count"] = bad_count
+            _check_refused(qh["bindings"], copy.deepcopy(qh["fills"]), snap_count_bad, "paper_account_closed_segment_snapshot_fill_count_mismatch")
+
+        # 8. Missing pnl_snapshot for the ancestor segment.
+        _check_refused(qh["bindings"], copy.deepcopy(qh["fills"]), None, "paper_account_closed_segment_snapshot_missing")
+        _check_refused(hy["bindings"], copy.deepcopy(hy["fills"]), None, "paper_account_closed_segment_snapshot_missing")
+
+        # 9. Active/tail binding (not followed by a verified forward child) still refuses strictly.
+        tail_legacy = copy.deepcopy(qh["bindings"][:1])
+        tail_legacy[0]["status"] = "active"
+        _check_refused(tail_legacy, copy.deepcopy(qh["fills"][:4]), copy.deepcopy(qh["snapshot"]), "paper_account_fill_costs_missing")
+        tail_fut = copy.deepcopy(hy["bindings"][:1])
+        tail_fut[0]["status"] = "active"
+        _check_refused(tail_fut, copy.deepcopy(hy["fills"][:4]), copy.deepcopy(hy["snapshot"]), "paper_account_futures_recovery_requires_settlement_history")
+
+        # 10. initial_cash mismatch, fill_count gap, non-initial segment, predated snapshot, and probe mismatch.
+        bad_init_snap = copy.deepcopy(qh["snapshot"])
+        bad_init_snap["metrics"]["initial_cash"] = 200000.0
+        identity = paper_account_identity(qh["bindings"][-1])
+        ids = [b["binding_id"] for b in qh["bindings"]]
+        with self.assertRaisesRegex(ValueError, "paper_account_closed_segment_initial_cash_mismatch"):
+            PaperExecutionAlgorithm._replay_account_fills(
+                identity, ids, qh["fills"], 100000.0,
+                pnl_snapshots={bad_init_snap["binding_id"]: bad_init_snap},
+            )
+        gap_fills = copy.deepcopy(qh["fills"])
+        gap_fills[2]["metadata"]["ledger_fill_count"] = 4
+        _check_refused(qh["bindings"], gap_fills, copy.deepcopy(qh["snapshot"]), "paper_account_committed_fill_sequence_gap")
+        predated_snap = copy.deepcopy(qh["snapshot"])
+        predated_snap["created_at"] = "2026-11-15T00:00:00Z"
+        _check_refused(qh["bindings"], copy.deepcopy(qh["fills"]), predated_snap, "paper_account_closed_segment_snapshot_predates_fill")
+        interleaved = copy.deepcopy(qh["fills"])
+        interleaved[4]["created_at"] = "2026-11-11T00:00:00Z"
+        _check_refused(qh["bindings"], interleaved, copy.deepcopy(qh["snapshot"]), "paper_account_closed_segment_not_initial")
+
+    def test_agora_single_binding_no_fills_adopts_through_unfunded_path(self):
+        from io import BytesIO
+        from types import SimpleNamespace
+        from services.execution.lean_runtime.paper_runtime import paper_account_state_filename
+        from services.telemetry.ingest_svc import CanonicalFillHistoryReader
+
+        agora_binding = {
+            "binding_id": "rb-95ca4efd",
+            "runtime_id": "rt-agora-01",
+            "capital_pool_id": "pool-agora",
+            "deployment_mode": "paper",
+            "status": "active",
+            "effective_at": "2026-12-01T01:00:00Z",
+            "metadata": {"tenant_id": "tenant-dev", "persona_id": "persona-agora"},
+        }
+        def _src(*_a, **_kw):
+            raise AssertionError("partial reader must not be used")
+        _src.paper_account_snapshot = lambda ids, tenant: {"complete": True, "events": []}
+        history = CanonicalFillHistoryReader(None, _src).complete_paper_account_history(
+            agora_binding, [agora_binding],
+        )
+        self.assertTrue(history["complete"], history)
+        self.assertTrue(history.get("unfunded"))
+        self.assertIsNone(history["initial_cash"])
+        self.assertEqual(history["events"], [])
+
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"PANTHEON_TENANT_ID": "tenant-dev"}):
+            path = Path(directory) / paper_account_state_filename(agora_binding)
+            pool_reader = SimpleNamespace(
+                get_pool=lambda pid: {"pool_id": pid, "allocated_budget": 100000.0}
+            )
+            service = PaperRuntimeService.__new__(PaperRuntimeService)
+            service._algo = PaperExecutionAlgorithm(
+                unfunded=True,
+                state_path=str(path),
+                capital_pool_id="pool-agora",
+                capital_pool_reader=pool_reader,
+            )
+            service._identity = SimpleNamespace(
+                runtime_id="rt-agora-01", capital_pool_id="pool-agora", telemetry_url="http://telemetry",
+            )
+            service._runtime_manager_client = SimpleNamespace(list_by_pool=lambda _pid: [agora_binding])
+            service._account_ledger_enabled = True
+            service._account_adoption_attempt = None
+            with patch("urllib.request.urlopen", side_effect=lambda *a, **kw: BytesIO(json.dumps(history).encode())):
+                self.assertTrue(service._bind_performance_ledger(agora_binding), service._algo.performance_ledger())
+            ledger = service._algo.performance_ledger()
+            self.assertEqual(ledger["initial_cash"], 100000.0)
+            self.assertEqual(ledger["cash"], 100000.0)
+            self.assertEqual(ledger["fill_count"], 0)
+            self.assertEqual(ledger["positions"], [])
+            self.assertEqual(ledger["binding_lineage"], ["rb-95ca4efd"])
+
+    def test_post_rebuild_pnl_snapshot_carries_paper_account_for_next_complete_read(self):
+        from services.telemetry.ingest_svc import CanonicalFillHistoryReader
+
+        qh = self.hosted_closed_segment_fixtures()["rt-ad81501b"]
+        rows = list(qh["fills"]) + [qh["snapshot"]]
+        def _src(*_a, **_kw):
+            raise AssertionError("partial reader must not be used")
+        _src.paper_account_snapshot = lambda _ids, _tenant: {"complete": True, "events": rows}
+        history = CanonicalFillHistoryReader(None, _src).complete_paper_account_history(
+            qh["bindings"][-1], qh["bindings"],
+        )
+        self.assertTrue(history["complete"], history)
+        with tempfile.TemporaryDirectory() as directory:
+            algo = PaperExecutionAlgorithm(state_path=str(Path(directory) / "book.json"))
+            self.assertTrue(algo.BindPerformanceAccount(qh["bindings"][-1], qh["bindings"], history=history))
+            ledger = algo.performance_ledger()
+            # Simulate the next pnl_snapshot emitted by rb-4da67abc carrying global fill_count=7
+            # with paper_account metadata (matching _maybe_emit_performance_snapshots).
+            new_snap = {
+                "event_id": "qh-snap-post-rebuild",
+                "event_type": "pnl_snapshot",
+                "binding_id": "rb-4da67abc",
+                "tenant_id": "tenant-dev",
+                "runtime_id": "rt-ad81501b",
+                "capital_pool_id": "pool-qinghe",
+                "deployment_stage": "paper",
+                "created_at": "2026-12-03T10:00:00Z",
+                "metadata": {
+                    "runtime_binding_id": "rb-4da67abc",
+                    "paper_account": dict(ledger["paper_account"]),
+                },
+                "metrics": {
+                    "initial_cash": ledger["initial_cash"],
+                    "cash": ledger["cash"],
+                    "fill_count": ledger["fill_count"],
+                    "open_position_count": len(ledger["positions"]),
+                    "pnl": ledger["realized_pnl"] - ledger["total_costs"],
+                },
+            }
+            _src.paper_account_snapshot = lambda _ids, _tenant: {"complete": True, "events": rows + [new_snap]}
+            again = CanonicalFillHistoryReader(None, _src).complete_paper_account_history(
+                qh["bindings"][-1], qh["bindings"],
+            )
+            self.assertTrue(again["complete"], again)
+            self.assertEqual(len(again["events"]), 7)
+            # Verify _maybe_emit_performance_snapshots attaches paper_account metadata
+            # and that the emitted pnl_snapshot passes a subsequent complete_paper_account_history read.
+            telemetry = _FakeTelemetryEmitter()
+            service = PaperRuntimeService(
+                store=InMemoryPendingSignalStore([]),
+                identity=RuntimeIdentity.from_env({
+                    "PANTHEON_RUNTIME_ROLE": "pantheon-paper-execution-runtime",
+                    "PANTHEON_RUNTIME_MODE": "paper",
+                    "PANTHEON_RUNTIME_ID": "rt-ad81501b",
+                    "PANTHEON_CAPITAL_POOL_ID": "pool-qinghe",
+                    "PANTHEON_RUNTIME_BINDING_ID": "rb-4da67abc",
+                    "PANTHEON_RUNTIME_MANAGER_URL": "http://runtime-manager:8081",
+                    "PANTHEON_RUNTIME_MANAGER_TOKEN": "runtime-control-internal",
+                    "PANTHEON_WORKSPACE_REF": "workspace-paper",
+                    "PANTHEON_AUTH_PROFILE_REF": "auth-profile-paper",
+                    "PANTHEON_PERSONA_ID": "persona-qinghe",
+                    "PANTHEON_SESSION_ID": "session-paper-runtime",
+                    "PANTHEON_TRACE_ID": str(uuid.uuid4()),
+                    "PANTHEON_REQUEST_ID": "request-paper-runtime",
+                }),
+                runtime_manager_client=_FakeRuntimeManagerClient([qh["bindings"][-1]]),
+                telemetry_emitter=telemetry,
+                poll_interval_seconds=3600,
+                max_batch_size=10,
+            )
+            service._algo = algo
+            service._algo.BindRuntimeBinding(qh["bindings"][-1])
+            # Close the 6-share long on rb-4da67abc so the ledger is flat at fill_count=8,
+            # then emit the real pnl_snapshot pair and round-trip it through Telemetry.
+            close_at = "2026-12-03T07:00:00Z"
+            service._algo._commit_fill(
+                "2330.TWSE", next_quantity=0.0,
+                next_cash=ledger["cash"] + 6.0 * 2200.0 - 20.0,
+                cost_delta=20.0, execution_price=2200.0, price_as_of=close_at,
+            )
+            service._algo._last_fill_at = close_at
+            service._maybe_emit_performance_snapshots()
+            pnl_events = [e for e in telemetry.events if e.get("event_type") == "pnl_snapshot"]
+            self.assertEqual(len(pnl_events), 1, service._performance_telemetry)
+            emitted_snap = dict(pnl_events[0])
+            self.assertEqual(emitted_snap["metadata"]["paper_account"], ledger["paper_account"])
+            self.assertEqual(emitted_snap["metrics"]["fill_count"], 8)
+            emitted_snap.update(
+                tenant_id="tenant-dev",
+                runtime_id="rt-ad81501b",
+                capital_pool_id="pool-qinghe",
+                binding_id="rb-4da67abc",
+                deployment_stage="paper",
+            )
+            close_fill = {
+                "event_id": "qh-8",
+                "event_type": "paper_fill_simulated",
+                "binding_id": "rb-4da67abc",
+                "tenant_id": "tenant-dev",
+                "runtime_id": "rt-ad81501b",
+                "capital_pool_id": "pool-qinghe",
+                "deployment_stage": "paper",
+                "created_at": close_at,
+                "metadata": {
+                    "symbol": "2330.TWSE",
+                    "kind": "cash_share",
+                    "ledger_committed": True,
+                    "ledger_fill_count": 8,
+                    "ledger_cash": service._algo.performance_ledger()["cash"],
+                    "fee": 20.0,
+                    "tax": 0.0,
+                    "paper_account": dict(ledger["paper_account"]),
+                    "ledger_initial_cash": 100000.0,
+                },
+                "metrics": {"fill_quantity": -6.0, "fill_price": 2200.0},
+            }
+            _src.paper_account_snapshot = lambda _ids, _tenant: {
+                "complete": True, "events": rows + [close_fill, emitted_snap],
+            }
+            roundtrip = CanonicalFillHistoryReader(None, _src).complete_paper_account_history(
+                qh["bindings"][-1], qh["bindings"],
+            )
+            self.assertTrue(roundtrip["complete"], roundtrip)
+            self.assertEqual(len(roundtrip["events"]), 8)
+
 
 class PaperLedgerLoadHardeningTest(unittest.TestCase):
     @staticmethod
