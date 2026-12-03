@@ -8298,8 +8298,8 @@ class PaperRuntimeService:
                 failures = min(previous[1] + 1, 7) if previous and previous[0] == binding_id else 1
                 delay = min(5 * 2 ** (failures - 1), 300)
                 self._account_adoption_retry = (binding_id, failures, time.monotonic() + delay)
-                log.warning('paper account adoption refused binding=%s reason=%s retry_in_seconds=%s',
-                            binding_id, self._algo._state_binding_error, delay)
+                log.warning('paper account adoption refused binding=%s reason=%s error_type=%s retry_in_seconds=%s',
+                            binding_id, self._algo._state_binding_error, type(exc).__name__, delay)
             else:
                 self._account_adoption_retry = None
                 log.warning('paper account adoption refused binding=%s reason=%s retryable=false',

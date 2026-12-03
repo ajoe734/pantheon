@@ -3289,6 +3289,87 @@ class PaperAccountCarryTest(unittest.TestCase):
             self.assertEqual(path.read_bytes(), before)
             self.assertEqual(service._algo._state_binding_error, 'paper_account_history_page_limit')
 
+    def test_transient_account_reads_retry_after_backoff_without_restart(self):
+        from io import BytesIO
+        from types import SimpleNamespace
+        from urllib.error import HTTPError, URLError
+        from services.execution.lean_runtime.paper_runtime import paper_account_state_filename, paper_account_identity
+        bindings = self.native_bindings()
+        binding = bindings[-1]
+        history = {'complete': True, 'events': [self.fill('old:1', 'old', 1, 6, 100, 1)],
+                   'initial_cash': 100000, 'paper_account': paper_account_identity(binding),
+                   'binding_lineage': ['old', 'new']}
+        for failure in ('timeout', 'connection', '503', 'page_timeout', 'deadline', 'read_failed'):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory, \
+                    patch.dict(os.environ, {'PANTHEON_TENANT_ID': 'tenant-a'}):
+                path = Path(directory) / paper_account_state_filename(binding)
+                service = PaperRuntimeService.__new__(PaperRuntimeService)
+                service._algo = PaperExecutionAlgorithm(state_path=path)
+                service._identity = SimpleNamespace(runtime_id='runtime-a', capital_pool_id='pool-a', telemetry_url='http://telemetry')
+                service._runtime_manager_client = SimpleNamespace(list_by_pool=lambda pid: bindings)
+                service._account_ledger_enabled = True
+                service._account_adoption_attempt = None
+                before = path.read_bytes() if path.exists() else None
+                reason = {'page_timeout': 'paper_account_history_page_timeout',
+                          'deadline': 'paper_account_history_deadline',
+                          'read_failed': 'paper_account_durable_history_read_failed'}.get(failure)
+                first = (TimeoutError('slow source') if failure == 'timeout' else
+                         URLError('connection refused') if failure == 'connection' else
+                         HTTPError('http://telemetry', 503, 'Unavailable', {}, BytesIO(b'busy')) if failure == '503' else
+                         BytesIO(json.dumps({'complete': False, 'reason': reason}).encode()))
+                with patch('urllib.request.urlopen', side_effect=[first, BytesIO(json.dumps(history).encode())]) as source, \
+                        patch('services.execution.lean_runtime.paper_runtime.time.monotonic', return_value=100) as clock, \
+                        self.assertLogs('services.execution.lean_runtime.paper_runtime', level='WARNING') as logs:
+                    self.assertFalse(service._bind_performance_ledger(binding))
+                    self.assertEqual(service._account_adoption_retry[1:], (1, 105))
+                    self.assertIn('retry_in_seconds=5', logs.output[0])
+                    self.assertEqual(path.read_bytes() if path.exists() else None, before)
+                    clock.return_value = 104.9
+                    self.assertFalse(service._bind_performance_ledger(binding))
+                    self.assertEqual(source.call_count, 1)
+                    clock.return_value = 105
+                    self.assertTrue(service._bind_performance_ledger(binding), service._algo.performance_ledger())
+                    self.assertTrue(service._bind_performance_ledger(binding))
+                    self.assertEqual(source.call_count, 2)
+                    self.assertIsNone(service._account_adoption_retry)
+                    self.assertEqual(service._algo.performance_ledger()['fill_count'], 1)
+
+    def test_retry_backoff_is_capped_and_semantic_refusals_remain_final(self):
+        from io import BytesIO
+        from types import SimpleNamespace
+        from urllib.error import HTTPError
+        from services.execution.lean_runtime.paper_runtime import paper_account_state_filename
+        bindings = self.native_bindings()
+        binding = bindings[-1]
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {'PANTHEON_TENANT_ID': 'tenant-a'}):
+            service = PaperRuntimeService.__new__(PaperRuntimeService)
+            service._algo = PaperExecutionAlgorithm(state_path=Path(directory) / paper_account_state_filename(binding))
+            service._identity = SimpleNamespace(runtime_id='runtime-a', capital_pool_id='pool-a', telemetry_url='http://telemetry')
+            service._runtime_manager_client = SimpleNamespace(list_by_pool=lambda pid: bindings)
+            service._account_ledger_enabled = True
+            service._account_adoption_attempt = None
+            with patch('urllib.request.urlopen', side_effect=TimeoutError('slow')) as source, \
+                    patch('services.execution.lean_runtime.paper_runtime.time.monotonic', return_value=0) as clock:
+                for delay in (5, 10, 20, 40, 80, 160, 300, 300):
+                    self.assertFalse(service._bind_performance_ledger(binding))
+                    self.assertEqual(service._account_adoption_retry[2] - clock.return_value, delay)
+                    clock.return_value = service._account_adoption_retry[2]
+                self.assertEqual(source.call_count, 8)
+            # Even an HTTP 503 must not turn a typed semantic refusal into a retry.
+            for reason in ('paper_account_history_identity_mismatch', 'paper_account_forward_lineage_unverified',
+                           'paper_account_committed_fill_history_gap', 'paper_account_history_event_id_conflict'):
+                service._account_adoption_attempt = None
+                service._account_adoption_retry = None
+                response = HTTPError('http://telemetry', 503, 'Refused', {},
+                                     BytesIO(json.dumps({'complete': False, 'reason': reason}).encode()))
+                with patch('urllib.request.urlopen', side_effect=response) as source, \
+                        patch('services.execution.lean_runtime.paper_runtime.time.monotonic', return_value=10000):
+                    self.assertFalse(service._bind_performance_ledger(binding))
+                    self.assertIsNone(service._account_adoption_retry)
+                    self.assertFalse(service._bind_performance_ledger(binding))
+                    self.assertEqual(source.call_count, 1)
+                    self.assertEqual(service._algo._state_binding_error, reason)
+
     def test_settled_predecessor_sell_consumed_by_successor_closes_long(self):
         from services.execution.lean_runtime.test_paper_signal_producer import retirement_r2_case
         from services.execution.lean_runtime.signal_consumer import SignalConsumer
