@@ -15,7 +15,7 @@ monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x781314ebddf0>
         )
         import services.persona.write_owner as write_owner_mod
         from services.memory.main import app as memory_app
-    
+
         with tempfile.TemporaryDirectory() as td:
             secret = "test-secret-key-32-chars-long-12345"
             td_path = Path(td)
@@ -30,7 +30,7 @@ monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x781314ebddf0>
                     tenant_id="tenant-alpha",
                 )
             )
-    
+
             mem_dir = td_path / "memory"
             mem_dir.mkdir(parents=True, exist_ok=True)
             cand_store = mem_dir / "trade_lesson_candidates.json"
@@ -42,7 +42,7 @@ monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x781314ebddf0>
                 "confidence": 0.85, "review_state": "proposed", "created_at": "2026-10-01T00:00:00Z",
                 "updated_at": "2026-10-01T00:00:00Z", "expiry": "2026-12-31T00:00:00Z", "reflection_version": "v1.0"
             }]))
-    
+
             monkeypatch.setenv("PERSONA_STORE_PATH", str(persona_store))
             monkeypatch.setenv("PERSONA_JWT_SECRET", secret)
             monkeypatch.setenv("PANTHEON_RUNTIME_JWT_SECRET", secret)
@@ -59,10 +59,10 @@ monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x781314ebddf0>
             monkeypatch.setenv("PANTHEON_MEMORY_AUTHZ_MODE", "local")
             monkeypatch.delenv("PANTHEON_TRADE_JOURNAL_COMMAND_OWNER_URL", raising=False)
             monkeypatch.delenv("PANTHEON_BFF_TRADE_REFLECTIONS_STORE", raising=False)
-    
+
             persona_client = TestClient(create_persona_app(owner))
             memory_client = TestClient(memory_app)
-    
+
             class UrlopenDispatcher:
                 def __init__(self, p_client, m_client):
                     self.p_client = p_client
@@ -105,7 +105,7 @@ monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x781314ebddf0>
                     if resp.status_code >= 400:
                         raise urllib_error.HTTPError(url, resp.status_code, resp.reason_phrase, resp.headers, io.BytesIO(resp.content))
                     return _TestUrlopenResp(resp.status_code, resp.content)
-    
+
             class _TestUrlopenResp:
                 def __init__(self, status, content):
                     self.status = status
@@ -116,38 +116,38 @@ monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x781314ebddf0>
                     return self
                 def __exit__(self, *args):
                     pass
-    
+
             dispatcher = UrlopenDispatcher(persona_client, memory_client)
             monkeypatch.setattr(trade_journal.urllib_request, "urlopen", dispatcher)
             monkeypatch.setattr(write_owner_mod, "urlopen", dispatcher)
-    
+
             now = int(time.time())
             token_alpha = encode_jwt_hs256({"sub": "op1", "operator_id": "op1", "roles": ["operator", "reviewer"], "tenant_id": "tenant-alpha", "persona_ids": ["p1"], "exp": now + 3600}, secret=secret)
             token_beta = encode_jwt_hs256({"sub": "op2", "operator_id": "op2", "roles": ["operator", "reviewer"], "tenant_id": "tenant-beta", "persona_ids": ["p1"], "exp": now + 3600}, secret=secret)
             token_viewer = encode_jwt_hs256({"sub": "v1", "operator_id": "v1", "roles": ["viewer"], "tenant_id": "tenant-alpha", "persona_ids": ["p1"], "exp": now + 3600}, secret=secret)
-    
+
             client = _client(td)
             monkeypatch.delenv("PANTHEON_BFF_TRADE_REFLECTIONS_STORE", raising=False)
-    
+
             # 1. Missing owner fails closed
             monkeypatch.delenv("PERSONA_URL", raising=False)
             monkeypatch.delenv("PANTHEON_PERSONA_SERVICE_URL", raising=False)
             r_no_owner = client.post("/bff/personas/p1/trade-journal/ep-100/reflection:retry", headers={"Authorization": f"Bearer {token_alpha}", "Idempotency-Key": "k1"}, json={"reason": "retry"})
             assert (r_no_owner.status_code, r_no_owner.json()["error"]["code"]) == (503, "DEPENDENCY_UNAVAILABLE")
             monkeypatch.setenv("PERSONA_URL", "http://persona:8002")
-    
+
             # 2. Missing trusted identity fails closed (zero store effect)
             r_no_auth = client.post("/bff/personas/p1/trade-journal/ep-100/reflection:retry", headers={"Idempotency-Key": "k1"}, json={"reason": "retry"})
             assert r_no_auth.status_code == 401
             r_bad_auth = client.post("/bff/personas/p1/trade-journal/ep-100/reflection:retry", headers={"Authorization": "Bearer bad.token.format", "Idempotency-Key": "k1"}, json={"reason": "retry"})
             assert r_bad_auth.status_code == 401
             assert not (owner.get("p1").metadata or {}).get("trade_reflections")
-    
+
             # 3. Cross-tenant denial (zero store effect)
             r_cross = client.post("/bff/personas/p1/trade-journal/ep-100/reflection:retry", headers={"Authorization": f"Bearer {token_beta}", "Idempotency-Key": "k-cross"}, json={"reason": "retry"})
             assert r_cross.status_code == 403
             assert not (owner.get("p1").metadata or {}).get("trade_reflections")
-    
+
             # 4. Reflection retry accepted & durable receipt
             headers_alpha = {"Authorization": f"Bearer {token_alpha}", "Idempotency-Key": "ref-key-1"}
             r_retry = client.post("/bff/personas/p1/trade-journal/ep-100/reflection:retry", headers=headers_alpha, json={"reason": "manual retry"})
@@ -172,7 +172,7 @@ owners = (<starlette.testclient.TestClient object at 0x781313bb8170>, [('http://
         assert first["data"][0]["rejects"] == 0
 >       assert first["data"][0]["coverage"]["telemetry"]["state"] == "complete"
 E       AssertionError: assert 'partial' == 'complete'
-E         
+E
 E         - complete
 E         + partial
 
@@ -190,7 +190,7 @@ tmp_path = PosixPath('/tmp/pantheon-worker-temp/4157474-codex-20261203T171348Z-f
         import persona_evaluator_agent as agent
         from services.persona.trade_pattern_review import telemetry_episode_lister
         from services.telemetry import main as telemetry
-    
+
         for prefix in ("PANTHEON_BFF", "PANTHEON_RUNTIME", "PANTHEON_TELEMETRY", "PERSONA"):
             monkeypatch.setenv(prefix + "_JWT_SECRET", SECRET)
             monkeypatch.setenv(prefix + "_JWT_ISSUER", "")
@@ -203,7 +203,7 @@ tmp_path = PosixPath('/tmp/pantheon-worker-temp/4157474-codex-20261203T171348Z-f
         monkeypatch.setenv("PANTHEON_PERSONA_SERVICE_TOKEN", "persona-svc-token")
         monkeypatch.setenv("PANTHEON_TELEMETRY_SERVICE_TOKEN", "telemetry-svc-token")
         monkeypatch.setenv("PANTHEON_TELEMETRY_SERVICE_TENANTS", "alpha")
-    
+
         store = TradeEpisodeProjectionStore(projections_path=tmp_path / "episodes.json", events_path=tmp_path / "events.json")
         sequence = 0
         for episode, persona_id, tenant in (("e0", "p1", "alpha"), ("e1", "p1", "alpha"), ("e2", "p1", "beta"), ("e3", "p2", "alpha")):
@@ -219,20 +219,20 @@ tmp_path = PosixPath('/tmp/pantheon-worker-temp/4157474-codex-20261203T171348Z-f
             list_trade_episode_projections=store.list, get_trade_episode_projection=store.get,
         ))
         telemetry_client = telemetry.app.test_client()
-    
+
         class Provider:
             name, model, calls = "stand-in", "stand-in-v1", 0
-    
+
             def reflect(self, *, facts, trigger):
                 Provider.calls += 1
                 assert trigger == "scheduled_pattern" and [e["trade_episode_id"] for e in facts["episodes"]] == ["e0", "e1"]
                 return {"attribution": "process", "mistakes": ["late exits"], "counterfactuals": [], "lesson_candidates": []}
-    
+
         def telemetry_transport(req, timeout=10):
             response = telemetry_client.get(req.full_url.removeprefix("http://test-telemetry"), headers=dict(req.header_items()))
             assert response.status_code == 200, response.data
             return io.BytesIO(response.data)
-    
+
         persona = PersistentPersonaOwner.from_json_path(tmp_path / "personas.json")
         for persona_id in ("p1", "p2"):
             persona.create(CreatePersonaRequest(actor_id="fixture", persona_id=persona_id, name=persona_id, mandate="Test only", tenant_id="alpha"))
@@ -240,16 +240,16 @@ tmp_path = PosixPath('/tmp/pantheon-worker-temp/4157474-codex-20261203T171348Z-f
             persona, reflection_provider=Provider(),
             pattern_episode_lister=telemetry_episode_lister("http://test-telemetry", "telemetry-svc-token", telemetry_transport),
         ))
-    
+
         def producer_fetch(url, data=None, headers=None, timeout=20):
             path = url.removeprefix("http://test-persona")
             response = persona_client.post(path, json=data, headers=headers) if data is not None else persona_client.get(path, headers=headers)
             assert response.status_code == 200, response.text
             return response.json()
-    
+
         def run():
             return agent.pattern_review_once(persona_url="http://test-persona", token="persona-svc-token", tenant="alpha", fetch=producer_fetch)
-    
+
         def bff_transport(req, timeout=5):
             response = persona_client.get(req.full_url.removeprefix("http://test-persona"), headers=dict(req.header_items()))
             if response.status_code >= 400:
@@ -257,17 +257,17 @@ tmp_path = PosixPath('/tmp/pantheon-worker-temp/4157474-codex-20261203T171348Z-f
             result = io.BytesIO(response.content)
             result.status = response.status_code
             return result
-    
+
         monkeypatch.setattr(trade_journal.urllib_request, "urlopen", bff_transport)
         from services.control_plane.bff import main
         bff = TestClient(main.app)
         assert bff.get(PATH + "/trade-patterns", headers=headers()).json()["meta"]["coverage_state"] == "empty"
-    
+
         first = run()
 >       assert first == {"status": "ok", "reviewed": 1, "unchanged": 0, "no_op": 1, "failed": 0}  # p2 has one closed episode only
         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 E       AssertionError: assert {'status': 'd...o_op': 1, ...} == {'status': 'o...o_op': 1, ...}
-E         
+E
 E         Omitting 2 identical items, use -vv to show
 E         Differing items:
 E         {'failed': 1} != {'failed': 0}

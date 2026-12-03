@@ -29,7 +29,9 @@
   "validation": {
     "focused_command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_ptj_004_trade_journal.py services/control-plane/bff/test_trade_journal_owner_reads.py services/memory/test_lesson_governance_api.py",
     "focused_result": "83 passed, 3 warnings in 47.67s; exit 0",
-    "architecture_and_tenant_guards": "pending bounded 240-second batch; first 60-second batch timed out with exit 124 and was not counted as passed",
+    "architecture_and_tenant_guards": "179 passed, 1 skipped, 3 warnings in 91.97s; exit 0 in bounded 240-second batch. First 60-second batch timed out with exit 124 and was not counted as passed",
+    "review_base": "8f3739ce9; rebased cleanly after validation; intervening base changes touched only problem-register documentation",
+    "baseline_source_commit": "1bb00fb6239dbec4ff715e648ee8e67893d29c52",
     "probe_offline_cases": "passed: nine-candidate join, mismatch denial and missing-session exit 77; exit 0",
     "baseline": "baseline.log: three failures reproduced using pre-change BFF code; fixture repairs documented in README.md",
     "terminal_output": "validation.log"
