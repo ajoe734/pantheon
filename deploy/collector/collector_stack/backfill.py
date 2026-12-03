@@ -30,6 +30,35 @@ STATUS_SOURCES = {"collector-tw-twse-price-history": "TWSE", "collector-tw-tpex-
 STATUS_MAX_DATES = 600  # finite recovery ledger, never a new recurring history writer
 
 
+def run_corporate_action_backfill(
+    runner: CollectorRunner, *, end_date: str, start_date: str = "2024-11-11",
+    allow_disabled: bool = False, now: datetime | None = None,
+) -> dict[str, Any]:
+    """Operator-only bounded official capital-event history run, no retry.
+
+    Uses the same source's 1024-request / 64-MiB / 400-archive-page caps and
+    venue gate. Any first refusal, parse failure or exhausted bound returns
+    incomplete, never a successful backfill. No new ledger or temporary tree.
+    The worker must not execute this against the collector or hosted.
+    """
+    from .spiders import TwCorporateActionSpider
+
+    first, last = date.fromisoformat(start_date), date.fromisoformat(end_date)
+    today = (now or datetime.now(timezone.utc)).astimezone(timezone(timedelta(hours=8))).date()
+    if not TwCorporateActionSpider.HISTORY_START <= start_date <= end_date <= today.isoformat() or (last-first).days > 800:
+        raise ValueError("capital-event history must be within 2024-11-11..today and <=800 days")
+    source_id = TwCorporateActionSpider.source_id
+    try:
+        outcome = runner.run_source(source_id, run_id=f"capital-history-{start_date}-{end_date}",
+                                    started_at=now, finished_at=now, allow_disabled=allow_disabled,
+                                    collect_kwargs={"start_date": start_date, "end_date": end_date})
+    except (SourcePausedError, FetchAccessBlockedError, FetchBackendUnavailableError) as exc:
+        return {"source_id": source_id, "complete": False, "stopped_reason": str(exc)}
+    return {"source_id": source_id, "complete": outcome.status == "complete",
+            "stopped_reason": outcome.bundle.manifest.get("reason"), "run_id": outcome.run_id,
+            "status": outcome.status}
+
+
 def recollection_dates(inventory: dict[str, Any], source_id: str) -> list[str]:
     """Plan from a read-only hosted inventory, including every unexplained weekday.
 
@@ -271,3 +300,27 @@ def run_backfill(
             result.stopped_at = trade_date
             break
     return result
+
+
+def corporate_action_main(argv: Sequence[str] | None = None) -> int:
+    """Explicit operator invocation on the installed collector; disabled policy refuses."""
+    import argparse
+    from .config import load_collector_config
+    from .privacy import AuthorHasher
+
+    parser = argparse.ArgumentParser(description="Bounded official Taiwan corporate-action backfill")
+    parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--policy", type=Path, required=True)
+    parser.add_argument("--salt-file", type=Path, required=True)
+    parser.add_argument("--start-date", default="2024-11-11")
+    parser.add_argument("--end-date", required=True)
+    args = parser.parse_args(argv)
+    runner = CollectorRunner(load_collector_config(args.policy), root_dir=args.root,
+                             hasher=AuthorHasher.from_file(args.salt_file))
+    result = run_corporate_action_backfill(runner,start_date=args.start_date,end_date=args.end_date)
+    print(json.dumps(result,sort_keys=True))
+    return 0 if result["complete"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(corporate_action_main())
