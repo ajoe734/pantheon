@@ -81,7 +81,8 @@
       "In client() teardown: close TestClient, stop snapshot_universe background sweeps and unregister their atexit callback, join distillation_job_queue._integrity_thread, drain latest_market_snapshot_store._export_lock, close evidence_repository if supported, clear tempdir-scoped global references, and quiesce any remaining tempdir-owned daemon threads (covering partial-init interruptions and in-test reloads).",
       "Removed ignore_errors=True from shutil.rmtree(tempdir_path) and surfaced any unstopped-thread or rmtree teardown failures as explicit teardown errors while guaranteeing env_backup restoration in an inner finally block.",
       "Retained the original parametrized test_client_fixture_removes_its_tempdir[test_passes, test_fails] leftover-directory assertions and added deterministic regressions for delayed integrity-check quiescence (with in-test reload), setup interruption after runtime init, and observable rmtree teardown failure.",
-      "Follow-up for P2 review reopen at b55921987: replaced the pre-setup wall-clock release timer in test_client_fixture_quiesces_delayed_integrity_check_before_rmtree with per-thread entry/release synchronization. Both the initial and reloaded distillation-queue-quick-check threads are proven blocked in DistillationJobQueue._connect with release unset at teardown entry, each is released only after teardown blocks in Thread.join for that thread, and event ordering proves both complete before shutil.rmtree."
+      "Follow-up for P2 review reopen at b55921987: replaced the pre-setup wall-clock release timer in test_client_fixture_quiesces_delayed_integrity_check_before_rmtree with per-thread entry/release synchronization. Both the initial and reloaded distillation-queue-quick-check threads are proven blocked in DistillationJobQueue._connect with release unset at teardown entry, each is released only after teardown blocks in Thread.join for that thread, and event ordering proves both complete before shutil.rmtree.",
+      "Follow-up for P2 delivery admission reopen at c5d429c8f: merged current origin/dev (7b9afe15eb442e26aef1bca2a3f8a05a1cade581, including PR #8390 10269d20b) and consolidated the conflicting RC1 WP1.4 incident row in docs/operations/problem-register.md into one row retaining dev Root 47182018543 / release 8090f7594 impact evidence (f4c32790), class owner cb4f6795 diagnosis, deterministic reproduction, residual owners, and this evidence link; services/source_ingestion/ is byte-identical to c5d429c8f5dca97c176057e41dc0719d52d4fe89."
     ]
   },
   "regression_mutation_verification": {
@@ -154,6 +155,13 @@
         "command": "TMPDIR=$ISO_TMP .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_newest_session_progress.py services/source_ingestion/tests/test_collector_newest_session_hosted_throughput.py services/source_ingestion/tests/test_controller_worker.py",
         "exit_code": 0,
         "summary": "251 passed, 1 warning in 127.99s",
+        "leftover_source_ingest_scheduled_dirs": 0
+      },
+      {
+        "name": "post_dev_merge_cleanup_and_docs_guard_isolated_tmpdir",
+        "command": "TMPDIR=$ISO_TMP .venv-pantheon/bin/python3 -m pytest -v services/source_ingestion/tests/test_scheduled_connector_tempdir_cleanup.py scripts/test_ci_docs_only_change.py",
+        "exit_code": 0,
+        "summary": "46 passed in 18.30s (services/source_ingestion/ byte-identical to c5d429c8f)",
         "leftover_source_ingest_scheduled_dirs": 0
       }
     ],
