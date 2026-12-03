@@ -1,0 +1,140 @@
+{
+  "schema_version": 1,
+  "task_id": "DEV-RELEASE-CASE-ORPHAN-RETIRE-20261201",
+  "owner": "Human/Ops (executed by the deploy-pipeline coordinator f4c32790)",
+  "reviewer": "Codex2",
+  "operator_decision": "2026-12-01: retire the deploy-probe persona and end its binding and job (部署探針 persona 也開單收掉). Paper-only dev operation; no capital or production effect.",
+  "target": {
+    "persona_id": "persona-d64835a203ce276b8fbb",
+    "name": "Pantheon Dev Paper Release 43688794313 Attempt 1",
+    "case_key": "dev-paper-release-43688794313-1",
+    "runtime_binding_id": "rb-23c9d71a91c5420dae77ca14eea9f988",
+    "runtime_id": "rt-49c1c3d1"
+  },
+  "ac1_pre_write_window": {
+    "checked_at": [
+      "2026-12-03T00:13:18Z",
+      "2026-12-03T00:16:56Z"
+    ],
+    "nonprod_deploy": "no run in progress; latest 46939789344 completed 2026-12-02T19:55Z",
+    "other_non_pull_request_runs_in_progress": "none at 00:16:56Z",
+    "taiwan_refresh": "run 46995182052 created 23:30:07Z completed 23:48:24Z (conclusion failure on connector tw-taifex-futures-options-chip dataset taifex_ssf_contracts; recorded for the market-data owner, not related to this write)",
+    "environment_lease": "free: ajoe734/execute-plans environment-coordination head 72f13d9be at 2026-12-02T23:48:21Z 'lease: release pantheon-dev-environment for pantheon:ajoe734/pantheon:46995182052:1'; lease file .pantheon/environment-leases/pantheon-dev-environment.json absent (404)"
+  },
+  "ac2_release_case_readers_on_origin_dev": [
+    {
+      "path": ".github/workflows/nonprod-deploy.yml",
+      "use": "creates the case key dev-paper-release-<run>-<attempt> and runs the four retire steps; all gated on PAPER_BOOTSTRAP_REQUESTED"
+    },
+    {
+      "path": "scripts/run_dev_paper_baseline_with_diagnostics.sh",
+      "use": "creates the baseline case in a bootstrapped Root only"
+    },
+    {
+      "path": "scripts/retire_dev_paper_release_cases.py",
+      "use": "the retire script used here"
+    },
+    {
+      "path": "services/control-plane/bff/command_adapters/persona_adapter.py",
+      "use": "assert_case_retirable refuses generic retire of a release case (release_case_use_release_retire)"
+    },
+    {
+      "path": "services/control-plane/bff/personas/fleet_classification.py",
+      "use": "classifies release cases (prefix dev-paper-release-) to exclude them"
+    },
+    {
+      "path": "services/control-plane/bff/personas/service.py",
+      "use": "marks release_case on persona records; retire path"
+    },
+    {
+      "path": "services/control-plane/bff/strategies/routes/common.py",
+      "use": "excludes 'Pantheon Dev Paper Release ... Attempt ...' from unscoped strategy lists"
+    },
+    {
+      "path": "services/registry/storage.py",
+      "use": "same exclusion in registry listing"
+    },
+    {
+      "path": "acceptance/fixtures/hosted_*_2026111x/2026112x.json",
+      "use": "recorded offline fixtures that mention the persona; not live readers"
+    }
+  ],
+  "ac2_conclusion": "No live reader needs the served release case between bootstrapped Roots; readers either create or retire cases in a bootstrapped Root or only exclude them. Earlier note (2026-12-01): deploy_nonprod_vm.sh derives SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS from active paper bindings and rb-23c9d71a is the only binding on 2330.TW, so the next deploy drops 2330.TW; the market-data owner cb4f6795 had no objection (2330 stays collected as 2330.TWSE).",
+  "script": {
+    "path": "scripts/retire_dev_paper_release_cases.py",
+    "served_backend_commit": "e96aaf77abb8d915eacf36c4b74adc03f245fd00",
+    "sha256": "5632f60e90093e47a127825b70eb1910a8c59bc44cb40d54ea2015fc1fa30c43",
+    "identical_to_18ebbbf6d_copy": true,
+    "container": "pantheon-operator-bff-1",
+    "run_id": "f4c-orphan-20261203"
+  },
+  "ac3_dry_runs": {
+    "started_at": "2026-12-03T00:16:03Z",
+    "accepted_no_case_key": {
+      "command": "python - --dry-run --outcome accepted --run-id f4c-orphan-20261203",
+      "status": "dry_run",
+      "observed_cases": 152,
+      "retire": [
+        "dev-paper-release-43688794313-1"
+      ],
+      "already_retired_count": 151,
+      "executable": false,
+      "refusal": "served case key missing",
+      "sha256": "ea22033732b085d16e617721659d1e1593b683ce7174eaa5de8a1cddc71a8ab5"
+    },
+    "compensated_with_case_key": {
+      "command": "python - --dry-run --outcome compensated --new-case-key dev-paper-release-43688794313-1 --run-id f4c-orphan-20261203",
+      "status": "dry_run",
+      "observed_cases": 152,
+      "retire": [
+        "dev-paper-release-43688794313-1"
+      ],
+      "executable": true,
+      "refusal": "",
+      "sha256": "09c182b14b1fe6ad492bd4e06afb1a2c1c0af0387ffc8b0c1a69b5d1d841ff2b"
+    }
+  },
+  "deviation_from_written_acceptance": "AC3 and AC4 name '--outcome accepted' without a case key. The script refuses that write by design: served_refusal() requires --new-case-key for the accepted outcome, and plan_retirement() for 'accepted' retires every case except the served key, so the accepted path can never retire the served case itself. The orphan is the served (and only unretired) case, so the write used '--outcome compensated --new-case-key dev-paper-release-43688794313-1', whose plan is 'only new_case_key; nothing else, ever'. Both dry runs plan exactly the same single case. The outcome only selects the scope and the recorded preparation_only flag; the per-case call is the same retire_case(tenant_id, persona_id, reason) of the provisioning coordinator. No database write or record deletion was made by hand. The 2026-12-01 dry run had the same refusal ('executable': false), which was not noticed then.",
+  "ac4_apply": {
+    "command": "python - --outcome compensated --new-case-key dev-paper-release-43688794313-1 --run-id f4c-orphan-20261203 --timeout-seconds 180",
+    "started_at": "2026-12-03T00:17:14Z",
+    "finished_at": "2026-12-03T00:18:25Z",
+    "status": "retired",
+    "results": {
+      "dev-paper-release-43688794313-1": "retired"
+    },
+    "attempts": {
+      "dev-paper-release-43688794313-1": 2
+    },
+    "duration_seconds": {
+      "dev-paper-release-43688794313-1": 45.324
+    },
+    "errors": {},
+    "deadline_reached": false,
+    "note": "the first retire_case answered pending; the script's bounded replay of the idempotent call finished it",
+    "sha256": "98b56f371d7f107baa705b7a5d1f2aebed3fa6fcad23080695537f72f8806bf4"
+  },
+  "ac5_readback": {
+    "persona": {
+      "before": "state paper_running (ownerLifecycleState research_only) at 00:1xZ",
+      "after": "state retired (ownerLifecycleState research_only) via GET /bff/personas/persona-d64835a203ce276b8fbb as admintest"
+    },
+    "runtime_binding": "paper-fleet-reconciler /api/fleet/state at 00:20Z: rb-23c9d71a91c5420dae77ca14eea9f988 is no longer a worker (workers rb-95ca4efd, rb-4da67abc, rb-8d0d3156, rb-d2ad01c5); its monitoring session prmon-rb-23c9d71a91c5420dae77ca14eea9f988-3ec5bb43 status ended at 2026-12-03T00:18:17Z, ended_reason 'binding excluded from fleet (paused or retired)'",
+    "first_evaluation_job": "PersonaCronRegistrar().get_first_evaluation_registration('persona-d64835a203ce276b8fbb') inside operator-bff returned None at 00:20Z",
+    "signal_producer": "tick 00:17:51Z (during the retire) still parked the pending D=12/2 decision for rb-23c9d71a; ticks from 00:18:52Z process only the three trading bindings (rb-4da67abc, rb-d2ad01c5, rb-8d0d3156); producer health ok and functional ok at 00:19Z. Next-trading-day check (no new decision for rb-23c9d71a after 2026-12-03 close): pending, follows in this file",
+    "other_personas_unchanged": {
+      "before_and_after": [
+        "persona-2448c7053e33ea48da47 青禾 paper_owner",
+        "persona-ee7112a829d38b9135ac 衡岳 paper_owner",
+        "persona-6507750312870d03a241 澄川 paper_owner",
+        "persona-risk-officer draft",
+        "persona-red-team draft",
+        "agora-servant-799a3ce8c021b91cbb54 paper_owner"
+      ],
+      "persona_rows_listed": 176
+    }
+  },
+  "ac6_runtime_budget": "Removes one first-evaluation job that ran every 15 minutes (96 runs a day), one paper worker and monitoring session, and one daily producer decision writer; adds nothing.",
+  "ac7_cause": "The accepted-release cleanup steps of .github/workflows/nonprod-deploy.yml run only when that Root requests paper bootstrap (PAPER_BOOTSTRAP_REQUESTED), so the last served release case outlives its Root until another bootstrapped Root is accepted; and that accepted cleanup never retires the served case. No workflow, script or product change is made in this task.",
+  "local_evidence_on_development_host": "~/claude-evidence/release-case-orphan-retire-20261201/ (f4c_dry_accepted.json, f4c_dry_comp.json, f4c_apply.json, state-before.json, state-after.json; secrets not stored)"
+}
