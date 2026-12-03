@@ -80,7 +80,43 @@
       "Moved os.environ mutations, module import, and TestClient construction inside try/finally immediately after mkdtemp and env_backup so setup failures and interruptions always run cleanup and restore os.environ.",
       "In client() teardown: close TestClient, stop snapshot_universe background sweeps and unregister their atexit callback, join distillation_job_queue._integrity_thread, drain latest_market_snapshot_store._export_lock, close evidence_repository if supported, clear tempdir-scoped global references, and quiesce any remaining tempdir-owned daemon threads (covering partial-init interruptions and in-test reloads).",
       "Removed ignore_errors=True from shutil.rmtree(tempdir_path) and surfaced any unstopped-thread or rmtree teardown failures as explicit teardown errors while guaranteeing env_backup restoration in an inner finally block.",
-      "Retained the original parametrized test_client_fixture_removes_its_tempdir[test_passes, test_fails] leftover-directory assertions and added deterministic regressions for delayed integrity-check quiescence (with in-test reload), setup interruption after runtime init, and observable rmtree teardown failure."
+      "Retained the original parametrized test_client_fixture_removes_its_tempdir[test_passes, test_fails] leftover-directory assertions and added deterministic regressions for delayed integrity-check quiescence (with in-test reload), setup interruption after runtime init, and observable rmtree teardown failure.",
+      "Follow-up for P2 review reopen at b55921987: replaced the pre-setup wall-clock release timer in test_client_fixture_quiesces_delayed_integrity_check_before_rmtree with per-thread entry/release synchronization. Both the initial and reloaded distillation-queue-quick-check threads are proven blocked in DistillationJobQueue._connect with release unset at teardown entry, each is released only after teardown blocks in Thread.join for that thread, and event ordering proves both complete before shutil.rmtree."
+    ]
+  },
+  "regression_mutation_verification": {
+    "target_test": "services/source_ingestion/tests/test_scheduled_connector_tempdir_cleanup.py::test_client_fixture_quiesces_delayed_integrity_check_before_rmtree",
+    "probes": [
+      {
+        "case": "baseline_unmodified",
+        "outer_passed": true,
+        "inner_rc": 0,
+        "summary": "2 passed, 1 warning in 2.28s"
+      },
+      {
+        "case": "disable_join_all_distillation_quick_check",
+        "outer_passed": false,
+        "inner_rc": 1,
+        "summary": "failed when Thread.join was a no-op for all distillation-queue-quick-check threads"
+      },
+      {
+        "case": "disable_join_initial_worker_only",
+        "outer_passed": false,
+        "inner_rc": 1,
+        "summary": "1 failed, 1 passed, 1 warning, 1 error in 2.22s"
+      },
+      {
+        "case": "disable_join_reloaded_worker_only",
+        "outer_passed": false,
+        "inner_rc": 1,
+        "summary": "1 failed, 1 passed, 1 warning, 1 error in 2.28s"
+      },
+      {
+        "case": "skip_teardown_integrity_join_calls_without_fixture_error",
+        "outer_passed": false,
+        "inner_rc": 1,
+        "summary": "FAILED ::test_verify_teardown_ordering (1 failed, 1 passed, 1 warning in 2.24s)"
+      }
     ]
   },
   "validation": {
@@ -90,34 +126,34 @@
         "name": "focused_tempdir_cleanup_guard",
         "command": ".venv-pantheon/bin/python3 -m pytest -v services/source_ingestion/tests/test_scheduled_connector_tempdir_cleanup.py",
         "exit_code": 0,
-        "summary": "5 passed in 14.19s"
+        "summary": "5 passed in 15.56s"
+      },
+      {
+        "name": "cleanup_guard_3x_consecutive_isolated_tmpdir",
+        "command": "3 consecutive runs of TMPDIR=$ISO_TMP .venv-pantheon/bin/python3 -m pytest -v services/source_ingestion/tests/test_scheduled_connector_tempdir_cleanup.py",
+        "exit_code": 0,
+        "summary": "Run 1: 5 passed (13.76s); Run 2: 5 passed (13.97s); Run 3: 5 passed (14.21s)",
+        "leftover_source_ingest_scheduled_dirs": 0
       },
       {
         "name": "batch1_cleanup_scheduled_and_docs_guard_isolated_tmpdir",
         "command": "TMPDIR=$ISO_TMP .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_scheduled_connector_tempdir_cleanup.py services/source_ingestion/tests/test_scheduled_connector.py scripts/test_ci_docs_only_change.py",
         "exit_code": 0,
-        "summary": "130 passed, 1 skipped, 1 warning in 223.88s",
+        "summary": "130 passed, 1 skipped, 1 warning in 167.82s",
         "leftover_source_ingest_scheduled_dirs": 0
       },
       {
         "name": "batch2_importing_modules_early_fetch_provenance_held_steady_isolated_tmpdir",
         "command": "TMPDIR=$ISO_TMP .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_market_early_fetch_pit.py services/source_ingestion/tests/test_collector_market_provenance_bound.py services/source_ingestion/tests/test_collector_held_symbols_live.py services/source_ingestion/tests/test_steady_tick_overhead.py",
         "exit_code": 0,
-        "summary": "33 passed, 3 skipped, 1 warning in 124.36s",
+        "summary": "33 passed, 3 skipped, 1 warning in 76.70s",
         "leftover_source_ingest_scheduled_dirs": 0
       },
       {
         "name": "batch3_importing_modules_progress_throughput_controller_isolated_tmpdir",
         "command": "TMPDIR=$ISO_TMP .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_newest_session_progress.py services/source_ingestion/tests/test_collector_newest_session_hosted_throughput.py services/source_ingestion/tests/test_controller_worker.py",
         "exit_code": 0,
-        "summary": "251 passed, 1 warning in 177.04s",
-        "leftover_source_ingest_scheduled_dirs": 0
-      },
-      {
-        "name": "cleanup_guard_3x_consecutive_isolated_tmpdir",
-        "command": "3 consecutive runs of TMPDIR=$ISO_TMP .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_scheduled_connector_tempdir_cleanup.py",
-        "exit_code": 0,
-        "summary": "Run 1: 5 passed (15.22s); Run 2: 5 passed (15.84s); Run 3: 5 passed (15.19s)",
+        "summary": "251 passed, 1 warning in 127.99s",
         "leftover_source_ingest_scheduled_dirs": 0
       }
     ],
