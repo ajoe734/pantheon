@@ -7,7 +7,7 @@
     "RC3 bounded reads"
   ],
   "source_base": "e6cb38fa10695efbcc2595f05a16b42412b25958",
-  "anchor_commit": "157d252e5",
+  "anchor_commit": "91c7f34820e7830bfff8cfb2e7aaaae3b4319a9c",
   "delivery": {
     "review": "pending independent Claude review",
     "merge": "pending",
@@ -249,7 +249,7 @@
     {
       "command": "git diff --check",
       "exit_code": 0,
-      "result": "passed"
+      "result": "Passed; commit trailers and diff_budget passed. Evidence remains below 400 lines; storage manifest unchanged and passed. Checkout-scoped packaging check-only passed."
     },
     {
       "command": "initial timeout 240 Research full-file batch",
@@ -275,6 +275,11 @@
       "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/research/alpha_replication/test_card_production_wiring.py services/research/tests/test_template_demand_search.py::test_source_owner_attests_exact_screened_sessions services/research/tests/test_template_demand_search.py::test_real_source_projection_matches_full_status_on_the_exact_market services/research/tests/test_template_demand_search.py::test_second_demand_reuses_source_memo_with_one_owner_call_per_search",
       "exit_code": 0,
       "result": "40 passed in 17.07 s; original card/default consumers retain the unprojected owner call while the real template-search path opts into its exact symbol projection."
+    },
+    {
+      "command": "timeout 600 .venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_template_demand_search.py",
+      "exit_code": 0,
+      "result": "82 passed in 215.68 s on the final explicit template-search opt-in and unchanged shared default/card behavior. Last rebase adds only CI docs-classification files; product source unchanged."
     }
   ],
   "recorded_numeric_gate": {
@@ -383,5 +388,6 @@
       "owner_task": "TEMPLATE-SEARCH-SCREEN-REPLAY-LINEAR-20261202",
       "finding": "The original full_eval.py diagnostic excludes 0050 entirely, so it lacks the required 0050 benchmark and rejects real_backtest_validation despite a completed protocol. Keep the missing-benchmark result visible; do not relax the gate or alter benchmark source semantics."
     }
-  ]
+  ],
+  "integration_base": "88c9797f64e3c06e22ded66c7c72a50ac48ebfda"
 }
