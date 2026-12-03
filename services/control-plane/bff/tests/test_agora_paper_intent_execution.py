@@ -635,3 +635,26 @@ def test_projection_create_is_atomic_and_preserves_decided_event_under_race():
     ev = store._decision_events[event_id]
     assert ev["state"] != "pending_review"
     assert store.get_intent(intent_ref) is not None
+
+
+def test_projection_create_caps_pending_review_events_and_keeps_decided():
+    from agora.trading_room.store import TradingRoomStore
+
+    store = TradingRoomStore()
+    cap = store.MAX_PENDING_REVIEW_EVENTS
+
+    def ev(i, state="pending_review"):
+        return {
+            "decision_event_id": f"ev-{i}",
+            "state": state,
+            "no_order_route_proof": "agora_decision_support_only",
+        }
+
+    store.create_decision_event_if_absent(ev("decided", "decided"))
+    for i in range(cap + 25):
+        store.create_decision_event_if_absent(ev(i))
+    pending = [e for e in store._decision_events.values() if e["state"] == "pending_review"]
+    assert len(pending) == cap
+    assert store.get_decision_event("ev-decided") is not None
+    assert store.get_decision_event("ev-0") is None
+    assert store.get_decision_event(f"ev-{cap + 24}") is not None

@@ -7,17 +7,19 @@
   "changes": [
     "services/control-plane/bff/agora/decision_projection/router.py: optional trading_room_store; projected records are created via DecisionEventProducer.project_to_trading_room(create_only=True) -> TradingRoomStore.create_decision_event_if_absent, atomic inside the PostgresTradingRoomStore FOR UPDATE transaction (no separate read-then-upsert race)",
     "services/control-plane/bff/agora/router.py: passes the durable trading_room_store",
-    "services/control-plane/bff/agora/trading_room/store.py: create_decision_event_if_absent registered as a locked mutator"
+    "services/control-plane/bff/agora/trading_room/store.py: create_decision_event_if_absent registered as a locked mutator",
+    "services/control-plane/bff/agora/trading_room/store.py: MAX_PENDING_REVIEW_EVENTS=200 cap inside create_decision_event_if_absent (same locked transaction); oldest pending_review events evicted, decided/terminal events never evicted"
   ],
   "tests": [
     "services/control-plane/bff/tests/test_agora_paper_intent_execution.py::test_projection_post_reaches_trading_room_decision_and_paper_handoff",
     "services/control-plane/bff/tests/test_agora_paper_intent_execution.py::test_invalidated_or_stale_projection_never_enters_trading_room",
-    "services/control-plane/bff/tests/test_agora_paper_intent_execution.py::test_projection_create_is_atomic_and_preserves_decided_event_under_race"
+    "services/control-plane/bff/tests/test_agora_paper_intent_execution.py::test_projection_create_is_atomic_and_preserves_decided_event_under_race",
+    "services/control-plane/bff/tests/test_agora_paper_intent_execution.py::test_projection_create_caps_pending_review_events_and_keeps_decided"
   ],
-  "test_result": "53 passed (test_agora_paper_intent_execution.py + agora/decision_projection)",
-  "runtime_budget": "0 new recurring jobs, 0 new tables; reuses agora.trading_room_store_state. NOTE: this POST is a NEW writer path into that JSONB row (one event ~2 KB per distinct idempotency key; growth/day = number of distinct projected signals, bounded only by authenticated write-role callers). The existing storage-manifest 50 accepted-intents cap does NOT bound projection-event writes. No cleanup/retention exists for decision events in the trading-room JSONB; no cap added here.",
+  "test_result": "55 passed (test_agora_paper_intent_execution.py + agora/decision_projection)",
+  "runtime_budget": "0 new recurring jobs, 0 new tables; reuses agora.trading_room_store_state. New writer path into the JSONB row. Count: hosted Dev 0 decision events before this task (trading_room_store_state empty per task brief); not re-measured post-deploy. Size: ~2 KB per pending event. Cap: at most 200 pending_review events (~400 KB) enforced on every projection create. Growth: pending part bounded at ~400 KB; decided events grow only with trader decision rate (<=50 executed intents/trader/day per existing cap). Cleanup: oldest pending_review evicted on overflow (no new job); decided-event retention remains with the RC4 trading-room store owner.",
   "no_order_route": true,
   "residual_findings": [
-    "RC4 owner: trading-room JSONB (agora.trading_room_store_state) has no retention/cap for decision events; reuse is not bounded. Needs retention/cleanup task and hosted count/size measurement; not measured here."
+    "RC4 owner: decided events/handoffs in agora.trading_room_store_state have no retention job (bounded by trader decision rate ~33 MB/trader/year at cap, see storage-manifest paper intent row); hosted post-deploy count/size measurement still pending merge+deploy."
   ]
 }

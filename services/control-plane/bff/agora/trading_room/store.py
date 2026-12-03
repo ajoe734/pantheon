@@ -45,6 +45,7 @@ class TradingRoomStore:
     # ------------------------------------------------------------------
 
     _REQUIRED_PROOF = "agora_decision_support_only"
+    MAX_PENDING_REVIEW_EVENTS = 200
 
     def upsert_decision_event(self, event: Dict[str, Any]) -> Dict[str, Any]:
         proof = event.get("no_order_route_proof")
@@ -67,7 +68,19 @@ class TradingRoomStore:
         existing = self._decision_events.get(event["decision_event_id"])
         if existing is not None:
             return existing
-        return self.upsert_decision_event(event)
+        created = self.upsert_decision_event(event)
+        # Bound the projection write path: keep at most
+        # MAX_PENDING_REVIEW_EVENTS undecided events, evicting the oldest
+        # pending_review ones (insertion order). Decided/terminal events
+        # are never evicted.
+        pending = [
+            k for k, v in self._decision_events.items()
+            if v.get("state") == "pending_review" and k != event["decision_event_id"]
+        ]
+        overflow = len(pending) + 1 - self.MAX_PENDING_REVIEW_EVENTS
+        for k in pending[: max(0, overflow)]:
+            del self._decision_events[k]
+        return created
 
     def get_decision_event(self, decision_event_id: str) -> Optional[Dict[str, Any]]:
         return self._decision_events.get(decision_event_id)
