@@ -1165,9 +1165,10 @@ def test_rss_rfc2822_replay_is_stable_and_hash_mismatch_still_rejected(tmp_path)
 def test_rss_published_after_fetch_time_keeps_pit_failure(tmp_path):
     # the exact retained literal is later than this bundle's fetched_at: no time substitution
     adapter = _news_with_published(tmp_path, "Wed, 11 Nov 2026 04:37:00 GMT")
-    with pytest.raises(SourceEvidenceError, match="available_time must be >= event_time"):
-        adapter.pull()
-    assert raw_files(tmp_path) == []
+    result = adapter.pull()  # rejected per item, never stored, no time substitution
+    assert all("available_time must be >= event_time" in r["detail"] for r in result.observed["rejected_items"])
+    assert result.observed["rejected_item_count"] >= 1
+    assert not [r for r in result.records if r.metadata["event_time"] > r.metadata["available_time"]]
 
 
 _BAD_RFC2822 = ["Tue, 10 Nov 2026 01:00:00 +080", "Tue, 10 Nov 2026 01:00:00 +1260",
@@ -1225,8 +1226,9 @@ def test_recorded_rss_bundle_exact_literal_and_equivalent_iso_yield_same_instant
 
 
 def test_recorded_rss_bundle_negatives_future_time_order_and_hash(tmp_path):
-    with pytest.raises(SourceEvidenceError, match="available_time must be >= event_time"):
-        _pull_rss(tmp_path / "f", "Wed, 11 Nov 2026 04:37:00 GMT", fetched="2026-11-11T04:00:00Z")
+    future = _pull_rss(tmp_path / "f", "Wed, 11 Nov 2026 04:37:00 GMT", fetched="2026-11-11T04:00:00Z")
+    assert future.observed["rejected_item_count"] >= 1
+    assert all("available_time must be >= event_time" in r["detail"] for r in future.observed["rejected_items"])
     with pytest.raises(SourceEvidenceError, match="ISO-8601"):
         _pull_rss(tmp_path / "n", "Wed, 11 Nov 2026 04:37:00")
     with pytest.raises(SourceEvidenceError):
@@ -2871,3 +2873,41 @@ def test_configured_provider_entry_accepts_status_bundle(tmp_path, monkeypatch):
     files, _ = _real_status_bundle(tmp_path, monkeypatch)
     _, records = pull_regime_records(files, tmp_path, monkeypatch, 'collector-tw-twse-price-history')
     assert len(records) == 1 and records[0].metadata['dataset'] == 'tw_market_status_capture'
+
+
+def _gdelt_bundle(published_a="2026-11-13T15:15:00Z", fetched="2026-11-13T15:11:21Z"):
+    files, entry, _ = make_bundle(source_id="collector-gdelt", run_id="run-g", date="2026-11-13",
+                                  finished="2026-11-13T15:20:00Z", fetched=fetched)
+    base = "bundles/collector-gdelt/2026-11-13/run-g"
+    rows = [json.loads(x) for x in files[f"{base}/items.jsonl"].decode().splitlines()]
+    rows[0]["published_at"] = published_a  # GDELT batch label after fetched_at
+    files[f"{base}/items.jsonl"] = "\n".join(json.dumps(r) for r in rows).encode()
+    return files, entry
+
+
+def test_nonmarket_pit_violating_item_is_rejected_alone_and_cursor_advances(tmp_path):
+    files, entry = _gdelt_bundle()
+    adapter = adapter_for(files, [entry], tmp_path, source_id="collector-gdelt", source_type="news",
+                          platform=None, publisher="gdelt")
+    result = adapter.pull()
+    assert [r.source_id.split(":")[2] for r in result.records] == ["b"]
+    assert result.observed["rejected_item_count"] == 1
+    rej = result.observed["rejected_items"][0]
+    assert rej["item_id"] == "a" and rej["run_id"] == "run-g" and "available_time" in rej["detail"]
+    assert result.next_cursor.endswith("#run-g")
+    # repeated pulls from the advanced cursor neither fail nor redeliver
+    assert len(adapter.pull(cursor=result.next_cursor).records) == 0
+
+
+def test_nonmarket_bundle_with_all_items_rejected_is_acknowledged(tmp_path):
+    files, entry = _gdelt_bundle()
+    base = "bundles/collector-gdelt/2026-11-13/run-g"
+    rows = [json.loads(x) for x in files[f"{base}/items.jsonl"].decode().splitlines()]
+    for r in rows:
+        r["published_at"] = "2026-11-13T15:15:00Z"
+    files[f"{base}/items.jsonl"] = "\n".join(json.dumps(r) for r in rows).encode()
+    adapter = adapter_for(files, [entry], tmp_path, source_id="collector-gdelt", source_type="news",
+                          platform=None, publisher="gdelt")
+    result = adapter.pull()
+    assert result.records == () and result.observed["rejected_item_count"] == 2
+    assert result.next_cursor.endswith("#run-g")

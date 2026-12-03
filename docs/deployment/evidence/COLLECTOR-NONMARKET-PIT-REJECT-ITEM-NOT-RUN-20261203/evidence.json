@@ -1,0 +1,18 @@
+{
+  "task": "COLLECTOR-NONMARKET-PIT-REJECT-ITEM-NOT-RUN-20261203",
+  "owner": "Claude",
+  "reviewer": "Codex2",
+  "change": "collector_bundle.py: non-market items failing validate_external_source_record (e.g. published_at after fetched_at) raise NonMarketItemRejected in _record; _pull_ordered pre-filters them from verified metadata before raw windowing and reports them in observed.rejected_items (max 50 per pull) with exact rejected_item_count. PIT rule and event_time unchanged; market paths unchanged; no new writer/file.",
+  "tests": {
+    "added": [
+      "test_nonmarket_pit_violating_item_is_rejected_alone_and_cursor_advances",
+      "test_nonmarket_bundle_with_all_items_rejected_is_acknowledged"
+    ],
+    "updated_to_new_contract": [
+      "test_rss_published_after_fetch_time_keeps_pit_failure",
+      "test_recorded_rss_bundle_negatives_future_time_order_and_hash"
+    ],
+    "results": "test_collector_bundle_connector.py 128 passed 4 skipped; source_ingestion -k 'collector or market or suspension' 747 passed, only failures are test_finmind_broker_backfill (16 fail identically on base, unrelated)"
+  },
+  "hosted_proof": "pending: cb4f6795 read-only after first serving Root; 283+ dead letters disposed only after acceptance with operator approval"
+}

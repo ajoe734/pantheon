@@ -99,6 +99,18 @@ class MarketTimeEvidenceError(SourceEvidenceError):
         self.item_id = item_id
         super().__init__(f"{reason}: collector item {item_id} {detail}")
 
+class NonMarketItemRejected(SourceEvidenceError):
+    """One non-market item fails the record/PIT contract; the rest of its bundle is still valid."""
+
+    def __init__(self, item_id: str, detail: str) -> None:
+        self.item_id = item_id
+        self.reason = "non_market_item_rejected"
+        super().__init__(f"collector item {item_id} rejected: {detail}")
+
+
+# Per-pull bound on recorded non-market rejection details (the count stays exact).
+NON_MARKET_REJECTED_ITEMS_PER_PULL = 50
+
 # Configured ingestion owns persistence; tuple adapter callers retain their
 # existing eager acknowledgement contract. ContextVar isolates concurrent pulls.
 _DEFER_ACK = ContextVar("collector_defer_ack", default=False)
@@ -1670,6 +1682,24 @@ class CollectorBundleAdapter:
                             kept_rows.append(row)
                         if len(kept_rows) != len(candidate.items):
                             metadata_bundle = replace(candidate, items=tuple(kept_rows))
+                if self.source_type != "market" and metadata_bundle is None:
+                    # One item that fails the PIT/record contract is rejected alone with its reason;
+                    # it is never stored and the rest of the bundle and the cursor still advance.
+                    candidate = self._verified_metadata(transport, entry)
+                    kept_rows = []
+                    for row in candidate.items:
+                        try:
+                            self._record(candidate, row, trace_id=trace_id)
+                        except NonMarketItemRejected as exc:
+                            rejected_items.append({
+                                "source_id": self.source_id, "run_id": candidate.run_id, "cursor": candidate.cursor,
+                                "item_id": exc.item_id, "reason": exc.reason,
+                                "fetched_at": str(row.get("fetched_at")), "published_at": str(row.get("published_at")),
+                                "detail": str(exc)[:300]})
+                            continue
+                        kept_rows.append(row)
+                    if len(kept_rows) != len(candidate.items):
+                        metadata_bundle = replace(candidate, items=tuple(kept_rows))
                 if self._priority_latest_enabled() and priority_state.get("items") and key <= str(priority_state.get("key") or ""):
                     metadata_bundle = metadata_bundle or self._verify_ordered_bundle(
                         transport, expected_source_id=self.source_id, entry=entry, item_window=(0, 0))
@@ -1821,7 +1851,8 @@ class CollectorBundleAdapter:
         if closures and not _DEFER_ACK.get():
             self._record_market_closures(closures)
         if rejected_items:
-            observed = {**observed, "rejected_items": rejected_items, "rejected_item_count": len(rejected_items)}
+            observed = {**observed, "rejected_items": rejected_items[:NON_MARKET_REJECTED_ITEMS_PER_PULL],
+                        "rejected_item_count": len(rejected_items)}
         no_new_data = bool(verified and boundary is not None
                            and all(b.cursor in acknowledged_only_keys | rejected_keys for b in verified) and complete
                            and not records and not feature_records and not feature_rejected
@@ -2341,7 +2372,12 @@ class CollectorBundleAdapter:
             metadata=metadata,
             trace_id=trace_id,
         )
-        return validate_external_source_record(record, connector=self.connector(), force=True)
+        try:
+            return validate_external_source_record(record, connector=self.connector(), force=True)
+        except SourceEvidenceError as exc:
+            if self.source_type == "market":
+                raise
+            raise NonMarketItemRejected(item_id, str(exc)) from exc
 
     def _status_capture_row(self, row: Mapping[str, Any], manifest_item: Mapping[str, Any]) -> dict[str, Any]:
         from urllib.parse import parse_qs, urlparse
