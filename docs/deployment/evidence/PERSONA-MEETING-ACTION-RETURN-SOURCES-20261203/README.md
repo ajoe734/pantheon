@@ -14,8 +14,9 @@ submission remains rejected work to correct, outside the source allowlist.
 The existing proposal path resolves references against every supplied snapshot,
 then writes the complete canonical identity (kind, artifact ID, digest, meeting
 and case ID) through the unchanged Research note writer. Equal IDs cannot choose
-a snapshot implicitly. Distinct legacy IDs remain usable. Digest swaps, ambiguous
-IDs and unavailable/private/test sources fail explicitly. Available independent
+a snapshot implicitly. Distinct legacy IDs remain usable. Digest swaps and ambiguous
+IDs fail explicitly. Public case scope/visibility/test flags are checked; frozen
+Search excerpts additionally require the Source provenance check below. Available independent
 sources survive a missing issuing item; a correction then has to cite its verified
 replacement. Permission failures still fail closed.
 
@@ -25,6 +26,33 @@ using Research lifecycle history. A newer return/accept does not replace a note'
 historical snapshot. Source failures are named per reference while independently
 usable sources survive. This uses existing Consultation/Research reads, not a
 second registry, service, queue or writer.
+
+The review return on head `28cf8f455` demonstrated that case flags alone did not
+exclude three historical Search fixtures from the November 30 meetings (six
+admitted references across two cases). `archived-search-provenance.json` retains
+the three actual GET-only provenance receipts and the rejected-head replay.
+The existing tenant-bound Source Ingestion knowledge-object GET now verifies each
+archived Search ID, tenant metadata and exact recorded evidence bundle, then
+applies `services.search.filters.is_test_origin_record` to that Source object.
+Fixture connector/content provenance causes `test_source_forbidden`, regardless
+of excerpt wording. The frozen meeting stays unchanged. The ordinary Persona
+source reader and independent Consultation note reader apply the same check;
+the latter does not trust the earlier submission's admission.
+
+The claim is limited to recorded public-case flags and Source knowledge-object
+provenance understood by that deployed classifier; it is not universal detection
+of synthetic content. No text matching or blanket exclusion of Search is used.
+Tests reconstruct the three recorded Source identities/provenance through the
+real Source builder, repository, strict tenant authenticator and existing GET
+route. An independently built ordinary Source object with comparable text passes
+both submission and independent readback, including PostgreSQL correction,
+lost-response retry and owner restart. These remain local controlled tests.
+Source refusal, missing credentials, tenant/bundle mismatch and unavailable
+ownership have fixed explicit reasons; independent usable facts remain visible.
+Persona uses its existing `PERSONA_SOURCE_INGEST_SERVICE_TOKEN` (or existing pool
+read token). Consultation uses an existing configured Source read token only;
+without one, archived Search is explicitly unavailable, never silently admitted
+and never read with a fabricated or borrowed Persona credential.
 
 ## Evidence and limits
 
@@ -63,6 +91,19 @@ reviewing reads share one per-Observe cache, including failures: <=8 distinct
 meetings x1 MiB response, 10 s/read; no cross-cycle cache or persistent copy of
 whole meetings. Existing detail projections may separately refresh live action
 status through their existing owner reads; frozen snapshots are used for proofs.
+
+Archived Search adds at most 64 unique tenant-bound Source GETs per Observe or
+independent readback invocation, sharing successful and failed receipts across
+all tickets/snapshots. The Source allocation has one 10 s admission window from
+its first lookup; each socket timeout uses only the remaining allocation. After
+expiration, remaining sources report `search_source_read_budget_exceeded`.
+Each response is capped at 1 MiB; only small eligibility receipts (bounded IDs,
+bundle, test/public booleans or fixed failure reason) survive in this invocation's
+cache, not Source text. At three enrolled daily Personas this is <=192 GETs/day,
+<=192 MiB/day worst-case transferred, zero persistent growth; existing meetings
+and on-demand independent reads each retain the same per-invocation cap. This is
+request-driven read traffic, not a new recurring job or stored cache. Receipts
+are released at the end of the existing call. No new write or cleanup is added.
 
 Up to 8 reviewer public items are projected per ticket, each <=800 excerpt bytes;
 extra items carry `has_more`. Together with the existing issuing sources, the
@@ -107,3 +148,9 @@ There is no new cleanup worker or speculative evidence deletion.
 * Existing Research whole-table retention and existing Consultation detail
   live-status fanout remain their RC3/owner obligations; this task preserves
   those readers and caps, without a new table or fanout mechanism.
+* Consultation has no newly issued Source principal in this change. If the
+  deployed consumer has no admitted Source credential/base URL, archived Search
+  readback reports `search_source_owner_unconfigured`; deployment observation
+  remains with the existing RC2 hosted acceptance owner. Independent facts and
+  note content remain readable. This task does not expand permissions to hide
+  that configuration boundary.

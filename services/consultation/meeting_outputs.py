@@ -1342,7 +1342,9 @@ def _archived_search_source(item: Mapping[str, Any], tenant: str, cache: dict,
     from services.search.filters import is_test_origin_record
 
     sid = item.get("source_id")
-    if not isinstance(sid, str) or not sid or not item.get("evidence_bundle_id"):
+    bundle_id = item.get("evidence_bundle_id")
+    if (not isinstance(sid, str) or not 0 < len(sid) <= 256
+            or not isinstance(bundle_id, str) or not 0 < len(bundle_id) <= 256):
         raise ValueError("search_source_identity_unavailable")
     key = ("search_source", tenant, sid)
     if key not in cache:
@@ -1371,6 +1373,8 @@ def _archived_search_source(item: Mapping[str, Any], tenant: str, cache: dict,
             saved = KnowledgeObject.from_dict(json.loads(raw)["knowledge_object"])
             if saved.knowledge_object_id != sid or saved.tenant_id != tenant:
                 raise ValueError("search_source_scope_mismatch")
+            if len(saved.evidence_bundle_id) > 256:
+                raise ValueError("search_source_owner_invalid_response")
             # Cache only the eligibility receipt, never another copy of Source text.
             cache[key] = {"bundle_id": saved.evidence_bundle_id, "test_origin": is_test_origin_record(saved),
                           "public": "public" in saved.access_scope and not saved.persona_scope and not saved.workspace_scope}
@@ -1385,7 +1389,7 @@ def _archived_search_source(item: Mapping[str, Any], tenant: str, cache: dict,
     saved = cache[key]
     if isinstance(saved, Exception):
         raise saved
-    if saved["bundle_id"] != item["evidence_bundle_id"]:
+    if saved["bundle_id"] != bundle_id:
         raise ValueError("search_source_bundle_mismatch")
     if saved["test_origin"]:
         raise ValueError("test_source_forbidden")

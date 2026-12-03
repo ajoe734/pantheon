@@ -1760,6 +1760,26 @@ def test_archived_search_owner_failure_preserves_independent_sources(action_syst
     assert len(source.calls)==(0 if fault=='unconfigured' else 1)
 
 
+@pytest.mark.parametrize('budget', ['count','deadline','bytes'])
+def test_archived_search_source_bounds(archived_search_owner, monkeypatch, budget):
+    from services.consultation import meeting_outputs as mo
+    from io import BytesIO
+    import time
+    source=archived_search_owner
+    item=source.items[-1]
+    cache={}
+    if budget=='count':
+        cache={('search_source','tenant-a',str(i)):ValueError('unavailable') for i in range(64)}
+    elif budget=='deadline':
+        cache={('search_deadline','tenant-a'):time.monotonic()-1}
+    else:
+        monkeypatch.setattr(mo.urllib.request,'urlopen',lambda *a,**k:BytesIO(b'x'*1048577))
+    expected='search_source_response_budget_exceeded' if budget=='bytes' else 'search_source_read_budget_exceeded'
+    with pytest.raises(ValueError,match=expected):
+        mo._archived_search_source(item,'tenant-a',cache,source.env,persona_reader=True)
+    assert not source.calls
+
+
 def local_review_sources(research, persona, row):
     """Same public snapshots with isolated test tenant/ticket bindings for execution tests."""
     fixture = hosted_return_sources()
