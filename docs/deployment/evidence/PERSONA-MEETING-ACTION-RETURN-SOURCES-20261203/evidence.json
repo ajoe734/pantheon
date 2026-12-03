@@ -1,0 +1,91 @@
+{
+  "task_id": "PERSONA-MEETING-ACTION-RETURN-SOURCES-20261203",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "register_class": "RC2 WP2.3",
+  "merge_target": "dev",
+  "base_sha": "ad5e76a3053783ca0cf081de3ef4dcb193d18420",
+  "scope": "Existing returned-work reader, prompt/case, Research note citation identity, independent Consultation readback and read-only followthrough report.",
+  "independent_review": "Pending assigned reviewer exact-head decision in canonical TaskStore; no approval manufactured.",
+  "hosted_acceptance": "Not claimed; PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112 owns natural deployed correction and later use.",
+  "narrative": "README.md",
+  "public_owner_projection": "hosted-public-sources.json",
+  "reproduce_gets": "read_hosted_sources.py",
+  "runtime_budget": "README.md#runtime-and-retention-budget",
+  "measured_budget": {
+    "fixture": "4 returned tickets x (8 issuing + 8 reviewer + 8 prior) refs; 2000 CJK reason",
+    "observe_bytes": 126881,
+    "case_bytes": 65521,
+    "prompt_bytes": 63725,
+    "consultation_reads": 8
+  },
+  "acceptance_probe": "acceptance/probes/meeting-action-followthrough (existing executable; product reads are GET-only)",
+  "source_proofs": [
+    "Actual Qinghe version-8/version-14 public cases and equal member-book IDs with different owner digests.",
+    "Scoped structured actual-return proof before admitting reviewer sources; rejected prior submission excluded from support.",
+    "Normal real-Research PostgreSQL return, ordinary broker-record/controller submission, immutable full-identity note, independent chair readback, retry and owner restart; one correction note.",
+    "Legacy distinct references, ambiguous equal IDs, digest/meeting/case swaps, tenant/series/ticket/owner/revision mismatches, private/test/unavailable sources and cached read failures.",
+    "Existing full-page/turn/case ceilings and old daily prompt/revision contracts retained.",
+    "Read-only probe distinguishes accessible_in_observe, resubmitted_with_review_sources and legacy_unrecorded."
+  ],
+  "validation": [
+    {
+      "batch": "actions",
+      "command": "timeout 240s env PYTHONPATH=\"$PWD\" \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest services/persona/test_meeting_action_execution.py -q --tb=short",
+      "exit_status": 0,
+      "result": "121 passed, 1 skipped; the sole PG-only historical duplicate test was subsequently run and passed in pg-focus."
+    },
+    {
+      "batch": "controller-final",
+      "command": "timeout 360s env PYTHONPATH=\"$PWD\" \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest services/persona/test_persona_cycle_controller.py -q --tb=short",
+      "exit_status": 0,
+      "result": "130 passed, 134.09 seconds; includes daily cycle, recovery, dense returned-work prompt and revision prompt regressions."
+    },
+    {
+      "batch": "contracts",
+      "command": "timeout 180s env RESEARCH_MEETING_TEST_DSN=<disposable-local-postgres> PYTHONPATH=\"$PWD\" \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest integrations/openclaw/test_persona_ooda_runtime.py services/consultation/tests/test_persona_meeting_action_loop.py services/consultation/tests/test_meeting_outputs.py services/consultation/tests/test_meeting_action_review_evidence_binding.py services/consultation/tests/test_meeting_action_review_recovery_http.py services/research/tests/test_meeting_action_tickets.py acceptance/test_meeting_action_followthrough.py -q --tb=short",
+      "exit_status": 0,
+      "result": "376 passed, 121.49 seconds; no PostgreSQL skips."
+    },
+    {
+      "batch": "prompt-fix-and-final-source-cases",
+      "command": "timeout 90s env PYTHONPATH=\"$PWD\" RETURN_SOURCE_BUDGET_REPORT=/tmp/persona-return-sources-budget.json \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest services/persona/test_persona_cycle_controller.py services/persona/test_meeting_action_execution.py services/consultation/tests/test_persona_meeting_action_loop.py -q --tb=short -k \"full_returned_page_prompt or over_budget_returned_prompt or revision_prompt_deduplicates or full_page_preserves or unavailable_issuing_item or bounds_and_caches\"",
+      "exit_status": 0,
+      "result": "6 passed; the 3 old prompt contracts subsequently passed again in the full controller-final batch."
+    },
+    {
+      "batch": "pg-focus",
+      "command": "timeout 90s env RESEARCH_MEETING_TEST_DSN=<disposable-local-postgres> PYTHONPATH=\"$PWD\" \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest services/persona/test_meeting_action_execution.py services/consultation/tests/test_persona_meeting_action_loop.py -q -rs --tb=short -k \"historical_duplicate_follows or reviewer_snapshot or consumer_resolves or bounds_and_caches or unavailable_issuing_item\"",
+      "exit_status": 0,
+      "result": "14 passed, no skips, 23.03 seconds; includes the earlier skipped historical duplicate owner test."
+    },
+    {
+      "batch": "ticket-read-failure-cache",
+      "command": "timeout 40s env PYTHONPATH=\"$PWD\" \"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest services/consultation/tests/test_persona_meeting_action_loop.py -q --tb=short -k ticket_failure",
+      "exit_status": 0,
+      "result": "1 passed, 4.05 seconds; two notes retain content and explicit source failure after exactly one failed detail read."
+    }
+  ],
+  "superseded_validation_attempts": [
+    "An initial combined exploratory 300-second batch timed out (exit 124), never counted as passed. Batches were split and all terminal output/statuses collected.",
+    "Early exact-reference assertions and 3 old prompt-shape regressions were corrected; final listed batches cover them."
+  ],
+  "residual_findings": [
+    {
+      "owner": "PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112",
+      "finding": "Natural hosted same-ticket resubmission, independent later chair and downstream decision use remain unproven by this source-only task."
+    },
+    {
+      "owner": "RC2 WP2.3 Research owner / P0-C",
+      "finding": "Historical hosted duplicate remains an authorized owner disposition; native child execution and meeting suspension are outside this precursor."
+    },
+    {
+      "owner": "RC3 WP3.1",
+      "finding": "Existing immutable Research notes table remains without a whole-table retention cap; existing storage-manifest entry and per-ticket cap are retained."
+    },
+    {
+      "owner": "RC2 Consultation reader / RC3 owner-read budget",
+      "finding": "Existing meeting detail GET can additionally refresh live status of recorded actions; frozen source proofs do not use that live projection."
+    }
+  ]
+}

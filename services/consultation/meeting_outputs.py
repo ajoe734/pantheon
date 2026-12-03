@@ -1582,9 +1582,15 @@ def read_meeting_actions(meeting: Mapping[str, Any], *, transport: HttpTransport
                                                     for r in saved.get("source_refs") or []):
                     tid = item["action_id"]
                     if tid not in source_tickets:
-                        source_tickets[tid] = _ticket_receipt(_action_request(
-                            "GET", "/api/research/tickets/" + urllib.parse.quote(tid, safe=""),
-                            tenant, transport=transport), tenant, ticket_id=tid)
+                        try:
+                            source_tickets[tid] = _ticket_receipt(_action_request(
+                                "GET", "/api/research/tickets/" + urllib.parse.quote(tid, safe=""),
+                                tenant, transport=transport), tenant, ticket_id=tid)
+                        except Exception as exc:
+                            source_tickets[tid] = exc
+                    if isinstance(source_tickets[tid], Exception):
+                        record["source_status"] = "unavailable"
+                        raise source_tickets[tid]
                     sources = _note_meeting_sources(saved, source_tickets[tid], tenant, source_meetings)
                     record["source_evidence"] = sources
                     record["source_status"] = "ok" if all(r["status"] == "ok" for r in sources) else "partial"

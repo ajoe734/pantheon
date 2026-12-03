@@ -677,3 +677,28 @@ def test_independent_source_reader_bounds_and_caches_failed_meeting_reads(monkey
     with pytest.raises(ValueError,match='source_meeting_read_budget_exceeded'):
         mo._source_meeting('mtg-over-budget',TENANT,cache)
     assert len(calls)==8
+
+
+def test_note_source_ticket_failure_is_explicit_and_read_once_for_all_notes(monkeypatch):
+    refs=[{'kind':'research_note','artifact_id':f'local-note-{i}','checksum':f'digest-{i}'} for i in range(2)]
+    raw={'tenant_id':TENANT,'ticket_id':'local-ticket','action_id':'local-ticket','owner':'persona-1',
+         'revision':3,'action_state':'submitted','meeting_action':assignment()['meeting_action'],'evidence_refs':refs}
+    detail_reads=[]
+    def request(method,path,tenant,*args,**kwargs):
+        assert method=='GET' and tenant==TENANT
+        parsed=urllib.parse.urlsplit(path)
+        if parsed.path==URL:
+            states=urllib.parse.parse_qs(parsed.query)['action_state'][0]
+            return {'data':[raw] if states=='submitted' else [],'page_info':{}}
+        if parsed.path==URL+'/local-ticket':
+            detail_reads.append(path)
+            raise mo.MeetingOutputRoutingError('research_owner_http_503',status_code=503)
+        ref=next(r for r in refs if path.endswith('/'+r['artifact_id']))
+        return {'note_id':ref['artifact_id'],'title':'Independent note','body':'Read note content remains available.',
+                'source_refs':[{'kind':'meeting_case_item','artifact_id':'facts:pool@14'}],
+                '_meeting_digest':ref['checksum'],'_meeting_binding':{'tenant_id':TENANT,'ticket_id':'local-ticket'}}
+    monkeypatch.setattr(mo,'_action_request',request)
+    observed=mo.read_meeting_actions({'tenant_id':TENANT,'meeting_id':'next-meeting','meeting_series':SERIES})
+    assert len(detail_reads)==1 and len(observed['evidence'])==2
+    assert all(r['source_status']=='unavailable' and r['reason']=='research_owner_http_503'
+               and r['content']['body'] for r in observed['evidence'])
