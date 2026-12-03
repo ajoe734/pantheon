@@ -61,7 +61,10 @@ def fixture():
             value = row["telemetry_summary"]["metrics"].get(metric)
             if value is not None:
                 items.append({"runtime_id": row["runtime_id"], "runtime_binding_id": row["runtime_binding_id"],
-                    "persona_name": row["persona_name"], "links": row["links"], "ranking_metric_value": value})
+                    "persona_name": row["persona_name"], "links": row["links"], "ranking_metric_value": value,
+                    "ranking_unit": "TWD" if metric == "pnl" else None,
+                    "comparison_scope": {"unit": "TWD"} if metric == "pnl" else {},
+                    "performance_context": copy.deepcopy(row["performance_context"])})
         blocks.append({"metric": metric, "items": items, "eligible_item_count": len(items), "missing_metric_count": 2 - len(items)})
     rankings = {"summary": {"operator_scope": copy.deepcopy(scope)}, "items": blocks}
     journey = {"journey_id": "tj-refused", "quantity": 452, "outcome": {"kind": "rejected", "reason_code": "insufficient_cash", "source_event_id": "immutable-event", "submitted_to_broker": False,
@@ -410,7 +413,10 @@ def ranking_blocks(rows):
     blocks = []
     for metric in ("pnl", "drawdown", "fill_rate", "sharpe_ratio"):
         items = [{"runtime_id": r["runtime_id"], "runtime_binding_id": r["runtime_binding_id"], "persona_name": r["persona_name"],
-                  "links": r["links"], "ranking_metric_value": r["telemetry_summary"]["metrics"][metric]}
+                  "links": r["links"], "ranking_metric_value": r["telemetry_summary"]["metrics"][metric],
+                  "ranking_unit": "TWD" if metric == "pnl" else None,
+                  "comparison_scope": {"unit": "TWD"} if metric == "pnl" else {},
+                  "performance_context": copy.deepcopy(r["performance_context"])}
                  for r in rows if r["telemetry_summary"]["metrics"].get(metric) is not None]
         blocks.append({"metric": metric, "items": items, "eligible_item_count": len(items), "missing_metric_count": len(rows) - len(items)})
     return blocks

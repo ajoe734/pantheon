@@ -139,6 +139,40 @@ def pnl_scope(raw, stage, binding_id):
     return stage, currency, start, end, definition
 
 
+def capital_return(raw, stage, binding_id):
+    """Independent PnL / initial cash for the exact raw ledger sample.
+
+    Never accept a return scalar or capital copied from a Pulse DTO. An
+    observation can supply capital only for the same runtime, binding, period,
+    currency, definition and valuation instant, reconciled against equity.
+    """
+    scope = pnl_scope(raw, stage, binding_id)
+    pnl = number(raw.get("pnl"))
+    if scope is None or scope[4] != "fill_cash_ledger_mark_to_market" or pnl is None:
+        return None
+    capitals = []
+    initial = number(raw.get("initial_cash"))
+    if initial is not None and initial > 0:
+        capitals.append(initial)
+    for obs in raw.get("quarter_equity_observations") or []:
+        if not isinstance(obs, dict):
+            continue
+        if (obs.get("status") != "known" or obs.get("binding_id") != binding_id
+                or obs.get("runtime_id", raw.get("runtime_id")) != raw.get("runtime_id")
+                or obs.get("as_of") != scope[3] or obs.get("period_start_at") != scope[2]
+                or obs.get("valuation_method") != scope[4]
+                or iso(obs.get("currency") or obs.get("pnl_currency")) != scope[1]):
+            continue
+        capital, equity, observed_pnl = number(obs.get("initial_cash")), number(obs.get("equity")), number(obs.get("pnl"))
+        if (capital is not None and capital > 0 and equity is not None and observed_pnl is not None
+                and math.isclose(observed_pnl, pnl, rel_tol=1e-9, abs_tol=1e-6)
+                and math.isclose(equity, capital + pnl, rel_tol=1e-9, abs_tol=1e-6)):
+            capitals.append(capital)
+    if not capitals or any(not math.isclose(c, capitals[0], rel_tol=1e-9, abs_tol=1e-6) for c in capitals):
+        return None
+    return pnl / capitals[0]
+
+
 def pnl_groups(facts):
     """Exact economic scope; coverage denominator is every operator in the stage.
 

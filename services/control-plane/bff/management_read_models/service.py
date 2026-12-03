@@ -2583,6 +2583,9 @@ def _pulse_comparison_scope(item: Dict[str, Any], metric: str) -> Optional[Dict[
         ):
             scope["period"] = {"basis": "return_on_capital"}
             scope["basis"] = "return_on_capital"
+            # The ratio is dimensionless; retain currency as a cohort key.
+            scope["currency"] = ctx["pnl_currency"]
+            scope["unit"] = "fraction"
     elif metric == "fill_rate":
         details = ctx.get("fill_rate_details") or {}
         window = details.get("window") or {}
