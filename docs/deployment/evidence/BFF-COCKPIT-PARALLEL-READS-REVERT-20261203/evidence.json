@@ -1,7 +1,7 @@
 {
   "task_id": "BFF-COCKPIT-PARALLEL-READS-REVERT-20261203",
   "owner": "Codex",
-  "reviewer": "Claude2",
+  "reviewer": "Claude",
   "scope": "Revert PR #8287 only; functional evidence, no hosted execution",
   "base": "ad5e76a3053783ca0cf081de3ef4dcb193d18420",
   "reverted_merge": "90e582051479035b3466262b245fb2af8ea4bdf9",
@@ -10,12 +10,16 @@
     {
       "path": "docs/operations/problem-register.md",
       "resolution": "Kept current dev row and later directory-timeout finding, replacing only round-four status with revert and round-five ownership."
+    },
+    {
+      "path": "services/control-plane/bff/tests/bff_test_architecture_inventory.json",
+      "resolution": "Merged origin/dev 1bb00fb6239dbec4ff715e648ee8e67893d29c52 without rewriting published task commits. Derived total_test_files=419 from 419 unique registered tests, each present on disk (dev has 420 registered entries but stale total=410). Removed only tests/test_cockpit_section_start_order.py; kept the #8355 directory timeout entry. Kept inherited layer summary except the required router decrement for the deleted entry."
     }
   ],
   "preserved_round_four_evidence": "docs/deployment/evidence/BFF-COCKPIT-SECTION-PARALLEL-READS-20261202/evidence.json",
   "removed_test": "tests/test_cockpit_section_start_order.py asserts the reverted parallel section behavior and is removed by the inverse merge patch, not to pass tests.",
   "validation": {
-    "status": "focused local validation passed; required repository checks pending on PR",
+    "status": "Base-refresh validation pending; prior batches below are historical pre-refresh evidence.",
     "batches": [
       {
         "name": "combined_focused",
@@ -81,6 +85,10 @@
     {
       "finding": "Restored hosted_acceptance defaults cover five routes, without shell-summary and without page_size=200. This is the required inverse of #8287, not a six-route hosted acceptance result.",
       "disposition": "RC3 WP3.4 chain owner must use an explicit six-read harness (or #8355 probe when merged); round five owns future defaults. New local regression lists all six current routes explicitly."
+    },
+    {
+      "finding": "Pre-existing architecture inventory metadata drift: latest dev has 420 registered files but total_test_files=410; layer_summary counts 405 versus 420 entries, and live test/support discovery is broader (571 on dev, 570 after reverting start-order). This task corrects the conflicted total to the 419 actual registered files and retains the inherited per-layer summaries except its required router decrement.",
+      "disposition": "Handoff to RC3 WP3.4 coordinator for routing to the existing BFF test architecture/inventory owner; no new test entries or scanner policy changes in this revert."
     }
   ],
   "source_invariants": {
@@ -95,7 +103,7 @@
       "tests/test_cockpit_fanout_cpu.py"
     ],
     "hosted_scale_test_delta": "Pre-#8287 fixture and assertions restored byte-for-byte, plus one new ten-round identity regression test.",
-    "pr_8355": "Still OPEN at validation time; no #8355 source is present in the base and no #8355 line was edited. PR diff inspected: its new tests do not assert parallel section start order. Refresh onto it if merged before admission.",
+    "pr_8355": "Merged as c747bd01de9a23fb553c0afc2879e792aee4388b; its directory timeout fix, registered regression test, hosted acceptance probe, acceptance tests and original evidence retained unchanged.",
     "unreverted_source_or_test_hunks": []
   },
   "test_change_justifications": [
@@ -158,5 +166,13 @@
     "bff_subtree_unchanged": true,
     "verification": "git diff --exit-code c4400d58e HEAD -- services/control-plane/bff: exit 0",
     "pr_8355": "Still OPEN, no #8355 source/test changes reverted."
+  },
+  "inventory_refresh": {
+    "base": "1bb00fb6239dbec4ff715e648ee8e67893d29c52",
+    "registered_unique_existing_files": 419,
+    "dev_registered_files": 420,
+    "dev_stale_total": 410,
+    "live_discovery_files_including_support": 570,
+    "note": "total_test_files describes registered inventory entries; live AST scan additionally discovers unregistered test/support files. No entries were added or removed beyond the reverted start-order test."
   }
 }
