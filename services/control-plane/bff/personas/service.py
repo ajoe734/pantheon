@@ -10054,6 +10054,67 @@ def _pm12_persona_league_source_surfaces(snapshot_at: str, read_store: Optional[
     }
 
 
+# --- _pm12_aggregate_runtime_ledger_perf ---
+def _pm12_aggregate_runtime_ledger_perf(
+    ledger_binding: Dict[str, Any],
+    primary_perf: Dict[str, Any],
+    runtime_ids: List[str],
+    telemetry_cache: Dict[str, Optional[Dict[str, Any]]],
+    snapshot_at: str,
+    row: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Sum every authoritative runtime ledger like the league; fail closed otherwise.
+
+    All runtimes need a valued sample sharing as_of, period start and a single
+    known currency with positive capital; anything else is not a valued sample.
+    """
+    perfs: List[Dict[str, Any]] = []
+    for runtime_id in runtime_ids:
+        raw = telemetry_cache.get(runtime_id)
+        if runtime_id == ledger_binding.get("runtime_id"):
+            perfs.append(primary_perf)
+            continue
+        binding = dict(ledger_binding)
+        binding["runtime_id"] = runtime_id
+        binding["runtime_binding_id"] = (raw or {}).get("binding_id") if isinstance(raw, dict) else None
+        perfs.append(_extract_binding_ledger_performance(
+            binding, raw if isinstance(raw, dict) else None, snapshot_at=snapshot_at, persona=row,
+        ))
+    out = dict(primary_perf)
+    compatible = (
+        all(p["has_valued_sample"] and p["pnl"] is not None and (p["initial_cash"] or 0) > 0 for p in perfs)
+        and len({(p["as_of"], p["period_start_at"], p["currency"]) for p in perfs}) == 1
+        and bool(perfs[0]["currency"] and perfs[0]["as_of"])
+    )
+    if not compatible:
+        out.update(
+            has_valued_sample=False, pnl=None, initial_cash=None, return_on_capital=None,
+            portfolio_value=None, cash=None, fill_count=None,
+        )
+        return out
+    pnl = sum(p["pnl"] for p in perfs)
+    capital = sum(p["initial_cash"] for p in perfs)
+    out.update(
+        pnl=round(pnl, 6), initial_cash=capital, return_on_capital=pnl / capital,
+        portfolio_value=(
+            round(sum(p["portfolio_value"] for p in perfs), 6)
+            if all(p["portfolio_value"] is not None for p in perfs) else None
+        ),
+        cash=(
+            round(sum(p["cash"] for p in perfs), 6)
+            if all(p["cash"] is not None for p in perfs) else None
+        ),
+        fill_count=(
+            sum(p["fill_count"] for p in perfs)
+            if all(p["fill_count"] is not None for p in perfs) else None
+        ),
+        valuation_status=(
+            "stale" if any(p["valuation_status"] == "stale" for p in perfs) else out["valuation_status"]
+        ),
+    )
+    return out
+
+
 # --- _pm12_persona_league_ranking_item ---
 def _pm12_persona_league_ranking_item(
     row: Dict[str, Any],
@@ -10090,6 +10151,10 @@ def _pm12_persona_league_ranking_item(
         snapshot_at=snap_ref,
         persona=row,
     )
+    if quarter_window is not None and len(runtime_ids) > 1:
+        ledger_perf = _pm12_aggregate_runtime_ledger_perf(
+            ledger_binding, ledger_perf, runtime_ids, local_cache, snap_ref, row,
+        )
     quarter_series_fallback = False
     if (
         ledger_perf["has_valued_sample"] and metrics.get("pnl_return") is None

@@ -33,16 +33,21 @@ def _record(index: int, pnl: float, *, extra_obs: List[Dict[str, Any]] | None = 
 def _client(monkeypatch, tmp_path, records: List[tuple]):
     rows, summaries = [], {}
     for index, (name, summary) in enumerate(records):
-        runtime_id = f"gap-runtime-{index}"
+        multi = isinstance(summary, list)
+        runtime_ids = [f"gap-runtime-{index}-{k}" for k in range(len(summary))] if multi else [f"gap-runtime-{index}"]
+        runtime_id = runtime_ids[0]
         rows.append({
             "id": name, "persona_id": name, "name": name, "state": "paper_running", "stage": "paper_running",
             "risk": "low", "runtime_resolution": "active", "session_resolution": "active",
-            "runtime_ids": [runtime_id], "capital_scope": "paper_ledger",
+            "runtime_ids": runtime_ids, "capital_scope": "paper_ledger",
             "session_summary": {"active": 1}, "evaluation_summary": {"completed": 0},
             "capability_summary": {"has_snapshot": False}, "memory_summary": {"total": 0},
             "routed_strategy_count": 1,
         })
-        summaries[runtime_id] = summary
+        for rid, part in zip(runtime_ids, summary if multi else [summary]):
+            summaries[rid] = dict(part, runtime_id=rid)
+            for obs in summaries[rid].get("quarter_equity_observations", []):
+                obs["runtime_id"] = rid
     store = _Pm12LeagueTestStore(fallback=False)
     store.get_telemetry_summary = lambda runtime_id: summaries.get(runtime_id)
     monkeypatch.setattr(personas_service, "_pm12_persona_league_rows", lambda **kwargs: rows)
@@ -122,6 +127,40 @@ def test_no_series_ranks_from_ledger_with_unknown_drawdown(monkeypatch, tmp_path
             numbers = next(d for d in item["row_reason_details"] if d["code"] == "missing_quarter_series")["numbers"]
             assert numbers["return_basis"] == "latest_ledger_valuation"
         assert data["summary"]["ranked_count"] == 3
+
+
+def _gap_only(pnl, **overrides):
+    rec = _record(0, pnl, **overrides)
+    rec["quarter_equity_observations"] = [rec["quarter_equity_observations"][1]]
+    return rec
+
+
+def test_multi_runtime_absent_series_matches_league(monkeypatch, tmp_path):
+    parts = [_gap_only(100.0), _gap_only(900.0)]
+    for part in parts:
+        part["initial_cash"] = 1000.0
+    single = _gap_only(200.0)
+    single["initial_cash"] = 1000.0
+    records = [("multi", parts), ("single", single)]
+    with _client(monkeypatch, tmp_path, records) as client:
+        q = _quarterly(client)
+        items = {i["persona_id"]: i for i in q["items"]}
+        league = _league_ranks(client)
+    assert items["multi"]["rank"] == league["multi"] == 1
+    assert items["single"]["rank"] == league["single"] == 2
+    assert q["summary"]["ranked_count"] == 2 and q["summary"]["top_persona_id"] == "multi"
+
+
+def test_multi_runtime_absent_series_incompatible_or_missing_fails_closed(monkeypatch, tmp_path):
+    def build(second):
+        a = _gap_only(100.0); a["initial_cash"] = 1000.0
+        return [a, second] if second is not None else [a, {"runtime_id": "x"}]
+    b = _gap_only(900.0); b["initial_cash"] = 1000.0; b["pnl_currency"] = "USD"
+    for second in (b, None):
+        records = [("multi", build(second))]
+        with _client(monkeypatch, tmp_path, records) as client:
+            item = _quarterly(client)["items"][0]
+        assert item["rank"] is None
 
 
 def _lineage_samples(runtime_id: str):
