@@ -1464,7 +1464,7 @@ def dispatch_meeting_actions(meeting: dict[str, Any], *, store_path: str | Path 
         error = action_source_identity_error(source, meeting)
         key = f"meeting-action:{tenant}:{mid}:{source}"
         saved = ledger.get(key) or {}
-        if saved.get("receipt"):
+        if error and saved.get("receipt"):
             # Delivered history is evidence, including historical duplicates.
             # Never erase it or silently claim its Research ticket was resolved.
             action.update(copy.deepcopy(saved["receipt"]))
@@ -1526,6 +1526,12 @@ def dispatch_meeting_actions(meeting: dict[str, Any], *, store_path: str | Path 
                 action.update(state="dispatch_pending", dispatch_error=error)
                 results.append(action)
                 continue
+        if saved.get("receipt"):
+            # Ordinary receipt replay follows the existing human validations.
+            # Only identity-collision history is read back before those checks.
+            action.update(copy.deepcopy(saved["receipt"]))
+            results.append(action)
+            continue
         origin = {"meeting_id": mid, "source_action_id": source, **meeting["meeting_series"],
                   "assignee_kind": action["assignee_kind"], "deliverable": action["deliverable"],
                   "acceptance_criterion": action["acceptance_criterion"], "reviewer_id": "consultation-svc",

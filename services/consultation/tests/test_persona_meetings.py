@@ -3797,6 +3797,45 @@ def test_frozen_invented_human_target_is_unresolved_without_dispatch(tmp_path):
     assert pending['dispatch_error'] == 'human_assignee_unresolvable_use_operator_inbox'
 
 
+@pytest.mark.parametrize('assignee,requirement,error', [
+    ('obsolete-recipient', 'Retrieve the signed statement',
+     'human_assignee_unresolvable_use_operator_inbox'),
+    *[('operator', requirement, 'human_requirement_required_or_unbounded')
+      for requirement in (None, '', '   ', ['invented text'], 23, 'x' * 2001)],
+    ('operator', 'Retrieve the signed statement', None),
+])
+@pytest.mark.parametrize('historical_collision', [False, True])
+def test_cached_human_receipt_preserves_validation_and_historical_collision(
+        tmp_path, assignee, requirement, error, historical_collision):
+    from services.consultation.meeting_outputs import _DispatchLedger, dispatch_meeting_actions
+
+    source = 'rt-action-' + '1' * 32 if historical_collision else 'request-external-statement'
+    tid = 'rt-action-' + '2' * 32
+    receipt = {'action_id': tid, 'ticket_id': tid, 'state': 'open',
+               'downstream': {'target': 'research_tickets', 'id': tid}, 'dispatch_error': None}
+    raw = {**_adopted_action(source=source), 'assignee_kind': 'human',
+           'assignee': assignee, 'human_requirement': requirement}
+    meeting = {'tenant_id': TENANT, 'meeting_id': 'cached-human', 'prior_actions': [],
+               'action_decision_frozen': True, 'synthesis': {'actions': [raw]}}
+    path = tmp_path / 'ledger.json'
+    _DispatchLedger(path).put(f'meeting-action:{TENANT}:cached-human:{source}', {'receipt': receipt})
+    original_ledger = path.read_bytes()
+
+    def no_owner_call(*args, **kwargs):
+        pytest.fail('Cached human receipt must not cause an owner call')
+
+    for _ in range(2):
+        # Restart with the original frozen action, without receipt fields.
+        restored = json.loads(json.dumps(meeting))
+        result, = dispatch_meeting_actions(restored, transport=no_owner_call, store_path=path)
+        if error and not historical_collision:
+            assert result['state'] == 'dispatch_pending' and result['dispatch_error'] == error
+            assert 'ticket_id' not in result
+        else:
+            assert result == {**raw, **receipt}
+        assert path.read_bytes() == original_ledger  # Preserve history even when not replayed.
+
+
 def test_human_reason_frozen_across_lost_receipt_real_owner_create(
         tmp_path, monkeypatch, action_owner_contract):
     from services.consultation.meeting_outputs import dispatch_meeting_actions
