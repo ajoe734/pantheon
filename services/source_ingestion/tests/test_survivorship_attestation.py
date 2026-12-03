@@ -82,6 +82,8 @@ def window_store(tmp_path):
         for venue, endpoint in (
             ("TWSE", "https://www.twse.com.tw/rwd/zh/afterTrading/TWTAWU?startDate=20260101&endDate=20261231"),
             ("TPEx", "https://www.tpex.org.tw/www/zh-tw/bulletin/sprcHis?date=2026"))))
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
+    persist_verified_actions(tmp_path, [])
     return tmp_path
 
 

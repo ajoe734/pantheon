@@ -176,20 +176,21 @@ def _daily_bars_digest(root: Path) -> str:
     return hashlib.sha256("|".join(lines).encode()).hexdigest()
 
 
-def _read_bars_from_daily_bars(root: Path) -> tuple[dict[str, list[dict[str, Any]]], set[str]]:
-    """Bars and sessions of the newest ``MAX_BARS_PER_SYMBOL`` stored trade dates through DailyBarsReader,
-    paged by symbol chunks (reader cap) inside one date window (reader cap). ``available_time`` is the
-    stored instant (UTC; a date only source was pinned to 14:30 +08:00 when it was written) and
-    ``traded_value`` is the stored value, absent when the source gave none. A row with no stored available
-    time is omitted, as the run file read omits a bar without one: 14:30 is never invented."""
+def _read_bars_from_daily_bars_with_adjustment(
+    root: Path,
+) -> tuple[dict[str, list[dict[str, Any]]], set[str], dict[str, Any]]:
+    """Bars, sessions, and price_adjustment metadata of the newest ``MAX_BARS_PER_SYMBOL`` stored trade dates
+    through DailyBarsReader, split-adjusted via the shared adjustment function anchored at the newest session.
+    Fails closed with ``CandidatePoolMarketNeedsData`` when the corporate-action reader fails or times out."""
     from .daily_bars_reader import MAX_RANGE_DAYS, MAX_SYMBOLS, PRICE_COLUMNS, DailyBarsReader
     from .daily_bars_store import DailyBarsError
+    from .price_adjustment import PriceAdjustmentError, adjust_daily_bars, read_corporate_actions_for_window
 
     columns = [*PRICE_COLUMNS, "traded_value", "available_time"]
     reader = DailyBarsReader(root)
     dates = reader.trade_dates()[-min(MAX_BARS_PER_SYMBOL, MAX_RANGE_DAYS):]
     if not dates:
-        return {}, set()
+        return {}, set(), {}
     try:
         names = sorted(reader.list_symbols(dates[0], dates[-1]))
         bars: dict[str, list[dict[str, Any]]] = {}
@@ -221,8 +222,34 @@ def _read_bars_from_daily_bars(root: Path) -> tuple[dict[str, list[dict[str, Any
         raise CandidatePoolMarketNeedsData(DAILY_BAR_DATASET, f"daily bars read refused: {exc}") from exc
     for rows in bars.values():
         rows.sort(key=lambda b: b["event_time"])
-    sessions = {b["event_time"][:10] for rows in bars.values() for b in rows}
-    return {s: rows[-MAX_BARS_PER_SYMBOL:] for s, rows in bars.items()}, sessions
+    trimmed = {s: rows[-MAX_BARS_PER_SYMBOL:] for s, rows in bars.items()}
+    sessions = {b["event_time"][:10] for rows in trimmed.values() for b in rows}
+    if not trimmed or not sessions:
+        return trimmed, sessions, {}
+    anchor = max(sessions)
+    start_session = min(sessions)
+    flat_rows = [{"_symbol": sym, **b} for sym, rows in trimmed.items() for b in rows]
+    try:
+        ca = read_corporate_actions_for_window(root, sorted(trimmed), start_session, anchor)
+        adjusted_list, adjustment = adjust_daily_bars(
+            flat_rows, ca["actions"], anchor=anchor, symbol_key="_symbol", date_key="event_time",
+        )
+    except PriceAdjustmentError as exc:
+        raise CandidatePoolMarketNeedsData("tw_corporate_action", f"price adjustment refused: {exc}") from exc
+    adjusted_bars: dict[str, list[dict[str, Any]]] = {s: [] for s in trimmed}
+    for item in adjusted_list:
+        sym = item.pop("_symbol")
+        if "volume" in item:
+            item["suspended"] = item["volume"] <= 0
+        adjusted_bars[sym].append(item)
+    return adjusted_bars, sessions, adjustment
+
+
+def _read_bars_from_daily_bars(root: Path) -> tuple[dict[str, list[dict[str, Any]]], set[str]]:
+    """Bars and sessions of the newest ``MAX_BARS_PER_SYMBOL`` stored trade dates through DailyBarsReader,
+    split-adjusted anchored at the newest session."""
+    bars, sessions, _ = _read_bars_from_daily_bars_with_adjustment(root)
+    return bars, sessions
 
 
 def _read_captures_from_daily_bars(root: Path, sessions: Sequence[str], *, include_symbols: bool = True) -> dict[tuple[str, str], dict[str, Any]]:
@@ -520,9 +547,13 @@ def build_candidate_pool_market(
     suspension_paths = _partitions(root, SUSPENSION_DATASET)
     holiday_paths = _partitions(root, HOLIDAY_DATASET)
     status_paths = _partitions(root, STATUS_CAPTURE_DATASET)
+    from .price_adjustment import corporate_actions_store_signature
+
+    ca_sig = corporate_actions_store_signature(root) if from_bars else None
     signature = (
         str(root), tuple(declared), decision_day, from_bars,
-        _daily_bars_signature(root) if from_bars else None, None if from_bars else _signature(bar_paths),
+        _daily_bars_signature(root) if from_bars else None, ca_sig,
+        None if from_bars else _signature(bar_paths),
         _signature(suspension_paths), _signature(holiday_paths), _signature(status_paths),
         tuple((d, _signature(p)) for d, p in sorted(paths_by_dataset.items())),
     )
@@ -531,9 +562,10 @@ def build_candidate_pool_market(
     if cached is not None:
         return cached
 
+    price_adjustment: dict[str, Any] | None = None
     if from_bars:
         # Bars, sessions and the all-market captures (status and lineage) from daily_bars: no run file is read.
-        bars, sessions = _read_bars_from_daily_bars(root)
+        bars, sessions, price_adjustment = _read_bars_from_daily_bars_with_adjustment(root)
         price_captures = _read_captures_from_daily_bars(root, sorted(sessions)[-MAX_BARS_PER_SYMBOL:])
     else:
         bars, sessions, price_captures = _read_bars(bar_paths)
@@ -584,16 +616,21 @@ def build_candidate_pool_market(
     suspension_known, suspension_unknown = _suspension_captures(suspension_paths, window, price_captures)
     attestation = attest_survivorship(window, price_captures, suspension_known,
                                       _read_closed_days(holiday_paths, status_paths), suspension_unknown=suspension_unknown)
+    source_refs = [bars_ref]
+    if price_adjustment and price_adjustment.get("digest"):
+        source_refs.append(f"tw_corporate_action@{price_adjustment['digest']}")
+    source_refs.extend(f"normalized/{d}" for d in feature_datasets)
     market = {
         "schema_version": SCHEMA_VERSION,
         "scope": SCOPE,
-        "source_refs": [bars_ref] + [f"normalized/{d}" for d in feature_datasets],
+        "source_refs": source_refs,
         "trading_sessions": ordered,
         "calendar_coverage_through": coverage,
         "symbols": symbols,
         "includes_delisted": attestation["includes_delisted"],
         "includes_suspended": attestation["includes_suspended"],
         "survivorship_attestation": attestation,
+        **({"price_adjustment": price_adjustment} if price_adjustment else {}),
     }
     with _CACHE_LOCK:
         if len(_CACHE) >= _CACHE_LIMIT:
