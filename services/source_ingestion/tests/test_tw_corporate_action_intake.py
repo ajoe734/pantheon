@@ -1668,3 +1668,150 @@ def test_b2_raw_cache_readonly_date_parent_retains_empty_bundle_slot_and_unreada
     finally:
         blind.parent.chmod(0o755)
         blind.chmod(0o755)
+
+
+@pytest.mark.parametrize(
+    ("unreadable_level", "mode"),
+    [
+        ("connector", 0o000),
+        ("connector", 0o444),
+        ("dataset", 0o000),
+        ("dataset", 0o111),
+        ("dataset", 0o444),
+        ("date", 0o000),
+        ("date", 0o111),
+        ("date", 0o444),
+    ],
+)
+def test_b2_raw_cache_unreadable_parent_fails_closed_preserving_protected_bundles(
+    tmp_path, monkeypatch, unreadable_level, mode
+):
+    from services.source_ingestion.connectors import collector_bundle as cb_mod
+
+    adapter = cb_mod.CollectorBundleAdapter(
+        connector_id=SOURCE,
+        source_id=SOURCE,
+        source_type="market",
+        dataset="tw_corporate_action",
+        attribution_required=True,
+        raw_root=tmp_path,
+    )
+    # Genuinely absent cache returns cleanly without error.
+    adapter._prune_corporate_action_raw_bundles(set())
+
+    base = tmp_path / "raw" / SOURCE / "tw_corporate_action"
+    old = base / "date=2026-12-01" / "bundle-old"
+    boundary = base / "date=2026-12-01-b" / "bundle-boundary"
+    active = base / "date=2026-12-02" / "bundle-active"
+    for folder in (old, boundary, active):
+        folder.mkdir(parents=True)
+        (folder / "raw.json").write_bytes(b"x" * 64)
+    (boundary / "persisted_boundary.json").write_bytes(b"{}")
+
+    monkeypatch.setattr(cb_mod, "CORPORATE_ACTION_RAW_CACHE_RETENTION_DAYS", 0)
+    monkeypatch.setattr(cb_mod, "CORPORATE_ACTION_RAW_CACHE_MAX_BYTES", 64)
+    monkeypatch.setattr(cb_mod, "CORPORATE_ACTION_RAW_CACHE_MAX_BUNDLES", 1)
+
+    blocked = {
+        "connector": base.parent,
+        "dataset": base,
+        "date": old.parent,
+    }[unreadable_level]
+    blocked.chmod(mode)
+    try:
+        with pytest.raises(cb_mod.SourceEvidenceError, match="unverifiable"):
+            adapter._prune_corporate_action_raw_bundles({active})
+        # Also fails closed under generous caps (never silently passes unverifiable cache).
+        monkeypatch.setattr(cb_mod, "CORPORATE_ACTION_RAW_CACHE_MAX_BYTES", 4096)
+        monkeypatch.setattr(cb_mod, "CORPORATE_ACTION_RAW_CACHE_MAX_BUNDLES", 120)
+        with pytest.raises(cb_mod.SourceEvidenceError, match="unverifiable"):
+            adapter._prune_corporate_action_raw_bundles({active})
+    finally:
+        blocked.chmod(0o755)
+
+    assert (old / "raw.json").is_file()
+    assert (boundary / "persisted_boundary.json").is_file()
+    assert (active / "raw.json").is_file()
+    assert sum(p.stat().st_size for p in base.rglob("*") if p.is_file()) == 194
+
+
+def test_b2_raw_cache_unreadable_only_date_and_final_recount_fail_closed(tmp_path, monkeypatch):
+    from services.source_ingestion.connectors import collector_bundle as cb_mod
+
+    adapter = cb_mod.CollectorBundleAdapter(
+        connector_id=SOURCE,
+        source_id=SOURCE,
+        source_type="market",
+        dataset="tw_corporate_action",
+        attribution_required=True,
+        raw_root=tmp_path,
+    )
+    base = tmp_path / "raw" / SOURCE / "tw_corporate_action"
+    base.mkdir(parents=True)
+    # Genuinely empty readable cache returns cleanly.
+    adapter._prune_corporate_action_raw_bundles(set())
+
+    only_old = base / "date=2026-12-01" / "bundle-only"
+    only_old.mkdir(parents=True)
+    (only_old / "raw.json").write_bytes(b"x" * 64)
+    # Initial empty scan with unreadable sole date=* dir fails closed.
+    only_old.parent.chmod(0o000)
+    try:
+        with pytest.raises(cb_mod.SourceEvidenceError, match="unverifiable"):
+            adapter._prune_corporate_action_raw_bundles(set())
+    finally:
+        only_old.parent.chmod(0o755)
+
+    # Final recount also fails closed if a parent becomes unreadable after pruning.
+    active = base / "date=2026-12-02" / "bundle-active"
+    active.mkdir(parents=True)
+    (active / "raw.json").write_bytes(b"y" * 64)
+    monkeypatch.setattr(cb_mod, "CORPORATE_ACTION_RAW_CACHE_RETENTION_DAYS", 0)
+    monkeypatch.setattr(cb_mod, "CORPORATE_ACTION_RAW_CACHE_MAX_BYTES", 64)
+    monkeypatch.setattr(cb_mod, "CORPORATE_ACTION_RAW_CACHE_MAX_BUNDLES", 1)
+
+    real_remove = cb_mod.CollectorBundleAdapter._remove_corporate_action_raw_bundle
+
+    def remove_then_lock_active_date(self, bundle_dir, prior_size):
+        result = real_remove(self, bundle_dir, prior_size)
+        active.parent.chmod(0o000)
+        return result
+
+    monkeypatch.setattr(cb_mod.CollectorBundleAdapter, "_remove_corporate_action_raw_bundle", remove_then_lock_active_date)
+    try:
+        with pytest.raises(cb_mod.SourceEvidenceError, match="unverifiable"):
+            adapter._prune_corporate_action_raw_bundles({active.resolve()})
+    finally:
+        active.parent.chmod(0o755)
+    assert not only_old.exists()
+    assert (active / "raw.json").is_file()
+
+
+@pytest.mark.parametrize("unreadable_level", ["dataset", "date"])
+def test_b2_run_file_cleanup_unreadable_parent_fails_closed(tmp_path, monkeypatch, unreadable_level):
+    from services.source_ingestion import market_data_storage as mds_mod
+
+    writer = mds_mod.MarketDataStorageWriter(tmp_path)
+    # Absent corporate-action run-file roots return cleanly.
+    assert writer._cleanup_corporate_action_run_files(source=SOURCE, protected=set())["retained_files"] == 0
+
+    norm_base = tmp_path / "normalized" / "tw_corporate_action"
+    old_file = norm_base / "date=2026-12-01" / "run-old.jsonl"
+    active_file = norm_base / "date=2026-12-02" / "run-active.jsonl"
+    for path in (old_file, active_file):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"x" * 64)
+
+    monkeypatch.setattr(mds_mod, "CORPORATE_ACTION_RUN_FILES_RETENTION_DAYS", 0)
+    monkeypatch.setattr(mds_mod, "CORPORATE_ACTION_RUN_FILES_MAX_BYTES", 64)
+    monkeypatch.setattr(mds_mod, "CORPORATE_ACTION_RUN_FILES_MAX_FILES", 1)
+
+    blocked = old_file.parent if unreadable_level == "date" else norm_base
+    blocked.chmod(0o000)
+    try:
+        with pytest.raises(ValueError, match="unverifiable"):
+            writer._cleanup_corporate_action_run_files(source=SOURCE, protected={active_file})
+    finally:
+        blocked.chmod(0o755)
+    assert old_file.is_file()
+    assert active_file.is_file()

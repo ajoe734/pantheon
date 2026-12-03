@@ -3041,12 +3041,42 @@ class CollectorBundleAdapter:
     ) -> tuple[list[tuple[int, int, str, Path, bool]], bool]:
         bundles: list[tuple[int, int, str, Path, bool]] = []
         any_unreadable = False
-        for date_dir in sorted(base.glob("date=*")):
-            if not date_dir.is_dir():
+        try:
+            with os.scandir(base) as it:
+                date_entries = sorted(it, key=lambda entry: entry.name)
+        except FileNotFoundError:
+            return bundles, False
+        except OSError:
+            return bundles, True
+
+        for date_entry in date_entries:
+            if not date_entry.name.startswith("date="):
                 continue
-            for bundle_dir in sorted(date_dir.glob("bundle-*")):
-                if not bundle_dir.is_dir():
+            try:
+                is_date_dir = date_entry.is_dir(follow_symlinks=True)
+            except OSError:
+                any_unreadable = True
+                continue
+            if not is_date_dir:
+                continue
+            date_dir = Path(date_entry.path)
+            try:
+                with os.scandir(date_dir) as bundle_it:
+                    bundle_entries = sorted(bundle_it, key=lambda entry: entry.name)
+            except OSError:
+                any_unreadable = True
+                continue
+            for bundle_entry in bundle_entries:
+                if not bundle_entry.name.startswith("bundle-"):
                     continue
+                try:
+                    is_bundle_dir = bundle_entry.is_dir(follow_symlinks=True)
+                except OSError:
+                    any_unreadable = True
+                    continue
+                if not is_bundle_dir:
+                    continue
+                bundle_dir = Path(bundle_entry.path)
                 size, mtime_ns, unreadable = self._measure_raw_bundle_dir(bundle_dir)
                 if unreadable:
                     any_unreadable = True
@@ -3057,14 +3087,18 @@ class CollectorBundleAdapter:
                 except OSError:
                     has_boundary = False
                     any_unreadable = True
-                bundles.append((mtime_ns, size, date_dir.name, bundle_dir, has_boundary))
+                bundles.append((mtime_ns, size, date_entry.name, bundle_dir, has_boundary))
         return bundles, any_unreadable
 
     def _remove_corporate_action_raw_bundle(self, bundle_dir: Path, prior_size: int) -> tuple[bool, int]:
         """Remove a raw bundle directory and report (fully_removed, actual_remaining_bytes)."""
         shutil.rmtree(bundle_dir, ignore_errors=True)
-        if not bundle_dir.exists() and not bundle_dir.is_symlink():
+        try:
+            bundle_dir.lstat()
+        except FileNotFoundError:
             return True, 0
+        except OSError:
+            return False, prior_size
         remaining_size, _mtime_ns, unreadable = self._measure_raw_bundle_dir(bundle_dir)
         if unreadable:
             remaining_size = max(remaining_size, prior_size)
@@ -3076,13 +3110,15 @@ class CollectorBundleAdapter:
         Keeps every bundle in the active pull plus the newest persisted boundary
         bundle so verified no-new-data boundary checks remain intact. Only bytes
         and bundle directories actually removed from disk are counted as reclaimed;
-        failed or partial deletions stay accounted for and fail closed if caps
-        remain exceeded.
+        failed, partial, or unreadable scans/deletions fail closed if caps remain
+        exceeded or unverifiable.
         """
         base = self._raw_root() / "raw" / _slug(self.connector_id) / _slug(self.dataset)
-        if not base.is_dir():
-            return
-        bundles, _ = self._scan_corporate_action_raw_bundles(base)
+        bundles, initial_unreadable = self._scan_corporate_action_raw_bundles(base)
+        if initial_unreadable:
+            raise SourceEvidenceError(
+                "corporate-action raw bundle cache cap unverifiable: unreadable raw bundle cache directory"
+            )
         if not bundles:
             return
         prior_sizes = {bundle_dir: size for _mtime_ns, size, _date_name, bundle_dir, _has_boundary in bundles}

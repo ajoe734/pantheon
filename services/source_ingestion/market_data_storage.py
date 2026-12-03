@@ -326,27 +326,52 @@ class MarketDataStorageWriter:
         self.keyed_counters: dict[str, int] = {"partitions_written": 0, "partitions_unchanged": 0, "rejected_no_key": 0}
         self.corporate_action_run_file_cleanup: dict[str, int] | None = None
 
-    def _corporate_action_run_file_entries(self, *, source: str) -> list[tuple[int, int, Path]]:
+    def _corporate_action_run_file_entries(self, *, source: str) -> tuple[list[tuple[int, int, Path]], bool]:
         """List existing corporate-action raw/normalized JSONL run files only (never SQLite or bundles)."""
         entries: list[tuple[int, int, Path]] = []
+        any_unreadable = False
         bases = [
             *(self.root / "raw" / source / ds for ds in sorted(CORPORATE_ACTION_RUN_FILE_DATASETS)),
             *(self.root / "normalized" / ds for ds in sorted(CORPORATE_ACTION_RUN_FILE_DATASETS)),
         ]
         for base in bases:
-            if not base.is_dir():
+            try:
+                with os.scandir(base) as it:
+                    date_entries = sorted(it, key=lambda entry: entry.name)
+            except FileNotFoundError:
                 continue
-            for path in base.glob("date=*/*"):
-                if not path.is_file():
-                    continue
-                if not (path.name.endswith(".jsonl") or path.name.endswith(".jsonl.gz")):
+            except OSError:
+                any_unreadable = True
+                continue
+            for date_entry in date_entries:
+                if not date_entry.name.startswith("date="):
                     continue
                 try:
-                    st = path.stat()
+                    is_date_dir = date_entry.is_dir(follow_symlinks=True)
                 except OSError:
+                    any_unreadable = True
                     continue
-                entries.append((st.st_mtime_ns, st.st_size, path))
-        return entries
+                if not is_date_dir:
+                    continue
+                date_dir = Path(date_entry.path)
+                try:
+                    with os.scandir(date_dir) as file_it:
+                        file_entries = sorted(file_it, key=lambda entry: entry.name)
+                except OSError:
+                    any_unreadable = True
+                    continue
+                for file_entry in file_entries:
+                    if not (file_entry.name.endswith(".jsonl") or file_entry.name.endswith(".jsonl.gz")):
+                        continue
+                    try:
+                        if not file_entry.is_file(follow_symlinks=True):
+                            continue
+                        st = file_entry.stat(follow_symlinks=True)
+                    except OSError:
+                        any_unreadable = True
+                        continue
+                    entries.append((st.st_mtime_ns, st.st_size, Path(file_entry.path)))
+        return entries, any_unreadable
 
     def _check_corporate_action_batch_budget(
         self,
@@ -397,8 +422,12 @@ class MarketDataStorageWriter:
 
         Never removes protected current-run files, SQLite revision history, or other datasets.
         """
+        entries, initial_unreadable = self._corporate_action_run_file_entries(source=source)
+        if initial_unreadable:
+            raise ValueError(
+                "corporate-action run-file cap unverifiable: unreadable corporate-action run-file directory"
+            )
         protected_resolved = {p.resolve() for p in protected}
-        entries = self._corporate_action_run_file_entries(source=source)
         total_bytes = sum(size for _, size, _ in entries)
         total_files = len(entries)
         removed_files = 0
@@ -445,17 +474,24 @@ class MarketDataStorageWriter:
                     parent.rmdir()
             except OSError:
                 pass
-        if total_bytes > CORPORATE_ACTION_RUN_FILES_MAX_BYTES or total_files > CORPORATE_ACTION_RUN_FILES_MAX_FILES:
+        retained, final_unreadable = self._corporate_action_run_file_entries(source=source)
+        retained_bytes = sum(size for _, size, _ in retained)
+        retained_files = len(retained)
+        if retained_bytes > CORPORATE_ACTION_RUN_FILES_MAX_BYTES or retained_files > CORPORATE_ACTION_RUN_FILES_MAX_FILES:
             raise ValueError(
                 f"corporate-action run-file cap exceeded after cleanup: "
-                f"bytes={total_bytes}/{CORPORATE_ACTION_RUN_FILES_MAX_BYTES} "
-                f"files={total_files}/{CORPORATE_ACTION_RUN_FILES_MAX_FILES}"
+                f"bytes={retained_bytes}/{CORPORATE_ACTION_RUN_FILES_MAX_BYTES} "
+                f"files={retained_files}/{CORPORATE_ACTION_RUN_FILES_MAX_FILES}"
+            )
+        if final_unreadable:
+            raise ValueError(
+                "corporate-action run-file cap unverifiable: unreadable corporate-action run-file directory"
             )
         summary = {
             "removed_files": removed_files,
             "removed_bytes": removed_bytes,
-            "retained_files": total_files,
-            "retained_bytes": total_bytes,
+            "retained_files": retained_files,
+            "retained_bytes": retained_bytes,
             "max_bytes": CORPORATE_ACTION_RUN_FILES_MAX_BYTES,
             "max_files": CORPORATE_ACTION_RUN_FILES_MAX_FILES,
             "retention_days": CORPORATE_ACTION_RUN_FILES_RETENTION_DAYS,
