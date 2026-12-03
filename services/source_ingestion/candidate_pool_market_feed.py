@@ -283,32 +283,38 @@ def _read_captures_from_daily_bars(root: Path, sessions: Sequence[str], *, inclu
             refs = (manifest or {}).get("lineage_refs")
             if bound is not None:
                 runs = {rid: {"captures": caps} for rid, caps in bound.items()}
+            not_traded = reader.read_not_traded(session)
 
             def valid(cap: Mapping[str, Any]) -> bool:
                 venue = str(cap.get("venue") or "")
                 return (venue in _ALL_MARKET_UPSTREAM and ALL_MARKET_BUNDLES.get(venue) == f"bundle://{cap.get('collector_source_id')}"
                         and str(cap.get("upstream_endpoint") or "") == _ALL_MARKET_UPSTREAM[venue])
 
-            # Index the row-to-capture join once. Scanning every capture for every
-            # no-close row made a whole-window attestation quadratic per day.
+            # Legacy price-only days can have thousands of row capture IDs but
+            # no status rows. They still need the lineage/venue/status checks,
+            # but no row-to-capture join. Build that index only when it is used.
             row_venues: dict[tuple[str, str], set[str]] = {}
             prefix_venues: dict[str, list[tuple[str, str]]] = {}
             for run_id in sorted(runs):
                 for cap in runs[run_id].get("captures", ()):
                     if not valid(cap) or (bound is None and refs is not None and run_id not in refs):
                         continue
-                    ids = [cap.get("row_source_id")] if "row_source_id" in cap or "row_source_ids" not in cap else []
-                    ids += list(cap.get("row_source_ids") or ())
-                    for sid in ids:
-                        row_venues.setdefault((run_id, sid), set()).add(cap["venue"])
-                    if cap.get("row_source_prefix"):  # the shared form: one entry covers every row of the collector
-                        prefix_venues.setdefault(run_id, []).append((str(cap["row_source_prefix"]), cap["venue"]))
-                    held = captures.setdefault((session, cap["venue"]), {"ref": (
-                        f"bundle://{cap['collector_source_id']}/{DAILY_BAR_DATASET}/{session}@{cap['upstream_endpoint']}"
-                        f"#{str(cap.get('bundle_sha12') or '')[:12]}")})
-                    if cap.get("status_known"):
-                        held.setdefault("non_traded", set())
-            for row in reader.read_not_traded(session):
+                    if not_traded:
+                        ids = [cap.get("row_source_id")] if "row_source_id" in cap or "row_source_ids" not in cap else []
+                        ids += list(cap.get("row_source_ids") or ())
+                        for sid in ids:
+                            row_venues.setdefault((run_id, sid), set()).add(cap["venue"])
+                        if cap.get("row_source_prefix"):  # one entry covers every row of the collector
+                            prefix_venues.setdefault(run_id, []).append((str(cap["row_source_prefix"]), cap["venue"]))
+                    key = (session, cap["venue"])
+                    held = captures.get(key)
+                    if held is None:
+                        held = captures[key] = {"ref": (
+                            f"bundle://{cap['collector_source_id']}/{DAILY_BAR_DATASET}/{session}@{cap['upstream_endpoint']}"
+                            f"#{str(cap.get('bundle_sha12') or '')[:12]}")}
+                    if cap.get("status_known") and "non_traded" not in held:
+                        held["non_traded"] = set()
+            for row in not_traded:
                 venues = set(row_venues.get((row["lineage_ref"], row["source_id"]), ()))
                 venues.update(v for p, v in prefix_venues.get(row["lineage_ref"], ()) if str(row["source_id"] or "").startswith(p))
                 if len(venues) == 1:  # a row that cannot be tied to one venue's capture is not counted
@@ -417,14 +423,15 @@ def _read_closed_days(paths: Sequence[Path], status_paths: Sequence[Path] = (), 
             for day, refs in per_day.items() if set(refs) == {"TWSE", "TPEx"}}
 
 
-def _suspension_windows(paths: Sequence[Path]) -> tuple[dict[str, list[tuple[str, str, str]]], dict[str, list[tuple[str, str, str | None]]]]:
+def _suspension_windows(paths: Sequence[Path], *, symbols: frozenset[str] | None = None
+                        ) -> tuple[dict[str, list[tuple[str, str, str]]], dict[str, set[tuple[str, str, str | None]]]]:
     """Per venue: the date ranges an official suspension list was fetched for, and its records.
 
     The range is the one the request named (TWSE ``startDate``..``endDate``; TPEx ``date=<year>``), so a
     session is only covered by a list that was actually requested for it.
     """
     windows: dict[str, set[tuple[str, str, str]]] = {}
-    events: dict[str, list[tuple[str, str, str | None]]] = {}
+    events: dict[str, set[tuple[str, str, str | None]]] = {}
     for venue, endpoint, nrow in _official_rows(paths, SUSPENSION_DATASET, _SUSPENSION_ENDPOINT):
         if venue == "TWSE":
             start, end = re.search(r"startDate=(\d{8})", endpoint), re.search(r"endDate=(\d{8})", endpoint)
@@ -438,8 +445,11 @@ def _suspension_windows(paths: Sequence[Path]) -> tuple[dict[str, list[tuple[str
             first, last = f"{year.group(1)}-01-01", f"{year.group(1)}-12-31"
         windows.setdefault(venue, set()).add((first, last, endpoint))
         symbol, suspended = str(nrow.get("symbol") or ""), nrow.get("suspended_date")
-        if symbol and suspended:
-            events.setdefault(venue, []).append((symbol, str(suspended), str(nrow["resumed_date"]) if nrow.get("resumed_date") else None))
+        # Recollections repeat the same records. Retain each relevant interval
+        # once before the session loop; never project the official range proof.
+        qualified = f"{symbol}.{venue}"
+        if symbol and suspended and (symbols is None or qualified in symbols):
+            events.setdefault(venue, set()).add((qualified, str(suspended), str(nrow["resumed_date"]) if nrow.get("resumed_date") else None))
     return {v: sorted(w) for v, w in windows.items()}, events
 
 
@@ -453,7 +463,7 @@ def _suspension_captures(
     (``non_traded`` is not None) and (2) the official suspension list was fetched for a range that
     contains the session.  The list is the page's non-traded rows plus the listed suspension records in force.
     """
-    windows, events = _suspension_windows(paths)
+    windows, events = _suspension_windows(paths, symbols=symbols)
     known: dict[tuple[str, str], dict[str, Any]] = {}
     unknown: dict[tuple[str, str], str] = {}
     for session in window:
@@ -468,9 +478,8 @@ def _suspension_captures(
             elif not covering:
                 unknown[(session, venue)] = f"no official {SUSPENSION_DATASET} list fetched for {venue} covering {session}"
             else:
-                listed = {f"{sym}.{venue}" for sym, start, end in events.get(venue, [])
-                          if start <= session and (end is None or session < end)
-                          and (symbols is None or f"{sym}.{venue}" in symbols)}
+                listed = {sym for sym, start, end in events.get(venue, ())
+                          if start <= session and (end is None or session < end)}
                 known[(session, venue)] = {
                     "ref": f"{capture['ref']} + {covering[0][2]}",
                     "suspended_symbols": sorted(set(capture["non_traded"]) | listed),

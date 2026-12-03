@@ -463,6 +463,76 @@ def test_projection_filters_suspension_records_without_changing_known_status(win
     assert all('TPEx' not in venues for venues in sessions.values())
 
 
+def test_legacy_capture_without_status_rows_keeps_unknown_without_expanding_row_ids(window_store, monkeypatch):
+    from services.source_ingestion import candidate_pool_market_feed as feed
+    from services.source_ingestion.daily_bars_reader import DailyBarsReader
+
+    class UnusedRowIds(list):
+        def __iter__(self):
+            raise AssertionError('no status rows to join against these legacy price IDs')
+
+    read_lineage = DailyBarsReader.read_lineage
+    read_days = []
+
+    def legacy_lineage(self, day):
+        read_days.append(day)
+        doc = read_lineage(self, day)
+        for run in doc['runs'].values():
+            for cap in run['captures']:
+                cap.pop('status_known', None)
+                cap['row_source_ids'] = UnusedRowIds(['price-only'] * 6000)
+        return doc
+
+    for day in S:
+        path = window_store / 'daily_bars' / '_manifest' / f'date={day}.json'
+        doc = json.loads(path.read_text())
+        doc.pop('lineage_captures')  # exercise the real legacy lineage fallback
+        path.write_text(json.dumps(doc))
+    monkeypatch.setattr(DailyBarsReader, 'read_lineage', legacy_lineage)
+    monkeypatch.setattr(DailyBarsReader, 'read_not_traded', lambda self, day: [])
+    captures = feed._read_captures_from_daily_bars(window_store, S)
+    assert read_days == S  # lineage still supplies both venues' provenance
+    assert set(captures) == {(day, venue) for day in S for venue in ('TWSE', 'TPEx')}
+    assert all('non_traded' not in cap and '#0123456789ab' in cap['ref'] for cap in captures.values())
+    known, unknown = feed._suspension_captures(feed._partitions(window_store, att.SUSPENSION_DATASET), S, captures)
+    result = att.attest_survivorship(S, captures, known, suspension_unknown=unknown)
+    assert result['includes_delisted'] and not result['includes_suspended']
+    assert len(result['suspended']['gaps']) == len(S)
+
+
+def test_recollected_suspension_intervals_are_unique_and_projected_before_sessions(window_store):
+    from services.source_ingestion import candidate_pool_market_feed as feed
+
+    path = window_store / 'normalized' / att.SUSPENSION_DATASET / f'date={S[0]}' / 'records.jsonl'
+    coverage = [json.loads(line) for line in path.read_text().splitlines()]
+    records = []
+    for venue_row in coverage:
+        for code, start, end in [('2317', S[0], S[1]), ('2317', S[2], None), ('9999', S[0], None)]:
+            row = json.loads(json.dumps(venue_row))
+            row['metadata']['normalized_row'].update(symbol=code, suspended_date=start, resumed_date=end)
+            records.append(row)
+    path.write_text('\n'.join(json.dumps(row) for row in coverage + records))
+    captures = feed._read_captures_from_daily_bars(window_store, S)
+    expected = feed._suspension_captures([path], S, captures)
+    # Repeated observations must not multiply work by the number of sessions.
+    path.write_text('\n'.join(json.dumps(row) for row in coverage + records * 1000))
+    assert feed._suspension_captures([path], S, captures) == expected
+    selected = frozenset({'2317.TWSE'})
+    windows, events = feed._suspension_windows([path], symbols=selected)
+    assert set(windows) == {'TWSE', 'TPEx'}  # projection retains other-venue range proof
+    assert events == {'TWSE': {('2317.TWSE', S[0], S[1]), ('2317.TWSE', S[2], None)}}
+    projected, unknown = feed._suspension_captures([path], S, captures, symbols=selected)
+    assert not unknown
+    assert [projected[(day, 'TWSE')]['suspension_record'] for day in S] == [
+        ['2317.TWSE'], [], ['2317.TWSE']]
+    assert all(not projected[(day, 'TPEx')]['suspension_record'] for day in S)
+    # A relevant event in an uncovered venue cannot invent its range evidence.
+    only_twse = [row for row in coverage + records if row['metadata']['normalized_row']['venue'] == 'TWSE']
+    path.write_text('\n'.join(json.dumps(row) for row in only_twse))
+    _, unknown = feed._suspension_captures([path], S, captures, symbols=selected)
+    assert set(unknown) == {(day, 'TPEx') for day in S}
+
+
 def test_executable_probe_attests_the_requested_window_and_projection_without_writes(window_store):
     import subprocess
     import sys
