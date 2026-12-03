@@ -667,8 +667,17 @@ def test_api_promotion_gates(client: TestClient, tmp_path: Path, monkeypatch) ->
                 time.sleep(0.1)
         assert ready, "Real Deployment service failed to start within 15s"
 
-        # Apply ONLY Memory's native docker-compose.yml owner origins (no test-only URL injection).
-        native_mem_env = _apply_native_memory_owner_env(monkeypatch, Path(repo_root))
+        # Apply ONLY Memory's unmodified native docker-compose.yml owner origins (zero Deployment URL env vars).
+        _apply_native_memory_owner_env(monkeypatch, Path(repo_root))
+        assert not any(
+            k in os.environ
+            for k in (
+                "PANTHEON_DEPLOYMENT_API_URL",
+                "PANTHEON_DEPLOYMENT_SERVICE_URL",
+                "DEPLOYMENT_API_URL",
+                "DEPLOYMENT_URL",
+            )
+        )
         assert main._governance_base_url() == "http://governance:8082"
         assert main._deployment_base_url() == "http://deployment:8095"
 
@@ -892,8 +901,9 @@ def test_api_promotion_gates(client: TestClient, tmp_path: Path, monkeypatch) ->
             assert resp.json()["detail"]["error"] == "deployment_plan_invalid"
             assert client.get(f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}").json()["promotion_stage"] == "proposed"
 
-        # 5. Unconfigured Deployment owner fails closed with 503 without mutation
-        monkeypatch.delenv("PANTHEON_DEPLOYMENT_API_URL", raising=False)
+        # 5. Unconfigured / explicitly disabled Deployment owner fails closed with 503 without mutation
+        before_attempts = len(routed_native_origins)
+        monkeypatch.setenv("PANTHEON_DEPLOYMENT_API_URL", "")
         resp = client.post(
             f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/decide",
             json={**decide_canary_no_plan, "deployment_plan_ref": "plan-canary-real"},
@@ -901,8 +911,9 @@ def test_api_promotion_gates(client: TestClient, tmp_path: Path, monkeypatch) ->
         )
         assert resp.status_code == 503
         assert resp.json()["detail"]["error"] == "deployment_owner_unconfigured"
-        # Restore exact native docker-compose.yml origin (not a test-only localhost URL).
-        monkeypatch.setenv("PANTHEON_DEPLOYMENT_API_URL", native_mem_env["PANTHEON_DEPLOYMENT_API_URL"])
+        assert len(routed_native_origins) == before_attempts + 1  # Governance check only; zero Deployment HTTP attempts
+        # Remove override to restore unmodified native docker-compose.yml resolution (zero Deployment URL env vars).
+        monkeypatch.delenv("PANTHEON_DEPLOYMENT_API_URL", raising=False)
         assert main._deployment_base_url() == "http://deployment:8095"
 
         # 6. Promote to canary with real DeploymentPlan + distinct registry_entry and trade_lesson_candidate approvals -> 200
@@ -981,32 +992,28 @@ def test_api_promotion_gates(client: TestClient, tmp_path: Path, monkeypatch) ->
         owners_httpd.server_close()
 
 
-@pytest.mark.parametrize("compose_filename", ["docker-compose.yml", "docker-compose.control.yml"])
-def test_memory_native_compose_wires_deployment_and_governance_owner_origins(
-    monkeypatch: pytest.MonkeyPatch, compose_filename: str
+def test_memory_native_compose_resolves_deployment_and_governance_owner_origins(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Memory's shipped Compose config must wire trusted Governance and Deployment owner origins."""
+    """Memory resolves trusted Deployment owner origin under the unmodified native docker-compose.yml env."""
     repo_root = Path(__file__).resolve().parents[2]
-    compose = yaml.load((repo_root / compose_filename).read_text(encoding="utf-8"), Loader=_ComposeLoader)
+    compose = yaml.load((repo_root / "docker-compose.yml").read_text(encoding="utf-8"), Loader=_ComposeLoader)
     memory_svc = compose["services"]["memory"]
     raw_env = memory_svc["environment"]
 
     assert raw_env["PANTHEON_GOVERNANCE_AUTHZ_URL"] == "${PANTHEON_GOVERNANCE_AUTHZ_URL:-http://governance:8082}"
-    assert raw_env["PANTHEON_DEPLOYMENT_API_URL"] == "${PANTHEON_DEPLOYMENT_API_URL:-http://deployment:8095}"
+    assert raw_env["PANTHEON_MEMORY_AUTH_MODE"] == "strict"
+    assert "PANTHEON_MEMORY_AUTHZ_MODE" not in raw_env
+    assert "default" in (memory_svc.get("networks") or [])
     assert compose["services"]["governance"]["environment"]["PORT"] == "8082"
     assert compose["services"]["deployment"]["environment"]["PORT"] == "8095"
-    if compose_filename == "docker-compose.yml":
-        assert raw_env["PANTHEON_MEMORY_AUTH_MODE"] == "strict"
-        assert "PANTHEON_MEMORY_AUTHZ_MODE" not in raw_env
-        assert "default" in (memory_svc.get("networks") or [])
 
-    rendered_env = _load_native_memory_compose_env(repo_root, compose_filename)
+    rendered_env = _load_native_memory_compose_env(repo_root, "docker-compose.yml")
     assert rendered_env["PANTHEON_GOVERNANCE_AUTHZ_URL"] == "http://governance:8082"
-    assert rendered_env["PANTHEON_DEPLOYMENT_API_URL"] == "http://deployment:8095"
 
-    if compose_filename == "docker-compose.yml" and shutil.which("docker"):
+    if shutil.which("docker"):
         proc = subprocess.run(
-            ["docker", "compose", "--profile", "root", "--env-file", "/dev/null", "-f", compose_filename, "config", "--format", "json"],
+            ["docker", "compose", "--profile", "root", "--env-file", "/dev/null", "-f", "docker-compose.yml", "config", "--format", "json"],
             cwd=repo_root,
             env={"PATH": os.environ["PATH"], "HOME": os.environ["HOME"]},
             capture_output=True,
@@ -1017,16 +1024,47 @@ def test_memory_native_compose_wires_deployment_and_governance_owner_origins(
             rendered_doc = json.loads(proc.stdout)
             dc_env = rendered_doc["services"]["memory"]["environment"]
             assert dc_env["PANTHEON_GOVERNANCE_AUTHZ_URL"] == "http://governance:8082"
-            assert dc_env["PANTHEON_DEPLOYMENT_API_URL"] == "http://deployment:8095"
+            rendered_env = {str(k): str(v) for k, v in dc_env.items() if v is not None}
 
+    # 1. Exact native docker-compose.yml Memory environment (zero Deployment URL env vars).
     for key in _ALL_OWNER_URL_ENV_KEYS:
         monkeypatch.delenv(key, raising=False)
     for key in _ALL_OWNER_URL_ENV_KEYS:
         if key in rendered_env:
             monkeypatch.setenv(key, rendered_env[key])
 
+    assert not any(
+        k in os.environ
+        for k in (
+            "PANTHEON_DEPLOYMENT_API_URL",
+            "PANTHEON_DEPLOYMENT_SERVICE_URL",
+            "DEPLOYMENT_API_URL",
+            "DEPLOYMENT_URL",
+        )
+    )
     assert main._governance_base_url() == "http://governance:8082"
     assert main._deployment_base_url() == "http://deployment:8095"
+
+    # 2. Authz path suffix on PANTHEON_GOVERNANCE_AUTHZ_URL still resolves canonical compose sibling.
+    monkeypatch.setenv("PANTHEON_GOVERNANCE_AUTHZ_URL", "http://governance:8082/api/governance/authz/check")
+    assert main._governance_base_url() == "http://governance:8082"
+    assert main._deployment_base_url() == "http://deployment:8095"
+
+    # 3. Explicit empty Deployment alias disables fallback and fails closed.
+    monkeypatch.setenv("PANTHEON_DEPLOYMENT_API_URL", "")
+    assert main._deployment_base_url() == ""
+    monkeypatch.delenv("PANTHEON_DEPLOYMENT_API_URL", raising=False)
+
+    # 4. Explicit non-empty override always takes precedence.
+    monkeypatch.setenv("PANTHEON_DEPLOYMENT_API_URL", "https://dep.internal:8095/")
+    assert main._deployment_base_url() == "https://dep.internal:8095"
+    monkeypatch.delenv("PANTHEON_DEPLOYMENT_API_URL", raising=False)
+
+    # 5. Non-compose Governance origin or completely unconfigured env never guesses a Deployment host.
+    monkeypatch.setenv("PANTHEON_GOVERNANCE_AUTHZ_URL", "http://127.0.0.1:18082")
+    assert main._deployment_base_url() == ""
+    monkeypatch.delenv("PANTHEON_GOVERNANCE_AUTHZ_URL", raising=False)
+    assert main._deployment_base_url() == ""
 
 
 def test_api_promotion_stage_bypass_repro(client: TestClient, monkeypatch) -> None:

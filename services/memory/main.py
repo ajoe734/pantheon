@@ -995,16 +995,35 @@ def _verify_lesson_governance_approval(
 
 
 _DEPLOYMENT_PLAN_MAX_BYTES = 262_144
+_DEPLOYMENT_URL_ENV_ALIASES = (
+    "PANTHEON_DEPLOYMENT_API_URL",
+    "PANTHEON_DEPLOYMENT_SERVICE_URL",
+    "DEPLOYMENT_API_URL",
+    "DEPLOYMENT_URL",
+)
+_COMPOSE_GOVERNANCE_ORIGINS = frozenset({"http://governance:8082"})
+_COMPOSE_DEPLOYMENT_ORIGIN = "http://deployment:8095"
 
 
 def _deployment_base_url() -> str:
-    return (
-        os.getenv("PANTHEON_DEPLOYMENT_API_URL")
-        or os.getenv("PANTHEON_DEPLOYMENT_SERVICE_URL")
-        or os.getenv("DEPLOYMENT_API_URL")
-        or os.getenv("DEPLOYMENT_URL")
-        or ""
-    ).strip().rstrip("/")
+    any_declared = False
+    for env_name in _DEPLOYMENT_URL_ENV_ALIASES:
+        if env_name in os.environ:
+            any_declared = True
+            value = os.environ[env_name].strip().rstrip("/")
+            if value:
+                return value
+    if any_declared:
+        # An explicit empty Deployment URL alias disables fallback (fail closed).
+        return ""
+    # Established Pantheon Compose service-family contract (docker-compose.yml /
+    # services/control-plane/governance/service_family_contract.md): when Memory is
+    # configured with the canonical internal compose Governance sibling
+    # (http://governance:8082) on the shared default network and no Deployment URL
+    # alias is explicitly declared, resolve the trusted sibling Deployment owner origin.
+    if _governance_base_url() in _COMPOSE_GOVERNANCE_ORIGINS:
+        return _COMPOSE_DEPLOYMENT_ORIGIN
+    return ""
 
 
 def _deployment_timeout() -> float:

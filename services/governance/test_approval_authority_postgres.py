@@ -1403,9 +1403,18 @@ def test_trade_lesson_canary_live_promotion_real_deployment_registry_governance_
             monkeypatch.setenv("PANTHEON_MEMORY_JWT_ISSUER", "isolated-governance-test")
             monkeypatch.setenv("PANTHEON_MEMORY_JWT_AUDIENCE", "isolated-governance")
 
-            # Load ONLY Memory's native docker-compose.yml owner origins (no test-only URL injection).
+            # Load ONLY Memory's unmodified native docker-compose.yml owner origins (zero Deployment URL env vars).
             repo_root = Path(__file__).resolve().parents[2]
             _apply_native_memory_owner_env(monkeypatch, repo_root)
+            assert not any(
+                k in os.environ
+                for k in (
+                    "PANTHEON_DEPLOYMENT_API_URL",
+                    "PANTHEON_DEPLOYMENT_SERVICE_URL",
+                    "DEPLOYMENT_API_URL",
+                    "DEPLOYMENT_URL",
+                )
+            )
             assert memory_main._governance_base_url() == "http://governance:8082"
             assert memory_main._deployment_base_url() == "http://deployment:8095"
 
