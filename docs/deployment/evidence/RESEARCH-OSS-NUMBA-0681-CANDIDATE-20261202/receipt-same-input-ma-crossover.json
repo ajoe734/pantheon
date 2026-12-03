@@ -1,0 +1,214 @@
+{
+  "ma_crossover_from_signals": {
+    "aggregate_metrics_comparison": {
+      "exact_match": true,
+      "max_abs_diff": 0.0,
+      "max_rel_diff": 0.0,
+      "mismatches": [],
+      "within_tolerances": true
+    },
+    "baseline": {
+      "aggregate_metrics": {
+        "commission_rate": 0.001425,
+        "fill_convention": "daily_decision_close_d_fills_open_d_plus_1",
+        "mean_max_drawdown": 0.122436,
+        "mean_sharpe_ratio": -2.054591,
+        "mean_total_return": -0.096996,
+        "num_instruments": 2,
+        "total_commission_paid": 1611.802512,
+        "total_fees_paid": 2730.514835,
+        "total_round_trips": 6,
+        "total_trades": 6,
+        "total_transaction_tax_paid": 1118.712322,
+        "transaction_tax_rate": 0.003
+      },
+      "backend": "vectorbt_portfolio",
+      "canonical_bundle_sha256": "sha256:8ec0f5f0ba00444daed5d51bd4eed92be4e0b8748784b95081947e5d5c13425a",
+      "lineage": {
+        "artifact_family": "vectorbt_backtest",
+        "dataset_id": null,
+        "framework": "vectorbt",
+        "framework_version": "1.1.1",
+        "governance": {
+          "direct_live_influence": false,
+          "lean_consumption": "scoring_only_not_direct_action",
+          "notes": [
+            "vectorbt 1.1.1 MA-crossover backtest complete."
+          ],
+          "output_type": "backtest_result",
+          "required_ohlcv_fields": [
+            "open",
+            "high",
+            "low",
+            "close",
+            "volume"
+          ]
+        },
+        "registry_artifact_state": null,
+        "source_dataset_refs": null,
+        "strategy_id": null
+      },
+      "per_instrument_metrics": {
+        "0050.TWSE": {
+          "buy_fill_count": 3,
+          "commission_rate": 0.001425,
+          "fill_convention": "daily_decision_close_d_fills_open_d_plus_1",
+          "fill_rule": "next_open",
+          "final_portfolio_value": 91246.28,
+          "max_drawdown": 0.118736,
+          "num_bars": 120,
+          "round_trips": 3,
+          "sell_fill_count": 3,
+          "sharpe_ratio": -1.737207,
+          "total_commission_paid": 798.850817,
+          "total_fees_paid": 1075.310145,
+          "total_return": -0.087537,
+          "total_transaction_tax_paid": 276.459327,
+          "trade_count": 3,
+          "transaction_tax_rate": 0.001,
+          "unfilled_decisions": []
+        },
+        "2330.TWSE": {
+          "buy_fill_count": 3,
+          "commission_rate": 0.001425,
+          "fill_convention": "daily_decision_close_d_fills_open_d_plus_1",
+          "fill_rule": "next_open",
+          "final_portfolio_value": 89354.3748,
+          "max_drawdown": 0.126136,
+          "num_bars": 120,
+          "round_trips": 3,
+          "sell_fill_count": 3,
+          "sharpe_ratio": -2.371976,
+          "total_commission_paid": 812.951695,
+          "total_fees_paid": 1655.20469,
+          "total_return": -0.106456,
+          "total_transaction_tax_paid": 842.252995,
+          "trade_count": 3,
+          "transaction_tax_rate": 0.003,
+          "unfilled_decisions": []
+        }
+      },
+      "rows_signals_fills": {
+        "0050.TWSE": {
+          "buy_fill_count": 3,
+          "round_trips": 3,
+          "rows": 120,
+          "sell_fill_count": 3,
+          "trade_count": 3,
+          "unfilled_decisions": []
+        },
+        "2330.TWSE": {
+          "buy_fill_count": 3,
+          "round_trips": 3,
+          "rows": 120,
+          "sell_fill_count": 3,
+          "trade_count": 3,
+          "unfilled_decisions": []
+        }
+      }
+    },
+    "candidate": {
+      "aggregate_metrics": {
+        "commission_rate": 0.001425,
+        "fill_convention": "daily_decision_close_d_fills_open_d_plus_1",
+        "mean_max_drawdown": 0.122436,
+        "mean_sharpe_ratio": -2.054591,
+        "mean_total_return": -0.096996,
+        "num_instruments": 2,
+        "total_commission_paid": 1611.802512,
+        "total_fees_paid": 2730.514835,
+        "total_round_trips": 6,
+        "total_trades": 6,
+        "total_transaction_tax_paid": 1118.712322,
+        "transaction_tax_rate": 0.003
+      },
+      "backend": "vectorbt_portfolio",
+      "canonical_bundle_sha256": "sha256:8ec0f5f0ba00444daed5d51bd4eed92be4e0b8748784b95081947e5d5c13425a",
+      "lineage": {
+        "artifact_family": "vectorbt_backtest",
+        "dataset_id": null,
+        "framework": "vectorbt",
+        "framework_version": "1.1.1",
+        "governance": {
+          "direct_live_influence": false,
+          "lean_consumption": "scoring_only_not_direct_action",
+          "notes": [
+            "vectorbt 1.1.1 MA-crossover backtest complete."
+          ],
+          "output_type": "backtest_result",
+          "required_ohlcv_fields": [
+            "open",
+            "high",
+            "low",
+            "close",
+            "volume"
+          ]
+        },
+        "registry_artifact_state": null,
+        "source_dataset_refs": null,
+        "strategy_id": null
+      },
+      "per_instrument_metrics": {
+        "0050.TWSE": {
+          "buy_fill_count": 3,
+          "commission_rate": 0.001425,
+          "fill_convention": "daily_decision_close_d_fills_open_d_plus_1",
+          "fill_rule": "next_open",
+          "final_portfolio_value": 91246.28,
+          "max_drawdown": 0.118736,
+          "num_bars": 120,
+          "round_trips": 3,
+          "sell_fill_count": 3,
+          "sharpe_ratio": -1.737207,
+          "total_commission_paid": 798.850817,
+          "total_fees_paid": 1075.310145,
+          "total_return": -0.087537,
+          "total_transaction_tax_paid": 276.459327,
+          "trade_count": 3,
+          "transaction_tax_rate": 0.001,
+          "unfilled_decisions": []
+        },
+        "2330.TWSE": {
+          "buy_fill_count": 3,
+          "commission_rate": 0.001425,
+          "fill_convention": "daily_decision_close_d_fills_open_d_plus_1",
+          "fill_rule": "next_open",
+          "final_portfolio_value": 89354.3748,
+          "max_drawdown": 0.126136,
+          "num_bars": 120,
+          "round_trips": 3,
+          "sell_fill_count": 3,
+          "sharpe_ratio": -2.371976,
+          "total_commission_paid": 812.951695,
+          "total_fees_paid": 1655.20469,
+          "total_return": -0.106456,
+          "total_transaction_tax_paid": 842.252995,
+          "trade_count": 3,
+          "transaction_tax_rate": 0.003,
+          "unfilled_decisions": []
+        }
+      },
+      "rows_signals_fills": {
+        "0050.TWSE": {
+          "buy_fill_count": 3,
+          "round_trips": 3,
+          "rows": 120,
+          "sell_fill_count": 3,
+          "trade_count": 3,
+          "unfilled_decisions": []
+        },
+        "2330.TWSE": {
+          "buy_fill_count": 3,
+          "round_trips": 3,
+          "rows": 120,
+          "sell_fill_count": 3,
+          "trade_count": 3,
+          "unfilled_decisions": []
+        }
+      }
+    },
+    "canonical_bundle_exact_match": true,
+    "lineage_exact_match": true,
+    "rows_signals_fills_exact_match": true
+  }
+}

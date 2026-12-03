@@ -1,0 +1,288 @@
+
+def seed_owner_bound_fixture_in_container(name: str) -> dict[str, Any]:
+    """Persist recorded_backtest_tw_2330.json + tenant-dev owner binding into /data/alpha-replication."""
+    code = """
+import hashlib, json
+from pathlib import Path
+import main as research_main
+from services.research.alpha_replication.shared_stores import SharedBacktestRunStore
+
+data_dir = Path('/data/alpha-replication')
+data_dir.mkdir(parents=True, exist_ok=True)
+fixture = Path('/workspace/services/research/replication/fixtures/recorded_backtest_tw_2330.json')
+evaluation = json.loads(fixture.read_text(encoding='utf-8'))
+run_id = SharedBacktestRunStore(data_dir / 'backtest_runs.json').record(evaluation)
+research_main._bind_backtest_run_owner(data_dir, run_id, tenant_id='tenant-dev', decision_id='dec-numba-0681-accept')
+expected_digest = 'sha256:' + hashlib.sha256(
+    json.dumps(evaluation, sort_keys=True, default=str, separators=(',', ':')).encode('utf-8')
+).hexdigest()
+print(json.dumps({
+    'run_id': run_id,
+    'artifact_checksum': evaluation['strategy_artifact']['checksum'],
+    'evaluation_digest': expected_digest,
+}))
+"""
+    cp = run_cmd(["docker", "exec", name, "python3", "-c", code])
+    return json.loads(cp.stdout)
+
+
+def run_auth_and_boundary_matrix(
+    owner_run_id: str,
+    expected_eval_digest: str,
+    *,
+    phase_label: str,
+) -> dict[str, Any]:
+    writer_jwt = make_jwt(sub="registry-svc", roles=["registry-writer"], tenant_id=TENANT_ID)
+    other_writer_jwt = make_jwt(sub="registry-svc", roles=["registry-writer"], tenant_id=OTHER_TENANT)
+    viewer_jwt = make_jwt(sub="viewer-1", roles=["viewer"], tenant_id=TENANT_ID)
+    forged_jwt = writer_jwt[:-4] + ("AAAA" if not writer_jwt.endswith("AAAA") else "BBBB")
+    cycle_other_jwt = make_jwt(sub="persona-pool-cycle", roles=["viewer"], tenant_id=OTHER_TENANT)
+
+    ob_url = f"/api/research-orchestrator/backtest-runs/{owner_run_id}/owner-binding"
+    s_unauth, _, _ = http_req("GET", ob_url, headers={"X-Tenant-Id": TENANT_ID})
+    s_forged, _, _ = http_req("GET", ob_url, headers={"Authorization": f"Bearer {forged_jwt}", "X-Tenant-Id": TENANT_ID})
+    s_mismatch, _, _ = http_req(
+        "GET", ob_url, headers={"Authorization": f"Bearer {other_writer_jwt}", "X-Tenant-Id": TENANT_ID}
+    )
+    s_viewer, _, _ = http_req("GET", ob_url, headers={"Authorization": f"Bearer {viewer_jwt}", "X-Tenant-Id": TENANT_ID})
+    s_xtenant, _, _ = http_req(
+        "GET", ob_url, headers={"Authorization": f"Bearer {other_writer_jwt}", "X-Tenant-Id": OTHER_TENANT}
+    )
+    s_ok, ob_body, _ = http_req(
+        "GET", ob_url, headers={"Authorization": f"Bearer {writer_jwt}", "X-Tenant-Id": TENANT_ID}
+    )
+    digest_ok = isinstance(ob_body, dict) and ob_body.get("evaluation_digest") == expected_eval_digest
+
+    # Persona demand auth boundary checks (write attempts that MUST be rejected)
+    demand_body = {
+        "persona_id": f"persona-boundary-{phase_label}",
+        "mandate": "momentum",
+        "missing_datasets": ["tw-margin"],
+        "tried_families": ["ma_crossover"],
+        "short_measure": "gross_utilisation",
+        "pool_version": 2,
+    }
+    pd_unauth, _, _ = http_req("POST", "/api/research/persona-demands", headers={"X-Tenant-Id": TENANT_ID}, body=demand_body)
+    pd_wrong_princ, _, _ = http_req(
+        "POST",
+        "/api/research/persona-demands",
+        headers={"Authorization": f"Bearer {viewer_jwt}", "X-Tenant-Id": TENANT_ID},
+        body=demand_body,
+    )
+    pd_xtenant, _, _ = http_req(
+        "POST",
+        "/api/research/persona-demands",
+        headers={"Authorization": f"Bearer {cycle_other_jwt}", "X-Tenant-Id": TENANT_ID},
+        body=demand_body,
+    )
+
+    # Production adapter fail-closed boundary check
+    t_status, t_body, _ = http_req(
+        "POST",
+        "/api/research-orchestrator/tasks",
+        body={
+            "title": f"Boundary prod check {phase_label}",
+            "objective": "Verify production adapters remain fail-closed",
+            "tenant_id": TENANT_ID,
+            "idempotency_key": f"numba-accept-prod-boundary-task-{phase_label}",
+        },
+    )
+    prod_task_id = t_body["task_id"]
+    r_status, r_body, _ = http_req(
+        "POST",
+        f"/api/research-orchestrator/tasks/{prod_task_id}/runs",
+        body={
+            "adapter": "vectorbt",
+            "requested_mode": "live",
+            "dispatch_mode": "live",
+            "tenant_id": TENANT_ID,
+            "idempotency_key": f"numba-accept-prod-boundary-run-{phase_label}",
+        },
+    )
+    return {
+        "owner_binding_unauthenticated_status": s_unauth,
+        "owner_binding_forged_jwt_status": s_forged,
+        "owner_binding_header_claim_mismatch_status": s_mismatch,
+        "owner_binding_insufficient_role_viewer_status": s_viewer,
+        "owner_binding_cross_tenant_status": s_xtenant,
+        "owner_binding_same_tenant_writer_status": s_ok,
+        "owner_binding_digest_matches": digest_ok,
+        "persona_demand_unauthenticated_status": pd_unauth,
+        "persona_demand_wrong_principal_status": pd_wrong_princ,
+        "persona_demand_cross_tenant_status": pd_xtenant,
+        "production_adapter_task_create_status": t_status,
+        "production_adapter_http_status": r_status,
+        "production_adapter_run_status": r_body.get("status") if isinstance(r_body, dict) else None,
+        "production_adapter_rejection_reason": (
+            (r_body.get("rejection") or {}).get("reason")
+            if isinstance(r_body, dict) and isinstance(r_body.get("rejection"), dict)
+            else r_body.get("rejection_reason") if isinstance(r_body, dict) else None
+        ),
+    }
+
+
+def execute_http_stage_backtest(
+    dataset: dict[str, Any],
+    *,
+    phase_label: str,
+) -> dict[str, Any]:
+    t_status, t_body, _ = http_req(
+        "POST",
+        "/api/research-orchestrator/tasks",
+        body={
+            "title": f"Numba 0.68.1 isolated stage proof {phase_label}",
+            "objective": "Execute prototype_backtest on fixed TWSE dataset",
+            "tenant_id": TENANT_ID,
+            "idempotency_key": f"numba-accept-stage-task-{phase_label}",
+        },
+    )
+    assert t_status == 201, (t_status, t_body)
+    task_id = t_body["task_id"]
+
+    r_status, r_body, _ = http_req(
+        "POST",
+        f"/api/research-orchestrator/tasks/{task_id}/runs",
+        body={
+            "adapter": "vectorbt",
+            "requested_mode": "real",
+            "dispatch_mode": "real",
+            "tenant_id": TENANT_ID,
+            "idempotency_key": f"numba-accept-stage-run-{phase_label}",
+        },
+    )
+    assert r_status == 201, (r_status, r_body)
+    run_id = r_body["run_id"]
+
+    st_status, st_body, _ = http_req(
+        "POST",
+        "/api/research-orchestrator/stages/prototype_backtest/execute",
+        body={
+            "run_id": run_id,
+            "correlation_id": f"corr-numba-accept-{phase_label}",
+            "tenant_id": TENANT_ID,
+            "plan": {
+                "plan_id": f"plan-numba-accept-{phase_label}",
+                "task_id": task_id,
+                "tenant_id": TENANT_ID,
+                "strategy_id": dataset["strategy_id"],
+                "source_dataset_refs": dataset["source_dataset_refs"],
+            },
+            "stage": {
+                "stage_id": f"stage-vbt-{phase_label}",
+                "stage_type": "prototype_backtest",
+                "mode": "real",
+                "dataset": dataset,
+                "parameters": {
+                    "short_window": 5,
+                    "long_window": 20,
+                    "init_cash": 100000.0,
+                    "apply_taiwan_fill_costs": True,
+                },
+            },
+        },
+        timeout=90,
+    )
+    assert st_status == 200, (st_status, st_body)
+
+    # Read back persisted artifact via authenticated Research Artifacts route
+    viewer_jwt = make_jwt(sub="artifact-reader", roles=["viewer"], tenant_id=TENANT_ID)
+    other_jwt = make_jwt(sub="artifact-reader", roles=["viewer"], tenant_id=OTHER_TENANT)
+    list_status, list_body, _ = http_req(
+        "GET",
+        "/api/research/artifacts",
+        headers={"Authorization": f"Bearer {viewer_jwt}", "X-Tenant-Id": TENANT_ID},
+    )
+    assert list_status == 200, (list_status, list_body)
+    items = list_body.get("artifacts", list_body) if isinstance(list_body, dict) else list_body
+    matching = [a for a in items if a.get("run_id") == run_id]
+    assert len(matching) == 1, f"Expected 1 artifact for {run_id}, found {len(matching)}"
+    artifact_id = matching[0]["artifact_id"]
+
+    art_status, art_body, art_raw = http_req(
+        "GET",
+        f"/api/research/artifacts/{artifact_id}",
+        headers={"Authorization": f"Bearer {viewer_jwt}", "X-Tenant-Id": TENANT_ID},
+    )
+    assert art_status == 200, (art_status, art_body)
+    art_xtenant_status, _, _ = http_req(
+        "GET",
+        f"/api/research/artifacts/{artifact_id}",
+        headers={"Authorization": f"Bearer {other_jwt}", "X-Tenant-Id": OTHER_TENANT},
+    )
+    return {
+        "task_id": task_id,
+        "run_id": run_id,
+        "http_status": st_status,
+        "status": st_body.get("status"),
+        "outcome": st_body.get("outcome"),
+        "provenance": st_body.get("provenance"),
+        "receipt_mode": (st_body.get("receipt") or {}).get("mode"),
+        "backend_reference": st_body.get("backend_reference"),
+        "artifact_digest": st_body.get("artifact_digest"),
+        "metrics": st_body.get("metrics"),
+        "artifact_id": artifact_id,
+        "artifact_readback_status": art_status,
+        "artifact_readback_sha256": "sha256:" + hashlib.sha256(art_raw).hexdigest(),
+        "artifact_cross_tenant_readback_status": art_xtenant_status,
+    }
+
+
+def main() -> None:
+    started_at = utc_now()
+    if WORK_TMP.exists():
+        shutil.rmtree(WORK_TMP)
+    WORK_TMP.mkdir(parents=True, exist_ok=True)
+    data_dir = WORK_TMP / "data"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
+
+    # 1. Verify exact local image identities before starting
+    baseline_meta = docker_inspect_image(BASELINE_TAG)
+    candidate_meta = docker_inspect_image(CANDIDATE_TAG)
+    assert baseline_meta["image_id"] == BASELINE_EXPECTED_ID, baseline_meta
+    assert candidate_meta["image_id"] == CANDIDATE_EXPECTED_ID, candidate_meta
+
+    # 2. Generate immutable authorized offline fixed dataset
+    dataset = build_fixed_authorized_dataset()
+    dataset_digest = canonical_sha256(dataset)
+    fixed_input_path = WORK_TMP / "fixed_input.json"
+    fixed_input_path.write_text(json.dumps({"dataset": dataset}, sort_keys=True), encoding="utf-8")
+
+    # 3. Run offline probes on both images (--network none)
+    print("Running offline probe on reconstructed baseline (0.68.0)...", flush=True)
+    base_probe = run_offline_probe(BASELINE_EXPECTED_ID, fixed_input_path)
+    print("Running offline probe on exact served hosted candidate (0.68.1)...", flush=True)
+    cand_probe = run_offline_probe(CANDIDATE_EXPECTED_ID, fixed_input_path)
+
+    assert base_probe["dataset_digest"] == dataset_digest
+    assert cand_probe["dataset_digest"] == dataset_digest
+
+    # Installed package diff
+    bp = base_probe["provenance"]["installed_packages"]
+    cp = cand_probe["provenance"]["installed_packages"]
+    added = sorted(set(cp) - set(bp))
+    removed = sorted(set(bp) - set(cp))
+    changed = {k: f"{bp[k]} -> {cp[k]}" for k in sorted(set(bp) & set(cp)) if bp[k] != cp[k]}
+
+    # Same-input comparisons against predeclared tolerances
+    ma_agg_cmp = compare_numeric_dicts(
+        base_probe["same_input_comparison"]["ma_crossover_from_signals"]["aggregate_metrics"],
+        cand_probe["same_input_comparison"]["ma_crossover_from_signals"]["aggregate_metrics"],
+        abs_tol=PRE_DECLARED_TOLERANCES["float_metrics_abs_tol"],
+        rel_tol=PRE_DECLARED_TOLERANCES["float_metrics_rel_tol"],
+    )
+    mom_agg_cmp = compare_numeric_dicts(
+        base_probe["same_input_comparison"]["canonical_momentum_from_orders"]["aggregate_metrics"],
+        cand_probe["same_input_comparison"]["canonical_momentum_from_orders"]["aggregate_metrics"],
+        abs_tol=PRE_DECLARED_TOLERANCES["float_metrics_abs_tol"],
+        rel_tol=PRE_DECLARED_TOLERANCES["float_metrics_rel_tol"],
+    )
+    ma_bundle_match = (
+        base_probe["same_input_comparison"]["ma_crossover_from_signals"]["canonical_bundle_sha256"]
+        == cand_probe["same_input_comparison"]["ma_crossover_from_signals"]["canonical_bundle_sha256"]
+    )
+    mom_bundle_match = (
+        base_probe["same_input_comparison"]["canonical_momentum_from_orders"]["canonical_bundle_sha256"]
+        == cand_probe["same_input_comparison"]["canonical_momentum_from_orders"]["canonical_bundle_sha256"]
+    )
+

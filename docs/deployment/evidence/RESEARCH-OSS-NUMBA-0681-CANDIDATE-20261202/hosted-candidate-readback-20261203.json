@@ -1,0 +1,19 @@
+{
+  "acceptance_scope": "Running package imports and exact lock only. The task's paired same-input comparison, isolated canary and rollback receipts remain separate.",
+  "container_bookends": "85f7ed02e01d7f02573329733991be205bc6595d11df63b7ea8a15cc68b9cfc5 sha256:b043e7c60f458be0644b4ff702f6fc38503b2d49995ed30f2c3a820cf54f0667 2026-12-02T14:45:48.021432829Z running healthy 0",
+  "expected_lock_sha256": "b18ee2f0eb889269db38ba2eee9bcced7e605a894f914b7d98ec84ebaf772f5e",
+  "merge": "6e07148e1d61d2cb4385091892d20393645150f8",
+  "observed_at": "2026-12-03T00:14:34.717990+00:00",
+  "packages": {
+    "deployed_lock_sha256": "b18ee2f0eb889269db38ba2eee9bcced7e605a894f914b7d98ec84ebaf772f5e",
+    "llvmlite_import": "0.50.0",
+    "numba_import": "0.68.1",
+    "python": "3.11.18"
+  },
+  "pr": 8243,
+  "served_pair": {
+    "bff": "e96aaf77abb8d915eacf36c4b74adc03f245fd00",
+    "fe": "4a26edd76fa64e9bee8958394fcb6bc90bc6a7b9",
+    "pair_id": "96fa193b8e719cd9aa4c4ff09eb680b3e31359c9ea78a7f7c4e1d7832c22ad30"
+  }
+}

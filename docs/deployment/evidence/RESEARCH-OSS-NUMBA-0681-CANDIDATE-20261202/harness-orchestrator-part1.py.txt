@@ -1,0 +1,336 @@
+"""Run dated isolated Research acceptance comparing:
+- Reconstructed authentic pinned Numba 0.68.0 baseline image
+- Exact served hosted Dev Numba 0.68.1 candidate image (read-only exported)
+
+All containers, ephemeral volumes, and JWT test secrets stay strictly local
+(bound to 127.0.0.1 and stored under /dev/shm tmpfs). Live hosted Dev service,
+data, secrets, and capital boundaries are never mutated.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+BASELINE_TAG = "pantheon-research-reconstructed-baseline:numba-0.68.0"
+BASELINE_EXPECTED_ID = "sha256:47cf978c8799119aebe6d27365918d0c6654e34734f58eb3be7ed9aeb75f9905"
+CANDIDATE_TAG = "pantheon-protect/research-orchestrator-svc:b043e7c60f45"
+CANDIDATE_EXPECTED_ID = "sha256:b043e7c60f458be0644b4ff702f6fc38503b2d49995ed30f2c3a820cf54f0667"
+
+SCRATCH_DIR = Path(__file__).resolve().parent
+PROBE_SCRIPT = SCRATCH_DIR / "in_container_probe.py"
+WORK_TMP = Path("/dev/shm/numba-accept-20261203")
+EVIDENCE_DIR = SCRATCH_DIR / "numba-8243-isolated-hosted-acceptance-20261203"
+
+TEST_PORT = 18101
+BASE_URL = f"http://127.0.0.1:{TEST_PORT}"
+JWT_SECRET = "numba-0681-isolated-local-test-secret-0123456789"
+JWT_ISSUER = "numba-0681-isolated-test-issuer"
+JWT_AUDIENCE = "numba-0681-isolated-test-audience"
+TENANT_ID = "tenant-dev"
+OTHER_TENANT = "tenant-other"
+
+# Pre-declared tolerances (declared BEFORE any comparison runs)
+PRE_DECLARED_TOLERANCES = {
+    "declared_before_comparison": True,
+    "float_metrics_abs_tol": 1e-12,
+    "float_metrics_rel_tol": 1e-9,
+    "integer_counts_tol": 0,
+    "rows_signals_fills_match": "exact",
+    "lineage_and_schema_match": "exact",
+    "http_auth_and_tenant_status_match": "exact",
+}
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def canonical_sha256(obj: Any) -> str:
+    raw = json.dumps(obj, sort_keys=True, default=str, separators=(",", ":")).encode("utf-8")
+    return "sha256:" + hashlib.sha256(raw).hexdigest()
+
+
+def make_jwt(
+    *,
+    sub: str,
+    roles: list[str],
+    tenant_id: str,
+    secret: str = JWT_SECRET,
+    iss: str = JWT_ISSUER,
+    aud: str = JWT_AUDIENCE,
+    exp_offset: int = 1800,
+) -> str:
+    def b64(data: bytes) -> str:
+        return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+    header = b64(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode("utf-8"))
+    payload = b64(
+        json.dumps(
+            {
+                "sub": sub,
+                "roles": roles,
+                "tenant_id": tenant_id,
+                "iss": iss,
+                "aud": aud,
+                "exp": int(time.time()) + exp_offset,
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+    )
+    sig = b64(hmac.new(secret.encode("utf-8"), f"{header}.{payload}".encode("ascii"), hashlib.sha256).digest())
+    return f"{header}.{payload}.{sig}"
+
+
+def build_fixed_authorized_dataset() -> dict[str, Any]:
+    """Deterministic offline TWSE-calendar fixture (seed 20261202, 2025-01-02..2025-06-18, 240 rows)."""
+    # 120 business days starting 2025-01-02 -> ends 2025-06-18
+    dates: list[str] = []
+    cur = date(2025, 1, 2)
+    while len(dates) < 120:
+        if cur.weekday() < 5:
+            dates.append(cur.isoformat())
+        cur += timedelta(days=1)
+    assert dates[0] == "2025-01-02" and dates[-1] == "2025-06-18", (dates[0], dates[-1])
+
+    # Pure stdlib deterministic PRNG (seed 20261202) -> identical across any Python/NumPy build
+    import random
+
+    rng = random.Random(20261202)
+    records: list[dict[str, Any]] = []
+    for instrument, base_price, vol_base in (("2330.TWSE", 1065.0, 28_000_000), ("0050.TWSE", 195.0, 12_000_000)):
+        price = base_price
+        for i, d_str in enumerate(dates):
+            # Oscillatory regime + deterministic noise to trigger clean MA crossovers & momentum signals
+            wave = 0.012 * math.sin(2.0 * math.pi * i / 28.0) + 0.005 * math.cos(2.0 * math.pi * i / 11.0)
+            shock = rng.uniform(-0.016, 0.016)
+            open_p = round(price * (1.0 + rng.uniform(-0.004, 0.004)), 4)
+            close_p = round(max(1.0, open_p * (1.0 + wave + shock)), 4)
+            high_p = round(max(open_p, close_p) * (1.0 + rng.uniform(0.002, 0.011)), 4)
+            low_p = round(min(open_p, close_p) * (1.0 - rng.uniform(0.002, 0.011)), 4)
+            volume = int(vol_base * (1.0 + 0.25 * math.sin(i / 5.0) + rng.uniform(-0.1, 0.15)))
+            records.append(
+                {
+                    "instrument": instrument,
+                    "date": d_str,
+                    "open": open_p,
+                    "high": high_p,
+                    "low": low_p,
+                    "close": close_p,
+                    "volume": volume,
+                }
+            )
+            price = close_p
+
+    return {
+        "dataset_id": "dataset:tw-oss-numba-0681-fixed-v1",
+        "strategy_id": "strat-oss-numba-0681-ma-crossover",
+        "source_dataset_refs": ["dataset:twse-daily-ohlcv-fixed-seed-20261202"],
+        "data_frequency": "daily",
+        "records": records,
+    }
+
+
+def run_cmd(cmd: list[str], *, check: bool = True, timeout: int = 180) -> subprocess.CompletedProcess[str]:
+    cp = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout)
+    if check and cp.returncode != 0:
+        raise RuntimeError(
+            f"Command failed (rc={cp.returncode}): {cmd}\nSTDOUT:\n{cp.stdout[-2000:]}\nSTDERR:\n{cp.stderr[-2000:]}"
+        )
+    return cp
+
+
+def docker_inspect_image(ref: str) -> dict[str, Any]:
+    cp = run_cmd(["docker", "inspect", ref])
+    info = json.loads(cp.stdout)[0]
+    return {
+        "ref": ref,
+        "image_id": info["Id"],
+        "created_at": info["Created"],
+        "rootfs_layers": info["RootFS"]["Layers"],
+        "layer_count": len(info["RootFS"]["Layers"]),
+    }
+
+
+def run_offline_probe(image_ref: str, input_json_path: Path) -> dict[str, Any]:
+    cmd = [
+        "docker",
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "-e",
+        "PANTHEON_VECTORBT_BACKEND=real",
+        "-v",
+        f"{PROBE_SCRIPT}:/tmp/in_container_probe.py:ro",
+        "-v",
+        f"{input_json_path}:/tmp/fixed_input.json:ro",
+        image_ref,
+        "python3",
+        "/tmp/in_container_probe.py",
+        "/tmp/fixed_input.json",
+    ]
+    cp = run_cmd(cmd, timeout=180)
+    return json.loads(cp.stdout)
+
+
+def compare_numeric_dicts(
+    base: dict[str, Any],
+    cand: dict[str, Any],
+    *,
+    abs_tol: float,
+    rel_tol: float,
+) -> dict[str, Any]:
+    max_abs_diff = 0.0
+    max_rel_diff = 0.0
+    mismatches: list[dict[str, Any]] = []
+    keys = sorted(set(base.keys()) | set(cand.keys()))
+    for k in keys:
+        bv, cv = base.get(k), cand.get(k)
+        if isinstance(bv, bool) or isinstance(cv, bool):
+            if bv != cv:
+                mismatches.append({"key": k, "baseline": bv, "candidate": cv})
+        elif isinstance(bv, int) and isinstance(cv, int):
+            if bv != cv:
+                mismatches.append({"key": k, "baseline": bv, "candidate": cv})
+        elif isinstance(bv, (int, float)) and isinstance(cv, (int, float)):
+            ad = abs(float(bv) - float(cv))
+            rd = ad / max(abs(float(bv)), abs(float(cv)), 1e-30)
+            max_abs_diff = max(max_abs_diff, ad)
+            max_rel_diff = max(max_rel_diff, rd)
+            if not math.isclose(float(bv), float(cv), rel_tol=rel_tol, abs_tol=abs_tol):
+                mismatches.append({"key": k, "baseline": bv, "candidate": cv, "abs_diff": ad, "rel_diff": rd})
+        else:
+            if bv != cv:
+                mismatches.append({"key": k, "baseline": bv, "candidate": cv})
+    return {
+        "within_tolerances": len(mismatches) == 0,
+        "exact_match": len(mismatches) == 0 and max_abs_diff == 0.0,
+        "max_abs_diff": max_abs_diff,
+        "max_rel_diff": max_rel_diff,
+        "mismatches": mismatches,
+    }
+
+
+def http_req(
+    method: str,
+    path: str,
+    *,
+    headers: dict[str, str] | None = None,
+    body: dict[str, Any] | None = None,
+    timeout: int = 30,
+) -> tuple[int, Any, bytes]:
+    url = BASE_URL + path
+    hdrs = dict(headers or {})
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        hdrs.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+            try:
+                parsed = json.loads(raw.decode("utf-8"))
+            except Exception:
+                parsed = raw.decode("utf-8", errors="replace")
+            return resp.status, parsed, raw
+    except urllib.error.HTTPError as exc:
+        raw = exc.read()
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except Exception:
+            parsed = raw.decode("utf-8", errors="replace")
+        return exc.code, parsed, raw
+
+
+def wait_container_ready(timeout_s: int = 45) -> tuple[tuple[int, Any], tuple[int, Any]]:
+    deadline = time.time() + timeout_s
+    last_err = None
+    while time.time() < deadline:
+        try:
+            hs, hb, _ = http_req("GET", "/health", timeout=5)
+            rs, rb, _ = http_req("GET", "/readyz", timeout=5)
+            if hs == 200 and rs == 200:
+                return (hs, hb), (rs, rb)
+        except Exception as exc:
+            last_err = str(exc)
+        time.sleep(0.5)
+    raise RuntimeError(f"Container failed to become healthy within {timeout_s}s: {last_err}")
+
+
+def start_isolated_container(name: str, image_ref: str, data_dir: Path) -> str:
+    run_cmd(["docker", "rm", "-f", name], check=False)
+    cmd = [
+        "docker",
+        "run",
+        "-d",
+        "--name",
+        name,
+        "-u",
+        f"{os.getuid()}:{os.getgid()}",
+        "-e",
+        "HOME=/tmp",
+        "-e",
+        "NUMBA_CACHE_DIR=/tmp/numba_cache",
+        "-p",
+        f"127.0.0.1:{TEST_PORT}:8101",
+        "-v",
+        f"{data_dir}:/data",
+        "-e",
+        "RESEARCH_ORCHESTRATOR_DATA_DIR=/data/research-orchestrator",
+        "-e",
+        "ALPHA_REPLICATION_DATA_DIR=/data/alpha-replication",
+        "-e",
+        "PANTHEON_RESEARCH_AUTH_MODE=strict",
+        "-e",
+        f"PANTHEON_RESEARCH_JWT_SECRET={JWT_SECRET}",
+        "-e",
+        f"PANTHEON_RESEARCH_JWT_ISSUER={JWT_ISSUER}",
+        "-e",
+        f"PANTHEON_RESEARCH_JWT_AUDIENCE={JWT_AUDIENCE}",
+        "-e",
+        "PANTHEON_RESEARCH_MFA_REQUIRED=false",
+        "-e",
+        "PANTHEON_VECTORBT_BACKEND=real",
+        "-e",
+        "PANTHEON_EXTERNAL_EGRESS=deny",
+        "-e",
+        "PORT=8101",
+        image_ref,
+    ]
+    cp = run_cmd(cmd)
+    return cp.stdout.strip()
+
+
+def inspect_running_container_versions(name: str) -> dict[str, Any]:
+    cp = run_cmd(
+        [
+            "docker",
+            "exec",
+            name,
+            "python3",
+            "-c",
+            (
+                "import hashlib, json, platform, numba, llvmlite, numpy, pandas, vectorbt; "
+                "lock_sha=hashlib.sha256(open('/workspace/requirements.lock','rb').read()).hexdigest(); "
+                "print(json.dumps({'python': platform.python_version(), 'numba': numba.__version__, "
+                "'llvmlite': llvmlite.__version__, 'numpy': numpy.__version__, 'pandas': pandas.__version__, "
+                "'vectorbt': vectorbt.__version__, 'lock_sha256': lock_sha}))"
+            ),
+        ]
+    )
+    return json.loads(cp.stdout)
+
