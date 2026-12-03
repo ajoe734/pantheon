@@ -617,3 +617,132 @@ def test_two_year_recovery_plan_and_policy_and_readme_contracts() -> None:
         "986",
     ):
         assert token in readme
+
+
+# --- SOURCE-TW-SUSPENSION-SAME-DAY-COVERAGE-BEFORE-SEARCH-20261203 -------------------------------------
+# Session D's official suspension lists are asked once after the 15:00 Taipei publish rule by the
+# existing capture-close timer, so the D bundle exists at 07:00Z instead of the 12:15Z generic run.
+
+from datetime import datetime, timedelta, timezone  # noqa: E402
+
+from collector_stack.runner import (  # noqa: E402
+    POST_CLOSE_SUSPENSION_MAX_ATTEMPTS,
+    capture_post_close_suspension,
+)
+from collector_stack.spiders import latest_published_trading_date  # noqa: E402
+
+_SUSPENSION_ID = "collector-tw-trading-suspension"
+
+
+def _taipei_dt(day: str, hhmm: str) -> datetime:
+    h, m = map(int, hhmm.split(":"))
+    return datetime.fromisoformat(f"{day}T00:00:00+08:00").replace(hour=h, minute=m).astimezone(timezone.utc)
+
+
+def _enabled_suspension_runner(tmp_path: Path, transport: FixtureTransport, *, enabled: bool = True):
+    raw = json.loads(DEFAULT_POLICY_PATH.read_text(encoding="utf-8"))
+    raw["sources"][_SUSPENSION_ID]["enabled"] = enabled
+    return CollectorRunner(
+        validate_collector_config(raw, env={}),
+        root_dir=tmp_path,
+        hasher=AuthorHasher(b"test-salt-suspension-32-bytes-ok!"),
+        transport=transport,
+        warrants_mode="off",
+    )
+
+
+def _post_close_transport(day_compact: str) -> FixtureTransport:
+    transport = FixtureTransport()
+    _register_suspension_fixtures(transport, end_yyyymmdd=day_compact)
+    return transport
+
+
+def _urls(transport: FixtureTransport) -> list[str]:
+    return [str(c.get("url") or c.get("requested_url") or c) for c in transport.calls]
+
+
+def test_generic_run_before_1500_taipei_never_names_session_d() -> None:
+    """The defect: every 6-hourly run before 07:00Z (00:15Z, 06:15Z) asks TWTAWU through D-1."""
+    assert latest_published_trading_date("2026-12-02T00:16:41Z") == "2026-12-01"
+    assert latest_published_trading_date("2026-12-02T06:19:02Z") == "2026-12-01"
+    assert latest_published_trading_date("2026-12-02T06:59:59Z") == "2026-12-01"
+    assert latest_published_trading_date("2026-12-02T07:00:00Z") == "2026-12-02"
+    assert latest_published_trading_date("2026-12-02T12:15:42Z") == "2026-12-02"
+
+
+def test_post_close_capture_requests_twtawu_with_end_date_d_after_1500_taipei(tmp_path: Path) -> None:
+    transport = _post_close_transport("20261110")
+    runner = _enabled_suspension_runner(tmp_path, transport)
+    sleeps: list[float] = []
+    now = _taipei_dt("2026-11-10", "15:00")
+    assert now.isoformat().startswith("2026-11-10T07:00")
+    result = capture_post_close_suspension(runner, now=now, sleep_fn=sleeps.append, after_requests=True)
+    assert result.sources == {f"{_SUSPENSION_ID}:TWSE": "captured", f"{_SUSPENSION_ID}:TPEX": "captured"}
+    assert not result.retry_needed
+    urls = _urls(transport)
+    # exactly two requests: one TWTAWU with endDate = D, one sprcHis for D's year
+    assert len(urls) == 2
+    assert "TWTAWU?startDate=20240101&endDate=20261110&response=json" in urls[0]
+    assert "sprcHis?date=2026&cate=1&response=json" in urls[1]
+    # one connection: >= min_interval before each request after the price close requests
+    assert sleeps == [5.0, 5.0]
+    # each venue its own bundle; the TWSE bundle carries the 2314 halt of D itself
+    bundles = sorted((tmp_path / "bundles" / _SUSPENSION_ID).rglob("manifest.json"))
+    assert len(bundles) == 2
+    twse_dir = next(p.parent for p in bundles if "postclose-twse-2026-11-10-1500" in str(p))
+    items = [json.loads(x) for x in (twse_dir / "items.jsonl").read_text(encoding="utf-8").splitlines() if x.strip()]
+    assert {i["venue"] for i in items} == {"TWSE"}
+    assert any(i["symbol"] == "2314" and i["suspended_date"] == "2026-11-10" for i in items)
+    assert all("endDate=20261110" in i["api_endpoint"] for i in items)
+    # once per day: the 15:10 tick makes no request
+    again = capture_post_close_suspension(runner, now=_taipei_dt("2026-11-10", "15:10"), sleep_fn=sleeps.append)
+    assert set(again.sources.values()) == {"already_captured"} and len(transport.calls) == 2
+
+
+@pytest.mark.parametrize("day,hhmm,state", [
+    ("2026-11-10", "14:40", "outside_window"),   # close capture window, but before the 15:00 publish rule
+    ("2026-11-10", "14:59", "outside_window"),
+    ("2026-11-10", "23:10", "outside_window"),
+    ("2026-11-14", "15:00", "not_trading_day"),  # Saturday
+    ("2026-10-09", "15:00", "not_trading_day"),  # official closure (National Day)
+])
+def test_post_close_capture_makes_no_request_before_publish_rule_or_off_session(tmp_path, day, hhmm, state) -> None:
+    transport = _post_close_transport(day.replace("-", ""))
+    runner = _enabled_suspension_runner(tmp_path, transport)
+    result = capture_post_close_suspension(runner, now=_taipei_dt(day, hhmm), sleep_fn=lambda _s: None)
+    assert result.state == state and transport.calls == []
+
+
+def test_post_close_capture_is_bounded_and_venues_are_independent(tmp_path: Path) -> None:
+    transport = FixtureTransport()
+    # TWSE answers; TPEx keeps failing (format change) -> TWSE is captured, TPEx retried at most 3 times
+    _register_suspension_fixtures(transport, end_yyyymmdd="20261110")
+    transport.register(TwTradingSuspensionSpider.build_tpex_url(2026), b'{"stat": "error"}')
+    runner = _enabled_suspension_runner(tmp_path, transport)
+    ticks = ["15:00", "15:10", "15:20", "15:30", "15:40", "17:20", "23:00"]
+    results = [capture_post_close_suspension(runner, now=_taipei_dt("2026-11-10", t), sleep_fn=lambda _s: None)
+               for t in ticks]
+    assert results[0].sources[f"{_SUSPENSION_ID}:TWSE"] == "captured"
+    assert results[0].sources[f"{_SUSPENSION_ID}:TPEX"].startswith("retry:") and results[0].retry_needed
+    twtawu = [u for u in _urls(transport) if "TWTAWU" in u]
+    sprchis = [u for u in _urls(transport) if "sprcHis" in u]
+    assert len(twtawu) == 1 and len(sprchis) == POST_CLOSE_SUSPENSION_MAX_ATTEMPTS == 3
+    assert results[-1].sources == {f"{_SUSPENSION_ID}:TWSE": "already_captured", f"{_SUSPENSION_ID}:TPEX": "gave_up"}
+    assert not results[-1].retry_needed
+
+
+def test_post_close_capture_respects_disabled_policy(tmp_path: Path) -> None:
+    transport = _post_close_transport("20261110")
+    runner = _enabled_suspension_runner(tmp_path, transport, enabled=False)
+    result = capture_post_close_suspension(runner, now=_taipei_dt("2026-11-10", "15:00"), sleep_fn=lambda _s: None)
+    assert set(result.sources.values()) == {"disabled"} and transport.calls == []
+
+
+def test_capture_close_cli_runs_the_post_close_suspension_on_the_existing_timer() -> None:
+    timer = (COLLECTOR_DIR / "systemd" / "pantheon-collector-close.timer").read_text(encoding="utf-8")
+    # the 15:00 Taipei tick (07:00Z) of the existing close timer is the post-close capture slot
+    assert "15,16:00/10:00 Asia/Taipei" in timer and "Mon..Fri" in timer
+    cli = (COLLECTOR_DIR / "collector_stack" / "cli.py").read_text(encoding="utf-8")
+    assert "capture_post_close_suspension(" in cli
+    generic = (COLLECTOR_DIR / "systemd" / "pantheon-collector@.timer").read_text(encoding="utf-8")
+    assert "OnCalendar=*-*-* 00/6:15:00" in generic  # the 6-hourly generic runs are unchanged

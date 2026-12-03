@@ -397,6 +397,77 @@ def governed_chip_session_day(day: date) -> bool:
     return day.weekday() < 5 and not (evidence and day.isoformat() in (evidence.get("holidays") or {}))
 
 
+
+# SOURCE-TW-SUSPENSION-SAME-DAY-COVERAGE-BEFORE-SEARCH-20261203: Collector bundle connectors whose
+# hosted pull is also due at a publication slot, on top of (never instead of) the persisted
+# ``interval_seconds`` cadence.  Kept apart from ``CHIP_PUBLICATION_SCHEDULES`` on purpose: these
+# connectors carry no session-dated snapshot, so the chip freshness verdict does not apply to them;
+# only the due time does.  Today the hosted due time is ``last_success_at + interval_seconds``
+# (86400 for this connector: due once per UTC day from about 00:16Z, then continuations while the
+# bundle cursor is behind).  Session D's suspension bundle is written by the collector's
+# ``capture-close`` tick at 15:00 Taipei (07:00Z; retries 15:10 and 15:20), so the hosted pull is
+# additionally due at 15:30 Taipei (07:30Z) on every governed session day whose slot is later than
+# the last successful pull.  The rule is code keyed on the connector id and reads the existing
+# schedule row unchanged, so the persisted ``connector_schedule`` row needs no hand edit.
+COLLECTOR_PUBLICATION_DUE_SCHEDULES: dict[str, ChipPublicationSchedule] = {
+    "collector-tw-trading-suspension": ChipPublicationSchedule(
+        connector_id="collector-tw-trading-suspension",
+        dataset="tw_trading_suspension",
+        provider="TWSE",
+        endpoint="https://www.twse.com.tw/rwd/zh/afterTrading/TWTAWU",
+        earliest_observed_publication_time_taipei=time(15, 0),
+        safety_margin_minutes=30,
+        publication_time_taipei=time(15, 30),
+        publication_day_offset=0,
+        max_publication_delay=timedelta(minutes=30),
+        body_date_field=None,
+        notes=(
+            "Collector capture-close asks TWTAWU with endDate = D (and TPEx sprcHis for D's year) at the "
+            "15:00 Taipei tick, the existing latest_published_trading_date rule; retries at 15:10/15:20. "
+            "Hosted pull slot 15:30 Taipei = 07:30Z, steady controller tick 60 s, so D lands before 07:45Z."
+        ),
+    ),
+}
+MAX_PUBLICATION_DUE_LOOKAHEAD_DAYS = 20
+
+
+def _publication_session_day(day: date, is_session_day: Callable[[date], bool] | None) -> bool:
+    if day.weekday() >= 5:
+        return False
+    if is_session_day is None:
+        return True
+    try:
+        return bool(is_session_day(day))
+    except Exception:  # noqa: BLE001 - a calendar lookup failure only costs one extra no-op pull
+        return True
+
+
+def collector_publication_due_at(
+    connector_id: str,
+    *,
+    last_success_at: datetime,
+    is_session_day: Callable[[date], bool] | None = governed_chip_session_day,
+) -> datetime | None:
+    """First publication slot strictly after ``last_success_at`` (UTC), or ``None`` for other connectors.
+
+    The caller takes ``min(last_success_at + interval_seconds, this)`` as the due time, so the slot can
+    only make a pull earlier, never suppress the existing cadence.
+    """
+    schedule = COLLECTOR_PUBLICATION_DUE_SCHEDULES.get(str(connector_id or "").strip())
+    if schedule is None:
+        return None
+    if not isinstance(last_success_at, datetime) or last_success_at.tzinfo is None:
+        raise ValueError("last_success_at must be timezone-aware")
+    cursor = last_success_at.astimezone(TAIPEI_TZ).date()
+    for _ in range(MAX_PUBLICATION_DUE_LOOKAHEAD_DAYS):
+        if _publication_session_day(cursor, is_session_day):
+            slot = schedule.expected_publication_datetime(cursor)
+            if slot > last_success_at:
+                return slot.astimezone(timezone.utc)
+        cursor += timedelta(days=1)
+    return None
+
+
 def evaluate_chip_record_session(
     connector_id: str, *, record_metadata: Mapping[str, Any], now: datetime,
 ) -> ChipPublicationVerdict:

@@ -194,7 +194,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if result.get("ok") else 2
 
     if args.command == "capture-close":
-        from .runner import capture_same_day_close
+        from .runner import capture_post_close_suspension, capture_same_day_close
 
         try:
             now_dt = (
@@ -208,8 +208,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             now_dt = now_dt.replace(tzinfo=timezone.utc)
         runner = CollectorRunner(config, root_dir=args.root_dir, hasher=AuthorHasher.from_file(args.salt_file))
         result = capture_same_day_close(runner, now=now_dt)
-        print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
-        return 2 if result.retry_needed else 0
+        # SOURCE-TW-SUSPENSION-SAME-DAY-COVERAGE: same tick, same process, after the price close.
+        suspension = capture_post_close_suspension(
+            runner, now=now_dt,
+            after_requests=any(v == "captured" or v.startswith(("retry:", "failed:")) for v in result.sources.values()),
+        )
+        payload = result.to_dict()
+        payload["post_close_suspension"] = suspension.to_dict()
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        return 2 if result.retry_needed or suspension.retry_needed else 0
 
     if args.command == "backfill":
         now_iso = utc_iso()

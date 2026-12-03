@@ -68,6 +68,7 @@ from .connectors import (
 )
 from .chip_publication_schedule import (
     CHIP_PUBLICATION_SCHEDULES,
+    collector_publication_due_at,
     evaluate_chip_record_session,
     FINMIND_FUNDAMENTAL_PUBLICATION_DATASETS,
     finmind_fundamental_publication_fresh,
@@ -1539,6 +1540,10 @@ class SourceIngestionRuntime:
             is_due = True
         else:
             due_at = last_success_dt + timedelta(seconds=schedule.interval_seconds)
+            # SOURCE-TW-SUSPENSION-SAME-DAY-COVERAGE: a publication slot may only make a pull earlier.
+            publication_due = collector_publication_due_at(connector_id, last_success_at=last_success_dt)
+            if publication_due is not None and publication_due < due_at:
+                due_at = publication_due
             next_due_at = due_at.replace(microsecond=0).isoformat().replace("+00:00", "Z")
             staleness_seconds = max(0, int((now - last_success_dt).total_seconds()))
             seconds_until_due = int((due_at - now).total_seconds())
