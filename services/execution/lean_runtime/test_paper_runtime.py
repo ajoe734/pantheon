@@ -2331,11 +2331,30 @@ class PaperRuntimeServiceTest(unittest.TestCase):
         )
         replay_started = threading.Event()
         release_replay = threading.Event()
+        heartbeat_seen = threading.Condition()
+        blocked_heartbeats = []
+        original_emit_heartbeat = telemetry.emit_heartbeat
+        # Bounded waits only: generous so CI load cannot flake the test, and
+        # each one ends the test early once its condition holds.
+        wait_timeout = 30
 
         def slow_replay():
             replay_started.set()
-            release_replay.wait(timeout=3)
+            release_replay.wait(timeout=wait_timeout * 2)
             return True
+
+        def counting_emit_heartbeat(*args, **kwargs):
+            emitted = original_emit_heartbeat(*args, **kwargs)
+            with heartbeat_seen:
+                # Only heartbeats emitted after the drain thread entered the
+                # blocked replay and before it was released count here, so
+                # they can only come from the dedicated heartbeat thread.
+                if replay_started.is_set() and not release_replay.is_set():
+                    blocked_heartbeats.append(emitted)
+                heartbeat_seen.notify_all()
+            return emitted
+
+        telemetry.emit_heartbeat = counting_emit_heartbeat
 
         with (
             patch.dict(
@@ -2344,16 +2363,21 @@ class PaperRuntimeServiceTest(unittest.TestCase):
             ),
             patch.object(service, "_flush_lifecycle_outbox", side_effect=slow_replay),
         ):
-            service.start()
-            self.assertTrue(replay_started.wait(timeout=1))
-            time.sleep(1.2)
-            heartbeat_count = sum(
-                event.get("event_type") == "heartbeat" for event in telemetry.events
-            )
-            release_replay.set()
-            service.stop()
-
-        self.assertGreaterEqual(heartbeat_count, 2)
+            try:
+                service.start()
+                self.assertTrue(replay_started.wait(timeout=wait_timeout))
+                with heartbeat_seen:
+                    saw_two = heartbeat_seen.wait_for(
+                        lambda: len(blocked_heartbeats) >= 2,
+                        timeout=wait_timeout,
+                    )
+                self.assertTrue(
+                    saw_two,
+                    f"expected 2 heartbeats while replay was blocked, saw {len(blocked_heartbeats)}",
+                )
+            finally:
+                release_replay.set()
+                service.stop()
 
     def _cadence_service(self, telemetry):
         service = PaperRuntimeService(
