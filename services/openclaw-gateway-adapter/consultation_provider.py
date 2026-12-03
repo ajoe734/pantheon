@@ -848,7 +848,8 @@ MEETING_SYNTHESIS_EVENT_CONTENT_SCHEMA: dict[str, Any] = {
                         "required": ["source_action_id", "assignee", "assignee_kind", "deliverable",
                                      "acceptance_criterion", "source_refs"],
                         "properties": {
-                            "source_action_id": {"type": "string", "minLength": 1, "maxLength": 256},
+                            "source_action_id": {"type": "string", "minLength": 1, "maxLength": 256,
+                                                 "description": "Stable identity of distinct new work; never a prior_actions action_id/ticket_id or a canonical Research rt-action-<32 lowercase hex digits> ticket reference, plain or meeting_action: prefixed, even when not loaded."},
                             "assignee": {"type": "string", "minLength": 1, "maxLength": 256},
                             "assignee_kind": {"enum": ["persona", "human"]},
                             "deliverable": {"type": "string", "minLength": 1, "maxLength": 2000},
@@ -994,6 +995,15 @@ def _meeting_persona_prompt(
             "emit action_reviews with the original action_id, accept/return, reason, exact criterion, "
             "its submitted revision and evidence_refs naming every submitted evidence artifact_id you read "
             "(optionally adding meeting_action:<action_id> as context). "
+            "Return corrections on that original ticket through action_reviews with decision=return "
+            "and an actionable reason explaining the unmet criterion and the correction required. "
+            "Never repeat a prior action_id or ticket_id (including meeting_action:<action_id>) as an "
+            "actions source_action_id: that would open a second Research ticket. Reserve actions for "
+            "distinct new work, which may use prior research as cited support and may have the same assignee. "
+            "Research ticket identities rt-action-<32 lowercase hex digits>, plain or meeting_action: "
+            "prefixed, are reserved even when their prior_actions page is not loaded or its owner read "
+            "is unavailable. Leave such references visibly unresolved until their evidence is read; "
+            "never invent an action_review from an unloaded reference. "
             "Do not accept evidence that is unavailable, truncated or not read. "
             "Outstanding, overdue or blocked work stays on its original ticket; do not create replacements. "
             "Continuation pages remain pending agenda, never imply completion. For justified no action, "

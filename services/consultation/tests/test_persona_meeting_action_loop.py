@@ -47,6 +47,196 @@ def _adopted(source, assignee, kind, **extra):
     return row
 
 
+@pytest.mark.parametrize("lost_reply", [None, "POST", "PATCH"])
+def test_chair_original_return_collision_with_independent_work_real_owner(
+        world, tmp_path, monkeypatch, lost_reply):
+    """Normal schema -> adoption -> dispatch -> real Research owner readback."""
+    from services.consultation.meetings import _validate_adopted_actions
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", "meeting-action-test-only-secret")
+    original = create(world)
+    submitted = advance(command(world, original, "submit", evidence_refs=[note(world, original)]))
+    tid = original["ticket_id"]
+    meeting = {"tenant_id": TENANT, "meeting_id": "mtg-chair-return", "meeting_series": dict(SERIES)}
+    loaded = mo.read_meeting_actions(meeting, transport=_bridge(world[1])[0])
+    meeting.update(prior_actions=loaded["items"], prior_action_evidence=loaded["evidence"],
+        participant_action_capabilities=[{"persona_id": original["owner"], "status": "allowed",
+            "can_receive_persona_action": True, "allowed_deliverables": ["research_note"]}])
+    citation = "meeting_action:" + tid
+    collision = _adopted(tid, original["owner"], "persona", source_refs=[citation])
+    independent = {**collision, "source_action_id": "independent-work"}
+    review = {"action_id": tid, "decision": "return", "submitted_revision": submitted["revision"],
+              "acceptance_criterion": original["meeting_action"]["acceptance_criterion"],
+              "evidence_refs": submitted["evidence_refs"], "reason": "Add the missing baseline measurements."}
+    actions, reviews, rejected = _validate_adopted_actions(
+        {"actions": [collision, independent], "action_reviews": [review]}, meeting, {citation})
+    assert [a["source_action_id"] for a in actions] == ["independent-work"]
+    assert reviews == [review]
+    assert rejected == [{"index": 0, "reason": "source_action_id_is_prior_ticket_use_action_reviews"}]
+    meeting.update(action_decision_frozen=True, synthesis={"actions": actions, "action_reviews": reviews})
+    transport, calls = _bridge(world[1])
+    lost = False
+
+    def partial(method, url, hdrs, body, **kw):
+        nonlocal lost
+        response = transport(method, url, hdrs, body, **kw)
+        if method == lost_reply and not lost:
+            assert response[0] == 200, response
+            lost = True
+            return 200, {}  # Owner committed; caller cannot yet acknowledge it.
+        return response
+
+    ledger = tmp_path / "dispatch.json"
+    mo.dispatch_meeting_actions(meeting, transport=partial, store_path=ledger)
+    mo.review_meeting_actions(meeting, transport=partial, store_path=ledger)
+    # Restart from the stored frozen synthesis and ledger, without a new chair turn.
+    restored = json.loads(json.dumps(meeting))
+    delivered, = mo.dispatch_meeting_actions(restored, transport=transport, store_path=ledger)
+    recorded, = mo.review_meeting_actions(restored, transport=transport, store_path=ledger)
+    before = len(calls)
+    mo.dispatch_meeting_actions(restored, transport=transport, store_path=ledger)
+    mo.review_meeting_actions(restored, transport=transport, store_path=ledger)
+    assert len(calls) == before
+    assert delivered["ticket_id"] != tid and recorded["status"] == "recorded"
+    returned = advance(world[1].get(f"{URL}/{tid}", headers=headers()))
+    assert returned["action_state"] == "returned" and returned["revision"] == submitted["revision"] + 1
+    assert len([e for e in returned["lifecycle_history"] if e.get("action") == "return"]) == 1
+    assert returned["review_decision"]["review_source"] == meeting["meeting_id"]
+    observed = mo.read_meeting_actions({**meeting, "meeting_id": "mtg-next"}, transport=transport)
+    assert observed["pages"]["outstanding"]["has_more"]  # existing one-ticket page cap
+    scan = {**observed["scan"], "page_tokens": {
+        "outstanding": observed["pages"]["outstanding"]["next_page_token"]}}
+    next_page = mo.read_meeting_actions({**meeting, "meeting_id": "mtg-next", "action_review_scan": scan},
+                                       transport=transport)
+    assert {r["ticket_id"] for r in [*observed["items"], *next_page["items"]]} == {tid, delivered["ticket_id"]}
+    assert len([c for c in calls if c[0] == "POST"]) == (2 if lost_reply == "POST" else 1)
+    assert len([c for c in calls if c[0] == "PATCH"]) == (2 if lost_reply == "PATCH" else 1)
+
+
+@pytest.mark.parametrize("typed", [False, True])
+def test_original_on_next_owner_page_cannot_be_reissued(world, tmp_path, monkeypatch, typed):
+    """Actual one-ticket page, schema/adoption and old frozen dispatch controls."""
+    import jsonschema
+    from services.consultation.meetings import _validate_adopted_actions
+    # This schema is also exercised by the ordinary adapter tests.
+    from pathlib import Path
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / 'openclaw-gateway-adapter'))
+    from consultation_provider import _meeting_event_content_schema
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", "meeting-action-test-only-secret")
+    originals = sorted([create(world, assignment(index="page-a")),
+                        create(world, assignment(index="page-b"))], key=lambda t: t["ticket_id"])
+    submitted = [advance(command(world, t, "submit", evidence_refs=[note(world, t)])) for t in originals]
+    transport, calls = _bridge(world[1])
+    meeting = {"tenant_id": TENANT, "meeting_id": "mtg-paged-source", "meeting_series": dict(SERIES)}
+    loaded = mo.read_meeting_actions(meeting, transport=transport)
+    visible, hidden = submitted
+    assert [t['ticket_id'] for t in loaded['items']] == [visible['ticket_id']]
+    assert loaded['pages']['submitted']['has_more']
+    meeting.update(prior_actions=loaded['items'], prior_actions_source=loaded,
+        prior_action_evidence=loaded['evidence'],
+        participant_action_capabilities=[{"persona_id": visible['owner'], "status": "allowed",
+            "can_receive_persona_action": True, "allowed_deliverables": ["research_note"]}])
+    source = ('meeting_action:' if typed else '') + hidden['ticket_id']
+    collision = _adopted(source, hidden['owner'], 'persona')
+    independent = _adopted('independent-work', hidden['owner'], 'persona')
+    def review(t):
+        return {"action_id": t['ticket_id'], "decision": "return", "submitted_revision": t['revision'],
+                "acceptance_criterion": t['meeting_action']['acceptance_criterion'],
+                "evidence_refs": t['evidence_refs'], "reason": "Supply the missing baseline comparison"}
+    raw = {'summary': 'Review evidence on the loaded page', 'outcome': 'actions_adopted', 'proposals': [],
+           'actions': [collision, independent], 'action_reviews': [review(visible), review(hidden)]}
+    event = {'claims': [{'claim': 'Compare evidence', 'evidence_refs': ['facts:source']}],
+             'summary_evidence_refs': ['facts:source'], 'synthesis': raw}
+    jsonschema.validate(event, _meeting_event_content_schema({'round': 'synthesis'}))
+    before = len(calls)
+    actions, reviews, rejected = _validate_adopted_actions(raw, meeting, {'facts:source'})
+    assert len(calls) == before
+    assert [a['source_action_id'] for a in actions] == ['independent-work']
+    assert reviews == [review(visible)]  # No invented/readless return for the hidden original.
+    reason = 'source_action_id_is_unresolved_research_ticket_reference'
+    assert rejected[0] == {'index': 0, 'reason': reason}
+    assert any(r.get('action_id') == hidden['ticket_id'] for r in rejected)
+    # Replay an old frozen action list; only the validated, read review is valid.
+    meeting.update(action_decision_frozen=True,
+        synthesis={'actions': [collision, *actions], 'action_reviews': reviews})
+    ledger = tmp_path / 'dispatch.json'
+    refused, issued = mo.dispatch_meeting_actions(meeting, transport=transport, store_path=ledger)
+    assert refused['state'] == 'rejected' and refused['rejection_reason'] == reason
+    assert issued['ticket_id'] not in {t['ticket_id'] for t in originals}
+    assert mo.review_meeting_actions(meeting, transport=transport, store_path=ledger)[0]['status'] == 'recorded'
+    restored = json.loads(json.dumps(meeting))
+    before_retry = len(calls)
+    mo.dispatch_meeting_actions(restored, transport=transport, store_path=ledger)
+    mo.review_meeting_actions(restored, transport=transport, store_path=ledger)
+    assert len(calls) == before_retry
+    # Continuation reads the hidden ticket and its evidence; only now may it be returned.
+    next_meeting = {**meeting, 'meeting_id': 'mtg-next-page', 'action_review_scan': {
+        **loaded['scan'], 'page_tokens': {'submitted': loaded['pages']['submitted']['next_page_token']}}}
+    page = mo.read_meeting_actions(next_meeting, transport=transport)
+    assert hidden['ticket_id'] in {t['ticket_id'] for t in page['items']}
+    next_meeting.update(prior_actions=page['items'], prior_action_evidence=page['evidence'])
+    _, reviews, rejected = _validate_adopted_actions({'action_reviews': [review(hidden)]}, next_meeting, set())
+    assert reviews == [review(hidden)] and not rejected
+    next_meeting['synthesis'] = {'actions': [], 'action_reviews': reviews}
+    mo.review_meeting_actions(next_meeting, transport=transport, store_path=ledger)
+    mo.review_meeting_actions(next_meeting, transport=transport, store_path=ledger)
+    for original in originals:
+        returned = advance(world[1].get(f"{URL}/{original['ticket_id']}", headers=headers()))
+        assert returned['action_state'] == 'returned' and returned['revision'] == 2
+        assert len([e for e in returned['lifecycle_history'] if e.get('action') == 'return']) == 1
+    assert len([c for c in calls if c[0] == 'POST']) == 1
+    assert len([c for c in calls if c[0] == 'PATCH']) == 2
+    with world[2]._tickets_store._connect() as conn:
+        assert conn.execute(f'SELECT count(*) FROM {world[2]._tickets_store.table}').fetchone()[0] == 3
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_older_writer_collision_lost_receipt_resolves_read_only(world, tmp_path, monkeypatch, committed):
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", "meeting-action-test-only-secret")
+    original = create(world)
+    submitted = advance(command(world, original, "submit", evidence_refs=[note(world, original)]))
+    tid = original["ticket_id"]
+    transport, calls = _bridge(world[1])
+    meeting = {"tenant_id": TENANT, "meeting_id": "mtg-old-writer", "meeting_series": dict(SERIES),
+               "synthesis": {"actions": [_adopted(tid, original["owner"], "persona")]}}
+    ledger = tmp_path / "dispatch.json"
+    def old_attempt(method, url, hdrs, body):
+        assert method == "POST"
+        if committed:
+            assert transport(method, url, hdrs, body)[0] == 200
+        return 503, {}  # frozen request exists, but no acknowledged receipt
+    with monkeypatch.context() as old_writer:
+        old_writer.setattr(mo, "action_source_identity_error", lambda *_: None)
+        assert mo.dispatch_meeting_actions(meeting, transport=old_attempt, store_path=ledger)[0]["dispatch_error"]
+    meeting["prior_actions"] = [mo.action_snapshot(submitted)]
+    meeting["synthesis"]["action_reviews"] = [{"action_id": tid, "decision": "return",
+        "submitted_revision": submitted["revision"], "reason": "Supply the missing baseline measurements",
+        "acceptance_criterion": original["meeting_action"]["acceptance_criterion"],
+        "evidence_refs": submitted["evidence_refs"]}]
+    before = len([c for c in calls if c[0] == "POST"])
+    restored = json.loads(json.dumps(meeting))
+    # A denied reconciliation read cannot be labelled rejected or delivered.
+    def denied(method, *args):
+        assert method == "GET"
+        return 403, {}
+    pending, = mo.dispatch_meeting_actions(restored, transport=denied, store_path=ledger)
+    assert pending["state"] == "dispatch_pending" and pending["dispatch_error"]
+    result, = mo.dispatch_meeting_actions(restored, transport=transport, store_path=ledger)
+    review, = mo.review_meeting_actions(restored, transport=transport, store_path=ledger)
+    assert review["status"] == "recorded"
+    assert len([c for c in calls if c[0] == "POST"]) == before
+    if committed:
+        duplicate = advance(world[1].get(f"{URL}/{result['ticket_id']}", headers=headers()))
+        assert duplicate["action_state"] == result["state"] == "open"
+        assert duplicate["revision"] == 0 and duplicate["meeting_action"]["source_action_id"] == tid
+        before_retry = len(calls)
+        assert mo.dispatch_meeting_actions(restored, transport=transport, store_path=ledger) == [result]
+        assert len(calls) == before_retry
+    else:
+        assert result["state"] == "rejected" and not result.get("ticket_id")
+    returned = advance(world[1].get(f"{URL}/{tid}", headers=headers()))
+    assert returned["action_state"] == "returned" and returned["revision"] == submitted["revision"] + 1
+
+
 def test_two_meeting_loop_real_owner_idempotent_and_series_scoped(world, tmp_path, monkeypatch):
     monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", "meeting-action-test-only-secret")
     transport, calls = _bridge(world[1])

@@ -241,7 +241,37 @@ def check_next_meeting(tickets, m1, m2, unavailable, fetch):
                 answered.append(aid)
     if any(p.get("meeting_id") == m2id for p in prior.values()):
         fails.append("prior_actions_include_current_meeting")
-    return {"presented": presented, "decision_answered": answered}, fails
+    # A valid return does not excuse issuing that same owner identity as new
+    # work in the same synthesis. Read every actually issued M2 ticket back
+    # from Research; independent work (even for the same owner) remains valid.
+    identities = set(prior) | {t["ticket_id"] for t in tickets}
+    new_work = []
+    actions = _rows(m2.get("actions"))
+    if len(actions) > MAX_ACTIONS:
+        fails.append("m2_excess_actions")
+        actions = actions[:MAX_ACTIONS]
+    for action in actions:
+        source, aid = action.get("source_action_id"), action.get("action_id")
+        if action.get("state") == "rejected" and not action.get("ticket_id"):
+            new_work.append({"source_action_id": source, "status": "rejected"})
+            continue
+        collision = isinstance(source, str) and source.strip().removeprefix("meeting_action:") in identities
+        new_work.append({"ticket_id": aid, "source_action_id": source,
+                         "status": "original_identity_collision" if collision else "independent"})
+        if collision:
+            fails.append(f"m2_new_action_reuses_original_ticket:{aid}:{source}")
+        if not isinstance(aid, str) or not aid:
+            fails.append("m2_new_action_missing_ticket")
+            continue
+        ticket, err = read(fetch, TICKET_PATH.format(quote(aid, safe="")))
+        if err:
+            unavailable.append(f"Research:m2_ticket:{aid}:{err}")
+            continue
+        _, errors = check_ticket(action, ticket, m2,
+                                 (tickets[0].get("tenant_id"), *_series(m2)) if tickets else
+                                 (m2.get("tenant_id"), *_series(m2)), fetch, unavailable)
+        fails.extend(errors)
+    return {"presented": presented, "decision_answered": answered, "new_work": new_work}, fails
 
 
 def _human_observed(t, fails, unavailable, fetch):
