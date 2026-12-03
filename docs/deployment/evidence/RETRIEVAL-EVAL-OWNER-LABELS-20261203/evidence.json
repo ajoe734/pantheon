@@ -2,22 +2,34 @@
   "task_id": "RETRIEVAL-EVAL-OWNER-LABELS-20261203",
   "owner": "Antigravity2",
   "reviewer": "Codex",
-  "recorded_utc": "2026-12-03T23:16:00Z",
-  "base_commit": "3b181ca6baa900a53f6ab7a31c77b84702cf8f57",
+  "recorded_utc": "2026-12-03T23:41:00Z",
+  "base_commit": "3cac11bcfe3d9001c2c6bc5482081dcf276a1348",
   "evidence_level": "local_source_and_real_pg_rls_integration",
   "delivery_state": "source_ready_for_independent_review",
   "review_status": "pending_independent_review",
   "scope": "RC2 case-file and Search evaluation-label input gap under RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113. Read-only owner-receipt label recovery in run_retrieval_eval.py plus unit and real PostgreSQL RLS tests. No runtime writer, migration, endpoint, job, backfill, ranking, or model change.",
   "changed_files": {
     "services/search/evaluation/run_retrieval_eval.py": {
-      "sha256": "9d8f8b1b47f8312dfddc1c0a913520b5d62ad5ff0cc603a424b10642ef2f1198",
-      "summary": "Extends the existing read-only retrieval evaluator with bounded PostgreSQL RLS cohort reads (SET TRANSACTION READ ONLY + SET LOCAL ROLE pantheon_retrieval) and strictly read-only owner-receipt label recovery across all 5 canonical case-file caller paths plus durable Memory usefulness helped marks."
+      "sha256": "57a5cc1890651b7b49877b4264c6aee531cb4c08a39fc74927e184a723e76eaa",
+      "summary": "Extends the existing read-only retrieval evaluator with bounded PostgreSQL RLS cohort reads (SET TRANSACTION READ ONLY + SET LOCAL ROLE pantheon_retrieval) and strictly read-only owner-receipt label recovery across all 5 canonical case-file caller paths (including canonical Research parameters.decision_id, scoped BFF project_packet/project_case_file decoding, and fail-closed paginated run reads with preserved cache errors and owner_reads_truncated visibility) plus durable Memory usefulness helped marks."
     },
     "services/search/tests/test_retrieval_query_log.py": {
-      "sha256": "882c367ba75e9a404ccd31bb1b54fef5e1fac53f020754741492c82326011210",
-      "summary": "Adds unit tests covering all 5 caller paths, durable Memory helped marks, unrelated returned items, prompt/timestamp/candidate non-promotion, absent/unavailable owners, unverified scope, duplicate requests, synthetic requests, ambiguous return-ID maps, HTTP GET auth/byte bounds, read budgets, and a real pgvector/pgvector:0.8.0-pg16 end-to-end tenant+persona RLS isolation test."
+      "sha256": "5373a41fd9f0e53ed20a4770587615c89053ce4f1854857bef49c69bbe669068",
+      "summary": "Adds unit tests covering all 5 caller paths, durable Memory helped marks, real Research create_run/list_runs parameters contract, real BFF project_packet/project_case_file decoding and scope guards, incomplete/MAX_RUN_PAGES-truncated Research pagination cache preservation, unrelated returned items, prompt/timestamp/candidate non-promotion, absent/unavailable owners, unverified scope, duplicate requests, synthetic requests, ambiguous return-ID maps, HTTP GET auth/byte bounds, read budgets, and a real pgvector/pgvector:0.8.0-pg16 end-to-end tenant+persona RLS isolation test."
     }
   },
+  "review_revisions": [
+    {
+      "reopened_head": "2354513418dca0076538dcd83c87b96ee6d0daad",
+      "reviewer": "Codex",
+      "pr": 8402,
+      "fixes": [
+        "P1 Research run contract: _recover_for_evolution_child now reads canonical run.parameters.decision_id (persisted by services/research/main.py:1510 and returned unchanged by list_runs), verifies pool_member.persona_id when present, rejects refused/failed runs, and is tested against the real Research FastAPI create_run + list_runs endpoint.",
+        "P1 BFF projected case_file_view decoding: added _verify_projected_case_file and group-aware _case_file_item_index(allow_projected=True) for real project_packet/project_case_file outputs (omitting subject and per-item group while stripping raw persona_cycle.case_files), enforcing packet tenant, top-level persona_id/decision_type, case_file_id/digest binding, duplicate case_file_id refusal, and evidence/lessons/similar_history group restriction; exercised with real project_packet.",
+        "P2 Incomplete/truncated Research pagination: list_research_runs now caches the full (runs, err) tuple so mid-pagination errors (e.g. http_503) are preserved across cache hits, marks MAX_RUN_PAGES exhaustion (next_cursor still set) as owner_pagination_truncated and sets bounds_and_cost.owner_reads_truncated=true, and _recover_for_evolution_child leaves uniqueness-dependent runs unlabelled whenever the paginated read is incomplete."
+      ]
+    }
+  ],
   "design_and_invariants": {
     "reused_evaluator_contract": {
       "entrypoint": "services/search/evaluation/run_retrieval_eval.py",
@@ -80,7 +92,7 @@
         "existing_reads": [
           "Research owner paginated GET /api/research-orchestrator/runs?limit=50&cursor=..."
         ],
-        "citation_proof": "Verifies unique run matching decision_id, tenant_id, persona_id, exact evolution_case_file SHA-256 digest, and non-none_applicable evolution_child_context.addresses_lessons.lesson_ids."
+        "citation_proof": "Verifies unique run matching canonical parameters.decision_id across a complete paginated read (failing closed on mid-pagination errors or MAX_RUN_PAGES truncation), tenant_id, persona_id, non-refused/non-failed status, exact evolution_case_file SHA-256 digest, and non-none_applicable evolution_child_context.addresses_lessons.lesson_ids."
       }
     },
     "strict_refusals_and_non_promotion": [
@@ -112,13 +124,13 @@
       "name": "unit_and_case_file_regression_suite",
       "command": ".venv-pantheon/bin/python3 -m pytest -v services/search/tests/test_retrieval_query_log.py services/search/tests/test_retrieval_activation.py services/search/tests/test_local_retrieval_isolation.py services/knowledge/test_case_file.py",
       "exit_code": 0,
-      "result": "65 passed, 13 skipped (optional PG/ranx tests without DSN/ranx), 11 subtests passed in 9.88s"
+      "result": "68 passed, 13 skipped (optional PG/ranx tests without DSN/ranx), 11 subtests passed in 11.35s"
     },
     {
       "name": "real_pgvector_rls_and_tenant_persona_isolation_suite",
       "command": "docker run pgvector/pgvector:0.8.0-pg16 (127.0.0.1 ephemeral port, cleaned up via trap) + PANTHEON_RETRIEVAL_INTEGRATION_DSN=<ephemeral_local_dsn> .venv-pantheon/bin/python3 -m pytest -v services/search/tests/test_retrieval_query_log.py -k 'not test_pg_query_log_private_scope_and_eval_unavailable'",
       "exit_code": 0,
-      "result": "20 passed, 1 skipped (ranx not installed in worker venv; ships in Search image), 1 deselected (pre-existing jieba-only index upsert test; jieba ships in Search image) in 3.83s",
+      "result": "23 passed, 1 skipped (ranx not installed in worker venv; ships in Search image), 1 deselected (pre-existing jieba-only index upsert test; jieba ships in Search image) in 4.55s",
       "verified_pg_cases": [
         "test_pg_query_log_private_regardless_of_hits_and_labels_inherit_scope",
         "test_pg_eval_reads_private_rows_only_in_authorized_persona_scope",
