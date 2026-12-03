@@ -3,7 +3,7 @@
   "owner": "Codex",
   "reviewer": "Claude",
   "scope": "Revert PR #8287 only; functional evidence, no hosted execution",
-  "base": "5b34a9eb106421a98ccd71c37d783c5093766ef6",
+  "base": "88c9797f64e3c06e22ded66c7c72a50ac48ebfda",
   "reverted_merge": "90e582051479035b3466262b245fb2af8ea4bdf9",
   "revert_command": "git revert --no-commit -m 1 90e582051479035b3466262b245fb2af8ea4bdf9",
   "conflicts": [
@@ -19,7 +19,7 @@
   "preserved_round_four_evidence": "docs/deployment/evidence/BFF-COCKPIT-SECTION-PARALLEL-READS-20261202/evidence.json",
   "removed_test": "tests/test_cockpit_section_start_order.py asserts the reverted parallel section behavior and is removed by the inverse merge patch, not to pass tests.",
   "validation": {
-    "status": "Refreshed local validation passed; required repository CI and independent exact-head review pending on PR #8369.",
+    "status": "Current-dev refresh: all 466 local tests passed; repository CI and independent exact-head review pending on PR #8369.",
     "batches": [
       {
         "name": "combined_focused",
@@ -100,6 +100,30 @@
         "exit_code": 0,
         "result": "5 passed, 2 warnings in 0.72s",
         "scope": "Pushed head 5caec30280801c6869b03acf06fdb150f1402d5c; source/test blobs unchanged by subsequent docs-only base refresh."
+      },
+      {
+        "name": "current_dev_cockpit_roster",
+        "command": "timeout 600 /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_cockpit_idle_and_routes_cpu.py services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py services/control-plane/bff/tests/test_cockpit_fanout_cpu.py services/control-plane/bff/tests/test_cockpit_directory_timeout_roster.py",
+        "limit_seconds": 600,
+        "exit_code": 0,
+        "result": "69 passed, 11 warnings in 257.03s (0:04:17)",
+        "log_sha256": "38dae98cdec1c45272982f9068fbec9c4378e1073636f69efdfc96e9fd5630e8"
+      },
+      {
+        "name": "current_dev_pulse_inbox_budget_architecture",
+        "command": "timeout 360 /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_management_read_budget.py services/control-plane/bff/tests/test_bff_b3_trading_pulse.py services/control-plane/bff/tests/test_trading_pulse_snapshot_freshness.py services/control-plane/bff/tests/test_bff_b3_human_inbox.py services/control-plane/bff/tests/test_human_inbox_truth.py services/control-plane/bff/tests/test_human_inbox_governance_latency.py services/control-plane/bff/tests/test_human_inbox_owner_filtered_reads.py services/control-plane/bff/tests/test_meetings_human_inbox.py services/control-plane/bff/tests/test_bff_test_architecture.py",
+        "limit_seconds": 360,
+        "exit_code": 0,
+        "result": "234 passed, 4 warnings in 204.03s (0:03:24)",
+        "log_sha256": "46b55ac06da220d8889dcc0006acad1a885ffaf736a7338d44ff9499f206e0da"
+      },
+      {
+        "name": "current_dev_service_acceptance",
+        "command": "timeout 120 /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python3 -m pytest -q -p no:cacheprovider services/control_plane services/control-plane/bff/pm12/test_holdings_serving_binding.py services/control-plane/bff/test_persona_provisioning_route_security.py acceptance/test_cockpit_roster_under_concurrent_reads.py acceptance/test_trading_pulse_operator.py",
+        "limit_seconds": 120,
+        "exit_code": 0,
+        "result": "163 passed, 3 warnings in 20.63s",
+        "log_sha256": "fcb52e9d223ae23a267eea4fffaf304cc8b443c1f91cf00941ff516a86405491"
       }
     ],
     "static_checks": [
@@ -246,15 +270,24 @@
   },
   "current_dev_conflict_refresh": {
     "prior_reviewed_head": "feda225354c691fb758143941083ce2c8934eac0",
-    "base": "5b34a9eb106421a98ccd71c37d783c5093766ef6",
+    "base": "88c9797f64e3c06e22ded66c7c72a50ac48ebfda",
     "method": "Normal merge of latest origin/dev preserving all published task commits.",
     "conflict": "Only docs/operations/problem-register.md, WP3.4 cockpit row.",
     "resolution": "Retained the reviewed round-four revert disposition and unchanged round-four evidence. Preserved every newer dev register line and the chain-owner follow-up paragraph naming BFF-COCKPIT-SHARED-READ-DEADLINE-20261203 and BFF-INBOX-READINESS-READ-LESS-20261203. Corrected the revert reviewer label from Claude2 to the canonical assigned reviewer Claude; follow-up task identities stay as recorded by dev.",
     "runtime_and_test_scope": "BFF source/tests unchanged from reviewed head feda225354c691fb758143941083ce2c8934eac0; incoming dev changes in other services and their evidence are retained from the merge parent, with no task edits.",
-    "validation": "Pending focused Cockpit and inventory rerun; previous validation remains historical evidence.",
+    "validation": "All bounded foreground batches completed with exit 0: 69 Cockpit/roster, 234 pulse/inbox/budget/architecture, 163 service/acceptance tests (466 total). No test assertion or runtime/test file changed during this refresh.",
     "hosted": "Ten hosted six-read rounds remain the chain owner post-deployment obligation; no deployed or accepted claim.",
     "conflict_base": "9d5fc9f3a750701a03fa53fe0fad6f7ab4aff7be",
     "conflict_anchor": "b21156ac2f28eb6f766be39cfc0027f17df8d0ff",
-    "subsequent_base_refresh": "Dev advanced to 5b34a9eb106421a98ccd71c37d783c5093766ef6 with one unrelated register row only; merged cleanly while validations ran. BFF source/tests remain unchanged."
+    "subsequent_base_refresh": "Dev advanced to 5b34a9eb106421a98ccd71c37d783c5093766ef6 with one unrelated register row only; merged cleanly while validations ran. BFF source/tests remain unchanged.",
+    "final_base_delta": "After the 5b34a9eb1 register-only merge, dev advanced to 88c9797f64e3c06e22ded66c7c72a50ac48ebfda with only scripts/ci_docs_only_change.py and scripts/test_ci_docs_only_change.py. Retained both unchanged from dev. No BFF, owner API, test fixture or acceptance change.",
+    "static_checks": [
+      "BFF subtree exactly equals prior reviewed head feda225354c691fb758143941083ce2c8934eac0.",
+      "419 unique registered inventory entries exist and equal current dev; only section-start-order entry removed.",
+      "All 27 directory-roster assertion AST nodes match dev.",
+      "Round-four evidence and hosted concurrent-roster probe/acceptance tests remain byte-identical to dev.",
+      "Every dev register line outside the cockpit row is retained unchanged; newer chain-owner follow-up paragraph is preserved.",
+      "git diff --check, commit trailers, ci_test_inventory.py check and diff_budget.py passed. Production net -34; tests net -359."
+    ]
   }
 }
