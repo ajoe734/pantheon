@@ -15,13 +15,14 @@
   "preserved_round_four_evidence": "docs/deployment/evidence/BFF-COCKPIT-SECTION-PARALLEL-READS-20261202/evidence.json",
   "removed_test": "tests/test_cockpit_section_start_order.py asserts the reverted parallel section behavior and is removed by the inverse merge patch, not to pass tests.",
   "validation": {
-    "status": "in_progress",
+    "status": "focused local validation passed; required repository checks pending on PR",
     "batches": [
       {
         "name": "combined_focused",
         "limit_seconds": 300,
         "exit_code": 124,
-        "result": "Timed out after 158 progress dots, no assertion failure output; not passed. Replaced by independently bounded profiling and contract batches."
+        "result": "Timed out before terminal pytest summary, exit 124; not passed. Superseded by the passing isolated profiling and contract batches.",
+        "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_cockpit_idle_and_routes_cpu.py services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py services/control-plane/bff/tests/test_cockpit_fanout_cpu.py services/control-plane/bff/tests/test_management_read_budget.py services/control-plane/bff/tests/test_bff_b3_trading_pulse.py services/control-plane/bff/tests/test_trading_pulse_snapshot_freshness.py services/control-plane/bff/tests/test_bff_b3_human_inbox.py services/control-plane/bff/tests/test_human_inbox_truth.py services/control-plane/bff/tests/test_human_inbox_governance_latency.py services/control-plane/bff/tests/test_human_inbox_owner_filtered_reads.py services/control-plane/bff/tests/test_meetings_human_inbox.py services/control-plane/bff/tests/test_bff_test_architecture.py"
       },
       {
         "name": "local_roster",
@@ -34,7 +35,27 @@
         "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control_plane services/control-plane/bff/pm12/test_holdings_serving_binding.py services/control-plane/bff/test_persona_provisioning_route_security.py",
         "exit_code": 0,
         "result": "36 passed, 3 warnings in 14.22s"
+      },
+      {
+        "name": "cockpit_and_profiling",
+        "command": "timeout 600 .venv-pantheon/bin/python3 -m pytest -v -p no:cacheprovider services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_cockpit_idle_and_routes_cpu.py services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py services/control-plane/bff/tests/test_cockpit_fanout_cpu.py",
+        "exit_code": 0,
+        "result": "64 passed, 11 warnings in 214.77s (0:03:34)",
+        "log_sha256": "002111e34a9827d848af7dbee9c3457ab09f18bcd56440a69bc856d91380f0e5"
+      },
+      {
+        "name": "pulse_inbox_budget_architecture",
+        "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest -v -p no:cacheprovider services/control-plane/bff/tests/test_management_read_budget.py services/control-plane/bff/tests/test_bff_b3_trading_pulse.py services/control-plane/bff/tests/test_trading_pulse_snapshot_freshness.py services/control-plane/bff/tests/test_bff_b3_human_inbox.py services/control-plane/bff/tests/test_human_inbox_truth.py services/control-plane/bff/tests/test_human_inbox_governance_latency.py services/control-plane/bff/tests/test_human_inbox_owner_filtered_reads.py services/control-plane/bff/tests/test_meetings_human_inbox.py services/control-plane/bff/tests/test_bff_test_architecture.py",
+        "exit_code": 0,
+        "result": "234 passed, 4 warnings in 163.87s (0:02:43)",
+        "log_sha256": "4a973b490ed18c230e99df1941f3bd77cd38ffeeb1355c51337ef8994378f620"
       }
+    ],
+    "static_checks": [
+      "git diff --check: exit 0",
+      "Round-four evidence byte comparison against base: identical",
+      "Pre-round-four source/test byte comparison: identical except preserved 0bccea65a and added roster regression",
+      "Commit trailers checked on task range: exit 0"
     ]
   },
   "hosted_acceptance": {
@@ -116,5 +137,11 @@
   },
   "runtime_budget": {
     "change": "Removes the lazy process-wide 40-thread cockpit section executor. No added or changed persistent writer, recurring job or cache. Existing owner pool, cache caps/TTLs and jobs are restored to pre-#8287 behavior."
+  },
+  "delivery": {
+    "source": "pending independent review and merge",
+    "deployed": false,
+    "accepted": false,
+    "required_checks": "Commit trailers; Runtime mirror guard; Smoke acceptance; Service suites; Pantheon canonical review gate"
   }
 }
