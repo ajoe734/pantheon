@@ -99,6 +99,20 @@ class MarketTimeEvidenceError(SourceEvidenceError):
         self.item_id = item_id
         super().__init__(f"{reason}: collector item {item_id} {detail}")
 
+class NonMarketItemRejected(SourceEvidenceError):
+    """One non-market item fails the record/PIT contract; the rest of its bundle is still valid."""
+
+    def __init__(self, item_id: str, detail: str) -> None:
+        self.item_id = item_id
+        self.reason = "non_market_item_rejected"
+        super().__init__(f"collector item {item_id} rejected: {detail}")
+
+
+# Per-pull bound on non-market item rejections. Nothing is truncated: a pull stops before
+# a bundle whose rejections would exceed it and that bundle continues on the next pull
+# (one bundle's own rejections are always recorded whole, so progress never stalls).
+NON_MARKET_REJECTED_ITEMS_PER_PULL = 50
+
 # Configured ingestion owns persistence; tuple adapter callers retain their
 # existing eager acknowledgement contract. ContextVar isolates concurrent pulls.
 _DEFER_ACK = ContextVar("collector_defer_ack", default=False)
@@ -385,6 +399,9 @@ class VerifiedBundle:
     # Why a producer-partial/paused bundle can be traversed without rows
     # ("superseded:<run_id>" or "market_closure:<date>"); empty = unresolved.
     resolution: str = ""
+    # Non-market item ids rejected individually (published_at after fetched_at): their raw
+    # is hash-verified in manifest order like any row but never stored or turned into a record.
+    rejected_ids: frozenset[str] = frozenset()
 
     @property
     def status(self) -> str:
@@ -709,6 +726,15 @@ def _verify_raw_window(transport: BundleTransport, bundle: VerifiedBundle, *,
         if keepalive is not None:
             keepalive.close()
     return replace(bundle, raw_bytes=raw_bytes, verified_through=verified_through)
+
+
+def _without_rejected_raw(bundle: VerifiedBundle) -> VerifiedBundle:
+    """Drop verified raw bytes that only rejected items reference (rejected raw is never stored)."""
+    def sha(item_id: str) -> str:
+        return str(bundle.manifest_items[item_id].get("content_sha256") or "").strip().lower()
+    kept = {sha(str(row["id"]).strip()) for row in bundle.items if str(row["id"]).strip() not in bundle.rejected_ids}
+    dropped = {sha(item_id) for item_id in bundle.rejected_ids} - kept
+    return replace(bundle, raw_bytes={k: v for k, v in bundle.raw_bytes.items() if k not in dropped})
 
 
 def _read_window(transport, read_verified, wanted_ids, width, deadline, window_start, raw_bytes):
@@ -1610,6 +1636,8 @@ class CollectorBundleAdapter:
         rejected: list[Mapping[str, Any]] = []
         rejected_keys: set[str] = set()
         rejected_items: list[Mapping[str, Any]] = []
+        rejection_bound_hit = False
+        pending_rejections = 0
         window_stops: dict[str, int] = {}
         remaining = max(total_cap, 1)
         unverified_pending = False
@@ -1713,6 +1741,22 @@ class CollectorBundleAdapter:
                             kept_rows.append(row)
                         if len(kept_rows) != len(candidate.items):
                             metadata_bundle = replace(candidate, items=tuple(kept_rows))
+                if self.source_type != "market" and metadata_bundle is None:
+                    # An item whose published_at is after its fetched_at is rejected alone with its
+                    # reason; it is never stored. Rejected rows keep their manifest position and their
+                    # raw is hash-verified in the same ordered window as kept rows, so the existing
+                    # partial cursor (``|items=n``) carries per-item progress across read budgets.
+                    candidate = self._verified_metadata(transport, entry)
+                    rejected_ids = self._nonmarket_rejected_ids(candidate)
+                    if rejected_ids:
+                        window_rows = candidate.items[skip:skip + remaining]
+                        new = sum(1 for row in window_rows if str(row["id"]).strip() in rejected_ids)
+                        if pending_rejections and pending_rejections + new > NON_MARKET_REJECTED_ITEMS_PER_PULL:
+                            # Every rejection is recorded: this bundle waits for the next pull.
+                            rejection_bound_hit = unverified_pending = True
+                            break
+                        pending_rejections += new
+                        metadata_bundle = replace(candidate, rejected_ids=rejected_ids)
                 if self._priority_latest_enabled() and priority_state.get("items") and key <= str(priority_state.get("key") or ""):
                     metadata_bundle = metadata_bundle or self._verify_ordered_bundle(
                         transport, expected_source_id=self.source_id, entry=entry, item_window=(0, 0))
@@ -1747,7 +1791,10 @@ class CollectorBundleAdapter:
                 if metadata_bundle is not None:
                     bundle = _verify_raw_window(
                         transport, metadata_bundle, item_window=(skip, skip + remaining), deadline=deadline,
-                        raw_read_concurrency=self.history_raw_read_concurrency)
+                        raw_read_concurrency=(self.history_raw_read_concurrency
+                                              if self.source_type == "market" else 1))
+                    if bundle.rejected_ids:
+                        bundle = _without_rejected_raw(bundle)
                 else:
                     bundle = self._verify_ordered_bundle(
                         transport, expected_source_id=self.source_id, entry=entry, item_window=(skip, skip + remaining),
@@ -1764,6 +1811,10 @@ class CollectorBundleAdapter:
                 raise
             verified.append(bundle)
             window_stops[bundle.cursor] = skip + remaining
+            if bundle.rejected_ids and all(str(row["id"]).strip() in bundle.rejected_ids
+                                           for row in bundle.items[skip:]):
+                # No deliverable row remains: traversal only, never retried forever.
+                acknowledged_only_keys.add(bundle.cursor)
             if bundle.status in {"partial", "paused"} and not partial_checked:
                 resolution = self._resolve_partial_bundle(transport, bundle, source_entries, deadline)
                 if resolution is not None:
@@ -1796,6 +1847,8 @@ class CollectorBundleAdapter:
             if bundle.verified_through is not None:
                 stop = min(stop, bundle.verified_through)
             for row in bundle.items[skip:stop]:
+                if bundle.rejected_ids and str(row["id"]).strip() in bundle.rejected_ids:
+                    continue
                 all_records.append(self._record(bundle, row, trace_id=trace_id))
 
         # The caller's output cap covers raw + derived feature records together. Shrink the
@@ -1804,7 +1857,8 @@ class CollectorBundleAdapter:
         budget = total_cap
         while True:
             records, next_cursor, raw_plan = self._select_raw(
-                verified, all_records, cursor, budget, skips={base_cursor: partial_skip} if partial_skip else {}
+                verified, all_records, cursor, budget, skips={base_cursor: partial_skip} if partial_skip else {},
+                stops=window_stops,
             )
             cut = verified[-1] if verified and verified[-1].verified_through is not None else None
             if cut is not None and len(records) == len(all_records):
@@ -1863,12 +1917,26 @@ class CollectorBundleAdapter:
             observed = {**observed, "resolved_partial_bundles": resolved}
         if closures and not _DEFER_ACK.get():
             self._record_market_closures(closures)
+        rejected_items.extend(self._consumed_rejections(verified, next_cursor, base_cursor, partial_skip))
         if rejected_items:
             observed = {**observed, "rejected_items": rejected_items, "rejected_item_count": len(rejected_items)}
         no_new_data = bool(verified and boundary is not None
                            and all(b.cursor in acknowledged_only_keys | rejected_keys for b in verified) and complete
                            and not records and not feature_records and not feature_rejected
                            and observed["health_state"] == "healthy")
+        if ((unverified_pending or not complete) and verified and any(b.rejected_ids for b in verified)
+                and not records and not feature_records and not feature_rejected
+                and all(b.cursor in acknowledged_only_keys or b.rejected_ids for b in verified)
+                and next_cursor != cursor and _split_cursor(next_cursor)[0] == verified[-1].cursor):
+            # A verified prefix (whole bundles or the manifest-ordered rows of one) holding only
+            # rejected items was consumed before the per-pull rejection bound, the read deadline
+            # or the output cap (max_records) stopped the pull: it holds no deliverable data, so
+            # it is acknowledged and the rest continues next pull. Health stays as observed.
+            no_new_data = True
+            reason = ("collector_rejection_bound_continuation" if rejection_bound_hit
+                      else "collector_rejection_deadline_continuation" if unverified_pending
+                      else "collector_rejection_output_cap_continuation")
+            observed = {**observed, "continuation_pending": True, "reasons": (*observed["reasons"], reason)}
         if not records and not feature_records and not verified and source_entries and cursor and not partial_cursor:
             # Revalidate the exact consumed boundary over the guarded transport. No raw
             # rows are fetched here: the acknowledged cursor represents their previous
@@ -2195,6 +2263,58 @@ class CollectorBundleAdapter:
         tmp.write_text(json.dumps({"source_id": self.source_id, "cursor": result.next_cursor}), encoding="utf-8")
         os.replace(tmp, path)
 
+    def _nonmarket_pit_rejection(self, row: Mapping[str, Any]) -> NonMarketItemRejected | None:
+        """The one per-item rejection: a non-market published_at later than its fetched_at.
+
+        Times are parsed exactly as ``_record`` parses them. Every other record, connector,
+        entitlement or allowed-use fault is not a per-item rejection and still fails the pull.
+        """
+        if self.source_type == "market":
+            return None
+        item_id = str(row["id"]).strip()
+        fetched_at = _utc(row.get("fetched_at"), f"item {item_id} fetched_at")
+        published_raw = row.get("published_at")
+        published_at = _utc(published_raw, f"item {item_id} published_at", allow_rfc2822=True) if published_raw else fetched_at
+        if published_at <= fetched_at:
+            return None
+        return NonMarketItemRejected(item_id, (
+            f"available_time must be >= event_time (published_at {_iso(published_at)} "
+            f"is after fetched_at {_iso(fetched_at)})"))
+
+    def _consumed_rejections(
+        self, verified: Sequence[VerifiedBundle], next_cursor: str | None,
+        base_cursor: str | None, partial_skip: int,
+    ) -> list[dict[str, Any]]:
+        """Rejections of the rows this pull's cursor moves past, each recorded exactly once.
+
+        Bounded by NON_MARKET_REJECTED_ITEMS_PER_PULL (one bundle's verified window always
+        records whole); rows behind the cursor are re-examined and recorded by a later pull.
+        """
+        if not next_cursor:
+            return []
+        reached, reached_skip = _split_cursor(next_cursor)
+        partial = _PARTIAL_CURSOR_MARK in next_cursor
+        out: list[dict[str, Any]] = []
+        for bundle in verified:
+            if not bundle.rejected_ids or reached is None or reached < bundle.cursor:
+                continue
+            start = partial_skip if bundle.cursor == base_cursor else 0
+            end = reached_skip if (partial and reached == bundle.cursor) else len(bundle.items)
+            for row in bundle.items[start:end]:
+                exc = (self._nonmarket_pit_rejection(row)
+                       if str(row["id"]).strip() in bundle.rejected_ids else None)
+                if exc is not None:
+                    out.append({
+                        "source_id": self.source_id, "run_id": bundle.run_id, "cursor": bundle.cursor,
+                        "item_id": exc.item_id, "reason": exc.reason,
+                        "fetched_at": str(row.get("fetched_at")), "published_at": str(row.get("published_at")),
+                        "detail": str(exc)[:300]})
+        return out
+
+    def _nonmarket_rejected_ids(self, bundle: VerifiedBundle) -> frozenset[str]:
+        return frozenset(str(row["id"]).strip() for row in bundle.items
+                         if self._nonmarket_pit_rejection(row) is not None)
+
     # -- mapping ---------------------------------------------------------------
     def _record(self, bundle: VerifiedBundle, row: Mapping[str, Any], *, trace_id: str) -> SourceRecord:
         item_id = str(row["id"]).strip()
@@ -2209,6 +2329,9 @@ class CollectorBundleAdapter:
         published_at = _utc(published_raw, f"item {item_id} published_at", allow_rfc2822=True) if published_raw else fetched_at
         if self.source_type == "market" and row.get("trade_date"):
             published_at = self._market_event_time(item_id, row, published_raw, published_at, fetched_at)
+        rejection = self._nonmarket_pit_rejection(row)
+        if rejection is not None:
+            raise rejection
         text = row.get("text")
         title = str(row.get("title") or (str(text).strip()[:80] if text else "") or item_id)
         raw_ref = f"raw/{_slug(self.connector_id)}/{_slug(self.dataset)}/date={bundle.date}/bundle-{bundle.run_id}/{PurePosixPath(manifest_item['raw_path']).name}"
@@ -2608,8 +2731,21 @@ class CollectorBundleAdapter:
         cursor: str | None,
         budget: int,
         skips: Mapping[str, int] | None = None,
+        stops: Mapping[str, int] | None = None,
     ) -> tuple[list[SourceRecord], str | None, list[tuple[VerifiedBundle, Mapping[str, Any]]]]:
         skips = skips or {}
+        stops = stops or {}
+
+        def stop_of(bundle: VerifiedBundle) -> int:
+            stop = min(len(bundle.items), stops.get(bundle.cursor, len(bundle.items)))
+            return stop if bundle.verified_through is None else min(stop, bundle.verified_through)
+
+        def kept_between(bundle: VerifiedBundle, lo: int, hi: int) -> int:
+            return sum(1 for row in bundle.items[lo:hi] if str(row["id"]).strip() not in bundle.rejected_ids)
+
+        def deliverable(bundle: VerifiedBundle) -> int:
+            skip = skips.get(bundle.cursor, 0)
+            return kept_between(bundle, skip, len(bundle.items)) if bundle.rejected_ids else max(len(bundle.items) - skip, 0)
         raw_plan = [(b, {}) for b in verified if b.status != "paused"]
         next_cursor = cursor
         for bundle in verified:
@@ -2623,8 +2759,8 @@ class CollectorBundleAdapter:
         # budget is consumed partially (``<key>|items=<n>``) so a bundle bigger than the
         # public cap still makes bounded progress instead of starving every later pull.
         if len(records) < len(all_records) or len(records) < sum(
-            max(len(b.items) - skips.get(b.cursor, 0), 0) for b in verified if b.status != "paused"
-        ):
+            deliverable(b) for b in verified if b.status != "paused"
+        ) or any(b.rejected_ids and stop_of(b) < len(b.items) for b in verified if b.status != "paused"):
             kept = len(records)
             next_cursor = cursor
             running = 0
@@ -2632,6 +2768,27 @@ class CollectorBundleAdapter:
             for bundle in verified:
                 if bundle.status == "paused" and not bundle.resolution:
                     break
+                if bundle.rejected_ids:
+                    # Offsets stay in manifest order; verified rejected rows are consumed
+                    # with the kept rows around them (never past the verified window).
+                    skip_b, stop_b = skips.get(bundle.cursor, 0), stop_of(bundle)
+                    n = kept_between(bundle, skip_b, stop_b)
+                    take = min(n, kept - running)
+                    offset, seen = skip_b, 0
+                    while offset < stop_b:
+                        is_kept = str(bundle.items[offset]["id"]).strip() not in bundle.rejected_ids
+                        if is_kept and seen == take:
+                            break
+                        seen += int(is_kept)
+                        offset += 1
+                    if offset > skip_b:
+                        consumed_bundles.append(bundle)
+                        running += take
+                        next_cursor = (f"{bundle.cursor}{_PARTIAL_CURSOR_MARK}{offset}"
+                                       if offset < len(bundle.items) or bundle.unresolved_partial else bundle.cursor)
+                    if offset < len(bundle.items):
+                        break
+                    continue
                 n = max(len(bundle.items) - skips.get(bundle.cursor, 0), 0)
                 if running + n > kept:
                     take = kept - running
@@ -2978,7 +3135,11 @@ class CollectorBundleAdapter:
             allow_earlier = self._priority_latest_enabled()
             own_names = {entry.name for entry in os.scandir(root)} if allow_earlier else None
             missing: dict[str, tuple[str, str, int | None]] = {}
+            # Individually rejected non-market items were hash-verified but never stored.
+            rejected_ids = self._nonmarket_rejected_ids(bundle)
             for item_id, item in bundle.manifest_items.items():
+                if item_id in rejected_ids:
+                    continue
                 raw_name = PurePosixPath(_safe_raw_path(str(item["raw_path"]))).name
                 expected_sha = str(item["content_sha256"]).lower()
                 expected_bytes = int(item["bytes"]) if "bytes" in item else None
@@ -2992,7 +3153,7 @@ class CollectorBundleAdapter:
             if not missing:
                 return True
             return self._verify_priority_latest_inherited_raw_files(bundle, root=root, missing=missing)
-        except (OSError, ValueError, TypeError, SourceEvidenceError):
+        except (OSError, ValueError, TypeError, KeyError, SourceEvidenceError):
             return False
 
     def _raw_root(self) -> Path:
