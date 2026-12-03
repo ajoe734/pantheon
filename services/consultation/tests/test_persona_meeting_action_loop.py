@@ -18,7 +18,7 @@ from services.consultation import meeting_outputs as mo
 from services.research.tests.test_meeting_action_tickets import (  # noqa: F401  (world is a pytest fixture)
     URL, advance, assignment, command, create, headers, note, world, legacy_internal_request,
 )
-from services.persona.test_meeting_action_execution import action_system, propose  # noqa: F401
+from services.persona.test_meeting_action_execution import action_system, propose, archived_search_owner  # noqa: F401
 from services.persona.test_persona_cycle_controller import system, memory_service, run  # noqa: F401
 
 TENANT = "tenant-a"
@@ -530,8 +530,9 @@ def test_chair_subject_validation_is_bounded_and_optional():
 
 
 @pytest.mark.parametrize('lost_reply', [False, True])
+@pytest.mark.parametrize('search_sources', [False, True])
 def test_return_reviewer_snapshot_correction_and_independent_readback_pg(
-        world, action_system, tmp_path, monkeypatch, lost_reply):
+        world, action_system, tmp_path, monkeypatch, lost_reply, search_sources, archived_search_owner):
     """Real Research return -> ordinary broker -> durable note -> independent chair, across restart."""
     from services.persona.test_meeting_action_execution import returned_ticket, local_review_sources
     from services.research.write_owner import ResearchWriteOwner
@@ -540,6 +541,9 @@ def test_return_reviewer_snapshot_correction_and_independent_readback_pg(
     pid = persona['persona_id']
     stub, _ = returned_ticket(research, pid)
     old, reviewing = local_review_sources(research, persona, stub)
+    if search_sources:
+        controller.owners.env.update(archived_search_owner.env)
+        reviewing['case_file']['groups']['evidence']={'items':copy.deepcopy(archived_search_owner.items)}
     payload = assignment(owner=pid, subject='pool:'+pid)
     payload['meeting_action'].update(meeting_id=old['meeting_id'], source_refs=stub['meeting_action']['source_refs'])
     original = create(world, payload)
@@ -568,11 +572,14 @@ def test_return_reviewer_snapshot_correction_and_independent_readback_pg(
         return response.json()
     monkeypatch.setattr(controller.owners,'_action_http',research_http)
     current, = controller.owners.observe_meeting_actions(persona,{})['runnable']
-    assert current['reviewer_sources']['status']=='ok', current
+    assert current['reviewer_sources']['status']==('partial' if search_sources else 'ok'), current
     newer = [r for r in current['evidence_refs'] if r['meeting_id']==reviewing['meeting_id']
              and ('member_virtual_book' in r['artifact_id'] or r['artifact_id'].endswith('@14'))]
     issuing = next(r for r in current['evidence_refs'] if r['artifact_id'].endswith('@8'))
     selected = [issuing,*newer]
+    if search_sources:
+        selected.append(next(r for r in current['evidence_refs'] if 'ko-ordinary-research' in r['artifact_id']))
+        assert [r['reason'] for r in current['reviewer_sources']['unavailable']]==['test_source_forbidden']*3
     assert len(newer)==2
     propose(gateway,tid,analysis='Corrected comparison uses the observed newer snapshot, with its coverage limitation.',
             evidence_refs=[mo.source_identity(r) for r in selected])
@@ -581,7 +588,7 @@ def test_return_reviewer_snapshot_correction_and_independent_readback_pg(
     prompt = gateway['prompts'][pid]
     assert '@14' in prompt and reviewing['case_file']['digest'] in prompt
     assert 'prior_submission' in prompt and returned['review_decision']['reason'] in prompt
-    assert packet['persona_cycle']['observe_bundle']['meeting_actions']['runnable'][0]['reviewer_sources']['status']=='ok'
+    assert packet['persona_cycle']['observe_bundle']['meeting_actions']['runnable'][0]['reviewer_sources']['status']==('partial' if search_sources else 'ok')
     assert plan['note']['source_refs'][:-1] == [mo.source_identity(r) for r in selected]
     assert plan['result']['status'] == ('unavailable' if lost_reply else 'submitted')
     # Independent owner restart uses the same PostgreSQL records, no in-process note cache.
@@ -614,12 +621,49 @@ def test_return_reviewer_snapshot_correction_and_independent_readback_pg(
     independent=research['consult_identities'][before_source_reads:]
     assert len(independent)==2 and all(i.actor_id=='consultation-svc' and i.tenant_id==TENANT for i in independent)
     assert [mo.source_identity(r) for r in result['source_evidence']] == [mo.source_identity(r) for r in selected]
-    assert len([r for r in result['source_evidence'] if r['meeting_id']==reviewing['meeting_id']])==2
+    assert len([r for r in result['source_evidence'] if r['meeting_id']==reviewing['meeting_id']])==(3 if search_sources else 2)
+    if search_sources:
+        assert result['source_evidence'][-1]['artifact_id'].endswith('ko-ordinary-research')
     # An owner note is immutable; ref digests cannot be swapped by replay.
     changed = copy.deepcopy(plan['note'])
     changed['source_refs'][1]['checksum']=old['case_file']['digest']
     conflict = world[1].post('/api/research/notes',json=changed,headers=headers('persona-pool-cycle',('service',)))
     assert conflict.status_code==409
+
+
+@pytest.mark.parametrize('source_fault', [None,403,503,'unconfigured'])
+def test_independent_archived_search_readback_rechecks_owner(action_system, archived_search_owner, monkeypatch, source_fault):
+    from services.persona.test_meeting_action_execution import returned_ticket, local_review_sources
+    controller,gateway,owner,cap,research=action_system
+    persona=owner.list_json()[0]
+    raw,_=returned_ticket(research,persona['persona_id'])
+    old,new=local_review_sources(research,persona,raw)
+    source=archived_search_owner
+    new['case_file']['groups']['evidence']={'items':copy.deepcopy(source.items)}
+    refs=[{'kind':'meeting_case_item','artifact_id':i['item_id'],'checksum':new['case_file']['digest'],
+           'meeting_id':new['meeting_id'],'case_file_id':new['case_file']['case_file_id']} for i in source.items]
+    fact=next(i for g in new['case_file']['groups'].values() for i in g['items'] if i['item_id'].endswith('@14'))
+    refs.append(mo.source_identity(mo.public_meeting_source(new,fact['item_id'],TENANT)))
+    saved={'note_id':'historical-note','_meeting_digest':'note-digest','source_refs':refs}
+    raw['lifecycle_history']=[{'action':'return','revision':2,'review_decision':raw['review_decision'],
+        'evidence_refs':copy.deepcopy(raw['evidence_refs'])},{'action':'submit','revision':3,
+        'evidence_refs':[{'artifact_id':saved['note_id'],'checksum':saved['_meeting_digest']}]}]
+    monkeypatch.setattr(mo,'_source_meeting',lambda mid,tenant,cache:research['meetings'][mid])
+    if isinstance(source_fault,int): source.faults['http']=source_fault
+    if source_fault=='unconfigured': monkeypatch.delenv('PANTHEON_SOURCE_INGEST_SERVICE_TOKEN')
+    cache={}
+    results=mo._note_meeting_sources(saved,raw,TENANT,cache)
+    assert [r['status'] for r in results[:3]]==['unavailable']*3
+    if source_fault is None:
+        assert all('test_source_forbidden' in r['source_reasons'] for r in results[:3])
+        assert results[3]['status']=='ok'
+    else:
+        reason='search_source_owner_unconfigured' if source_fault=='unconfigured' else f'search_source_owner_http_{source_fault}'
+        assert all(reason in r['source_reasons'] for r in results[:4])
+    assert results[-1]['status']=='ok'  # independent @14 fact survives
+    count=len(source.calls)
+    assert mo._note_meeting_sources(saved,raw,TENANT,cache)==results
+    assert len(source.calls)==count==(0 if source_fault=='unconfigured' else 4)
 
 
 @pytest.mark.parametrize('fault', [None,'swap','ambiguous','legacy','issuer_down','private','test','other_meeting','later_review'])

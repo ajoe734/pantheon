@@ -1349,6 +1349,10 @@ def _archived_search_source(item: Mapping[str, Any], tenant: str, cache: dict,
         if sum(isinstance(k, tuple) and k[0] == "search_source" for k in cache) >= 64:
             raise ValueError("search_source_read_budget_exceeded")
         try:
+            deadline = cache.setdefault(("search_deadline", tenant), time.monotonic() + 10)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ValueError("search_source_read_budget_exceeded")
             base = next((env[k].strip() for k in ("PANTHEON_SOURCE_INGEST_API_URL",
                 "PANTHEON_SOURCE_INGEST_URL", "SOURCE_INGEST_URL") if env.get(k, "").strip()), "")
             keys = (("PERSONA_SOURCE_INGEST_SERVICE_TOKEN", "PERSONA_POOL_SOURCE_READ_TOKEN")
@@ -1360,14 +1364,16 @@ def _archived_search_source(item: Mapping[str, Any], tenant: str, cache: dict,
             request = urllib.request.Request(base.rstrip("/") + "/api/source-ingest/evidence/knowledge-objects/"
                 + urllib.parse.quote(sid, safe=""), headers={"Authorization": "Bearer " + token,
                 "X-Tenant-Id": tenant, "Accept": "application/json"}, method="GET")
-            with urllib.request.urlopen(request, timeout=10) as response:
+            with urllib.request.urlopen(request, timeout=min(10, remaining)) as response:
                 raw = response.read(1048577)
             if len(raw) > 1048576:
                 raise ValueError("search_source_response_budget_exceeded")
             saved = KnowledgeObject.from_dict(json.loads(raw)["knowledge_object"])
             if saved.knowledge_object_id != sid or saved.tenant_id != tenant:
                 raise ValueError("search_source_scope_mismatch")
-            cache[key] = saved
+            # Cache only the eligibility receipt, never another copy of Source text.
+            cache[key] = {"bundle_id": saved.evidence_bundle_id, "test_origin": is_test_origin_record(saved),
+                          "public": "public" in saved.access_scope and not saved.persona_scope and not saved.workspace_scope}
         except urllib.error.HTTPError as exc:
             cache[key] = ValueError(f"search_source_owner_http_{exc.code}")
         except ValueError as exc:
@@ -1379,11 +1385,11 @@ def _archived_search_source(item: Mapping[str, Any], tenant: str, cache: dict,
     saved = cache[key]
     if isinstance(saved, Exception):
         raise saved
-    if saved.evidence_bundle_id != item["evidence_bundle_id"]:
+    if saved["bundle_id"] != item["evidence_bundle_id"]:
         raise ValueError("search_source_bundle_mismatch")
-    if is_test_origin_record(saved):
+    if saved["test_origin"]:
         raise ValueError("test_source_forbidden")
-    if "public" not in saved.access_scope or saved.persona_scope or saved.workspace_scope:
+    if not saved["public"]:
         raise ValueError("private_source_forbidden")
 
 

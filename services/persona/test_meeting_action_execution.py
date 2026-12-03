@@ -1634,6 +1634,132 @@ def hosted_return_sources():
         'PERSONA-MEETING-ACTION-RETURN-SOURCES-20261203/hosted-public-sources.json').read_text())
 
 
+@pytest.fixture
+def archived_search_owner(monkeypatch):
+    """Real Source builder/repository/read route and strict tenant auth; local HTTP bridge.
+
+    Historical provenance comes from the three original GET receipts. The
+    ordinary positive is independently built through Source, with comparable
+    text: content phrases confer neither test status nor permission.
+    """
+    from io import BytesIO
+    from pathlib import Path
+    from types import SimpleNamespace
+    from fastapi import FastAPI
+    from services.consultation import meeting_outputs as mo
+    from services.knowledge.evidence import EvidenceBundleBuilder, EvidenceItem, InMemoryEvidenceRepository
+    from services.source_ingestion.connectors import SourceRecord
+    from services.source_ingestion.routers.ingest_operations import create_ingest_operations_router
+    from services.search.filters import is_test_origin_record
+    import time
+    provenance = json.loads((Path(__file__).resolve().parents[2] / 'docs/deployment/evidence/'
+        'PERSONA-MEETING-ACTION-RETURN-SOURCES-20261203/archived-search-provenance.json').read_text())
+    repo = InMemoryEvidenceRepository()
+    builder = EvidenceBundleBuilder(repo)
+    items = []
+    text = 'Controlled research evidence for the deployed owner chain; compare the observed coverage.'
+    for row in [*provenance['owner_receipt']['rows'], {'source_id':'ko-ordinary-research',
+            'archived_bundle':'bundle-ordinary', 'connector_id':'research-desk',
+            'content_ref':'note:ordinary-research'}]:
+        sid = row['source_id']
+        source = SourceRecord(source_id='source-'+sid, connector_id=row['connector_id'],
+            source_type='internal_note', title='Coverage research', content_ref=row['content_ref'],
+            status='normalized', metadata={'tenant_id':'tenant-a','license_scope':'internal','access_scope':['public']})
+        evidence = EvidenceItem(evidence_item_id='evi-'+sid, source_id=source.source_id,
+            item_type='text_chunk', content_ref=row['content_ref'], citation_label=sid, body=text,
+            metadata={'tenant_id':'tenant-a'})
+        bundle = builder.build_bundle(source_records=[source], evidence_items=[evidence],
+            summary=text, created_by='research-desk', evidence_bundle_id=row['archived_bundle'])
+        ko = builder.build_knowledge_object(knowledge_object_id=sid, source_record=source,
+            evidence_item=evidence, evidence_bundle=bundle, title=source.title, text=text,
+            metadata={'connector_id':row['connector_id'],'content_ref':row['content_ref']})
+        assert is_test_origin_record(ko) == (sid != 'ko-ordinary-research')
+        items.append({'item_id':'evidence:search_excerpt:'+sid, 'kind':'search_excerpt',
+            'source_owner':'search','source_id':sid,'evidence_bundle_id':ko.evidence_bundle_id,
+            'excerpt':text,'subject_fields':{}})
+    secret = 'isolated-source-owner-secret'
+    monkeypatch.setenv('PANTHEON_RUNTIME_JWT_SECRET',secret)
+    token = encode_jwt_hs256({'sub':'isolated-source-reader','roles':['source_ingest_reader'],
+        'tenant_id':'tenant-a','exp':int(time.time())+600},secret=secret)
+    app = FastAPI()
+    app.include_router(create_ingest_operations_router(SimpleNamespace(evidence_repository=repo)))
+    client = TestClient(app)
+    calls, faults = [], {}
+    original = mo.urllib.request.urlopen
+    def get(request, **kwargs):
+        if not request.full_url.startswith('http://source-owner.invalid/'):
+            return original(request, **kwargs)
+        assert request.method == 'GET' and 0 < kwargs['timeout'] <= 10
+        calls.append(request)
+        if faults.get('http'):
+            from urllib.error import HTTPError
+            raise HTTPError(request.full_url,faults['http'],'private upstream body',None,None)
+        response = client.get(urlsplit(request.full_url).path,headers=dict(request.header_items()))
+        if response.status_code != 200:
+            from urllib.error import HTTPError
+            raise HTTPError(request.full_url,response.status_code,'scoped source refusal',None,None)
+        return BytesIO(response.content)
+    monkeypatch.setattr(mo.urllib.request,'urlopen',get)
+    env = {'PANTHEON_SOURCE_INGEST_API_URL':'http://source-owner.invalid',
+        'PERSONA_SOURCE_INGEST_SERVICE_TOKEN':token,'PANTHEON_SOURCE_INGEST_SERVICE_TOKEN':token}
+    for k,v in env.items():
+        monkeypatch.setenv(k,v)
+    return SimpleNamespace(env=env,items=items,calls=calls,faults=faults,repo=repo,client=client,token=token)
+
+
+def test_archived_search_sources_checked_in_ordinary_observe_and_submission(action_system, archived_search_owner):
+    controller,gateway,owner,cap,research=action_system
+    persona=owner.list_json()[0]
+    raw,_=returned_ticket(research,persona['persona_id'])
+    old,new=local_review_sources(research,persona,raw)
+    source=archived_search_owner
+    controller.owners.env.update(source.env)
+    # Same three upstream identities used by both historical November 30 cases.
+    for meeting in (old,new):
+        meeting['case_file']['groups']['evidence']={'items':copy.deepcopy(source.items)}
+    before=copy.deepcopy(research['meetings'])
+    observed,=controller.owners.observe_meeting_actions(persona,{})['runnable']
+    review=observed['reviewer_sources']
+    assert review['status']=='partial'
+    assert [r['reason'] for r in review['unavailable']]==['test_source_forbidden']*3
+    assert len(source.calls)==4  # shared cache across original and reviewing cases
+    assert research['meetings']==before
+    chosen=next(r for r in observed['evidence_refs'] if 'ko-ordinary-research' in r['artifact_id']
+                and r.get('meeting_id')==new['meeting_id'])
+    propose(gateway,raw['ticket_id'],analysis='Independent ordinary Source evidence supports the correction.',
+        evidence_refs=[{k:v for k,v in chosen.items() if k!='excerpt'}])
+    packet=controller.consume_run(persona,'job-1',run(1))
+    plan,=packet['persona_cycle']['meeting_action_attempts']
+    assert plan['result']['status']=='submitted',plan
+    assert plan['note']['source_refs'][0]['artifact_id']==chosen['artifact_id']
+    assert not any('ko-evi-' in r.get('artifact_id','') for r in plan['note']['source_refs'] if isinstance(r,dict))
+
+
+@pytest.mark.parametrize('fault,expected', [('http401','search_source_owner_http_401'),
+    ('http403','search_source_owner_http_403'),('http404','search_source_owner_http_404'),
+    ('http503','search_source_owner_http_503'),('tenant','search_source_scope_mismatch'),
+    ('bundle','search_source_bundle_mismatch'),('unconfigured','search_source_owner_unconfigured')])
+def test_archived_search_owner_failure_preserves_independent_sources(action_system, archived_search_owner, fault, expected):
+    controller,gateway,owner,cap,research=action_system
+    persona=owner.list_json()[0]
+    raw,_=returned_ticket(research,persona['persona_id'])
+    old,new=local_review_sources(research,persona,raw)
+    source=archived_search_owner
+    controller.owners.env.update(source.env)
+    item=copy.deepcopy(source.items[-1])
+    if fault.startswith('http'): source.faults['http']=int(fault[4:])
+    if fault=='tenant': source.repo.get_knowledge_object(item['source_id'],tenant_id='tenant-a').metadata['tenant_id']='tenant-b'
+    if fault=='bundle': item['evidence_bundle_id']='swapped'
+    if fault=='unconfigured': controller.owners.env['PERSONA_SOURCE_INGEST_SERVICE_TOKEN']=''
+    for m in (old,new): m['case_file']['groups']['evidence']={'items':[item]}
+    observed,=controller.owners.observe_meeting_actions(persona,{})['runnable']
+    review=observed['reviewer_sources']
+    assert review['status']=='partial' and len([r for r in observed['evidence_refs']
+        if r.get('meeting_id')==new['meeting_id']])==3
+    assert review['unavailable']==[{'source_ref':item['item_id'],'reason':expected}]
+    assert len(source.calls)==(0 if fault=='unconfigured' else 1)
+
+
 def local_review_sources(research, persona, row):
     """Same public snapshots with isolated test tenant/ticket bindings for execution tests."""
     fixture = hosted_return_sources()
