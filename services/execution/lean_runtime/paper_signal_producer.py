@@ -3333,7 +3333,9 @@ class PaperSignalProducer:
                 continue
             existing = store.get_decision_record(did + SETTLEMENT_RECORD_SUFFIX)
             if existing:
-                if existing.get("status") == STATUS_EXPIRED and isinstance(pending.get("decision_out"), Mapping):
+                if (existing.get("hold_reason") == "operator_paused_hold"
+                        and existing.get("status") == STATUS_EXPIRED
+                        and isinstance(pending.get("decision_out"), Mapping)):
                     journey = self._decision_journey(store, source, pending)
                     self._emit_decision_state(store, did, journey)
                     self._emit_decision_state(store, did, journey, existing)

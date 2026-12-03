@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 # acceptance-owner: PAPER-PAUSED-PARKED-RETENTION-20261203
-"""Read-only operator-window and paused-successor proof (runtime GET and Redis GET).
+"""Read-only operator-window, hold deadline and paused-successor proof.
 
 Run in the paper producer environment with SIGNAL_STORE_URL and
 PANTHEON_RUNTIME_MANAGER_URL and its existing read authentication. Never ticks
 production, reads a queue, mints credentials, pauses a runtime or writes Redis.
 Reads at most 45 day indexes and 2000 decisions per binding; excess fails.
 Exit 77 until an operator-window or paused-successor parked decision exists.
+Retains the R2 resume/replacement checks and checks standalone deadline closes
+using their frozen operator window, settlement, journey and accepted event receipt.
 """
 from datetime import datetime, timedelta, timezone
 import json

@@ -251,6 +251,28 @@ def test_discovery_carries_only_unreplaced_operator_pauses_as_hold_only(monkeypa
     assert producer.degraded_bindings == {}
 
 
+def test_standalone_hold_discovery_requires_authoritative_read(monkeypatch):
+    _, _, binding, _, _ = world(replacement=False)
+    def read(request, **kwargs):
+        if "desired-state?" in request.full_url:
+            return io.BytesIO(json.dumps({"bindings": [], "excluded": [binding]}).encode())
+        raise OSError("standalone hold detail unavailable")
+    monkeypatch.setattr("urllib.request.urlopen", read)
+    with pytest.raises(OSError, match="standalone hold detail unavailable"):
+        psp.fetch_eligible_paper_bindings("http://runtime-manager", now_iso=NOW, raise_on_error=True)
+
+
+def test_standalone_discovery_revalidates_operator_window_after_detail_read(monkeypatch):
+    _, _, binding, _, _ = world(replacement=False)
+    authoritative = deepcopy(binding)
+    authoritative["metadata"]["operator_pause_window"]["resumed_at"] = NOW
+    def read(request, **kwargs):
+        payload = ({"bindings": [], "excluded": [binding]} if "desired-state?" in request.full_url else authoritative)
+        return io.BytesIO(json.dumps(payload).encode())
+    monkeypatch.setattr("urllib.request.urlopen", read)
+    assert psp.fetch_eligible_paper_bindings("http://runtime-manager", now_iso=NOW, raise_on_error=True) == []
+
+
 @pytest.mark.parametrize("paused_at", ["2026-12-02T00:30:00Z", "2026-12-02T03:06:23.284798Z"])
 def test_probe_accepts_deadline_close_and_rejects_corruption_before_and_after_resume(paused_at):
     probe = load_probe("paper-parked-operator-pause")
