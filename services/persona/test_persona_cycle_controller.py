@@ -2754,3 +2754,333 @@ def test_daily_run_capability_binding_fails_closed_on_mismatched_tenant_or_cross
 
     # 3. Missing/unknown persona fails closed completely.
     assert controller.owners.run_capability_binding({"persona_id": "ghost", "tenant_id": TENANT_A}) == {}
+
+
+def test_ordinary_case_file_prompt_and_owner_entry_support_snapshot_schema_ref_and_legacy_unavailable(
+    system, tmp_path, monkeypatch
+):
+    """Gen 3 P0-B: normal build_case_file_prompt + real controller/broker/owner entry.
+
+    Proves:
+    1. No host-generated persona_capability_snapshot invocation occurs before the model runs.
+    2. Normal build_case_file_prompt guides snapshot + include_schema_ref inspection and completes
+       cleanly when the session calls snapshot -> include_schema_ref -> own recall -> proposal submit.
+    3. Legacy 3-tool sessions (no snapshot offered/called) and degraded/unavailable Gateway sessions
+       (unknown_or_degraded, effective=[]) remain operable through the same ordinary entry.
+    """
+    from integrations.openclaw.persona_agent_sync import (
+        LEGACY_PERSONA_BROKERED_TOOLS,
+        PERSONA_AGENT_TOOL_PROFILE,
+        PERSONA_TOOL_PROFILE_REVISION,
+        persona_agent_runtime_policy,
+    )
+    from integrations.openclaw.persona_ooda_runtime import AdapterToolBrokerClient
+    from services.persona.persona_cycle_controller import build_case_file_prompt
+    from services.persona.write_owner import (
+        PersistentCapabilitySnapshotOwner,
+        UpsertCapabilitySnapshotRequest,
+        create_app,
+    )
+    from fastapi.testclient import TestClient
+
+    controller, _, owner, _ = system
+    cap_owner = PersistentCapabilitySnapshotOwner.from_json_path(tmp_path / "cap_gen3.json")
+    cap_owner.upsert(
+        UpsertCapabilitySnapshotRequest(
+            actor_id="operator",
+            snapshot_id="snap-gen3-v1",
+            persona_id="persona-cycle-test",
+            capabilities=["daily_cycle", "persona_capability_snapshot", "research_note"],
+            effective_tools=list(PERSONA_AGENT_TOOL_PROFILE["allow"]),
+            effective_workflows=["persona_daily_cycle"],
+            generated_at="2026-12-03T00:00:00Z",
+            metadata={
+                "tenant_id": TENANT_A,
+                "canonical_write_authority": "persona_service",
+                "profile_revision": PERSONA_TOOL_PROFILE_REVISION,
+                "requestable_capabilities": [
+                    {
+                        "capability_id": "cap-tenant-alpha-research-query",
+                        "name": "tenant_alpha_research_query",
+                        "applicable_questions": "Governed research dataset lookup",
+                        "disclosable": True,
+                        "tenant_ids": [TENANT_A],
+                    }
+                ],
+            },
+        )
+    )
+    controller.owners._action_capability_owner = cap_owner
+    monkeypatch.setenv("PERSONA_SERVICE_TOKEN", "gen3-persona-svc-token")
+    app = create_app(owner=owner, capability_owner=cap_owner)
+    owner_http = TestClient(app)
+
+    def capability_get(persona_id: str, *, tenant_id: str, run_purpose: str, snapshot_id: str | None = None):
+        params = {"run_purpose": run_purpose}
+        if snapshot_id:
+            params["snapshot_id"] = snapshot_id
+        resp = owner_http.get(
+            f"/api/personas/{persona_id}/action-capability",
+            params=params,
+            headers={"Authorization": "Bearer gen3-persona-svc-token", "X-Tenant-Id": tenant_id},
+        )
+        assert resp.status_code == 200, resp.text
+        return resp.json()
+
+    gw_mode = {"state": "verified"}
+
+    def gateway_catalog_get(agent_id: str, *, session_key: str = ""):
+        if gw_mode["state"] == "unavailable":
+            return {
+                "status": "unavailable",
+                "reason": "gateway_rpc_unavailable",
+                "deployed_version": "unknown",
+                "gateway_digest": "unknown",
+                "tools": [],
+            }
+        return {
+            "status": "ok",
+            "runner": "anthropic/claude-sonnet-4-6",
+            "deployed_version": "2026.7.1",
+            "gateway_digest": "sha256:gw-gen3",
+            "tools": [
+                {
+                    "name": t,
+                    "server_id": "openclaw-gateway-core" if t == "read" else "pantheon-persona-tools",
+                    "version": "2026.7.1" if t == "read" else "0.2.0",
+                    "schema_digest": f"sha256:{t}",
+                    "parameters": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {"query": {"type": "string"}},
+                    },
+                }
+                for t in PERSONA_AGENT_TOOL_PROFILE["allow"]
+            ],
+        }
+
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "openclaw-gateway-adapter"))
+    from persona_tool_broker import BrokerConfig, PersonaToolBroker
+
+    agent_profile_mode = {"legacy": False}
+
+    def agent_lookup(aid: str):
+        if aid != "persona-cycle-test":
+            return None
+        if agent_profile_mode["legacy"]:
+            legacy_policy = persona_agent_runtime_policy()["tools"]
+            legacy_policy = {**legacy_policy, "allow": ["read", *LEGACY_PERSONA_BROKERED_TOOLS]}
+            return {"id": aid, "tools": legacy_policy}
+        return {"id": aid, "tools": persona_agent_runtime_policy()["tools"]}
+
+    broker = PersonaToolBroker(
+        BrokerConfig(
+            enabled=True,
+            token="gen3-broker-tok",
+            registry_ttl_seconds=0.0,
+            state_path=str(tmp_path / "gen3_broker.sqlite3"),
+        ),
+        agent_lookup=agent_lookup,
+        memory_get=lambda *a, **kw: {"hits": []},
+        capability_get=capability_get,
+        gateway_catalog_get=gateway_catalog_get,
+    )
+
+    registered_runs = []
+
+    def real_client_post(url: str, body: bytes, headers: dict, timeout: float) -> bytes:
+        payload = json.loads(body.decode("utf-8"))
+        reg = broker.register_run(
+            payload["persona_id"],
+            payload["purpose"],
+            payload["session_user"],
+            tenant_id=payload.get("tenant_id"),
+            snapshot_id=payload.get("snapshot_id"),
+            profile_revision=payload.get("profile_revision"),
+        )
+        registered_runs.append(reg)
+        return json.dumps({"status": "ok", "run": reg}).encode("utf-8")
+
+    client = AdapterToolBrokerClient("http://adapter.local", "fixture-adapter-token", post=real_client_post)
+    client.run_record = broker.run_record  # type: ignore[method-assign]
+    controller.tool_broker = client
+
+    persona = owner.get("persona-cycle-test").model_dump(mode="json")
+    open_ticket_id = "rt-action-2bebc64659c5aa1913b5e06bea047e92"
+    observe = {
+        "pool": {"digest": "d-gen3"},
+        "meeting_actions": {
+            "runnable": [
+                {
+                    "ticket_id": open_ticket_id,
+                    "meeting_id": "mtg-59471efd53feb455",
+                    "state": "open",
+                    "deliverable": "Investigate hypothesis with session-available tools",
+                    "evidence_refs": [{"ref_id": f"facts:meeting_action_ticket:{open_ticket_id}"}],
+                }
+            ]
+        },
+    }
+    case_file = {
+        "case_file_id": "cf-gen3",
+        "groups": {
+            "facts": {
+                "status": "ok",
+                "items": [{"item_id": f"facts:meeting_action_ticket:{open_ticket_id}"}],
+            }
+        },
+    }
+    prompt = build_case_file_prompt(persona, observe, case_file)
+    assert "persona_capability_snapshot" in prompt and "include_schema_ref" in prompt
+    assert open_ticket_id in prompt
+
+    def invoke_broker(persona_id: str, session_key: str, run_id: str, tc_id: str, tool_name: str, params: dict):
+        auth = broker.handle(
+            authorization="Bearer gen3-broker-tok",
+            body={
+                "tool": tool_name,
+                "agent_id": persona_id,
+                "run_id": run_id,
+                "session_key": session_key,
+                "tool_call_id": tc_id,
+                "params": params,
+            },
+            authorize_only=True,
+        )
+        assert auth.status_code == 200, auth.body
+        resp = broker.handle(
+            authorization="Bearer gen3-broker-tok",
+            body={
+                "tool": tool_name,
+                "agent_id": persona_id,
+                "run_id": run_id,
+                "session_key": session_key,
+                "tool_call_id": tc_id,
+                "params": params,
+            },
+        )
+        assert resp.status_code == 200, resp.body
+        return resp.body["result"]
+
+    # Scenario 1: Verified session uses snapshot + include_schema_ref, then own recall + proposal submit.
+    seen_schema_lookup = {}
+
+    def verified_runner(persona_id: str, received_prompt: str, *, session_user: str):
+        assert received_prompt == prompt
+        session_key = f"agent:{persona_id}:openresponses-user:{session_user}"
+        # Prove no host-generated snapshot call happened prior to model turn execution.
+        pre_record = broker.run_record(registered_runs[-1]["run_ref"])
+        assert pre_record is not None and pre_record["calls"] == []
+        snap = invoke_broker(persona_id, session_key, "gw-gen3-1", "tc-snap-1", "persona_capability_snapshot", {})
+        assert snap["snapshot_id"] == "snap-gen3-v1" and snap["catalog_status"] == "verified"
+        recall_entry = next(e for e in snap["effective"] if e["capability_id"] == "persona_memory_recall")
+        assert snap["requestable"] and snap["requestable"][0]["capability_id"] == "cap-tenant-alpha-research-query"
+        detail = invoke_broker(
+            persona_id,
+            session_key,
+            "gw-gen3-1",
+            "tc-snap-2",
+            "persona_capability_snapshot",
+            {"include_schema_ref": recall_entry["schema_ref"]},
+        )
+        seen_schema_lookup.update(detail["schema_lookup"])
+        invoke_broker(persona_id, session_key, "gw-gen3-1", "tc-mem-1", "persona_memory_recall", {"query": "open work", "bank": "own"})
+        invoke_broker(
+            persona_id,
+            session_key,
+            "gw-gen3-1",
+            "tc-prop-1",
+            "persona_proposal_submit",
+            {
+                "kind": "no_action",
+                "reason": "Checked session capability snapshot and candidate schema.",
+                "evidence_refs": [],
+                "case_file_item_ids": [f"facts:meeting_action_ticket:{open_ticket_id}"],
+            },
+        )
+        return SimpleNamespace(
+            status="completed", persona_id=persona_id, decision="done", response_id="gw-gen3-1",
+            to_dict=lambda: {"status": "completed"},
+        )
+
+    controller.turn_runner = verified_runner
+    tool_use_verified: dict = {}
+    _, out1, _ = controller._brokered_turn(persona, prompt, tool_use_verified)
+    assert len(out1.proposals) == 1
+    assert seen_schema_lookup["status"] == "found"
+    assert seen_schema_lookup["capability_id"] == "persona_memory_recall"
+    rec1 = broker.run_record(tool_use_verified["run_ref"])
+    assert [c["tool"] for c in rec1["calls"]] == [
+        "persona_capability_snapshot",
+        "persona_capability_snapshot",
+        "persona_memory_recall",
+        "persona_proposal_submit",
+    ]
+
+    # Scenario 2: Legacy 3-tool session (snapshot not offered / not called) remains completely operable.
+    agent_profile_mode["legacy"] = True
+
+    def legacy_runner(persona_id: str, received_prompt: str, *, session_user: str):
+        session_key = f"agent:{persona_id}:openresponses-user:{session_user}"
+        invoke_broker(persona_id, session_key, "gw-gen3-2", "tc-mem-legacy", "persona_memory_recall", {"query": "legacy", "bank": "own"})
+        invoke_broker(
+            persona_id,
+            session_key,
+            "gw-gen3-2",
+            "tc-prop-legacy",
+            "persona_proposal_submit",
+            {
+                "kind": "no_action",
+                "reason": "Legacy 3-tool session; persona_capability_snapshot not offered.",
+                "evidence_refs": [],
+                "none_applicable_reason": "Legacy session remains operable without dummy snapshot call.",
+            },
+        )
+        return SimpleNamespace(
+            status="completed", persona_id=persona_id, decision="done", response_id="gw-gen3-2",
+            to_dict=lambda: {"status": "completed"},
+        )
+
+    controller.turn_runner = legacy_runner
+    tool_use_legacy: dict = {}
+    _, out2, _ = controller._brokered_turn(persona, prompt, tool_use_legacy)
+    assert len(out2.proposals) == 1
+    rec2 = broker.run_record(tool_use_legacy["run_ref"])
+    assert [c["tool"] for c in rec2["calls"]] == ["persona_memory_recall", "persona_proposal_submit"]
+
+    # Scenario 3: Degraded/unavailable Gateway catalog leaves session operable with explicit unknown_or_degraded.
+    agent_profile_mode["legacy"] = False
+    gw_mode["state"] = "unavailable"
+    degraded_seen = {}
+
+    def degraded_runner(persona_id: str, received_prompt: str, *, session_user: str):
+        session_key = f"agent:{persona_id}:openresponses-user:{session_user}"
+        snap = invoke_broker(persona_id, session_key, "gw-gen3-3", "tc-snap-deg", "persona_capability_snapshot", {})
+        degraded_seen.update(snap)
+        invoke_broker(persona_id, session_key, "gw-gen3-3", "tc-mem-deg", "persona_memory_recall", {"query": "degraded", "bank": "own"})
+        invoke_broker(
+            persona_id,
+            session_key,
+            "gw-gen3-3",
+            "tc-prop-deg",
+            "persona_proposal_submit",
+            {
+                "kind": "no_action",
+                "reason": "Gateway capability catalog unavailable; reporting unverified capability state.",
+                "evidence_refs": [],
+                "none_applicable_reason": "Proceeded with offered tools while capability snapshot was degraded.",
+            },
+        )
+        return SimpleNamespace(
+            status="completed", persona_id=persona_id, decision="done", response_id="gw-gen3-3",
+            to_dict=lambda: {"status": "completed"},
+        )
+
+    controller.turn_runner = degraded_runner
+    tool_use_deg: dict = {}
+    _, out3, _ = controller._brokered_turn(persona, prompt, tool_use_deg)
+    assert len(out3.proposals) == 1
+    assert degraded_seen["catalog_status"] == "degraded"
+    assert degraded_seen["gateway_status"] == "unavailable"
+    assert degraded_seen["effective"] == []
+    assert degraded_seen["unknown_or_degraded"]
