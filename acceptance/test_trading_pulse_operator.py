@@ -659,3 +659,363 @@ def test_ordinary_cash_ranking_still_requires_currency_unit():
     world = fixture()
     world["rankings"]["items"][0]["items"][0]["ranking_unit"] = "fraction"
     assert "ranked_unit_mismatch" in probe.check(fetcher(world), "tenant-a")["failed"]
+
+
+# Hosted shape of 2026-12-03 13:45Z (Root 47099036020): after Taiwan close the
+# producer's valuation attempt reports marks_unavailable at 13:45:13Z while the
+# raw telemetry still holds a known reconciled quarter_equity observation at
+# 2026-12-03T00:00:00Z and healthy heartbeats. BFF keeps valuation_status
+# last_valued_sample and ranks all three rows.
+CLOSE_START = "2026-11-20T00:00:00Z"
+CLOSE_PNL_AT = "2026-12-03T00:00:00Z"
+CLOSE_FAIL_AT = "2026-12-03T13:45:13Z"
+CLOSE_SNAP_AT = "2026-12-03T13:46:30Z"
+HOSTED_20261203_ROWS = (
+    ("persona-ee7112a829d38b9135ac", "衡岳", "rt-3b65a843", "rb-2b0df30559154a93902c209b0318d95c",
+     "0050.TWSE", 16957.40970875, 0.012, 3),
+    ("persona-2448c7053e33ea48da47", "青禾", "rt-ad81501b", "rb-eb74118dd3ca4b169496b1c239087512",
+     "2330.TWSE", 2564.09, 0.008, 3),
+    ("persona-6507750312870d03a241", "澄川", "rt-3252fa75", "rb-a2cb762c5aeb42ebbcf8f2e6894a1bc4",
+     "2317.TWSE", -184.95, 0.005, 1),
+)
+
+
+def after_close_20261203_fixture():
+    people = [{"id": pid, "name": name, "tenant_id": "tenant-dev"}
+              for pid, name, *_ in HOSTED_20261203_ROWS]
+    bindings = [{"runtime_id": rid, "binding_id": bid, "persona_id": pid,
+                 "metadata": {"tenant_id": "tenant-dev"}, "deployment_stage": "paper", "status": "active"}
+                for pid, _, rid, bid, *_ in HOSTED_20261203_ROWS]
+    raw = {}
+    rows = []
+    for pid, name, rid, bid, symbol, pnl, dd, fills in HOSTED_20261203_ROWS:
+        raw[rid] = {
+            "runtime_id": rid, "binding_id": bid, "tenant_id": "tenant-dev",
+            "last_event_at": CLOSE_SNAP_AT, "collected_at": CLOSE_SNAP_AT,
+            "pnl_at": CLOSE_PNL_AT, "pnl": pnl, "pnl_currency": None,
+            "pnl_period_start_at": CLOSE_START,
+            "pnl_definition": "fill_cash_ledger_mark_to_market",
+            "drawdown_at": CLOSE_PNL_AT, "drawdown": dd,
+            "sharpe_ratio": None, "avg_slippage_bps": 0, "ledger_fill_count": fills,
+            "positions": [{"symbol": symbol, "quantity": 100, "currency": "TWD"}],
+            "last_fill": {"symbol": symbol, "currency": "TWD"},
+            "_currency_by_symbol": {symbol: "TWD"},
+            "staleness": {"is_stale": False, "status": "fresh", "age_seconds": 12, "threshold_seconds": 300},
+            "_valuation_attempt_at": CLOSE_SNAP_AT,
+            "_valuation_failure": {
+                "status": "marks_unavailable", "code": "marks_unavailable",
+                "at": CLOSE_FAIL_AT, "symbols": [symbol],
+            },
+            "quarter_equity_observations": [
+                {
+                    "schema_version": "quarter_equity.v1", "status": "known",
+                    "runtime_id": rid, "binding_id": bid,
+                    "as_of": CLOSE_PNL_AT, "period_start_at": CLOSE_START,
+                    "currency": "TWD", "valuation_method": "fill_cash_ledger_mark_to_market",
+                    "initial_cash": 100000.0, "equity": 100000.0 + pnl, "pnl": pnl,
+                    "fill_count": fills,
+                },
+                {
+                    "schema_version": "quarter_equity.v1", "status": "unknown",
+                    "reason": "marks_unavailable", "runtime_id": rid, "binding_id": bid,
+                    "as_of": CLOSE_FAIL_AT,
+                },
+            ],
+        }
+        rows.append({
+            "runtime_id": rid, "runtime_binding_id": bid,
+            "persona_id": pid, "persona_name": name,
+            "deployment_stage": "paper",
+            "initial_cash": 100000.0,
+            "return_on_capital": round(pnl / 100000.0, 8),
+            "telemetry_summary": {"metrics": {
+                "pnl": pnl, "drawdown": dd, "sharpe_ratio": None,
+                "avg_slippage_bps": 0, "total_trades": fills, "fill_rate": None,
+            }},
+            "performance_context": {
+                "latest_report_at": CLOSE_SNAP_AT, "snapshot_at": CLOSE_SNAP_AT,
+                "pnl_at": CLOSE_PNL_AT, "pnl_period_start_at": CLOSE_START,
+                "pnl_definition": "fill_cash_ledger_mark_to_market",
+                "pnl_currency": "TWD", "source_status": "available",
+                "valuation_status": "last_valued_sample",
+                "valuation_failure_reason": "marks_unavailable",
+            },
+            "latest_outcome": {}, "links": {"persona": "/management/personas/" + pid},
+        })
+    scope = {"status": "verified", "tenant_id": "tenant-dev", "persona_count": 3, "runtime_count": 3,
+             "by_stage": {"paper": {"persona_count": 3, "runtime_count": 3}}}
+    total_pnl = sum(r[5] for r in HOSTED_20261203_ROWS)
+    summary = {
+        "operator_scope": scope, "runtime_count": 3,
+        "total_trades": sum(r[7] for r in HOSTED_20261203_ROWS),
+        "pnl_groups": [{
+            "stage": "paper", "currency": "TWD",
+            "pnl_definition": "fill_cash_ledger_mark_to_market",
+            "period_start_at": CLOSE_START, "period_end_at": CLOSE_PNL_AT, "as_of": CLOSE_PNL_AT,
+            "value": total_pnl, "covered_persona_count": 3, "eligible_persona_count": 3,
+        }],
+    }
+    blocks = []
+    for metric in ("pnl", "drawdown", "fill_rate", "sharpe_ratio"):
+        items = []
+        for row in rows:
+            val = row["telemetry_summary"]["metrics"].get(metric)
+            if val is None:
+                continue
+            if metric == "pnl":
+                items.append({
+                    "runtime_id": row["runtime_id"], "runtime_binding_id": row["runtime_binding_id"],
+                    "persona_name": row["persona_name"], "links": row["links"],
+                    "ranking_metric_value": row["return_on_capital"],
+                    "ranking_unit": "fraction",
+                    "comparison_scope": {
+                        "stage": "paper", "unit": "fraction", "currency": "TWD",
+                        "definition": "fill_cash_ledger_mark_to_market",
+                        "period": {"basis": "return_on_capital"}, "basis": "return_on_capital",
+                    },
+                    "performance_context": copy.deepcopy(row["performance_context"]),
+                })
+            else:
+                items.append({
+                    "runtime_id": row["runtime_id"], "runtime_binding_id": row["runtime_binding_id"],
+                    "persona_name": row["persona_name"], "links": row["links"],
+                    "ranking_metric_value": val, "ranking_unit": "fraction",
+                    "comparison_scope": {"stage": "paper", "unit": "fraction"},
+                    "performance_context": copy.deepcopy(row["performance_context"]),
+                })
+        blocks.append({"metric": metric, "items": items,
+                       "eligible_item_count": len(items), "missing_metric_count": 3 - len(items)})
+    return {
+        "people": people, "bindings": bindings, "raw": raw,
+        "pulse": {"summary": summary, "runtime_rows": rows},
+        "rankings": {"summary": {"operator_scope": copy.deepcopy(scope)}, "items": blocks},
+    }
+
+
+def after_close_fetcher(world):
+    def fetch(path):
+        parsed = urlsplit(path)
+        if parsed.path == "/api/v1/personas":
+            return {"data": world["people"]}
+        if parsed.path == "/api/v1/runtime-bindings":
+            return {"data": world["bindings"]}
+        if parsed.path == "/bff/management/trading-pulse":
+            return {"data": world["pulse"]}
+        if parsed.path.endswith("/rankings"):
+            return {"data": world["rankings"]}
+        if parsed.path.startswith("/api/v1/telemetry/"):
+            return {"data": world["raw"][parsed.path.split("/")[-2]]}
+        if parsed.path == "/bff/management/trade-journeys":
+            return {"data": {"items": []}}
+        raise AssertionError(path)
+    return fetch
+
+
+def test_after_close_last_valued_sample_passes_probe():
+    world = after_close_20261203_fixture()
+    calls = []
+    base = after_close_fetcher(world)
+    report = probe.check(lambda path: calls.append(path) or base(path), "tenant-dev")
+    assert report == {"passed": True, "failed": [], "runtime_count": 3, "persona_count": 3}, report
+    assert sum(1 for c in calls if c.startswith("/api/v1/telemetry/")) == 3
+    assert not any("position" in c or "ledger" in c for c in calls)
+
+
+def test_after_close_last_valued_sample_matches_actual_bff_service():
+    from services.control_plane.bff.management_read_models import service as bff
+
+    world = after_close_20261203_fixture()
+    bff_rows = []
+    for pid, name, rid, bid, *_ in HOSTED_20261203_ROWS:
+        raw = world["raw"][rid]
+        row = {
+            "runtime_id": rid, "runtime_binding_id": bid,
+            "persona_id": pid, "persona_name": name,
+            "deployment_stage": "paper", "status": "active",
+            "telemetry_summary": {"metrics": {
+                "pnl": raw["pnl"], "drawdown": raw["drawdown"],
+                "sharpe_ratio": raw["sharpe_ratio"], "avg_slippage_bps": raw["avg_slippage_bps"],
+                "total_trades": raw["ledger_fill_count"], "fill_rate": None,
+            }},
+            "latest_outcome": {}, "links": {"persona": "/management/personas/" + pid},
+        }
+        bff._pulse_performance(row, raw, CLOSE_SNAP_AT)
+        ctx = row["performance_context"]
+        assert ctx["valuation_status"] == "last_valued_sample"
+        assert ctx["source_status"] == "available"
+        assert ctx["valuation_failure_reason"] == "marks_unavailable"
+        bff_rows.append(row)
+
+    world["pulse"]["runtime_rows"] = bff_rows
+    world["pulse"]["summary"]["pnl_groups"] = bff._pulse_pnl_groups(bff_rows)
+    ranking_inputs = [
+        {
+            **row,
+            "pnl": row["telemetry_summary"]["metrics"]["pnl"],
+            "drawdown": row["telemetry_summary"]["metrics"]["drawdown"],
+            "fill_rate": row["telemetry_summary"]["metrics"]["fill_rate"],
+            "sharpe_ratio": row["telemetry_summary"]["metrics"]["sharpe_ratio"],
+        }
+        for row in bff_rows
+    ]
+    world["rankings"]["items"] = bff._build_management_trading_pulse_ranking_blocks(ranking_inputs, limit=200)
+    assert len(world["pulse"]["summary"]["pnl_groups"]) == 1
+    assert world["pulse"]["summary"]["pnl_groups"][0]["covered_persona_count"] == 3
+    for metric in ("pnl", "drawdown"):
+        block = next(b for b in world["rankings"]["items"] if b["metric"] == metric)
+        assert block["eligible_item_count"] == 3 and block["missing_metric_count"] == 0
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
+    assert report == {"passed": True, "failed": [], "runtime_count": 3, "persona_count": 3}, report
+
+
+def _exclude_row_from_after_close_world(world, runtime_id):
+    excluded_pnl = world["raw"][runtime_id]["pnl"]
+    group = world["pulse"]["summary"]["pnl_groups"][0]
+    group["value"] -= excluded_pnl
+    group["covered_persona_count"] -= 1
+    for block in world["rankings"]["items"]:
+        removed = sum(1 for item in block["items"] if item["runtime_id"] == runtime_id)
+        block["items"] = [item for item in block["items"] if item["runtime_id"] != runtime_id]
+        block["eligible_item_count"] -= removed
+        block["missing_metric_count"] += removed
+
+
+@pytest.mark.parametrize("staleness_patch", [
+    {"is_stale": True, "status": "fresh", "age_seconds": 12, "threshold_seconds": 300},
+    {"is_stale": False, "status": "stale", "age_seconds": 12, "threshold_seconds": 300},
+    {"is_stale": False, "status": "fresh", "age_seconds": 301, "threshold_seconds": 300},
+], ids=["is_stale", "status_stale", "age_over_threshold"])
+def test_after_close_heartbeat_staleness_still_excludes_and_fails_if_ranked(staleness_patch):
+    world = after_close_20261203_fixture()
+    world["raw"]["rt-3252fa75"]["staleness"] = copy.deepcopy(staleness_patch)
+    # Pulse ranks the heartbeat-stale row anyway: probe must fail, never pass or skip.
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
+    assert not report["passed"]
+    for expected_failure in (
+        "pnl_group_denominator_mismatch",
+        "ranked_comparison_scope_mismatch",
+        "ranking_denominator_mismatch:pnl",
+        "ranking_observation_coverage_mismatch:pnl",
+        "ranking_denominator_mismatch:drawdown",
+        "ranking_observation_coverage_mismatch:drawdown",
+    ):
+        assert expected_failure in report["failed"], report["failed"]
+    # Once Pulse properly excludes the stale row from groups and rankings, probe passes.
+    _exclude_row_from_after_close_world(world, "rt-3252fa75")
+    assert probe.check(after_close_fetcher(world), "tenant-dev")["passed"]
+
+
+@pytest.mark.parametrize("mutation", [
+    "no_observations",
+    "only_unknown_observation",
+    "wrong_binding",
+    "wrong_runtime",
+    "earlier_as_of",
+    "unreconciled_equity",
+    "failure_missing_at",
+    "failure_equal_pnl_at",
+    "failure_before_pnl_at",
+])
+def test_valuation_failure_without_later_known_sample_at_pnl_at_excludes_and_fails_if_ranked(mutation):
+    world = after_close_20261203_fixture()
+    raw = world["raw"]["rt-3252fa75"]
+    if mutation == "no_observations":
+        raw.pop("quarter_equity_observations")
+    elif mutation == "only_unknown_observation":
+        raw["quarter_equity_observations"] = [raw["quarter_equity_observations"][1]]
+    elif mutation == "wrong_binding":
+        raw["quarter_equity_observations"][0]["binding_id"] = "rb-other"
+    elif mutation == "wrong_runtime":
+        raw["quarter_equity_observations"][0]["runtime_id"] = "rt-other"
+    elif mutation == "earlier_as_of":
+        raw["quarter_equity_observations"][0]["as_of"] = "2026-12-02T00:00:00Z"
+    elif mutation == "unreconciled_equity":
+        raw["quarter_equity_observations"][0]["equity"] = 1.0
+    elif mutation == "failure_missing_at":
+        raw["_valuation_failure"].pop("at")
+    elif mutation == "failure_equal_pnl_at":
+        raw["_valuation_failure"]["at"] = CLOSE_PNL_AT
+    elif mutation == "failure_before_pnl_at":
+        raw["_valuation_failure"]["at"] = "2026-12-02T23:59:59Z"
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
+    assert not report["passed"]
+    for expected_failure in (
+        "pnl_group_denominator_mismatch",
+        "ranked_comparison_scope_mismatch",
+        "ranking_denominator_mismatch:pnl",
+        "ranking_observation_coverage_mismatch:pnl",
+        "ranking_denominator_mismatch:drawdown",
+        "ranking_observation_coverage_mismatch:drawdown",
+    ):
+        assert expected_failure in report["failed"], report["failed"]
+    _exclude_row_from_after_close_world(world, "rt-3252fa75")
+    assert probe.check(after_close_fetcher(world), "tenant-dev")["passed"]
+
+
+def test_all_three_rows_stale_when_ranked_reports_all_five_root_47099036020_codes():
+    world = after_close_20261203_fixture()
+    for raw in world["raw"].values():
+        raw["quarter_equity_observations"] = [raw["quarter_equity_observations"][1]]
+    report = probe.check(after_close_fetcher(world), "tenant-dev")
+    assert not report["passed"]
+    for expected_failure in (
+        "pnl_group_scope_mismatch",
+        "ranking_denominator_mismatch:drawdown",
+        "ranking_denominator_mismatch:pnl",
+        "ranking_observation_coverage_mismatch:drawdown",
+        "ranking_observation_coverage_mismatch:pnl",
+    ):
+        assert expected_failure in report["failed"], report["failed"]
+
+
+def test_facts_helpers_share_single_last_valued_sample_rule_across_callers():
+    from acceptance.trading_pulse_facts import (
+        fill_rate_facts,
+        last_valued_sample_after_failure,
+        pnl_groups,
+        pnl_scope,
+        source_stale,
+    )
+
+    world = after_close_20261203_fixture()
+    raw = copy.deepcopy(world["raw"]["rt-3b65a843"])
+    raw["fill_rate_details"] = {
+        "status": "known", "numerator": 100, "denominator": 100, "unit": "shares",
+        "window": {"start_at": CLOSE_START, "end_exclusive_at": CLOSE_PNL_AT},
+    }
+    bid = raw["binding_id"]
+    assert last_valued_sample_after_failure(raw) is True
+    assert source_stale(raw) is False
+    assert source_stale(raw, binding_id=bid) is False
+    assert pnl_scope(raw, "paper", bid) == (
+        "paper", "TWD", CLOSE_START, CLOSE_PNL_AT, "fill_cash_ledger_mark_to_market"
+    )
+    assert len(pnl_groups([{"persona_id": "p1", "stage": "paper", "binding_id": bid, "raw": raw}])) == 1
+    assert fill_rate_facts(raw, "0050.TWSE")["fill_rate_state"] == "known"
+
+    # Timezone-equivalent offset is accepted; naive timestamps are rejected.
+    tz_raw = copy.deepcopy(raw)
+    tz_raw["quarter_equity_observations"][0]["as_of"] = "2026-12-03T08:00:00+08:00"
+    tz_raw["_valuation_failure"]["at"] = "2026-12-03T21:45:13+08:00"
+    assert source_stale(tz_raw, binding_id=bid) is False
+
+    naive_raw = copy.deepcopy(raw)
+    naive_raw["_valuation_failure"]["at"] = "2026-12-03T13:45:13"
+    assert source_stale(naive_raw, binding_id=bid) is True
+
+    # Heartbeat staleness overrides last_valued_sample across all callers.
+    hb_stale = copy.deepcopy(raw)
+    hb_stale["staleness"] = {"is_stale": True}
+    assert source_stale(hb_stale, binding_id=bid) is True
+    assert pnl_scope(hb_stale, "paper", bid) is None
+    assert pnl_groups([{"persona_id": "p1", "stage": "paper", "binding_id": bid, "raw": hb_stale}]) == []
+    assert fill_rate_facts(hb_stale, "0050.TWSE")["fill_rate_state"] == "stale"
+
+    # Valuation failure without a known sample at pnl_at stays stale across all callers.
+    no_sample = copy.deepcopy(raw)
+    no_sample["quarter_equity_observations"] = [no_sample["quarter_equity_observations"][1]]
+    assert last_valued_sample_after_failure(no_sample, binding_id=bid) is False
+    assert source_stale(no_sample, binding_id=bid) is True
+    assert pnl_scope(no_sample, "paper", bid) is None
+    assert pnl_groups([{"persona_id": "p1", "stage": "paper", "binding_id": bid, "raw": no_sample}]) == []
+    assert fill_rate_facts(no_sample, "0050.TWSE")["fill_rate_state"] == "stale"
