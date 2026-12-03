@@ -57,6 +57,18 @@ class TradingRoomStore:
         self._decision_events[event_id] = event
         return event
 
+    def create_decision_event_if_absent(self, event: Dict[str, Any]) -> Dict[str, Any]:
+        """Atomically create the event; return the existing one untouched if present.
+
+        On the Postgres backend this runs inside the single FOR UPDATE
+        transaction, so concurrent identical creates cannot overwrite a
+        decided event.
+        """
+        existing = self._decision_events.get(event["decision_event_id"])
+        if existing is not None:
+            return existing
+        return self.upsert_decision_event(event)
+
     def get_decision_event(self, decision_event_id: str) -> Optional[Dict[str, Any]]:
         return self._decision_events.get(decision_event_id)
 
@@ -980,7 +992,7 @@ class PostgresTradingRoomStore(TradingRoomStore):
         ).get("_inside_persisted_call", False):
             return super().__getattribute__(name)
         mutators = {
-            "upsert_decision_event", "record_trader_decision", "upsert_intent",
+            "upsert_decision_event", "create_decision_event_if_absent", "record_trader_decision", "upsert_intent",
             "set_intent_state", "upsert_handoff", "withdraw_intent",
             "apply_paper_execution_state", "reconcile_paper_execution_fill",
             "check_and_record_idempotency_key", "upsert_workspace_proposal",

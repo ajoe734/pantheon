@@ -59,7 +59,6 @@ def create_decision_projection_router(
         if (
             trading_room_store is not None
             and record.status == "projected"
-            and trading_room_store.get_decision_event(record.decision_event_id) is None
         ):
             signal_data = cmd.signal_data or {}
             event_producer.project_to_trading_room(
@@ -67,6 +66,7 @@ def create_decision_projection_router(
                 trading_room_store=trading_room_store,
                 symbol=cmd.instrument_id or signal_data.get("symbol"),
                 strategy_spec_registry_id=signal_data.get("strategy_spec_registry_id"),
+                create_only=True,
             )
 
         envelope = AgoraEnvelope(

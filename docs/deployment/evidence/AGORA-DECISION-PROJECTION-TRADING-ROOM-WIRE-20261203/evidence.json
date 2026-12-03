@@ -5,14 +5,19 @@
   "reviewer": "Codex",
   "delivery_state": "source_and_tests_verified_hosted_proof_pending_merge_deploy",
   "changes": [
-    "services/control-plane/bff/agora/decision_projection/router.py: optional trading_room_store; projected records are projected via DecisionEventProducer.project_to_trading_room unless the event already exists",
-    "services/control-plane/bff/agora/router.py: passes the durable trading_room_store"
+    "services/control-plane/bff/agora/decision_projection/router.py: optional trading_room_store; projected records are created via DecisionEventProducer.project_to_trading_room(create_only=True) -> TradingRoomStore.create_decision_event_if_absent, atomic inside the PostgresTradingRoomStore FOR UPDATE transaction (no separate read-then-upsert race)",
+    "services/control-plane/bff/agora/router.py: passes the durable trading_room_store",
+    "services/control-plane/bff/agora/trading_room/store.py: create_decision_event_if_absent registered as a locked mutator"
   ],
   "tests": [
     "services/control-plane/bff/tests/test_agora_paper_intent_execution.py::test_projection_post_reaches_trading_room_decision_and_paper_handoff",
-    "services/control-plane/bff/tests/test_agora_paper_intent_execution.py::test_invalidated_or_stale_projection_never_enters_trading_room"
+    "services/control-plane/bff/tests/test_agora_paper_intent_execution.py::test_invalidated_or_stale_projection_never_enters_trading_room",
+    "services/control-plane/bff/tests/test_agora_paper_intent_execution.py::test_projection_create_is_atomic_and_preserves_decided_event_under_race"
   ],
   "test_result": "53 passed (test_agora_paper_intent_execution.py + agora/decision_projection)",
-  "runtime_budget": "0 new recurring jobs, 0 new tables or writers; reuses agora.trading_room_store_state",
-  "no_order_route": true
+  "runtime_budget": "0 new recurring jobs, 0 new tables; reuses agora.trading_room_store_state. NOTE: this POST is a NEW writer path into that JSONB row (one event ~2 KB per distinct idempotency key; growth/day = number of distinct projected signals, bounded only by authenticated write-role callers). The existing storage-manifest 50 accepted-intents cap does NOT bound projection-event writes. No cleanup/retention exists for decision events in the trading-room JSONB; no cap added here.",
+  "no_order_route": true,
+  "residual_findings": [
+    "RC4 owner: trading-room JSONB (agora.trading_room_store_state) has no retention/cap for decision events; reuse is not bounded. Needs retention/cleanup task and hosted count/size measurement; not measured here."
+  ]
 }

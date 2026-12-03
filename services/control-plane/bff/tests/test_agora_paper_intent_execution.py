@@ -607,3 +607,31 @@ def test_invalidated_or_stale_projection_never_enters_trading_room(over):
     assert resp.status_code == 200, resp.text
     assert resp.json()["data"]["status"] in {"invalidated", "stale"}
     assert store.get_decision_event(resp.json()["data"]["decision_event_id"]) is None
+
+
+def test_projection_create_is_atomic_and_preserves_decided_event_under_race():
+    """A request whose absent-read went stale must not reset a decided event."""
+    class RacyStore(TradingRoomStore):
+        lie = False
+
+        def get_decision_event(self, decision_event_id):
+            return None if self.lie else super().get_decision_event(decision_event_id)
+
+    store = RacyStore()
+    client = _projection_app(store)
+    hdr = {"Authorization": "Bearer u"}
+    first = client.post("/bff/agora/decision-projection/events", headers=hdr, json=_projection_cmd("proj-race"))
+    event_id = first.json()["data"]["decision_event_id"]
+    decided = client.post(f"/bff/agora/trading-room/decision-events/{event_id}/decisions",
+                          headers=_write_headers("dec-race"),
+                          json={"decision": "approve", "rationale": "ok"})
+    assert decided.status_code == 201, decided.text
+    intent_ref = decided.json()["data"]["intent_ref"]
+
+    store.lie = True
+    again = client.post("/bff/agora/decision-projection/events", headers=hdr, json=_projection_cmd("proj-race"))
+    assert again.status_code == 200
+    store.lie = False
+    ev = store._decision_events[event_id]
+    assert ev["state"] != "pending_review"
+    assert store.get_intent(intent_ref) is not None
