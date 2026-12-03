@@ -3,7 +3,7 @@
   "owner": "Codex",
   "reviewer": "Claude2",
   "scope": "Revert PR #8287 only; functional evidence, no hosted execution",
-  "base": "8090f759484aee1559fc1ffd09168edc09dbe10d",
+  "base": "ad5e76a3053783ca0cf081de3ef4dcb193d18420",
   "reverted_merge": "90e582051479035b3466262b245fb2af8ea4bdf9",
   "revert_command": "git revert --no-commit -m 1 90e582051479035b3466262b245fb2af8ea4bdf9",
   "conflicts": [
@@ -49,6 +49,12 @@
         "exit_code": 0,
         "result": "234 passed, 4 warnings in 163.87s (0:02:43)",
         "log_sha256": "4a973b490ed18c230e99df1941f3bd77cd38ffeeb1355c51337ef8994378f620"
+      },
+      {
+        "name": "refreshed_base_acceptance_probe",
+        "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider acceptance/test_trading_pulse_operator.py",
+        "exit_code": 0,
+        "result": "107 passed in 4.87s"
       }
     ],
     "static_checks": [
@@ -143,5 +149,14 @@
     "deployed": false,
     "accepted": false,
     "required_checks": "Commit trailers; Runtime mirror guard; Smoke acceptance; Service suites; Pantheon canonical review gate"
+  },
+  "original_base": "8090f759484aee1559fc1ffd09168edc09dbe10d",
+  "base_refresh": {
+    "reason": "Dev advanced with PR #8357 before first handoff; first admission rejected without task state change.",
+    "method": "Normal merge of origin/dev, preserving published task commits without force push.",
+    "commit": "47737542148e81072fbb583e7c818ad53f24f340",
+    "bff_subtree_unchanged": true,
+    "verification": "git diff --exit-code c4400d58e HEAD -- services/control-plane/bff: exit 0",
+    "pr_8355": "Still OPEN, no #8355 source/test changes reverted."
   }
 }
