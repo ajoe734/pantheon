@@ -48,7 +48,8 @@
       "TWSE announcement/announcement?startDate=YYYYMMDD&endDate=YYYYMMDD&keyword=<code>&response=json",
       "TWSE announcement/announcement_detail?id=<ID>&response=json"
     ],
-    "preview_and_archive": "TWTC9U/TWTB7U current previews; ETF announcementList type=other/max=10/offset=N and archived announcement (fund filter ignored, max=10); TWSE公文公告 public archive (2016+) resolves historical TWTB8U par-value face values and explicit market stop windows."
+    "preview_and_archive": "TWTC9U/TWTB7U current previews; ETF announcementList type=other/max=10/offset=N and archived announcement (fund filter ignored, max=10); TWSE公文公告 public archive (2016+) resolves historical TWTB8U par-value face values and explicit market stop windows.",
+    "etf_notice_inventory_at_merge": "At PR #8298 merge (aec6ccbf0), the two-year ETF notice inventory (12 TWTCAU rows in 2024-11-11..2026-12-02) was proven only for 0050 and 00631L (both splits); the remaining 10 notices (including all 6 reverse splits) and <=92-day windowed backfill were completed in follow-up SOURCE-TW-CORPORATE-ACTION-ETF-NOTICES-AND-WINDOWED-HISTORY-20261203."
   },
   "b1_twse_par_value_resolution": {
     "status": "resolved_pending_review",
