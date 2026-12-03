@@ -453,3 +453,25 @@ print("LOCK_ONLY_OK", len(summary["dates"]))
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
     assert "LOCK_ONLY_OK" in proc.stdout
+
+
+@pytest.mark.parametrize("as_of, end_day", [
+    (datetime(2026, 12, 2, 10, 0, tzinfo=timezone.utc), "2026-12-01"),   # 10:00Z on D -> D-1
+    (datetime(2026, 12, 3, 0, 30, tzinfo=timezone.utc), "2026-12-02"),   # 00:30Z on D+1 -> D
+    (datetime(2026, 11, 30, 10, 0, tzinfo=timezone.utc), "2026-11-29"),  # Monday -> Sunday (Friday is the session)
+    (datetime(2026, 12, 2, 8, 0, tzinfo=timezone(timedelta(hours=9))), "2026-11-30"),  # the UTC date decides
+    (datetime(2026, 12, 2, 10, 0), "2026-12-01"),                        # naive = UTC
+])
+def test_settled_end_day_is_the_utc_day_before(as_of, end_day):
+    assert gmd.settled_end_day(as_of) == end_day
+
+
+def test_refuse_stale_boundary_names_the_end_day_and_limit(tmp_path):
+    build_store(tmp_path)
+    boundary = gmd.build_market_boundary(tmp_path, policy=SMALL, now=NOW, end_date="2026-12-01")
+    assert boundary.window_end == END
+    gmd.refuse_stale_boundary(boundary, "2026-12-01")  # 7 days: at the limit, kept
+    with pytest.raises(gmd.GovernedMarketDatasetError) as raised:
+        gmd.refuse_stale_boundary(boundary, "2026-12-02")
+    assert raised.value.code == "daily_bars_store_stale"
+    assert str(raised.value) == "daily_bars_store_stale: newest stored day 2026-11-24 is 8 days before 2026-12-02 (limit 7)"

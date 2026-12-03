@@ -3271,6 +3271,11 @@ research_demand_store = ResearchDemandStore(store.data_dir / "research_demands.j
 query_plan_store = QueryPlanStore(store.data_dir / "collector_query_plans.json")
 
 
+def _template_search_as_of() -> datetime:
+    """The run's own clock (``utc_now``) as the as-of time of a template search's governed dataset."""
+    return datetime.fromisoformat(utc_now().replace("Z", "+00:00"))
+
+
 def _load_template_search_governed_dataset(demand: Dict[str, Any]) -> Dict[str, Any]:
     """Governed market dataset for template search, from the stored daily bars (read-only), or fail closed.
 
@@ -3278,13 +3283,22 @@ def _load_template_search_governed_dataset(demand: Dict[str, Any]) -> Dict[str, 
     (``governed_market_dataset.build_market_boundary``), not a persona list. The result carries
     ``market_boundary`` (counts and exclusion reasons) and ``boundary_exclusions`` (symbol -> reason).
     Readable ``<code>: <detail>`` reasons of ``GovernedMarketDatasetError`` are re-raised as ValueError.
-    This runs in the run's worker thread, never on an API event loop."""
+    This runs in the run's worker thread, never on an API event loop.
+
+    TEMPLATE-SEARCH-WINDOW-ENDS-PREVIOUS-DAY-20261203: the window ends at the settled end day of the run's own
+    clock (``governed_market_dataset.settled_end_day``, the rule card bindings use), so a search never screens a
+    session whose suspension coverage has not landed yet; ``market_boundary.end_day`` records it. A store whose
+    newest session is too old for that end day is still refused with ``daily_bars_store_stale``."""
     if _RETRAIN_DATASET_LOADER in (None, _default_retrain_dataset_loader):
         from services.research import governed_market_dataset as _governed
 
         try:
-            boundary = _governed.build_market_boundary()
+            as_of = _template_search_as_of()
+            end_day = _governed.settled_end_day(as_of)
+            boundary = _governed.build_market_boundary(end_date=end_day, now=as_of)
+            _governed.refuse_stale_boundary(boundary, end_day)
             dataset = _governed.dataset_for(boundary, strategy_id=str(demand["demand_id"]))
+            dataset["market_boundary"]["end_day"] = end_day
             dataset["boundary_exclusions"] = dict(boundary.exclusions)
             return dataset
         except _governed.GovernedMarketDatasetError as exc:
