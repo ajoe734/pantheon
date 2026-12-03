@@ -18,7 +18,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
-from typing import Any, Mapping, Protocol, Sequence
+from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from services.execution.lean_runtime.member_virtual_book import (
     FILL_CONVENTION,
@@ -1487,13 +1487,66 @@ def _require_artifact_frequency(dataset: PreparedVectorbtDataset, artifact: Mapp
         )
 
 
+def _non_traded_explainer(market: Mapping[str, Any] | None) -> Callable[[str, str], tuple[list[dict[str, Any]], str]]:
+    """``explain(symbol, session) -> (explaining inputs, why none)`` from the governed status carried by the market.
+
+    Only the execution step asks: an input is a TWTAWU suspension record, an all-market page row without a close
+    (``non_traded_sessions``) or an official half-open [halt_start, resume_date) window of the corporate-action
+    reader (``corporate_action_halts``). A missing, malformed or unknown status explains nothing.
+    """
+    market = market if isinstance(market, Mapping) else {}
+    status = market.get("non_traded_sessions")
+    status = status if isinstance(status, Mapping) else {}
+    sessions = status.get("sessions") if isinstance(status.get("sessions"), Mapping) else {}
+    unknown = status.get("status_unknown") if isinstance(status.get("status_unknown"), Mapping) else {}
+    halts = market.get("corporate_action_halts")
+    halts = halts if isinstance(halts, Mapping) else {}
+    halt_known = halts.get("status") == "known" and isinstance(halts.get("windows"), list)
+
+    def explain(symbol: str, session: str) -> tuple[list[dict[str, Any]], str]:
+        found: list[dict[str, Any]] = []
+        entry = (sessions.get(session) or {}) if isinstance(sessions.get(session), Mapping) else {}
+        listed = entry.get(symbol)
+        if isinstance(listed, Mapping):
+            for name in listed.get("inputs") or ():
+                found.append({"input": name, "ref": str(listed.get("ref") or ""), "session": session})
+        if halt_known:
+            for window in halts["windows"]:
+                if (isinstance(window, Mapping) and window.get("symbol") == symbol
+                        and str(window.get("halt_start")) <= session < str(window.get("resume_date"))):
+                    found.append({"input": "corporate_action_halt_window", "ref": str(window.get("ref") or ""),
+                                  "halt_start": window.get("halt_start"), "resume_date": window.get("resume_date"),
+                                  "action_id": window.get("action_id")})
+        if found:
+            return found, ""
+        venue = symbol.rsplit(".", 1)[-1]
+        if session in (unknown.get(venue) or ()):
+            return [], f"governed non-trading status is unknown for {venue} on {session}"
+        if not sessions and not status:
+            return [], "no governed non-trading status is attached to the market"
+        return [], "the governed status does not list it as non-traded"
+
+    return explain
+
+
 def _screened_artifact_view_sequence(
     dataset: PreparedVectorbtDataset, artifact: Mapping[str, Any],
 ) -> dict[str, list[dict[str, Any]]]:
+    return _screened_artifact_replay(dataset, artifact)[0]
+
+
+def _screened_artifact_replay(
+    dataset: PreparedVectorbtDataset, artifact: Mapping[str, Any],
+) -> tuple[dict[str, list[dict[str, Any]]], list[dict[str, Any]]]:
     """Replay the production screen evaluator with explicit virtual holdings.
 
     A complete market snapshot is required; parameters.symbols is a legacy
     provisioning identity and does not restrict strategy-owned screens.
+
+    A non-HOLD decision on a session without a bar for that symbol is left unfilled, the virtual position
+    unchanged and the decision listed (second result), only when the governed status explains the session
+    (same as paper's ``expired_no_price``). Screen eligibility, factors and selection never read that status.
+    Any other missing execution bar still refuses.
     """
     from services.registry.candidate_pool import canonical_symbol, replay_screened_views, _market
     from services.registry.strategy_artifact import validate_strategy_artifact
@@ -1513,6 +1566,8 @@ def _screened_artifact_view_sequence(
         by_instrument = {inst: [] for inst in dataset.instruments}
         positions = {s: {"current_direction": "FLAT", "holding_bars": 0} for s in symbols}
         instrument_days = {inst: set(dataset.dates_by_instrument[inst]) for inst in dataset.instruments}
+        explain = _non_traded_explainer(dataset.candidate_pool_market)
+        unfilled: list[dict[str, Any]] = []
         def roll_holdings(_day: Any) -> None:
             for position in positions.values():
                 if position["current_direction"] != "FLAT":
@@ -1523,7 +1578,15 @@ def _screened_artifact_view_sequence(
                 view = views[symbol]
                 if day not in instrument_days[inst]:
                     if view["action"] != "HOLD":
-                        raise ValueError(f"screen decision for {inst} lacks an execution bar on {day}")
+                        inputs, why = explain(symbol, str(day)[:10])
+                        if not inputs:
+                            raise ValueError(f"screen decision for {inst} lacks an execution bar on {day}"
+                                             f" and {why}")
+                        unfilled.append({
+                            "symbol": symbol, "instrument": inst, "session": str(day)[:10],
+                            "action": view["action"], "target_direction": view.get("target_direction"),
+                            "outcome": "unfilled_non_traded_session", "position_unchanged": dict(positions[symbol]),
+                            "explained_by": inputs})
                     continue
                 by_instrument[inst].append(view)
                 previous = positions[symbol]
@@ -1534,7 +1597,7 @@ def _screened_artifact_view_sequence(
 
         replay_screened_views(artifact, dataset.candidate_pool_market, dates, positions,
                               before_day=roll_holdings, after_day=record)
-        return by_instrument
+        return by_instrument, unfilled
     except (ValueError, TypeError) as exc:
         raise VectorbtWorkflowError(f"screen evaluation failed: {exc}") from exc
 
@@ -2047,10 +2110,11 @@ def _build_artifact_bundle(
     strength_summary, _ = _artifact_view_strength(dataset, config.strategy_artifact)
     screen_evidence = {}
     if config.strategy_artifact and "screen" in config.strategy_artifact["strategy_logic"]:
-        sequences = _screened_artifact_view_sequence(dataset, config.strategy_artifact)
+        sequences, unfilled = _screened_artifact_replay(dataset, config.strategy_artifact)
         snapshots = {v["candidate_pool_digest"]: v["candidate_pool_snapshot"]
                      for seq in sequences.values() for v in seq}
         screen_evidence = {
+            "unfilled_decisions": unfilled,
             "candidate_pool_snapshots": list(snapshots.values()),
             "survivorship_limited": any(s["survivorship_limited"] for s in snapshots.values()),
         }
@@ -2171,13 +2235,36 @@ def _build_registry_entry(
     }
 
 
+def _slice_prepared_dataset_by_sessions(
+    dataset: PreparedVectorbtDataset,
+    first_session: str,
+    end_session: str | None,
+    suffix: str,
+) -> PreparedVectorbtDataset:
+    """Slice onto the governed sessions ``[first_session, end_session)`` (``None``: to the end).
+
+    Every instrument keeps every actual bar dated inside the window; unlike a position-index slice,
+    unequal bar counts cannot move one instrument's window off the shared calendar.
+    """
+    from bisect import bisect_left
+
+    bounds: dict[str, tuple[int, int]] = {}
+    for inst in dataset.instruments:
+        days = [str(d)[:10] for d in (dataset.dates_by_instrument.get(inst) or ())]
+        bounds[inst] = (bisect_left(days, first_session),
+                        len(days) if end_session is None else bisect_left(days, end_session))
+    return _slice_prepared_dataset(dataset, 0, 0, suffix, bounds=bounds)
+
+
 def _slice_prepared_dataset(
     dataset: PreparedVectorbtDataset,
     start_idx: int,
     end_idx: int,
     suffix: str,
+    *,
+    bounds: Mapping[str, tuple[int, int]] | None = None,
 ) -> PreparedVectorbtDataset:
-    """Slice a PreparedVectorbtDataset onto bar range ``[start_idx, end_idx)``."""
+    """Slice a PreparedVectorbtDataset onto bar range ``[start_idx, end_idx)`` (or per-instrument ``bounds``)."""
     bars_per_inst: dict[str, int] = {}
     ohlcv_by_inst: dict[str, tuple[tuple[float, float, float, float, float], ...]] = {}
     dates_by_inst: dict[str, tuple[str, ...]] = {}
@@ -2186,6 +2273,8 @@ def _slice_prepared_dataset(
     features_by_inst: dict[str, dict[str, Any]] = {}
 
     for inst in dataset.instruments:
+        if bounds is not None:
+            start_idx, end_idx = bounds[inst]
         full_bars = dataset.ohlcv_by_instrument[inst]
         total_len = len(full_bars)
         sliced_bars = full_bars[start_idx:end_idx]
@@ -2753,18 +2842,37 @@ def run_replication_backtest_protocol(
         if inst.split(".")[0].strip() == "0050"
     ]
 
-    total_len = min(prepared.bars_per_instrument[inst] for inst in target_instruments)
-    split_idx = int(total_len * in_sample_fraction)
-    is_dataset = _slice_prepared_dataset(prepared, 0, split_idx, "in_sample")
-    oos_dataset = _slice_prepared_dataset(prepared, split_idx, total_len, "out_of_sample")
+    if screened:
+        # One governed calendar for every instrument: cut IS/OOS and fold boundaries at session dates, never at
+        # per-instrument bar positions (which drop a present bar of an instrument that has fewer bars).
+        calendar = sorted({str(d)[:10] for inst in target_instruments for d in prepared.dates_by_instrument[inst]}
+                          | {str(d)[:10] for d in pool_market["trading_sessions"]})
+        total_len = len(calendar)
+        split_idx = int(total_len * in_sample_fraction)
+        def cut(position: int) -> str | None:
+            return calendar[position] if position < total_len else None
 
-    fold_datasets: list[PreparedVectorbtDataset] = []
-    for k in range(walk_forward_folds):
-        f_start = (k * split_idx) // walk_forward_folds
-        f_end = ((k + 1) * split_idx) // walk_forward_folds
-        fold_datasets.append(
-            _slice_prepared_dataset(prepared, f_start, f_end, f"wf_fold_{k + 1}")
-        )
+        is_dataset = _slice_prepared_dataset_by_sessions(prepared, calendar[0], cut(split_idx), "in_sample")
+        oos_dataset = _slice_prepared_dataset_by_sessions(prepared, cut(split_idx) or "9999", None, "out_of_sample")
+        fold_datasets = []
+        for k in range(walk_forward_folds):
+            f_start = (k * split_idx) // walk_forward_folds
+            f_end = ((k + 1) * split_idx) // walk_forward_folds
+            fold_datasets.append(_slice_prepared_dataset_by_sessions(
+                prepared, calendar[f_start], cut(f_end), f"wf_fold_{k + 1}"))
+    else:
+        total_len = min(prepared.bars_per_instrument[inst] for inst in target_instruments)
+        split_idx = int(total_len * in_sample_fraction)
+        is_dataset = _slice_prepared_dataset(prepared, 0, split_idx, "in_sample")
+        oos_dataset = _slice_prepared_dataset(prepared, split_idx, total_len, "out_of_sample")
+
+        fold_datasets = []
+        for k in range(walk_forward_folds):
+            f_start = (k * split_idx) // walk_forward_folds
+            f_end = ((k + 1) * split_idx) // walk_forward_folds
+            fold_datasets.append(
+                _slice_prepared_dataset(prepared, f_start, f_end, f"wf_fold_{k + 1}")
+            )
 
     prev_env = os.environ.get("PANTHEON_VECTORBT_BACKEND")
     os.environ["PANTHEON_VECTORBT_BACKEND"] = "real"
@@ -2887,6 +2995,7 @@ def run_replication_backtest_protocol(
             "tw_0050": bh_0050,
         },
         "artifact_bundle": full_workflow.artifact_bundle,
+        "unfilled_decisions": list((full_workflow.artifact_bundle or {}).get("unfilled_decisions") or []),
         "registry_entry": full_workflow.registry_entry,
     }
 
