@@ -918,6 +918,10 @@ def pause_runtime(binding_id):
                 "pause_expires_at": expires_at,
                 "duration_seconds": duration,
                 "pause_policy": pause_policy,
+            }, "operator_pause_window": {
+                "reason_code": "operator_requested_pause", "paused_at": now,
+                "paused_by": request._auth_context.actor_id,
+                "resumed_at": None, "resumed_by": None,
             }}
             # Transition: active -> pending_pause -> paused
             if status_before in ("active",):
@@ -938,11 +942,17 @@ def pause_runtime(binding_id):
                         "code": "MARKET_ADMISSION_PAUSE",
                         "message": "Market admission must clear its own pause before operator resume",
                     }}), 409
-                client.transition(binding_id, "active", metadata_patch={"session_admission": {
+                resume_patch = {"session_admission": {
                     "reason_code": None, "reason": None, "paused_at": None, "paused_by": None,
                     "pause_expires_at": None, "duration_seconds": None, "pause_policy": None,
                     "resumed_at": now, "resumed_by": request._auth_context.actor_id,
-                }})
+                }}
+                window = (binding.get("metadata") or {}).get("operator_pause_window")
+                if window and window.get("reason_code") == "operator_requested_pause":
+                    resume_patch["operator_pause_window"] = {
+                        **window, "resumed_at": now, "resumed_by": request._auth_context.actor_id,
+                    }
+                client.transition(binding_id, "active", metadata_patch=resume_patch)
                 status_after = "active"
             elif status_before == "active":
                 status_after = "active"  # idempotent
