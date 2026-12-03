@@ -91,6 +91,24 @@ class CompletePaperAccountHistoryTest(unittest.TestCase):
         self.assertFalse(result['complete'])
         source.paper_account_snapshot.assert_not_called()
 
+    def test_native_catalog_ambiguity_and_rollback_refuse_before_durable_read(self):
+        import copy
+        from unittest.mock import Mock
+        bindings = self.fixture.native_bindings()
+        sibling = copy.deepcopy(bindings[-1])
+        sibling.update(binding_id='ambiguous-child', runtime_id='foreign-runtime')
+        rollback = copy.deepcopy(bindings)
+        rollback[-1]['rollback_parent'] = 'old'
+        rollback[-1]['rollback_action_type'] = 'replace'
+        for catalog in (bindings + [sibling], rollback):
+            with self.subTest(catalog=catalog):
+                source = Mock()
+                source.paper_account_snapshot = Mock(side_effect=AssertionError('unverified source read'))
+                result = CanonicalFillHistoryReader(_Empty(), source).complete_paper_account_history(
+                    bindings[-1], catalog)
+                self.assertEqual(result, {'complete': False, 'reason': 'paper_account_forward_lineage_unverified'})
+                source.paper_account_snapshot.assert_not_called()
+
     def test_account_wide_page_limit_and_retention_exception_are_explicit(self):
         result = self.reader([self.fills()[0]] * 5000).complete_paper_account_history(self.bindings[-1], self.bindings)
         self.assertEqual(result, {'complete': False, 'reason': 'paper_account_history_page_limit'})
