@@ -555,8 +555,17 @@ def test_bounded_distillation_real_pg_backlog_and_revisions(bounded_distillation
     # A revision retains its old append_id, so an enduring high-water mark
     # would lose it. Each catch-up starts a new read-only snapshot instead.
     with psycopg.connect(dsn) as conn:
-        conn.execute(f"UPDATE {table} SET change_xid = pg_current_xact_id(), payload = jsonb_set(payload, '{{title}}', '\"Revised paper\"') "
-                     "WHERE payload->>'source_id' = 'paper-1'")
+        revision_xid = conn.execute(f"UPDATE {table} SET change_xid = pg_current_xact_id(), payload = jsonb_set(payload, '{{title}}', '\"Revised paper\"') "
+                     "WHERE payload->>'source_id' = 'paper-1' RETURNING change_xid::text").fetchone()[0]
+    # Other tests/owners in a shared PG cluster may still hold an older xid.
+    # Wait for the revision to enter the commit-safe range, rather than assume
+    # that committing this connection alone advances the global snapshot xmin.
+    import time
+    deadline = time.monotonic() + 10
+    with psycopg.connect(dsn, autocommit=True) as observer:
+        while int(observer.execute("SELECT pg_snapshot_xmin(pg_current_snapshot())::text").fetchone()[0]) <= int(revision_xid):
+            assert time.monotonic() < deadline, "unrelated transaction still pins xmin"
+            time.sleep(0.02)
     revised = read()
     assert [s.source_id for s in revised] == ["paper-1"]
     assert revised[0].title == "Revised paper"
@@ -807,7 +816,7 @@ def test_admission_hosted_shape_matches_legacy(bounded_distillation_pg, tmp_path
     if os.getenv("SOURCE_INGEST_ADMISSION_CAPACITY_BENCHMARK") != "1":
         pytest.skip("set SOURCE_INGEST_ADMISSION_CAPACITY_BENCHMARK=1 for the legacy comparison")
     psycopg, dsn, table = bounded_distillation_pg
-    size = 53597
+    size = 58422
     base = SourceRecord(
         source_id="paper", connector_id="papers", source_type="paper", title="Momentum research",
         content_ref="https://example.test/research", metadata={"tenant_id": "tenant-a"},
@@ -983,7 +992,7 @@ def test_admission_projection_scaling_budget(bounded_distillation_pg, tmp_path):
     base = SourceRecord(source_id="paper", connector_id="papers", source_type="paper", title="Paper",
                         content_ref="ref://paper", metadata={"tenant_id": "tenant-a"}).to_dict()
     for scale in (1, 2, 10):
-        size = 53597 * scale
+        size = 58422 * scale
         with psycopg.connect(dsn) as conn:
             conn.execute(f"TRUNCATE {table} RESTART IDENTITY")
             conn.execute(
@@ -993,13 +1002,11 @@ def test_admission_projection_scaling_budget(bounded_distillation_pg, tmp_path):
                 "FROM generate_series(1, %s) n", (json.dumps(base), size),
             )
             conn.execute(f"ANALYZE {table}")
-            fingerprints = conn.execute(f"SELECT append_id, md5(payload::text) FROM {table}").fetchall()
-        # Warm memo emulates confirmed previous admissions, not a cold start.
-        cache = SourceAdmissionCache(checked=dict(fingerprints))
-        del fingerprints
-        # scope is normally established by the cold read; set it explicitly
-        # here because this benchmark isolates the unchanged-history path.
-        cache.scope = (dsn, table, "tenant-a")
+        cache = SourceAdmissionCache()
+        read_source_records_for_tenant(
+            jsonl_path=tmp_path / "unused", tenant_id="tenant-a", limit=100,
+            admission_cache=cache, already_admitted=lambda _: True,
+        )
         memory = sys.getsizeof(cache.checked) + sum(sys.getsizeof(k) + sys.getsizeof(v)
                                                   for k, v in cache.checked.items())
         summary = {}
@@ -1081,6 +1088,11 @@ def test_change_reader_noop_revision_fetches_once(admission_pg_fake, tmp_path):
     pg.next_xid += 1
     assert read() == [] and summary["source_payloads_decoded"] == 1
     assert read() == [] and summary["source_payloads_decoded"] == 0
+    pg.rows[1]["status"] = "rejected"
+    assert read() == [] and summary["eligible_source_count"] == 249
+    assert summary["source_payloads_decoded"] == 1
+    pg.rows[1]["status"] = "normalized"
+    assert read() == [] and summary["eligible_source_count"] == 250
 
 
 def test_change_reader_lower_xid_commits_after_higher_read(bounded_distillation_pg, tmp_path):

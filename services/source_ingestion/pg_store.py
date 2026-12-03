@@ -1914,14 +1914,14 @@ def read_source_records_for_tenant(
             for row in projection:
                 if not cache.baseline_complete:
                     append_id, revision, in_scope = values(row, "append_id", "change_xid", "in_scope")
-                    cache.baseline_after = int(append_id)
                     if not in_scope:
+                        cache.baseline_after = int(append_id)
                         continue
                 else:
                     append_id, revision = values(row, "append_id", "change_xid")
                 append_id = int(append_id)
                 if append_id not in cache.revisions:
-                    if len(cache.revisions) >= cache.max_entries:
+                    if len(cache.revisions) >= cache.max_entries or len(cache.prune_ids) >= cache.max_entries:
                         raise SourceAdmissionCapacityError("source admission memo capacity exceeded; increase cap before retry")
                     cache.prune_ids.append(append_id)
                     cache.dirty.add(append_id)
