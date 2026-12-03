@@ -5093,7 +5093,7 @@
    "bound_status": "bounded",
    "cap": "each row is at most 20 KB (TRADER_REPORT_MAX_BYTES = 20480 enforced in AgoraStore.put_trader_report); recurring weekly job ServantTurnWorker.maybe_run_weekly_tick in scripts/run_agora_interaction_worker.py runs at most once per 3600s (DEFAULT_WEEKLY_TICK_INTERVAL_SECONDS = 3600), scans at most 50 active trader/strategy scopes (WEEKLY_TICK_MAX_TRADER_SCOPES = 50), requests POST /api/attribution/runs via HttpAttributionPort idempotently once per (tenant_id, iso_week), and writes at most 1 weekly report per (tenant_id, user_id, strategy_id, iso_week) capped at 26 weekly reports per trader and strategy (~6 months, TRADER_REPORT_WEEKLY_HISTORY_CAP = 26); on-demand reports are capped at 3 per trader per day (TRADER_REPORT_ONDEMAND_DAILY_CAP = 3) with 7-day retention (TRADER_REPORT_ONDEMAND_RETENTION_DAYS = 7), leaving at most 780 rows (<= 16 MB) at hosted scale (10 traders x 3 strategies)",
    "cleanup": "AgoraStore.prune_trader_reports on each write deletes weekly reports beyond the newest 26 per trader and strategy and deletes expired on-demand reports; AgoraStore.purge_expired_trader_reports (invoked hourly via ServantTurnWorker.maybe_purge in scripts/run_agora_interaction_worker.py) purges on-demand reports older than 7 days",
-   "growth_driver": "recurring weekly tick ServantTurnWorker.maybe_run_weekly_tick in scripts/run_agora_interaction_worker.py (3600s check interval, idempotent per tenant_id + ISO week, calling MeetingTriggers.run_without_persona_cycle -> ensure_weekly_attribution_run via HttpAttributionPort and writing 1 weekly report per active trader and strategy after weekly attribution) + at most 3 on-demand reports per trader per day via POST /bff/agora/servant/reports or command bar \u6574\u7406\u672c\u9031\u5831\u8868 (SD 9.3)",
+   "growth_driver": "recurring weekly tick ServantTurnWorker.maybe_run_weekly_tick in scripts/run_agora_interaction_worker.py (3600s check interval, idempotent per tenant_id + ISO week, calling MeetingTriggers.run_without_persona_cycle -> ensure_weekly_attribution_run via HttpAttributionPort and writing 1 weekly report per active trader and strategy after weekly attribution) + at most 3 on-demand reports per trader per day via POST /bff/agora/servant/reports or command bar 整理本週報表 (SD 9.3)",
    "growth_per_day": "at hosted scale (10 traders x 3 strategies): recurring weekly job writes 30 weekly rows/week (<= 600 KB/week, ~86 KB/day; 0 B on repeat ticks in the same ISO week) plus <= 30 on-demand rows/day (<= 600 KB/day) = <= 686 KB/day before pruning; steady-state bounded to <= 780 rows (<= 16 MB)",
    "kind": "schema_table",
    "name": "agora.trader_reports",
@@ -6329,6 +6329,64 @@
     "measurement_ref": "docs/deployment/evidence/BFF-PERSONA-LEDGER-SLIM-DIRECTORY-20261128/evidence.json"
    },
    "measurement_ref": "docs/deployment/evidence/BFF-PERSONA-LEDGER-READ-REUSE-20261127/evidence.json"
+  },
+  {
+   "bound_proof": {
+    "contains": "MAX_REVISIONS = 100_000",
+    "file": "services/source_ingestion/corporate_action_reader.py"
+   },
+   "bound_status": "bounded",
+   "cap": "128 MiB database (PRAGMA max_page_count=32768 x 4096-byte pages), 100000 revisions (MAX_REVISIONS = 100_000), 16 KiB/row (MAX_ROW_BYTES = 16 * 1024); capacity refusal fails closed atomically and rolls back watermark/receipt",
+   "cleanup": "SQLite removes rollback journal on commit; history is never silently evicted (capacity requires owner-approved archive/rebuild preserving prior revisions as evidence)",
+   "growth_driver": "official Taiwan corporate-action revision rows published by IngestPipelineService._publish_corporate_action_index after committed source receipt (identical/older replays add zero revisions)",
+   "growth_per_day": "about 33 KiB/calendar day at 6000 events/year and ~2 KiB/event including indexes; offline measurement 6,561,792 B for 5,621 base reference rows (1,167.37 B/row)",
+   "kind": "sqlite",
+   "name": "actions.sqlite3",
+   "owner": "source_ingestion",
+   "readers": [
+    "services/source_ingestion/corporate_action_reader.py"
+   ],
+   "register_class": "RC2 / RC3",
+   "task": "SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202"
+  },
+  {
+   "bound_proof": {
+    "contains": "MAX_REVISIONS = 100_000",
+    "file": "services/source_ingestion/corporate_action_reader.py"
+   },
+   "bound_status": "bounded",
+   "cap": "opens normalized/tw_corporate_action/actions.sqlite3 with PRAGMA max_page_count=32768 (128 MiB), MAX_REVISIONS = 100_000, MAX_ROW_BYTES = 16 KiB; readers open URI mode=ro and never create files or journals",
+   "cleanup": "SQLite rollback journal removed on transaction completion; history preserved without silent eviction",
+   "growth_driver": "in-process SQLite revision index writer invoked only after authoritative committed source receipt in services/source_ingestion/pipeline.py",
+   "growth_per_day": "about 33 KiB/calendar day steady-state (6000 events/year); 0 bytes on duplicate or older replays",
+   "kind": "sqlite_connect",
+   "name": "services/source_ingestion/corporate_action_reader.py",
+   "owner": "source_ingestion",
+   "readers": [
+    "services/source_ingestion/corporate_action_reader.py",
+    "services/source_ingestion/pipeline.py"
+   ],
+   "register_class": "RC2 / RC3",
+   "task": "SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202"
+  },
+  {
+   "bound_proof": {
+    "contains": "MAX_REVISIONS = 100_000",
+    "file": "services/source_ingestion/corporate_action_reader.py"
+   },
+   "bound_status": "bounded",
+   "cap": "MAX_REVISIONS = 100_000 rows, MAX_ROW_BYTES = 16 KiB/row, 128 MiB SQLite database (PRAGMA max_page_count=32768)",
+   "cleanup": "no silent history eviction; capacity refuses atomically so owner archives/rebuilds while preserving audit history",
+   "growth_driver": "append-only business revisions keyed by (venue, symbol, action_type, effective_date) with supersession links; duplicate or older-timestamp replays add zero rows",
+   "growth_per_day": "about 16.4 rows/calendar day at 6000 events/year (~33 KiB/day including indexes); 5,621 base rows offline = 6,561,792 B",
+   "kind": "table",
+   "name": "revisions",
+   "owner": "source_ingestion",
+   "readers": [
+    "services/source_ingestion/corporate_action_reader.py"
+   ],
+   "register_class": "RC2 / RC3",
+   "task": "SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202"
   }
  ],
  "generated_from": "scripts/check_storage_manifest.py discover() at origin/dev 922594b2d",
@@ -6772,7 +6830,7 @@
    "writer": "AgoraPaperIntentConsumer.consume once per paper-signal-producer tick (PAPER_PRODUCER_INTERVAL_SECONDS, 60 s): drains at most 100 open paper_execution handoffs per tenant through GET /internal/agora/paper-execution/handoffs, writes state back through POST /internal/agora/paper-execution/handoffs/{id}/state, and enqueues one paper signal per accepted handoff through DecisionSignalProducer",
    "task": "AGORA-PAPER-INTENT-EXECUTION-20261127",
    "register_class": "RC4",
-   "cadence": "event-driven by trader decisions (\u78ba\u8a8d\u57f7\u884c / \u4fee\u6539\u90e8\u4f4d with stage paper); one handoff, one paper signal and one broker paper order per confirmed decision; one drain GET per tenant per tick and at most three state writes per handoff (accepted, then filled / partially_filled / rejected)",
+   "cadence": "event-driven by trader decisions (確認執行 / 修改部位 with stage paper); one handoff, one paper signal and one broker paper order per confirmed decision; one drain GET per tenant per tick and at most three state writes per handoff (accepted, then filled / partially_filled / rejected)",
    "cap": "AGORA_PAPER_INTENT_DAILY_CAP = 50 executed (accepted) intents per trader servant per Taipei day, enforced by the consumer with write-once slot records agora-intent-cap:<servant>:<day>:<1..50>; the 51st is rejected with reason_code daily_cap (the BFF stamps daily_cap 50 on each request). Drain page capped at 100 (route maximum 200); state_history capped at 10 entries per handoff",
    "size": "measured: handoff record 1,073 B at submit, 1,816 B after filled (paper_execution block about 740 B); Redis per admitted intent: admission record 324 B, cap slot 48 B, enqueued marker 92 B (464 B); paper signal 1,925 B (queue item, removed on ack; processed marker 24 h)",
    "size_per_day": "at the cap: 50 x 1.8 KB = about 91 KB of handoff JSONB and 50 x 464 B = about 23 KB of Redis records per trader per day; hosted Dev today has no trader decision locks (decision-events items=[] on 2026-11-26), so expected near 0",
@@ -6872,8 +6930,14 @@
    "growth_per_day": "0 persistent bytes/records per day. In-memory net growth stops at 64 entries or 8 MiB charged key/value bytes, whichever comes first.",
    "cap": "64 entries and 8 MiB per process; oldest successful write evicted first. Inbox-only TTL 600 s from successful snapshot completion; hits never extend it. Existing ReadSnapshots users retain 10 s defaults and 30 s TTL ceiling. Oversized snapshots are not retained. Existing unpaged proposal/catalogue auxiliary rows share the same byte cap.",
    "cleanup": "Expired entries are unusable and pruned on lookup/write; overflow evicts oldest writes; successful empty reads replace old pending rows; denied reads discard the scope; BFF restart releases all entries. No file, table, queue, image or temporary-directory writer.",
-   "readers": ["services/control-plane/bff/meetings/client.py", "services/control-plane/bff/management_read_models/service.py"],
-   "bound_proof": {"file": "services/control-plane/bff/meetings/client.py", "contains": "_INBOX_MEETING_SNAPSHOTS = ReadSnapshots("}
+   "readers": [
+    "services/control-plane/bff/meetings/client.py",
+    "services/control-plane/bff/management_read_models/service.py"
+   ],
+   "bound_proof": {
+    "file": "services/control-plane/bff/meetings/client.py",
+    "contains": "_INBOX_MEETING_SNAPSHOTS = ReadSnapshots("
+   }
   },
   {
    "name": "BFF cockpit read snapshots (process memory)",
@@ -7084,27 +7148,27 @@
    }
   },
   {
-  "name": "BFF data-sources summary cache (process memory)",
-  "kind": "in_process_cache",
-  "owner": "control-plane BFF read path",
-  "task": "BFF-COCKPIT-HOSTED-SCALE-ROUTES-20261201",
-  "register_class": "RC3",
-  "bound_status": "bounded",
-  "cadence": "On-demand GET /bff/management/data-sources/summary and GET /bff/management/data-sources?view=summary reads only; no timer, recurring job, emitter, workflow input, or persistent writer.",
-  "count_at_hosted_scale": "1 entry per active caller/tenant/source-ingest URL combination (39 compact 6-field source summaries per entry).",
-  "size": "Measured 23,411 B accounted Python graph size (6,389 B serialized JSON response) per entry for 39 hosted-shape sources, well under the 2 MiB byte cap.",
-  "growth_driver": "Caller identity hash, tenant, and source-ingest base URL; bounded independently of request count.",
-  "growth_per_day": "0 persistent bytes and records/day; net retained memory cannot exceed 16 entries and 2 MiB.",
-  "cap": "16 entries / 2 MiB byte cap via ReadSnapshots(entries=16, bytes_limit=2 * 1024 * 1024, ttl=30.0) with single-flight coalescing; TTL 30 s from computation start; unavailable results never retained; invalidated on successful source write commands.",
-  "cleanup": "Expired entries are unusable immediately after 30 s and pruned on the next access; LRU overflow eviction by entries and bytes; write commands call clear_data_sources_summary_cache(); process restart releases all memory. No disk/table/queue/image/temp-directory state.",
-  "readers": [
-   "services/control-plane/bff/console_gap/datasources.py"
-  ],
-  "bound_proof": {
-   "file": "services/control-plane/bff/console_gap/datasources.py",
-   "contains": "_DATA_SOURCES_SUMMARY_CACHE = ReadSnapshots(entries=16, bytes_limit=2 * 1024 * 1024, ttl=30.0)"
-  }
- },
+   "name": "BFF data-sources summary cache (process memory)",
+   "kind": "in_process_cache",
+   "owner": "control-plane BFF read path",
+   "task": "BFF-COCKPIT-HOSTED-SCALE-ROUTES-20261201",
+   "register_class": "RC3",
+   "bound_status": "bounded",
+   "cadence": "On-demand GET /bff/management/data-sources/summary and GET /bff/management/data-sources?view=summary reads only; no timer, recurring job, emitter, workflow input, or persistent writer.",
+   "count_at_hosted_scale": "1 entry per active caller/tenant/source-ingest URL combination (39 compact 6-field source summaries per entry).",
+   "size": "Measured 23,411 B accounted Python graph size (6,389 B serialized JSON response) per entry for 39 hosted-shape sources, well under the 2 MiB byte cap.",
+   "growth_driver": "Caller identity hash, tenant, and source-ingest base URL; bounded independently of request count.",
+   "growth_per_day": "0 persistent bytes and records/day; net retained memory cannot exceed 16 entries and 2 MiB.",
+   "cap": "16 entries / 2 MiB byte cap via ReadSnapshots(entries=16, bytes_limit=2 * 1024 * 1024, ttl=30.0) with single-flight coalescing; TTL 30 s from computation start; unavailable results never retained; invalidated on successful source write commands.",
+   "cleanup": "Expired entries are unusable immediately after 30 s and pruned on the next access; LRU overflow eviction by entries and bytes; write commands call clear_data_sources_summary_cache(); process restart releases all memory. No disk/table/queue/image/temp-directory state.",
+   "readers": [
+    "services/control-plane/bff/console_gap/datasources.py"
+   ],
+   "bound_proof": {
+    "file": "services/control-plane/bff/console_gap/datasources.py",
+    "contains": "_DATA_SOURCES_SUMMARY_CACHE = ReadSnapshots(entries=16, bytes_limit=2 * 1024 * 1024, ttl=30.0)"
+   }
+  },
   {
    "name": "Paper account performance ledger across forward bindings",
    "task": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
@@ -7157,6 +7221,72 @@
       "file": "scripts/security/oss_weekly_inventory.py",
       "contains": "def plan_artifacts("
     }
+  },
+  {
+   "name": "Official Taiwan corporate-action revision index",
+   "task": "SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202",
+   "owner": "source_ingestion / cb4f6795",
+   "kind": "sqlite",
+   "register_class": "RC2 / RC3",
+   "bound_status": "bounded",
+   "writer": "IngestPipelineService._publish_corporate_action_index -> corporate_action_reader.persist_verified_actions; invoked only after authoritative committed source receipt, delivery ack, watermark, and observed-state write in services/source_ingestion/pipeline.py",
+   "cadence": "Per committed collector-tw-corporate-actions ingest run (intended once daily after 18:30 Asia/Taipei once enabled); source remains disabled pending B1 and operator install/backfill approval; no new timer, queue, or second commit authority.",
+   "count_at_hosted_scale": "One database; <=100000 distinct revisions. Budget 6000 new events/year, 12000/fixed-start two-year recovery; recorded base inventory 5621 events.",
+   "size": "Offline base-only: 6561792 B / 5621 rows = 1167.37 B/input row including indexes; median base JSON 719 B, max 779 B; 500-event collector pull SQLite 774144 B. Detail/provenance expansion excluded. Plan <=24 MiB/two-year index; no hosted measurement.",
+   "growth_per_day": "At 6000 events/year and 2 KiB/event including indexes: about 33 KiB/calendar day plus corrections. Identical/old replays add zero revisions.",
+   "cap": "128 MiB database (32768 x 4096-byte pages), 100000 revisions, 16 KiB/row; failure rolls back watermark/receipt atomically and leaves no partial reader visibility. Rollback journal may transiently add another 128 MiB; no WAL.",
+   "cleanup": "SQLite removes the transaction journal. History never silently expires: capacity requires owner-approved archive/rebuild preserving the old database as evidence. No archive writer is added.",
+   "readers": [
+    "services/source_ingestion/corporate_action_reader.py",
+    "services/source_ingestion/pipeline.py"
+   ],
+   "bound_proof": {
+    "file": "services/source_ingestion/corporate_action_reader.py",
+    "contains": "MAX_REVISIONS = 100_000"
+   }
+  },
+  {
+   "name": "Official Taiwan corporate-action collector bundles",
+   "task": "SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202",
+   "owner": "collector / cb4f6795",
+   "kind": "collector_bundle.v1",
+   "register_class": "RC2 / RC3",
+   "bound_status": "bounded",
+   "writer": "TwCorporateActionSpider -> existing BundleWriter; existing index/status and venue gates reused",
+   "cadence": "Proposed once daily after 18:30 Asia/Taipei with seven-day lookback; no timer installed. One operator-approved recovery from 2024-11-11 through run date, <=800 calendar days.",
+   "count_at_hosted_scale": "At intended cadence <=90 daily bundle directories plus approved recovery within existing 90-day retention; <=1024 captures and <=12000 event items/run; one connection, >=5 s spacing shared per venue.",
+   "size": "Recorded full dividend responses: TWSE 564041 B/2888 rows, TPEx 536252 B/2633 rows. ETF archive page about 31 KiB. B1 TWSE par-value public letters (7 historical rows, 14 responses): 3868 B search + 11118 B detail = 14986 B total (14 requests, ~70 s at >=5 s spacing; worst-case <=6 req/unresolved par-value row = 1 search + <=5 candidate details). <=64 MiB aggregate responses/run, <=8 MiB/response; bundle metadata additional.",
+   "growth_per_day": "One bundle/day; raw target <=2 MiB/day (0 extra steady-state requests when no new unresolved par-value row occurs), hard response bound <=64 MiB/run plus bounded item metadata. Recovery <=64 MiB raw plus metadata. Request ceiling 1024, minimum spacing time about 85.3 min.",
+   "cap": "1024 requests/run, 400 ETF archive pages, <=6 requests/unresolved TWSE par-value row (60-day lookback, <=5 candidate detail fetches), 64 MiB responses, 12000 action rows; existing 90-day pruner. No new aggregate bundle/index byte cap (existing RC3 residual).",
+   "cleanup": "Existing daily pruner removes expired bundle directories; no new resume ledger/temp tree. Existing atomic index/status replacement and bounded venue gate files reused.",
+   "bound_proof": {
+    "file": "deploy/collector/collector_stack/spiders.py",
+    "contains": "MAX_RESPONSE_BYTES_PER_RUN = 64 * 1024 * 1024"
+   }
+  },
+  {
+   "name": "Corporate-action hosted raw cache and JSONL run files",
+   "task": "SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202",
+   "owner": "source_ingestion / cb4f6795",
+   "kind": "raw cache and JSONL",
+   "register_class": "RC2 / RC3",
+   "bound_status": "bounded",
+   "writer": "MarketDataStorageWriter raw/normalized JSONL run files (tw_corporate_action, tw_corporate_action_capture) plus CollectorBundleAdapter._write_raw bundle cache",
+   "cadence": "Per collector-tw-corporate-actions ingest run (intended once daily after 18:30 Asia/Taipei; 1000-record prefixes). Source remains disabled pending independent Codex2 review, consumer contract receipts, explicit operator install/backfill approval, and hosted proof.",
+   "count_at_hosted_scale": "Offline base recovery (5,621 events, 450 effective dates): 450 raw + 450 normalized = 900 JSONL run files; 500-event collector pull: 140 raw + 140 normalized = 280 run files + 5 raw bundle cache files. Capped at <=4,096 run files and <=120 cached bundle directories.",
+   "size": "Offline measurements (not hosted): 5,621 base rows = 21,366,297 B raw + 20,871,649 B normalized = 42,237,946 B combined (7,514.31 B/row); 500-event collector pull = 2,067,961 B raw + 2,020,461 B normalized = 4,088,422 B combined (8,176.84 B/row) plus 2,678,331 B raw bundle cache.",
+   "growth_per_day": "Steady-state ~16.4 new events/calendar day (~115 events/run with 7-day lookback) = ~0.94 MiB/day combined raw+normalized JSONL before write-time retention/cap pruning; net retained size capped at <=128 MiB JSONL run files and <=128 MiB raw bundle cache.",
+   "cap": "Run files (market_data_storage.py): CORPORATE_ACTION_RUN_FILES_MAX_BYTES = 128 MiB, CORPORATE_ACTION_RUN_FILES_MAX_FILES = 4096, CORPORATE_ACTION_RUN_FILES_RETENTION_DAYS = 90; oversized single batch fails closed before write. Raw bundle cache (collector_bundle.py): CORPORATE_ACTION_RAW_CACHE_MAX_BYTES = 128 MiB, CORPORATE_ACTION_RAW_CACHE_MAX_BUNDLES = 120, CORPORATE_ACTION_RAW_CACHE_RETENTION_DAYS = 90.",
+   "cleanup": "Write-time oldest-first pruning in MarketDataStorageWriter._cleanup_corporate_action_run_files removes corporate-action run files older than 90 days or above byte/file caps and cleans empty date=* dirs, protecting current-run files, actions.sqlite3, and all other datasets, using error-reporting os.scandir traversal and failing closed on unreadable parents/entries or cap excess after recount. CollectorBundleAdapter._prune_corporate_action_raw_bundles prunes expired/oldest bundle-* dirs while protecting active pull bundles and newest persisted_boundary.json, enumerating dataset/date parents via error-reporting os.scandir (distinguishing absent cache from enumeration/stat failures), accounting only actually removed bytes/directories, and failing closed on any incomplete scan (initial empty/partial scan or final recount) or cap excess.",
+   "readers": [
+    "services/source_ingestion/market_data_storage.py",
+    "services/source_ingestion/connectors/collector_bundle.py",
+    "services/source_ingestion/pipeline.py"
+   ],
+   "bound_proof": {
+    "file": "services/source_ingestion/market_data_storage.py",
+    "contains": "CORPORATE_ACTION_RUN_FILES_MAX_BYTES = 128 * 1024 * 1024"
+   }
   }
  ]
 }
