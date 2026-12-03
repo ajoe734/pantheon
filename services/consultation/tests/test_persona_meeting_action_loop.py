@@ -2346,3 +2346,477 @@ def test_formal_secondary_references_cannot_reauthorize_denied_source_late_chair
         assert [p['persona_id'] for p in completed['rounds'][2]['positions']] == ['persona-risk-officer']
         assert len(completed['rejected_positions']) == 1
         assert completed['rejected_positions'][0]['round'] == 3
+
+
+def test_formal_transient_round_projection_filters_citations_claims_proposals_without_mutating_history():
+    """Transient round-position projection strips blocked structured refs while preserving immutable history and legit refs."""
+    from services.consultation import meetings
+
+    denied_item_id = 'evidence:search_excerpt:ko-evi-04275e27f59d0886-15f6d52a7ec6'
+    denied_source_id = 'ko-evi-04275e27f59d0886-15f6d52a7ec6'
+    denied_bundle_id = 'bundle-denied-1'
+    legit_id = 'facts:strategy_pool:persona-alpha@8'
+    blocked = {denied_item_id, denied_source_id, denied_bundle_id}
+
+    raw_rounds = [
+        {
+            'round': 1,
+            'positions': [
+                {
+                    'label': 'role:chair|style:momentum#1',
+                    'persona_id': 'persona-alpha',
+                    'role': 'chair',
+                    'style': 'momentum',
+                    'stance': 'approve',
+                    'confidence': 0.8,
+                    'citations': [denied_item_id, legit_id],
+                    'summary_evidence_refs': [denied_source_id, legit_id],
+                    'accepted': [denied_item_id, 'baseline_case_facts'],
+                    'disputed': [denied_source_id, 'valuation_risk'],
+                    'claims': [
+                        {'claim': 'Denied-only claim', 'evidence_refs': [denied_item_id]},
+                        {'claim': 'Mixed claim', 'evidence_refs': [denied_source_id, legit_id]},
+                        {'claim': 'Legit claim', 'evidence_refs': [legit_id]},
+                    ],
+                    'proposals': [
+                        {
+                            'proposal_id': 'prop-denied-only',
+                            'kind': 'research_demand',
+                            'sponsor_persona_id': 'persona-alpha',
+                            'citations': [denied_item_id],
+                            'target_id': denied_source_id,
+                            'payload': {'citations': [denied_item_id], 'source_id': denied_source_id},
+                        },
+                        {
+                            'proposal_id': 'prop-target-only-denied',
+                            'kind': 'research_demand',
+                            'sponsor_persona_id': 'persona-alpha',
+                            'target_id': denied_bundle_id,
+                            'payload': {'summary': 'Target was denied'},
+                        },
+                        {
+                            'proposal_id': 'prop-mixed',
+                            'kind': 'research_demand',
+                            'sponsor_persona_id': 'persona-alpha',
+                            'citations': [denied_item_id, legit_id],
+                            'target_id': denied_source_id,
+                            'payload': {
+                                'summary': 'Keep valid half',
+                                'citations': [denied_source_id, legit_id],
+                                'evidence_bundle_id': denied_bundle_id,
+                            },
+                        },
+                        {
+                            'proposal_id': 'prop-legit',
+                            'kind': 'research_demand',
+                            'sponsor_persona_id': 'persona-alpha',
+                            'citations': [legit_id],
+                            'payload': {'summary': 'Independent legit'},
+                        },
+                    ],
+                },
+                {
+                    'label': 'role:risk_reviewer|style:cautious#2',
+                    'persona_id': 'persona-risk-officer',
+                    'role': 'risk_reviewer',
+                    'style': 'cautious',
+                    'stance': 'caution',
+                    'confidence': 0.6,
+                    'citations': [denied_item_id],
+                    'proposals': [],
+                },
+            ],
+        }
+    ]
+    snapshot = copy.deepcopy(raw_rounds)
+
+    projected = meetings._filter_rounds_for_prompt(raw_rounds, blocked)
+    assert raw_rounds == snapshot  # immutable history preserved
+
+    pos0 = projected[0]['positions'][0]
+    assert pos0['citations'] == [legit_id]
+    assert pos0['summary_evidence_refs'] == [legit_id]
+    assert pos0['accepted'] == ['baseline_case_facts']
+    assert pos0['disputed'] == ['valuation_risk']
+    assert [c['claim'] for c in pos0['claims']] == ['Mixed claim', 'Legit claim']
+    assert pos0['claims'][0]['evidence_refs'] == [legit_id]
+    assert [p['proposal_id'] for p in pos0['proposals']] == ['prop-mixed', 'prop-legit']
+    assert pos0['proposals'][0]['citations'] == [legit_id]
+    assert 'target_id' not in pos0['proposals'][0]
+    assert pos0['proposals'][0]['payload'] == {'summary': 'Keep valid half', 'citations': [legit_id]}
+    assert projected[0]['positions'][1]['citations'] == []
+
+    # anonymise_round_positions drops all-blocked citations without fabricating a default citation,
+    # strips blocked proposals/fields, and preserves private-preread fallback when not blocked.
+    anon = meetings.anonymise_round_positions(
+        [
+            raw_rounds[0]['positions'][0],
+            raw_rounds[0]['positions'][1],
+            {
+                'role': 'red_team',
+                'style': 'skeptic',
+                'stance': 'challenge',
+                'confidence': 0.5,
+                'citations': ['preread:persona-red:1'],
+                'proposals': [],
+            },
+        ],
+        allowed_case_ids={legit_id},
+        blocked_aliases=blocked,
+    )
+    assert raw_rounds == snapshot
+    assert anon[0]['citations'] == [legit_id]
+    assert [p['proposal_id'] for p in anon[0]['proposals']] == ['prop-mixed', 'prop-legit']
+    assert 'sponsor_persona_id' not in anon[0]['proposals'][0]
+    assert 'target_id' not in anon[0]['proposals'][0]
+    assert anon[1]['citations'] == []
+    assert anon[2]['citations'] == [legit_id]
+
+
+@pytest.mark.parametrize(
+    'scenario',
+    [
+        'skipped_r3_late_denied_prior_positions',
+        'mixed_late_evidence_prior_positions',
+    ],
+)
+def test_formal_late_denied_prior_round_positions_do_not_reenter_later_prompts(
+    archived_search_owner,
+    tmp_path,
+    scenario,
+):
+    """Late-denied source aliases cited in accepted R1/R2 positions never re-enter R3 or chair prompts."""
+    from types import SimpleNamespace
+    from services.consultation import meetings
+    from services.consultation.store import ConsultationStore
+    from services.consultation.workflow_state import WorkflowStateStore
+    from services.knowledge.evidence import EvidenceBundleBuilder, EvidenceItem
+    from services.source_ingestion.connectors import SourceRecord
+
+    cp = _load_consultation_provider()
+    builder = EvidenceBundleBuilder(archived_search_owner.repo)
+    late_text = 'Legitimate late research update for prior-position filtering regression.'
+    late_src = SourceRecord(
+        source_id='source-ko-ordinary-late-prior-pos',
+        connector_id='research-desk',
+        source_type='news',
+        title='Late ordinary update (prior position filter)',
+        content_ref='note:ordinary-late-prior-pos',
+        status='normalized',
+        metadata={'tenant_id': TENANT, 'license_scope': 'internal', 'access_scope': ['research']},
+    )
+    late_evi = EvidenceItem(
+        evidence_item_id='evi-ko-ordinary-late-prior-pos',
+        source_id=late_src.source_id,
+        item_type='text_chunk',
+        content_ref='note:ordinary-late-prior-pos',
+        citation_label='ko-ordinary-late-prior-pos',
+        body=late_text,
+        access_scope=['research'],
+        metadata={'tenant_id': TENANT},
+    )
+    late_bundle = builder.build_bundle(
+        source_records=[late_src],
+        evidence_items=[late_evi],
+        summary=late_text,
+        created_by='research-desk',
+        evidence_bundle_id='bundle-ordinary-late-prior-pos',
+    )
+    builder.build_knowledge_object(
+        knowledge_object_id='ko-ordinary-late-prior-pos',
+        source_record=late_src,
+        evidence_item=late_evi,
+        evidence_bundle=late_bundle,
+        title=late_src.title,
+        text=late_text,
+        metadata={'connector_id': 'research-desk', 'content_ref': 'note:ordinary-late-prior-pos'},
+    )
+
+    denied = {
+        **copy.deepcopy(archived_search_owner.items[0]),
+        'group': 'evidence',
+        'excerpt': 'Denied archived late fixture excerpt body for prior-position regression.',
+    }
+    opening_eligible = {**copy.deepcopy(archived_search_owner.items[-1]), 'group': 'evidence'}
+    independent_fact = {
+        'item_id': 'facts:strategy_pool:persona-alpha@8',
+        'group': 'facts',
+        'kind': 'strategy_pool',
+        'source_owner': 'persona',
+        'source_id': 'persona-alpha@8',
+        'excerpt': 'Independent opening fact preserved across late denial.',
+        'subject_fields': {},
+    }
+    late_eligible = {
+        'item_id': 'evidence:search_excerpt:ko-ordinary-late-prior-pos',
+        'group': 'evidence',
+        'kind': 'search_excerpt',
+        'source_owner': 'search',
+        'source_id': 'ko-ordinary-late-prior-pos',
+        'evidence_bundle_id': 'bundle-ordinary-late-prior-pos',
+        'excerpt': late_text,
+        'cited_refs': [denied['item_id'], denied['source_id'], independent_fact['item_id']],
+        'citations': [denied['item_id'], {'evidence_bundle_id': denied['evidence_bundle_id']}],
+        'subject_fields': {},
+    }
+    denied['citations'] = [independent_fact['item_id'], late_eligible['item_id']]
+    opening_eligible['cited_refs'] = [denied['item_id'], independent_fact['item_id']]
+
+    store = ConsultationStore(str(tmp_path / 'meetings'))
+    chair_id = 'persona-alpha'
+    created, _ = meetings.convene_persona_meeting(
+        store=store,
+        workflow_state=WorkflowStateStore(tmp_path / 'wf.sqlite'),
+        tenant_id=TENANT,
+        payload={
+            'meeting_id': f'mtg-late-prior-pos-{scenario}',
+            'meeting_type': 'MT-2',
+            'topic': 'Late denial prior-position projection regression',
+            'subject_ref': f'persona:{chair_id}',
+            'participants': [chair_id, 'persona-risk-officer'],
+            'convened_by': {'kind': 'persona', 'id': chair_id},
+            'iso_week': '2026-W49',
+            'case_file': {
+                'groups': {
+                    'facts': {'status': 'ok', 'items': [copy.deepcopy(independent_fact)]},
+                    'evidence': {'status': 'ok', 'items': [copy.deepcopy(opening_eligible)]},
+                }
+            },
+        },
+        persona_directory={chair_id: {'status': 'active', 'strategy_family': 'momentum'}},
+    )
+    mid = created['meeting_id']
+    original_digest = created['case_file']['digest']
+    posted_late = False
+    post_denial_prompts = 0
+
+    class _LatePriorPositionProvider:
+        def obtain(self, *, tenant_id, request, participant_scope):
+            nonlocal posted_late, post_denial_prompts
+            pid = request['participant']['persona_id']
+            turn = cp._validate_meeting_turn(request, pid)
+            payload = cp.ConsultationContributionRequest(
+                tenant_id=tenant_id,
+                request_id=mid,
+                request=request,
+                required_output='qualified_contribution',
+            )
+            prompt = cp._meeting_persona_prompt(payload, pid, turn, [])
+            rnd = turn.get('round')
+
+            if rnd == 2 and not posted_late:
+                posted_late = True
+                late_batch = (
+                    [denied]
+                    if scenario == 'skipped_r3_late_denied_prior_positions'
+                    else [denied, late_eligible]
+                )
+                meetings.record_chair_new_evidence(
+                    store=store,
+                    tenant_id=TENANT,
+                    meeting_id=mid,
+                    chair_persona_id=chair_id,
+                    evidence_items=late_batch,
+                )
+
+            if rnd in (1, 2):
+                # Cite the unscreened secondary alias during R1/R2 before late chair screening runs.
+                if scenario == 'mixed_late_evidence_prior_positions' and pid == chair_id:
+                    round_cits = [denied['item_id']]
+                    round_props = [
+                        {
+                            'proposal_id': f'prop-r{rnd}-denied-only',
+                            'kind': 'research_demand',
+                            'sponsor_persona_id': chair_id,
+                            'citations': [denied['item_id']],
+                            'target_id': denied['source_id'],
+                            'payload': {'citations': [denied['item_id']], 'source_id': denied['source_id']},
+                        }
+                    ]
+                else:
+                    round_cits = [denied['item_id'], independent_fact['item_id']]
+                    round_props = [
+                        {
+                            'proposal_id': f'prop-r{rnd}-denied-only',
+                            'kind': 'research_demand',
+                            'sponsor_persona_id': chair_id,
+                            'citations': [denied['item_id']],
+                            'target_id': denied['source_id'],
+                            'payload': {'citations': [denied['item_id']]},
+                        },
+                        {
+                            'proposal_id': f'prop-r{rnd}-mixed',
+                            'kind': 'research_demand',
+                            'sponsor_persona_id': chair_id,
+                            'citations': [denied['item_id'], independent_fact['item_id']],
+                            'target_id': denied['source_id'],
+                            'payload': {
+                                'summary': 'Keep valid ref',
+                                'citations': [denied['item_id'], independent_fact['item_id']],
+                            },
+                        },
+                        {
+                            'proposal_id': f'prop-r{rnd}-legit',
+                            'kind': 'research_demand',
+                            'sponsor_persona_id': chair_id,
+                            'citations': [independent_fact['item_id']],
+                            'payload': {'summary': 'Independent legit'},
+                        },
+                    ]
+                return SimpleNamespace(
+                    summary='Round position before late denial',
+                    recommendation='approve',
+                    confidence=0.8,
+                    event_content={
+                        'stance': 'approve',
+                        'confidence': 0.8,
+                        'citations': round_cits,
+                        'claims': [{'claim': 'Opening claim', 'evidence_refs': round_cits}],
+                        'proposals': round_props,
+                    },
+                    evidence=[],
+                )
+
+            post_denial_prompts += 1
+            # After authoritative late denial, denied aliases/body must never appear in R3 or Chair prompts.
+            assert denied['item_id'] not in prompt
+            assert denied['source_id'] not in prompt
+            assert denied['evidence_bundle_id'] not in prompt
+            assert denied['excerpt'] not in prompt
+            assert independent_fact['item_id'] in prompt
+            assert opening_eligible['item_id'] in prompt
+
+            if rnd == 3:
+                assert scenario == 'mixed_late_evidence_prior_positions'
+                assert late_eligible['item_id'] in prompt
+                prior_r2 = turn.get('prior_round_positions') or []
+                assert len(prior_r2) == 2
+                assert prior_r2[0]['citations'] == []
+                assert prior_r2[0]['proposals'] == []
+                assert prior_r2[1]['citations'] == [independent_fact['item_id']]
+                assert [p['proposal_id'] for p in prior_r2[1]['proposals']] == [
+                    'prop-r2-mixed',
+                    'prop-r2-legit',
+                ]
+                assert prior_r2[1]['proposals'][0]['citations'] == [independent_fact['item_id']]
+                chosen = (
+                    [denied['item_id']]
+                    if pid == chair_id
+                    else [late_eligible['item_id'], independent_fact['item_id']]
+                )
+                return SimpleNamespace(
+                    summary='Round 3 position',
+                    recommendation='approve',
+                    confidence=0.8,
+                    event_content={
+                        'stance': 'approve',
+                        'confidence': 0.8,
+                        'citations': chosen,
+                        'claims': [{'claim': 'Round 3 claim', 'evidence_refs': chosen}],
+                    },
+                    evidence=[],
+                )
+
+            # Chair Synthesis: verify transient meeting.rounds projection has no denied citations/proposals.
+            synth_rounds = turn.get('rounds') or []
+            if scenario == 'skipped_r3_late_denied_prior_positions':
+                assert [r['round'] for r in synth_rounds] == [1, 2]
+                for rec in synth_rounds:
+                    for pos in rec['positions']:
+                        assert pos['citations'] == [independent_fact['item_id']]
+                        assert [p['proposal_id'] for p in pos['proposals']] == [
+                            f"prop-r{rec['round']}-mixed",
+                            f"prop-r{rec['round']}-legit",
+                        ]
+                        assert pos['proposals'][0]['citations'] == [independent_fact['item_id']]
+                        assert 'target_id' not in pos['proposals'][0]
+                valid_cite = opening_eligible['item_id']
+            else:
+                assert [r['round'] for r in synth_rounds] == [1, 2, 3]
+                assert late_eligible['item_id'] in prompt
+                for rec in synth_rounds[:2]:
+                    assert rec['positions'][0]['citations'] == []
+                    assert rec['positions'][0]['proposals'] == []
+                    assert rec['positions'][1]['citations'] == [independent_fact['item_id']]
+                    assert [p['proposal_id'] for p in rec['positions'][1]['proposals']] == [
+                        f"prop-r{rec['round']}-mixed",
+                        f"prop-r{rec['round']}-legit",
+                    ]
+                assert synth_rounds[2]['positions'][0]['citations'] == [
+                    late_eligible['item_id'],
+                    independent_fact['item_id'],
+                ]
+                valid_cite = late_eligible['source_id']
+
+            return SimpleNamespace(
+                tenant_id=tenant_id,
+                request_id=mid,
+                participant_type='persona',
+                participant_ref=pid,
+                summary='Post-denial synthesis',
+                recommendation='approve',
+                confidence=0.8,
+                event_content={
+                    'claims': [{'claim': 'Synth', 'evidence_refs': [valid_cite]}],
+                    'summary_evidence_refs': [valid_cite],
+                    'synthesis': {
+                        'summary': 'Post-denial synthesis',
+                        'outcome': 'proposals_issued',
+                        'proposals': [
+                            {
+                                'proposal_id': 'prop-denied',
+                                'kind': 'research_demand',
+                                'sponsor_persona_id': chair_id,
+                                'citations': [denied['item_id']],
+                                'payload': {'summary': 'Denied late ref'},
+                            },
+                            {
+                                'proposal_id': 'prop-valid',
+                                'kind': 'research_demand',
+                                'sponsor_persona_id': chair_id,
+                                'citations': [valid_cite, independent_fact['item_id']],
+                                'payload': {'summary': 'Valid primary ref'},
+                            },
+                        ],
+                    },
+                },
+                evidence=[],
+            )
+
+    completed = meetings.execute_persona_meeting(
+        store=store,
+        meeting_id=mid,
+        tenant_id=TENANT,
+        provider=_LatePriorPositionProvider(),
+    )
+    assert completed['status'] == 'closed'
+    assert completed['synthesis']['outcome'] == 'proposals_issued'
+    assert [p['proposal_id'] for p in completed['synthesis']['proposals']] == ['prop-valid']
+    assert [p['proposal_id'] for p in completed['synthesis']['rejected_proposals']] == ['prop-denied']
+    assert completed['case_file']['digest'] == original_digest
+    # Immutable stored case_file and R1/R2 history remain intact.
+    stored_ev = completed['case_file']['groups']['evidence']['items']
+    assert denied['item_id'] in stored_ev[0]['cited_refs']
+    stored_r12_denied_cits = [
+        c
+        for rec in completed['rounds'][:2]
+        for pos in rec['positions']
+        for c in pos.get('citations', [])
+        if c == denied['item_id']
+    ]
+    assert len(stored_r12_denied_cits) == 4
+    assert any(
+        p.get('proposal_id') == 'prop-r1-denied-only'
+        for p in completed['rounds'][0]['positions'][0].get('proposals', [])
+    )
+    if scenario == 'skipped_r3_late_denied_prior_positions':
+        assert [r['round'] for r in completed['rounds']] == [1, 2]
+        assert post_denial_prompts == 1
+        assert (completed.get('evidence_outcome') or {}).get('status') == 'not_used'
+        assert (completed.get('evidence_outcome') or {}).get('reason') == 'test_source_forbidden'
+    else:
+        assert [r['round'] for r in completed['rounds']] == [1, 2, 3]
+        assert post_denial_prompts == 3
+        assert [p['persona_id'] for p in completed['rounds'][2]['positions']] == ['persona-risk-officer']
+        assert len(completed['rejected_positions']) == 1
+        assert completed['rejected_positions'][0]['round'] == 3

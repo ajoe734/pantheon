@@ -1880,17 +1880,35 @@ def anonymise_round_positions(
     positions: Sequence[Mapping[str, Any]],
     *,
     allowed_case_ids: set[str],
+    blocked_aliases: Optional[set[str]] = None,
 ) -> List[Dict[str, Any]]:
-    """Strip persona_id and any private/persona-identifying fields for Round 2 cross-visibility."""
-    default_case_id = next(iter(sorted(allowed_case_ids)), "case-item-1")
+    """Strip persona_id and any private/persona-identifying fields for Round 2/3 cross-visibility."""
+    blocked = set(blocked_aliases or ())
+    effective_allowed = allowed_case_ids - blocked if blocked else allowed_case_ids
+    default_case_id = next(iter(sorted(effective_allowed)), "case-item-1")
     anonymised: List[Dict[str, Any]] = []
-    for idx, pos in enumerate(positions):
+    for idx, raw_pos in enumerate(positions):
+        orig_citations = list(raw_pos.get("citations") or [])
+        pos = _filter_position_for_prompt(raw_pos, blocked) if blocked else raw_pos
         role = str(pos.get("role") or "participant")
         style = str(pos.get("style") or "general")
         label = str(pos.get("label") or f"role:{role}|style:{style}#{idx + 1}")
-        shared_citations = [
-            str(c) for c in (pos.get("citations") or []) if str(c) in allowed_case_ids
-        ] or [default_case_id]
+        filtered_citations = [
+            str(c)
+            for c in (pos.get("citations") or [])
+            if str(c) in effective_allowed
+            and (not blocked or not _secondary_ref_matches_blocked(c, blocked))
+        ]
+        all_citations_blocked = (
+            bool(blocked)
+            and bool(orig_citations)
+            and all(_secondary_ref_matches_blocked(c, blocked) for c in orig_citations)
+        )
+        shared_citations = (
+            filtered_citations
+            if (filtered_citations or all_citations_blocked)
+            else [default_case_id]
+        )
         sanitized_proposals: List[Dict[str, Any]] = []
         for p in (pos.get("proposals") or []):
             if not isinstance(p, Mapping):
@@ -1902,7 +1920,10 @@ def anonymise_round_positions(
             }
             if isinstance(cleaned_prop.get("citations"), list):
                 cleaned_prop["citations"] = [
-                    str(c) for c in cleaned_prop["citations"] if str(c) in allowed_case_ids
+                    str(c)
+                    for c in cleaned_prop["citations"]
+                    if str(c) in effective_allowed
+                    and (not blocked or not _secondary_ref_matches_blocked(c, blocked))
                 ]
             sanitized_proposals.append(cleaned_prop)
         anonymised.append(
@@ -4250,7 +4271,240 @@ def _secondary_ref_matches_blocked(entry: Any, blocked_aliases: set[str]) -> boo
         bare = val[len("evidence:search_excerpt:"):].strip()
         if bare and bare in blocked_aliases:
             return True
+    elif f"evidence:search_excerpt:{val}" in blocked_aliases:
+        return True
     return False
+
+
+_STRUCTURED_REF_SEQ_KEYS = (
+    "citations",
+    "cited_refs",
+    "evidence_refs",
+    "source_refs",
+    "summary_evidence_refs",
+)
+_STRUCTURED_REF_SCALAR_KEYS = (
+    "item_id",
+    "id",
+    "source_id",
+    "artifact_id",
+    "evidence_bundle_id",
+    "target_id",
+)
+
+
+def _strip_blocked_structured_refs(
+    value: Any,
+    blocked_aliases: set[str],
+    *,
+    _depth: int = 0,
+) -> Any:
+    """Recursively strip blocked structured citation/id references without altering prose."""
+    if not blocked_aliases or _depth > 4:
+        return value
+    if isinstance(value, Mapping):
+        out: Dict[str, Any] = {}
+        for k, v in value.items():
+            if k in _STRUCTURED_REF_SEQ_KEYS and isinstance(v, (list, tuple, set)):
+                out[k] = [
+                    entry
+                    for entry in v
+                    if not _secondary_ref_matches_blocked(entry, blocked_aliases)
+                ]
+            elif k in _STRUCTURED_REF_SCALAR_KEYS and _secondary_ref_matches_blocked(v, blocked_aliases):
+                continue
+            elif k == "claims" and isinstance(v, list):
+                kept_claims: List[Any] = []
+                for claim in v:
+                    if isinstance(claim, Mapping):
+                        filtered_claim = _filter_claim_for_prompt(claim, blocked_aliases)
+                        if filtered_claim is not None:
+                            kept_claims.append(filtered_claim)
+                    else:
+                        kept_claims.append(claim)
+                out[k] = kept_claims
+            elif isinstance(v, Mapping):
+                out[k] = _strip_blocked_structured_refs(v, blocked_aliases, _depth=_depth + 1)
+            elif isinstance(v, list):
+                out[k] = [
+                    _strip_blocked_structured_refs(el, blocked_aliases, _depth=_depth + 1)
+                    if isinstance(el, Mapping)
+                    else el
+                    for el in v
+                ]
+            else:
+                out[k] = v
+        return out
+    return value
+
+
+def _filter_claim_for_prompt(
+    claim: Mapping[str, Any],
+    blocked_aliases: set[str],
+) -> Optional[Dict[str, Any]]:
+    """Filter blocked refs from a structured claim; drop claim if all refs were blocked."""
+    out = copy.deepcopy(dict(claim))
+    had_refs = False
+    removed_any = False
+    remaining_refs = 0
+    for key in ("evidence_refs", "citations", "cited_refs", "source_refs"):
+        seq = out.get(key)
+        if isinstance(seq, (list, tuple, set)):
+            orig = list(seq)
+            if orig:
+                had_refs = True
+            kept = [r for r in orig if not _secondary_ref_matches_blocked(r, blocked_aliases)]
+            if len(kept) < len(orig):
+                removed_any = True
+            remaining_refs += len(kept)
+            out[key] = kept
+    for key in _STRUCTURED_REF_SCALAR_KEYS:
+        if key in out and _secondary_ref_matches_blocked(out[key], blocked_aliases):
+            out.pop(key, None)
+            removed_any = True
+    if removed_any and had_refs and remaining_refs == 0:
+        return None
+    return out
+
+
+def _filter_proposal_for_prompt(
+    proposal: Mapping[str, Any],
+    blocked_aliases: set[str],
+) -> Optional[Dict[str, Any]]:
+    """Filter blocked refs from a structured proposal; drop if all support was blocked."""
+    out = copy.deepcopy(dict(proposal))
+    had_refs = False
+    removed_any = False
+    removed_scalar = False
+    remaining_refs = 0
+    for key in ("citations", "cited_refs", "evidence_refs", "source_refs"):
+        seq = out.get(key)
+        if isinstance(seq, (list, tuple, set)):
+            orig = list(seq)
+            if orig:
+                had_refs = True
+            kept = [r for r in orig if not _secondary_ref_matches_blocked(r, blocked_aliases)]
+            if len(kept) < len(orig):
+                removed_any = True
+            remaining_refs += len(kept)
+            out[key] = kept
+    for key in _STRUCTURED_REF_SCALAR_KEYS:
+        if key in out and _secondary_ref_matches_blocked(out[key], blocked_aliases):
+            out.pop(key, None)
+            removed_any = True
+            removed_scalar = True
+    if isinstance(out.get("claims"), list):
+        kept_claims: List[Any] = []
+        for claim in out["claims"]:
+            if isinstance(claim, Mapping):
+                filtered = _filter_claim_for_prompt(claim, blocked_aliases)
+                if filtered is not None:
+                    kept_claims.append(filtered)
+            else:
+                kept_claims.append(claim)
+        out["claims"] = kept_claims
+    if isinstance(out.get("payload"), Mapping):
+        out["payload"] = _strip_blocked_structured_refs(out["payload"], blocked_aliases)
+    if (removed_any and had_refs and remaining_refs == 0) or (removed_scalar and remaining_refs == 0):
+        return None
+    return out
+
+
+def _filter_position_for_prompt(
+    position: Mapping[str, Any],
+    blocked_aliases: set[str],
+) -> Dict[str, Any]:
+    """Build a transient eligibility-filtered copy of a round position for later prompts."""
+    out = copy.deepcopy(dict(position))
+    if not blocked_aliases:
+        return out
+    for key in _STRUCTURED_REF_SEQ_KEYS:
+        seq = out.get(key)
+        if isinstance(seq, (list, tuple, set)):
+            out[key] = [
+                entry for entry in seq if not _secondary_ref_matches_blocked(entry, blocked_aliases)
+            ]
+    for key in ("accepted", "disputed"):
+        seq = out.get(key)
+        if isinstance(seq, (list, tuple, set)):
+            out[key] = [
+                entry for entry in seq if not _secondary_ref_matches_blocked(entry, blocked_aliases)
+            ]
+    if isinstance(out.get("claims"), list):
+        kept_claims: List[Any] = []
+        for claim in out["claims"]:
+            if isinstance(claim, Mapping):
+                filtered_claim = _filter_claim_for_prompt(claim, blocked_aliases)
+                if filtered_claim is not None:
+                    kept_claims.append(filtered_claim)
+            else:
+                kept_claims.append(claim)
+        out["claims"] = kept_claims
+    if isinstance(out.get("proposals"), list):
+        kept_proposals: List[Any] = []
+        for prop in out["proposals"]:
+            if isinstance(prop, Mapping):
+                filtered_prop = _filter_proposal_for_prompt(prop, blocked_aliases)
+                if filtered_prop is not None:
+                    kept_proposals.append(filtered_prop)
+            else:
+                kept_proposals.append(prop)
+        out["proposals"] = kept_proposals
+    return out
+
+
+def _filter_rounds_for_prompt(
+    rounds: Sequence[Mapping[str, Any]],
+    blocked_aliases: set[str],
+) -> List[Dict[str, Any]]:
+    """Build a transient eligibility-filtered rounds projection without mutating stored history."""
+    if not blocked_aliases:
+        return [dict(rec) for rec in rounds if isinstance(rec, Mapping)]
+    projected: List[Dict[str, Any]] = []
+    for rec in rounds:
+        if not isinstance(rec, Mapping):
+            continue
+        rec_copy = dict(rec)
+        positions = rec_copy.get("positions")
+        if isinstance(positions, list):
+            rec_copy["positions"] = [
+                _filter_position_for_prompt(pos, blocked_aliases)
+                if isinstance(pos, Mapping)
+                else pos
+                for pos in positions
+            ]
+        projected.append(rec_copy)
+    return projected
+
+
+def _filter_preread_for_prompt(
+    preread: Optional[Mapping[str, Any]],
+    blocked_aliases: set[str],
+) -> Optional[Dict[str, Any]]:
+    """Build a transient eligibility-filtered pre-read copy without mutating stored pre-read."""
+    if not isinstance(preread, Mapping):
+        return None
+    if not blocked_aliases:
+        return dict(preread)
+    out = copy.deepcopy(dict(preread))
+    if isinstance(out.get("entry_ids"), list):
+        out["entry_ids"] = [
+            eid for eid in out["entry_ids"] if not _secondary_ref_matches_blocked(eid, blocked_aliases)
+        ]
+    if isinstance(out.get("entries"), list):
+        out["entries"] = [
+            entry
+            for entry in out["entries"]
+            if not (
+                isinstance(entry, Mapping)
+                and (
+                    _secondary_ref_matches_blocked(entry.get("item_id"), blocked_aliases)
+                    or _secondary_ref_matches_blocked(entry.get("entry_id"), blocked_aliases)
+                    or _secondary_ref_matches_blocked(entry.get("source_id"), blocked_aliases)
+                )
+            )
+        ]
+    return out
 
 
 def _strip_blocked_aliases_from_item(item: Dict[str, Any], blocked_aliases: set[str]) -> Dict[str, Any]:
@@ -4764,7 +5018,11 @@ def execute_persona_meeting(
         nonlocal calls_made
         round_positions: List[Dict[str, Any]] = []
         anonymised_prior = (
-            anonymise_round_positions(prior_positions, allowed_case_ids=allowed_case_ids)
+            anonymise_round_positions(
+                prior_positions,
+                allowed_case_ids=allowed_case_ids,
+                blocked_aliases=blocked_case_aliases,
+            )
             if prior_positions
             else []
         )
@@ -4808,7 +5066,9 @@ def execute_persona_meeting(
                 "round": round_no,
                 "topic": topic,
                 "agenda": meeting.get("agenda") or [topic],
-                "own_pre_read": preread_by_persona.get(pid),
+                "own_pre_read": _filter_preread_for_prompt(
+                    preread_by_persona.get(pid), blocked_case_aliases
+                ),
                 "prior_actions": meeting.get("prior_actions") or [],
                 "prior_action_evidence": meeting.get("prior_action_evidence") or [],
                 "prior_actions_source": meeting.get("prior_actions_source"),
@@ -5027,6 +5287,12 @@ def execute_persona_meeting(
                 pid: ids - blocked_case_aliases
                 for pid, ids in preread_ids_by_persona.items()
             }
+            if _secondary_ref_matches_blocked(default_case_id, blocked_case_aliases):
+                default_case_id = (
+                    str(effective_case_items[0]["item_id"])
+                    if effective_case_items and effective_case_items[0].get("item_id")
+                    else next(iter(sorted(allowed_case_ids)), f"facts:meeting_topic:{meeting_id}")
+                )
         if withheld_new_entries and isinstance(prompt_case_file.get("groups"), Mapping):
             groups_copy = dict(prompt_case_file["groups"])
             ev_grp = dict(
@@ -5073,7 +5339,7 @@ def execute_persona_meeting(
                     ),
                 ):
                     cid_str = str(cid or "").strip()
-                    if cid_str and cid_str not in blocked_case_aliases:
+                    if cid_str and not _secondary_ref_matches_blocked(cid_str, blocked_case_aliases):
                         allowed_case_ids.add(cid_str)
                 if item.get("item_id"):
                     iid = str(item["item_id"])
@@ -5123,6 +5389,12 @@ def execute_persona_meeting(
                     pid: ids - blocked_case_aliases
                     for pid, ids in preread_ids_by_persona.items()
                 }
+                if _secondary_ref_matches_blocked(default_case_id, blocked_case_aliases):
+                    default_case_id = (
+                        str(effective_case_items[0]["item_id"])
+                        if effective_case_items and effective_case_items[0].get("item_id")
+                        else next(iter(sorted(allowed_case_ids)), f"facts:meeting_topic:{meeting_id}")
+                    )
             if withheld_new_entries and isinstance(prompt_case_file.get("groups"), Mapping):
                 groups_copy = dict(prompt_case_file["groups"])
                 ev_grp = dict(
@@ -5164,6 +5436,7 @@ def execute_persona_meeting(
             meeting_type=str(meeting["meeting_type"]),
         )
 
+    prompt_rounds = _filter_rounds_for_prompt(rounds_recorded, blocked_case_aliases)
     chair_participant = next(
         (p for p in participants if p["persona_id"] == chair_persona_id),
         participants[0],
@@ -5176,13 +5449,15 @@ def execute_persona_meeting(
         "phase": "synthesis",
         "topic": topic,
         "agenda": meeting.get("agenda") or [topic],
-        "rounds": rounds_recorded,
+        "rounds": prompt_rounds,
         "attribution_record": meeting.get("attribution_record"),
         "prior_actions": meeting.get("prior_actions") or [],
         "prior_action_evidence": meeting.get("prior_action_evidence") or [],
         "prior_actions_source": meeting.get("prior_actions_source"),
         "participant_action_capabilities": meeting.get("participant_action_capabilities") or [],
-        "own_pre_read": preread_by_persona.get(chair_persona_id),
+        "own_pre_read": _filter_preread_for_prompt(
+            preread_by_persona.get(chair_persona_id), blocked_case_aliases
+        ),
     }
     synth_ask: Dict[str, Any] = {
         "tenant_id": tenant_id,
@@ -5289,7 +5564,7 @@ def execute_persona_meeting(
         chair_persona_id=chair_persona_id,
         convened_by=meeting.get("convened_by") or {},
         participants=participants,
-        rounds=rounds_recorded,
+        rounds=prompt_rounds,
         raw_synthesis=raw_synthesis,
         allowed_case_ids=allowed_case_ids,
         chair_preread_ids=preread_ids_by_persona.get(chair_persona_id, set()),
