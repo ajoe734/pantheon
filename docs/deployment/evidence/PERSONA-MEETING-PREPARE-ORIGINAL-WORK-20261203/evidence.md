@@ -34,3 +34,9 @@ Scope: source-level proof through the actual controller / trigger / case-file / 
 - `services/control-plane/bff/meetings/client.py::_shape_evidence_search` projects `evidence_search` (status, bounded query, request_ref, result_count, bounded unavailable reasons) from the stored `groups.evidence` through the existing `shape_meeting_detail`. No second endpoint, no hit rows added, raw `case_file` not exposed.
 - Test: `test_operator_detail_keeps_actual_search_query_and_request_ref[hit|empty|unavailable]` through both real operator detail routes (`services/control-plane/bff/tests/test_meetings_views.py`; 43 passed).
 - Relevance remains unproven without an attributable model/chair or Research-owner evaluation (aa9ae5f3a).
+
+## Same registered proposal positive (PR8349 follow-up)
+- The positive no longer reads a never-produced `meeting.evidence_assessments`. `acceptance/persona_day.py::classify_meeting_origin` reads the Persona's own recorded consult_request `parameters.evidence_assessments` ({item_id, role support|comparator|unresolved, summary}), matched to the same cited item that reached the meeting, the same question and the matched opening receipt. `unresolved` is not a relevance claim.
+- Excluded: test-origin items, and operator `evidence_search.status` of empty/unavailable. No second judge, score, store, service or model call; the ordinary prompt teaches the optional field only.
+- Tests: `acceptance/test_persona_day.py`, `integrations/openclaw/test_persona_ooda_runtime.py` (99 passed); persona controller/trigger suites 182 passed.
+- Still unproven: a real hosted model proposal carrying these assessments; observational until fresh events.
