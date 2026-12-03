@@ -28,8 +28,7 @@
         "instrument_class": {"type": "string"},
         "member_artifact_refs": {"type": "array", "items": {"type": "string"}},
         "backtest_run_refs": {"type": "array", "items": {"type": "string"}},
-        "regime_tag": {"type": "string"},
-        "question": {"type": "string", "maxLength": 500}
+        "regime_tag": {"type": "string"}
       }
     },
     "caller": {
@@ -37,7 +36,6 @@
       "required": ["actor_id", "is_subject_persona"],
       "properties": {"actor_id": {"type": "string", "minLength": 1}, "is_subject_persona": {"type": "boolean"}}
     },
-    "evidence_query": {"type": "string"},
     "lesson_query": {
       "type": "object", "additionalProperties": false, "required": ["query", "tags"],
       "properties": {"query": {"type": "string"}, "tags": {"type": "array", "items": {"type": "string"}}}

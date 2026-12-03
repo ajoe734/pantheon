@@ -839,6 +839,9 @@ class CaseFileQueryAttributionTests(unittest.TestCase):
         def call(endpoint, path, **kw):
             if path == "/api/search/v2/query":
                 bodies.append(kw.get("body"))
+                if kw.get("body", {}).get("source_event_id") is None and (sub is not None):
+                    return {"retrieval_mode": "hybrid", "results": [{"result_id": "r1", "relevance_score": 0.5,
+                            "matched_items": [{"object_id": "s1", "excerpt": "an excerpt"}], "citations": []}]}
             return base(endpoint, path, **kw)
 
         with mock.patch.object(cf, "http_json", call):
@@ -874,15 +877,17 @@ class CaseFileQueryAttributionTests(unittest.TestCase):
         from dataclasses import replace
         q1, out1 = self._search_body(OP, replace(subject(), question="Why did exits lag in March?"))
         q2, out2 = self._search_body(OP, replace(subject(), question="Should the concentration cap be lowered?"))
-        plain, out_plain = self._search_body(OP)
+        plain, out_plain = self._search_body(OP, subject())
         self.assertNotEqual(q1["query"], q2["query"])
         self.assertTrue(q1["query"].startswith("Why did exits lag in March?"))
         self.assertIn(subject().strategy_family, q1["query"])
-        self.assertEqual(out1["evidence_query"], q1["query"])
-        self.assertEqual(out2["evidence_query"], q2["query"])
-        # existing consumers: no question -> identical query, no new body keys
+        for body, out in ((q1, out1), (q2, out2)):
+            items = out["groups"]["evidence"]["items"]
+            self.assertTrue(items)
+            self.assertTrue(all(i["subject_fields"]["search_query"] == body["query"] for i in items))
+        # existing consumers: no question -> identical query and no query field on items
         self.assertEqual(plain["query"], cf.lesson_query(subject())[0])
-        self.assertNotIn("evidence_query", out_plain)
+        self.assertTrue(all("search_query" not in i["subject_fields"] for i in out_plain["groups"]["evidence"]["items"]))
         import jsonschema
         from pathlib import Path
         schema = json.loads(Path(cf.__file__).with_name("case_file.schema.json").read_text())

@@ -430,8 +430,8 @@ def test_isolated_stdlib_probe_loads_shared_owner_rule(tmp_path):
 
 def _meeting(**kw):
     base = {"meeting_id": "m-1", "convened_by": {"kind": "persona", "id": PID},
-            "evidence_refs": ["facts:strategy_pool:p@6"], "case_file_items": [{"item_id": "facts:registry_entry:a"}],
-            "case_file": {"evidence_query": "Should exits change? momentum"}}
+            "evidence_refs": ["facts:strategy_pool:p@6"], "case_file_items": [{"item_id": "facts:registry_entry:a"},
+                                {"item_id": "evidence:search_excerpt:s1", "subject_fields": {"search_query": "Should exits change? momentum"}}]}
     base.update(kw)
     return base
 
@@ -446,6 +446,7 @@ def test_model_proposed_opening_with_cited_evidence_is_distinguished():
     pkt = _meeting_packet(requests=[{"proposal_index": 0, "status": "meeting_opened", "meeting_id": "m-1"}])
     got = pd.classify_meeting_origin(_meeting(), [pkt], [PID])
     assert got["origin"] == "persona_consult_request" and got["cites_relevant_evidence"] is True
+    assert got["evidence_query"] == "Should exits change? momentum"
     assert got["cited_item_ids"] == ["facts:strategy_pool:p@6"] and got["unproven"] == []
 
 
@@ -460,6 +461,6 @@ def test_scheduled_manual_and_replayed_openings_are_not_counted_as_model_proposa
 
 def test_model_opening_without_reaching_evidence_or_query_reports_unproven_sections():
     pkt = _meeting_packet(requests=[{"proposal_index": 0, "status": "meeting_opened", "meeting_id": "m-1"}])
-    got = pd.classify_meeting_origin(_meeting(evidence_refs=[], case_file_items=[], case_file={}), [pkt], [PID])
+    got = pd.classify_meeting_origin(_meeting(evidence_refs=[], case_file_items=[]), [pkt], [PID])
     assert got["origin"] == "persona_consult_request" and got["cites_relevant_evidence"] is False
     assert set(got["unproven"]) == {"no_cited_evidence_reached_the_meeting", "search_query_not_recorded"}

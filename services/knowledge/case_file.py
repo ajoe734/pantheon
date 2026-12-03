@@ -999,7 +999,9 @@ def _evidence(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets
                                  m.get("excerpt") or m.get("text") or m.get("summary") or res.get("answer_context"),
                                  score=res.get("relevance_score"), mode=mode, budgets=budgets,
                                  citations=list(res.get("citations") or []),
-                                 evidence_bundle_id=res.get("evidence_bundle_id")))
+                                 evidence_bundle_id=res.get("evidence_bundle_id"),
+                                 # The query actually sent; only when a question drove it, so questionless digests are unchanged.
+                                 subject_fields={"search_query": query} if subject.question else None))
 
 
 # ---- composer ----------------------------------------------------------------
@@ -1051,10 +1053,6 @@ def compose_case_file(subject: Subject, caller: Caller, owners: Owners, *,
         "groups": rendered,
         "execution_may_read": False,
     }
-    if subject.question:
-        # Show the query Search actually received; absent when no question was supplied.
-        body["subject"]["question"] = " ".join(str(subject.question).split())[:MAX_QUESTION_CHARS]
-        body["evidence_query"] = evidence_query(subject)
     if subject.strategy_families:
         body["subject"]["strategy_families"] = list(subject.strategy_families)
     if subject.missing_datasets:

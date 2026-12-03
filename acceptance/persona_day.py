@@ -269,13 +269,15 @@ def classify_meeting_origin(meeting: Mapping[str, Any], packets: Iterable[Mappin
             opened = {str(r.get("item_id") if isinstance(r, Mapping) else r) for r in meeting.get("evidence_refs") or []}
             opened |= {str(i.get("item_id")) for i in meeting.get("case_file_items") or [] if isinstance(i, Mapping)}
             shared = sorted(cited & opened)
-            case = meeting.get("case_file") if isinstance(meeting.get("case_file"), Mapping) else {}
+            queries = sorted({str((i.get("subject_fields") or {}).get("search_query"))
+                              for i in meeting.get("case_file_items") or []
+                              if isinstance(i, Mapping) and (i.get("subject_fields") or {}).get("search_query")})
             out.update(origin="persona_consult_request", persona_id=persona_id, packet_id=packet.get("packet_id"),
                        cites_relevant_evidence=bool(shared), cited_item_ids=shared[:8],
-                       evidence_query=case.get("evidence_query"))
+                       evidence_query=queries[0] if queries else None)
             if not shared:
                 out["unproven"].append("no_cited_evidence_reached_the_meeting")
-            if not case.get("evidence_query"):
+            if not queries:
                 out["unproven"].append("search_query_not_recorded")
             return out
         for entry in meetings.get("convened") or []:
