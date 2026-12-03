@@ -1,7 +1,7 @@
 {
   "task_id": "BFF-COCKPIT-SECTION-PARALLEL-READS-20261202",
   "owner": "Codex",
-  "reviewer": "Claude2",
+  "reviewer": "Claude",
   "source_state": "ready_for_independent_review",
   "delivery_state": null,
   "scope": "RC3 WP3.4 cockpit independent-section scheduling; no hosted access",
@@ -154,9 +154,19 @@
       "finding": "Consultation list_proposals read_timeout residual (RC1 WP1.2) is unchanged.",
       "owner": "RC1 WP1.2 owning work package",
       "disposition": "Record in review handoff and retain owner follow-up if it blocks hosted bound."
+    },
+    {
+      "finding": "The test inventory summary predates this task: origin/dev 900169d0f declares 408 files and 129 router files but contains 418 entries including 140 router entries. This task adds exactly one entry and increments the existing summaries once, preserving the pre-existing discrepancy.",
+      "owner": "RC3 WP3.4 coordinator f4c32790 / BFF test architecture owner",
+      "disposition": "Residual handoff for owning class assessment; no unrelated inventory recount or guard change in this task."
+    },
+    {
+      "finding": "Reviewer reports eight combined-batch failures in the cockpit fanout/hosted-scale/idle files on both source base and previous head, passing in isolation. The refreshed head passes all three unchanged files in separate bounded processes (10/8/12 tests).",
+      "owner": "RC3 WP3.4 cockpit coordinator / BFF fixture isolation owner",
+      "disposition": "Retain the base-reproduced fixture-isolation finding for owning-class triage; no assertion, timeout or guard relaxed."
     }
   ],
-  "review_base_commit": "61046bd01",
+  "review_base_commit": "900169d0f",
   "intermediate_validation": [
     {
       "result": "1 failed, 148 passed in 218.17 s",
@@ -168,9 +178,11 @@
     }
   ],
   "independent_review": {
-    "reviewer": "Claude2",
+    "reviewer": "Claude",
     "status": "pending",
-    "model_family_independence": "Owner Codex; assigned reviewer Claude2 is a different model family."
+    "model_family_independence": "Owner Codex; canonical assigned reviewer Claude is a different model family.",
+    "previous_head": "c826a29a1436b4820794e95f786fb9a19629e96c",
+    "previous_review": "Canonical reviewer Claude found no source defects but reopened because PR #8287 conflicted with dev; this is not formal approval of the refreshed head."
   },
   "functional_acceptance": {
     "AC1": "Pass: same event recorder run before runtime changes in serial baseline mode and after in default parallel mode; traces preserve all dependency finishes before consumer starts.",
@@ -181,5 +193,61 @@
     "AC6": "Pending operator hosted acceptance; no hosted, VM or SSH access used by this worker.",
     "AC7": "Pass: task/state appended to existing RC3 WP3.4 cockpit row without opening a new root-cause class.",
     "AC8": "Pass: no existing assertion weakened or deleted. Test-only transport concurrency/backlog corrections are explained above; timeout classification and exact six-path probe assertions add coverage."
+  },
+  "integration_rework": {
+    "date": "2026-12-03",
+    "method": "Merge current origin/dev without rewriting the published PR history.",
+    "anchor_commit": "a80079cf36b271fe3011c98cbbe876cd1ae917a0",
+    "conflict": "Only bff_test_architecture_inventory.json conflicted: retain both independent DECOUPLED entries for section-start ordering and data-source exclusion.",
+    "automatic_composition": "Preserve incoming inbox meetings last-good deadline handling, owner snapshot APIs and data-source connector exclusion unchanged. No new runtime implementation change in this rework.",
+    "review_state": "Await fresh exact-head independent review and canonical supervisor integration.",
+    "validation": [
+      {
+        "command": "timeout 240s .venv-pantheon/bin/python -m pytest -q services/control-plane/bff/tests/test_cockpit_section_start_order.py services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_trading_pulse_snapshot_freshness.py services/control-plane/bff/tests/test_bff_b3_trading_pulse.py services/control-plane/bff/tests/test_management_read_budget.py",
+        "result": "135 passed, 12 warnings in 80.16 s",
+        "exit_code": 0
+      },
+      {
+        "command": "timeout 240s .venv-pantheon/bin/python -m pytest -q services/control-plane/bff/tests/test_event_loop_owner_reads_guard.py services/control-plane/bff/tests/test_bff_test_architecture.py services/control-plane/bff/tests/test_cockpit_data_sources_exclude_test_connectors.py",
+        "result": "52 passed, 123 warnings in 150.26 s",
+        "exit_code": 0
+      },
+      {
+        "command": "timeout 240s .venv-pantheon/bin/python -m pytest -q services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py",
+        "result": "8 passed, 3 warnings in 90.92 s",
+        "exit_code": 0
+      },
+      {
+        "command": "timeout 240s .venv-pantheon/bin/python -m pytest -q services/control-plane/bff/tests/test_cockpit_fanout_cpu.py",
+        "result": "10 passed, 3 warnings in 112.77 s",
+        "exit_code": 0
+      },
+      {
+        "command": "timeout 240s .venv-pantheon/bin/python -m pytest -q services/control-plane/bff/tests/test_meetings_human_inbox.py",
+        "result": "52 passed, 3 warnings in 31.69 s",
+        "exit_code": 0
+      },
+      {
+        "command": "timeout 240s .venv-pantheon/bin/python -m pytest -q services/control-plane/bff/tests/test_cockpit_idle_and_routes_cpu.py",
+        "result": "12 passed, 3 warnings in 97.96 s",
+        "exit_code": 0
+      },
+      {
+        "command": "git diff --check",
+        "result": "passed",
+        "exit_code": 0
+      },
+      {
+        "command": "python3 scripts/git/check_commit_trailers.py --rev a80079cf3",
+        "result": "passed",
+        "exit_code": 0
+      },
+      {
+        "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+        "result": "passed; production +83/-49; tests +400/-9; docs/evidence +186/-1 before rework evidence update",
+        "exit_code": 0
+      }
+    ],
+    "python_environment": "Checkout-scoped .venv-pantheon provisioned by python3 scripts/dev/provision_python_distribution.py --dependency-python /tmp/bff-ledger-reuse-venv/bin/python --quiet (exit 0); no shared interpreter rebinding."
   }
 }
