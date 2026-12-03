@@ -46,5 +46,5 @@ Completes the `#8377` (`PERSONA-MEETING-ACTION-RETURN-SOURCES-20261203`) chair a
 ## Problem Register Attachments
 
 Attached in `docs/operations/problem-register.md`:
-- WP2.3 row (line 400): attached both `CONSULT-MEETING-SEARCH-SOURCE-READBACK-20261203` (evidence-reader instance) and `TRADE-LESSON-ORIGINAL-GOVERNANCE-REVIEW-20261203` (existing PTJ-005 / WP2.3 sensitive-original-lesson governance work).
-- RC2 deployed E2E test-records Search row (line 508): linked `CONSULT-MEETING-SEARCH-SOURCE-READBACK-20261203` as the archived meeting-citation readback follow-up.
+- WP2.3 row (line 401): attached both `CONSULT-MEETING-SEARCH-SOURCE-READBACK-20261203` (evidence-reader instance) and `TRADE-LESSON-ORIGINAL-GOVERNANCE-REVIEW-20261203` (existing PTJ-005 / WP2.3 sensitive-original-lesson governance work).
+- RC2 deployed E2E test-records Search row (line 509): linked `CONSULT-MEETING-SEARCH-SOURCE-READBACK-20261203` as the archived meeting-citation readback follow-up.

@@ -5,7 +5,7 @@
   "recorded_utc": "2026-12-03",
   "register_class": "RC2 WP2.3 (meeting action source readback + Search E2E citation exclusion)",
   "merge_target": "dev",
-  "base_sha": "c0eb62fa6492de0881aa25644099d87600f94ece",
+  "base_sha": "7b9afe15eb442e26aef1bca2a3f8a05a1cade581",
   "scope": "Resolve frozen meeting search_excerpt citations via the existing authenticated Search service (exact per-tenant point reads and origin/access/license/sensitivity/purpose/shared-visibility filters) through the common CaseFile client for both formal Consultation chair backend and ordinary Persona reader, replacing #8377's unreachable Consultation direct Source branch and literal public-only check.",
   "delivery_states": {
     "source": "implemented_and_locally_verified",
@@ -76,8 +76,8 @@
   },
   "register_attachments": {
     "file": "docs/operations/problem-register.md",
-    "wp23_row_line": 400,
-    "rc2_e2e_search_row_line": 508,
+    "wp23_row_line": 401,
+    "rc2_e2e_search_row_line": 509,
     "attached_tasks": [
       "CONSULT-MEETING-SEARCH-SOURCE-READBACK-20261203",
       "TRADE-LESSON-ORIGINAL-GOVERNANCE-REVIEW-20261203"
@@ -102,6 +102,17 @@
         "services/search/main.py: separated request validation from owner reads so repository/model EvidenceValidationError and ValueError parsing failures return fixed HTTP 503 search_evidence_repository_unavailable without leaking raw stored field values or private-existence detail; added test_owner_read_parsing_failures_return_sanitized_503_without_leaking_private_values.",
         "services/consultation/meeting_outputs.py: bound _archived_search_source cache key to effective_persona_id, persona_reader, and a SHA-256 fingerprint of the resolved endpoint/token while retaining shared 64-read and deadline caps; added test_archived_search_source_cache_binds_persona_and_reader_principal."
       ]
+    },
+    {
+      "prior_head": "322714d90f210d02c348af9822a7e99beed7ba1c",
+      "merged_dev_sha": "7b9afe15eb442e26aef1bca2a3f8a05a1cade581",
+      "merge_commit": "6e9d99639",
+      "reason": "DEC03_8392_8374_ACTUAL_TEST_CONFLICT",
+      "fixed_findings": [
+        "Merged origin/dev 7b9afe15eb442e26aef1bca2a3f8a05a1cade581 (PR #8374 superseded Research meeting actions + PR #8390 problem-register update) into task/CONSULT-MEETING-SEARCH-SOURCE-READBACK-20261203 without rewriting reviewed history.",
+        "Resolved the single EOF content conflict in acceptance/test_meeting_action_followthrough.py preserving both #8374 duplicate-retirement assertions (retired_duplicate_chain, test_terminal_duplicate_disposition_preserves_historical_minutes_and_original_obligation, test_probe_rejects_open_or_unbound_duplicate_despite_retirement_claim) and #8392 archived Search readback assertions (_archived_cases_fixture, test_archived_search_readback_verifies_six_negatives_and_honest_ordinary_source, test_archived_search_readback_distinguishes_outage_denial_and_admitted_fixture_without_leaks).",
+        "Verified all auto-merged files (acceptance/meeting_action_followthrough.py, services/consultation/meeting_outputs.py, services/persona/test_meeting_action_execution.py, docs/operations/problem-register.md) compose cleanly with zero regressions to exact-input scope, redaction, or natural hosted acceptance handoff; refreshed problem-register attachment line numbers (401, 509) and post-merge bounded validation results."
+      ]
     }
   ],
   "validation": [
@@ -109,31 +120,31 @@
       "batch": "search-broader-regression",
       "command": "PANTHEON_SEARCH_BACKEND=jsonl .venv-pantheon/bin/python3 -m pytest -q services/search/tests/test_citation_resolve.py services/search/tests/test_e2e_record_exclusion.py services/search/tests/test_http_service.py services/search/tests/test_governed_search.py services/search/tests/test_governed_search_v2.py services/search/tests/test_contracts.py services/search/tests/test_memory_projection_removed.py services/search/tests/test_retrieval_query_log.py services/search/tests/test_search_memory_bound.py",
       "exit_status": 0,
-      "result": "152 passed, 8 skipped (PG-only query log tests), 0 failed in 56.50s"
+      "result": "152 passed, 8 skipped (PG-only query log tests), 0 failed in 66.92s"
     },
     {
       "batch": "citation-casefile-ownerport-acceptance",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/search/tests/test_citation_resolve.py services/knowledge/test_case_file.py services/persona/test_owner_port_health.py acceptance/test_meeting_action_followthrough.py",
       "exit_status": 0,
-      "result": "205 passed, 7 subtests passed, 0 failed in 25.61s"
+      "result": "226 passed, 7 subtests passed, 0 failed in 43.27s (includes both #8374 duplicate-retirement and #8392 archived Search readback assertions)"
     },
     {
       "batch": "persona-and-consultation-action-suites",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_meeting_action_execution.py services/consultation/tests/test_persona_meeting_action_loop.py",
       "exit_status": 0,
-      "result": "159 passed, 19 skipped (PG-only without DSN), 0 failed in 137.99s"
+      "result": "149 passed, 19 skipped (PG-only without DSN), 0 failed in 130.21s"
     },
     {
-      "batch": "real-postgres-consultation-search-persona-loop",
-      "command": "RESEARCH_MEETING_TEST_DSN=<disposable-postgres-16-alpine> .venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_persona_meeting_action_loop.py -k \"reviewer_snapshot or independent_archived or six_archived\"",
+      "batch": "real-postgres-consultation-search-persona-research-loop",
+      "command": "RESEARCH_MEETING_TEST_DSN=<disposable-postgres-16-alpine> .venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_persona_meeting_action_loop.py services/persona/test_meeting_action_execution.py services/research/tests/test_meeting_action_tickets.py -k \"reviewer_snapshot or independent_archived or six_archived or test_owner_retirement_preserves_natural_original_correction_and_independent_work or duplicate\"",
       "exit_status": 0,
-      "result": "10 passed, 0 skipped, 0 failed in 18.81s (disposable container removed via EXIT trap)"
+      "result": "38 passed, 0 skipped, 0 failed in 36.52s (10 Consultation+Search readback loop + 1 Persona owner-retirement + 27 Research duplicate-retirement; disposable container removed via EXIT trap)"
     },
     {
-      "batch": "consultation-outputs-and-panel-case-file",
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_meeting_outputs.py services/consultation/tests/test_panel_case_file.py",
+      "batch": "consultation-outputs-panel-and-research-tickets",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_meeting_outputs.py services/consultation/tests/test_panel_case_file.py services/research/tests/test_meeting_action_tickets.py",
       "exit_status": 0,
-      "result": "34 passed, 0 failed in 27.75s"
+      "result": "34 passed, 116 skipped (PG-only Research ticket tests run in PG batch above), 0 failed in 50.79s"
     }
   ],
   "residual_findings": [
