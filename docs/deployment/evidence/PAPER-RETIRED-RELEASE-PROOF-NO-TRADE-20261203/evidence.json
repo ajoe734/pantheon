@@ -1,0 +1,94 @@
+{
+  "schema_version": "pantheon.task-evidence.v1",
+  "task_id": "PAPER-RETIRED-RELEASE-PROOF-NO-TRADE-20261203",
+  "prepared_on": "2026-12-03",
+  "owner": "Antigravity2",
+  "reviewer": "Codex",
+  "register_class": "RC2 binding replacement (persona-loop owner 77b586b6)",
+  "predecessor": {
+    "task_id": "PAPER-PARKED-OPERATOR-PAUSE-R2-20261202",
+    "pr": "https://github.com/ajoe734/pantheon/pull/8288",
+    "reviewed_head": "6579d3b6f0c755d50d0be39177fe5d19d25baa4d",
+    "dev_merge": "900169d0ff9f6c33869abd0ccd1029d583c1af88",
+    "dependency_track": "functional"
+  },
+  "delivery": {
+    "base_dev_commit": "1bccff40a73d2ac984a0799c47c33403cb6775df",
+    "source_status": "validated_locally_pending_ci_and_independent_review",
+    "review_decision": "pending_assigned_reviewer",
+    "hosted_acceptance": "pending deployment of this exact source change; no hosted VM access, mutation, or pass claimed"
+  },
+  "behavior": [
+    "retirement_acceptance_report now accepts a single paper_order_simulated event for the released signal as a proven runtime outcome when quantity is numeric zero (excluding bool), submitted_to_broker is not True, order_status is not_submitted, and the primary named no-trade reason is one of position_already_closed, already_at_target, or no_trade_at_submission.",
+    "Candidate reason extraction inspects metadata.noop_reason, metadata.reason_code, metadata.reason, event.broker_submission_status, and metadata.broker_submission_status in that order, rejecting signal no-ops (such as hold) or unlisted reason codes even when broker_submission_status is no_trade_at_submission.",
+    "All existing checks remain unchanged: order_rejection fails as runtime_rejection, duplicate_signal_id noop is excluded from outcomes (cannot prove on its own and remains ignored alongside a real outcome), len(outcomes) == 1, is_processed, retired_binding_id, artifact_version, decision_id, journey_id, fill bar_start, and price_observed_at <= expires_at.",
+    "Proven submission-time no-trade rows record the string field no_trade_reason; proven paper_fill_simulated and zero_resize rows remain unchanged without adding no_trade_reason."
+  ],
+  "acceptance_mapping": {
+    "1": "Implemented via _ACCEPTED_SUBMISSION_NO_TRADE_REASONS and _submission_no_trade_reason in services/execution/lean_runtime/paper_signal_producer.py. Verified by test_retirement_acceptance_report_accepts_named_submission_no_trade (all three named reasons plus broker_submission_status fallback) and test_retirement_acceptance_report_accepts_real_runtime_empty_ledger_close_leg_no_trade (actual SubmitTaiwanBrokerOrder cash_close -> position_already_closed and already_at_target outputs). Unchanged identity/journey/fill-bar/expiry guards verified by test_retirement_acceptance_report_keeps_identity_journey_bar_and_expiry_checks_on_no_trade.",
+    "2": "Verified by test_retirement_acceptance_report_rejects_invalid_no_trade_and_rejections (unnamed no-trade, blank reason, unlisted reason_code with no_trade_at_submission broker status, signal noop hold alone or with reason_code, missing/wrong order_status, non-zero and boolean quantity, submitted_to_broker=True, duplicate outcomes, order_rejection alone and alongside no-trade) and test_retirement_acceptance_report_duplicate_signal_id_noop_unchanged.",
+    "3": "Added focused tests in services/execution/lean_runtime/test_intraday_settlement.py; existing settlement, producer, operator-pause, submission-no-trade, and paper-runtime suites all passed with zero existing assertions modified or weakened.",
+    "4": "Documented in runtime_budget below; python3 scripts/check_storage_manifest.py passed with 0 failures.",
+    "5": "Pending deployment of this source change to hosted dev and execution of the read-only retirement-acceptance command against retirements since 2026-12-02T10:00:00Z. No hosted claim made from local tests."
+  },
+  "runtime_budget": {
+    "cadence": "On-demand read-only CLI invocation only (retirement-acceptance); no new recurring job, timer, or background loop.",
+    "persistent_writers": "None added or changed. Zero new emitters, files, tables, queues, caches, images, or temporary directories.",
+    "size_and_count_at_hosted_scale": "At hosted scale (3 trading personas, <=3 retired binding decisions per replacement day), in-memory/stdout report rows gain at most one optional string field no_trade_reason (<=23 bytes per proven no-trade row, <=69 bytes total across 3 rows).",
+    "growth_per_day": "0 bytes/day persistent growth.",
+    "cap": "Bounded by existing PENDING_DISCOVERY_DAYS=45, 2000 indexed decisions per retired binding, and worker recent_order_events cap of 20.",
+    "cleanup": "Not applicable (ephemeral stdout JSON only; no persistent state written).",
+    "storage_manifest_registration": "Not required because no persistent writer was added or modified; verified via scripts/check_storage_manifest.py."
+  },
+  "validation": [
+    {
+      "command": "python3 scripts/dev/provision_python_distribution.py",
+      "exit_code": 0,
+      "result": "Provisioned checkout-scoped .venv-pantheon from $PANTHEON_DEPENDENCY_PYTHON; verified foreign-cwd imports with no PYTHONPATH."
+    },
+    {
+      "command": "env TMPDIR=<isolated_mktemp> TMP=<same> TEMP=<same> timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_intraday_settlement.py services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_paper_parked_operator_pause.py services/execution/lean_runtime/test_paper_submission_no_trade_status.py --basetemp=<same>/pytest --disable-warnings --tb=short",
+      "exit_code": 0,
+      "result": "264 passed, 3 warnings, 15 subtests passed in 23.64s"
+    },
+    {
+      "command": "env TMPDIR=<isolated_mktemp> TMP=<same> TEMP=<same> timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_runtime.py --basetemp=<same>/pytest --disable-warnings --tb=short",
+      "exit_code": 0,
+      "result": "177 passed, 44 warnings, 97 subtests passed in 26.38s"
+    },
+    {
+      "command": "python3 scripts/check_storage_manifest.py",
+      "exit_code": 0,
+      "result": "passed=true; entries=389, waivers=4, failures=[]"
+    },
+    {
+      "command": "timeout 30 .venv-pantheon/bin/python3 -m services.execution.lean_runtime.paper_signal_producer retirement-acceptance",
+      "exit_code": 77,
+      "result": "{\"exit_code\": 77, \"status\": \"skipped\", \"waiting\": [\"missing_read_configuration\"]} (local CLI check only; no hosted observation)"
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0,
+      "result": "No whitespace or conflict marker errors."
+    }
+  ],
+  "hosted_acceptance": {
+    "status": "pending_deployment",
+    "command": "ACCEPTANCE_RETIREMENTS_SINCE=2026-12-02T10:00:00Z python -m services.execution.lean_runtime.paper_signal_producer retirement-acceptance",
+    "reads_only": [
+      "Runtime-manager HTTP GET for eligible/retired paper bindings",
+      "Redis GET and is_processed (no queue pop, write, or tick)",
+      "Paper worker GET /api/runtime/state"
+    ],
+    "expected_hosted_result": "Classifies the 2026-12-02T23:37Z 青禾 2330 SELL and 澄川 2317 SELL released retired decisions as proven submission-time no-trade outcomes with no_trade_reason=position_already_closed (exit_code=0 when all qualifying retired decisions are proven and none are waiting/failed) instead of runtime_outcome failures.",
+    "retention_note": "Paper worker recent_order_events retains only the last 20 events in memory (paper_runtime.py). If either 2026-12-02T23:37Z event has rotated out of recent_order_events before hosted acceptance runs, retirement_acceptance_report returns exit_code=77 (runtime_outcome_not_retained) rather than a false pass."
+  },
+  "residual_findings": [
+    {
+      "class": "RC2 binding replacement / paper runtime event retention",
+      "owner": "persona-loop coordinator (77b586b6)",
+      "finding": "retirement_acceptance_report reads worker GET /api/runtime/state paper_state.recent_order_events, which is capped at the last 20 order events per worker. Historical 12/2 23:37Z release events remain provable through this read-only report only while still retained within that 20-event window (or until a subsequent natural retired-release no-trade is observed).",
+      "disposition": "Existing documented R2 probe boundary (unchanged by this task); noted for hosted acceptance scheduling."
+    }
+  ]
+}

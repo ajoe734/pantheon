@@ -391,6 +391,7 @@ jobs:
 
       # Design SD_MARKET_DATA_ONE_WRITE_PER_DAY sections 6 and 6A: fails a PR that grows a store
       # past its table row on hosted-shaped data (22,500 symbols, 500 days, 500-record batches).
+      # Wall-clock alarms are reported only; --enforce-timing is reserved for explicit perf runs.
       - name: Market data budget check
         if: steps.docs_only.outputs.docs_only != 'true'
         timeout-minutes: 5
