@@ -46,8 +46,8 @@
     "attestation": "services/source_ingestion/tests/test_tw_suspension_holidays_intake.py::test_window_ending_at_d_attests_suspension_only_with_the_post_close_capture: with the post-close bundle includes_suspended is true for the window ending 2026-11-10 (TWSE ref endDate=20261110, 2314.TWSE suspended); with only the 00:15Z generic run it is false with 'no official tw_trading_suspension list fetched for TWSE covering 2026-11-10'.",
     "fail_on_dev": "The new tests were run against an export of origin/dev: all new collector, due-rule and attestation tests fail there (ImportError of the new symbols / missing coverage).",
     "results": {
-      "deploy/collector/tests": "pending",
-      "services/source_ingestion/tests (chip schedule, chip readback freshness, controller worker x3, finmind freshness, scheduled connector x1, scheduler, newest-valid-receipt freshness, registry read cost, survivorship attestation, suspension intake)": "pending"
+      "deploy/collector/tests": "391 passed, 6 skipped",
+      "services/source_ingestion/tests (chip schedule, chip readback freshness, controller worker x3, finmind freshness, scheduled connector x1, scheduler, newest-valid-receipt freshness, registry read cost, survivorship attestation, suspension intake)": "547 passed, 1 skipped"
     },
     "return_fix_dec03_8321": "The 4 cap/state tests fail against the returned commit 9094add53 (3 or 6 requests on a degraded day; separate post-close.json ledger and no close_capture entry) and pass after the fix.",
     "return_fix_dec03_8321_reopen_23d609c49": "The 3 new regression tests (test_post_close_capture_cap_persists_before_run_source_on_oserror, test_post_close_capture_handles_listing_unavailable_without_crashing, test_capture_close_cli_isolates_post_close_suspension_exception) all fail on rejected head 23d609c490f499369d4b80093f30750e9438cbe9 (3 failed, 23 deselected) and pass here."
@@ -65,7 +65,7 @@
     "rollback": "Revert the commit, or disable collector-tw-trading-suspension in the host policy (the post-close step then makes no request); the hosted slot only moves a pull earlier and needs no cleanup."
   },
   "scope_notes": [
-    "runner.py, cli.py, runtime.py and tests/test_spiders_and_pollers.py are outside the brief's file list but are the actual homes of capture-close and the hosted due computation; connector_definitions.py, scheduler.py, controller_worker.py, config.py, spiders.py and fetch-policy.json needed no change.",
+    "runner.py, cli.py, runtime.py and tests/test_spiders_and_pollers.py are the actual homes of capture-close and the hosted due computation (added to the canonical artifact contract via DEC03_8321_EXACT_EXISTING_PATHS); connector_definitions.py, scheduler.py, controller_worker.py, config.py, spiders.py and fetch-policy.json needed no change.",
     "Consumer-side template search window change (2dc972b7) is independent and not part of this task."
   ],
   "residual_findings": [
