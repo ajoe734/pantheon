@@ -92,6 +92,47 @@ def test_mt2_conditions(observe, persona_extra, fires):
         assert any(n.get("meeting_type") == "MT-2" for n in rec["not_fired"])
 
 
+def _lesson_packet(*ids, reason="human_endorsement_required"):
+    results = [{"lesson_candidate_id": i, "status": "skipped", "reason": reason} for i in ids]
+    return {"packet_id": "p1", "persona_cycle": {"lesson_governance": {"status": "completed", "results": results}}}
+
+
+def test_mt2_links_the_pending_candidates_without_their_content():
+    op = Opener()
+    ids = ["lc-a", "lc-b", "lc-c", "lc-d"]
+    run(triggers(op, day=at_weekday(6)), observe={"pending_lesson_candidates": 4}, packet=_lesson_packet(*ids))
+    refs = op.calls[0]["evidence_refs"]
+    assert [r["source_id"] for r in refs] == ids
+    assert all(r["group"] == "lessons" and r["source_owner"] == "memory" and "human_endorsement_required" in r["excerpt"]
+               for r in refs)
+    assert set(refs[0]) == {"item_id", "group", "kind", "source_owner", "source_id", "excerpt"}
+
+
+def test_mt2_same_candidates_next_week_do_not_reconvene_but_a_new_candidate_at_equal_count_does():
+    ids = ["lc-a", "lc-b", "lc-c", "lc-d"]
+    op = Opener()
+    t = triggers(op, day=at_weekday(6))
+    run(t, observe={"pending_lesson_candidates": 4}, packet=_lesson_packet(*ids))
+    assert len(op.calls) == 1
+    key1 = op.calls[0]["idempotency_key"]
+    op2 = Opener()
+    next_week = triggers(op2, day=at_weekday(6) + timedelta(days=7))
+    run(next_week, observe={"pending_lesson_candidates": 4}, packet=_lesson_packet(*ids))
+    assert op2.calls[0]["idempotency_key"] == key1  # owner idempotency returns the original meeting
+    op3 = Opener()
+    run(triggers(op3, day=at_weekday(6) + timedelta(days=1)), observe={"pending_lesson_candidates": 4},
+        packet=_lesson_packet("lc-a", "lc-b", "lc-c", "lc-e"))
+    assert op3.calls[0]["idempotency_key"] != key1
+
+
+def test_mt2_without_candidate_ids_keeps_the_week_identity():
+    op, op2 = Opener(), Opener()
+    run(triggers(op, day=at_weekday(6)), observe={"pending_lesson_candidates": 3})
+    run(triggers(op2, day=at_weekday(6) + timedelta(days=7)), observe={"pending_lesson_candidates": 3})
+    assert op.calls[0]["idempotency_key"] != op2.calls[0]["idempotency_key"]
+    assert all(not [r for r in c["evidence_refs"] if isinstance(r, dict)] for c in (op.calls[0], op2.calls[0]))
+
+
 def test_mt2_threshold_comes_from_config():
     rec = run(triggers(Opener(), day=at_weekday(6), lesson_candidate_threshold=2),
               observe={"pending_lesson_candidates": 2})

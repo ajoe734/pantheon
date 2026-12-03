@@ -883,6 +883,11 @@ class CaseFileQueryAttributionTests(unittest.TestCase):
         # existing consumers: no question -> identical query, no new body keys
         self.assertEqual(plain["query"], cf.lesson_query(subject())[0])
         self.assertNotIn("evidence_query", out_plain)
+        import jsonschema
+        from pathlib import Path
+        schema = json.loads(Path(cf.__file__).with_name("case_file.schema.json").read_text())
+        for out in (out1, out_plain):
+            jsonschema.validate(out, schema)
 
     def test_source_event_ref_bounds(self):
         self.assertEqual(cf.source_event_ref("  rd-abc  "), "rd-abc")

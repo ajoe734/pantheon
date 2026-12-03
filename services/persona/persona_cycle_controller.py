@@ -583,6 +583,37 @@ def pending_lesson_count(governance: Any) -> int | None:
                and r.get("reason") != "foreign_candidate")
 
 
+MAX_WAITING_LESSON_IDS = 8
+
+
+def pending_lesson_candidates(governance: Any) -> list[dict[str, str]] | None:
+    """Own pending candidates (id, status, reason) from the same governed result as the count; None when unreadable."""
+    if pending_lesson_count(governance) is None:
+        return None
+    return sorted(({"lesson_candidate_id": str(r["lesson_candidate_id"]), "status": str(r.get("status")),
+                    "reason": str(r.get("reason") or "")[:80]}
+                   for r in governance["results"]
+                   if isinstance(r, Mapping) and r.get("status") in _PENDING_RESULT_STATUS
+                   and r.get("reason") != "foreign_candidate" and r.get("lesson_candidate_id")),
+                  key=lambda r: r["lesson_candidate_id"])
+
+
+def lesson_endorsement_waiting(prior_governance: Any, packet_id: str) -> dict[str, Any] | None:
+    """Bounded readback of the persona's own previous governed lesson result for the next daily turn.
+    Ids and reasons only (no candidate content); a human-only endorsement names its real next action."""
+    pending = pending_lesson_candidates(prior_governance)
+    if not pending:
+        return None
+    human = [c for c in pending if c["reason"] == "human_endorsement_required"]
+    out: dict[str, Any] = {"source_packet_id": packet_id, "pending_count": len(pending),
+                           "human_endorsement_required_count": len(human),
+                           "candidate_ids": [c["lesson_candidate_id"] for c in pending[:MAX_WAITING_LESSON_IDS]]}
+    if human:
+        out["next_action"] = ("human-only: an operator endorses or rejects these candidates in the memory "
+                              "trade-lesson review; use request_input rather than waiting for a meeting")
+    return out
+
+
 def observe_regime(transport: Transport | None, *, session: str, strategy_ids: Sequence[str]) -> dict[str, Any]:
     """Evaluate for the session, then read the active record of each strategy. Never raises."""
     if transport is None:
@@ -769,6 +800,7 @@ class PersonaCycleController:
                     last = max(previous, key=lambda p: p.get("created_at", ""), default={})
                     cursor = last.get("persona_cycle", {}).get("observe_bundle", {}).get("meeting_actions", {}).get("cursors", {})
                     observe["meeting_actions"] = self.owners.observe_meeting_actions(persona, cursor)
+                self._observe_prior_lessons(persona, observe, snapshots)
                 self._observe_regime(persona, observe, cycle, packet, snapshots, run)
                 self._harness_loop().observation(persona, observe, snapshots, packet_id)
                 cycle["observe_bundle"] = observe
@@ -1071,6 +1103,21 @@ class PersonaCycleController:
         plan["result"] = result
         append_ooda_packet(self.path, packet)
         return result
+
+    @staticmethod
+    def _observe_prior_lessons(persona, observe, snapshots) -> None:
+        """This turn's governance runs after the brokered turn, so show the persona's own latest prior result."""
+        try:
+            previous = [p for p in snapshots.values() if p.get("tenant_id") == persona["tenant_id"]
+                        and p.get("persona_ids") == [persona["persona_id"]]
+                        and p.get("persona_cycle", {}).get("lesson_governance")]
+            last = max(previous, key=lambda p: p.get("created_at", ""), default=None)
+            waiting = lesson_endorsement_waiting(last["persona_cycle"]["lesson_governance"],
+                                                 last.get("packet_id", "")) if last else None
+            if waiting:
+                observe["lesson_endorsement_waiting"] = waiting
+        except Exception:  # advisory readback never fails the cycle
+            pass
 
     def _observe_regime(self, persona, observe, cycle, packet, snapshots, run) -> None:
         """R13: evaluate, read the pool's active records, set orient.regime_state_ref; never fail the cycle."""

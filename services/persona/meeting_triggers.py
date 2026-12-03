@@ -553,9 +553,20 @@ class MeetingTriggers:
                 ctx["record"]["not_fired"].append({"meeting_type": "MT-2", "reason": "pending_lesson_count_unavailable"})
             return
         # one meeting per distinct condition set, never one per day while a patch stays open
+        candidates = _pending_candidates(cycle) if type(pending) is int and pending >= cfg.lesson_candidate_threshold else []
+        identity = window_id
+        if not identity and candidates:
+            # The same unresolved obligation is not a new reason each week; a changed candidate set is.
+            identity = hashlib.sha256(",".join(c["lesson_candidate_id"] for c in candidates).encode()).hexdigest()[:16]
+        refs: list[Any] = [f"harness-patch:{p}" for p in open_patches[:5]]
+        refs += [{"item_id": f"lessons:lesson_candidate:{c['lesson_candidate_id']}", "group": "lessons",
+                  "kind": "lesson_candidate", "source_owner": "memory", "source_id": c["lesson_candidate_id"],
+                  "excerpt": f"Pending lesson candidate {c['lesson_candidate_id']}: {c['status']}"
+                             + (f" ({c['reason']})" if c["reason"] else "") + "; content not shared."}
+                 for c in candidates[:MAX_LESSON_REFS]]
         self._convene(ctx, "MT-2", ";".join(reasons), f"Optimisation review for {pid}: {'; '.join(reasons)}",
-                      _key("MT-2", persona["tenant_id"], pid, sorted(reasons), ctx["week"] if not window_id else window_id),
-                      subject_ref=f"persona:{pid}", evidence_refs=[f"harness-patch:{p}" for p in open_patches[:5]])
+                      _key("MT-2", persona["tenant_id"], pid, sorted(reasons), identity or ctx["week"]),
+                      subject_ref=f"persona:{pid}", evidence_refs=refs)
 
     def _mt3(self, ctx, pid, first, enrolled=()):
         week = ctx["week"]
@@ -892,6 +903,13 @@ class MeetingTriggers:
 
 
 MAX_REQUEST_EVIDENCE_REFS = 8
+MAX_LESSON_REFS = 12
+
+
+def _pending_candidates(cycle: Mapping[str, Any]) -> list[dict[str, str]]:
+    """The same governed readback the pending count came from (this cycle's own, already produced)."""
+    from services.persona.persona_cycle_controller import pending_lesson_candidates
+    return pending_lesson_candidates(cycle.get("lesson_governance")) or []
 
 
 def _permitted_refs(proposal: Mapping[str, Any], cycle: Mapping[str, Any]) -> list[str]:
