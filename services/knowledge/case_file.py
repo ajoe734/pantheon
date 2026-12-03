@@ -71,6 +71,12 @@ class Subject:
     regime_tag: str = ""
     strategy_families: tuple = ()
     missing_datasets: tuple = ()
+    # The actual question being decided (e.g. a meeting topic). Used only to
+    # build the Search evidence query; "" keeps every existing consumer's query.
+    question: str = ""
+
+
+MAX_QUESTION_CHARS = 500
 
 
 @dataclass(frozen=True)
@@ -315,11 +321,12 @@ def _item(group: str, kind: str, owner: str, source_id: str, excerpt: Any, *,
 class _Group:
     def __init__(self, name: str):
         self.name, self.items, self.unavailable, self.truncated = name, [], [], False
+        self.search = None  # the bounded Search request actually sent (question-driven queries only)
 
     def missing(self, owner: str, reason: str) -> None:
         self.unavailable.append({"owner": owner, "reason": reason})
 
-    def render(self, budgets: Budgets) -> dict:
+    def render(self, budgets: Budgets, with_search: bool = False) -> dict:
         items = self.items[: budgets.max_items_per_group]
         truncated = self.truncated or len(self.items) > len(items)
         if self.unavailable and not items:
@@ -332,6 +339,8 @@ class _Group:
                "unavailable": list(self.unavailable)}
         if status == "unavailable":
             out["reason"] = "; ".join(f"{u['owner']}:{u['reason']}" for u in self.unavailable)
+        if with_search and self.search:
+            out.update(self.search)
         return out
 
 
@@ -360,6 +369,13 @@ def lesson_query(subject: Subject) -> tuple:
     if subject.regime_tag:
         tags.append(f"regime:{subject.regime_tag}")
     return " ".join(t for t in terms if t), tags
+
+
+def evidence_query(subject: Subject) -> str:
+    """Search query for the evidence group: the actual question first, then the strategy terms."""
+    query, _tags = lesson_query(subject)
+    question = " ".join(str(subject.question or "").split())[:MAX_QUESTION_CHARS]
+    return f"{question} {query}".strip() if question else query
 
 
 def subject_anchors(subject: Subject) -> list:
@@ -960,7 +976,7 @@ def source_event_ref(value: Any) -> Optional[str]:
 
 
 def _evidence(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets, g: _Group) -> None:
-    query, _tags = lesson_query(subject)
+    query = evidence_query(subject)
     actor_ref, role_refs = _search_caller_identity(owners.search, caller)
     body = {"query": query, "retrieval_mode": "hybrid", "actor_ref": actor_ref,
             "role_refs": role_refs, "purpose": "decision_case_file",
@@ -971,6 +987,10 @@ def _evidence(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets
             # Existing nullable Search query-log attribution fields.
             "caller_decision_type": subject.decision_type,
             "source_event_id": source_event_ref(caller.source_event_id)}
+    if subject.question:
+        # Keep the request that was actually sent even when Search returns nothing or is unavailable.
+        # Questionless callers keep their existing group shape and digest.
+        g.search = {"search_query": query, "search_request_id": body["request_id"]}
     try:
         resp = http_json(owners.search, "/api/search/v2/query", tenant_id=subject.tenant_id,
                          method="POST", body=body, timeout=search_timeout_seconds()) or {}
@@ -986,7 +1006,9 @@ def _evidence(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets
                                  m.get("excerpt") or m.get("text") or m.get("summary") or res.get("answer_context"),
                                  score=res.get("relevance_score"), mode=mode, budgets=budgets,
                                  citations=list(res.get("citations") or []),
-                                 evidence_bundle_id=res.get("evidence_bundle_id")))
+                                 evidence_bundle_id=res.get("evidence_bundle_id"),
+                                 # The query actually sent; only when a question drove it, so questionless digests are unchanged.
+                                 subject_fields={"search_query": query} if subject.question else None))
 
 
 # ---- composer ----------------------------------------------------------------
@@ -998,15 +1020,19 @@ def _digest(body: dict) -> str:
 
 def compose_case_file(subject: Subject, caller: Caller, owners: Owners, *,
                       budgets: Budgets = Budgets(),
-                      now: Optional[Callable[[], datetime]] = None) -> dict:
-    """Compose a schema-valid case file; raises CaseFileError when the subject is unusable."""
+                      now: Optional[Callable[[], datetime]] = None,
+                      record_search_request: bool = False) -> dict:
+    """Compose a schema-valid case file; raises CaseFileError when the subject is unusable.
+
+    ``record_search_request`` (meeting composer only) adds the bounded Search request actually sent to the
+    evidence group even when it returned nothing; the default output stays exactly schema-conformant."""
     _validate(subject, caller)
     groups = {n: _Group(n) for n in GROUPS}
     subject = _facts(subject, owners, budgets, groups["facts"]) or subject
     _history(subject, caller, owners, budgets, groups["similar_history"])
     _lessons(subject, caller, owners, budgets, groups["lessons"])
     _evidence(subject, caller, owners, budgets, groups["evidence"])
-    rendered = {n: g.render(budgets) for n, g in groups.items()}
+    rendered = {n: g.render(budgets, record_search_request) for n, g in groups.items()}
     # total character budget: trim tail items from the largest group until it fits
     def size() -> int:
         return sum(_item_char_size(i) for g in rendered.values() for i in g["items"])

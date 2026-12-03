@@ -3156,3 +3156,26 @@ def test_ordinary_case_file_prompt_and_owner_entry_support_snapshot_schema_ref_a
     assert degraded_seen["gateway_status"] == "unavailable"
     assert degraded_seen["effective"] == []
     assert degraded_seen["unknown_or_degraded"]
+
+
+def test_prior_governed_lessons_are_a_bounded_id_only_readback_with_a_human_next_action():
+    from services.persona import persona_cycle_controller as c
+    results = [{"lesson_candidate_id": f"lc-{i}", "status": "skipped", "reason": "human_endorsement_required"}
+               for i in range(12)]
+    results.append({"lesson_candidate_id": "lc-x", "status": "skipped", "reason": "foreign_candidate"})
+    results.append({"lesson_candidate_id": "lc-done", "status": "merged"})
+    waiting = c.lesson_endorsement_waiting({"status": "completed", "results": results}, "p-prior")
+    assert waiting["pending_count"] == 12 and waiting["human_endorsement_required_count"] == 12
+    assert len(waiting["candidate_ids"]) == c.MAX_WAITING_LESSON_IDS and "lc-x" not in waiting["candidate_ids"]
+    assert "request_input" in waiting["next_action"] and waiting["source_packet_id"] == "p-prior"
+    assert c.lesson_endorsement_waiting({"status": "unavailable", "results": []}, "p") is None
+    assert c.lesson_endorsement_waiting({"status": "completed", "results": [{"lesson_candidate_id": "a", "status": "merged"}]}, "p") is None
+    observe = {}
+    persona = {"tenant_id": "t1", "persona_id": "persona-a"}
+    snaps = {"p-prior": {"packet_id": "p-prior", "tenant_id": "t1", "persona_ids": ["persona-a"], "created_at": "2026-12-02",
+                         "persona_cycle": {"lesson_governance": {"status": "completed", "results": results[:2]}}}}
+    c.PersonaCycleController._observe_prior_lessons(persona, observe, snaps)
+    assert observe["lesson_endorsement_waiting"]["candidate_ids"] == ["lc-0", "lc-1"]
+    other = {}
+    c.PersonaCycleController._observe_prior_lessons({"tenant_id": "t2", "persona_id": "persona-a"}, other, snaps)
+    assert other == {}

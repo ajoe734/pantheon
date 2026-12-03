@@ -852,6 +852,8 @@ MEETING_SYNTHESIS_EVENT_CONTENT_SCHEMA: dict[str, Any] = {
                                                  "description": "Stable identity of distinct new work; never a prior_actions action_id/ticket_id or a canonical Research rt-action-<32 lowercase hex digits> ticket reference, plain or meeting_action: prefixed, even when not loaded."},
                             "assignee": {"type": "string", "minLength": 1, "maxLength": 256},
                             "assignee_kind": {"enum": ["persona", "human"]},
+                            "subject": {"type": "string", "minLength": 1, "maxLength": 120,
+                                        "description": "Brief, specific, operator-readable ticket subject written for this work in the meeting's language when known; not a copy of the deliverable or criterion."},
                             "deliverable": {"type": "string", "minLength": 1, "maxLength": 2000},
                             "acceptance_criterion": {"type": "string", "minLength": 1, "maxLength": 2000},
                             "source_refs": {"type": "array", "minItems": 1, "maxItems": 8,
@@ -979,8 +981,9 @@ def _meeting_persona_prompt(
             "and empirical test; otherwise record outcome=no_testable_hypothesis."
             " Round suggestions are advisory and must never be automatically adopted. Explicitly adopt "
             "research follow-up in actions, independently of formal proposals (zero proposals is valid). "
-            "Each action needs a stable source_action_id, accountable assignee and assignee_kind, testable "
-            "deliverable, acceptance_criterion, source_refs and due_at or explicitly identified next_review. "
+            "Each action needs a stable source_action_id, accountable assignee and assignee_kind, a brief "
+            "specific operator-readable subject (at most 120 characters, in the meeting's language when "
+            "known, not a truncated copy of the deliverable), testable deliverable, acceptance_criterion, source_refs and due_at or explicitly identified next_review. "
             "Declare optional required_data as at most 8 dataset IDs only when this deliverable actually "
             "needs them, including restricted/licensed feeds. Evidence-only analysis of supplied case "
             "contents may omit required_data; do not infer a feed requirement from Persona defaults. "

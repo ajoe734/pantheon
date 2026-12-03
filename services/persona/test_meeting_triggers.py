@@ -92,6 +92,47 @@ def test_mt2_conditions(observe, persona_extra, fires):
         assert any(n.get("meeting_type") == "MT-2" for n in rec["not_fired"])
 
 
+def _lesson_packet(*ids, reason="human_endorsement_required"):
+    results = [{"lesson_candidate_id": i, "status": "skipped", "reason": reason} for i in ids]
+    return {"packet_id": "p1", "persona_cycle": {"lesson_governance": {"status": "completed", "results": results}}}
+
+
+def test_mt2_links_the_pending_candidates_without_their_content():
+    op = Opener()
+    ids = ["lc-a", "lc-b", "lc-c", "lc-d"]
+    run(triggers(op, day=at_weekday(6)), observe={"pending_lesson_candidates": 4}, packet=_lesson_packet(*ids))
+    refs = op.calls[0]["evidence_refs"]
+    assert [r["source_id"] for r in refs] == ids
+    assert all(r["group"] == "lessons" and r["source_owner"] == "memory" and "human_endorsement_required" in r["excerpt"]
+               for r in refs)
+    assert set(refs[0]) == {"item_id", "group", "kind", "source_owner", "source_id", "excerpt"}
+
+
+def test_mt2_same_candidates_next_week_do_not_reconvene_but_a_new_candidate_at_equal_count_does():
+    ids = ["lc-a", "lc-b", "lc-c", "lc-d"]
+    op = Opener()
+    t = triggers(op, day=at_weekday(6))
+    run(t, observe={"pending_lesson_candidates": 4}, packet=_lesson_packet(*ids))
+    assert len(op.calls) == 1
+    key1 = op.calls[0]["idempotency_key"]
+    op2 = Opener()
+    next_week = triggers(op2, day=at_weekday(6) + timedelta(days=7))
+    run(next_week, observe={"pending_lesson_candidates": 4}, packet=_lesson_packet(*ids))
+    assert op2.calls[0]["idempotency_key"] == key1  # owner idempotency returns the original meeting
+    op3 = Opener()
+    run(triggers(op3, day=at_weekday(6) + timedelta(days=1)), observe={"pending_lesson_candidates": 4},
+        packet=_lesson_packet("lc-a", "lc-b", "lc-c", "lc-e"))
+    assert op3.calls[0]["idempotency_key"] != key1
+
+
+def test_mt2_without_candidate_ids_keeps_the_week_identity():
+    op, op2 = Opener(), Opener()
+    run(triggers(op, day=at_weekday(6)), observe={"pending_lesson_candidates": 3})
+    run(triggers(op2, day=at_weekday(6) + timedelta(days=7)), observe={"pending_lesson_candidates": 3})
+    assert op.calls[0]["idempotency_key"] != op2.calls[0]["idempotency_key"]
+    assert all(not [r for r in c["evidence_refs"] if isinstance(r, dict)] for c in (op.calls[0], op2.calls[0]))
+
+
 def test_mt2_threshold_comes_from_config():
     rec = run(triggers(Opener(), day=at_weekday(6), lesson_candidate_threshold=2),
               observe={"pending_lesson_candidates": 2})
@@ -171,6 +212,30 @@ def test_consult_request_for_a_deliberative_type_opens_it_within_budget():
     assert op.calls[0]["meeting_type"] == "MT-2" and op.calls[0]["topic"] == "why do exits lag"
     assert rec["requests"][0]["status"] == "meeting_opened"
     assert packet["persona_cycle"]["decisions"][0]["status"] == "meeting_opened"
+
+
+def test_consult_request_forwards_question_and_only_permitted_public_refs():
+    pub = {"item_id": "facts:strategy_pool:p@6"}
+    priv = {"item_id": "lessons:own:1", "memory_layer": "persona_private"}
+    packet = proposal_packet({"meeting_type": "optimisation_review", "question": "  Should exits\n change? ",
+                              "topic": "ignored"})
+    cyc = packet["persona_cycle"]
+    cyc["case_files"] = {"c1": {"groups": {"facts": {"items": [pub, {"item_id": "facts:registry_entry:a"}]},
+                                           "lessons": {"items": [priv]}}}}
+    cyc["output"]["proposals"][0].update(
+        case_file_item_ids=["facts:strategy_pool:p@6", "lessons:own:1", "facts:stranger"],
+        evidence_refs=["facts:registry_entry:a", "facts:strategy_pool:p@6"])
+    op = Opener()
+    run(triggers(op, day=at_weekday(6)), packet=packet)
+    call = op.calls[0]
+    assert call["topic"] == "Should exits change?"
+    assert call["evidence_refs"] == ["facts:strategy_pool:p@6", "facts:registry_entry:a"]
+
+
+def test_consult_request_without_refs_sends_no_evidence_key():
+    op = Opener()
+    run(triggers(op, day=at_weekday(6)), packet=proposal_packet({"meeting_type": "optimisation_review"}))
+    assert "evidence_refs" not in op.calls[0]
 
 
 def test_consult_request_refusal_reason_is_recorded_in_the_packet():
@@ -1005,3 +1070,46 @@ def test_readback_recovered_meeting_counts_in_budgets_and_unknown_does_not():
     rec2 = run(unknown)
     assert rec2["convened"] == [] and unknown._day_counts == {}
     assert {r["reason"] for r in rec2["refused"]} == {"owner_write_outcome_unknown"}
+
+
+def _preupgrade_history(ids, *, reason="human_endorsement_required", week="2026-W47"):
+    """A packet recorded before candidate identity existed: week-keyed opening plus its retained governance."""
+    packet = _lesson_packet(*ids, reason=reason)
+    packet.update(packet_id="old", tenant_id="t1", persona_ids=["persona-b"])
+    packet["persona_cycle"]["meetings"] = {"convened": [{
+        "meeting_type": "MT-2", "trigger": f"lessons:{len(ids)}", "meeting_id": "mtg-old", "iso_week": week,
+        "idempotency_key": mt._key("MT-2", "t1", "persona-b", [f"lessons:{len(ids)}"], week)}]}
+    return {"old": packet}
+
+
+def _later_run(ids, *, reason="human_endorsement_required"):
+    op = Opener()
+    t = triggers(op, day=at_weekday(6) + timedelta(days=14), max_meetings_per_persona_per_week=3)
+    t._reader = lambda mid: {"meeting_id": mid, "execution_state": {"status": "completed"}}
+    rec = run(t, observe={"pending_lesson_candidates": len(ids)}, packet=_lesson_packet(*ids, reason=reason),
+              snapshots=_preupgrade_history(["lc-a", "lc-b", "lc-c", "lc-d"]))
+    return op, rec
+
+
+def test_mt2_same_unresolved_obligation_recorded_before_the_upgrade_is_not_reopened():
+    op, rec = _later_run(["lc-a", "lc-b", "lc-c", "lc-d"])
+    assert not [c for c in op.calls if c["meeting_type"] == "MT-2"]
+    assert any(n.get("meeting_type") == "MT-2" and n["reason"] == "already_convened" for n in rec["not_fired"])
+
+
+def test_mt2_changed_reason_or_candidate_after_the_upgrade_still_convenes():
+    for ids, reason in ((["lc-a", "lc-b", "lc-c", "lc-d"], "insufficient_supporting_episodes"),
+                        (["lc-a", "lc-b", "lc-c", "lc-e"], "human_endorsement_required")):
+        op, _ = _later_run(ids, reason=reason)
+        assert len([c for c in op.calls if c["meeting_type"] == "MT-2"]) == 1
+
+
+def test_mt2_preupgrade_dead_lettered_opening_is_still_recovered():
+    op = Opener()
+    t = triggers(op, day=at_weekday(6) + timedelta(days=14), max_meetings_per_persona_per_week=3)
+    t._reader = lambda mid: {"execution_state": {"status": "dead_letter", "recovery_exhausted": True}}
+    ids = ["lc-a", "lc-b", "lc-c", "lc-d"]
+    rec = run(t, observe={"pending_lesson_candidates": 4}, packet=_lesson_packet(*ids),
+              snapshots=_preupgrade_history(ids))
+    assert len([c for c in op.calls if c["meeting_type"] == "MT-2"]) == 1
+    assert rec["not_held"][0]["meeting_id"] == "mtg-old"
