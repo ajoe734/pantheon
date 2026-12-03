@@ -2,12 +2,12 @@
   "task_id": "SOURCE-TW-CORPORATE-ACTION-RECOVERY-SQLITE-ERROR-20261203",
   "title": "Corporate-action startup recovery: convert SQLite errors so one optional source can never stop source-ingest from starting; correct the parent evidence attribution",
   "owner": "Antigravity",
-  "reviewer": "Codex2",
+  "reviewer": "Claude",
   "base_ref": "origin/dev",
-  "base_sha": "aec6ccbf0614165aa3b461a734b38b48de4a3668",
+  "base_sha": "303c309fa694427eb715da49905d1095724bc23f",
   "parent_pr": "https://github.com/ajoe734/pantheon/pull/8298",
   "parent_task_id": "SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202",
-  "updated_at": "2026-12-03T06:47:30Z",
+  "updated_at": "2026-12-03T07:04:30Z",
   "delivery": {
     "merged": false,
     "deployed": false,
@@ -35,7 +35,7 @@
     },
     {
       "path": "docs/operations/problem-register.md",
-      "summary": "Registered SOURCE-TW-CORPORATE-ACTION-RECOVERY-SQLITE-ERROR-20261203 on the RC2 raw governed daily prices row (corporate-action source instance) and updated parent PR #8298 merged status (aec6ccbf0) while preserving operator hold on collector install/backfill."
+      "summary": "Registered SOURCE-TW-CORPORATE-ACTION-RECOVERY-SQLITE-ERROR-20261203 on the RC2 raw governed daily prices row (corporate-action source instance), preserving the merged origin/dev 2026-12-03 cb4f6795 note verbatim after merging origin/dev (303c309fa) and maintaining the operator hold on collector install/backfill."
     }
   ],
   "attribution_audit": {
@@ -92,30 +92,30 @@
       "terminal_output_sha256": "30ac3c7194a750d959eb07878933b2af67590fc3243a19069c4f11582d7a21cb"
     },
     {
-      "name": "Corporate-action intake suite after fix",
+      "name": "Corporate-action intake suite after origin/dev merge (303c309fa)",
       "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_tw_corporate_action_intake.py",
       "exit_code": 0,
-      "result": "63 passed in 9.62s",
-      "terminal_output_sha256": "62e1d6d8815a89147798976fa8b8ccf7ff1ed574966b96d3875d15e8688ed6b0"
+      "result": "63 passed in 9.85s",
+      "terminal_output_sha256": "328b36c87114c4411716ada90ef931a52d0de7083eed51621b23e27a643754e0"
     },
     {
-      "name": "Focused reports, intake, storage, and manifest test batch + check_storage_manifest",
+      "name": "Focused reports, intake, storage, and manifest test batch + check_storage_manifest after origin/dev merge (303c309fa)",
       "command": "PYTHONPATH=.:deploy/collector timeout 180 .venv-pantheon/bin/python3 -m pytest -q deploy/collector/tests/test_tw_corporate_action_reports.py services/source_ingestion/tests/test_tw_corporate_action_intake.py services/source_ingestion/tests/test_market_data_storage.py scripts/test_check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/check_storage_manifest.py",
       "exit_code": 0,
-      "result": "114 passed, 1 warning in 17.24s; check_storage_manifest.py passed=true (389 entries, 0 failures, waivers=4); read_corporate_actions & main AST source identical to origin/dev",
-      "terminal_output_sha256": "2f6768c7fb8127b4a36cf8a5dcda65c4a21fad48998da16858fb65317eb523ea"
+      "result": "114 passed, 1 warning in 17.93s; check_storage_manifest.py passed=true (389 entries, 0 failures, waivers=4); read_corporate_actions & main AST identical to origin/dev; diff_budget exit 0 (production +7 / test +249 / docs +121)",
+      "terminal_output_sha256": "51d5236f8c7d75b1171e85228e71c6832f68fe90ebf0553ec7fae5c1759093c9"
     },
     {
-      "name": "No-PYTHONPATH intake + source_management_import + reconcile regression batch",
+      "name": "No-PYTHONPATH intake + source_management_import + reconcile regression batch after origin/dev merge (303c309fa)",
       "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_tw_corporate_action_intake.py services/source_ingestion/tests/test_source_management_import.py services/source_ingestion/tests/test_reconcile_tolerates_newer_state.py",
       "exit_code": 0,
-      "result": "88 passed, 1 warning in 38.26s",
-      "terminal_output_sha256": "95368ecc922728187abdab16543eac909665a6d243bb595c992d7b223aa3282a"
+      "result": "88 passed, 1 warning in 43.46s",
+      "terminal_output_sha256": "f3bf6c13aca2d429a5182ddff44290d8b6ce644bd805e1dbdaba530328bd405a"
     }
   ],
   "residual_findings": [],
   "acceptance_remaining": [
-    "Green required Branch CI Gate checks on the task PR head and independent Codex2 review approval",
+    "Green required Branch CI Gate checks on the task PR head and independent Claude review approval",
     "Separate explicit operator approval for collector installation and two-year backfill (waits for this task to merge)"
   ]
 }
