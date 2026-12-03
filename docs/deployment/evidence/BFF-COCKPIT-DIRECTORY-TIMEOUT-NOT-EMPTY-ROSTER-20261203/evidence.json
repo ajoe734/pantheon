@@ -116,5 +116,25 @@
     "status": "source review pending; not merged, deployed or accepted",
     "merge_authority": "canonical supervisor integrator after independent approval",
     "hosted_authority": "cockpit chain coordinator fce0cde2; task owner makes no hosted calls, VM/SSH access, or secret reads"
+  },
+  "ci_source_return": {
+    "pr": 8355,
+    "failed_head": "52850655a57eefbb2210caabc60f44a2621f51d8",
+    "failed_job": "https://github.com/ajoe734/pantheon/actions/runs/47125340771/job/144328233957",
+    "cause": "scripts/test_dev_acceptance_stage.py::test_replay_root_44247825979_daily_probe_failure_does_not_fail_release has an exact release-probe list; the newly discovered cockpit probe was absent from that expected list. This is the sole failed test file in shard 1 (427 passed, 1 failed); Service suites failed as its aggregate.",
+    "local_reproduction": {
+      "command": "timeout 60 /tmp/pulse-roc-venv/bin/python -m pytest -q -p no:cacheprovider scripts/test_dev_acceptance_stage.py::test_replay_root_44247825979_daily_probe_failure_does_not_fail_release",
+      "exit_code": 1,
+      "result": "1 failed in 4.30s; same missing cockpit probe at index 1 as CI"
+    },
+    "repair": "Add the cockpit probe to the exact expected list and explicitly assert skipped/exit 77 without credentials alongside existing release probes. No assertions removed, runtime or deployment workflow changes.",
+    "integration_contact": "scripts/test_dev_acceptance_stage.py is the release-stage discovery test for acceptance/probes/cockpit-roster-under-concurrent-reads; changed only to compose the task-owned new probe with that existing inventory.",
+    "validation": [
+      {
+        "command": "timeout 150 /tmp/pulse-roc-venv/bin/python -m pytest -q -p no:cacheprovider scripts/test_dev_acceptance_stage.py acceptance/test_cockpit_roster_under_concurrent_reads.py services/control-plane/bff/tests/test_cockpit_directory_timeout_roster.py services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_cockpit_section_start_order.py services/control-plane/bff/tests/test_cockpit_trading_overview.py",
+        "exit_code": 0,
+        "result": "127 passed, 11 warnings in 35.56s"
+      }
+    ]
   }
 }
