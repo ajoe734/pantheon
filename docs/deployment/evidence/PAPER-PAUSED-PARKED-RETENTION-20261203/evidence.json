@@ -9,6 +9,9 @@
   },
   "delivery": {
     "source_base": "8090f759484aee1559fc1ffd09168edc09dbe10d",
+    "integrated_base": "ad5e76a3053783ca0cf081de3ef4dcb193d18420",
+    "base_integration_commit": "ddd771f6147232bb3b06383e98627e417af5d408",
+    "pr": "https://github.com/ajoe734/pantheon/pull/8371",
     "anchor_commits": ["de89177a9a1f2920a64b2135b53d50772d8a2167"],
     "merge_commit": null,
     "hosted_acceptance": "pending separate operator acceptance task after release; no hosted access performed"
@@ -65,6 +68,7 @@
       "passed": 335,
       "subtests_passed": 15,
       "duration_seconds": 39.66,
+      "after_base_integration": {"exit_code": 0, "passed": 335, "subtests_passed": 15, "duration_seconds": 39.83},
       "warnings": "3 existing dependency deprecation warnings (httpx/Starlette and jsonschema.RefResolver)"
     },
     {
