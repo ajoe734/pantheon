@@ -3533,6 +3533,7 @@ class PaperAccountCarryTest(unittest.TestCase):
                 'complete': True, 'events': [fill], 'initial_cash': 100000}), algo.performance_ledger())
             consumer = SignalConsumer(store_client=stores[new['binding_id']], binding_id=new['binding_id'],
                                       runtime_id=new['runtime_id'], capital_pool_id=new['capital_pool_id'])
+            algo.Time = datetime(2026, 12, 2, 9, 1, tzinfo=timezone.utc)
             algo.BindRuntimeBinding(new)
             consumer.drain(algo=algo)
             consumer.flush_rebalance(queued[0]['run_id'], algo)
@@ -3890,16 +3891,22 @@ class PaperAccountCarryTest(unittest.TestCase):
                 "bindings": qinghe_bindings, "fills": qinghe_fills, "snapshot": qinghe_snap,
                 "expected_cash": 88674.09, "expected_holdings": {"2330.TWSE": 6.0},
                 "expected_fill_count": 7, "expected_closed": ["rb-3823397e"],
+                "expected_total_costs": 77.91, "expected_realized_pnl": 1730.0,
+                "expected_net_realized": 1652.09,
             },
             "rt-3252fa75": {
                 "bindings": chengchuan_bindings, "fills": chengchuan_fills, "snapshot": chengchuan_snap,
                 "expected_cash": 89555.05, "expected_holdings": {"2317.TWSE": 45.0},
                 "expected_fill_count": 5, "expected_closed": ["rb-7f3c1be5"],
+                "expected_total_costs": 13.95, "expected_realized_pnl": -643.5,
+                "expected_net_realized": -657.45,
             },
             "rt-3b65a843": {
                 "bindings": hengyue_bindings, "fills": hengyue_fills, "snapshot": hengyue_snap,
                 "expected_cash": 102555.94, "expected_holdings": {"0050.TWSE": 215.0},
                 "expected_fill_count": 7, "expected_closed": ["rb-3516fc86"],
+                "expected_total_costs": 219.06, "expected_realized_pnl": 15875.0,
+                "expected_net_realized": 15655.94,
             },
         }
 
@@ -3940,6 +3947,13 @@ class PaperAccountCarryTest(unittest.TestCase):
                 )
                 ledger = algo.performance_ledger()
                 self.assertAlmostEqual(ledger["cash"], case["expected_cash"], places=6)
+                self.assertAlmostEqual(ledger["total_costs"], case["expected_total_costs"], places=6)
+                self.assertAlmostEqual(ledger["realized_pnl"], case["expected_realized_pnl"], places=6)
+                self.assertAlmostEqual(
+                    ledger["realized_pnl"] - ledger["total_costs"],
+                    case["expected_net_realized"],
+                    places=6,
+                )
                 self.assertEqual(ledger["fill_count"], case["expected_fill_count"])
                 self.assertEqual(
                     {item["symbol"]: item["quantity"] for item in ledger["positions"]},
@@ -3952,6 +3966,8 @@ class PaperAccountCarryTest(unittest.TestCase):
                 reloaded = PaperExecutionAlgorithm(state_path=str(path))
                 self.assertIsNone(reloaded.performance_ledger()["state_load_error"])
                 self.assertEqual(reloaded.performance_ledger()["fill_count"], case["expected_fill_count"])
+                self.assertAlmostEqual(reloaded.performance_ledger()["total_costs"], case["expected_total_costs"], places=6)
+                self.assertAlmostEqual(reloaded.performance_ledger()["realized_pnl"], case["expected_realized_pnl"], places=6)
 
             # Run the read-only probe across all three accounts using the exact same rule.
             before = {item.name: item.read_bytes() for item in Path(directory).iterdir()}
@@ -3963,6 +3979,159 @@ class PaperAccountCarryTest(unittest.TestCase):
             self.assertEqual([r["status"] for r in audit_rows], ["passed", "passed", "passed"])
             self.assertEqual([r["fill_count"] for r in audit_rows], [7, 5, 7])
             self.assertEqual(before, {item.name: item.read_bytes() for item in Path(directory).iterdir()})
+
+    def test_closed_ancestor_segment_retains_known_costs_and_matches_all_cost_control(self):
+        import copy
+        import runpy
+        from services.execution.lean_runtime.paper_runtime import paper_account_state_filename
+        from services.telemetry.ingest_svc import CanonicalFillHistoryReader
+
+        qh = self.hosted_closed_segment_fixtures()["rt-ad81501b"]
+        probe = runpy.run_path(str(Path(__file__).resolve().parents[3]
+                                   / "acceptance/probes/paper-ledger-carry-across-bindings"))
+
+        def _build_mixed_case(*, omit_zero_on_idx=None, split_fee_tax=False, extra_unrecorded_cash_drop=0.0):
+            bindings = copy.deepcopy(qh["bindings"])
+            fills = copy.deepcopy(qh["fills"])
+            snap = copy.deepcopy(qh["snapshot"])
+            for idx in range(4):
+                fills[idx]["metadata"]["fee"] = 0.0
+                fills[idx]["metadata"]["tax"] = 0.0
+            if split_fee_tax:
+                fills[0]["metadata"]["fee"] = 4.5
+                del fills[0]["metadata"]["tax"]
+                del fills[1]["metadata"]["fee"]
+                fills[1]["metadata"]["tax"] = 2.5
+                del fills[2]["metadata"]["fee"]
+                del fills[2]["metadata"]["tax"]
+            else:
+                fills[0]["metadata"]["fee"] = 7.0
+                if omit_zero_on_idx is not None:
+                    del fills[omit_zero_on_idx]["metadata"]["fee"]
+                    del fills[omit_zero_on_idx]["metadata"]["tax"]
+            for idx in range(4):
+                fills[idx]["metadata"]["ledger_cash"] -= 7.0
+            if extra_unrecorded_cash_drop:
+                for idx in range(1, 4):
+                    fills[idx]["metadata"]["ledger_cash"] -= extra_unrecorded_cash_drop
+            snap["metrics"]["cash"] -= 7.0 + extra_unrecorded_cash_drop
+            snap["metrics"]["pnl"] -= 7.0 + extra_unrecorded_cash_drop
+            rows = list(fills) + [snap]
+            def _src(*_a, **_kw):
+                raise AssertionError("partial reader must not be used")
+            _src.paper_account_snapshot = lambda _ids, _tenant: {"complete": True, "events": rows}
+            history = CanonicalFillHistoryReader(None, _src).complete_paper_account_history(
+                bindings[-1], bindings,
+            )
+            self.assertTrue(history["complete"], history)
+            return bindings, history
+
+        def _adopt_and_audit(bindings, history, directory):
+            path = Path(directory) / paper_account_state_filename(bindings[-1])
+            algo = PaperExecutionAlgorithm(state_path=str(path))
+            self.assertTrue(
+                algo.BindPerformanceAccount(bindings[-1], bindings, history=history),
+                algo.performance_ledger(),
+            )
+            algo.assert_ledger_reconciliation()
+            ledger = algo.performance_ledger()
+            audit_rows = probe["audit"](
+                {"bindings": bindings, "histories": {"rt-ad81501b": history}},
+                directory,
+                ["rt-ad81501b"],
+            )
+            self.assertEqual([r["status"] for r in audit_rows], ["passed"])
+            return path, ledger
+
+        # 1. Exact control (all cost fields present -> strict replay) vs fallback
+        #    (a different closed-segment fill omits zero fee/tax -> verified closed segment).
+        control_bindings, control_history = _build_mixed_case(omit_zero_on_idx=None)
+        fallback_bindings, fallback_history = _build_mixed_case(omit_zero_on_idx=1)
+        with tempfile.TemporaryDirectory() as d_ctrl, tempfile.TemporaryDirectory() as d_fb:
+            _, ctrl = _adopt_and_audit(control_bindings, control_history, d_ctrl)
+            fb_path, fb = _adopt_and_audit(fallback_bindings, fallback_history, d_fb)
+            self.assertNotIn("verified_closed_segments", ctrl["fill_replay"])
+            self.assertEqual(fb["fill_replay"]["verified_closed_segments"], ["rb-3823397e"])
+            # Independent numeric truth (not derived from _replay_account_fills):
+            # recorded costs = 7.0 + 14.25 + 13.54 + 28.50 + 21.62 = 84.91
+            # gross realized = (2150 + 80) - 500 = 1730.00; net realized = 1645.09; cash = 88667.09
+            for label, ledger in (("control", ctrl), ("fallback", fb)):
+                with self.subTest(case=label):
+                    self.assertAlmostEqual(ledger["cash"], 88667.09, places=6)
+                    self.assertEqual({p["symbol"]: p["quantity"] for p in ledger["positions"]}, {"2330.TWSE": 6.0})
+                    self.assertEqual(ledger["fill_count"], 7)
+                    self.assertAlmostEqual(ledger["total_costs"], 84.91, places=6)
+                    self.assertAlmostEqual(ledger["realized_pnl"], 1730.0, places=6)
+                    self.assertAlmostEqual(ledger["realized_pnl"] - ledger["total_costs"], 1645.09, places=6)
+            for field in ("cash", "total_costs", "realized_pnl", "fill_count"):
+                self.assertAlmostEqual(fb[field], ctrl[field], places=9)
+
+            # Independent probe check: tampering the ledger to the dropped-cost state
+            # (77.91 / 1723.00) must fail closed, AND even if _replay_account_fills were
+            # regressed to emit the same dropped-cost state (77.91 / 1723.00), the probe
+            # must still fail closed on recorded fee/tax sum mismatch.
+            tampered = json.loads(fb_path.read_text(encoding="utf-8"))
+            tampered["total_costs"] = 77.91
+            tampered["realized_pnl"] = 1723.0
+            fb_path.write_text(json.dumps(tampered, sort_keys=True), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "paper_account_probe_realized_pnl_mismatch"):
+                probe["audit"](
+                    {"bindings": fallback_bindings, "histories": {"rt-ad81501b": fallback_history}},
+                    d_fb,
+                    ["rt-ad81501b"],
+                )
+            fake_replay = PaperExecutionAlgorithm(initial_cash=100000.0)
+            fake_replay._cash = tampered["cash"]
+            fake_replay._total_costs = 77.91
+            fake_replay._realized_pnl = 1723.0
+            fake_replay._fill_count = 7
+            fake_replay._holding("2330.TWSE").Quantity = 6.0
+            with patch.object(PaperExecutionAlgorithm, "_replay_account_fills", return_value=fake_replay):
+                with self.assertRaisesRegex(ValueError, "paper_account_probe_total_costs_mismatch"):
+                    probe["audit"](
+                        {"bindings": fallback_bindings, "histories": {"rt-ad81501b": fallback_history}},
+                        d_fb,
+                        ["rt-ad81501b"],
+                    )
+
+        # 2. Partial fee-only / tax-only components on separate closed-segment fills are retained.
+        split_bindings, split_history = _build_mixed_case(split_fee_tax=True)
+        with tempfile.TemporaryDirectory() as d_split:
+            _, split_ledger = _adopt_and_audit(split_bindings, split_history, d_split)
+            self.assertEqual(split_ledger["fill_replay"]["verified_closed_segments"], ["rb-3823397e"])
+            self.assertAlmostEqual(split_ledger["cash"], 88667.09, places=6)
+            self.assertAlmostEqual(split_ledger["total_costs"], 84.91, places=6)
+            self.assertAlmostEqual(split_ledger["realized_pnl"], 1730.0, places=6)
+            self.assertAlmostEqual(split_ledger["realized_pnl"] - split_ledger["total_costs"], 1645.09, places=6)
+
+        # 3. Missing unrecorded historical cost is NOT invented: only proven fee=7.0 is retained,
+        #    while the unrecorded 5.0 cash drop remains in cash and net PnL without inflating total_costs.
+        unrec_bindings, unrec_history = _build_mixed_case(omit_zero_on_idx=1, extra_unrecorded_cash_drop=5.0)
+        with tempfile.TemporaryDirectory() as d_unrec:
+            _, unrec_ledger = _adopt_and_audit(unrec_bindings, unrec_history, d_unrec)
+            self.assertEqual(unrec_ledger["fill_replay"]["verified_closed_segments"], ["rb-3823397e"])
+            self.assertAlmostEqual(unrec_ledger["cash"], 88662.09, places=6)
+            self.assertAlmostEqual(unrec_ledger["total_costs"], 84.91, places=6)
+            self.assertAlmostEqual(unrec_ledger["realized_pnl"], 1725.0, places=6)
+            self.assertAlmostEqual(unrec_ledger["realized_pnl"] - unrec_ledger["total_costs"], 1640.09, places=6)
+
+        # 4. Invalid explicitly recorded cost in a closed segment still refuses fail-closed.
+        for bad_field, bad_val, expected_reason in (
+            ("fee", -1.0, "paper_account_negative_fill_cost"),
+            ("tax", None, "paper_account_fill_tax_invalid"),
+            ("fee", True, "paper_account_fill_fee_invalid"),
+        ):
+            bad_fills = copy.deepcopy(qh["fills"])
+            bad_fills[0]["metadata"][bad_field] = bad_val
+            def _src(*_a, **_kw):
+                raise AssertionError("partial reader must not be used")
+            _src.paper_account_snapshot = lambda _ids, _tenant, r=list(bad_fills) + [copy.deepcopy(qh["snapshot"])]: {
+                "complete": True, "events": r,
+            }
+            bad_hist = CanonicalFillHistoryReader(None, _src).complete_paper_account_history(
+                qh["bindings"][-1], qh["bindings"],
+            )
+            self.assertEqual(bad_hist, {"complete": False, "reason": expected_reason})
 
     def test_closed_ancestor_segment_refusals_stay_fail_closed_and_preserve_bytes(self):
         import copy
