@@ -5355,9 +5355,19 @@ class ManagementService:
                     wf.cancel()
             scope.__exit__(None, None, None)
 
+        completed_snapshot = dict(completed)
+        if (failures.get("meetings", {}).get("reason") == "read_timeout"
+                and not hasattr(store, "list_meetings")):
+            from services.control_plane.bff.meetings.client import cached_human_inbox_meeting_items
+            cached_items, cached_surface = cached_human_inbox_meeting_items(
+                snap, identity=identity, reason=failures["meetings"]["reason"],
+            )
+            if cached_surface.get("staleness", {}).get("served_from") == "cache":
+                completed_snapshot["meetings"] = cached_items, cached_surface
+
         return self.compose_human_inbox(
             snap,
-            completed=dict(completed),
+            completed=completed_snapshot,
             failures=failures,
             source_type=source_type,
             status=status,
@@ -5380,7 +5390,8 @@ class ManagementService:
                 else f"{key} was not read: {reason}; completed contributors are returned as a partial result."
             ),
             "snapshot_at": snap,
-            "staleness": {"served_from": "timeout_degraded", "last_known_at": snap},
+            "staleness": ({"served_from": "unavailable", "last_known_at": None} if key == "meetings"
+                          else {"served_from": "timeout_degraded", "last_known_at": snap}),
         }
 
     def _human_inbox_contributor_readers(

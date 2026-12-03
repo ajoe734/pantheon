@@ -5796,6 +5796,16 @@ def test_r2_incompatible_or_absent_successor_and_post_cutover_keep_supersession(
         new[field] = value
         producer.tick([old] if field == "binding_id" else [new, old], "2026-12-01T23:30:00Z")
         outcome = stores[old["binding_id"]].get_decision_record(pending[0]["decision_id"] + "#intraday-settlement")
+        if field == "status" and value == "paused":
+            # A verified paused successor now holds this decision; it is not
+            # incompatible. Prove both the hold and the resumed release.
+            assert outcome is None and producer.degraded_bindings == {}
+            assert all(s.queue_depth() == 0 for s in stores.values())
+            new["status"] = "active"
+            assert sum(producer.tick([new, old], "2026-12-02T09:00:00Z").values()) == 1
+            outcome = stores[old["binding_id"]].get_decision_record(pending[0]["decision_id"] + "#intraday-settlement")
+            assert outcome["status"] == "settled"
+            continue
         assert outcome["reason"] == "superseded_by_publication"
         assert outcome["target_open_before_retirement"] is True
         assert all(s.queue_depth() == 0 for s in stores.values())
