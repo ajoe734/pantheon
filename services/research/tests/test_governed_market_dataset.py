@@ -583,3 +583,157 @@ def test_dataset_for_fails_closed_when_corporate_action_reader_missing_or_times_
     with pytest.raises(gmd.GovernedMarketDatasetError) as timed:
         gmd.dataset_for(boundary, root=tmp_path)
     assert timed.value.code == "corporate_action_reader_timeout"
+
+
+def test_min_history_calendar_days_filters_in_list_stats_and_preserves_default_snapshot_id(tmp_path, monkeypatch):
+    """TEMPLATE-SEARCH-PIT-HISTORY-ELIGIBILITY-20261203: calendar-span filtering runs on the existing
+    _list_stats pass before liquidity reads, while default MarketPolicy() keeps the historical 7-key
+    as_dict() and raw gmd- snapshot id verification unchanged."""
+    import hashlib
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
+    from services.source_ingestion.daily_bars_reader import DailyBarsReader
+
+    # 30 weekday sessions span ~41 calendar days (2026-10-14..2026-11-24).
+    # - FULL.TW: all 30 sessions (41 calendar days) -> passes both count (>=12) and span (>=35d).
+    # - DENSE_SHORT.TW: newest 15 sessions (20 calendar days) -> passes count (>=12), fails span (<35d).
+    # - SPARSE_LONG.TW: first session + newest 10 sessions (11 bars, 41 calendar days) -> fails count (<12).
+    store = DailyBarsStore(tmp_path)
+    ds = trading_days(30)
+    for i, d in enumerate(ds):
+        rows = [row("FULL.TW", d, 100.0 + i, traded_value=50_000_000.0)]
+        if i >= 15:
+            rows.append(row("DENSE_SHORT.TW", d, 200.0 + i, traded_value=900_000_000.0))
+        if i == 0 or i >= 20:
+            rows.append(row("SPARSE_LONG.TW", d, 150.0 + i, traded_value=800_000_000.0))
+        store.write_day(d, rows, ingest_run_id=f"r-{d}")
+    persist_verified_actions(tmp_path, [])
+
+    # Default MarketPolicy() omits min_history_calendar_days=0 and matches historical 7-key snapshot hash.
+    default_policy = gmd.MarketPolicy()
+    assert default_policy.min_history_days == 60
+    assert default_policy.min_history_calendar_days == 0
+    assert "min_history_calendar_days" not in default_policy.as_dict()
+
+    legacy_small = gmd.MarketPolicy(
+        window_days=30, min_history_days=10, liquidity_days=5,
+        min_liquidity_observations=3, min_median_traded_value=1_000_000.0,
+    )
+    default_boundary = gmd.build_market_boundary(tmp_path, policy=legacy_small, now=NOW)
+    assert set(default_boundary.symbols) == {"DENSE_SHORT.TW", "FULL.TW", "SPARSE_LONG.TW"}
+    # Recompute the historical 7-key hash directly to prove zero drift in existing gmd- ids.
+    reader = DailyBarsReader(tmp_path)
+    _, digests = gmd._window_manifests(reader, None, legacy_small)
+    legacy_policy_dict = {
+        "window_days": 30, "min_history_days": 10, "liquidity_days": 5,
+        "min_liquidity_observations": 3, "min_median_traded_value": 1_000_000.0,
+        "max_stale_calendar_days": 7, "min_symbols": 1,
+    }
+    expected_legacy_id = (
+        f"gmd-{digests[-1][0]}-"
+        + hashlib.sha256(
+            json.dumps({"days": [list(item) for item in digests], "policy": legacy_policy_dict},
+                       sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()[:40]
+    )
+    assert default_boundary.snapshot_id == expected_legacy_id
+    assert gmd.verify_snapshot(expected_legacy_id, tmp_path, policy=legacy_small)
+
+    # With min_history_calendar_days=35, DENSE_SHORT.TW and SPARSE_LONG.TW are excluded before liquidity reads.
+    liquidity_read_symbols: list[list[str]] = []
+    orig_read_range = DailyBarsReader.read_range
+
+    def spy_read_range(self, symbols, start, end, **kwargs):
+        liquidity_read_symbols.append(list(symbols))
+        return orig_read_range(self, symbols, start, end, **kwargs)
+
+    monkeypatch.setattr(DailyBarsReader, "read_range", spy_read_range)
+    pit_policy = gmd.MarketPolicy(
+        window_days=30, min_history_days=12, min_history_calendar_days=35,
+        liquidity_days=5, min_liquidity_observations=3, min_median_traded_value=1_000_000.0,
+    )
+    pit_boundary = gmd.build_market_boundary(tmp_path, policy=pit_policy, now=NOW)
+    assert pit_boundary.symbols == ("FULL.TW",)
+    assert pit_boundary.exclusions["DENSE_SHORT.TW"].startswith("too_short_history: 20 calendar days ")
+    assert "need 35" in pit_boundary.exclusions["DENSE_SHORT.TW"]
+    assert pit_boundary.exclusions["SPARSE_LONG.TW"] == "too_short_history: 11 bars, need 12"
+    assert liquidity_read_symbols == [["FULL.TW"]]  # excluded symbols never reach the liquidity read
+    assert pit_boundary.snapshot_id != default_boundary.snapshot_id
+    assert pit_boundary.summary()["policy"]["min_history_calendar_days"] == 35
+    assert gmd.verify_snapshot(pit_boundary.snapshot_id, tmp_path, policy=pit_policy)
+    assert not gmd.verify_snapshot(pit_boundary.snapshot_id, tmp_path, policy=legacy_small)
+
+
+def test_dataset_for_verify_pit_history_refuses_late_available_time_without_extra_reads(tmp_path, monkeypatch):
+    """After the normal available_time filter, verify_pit_history=True fails closed on harvested bars
+    for both bar-count and calendar-span shortfalls without reading any replacement symbols, while
+    default verify_pit_history=False preserves existing consumer behavior."""
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
+    from services.source_ingestion.daily_bars_reader import DailyBarsReader
+
+    ds = trading_days(30)  # 41 calendar days
+    late = NOW + timedelta(days=1)
+
+    # Case 1: bar count drops below min_history_days (15) after available_time filter.
+    root_bars = tmp_path / "bars_short"
+    store_bars = DailyBarsStore(root_bars)
+    for i, d in enumerate(ds):
+        store_bars.write_day(
+            d,
+            [
+                row("2330.TW", d, 100.0 + i, traded_value=50_000_000.0),
+                row("2317.TW", d, 50.0 + i, traded_value=40_000_000.0, available=late if i < 18 else None),
+            ],
+            ingest_run_id=f"r-{d}",
+        )
+    persist_verified_actions(root_bars, [])
+    policy_bars = gmd.MarketPolicy(
+        window_days=30, min_history_days=15, min_history_calendar_days=10,
+        liquidity_days=5, min_liquidity_observations=3, min_median_traded_value=1_000_000.0,
+    )
+    boundary_bars = gmd.build_market_boundary(root_bars, policy=policy_bars, now=NOW)
+    assert set(boundary_bars.symbols) == {"2330.TW", "2317.TW"}
+
+    read_calls: list[list[str]] = []
+    orig_read_range = DailyBarsReader.read_range
+
+    def spy_read_range(self, symbols, start, end, **kwargs):
+        read_calls.append(list(symbols))
+        return orig_read_range(self, symbols, start, end, **kwargs)
+
+    monkeypatch.setattr(DailyBarsReader, "read_range", spy_read_range)
+    # Default verify_pit_history=False keeps existing consumer behavior.
+    default_ds = gmd.dataset_for(boundary_bars, root=root_bars)
+    assert default_ds["bars_not_point_in_time"] == 18
+
+    read_calls.clear()
+    with pytest.raises(gmd.GovernedMarketDatasetError) as exc_bars:
+        gmd.dataset_for(boundary_bars, root=root_bars, verify_pit_history=True)
+    assert exc_bars.value.code == "insufficient_pit_history"
+    assert "2317.TW (12b/" in str(exc_bars.value)
+    assert read_calls == [["2330.TW", "2317.TW"]]  # single read pass, no extra reads
+
+    # Case 2: bar count remains >= min_history_days (15), but earliest visible PIT bars shift later
+    # so calendar span drops below min_history_calendar_days (35).
+    root_span = tmp_path / "span_short"
+    store_span = DailyBarsStore(root_span)
+    for i, d in enumerate(ds):
+        store_span.write_day(
+            d,
+            [
+                row("2330.TW", d, 100.0 + i, traded_value=50_000_000.0),
+                row("2317.TW", d, 50.0 + i, traded_value=40_000_000.0, available=late if i < 10 else None),
+            ],
+            ingest_run_id=f"r-{d}",
+        )
+    persist_verified_actions(root_span, [])
+    policy_span = gmd.MarketPolicy(
+        window_days=30, min_history_days=15, min_history_calendar_days=35,
+        liquidity_days=5, min_liquidity_observations=3, min_median_traded_value=1_000_000.0,
+    )
+    boundary_span = gmd.build_market_boundary(root_span, policy=policy_span, now=NOW)
+    read_calls.clear()
+    with pytest.raises(gmd.GovernedMarketDatasetError) as exc_span:
+        gmd.dataset_for(boundary_span, root=root_span, verify_pit_history=True)
+    assert exc_span.value.code == "insufficient_pit_history"
+    assert "2317.TW (20b/" in str(exc_span.value)
+    assert read_calls == [["2330.TW", "2317.TW"]]
