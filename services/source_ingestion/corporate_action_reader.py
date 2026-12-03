@@ -23,7 +23,7 @@ MAX_ROW_BYTES = 16 * 1024
 MAX_SYMBOLS = 10_000
 MAX_SPAN_DAYS = 800
 KINDS = frozenset({"split", "reverse_split", "par_value_change", "capital_reduction", "stock_dividend", "cash_dividend", "rights_issue", "unclassified"})
-_VOLATILE = frozenset({"provenance", "available_time", "revision_id", "supersedes_revision", "response_sha256", "bundle_run_id", "raw_fields"})
+_VOLATILE = frozenset({"provenance", "available_time", "revision_id", "supersedes_revision", "response_sha256", "bundle_run_id", "raw_fields", "api_endpoint"})
 
 
 class CorporateActionUnavailable(ValueError):

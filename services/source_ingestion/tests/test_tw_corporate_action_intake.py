@@ -87,6 +87,9 @@ def test_correction_duplicate_replay_and_point_in_time(tmp_path):
     root,result = write_and_pull(tmp_path,official_items())
     rows = [r.metadata["normalized_row"] for r in result.records]
     persist_verified_actions(root,rows)
+    observed_again = copy.deepcopy(rows[0])
+    observed_again.update(available_time="2026-12-03T11:00:00Z",api_endpoint="https://www.twse.com.tw/rwd/zh/split/TWTCAU?startDate=20261127&endDate=20261203&response=json",bundle_run_id="later-observation")
+    persist_verified_actions(root,[observed_again])  # changing query window is not a business correction
     revised = copy.deepcopy(rows[0])  # explicitly synthetic correction
     revised.update(available_time="2026-12-03T12:00:00Z",reference_price=47.17,price_factor=47.17/188.65)
     persist_verified_actions(root,[revised])

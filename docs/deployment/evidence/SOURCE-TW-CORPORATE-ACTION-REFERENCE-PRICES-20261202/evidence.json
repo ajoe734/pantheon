@@ -509,7 +509,7 @@
     },
     "availability": "as_of is timezone-aware; latest correction already observed is selected. Missing store raises CorporateActionUnavailable; empty result does not prove complete official coverage.",
     "persistence": "Verified adapter raw-persistence boundary populates index before returning; generic normalized run-file writer remains in place. Raw hashes and SourceRecords are validated first; failed index transaction prevents cursor acknowledgement.",
-    "history": "Business corrections retain superseded revisions; repeated observations and old replays do not replace a newer correction. History capacity refuses writes rather than evicting old corrections.",
+    "history": "Business corrections retain superseded revisions; repeated observations and old replays do not replace a newer correction. History capacity refuses writes rather than evicting old corrections. Query-window endpoint changes alone do not create business revisions; covered by replay regression.",
     "consumers": [
       "2dc972b7: governed dataset/pool market",
       "77b586b6: paper quantities"
@@ -632,7 +632,7 @@
       "name": "final focused parsers/intake/index/probe",
       "command": "PYTHONPATH=deploy/collector timeout 90 .venv-pantheon/bin/python -m pytest deploy/collector/tests/test_tw_corporate_action_reports.py services/source_ingestion/tests/test_tw_corporate_action_intake.py -q",
       "exit_code": 0,
-      "terminal_output": "...........................                                              [100%]\n27 passed in 2.36s\n"
+      "terminal_output": "...........................                                              [100%]\n27 passed in 2.41s\n"
     },
     {
       "name": "final complete collector suite",
