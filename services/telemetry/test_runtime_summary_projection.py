@@ -89,6 +89,7 @@ class TestPaperAccountSummaryCarry(unittest.TestCase):
     def test_unverified_forward_and_failed_recovery_clear_series_and_public_lineage(self):
         for failure in ("unverified", "incomplete"):
             with self.subTest(failure=failure):
+                self.bindings = self.fixture.bindings()
                 store = self.series_store()
                 if failure == "unverified":
                     self.bindings[-1]["metadata"] = {}
@@ -133,7 +134,10 @@ class TestPaperAccountSummaryCarry(unittest.TestCase):
         event = self.heartbeat()
         event["created_at"] = "2027-01-01T00:00:00Z"
         store.project_event(event)
-        summary = store.project_event(self.heartbeat())
+        delayed = self.heartbeat()
+        delayed["metadata"]["performance_telemetry"] = {
+            "status": "invalid_ledger", "attempted_at": "2026-07-01T00:00:00Z"}
+        summary = store.project_event(delayed)
         for key, rows in expected.items():
             self.assertEqual(summary[key], rows[1:])
 

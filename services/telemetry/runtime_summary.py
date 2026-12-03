@@ -899,17 +899,18 @@ def _bound_account_series(current: dict[str, Any], *, event_at: Optional[datetim
     delayed delivery/restart cannot move retention backwards. Undated evidence
     stays visible to fail-closed consumers rather than inventing a timestamp.
     """
+    lineage = current.get("paper_account_lineage_binding_ids")
+    if not lineage:
+        return  # Unverified/binding-scoped histories keep their existing behaviour.
     boundaries = [event_at] if event_at is not None else []
-    _, prior_at = _strict_rfc3339(current.get("last_event_at"))
+    _, prior_at = _strict_rfc3339(current.get("_binding_latest_event_at") or current.get("last_event_at"))
     if prior_at is not None:
         boundaries.append(prior_at)
-    lineage = current.get("paper_account_lineage_binding_ids")
     for key in _PAPER_ACCOUNT_SERIES_KEYS:
         if key not in current:
             continue
         history = current[key]
-        if lineage:
-            history = [row for row in history if row.get("binding_id") in lineage]
+        history = [row for row in history if row.get("binding_id") in lineage]
         current[key] = history
         for row in history:
             _, at = _strict_rfc3339(row.get("as_of"))
