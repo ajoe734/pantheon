@@ -622,25 +622,224 @@ def validate_operator_acceptance_event(
     return ""
 
 
-def _is_rejection_note(message: Any) -> bool:
-    """True for an instruction, excluding locally negated marker occurrences.
+_NEGATED_MARKER_PREFIX_RE = re.compile(
+    r"\b(?:no|not|without|nothing)\s+"
+    r"(?:(?:source|review|code|further|any|marked)[\s/]+)*$"
+)
+_CLAUSE_BREAK_RE = re.compile(r"[\r\n;|!?]|\.(?=\s|$)")
+_CLAUSE_CONJUNCTION_BREAK_RE = re.compile(
+    r"(?:^|[\s,])(?:but|however|so|therefore|yet|instead|otherwise)\b"
+)
+_DIRECTIVE_INTRO_RE = re.compile(
+    r"\b(?:hold|holds|verdict|decision|instruction|directive|action|actions|"
+    r"blocker|blockers|finding|findings|issue|issues|status|failed|fails|"
+    r"failing|failure|broken|broke|missing|misses|incomplete|cannot|can't|"
+    r"must|should|please|said|wrote|posted|added|requested|required)\s*:"
+    r"|\b(?:failed|fails|failing|broken|broke|cannot|can't|must|should|please|"
+    r"hold|holds|block|blocks|blocked|blocking|refuse|refuses|refused)\b"
+)
+_DIRECTIVE_SUFFIX_RE = re.compile(
+    r"^\s*(?::|\b(?:pr|pull|head|branch|commit|this|that|it|yet|now|until|"
+    r"before|unless|while|because|on|in|for|to)\b)"
+)
+_COMMENTARY_NOUN_CORE = (
+    r"(?:scenario|case|marker|token|phrase|literal|fixture|example|"
+    r"regression|predicate|classifier|handling|parity|replay|"
+    r"test\s+(?:case|scenario))s?"
+)
+_QUOTED_METALINGUISTIC_NOUN_RE = re.compile(
+    rf"^\s*(?:(?:test|held|revocation|rejection|audit|review)\s+)*"
+    rf"(?:{_COMMENTARY_NOUN_CORE}|(?:test|check|event|state|outcome|path)s?)\b"
+)
+_UNQUOTED_METALINGUISTIC_NOUN_RE = re.compile(
+    rf"^\s+(?:(?:test|held|revocation|rejection|audit|review)\s+)*"
+    rf"{_COMMENTARY_NOUN_CORE}\b"
+)
+_UNQUOTED_TEST_NOUN_RE = re.compile(
+    r"^\s+tests?\b(?!\s+(?:pr|pull|head|branch|commit)\b)"
+)
+_DETERMINER_PREFIX_RE = re.compile(
+    r"\b(?:a|an|the|each|every|this|that|for|of|on|with)\s+$"
+)
+_QUOTATION_CUES_RE = re.compile(
+    r"\b(?:quot(?:e|es|ed|ing)|mention(?:s|ed|ing)?|match(?:es|ed|ing)?|"
+    r"cop(?:y|ies|ied|ying)|list(?:s|ed|ing)?|cover(?:s|ed|ing)?|"
+    r"test(?:s|ed|ing)?|verif(?:y|ies|ied|ying)|replay(?:s|ed|ing)?|"
+    r"check(?:s|ed|ing)?|handl(?:e|es|ed|ing)|classif(?:y|ies|ied|ying)|"
+    r"contain(?:s|ed|ing)?|trigger(?:s|ed|ing)?|pars(?:e|es|ed|ing)|"
+    r"includ(?:e|es|ed|ing)|describ(?:e|es|ed|ing)|exercis(?:e|es|ed|ing)|"
+    r"validat(?:e|es|ed|ing)|simulat(?:e|es|ed|ing)|distinguish(?:es|ed|ing)?|"
+    r"false\s+positive\s+on|substring|marker|markers|token|tokens|phrase|phrases|"
+    r"literal|literals|case|cases|scenario|scenarios|example|examples)\b"
+)
+_EXPLANATORY_LIST_HEADING_RE = re.compile(
+    r"\b(?:test|replay|rotation|parity|regression|audit|covered|supported|"
+    r"tested|revocation|rejection|held)\s+"
+    r"(?:scenario|case|event|state|transition|marker|token|phrase|outcome|path)s?\s*:"
+    r"|\b(?:scenario|case|marker|token|phrase|literal|example|event|state|"
+    r"test|fixture|outcome|path)s?\s+(?:such\s+as|like|including)\b"
+)
+_EXPLANATORY_LIST_INTRO_RE = re.compile(
+    r"(?:"
+    + _EXPLANATORY_LIST_HEADING_RE.pattern
+    + r"|\b(?:cover(?:s|ed|ing)?|test(?:s|ed|ing)?|verif(?:y|ies|ied|ying)|"
+    r"replay(?:s|ed|ing)?|exercis(?:e|es|ed|ing)|validat(?:e|es|ed|ing)|"
+    r"handl(?:e|es|ed|ing)|classif(?:y|ies|ied|ying)|includ(?:e|es|ed|ing)|"
+    r"list(?:s|ed|ing)?|mention(?:s|ed|ing)?|match(?:es|ed|ing)?|"
+    r"distinguish(?:es|ed|ing)?|simulat(?:e|es|ed|ing)|"
+    r"demonstrat(?:e|es|ed|ing)|enumerat(?:e|es|ed|ing)|describ(?:e|es|ed|ing)|"
+    r"check(?:s|ed|ing)?)\b)"
+)
+_LIST_SEP_RE = re.compile(r"\s*(?:,|/|\b(?:and|or|then)\b)\s*")
+_LIST_ITEM_RE = re.compile(r"^[a-z0-9_-]+(?:\s+[a-z0-9_-]+){0,3}$")
+_LIST_CONTINUATION_RE = re.compile(
+    r"^\s*(?:,|/|\b(?:and|or|then)\b)\s*(?:the\s+|a\s+|an\s+)?([a-z0-9_-]+)"
+)
+_FORBIDDEN_LIST_GAP_WORD_RE = re.compile(
+    r"\b(?:found|saw|hit|has|have|had|is|are|was|were|did|does|will|would|"
+    r"failed|fails|failing|broke|broken|missing|misses|need|needs|must|should|"
+    r"cannot|can't|hold|holds|stop|wait|block|blocks|blocked|blocking|bug|"
+    r"defect|error|problem|drift|stale|mismatch|untested|unreviewed|"
+    r"incomplete|please|because|until|unless)\b"
+)
 
-    Inspect the prefix of each occurrence, never the marker itself: the `not`
-    in `do not merge` is part of the instruction. Negation must immediately
-    precede the marker, with only the listed modifiers between them. Earlier
-    negation of unrelated prose cannot hide an instruction in the same clause.
-    This interpretation happens on read, including for existing audit rows.
+
+def _clause_bounds(text: str, start: int, end: int) -> tuple[str, str]:
+    clause_start = 0
+    for match in _CLAUSE_BREAK_RE.finditer(text, 0, start):
+        clause_start = match.end()
+    for match in _CLAUSE_CONJUNCTION_BREAK_RE.finditer(text, clause_start, start):
+        clause_start = match.end()
+
+    clause_end = len(text)
+    break_after = _CLAUSE_BREAK_RE.search(text, end)
+    if break_after is not None:
+        clause_end = break_after.start()
+    conj_after = _CLAUSE_CONJUNCTION_BREAK_RE.search(text, end, clause_end)
+    if conj_after is not None:
+        clause_end = conj_after.start()
+    return text[clause_start:start], text[end:clause_end]
+
+
+def _is_verified_quotation(prefix: str, suffix: str) -> bool:
+    if not prefix or prefix[-1] not in ('"', "'", "`"):
+        return False
+    quote_char = prefix[-1]
+    before_quote = prefix[:-1]
+    if _DIRECTIVE_INTRO_RE.search(before_quote):
+        return False
+    if re.search(r":\s*$", before_quote) and not _EXPLANATORY_LIST_HEADING_RE.search(
+        before_quote
+    ):
+        return False
+
+    inside_noun = False
+    if suffix.startswith(quote_char):
+        after_quote = suffix[1:]
+    else:
+        inner = re.match(
+            rf"^\s+(?:(?:test|held|revocation|rejection|audit|review)\s+)*"
+            rf"(?:{_COMMENTARY_NOUN_CORE}|tests?){re.escape(quote_char)}",
+            suffix,
+        )
+        if inner is None:
+            return False
+        inside_noun = True
+        after_quote = suffix[inner.end() :]
+
+    if re.match(r"^\s*:", after_quote):
+        return False
+    return (
+        inside_noun
+        or _QUOTED_METALINGUISTIC_NOUN_RE.match(after_quote) is not None
+        or _QUOTATION_CUES_RE.search(before_quote) is not None
+    )
+
+
+def _is_test_or_marker_description(prefix: str, marker: str, suffix: str) -> bool:
+    if _DIRECTIVE_INTRO_RE.search(prefix):
+        return False
+    hyphenated = "-" in marker
+    if _UNQUOTED_METALINGUISTIC_NOUN_RE.match(suffix):
+        return hyphenated or bool(
+            _DETERMINER_PREFIX_RE.search(prefix) or _QUOTATION_CUES_RE.search(prefix)
+        )
+    if _UNQUOTED_TEST_NOUN_RE.match(suffix):
+        return hyphenated or bool(_DETERMINER_PREFIX_RE.search(prefix))
+    return False
+
+
+def _is_explanatory_list_item(prefix: str, marker: str, suffix: str) -> bool:
+    if _DIRECTIVE_INTRO_RE.search(prefix):
+        return False
+    if _DIRECTIVE_SUFFIX_RE.match(suffix):
+        return False
+    if marker == "do not merge" and re.match(r"^\s*without\b", suffix):
+        return False
+
+    intro = None
+    for match in _EXPLANATORY_LIST_INTRO_RE.finditer(prefix):
+        intro = match
+    if intro is None:
+        return False
+
+    gap = prefix[intro.end() :]
+    if ":" in gap or _FORBIDDEN_LIST_GAP_WORD_RE.search(gap):
+        return False
+
+    gap_trimmed = re.sub(
+        r"^\s*(?:(?:the|a|an|both|all|for|of|on|any|only)\s+)+",
+        "",
+        gap,
+    ).strip()
+    gap_has_sep = bool(_LIST_SEP_RE.search(gap))
+    items: list[str] = []
+    if gap_trimmed:
+        items = [part.strip() for part in _LIST_SEP_RE.split(gap_trimmed) if part.strip()]
+        if not items or not all(_LIST_ITEM_RE.match(item) for item in items):
+            return False
+
+    cont = _LIST_CONTINUATION_RE.match(suffix)
+    suffix_has_sep = cont is not None and not _FORBIDDEN_LIST_GAP_WORD_RE.fullmatch(
+        cont.group(1)
+    )
+    if not (gap_has_sep or suffix_has_sep):
+        return False
+
+    if "-" not in marker:
+        has_suffix_comma = bool(re.match(r"^\s*,", suffix))
+        is_heading = _EXPLANATORY_LIST_HEADING_RE.fullmatch(intro.group(0)) is not None
+        if not (has_suffix_comma or is_heading or ("," in gap and len(items) >= 2)):
+            return False
+    return True
+
+
+def _is_rejection_note(message: Any) -> bool:
+    """True for an instruction, excluding negated or commentary marker mentions.
+
+    Inspect each marker occurrence independently so mixed notes carrying an
+    actual instruction alongside benign prose still revoke. A marker is
+    excused only when locally negated (the `not` inside `do not merge` is
+    never in the prefix), tightly quoted in commentary, used as a test/marker
+    description noun phrase, or listed inside an explanatory/test enumeration.
+    Ambiguous notes stay conservative and revoke. This interpretation happens
+    on read, including for existing audit rows.
     """
 
     text = str(message or "").lower()
     for marker in REVOCATION_NOTE_MARKERS:
         for match in re.finditer(re.escape(marker), text):
-            if not re.search(
-                r"\b(?:no|not|without|nothing)\s+"
-                r"(?:(?:source|review|code|further|any|marked)[\s/]+)*$",
-                text[:match.start()],
-            ):
-                return True
+            start, end = match.start(), match.end()
+            if _NEGATED_MARKER_PREFIX_RE.search(text[:start]):
+                continue
+            prefix, suffix = _clause_bounds(text, start, end)
+            if _is_verified_quotation(prefix, suffix):
+                continue
+            if _is_test_or_marker_description(prefix, marker, suffix):
+                continue
+            if _is_explanatory_list_item(prefix, marker, suffix):
+                continue
+            return True
     return False
 
 

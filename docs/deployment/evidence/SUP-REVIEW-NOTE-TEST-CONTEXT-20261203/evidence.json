@@ -1,0 +1,144 @@
+{
+  "schema_version": 1,
+  "task_id": "SUP-REVIEW-NOTE-TEST-CONTEXT-20261203",
+  "owner": "Antigravity2",
+  "reviewer": "Codex2",
+  "root_cause_class": "RC4 WP4.3",
+  "related_tasks": [
+    "SUP-REJECTION-NOTE-NEGATION-20261201",
+    "OPS-REVIEW-AUDIT-TASK-SCOPED-PAYLOAD-20261203"
+  ],
+  "delivery": {
+    "repository": "ajoe734/pantheon",
+    "branch": "task/SUP-REVIEW-NOTE-TEST-CONTEXT-20261203",
+    "base_sha": "b6414d45277df32a739e1b6d2373583e4c98ba8b",
+    "scope": "Development tooling shared rejection-note classifier predicate, focused regression/replay tests, WP4.3 register update, and task evidence. Source review pending; no live command-runtime promotion or operational acceptance performed."
+  },
+  "implementation": [
+    "Reuse REVOCATION_NOTE_MARKERS and the existing _is_rejection_note predicate in scripts/git/task_review_merge_gate.py, which load_approval_record already calls for both merge gating and integration_resume_error.",
+    "Evaluate each marker occurrence independently on read so any unexcused occurrence in a mixed note still revokes approval non-resumably.",
+    "Preserve prior #8166 local-negation behavior verbatim (_NEGATED_MARKER_PREFIX_RE on text[:start]; the internal 'not' in 'do not merge' is never in the prefix).",
+    "Extract the occurrence's local clause bounded by line/sentence/semicolon/pipe delimiters and clause-contrast conjunctions (but, however, so, therefore, yet, instead, otherwise) so commentary in one clause cannot excuse a real directive in another.",
+    "Excuse a marker occurrence only when it matches one of three explicit non-directive commentary structures without directive introducers or directive suffixes: (1) verified tight quotation/backtick mention with metalinguistic commentary context, (2) test/marker description noun phrase (e.g. do-not-merge scenario/case/marker/token/test, rejecting imperative targets like 'do not merge test PR #123'), or (3) compact item inside an explanatory/test enumeration governed by an explicit coverage/replay/listing verb or scenario/marker heading (requiring comma/heading framing for unhyphenated markers).",
+    "Keep conservative fail-closed revocation whenever an instruction cannot be ruled out; retain all exact-head, cross-family, ordering, actor, and terminal invariants and the PR #8304 task-scoped audit spool in load_approval_record.",
+    "Add no new approval path, schema, periodic job, or persistent writer."
+  ],
+  "instance_replay": {
+    "task_id": "OPS-REVIEW-AUDIT-TASK-SCOPED-PAYLOAD-20261203",
+    "repository": "ajoe734/pantheon",
+    "pr": 8304,
+    "approved_head": "523edba60d13dc05b73778ce7b76c84343b5fd98",
+    "merge_commit": "ebacb06e9ba3167a8e5661414634b76cc524e574",
+    "green_ci_run": "https://github.com/ajoe734/pantheon/actions/runs/47026337711",
+    "triggering_note_event_id": "ai-status-event-3512725bb54628a2b60f9218100dcabb85638cfe064ffb6157d3f487dfa64b74",
+    "triggering_phrase": "Rotation parity covers approval, reopen, do-not-merge, blocker/resume and reapproval without a recent cap;",
+    "source": "Read-only sanitized projection of the three Dec 3 #8304 canonical audit events up to 03:33:08Z from coordination-root/ai-activity-log.jsonl; preserves timestamps, actors, messages, exact review binding, operator mode, and event ids while omitting worker transport/lease fields.",
+    "fixture": "scripts/git/test_task_review_merge_gate.py::pr_8304_audit_events",
+    "projected_events_sha256": "41a26c57c6afe491edab16085bc429b2bbf26a8490d606c41f285abb4a3393ec",
+    "event_sequence": [
+      {
+        "ts": "2026-12-03T03:16:56Z",
+        "type": "handoff",
+        "agent": "Antigravity2",
+        "event_id": "ai-status-event-ac586e09eeb79485ed395ecab7834398296cbcc4b408afa5f80cbf6660163f53"
+      },
+      {
+        "ts": "2026-12-03T03:22:51Z",
+        "type": "review_approved",
+        "agent": "Codex",
+        "event_id": "ai-status-event-c494e9c97180f544669f204bf042ae69af20621ea690f8e242c53c24a27b814b"
+      },
+      {
+        "ts": "2026-12-03T03:33:08Z",
+        "type": "note",
+        "agent": "Human/Ops",
+        "event_id": "ai-status-event-3512725bb54628a2b60f9218100dcabb85638cfe064ffb6157d3f487dfa64b74"
+      }
+    ],
+    "failing_controls": [
+      {
+        "source_commit": "7f6aaa6fc6e887f9aefd7ad63ebc981b35219ff1",
+        "is_rejection_note": true,
+        "revoked": true,
+        "revocation_type": "note:do_not_merge",
+        "non_resumable_revocation": true,
+        "allow_merge": false,
+        "reason": "approval_revoked",
+        "resume_error": "approval was revoked by a non-resumable decision"
+      },
+      {
+        "source_commit": "b6414d45277df32a739e1b6d2373583e4c98ba8b",
+        "is_rejection_note": true,
+        "revoked": true,
+        "revocation_type": "note:do_not_merge",
+        "non_resumable_revocation": true,
+        "allow_merge": false,
+        "reason": "approval_revoked",
+        "resume_error": "approval was revoked by a non-resumable decision"
+      }
+    ],
+    "fixed": {
+      "is_rejection_note": false,
+      "revoked": false,
+      "revocation_type": "",
+      "non_resumable_revocation": false,
+      "allow_merge": true,
+      "reason": "exact_head_approved",
+      "resume_error": ""
+    },
+    "sequence_replay": "test_replay_approval_commentary_genuine_rejection_and_later_reapproval replays initial independent approval -> recorded #8304 commentary note -> genuine non-resumable rejection note (+ ignored integration_resumed) -> later independent reapproval across rotated activity logs, confirming parity between full stream_logical_activity and task-scoped load_approval_record plus exact-head, cross-family/actor, ordering, and terminal invariants."
+  },
+  "verification": [
+    {
+      "command": "python3 scripts/dev/provision_python_distribution.py",
+      "exit_code": 0,
+      "result": "Checkout-scoped editable distribution provisioned and verified from foreign cwd without PYTHONPATH."
+    },
+    {
+      "command": "timeout 180s .venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_common.py scripts/git/test_task_review_merge_gate.py scripts/git/test_canonical_review_check.py",
+      "exit_code": 0,
+      "result": "327 passed, 237 subtests passed in 35.47s"
+    },
+    {
+      "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest -q scripts/test_ai_status.py -k resume_integration",
+      "exit_code": 0,
+      "result": "5 passed, 549 deselected, 6 subtests passed in 1.63s"
+    },
+    {
+      "command": "timeout 180s .venv-pantheon/bin/python3 -m unittest scripts.test_ai_status.ReviewApprovedWorkflowTests -q",
+      "exit_code": 0,
+      "result": "176 tests passed in 2.751s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m py_compile scripts/git/task_review_merge_gate.py scripts/git/test_task_review_merge_gate.py",
+      "exit_code": 0
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0
+    }
+  ],
+  "test_integrity": {
+    "existing_tests_weakened_or_deleted": false,
+    "changed_existing_assertions": []
+  },
+  "runtime_budget": {
+    "new_jobs": 0,
+    "new_emitters": 0,
+    "new_runtime_writers": 0,
+    "new_runtime_files": 0,
+    "new_schemas": 0,
+    "new_approval_paths": 0,
+    "cadence": "On-demand read-only audit replay inside existing load_approval_record; no recurring job added.",
+    "hosted_size_and_count": "Zero additional retained runtime bytes or objects.",
+    "growth_per_day_bytes": 0,
+    "cap": "Existing activity audit retention and task-scoped SQLite spool unchanged.",
+    "cleanup": "No new runtime resource to clean."
+  },
+  "operator_acceptance_pending": [
+    "Complete ordinary independent Codex2 review, required CI checks, and supervisor integration into dev.",
+    "Promote the command runtime through the existing governed promotion flow to a commit containing this fix.",
+    "Existing runtime owner can verify the promoted command with a read-only replay over the recorded #8304 audit history before recording operational acceptance."
+  ],
+  "residual_findings": []
+}
