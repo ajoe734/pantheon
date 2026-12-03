@@ -3003,43 +3003,90 @@ class CollectorBundleAdapter:
             protected = {self._raw_bundle_path(bundle).resolve() for bundle, _ in plan}
             self._prune_corporate_action_raw_bundles(protected)
 
-    def _prune_corporate_action_raw_bundles(self, protected: set[Path]) -> None:
-        """Bound and clean cached corporate-action raw bundle directories only.
+    @staticmethod
+    def _measure_raw_bundle_dir(bundle_dir: Path) -> tuple[int, int, bool]:
+        """Return (size_bytes, latest_mtime_ns, unreadable) for a raw bundle directory."""
+        size = 0
+        mtime_ns = 0
+        unreadable = False
 
-        Keeps every bundle in the active pull plus the newest persisted boundary
-        bundle so verified no-new-data boundary checks remain intact.
-        """
-        base = self._raw_root() / "raw" / _slug(self.connector_id) / _slug(self.dataset)
-        if not base.is_dir():
-            return
+        def _on_walk_error(_exc: OSError) -> None:
+            nonlocal unreadable
+            unreadable = True
+
+        for dirpath, _dirnames, filenames in os.walk(bundle_dir, onerror=_on_walk_error):
+            parent = Path(dirpath)
+            for name in filenames:
+                path = parent / name
+                try:
+                    st = path.lstat()
+                except OSError:
+                    unreadable = True
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    size += st.st_size
+                    mtime_ns = max(mtime_ns, st.st_mtime_ns)
+        if mtime_ns == 0:
+            try:
+                mtime_ns = bundle_dir.lstat().st_mtime_ns
+            except OSError:
+                unreadable = True
+        return size, mtime_ns, unreadable
+
+    def _scan_corporate_action_raw_bundles(
+        self,
+        base: Path,
+        *,
+        prior_sizes: Mapping[Path, int] | None = None,
+    ) -> tuple[list[tuple[int, int, str, Path, bool]], bool]:
         bundles: list[tuple[int, int, str, Path, bool]] = []
+        any_unreadable = False
         for date_dir in sorted(base.glob("date=*")):
             if not date_dir.is_dir():
                 continue
             for bundle_dir in sorted(date_dir.glob("bundle-*")):
                 if not bundle_dir.is_dir():
                     continue
-                size = 0
-                mtime_ns = 0
-                for item in bundle_dir.rglob("*"):
-                    if not item.is_file():
-                        continue
-                    try:
-                        st = item.stat()
-                    except OSError:
-                        continue
-                    size += st.st_size
-                    mtime_ns = max(mtime_ns, st.st_mtime_ns)
-                if mtime_ns == 0:
-                    try:
-                        mtime_ns = bundle_dir.stat().st_mtime_ns
-                    except OSError:
-                        continue
-                has_boundary = (bundle_dir / "persisted_boundary.json").is_file()
+                size, mtime_ns, unreadable = self._measure_raw_bundle_dir(bundle_dir)
+                if unreadable:
+                    any_unreadable = True
+                    if prior_sizes is not None:
+                        size = max(size, prior_sizes.get(bundle_dir, 0))
+                try:
+                    has_boundary = (bundle_dir / "persisted_boundary.json").is_file()
+                except OSError:
+                    has_boundary = False
+                    any_unreadable = True
                 bundles.append((mtime_ns, size, date_dir.name, bundle_dir, has_boundary))
+        return bundles, any_unreadable
+
+    def _remove_corporate_action_raw_bundle(self, bundle_dir: Path, prior_size: int) -> tuple[bool, int]:
+        """Remove a raw bundle directory and report (fully_removed, actual_remaining_bytes)."""
+        shutil.rmtree(bundle_dir, ignore_errors=True)
+        if not bundle_dir.exists() and not bundle_dir.is_symlink():
+            return True, 0
+        remaining_size, _mtime_ns, unreadable = self._measure_raw_bundle_dir(bundle_dir)
+        if unreadable:
+            remaining_size = max(remaining_size, prior_size)
+        return False, remaining_size
+
+    def _prune_corporate_action_raw_bundles(self, protected: set[Path]) -> None:
+        """Bound and clean cached corporate-action raw bundle directories only.
+
+        Keeps every bundle in the active pull plus the newest persisted boundary
+        bundle so verified no-new-data boundary checks remain intact. Only bytes
+        and bundle directories actually removed from disk are counted as reclaimed;
+        failed or partial deletions stay accounted for and fail closed if caps
+        remain exceeded.
+        """
+        base = self._raw_root() / "raw" / _slug(self.connector_id) / _slug(self.dataset)
+        if not base.is_dir():
+            return
+        bundles, _ = self._scan_corporate_action_raw_bundles(base)
         if not bundles:
             return
-        protected_resolved = set(protected)
+        prior_sizes = {bundle_dir: size for _mtime_ns, size, _date_name, bundle_dir, _has_boundary in bundles}
+        protected_resolved = {Path(p).resolve() for p in protected}
         persisted = [b for b in bundles if b[4]]
         if persisted:
             newest_persisted = max(persisted, key=lambda b: (b[2], b[0], b[3].name))
@@ -3057,9 +3104,10 @@ class CollectorBundleAdapter:
             if bundle_dir.resolve() in protected_resolved:
                 continue
             if cutoff_ns is not None and mtime_ns < cutoff_ns:
-                shutil.rmtree(bundle_dir, ignore_errors=True)
-                total_bytes -= size
-                total_bundles -= 1
+                removed, remaining_size = self._remove_corporate_action_raw_bundle(bundle_dir, size)
+                total_bytes = total_bytes - size + remaining_size
+                if removed:
+                    total_bundles -= 1
                 touched_dates.add(bundle_dir.parent)
             else:
                 unprotected.append((mtime_ns, size, bundle_dir))
@@ -3068,9 +3116,10 @@ class CollectorBundleAdapter:
             if (total_bytes <= CORPORATE_ACTION_RAW_CACHE_MAX_BYTES
                     and total_bundles <= CORPORATE_ACTION_RAW_CACHE_MAX_BUNDLES):
                 break
-            shutil.rmtree(bundle_dir, ignore_errors=True)
-            total_bytes -= size
-            total_bundles -= 1
+            removed, remaining_size = self._remove_corporate_action_raw_bundle(bundle_dir, size)
+            total_bytes = total_bytes - size + remaining_size
+            if removed:
+                total_bundles -= 1
             touched_dates.add(bundle_dir.parent)
         for date_dir in touched_dates:
             try:
@@ -3078,12 +3127,19 @@ class CollectorBundleAdapter:
                     date_dir.rmdir()
             except OSError:
                 pass
-        if (total_bytes > CORPORATE_ACTION_RAW_CACHE_MAX_BYTES
-                or total_bundles > CORPORATE_ACTION_RAW_CACHE_MAX_BUNDLES):
+        retained, any_unreadable = self._scan_corporate_action_raw_bundles(base, prior_sizes=prior_sizes)
+        retained_bytes = sum(b[1] for b in retained)
+        retained_bundles = len(retained)
+        if (retained_bytes > CORPORATE_ACTION_RAW_CACHE_MAX_BYTES
+                or retained_bundles > CORPORATE_ACTION_RAW_CACHE_MAX_BUNDLES):
             raise SourceEvidenceError(
                 f"corporate-action raw bundle cache cap exceeded: "
-                f"bytes={total_bytes}/{CORPORATE_ACTION_RAW_CACHE_MAX_BYTES} "
-                f"bundles={total_bundles}/{CORPORATE_ACTION_RAW_CACHE_MAX_BUNDLES}"
+                f"bytes={retained_bytes}/{CORPORATE_ACTION_RAW_CACHE_MAX_BYTES} "
+                f"bundles={retained_bundles}/{CORPORATE_ACTION_RAW_CACHE_MAX_BUNDLES}"
+            )
+        if any_unreadable:
+            raise SourceEvidenceError(
+                "corporate-action raw bundle cache cap unverifiable: unreadable retained bundle directory"
             )
 
 

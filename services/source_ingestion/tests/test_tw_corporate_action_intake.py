@@ -1496,3 +1496,175 @@ def test_b3_post_sqlite_publication_mark_failure_on_empty_capture_preserves_and_
     assert restarted.pipeline.corporate_action_recovery_error is None
     assert restarted.store.get_receipt(run_id).evidence_refs["corporate_action_index"]["status"] == "published"
     assert read_corporate_actions(root, ["0050"], "2026-12-02", "2026-12-02")["actions"] == []
+
+
+@pytest.mark.parametrize("path_mode", ["age", "over_cap"])
+@pytest.mark.parametrize("budget", ["bytes", "bundles"])
+def test_b2_raw_cache_permission_failure_does_not_falsely_reclaim_or_delete_protected(
+    tmp_path, monkeypatch, path_mode, budget
+):
+    from services.source_ingestion.connectors import collector_bundle as cb_mod
+
+    adapter = cb_mod.CollectorBundleAdapter(
+        connector_id=SOURCE,
+        source_id=SOURCE,
+        source_type="market",
+        dataset="tw_corporate_action",
+        attribution_required=True,
+        raw_root=tmp_path,
+    )
+    base = tmp_path / "raw" / SOURCE / "tw_corporate_action"
+    old = base / "date=2025-01-01" / "bundle-old"
+    boundary = base / "date=2026-12-01" / "bundle-boundary"
+    active = base / "date=2026-12-02" / "bundle-active"
+    for folder in (old, boundary, active):
+        folder.mkdir(parents=True)
+        (folder / "raw.json").write_bytes(b"x" * 64)
+    (boundary / "persisted_boundary.json").write_bytes(b"{}")
+
+    if path_mode == "age":
+        ancient = time.time() - 120 * 86400
+        os.utime(old / "raw.json", (ancient, ancient))
+        os.utime(old, (ancient, ancient))
+        os.utime(boundary / "raw.json", (ancient, ancient))
+        os.utime(boundary / "persisted_boundary.json", (ancient, ancient))
+        os.utime(boundary, (ancient, ancient))
+        monkeypatch.setattr(cb_mod, "CORPORATE_ACTION_RAW_CACHE_RETENTION_DAYS", 90)
+    else:
+        monkeypatch.setattr(cb_mod, "CORPORATE_ACTION_RAW_CACHE_RETENTION_DAYS", 0)
+
+    protected_bytes = 64 + 66  # active (64) + boundary (64 + 2)
+    monkeypatch.setattr(cb_mod, "CORPORATE_ACTION_RAW_CACHE_MAX_BYTES", protected_bytes if budget == "bytes" else 4096)
+    monkeypatch.setattr(cb_mod, "CORPORATE_ACTION_RAW_CACHE_MAX_BUNDLES", 2 if budget == "bundles" else 120)
+
+    old.chmod(0o555)
+    old.parent.chmod(0o555)
+    try:
+        with pytest.raises(cb_mod.SourceEvidenceError, match=r"cache cap exceeded: bytes=194/.*bundles=3/"):
+            adapter._prune_corporate_action_raw_bundles({active.resolve()})
+    finally:
+        old.parent.chmod(0o755)
+        old.chmod(0o755)
+
+    assert (old / "raw.json").is_file()
+    assert (boundary / "raw.json").is_file()
+    assert (boundary / "persisted_boundary.json").is_file()
+    assert (active / "raw.json").is_file()
+
+
+@pytest.mark.parametrize("path_mode", ["age", "over_cap"])
+def test_b2_raw_cache_partial_deletion_accounts_actual_retained_bytes_and_bundles(
+    tmp_path, monkeypatch, path_mode
+):
+    from services.source_ingestion.connectors import collector_bundle as cb_mod
+
+    adapter = cb_mod.CollectorBundleAdapter(
+        connector_id=SOURCE,
+        source_id=SOURCE,
+        source_type="market",
+        dataset="tw_corporate_action",
+        attribution_required=True,
+        raw_root=tmp_path,
+    )
+    base = tmp_path / "raw" / SOURCE / "tw_corporate_action"
+    old = base / "date=2025-01-01" / "bundle-old"
+    locked = old / "locked"
+    mid = base / "date=2026-11-30" / "bundle-mid"
+    boundary = base / "date=2026-12-01" / "bundle-boundary"
+    active = base / "date=2026-12-02" / "bundle-active"
+    locked.mkdir(parents=True)
+    (old / "removable.json").write_bytes(b"r" * 40)
+    (locked / "stuck.json").write_bytes(b"s" * 60)
+    for folder in (mid, boundary, active):
+        folder.mkdir(parents=True)
+        (folder / "raw.json").write_bytes(b"x" * 64)
+    (boundary / "persisted_boundary.json").write_bytes(b"{}")
+
+    if path_mode == "age":
+        ancient = time.time() - 120 * 86400
+        for target in (old / "removable.json", locked / "stuck.json", locked, old):
+            os.utime(target, (ancient, ancient))
+        monkeypatch.setattr(cb_mod, "CORPORATE_ACTION_RAW_CACHE_RETENTION_DAYS", 90)
+    else:
+        monkeypatch.setattr(cb_mod, "CORPORATE_ACTION_RAW_CACHE_RETENTION_DAYS", 0)
+
+    # Surviving old (60B) + boundary (66B) + active (64B) = 190B across 3 bundles.
+    # Because old only partially deletes (40B removed, 60B and directory retained),
+    # over-cap pruning must still delete mid (64B) to fit within 190B / 3 bundles.
+    monkeypatch.setattr(cb_mod, "CORPORATE_ACTION_RAW_CACHE_MAX_BYTES", 190)
+    monkeypatch.setattr(cb_mod, "CORPORATE_ACTION_RAW_CACHE_MAX_BUNDLES", 3)
+    locked.chmod(0o555)
+    try:
+        adapter._prune_corporate_action_raw_bundles({active.resolve()})
+        assert not (old / "removable.json").exists()
+        assert (locked / "stuck.json").is_file()
+        assert not mid.exists()
+        assert (boundary / "persisted_boundary.json").is_file()
+        assert (active / "raw.json").is_file()
+
+        # Tightening either byte cap (below 190B) or bundle cap (below 3) now fails closed.
+        monkeypatch.setattr(cb_mod, "CORPORATE_ACTION_RAW_CACHE_MAX_BYTES", 189)
+        with pytest.raises(cb_mod.SourceEvidenceError, match=r"cache cap exceeded: bytes=190/189 bundles=3/3"):
+            adapter._prune_corporate_action_raw_bundles({active.resolve()})
+
+        monkeypatch.setattr(cb_mod, "CORPORATE_ACTION_RAW_CACHE_MAX_BYTES", 4096)
+        monkeypatch.setattr(cb_mod, "CORPORATE_ACTION_RAW_CACHE_MAX_BUNDLES", 2)
+        with pytest.raises(cb_mod.SourceEvidenceError, match=r"cache cap exceeded: bytes=190/4096 bundles=3/2"):
+            adapter._prune_corporate_action_raw_bundles({active.resolve()})
+    finally:
+        locked.chmod(0o755)
+
+    assert (boundary / "raw.json").is_file()
+    assert (active / "raw.json").is_file()
+
+
+def test_b2_raw_cache_readonly_date_parent_retains_empty_bundle_slot_and_unreadable_fails_closed(
+    tmp_path, monkeypatch
+):
+    from services.source_ingestion.connectors import collector_bundle as cb_mod
+
+    adapter = cb_mod.CollectorBundleAdapter(
+        connector_id=SOURCE,
+        source_id=SOURCE,
+        source_type="market",
+        dataset="tw_corporate_action",
+        attribution_required=True,
+        raw_root=tmp_path,
+    )
+    base = tmp_path / "raw" / SOURCE / "tw_corporate_action"
+    old = base / "date=2026-12-01" / "bundle-old"
+    active = base / "date=2026-12-02" / "bundle-active"
+    for folder in (old, active):
+        folder.mkdir(parents=True)
+        (folder / "raw.json").write_bytes(b"x" * 64)
+
+    monkeypatch.setattr(cb_mod, "CORPORATE_ACTION_RAW_CACHE_RETENTION_DAYS", 0)
+    monkeypatch.setattr(cb_mod, "CORPORATE_ACTION_RAW_CACHE_MAX_BYTES", 64)
+    monkeypatch.setattr(cb_mod, "CORPORATE_ACTION_RAW_CACHE_MAX_BUNDLES", 1)
+
+    # Writable bundle inside read-only date parent: raw.json is deleted (0B left),
+    # but bundle-old dir itself cannot be unlinked so bundle count remains 2 > 1.
+    old.parent.chmod(0o555)
+    try:
+        with pytest.raises(cb_mod.SourceEvidenceError, match=r"cache cap exceeded: bytes=64/64 bundles=2/1"):
+            adapter._prune_corporate_action_raw_bundles({active.resolve()})
+        assert not (old / "raw.json").exists()
+        assert old.is_dir()
+        assert (active / "raw.json").is_file()
+    finally:
+        old.parent.chmod(0o755)
+
+    # Unreadable surviving bundle directory fails closed even under generous caps.
+    blind = base / "date=2026-11-01" / "bundle-blind"
+    blind.mkdir(parents=True)
+    (blind / "raw.json").write_bytes(b"z" * 32)
+    monkeypatch.setattr(cb_mod, "CORPORATE_ACTION_RAW_CACHE_MAX_BYTES", 4096)
+    monkeypatch.setattr(cb_mod, "CORPORATE_ACTION_RAW_CACHE_MAX_BUNDLES", 120)
+    blind.chmod(0o000)
+    blind.parent.chmod(0o555)
+    try:
+        with pytest.raises(cb_mod.SourceEvidenceError, match="unverifiable"):
+            adapter._prune_corporate_action_raw_bundles({active.resolve()})
+    finally:
+        blind.parent.chmod(0o755)
+        blind.chmod(0o755)
