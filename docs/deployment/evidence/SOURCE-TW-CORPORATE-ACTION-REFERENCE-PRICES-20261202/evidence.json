@@ -4,9 +4,9 @@
   "reviewer": "Codex2",
   "prior_draft_owner": "Codex",
   "prior_draft_reviewer": "Claude2",
-  "rework_id": "SOURCE_TW_CA_B1_OFFICIAL_EVIDENCE_RESUME_20261203",
-  "updated_at": "2026-12-03T01:12:00Z",
-  "status": "source_only_ready_for_review; B1+B2+B3 implemented and verified offline; source disabled; operator hold on collector install/backfill and 3-day hosted proof preserved",
+  "rework_id": "SOURCE_TW_CA_B3_CRASH_RECOVERY_20261203",
+  "updated_at": "2026-12-03T01:45:00Z",
+  "status": "source_only_ready_for_review; B1+B2+B3 (including durable B3 crash recovery on restart/no-new-data) implemented and verified offline; source disabled; operator hold on collector install/backfill and 3-day hosted proof preserved",
   "pr": "https://github.com/ajoe734/pantheon/pull/8298",
   "delivery": {
     "merged": false,
@@ -93,8 +93,8 @@
     "cost": "<=4 indexed range probes per bare code, <=2 per venue-qualified code, plus one indexed revision lookup per matched action. No HTTP, directory enumeration or whole-store scan.",
     "limits": "10000 symbols, 800 calendar days; SQLite 128 MiB, 100000 revisions, 16 KiB/row. Missing index raises CorporateActionUnavailable; absent events do not prove complete coverage.",
     "history": "as_of selects the latest already observed correction. Same-content, changed query-window provenance and older replays do not overwrite newer business corrections.",
-    "publication": "B3 in services/source_ingestion/pipeline.py (IngestPipelineService._publish_corporate_action_index): invoked only for verified CollectorDelivery of collector-tw-corporate-actions after committed receipt (status=completed), delivery ack, watermark update, and observed_state write succeed. Post-ack failures roll back watermark and mark receipt failed with zero uncommitted reader visibility, enabling safe retry.",
-    "tests": "Real SourceIngestionRuntime pipeline.run_job integration tests prove pre-commit invisibility, post-ack rollback, safe retry, empty-capture commit, unverified-inline refusal, and full 7-row B1 TWSE par-value end-to-end collection->intake->reader delivery.",
+    "publication": "B3 in services/source_ingestion/pipeline.py (IngestPipelineService._publish_corporate_action_index + recover_pending_corporate_action_index): verified CollectorDelivery runs record a compact durable corporate_action_index pending marker on the completed receipt; index publication runs only after committed receipt, delivery ack, watermark update, and observed_state succeed. Post-ack caught exceptions roll back watermark and mark receipt failed with zero uncommitted visibility. Uncaught interruptions (SystemExit/SIGKILL) after watermark commit recover idempotently in arrival order on restart (IngestPipelineService.__init__) and subsequent verified runs including no_new_data (0 normalized rows), loading verified normalized run files (failing closed if missing/incomplete), protecting unpublished committed files from B2 pruning within cap, and marking receipts published. Interruptions before watermark commit stay invisible on restart and are marked superseded_uncommitted once a later committed run succeeds.",
+    "tests": "Real SourceIngestionRuntime pipeline.run_job integration tests prove pre-commit invisibility, caught post-ack rollback/retry (market_storage/source_evidence/receipt_finalize/delivery_acknowledgement/watermark/observed_state/corporate_action_index), uncaught crash-boundary recovery on restart and no_new_data (including Codex2 reproducer, transient startup cap refusal, pre-watermark crash invisibility/supersession, correction history + B2 cap protection, post-SQLite-commit idempotency, empty-capture crash recovery, missing normalized file fail-closed refusal), unverified-inline refusal, and full 7-row B1 TWSE par-value end-to-end delivery.",
     "consumer_contract_receipts": [
       {
         "consumer": "2dc972b7",
@@ -151,44 +151,44 @@
     "cadence": "Proposed source daily after 18:30 Asia/Taipei; no timer installed; source disabled pending operator approval.",
     "growth_target": "6000 events/year, 12000/fixed-start recovery; SQLite ~33 KiB/day at 2 KiB/event; JSONL run files ~0.94 MiB/day with 7-day lookback before write-time retention/cap cleanup.",
     "collector": "<=1024 requests/run, 400 archive pages, <=6 req/unresolved TWSE par row, 64 MiB responses, 12000 events; existing 90-day bundle pruner. Existing aggregate bundle/index byte-cap residual remains.",
-    "hosted_b2_caps": "Enforced in market_data_storage.py (CORPORATE_ACTION_RUN_FILES_MAX_BYTES=128 MiB, MAX_FILES=4096, RETENTION_DAYS=90) and collector_bundle.py (CORPORATE_ACTION_RAW_CACHE_MAX_BYTES=128 MiB, MAX_BUNDLES=120, RETENTION_DAYS=90). Pipeline _persist_collector_market_storage tolerates pruned corporate-action historical run files.",
+    "hosted_b2_caps": "Enforced in market_data_storage.py (CORPORATE_ACTION_RUN_FILES_MAX_BYTES=128 MiB, MAX_FILES=4096, RETENTION_DAYS=90; protects pending unpublished committed corporate-action normalized run files until recovery publishes them while still enforcing cap) and collector_bundle.py (CORPORATE_ACTION_RAW_CACHE_MAX_BYTES=128 MiB, MAX_BUNDLES=120, RETENTION_DAYS=90). Pipeline _persist_collector_market_storage tolerates pruned already-published corporate-action historical run files.",
     "cleanup": "SQLite transaction journal removed; history never silently evicted. Corporate-action JSONL run files and raw bundle caches auto-prune on write per B2 caps."
   },
   "validation": [
     {
-      "name": "B1+B2+B3 batch 1: focused parsers/B1/B2/B3 intake/market_data_storage/storage-manifest",
-      "command": "PYTHONPATH=deploy/collector timeout 120 .venv-pantheon/bin/python3 -m pytest deploy/collector/tests/test_tw_corporate_action_reports.py services/source_ingestion/tests/test_tw_corporate_action_intake.py services/source_ingestion/tests/test_market_data_storage.py scripts/test_check_storage_manifest.py -q && .venv-pantheon/bin/python3 scripts/check_storage_manifest.py",
+      "name": "B1+B2+B3+crash-recovery batch 1 (post origin/dev 4686b0c81 sync): focused parsers/intake/crash-boundaries/Codex2 reproducer/storage/manifest",
+      "command": "PYTHONPATH=.:deploy/collector timeout 180 .venv-pantheon/bin/python3 -m pytest deploy/collector/tests/test_tw_corporate_action_reports.py services/source_ingestion/tests/test_tw_corporate_action_intake.py services/source_ingestion/tests/test_market_data_storage.py scripts/test_check_storage_manifest.py /tmp/codex2-ca-review/test_restart_recovery.py -q && .venv-pantheon/bin/python3 scripts/check_storage_manifest.py",
       "exit_code": 0,
-      "result": "74 passed, 1 warning in 13.77s; storage-manifest passed=true (389 entries, 0 failures)",
-      "terminal_output_sha256": "4f1b954b5359e6621263298d2f2e254ef8b32045594956952f49cecdeeb88c45 / b58748f5b0ef91e5e8ce3a9b23917b925fa5e243a4425121803f319aed835f59"
+      "result": "83 passed, 1 warning in 14.28s; storage-manifest passed=true (0 failures)",
+      "terminal_output_sha256": "4387ecf8c3cd3725996aa52b26a49a01db5daec85cce77354138ab690a583389 / b58748f5b0ef91e5e8ce3a9b23917b925fa5e243a4425121803f319aed835f59"
     },
     {
-      "name": "B1+B2+B3 batch 2: complete collector test suite",
-      "command": "PYTHONPATH=deploy/collector timeout 180 .venv-pantheon/bin/python3 -m pytest deploy/collector/tests -q",
+      "name": "B1+B2+B3+crash-recovery batch 2: complete collector test suite",
+      "command": "PYTHONPATH=.:deploy/collector timeout 180 .venv-pantheon/bin/python3 -m pytest deploy/collector/tests -q",
       "exit_code": 0,
-      "result": "374 passed, 6 skipped in 37.41s",
-      "terminal_output_sha256": "ff9e5507c6aab5edc6995c8cc88e0e1e2064aa2203cb2c39cf64c5bb1e4888d7"
+      "result": "374 passed, 6 skipped in 55.50s",
+      "terminal_output_sha256": "fe5ce213cf9d44ffe4a64f199580b6917077ec16314c18b1d0625bd9180daf1f"
     },
     {
-      "name": "B1+B2+B3 batch 3: collector bundle connector contracts",
-      "command": "PYTHONPATH=deploy/collector timeout 240 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_collector_bundle_connector.py -q",
+      "name": "B1+B2+B3+crash-recovery batch 3: collector bundle connector contracts",
+      "command": "PYTHONPATH=.:deploy/collector timeout 240 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_collector_bundle_connector.py -q",
       "exit_code": 0,
-      "result": "129 passed, 1 skipped, 1 warning in 66.26s",
-      "terminal_output_sha256": "3520e82418979e3c59bfdf7a2b221782e05ba68701c168ac2f6b842b0b1a816e"
+      "result": "129 passed, 1 skipped, 1 warning in 73.26s",
+      "terminal_output_sha256": "d2075bd9e112d0669ced5f46fbc8da630f884bbcff4f0aaa46e7f5a327e249da"
     },
     {
-      "name": "B1+B2+B3 batch 4: pipeline outcome truth, provenance bound, partial bundle resolution, observed-from-runs",
-      "command": "PYTHONPATH=deploy/collector timeout 180 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_collector_outcome_truth.py services/source_ingestion/tests/test_collector_market_provenance_bound.py services/source_ingestion/tests/test_collector_partial_bundle_resolution.py services/source_ingestion/tests/test_source_observed_from_runs.py -q",
+      "name": "B1+B2+B3+crash-recovery batch 4: pipeline outcome truth, provenance bound, partial bundle resolution, observed-from-runs, newest-valid-receipt",
+      "command": "PYTHONPATH=.:deploy/collector timeout 180 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_collector_outcome_truth.py services/source_ingestion/tests/test_collector_market_provenance_bound.py services/source_ingestion/tests/test_collector_partial_bundle_resolution.py services/source_ingestion/tests/test_source_observed_from_runs.py services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py -q",
       "exit_code": 0,
-      "result": "211 passed, 3 skipped, 1 warning in 42.27s",
-      "terminal_output_sha256": "0f0121d1b2f523625491bdbfd2c605a72e48a73e2b8a06f8c95d2f3e13609650"
+      "result": "247 passed, 3 skipped, 1 warning in 75.09s",
+      "terminal_output_sha256": "6af5758eceb5b45d702df592fe6690389820232d2d557d17386b0d3c9d25b183"
     },
     {
-      "name": "prior B2/B3 (4b43e70f7) and Codex draft (5cc5925b8) preserved validations",
-      "command": "4b43e70f7 batches: post-dev-sync 68p, batch1 64p, batch2 211p/3s, collector 365p/6s, bundle 129p/1s, batches5-7 109p; 5cc5925b8 batches + origin/dev red baseline (exit 2, 1 error in 0.15s); contended exit-124 runs not counted as passed",
+      "name": "prior cf2208b05 / 4b43e70f7 / 5cc5925b8 preserved validations",
+      "command": "cf2208b05 B1+B2+B3 (74p, 374p/6s, 129p/1s, 211p/3s); 4b43e70f7 B2/B3; 5cc5925b8 Codex draft + origin/dev red baseline (exit 2, 1 error in 0.15s); contended exit-124 runs not counted as passed",
       "exit_code": 0,
-      "result": "preserved; digests: 047e5ab7 / c08b3822 / fadc33ca / e87733cb / 0c424b27 / 982b85cc / ce9efdce / 8b2bb7fa / 9a8bcba6 (origin/dev red baseline)",
-      "terminal_output_sha256": "047e5ab77ad07573b38702895c2ee7b19d67d1521bc4a083c907eebe37d67b2d"
+      "result": "preserved; digests: 4f1b954b / ff9e5507 / 3520e824 / 0f0121d1 / 047e5ab7 / c08b3822 / fadc33ca / e87733cb / 0c424b27 / 982b85cc / ce9efdce / 8b2bb7fa / 9a8bcba6 (origin/dev red baseline)",
+      "terminal_output_sha256": "4f1b954b5359e6621263298d2f2e254ef8b32045594956952f49cecdeeb88c45"
     }
   ],
   "independent_candidate_finding": {
@@ -207,7 +207,7 @@
       "effect": "consumer-facing state is visible before the scheduled ingest owner commits",
       "scope": "candidate mechanism only; no provider, hosted, strategy or capital operation"
     },
-    "disposition": "Resolved by B3 in pipeline.py after Human/Ops admitted pipeline.py scope: unsafe _write_raw publication remains removed, acknowledgement never publishes, and _publish_corporate_action_index runs only after committed receipt (status=completed), ack, watermark, and observed_state all succeed, with post-ack failure watermark rollback and safe retry proven by real pipeline tests."
+    "disposition": "Resolved by B3 in pipeline.py after Human/Ops admitted pipeline.py scope: unsafe _write_raw publication remains removed, acknowledgement never publishes, _publish_corporate_action_index runs only after committed receipt (status=completed), ack, watermark, and observed_state all succeed, caught post-ack failures roll back watermark for safe retry, and uncaught interruptions after watermark commit durably recover pending committed receipts idempotently on restart and subsequent verified runs (including no_new_data) without exposing pre-commit rows."
   },
   "blockers": [
     {
@@ -226,7 +226,7 @@
       "id": "B3",
       "status": "implemented_pending_review",
       "owner": "Antigravity (implemented) / Codex2 (independent review)",
-      "reason": "Consumer index published at existing authoritative committed source receipt in pipeline.py with pre-commit invisibility, post-ack failure rollback, and safe retry proven."
+      "reason": "Consumer index published at existing authoritative committed source receipt in pipeline.py with pre-commit invisibility, caught post-ack failure rollback, durable idempotent crash recovery on restart/no_new_data (protecting unpublished committed run files within B2 bounds, preserving correction history, failing closed on missing normalized files, and superseding pre-watermark interruptions), and safe retry proven."
     }
   ],
   "residual_findings": [

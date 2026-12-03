@@ -974,10 +974,14 @@ archive/rebuild. Collector bundles reuse the existing 90-day pruner (<=90 daily
 runs plus approved recovery at the intended cadence, <=64 MiB raw responses/run).
 Hosted JSONL run files (`tw_corporate_action`, `tw_corporate_action_capture`) are
 capped at 128 MiB / 4096 files / 90 days with write-time oldest-first pruning in
-`MarketDataStorageWriter` (never touching `actions.sqlite3` or other datasets);
-hosted raw bundle caches are capped at 128 MiB / 120 bundles / 90 days in
-`CollectorBundleAdapter`. Consumer index publication runs only after the
-authoritative committed source receipt in `services/source_ingestion/pipeline.py`.
+`MarketDataStorageWriter` (never touching `actions.sqlite3`, other datasets, or
+pending unpublished committed run files); hosted raw bundle caches are capped at
+128 MiB / 120 bundles / 90 days in `CollectorBundleAdapter`. Consumer index
+publication runs only after the authoritative committed source receipt, delivery
+ack, watermark, and observed-state write succeed in
+`services/source_ingestion/pipeline.py`, with idempotent durable crash recovery
+of pending committed receipts on restart and subsequent verified runs (including
+`no_new_data`).
 Keep this source disabled until explicit operator approval for collector
 installation/backfill and three-trading-day hosted proof are completed under
 market-data owner `cb4f6795`.
