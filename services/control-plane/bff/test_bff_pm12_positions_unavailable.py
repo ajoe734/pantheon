@@ -83,6 +83,10 @@ def test_recorded_hosted_positions_unavailable(monkeypatch):
     assert summary["source_row_count"] == 0
     assert body["meta"]["surfaces"]["portfolio_book_holdings"]["status"] == "degraded"
     assert body["meta"]["surfaces"]["telemetry_summaries"]["status"] == "ok"
+    assert {row["holding_id"] for row in body["data"]["items"]} == {
+        f"{rid}:artifact-persona-pool-{pool_key}-{version}"
+        for rid, pool_key, _, version in HOSTED_IDENTITIES
+    }
     for row in body["data"]["items"]:
         reason = HOSTED_SUMMARIES[row["runtime_id"]]["positions_unavailable_reason"]
         assert row["positions_status"] == "unavailable"
