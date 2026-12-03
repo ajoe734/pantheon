@@ -3,20 +3,27 @@
   "owner": "Antigravity",
   "reviewer": "Codex",
   "recorded_utc": "2026-12-03",
-  "register_class": "RC2 WP2.3 (meeting action source readback + Search E2E citation exclusion)",
+  "register_class": "RC2 WP2.3 (meeting action source readback + Search E2E citation exclusion + formal prompt screening)",
   "merge_target": "dev",
-  "base_sha": "ca49a017fc2a5e356662bc0554a205be06a37d27",
-  "scope": "Resolve frozen meeting search_excerpt citations via the existing authenticated Search service (exact per-tenant point reads and origin/access/license/sensitivity/purpose/shared-visibility filters) through the common CaseFile client for both formal Consultation chair backend and ordinary Persona reader, replacing #8377's unreachable Consultation direct Source branch and literal public-only check.",
+  "base_sha": "1bccff40a73d2ac984a0799c47c33403cb6775df",
+  "prior_merged_pr": {
+    "pr_number": 8392,
+    "reviewed_head_sha": "ebf6edb1c566a55dba52f6cdad51f94a3781bb19",
+    "merge_commit_sha": "1980373579c5047e79420c9ab0b63f5dc6b92bdd",
+    "retained_for_downstream_rank_consumer": true
+  },
+  "scope": "Formal-path continuation (DEC03_FORMAL_SHARED_ARCHIVE_SOURCE) after #8392 merge 1980373579: consume the existing authenticated common exact Search citation check (_archived_search_source -> resolve_search_citation) in services/consultation/meetings.py for saved/supplied and late chair shared Search evidence before formal participant/chair prompts and effective citation validation (including all exposed aliases, summary_evidence_refs, round proposal citations, anonymise_round_positions, late chair evidence on round 3, and retry/restart) while preserving original stored minutes/digest, valid ordinary citations even with test-resembling wording, prompt idempotency/replay fences, fail-closed denied/unavailable semantics, and existing shared read budgets.",
   "delivery_states": {
-    "source": "implemented_and_locally_verified",
+    "prior_8392_source": "merged_on_dev_1980373579",
+    "formal_path_source": "implemented_and_locally_verified",
     "deployed": "not_yet_deployed",
     "hosted_readback": "pending_post_deploy_on_exact_fe_bff_pair"
   },
-  "independent_review": "Pending assigned reviewer Codex exact-head decision in canonical TaskStore; no approval manufactured.",
+  "independent_review": "Pending assigned reviewer Codex exact-head decision in canonical TaskStore for this formal-path follow-up PR; no approval manufactured.",
   "narrative": "docs/deployment/evidence/CONSULT-MEETING-SEARCH-SOURCE-READBACK-20261203/README.md",
   "read_only_hosted_script": "docs/deployment/evidence/CONSULT-MEETING-SEARCH-SOURCE-READBACK-20261203/read_hosted_search_readback.py",
   "pre_deploy_hosted_observations_cited": {
-    "source_dir": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/persona-meeting-openclaw-20261203.LFTW4k9a/pr8377-3f46d0ae0-archived-origin/",
+    "source_dir": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/persona-meeting-openclaw-20261203.LFTW4k9a/",
     "search_source_owner_point_reads": {
       "at": "2026-12-03T17:54:14.358820+00:00",
       "backend": "PostgresStreamingEvidenceRepository",
@@ -40,6 +47,27 @@
       "marked_public": 0,
       "momentum_2330_2317_public_hits": 0,
       "note": "Corpus observation only during FE/BFF switch; explains why #8377's literal public check cannot admit ordinary shared committee business records."
+    },
+    "hosted_historical_formal_positions": {
+      "at": "2026-12-03T21:40:28.351779+00:00",
+      "root_run": "47182018543",
+      "fe_sha": "c3e036c5a1b462a501679b81a518a51c3c15dd82",
+      "bff_sha": "8090f759484aee1559fc1ffd09168edc09dbe10d",
+      "qinghe_mtg_4aa14e1dff8715bf": {
+        "historical_opening_source_ids": 3,
+        "saved_round_1_explicit_citation": "ko-evi-04275e27f59d0886-15f6d52a7ec6",
+        "positions_mentioning_known_ref": 1
+      },
+      "chengchuan_mtg_c7bc36c4e4522551": {
+        "historical_opening_source_ids": 3,
+        "stored_positions": 4,
+        "positions_mentioning_known_ref": 0
+      },
+      "qinghe_reopen_mtg_b6daec0bc86b1651": {
+        "historical_opening_source_ids": 0,
+        "positions_mentioning_known_ref": 0
+      },
+      "current_installed_shared_source_reader": "not_present_in_this_release"
     }
   },
   "runtime_budget": {
@@ -48,6 +76,7 @@
     "new_persistent_writer": false,
     "new_service_principal_or_permission": false,
     "new_search_index_or_catalog": false,
+    "new_broker_or_model_tool_or_migration": false,
     "storage_manifest_change_required": false,
     "exact_read_side_effects": {
       "search_ranking_snapshots_emitted": 0,
@@ -57,22 +86,24 @@
     },
     "per_invocation_limits": {
       "max_unique_search_citation_reads": 64,
-      "shared_deadline_seconds": "min(10.0, PANTHEON_CASE_FILE_SEARCH_TIMEOUT_SECONDS) default 8.0s, clamped [1.0, 10.0]",
+      "shared_deadline_seconds": "min(10.0, PANTHEON_CASE_FILE_SEARCH_TIMEOUT_SECONDS) default 8.0s, clamped [1.0, 10.0] per screening phase (opening / round-3 late evidence)",
       "max_reply_bytes": 65536,
       "typical_receipt_bytes": 280,
       "cache_lifetime": "single invocation only (in-memory eligibility receipt / fixed reason code, no raw text or URLs; released on return)"
     },
-    "cadence": "Request-driven only on existing daily Persona Observe (<=3 enrolled trading personas/day) and existing Consultation meeting-action readbacks (weekly MT-1 / lesson-driven MT-2 / on-demand).",
+    "cadence": "Request-driven only on existing daily Persona Observe (<=3 enrolled trading personas/day) and existing Consultation meeting executions / chair readbacks (weekly MT-1 / lesson-driven MT-2 / on-demand).",
     "hosted_scale_caps": {
       "daily_persona_observe_max_posts": 192,
       "daily_persona_observe_max_pg_point_reads": 576,
       "daily_persona_observe_worst_case_transfer_bytes": 12582912,
       "daily_persona_observe_typical_transfer_bytes": 65536,
-      "per_chair_readback_max_posts": 64,
-      "per_chair_readback_worst_case_transfer_bytes": 4194304
+      "per_meeting_or_chair_readback_max_posts": 64,
+      "per_meeting_or_chair_readback_worst_case_transfer_bytes": 4194304,
+      "per_meeting_typical_posts": 4,
+      "per_meeting_typical_transfer_bytes": 2048
     },
     "daily_added_persistent_storage_bytes": 0,
-    "cleanup": "None required; zero persistent state added. Existing 8x1MiB meeting read, 192KiB Observe, 64KiB action-case, 64KiB broker turn, and 16KiB/128-note Research caps unchanged."
+    "cleanup": "None required; zero persistent state added. Existing 8x1MiB meeting read, 192KiB Observe, 64KiB action-case, 256KiB case-file, 2MiB meeting prompt, 64KiB broker turn, and 16KiB/128-note Research caps unchanged."
   },
   "register_attachments": {
     "file": "docs/operations/problem-register.md",
@@ -81,80 +112,70 @@
     "attached_tasks": [
       "CONSULT-MEETING-SEARCH-SOURCE-READBACK-20261203",
       "TRADE-LESSON-ORIGINAL-GOVERNANCE-REVIEW-20261203"
-    ]
+    ],
+    "formal_path_instance_recorded": true
   },
   "source_proofs": [
-    "Installed Search POST /api/search/v2/citations/resolve enforces strict JWT auth, tenant/role/access/license/sensitivity/purpose/shared-visibility filters across KnowledgeObject, EvidenceItem and EvidenceBundle using at most 3 indexed per-tenant point reads, zero corpus scans, zero ranking queries, zero Search snapshots and zero query-log writes.",
-    "Usable genuine eligible business source (news with access_scope=['research'], not literal 'public') and natural-language content resembling the E2E phrase pass both Consultation formal chair backend and ordinary Persona reader.",
-    "Exact ID+bundle binding rejects source-changed bundle swaps; deleted, foreign-tenant, persona-scoped, workspace-scoped, private-visibility, restricted-access/license/sensitivity/capital-pool and future-available records all collapse to opaque citation_not_accessible without leaking private existence.",
-    "Upstream test provenance markers present ONLY on EvidenceItem or ONLY on EvidenceBundle (with clean KnowledgeObject) are rejected as test_source_forbidden, and include_test_origin opt-in is ignored under decision_case_file.",
-    "All six retained Nov-30 archived citations (3 Qinghe automatic mtg-4aa14e1dff8715bf + 3 Chengchuan mtg-c7bc36c4e4522551; 0 Qinghe operator reopen mtg-b6daec0bc86b1651) are rejected across both readers without mutating immutable history, while genuine new eligible evidence stays distinct.",
-    "Real disposable PostgreSQL integration (4 parametrized lost_reply x search_sources combinations) passes end-to-end across Research write owner, ordinary Persona cycle/Observe/submission, owner restart and independent Consultation chair readback while preserving #8377 pool@8, pool@14 and member_virtual_book bindings.",
-    "Credentials/scope refusals (401/403), Search 503, unconfigured reader, timeouts, count/deadline/byte caps and backend errors return fixed leak-free reasons while independent non-Search facts survive; independent Persona Source Ingestion callers remain unregressed.",
-    "Review P1 fix 1 (services/search/main.py): separated request/policy validation (HTTP 400/403 before touching the evidence repository) from owner reads/deserialization so malformed upstream EvidenceBundle/EvidenceItem/KnowledgeObject or refresh parsing failures (ValueError/EvidenceValidationError) always return fixed HTTP 503 search_evidence_repository_unavailable without leaking raw stored values or private-existence detail.",
-    "Review P1 fix 2 (services/consultation/meeting_outputs.py): bound shared in-invocation Search citation cache keys to (tenant_id, source_id, evidence_bundle_id, effective_persona_id, persona_reader, sha256(reader/endpoint/token)) while retaining the shared 64-read count cap and deadline cap and never storing raw bearer tokens; verified mixed-persona and mixed-reader/principal isolation."
-  ],
-  "review_revisions": [
-    {
-      "prior_head": "2ae200c9525b8d4ca03ceb22269735c16d3227aa",
-      "reviewer": "Codex",
-      "fixed_findings": [
-        "services/search/main.py: separated request validation from owner reads so repository/model EvidenceValidationError and ValueError parsing failures return fixed HTTP 503 search_evidence_repository_unavailable without leaking raw stored field values or private-existence detail; added test_owner_read_parsing_failures_return_sanitized_503_without_leaking_private_values.",
-        "services/consultation/meeting_outputs.py: bound _archived_search_source cache key to effective_persona_id, persona_reader, and a SHA-256 fingerprint of the resolved endpoint/token while retaining shared 64-read and deadline caps; added test_archived_search_source_cache_binds_persona_and_reader_principal."
-      ]
-    },
-    {
-      "prior_head": "322714d90f210d02c348af9822a7e99beed7ba1c",
-      "merged_dev_sha": "ca49a017fc2a5e356662bc0554a205be06a37d27",
-      "merge_commits": ["6e9d99639", "3d9a7f68c"],
-      "reason": "DEC03_8392_8374_ACTUAL_TEST_CONFLICT",
-      "fixed_findings": [
-        "Merged origin/dev 7b9afe15eb442e26aef1bca2a3f8a05a1cade581 (PR #8374 superseded Research meeting actions + PR #8390 problem-register update) via 6e9d99639 and subsequent disjoint origin/dev ca49a017fc2a5e356662bc0554a205be06a37d27 (PR #8381, zero overlapping files) via 3d9a7f68c into task/CONSULT-MEETING-SEARCH-SOURCE-READBACK-20261203 without rewriting reviewed history.",
-        "Resolved the single EOF content conflict in acceptance/test_meeting_action_followthrough.py preserving both #8374 duplicate-retirement assertions (retired_duplicate_chain, test_terminal_duplicate_disposition_preserves_historical_minutes_and_original_obligation, test_probe_rejects_open_or_unbound_duplicate_despite_retirement_claim) and #8392 archived Search readback assertions (_archived_cases_fixture, test_archived_search_readback_verifies_six_negatives_and_honest_ordinary_source, test_archived_search_readback_distinguishes_outage_denial_and_admitted_fixture_without_leaks).",
-        "Verified all auto-merged files (acceptance/meeting_action_followthrough.py, services/consultation/meeting_outputs.py, services/persona/test_meeting_action_execution.py, docs/operations/problem-register.md) compose cleanly with zero regressions to exact-input scope, redaction, or natural hosted acceptance handoff; refreshed problem-register attachment line numbers (401, 509) and post-merge bounded validation results."
-      ]
-    }
+    "Retained #8392 merged proofs (1980373579): installed Search POST /api/search/v2/citations/resolve enforces strict JWT auth, tenant/role/access/license/sensitivity/purpose/shared-visibility filters across KnowledgeObject, EvidenceItem and EvidenceBundle using at most 3 indexed per-tenant point reads, zero corpus scans, zero ranking queries, zero Search snapshots and zero query-log writes.",
+    "Formal reproducer test_archived_formal_prompt.py moved from 4 failed / 2 passed on 68a5c8c172 (0 Search point checks, 3 fixture bodies reaching rounds 1/2 and chair synthesis) to 6 passed / 0 failed (4 unique Search point reads on Qinghe/Chengchuan, 1 on reopen control, 0 fixture bodies in any round/chair prompt, 0 positions admitting test IDs, legitimate similar-text ordinary business source retained across all prompts).",
+    "Isolated formal execute_persona_meeting suite proves saved/restarted (stored_resume) and explicitly supplied (supplied_at_open) cases preserve original stored meeting case_file, digest, case_file_id, and case_file_items verbatim while withholding ineligible Search items and all exposed aliases (item_id, id, source_id, evidence:search_excerpt:<source_id>, evidence_bundle_id, cited_refs, citations) from outbound prompts, allowed_case_ids, summary_evidence_refs, round proposal citations, anonymise_round_positions, evidence attachments, and dissent fallback.",
+    "Prompt idempotency and restart/replay fence verified: interrupting before chair synthesis and restarting against a fresh ConsultationStore produces byte-identical adapter ConsultationContributionRequest fingerprints across rounds 1, 2, and synthesis.",
+    "Late chair Search evidence via record_chair_new_evidence preserves evidence_bundle_id (and refuses swapped-bundle replays with evidence_identity_conflict), stays excluded from rounds 1-2, merges safely on local ConsultationStore as well as HTTP /sync, refreshes only the per-phase Search deadline after rounds 1-2 while preserving cached opening verdicts and the shared 64-read cap, admits eligible late ordinary Search evidence (item_id and bare source_id) in round 3 and synthesis, and withholds ineligible late fixtures (recording evidence_outcome=not_used when zero eligible late items survive).",
+    "Denied/outage/unconfigured/swapped/missing-bundle/deleted/foreign-tenant/private Search items fail closed with fixed leak-free reasons (no raw source text, URLs, tokens, or exception bodies) while independent non-Search facts survive even if a withheld Search item lists a non-Search fact in its secondary citations; shared 64-read cap bounds formal screening.",
+    "Read-only hosted script read_hosted_search_readback.py verified end-to-end against real installed strict Search service covering both #8392 archived citation readback (6 negatives + ordinary source) and in-memory formal prompt screening (0 admitted fixtures across all 3 historical cases, 9 blocked aliases on Qinghe/Chengchuan, ordinary admitted, 0 writes/meetings/model calls)."
   ],
   "validation": [
     {
-      "batch": "search-broader-regression",
-      "command": "PANTHEON_SEARCH_BACKEND=jsonl .venv-pantheon/bin/python3 -m pytest -q services/search/tests/test_citation_resolve.py services/search/tests/test_e2e_record_exclusion.py services/search/tests/test_http_service.py services/search/tests/test_governed_search.py services/search/tests/test_governed_search_v2.py services/search/tests/test_contracts.py services/search/tests/test_memory_projection_removed.py services/search/tests/test_retrieval_query_log.py services/search/tests/test_search_memory_bound.py",
+      "batch": "external-formal-archived-prompt-reproducer",
+      "command": "PYTHONPATH=services/openclaw-gateway-adapter .venv-pantheon/bin/python3 -m pytest -q /home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/persona-meeting-openclaw-20261203.LFTW4k9a/formal-archived-search-68a5c8c1/test_archived_formal_prompt.py",
       "exit_status": 0,
-      "result": "152 passed, 8 skipped (PG-only query log tests), 0 failed in 66.92s"
+      "result": "6 passed, 0 failed in 4.19s (reproduced 4 failed / 2 passed before fix)"
     },
     {
-      "batch": "citation-casefile-ownerport-acceptance",
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/search/tests/test_citation_resolve.py services/knowledge/test_case_file.py services/persona/test_owner_port_health.py acceptance/test_meeting_action_followthrough.py",
+      "batch": "read-only-hosted-script-isolated-strict-search",
+      "command": ".venv-pantheon/bin/python3 -m py_compile docs/deployment/evidence/CONSULT-MEETING-SEARCH-SOURCE-READBACK-20261203/read_hosted_search_readback.py && isolated main(--tenant-id tenant-a --reader consultation_chair --ordinary-source-id ko-ordinary-research --ordinary-bundle-id bundle-ordinary)",
       "exit_status": 0,
-      "result": "226 passed, 7 subtests passed, 0 failed in 43.27s (includes both #8374 duplicate-retirement and #8392 archived Search readback assertions)"
+      "result": "exit 0; verdict=passed, archived_negative_count=6, formal_prompt_screening.passed=true (0 admitted fixtures, 9 blocked aliases each on mtg-4aa14e1dff8715bf and mtg-c7bc36c4e4522551, 0 on reopen control, ordinary_admitted=true)"
     },
     {
-      "batch": "persona-and-consultation-action-suites",
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_meeting_action_execution.py services/consultation/tests/test_persona_meeting_action_loop.py",
+      "batch": "consultation-formal-action-loop-outputs-panel",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_persona_meeting_action_loop.py services/consultation/tests/test_meeting_outputs.py services/consultation/tests/test_panel_case_file.py",
       "exit_status": 0,
-      "result": "149 passed, 19 skipped (PG-only without DSN), 0 failed in 130.21s"
+      "result": "72 passed, 18 skipped (PG-only without DSN; run in Postgres batch below), 0 failed in 42.46s (includes 18 new formal-path / late-chair / fault / 64-read-budget tests)"
     },
     {
-      "batch": "real-postgres-consultation-search-persona-research-loop",
-      "command": "RESEARCH_MEETING_TEST_DSN=<disposable-postgres-16-alpine> .venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_persona_meeting_action_loop.py services/persona/test_meeting_action_execution.py services/research/tests/test_meeting_action_tickets.py -k \"reviewer_snapshot or independent_archived or six_archived or test_owner_retirement_preserves_natural_original_correction_and_independent_work or duplicate\"",
+      "batch": "consultation-meetings-routes-and-adapter-rounds",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_persona_meetings.py services/consultation/tests/test_persona_meeting_routes.py services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py",
       "exit_status": 0,
-      "result": "38 passed, 0 skipped, 0 failed in 36.52s (10 Consultation+Search readback loop + 1 Persona owner-retirement + 27 Research duplicate-retirement; disposable container removed via EXIT trap)"
+      "result": "288 passed, 0 failed in 166.92s"
     },
     {
-      "batch": "consultation-outputs-panel-and-research-tickets",
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_meeting_outputs.py services/consultation/tests/test_panel_case_file.py services/research/tests/test_meeting_action_tickets.py",
+      "batch": "search-casefile-persona-and-acceptance",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/search/tests/test_citation_resolve.py services/knowledge/test_case_file.py services/persona/test_meeting_action_execution.py acceptance/test_meeting_action_followthrough.py",
       "exit_status": 0,
-      "result": "34 passed, 116 skipped (PG-only Research ticket tests run in PG batch above), 0 failed in 50.79s"
+      "result": "344 passed, 1 skipped, 7 subtests passed, 0 failed in 137.25s"
+    },
+    {
+      "batch": "real-postgres-consultation-action-loop",
+      "command": "RESEARCH_MEETING_TEST_DSN=<disposable-postgres-16-alpine> .venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_persona_meeting_action_loop.py -k \"not formal_\"",
+      "exit_status": 0,
+      "result": "38 passed, 0 skipped, 0 failed in 38.46s (disposable container removed via EXIT trap)"
+    },
+    {
+      "batch": "consultation-review-binding-recovery-and-executor",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_meeting_action_review_evidence_binding.py services/consultation/tests/test_meeting_action_review_recovery_http.py services/consultation/tests/test_meeting_list_conclusion.py services/consultation/test_workflow_executor.py",
+      "exit_status": 0,
+      "result": "131 passed, 0 failed in 62.39s"
     }
   ],
   "residual_findings": [
     {
       "owner": "PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112",
-      "finding": "Post-deploy hosted readback on an exact FE/BFF pair (running read_hosted_search_readback.py inside deployed consultation-svc against the 6 retained archived references and an existing ordinary business source if one exists) remains pending merge and dev deployment of this PR."
+      "finding": "Post-deploy read-only hosted readback on an exact FE/BFF pair (running read_hosted_search_readback.py inside deployed consultation-svc against the 6 retained archived references for both direct citation readback and formal prompt screening, plus an existing ordinary business source if one exists) remains pending independent review, merge to dev, and Root dev deployment."
     },
     {
       "owner": "TRADE-LESSON-ORIGINAL-GOVERNANCE-REVIEW-20261203",
-      "finding": "Attached existing PTJ-005 / WP2.3 sensitive-original-lesson Governance workflow (9 proposed paper candidates with 0 Governance decisions as of 2026-12-03 17:51:49Z) remains in progress under its own owner."
+      "finding": "Attached existing PTJ-005 / WP2.3 sensitive-original-lesson Governance workflow (9 proposed paper candidates with 0 Governance decisions as of 2026-12-03 17:51:49Z) remains tracked under its own owner."
     }
   ]
 }
