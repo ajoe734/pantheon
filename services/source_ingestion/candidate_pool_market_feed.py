@@ -267,7 +267,6 @@ def _read_captures_from_daily_bars(root: Path, sessions: Sequence[str], *, inclu
     from .security_listing import bare_symbol
 
     reader = DailyBarsReader(root)
-    selected = symbols
     captures: dict[tuple[str, str], dict[str, Any]] = {}
     try:
         for session in sessions:
@@ -314,17 +313,17 @@ def _read_captures_from_daily_bars(root: Path, sessions: Sequence[str], *, inclu
                 venues.update(v for p, v in prefix_venues.get(row["lineage_ref"], ()) if str(row["source_id"] or "").startswith(p))
                 if len(venues) == 1:  # a row that cannot be tied to one venue's capture is not counted
                     venue = next(iter(venues))
-                    symbols = captures.setdefault((session, venue), {"ref": ""}).setdefault("non_traded", set())
+                    non_traded = captures.setdefault((session, venue), {"ref": ""}).setdefault("non_traded", set())
                     symbol = f"{bare_symbol(row['symbol'])}.{venue}"
-                    if include_symbols and (selected is None or symbol in selected):
-                        symbols.add(symbol)
+                    if include_symbols and (symbols is None or symbol in symbols):
+                        non_traded.add(symbol)
             # This reader is local to the scan. Retaining every parsed day manifest
             # (including row-to-capture identities) grows with the whole history.
             reader._manifest_cache.clear()
     except DailyBarsError as exc:
         raise CandidatePoolMarketNeedsData(DAILY_BAR_DATASET, f"daily bars read refused: {exc}") from exc
     _apply_status_captures(captures, _partitions(root, STATUS_CAPTURE_DATASET),
-                           include_symbols=include_symbols, symbols=selected)
+                           include_symbols=include_symbols, symbols=symbols)
     return captures
 
 

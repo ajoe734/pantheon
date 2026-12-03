@@ -1,0 +1,366 @@
+{
+  "task_id": "SOURCE-SURVIVORSHIP-COLD-READ-BOUND-20261203",
+  "owner": "Codex2",
+  "reviewer": "Claude",
+  "register_classes": [
+    "RC2 discovery / source survivorship",
+    "RC3 bounded reads"
+  ],
+  "source_base": "e6cb38fa10695efbcc2595f05a16b42412b25958",
+  "anchor_commit": "157d252e5",
+  "delivery": {
+    "review": "pending independent Claude review",
+    "merge": "pending",
+    "hosted": "pending original discovery/replay owner; no deployment or acceptance claimed"
+  },
+  "dispatch_incident": {
+    "source": "task-scoped brief and canonical TEMPLATE-SEARCH-SCREEN-REPLAY-LINEAR-20261202 note (operator live rescue, not independently repeated here)",
+    "run": "rrun-20261203-050",
+    "declared_dev_memory_bytes": 1610612736,
+    "temporary_live_rescue_bytes": 3221225472,
+    "reported_preflight_peak_bytes": 2264580096,
+    "warm_retry": "rrun-20261203-051 also rose to 2.19 GB; no additional hosted trial or running-container mutation authorized for this worker"
+  },
+  "prior_official_evidence": {
+    "path": "/tmp/pantheon-discovery-20261203.Eno5Olag/survivorship-final.json",
+    "file_sha256": "ca59c4b85e06e8002b65fac78092bdad5067898db20373299246d5915ce0b03a",
+    "window": {
+      "first": "2024-11-11",
+      "last": "2026-12-02",
+      "sessions": 501
+    },
+    "includes_delisted": true,
+    "includes_suspended": true,
+    "meaning": "Retained original 501-session official attestation, not a new approved-head hosted result. Exact session list is recovered from its dated price capture refs."
+  },
+  "root_cause": [
+    "The scan-local DailyBarsReader cached every parsed day manifest, including capture row identities, for the full window.",
+    "Research requested every no-close code in both venues although its market contains only 60 symbols. Capture sets, suspension sorted lists, public lists and consumer copies scaled with the all-market symbol-days.",
+    "Large complete results exceed the existing 8 MiB memo entry budget and are never inserted. The second read rebuilds them while the preceding market/result may remain alive; it is not a warm cache hit."
+  ],
+  "change_contract": {
+    "source_call": "attest_daily_bars_window(root, sessions, *, symbols=None)",
+    "projection": "Optional 1..500 qualified Taiwan equity/ETF codes, normalized to code.TWSE/code.TPEx; duplicate and alias order does not affect the key. Invalid input fails closed before evidence reads.",
+    "coverage": "All sessions, both venues, all-market capture refs, full calendar/official suspension range checks, status_unknown and reasons remain unchanged. Only no_close_row/suspension_record code lists are projected. Projection never synthesizes status_known.",
+    "default": "symbols=None preserves the full response and existing evidence digest. The default all-market builder remains unprojected.",
+    "cache": "Same existing 8-entry / 8 MiB memo, no second cache. Key binds normalized projection plus existing exact evidence signatures; projected evidence_digest binds that projection. All original invalidation and post-read race refusal remain.",
+    "caller": "Research passes sorted actual market symbols once per preflight before resource guards/templates; 90 s deadline, one outstanding read slot, trial/symbol-day/memory guards and template definitions unchanged.",
+    "release": "Only the scan-local reader clears its parsed manifest cache after each day. No shared reader semantics, writer, job, collector request, service memory cap or live container changes."
+  },
+  "offline_replay": {
+    "fixture": {
+      "fixture": "synthetic-status-cardinality-on-exact-exported-session-list",
+      "sessions": 501,
+      "codes_per_venue_day": 6000,
+      "files": 2006,
+      "bytes": 229595962,
+      "proof_sha256": "ca59c4b85e06e8002b65fac78092bdad5067898db20373299246d5915ce0b03a"
+    },
+    "limitations": "Synthetic status/capture cardinality on the exact official 501-day session list, not real hosted bodies. 6000 no-close codes and 6000 row-source IDs per venue/day. No price Parquet; holiday rows are fixture closures. Timing/RSS do not replace hosted combined service/cgroup proof.",
+    "measurement": "Fresh Python processes; ru_maxrss process peak bytes, not isolated cgroup peak. Two returned attestations are retained during the repeated call, as in the consumer. Baseline loads only the two original Source modules from source_base.",
+    "original": {
+      "cold_seconds": 14.17204950901214,
+      "warm_seconds": 16.7461696829414,
+      "peak_rss_bytes": 1492516864,
+      "peak_after_warm_bytes": 1945964544,
+      "flags": [
+        true,
+        true
+      ],
+      "memo_entries": 0,
+      "memo_bytes": 0,
+      "non_traded_symbols": 6012000
+    },
+    "original_capture_phase": {
+      "phase": "_read_captures_from_daily_bars",
+      "seconds": 7.334261039970443,
+      "peak_rss_bytes": 1426489344
+    },
+    "default_after_day_manifest_release": {
+      "cold_seconds": 11.741797076072544,
+      "warm_seconds": 15.25861338491086,
+      "peak_rss_bytes": 1131159552,
+      "peak_after_warm_bytes": 1566842880,
+      "flags": [
+        true,
+        true
+      ],
+      "memo_entries": 0,
+      "memo_bytes": 0,
+      "non_traded_symbols": 6012000
+    },
+    "default_response_parity_sha256": "f6a3d86eb39c57e1d337b9a48436c5c18490593edc4ed210cbe1198218db0585",
+    "default_response_parity_passed": true,
+    "projected_60_symbols": {
+      "cold_seconds": 5.152638145023957,
+      "warm_seconds": 0.047711227904073894,
+      "peak_rss_bytes": 83968000,
+      "peak_after_warm_bytes": 83968000,
+      "flags": [
+        true,
+        true
+      ],
+      "memo_entries": 1,
+      "memo_bytes": 3124656,
+      "non_traded_symbols": 30060
+    },
+    "projected_phases": [
+      {
+        "phase": "_read_captures_from_daily_bars",
+        "seconds": 4.24700261594262,
+        "peak_rss_bytes": 82788352
+      },
+      {
+        "phase": "_suspension_captures",
+        "seconds": 0.0072591600473970175,
+        "peak_rss_bytes": 82919424
+      },
+      {
+        "phase": "_read_closed_days",
+        "seconds": 0.32334414101205766,
+        "peak_rss_bytes": 83312640
+      }
+    ],
+    "second_fresh_projection": {
+      "mode": "candidate",
+      "cold_seconds": 5.504137104027905,
+      "warm_seconds": 0.04451346700079739,
+      "baseline_rss_bytes": 45219840,
+      "peak_rss_bytes": 83505152,
+      "window": {
+        "first": "2024-11-11",
+        "last": "2026-12-02",
+        "sessions": 501
+      },
+      "flags": [
+        true,
+        true
+      ],
+      "memo_entries": 1,
+      "memo_bytes": 3124656,
+      "equal": true,
+      "non_traded_symbols": 30060
+    },
+    "executable_probe": {
+      "baseline_rss_mib": 40.265625,
+      "cold_budget_seconds": 90,
+      "cold_seconds": 5.3279092139564455,
+      "consumer_dataset_headroom_mib": 179.55078125,
+      "function_peak_increment_mib": 36.18359375,
+      "function_process_fits_256_mib": true,
+      "memo_bytes_upper_bound": 3124656,
+      "memo_entries": 1,
+      "passed": true,
+      "probe": "source_survivorship_window_read.v1",
+      "process_peak_rss_mib": 76.44921875,
+      "warm_parquet_reads": 0,
+      "warm_seconds": 0.051533257006667554
+    },
+    "reproduce": "Extract reproduction_source_lines below into /tmp/source-cold-replay.py. In this task checkout, run the build mode once, then baseline, unprojected and candidate in separate foreground timeout 180 processes with /tmp/source-survivorship-window-venv/bin/python. Use a fresh caller-selected /tmp directory. Exact prior official proof is required at PROOF. The probe command below needs no fixture writer on hosted.",
+    "reproduction_source_lines": [
+      "import hashlib, importlib.util, json, re, resource, subprocess, sys, tempfile, time",
+      "from datetime import date, timedelta",
+      "from pathlib import Path",
+      "sys.path.insert(0, str(Path.cwd()))",
+      "MODE=sys.argv[1]",
+      "PROOF=Path('/tmp/pantheon-discovery-20261203.Eno5Olag/survivorship-final.json')",
+      "a=json.loads(PROOF.read_text())['attestation']",
+      "sessions=sorted({re.search(r'/tw_price_daily/(\\d{4}-\\d{2}-\\d{2})@', r)[1] for r in a['delisted']['evidence_refs'] if '/tw_price_daily/' in r})",
+      "assert len(sessions)==501 and sessions[0]=='2024-11-11' and sessions[-1]=='2026-12-02'",
+      "root=Path(sys.argv[2])",
+      "if MODE=='build':",
+      " root.mkdir(parents=True,exist_ok=True)",
+      " md=root/'daily_bars'/'_manifest';md.mkdir(parents=True)",
+      " ld=root/'lineage';ld.mkdir()",
+      " codes=[str(i) for i in range(100000,106000)]",
+      " for day in sessions:",
+      "  caps=[]",
+      "  for v,src,ep in [('TWSE','collector-tw-twse-price-history','MI_INDEX'),('TPEx','collector-tw-tpex-price-history','dailyQuotes')]:",
+      "   caps.append(dict(venue=v,collector_source_id=src,upstream_endpoint=ep,bundle_sha12='0123456789ab',status_known=True,row_source_ids=[f'src-{i}' for i in codes]))",
+      "   p=root/'normalized'/'tw_market_status_capture'/f'date={day}'/f'{v}.jsonl';p.parent.mkdir(parents=True,exist_ok=True)",
+      "   sha=('a' if v=='TWSE' else 'b')*64",
+      "   p.write_text(json.dumps({'metadata':{'content_hash':'sha256:'+sha,'available_time':'2026-12-03T01:00:00Z','collector':{'source_id':src,'bundle_sha256':sha,'bundle_status':'complete'},'normalized_row':{'schema_version':'tw_market_status_capture.v1','dataset':'tw_market_status_capture','trade_date':day,'exchange':v,'venue':v,'upstream_endpoint':ep,'response_sha256':sha,'status_known':True,'no_data':False,'row_count':6000,'non_traded':codes}}})+'\\n')",
+      "  (md/f'date={day}.json').write_text(json.dumps({'content_digest':'fixture-'+day,'files':[],'lineage_captures':{'r':caps}}))",
+      "  (ld/f'date={day}.json').write_text(json.dumps({'runs':{'r':{'captures':caps}}}))",
+      " p=root/'normalized'/'tw_trading_suspension'/'date=2026-12-02'/'records.jsonl';p.parent.mkdir(parents=True)",
+      " endpoints=[('TWSE','https://www.twse.com.tw/rwd/zh/afterTrading/TWTAWU?startDate=20241111&endDate=20261202')]+[('TPEx',f'https://www.tpex.org.tw/www/zh-tw/bulletin/sprcHis?date={y}') for y in [2024,2025,2026]]",
+      " p.write_text('\\n'.join(json.dumps({'metadata':{'normalized_row':{'dataset':'tw_trading_suspension','venue':v,'api_endpoint':e}}}) for v,e in endpoints))",
+      " # All missing weekdays are fixture closures, NOT a new claim about real official records.",
+      " p=root/'normalized'/'tw_trading_holidays'/'date=2026-12-02'/'records.jsonl';p.parent.mkdir(parents=True)",
+      " rows=[];d=date.fromisoformat(sessions[0]);end=date.fromisoformat(sessions[-1]);known=set(sessions)",
+      " while d<=end:",
+      "  if d.weekday()<5 and d.isoformat() not in known:",
+      "   for v,e in [('TWSE','https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?'),('TPEx','https://www.tpex.org.tw/www/zh-tw/bulletin/tradingDate?')]:",
+      "    rows.append({'metadata':{'normalized_row':{'dataset':'tw_trading_holidays','venue':v,'api_endpoint':e,'date':d.isoformat(),'closed':True}}})",
+      "  d+=timedelta(days=1)",
+      " p.write_text('\\n'.join(json.dumps(r) for r in rows))",
+      " print(json.dumps({'fixture':'synthetic-status-cardinality-on-exact-exported-session-list','sessions':len(sessions),'codes_per_venue_day':6000,'files':sum(1 for p in root.rglob('*') if p.is_file()),'bytes':sum(p.stat().st_size for p in root.rglob('*') if p.is_file()),'proof_sha256':hashlib.sha256(PROOF.read_bytes()).hexdigest()}));sys.exit()",
+      "if MODE=='baseline':",
+      " for name in ['candidate_pool_market_feed','survivorship_attestation']:",
+      "  fullname='services.source_ingestion.'+name",
+      "  path='services/source_ingestion/'+name+'.py'",
+      "  code=subprocess.check_output(['git','show','e6cb38fa10695efbcc2595f05a16b42412b25958:'+path],text=True)",
+      "  spec=importlib.util.spec_from_loader(fullname,loader=None);module=importlib.util.module_from_spec(spec);sys.modules[fullname]=module",
+      "  exec(compile(code,'<baseline '+path+'>','exec'),module.__dict__)",
+      "from services.source_ingestion.survivorship_attestation import attest_daily_bars_window, _WINDOW_CACHE",
+      "kwargs={} if MODE in ('baseline','unprojected') else {'symbols':[str(i)+'.TW' for i in range(100000,100060)]}",
+      "from services.source_ingestion import candidate_pool_market_feed as feed",
+      "phases=[]",
+      "for name in ['_read_captures_from_daily_bars', '_suspension_captures', '_read_closed_days']:",
+      " original=getattr(feed,name)",
+      " def measured(*args,_name=name,_original=original,**kwargs):",
+      "  started=time.monotonic();value=_original(*args,**kwargs)",
+      "  phases.append({'phase':_name,'seconds':time.monotonic()-started,'peak_rss_bytes':resource.getrusage(resource.RUSAGE_SELF).ru_maxrss*1024})",
+      "  return value",
+      " setattr(feed,name,measured)",
+      "base=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss*1024",
+      "start=time.monotonic();first=attest_daily_bars_window(root,sessions,**kwargs);cold=time.monotonic()-start",
+      "peak=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss*1024",
+      "start=time.monotonic();second=attest_daily_bars_window(root,sessions,**kwargs);warm=time.monotonic()-start",
+      "print(json.dumps({'mode':MODE,'attestation_sha256':hashlib.sha256(json.dumps(first,sort_keys=True,separators=(',',':')).encode()).hexdigest(),'phase_samples':phases,'peak_after_warm_bytes':resource.getrusage(resource.RUSAGE_SELF).ru_maxrss*1024,'cold_seconds':cold,'warm_seconds':warm,'baseline_rss_bytes':base,'peak_rss_bytes':peak,'window':first['window'],'flags':[first['includes_delisted'],first['includes_suspended']],'memo_entries':len(_WINDOW_CACHE),'memo_bytes':sum(v[0] for v in _WINDOW_CACHE.values()),'equal':first==second,'non_traded_symbols':sum(len(item['no_close_row']) for venues in first['suspended'].get('non_traded',{}).get('sessions',{}).values() for item in venues.values())}),flush=True)"
+    ]
+  },
+  "validation": [
+    {
+      "command": "timeout 180 /tmp/source-survivorship-window-venv/bin/python -m pytest -q services/source_ingestion/tests/test_survivorship_attestation.py services/source_ingestion/tests/test_candidate_pool_market_feed.py services/source_ingestion/tests/test_daily_bars_reader.py services/source_ingestion/tests/test_tw_suspension_holidays_intake.py",
+      "exit_code": 0,
+      "result": "104 passed in 85.45 s"
+    },
+    {
+      "command": "timeout 600 /tmp/template-refusals-venv/bin/python -m pytest -q services/research/tests/test_template_demand_search.py",
+      "exit_code": 0,
+      "result": "82 passed in 230.83 s"
+    },
+    {
+      "command": "timeout 90 /tmp/source-survivorship-window-venv/bin/python -m pytest -q services/source_ingestion/tests/test_candidate_pool_market_feed.py::test_daily_bars_captures_equal_the_run_file_captures_on_the_real_pages",
+      "exit_code": 0,
+      "result": "1 passed in 6.18 s; real recorded official pages project identical refs/status sets"
+    },
+    {
+      "command": "timeout 120 /tmp/template-refusals-venv/bin/python -m pytest -q services/source_ingestion/tests/test_survivorship_attestation.py::test_executable_probe_attests_the_requested_window_and_projection_without_writes services/research/tests/test_template_demand_search.py::test_real_source_projection_matches_full_status_on_the_exact_market",
+      "exit_code": 0,
+      "result": "2 passed in 5.38 s after final read-metadata cleanup; same selected halt map and compiled artifact with full vs projected evidence"
+    },
+    {
+      "command": "python3 scripts/check_storage_manifest.py",
+      "exit_code": 0,
+      "result": "passed=true; failures=[]; 389 unchanged entries"
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0,
+      "result": "passed"
+    },
+    {
+      "command": "initial timeout 240 Research full-file batch",
+      "exit_code": 124,
+      "result": "Not counted as passed. Rerun with a bounded 600 s batch completed, as recorded above."
+    },
+    {
+      "command": "initial focused Research projection test",
+      "exit_code": 1,
+      "result": "Test incorrectly expected artifact.checksum; fixed to compare the whole compiled artifact under identical dataset and selected symbols. Final focused test passed."
+    }
+  ],
+  "recorded_numeric_gate": {
+    "first_original_harness": {
+      "symbols": 58,
+      "days": 487,
+      "symbol_days": 28246,
+      "excluded_symbols": [
+        "0050",
+        "00631L",
+        "2317",
+        "3665"
+      ],
+      "export_sha256": "7af9415dfb654492d5b09ba18b143f6868dbb1b96d6f58de07275b9f08d74c43",
+      "seconds": 54.87,
+      "load_average_before": [
+        3.89,
+        4.17,
+        3.58
+      ],
+      "load_average_after": [
+        4.35,
+        4.26,
+        3.65
+      ],
+      "baseline_rss_bytes": 120254464,
+      "peak_rss_bytes": 543408128,
+      "end_rss_bytes": 533573632,
+      "post_gc_rss_bytes": 525213696,
+      "increment_bytes": 423153664,
+      "increment_mib": 403.55,
+      "admission_status": "rejected",
+      "real_backtest_validation": {
+        "passed": false,
+        "evidence": "Backtest must include both buy-and-hold same-symbol and 0050 benchmarks"
+      },
+      "screened_protocols": 1,
+      "control_protocols": 0,
+      "protocols": [
+        {
+          "stage": "screened_protocol",
+          "status": "completed",
+          "backend": "vectorbt_portfolio",
+          "before_rss_bytes": 120283136,
+          "after_rss_bytes": 529891328,
+          "dataset_rows": 28246
+        }
+      ],
+      "versions": {
+        "vectorbt": "1.1.1",
+        "numba": "0.68.1",
+        "pandas": "3.0.6",
+        "numpy": "2.4.6",
+        "pydantic": "2.13.5"
+      }
+    },
+    "interpretation": "Real recorded 58x487 protocol completed, but the existing benchmark-only exclusions remove 0050 and therefore fail real_backtest_validation before all numeric gates; this is not claimed as a full accepted gate or hosted proof.",
+    "benchmark_only_diagnostic": {
+      "exit_code": 1,
+      "added_observed_0050_rows": 482,
+      "result": "Adding observed 0050 solely as an outside-screen benchmark is refused by the existing complete-governed-market invariant (VectorbtWorkflowError); no fabricated bars, market extension or gate relaxation was used. This diagnostic is not counted as passed."
+    }
+  },
+  "runtime_budget": {
+    "production_cadence": "Once per existing search preflight, independent of templates; no new schedule or emitter.",
+    "hosted_scale": "Normal caller 60 symbols x 501 sessions = 30060 projected symbol-days; API <=800 sessions / 1600 calendar days and <=500 requested codes.",
+    "memory_cap": "Unchanged one existing memo <=8 entries AND <=8388608 counted Python bytes total; oversize results bypass it. Replay measured 3124656 bytes for one projected result. One parsed day manifest retained by this local scan; no reader-wide policy change.",
+    "growth_and_cleanup": "0 new persistent bytes/day, 0 new file/table/queue/cache/job. Existing memo evicts oldest first to both caps and vanishes on process exit; each day manifest is released during the scan. No additional persisted Research receipt fields.",
+    "service_cap": "No compose change or permanent cap raise derived from synthetic replay. Declared Dev steady limit 1536m, fallback/staging unchanged. Existing owner must close the temporary live 3 GiB posture through the existing release workflow.",
+    "manual_replay_writer": "Developer fixture only: one caller-selected /tmp directory, 2006 files / 229595962 B at 501x6000; 0 scheduled growth/day. Only one fixture per invocation, measured caps are caller arguments fixed in reproduction, remove the task fixture on completion. Numeric harness uses existing TemporaryDirectory (<1 MiB files) removed on exit. No runtime storage-manifest addition."
+  },
+  "hosted_acceptance": {
+    "status": "pending; coordinator-owned after independent exact-head review, merge and normal release",
+    "owner_task": "TEMPLATE-SEARCH-SCREEN-REPLAY-LINEAR-20261202; retain original RC2 discovery/source owner handoff",
+    "source_probe_argv": [
+      "python",
+      "-m",
+      "services.source_ingestion.survivorship_attestation",
+      "/data/source-ingest/market_data_store",
+      "--first-session",
+      "2024-11-11",
+      "--last-session",
+      "2026-12-02",
+      "--require-complete",
+      "--symbols",
+      "<all actual selected qualified market symbols>"
+    ],
+    "procedure": "Run the existing source probe from the actual approved deployed image with read-only data, no network and stdout-only evidence. Use its exact dataset window/symbols, not a truncation to hide a missing session. Preserve same-day suspension-gap refusal on an unsettled window.",
+    "two_samples": "Record exact image/head identity, actual steady cgroup memory.max/peak/events and process peak for two fresh combined Source preflights and the existing normal paper numeric template run. Require flags true/true on the settled window, Source elapsed <90 s, numeric gate completion, no OOM and safe actual service headroom. No cap adjustment is accepted from offline projections.",
+    "writes": "This worker launched no extra hosted trial and changed no running container, demand, run record, data store, collector or deployment. Numeric trial and temporary-cap rollback/durability remain with the original authorized chain."
+  },
+  "residual_findings": [
+    {
+      "class": "RC2 discovery / RC3 runtime budget",
+      "owner_task": "TEMPLATE-SEARCH-SCREEN-REPLAY-LINEAR-20261202",
+      "finding": "Real 60x501 bar records and approved-image combined cgroup samples are not present in the authorized local export. Full 58x487 recorded protocol completion and synthetic 501-day source reads cannot substitute for the original hosted normal paper gate/two-sample acceptance."
+    },
+    {
+      "class": "RC2 research validation",
+      "owner_task": "TEMPLATE-SEARCH-SCREEN-REPLAY-LINEAR-20261202",
+      "finding": "The original full_eval.py diagnostic excludes 0050 entirely, so it lacks the required 0050 benchmark and rejects real_backtest_validation despite a completed protocol. Keep the missing-benchmark result visible; do not relax the gate or alter benchmark source semantics."
+    }
+  ]
+}

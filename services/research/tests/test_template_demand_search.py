@@ -2002,3 +2002,40 @@ def test_market_from_dataset_carries_split_adjusted_records_and_adjustment_block
     assert math.isclose(bars_0050["2025-06-10"]["close"], 47.16, rel_tol=1e-9)
     assert math.isclose(bars_0050["2025-06-18"]["close"], 47.57, rel_tol=1e-9)
     assert market["price_adjustment"] == dataset["price_adjustment"]
+
+
+def test_real_source_projection_matches_full_status_on_the_exact_market(window_store, monkeypatch):
+    from services.source_ingestion import survivorship_attestation as source
+    from services.source_ingestion.tests.test_candidate_pool_market_feed import _status_observation
+    import services.research.template_demand_search as module
+
+    days = ['2026-10-12', '2026-10-13', '2026-10-14']
+    for day in days:
+        for venue in ('TWSE', 'TPEx'):
+            _status_observation(window_store, day, venue, non_traded=['2317', '00631L', '9999'])
+    full = source.attest_daily_bars_window(window_store, days)
+    dataset = governed_view()
+    dataset['records'] = [{**dataset['records'][0], 'instrument': symbol, 'date': day,
+                            'available_time': day + 'T08:00:00Z'}
+                          for day in days for symbol in ['2317.TW', '00631L.TWO']]
+    dataset.pop('candidate_pool_market', None)
+    monkeypatch.setattr(module, '_corporate_action_halts', lambda *args: {
+        'schema_version': 'corporate_action_halts.v1', 'status': 'known', 'windows': []})
+    market = module.market_from_dataset(dataset, root=window_store)
+    assert market['includes_delisted'] and market['includes_suspended']
+    reference = module._non_traded_sessions(full)
+    reference['sessions'] = {d: {s: v for s, v in items.items() if s in market['symbols']}
+                             for d, items in reference['sessions'].items()}
+    assert market['non_traded_sessions'] == reference
+    projected = market['survivorship_attestation']
+    assert projected['symbol_projection'] == ['00631L.TPEx', '2317.TWSE']
+    assert projected['delisted'] == full['delisted']
+    template = next(t for t in load_library_templates() if t['template_id'] == 'qlib_alpha158:KMID')
+    def compiled():
+        return compile_template(template, universe=sorted(market['symbols']), demand={
+            'tenant_id': 't', 'demand_id': 'd'}, source_ref='registry:recorded', dataset=dataset)
+    artifact = compiled()
+    monkeypatch.setattr(module, 'attest_daily_bars_window', lambda *args, **kwargs: full)
+    market_full = module.market_from_dataset(dataset, root=window_store)
+    assert market_full['symbols'] == market['symbols']
+    assert compiled() == artifact

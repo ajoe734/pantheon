@@ -348,11 +348,20 @@ def _measure_main() -> int:
 
     parser = argparse.ArgumentParser(description="Measure exact full-store survivorship attestation")
     parser.add_argument("root", type=Path)
+    parser.add_argument("--symbols", nargs="+", help="Project non-traded details to these qualified codes; coverage stays all-market")
+    parser.add_argument("--first-session", help="Inclusive ISO window start (default: first stored session)")
+    parser.add_argument("--last-session", help="Inclusive ISO window end (default: last stored session)")
     parser.add_argument("--recollection-inventory", action="store_true", help="Print read-only planning input; no requests")
     parser.add_argument("--require-complete", action="store_true", help="Fail unless both survivorship flags are attested")
     args = parser.parse_args()
     # Enumerate directly: do not import the builder or Arrow before the cold measurement.
     sessions = sorted(p.name[5:-5] for p in (args.root / "daily_bars" / "_manifest").glob("date=*.json"))
+    if args.first_session:
+        date.fromisoformat(args.first_session)
+        sessions = [s for s in sessions if s >= args.first_session]
+    if args.last_session:
+        date.fromisoformat(args.last_session)
+        sessions = [s for s in sessions if s <= args.last_session]
     if args.recollection_inventory:
         from .candidate_pool_market_feed import _partitions, _read_captures_from_daily_bars, _read_closed_days
 
@@ -370,7 +379,7 @@ def _measure_main() -> int:
         return 0 if sessions else 1
     baseline = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
     start = time.perf_counter()
-    cold = attest_daily_bars_window(args.root, sessions)
+    cold = attest_daily_bars_window(args.root, sessions, symbols=args.symbols)
     cold_seconds = time.perf_counter() - start
     peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
     # Instrument all Parquet entry points, so the warm probe proves zero reads.
@@ -384,14 +393,14 @@ def _measure_main() -> int:
 
     pq.ParquetFile = pq.read_table = refuse
     start = time.perf_counter()
-    warm = attest_daily_bars_window(args.root, sessions)
+    warm = attest_daily_bars_window(args.root, sessions, symbols=args.symbols)
     warm_seconds = time.perf_counter() - start
-    passed = bool(sessions and cold.get("evidence_digest") and _WINDOW_CACHE and
+    passed = bool(sessions and cold.get("evidence_digest") and _WINDOW_CACHE and cold_seconds < 90 and
                   cold == warm and not reads and warm_seconds < 1)
     if args.require_complete:
         passed = passed and cold["includes_delisted"] is True and cold["includes_suspended"] is True
     print(json.dumps({"probe": "source_survivorship_window_read.v1", "passed": passed,
-                      "cold_seconds": cold_seconds, "warm_seconds": warm_seconds,
+                      "cold_seconds": cold_seconds, "cold_budget_seconds": 90, "warm_seconds": warm_seconds,
                       "baseline_rss_mib": baseline, "process_peak_rss_mib": peak,
                       "function_peak_increment_mib": max(0, peak - baseline),
                       "function_process_fits_256_mib": peak < 256,

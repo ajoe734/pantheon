@@ -145,10 +145,11 @@ def test_unchanged_window_memo_reads_no_parquet_and_is_caller_owned(window_store
 
 
 @pytest.mark.parametrize("changed", ["manifest", "lineage", "suspension", "holidays"])
-def test_evidence_change_misses_memo(window_store, monkeypatch, changed):
+@pytest.mark.parametrize("symbols", [None, ['1001.TW']])
+def test_evidence_change_misses_memo(window_store, monkeypatch, changed, symbols):
     from services.source_ingestion import candidate_pool_market_feed as feed
 
-    first = att.attest_daily_bars_window(window_store, S)
+    first = att.attest_daily_bars_window(window_store, S, symbols=symbols)
     assert first["includes_delisted"]
     if changed == "manifest":
         path = window_store / "daily_bars" / "_manifest" / f"date={S[0]}.json"
@@ -171,7 +172,7 @@ def test_evidence_change_misses_memo(window_store, monkeypatch, changed):
         return original(*args, **kwargs)
 
     monkeypatch.setattr(feed, "_read_captures_from_daily_bars", read)
-    second = att.attest_daily_bars_window(window_store, S)
+    second = att.attest_daily_bars_window(window_store, S, symbols=symbols)
     assert calls == [True] and first["evidence_digest"] != second["evidence_digest"]
 
 
@@ -204,7 +205,8 @@ def test_read_error_fails_closed_and_is_not_memoised(window_store, monkeypatch):
     assert att.attest_daily_bars_window(window_store, S)["includes_suspended"]
 
 
-def test_changed_evidence_during_read_fails_closed(window_store, monkeypatch):
+@pytest.mark.parametrize("symbols", [None, ['1001.TW']])
+def test_changed_evidence_during_read_fails_closed(window_store, monkeypatch, symbols):
     from services.source_ingestion import candidate_pool_market_feed as feed
 
     original = feed._read_captures_from_daily_bars
@@ -216,7 +218,7 @@ def test_changed_evidence_during_read_fails_closed(window_store, monkeypatch):
         return captures
 
     monkeypatch.setattr(feed, "_read_captures_from_daily_bars", raced)
-    result = att.attest_daily_bars_window(window_store, S)
+    result = att.attest_daily_bars_window(window_store, S, symbols=symbols)
     assert not result["includes_delisted"] and not result["includes_suspended"]
     assert "evidence changed" in result["delisted"]["reasons"][0]
 
@@ -459,3 +461,21 @@ def test_projection_filters_suspension_records_without_changing_known_status(win
     assert sessions[S[1]]['TWSE']['suspension_record'] == ['00631L.TWSE']
     assert S[2] not in sessions  # resume boundary is half-open
     assert all('TPEx' not in venues for venues in sessions.values())
+
+
+def test_executable_probe_attests_the_requested_window_and_projection_without_writes(window_store):
+    import subprocess
+    import sys
+
+    before = {str(p): p.stat().st_mtime_ns for p in window_store.rglob('*') if p.is_file()}
+    process = subprocess.run([sys.executable, '-m', 'services.source_ingestion.survivorship_attestation',
+                              str(window_store), '--first-session', S[1], '--last-session', S[-1],
+                              '--symbols', '1001.TW', '--require-complete'],
+                             capture_output=True, text=True, timeout=30)
+    assert process.returncode == 0, process.stderr
+    result = json.loads(process.stdout)
+    assert result['passed'] and result['cold_budget_seconds'] == 90
+    assert result['warm_parquet_reads'] == 0
+    assert result['attestation']['symbol_projection'] == ['1001.TWSE']
+    assert result['attestation']['window'] == {'first': S[1], 'last': S[-1], 'sessions': 2}
+    assert {str(p): p.stat().st_mtime_ns for p in window_store.rglob('*') if p.is_file()} == before
