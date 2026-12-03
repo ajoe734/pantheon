@@ -625,3 +625,11 @@ def test_gateway_timeout_status_and_plain_abort_reply_are_named():
             return json.dumps(failure).encode()
         turn = rt.run_persona_ooda_turn("p", "prompt", post=post)
         assert turn.status == "error" and turn.error == "agent_turn_timeout"
+
+
+def test_meeting_action_prompt_teaches_exact_review_snapshot_citations():
+    from integrations.openclaw.persona_ooda_runtime import build_brokered_cycle_prompt
+    prompt=build_brokered_cycle_prompt({'persona_id':'persona-1'}, {})
+    assert 'reviewer_sources' in prompt and 'checksum' in prompt
+    assert 'meeting_id and case_file_id' in prompt
+    assert 'prior_submission is rejected work to correct, never source support' in prompt

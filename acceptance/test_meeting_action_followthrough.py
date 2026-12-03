@@ -850,3 +850,65 @@ def test_in_round_return_bff_projection_negatives(meeting, verdict):
 def test_in_round_check_without_meeting_is_pending_and_unreadable_is_unavailable():
     assert maf.check_in_round_evidence(fetch({}), None, expected_scope=SCOPE)["verdict"] == "pending"
     assert maf.check_in_round_evidence(fetch({}), "mtg-x", expected_scope=SCOPE)["verdict"] == "unavailable"
+
+
+def return_source_chain():
+    data = returned_chain()
+    row = data[PP]['data']['persona_cycle']['observe_bundle']['meeting_actions']['runnable'][0]
+    ref = {'kind':'meeting_case_item','artifact_id':'facts:pool@14','checksum':'review-case-digest',
+           'meeting_id':row['review_decision']['review_source'],'case_file_id':'case-review'}
+    row['evidence_refs']=[ref]
+    row['reviewer_sources']={'status':'ok','meeting_id':ref['meeting_id'],'checksum':ref['checksum'],
+        'case_file_id':ref['case_file_id'],'submission_revision':row['review_decision']['submission_revision']}
+    return data, ref
+
+
+def test_return_source_availability_never_counts_as_natural_resubmission():
+    d, ref = return_source_chain()
+    r = run(d,M2)
+    assert r['passed'] and r['return_feedback'][0]['status']=='resubmitted'
+    assert r['return_sources'][0]['status']=='accessible_in_observe'
+    assert r['return_sources'][0]['resubmitted_packets']==[]
+    # Legacy resubmission stays a valid event with unknown source accessibility.
+    legacy = run(returned_chain(),M2)
+    assert legacy['passed'] and legacy['return_sources'][0]['status']=='legacy_unrecorded'
+
+
+def test_return_source_natural_note_requires_exact_owner_readback():
+    d, ref = return_source_chain()
+    p = d[PP]['data']
+    plan = p['persona_cycle']['meeting_action_attempts'][0]
+    t = d[TP]
+    saved = next(n for n in t['evidence_notes'] if n['note_id']=='note-corrected')
+    saved.update(title='Corrected snapshot comparison',body='Use exact reviewing evidence.',source_refs=[ref])
+    plan['note']={k:saved[k] for k in ('title','body','source_refs')}
+    # Recompute the ordinary Research digest with the same writer's fields.
+    payload = {'note_id':saved['note_id'],'id':saved['note_id'],
+        **plan['note'],'_meeting_binding':{k:saved[k] for k in ('tenant_id','ticket_id','actor_id')}}
+    previous = saved['checksum']
+    saved['checksum']=maf._digest(payload)
+    def replace_refs(value):
+        if isinstance(value,dict):
+            if value.get('artifact_id')==saved['note_id'] and value.get('checksum')==previous:
+                value['checksum']=saved['checksum']
+            for child in value.values(): replace_refs(child)
+        elif isinstance(value,list):
+            for child in value: replace_refs(child)
+    replace_refs(d)
+    r=run(d,M2)
+    assert r['passed'],r
+    assert r['return_sources'][0]['status']=='resubmitted_with_review_sources'
+    plan['note']['source_refs']=[{**ref,'checksum':'swapped'}]
+    r=run(d,M2)
+    assert any(f.startswith('return_source_note_unbound:') for f in r['failed'])
+
+
+def test_return_source_snapshot_mismatch_fails_and_explicit_unavailability_stays_visible():
+    d,ref=return_source_chain()
+    row=d[PP]['data']['persona_cycle']['observe_bundle']['meeting_actions']['runnable'][0]
+    row['reviewer_sources']['checksum']='swapped'
+    assert any(f.startswith('return_source_snapshot_unbound:') for f in run(d,M2)['failed'])
+    row['reviewer_sources'].update(status='unavailable',reason='owner_http_503')
+    row['evidence_refs']=[]
+    r=run(d,M2)
+    assert r['passed'] and r['return_sources'][0]['status']=='unavailable_in_observe'
