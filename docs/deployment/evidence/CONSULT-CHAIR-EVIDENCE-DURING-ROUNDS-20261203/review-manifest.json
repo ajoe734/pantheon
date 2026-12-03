@@ -1,7 +1,7 @@
 {
   "task_id": "CONSULT-CHAIR-EVIDENCE-DURING-ROUNDS-20261203",
   "pr": 8301,
-  "source_commit": "ac952c4ef",
+  "source_commit": "b2609d818",
   "verification": {
     "command": "pytest services/consultation/tests/test_persona_meetings.py services/consultation/tests/test_persona_meeting_routes.py acceptance/test_meeting_action_followthrough.py",
     "result": "317 passed",
