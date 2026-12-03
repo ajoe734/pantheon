@@ -25,13 +25,15 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
+from packaging.version import InvalidVersion, Version
+
 MAX_BYTES = 10 * 1024 * 1024
 STALE_AFTER_DAYS = 8
 ARTIFACT_PREFIX = "oss-weekly-inventory-"
 MAX_LIVE_WEEKS = 5  # 30-day retention spans at most 5 ISO weeks
 REPORT_BRANCH = "dev"
 ALLOWED_HOSTS = {"pypi.org", "registry.npmjs.org"}
-MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024  # real PyPI JSON for numpy/boto3 is 3-4 MB; transient memory bound only
 PIN_RE = re.compile(r"^\s*([A-Za-z0-9_.-]+)(?:\[[^]]+\])?\s*==\s*([^\s;#\\]+)")
 FROM_RE = re.compile(r"^\s*FROM\s+(?:--platform=\S+\s+)?(\S+)", re.IGNORECASE)
 IMAGE_RE = re.compile(r"^\s*image:\s*(\S+)")
@@ -194,7 +196,18 @@ def http_json(url: str, timeout: float = 10.0, retries: int = 2) -> dict[str, An
     raise RuntimeError(type(last).__name__ if last else "unknown")
 
 
-STABLE_RE = re.compile(r"^\d+(\.\d+)*$")
+def pep440(v: str | None) -> Version | None:
+    """PEP 440 parse; None for anything unparsable (never guessed)."""
+    try:
+        return Version(v) if v else None
+    except InvalidVersion:
+        return None
+
+
+def is_stable(v: str) -> bool:
+    """Final or post release with no local segment; pre/dev releases excluded."""
+    pv = pep440(v)
+    return pv is not None and not pv.is_prerelease and not pv.is_devrelease and pv.local is None
 
 
 def latest_pypi(name: str, fetch: Fetcher) -> dict:
@@ -204,11 +217,10 @@ def latest_pypi(name: str, fetch: Fetcher) -> dict:
         return {"latest_status": "source_unreachable", "error": str(exc)[:80]}
     releases = data.get("releases", {})
     stable = [v for v, files in releases.items()
-              if STABLE_RE.match(v) and files and not all(f.get("yanked") for f in files)]
+              if is_stable(v) and files and not all(f.get("yanked") for f in files)]
     if not stable:
         return {"latest_status": "no_stable_release"}
-    key = lambda v: tuple(int(p) for p in v.split("."))  # noqa: E731
-    stable.sort(key=key, reverse=True)
+    stable.sort(key=Version, reverse=True)
     best = stable[0]
     upload = min((f.get("upload_time_iso_8601", "") for f in releases[best]), default="")
     rp = {v: next((f.get("requires_python") for f in releases[v] if f.get("requires_python")), None)
@@ -262,23 +274,28 @@ def apply_runner_python(comp: dict, stable_desc: list[tuple[str, str | None]]) -
 
 
 def decide(comp: dict) -> str:
+    """PEP 440 comparison of the row's locked version with the newest usable release.
+
+    Never proposes a downgrade: a locked version equal to or newer than the target
+    (including post/local builds of it) is ``keep`` / ``keep_locked_newer``.
+    """
     st = comp.get("latest_status")
     if st != "ok":
         return "unknown_source"
+    cur = pep440(comp["locked_version"])
     if comp.get("runner_python_check") == "latest_requires_newer_python":
-        best = comp.get("latest_for_runner")
-        if best is None or _vtuple(best) <= _vtuple(comp["locked_version"]):
+        best = pep440(comp.get("latest_for_runner"))
+        if best is None or (cur is not None and best <= cur):
             return "blocked_requires_python"
-        comp = {**comp, "latest_stable": best}
-    if comp["locked_version"] == comp["latest_stable"]:
+        comp = {**comp, "latest_stable": comp["latest_for_runner"]}
+    new = pep440(comp["latest_stable"])
+    if cur is None or new is None:
+        return "keep" if comp["locked_version"] == comp["latest_stable"] else "unparsed_version"
+    if cur == new or Version(cur.public) == new:
         return "keep"
-    cur, new = comp["locked_version"], comp["latest_stable"]
-    try:
-        a = tuple(int(p) for p in cur.split("."))
-        b = tuple(int(p) for p in new.split("."))
-    except ValueError:
-        return "test_candidate"
-    return "test_candidate_major" if b[0] > a[0] else "test_candidate"
+    if cur > new:
+        return "keep_locked_newer"
+    return "test_candidate_major" if new.major > cur.major else "test_candidate"
 
 
 def lookup_order(comps: list[dict]) -> list[str]:

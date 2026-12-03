@@ -107,6 +107,59 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(c["latest_for_runner"], "1.2.0")
         self.assertEqual(inv.decide(c), "test_candidate")
 
+    def test_pep440_post_release_is_latest(self) -> None:
+        # qdldl shape (PyPI 2026-12-03): latest is 0.1.9.post1; digits-only filter picked 0.1.7.
+        rel = {"0.1.7": [{}], "0.1.8": [{"yanked": True}], "0.1.9": [{}],
+               "0.1.9.post1": [{"upload_time_iso_8601": "2026-01-01T00:00:00Z"}],
+               "0.2.0rc1": [{}], "0.2.0.dev3": [{}], "0.1.10a1": [{}]}
+        found = inv.latest_pypi("qdldl", lambda url: {"releases": rel})
+        self.assertEqual(found["latest_stable"], "0.1.9.post1")
+        self.assertEqual([v for v, _ in found["_stable_desc"]], ["0.1.9.post1", "0.1.9", "0.1.7"])
+        base = {"latest_status": "ok", "latest_stable": "0.1.9.post1"}
+        self.assertEqual(inv.decide({**base, "locked_version": "0.1.9.post1"}), "keep")
+        self.assertEqual(inv.decide({**base, "locked_version": "0.1.9"}), "test_candidate")
+        self.assertEqual(inv.decide({**base, "locked_version": "0.1.7"}), "test_candidate")
+
+    def test_qdldl_lock_row_is_keep_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "dependencies/locks").mkdir(parents=True)
+            (root / "dependencies/locks/q.txt").write_text(
+                "#    uv pip compile --python-version 3.12 x\nqdldl==0.1.9.post1\n")
+            r = inv.build_report(root, TODAY, lambda url: {"releases": {
+                "0.1.7": [{}], "0.1.9.post1": [{"requires_python": ">=3.8"}]}}, "sha", 10)
+        c = r["components"][0]
+        self.assertEqual((c["latest_stable"], c["disposition"]), ("0.1.9.post1", "keep"))
+
+    def test_already_current_post_and_local_versions_keep(self) -> None:
+        base = {"latest_status": "ok", "latest_stable": "2.1.0"}
+        self.assertEqual(inv.decide({**base, "locked_version": "2.1.0+cpu"}), "keep")
+        self.assertEqual(inv.decide({**base, "locked_version": "2.1"}), "keep")
+        self.assertEqual(inv.decide({**base, "locked_version": "2.1.0.post2"}), "keep_locked_newer")
+        self.assertEqual(inv.decide({**base, "locked_version": "1.9.0+cu121"}), "test_candidate_major")
+
+    def test_never_downgrade_when_locked_is_newer(self) -> None:
+        base = {"latest_status": "ok", "latest_stable": "1.4.0"}
+        self.assertEqual(inv.decide({**base, "locked_version": "1.10.0"}), "keep_locked_newer")
+        self.assertEqual(inv.decide({**base, "locked_version": "1.5.0rc1"}), "keep_locked_newer")
+        self.assertEqual(inv.decide({**base, "locked_version": "not-a-version"}), "unparsed_version")
+        blocked = {"latest_status": "ok", "latest_stable": "3.0", "locked_version": "1.10.0",
+                   "runner_python_check": "latest_requires_newer_python", "latest_for_runner": "1.9.0"}
+        self.assertEqual(inv.decide(blocked), "blocked_requires_python")
+
+    def test_response_cap_admits_real_numpy_sized_payload(self) -> None:
+        body = json.dumps({"releases": {}, "pad": "x" * (4 * 1024 * 1024)}).encode()
+        resp = mock.MagicMock()
+        resp.__enter__.return_value.read.side_effect = lambda n: body[:n]
+        with mock.patch.object(inv.urllib.request, "urlopen", return_value=resp):
+            self.assertIn("releases", inv.http_json("https://pypi.org/pypi/numpy/json"))
+            self.assertGreater(len(body), 2 * 1024 * 1024)
+        big = b"{" + b" " * (inv.MAX_RESPONSE_BYTES + 5) + b"}"
+        resp.__enter__.return_value.read.side_effect = lambda n: big[:n]
+        with mock.patch.object(inv.urllib.request, "urlopen", return_value=resp):
+            with self.assertRaises(RuntimeError):
+                inv.http_json("https://pypi.org/pypi/x/json")
+
     def test_source_failure_and_budget_are_explicit(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             make_repo(Path(d))
