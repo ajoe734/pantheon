@@ -3,7 +3,7 @@
   "owner": "Codex",
   "reviewer": "Claude",
   "scope": "Revert PR #8287 only; functional evidence, no hosted execution",
-  "base": "edfed1280e8c7b1ae87abadbc9e171f8be674082",
+  "base": "8f3739ce9187626b6a3bd468adbfc8a716e226a7",
   "reverted_merge": "90e582051479035b3466262b245fb2af8ea4bdf9",
   "revert_command": "git revert --no-commit -m 1 90e582051479035b3466262b245fb2af8ea4bdf9",
   "conflicts": [
@@ -93,6 +93,13 @@
         "exit_code": 0,
         "result": "5 passed, 2 warnings in 0.70s",
         "log_sha256": "9fe67b19ed6fda5cdfb4b8256c2b4438ad09523365be06b7e9dfe0152c0da985"
+      },
+      {
+        "name": "contract_repair_directory_roster",
+        "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_cockpit_directory_timeout_roster.py",
+        "exit_code": 0,
+        "result": "5 passed, 2 warnings in 0.72s",
+        "scope": "Pushed head 5caec30280801c6869b03acf06fdb150f1402d5c; source/test blobs unchanged by subsequent docs-only base refresh."
       }
     ],
     "static_checks": [
@@ -226,5 +233,15 @@
     "test_helper_anchor": "80ce1fca6332f519964e4a34abef9a8482fa7890",
     "final_base": "edfed1280e8c7b1ae87abadbc9e171f8be674082",
     "final_base_delta": "Only one additional problem-register row from PR #8361; BFF and acceptance sources/tests unchanged from the tested tree. Normal merges preserve all published task commits."
+  },
+  "contract_repair_refresh": {
+    "reason": "Human/Ops added the #8355 roster test to the artifact contract. Handoff then rejected because dev advanced to 8f3739ce9187626b6a3bd468adbfc8a716e226a7 during admission.",
+    "method": "Normal no-conflict merge preserving published task commits; dev delta changes only docs/operations/problem-register.md.",
+    "prior_head": "5caec30280801c6869b03acf06fdb150f1402d5c",
+    "base": "8f3739ce9187626b6a3bd468adbfc8a716e226a7",
+    "source_and_tests_unchanged": true,
+    "verification": "git diff --cached --exit-code -- services/control-plane/bff acceptance: exit 0 before manifest update; all previous passing source batches remain applicable.",
+    "assertion_parity": "All 27 assertion AST nodes and all three roster test functions match origin/dev, including the shared request snapshot assertion.",
+    "round_four_evidence_unchanged": true
   }
 }
