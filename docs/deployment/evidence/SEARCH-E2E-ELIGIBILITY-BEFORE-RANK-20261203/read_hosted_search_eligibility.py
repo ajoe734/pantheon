@@ -1,14 +1,8 @@
 #!/usr/bin/env python3
 """Read-only hosted verification entry point for SEARCH-E2E-ELIGIBILITY-BEFORE-RANK-20261203.
 
-Run inside a deployed Search / Consultation / Persona container on an exact
-hosted FE/BFF pair after deployment. Never inserts hosted evidence, never
-mutates historical minutes or permissions, and never writes durable
-retrieval_query_log rows or Search ranking snapshots.
-
-Outputs fixed status/reason codes, redacted claim-presentation booleans,
-aggregate index-candidate counts, and opaque IDs only — never raw source text,
-URLs, bearer tokens, raw JWT claim values, or upstream exception bodies.
+Runs inside a deployed Search / Consultation / Persona container on an exact hosted FE/BFF pair.
+Zero writes, zero synthetic query logs/snapshots, no raw text/URLs/tokens/claim-values exported.
 """
 from __future__ import annotations
 
@@ -35,10 +29,7 @@ from services.knowledge.case_file import (
     resolve_search_citation,
     search_owner_from_env,
 )
-from services.search.filters import (
-    COLLECTOR_RESEARCH_LICENSE_SCOPE,
-    _is_external_audience_role,
-)
+from services.search.filters import COLLECTOR_RESEARCH_LICENSE_SCOPE, _is_external_audience_role
 from services.search.pg_retrieval import _test_origin_sql_params, _test_origin_sql_predicate
 
 ARCHIVED_E2E_IDS = (
@@ -54,9 +45,7 @@ def _parse_iso_utc(raw: str) -> datetime | None:
     if not text:
         return None
     dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+    return (dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt).astimezone(timezone.utc)
 
 
 def _redacted_claim_presentation(
@@ -108,37 +97,25 @@ def _inspect_postgres_readonly(
     from psycopg.rows import dict_row
 
     test_pred = _test_origin_sql_predicate()
-    entitlement_pred = """(
-        NOT (metadata ? 'entitlement_tags')
-        OR jsonb_typeof(metadata -> 'entitlement_tags') <> 'array'
-        OR jsonb_array_length(metadata -> 'entitlement_tags') = 0
-        OR (
-            ARRAY(
-                SELECT btrim(v)
-                FROM jsonb_array_elements_text(metadata -> 'entitlement_tags') AS v
-                WHERE btrim(v) <> ''
-            ) <@ %(entitlements)s::text[]
-        )
-    )"""
-    acl_pred = """(
-        (%(environment)s::text = ANY(environment_scope) OR environment_scope = '{}')
-        AND ('public' = ANY(access_scope) OR access_scope && %(allowed_access_scopes)s::text[])
-        AND (sensitivity = ANY(%(sensitivity_scopes)s::text[]))
-        AND (persona_id IS NULL OR (%(persona_id)s::text IS NOT NULL AND persona_id = %(persona_id)s::text))
-        AND (workspace_id IS NULL OR workspace_id = %(tenant_id)s::text)
-        AND (cardinality(role_scope) = 0 OR role_scope && %(role_refs)s::text[])
-        AND (available_time IS NULL OR available_time <= NOW())
-        AND NOT (
-            %(external_audience)s::boolean
-            AND (
-                license_scope = %(collector_license)s::text
-                OR COALESCE((metadata -> 'redistribution_allowed') = 'false'::jsonb, FALSE)
-                OR COALESCE((metadata -> 'license_policy' -> 'redistribution_allowed') = 'false'::jsonb, FALSE)
-            )
-        )
-    )"""
+    entitlement_pred = (
+        "(NOT (metadata ? 'entitlement_tags') OR jsonb_typeof(metadata -> 'entitlement_tags') <> 'array' "
+        "OR jsonb_array_length(metadata -> 'entitlement_tags') = 0 OR ("
+        "ARRAY(SELECT btrim(v) FROM jsonb_array_elements_text(metadata -> 'entitlement_tags') AS v WHERE btrim(v) <> '') "
+        "<@ %(entitlements)s::text[]))"
+    )
+    acl_pred = (
+        "((%(environment)s::text = ANY(environment_scope) OR environment_scope = '{}') "
+        "AND ('public' = ANY(access_scope) OR access_scope && %(allowed_access_scopes)s::text[]) "
+        "AND (sensitivity = ANY(%(sensitivity_scopes)s::text[])) "
+        "AND (persona_id IS NULL OR (%(persona_id)s::text IS NOT NULL AND persona_id = %(persona_id)s::text)) "
+        "AND (workspace_id IS NULL OR workspace_id = %(tenant_id)s::text) "
+        "AND (cardinality(role_scope) = 0 OR role_scope && %(role_refs)s::text[]) "
+        "AND (available_time IS NULL OR available_time <= NOW()) "
+        "AND NOT (%(external_audience)s::boolean AND (license_scope = %(collector_license)s::text "
+        "OR COALESCE((metadata -> 'redistribution_allowed') = 'false'::jsonb, FALSE) "
+        "OR COALESCE((metadata -> 'license_policy' -> 'redistribution_allowed') = 'false'::jsonb, FALSE))))"
+    )
     license_pred = "(license_scope = ANY(%(license_scopes)s::text[]))"
-
     common_params: dict[str, Any] = {
         "tenant_id": tenant_id,
         "persona_id": persona_id,
@@ -160,43 +137,28 @@ def _inspect_postgres_readonly(
             cur.execute("SET LOCAL ROLE pantheon_retrieval")
             cur.execute("SELECT set_config('pantheon.current_tenant', %s, true)", (tenant_id,))
             cur.execute("SELECT set_config('pantheon.current_persona', %s, true)", (persona_id or "",))
-
             cur.execute(
                 f"""
-                SELECT source_type,
-                       license_scope,
+                SELECT source_type, license_scope,
                        COUNT(*) AS active_rows,
                        COUNT(*) FILTER (WHERE ({test_pred})) AS excluded_test_origin_rows,
-                       COUNT(*) FILTER (
-                           WHERE NOT ({test_pred}) AND {license_pred} AND {entitlement_pred} AND {acl_pred}
-                       ) AS index_candidate_non_test_rows,
-                       COUNT(*) FILTER (
-                           WHERE NOT ({test_pred}) AND NOT {license_pred}
-                       ) AS blocked_by_license_rows,
-                       COUNT(*) FILTER (
-                           WHERE NOT ({test_pred}) AND {license_pred} AND NOT {entitlement_pred}
-                       ) AS blocked_by_entitlement_rows,
-                       COUNT(*) FILTER (
-                           WHERE NOT ({test_pred}) AND {license_pred} AND {entitlement_pred} AND NOT {acl_pred}
-                       ) AS blocked_by_other_acl_rows
+                       COUNT(*) FILTER (WHERE NOT ({test_pred}) AND {license_pred} AND {entitlement_pred} AND {acl_pred}) AS index_candidate_non_test_rows,
+                       COUNT(*) FILTER (WHERE NOT ({test_pred}) AND NOT {license_pred}) AS blocked_by_license_rows,
+                       COUNT(*) FILTER (WHERE NOT ({test_pred}) AND {license_pred} AND NOT {entitlement_pred}) AS blocked_by_entitlement_rows,
+                       COUNT(*) FILTER (WHERE NOT ({test_pred}) AND {license_pred} AND {entitlement_pred} AND NOT {acl_pred}) AS blocked_by_other_acl_rows
                 FROM search_retrieval_index
-                WHERE is_active = TRUE
-                  AND tenant_id = %(tenant_id)s::text
-                  AND record_kind = 'knowledge_object'
-                  AND source_type = ANY(%(source_types)s::text[])
-                GROUP BY source_type, license_scope
-                ORDER BY source_type, license_scope
+                WHERE is_active = TRUE AND tenant_id = %(tenant_id)s::text
+                  AND record_kind = 'knowledge_object' AND source_type = ANY(%(source_types)s::text[])
+                GROUP BY source_type, license_scope ORDER BY source_type, license_scope
                 """,
                 common_params,
             )
             cohort_rows = [dict(r) for r in cur.fetchall()]
 
-            log_sql = """
-                SELECT request_id, persona_id, retrieval_mode, caller_decision_type,
-                       source_event_id, returned_ids, recorded_at
-                FROM retrieval_query_log
-                WHERE tenant_id = %s
-            """
+            log_sql = (
+                "SELECT request_id, persona_id, retrieval_mode, caller_decision_type, "
+                "source_event_id, returned_ids, recorded_at FROM retrieval_query_log WHERE tenant_id = %s"
+            )
             log_params: list[Any] = [tenant_id]
             if persona_id:
                 log_sql += " AND (persona_id = %s OR persona_id IS NULL)"
@@ -206,107 +168,72 @@ def _inspect_postgres_readonly(
             cur.execute(log_sql, tuple(log_params))
             log_rows = cur.fetchall()
 
-            all_returned_ids = sorted(
-                {
-                    str(rid)
-                    for row in log_rows
-                    for rid in (row.get("returned_ids") or ())
-                    if str(rid).strip()
-                }
-            )
-            returned_status_by_id: dict[str, dict[str, bool]] = {}
+            all_returned_ids = sorted({str(rid) for r in log_rows for rid in (r.get("returned_ids") or ()) if str(rid).strip()})
+            returned_status: dict[str, dict[str, bool]] = {}
             if all_returned_ids:
                 cur.execute(
                     f"""
-                    SELECT id,
-                           ({test_pred}) AS is_test_origin,
-                           (
-                               is_active = TRUE
-                               AND record_kind = 'knowledge_object'
-                               AND source_type = ANY(%(source_types)s::text[])
-                               AND NOT ({test_pred})
-                               AND {license_pred}
-                               AND {entitlement_pred}
-                               AND {acl_pred}
-                           ) AS matches_reader_index_policy
+                    SELECT id, ({test_pred}) AS is_test_origin,
+                           (is_active = TRUE AND record_kind = 'knowledge_object'
+                            AND source_type = ANY(%(source_types)s::text[])
+                            AND NOT ({test_pred}) AND {license_pred} AND {entitlement_pred} AND {acl_pred}) AS matches_reader_index_policy
                     FROM search_retrieval_index
-                    WHERE tenant_id = %(tenant_id)s::text
-                      AND id = ANY(%(returned_ids)s::text[])
+                    WHERE tenant_id = %(tenant_id)s::text AND id = ANY(%(returned_ids)s::text[])
                     """,
                     {**common_params, "returned_ids": all_returned_ids},
                 )
                 for row in cur.fetchall():
-                    returned_status_by_id[str(row["id"])] = {
+                    returned_status[str(row["id"])] = {
                         "is_test_origin": bool(row["is_test_origin"]),
                         "matches_reader_index_policy": bool(row["matches_reader_index_policy"]),
                     }
             cur.execute("ROLLBACK")
 
     archived_set = set(ARCHIVED_E2E_IDS)
-    receipts = []
-    historical_receipts = 0
-    post_release_receipts = 0
-    post_release_ordinary_positive_receipts = 0
-    post_release_e2e_leaks = 0
-    historical_e2e_leaks = 0
-
+    receipts, hist_cnt, post_cnt, post_pos, post_leaks, hist_leaks = [], 0, 0, 0, 0, 0
     for row in log_rows:
         returned = [str(rid) for rid in (row.get("returned_ids") or ()) if str(rid).strip()]
         rec_at = row.get("recorded_at")
         rec_dt: datetime | None = None
         if isinstance(rec_at, datetime):
-            rec_dt = rec_at.astimezone(timezone.utc) if rec_at.tzinfo else rec_at.replace(tzinfo=timezone.utc)
+            rec_dt = (rec_at.replace(tzinfo=timezone.utc) if rec_at.tzinfo is None else rec_at).astimezone(timezone.utc)
         elif rec_at:
             try:
                 rec_dt = _parse_iso_utc(str(rec_at))
             except ValueError:
                 rec_dt = None
-        in_post_release = since_dt is None or (rec_dt is not None and rec_dt >= since_dt)
-
-        leaked = sorted(
-            {
-                rid
-                for rid in returned
-                if rid in archived_set or returned_status_by_id.get(rid, {}).get("is_test_origin", False)
-            }
-        )
-        eligible_ids = [
-            rid
-            for rid in returned
-            if rid not in leaked and returned_status_by_id.get(rid, {}).get("matches_reader_index_policy", False)
-        ]
-        if in_post_release:
-            post_release_receipts += 1
-            post_release_e2e_leaks += len(leaked)
+        in_post = since_dt is None or (rec_dt is not None and rec_dt >= since_dt)
+        leaked = sorted({rid for rid in returned if rid in archived_set or returned_status.get(rid, {}).get("is_test_origin", False)})
+        eligible_ids = [rid for rid in returned if rid not in leaked and returned_status.get(rid, {}).get("matches_reader_index_policy", False)]
+        if in_post:
+            post_cnt += 1
+            post_leaks += len(leaked)
             if returned and not leaked and eligible_ids:
-                post_release_ordinary_positive_receipts += 1
+                post_pos += 1
         else:
-            historical_receipts += 1
-            historical_e2e_leaks += len(leaked)
-
-        receipts.append(
-            {
-                "request_id": row.get("request_id"),
-                "persona_id": row.get("persona_id"),
-                "retrieval_mode": row.get("retrieval_mode"),
-                "caller_decision_type": row.get("caller_decision_type"),
-                "source_event_id": row.get("source_event_id"),
-                "in_post_release_window": in_post_release,
-                "returned_count": len(returned),
-                "eligible_returned_count": len(eligible_ids),
-                "test_origin_leaks": leaked,
-                "recorded_at": rec_dt.isoformat().replace("+00:00", "Z") if rec_dt else str(rec_at or ""),
-            }
-        )
+            hist_cnt += 1
+            hist_leaks += len(leaked)
+        receipts.append({
+            "request_id": row.get("request_id"),
+            "persona_id": row.get("persona_id"),
+            "retrieval_mode": row.get("retrieval_mode"),
+            "caller_decision_type": row.get("caller_decision_type"),
+            "source_event_id": row.get("source_event_id"),
+            "in_post_release_window": in_post,
+            "returned_count": len(returned),
+            "eligible_returned_count": len(eligible_ids),
+            "test_origin_leaks": leaked,
+            "recorded_at": rec_dt.isoformat().replace("+00:00", "Z") if rec_dt else str(rec_at or ""),
+        })
 
     return {
         "cohorts": cohort_rows,
         "recent_query_receipts_checked": len(receipts),
-        "historical_receipts_checked": historical_receipts,
-        "historical_e2e_leak_count": historical_e2e_leaks,
-        "post_release_receipts_checked": post_release_receipts,
-        "post_release_ordinary_positive_receipts": post_release_ordinary_positive_receipts,
-        "post_release_e2e_leak_count": post_release_e2e_leaks,
+        "historical_receipts_checked": hist_cnt,
+        "historical_e2e_leak_count": hist_leaks,
+        "post_release_receipts_checked": post_cnt,
+        "post_release_ordinary_positive_receipts": post_pos,
+        "post_release_e2e_leak_count": post_leaks,
         "recent_query_receipts": receipts,
     }
 
@@ -319,32 +246,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dsn", default=os.getenv("PANTHEON_SEARCH_POSTGRES_DSN") or os.getenv("SEARCH_POSTGRES_DSN") or "")
     parser.add_argument("--receipt-limit", type=int, default=20)
     parser.add_argument("--since", default="", help="Optional ISO-8601 post-release timestamp cutoff for receipts")
-    parser.add_argument("--ordinary-source-id", default="", help="Optional existing ordinary KnowledgeObject ID for exact citation check")
+    parser.add_argument("--ordinary-source-id", default="", help="Optional existing ordinary KnowledgeObject ID")
     parser.add_argument("--ordinary-bundle-id", default="", help="Optional matching EvidenceBundle ID")
     args = parser.parse_args(argv)
 
     since_dt = _parse_iso_utc(args.since) if args.since.strip() else None
     persona_id = args.persona_id.strip() or None
-    persona_reader = args.reader == "persona_ordinary"
-    endpoint = search_owner_from_env(os.environ, persona_reader=persona_reader)
+    endpoint = search_owner_from_env(os.environ, persona_reader=(args.reader == "persona_ordinary"))
     reader_configured = bool(endpoint and endpoint.base_url and endpoint.token)
 
     claims = _search_token_claims(endpoint) if reader_configured else {}
     access_scopes, license_scopes, entitlements = _search_caller_grants(endpoint)
     raw_access = claims.get("access_scopes") if claims.get("access_scopes") is not None else claims.get("scope")
-    effective_access_for_pg = (
-        [s for s in access_scopes if s in set(_claim_strings(raw_access))]
-        if raw_access is not None
-        else list(access_scopes)
-    )
+    effective_access = [s for s in access_scopes if s in set(_claim_strings(raw_access))] if raw_access is not None else list(access_scopes)
     raw_roles = claims.get("roles") if claims.get("roles") is not None else claims.get("role")
     effective_roles = _claim_strings(raw_roles) if raw_roles is not None else (["researcher"] if not reader_configured else [])
-
     claim_presentation = _redacted_claim_presentation(
-        claims,
-        effective_licenses=license_scopes,
-        effective_entitlements=entitlements,
-        effective_roles=effective_roles,
+        claims, effective_licenses=license_scopes, effective_entitlements=entitlements, effective_roles=effective_roles
     )
 
     report: dict[str, Any] = {
@@ -381,19 +299,15 @@ def main(argv: list[str] | None = None) -> int:
             exact_verified = exact_result.get("eligible") is True
         except ValueError as exc:
             report["exact_ordinary_citation"] = {"eligible": False, "reason": str(exc)}
-            exact_verified = False
 
     pg_info: dict[str, Any] | None = None
-    index_candidates = 0
-    blocked_license = 0
-    blocked_entitlement = 0
-    blocked_acl = 0
+    index_candidates = blocked_license = blocked_entitlement = blocked_acl = 0
     if args.dsn.strip():
         pg_info = _inspect_postgres_readonly(
             args.dsn.strip(),
             tenant_id=args.tenant_id,
             persona_id=persona_id,
-            access_scopes=effective_access_for_pg,
+            access_scopes=effective_access,
             license_scopes=license_scopes,
             entitlements=entitlements,
             role_refs=effective_roles,
@@ -413,8 +327,6 @@ def main(argv: list[str] | None = None) -> int:
     else:
         report["postgres_readonly"] = {"status": "skipped_no_dsn"}
 
-    # Distinct, fail-closed post-release verdict:
-    # Cohort counts or an unconfigured internal reader alone never produce ok_readonly_verified.
     if pg_info is not None and pg_info["post_release_e2e_leak_count"] > 0:
         report["status"] = "failed_e2e_leak_in_receipts"
     elif exact_requested and not exact_verified:
@@ -436,14 +348,12 @@ def main(argv: list[str] | None = None) -> int:
         report["status"] = "missing_postgres_dsn"
     elif index_candidates == 0:
         report["status"] = "missing_accessible_positive"
-        if blocked_entitlement > 0:
-            report["missing_positive_reason"] = "reader_missing_required_entitlement"
-        elif blocked_license > 0:
-            report["missing_positive_reason"] = "reader_missing_required_license_scope"
-        elif blocked_acl > 0:
-            report["missing_positive_reason"] = "reader_ineligible_for_acl_or_scope"
-        else:
-            report["missing_positive_reason"] = "no_non_test_rows_indexed_for_case_file_source_types"
+        report["missing_positive_reason"] = (
+            "reader_missing_required_entitlement" if blocked_entitlement > 0
+            else "reader_missing_required_license_scope" if blocked_license > 0
+            else "reader_ineligible_for_acl_or_scope" if blocked_acl > 0
+            else "no_non_test_rows_indexed_for_case_file_source_types"
+        )
     elif not reader_configured:
         report["status"] = "reader_unconfigured"
     elif pg_info["post_release_ordinary_positive_receipts"] > 0:
@@ -453,12 +363,7 @@ def main(argv: list[str] | None = None) -> int:
         report["status"] = "no_post_release_positive_evidence"
 
     print(json.dumps(report, indent=2, sort_keys=True))
-    return (
-        0
-        if report["status"]
-        in ("ok_readonly_verified", "missing_accessible_positive", "no_post_release_positive_evidence")
-        else 1
-    )
+    return 0 if report["status"] in ("ok_readonly_verified", "missing_accessible_positive", "no_post_release_positive_evidence") else 1
 
 
 if __name__ == "__main__":
