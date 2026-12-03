@@ -515,3 +515,95 @@ def test_postgres_store_routes_paper_execution_methods_through_the_locked_row():
     probe.apply_paper_execution_state("h", tenant_id="t", state="accepted", result={}, updated_at="now")
     probe.list_paper_execution_handoffs(tenant_id="t")
     assert calls == [("apply_paper_execution_state", True), ("list_paper_execution_handoffs", False)]
+
+
+# ---------------------------------------------------------------------------
+# AGORA-DECISION-PROJECTION-TRADING-ROOM-WIRE-20261203: projection -> room -> paper
+# ---------------------------------------------------------------------------
+
+def _projection_app(store: TradingRoomStore):
+    from services.control_plane.bff.agora.decision_projection.router import create_decision_projection_router
+    from services.control_plane.bff.tests.test_agora_shadow_mode import _owner
+
+    def _extract_identity(_auth, session_cookie=None):
+        return {"user_id": "user-001", "tenant_id": "tenant-001", "session_id": "s-1", "roles": ["trader"]}
+
+    common = dict(
+        extract_identity=_extract_identity,
+        require_read_role=lambda _i: None,
+        require_write_role=lambda _i: None,
+        bff_error=_bff_error,
+        utc_now=lambda: "2026-12-03T02:00:00+00:00",
+    )
+    app = FastAPI()
+    app.include_router(create_trading_room_router(**common, trading_room_store=store, decision_lock_owner=_owner()))
+    app.include_router(create_decision_projection_router(**common, trading_room_store=store))
+    return TestClient(app)
+
+
+def _projection_cmd(key: str, **over) -> dict:
+    body = {
+        "idempotency_key": key,
+        "strategy_id": "strat-001",
+        "event_type": "entry",
+        "signal_data": {"confidence": 0.8, "expected_value": 0.03, "symbol": "2330.TW",
+                        "strategy_spec_registry_id": "reg-001"},
+        "risk_data": {"risk_score": 0.1, "max_drawdown": 0.05},
+        "signal_as_of": "2026-12-03T01:59:00+00:00",
+        "risk_as_of": "2026-12-03T01:59:00+00:00",
+    }
+    body.update(over)
+    return body
+
+
+def test_projection_post_reaches_trading_room_decision_and_paper_handoff():
+    store = TradingRoomStore()
+    client = _projection_app(store)
+    resp = client.post("/bff/agora/decision-projection/events", headers={"Authorization": "Bearer u"},
+                       json=_projection_cmd("proj-1"))
+    assert resp.status_code == 200, resp.text
+    event_id = resp.json()["data"]["decision_event_id"]
+    assert resp.json()["data"]["status"] == "projected"
+
+    listed = client.get("/bff/agora/trading-room/decision-events", headers={"Authorization": "Bearer u"})
+    assert listed.status_code == 200, listed.text
+    items = listed.json()["items"]
+    match = [e for e in items if e["decision_event_id"] == event_id]
+    assert match and match[0]["state"] == "pending_review"
+    assert match[0]["subject"]["symbol"] == "2330.TW"
+    assert match[0]["strategy_spec_registry_id"] == "reg-001"
+
+    decided = client.post(f"/bff/agora/trading-room/decision-events/{event_id}/decisions",
+                          headers=_write_headers("dec-1"),
+                          json={"decision": "approve", "rationale": "ok"})
+    assert decided.status_code == 201, decided.text
+    intent_id = decided.json()["data"]["intent_ref"]
+    assert intent_id, decided.json()
+
+    handoff = _handoff(intent_id)
+    handoff["strategy_spec_registry_id"] = "reg-001"
+    resp = client.post(f"/bff/agora/trading-intents/{intent_id}/handoffs",
+                       headers=_write_headers("hof-1"), json=handoff)
+    assert resp.status_code == 202, resp.text
+    assert resp.json()["data"]["target_queue"] == "paper_execution"
+
+    # Re-posting the same projection does not overwrite the (now decided) event.
+    again = client.post("/bff/agora/decision-projection/events", headers={"Authorization": "Bearer u"},
+                        json=_projection_cmd("proj-1"))
+    assert again.status_code == 200
+    assert store.get_decision_event(event_id)["state"] != "pending_review"
+
+
+@pytest.mark.parametrize("over", [
+    {"signal_as_of": "2026-12-03T00:00:00+00:00"},
+    {"risk_data": {"risk_passed": False, "risk_score": 0.1}},
+    {"risk_data": {}},
+])
+def test_invalidated_or_stale_projection_never_enters_trading_room(over):
+    store = TradingRoomStore()
+    client = _projection_app(store)
+    resp = client.post("/bff/agora/decision-projection/events", headers={"Authorization": "Bearer u"},
+                       json=_projection_cmd("proj-bad", **over))
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["data"]["status"] in {"invalidated", "stale"}
+    assert store.get_decision_event(resp.json()["data"]["decision_event_id"]) is None

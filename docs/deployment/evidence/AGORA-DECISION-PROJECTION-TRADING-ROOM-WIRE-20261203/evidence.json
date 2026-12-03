@@ -1,0 +1,18 @@
+{
+  "task_id": "AGORA-DECISION-PROJECTION-TRADING-ROOM-WIRE-20261203",
+  "problem_register_class": "RC4 - Agora",
+  "owner": "Claude",
+  "reviewer": "Codex",
+  "delivery_state": "source_and_tests_verified_hosted_proof_pending_merge_deploy",
+  "changes": [
+    "services/control-plane/bff/agora/decision_projection/router.py: optional trading_room_store; projected records are projected via DecisionEventProducer.project_to_trading_room unless the event already exists",
+    "services/control-plane/bff/agora/router.py: passes the durable trading_room_store"
+  ],
+  "tests": [
+    "services/control-plane/bff/tests/test_agora_paper_intent_execution.py::test_projection_post_reaches_trading_room_decision_and_paper_handoff",
+    "services/control-plane/bff/tests/test_agora_paper_intent_execution.py::test_invalidated_or_stale_projection_never_enters_trading_room"
+  ],
+  "test_result": "53 passed (test_agora_paper_intent_execution.py + agora/decision_projection)",
+  "runtime_budget": "0 new recurring jobs, 0 new tables or writers; reuses agora.trading_room_store_state",
+  "no_order_route": true
+}
