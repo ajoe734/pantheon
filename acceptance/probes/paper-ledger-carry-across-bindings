@@ -102,6 +102,22 @@ def audit(snapshot, state_root, runtime_ids):
                 actual, expected[field], rel_tol=1e-12, abs_tol=1e-8,
             ):
                 raise ValueError(f"paper_account_probe_{field}_mismatch")
+        recorded_costs = 0.0
+        for event in history["events"]:
+            meta = event.get("metadata")
+            if not isinstance(meta, dict):
+                raise ValueError("paper_account_probe_total_costs_mismatch")
+            for key in ("fee", "tax"):
+                if key in meta:
+                    raw = meta[key]
+                    if raw is None or isinstance(raw, bool):
+                        raise ValueError("paper_account_probe_total_costs_mismatch")
+                    val = float(raw)
+                    if not math.isfinite(val) or val < 0:
+                        raise ValueError("paper_account_probe_total_costs_mismatch")
+                    recorded_costs += val
+        if not math.isclose(ledger["total_costs"], recorded_costs, rel_tol=1e-12, abs_tol=1e-8):
+            raise ValueError("paper_account_probe_total_costs_mismatch")
         if ledger.get("fill_count") != expected["fill_count"] or ledger.get("fill_count") != len(history["events"]):
             raise ValueError("paper_account_probe_fill_count_mismatch")
         positions = {item["symbol"]: item["quantity"] for item in expected["positions"]}
