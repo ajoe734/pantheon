@@ -337,7 +337,56 @@ def test_api_decide_receipt_validation_sensitive(client: TestClient, monkeypatch
     assert resp.json()["governance_decision"]["decision_id"] == audit_receipt_id
 
 
+def make_owner_deployment_plan(
+    candidate: dict,
+    approval_decision_id: str,
+    *,
+    plan_id: str,
+    target_stage: str,
+    current_stage: str,
+    overrides: dict | None = None,
+) -> dict:
+    base = {
+        "plan_id": plan_id,
+        "approval_decision_id": approval_decision_id,
+        "artifact_id": candidate["lesson_candidate_id"],
+        "artifact_version": candidate["reflection_version"],
+        "artifact_type": "trade_lesson_candidate",
+        "strategy_id": "strat-lesson-1",
+        "capital_pool_id": "pool-paper-1",
+        "current_stage": current_stage,
+        "target_stage": target_stage,
+        "transition_type": "promote",
+        "runtime_action": "replace_binding",
+        "status": "approved",
+        "created_at": utc_now(),
+        "sponsor_persona_id": candidate["persona_id"],
+        "rollback": {
+            "target_artifact_id": candidate["lesson_candidate_id"],
+            "target_version": "v0",
+            "action_type": "replace",
+        },
+        "schedule_window": {
+            "start_at": utc_now(),
+            "end_at": "2099-01-01T00:00:00Z",
+        },
+        "metadata": {
+            "tenant_id": candidate.get("tenant_id") or "tenant-alpha",
+            "persona_id": candidate["persona_id"],
+            "lesson_candidate_id": candidate["lesson_candidate_id"],
+            "reflection_version": candidate["reflection_version"],
+        },
+    }
+    if overrides:
+        base.update(overrides)
+    return base
+
+
 def test_api_promotion_gates(client: TestClient, monkeypatch) -> None:
+    import socket
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
     episodes = [
         {"trade_episode_id": "ep1", "persona_id": "persona-macro", "tenant_id": "tenant-alpha", "regime": "bull_market"},
         {"trade_episode_id": "ep2", "persona_id": "persona-macro", "tenant_id": "tenant-alpha", "regime": "bear_market"},
@@ -352,75 +401,190 @@ def test_api_promotion_gates(client: TestClient, monkeypatch) -> None:
     client.post("/api/memory/trade-lessons", json=payload)
 
     audit_receipt_id = str(uuid.uuid4())
-    mock_approved_decision = make_governance_decision(audit_receipt_id, payload)
+    mock_approved_decision = make_governance_decision(
+        audit_receipt_id,
+        payload,
+        {
+            "evidence_refs": [
+                {"ref_type": "evaluation_result", "ref_id": "unrelated-evaluation-only"},
+            ]
+        },
+    )
     monkeypatch.setattr(main, "_fetch_governance_approval", lambda d_id: mock_approved_decision)
 
-    # 1. Promote to live directly from paper -> 422 (TradeLessonCandidateError block)
-    decide_live_payload = {
-        "action": "endorse",
-        "operator_id": "op-alice",
-        "reason": "已確認部署計畫與治理核准，進入正式環境。",
-        "audit_receipt_id": audit_receipt_id,
-        "deployment_plan_ref": "plan-live-456",
-        "actor_roles": ["operator"],
-        "target_env": "live",
-        "episodes": episodes,
+    # Real local HTTP Deployment owner serving exact tenant-scoped GET /api/deployment/plans/{plan_id}
+    owner_plans: dict[str, dict] = {
+        "plan-canary-456": make_owner_deployment_plan(
+            payload, audit_receipt_id, plan_id="plan-canary-456", target_stage="canary", current_stage="paper"
+        ),
+        "plan-live-456": make_owner_deployment_plan(
+            payload, audit_receipt_id, plan_id="plan-live-456", target_stage="live", current_stage="canary"
+        ),
+        "plan-draft-456": make_owner_deployment_plan(
+            payload, audit_receipt_id, plan_id="plan-draft-456", target_stage="canary", current_stage="paper",
+            overrides={"status": "draft"},
+        ),
+        "plan-wrong-ver": make_owner_deployment_plan(
+            payload, audit_receipt_id, plan_id="plan-wrong-ver", target_stage="canary", current_stage="paper",
+            overrides={"artifact_version": "v999", "metadata": {"tenant_id": "tenant-alpha", "persona_id": "persona-macro", "lesson_candidate_id": payload["lesson_candidate_id"], "reflection_version": "v999"}},
+        ),
     }
-    resp = client.post(
-        f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/decide",
-        json=decide_live_payload,
-        headers={"X-Actor-ID": "op-alice", "X-Actor-Roles": "operator"}
-    )
-    assert resp.status_code == 422
-    assert "Promotion to live is blocked" in resp.json()["detail"]["message"]
 
-    # 2. Promote to canary without deployment_plan_ref -> 422
-    decide_canary_no_plan = {
-        "action": "endorse",
-        "operator_id": "op-alice",
-        "reason": "Approved decision app-123 and deployment plan-456",
-        "audit_receipt_id": audit_receipt_id,
-        "actor_roles": ["operator"],
-        "target_env": "canary",
-        "episodes": episodes,
-    }
-    resp = client.post(
-        f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/decide",
-        json=decide_canary_no_plan,
-        headers={"X-Actor-ID": "op-alice", "X-Actor-Roles": "operator"}
-    )
-    assert resp.status_code == 422
-    assert "deployment plan reference" in resp.json()["detail"]["message"]
+    class DeployOwnerHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return None
 
-    # 3. Promote to canary with deployment_plan_ref -> 200
-    decide_canary_payload = {
-        "action": "endorse",
-        "operator_id": "op-alice",
-        "reason": "已確認部署計畫，核准進入金絲雀階段。",
-        "audit_receipt_id": audit_receipt_id,
-        "deployment_plan_ref": "plan-canary-456",
-        "actor_roles": ["operator"],
-        "target_env": "canary",
-        "episodes": episodes,
-    }
-    resp = client.post(
-        f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/decide",
-        json=decide_canary_payload,
-        headers={"X-Actor-ID": "op-alice", "X-Actor-Roles": "operator"}
-    )
-    assert resp.status_code == 200, resp.text
-    assert resp.json()["target_env"] == "canary"
-    assert resp.json()["promotion_stage"] == "canary_approved"
+        def do_GET(self):
+            prefix = "/api/deployment/plans/"
+            if not self.path.startswith(prefix):
+                self.send_response(404)
+                self.end_headers()
+                return
+            plan_id = self.path[len(prefix):]
+            plan = owner_plans.get(plan_id)
+            req_tenant = self.headers.get("X-Tenant-Id", "")
+            if not plan or plan["metadata"]["tenant_id"] != req_tenant:
+                body = json.dumps({"detail": f"DeploymentPlan '{plan_id}' not found"}).encode("utf-8")
+                self.send_response(404)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            body = json.dumps(plan).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
 
-    # 4. Promote to live from canary_approved -> 200
-    resp = client.post(
-        f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/decide",
-        json=decide_live_payload,
-        headers={"X-Actor-ID": "op-alice", "X-Actor-Roles": "operator"}
-    )
-    assert resp.status_code == 200, resp.text
-    assert resp.json()["target_env"] == "live"
-    assert resp.json()["promotion_stage"] == "live_approved"
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        dep_port = sock.getsockname()[1]
+    dep_httpd = ThreadingHTTPServer(("127.0.0.1", dep_port), DeployOwnerHandler)
+    dep_thread = threading.Thread(target=dep_httpd.serve_forever, daemon=True)
+    dep_thread.start()
+    monkeypatch.setenv("PANTHEON_DEPLOYMENT_API_URL", f"http://127.0.0.1:{dep_port}")
+
+    try:
+        # 1. Promote to live directly from paper -> 422 (stage transition block)
+        decide_live_payload = {
+            "action": "endorse",
+            "operator_id": "op-alice",
+            "reason": "已確認部署計畫與治理核准，進入正式環境。",
+            "audit_receipt_id": audit_receipt_id,
+            "deployment_plan_ref": "plan-live-456",
+            "actor_roles": ["operator"],
+            "target_env": "live",
+            "episodes": episodes,
+        }
+        resp = client.post(
+            f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/decide",
+            json=decide_live_payload,
+            headers={"X-Actor-ID": "op-alice", "X-Actor-Roles": "operator"}
+        )
+        assert resp.status_code == 422
+        assert "Promotion to live is blocked" in resp.json()["detail"]["message"]
+
+        # 2. Promote to canary with unrelated evaluation_result evidence_refs and no deployment_plan_ref -> 422
+        decide_canary_no_plan = {
+            "action": "endorse",
+            "operator_id": "op-alice",
+            "reason": "Approved decision app-123 and deployment plan-456",
+            "audit_receipt_id": audit_receipt_id,
+            "actor_roles": ["operator"],
+            "target_env": "canary",
+            "episodes": episodes,
+        }
+        resp = client.post(
+            f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/decide",
+            json=decide_canary_no_plan,
+            headers={"X-Actor-ID": "op-alice", "X-Actor-Roles": "operator"}
+        )
+        assert resp.status_code == 422
+        assert resp.json()["detail"]["error"] == "deployment_plan_required"
+        assert client.get(f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}").json()["promotion_stage"] == "proposed"
+
+        # 3. P1 regression: nonexistent client deployment_plan_ref="does-not-exist" MUST fail without mutation
+        resp = client.post(
+            f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/decide",
+            json={**decide_canary_no_plan, "deployment_plan_ref": "does-not-exist"},
+            headers={"X-Actor-ID": "op-alice", "X-Actor-Roles": "operator"}
+        )
+        assert resp.status_code == 422
+        assert resp.json()["detail"]["error"] == "deployment_plan_not_found"
+        assert client.get(f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}").json()["promotion_stage"] == "proposed"
+
+        # 4. Draft or wrong-version owner plan MUST fail without mutation
+        for bad_ref in ("plan-draft-456", "plan-wrong-ver"):
+            resp = client.post(
+                f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/decide",
+                json={**decide_canary_no_plan, "deployment_plan_ref": bad_ref},
+                headers={"X-Actor-ID": "op-alice", "X-Actor-Roles": "operator"}
+            )
+            assert resp.status_code == 422
+            assert resp.json()["detail"]["error"] == "deployment_plan_invalid"
+            assert client.get(f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}").json()["promotion_stage"] == "proposed"
+
+        # 5. Unconfigured Deployment owner fails closed with 503 without mutation
+        monkeypatch.delenv("PANTHEON_DEPLOYMENT_API_URL", raising=False)
+        resp = client.post(
+            f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/decide",
+            json={**decide_canary_no_plan, "deployment_plan_ref": "plan-canary-456"},
+            headers={"X-Actor-ID": "op-alice", "X-Actor-Roles": "operator"}
+        )
+        assert resp.status_code == 503
+        assert resp.json()["detail"]["error"] == "deployment_owner_unconfigured"
+        monkeypatch.setenv("PANTHEON_DEPLOYMENT_API_URL", f"http://127.0.0.1:{dep_port}")
+
+        # 6. Promote to canary with owner-verified DeploymentPlan -> 200
+        decide_canary_payload = {
+            "action": "endorse",
+            "operator_id": "op-alice",
+            "reason": "已確認部署計畫，核准進入金絲雀階段。",
+            "audit_receipt_id": audit_receipt_id,
+            "deployment_plan_ref": "plan-canary-456",
+            "actor_roles": ["operator"],
+            "target_env": "canary",
+            "episodes": episodes,
+        }
+        resp = client.post(
+            f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/decide",
+            json=decide_canary_payload,
+            headers={"X-Actor-ID": "op-alice", "X-Actor-Roles": "operator"}
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["target_env"] == "canary"
+        assert resp.json()["promotion_stage"] == "canary_approved"
+
+        # 7. Promote to live from canary_approved with owner-verified live DeploymentPlan -> 200
+        resp = client.post(
+            f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/decide",
+            json=decide_live_payload,
+            headers={"X-Actor-ID": "op-alice", "X-Actor-Roles": "operator"}
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["target_env"] == "live"
+        assert resp.json()["promotion_stage"] == "live_approved"
+
+        # 8. Merge of live candidate also re-verifies DeploymentPlan at merge
+        resp = client.post(
+            f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/merge",
+            params={"deployment_plan_ref": "does-not-exist"},
+            headers={"X-Actor-ID": "op-alice", "X-Actor-Roles": "operator"},
+        )
+        assert resp.status_code == 422
+        assert resp.json()["detail"]["error"] == "deployment_plan_not_found"
+        resp = client.post(
+            f"/api/memory/trade-lessons/{payload['lesson_candidate_id']}/merge",
+            params={"deployment_plan_ref": "plan-live-456"},
+            headers={"X-Actor-ID": "op-alice", "X-Actor-Roles": "operator"},
+        )
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["review_state"] == "merged"
+    finally:
+        dep_httpd.shutdown()
+        dep_httpd.server_close()
 
 
 def test_api_promotion_stage_bypass_repro(client: TestClient, monkeypatch) -> None:

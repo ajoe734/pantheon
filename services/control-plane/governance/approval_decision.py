@@ -902,6 +902,10 @@ class ApprovalDecisionStore:
         decision_ids: Optional[ List[str] | tuple[str, ...] ] = None,
         target_type: Optional[TargetType | str] = None,
         target_id: Optional[str] = None,
+        target_ids: Optional[ List[str] | tuple[str, ...] ] = None,
+        target_versions: Optional[ List[str] | tuple[str, ...] ] = None,
+        target_refs: Optional[ List[tuple[str, str]] | tuple[tuple[str, str], ...] ] = None,
+        persona_id: Optional[str] = None,
         risk_level: Optional[RiskLevel | str] = None,
     ) -> List[ApprovalDecision]:
         """Return all decisions matching optional filters."""
@@ -917,6 +921,25 @@ class ApprovalDecisionStore:
         if decision_ids is not None:
             id_values = {str(did).strip() for did in decision_ids if str(did).strip()}
             if not id_values:
+                return []
+        target_id_values: Optional[set[str]] = None
+        if target_ids is not None:
+            target_id_values = {str(tid).strip() for tid in target_ids if str(tid).strip()}
+            if not target_id_values:
+                return []
+        target_version_values: Optional[set[str]] = None
+        if target_versions is not None:
+            target_version_values = {str(tv).strip() for tv in target_versions if str(tv).strip()}
+            if not target_version_values:
+                return []
+        target_ref_values: Optional[set[tuple[str, str]]] = None
+        if target_refs is not None:
+            target_ref_values = {
+                (str(tid).strip(), str(tv).strip())
+                for tid, tv in target_refs
+                if str(tid).strip() and str(tv).strip()
+            }
+            if not target_ref_values:
                 return []
         tt_value = (
             target_type.value if isinstance(target_type, TargetType) else str(target_type)
@@ -940,6 +963,14 @@ class ApprovalDecisionStore:
                 if d_tt != tt_value:
                     continue
             if target_id is not None and d.target_id != str(target_id):
+                continue
+            if target_id_values is not None and d.target_id not in target_id_values:
+                continue
+            if target_version_values is not None and str(d.target_version or "") not in target_version_values:
+                continue
+            if target_ref_values is not None and (str(d.target_id or ""), str(d.target_version or "")) not in target_ref_values:
+                continue
+            if persona_id is not None and str(d.persona_id or "") != str(persona_id):
                 continue
             if rl_value is not None:
                 d_rl = d.risk_level.value if isinstance(d.risk_level, RiskLevel) else str(d.risk_level)

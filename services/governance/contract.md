@@ -92,10 +92,15 @@ write-authority matrix.
 ---
 
 ### `GET /api/governance/approvals`
-List decisions.  Supports filters: `target_type`, `target_id`,
-`decision_state`, `risk_level`.  Returns most-recent first.
-Returns every decision of the target, including expired, rejected, revoked and
-superseded ones (history is never deleted).  Consumers that bound a candidate
+List decisions.  Supports filters: `target_type`, `target_id` (single, comma-separated,
+or repeated, up to 256), `target_version` (single, comma-separated, or repeated, up to 256),
+`target_ref` (repeated `<target_id>@<target_version>` exact pair filter, up to 256),
+`persona_id`, `decision_state`, `decision_id`, `risk_level`, and optional bounded row cap
+`limit` (`1..500`).  Returns most-recent first.  When `limit` is supplied, the owner enforces
+the cap in SQL and sets `X-Pantheon-Approvals-Limit` and `X-Pantheon-Approvals-Truncated`
+(`true` or `false`) so bounded readers never mistake truncation for absence of decisions.
+Without `limit`, returns every matching decision of the target, including expired, rejected,
+revoked and superseded ones (history is never deleted).  Consumers that bound a candidate
 read count only current decisions; see `approval_authority.bound_candidate_history`.
 
 ---

@@ -990,6 +990,7 @@ def test_original_sensitive_lesson_end_to_end_real_postgres_governance_bff_memor
     monkeypatch.setenv("PANTHEON_MEMORY_API_URL", "http://test-memory")
     monkeypatch.setenv("PERSONA_URL", "http://test-persona")
     monkeypatch.setenv("PANTHEON_BFF_DATA_DIR", str(tmp_path / "bff"))
+    monkeypatch.setenv("RANKING_STORE_DSN", owner_env["GOVERNANCE_STORE_DSN"])
     candidate_path = tmp_path / "trade_lesson_candidates.json"
     monkeypatch.setenv("PANTHEON_TRADE_LESSON_CANDIDATE_STORE", str(candidate_path))
     monkeypatch.setenv("PANTHEON_PERSONA_MEMORY_STORE", str(tmp_path / "persona_memory.json"))
@@ -1174,6 +1175,21 @@ def test_original_sensitive_lesson_end_to_end_real_postgres_governance_bff_memor
     assert borrow_denied.status_code == 403 and borrow_denied.json()["error"]["code"] == "governance_approval_mismatch"
     assert TradeLessonCandidateStore(candidate_path).get("lesson-sens-sibling")["review_state"] == "proposed"
 
+    # 7b. P1 guard on mounted real-PG stack: canary promotion with nonexistent client deployment_plan_ref fails closed without mutation.
+    canary_unverified = bff.post(
+        base_path + "/trade-lessons/lesson-sens-1:decide",
+        headers=jwt_hdr(key="canary-does-not-exist"),
+        json={
+            "reason": "試圖以不存在的部署計畫升級金絲雀。",
+            "decision": "endorsed",
+            "target_env": "canary",
+            "deployment_plan_ref": "does-not-exist",
+        },
+    )
+    assert canary_unverified.status_code in (422, 503), canary_unverified.text
+    assert TradeLessonCandidateStore(candidate_path).get("lesson-sens-1")["target_env"] == "paper"
+    assert TradeLessonCandidateStore(candidate_path).get("lesson-sens-1")["promotion_stage"] == "proposed"
+
     # 8. Rejected Governance decision: submit-review reuses it without duplicating; endorse is refused.
     sub_rej = bff.post(
         base_path + "/trade-lessons/lesson-sens-rejected:submit-review",
@@ -1244,3 +1260,83 @@ def test_original_sensitive_lesson_end_to_end_real_postgres_governance_bff_memor
     assert TradeLessonCandidateStore(candidate_path).get("lesson-sens-sibling")["review_state"] == "proposed"
     unavail_read = {c["id"]: c for c in bff.get(base_path + "/trade-reflections", headers=jwt_hdr()).json()["data"][0]["lesson_candidates"]}
     assert unavail_read["lesson-sens-sibling"]["governance_review"]["status"] == "unavailable"
+
+
+def test_postgres_approvals_list_exact_target_ref_persona_and_limit_truncation(mounted, owner_env):
+    """Real PostgreSQL proof: GET /api/governance/approvals bounds rows at SQL layer by exact target_ref/persona/limit and signals truncation."""
+    tenant = "tenant-pg-bound-" + uuid.uuid4().hex[:8]
+    hdr = headers(owner_env, sub="op-bound", tenant_id=tenant, roles=["operator", "governance_reviewer"])
+    other_tenant_hdr = headers(owner_env, sub="op-other", tenant_id=tenant + "-other", roles=["operator"])
+
+    # Create target rows: 4 versions/histories for target A (v1), 2 for target A (v2), 2 for target B (v1),
+    # 1 for another persona, and 30 unrelated same-tenant candidates + 1 foreign tenant row.
+    def make_tlc(tid, ver, persona, *, t=tenant, h=hdr, i=0):
+        body = proposal(
+            target_type="trade_lesson_candidate",
+            target_id=tid,
+            target_version=ver,
+            persona_id=persona,
+            tenant_id=t,
+            owner_user_id="op-bound" if t == tenant else "op-other",
+            risk_level="medium",
+            subject={"purpose": "trade_lesson_endorsement", "lesson_candidate_id": tid, "reflection_version": ver, "persona_id": persona},
+        )
+        r = httpx.post(mounted + "/api/governance/approvals", json=body, headers={**h, "Idempotency-Key": f"pg-bnd-{tid}-{ver}-{persona}-{i}-{uuid.uuid4().hex}"}, timeout=10)
+        assert r.status_code == 201, r.text
+        return r.json()["decision_id"]
+
+    a_v1_ids = [make_tlc("cand-a", "v1", "persona-1", i=i) for i in range(4)]
+    make_tlc("cand-a", "v2", "persona-1", i=0)
+    b_v1_id = make_tlc("cand-b", "v1", "persona-1", i=0)
+    make_tlc("cand-a", "v1", "persona-other", i=0)
+    make_tlc("cand-a", "v1", "persona-1", t=tenant + "-other", h=other_tenant_hdr, i=0)
+    for idx in range(30):
+        make_tlc(f"unrelated-{idx}", "v1", "persona-1", i=idx)
+
+    # 1. Exact target_ref + persona_id query returns ONLY cand-a@v1 + cand-b@v1 for persona-1 (5 rows, NOT v2, NOT persona-other, NOT 30 unrelated, NOT other tenant).
+    resp = httpx.get(
+        mounted + "/api/governance/approvals",
+        params=[
+            ("target_type", "trade_lesson_candidate"),
+            ("persona_id", "persona-1"),
+            ("target_id", "cand-a"),
+            ("target_id", "cand-b"),
+            ("target_ref", "cand-a@v1"),
+            ("target_ref", "cand-b@v1"),
+            ("limit", "256"),
+        ],
+        headers=hdr,
+        timeout=10,
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.headers.get("X-Pantheon-Approvals-Truncated") == "false"
+    assert resp.headers.get("X-Pantheon-Approvals-Limit") == "256"
+    returned_ids = {row["decision_id"] for row in resp.json()}
+    assert returned_ids == set(a_v1_ids) | {b_v1_id}
+
+    # 2. Tight limit=3 over 5 matching rows returns exactly 3 rows and signals X-Pantheon-Approvals-Truncated=true.
+    capped = httpx.get(
+        mounted + "/api/governance/approvals",
+        params=[
+            ("target_type", "trade_lesson_candidate"),
+            ("persona_id", "persona-1"),
+            ("target_ref", "cand-a@v1"),
+            ("target_ref", "cand-b@v1"),
+            ("limit", "3"),
+        ],
+        headers=hdr,
+        timeout=10,
+    )
+    assert capped.status_code == 200, capped.text
+    assert len(capped.json()) == 3
+    assert capped.headers.get("X-Pantheon-Approvals-Truncated") == "true"
+    assert capped.headers.get("X-Pantheon-Approvals-Limit") == "3"
+
+    # 3. Malformed target_ref is rejected with 422.
+    bad = httpx.get(
+        mounted + "/api/governance/approvals",
+        params=[("target_type", "trade_lesson_candidate"), ("target_ref", "missing-version-sep")],
+        headers=hdr,
+        timeout=10,
+    )
+    assert bad.status_code == 422

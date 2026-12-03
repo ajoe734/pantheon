@@ -23,26 +23,41 @@ acceptance.
    - Pure pending decision record only: proposing or approving one never
      endorses, merges, or deploys anything by itself.
 
-2. **Language-independent verifiable evaluation gates
-   (`services/persona/lesson_governance.py`)**:
+   - Added bounded exact-target filtering on `GET /api/governance/approvals`:
+     optional `target_id` (multi), `target_version` (multi), `target_ref`
+     (`<target_id>@<target_version>` exact pairs), `persona_id`, and `limit`
+     (`1..500`), enforced directly in PostgreSQL SQL with
+     `X-Pantheon-Approvals-Truncated` and `X-Pantheon-Approvals-Limit` headers.
+
+2. **Language-independent verifiable evaluation gates & owner DeploymentPlan
+   verification (`services/persona/lesson_governance.py`)**:
    - Removed English substring magic-word checks (`approval`/`deployment` in
      free-text `reason`). Natural `zh-TW` and `en-US` rationales behave
      identically.
    - Added canonical verifiable owner checks (`requires_governance_approval`,
      `classify_governance_decision`, `select_candidate_governance_decision`,
-     `governance_approval_errors`, `has_deployment_plan_reference`) validating
-     real tenant, persona, `target_type=trade_lesson_candidate`, exact
-     `target_id`/`target_version`, unexpired future `expires_at`,
-     unconditional decided `approved` state, authoritative provenance, and
-     genuine human role (`governance_reviewer`, `risk_owner`,
-     `governance_committee`).
+     `governance_approval_errors`, `extract_deployment_plan_ref`,
+     `deployment_plan_errors`) validating real tenant, persona,
+     `target_type=trade_lesson_candidate`, exact `target_id`/`target_version`,
+     unexpired future `expires_at`, unconditional decided `approved` state,
+     authoritative provenance, and genuine human role (`governance_reviewer`,
+     `risk_owner`, `governance_committee`).
    - Preserved sample size, cross-regime, and `reflection_version` checks, and
      kept ordinary clean paper decisions free of extra prerequisites.
-   - Required structured `deployment_plan_ref` (or Governance `evidence_refs`)
-     for `canary`/`live` promotion without requiring a deployment plan for
-     paper endorsement.
+   - For `canary`/`live` promotion only (never required for paper endorsement):
+     removed acceptance of unverified client strings and untyped
+     `evidence_refs` (such as `evaluation_result`). Only explicit
+     `deployment_plan_ref`, Governance `metadata.deployment_plan_ref`, or
+     genuinely typed deployment-plan evidence (`ref_type="deployment_plan"` or
+     `ref_type="service_handoff"` with `storage_ref={kind:"deployment_plan",
+     owner:"deployment"}`) identifies a plan, which MUST be resolved from the
+     existing Deployment owner (`GET /api/deployment/plans/{plan_id}`) and pass
+     exact tenant, persona, candidate/version, target/current stage,
+     `approval_decision_id`, approved/executing/executed status, non-superseded,
+     unexpired schedule window, and rollback linkage verification before any
+     mutation (and re-verified at merge).
 
-3. **Memory ↔ Governance owner wiring (`services/memory/main.py`)**:
+3. **Memory ↔ Governance & Deployment owner wiring (`services/memory/main.py`)**:
    - Reused existing Governance origin aliases including
      `PANTHEON_GOVERNANCE_AUTHZ_URL` (the hosted dev origin) and forwarded the
      already authenticated caller's verified JWT through `ApprovalReader` and
@@ -57,26 +72,38 @@ acceptance.
      and `409`-conflict recovery. No requests are filed automatically for the
      nine live candidates.
    - `decide(action="endorse")` and `merge` strictly verify the exact
-     Governance approval, eliminate `gov-approval-default` as claimed
-     authority, and return distinct actionable errors
-     (`governance_owner_unconfigured`, `governance_owner_unavailable`,
+     Governance approval (and owner-resolved `DeploymentPlan` via
+     `PANTHEON_DEPLOYMENT_API_URL` for `canary`/`live`), eliminate
+     `gov-approval-default` as claimed authority, and return distinct actionable
+     errors (`governance_owner_unconfigured`, `governance_owner_unavailable`,
      `governance_authorization_denied`, `governance_approval_missing`,
      `governance_approval_pending`, `governance_approval_refused`,
      `governance_approval_expired`, `governance_approval_mismatch`,
-     `governance_approval_human_required`, `governance_approval_invalid`)
-     without mutating the candidate.
+     `governance_approval_human_required`, `governance_approval_invalid`,
+     `deployment_owner_unconfigured`, `deployment_owner_unavailable`,
+     `deployment_authorization_denied`, `deployment_plan_required`,
+     `deployment_plan_not_found`, `deployment_plan_invalid`) without mutating
+     the candidate.
 
-4. **BFF journal actions and bounded readback
+4. **BFF journal actions and bounded exact-target readback
    (`services/control-plane/bff/trade_journal.py`)**:
    - Eliminated `"gov-approval-default"` from direct Memory forwarding.
    - Forwarded optional structured `approval_decision_id` /
      `governance_decision_id` / `decision_id` / `deployment_plan_ref`.
    - Returned distinct Governance decision reference/status alongside Memory's
      actual action receipt on `:submit-review` and `:decide`.
-   - Enriched `GET /bff/personas/{persona_id}/trade-reflections` with at most
-     one bounded tenant-scoped Governance list per nonempty page containing
-     sensitive/promoted candidates (zero per-row scans; zero Governance calls
-     for empty or clean-paper-only pages).
+   - Enriched `GET /bff/personas/{persona_id}/trade-reflections` with bounded
+     exact-target Governance lookup scoped at the owner to the displayed page's
+     `(persona_id, target_id, target_version, target_ref)` set with
+     `limit=256` and a hard 256 KiB response byte cap (1 HTTP call for pages up
+     to 64 sensitive candidates; 0 calls for empty or clean-paper-only pages;
+     never N+1). Row truncation (`X-Pantheon-Approvals-Truncated: true` or
+     `>256` rows) and byte overflow (`>256 KiB`) fail closed as
+     `status="unavailable"` (`governance_approvals_row_limit_exceeded` /
+     `governance_approvals_response_too_large`), never false `not_requested`.
+     Unrelated same-tenant history rows outside the page's exact target set are
+     neither retained nor allowed to poison valid displayed candidates, while
+     cross-tenant rows still fail closed (`invalid_governance_approval_scope`).
 
 ## Exact contract for `FE-TRADE-LESSON-DECISION-READBACK-20261203`
 
@@ -198,11 +225,13 @@ per-row Governance queries.
 
 - **Cadence**: 100% explicit human/operator request driven; zero timers,
   recurring jobs, dispatchers, queues, or new persistent writers.
-- **Bounded reads per reflection page**: at most 1 scoped Memory list + at most
-  1 tenant-scoped Governance list
-  (`GET /api/governance/approvals?target_type=trade_lesson_candidate`) per
-  nonempty page containing >=1 sensitive/promoted candidate (0 Governance reads
-  for empty or clean-paper-only pages; never per-row scans).
+- **Bounded reads per reflection page**: at most 1 scoped Memory list + bounded
+  exact-target Governance lookup
+  (`GET /api/governance/approvals?target_type=trade_lesson_candidate&persona_id=...&target_id=...&target_version=...&target_ref=...&limit=256`,
+  1 HTTP call for up to 64 distinct sensitive candidates on a page, hard 256-row
+  and 256 KiB byte bounds, 0 Governance calls for empty or clean-paper-only
+  pages; never per-row scans; overflow fails closed as `unavailable`, never
+  false `not_requested`).
 - **Per-candidate storage using present owners**:
   - Existing Governance Postgres tables (`governance.approval_decisions`,
     `governance.approval_decisions_receipts`, `governance.audit_events`): at

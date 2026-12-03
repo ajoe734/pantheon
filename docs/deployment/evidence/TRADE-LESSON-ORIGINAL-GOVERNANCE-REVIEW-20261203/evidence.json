@@ -6,18 +6,18 @@
     "repository": "ajoe734/pantheon",
     "branch": "task/TRADE-LESSON-ORIGINAL-GOVERNANCE-REVIEW-20261203",
     "target": "dev",
-    "base_commit": "d012459b8f2b0b0d46b680382360f60269603fe4",
+    "base_commit": "c0eb62fa6492de0881aa25644099d87600f94ece",
     "source_status": "pending_independent_review_and_merge",
     "hosted_status": "not_accepted",
     "approval": "Reviewer Codex must independently review the handoff-bound exact PR head. This owner manifest is not an approval."
   },
   "scope": {
     "owned": [
-      "Governance trade_lesson_candidate target enum, propose validation and contract documentation",
-      "Language-independent verifiable evaluation gates and Governance decision classification in lesson_governance.py",
-      "Memory submit-review/decide/merge wiring to real Governance owner via existing origin aliases and caller JWT",
-      "BFF trade_journal.py elimination of gov-approval-default, distinct receipt/decision payloads, and bounded 1-call per-page Governance readback",
-      "Focused unit, mounted-Postgres E2E, architecture/tenant guard tests, and read-only hosted probe"
+      "Governance trade_lesson_candidate target enum, propose validation, SQL-bounded exact target_id/target_version/target_ref/persona_id/limit query with truncation headers, and contract documentation",
+      "Language-independent verifiable evaluation gates, Governance decision classification, and owner-verified DeploymentPlan + typed evidence validation in lesson_governance.py",
+      "Memory submit-review/decide/merge wiring to real Governance and Deployment owners via existing origin aliases and caller JWT",
+      "BFF trade_journal.py elimination of gov-approval-default, distinct receipt/decision payloads, and bounded exact-target/version Governance readback with row/byte overflow fail-closed handling and malformed unrelated row isolation",
+      "Focused unit, scale/overflow, mounted-Postgres E2E, architecture/tenant guard tests, and read-only hosted probe"
     ],
     "unchanged": [
       "Ordinary clean paper endorsement, reject, quarantine, expire flows",
@@ -32,7 +32,8 @@
   "acceptance": {
     "submit_review_governance_proposal": "Human submit-review on qualifying sensitive or canary/live candidates (both proposed and pre-existing pending_review) queries Governance, reuses pending/decided work for the exact (tenant, persona, candidate, reflection_version), or proposes one deterministic pending trade_lesson_candidate decision (apv-tlc-...) with stable idempotency and 409-conflict recovery. Pending proposals never endorse or deploy anything. Zero automatic proposals filed for the 9 live candidates.",
     "caller_authority_and_scoped_reader": "Memory reuses PANTHEON_GOVERNANCE_AUTHZ_URL/API/SERVICE/APPROVAL origin aliases and forwards the authenticated caller JWT through ApprovalReader/NoOwnerRedirect. Validates tenant, persona, target_type=trade_lesson_candidate, exact target_id/target_version, subject, current decided approved state, authoritative provenance, unexpired future expires_at, and genuine human role (governance_reviewer/risk_owner/governance_committee). Eliminates gov-approval-default.",
-    "language_independent_gates": "English magic words removed from check_evaluation_gates. Natural zh-TW and en-US rationales behave identically; English keywords without verified Governance approval fail closed. Canary/live promotion requires verifiable deployment_plan_ref or Governance evidence_refs without requiring a deployment plan for paper endorsement.",
+    "language_independent_gates_and_deployment_owner_check": "English magic words removed from check_evaluation_gates. Natural zh-TW and en-US rationales behave identically; English keywords without verified Governance approval fail closed. Canary/live promotion requires owner-resolved DeploymentPlan verification (GET /api/deployment/plans/{plan_id}) matching tenant, persona, candidate/version, target/current stage, approval_decision_id, approved status, supersession, schedule window, and rollback linkage; bare client strings (e.g. does-not-exist) and unrelated evidence_refs (e.g. evaluation_result) fail closed without mutation. Paper endorsement requires no deployment plan.",
+    "bounded_governance_readback": "BFF GET /bff/personas/{persona_id}/trade-reflections scopes Governance GET /api/governance/approvals at the owner to exact (persona_id, target_id, target_version, target_ref) for displayed sensitive candidates with limit=256 (1 HTTP call up to 64 sensitive candidates; 0 for empty/clean-paper-only pages; never N+1). Enforces 256-row and 256 KiB byte bounds plus X-Pantheon-Approvals-Truncated overflow detection failing closed as status=unavailable (never false not_requested), and isolates displayed candidates from unrelated malformed same-tenant rows while failing closed on cross-tenant rows.",
     "fe_contract_handoff": {
       "target_task": "FE-TRADE-LESSON-DECISION-READBACK-20261203",
       "new_ui_endpoints": 0,
@@ -44,14 +45,12 @@
     "hosted_probe": "probe_hosted.py"
   },
   "validation": {
-    "unit_bff_memory_persona_control_plane": "190 passed, 3 warnings in 54.84s; exit 0",
-    "isolated_postgres_governance_and_e2e": "153 passed, 3 warnings in 63.99s (real postgres:16-alpine + mounted uvicorn Governance + real installed BFF/Memory/Persona, zero mocked approval dicts); exit 0",
-    "governance_api_postgres": "44 passed, 1 warning in 6.59s; exit 0",
-    "governance_approval_authority_unit": "40 passed in 13.21s; exit 0",
-    "memory_main_regression": "53 passed, 2 subtests passed in 8.21s; exit 0",
-    "consultation_meeting_outputs_regression": "8 passed in 9.72s; exit 0",
-    "architecture_and_tenant_guards": "179 passed, 1 skipped, 3 warnings in 103.95s; exit 0",
-    "probe_offline_check": "missing-session exit 77 verified; exit 0",
+    "focused_persona_memory_bff_governance_unit": "188 passed, 3 warnings in 63.20s; exit 0",
+    "isolated_postgres_governance_targets_and_e2e": "154 passed, 3 warnings in 62.62s (real postgres:16-alpine + mounted uvicorn Governance + real installed BFF/Memory/Persona, zero mocked approval dicts, container removed); exit 0",
+    "governance_api_postgres": "44 passed, 1 warning in 9.30s (real postgres:16-alpine, container removed); exit 0",
+    "companion_regressions_reflections_memory_consultation": "104 passed, 97 warnings, 2 subtests passed in 23.19s; exit 0",
+    "architecture_and_tenant_guards": "179 passed, 1 skipped, 3 warnings in 97.78s; exit 0",
+    "probe_syntax_and_cli": "py_compile and --help exit 0",
     "terminal_output": "validation.log"
   },
   "hosted_evidence": {
@@ -62,12 +61,11 @@
   },
   "runtime_budget": {
     "cadence": "user/operator-initiated only; zero new scheduled jobs, emitters, dispatchers, queues, or persistent writers",
-    "additional_governance_reads_per_reflection_page_max": 1,
-    "additional_governance_reads_clean_paper_or_empty_page": 0,
+    "bounded_governance_reads_per_reflection_page": "1 exact-target Governance GET (target_type, persona_id, target_id, target_version, target_ref, limit=256, 256 KiB byte cap) for up to 64 distinct sensitive candidates per page (0 for empty or clean-paper-only pages; never N+1); overflow fails closed as status=unavailable",
     "governance_writes_per_candidate_version": "at most 1 pending proposal (~1.1 KB decision + ~1.4 KB receipt + ~0.4 KB audit event) on explicit human submit-review; retries/concurrent requests add 0 rows; 0 automatic proposals for the 9 live candidates (~26 KB if all 9 are manually submitted)",
     "memory_writes_per_command": "in-place candidate state/receipt update plus 1 idempotency entry (~1.0 KB) per unique command key; identical replay adds 0 rows",
     "daily_growth": "0 B/day without explicit human actions; ~3 KB Governance + ~1 KB Memory per unique human review/decision action",
-    "bounds_and_retention": "Uses existing Governance Postgres append-only audit/history and Memory JSON stores; no new writer registration needed; inherited unpaginated list and global retention cap remain attached to RC3 WP3.1"
+    "bounds_and_retention": "Uses existing Governance Postgres append-only audit/history and Memory JSON stores; no new writer registration needed; inherited global retention cap remains attached to RC3 WP3.1"
   },
   "residual_findings": [
     {
@@ -78,7 +76,7 @@
     {
       "class": "RC3 WP3.1",
       "owner": "storage coordinator",
-      "finding": "Existing Memory candidate/idempotency store and Governance approval list lack pagination and global retention/cleanup caps. This change adds no new writer and bounds BFF read calls to at most 1 Memory + 1 Governance call per page."
+      "finding": "Existing Memory candidate/idempotency store and Governance append-only history lack a global retention/cleanup cap. This change adds no new writer and bounds the newly added BFF Governance readback to the displayed page's exact candidate/version set with SQL limit=256 and 256 KiB response byte cap."
     },
     {
       "class": "RC1",

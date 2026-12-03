@@ -379,7 +379,7 @@ def test_sensitive_lesson_governance_submit_review_decide_and_bounded_readback(l
         assert dec_id and sub.json()["data"]["review_state"] == "pending_review"
         assert sub.json()["data"]["governance_decision"]["status"] == "pending"
 
-        # 2. Bounded reflections readback: exactly 1 Memory read + 1 Governance list read for the entire page.
+        # 2. Bounded reflections readback: exactly 1 Memory read + 1 exact-target Governance read for the page.
         calls.clear()
         gov_calls.clear()
         page_rows = {
@@ -387,7 +387,16 @@ def test_sensitive_lesson_governance_submit_review_decide_and_bounded_readback(l
             for c in client.get(PATH + "/trade-reflections", headers=auth()).json()["data"][0]["lesson_candidates"]
         }
         assert sum(url.startswith("http://test-memory") for _, url, _ in calls) == 1
-        assert len([p for m, p in gov_calls if m == "GET" and p.startswith("/api/governance/approvals")]) == 1
+        gov_gets = [p for m, p in gov_calls if m == "GET" and p.startswith("/api/governance/approvals")]
+        assert len(gov_gets) == 1
+        from urllib.parse import parse_qs, urlsplit
+        q = parse_qs(urlsplit(gov_gets[0]).query)
+        assert q["target_type"] == ["trade_lesson_candidate"]
+        assert q["persona_id"] == ["p1"]
+        assert q["target_id"] == ["lesson-4"]
+        assert q["target_version"] == ["v1"]
+        assert q["target_ref"] == ["lesson-4@v1"]
+        assert q["limit"] == [str(trade_journal._GOVERNANCE_APPROVALS_MAX_ROWS)]
         assert page_rows["lesson-4"]["governance_review"]["status"] == "pending"
         assert page_rows["lesson-4"]["governance_review"]["decision_id"] == dec_id
         assert page_rows["lesson-1"]["governance_review"]["status"] == "not_required"
@@ -423,6 +432,183 @@ def test_sensitive_lesson_governance_submit_review_decide_and_bounded_readback(l
         assert after["lesson-4"]["review_state"] == "endorsed"
         assert after["lesson-4"]["governance_review"]["status"] == "approved"
         assert after["lesson-1"]["review_state"] == "proposed"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_governance_approvals_readback_bounded_scale_overflow_and_unrelated_malformed(lesson_owners, monkeypatch, tmp_path):
+    """P2 + DEC03_PR8389 counterexample regression: exact owner scoping, byte/row overflow without false not_requested, malformed unrelated row isolation."""
+    import socket
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qs, urlsplit
+    from services.governance import main as gov_main
+    from services.governance.pg_store import JsonlGovernanceAuditStore
+
+    client, _calls, _candidate_path, _ = lesson_owners
+    issuer, audience = "bff-bound-test", "bff-bound-aud"
+    for prefix in ("PANTHEON_BFF", "PANTHEON_RUNTIME", "PANTHEON_MEMORY", "PANTHEON_GOVERNANCE", "PERSONA"):
+        monkeypatch.setenv(prefix + "_JWT_SECRET", SECRET)
+        monkeypatch.setenv(prefix + "_JWT_ISSUER", issuer)
+        monkeypatch.setenv(prefix + "_JWT_AUDIENCE", audience)
+        monkeypatch.setenv(prefix + "_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_MEMORY_AUTHZ_MODE", "local")
+
+    # Populate Governance store with 600 unrelated same-tenant trade_lesson_candidate history rows + 1 exact page candidate decision.
+    gov_store = gov_main.ApprovalDecisionStore(str(tmp_path / "gov_scale.json"))
+    for idx in range(600):
+        d = gov_main.ApprovalDecision.create_proposed(
+            decision_id=f"apv-unrelated-{idx:04d}",
+            target_type="trade_lesson_candidate",
+            target_id=f"unrelated-cand-{idx:04d}",
+            target_version="v1",
+            risk_level="medium",
+            persona_id="p1",
+            tenant_id="alpha",
+            owner_user_id="test-operator",
+            expires_at="2099-01-01T00:00:00Z",
+        )
+        d.version = 1
+        d.event_id = f"evt-unrelated-{idx:04d}"
+        gov_store.put(d)
+    exact = gov_main.ApprovalDecision.create_proposed(
+        decision_id="apv-exact-lesson-4",
+        target_type="trade_lesson_candidate",
+        target_id="lesson-4",
+        target_version="v1",
+        risk_level="medium",
+        persona_id="p1",
+        tenant_id="alpha",
+        owner_user_id="test-operator",
+        expires_at="2099-01-01T00:00:00Z",
+    )
+    exact.version = 1
+    exact.event_id = "evt-exact-lesson-4"
+    gov_store.put(exact)
+    monkeypatch.setattr(gov_main, "store", gov_store)
+    monkeypatch.setattr(gov_main, "audit_store", JsonlGovernanceAuditStore(str(tmp_path / "gov_scale_audit.jsonl")))
+    gov_client = TestClient(gov_main.app)
+
+    mode = {"kind": "real_gov", "bytes_sent": 0, "last_query": {}}
+
+    class ScaleGovHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return None
+
+        def do_GET(self):
+            mode["last_query"] = parse_qs(urlsplit(self.path).query)
+            if mode["kind"] == "real_gov":
+                resp = gov_client.get(self.path, headers=dict(self.headers.items()))
+                mode["bytes_sent"] = len(resp.content)
+                self.send_response(resp.status_code)
+                self.send_header("Content-Type", resp.headers.get("content-type", "application/json"))
+                for h in ("X-Pantheon-Approvals-Truncated", "X-Pantheon-Approvals-Limit"):
+                    if h in resp.headers:
+                        self.send_header(h, resp.headers[h])
+                self.send_header("Content-Length", str(len(resp.content)))
+                self.end_headers()
+                self.wfile.write(resp.content)
+                return
+            exact_dict = exact.to_dict()
+            if mode["kind"] == "malformed_unrelated":
+                bad_unrelated = {
+                    "decision_id": "",  # malformed ApprovalEvidence
+                    "tenant_id": "alpha",
+                    "target_type": "trade_lesson_candidate",
+                    "target_id": "other-unrelated-cand",
+                    "target_version": "v1",
+                    "version": "not-an-int",
+                }
+                payload = json.dumps([exact_dict, bad_unrelated]).encode("utf-8")
+                extra_headers = {}
+            elif mode["kind"] == "byte_overflow":
+                # 5,000 unrelated rows (~4+ MB) like the reviewer reproduction.
+                big = [{**exact_dict, "decision_id": f"apv-big-{i}", "target_id": f"other-{i}", "rationale": "x" * 600} for i in range(5000)]
+                payload = json.dumps(big).encode("utf-8")
+                extra_headers = {}
+            elif mode["kind"] == "truncated_header":
+                payload = json.dumps([]).encode("utf-8")
+                extra_headers = {"X-Pantheon-Approvals-Truncated": "true", "X-Pantheon-Approvals-Limit": "256"}
+            elif mode["kind"] == "row_overflow":
+                many = [
+                    {
+                        "tenant_id": "alpha",
+                        "target_type": "trade_lesson_candidate",
+                        "target_id": f"other-{i}",
+                        "target_version": "v1",
+                    }
+                    for i in range(270)
+                ]
+                payload = json.dumps(many).encode("utf-8")
+                extra_headers = {}
+            elif mode["kind"] == "cross_tenant":
+                payload = json.dumps([{**exact_dict, "tenant_id": "beta"}]).encode("utf-8")
+                extra_headers = {}
+            else:
+                payload = b"[]"
+                extra_headers = {}
+            mode["bytes_sent"] = len(payload)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            try:
+                self.wfile.write(payload)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    httpd = ThreadingHTTPServer(("127.0.0.1", port), ScaleGovHandler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    gov_url = f"http://127.0.0.1:{port}"
+    monkeypatch.setenv("PANTHEON_GOVERNANCE_APPROVAL_API_URL", gov_url)
+    auth = headers(tenant="alpha", sub="test-operator", roles=["operator"], iss=issuer, aud=audience)
+
+    try:
+        # 1. Real Governance with 600 unrelated same-tenant rows: owner returns ONLY 1 row (~<2KB), not 601 rows.
+        mode["kind"] = "real_gov"
+        rows = {c["id"]: c for c in client.get(PATH + "/trade-reflections", headers=auth).json()["data"][0]["lesson_candidates"]}
+        assert rows["lesson-4"]["governance_review"]["status"] == "pending"
+        assert rows["lesson-4"]["governance_review"]["decision_id"] == "apv-exact-lesson-4"
+        assert mode["bytes_sent"] < 4096
+        assert mode["last_query"]["target_id"] == ["lesson-4"]
+        assert mode["last_query"]["target_ref"] == ["lesson-4@v1"]
+
+        # 2. Counterexample case 4: single malformed unrelated same-tenant row must NOT poison valid page candidate.
+        mode["kind"] = "malformed_unrelated"
+        rows = {c["id"]: c for c in client.get(PATH + "/trade-reflections", headers=auth).json()["data"][0]["lesson_candidates"]}
+        assert rows["lesson-4"]["governance_review"]["status"] == "pending"
+        assert rows["lesson-4"]["governance_review"]["decision_id"] == "apv-exact-lesson-4"
+
+        # 3. Byte overflow (5000 rows / >4MB): fails closed as unavailable, NEVER false not_requested.
+        mode["kind"] = "byte_overflow"
+        rows = {c["id"]: c for c in client.get(PATH + "/trade-reflections", headers=auth).json()["data"][0]["lesson_candidates"]}
+        assert rows["lesson-4"]["governance_review"]["status"] == "unavailable"
+        assert rows["lesson-4"]["governance_review"]["reason"] == "governance_approvals_response_too_large"
+
+        # 4. Owner truncation header: fails closed as unavailable, NEVER false not_requested.
+        mode["kind"] = "truncated_header"
+        rows = {c["id"]: c for c in client.get(PATH + "/trade-reflections", headers=auth).json()["data"][0]["lesson_candidates"]}
+        assert rows["lesson-4"]["governance_review"]["status"] == "unavailable"
+        assert rows["lesson-4"]["governance_review"]["reason"] == "governance_approvals_row_limit_exceeded"
+
+        # 5. Unfiltered row overflow (>256 rows under byte cap): fails closed as unavailable, NEVER false not_requested.
+        mode["kind"] = "row_overflow"
+        rows = {c["id"]: c for c in client.get(PATH + "/trade-reflections", headers=auth).json()["data"][0]["lesson_candidates"]}
+        assert rows["lesson-4"]["governance_review"]["status"] == "unavailable"
+        assert rows["lesson-4"]["governance_review"]["reason"] == "governance_approvals_row_limit_exceeded"
+
+        # 6. Cross-tenant row still fails closed with invalid_governance_approval_scope.
+        mode["kind"] = "cross_tenant"
+        rows = {c["id"]: c for c in client.get(PATH + "/trade-reflections", headers=auth).json()["data"][0]["lesson_candidates"]}
+        assert rows["lesson-4"]["governance_review"]["status"] == "unavailable"
+        assert rows["lesson-4"]["governance_review"]["reason"] == "invalid_governance_approval_scope"
     finally:
         httpd.shutdown()
         httpd.server_close()

@@ -104,10 +104,35 @@ def _governance_base() -> str:
     ).strip().rstrip("/")
 
 
+_GOVERNANCE_APPROVALS_MAX_ROWS = 256
+_GOVERNANCE_APPROVALS_MAX_BYTES = 262_144
+_GOVERNANCE_APPROVALS_MAX_TARGETS_PER_CALL = 64
+_GOVERNANCE_APPROVALS_MAX_TARGETS_PER_PAGE = 256
+
+
+def _read_bounded(stream: Any, max_bytes: int) -> tuple[bytes, bool]:
+    chunks: list[bytes] = []
+    remaining = max_bytes + 1
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    data = b"".join(chunks)
+    return data[:max_bytes], len(data) > max_bytes
+
+
 def _read_lesson_governance_approvals(
-    tenant: str, authorization: str | None
+    tenant: str,
+    authorization: str | None,
+    *,
+    persona_id: str | None = None,
+    targets: list[tuple[str, str]] | None = None,
+    max_rows: int = _GOVERNANCE_APPROVALS_MAX_ROWS,
+    max_bytes: int = _GOVERNANCE_APPROVALS_MAX_BYTES,
 ) -> tuple[list[dict[str, Any]], str]:
-    """One bounded tenant-scoped Governance list for trade_lesson_candidate decisions."""
+    """Bounded Governance list scoped to the displayed page's exact candidate/version set."""
     base = _governance_base()
     if not base:
         return [], "governance_owner_unconfigured"
@@ -116,41 +141,95 @@ def _read_lesson_governance_approvals(
     from services.governance.approval_authority import ApprovalEvidence, NoOwnerRedirect
     from services.persona.lesson_governance import TRADE_LESSON_APPROVAL_TARGET_TYPE
 
-    url = f"{base}/api/governance/approvals?{urlencode({'target_type': TRADE_LESSON_APPROVAL_TARGET_TYPE})}"
-    req = urllib_request.Request(
-        url,
-        headers={
-            "Accept": "application/json",
-            "Authorization": authorization,
-            "X-Tenant-Id": tenant,
-        },
-        method="GET",
-    )
+    clean_targets: list[tuple[str, str]] = []
+    seen_targets: set[tuple[str, str]] = set()
+    for raw_pair in targets or []:
+        tid = str(raw_pair[0] or "").strip()
+        tver = str(raw_pair[1] or "").strip() if len(raw_pair) > 1 else ""
+        if tid and (tid, tver) not in seen_targets:
+            seen_targets.add((tid, tver))
+            clean_targets.append((tid, tver))
+    if not clean_targets:
+        return [], ""
+    if len(clean_targets) > _GOVERNANCE_APPROVALS_MAX_TARGETS_PER_PAGE:
+        return [], "governance_approvals_target_limit_exceeded"
+
+    bounded_rows = max(1, int(max_rows))
+    bounded_bytes = max(1, int(max_bytes))
     opener = urllib_request.build_opener(NoOwnerRedirect())
-    try:
-        with opener.open(req, timeout=5) as response:
-            if response.status != 200 or response.headers.get_content_type() != "application/json":
-                return [], "governance_owner_unavailable"
-            raw = json.loads(response.read().decode("utf-8"))
-    except urllib_error.HTTPError as exc:
-        if exc.code in {401, 403}:
-            return [], f"governance_owner_http_{exc.code}"
-        return [], f"governance_owner_http_{exc.code}"
-    except (OSError, ValueError, RuntimeError):
-        return [], "governance_owner_unavailable"
-    if not isinstance(raw, list):
-        return [], "invalid_governance_approvals_payload"
     validated: list[dict[str, Any]] = []
-    for item in raw:
-        if not isinstance(item, Mapping):
-            return [], "invalid_governance_approvals_payload"
+    seen_decision_ids: set[str] = set()
+
+    for start in range(0, len(clean_targets), _GOVERNANCE_APPROVALS_MAX_TARGETS_PER_CALL):
+        chunk = clean_targets[start : start + _GOVERNANCE_APPROVALS_MAX_TARGETS_PER_CALL]
+        chunk_ids = sorted({tid for tid, _ in chunk})
+        all_versioned = all(bool(tver) for _, tver in chunk)
+        query_params: list[tuple[str, str]] = [
+            ("target_type", TRADE_LESSON_APPROVAL_TARGET_TYPE),
+        ]
+        if persona_id and persona_id.strip():
+            query_params.append(("persona_id", persona_id.strip()))
+        for tid in chunk_ids:
+            query_params.append(("target_id", tid))
+        if all_versioned:
+            for tver in sorted({tver for _, tver in chunk}):
+                query_params.append(("target_version", tver))
+            for tid, tver in sorted(chunk):
+                query_params.append(("target_ref", f"{tid}@{tver}"))
+        query_params.append(("limit", str(bounded_rows)))
+
+        url = f"{base}/api/governance/approvals?{urlencode(query_params)}"
+        req = urllib_request.Request(
+            url,
+            headers={
+                "Accept": "application/json",
+                "Authorization": authorization,
+                "X-Tenant-Id": tenant,
+            },
+            method="GET",
+        )
         try:
-            evidence = ApprovalEvidence.model_validate(dict(item))
-        except ValueError:
+            with opener.open(req, timeout=5) as response:
+                if response.status != 200 or response.headers.get_content_type() != "application/json":
+                    return [], "governance_owner_unavailable"
+                raw_bytes, exceeded_bytes = _read_bounded(response, bounded_bytes)
+                if exceeded_bytes:
+                    return [], "governance_approvals_response_too_large"
+                truncated_header = str(response.headers.get("X-Pantheon-Approvals-Truncated") or "").strip().lower()
+                if truncated_header == "true":
+                    return [], "governance_approvals_row_limit_exceeded"
+                raw = json.loads(raw_bytes.decode("utf-8"))
+        except urllib_error.HTTPError as exc:
+            return [], f"governance_owner_http_{exc.code}"
+        except (OSError, ValueError, RuntimeError):
+            return [], "governance_owner_unavailable"
+        if not isinstance(raw, list):
             return [], "invalid_governance_approvals_payload"
-        if evidence.tenant_id != tenant or evidence.target_type != TRADE_LESSON_APPROVAL_TARGET_TYPE:
-            return [], "invalid_governance_approval_scope"
-        validated.append(evidence.model_dump())
+        if len(raw) > bounded_rows:
+            return [], "governance_approvals_row_limit_exceeded"
+
+        chunk_id_set = set(chunk_ids)
+        chunk_pair_set = set(chunk) if all_versioned else set()
+        for item in raw:
+            if not isinstance(item, Mapping):
+                return [], "invalid_governance_approvals_payload"
+            if item.get("tenant_id") != tenant or item.get("target_type") != TRADE_LESSON_APPROVAL_TARGET_TYPE:
+                return [], "invalid_governance_approval_scope"
+            item_tid = str(item.get("target_id") or "").strip()
+            item_tver = str(item.get("target_version") or "").strip()
+            if item_tid not in chunk_id_set or (all_versioned and (item_tid, item_tver) not in chunk_pair_set):
+                # Ignore unrelated same-tenant history rows (e.g. from an unfiltering stub) without
+                # validating or retaining them so a malformed unrelated row cannot break displayed candidates.
+                continue
+            try:
+                evidence = ApprovalEvidence.model_validate(dict(item))
+            except ValueError:
+                return [], "invalid_governance_approvals_payload"
+            if evidence.decision_id not in seen_decision_ids:
+                seen_decision_ids.add(evidence.decision_id)
+                validated.append(evidence.model_dump())
+                if len(validated) > bounded_rows:
+                    return [], "governance_approvals_row_limit_exceeded"
     return validated, ""
 
 
@@ -235,20 +314,29 @@ def _enrich_lesson_reviews(page: list[dict[str, Any]], persona_id: str, tenant: 
             current = {}
             reason = str(exc) if isinstance(exc, ValueError) else "memory_owner_unavailable"
 
-    page_candidate_ids = {
-        c.get("id")
-        for row in page
-        for c in row["lesson_candidates"]
-        if isinstance(c.get("id"), str)
-    }
-    needs_governance_read = any(
-        cid in current and requires_governance_approval(current[cid])
-        for cid in page_candidate_ids
-    )
+    sensitive_targets: list[tuple[str, str]] = []
+    seen_targets: set[tuple[str, str]] = set()
+    for row in page:
+        for candidate in row["lesson_candidates"]:
+            cid = candidate.get("id")
+            owner = current.get(cid) if isinstance(cid, str) else None
+            if owner is not None and requires_governance_approval(owner):
+                pair = (
+                    str(owner["lesson_candidate_id"]).strip(),
+                    str(owner.get("reflection_version") or "").strip(),
+                )
+                if pair[0] and pair not in seen_targets:
+                    seen_targets.add(pair)
+                    sensitive_targets.append(pair)
     gov_decisions: list[dict[str, Any]] = []
     gov_reason = ""
-    if needs_governance_read:
-        gov_decisions, gov_reason = _read_lesson_governance_approvals(tenant, authorization)
+    if sensitive_targets:
+        gov_decisions, gov_reason = _read_lesson_governance_approvals(
+            tenant,
+            authorization,
+            persona_id=persona_id,
+            targets=sensitive_targets,
+        )
 
     for row in page:
         for candidate in row["lesson_candidates"]:

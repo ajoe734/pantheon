@@ -49,6 +49,8 @@ from services.persona.lesson_governance import (
     LessonGovernanceService,
     TradeLessonCandidateError,
     classify_governance_decision,
+    deployment_plan_errors,
+    extract_deployment_plan_ref,
     is_expired,
     is_sensitive_change,
     matches_candidate_governance_decision,
@@ -992,6 +994,228 @@ def _verify_lesson_governance_approval(
     return dict(raw), summary
 
 
+_DEPLOYMENT_PLAN_MAX_BYTES = 262_144
+
+
+def _deployment_base_url() -> str:
+    return (
+        os.getenv("PANTHEON_DEPLOYMENT_API_URL")
+        or os.getenv("PANTHEON_DEPLOYMENT_SERVICE_URL")
+        or os.getenv("DEPLOYMENT_API_URL")
+        or os.getenv("DEPLOYMENT_URL")
+        or ""
+    ).strip().rstrip("/")
+
+
+def _deployment_timeout() -> float:
+    return float(os.getenv("PANTHEON_MEMORY_DEPLOYMENT_TIMEOUT", "5"))
+
+
+def _fetch_deployment_plan(
+    plan_id: str, *, tenant_id: str, authorization: Optional[str] = None
+) -> Optional[Dict[str, Any]]:
+    """Fetch one canonical DeploymentPlan from the Deployment owner using caller authority."""
+    from services.governance.approval_authority import NoOwnerRedirect
+
+    clean_plan_id = str(plan_id or "").strip()
+    if not clean_plan_id:
+        return None
+    base = _deployment_base_url()
+    if not base:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": "deployment_owner_unconfigured",
+                "message": "Deployment plan owner is not configured.",
+                "retryable": True,
+            },
+        )
+    parsed = urllib.parse.urlsplit(base)
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": "deployment_owner_unavailable",
+                "message": "Deployment plan owner URL is malformed.",
+                "retryable": True,
+            },
+        )
+    token = _governance_bearer_token(authorization)
+    if not token:
+        raise HTTPException(
+            status_code=401,
+            detail={
+                "error": "deployment_authorization_denied",
+                "message": "Authenticated bearer token is required to read DeploymentPlan evidence.",
+            },
+        )
+    opener = urllib.request.build_opener(NoOwnerRedirect())
+    req = urllib.request.Request(
+        f"{base}/api/deployment/plans/{urllib.parse.quote(clean_plan_id, safe='')}",
+        headers={
+            "Accept": "application/json",
+            "Authorization": f"Bearer {token}",
+            "X-Tenant-Id": tenant_id,
+        },
+        method="GET",
+    )
+    try:
+        with opener.open(req, timeout=_deployment_timeout()) as response:
+            if response.status != 200 or response.headers.get_content_type() != "application/json":
+                raise HTTPException(
+                    status_code=503,
+                    detail={
+                        "error": "deployment_owner_unavailable",
+                        "message": "Deployment owner did not return a valid JSON DeploymentPlan.",
+                        "retryable": True,
+                    },
+                )
+            chunks: List[bytes] = []
+            remaining = _DEPLOYMENT_PLAN_MAX_BYTES + 1
+            while remaining > 0:
+                chunk = response.read(remaining)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            raw_bytes = b"".join(chunks)
+            if len(raw_bytes) > _DEPLOYMENT_PLAN_MAX_BYTES:
+                raise HTTPException(
+                    status_code=503,
+                    detail={
+                        "error": "deployment_owner_unavailable",
+                        "message": "Deployment owner response exceeded maximum size bound.",
+                        "retryable": True,
+                    },
+                )
+            body = json.loads(raw_bytes.decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        if exc.code in {401, 403}:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error": "deployment_authorization_denied",
+                    "message": f"Deployment owner denied reading DeploymentPlan '{clean_plan_id}' (HTTP {exc.code}).",
+                },
+            ) from exc
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": "deployment_owner_unavailable",
+                "message": f"Deployment owner returned HTTP {exc.code}.",
+                "retryable": True,
+            },
+        ) from exc
+    except HTTPException:
+        raise
+    except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": "deployment_owner_unavailable",
+                "message": "Deployment owner is unavailable.",
+                "retryable": True,
+            },
+        ) from exc
+    if not isinstance(body, dict):
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": "deployment_owner_unavailable",
+                "message": "Deployment owner returned a non-object DeploymentPlan payload.",
+                "retryable": True,
+            },
+        )
+    return body
+
+
+def _call_fetch_deployment_plan(
+    plan_id: str, *, tenant_id: str, authorization: Optional[str] = None
+) -> Optional[Dict[str, Any]]:
+    """Invoke _fetch_deployment_plan, tolerating 1-arg or 2-arg test hooks cleanly."""
+    fn = _fetch_deployment_plan
+    try:
+        sig = inspect.signature(fn)
+        kwargs: Dict[str, Any] = {}
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if has_var_kw or "tenant_id" in sig.parameters:
+            kwargs["tenant_id"] = tenant_id
+        if has_var_kw or "authorization" in sig.parameters:
+            kwargs["authorization"] = authorization
+        return fn(plan_id, **kwargs)
+    except (TypeError, ValueError):
+        return fn(plan_id)
+
+
+def _resolve_lesson_deployment_plan(
+    candidate: Dict[str, Any],
+    *,
+    target_env: str,
+    tenant_id: str,
+    governance_approval: Optional[Dict[str, Any]],
+    requested_plan_ref: Optional[str],
+    authorization: Optional[str],
+    phase: str,
+) -> Dict[str, Any]:
+    suffix = " at merge" if phase == "merge" else ""
+    plan_id, ref_errors = extract_deployment_plan_ref(governance_approval, requested_plan_ref)
+    if ref_errors:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "deployment_plan_invalid",
+                "message": f"Invalid deployment plan reference{suffix}: {'; '.join(ref_errors)}",
+            },
+        )
+    if not plan_id:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "deployment_plan_required",
+                "message": (
+                    f"Promotion to {target_env} requires a verified DeploymentPlan reference "
+                    f"(deployment_plan_ref or typed Governance deployment_plan evidence){suffix}."
+                ),
+            },
+        )
+    plan = _call_fetch_deployment_plan(plan_id, tenant_id=tenant_id, authorization=authorization)
+    if not isinstance(plan, dict):
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "deployment_plan_not_found",
+                "message": (
+                    f"DeploymentPlan '{plan_id}' was not found at the Deployment owner for tenant '{tenant_id}'{suffix}."
+                ),
+            },
+        )
+    errors = deployment_plan_errors(
+        candidate,
+        plan,
+        target_env=target_env,
+        governance_approval=governance_approval,
+        expected_plan_id=plan_id,
+    )
+    if errors:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "deployment_plan_invalid",
+                "message": f"DeploymentPlan '{plan_id}' failed verification{suffix}: {errors}",
+            },
+        )
+    return dict(plan)
+
+
 def _authorize_lesson_action(
     actor_id: Optional[str],
     actor_roles: Optional[List[str]],
@@ -1701,6 +1925,8 @@ async def decide_trade_lesson(candidate_id: str, payload: DecidePayload, x_actor
 
     gov_decision: Optional[Dict[str, Any]] = None
     gov_summary: Optional[Dict[str, Any]] = None
+    verified_deployment_plan: Optional[Dict[str, Any]] = None
+    effective_target_env = str(payload.target_env or candidate.get("target_env") or "paper").strip().lower()
     if payload.action == "endorse" and requires_governance_approval(candidate, payload.target_env):
         gov_decision, gov_summary = _verify_lesson_governance_approval(
             candidate,
@@ -1710,6 +1936,43 @@ async def decide_trade_lesson(candidate_id: str, payload: DecidePayload, x_actor
             phase="endorse",
         )
         effective_audit_receipt_id = str(gov_decision["decision_id"])
+        if effective_target_env in {"canary", "live"}:
+            old_env = str(candidate.get("target_env") or "paper").strip().lower()
+            old_stage = str(candidate.get("promotion_stage") or "proposed").strip().lower()
+            expected_stage = {"canary": "canary_approved", "live": "live_approved"}[effective_target_env]
+            if payload.promotion_stage and payload.promotion_stage != expected_stage:
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        "error": "decision_failed",
+                        "message": f"Invalid promotion_stage '{payload.promotion_stage}' for target_env '{effective_target_env}'. Must be '{expected_stage}'.",
+                    },
+                )
+            if effective_target_env == "live" and (old_env != "canary" or old_stage != "canary_approved"):
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        "error": "decision_failed",
+                        "message": f"Promotion to live is blocked: candidate must transition from canary (canary_approved), but current state is {old_env} ({old_stage}).",
+                    },
+                )
+            if effective_target_env == "canary" and (old_env != "paper" or old_stage != "proposed"):
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        "error": "decision_failed",
+                        "message": f"Promotion to canary is blocked: candidate must transition from paper (proposed), but current state is {old_env} ({old_stage}).",
+                    },
+                )
+            verified_deployment_plan = _resolve_lesson_deployment_plan(
+                candidate,
+                target_env=effective_target_env,
+                tenant_id=tenant_id,
+                governance_approval=gov_decision,
+                requested_plan_ref=payload.deployment_plan_ref,
+                authorization=authorization,
+                phase="endorse",
+            )
     else:
         raw_receipt_id = str(payload.audit_receipt_id or "").strip()
         if not raw_receipt_id or raw_receipt_id.lower() in FORBIDDEN_APPROVAL_PLACEHOLDERS:
@@ -1730,6 +1993,7 @@ async def decide_trade_lesson(candidate_id: str, payload: DecidePayload, x_actor
             promotion_stage=payload.promotion_stage,
             governance_approval=gov_decision,
             deployment_plan_ref=payload.deployment_plan_ref,
+            deployment_plan=verified_deployment_plan,
             idempotency_key=idempotency_key,
             content=content,
             response_extras=response_extras,
@@ -1858,6 +2122,7 @@ async def merge_trade_lesson(
     candidate_id: str,
     actor_id: Optional[str] = Query(None),
     actor_roles: Optional[List[str]] = Query(None),
+    deployment_plan_ref: Optional[str] = Query(None),
     x_actor_id: Optional[str] = Header(None, alias="X-Actor-ID"),
     x_actor_roles: Optional[str] = Header(None, alias="X-Actor-Roles"),
     authorization: Optional[str] = Header(None, alias="Authorization"),
@@ -1884,13 +2149,24 @@ async def merge_trade_lesson(
                     "message": "Missing audit_receipt_id for sensitive change at merge.",
                 },
             )
-        _verify_lesson_governance_approval(
+        gov_decision, _ = _verify_lesson_governance_approval(
             candidate,
             tenant_id=tenant_id,
             requested_decision_id=audit_receipt_id,
             authorization=authorization,
             phase="merge",
         )
+        cand_env = str(candidate.get("target_env") or "paper").strip().lower()
+        if cand_env in {"canary", "live"}:
+            _resolve_lesson_deployment_plan(
+                candidate,
+                target_env=cand_env,
+                tenant_id=tenant_id,
+                governance_approval=gov_decision,
+                requested_plan_ref=deployment_plan_ref,
+                authorization=authorization,
+                phase="merge",
+            )
 
     try:
         updated = _governance_service().merge_to_memory(candidate_id, _persona_store())
