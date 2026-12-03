@@ -3,7 +3,7 @@
   "owner": "Codex",
   "reviewer": "Claude",
   "scope": "Revert PR #8287 only; functional evidence, no hosted execution",
-  "base": "ad5e76a3053783ca0cf081de3ef4dcb193d18420",
+  "base": "edfed1280e8c7b1ae87abadbc9e171f8be674082",
   "reverted_merge": "90e582051479035b3466262b245fb2af8ea4bdf9",
   "revert_command": "git revert --no-commit -m 1 90e582051479035b3466262b245fb2af8ea4bdf9",
   "conflicts": [
@@ -19,7 +19,7 @@
   "preserved_round_four_evidence": "docs/deployment/evidence/BFF-COCKPIT-SECTION-PARALLEL-READS-20261202/evidence.json",
   "removed_test": "tests/test_cockpit_section_start_order.py asserts the reverted parallel section behavior and is removed by the inverse merge patch, not to pass tests.",
   "validation": {
-    "status": "Base-refresh validation pending; prior batches below are historical pre-refresh evidence.",
+    "status": "Refreshed local validation passed; required repository CI and independent exact-head review pending on PR #8369.",
     "batches": [
       {
         "name": "combined_focused",
@@ -65,6 +65,34 @@
         "command": "timeout 600 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_cockpit_idle_and_routes_cpu.py services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py services/control-plane/bff/tests/test_cockpit_fanout_cpu.py services/control-plane/bff/tests/test_cockpit_directory_timeout_roster.py",
         "exit_code": 143,
         "result": "Stopped with SIGTERM after 64 progress dots and no terminal summary: not passed. First directory helper deadlocked at Barrier(2) because health/pulse are intentionally sequential after revert. Superseded by reruns after helper composition fix."
+      },
+      {
+        "name": "refresh_cockpit_and_roster",
+        "command": "timeout 600 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_cockpit_idle_and_routes_cpu.py services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py services/control-plane/bff/tests/test_cockpit_fanout_cpu.py services/control-plane/bff/tests/test_cockpit_directory_timeout_roster.py",
+        "exit_code": 0,
+        "result": "69 passed, 11 warnings in 247.53s (0:04:07)",
+        "log_sha256": "d246733712add806706fe1ccfaabd24922907d1d4672180985eac117878d9bff"
+      },
+      {
+        "name": "refresh_pulse_inbox_budget_architecture",
+        "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_management_read_budget.py services/control-plane/bff/tests/test_bff_b3_trading_pulse.py services/control-plane/bff/tests/test_trading_pulse_snapshot_freshness.py services/control-plane/bff/tests/test_bff_b3_human_inbox.py services/control-plane/bff/tests/test_human_inbox_truth.py services/control-plane/bff/tests/test_human_inbox_governance_latency.py services/control-plane/bff/tests/test_human_inbox_owner_filtered_reads.py services/control-plane/bff/tests/test_meetings_human_inbox.py services/control-plane/bff/tests/test_bff_test_architecture.py",
+        "exit_code": 0,
+        "result": "234 passed, 4 warnings in 160.57s (0:02:40)",
+        "log_sha256": "0e29568ca38622ea192bd8bbffc5a9c72990fe7330ae35a44f91259c448862ca"
+      },
+      {
+        "name": "refresh_service_and_acceptance",
+        "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control_plane services/control-plane/bff/pm12/test_holdings_serving_binding.py services/control-plane/bff/test_persona_provisioning_route_security.py acceptance/test_cockpit_roster_under_concurrent_reads.py acceptance/test_trading_pulse_operator.py",
+        "exit_code": 0,
+        "result": "163 passed, 3 warnings in 20.70s",
+        "log_sha256": "a92127ec8819d6411d63e3ab696f45dc25b45e52693e72af3f8aadf2a8cb1409"
+      },
+      {
+        "name": "refresh_directory_standalone",
+        "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_cockpit_directory_timeout_roster.py",
+        "exit_code": 0,
+        "result": "5 passed, 2 warnings in 0.70s",
+        "log_sha256": "9fe67b19ed6fda5cdfb4b8256c2b4438ad09523365be06b7e9dfe0152c0da985"
       }
     ],
     "static_checks": [
@@ -72,6 +100,13 @@
       "Round-four evidence byte comparison against base: identical",
       "Pre-round-four source/test byte comparison: identical except preserved 0bccea65a and added roster regression",
       "Commit trailers checked on task range: exit 0"
+    ],
+    "refresh_static_checks": [
+      "Service/router blobs exactly match a private-index reverse application of the original #8287 patch to current dev, preserving #8355 and 0bccea65a.",
+      "All #8355 assertion AST nodes are unchanged; only helper synchronization and its unused import changed.",
+      "Round-four and #8355 original evidence, hosted probe and acceptance tests are byte-identical to dev.",
+      "Inventory: exactly the start-order entry removed; all 419 other entries equal dev, unique and present on disk.",
+      "git diff --check, commit trailers and diff_budget: exit 0."
     ]
   },
   "hosted_acceptance": {
@@ -184,5 +219,12 @@
     "dev_stale_total": 410,
     "live_discovery_files_including_support": 570,
     "note": "total_test_files describes registered inventory entries; live AST scan additionally discovers unregistered test/support files. No entries were added or removed beyond the reverted start-order test."
+  },
+  "latest_base_refresh": {
+    "conflict_merge": "303a8f4eab70b9afa1beaebe93a85433b891e046",
+    "conflict_base": "1bb00fb6239dbec4ff715e648ee8e67893d29c52",
+    "test_helper_anchor": "80ce1fca6332f519964e4a34abef9a8482fa7890",
+    "final_base": "edfed1280e8c7b1ae87abadbc9e171f8be674082",
+    "final_base_delta": "Only one additional problem-register row from PR #8361; BFF and acceptance sources/tests unchanged from the tested tree. Normal merges preserve all published task commits."
   }
 }
