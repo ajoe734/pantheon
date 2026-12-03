@@ -140,10 +140,17 @@ def test_mt2_count_only_week_rollover_and_mixed_human_plus_researchable_never_au
 def test_mt2_retired_lesson_count_identity_helpers_removed_and_threshold_never_auto_opens():
     for retired in ("_candidate_identity", "_pending_candidates", "_legacy_lesson_keys", "MAX_LESSON_REFS"):
         assert not hasattr(mt, retired), retired
+    assert not hasattr(MeetingTriggerConfig(), "lesson_candidate_threshold")
+    with pytest.raises(TypeError):
+        MeetingTriggerConfig(lesson_candidate_threshold=1)
+    cfg = MeetingTriggerConfig.from_env({"PANTHEON_MEETING_LESSON_CANDIDATE_THRESHOLD": "1"})
+    assert not hasattr(cfg, "lesson_candidate_threshold")
     op = Opener()
-    rec = run(triggers(op, day=at_weekday(6), lesson_candidate_threshold=1),
+    rec = run(MeetingTriggers(config=cfg, opener=op, now=lambda: at_weekday(6)),
               observe={"pending_lesson_candidates": 5})
     assert not op.calls and "MT-2" not in types(rec)
+    assert {"meeting_type": "MT-2", "reason": "lesson_backlog_for_persona_prompt",
+            "pending_lesson_candidates": 5} in rec["not_fired"]
 
 
 def test_mt2_mixed_lessons_and_independent_patch_or_window_open_only_once():
@@ -319,9 +326,17 @@ def test_disabled_triggers_open_nothing_and_never_raise():
 
 
 def test_config_from_env_overrides_design_defaults():
-    cfg = MeetingTriggerConfig.from_env({"PANTHEON_MEETING_LESSON_CANDIDATE_THRESHOLD": "5",
-                                         "PANTHEON_MEETING_ENABLED": "false", "PANTHEON_MEETING_QUARTER_END_DAYS": "x"})
-    assert cfg.lesson_candidate_threshold == 5 and cfg.enabled is False and cfg.quarter_end_days == 3
+    cfg = MeetingTriggerConfig.from_env({
+        "PANTHEON_MEETING_LESSON_CANDIDATE_THRESHOLD": "1",
+        "PANTHEON_MEETING_COUNTERFACTUAL_WINDOW_DAYS": "15",
+        "PANTHEON_MEETING_MAX_MEETINGS_PER_PERSONA_PER_WEEK": "5",
+        "PANTHEON_MEETING_ENABLED": "false",
+        "PANTHEON_MEETING_QUARTER_END_DAYS": "x",
+    })
+    assert not hasattr(cfg, "lesson_candidate_threshold")
+    assert cfg.counterfactual_window_days == 15
+    assert cfg.max_meetings_per_persona_per_week == 5
+    assert cfg.enabled is False and cfg.quarter_end_days == 3
     assert MeetingTriggerConfig().counterfactual_window_days == 20
 
 

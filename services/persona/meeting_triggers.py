@@ -49,7 +49,6 @@ _OPEN_PATCH = {"draft", "previewed"}
 @dataclass(frozen=True)
 class MeetingTriggerConfig:
     enabled: bool = True
-    lesson_candidate_threshold: int = 3          # retired for MT-2 auto-convening; retained for env/config compat
     counterfactual_window_days: int = 20         # MT-2: expression-layer window (trading days)
     max_meetings_per_persona_per_week: int = 3   # M9
     max_meetings_per_cycle: int = 3              # one cycle never floods the route
