@@ -173,6 +173,30 @@ def test_consult_request_for_a_deliberative_type_opens_it_within_budget():
     assert packet["persona_cycle"]["decisions"][0]["status"] == "meeting_opened"
 
 
+def test_consult_request_forwards_question_and_only_permitted_public_refs():
+    pub = {"item_id": "facts:strategy_pool:p@6"}
+    priv = {"item_id": "lessons:own:1", "memory_layer": "persona_private"}
+    packet = proposal_packet({"meeting_type": "optimisation_review", "question": "  Should exits\n change? ",
+                              "topic": "ignored"})
+    cyc = packet["persona_cycle"]
+    cyc["case_files"] = {"c1": {"groups": {"facts": {"items": [pub, {"item_id": "facts:registry_entry:a"}]},
+                                           "lessons": {"items": [priv]}}}}
+    cyc["output"]["proposals"][0].update(
+        case_file_item_ids=["facts:strategy_pool:p@6", "lessons:own:1", "facts:stranger"],
+        evidence_refs=["facts:registry_entry:a", "facts:strategy_pool:p@6"])
+    op = Opener()
+    run(triggers(op, day=at_weekday(6)), packet=packet)
+    call = op.calls[0]
+    assert call["topic"] == "Should exits change?"
+    assert call["evidence_refs"] == ["facts:strategy_pool:p@6", "facts:registry_entry:a"]
+
+
+def test_consult_request_without_refs_sends_no_evidence_key():
+    op = Opener()
+    run(triggers(op, day=at_weekday(6)), packet=proposal_packet({"meeting_type": "optimisation_review"}))
+    assert "evidence_refs" not in op.calls[0]
+
+
 def test_consult_request_refusal_reason_is_recorded_in_the_packet():
     packet = proposal_packet({"meeting_type": "MT-5"})
     rec = run(triggers(Opener(refuse="meeting_budget_exhausted"), day=at_weekday(6)), packet=packet)

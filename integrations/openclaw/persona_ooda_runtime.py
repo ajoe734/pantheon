@@ -110,6 +110,20 @@ def build_brokered_cycle_prompt(persona: Mapping[str, Any], observe: Mapping[str
         "Use action=decline with a reason when declining; never claim delivery from reading a ticket. "
         "Cite the ticket's facts:meeting_action_ticket:<ticket_id> item. For later decisions cite "
         "facts:meeting_action_result:<ticket_id> when relevant, including an explicit reason to keep course.\n"
+        "Your original question or work: start from the question or work you already own, your prior decisions "
+        "and the evidence you may share (the CaseFile and the Observe records), what changed since, and what remains "
+        "unresolved. Choose for yourself whether to research with the tools actually offered, wait for a named "
+        "owner, seek human-only input through your real owner (action=request_input), or propose a deliberative "
+        "meeting; no meeting is required and none is expected on a schedule. Independent research and "
+        "kind=no_action with an honest reason remain valid, as do harness-panel consult requests. To "
+        "propose a meeting use kind=consult_request with parameters: meeting_type (one of MT-1 pool evolution "
+        "review, MT-2 optimisation review, MT-3 strategy ideation, MT-4 performance attribution review, "
+        "MT-5 regime interpretation, MT-6 quarterly review; MT-2 for lessons, harness patches or "
+        "counterfactual windows), question (the specific question the meeting should answer, at most 500 "
+        "characters), and optionally subject_ref. Cite in case_file_item_ids the shared CaseFile items the "
+        "meeting should read; never cite private memory. A meeting is not a way to wait for a human: when "
+        "only a human can endorse or supply something, use request_input with the specific next action. Base "
+        "the choice on recorded facts only.\n"
         "Persona:\n" + json.dumps({"persona_id": persona["persona_id"], "mandate": persona.get("mandate")})
         + "\nObserve:\n" + json.dumps(bound_observe(observe), ensure_ascii=False, allow_nan=False)
     )

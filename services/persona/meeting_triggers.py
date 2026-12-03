@@ -873,11 +873,15 @@ class MeetingTriggers:
                 continue  # a gate-panel consult request (e.g. harness patch) stays with its own loop
             pid = ctx["persona"]["persona_id"]
             key = _key("request", ctx["persona"]["tenant_id"], ctx["packet"]["packet_id"], index)
-            topic = str(params.get("topic") or proposal.get("reason") or "")[:500] or f"{mtype} requested by {pid}"
+            question = params.get("question") if isinstance(params.get("question"), str) else ""
+            topic = (" ".join(question.split()) or str(params.get("topic") or proposal.get("reason") or ""))[:500] \
+                or f"{mtype} requested by {pid}"
             before = len(ctx["record"]["refused"])
+            refs = _permitted_refs(proposal, cycle)
             entry = self._convene(ctx, mtype, "persona_consult_request", topic, key,
                                   subject_ref=params.get("subject_ref"),
-                                  participants=params.get("participants"))
+                                  participants=params.get("participants"),
+                                  **({"evidence_refs": refs} if refs else {}))
             outcome = ({"status": "meeting_opened", "meeting_id": entry["meeting_id"]} if entry else
                        {"status": "meeting_refused", "reason": (ctx["record"]["refused"][-1]["reason"]
                         if len(ctx["record"]["refused"]) > before else "already_convened")})
@@ -885,6 +889,29 @@ class MeetingTriggers:
             if index < len(decisions):
                 decisions[index].update(status=outcome["status"], reason=outcome.get("reason") or "meeting_opened",
                                         **({"meeting_id": outcome["meeting_id"]} if entry else {}))
+
+
+MAX_REQUEST_EVIDENCE_REFS = 8
+
+
+def _permitted_refs(proposal: Mapping[str, Any], cycle: Mapping[str, Any]) -> list[str]:
+    """Bounded references a consult_request may share: only item ids of the shared case file the
+    persona was shown (never private memory items), cited by the proposal itself."""
+    allowed: set[str] = set()
+    for case in (cycle.get("case_files") or {}).values():
+        for group in ((case or {}).get("groups") or {}).values():
+            for item in (group or {}).get("items") or []:
+                if not isinstance(item, Mapping) or not isinstance(item.get("item_id"), str):
+                    continue
+                if item.get("memory_layer") == "persona_private" or item.get("relevance_scope") == "persona_private":
+                    continue
+                allowed.add(item["item_id"])
+    cited = [*(proposal.get("case_file_item_ids") or []), *(proposal.get("evidence_refs") or [])]
+    refs: list[str] = []
+    for ref in cited:
+        if isinstance(ref, str) and ref in allowed and ref not in refs:
+            refs.append(ref)
+    return refs[:MAX_REQUEST_EVIDENCE_REFS]
 
 
 # ------------------------------------------------------------------- MT-5 ---

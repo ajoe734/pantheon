@@ -71,6 +71,12 @@ class Subject:
     regime_tag: str = ""
     strategy_families: tuple = ()
     missing_datasets: tuple = ()
+    # The actual question being decided (e.g. a meeting topic). Used only to
+    # build the Search evidence query; "" keeps every existing consumer's query.
+    question: str = ""
+
+
+MAX_QUESTION_CHARS = 500
 
 
 @dataclass(frozen=True)
@@ -360,6 +366,13 @@ def lesson_query(subject: Subject) -> tuple:
     if subject.regime_tag:
         tags.append(f"regime:{subject.regime_tag}")
     return " ".join(t for t in terms if t), tags
+
+
+def evidence_query(subject: Subject) -> str:
+    """Search query for the evidence group: the actual question first, then the strategy terms."""
+    query, _tags = lesson_query(subject)
+    question = " ".join(str(subject.question or "").split())[:MAX_QUESTION_CHARS]
+    return f"{question} {query}".strip() if question else query
 
 
 def subject_anchors(subject: Subject) -> list:
@@ -960,7 +973,7 @@ def source_event_ref(value: Any) -> Optional[str]:
 
 
 def _evidence(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets, g: _Group) -> None:
-    query, _tags = lesson_query(subject)
+    query = evidence_query(subject)
     actor_ref, role_refs = _search_caller_identity(owners.search, caller)
     body = {"query": query, "retrieval_mode": "hybrid", "actor_ref": actor_ref,
             "role_refs": role_refs, "purpose": "decision_case_file",
@@ -1038,6 +1051,10 @@ def compose_case_file(subject: Subject, caller: Caller, owners: Owners, *,
         "groups": rendered,
         "execution_may_read": False,
     }
+    if subject.question:
+        # Show the query Search actually received; absent when no question was supplied.
+        body["subject"]["question"] = " ".join(str(subject.question).split())[:MAX_QUESTION_CHARS]
+        body["evidence_query"] = evidence_query(subject)
     if subject.strategy_families:
         body["subject"]["strategy_families"] = list(subject.strategy_families)
     if subject.missing_datasets:

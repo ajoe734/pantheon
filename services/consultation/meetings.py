@@ -1255,6 +1255,8 @@ def compose_meeting_case_file(
             tenant_id=tenant_id or "default",
             strategy_family=meeting_code or "consult",
             member_artifact_refs=tuple(bounded_registry_refs),
+            # The meeting's actual question drives the Search evidence query.
+            question=str(topic or ""),
         ),
         caller,
         eff_owners,

@@ -870,6 +870,20 @@ class CaseFileQueryAttributionTests(unittest.TestCase):
         self.assertEqual(out_plain["digest"], out_attr["digest"])
         self.assertNotIn("evt-1", json.dumps(out_attr))
 
+    def test_same_strategy_two_questions_issue_distinct_search_queries(self):
+        from dataclasses import replace
+        q1, out1 = self._search_body(OP, replace(subject(), question="Why did exits lag in March?"))
+        q2, out2 = self._search_body(OP, replace(subject(), question="Should the concentration cap be lowered?"))
+        plain, out_plain = self._search_body(OP)
+        self.assertNotEqual(q1["query"], q2["query"])
+        self.assertTrue(q1["query"].startswith("Why did exits lag in March?"))
+        self.assertIn(subject().strategy_family, q1["query"])
+        self.assertEqual(out1["evidence_query"], q1["query"])
+        self.assertEqual(out2["evidence_query"], q2["query"])
+        # existing consumers: no question -> identical query, no new body keys
+        self.assertEqual(plain["query"], cf.lesson_query(subject())[0])
+        self.assertNotIn("evidence_query", out_plain)
+
     def test_source_event_ref_bounds(self):
         self.assertEqual(cf.source_event_ref("  rd-abc  "), "rd-abc")
         self.assertEqual(cf.source_event_ref("x" * 256), "x" * 256)
