@@ -588,6 +588,35 @@ done
 docker compose run --rm collector-worker --policy-file /app/fetch-policy.json validate-config
 ```
 
+### 3b. Same-Day Suspension Coverage After the 15:00 Taipei Publish Rule
+
+The generic `pantheon-collector@collector-tw-trading-suspension` timer (00/06/12/18:15Z) asks TWTAWU only
+through `latest_published_trading_date`, which is the previous weekday before 15:00 Taipei (07:00Z). The
+first bundle that named session D was therefore D's 12:15Z run, and hosted only pulled it the next UTC day.
+
+`capture-close` (the existing `pantheon-collector-close.timer`, Mon-Fri 14:40-23:00 Taipei) now also runs
+`capture_post_close_suspension` after the price close in the same process:
+
+- From 15:00 Taipei, on a trading day, once the publish rule names D: one TWSE TWTAWU request with
+  `startDate=20240101&endDate=<D>` and one TPEx `sprcHis?date=<D's year>` request, each its own bundle
+  (`postclose-twse-<D>-HHMM`, `postclose-tpex-<D>-HHMM`). Each request goes through the source's fetcher: allowed
+  hosts only, one connection, the shared per-host gate and `min_interval_seconds` (5 s) spacing.
+- Hard cap: at most 2 post-close requests per trading day in total, failures included (each venue run is one
+  request, counted before it is made). A venue that failed is retried on a later tick only while the daily total is
+  below 2; otherwise the 6-hourly runs remain the fallback. State lives in the existing close-capture state entry
+  (`close_capture["collector-tw-trading-suspension"]` in the collector state store, published to `status.json` by the
+  existing close-capture status writer); there is no separate ledger file.
+- Disabled while `collector-tw-trading-suspension` is `"enabled": false`; no request is made before 15:00 Taipei,
+  on weekends or on listed closures. The 6-hourly runs and the 15:00 publish rule are unchanged.
+- Extra requests per day: at most 2, also on a degraded day (about 181 KB TWSE + about 2.4 KB TPEx, the sizes of the recorded responses).
+
+Hosted: `collector-tw-trading-suspension` keeps its persisted `interval_seconds` 86400 (due at
+`last_success + 86400`, about 00:16Z each UTC day, then continuations while the bundle cursor is behind) and is
+additionally due at 15:30 Taipei (07:30Z) on session days, defined in
+`services/source_ingestion/chip_publication_schedule.py` (`COLLECTOR_PUBLICATION_DUE_SCHEDULES`) and applied in the
+runtime freshness readback. No hosted state edit is needed. No operator step beyond deploying this directory to
+`/opt/pantheon-collector` and `systemctl daemon-reload` is required; the timer file is unchanged.
+
 ### 4. Two-Year History Recovery Analysis and Bounded Re-Collection Plan
 
 Nothing is re-collected by `COLLECTOR-TW-SUSPENSION-HOLIDAYS-20261115`:
@@ -841,3 +870,180 @@ nonempty `evidence_ref` to the hosted-ops/operator decision. An unexplained disa
 timer does not pass. Keep exact collector and hosted release identities beside
 the probe output. Broader hosted intake acceptance stays with
 `COLLECTOR-HOSTED-INTAKE-ACCEPTANCE-20261113`.
+
+## Taiwan corporate actions (disabled pending operator approval)
+
+SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202 adds the disabled source
+`collector-tw-corporate-actions`. **Do not activate on collector or hosted
+without explicit operator approval obtained by market-data owner `cb4f6795`.**
+B1 (official TWSE公文公告 par-value letter resolution for all seven historical
+TWTB8U par-reference rows), B2 (bounded raw/normalized run-file and raw bundle
+cache caps/cleanup), and B3 (post-commit consumer index publication at the
+authoritative committed source receipt in `services/source_ingestion/pipeline.py`)
+are implemented and verified offline. Raw verification, run files and delivery
+ack alone never publish consumer-visible actions; post-ack
+watermark/observed/index failures roll back the watermark/receipt and retry
+safely. Exact responses, hashes, query forms, runtime budget and remaining
+operator-gated hosted acceptance are in the task's
+`docs/deployment/evidence/.../evidence.json`. The worker has not installed
+anything on the collector host or hosted.
+
+| Venue | Report endpoints under the official HTTPS origin |
+| --- | --- |
+| TWSE | `/rwd/zh/split/TWTCAU`, `/rwd/zh/change/TWTB8U` |
+| TWSE | `/rwd/zh/reducation/TWTAUU` (official spelling), `/rwd/zh/exRight/TWT49U` |
+| TWSE | `/rwd/zh/announcement/announcement`, `/rwd/zh/announcement/announcement_detail` (公文公告, advertised start 2016) |
+| TPEx | `/www/zh-tw/bulletin/etfSplitRslt`, `/www/zh-tw/bulletin/etfRvsRslt` |
+| TPEx | `/www/zh-tw/bulletin/pvChgRslt`, `/www/zh-tw/bulletin/revivt`, `/www/zh-tw/bulletin/exDailyQ` |
+
+TWSE uses `startDate=YYYYMMDD&endDate=YYYYMMDD&response=json`; TPEx uses
+`startDate=YYYY/MM/DD&endDate=YYYY/MM/DD&response=json`. Recorded inventories
+cover 2024-11-11..2026-12-02 (TPEx ETF split/reverse-split tables verified
+empty for that range). Preview tables `split/TWTC9U` and `change/TWTB7U` are
+current/latest schedules; historical date parameters do not replay them. When a
+historical TWSE `change/TWTB8U` par-value row lacks `quantity_factor` or
+`halt_start` from `TWTB7U`, the spider queries TWSE公文公告
+`/rwd/zh/announcement/announcement?startDate=YYYYMMDD&endDate=YYYYMMDD&keyword=<code>&response=json`
+(bounded 60-day lookback ending at the TWTB8U resumption date) and fetches at
+most 5 matching par-value letter IDs from
+`/rwd/zh/announcement/announcement_detail?id=<ID>&response=json`. It derives
+`quantity_factor` strictly from disclosed old/new face values (`old / new`),
+extracts only the explicit market trading suspension clause (never substituting
+shareholder-register closure dates), preserves genuine TWTB8U reference prices
+and resumption dates, and fails closed if no matching letter is found.
+Measured B1 budget delta across all 7 historical rows: 14 requests (~70 s at
+>=5 s spacing) and 14,986 B raw responses (3,868 B search + 11,118 B detail;
+worst-case <=6 requests/unresolved row inside the existing 1,024-request /
+64-MiB caps; 0 extra daily requests when no new unresolved par-value row
+occurs). TWSE dividend details use `exRight/TWT49UDetail?STK_NO=...&T1=YYYYMMDD`;
+reduction details use `reducation/TWTAVUDetail?STK_NO=...&FILE_DATE=...`.
+ETF archive `/zh/ETFortune/announcementList?type=other&max=10&offset=N` is global:
+`fund` is ignored and the page size is capped at ten. The walk stops at the
+requested notices/date floor or refuses after 400 pages. Notices are fetched
+only from the official `/zh/ETFortune/announcement` route.
+
+The intended cadence is once per day after 18:30 Asia/Taipei, with seven
+calendar days of correction lookback. `deploy/collector/systemd/pantheon-collector-daily@.timer`
+schedules that single daily slot (`OnCalendar=*-*-* 10:45:00 UTC` = 18:45
+Asia/Taipei, `Persistent=true`, `RandomizedDelaySec=300`) and starts the
+existing `pantheon-collector@%i.service`. **Never enable the 6-hourly
+`pantheon-collector@` timer** (`pantheon-collector@collector-tw-corporate-actions.timer`)
+or the hourly timer for this source: `collector_stack` has no cadence gate
+(`cadence_seconds` in `fetch-policy.json` is metadata only), so the 6-hourly
+timer would run four 7-day lookbacks per day and quadruple exchange requests.
+Merging this timer unit does not touch the collector host or hosted; market-data
+owner `cb4f6795` installs and enables it after merge under the operator approval
+of 2026-12-03:
+
+```bash
+sudo cp /opt/pantheon-collector/systemd/pantheon-collector-daily@.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl disable --now pantheon-collector@collector-tw-corporate-actions.timer pantheon-collector-hourly@collector-tw-corporate-actions.timer || true
+sudo systemctl enable --now pantheon-collector-daily@collector-tw-corporate-actions.timer
+```
+
+Daily timer runtime budget (no new writer): one collector run per day. Each
+seven-calendar-day lookback issues 11 base requests (9 date-filtered official
+report endpoints + 2 current TWSE previews `TWTC9U`/`TWTB7U`) plus conditional
+per-event detail/archive fetches when matching TWSE capital events occur in the
+window. Measured across all 746 seven-day windows sliced from the recorded
+2024-11-11..2026-12-02 fixtures (`services/source_ingestion/tests/fixtures/tw_corporate_action/`),
+one run makes 11–31 requests (median 13, p95 22; 182/746 days at the 11-request
+base) and receives 7,141–110,904 B of responses (median 16,835 B, p95 80,617 B;
+the full two-year 11 base fixtures total 1,140,102 B), bounded by the existing
+1,024 requests/run and 64 MiB (67,108,864 B) responses/run caps. Daily growth
+at 1 run/day is 1 collector bundle/day (pruned at 90 days by existing
+`pantheon-collector-prune.timer`, <=90 daily runs retained), plus unchanged
+hosted targets (~33 KiB/day SQLite, ~0.94 MiB/day hosted JSONL before write-time
+pruning). The runner supplies the venue gate; policy enforces one connection and
+>=5 seconds between requests, a fixed allowlist and 1024 requests/run. Runs
+refuse above 64 MiB of responses or 12,000 event rows. There is no proxy,
+stealth, login or refusal retry. Every response, including an empty table, has a
+hashed `collector_bundle.v1` observation in companion dataset
+`tw_corporate_action_capture`.
+
+After the market-data owner obtains operator approval and installs/enables the
+source, the bounded one-time two-year backfill entry point (unaffected by the
+daily timer) is:
+
+```bash
+python -m collector_stack.backfill --root <collector-root> --policy <installed-policy> --salt-file <existing-hmac-file> --start-date 2024-11-11 --end-date YYYY-MM-DD
+```
+
+The installed policy must enable the source. The range must stay within
+2024-11-11..the run date and at most 800 calendar days (the fixed start is already
+slightly more than two years before December 2026). First refusal, parse failure
+or exhausted bound returns incomplete; partial/paused runs are not successes.
+No new resume ledger is created.
+
+Consumer contract for dataset owner `2dc972b7`
+(`GOVERNED-PRICES-SPLIT-ADJUSTED-DATASET-AND-POOL-MARKET-20261202`), paper owner
+`77b586b6` (`PAPER-QUANTITY-CORPORATE-ACTION-ADJUST-20261202`), and
+non-traded-replay owner `5724fc3b` (`SCREEN-BACKTEST-NON-TRADED-NO-FILL-20261202`):
+`services.source_ingestion.corporate_action_reader.read_corporate_actions(root,
+symbols, start_session, end_session, *, as_of=None)` returns
+`{schema_version: "tw_corporate_action_read.v1", actions, halt_windows, coverage}`.
+Each `actions` row carries `action_id`, `venue`, `symbol`, `action_type`,
+`effective_date`, `halt_start`, `halt_end_inclusive`, `resume_date`,
+`previous_close`, `reference_price`, `ratio_as_published`, `price_factor`,
+`quantity_factor` (explicit float when officially published; `null` with
+`adjustment_eligible: false` whenever an official ratio is absent so paper
+consumers fail closed rather than guess), `old_par_value`, `new_par_value`,
+`official_notice_id`, `official_notice_no`, `official_notice_date`,
+`cash_dividend`, `capital_return`, `adjustment_eligible`, `revision_id`,
+`supersedes_revision`, `available_time`, `response_sha256`, `bundle_run_id`,
+and `provenance`. `halt_windows` returns half-open `[halt_start, resume_date)`
+entries (`action_id`, `symbol`, `venue`, `halt_start`, `resume_date`). Bare
+codes query both venues; canonical codes accept `.TWSE` or `.TPEx`. Cost is
+<=4 indexed range probes per bare code (<=2 per qualified code), plus one
+indexed revision lookup per matched action. No HTTP or filesystem/store scan.
+Limits: 10,000 symbols and 800 calendar days. A missing index raises
+`CorporateActionUnavailable`; absence does not prove complete coverage. `as_of`
+selects the latest correction already observed at that time; a backfill is
+never made available retroactively.
+
+Identity is `(venue,symbol,action_type,effective_date)`. Published prices stay
+published prices; share factors require an explicit published ratio/share count.
+Never invert a rounded price factor to invent quantities. Cash-only events have
+unit factors and are ineligible. Combined stock/cash events neutralize the cash
+leg; rights subscriptions and missing details remain ineligible. Corrections
+retain their history, and an older replay cannot replace a newer correction.
+
+After installation/backfill and the first serving Root, the market-data owner
+runs the read-only known-instance probe:
+
+```bash
+python -m services.source_ingestion.corporate_action_reader --root <market-data-store>
+```
+
+It checks 0050 (47.16; quantity 4; 2025-06-11..17 halt), 00631L (20.14;
+quantity 22; 2026-03-25..30 halt), 6669 (stock dividend; 2614.99; quantity 2.9828)
+and no capital adjustment on the ordinary 2317/3665 halt dates. Three trading
+days of daily intake without dead letters still need separate hosted evidence.
+Local fixtures satisfy neither hosted gate.
+
+Storage is registered in `docs/operations/storage-manifest.json`. Offline base
+reference measurement: 5621 rows, median 719 B/row (max 779 B), SQLite 6561792 B
+including indexes; raw+normalized JSONL run files 42237946 B across 900 files
+(450 raw 21366297 B + 450 normalized 20871649 B; 7514.31 B/row), and a 500-event
+collector pull measures 4088422 B across 280 run files plus 2678331 B raw bundle
+cache. This excludes per-security detail/provenance expansion and is not a hosted
+measurement. Budget 6000 new events/year and 12000/two-year recovery, plus
+corrections. The index refuses above 100000 revisions, 16 KiB/row or 128 MiB; its
+rollback journal can transiently add another 128 MiB and is removed on transaction
+completion. History is never silently evicted: capacity requires an owner-approved
+archive/rebuild. Collector bundles reuse the existing 90-day pruner (<=90 daily
+runs plus approved recovery at the intended cadence, <=64 MiB raw responses/run).
+Hosted JSONL run files (`tw_corporate_action`, `tw_corporate_action_capture`) are
+capped at 128 MiB / 4096 files / 90 days with write-time oldest-first pruning in
+`MarketDataStorageWriter` (never touching `actions.sqlite3`, other datasets, or
+pending unpublished committed run files); hosted raw bundle caches are capped at
+128 MiB / 120 bundles / 90 days in `CollectorBundleAdapter`. Consumer index
+publication runs only after the authoritative committed source receipt, delivery
+ack, watermark, and observed-state write succeed in
+`services/source_ingestion/pipeline.py`, with idempotent durable crash recovery
+of pending committed receipts on restart and subsequent verified runs (including
+`no_new_data`).
+Keep this source disabled until explicit operator approval for collector
+installation/backfill and three-trading-day hosted proof are completed under
+market-data owner `cb4f6795`.

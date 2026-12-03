@@ -240,6 +240,83 @@ def _symbols(universe):
                    for code, venue in map(normalize_taiwan_symbol, universe)})
 
 
+# The status of the corporate-action store is one local indexed read; a slow or unreadable one is an unknown status.
+CORPORATE_ACTION_READ_TIMEOUT_SECONDS = 10.0
+_VENUE_OF_KEY = {"TW": "TWSE", "TWO": "TPEx"}
+
+
+def _non_traded_sessions(attestation: Mapping) -> dict:
+    """Per-session non-traded map from the owner's attestation, keyed by ``candidate_pool_market`` symbols.
+
+    Additive and execution-only: screen eligibility, factors and selection never read it. A missing or
+    malformed owner block is an unknown status (empty map, every venue unknown), never "traded".
+    """
+    from services.registry.candidate_pool import canonical_symbol
+
+    block = (attestation.get("suspended") or {}).get("non_traded") if isinstance(attestation, Mapping) else None
+    if not isinstance(block, Mapping) or not isinstance(block.get("sessions"), Mapping):
+        return {"schema_version": "non_traded_sessions.v1", "status": "unknown", "sessions": {},
+                "status_unknown": {}, "reason": "attestation carries no non-traded status"}
+    sessions: dict[str, dict] = {}
+    for session, venues in block["sessions"].items():
+        for venue, item in (venues or {}).items():
+            for name in ("no_close_row", "suspension_record"):
+                for symbol in item.get(name) or ():
+                    try:
+                        key = canonical_symbol(symbol)
+                    except ValueError:  # not a screenable equity: no screen decision can name it
+                        continue
+                    sessions.setdefault(session, {}).setdefault(key, {
+                        "inputs": [], "ref": str(item.get("ref") or "")})["inputs"].append(name)
+    unknown = {}
+    for venue, days in (block.get("status_unknown") or {}).items():
+        unknown["TW" if venue == "TWSE" else "TWO"] = list(days)
+    return {"schema_version": "non_traded_sessions.v1", "status": "known", "sessions": sessions,
+            "status_unknown": unknown}
+
+
+def _corporate_action_halts(root: Path, symbols: list[str], sessions: list[str],
+                            timeout_seconds: float = CORPORATE_ACTION_READ_TIMEOUT_SECONDS) -> dict:
+    """Official half-open halt windows of the corporate-action reader; a failure or timeout is unknown."""
+    from datetime import date, timedelta
+    from services.source_ingestion.corporate_action_reader import MAX_SPAN_DAYS, read_corporate_actions
+
+    result: dict = {}
+
+    def read() -> None:
+        try:
+            qualified = sorted({f"{key.split('.')[0]}.{_VENUE_OF_KEY[key.split('.')[1]]}" for key in symbols})
+            first, last, windows, seen = date.fromisoformat(sessions[0]), date.fromisoformat(sessions[-1]), [], set()
+            while first <= last:
+                stop = min(last, first + timedelta(days=MAX_SPAN_DAYS))
+                got = read_corporate_actions(root, qualified, first.isoformat(), stop.isoformat())
+                by_id = {a["action_id"]: a for a in got["actions"]}
+                for w in got["halt_windows"]:
+                    if w["action_id"] in seen:
+                        continue
+                    seen.add(w["action_id"])
+                    action = by_id.get(w["action_id"]) or {}
+                    code = w["symbol"]
+                    windows.append({"symbol": f"{code}.{'TW' if w['venue'] == 'TWSE' else 'TWO'}",
+                                    "halt_start": w["halt_start"], "resume_date": w["resume_date"],
+                                    "action_id": w["action_id"],
+                                    "ref": f"tw_corporate_action/{w['action_id']}#rev{action.get('revision_id')}"})
+                first = stop + timedelta(days=1)
+            result["value"] = {"schema_version": "corporate_action_halts.v1", "status": "known",
+                               "windows": sorted(windows, key=lambda w: (w["symbol"], w["halt_start"]))}
+        except Exception as exc:
+            result["value"] = {"schema_version": "corporate_action_halts.v1", "status": "unknown", "windows": [],
+                               "reason": "corporate_action_read_error:" + type(exc).__name__}
+
+    worker = threading.Thread(target=read, name="discovery-corporate-action-read", daemon=True)
+    worker.start()
+    worker.join(timeout_seconds)
+    if worker.is_alive() or "value" not in result:
+        return {"schema_version": "corporate_action_halts.v1", "status": "unknown", "windows": [],
+                "reason": "corporate_action_read_timeout"}
+    return result["value"]
+
+
 def market_from_dataset(dataset: Mapping, *, root: str | Path | None = None,
                         timeout_seconds: float = SURVIVORSHIP_READ_TIMEOUT_SECONDS) -> dict:
     """``candidate_pool_market.v1`` of the governed boundary, from the dataset's own stored bars only.
@@ -278,9 +355,14 @@ def market_from_dataset(dataset: Mapping, *, root: str | Path | None = None,
     return {"schema_version": "candidate_pool_market.v1", "scope": "all_governed_tw",
             "source_refs": list(dataset["source_dataset_refs"]), "trading_sessions": ordered,
             "calendar_coverage_through": ordered[-1], "symbols": symbols,
+            "non_traded_sessions": _non_traded_sessions(attestation),
+            "corporate_action_halts": _corporate_action_halts(
+                Path(root) if root is not None else store_root(), sorted(symbols), ordered),
             "includes_delisted": attestation["includes_delisted"],
             "includes_suspended": attestation["includes_suspended"],
-            "survivorship_attestation": attestation, "survivorship_read": measurement}
+            "survivorship_attestation": attestation, "survivorship_read": measurement,
+            **({"price_adjustment": copy.deepcopy(dataset["price_adjustment"])}
+               if isinstance(dataset.get("price_adjustment"), Mapping) else {})}
 
 
 def compile_template(template: Mapping, *, universe: list[str], demand: Mapping,

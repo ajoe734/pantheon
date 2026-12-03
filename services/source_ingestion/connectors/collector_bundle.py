@@ -440,6 +440,17 @@ REGIME_INDEX_BREADTH_DATASETS = frozenset({TW_INDEX_DATASET, TW_INDEX_OHLC_COLLE
 TW_TRADING_HOLIDAYS_DATASET = "tw_trading_holidays"
 TW_TRADING_SUSPENSION_DATASET = "tw_trading_suspension"
 SURVIVORSHIP_EVIDENCE_DATASETS = frozenset({TW_TRADING_HOLIDAYS_DATASET, TW_TRADING_SUSPENSION_DATASET})
+CORPORATE_ACTION_DATASET = "tw_corporate_action"
+CORPORATE_ACTION_RAW_CACHE_MAX_BYTES = 128 * 1024 * 1024
+CORPORATE_ACTION_RAW_CACHE_MAX_BUNDLES = 120
+CORPORATE_ACTION_RAW_CACHE_RETENTION_DAYS = 90
+CORPORATE_ACTION_KEYS = (
+    "action_id", "venue", "action_type", "effective_date", "halt_start", "halt_end_inclusive", "resume_date",
+    "previous_close", "reference_price", "ratio_as_published", "price_factor", "quantity_factor",
+    "old_par_value", "new_par_value", "official_notice_id", "official_notice_no", "official_notice_date",
+    "cash_dividend", "capital_return", "adjustment_eligible", "api_endpoint", "response_sha256", "provenance",
+    "coverage_start", "coverage_end", "report",
+)
 # Raw source values of the two datasets, kept as the official pages state them; nothing is derived.
 SURVIVORSHIP_EVIDENCE_KEYS = (
     "venue", "api_endpoint", "official_publication_ref", "holiday_name", "description", "is_closed",
@@ -1663,7 +1674,8 @@ class CollectorBundleAdapter:
                             window_stops[key] = 0
                             continue
                 if (self.source_type == "market" and self.dataset not in PRIORITY_LATEST_DATASETS
-                        and self.dataset not in SURVIVORSHIP_EVIDENCE_DATASETS):
+                        and self.dataset not in SURVIVORSHIP_EVIDENCE_DATASETS
+                        and self.dataset != CORPORATE_ACTION_DATASET):
                     candidate = self._verified_metadata(transport, entry)
                     metadata_bundle = candidate
                     if candidate.status == "complete":
@@ -2319,6 +2331,11 @@ class CollectorBundleAdapter:
                 if row.get(optional) not in (None, "", [], {}):
                     metadata[optional] = row[optional]
 
+        if self.dataset == CORPORATE_ACTION_DATASET:
+            for key in CORPORATE_ACTION_KEYS:
+                if key in row:
+                    metadata[key] = row[key]
+
         if self.source_type in {"macro", "social"}:
             # Provider item labels cannot turn raw evidence into a governed row.
             metadata["dataset"] = (self.dataset if self.dataset not in {
@@ -2370,6 +2387,33 @@ class CollectorBundleAdapter:
                     market_row.setdefault(market_key, metadata[market_key])
             if self.dataset in SURVIVORSHIP_EVIDENCE_DATASETS:
                 market_row = self._survivorship_evidence_row(item_id, market_row, metadata)
+            if self.dataset == CORPORATE_ACTION_DATASET:
+                from ..corporate_action_reader import SOURCE_ID, action_id
+                from urllib.parse import urlsplit
+
+                endpoint = urlsplit(url)
+                valid_endpoint = (endpoint.scheme == "https" and endpoint.hostname in {"www.twse.com.tw", "www.tpex.org.tw"}
+                                  and endpoint.port in (None, 443) and not endpoint.username and not endpoint.password)
+                if (self.source_id != SOURCE_ID or not valid_endpoint or manifest_item.get("http_status") != 200
+                        or row.get("response_sha256") != sha):
+                    raise SourceEvidenceError("invalid official corporate-action provenance")
+                market_row.update({k: metadata[k] for k in CORPORATE_ACTION_KEYS if k in metadata})
+                market_row.update(available_time=_iso(fetched_at), bundle_run_id=bundle.run_id)
+                if row.get("dataset") == "tw_corporate_action_capture":
+                    market_row["dataset"] = metadata["dataset"] = "tw_corporate_action_capture"
+                else:
+                    expected = action_id(str(row.get("venue", "")), str(row.get("symbol", "")),
+                                         str(row.get("action_type", "")), str(row.get("effective_date", "")))
+                    if row.get("action_id") != expected:
+                        raise SourceEvidenceError("invalid official corporate-action identity")
+                    for key in ("price_factor", "quantity_factor", "previous_close", "reference_price", "old_par_value", "new_par_value"):
+                        value = row.get(key)
+                        if value is not None and (isinstance(value, bool) or not isinstance(value, (float,int))
+                                                  or not 0 < value < float("inf")):
+                            raise SourceEvidenceError("invalid corporate-action factor/price")
+                    market_row["date"] = row["effective_date"]
+                    if row.get("action_type") in {"cash_dividend", "rights_issue", "unclassified"} and row.get("adjustment_eligible"):
+                        raise SourceEvidenceError("unsupported corporate action cannot be adjustment eligible")
             exchange = str(market_row.get("exchange") or "").upper()
             if self.dataset in PRIORITY_LATEST_DATASETS and market_row.get("symbol") and exchange in {"TWSE", "TPEX"}:
                 # Same canonical identity as the official OpenAPI row, so a session's collector and
@@ -2530,7 +2574,7 @@ class CollectorBundleAdapter:
             trade_date = date.fromisoformat(str(row["trade_date"]).strip())
         except ValueError as exc:
             raise SourceEvidenceError(f"collector item {item_id} has an invalid trade_date") from exc
-        if self.dataset in SURVIVORSHIP_EVIDENCE_DATASETS:
+        if self.dataset in SURVIVORSHIP_EVIDENCE_DATASETS or self.dataset == CORPORATE_ACTION_DATASET:
             if published_at > fetched_at:
                 raise SourceEvidenceError(f"collector item {item_id} published_at is after its fetch time")
             return published_at
@@ -3029,6 +3073,188 @@ class CollectorBundleAdapter:
                 tmp = manifest_path.with_name(f".manifest.{os.getpid()}.tmp")
                 tmp.write_text(json.dumps(bundle.manifest, sort_keys=True), encoding="utf-8")
                 os.replace(tmp, manifest_path)
+        # Verification/raw caching is not accepted-ingest authority. In
+        # particular, do not publish corporate actions here or from the delivery
+        # acknowledgement: the pipeline publishes the consumer index only after
+        # the authoritative committed source receipt in pipeline.py.
+        if self.dataset == CORPORATE_ACTION_DATASET:
+            protected = {self._raw_bundle_path(bundle).resolve() for bundle, _ in plan}
+            self._prune_corporate_action_raw_bundles(protected)
+
+    @staticmethod
+    def _measure_raw_bundle_dir(bundle_dir: Path) -> tuple[int, int, bool]:
+        """Return (size_bytes, latest_mtime_ns, unreadable) for a raw bundle directory."""
+        size = 0
+        mtime_ns = 0
+        unreadable = False
+
+        def _on_walk_error(_exc: OSError) -> None:
+            nonlocal unreadable
+            unreadable = True
+
+        for dirpath, _dirnames, filenames in os.walk(bundle_dir, onerror=_on_walk_error):
+            parent = Path(dirpath)
+            for name in filenames:
+                path = parent / name
+                try:
+                    st = path.lstat()
+                except OSError:
+                    unreadable = True
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    size += st.st_size
+                    mtime_ns = max(mtime_ns, st.st_mtime_ns)
+        if mtime_ns == 0:
+            try:
+                mtime_ns = bundle_dir.lstat().st_mtime_ns
+            except OSError:
+                unreadable = True
+        return size, mtime_ns, unreadable
+
+    def _scan_corporate_action_raw_bundles(
+        self,
+        base: Path,
+        *,
+        prior_sizes: Mapping[Path, int] | None = None,
+    ) -> tuple[list[tuple[int, int, str, Path, bool]], bool]:
+        bundles: list[tuple[int, int, str, Path, bool]] = []
+        any_unreadable = False
+        try:
+            with os.scandir(base) as it:
+                date_entries = sorted(it, key=lambda entry: entry.name)
+        except FileNotFoundError:
+            return bundles, False
+        except OSError:
+            return bundles, True
+
+        for date_entry in date_entries:
+            if not date_entry.name.startswith("date="):
+                continue
+            try:
+                is_date_dir = date_entry.is_dir(follow_symlinks=True)
+            except OSError:
+                any_unreadable = True
+                continue
+            if not is_date_dir:
+                continue
+            date_dir = Path(date_entry.path)
+            try:
+                with os.scandir(date_dir) as bundle_it:
+                    bundle_entries = sorted(bundle_it, key=lambda entry: entry.name)
+            except OSError:
+                any_unreadable = True
+                continue
+            for bundle_entry in bundle_entries:
+                if not bundle_entry.name.startswith("bundle-"):
+                    continue
+                try:
+                    is_bundle_dir = bundle_entry.is_dir(follow_symlinks=True)
+                except OSError:
+                    any_unreadable = True
+                    continue
+                if not is_bundle_dir:
+                    continue
+                bundle_dir = Path(bundle_entry.path)
+                size, mtime_ns, unreadable = self._measure_raw_bundle_dir(bundle_dir)
+                if unreadable:
+                    any_unreadable = True
+                    if prior_sizes is not None:
+                        size = max(size, prior_sizes.get(bundle_dir, 0))
+                try:
+                    has_boundary = (bundle_dir / "persisted_boundary.json").is_file()
+                except OSError:
+                    has_boundary = False
+                    any_unreadable = True
+                bundles.append((mtime_ns, size, date_entry.name, bundle_dir, has_boundary))
+        return bundles, any_unreadable
+
+    def _remove_corporate_action_raw_bundle(self, bundle_dir: Path, prior_size: int) -> tuple[bool, int]:
+        """Remove a raw bundle directory and report (fully_removed, actual_remaining_bytes)."""
+        shutil.rmtree(bundle_dir, ignore_errors=True)
+        try:
+            bundle_dir.lstat()
+        except FileNotFoundError:
+            return True, 0
+        except OSError:
+            return False, prior_size
+        remaining_size, _mtime_ns, unreadable = self._measure_raw_bundle_dir(bundle_dir)
+        if unreadable:
+            remaining_size = max(remaining_size, prior_size)
+        return False, remaining_size
+
+    def _prune_corporate_action_raw_bundles(self, protected: set[Path]) -> None:
+        """Bound and clean cached corporate-action raw bundle directories only.
+
+        Keeps every bundle in the active pull plus the newest persisted boundary
+        bundle so verified no-new-data boundary checks remain intact. Only bytes
+        and bundle directories actually removed from disk are counted as reclaimed;
+        failed, partial, or unreadable scans/deletions fail closed if caps remain
+        exceeded or unverifiable.
+        """
+        base = self._raw_root() / "raw" / _slug(self.connector_id) / _slug(self.dataset)
+        bundles, initial_unreadable = self._scan_corporate_action_raw_bundles(base)
+        if initial_unreadable:
+            raise SourceEvidenceError(
+                "corporate-action raw bundle cache cap unverifiable: unreadable raw bundle cache directory"
+            )
+        if not bundles:
+            return
+        prior_sizes = {bundle_dir: size for _mtime_ns, size, _date_name, bundle_dir, _has_boundary in bundles}
+        protected_resolved = {Path(p).resolve() for p in protected}
+        persisted = [b for b in bundles if b[4]]
+        if persisted:
+            newest_persisted = max(persisted, key=lambda b: (b[2], b[0], b[3].name))
+            protected_resolved.add(newest_persisted[3].resolve())
+        total_bytes = sum(b[1] for b in bundles)
+        total_bundles = len(bundles)
+        touched_dates: set[Path] = set()
+        cutoff_ns = (
+            int((time.time() - CORPORATE_ACTION_RAW_CACHE_RETENTION_DAYS * 86400) * 1_000_000_000)
+            if CORPORATE_ACTION_RAW_CACHE_RETENTION_DAYS > 0
+            else None
+        )
+        unprotected: list[tuple[int, int, Path]] = []
+        for mtime_ns, size, _date_name, bundle_dir, _has_boundary in bundles:
+            if bundle_dir.resolve() in protected_resolved:
+                continue
+            if cutoff_ns is not None and mtime_ns < cutoff_ns:
+                removed, remaining_size = self._remove_corporate_action_raw_bundle(bundle_dir, size)
+                total_bytes = total_bytes - size + remaining_size
+                if removed:
+                    total_bundles -= 1
+                touched_dates.add(bundle_dir.parent)
+            else:
+                unprotected.append((mtime_ns, size, bundle_dir))
+        unprotected.sort(key=lambda b: (b[0], b[2].as_posix()))
+        for _mtime_ns, size, bundle_dir in unprotected:
+            if (total_bytes <= CORPORATE_ACTION_RAW_CACHE_MAX_BYTES
+                    and total_bundles <= CORPORATE_ACTION_RAW_CACHE_MAX_BUNDLES):
+                break
+            removed, remaining_size = self._remove_corporate_action_raw_bundle(bundle_dir, size)
+            total_bytes = total_bytes - size + remaining_size
+            if removed:
+                total_bundles -= 1
+            touched_dates.add(bundle_dir.parent)
+        for date_dir in touched_dates:
+            try:
+                if date_dir.is_dir() and not any(date_dir.iterdir()):
+                    date_dir.rmdir()
+            except OSError:
+                pass
+        retained, any_unreadable = self._scan_corporate_action_raw_bundles(base, prior_sizes=prior_sizes)
+        retained_bytes = sum(b[1] for b in retained)
+        retained_bundles = len(retained)
+        if (retained_bytes > CORPORATE_ACTION_RAW_CACHE_MAX_BYTES
+                or retained_bundles > CORPORATE_ACTION_RAW_CACHE_MAX_BUNDLES):
+            raise SourceEvidenceError(
+                f"corporate-action raw bundle cache cap exceeded: "
+                f"bytes={retained_bytes}/{CORPORATE_ACTION_RAW_CACHE_MAX_BYTES} "
+                f"bundles={retained_bundles}/{CORPORATE_ACTION_RAW_CACHE_MAX_BUNDLES}"
+            )
+        if any_unreadable:
+            raise SourceEvidenceError(
+                "corporate-action raw bundle cache cap unverifiable: unreadable retained bundle directory"
+            )
 
 
 @dataclass(frozen=True)

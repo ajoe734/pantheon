@@ -29,6 +29,270 @@ from .fetchers import (
 from .privacy import AuthorHasher, scrub_raw_html_or_json
 
 
+class TwCorporateActionSpider:
+    """Official reference tables plus archived ETF notices; no inferred shares.
+
+    Disabled until operator installation. Daily runs look back seven calendar
+    days. A caller may explicitly request the bounded historical window. All
+    requests share the runner's venue gate, one connection and >=5 seconds.
+    """
+    source_id = "collector-tw-corporate-actions"
+    dataset = "tw_corporate_action"
+    HISTORY_START = "2024-11-11"
+    MAX_ANNOUNCEMENT_PAGES = 400
+    PAR_ANNOUNCEMENT_LOOKBACK_DAYS = 60
+    MAX_PAR_CANDIDATES_PER_EVENT = 5
+    MAX_RESPONSE_BYTES_PER_RUN = 64 * 1024 * 1024
+    MAX_ACTION_ROWS = 12000
+    REPORTS = (
+        ("TWSE", "etf", "https://www.twse.com.tw/rwd/zh/split/TWTCAU"),
+        ("TWSE", "par", "https://www.twse.com.tw/rwd/zh/change/TWTB8U"),
+        ("TWSE", "reduction", "https://www.twse.com.tw/rwd/zh/reducation/TWTAUU"),
+        ("TWSE", "dividend", "https://www.twse.com.tw/rwd/zh/exRight/TWT49U"),
+        ("TPEx", "etf_split", "https://www.tpex.org.tw/www/zh-tw/bulletin/etfSplitRslt"),
+        ("TPEx", "etf_reverse", "https://www.tpex.org.tw/www/zh-tw/bulletin/etfRvsRslt"),
+        ("TPEx", "par", "https://www.tpex.org.tw/www/zh-tw/bulletin/pvChgRslt"),
+        ("TPEx", "reduction", "https://www.tpex.org.tw/www/zh-tw/bulletin/revivt"),
+        ("TPEx", "dividend", "https://www.tpex.org.tw/www/zh-tw/bulletin/exDailyQ"),
+    )
+
+    def __init__(self, policy: SourceFetchPolicy, *, transport: FetchTransport,
+                 contact_user_agent: str = "PantheonCollector/1.0", sleep_fn: Callable | None = None) -> None:
+        self.policy = policy
+        self.fetcher = ScraplingHttpFetcher(policy, transport=transport, contact_user_agent=contact_user_agent,
+                                            sleep_fn=sleep_fn)
+
+    @classmethod
+    def report_url(cls, venue: str, endpoint: str, start: str, end: str) -> str:
+        from urllib.parse import urlencode
+        fmt = (lambda d: d.replace("-", "")) if venue == "TWSE" else (lambda d: d.replace("-", "/"))
+        return endpoint + "?" + urlencode({"startDate": fmt(start), "endDate": fmt(end), "response": "json"})
+
+    @classmethod
+    def par_announcement_search_url(cls, symbol: str, resume_date: str) -> str:
+        from datetime import date
+        from urllib.parse import urlencode
+        resume = date.fromisoformat(resume_date)
+        search_start = (resume - timedelta(days=cls.PAR_ANNOUNCEMENT_LOOKBACK_DAYS)).strftime("%Y%m%d")
+        return "https://www.twse.com.tw/rwd/zh/announcement/announcement?" + urlencode({
+            "startDate": search_start,
+            "endDate": resume.strftime("%Y%m%d"),
+            "keyword": symbol,
+            "response": "json",
+        })
+
+    @classmethod
+    def par_announcement_detail_url(cls, detail_id: str) -> str:
+        from urllib.parse import urlencode
+        return "https://www.twse.com.tw/rwd/zh/announcement/announcement_detail?" + urlencode({
+            "id": detail_id,
+            "response": "json",
+        })
+
+    def collect(self, *, start_date: str | None = None, end_date: str | None = None,
+                fetched_at: datetime | str | None = None) -> list[CollectedItem]:
+        from datetime import date
+        import html
+        from urllib.parse import parse_qs, urljoin, urlsplit
+        from .real_parsers import (CorporateActionParseError, corporate_action_table, corporate_action_number,
+                                   corporate_action_date, finalize_corporate_action,
+                                   parse_corporate_action_report, parse_twse_etf_split_announcement,
+                                   parse_twse_par_announcement_ids, parse_twse_par_value_announcement)
+
+        fetched_iso = fetched_at if isinstance(fetched_at, str) else utc_iso(fetched_at)
+        today = datetime.fromisoformat(fetched_iso.replace("Z", "+00:00")).astimezone(timezone(timedelta(hours=8))).date()
+        end = date.fromisoformat(end_date) if end_date else today
+        start = date.fromisoformat(start_date) if start_date else end - timedelta(days=6)
+        if not self.HISTORY_START <= start.isoformat() <= end.isoformat() <= today.isoformat() or (end-start).days > 800:
+            raise CorporateActionParseError("corporate-action history must be within 2024-11-11..today and <=800 days")
+        items: list[CollectedItem] = []
+        observed: dict[str, Any] = {}
+        response_bytes = 0
+
+        def fetch(url: str, label: str):
+            nonlocal response_bytes
+            response = self.fetcher.fetch(url)  # the first refusal raises, so there is no retry/next report
+            if response.http_status != 200 or len(response.body) > 8 * 1024 * 1024:
+                raise CorporateActionParseError("official report did not return a bounded HTTP 200 response")
+            response_bytes += len(response.body)
+            if response_bytes > self.MAX_RESPONSE_BYTES_PER_RUN:
+                raise CorporateActionParseError("corporate-action response budget exceeds 64 MiB")
+            sha = hashlib.sha256(response.body).hexdigest()
+            proof = {"endpoint": url, "response_sha256": sha}
+            observed[url] = response
+            # An empty day is an explicit response observation, never parse_zero.
+            items.append(CollectedItem(
+                item_id="report-" + hashlib.sha256(url.encode()).hexdigest()[:24], url=url,
+                fetched_at=fetched_iso, published_at=fetched_iso, text=f"Official corporate-action report {label}",
+                lang="zh-TW", hashed_author=None, raw_bytes=response.body, raw_extension="json" if response.text.lstrip().startswith("{") else "html",
+                http_status=200, extra_fields={"dataset": "tw_corporate_action_capture", "trade_date": end.isoformat(),
+                                             "coverage_start": start.isoformat(), "coverage_end": end.isoformat(),
+                                             "report": label, **proof}))
+            return response, proof
+
+        pending = []
+        for venue, report, endpoint in self.REPORTS:
+            url = self.report_url(venue, endpoint, start.isoformat(), end.isoformat())
+            response, proof = fetch(url, f"{venue}:{report}")
+            payload = json.loads(response.text)
+            if venue == "TPEx" and payload.get("date") != f"{start:%Y%m%d}~{end:%Y%m%d}":
+                raise CorporateActionParseError(f"{venue} {report}: response range does not match request")
+            if venue == "TWSE":
+                for key in ("strDate", "startDate"):
+                    if key in payload and payload[key] != start.strftime("%Y%m%d"):
+                        raise CorporateActionParseError("TWSE response start does not match request")
+                if "endDate" in payload and payload["endDate"] != end.strftime("%Y%m%d"):
+                    raise CorporateActionParseError("TWSE response end does not match request")
+            rows = parse_corporate_action_report(payload, venue=venue, report=report)
+            if len(pending) + len(rows) > self.MAX_ACTION_ROWS:
+                raise CorporateActionParseError("corporate-action run exceeds 12000 event rows")
+            # Date-filtered APIs must not silently fall back to today's dataset.
+            if any(not start.isoformat() <= r["effective_date"] <= end.isoformat() for r in rows):
+                raise CorporateActionParseError(f"{venue} {report}: response outside requested range")
+            for row in rows:
+                row["provenance"] = [proof]
+                row["api_endpoint"] = url
+                row["response_sha256"] = proof["response_sha256"]
+                pending.append(row)
+
+        # Current previews carry future halt windows; keep them even before a
+        # reference price is available, so consumers can distinguish a halt.
+        for endpoint, report in (("https://www.twse.com.tw/rwd/zh/split/TWTC9U?response=json", "etf"),
+                                 ("https://www.twse.com.tw/rwd/zh/change/TWTB7U?response=json", "par")):
+            response, proof = fetch(endpoint, f"TWSE:{report}:preview")
+            fields, values = corporate_action_table(json.loads(response.text), "TWSE")
+            for value in values:
+                src = dict(zip(fields, value))
+                required = ("停止買賣日期", "恢復買賣日期", "ETF代號" if report == "etf" else "股票代號",
+                            "分割(反分割)比率" if report == "etf" else "變更股票面額換股率")
+                if not all(k in src for k in required):
+                    raise CorporateActionParseError("changed preview columns")
+                symbol = str(src[required[2]]).strip()
+                effective = corporate_action_date(src["恢復買賣日期"])
+                same = next((r for r in pending if r["venue"] == "TWSE" and r["symbol"] == symbol and r["effective_date"] == effective), None)
+                row = same if same is not None else {"dataset": self.dataset, "venue": "TWSE", "symbol": symbol,
+                    "security_name": src.get("名稱", ""), "effective_date": effective, "previous_close": None,
+                    "reference_price": None, "cash_dividend": None, "capital_return": None, "raw_fields": src,
+                    "provenance": [], "api_endpoint": endpoint, "response_sha256": proof["response_sha256"]}
+                row.update(halt_start=corporate_action_date(src["停止買賣日期"]), resume_date=effective,
+                           action_type=("par_value_change" if report == "par" else {"分割": "split", "反分割": "reverse_split"}.get(src.get("分割(反分割)"), "unclassified")),
+                           ratio_as_published=str(src[required[3]]), quantity_factor=corporate_action_number(src[required[3]]))
+                row["provenance"].append(proof)
+                if same is None:
+                    pending.append(row)
+
+        etfs = {(r["symbol"],r["effective_date"]): r for r in pending if r["venue"] == "TWSE" and r["action_type"] in {"split", "reverse_split", "unclassified"} and not r.get("quantity_factor")}
+        # This archive is global (fund= filters are ignored), max is capped at
+        # ten by the exchange. Follow newest-to-oldest pages only until the
+        # earliest requested date, and reject a truncated bounded walk.
+        if etfs:
+            reached = False
+            notice_floor = (start - timedelta(days=30)).isoformat()
+            for page in range(self.MAX_ANNOUNCEMENT_PAGES):
+                url = f"https://www.twse.com.tw/zh/ETFortune/announcementList?type=other&max=10&offset={page*10}"
+                response, list_proof = fetch(url, "TWSE:ETF:archive")
+                links = [(html.unescape(u), re.sub(r"\s+", "", re.sub(r"<[^>]*>", "", title)))
+                         for u, title in re.findall(r'<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', response.text, re.S)
+                         if "/ETFortune/announcement?" in u]
+                if not links:
+                    raise CorporateActionParseError("ETF archive has no dated announcement links")
+                for link, title in links:
+                    args = parse_qs(urlsplit(link).query)
+                    day = corporate_action_date(args["date"][0])
+                    symbol = args.get("fund", [""])[0]
+                    if day < notice_floor:
+                        reached = True
+                    if not notice_floor <= day <= end.isoformat() or "分割後單位數" not in title or "參考價" not in title:
+                        continue
+                    candidates = [r for (s,_),r in etfs.items() if s == symbol]
+                    if not candidates:
+                        continue
+                    notice_url = urljoin("https://www.twse.com.tw", link)
+                    notice, proof = fetch(notice_url, "TWSE:ETF:split_notice")
+                    detail = parse_twse_etf_split_announcement(notice.text, symbol)
+                    row = etfs.get((symbol,detail["resume_date"]))
+                    if row is not None:
+                        row.update(detail)
+                        row["provenance"].extend((list_proof,proof))
+                if reached or len(links) < 10 or all(r.get("quantity_factor") and r.get("halt_start") for r in etfs.values()):
+                    reached = True
+                    break
+            if not reached:
+                raise CorporateActionParseError("ETF archive exceeds 400 pages; backfill is incomplete")
+
+        for row in pending:
+            if (row["venue"] == "TWSE" and row["action_type"] == "par_value_change"
+                    and (not row.get("quantity_factor") or not row.get("halt_start"))):
+                symbol = row["symbol"]
+                search_url = self.par_announcement_search_url(symbol, row["effective_date"])
+                search_resp, search_proof = fetch(search_url, "TWSE:par:announcement_search")
+                candidates = parse_twse_par_announcement_ids(json.loads(search_resp.text), symbol)
+                matched = False
+                for cand in candidates[:self.MAX_PAR_CANDIDATES_PER_EVENT]:
+                    detail_url = self.par_announcement_detail_url(cand["id"])
+                    detail_resp, detail_proof = fetch(detail_url, "TWSE:par:announcement_detail")
+                    try:
+                        parsed = parse_twse_par_value_announcement(json.loads(detail_resp.text), symbol)
+                    except CorporateActionParseError:
+                        continue
+                    if parsed["resume_date"] != row["effective_date"]:
+                        continue
+                    row.update(
+                        old_par_value=parsed["old_par_value"],
+                        new_par_value=parsed["new_par_value"],
+                        ratio_as_published=parsed["ratio_as_published"],
+                        quantity_factor=parsed["quantity_factor"],
+                        halt_start=parsed["halt_start"],
+                        halt_end_inclusive=parsed["halt_end_inclusive"],
+                        official_notice_id=cand["id"],
+                        official_notice_no=parsed["official_notice_no"],
+                        official_notice_date=parsed["official_notice_date"],
+                    )
+                    row["provenance"].extend((search_proof, detail_proof))
+                    matched = True
+                    break
+                if not matched:
+                    raise CorporateActionParseError(
+                        f"missing official TWSE par-value announcement for {symbol} {row['effective_date']}"
+                    )
+            if row["venue"] == "TWSE" and row["action_type"] in {"capital_reduction", "stock_dividend"}:
+                symbol, effective = row["symbol"], row["effective_date"].replace("-", "")
+                if row["action_type"] == "capital_reduction":
+                    key = re.sub(r"\s+", "", str(row["raw_fields"]["詳細資料"])).split(",")
+                    endpoint = f"https://www.twse.com.tw/rwd/zh/reducation/TWTAVUDetail?STK_NO={symbol}&FILE_DATE={key[1]}&response=json"
+                else:
+                    endpoint = f"https://www.twse.com.tw/rwd/zh/exRight/TWT49UDetail?STK_NO={symbol}&T1={effective}&response=json"
+                detail, proof = fetch(endpoint, f"TWSE:{row['action_type']}:detail")
+                fields, values = corporate_action_table(json.loads(detail.text), "TWSE")
+                if len(values) != 1 or str(values[0][0]).strip() != symbol:
+                    raise CorporateActionParseError("missing official per-security capital-event detail")
+                src = dict(zip(fields,values[0]))
+                if row["action_type"] == "capital_reduction":
+                    shares = src["每壹仟股換發新股票："]
+                    row.update(halt_start=corporate_action_date(src["停止買賣日期："]),
+                               ratio_as_published=shares, quantity_factor=corporate_action_number(shares)/1000,
+                               cash_dividend=corporate_action_number(src["原股每股配發現金股利："]),
+                               capital_return=corporate_action_number(src["每股退還股款："]))
+                else:
+                    shares = src["A. 按普通股股東持股比例每千股無償配股"]
+                    row.update(ratio_as_published=shares, quantity_factor=1+corporate_action_number(shares)/1000,
+                               cash_dividend=corporate_action_number(src["(每股配發現金股利)除息"]))
+                    if corporate_action_number(src["按股東持股比例每千股認購"]):
+                        row["action_type"] = "rights_issue"
+                row["provenance"].append(proof)
+            finalize_corporate_action(row)
+            row["action_id"] = f"{row['venue']}:{row['symbol']}:{row['action_type']}:{row['effective_date']}"
+            row.update(exchange=row["venue"], trade_date=row["effective_date"], date=row["effective_date"])
+            semantic = hashlib.sha256(json.dumps(row,sort_keys=True,ensure_ascii=False).encode()).hexdigest()[:16]
+            source_response = observed[row["api_endpoint"]]
+            items.append(CollectedItem(
+                item_id=f"{row['action_id']}:{semantic}", url=row["api_endpoint"], fetched_at=fetched_iso,
+                published_at=fetched_iso, text=f"Official capital event {row['action_id']}", lang="zh-TW",
+                hashed_author=None, raw_bytes=source_response.body, raw_extension="json", http_status=200,
+                extra_fields={**row, "symbols": [row["symbol"]]}))
+        return items
+
+
 def _detect_tw_symbols(text: str) -> list[str]:
     return sorted(set(re.findall(r"\b(?:00\d{2,3}|[1-9]\d{3})\b", text or "")))
 

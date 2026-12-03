@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+from datetime import date, timedelta
 import hashlib
 import json
 import io
@@ -1281,3 +1282,102 @@ def test_hosted_sixty_by_five_hundred_one_boundary_is_admitted_and_above_cap_fai
     assert refused['templates_attempted'] == 0 and refused['attempts'] == {}
     assert compiled == [] and evaluated == []
     assert not (tmp_path / 'refuse' / 'trials.json').exists()
+
+
+# --- SCREEN-BACKTEST-NON-TRADED-NO-FILL-20261202: execution-only status carried into candidate_pool_market.v1 ---
+
+def _market_with_owner(monkeypatch, tmp_path, non_traded, *, reader=None):
+    import services.research.template_demand_search as module
+    dataset = governed_view()
+    days = sorted({r['date'] for r in dataset['records']})
+    owner = _owner_window(days)
+    if non_traded is not None:
+        owner['suspended']['non_traded'] = non_traded
+    monkeypatch.setattr(module, 'attest_daily_bars_window', lambda root, sessions: owner)
+    if reader is not None:
+        import services.source_ingestion.corporate_action_reader as source
+        monkeypatch.setattr(source, 'read_corporate_actions', reader)
+    return market_from_dataset(dataset, root=tmp_path), days
+
+
+def test_market_carries_the_per_session_non_traded_map_and_the_reader_halt_windows(monkeypatch, tmp_path):
+    seen = []
+
+    def reader(root, symbols, first, last, **kwargs):
+        seen.append((symbols, first, last))
+        return {"actions": [{"action_id": "TWSE:2317:split:2026-09-10", "revision_id": 3}],
+                "halt_windows": [{"action_id": "TWSE:2317:split:2026-09-10", "symbol": "2317", "venue": "TWSE",
+                                  "halt_start": "2026-09-03", "resume_date": "2026-09-10"}]}
+
+    days = sorted({r['date'] for r in governed_view()['records']})
+    owner = {"sessions": {days[1]: {"TWSE": {"ref": "page+twtawu", "no_close_row": ["2317.TWSE"],
+                                             "suspension_record": ["2317.TWSE", "2330.TWSE"]}}},
+             "status_unknown": {"TPEx": days[:2]}}
+    market, days = _market_with_owner(monkeypatch, tmp_path, owner, reader=reader)
+    assert market["non_traded_sessions"] == {
+        "schema_version": "non_traded_sessions.v1", "status": "known",
+        "sessions": {days[1]: {"2317.TW": {"inputs": ["no_close_row", "suspension_record"], "ref": "page+twtawu"},
+                               "2330.TW": {"inputs": ["suspension_record"], "ref": "page+twtawu"}}},
+        "status_unknown": {"TWO": days[:2]}}
+    assert market["corporate_action_halts"] == {
+        "schema_version": "corporate_action_halts.v1", "status": "known",
+        "windows": [{"symbol": "2317.TW", "halt_start": "2026-09-03", "resume_date": "2026-09-10",
+                     "action_id": "TWSE:2317:split:2026-09-10", "ref": "tw_corporate_action/TWSE:2317:split:2026-09-10#rev3"}]}
+    # one read per <=800-day span, inclusive and contiguous over the window; venue-qualified codes only
+    assert seen[0][1] == days[0] and seen[-1][2] == days[-1] and len(seen) == 2
+    assert all(b[1] == (date.fromisoformat(a[2]) + timedelta(days=1)).isoformat() for a, b in zip(seen, seen[1:]))
+    assert all(s.endswith(".TWSE") for call in seen for s in call[0])
+
+
+def test_missing_or_unreadable_status_is_unknown_never_traded(monkeypatch, tmp_path):
+    def broken(*args, **kwargs):
+        from services.source_ingestion.corporate_action_reader import CorporateActionUnavailable
+        raise CorporateActionUnavailable("official corporate-action store has not been ingested")
+
+    market, _ = _market_with_owner(monkeypatch, tmp_path, None, reader=broken)
+    assert market["non_traded_sessions"]["status"] == "unknown" and market["non_traded_sessions"]["sessions"] == {}
+    assert market["corporate_action_halts"] == {
+        "schema_version": "corporate_action_halts.v1", "status": "unknown", "windows": [],
+        "reason": "corporate_action_read_error:CorporateActionUnavailable"}
+
+
+def test_corporate_action_reader_timeout_fails_closed(monkeypatch, tmp_path):
+    import threading
+    import services.research.template_demand_search as module
+
+    release = threading.Event()
+    monkeypatch.setattr(module, 'CORPORATE_ACTION_READ_TIMEOUT_SECONDS', 0.05)
+    monkeypatch.setattr(module._corporate_action_halts, '__defaults__', (0.05,))
+    market, _ = _market_with_owner(monkeypatch, tmp_path, None,
+                                   reader=lambda *a, **k: release.wait(5) or {"actions": [], "halt_windows": []})
+    release.set()
+    assert market["corporate_action_halts"]["status"] == "unknown"
+    assert market["corporate_action_halts"]["reason"] == "corporate_action_read_timeout"
+
+
+def test_market_from_dataset_carries_split_adjusted_records_and_adjustment_block(tmp_path):
+    """Acceptance 2: governed dataset feeds split-adjusted records into market_from_dataset without
+    extra adjustment passes, preserving continuity and the price_adjustment block."""
+    pytest.importorskip("pyarrow")
+    import math
+    from datetime import datetime, timezone
+    from services.research import governed_market_dataset as gmd
+    from services.research.tests.test_governed_market_dataset import store_from_records
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
+
+    fixture = json.loads(
+        (Path(__file__).parent / "fixtures" / "price_adjustment" / "recorded_tw_events.json").read_text(encoding="utf-8")
+    )
+    store_from_records(tmp_path, fixture["bars"], seed_corporate_actions=True)
+    persist_verified_actions(tmp_path, fixture["actions"])
+    policy = gmd.MarketPolicy(
+        window_days=800, min_history_days=1, liquidity_days=5, min_liquidity_observations=1,
+        min_median_traded_value=0.0, max_stale_calendar_days=400,
+    )
+    boundary = gmd.build_market_boundary(tmp_path, policy=policy, now=datetime(2026, 12, 3, tzinfo=timezone.utc))
+    dataset = gmd.dataset_for(boundary, ["0050.TW", "2330.TW"], root=tmp_path)
+    market = market_from_dataset(dataset, root=tmp_path)
+    bars_0050 = {b["event_time"][:10]: b for b in market["symbols"]["0050.TW"]["bars"]}
+    assert math.isclose(bars_0050["2025-06-10"]["close"], 47.16, rel_tol=1e-9)
+    assert math.isclose(bars_0050["2025-06-18"]["close"], 47.57, rel_tol=1e-9)
+    assert market["price_adjustment"] == dataset["price_adjustment"]
