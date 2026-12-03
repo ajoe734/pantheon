@@ -3033,6 +3033,13 @@
       "imports_main": false,
       "disposition": "DECOUPLED",
       "rationale": "Hosted-shape Management Cockpit, trading-scope rankings, portfolio-book totals, and attention/session contract tests using real domain routers."
+    },
+    {
+      "file": "tests/test_cockpit_data_sources_exclude_test_connectors.py",
+      "layer": "router",
+      "imports_main": false,
+      "disposition": "DECOUPLED",
+      "rationale": "Data-sources summary marker-only test-connector exclusion, full-route preservation, cache invalidation, and read-only acceptance probe tests mounted directly on create_datasources_router with zero main.py imports."
     }
   ],
   "live_scan_non_whitelisted_main_importer_ceiling": 0,
