@@ -19,7 +19,7 @@ import urllib.error
 import urllib.request
 import uuid
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -361,13 +361,6 @@ _BINDING_CACHE_ENTRIES = 4
 _BINDING_RETRY_SECONDS = 900.0  # an unavailable governed store is retried at most every 15 minutes
 
 
-def _binding_end_day(as_of: datetime) -> str:
-    """The last trade day a binding made at ``as_of`` may use: the day before (settled bars only), so the
-    same job re-derives the same snapshot on replay even if today's bars land later."""
-    value = as_of if as_of.tzinfo else as_of.replace(tzinfo=timezone.utc)
-    return (value.astimezone(timezone.utc).date() - timedelta(days=1)).isoformat()
-
-
 def resolve_card_dataset_binding(*, as_of: datetime, env: Mapping[str, str] | None = None) -> dict[str, Any]:
     """The governed market binding of a compiled card rule made at ``as_of``, or the fail-closed reason.
 
@@ -391,7 +384,7 @@ def resolve_card_dataset_binding(*, as_of: datetime, env: Mapping[str, str] | No
     source = os.environ if env is None else env
     requested = status["dataset_id"]
     pinned = requested if requested.startswith("gmd-") else None
-    end = "-".join(requested.split("-")[1:4]) if pinned else _binding_end_day(as_of)
+    end = "-".join(requested.split("-")[1:4]) if pinned else governed.settled_end_day(as_of)
     store_dir = governed.store_root(source)
     ca_sig = corporate_actions_store_signature(store_dir)
     key = f"{requested}|{end}|{store_dir}"
@@ -406,11 +399,8 @@ def resolve_card_dataset_binding(*, as_of: datetime, env: Mapping[str, str] | No
         if pinned and boundary.snapshot_id != pinned:
             raise governed.GovernedMarketDatasetError(
                 "snapshot_not_reproducible", f"{pinned} now derives as {boundary.snapshot_id}")
-        age = (date.fromisoformat(end) - date.fromisoformat(boundary.window_end)).days
-        if not pinned and age > boundary.policy.max_stale_calendar_days:
-            raise governed.GovernedMarketDatasetError(
-                "daily_bars_store_stale", f"newest stored day {boundary.window_end} is {age} days before {end}"
-                f" (limit {boundary.policy.max_stale_calendar_days})")
+        if not pinned:
+            governed.refuse_stale_boundary(boundary, end)
         symbols = governed.select_market_symbols(boundary)
         adjustment = plan_price_adjustment(
             store_dir, symbols, boundary.window_start, boundary.window_end, as_of=boundary.as_of,

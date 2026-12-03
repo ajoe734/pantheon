@@ -131,6 +131,26 @@ def _as_of(now: Callable[[], datetime] | datetime | None) -> datetime:
     return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
+def settled_end_day(as_of: datetime) -> str:
+    """The last trade day a governed read made at ``as_of`` may use: the UTC day before ``as_of``.
+
+    Settled sessions only: a session's bars and its suspension coverage reach the store after the session (TWSE
+    suspension coverage for day D lands about 01:00Z on D+1), so a read never ends on the day it runs, and the same
+    ``as_of`` re-derives the same window on replay. Card bindings and template search share this one rule."""
+    value = as_of if as_of.tzinfo else as_of.replace(tzinfo=timezone.utc)
+    return (value.astimezone(timezone.utc).date() - timedelta(days=1)).isoformat()
+
+
+def refuse_stale_boundary(boundary: MarketBoundary, end_day: str) -> None:
+    """Refuse (``daily_bars_store_stale``) a boundary whose newest stored day is more than
+    ``policy.max_stale_calendar_days`` before ``end_day``: an ``end_date`` never widens a stale store into a pass."""
+    age = (date.fromisoformat(end_day) - date.fromisoformat(boundary.window_end)).days
+    if age > boundary.policy.max_stale_calendar_days:
+        raise GovernedMarketDatasetError(
+            "daily_bars_store_stale", f"newest stored day {boundary.window_end} is {age} days before {end_day}"
+            f" (limit {boundary.policy.max_stale_calendar_days})")
+
+
 def _reader(root: Path):
     os.environ.setdefault("ARROW_DEFAULT_MEMORY_POOL", "system")
     try:
