@@ -32,7 +32,7 @@ if str(_ADAPTER_DIR) not in sys.path:
 from consultation_provider import consult_agent_id, create_app as create_adapter_app  # noqa: E402
 from services.consultation import main as consultation_main  # noqa: E402
 from services.consultation import meetings as meetings_mod  # noqa: E402
-from services.consultation.client import ConsultationServiceClient, open_persona_meeting  # noqa: E402
+from services.consultation.client import ConsultationClientError, ConsultationServiceClient, open_persona_meeting  # noqa: E402
 from services.consultation.meeting_outputs import (  # noqa: E402
     configure_output_routing,
     output_routing_context,
@@ -4007,3 +4007,454 @@ def test_qualified_public_chair_summary_normal_http_close_keeps_original_open(
     assert consultation_main.store.get_meeting_schedule(TENANT, 'persona-alpha', 'MT-2')['next_due_at']
     assert ConsultationServiceClient(base_url=stack['api_url'], token=SERVICE_TOKEN,
         tenant_id='tenant-other', service_actor=ACTOR).get_meeting(created['meeting_id']) is None
+
+
+# --- CONSULT-MTG-DEAD-LETTER-ANY-ROUND-20261202: recorded hosted shape (mtg-4aa14e1dff8715bf) ---
+
+def _later_round_fixture(rounds_status):
+    meetings = []
+    wf = []
+    for mid, rnd, status, wf_status in rounds_status:
+        meetings.append({
+            "meeting_id": mid, "meeting_type": "MT-2", "topic": "W49 optimisation review",
+            "status": status, "round": rnd, "outcome": None, "tenant_id": "t1",
+            "created_at": "2026-11-30T10:00:00Z", "participants": [],
+        })
+        if wf_status:
+            wf.append({
+                "tenant_id": "t1", "request_id": mid, "status": wf_status, "attempt_count": 3,
+                "blocked_count": 3, "last_error": "persona agent answer is not valid JSON",
+                "updated_at": 1764497829.0,
+            })
+    return _FakeMeetingStore(meetings), _FakeWorkflowState(wf)
+
+
+def test_dead_letter_at_round_1_and_2_is_execution_failed():
+    st, wf = _later_round_fixture([
+        ("mtg-4aa14e1dff8715bf", 1, "in_round", "dead_letter"),
+        ("mtg-r2", 2, "in_round", "dead_letter"),
+        ("mtg-7087ea03a30a391a", 0, "convened", "dead_letter"),
+    ])
+    up = meetings_mod.list_meetings_view(st, tenant_id="t1", status="upcoming", workflow_state=wf)
+    assert up["items"] == []
+    assert up["summary"]["dead_letter_count"] == 3
+    inc = meetings_mod.list_meetings_view(
+        st, tenant_id="t1", status="upcoming", workflow_state=wf, include_failed=True
+    )
+    by_id = {i["meeting_id"]: i for i in inc["items"]}
+    row = by_id["mtg-4aa14e1dff8715bf"]
+    assert row["effective_status"] == "execution_failed"
+    assert row["status"] == "in_round" and row["round"] == 1
+    es = row["execution_state"]
+    assert es["status"] == "dead_letter" and es["attempt_count"] == 3 and es["max_attempts"] == 3
+    assert by_id["mtg-r2"]["effective_status"] == "execution_failed"
+    assert st.get_meeting("mtg-4aa14e1dff8715bf")["status"] == "in_round"  # never rewritten
+
+
+def test_redriven_or_closed_round_1_meeting_keeps_stored_status():
+    st, wf = _later_round_fixture([
+        ("m-pending", 1, "in_round", "pending"),
+        ("m-leased", 1, "in_round", "leased"),
+        ("m-done", 1, "in_round", "completed"),
+        ("m-closed", 1, "closed", "dead_letter"),
+        ("m-refused", 1, "refused", "dead_letter"),
+    ])
+    d = lambda mid: meetings_mod.get_meeting_detail_view(st, tenant_id="t1", meeting_id=mid, workflow_state=wf)
+    for mid in ("m-pending", "m-leased", "m-done"):
+        assert d(mid)["effective_status"] == "in_round"
+    assert d("m-closed")["effective_status"] == "closed"
+    assert d("m-refused")["effective_status"] == "refused"
+
+
+def test_compose_meeting_case_file_recognises_case_file_item_ids_pool_shift_and_refuse_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from services.knowledge import case_file as cf
+
+    pid = "persona-2448c7053e33ea48da47"
+    pool_member = "artifact-persona-paper-06d4775a9b6a8f63b311"
+    other_member = "artifact-persona-paper-039ad01f8bcd2b4aa466"
+    reg_reads: list[str] = []
+
+    def _owner_double(endpoint: Any, path: str, **kwargs: Any) -> Any:
+        if path.startswith("/api/registry/entries/"):
+            aid = path.rsplit("/", 1)[-1]
+            reg_reads.append(aid)
+            if aid in {pool_member, other_member}:
+                return {
+                    "registry_id": aid,
+                    "artifact_type": "execution_bundle",
+                    "strategy_id": f"strategy-{aid}",
+                    "version": "1.0.0",
+                    "artifact_state": "approved",
+                    "approved_scope": "paper",
+                }
+            raise cf.OwnerUnavailable(f"http_404:Registry entry not found: {aid}")
+        if path == f"/api/personas/{pid}/strategy-pool":
+            return {
+                "pool_version": 12,
+                "members": [{"artifact_ref": pool_member, "stage": "active", "risk_weight": 1.0}],
+            }
+        if path == f"/api/personas/{pid}/strategy-pool/versions":
+            return {"versions": [], "refusals": []}
+        return {}
+
+    monkeypatch.setattr(cf, "http_json", _owner_double)
+    owners = cf.Owners(
+        registry=cf.OwnerEndpoint("http://registry"),
+        pool=cf.OwnerEndpoint("http://persona"),
+    )
+
+    cited_refs = [
+        f"facts:strategy_pool:{pid}@11",  # older pool version while current is @12
+        f"facts:registry_entry:{pool_member}",
+        f"facts:registry_entry:{other_member}",  # non-pool approved entry resolved via bounded owner read
+        "meeting_action:rt-action-ac71eba28b4007b1941a4c4adceab910",
+        "mem-886f4bff7c8ea0257c1c",
+        "pmem-4ff56598-64ee-5ef4-91af-356b70f5d189",
+        "harness-patch:hp-42",
+    ]
+    case_file, items, _ = meetings_mod.compose_meeting_case_file(
+        meeting_id="mtg-case-id-resolve",
+        meeting_code="MT-2",
+        topic=f"Optimisation review for {pid}: lessons:4",
+        subject_ref=f"persona:{pid}",
+        evidence_refs=cited_refs,
+        attribution_record_id=None,
+        attribution_record=None,
+        supplied_case_file=None,
+        tenant_id=TENANT,
+        owners=owners,
+        refuse_unresolved_refs=True,
+    )
+    by_id = {it["item_id"]: it for it in items}
+    assert f"facts:strategy_pool:{pid}@12" in by_id
+    assert f"facts:strategy_pool:{pid}@11" in by_id[f"facts:strategy_pool:{pid}@12"]["cited_refs"]
+    assert f"facts:registry_entry:{pool_member}" in by_id
+    assert f"facts:registry_entry:{other_member}" in by_id
+    assert by_id[f"facts:registry_entry:{other_member}"].get("status") != "unavailable"
+    assert reg_reads == [pool_member, other_member]
+    assert all(not (it.get("kind") == "registry_entry" and it.get("status") == "unavailable") for it in items)
+
+    collected = meetings_mod._collect_meeting_evidence_refs({"case_file_items": items, "case_file": case_file})
+    for ref in cited_refs:
+        assert ref in collected
+
+    # With refuse_unresolved_refs=True, an unknown bare ref raises 422 naming each ref
+    with pytest.raises(meetings_mod.MeetingRefusedError) as exc_info:
+        meetings_mod.compose_meeting_case_file(
+            meeting_id="mtg-case-id-refuse",
+            meeting_code="MT-2",
+            topic=f"Optimisation review for {pid}: lessons:4",
+            subject_ref=f"persona:{pid}",
+            evidence_refs=["not-a-registry-id", f"facts:registry_entry:facts:strategy_pool:{pid}@11"],
+            attribution_record_id=None,
+            attribution_record=None,
+            supplied_case_file=None,
+            tenant_id=TENANT,
+            owners=owners,
+            refuse_unresolved_refs=True,
+        )
+    assert exc_info.value.status_code == 422
+    assert "not-a-registry-id" in exc_info.value.reason
+    assert f"facts:registry_entry:facts:strategy_pool:{pid}@11" in exc_info.value.reason
+
+
+# --- WP2.3 chair evidence delivered while rounds run (CONSULT-CHAIR-EVIDENCE-DURING-ROUNDS-20261203) ---
+
+_CHAIR_LATE_ITEM = {"item_id": "facts:research:during-round-two", "excerpt": "New research supplied by the chair."}
+
+
+def _open_chair_timing_meeting(stack: dict[str, Any], *, new_evidence: list[dict[str, Any]]) -> str:
+    created = stack["client"].open_persona_meeting(
+        meeting_type="MT-1",
+        topic="Compare the timing of chair research delivery",
+        convened_by={"kind": "persona", "id": "persona-alpha"},
+        participants=[
+            {"persona_id": "persona-alpha", "role": "chair"},
+            {"persona_id": "persona-beta", "role": "trading_peer"},
+            {"persona_id": "persona-risk-officer", "role": "risk_reviewer"},
+        ],
+        evidence_refs=["facts:mt1:base"],
+        new_evidence=new_evidence,
+        iso_week="2026-W48",
+    )
+    return created["meeting_id"]
+
+
+def _post_chair_evidence(stack: dict[str, Any], mid: str, items: list[dict[str, Any]]) -> Any:
+    return stack["client"]._request_json(
+        "POST", f"/api/consult/meetings/{mid}/evidence",
+        {"chair_persona_id": "persona-alpha", "evidence_items": items})
+
+
+def test_chair_evidence_during_round_two_reaches_round_three(stack, monkeypatch):
+    mid = _open_chair_timing_meeting(stack, new_evidence=[])
+    double = stack["double"]
+    invoke = double.invoke
+    posted: list[bool] = []
+    round3_prompts: list[str] = []
+
+    def observe(prompt, **kwargs):
+        request = json.loads(prompt.split("Consultation envelope JSON: ", 1)[1].splitlines()[0])["request"]
+        ctx = request.get("meeting") or (request.get("metadata") or {}).get("meeting") or {}
+        if ctx.get("round") == 2 and not posted:
+            _post_chair_evidence(stack, mid, [_CHAIR_LATE_ITEM])
+            # replay of the same identity must not duplicate
+            _post_chair_evidence(stack, mid, [_CHAIR_LATE_ITEM])
+            posted.append(True)
+        if ctx.get("round") == 3:
+            round3_prompts.append(prompt)
+        return invoke(prompt, **kwargs)
+
+    monkeypatch.setattr(double, "invoke", observe)
+    _tick(stack)
+    record = consultation_main.store.get_meeting(mid)
+    assert posted == [True]
+    assert record["status"] == "closed"
+    assert [r["round"] for r in record["rounds"]] == [1, 2, 3]
+    assert [i["item_id"] for i in record["new_evidence"]] == [_CHAIR_LATE_ITEM["item_id"]]
+    assert sum(1 for i in record["case_file_items"] if i["item_id"] == _CHAIR_LATE_ITEM["item_id"]) == 1
+    assert record["new_evidence"][0]["recorded_by"] == "persona-alpha"
+    assert record["new_evidence"][0]["received_after_round"] == 1
+    assert round3_prompts and all(_CHAIR_LATE_ITEM["item_id"] in p for p in round3_prompts)
+
+
+def test_chair_evidence_after_close_is_refused_and_record_preserved(stack):
+    mid = _open_chair_timing_meeting(stack, new_evidence=[])
+    _tick(stack)
+    before = consultation_main.store.get_meeting(mid)
+    assert before["status"] == "closed" and [r["round"] for r in before["rounds"]] == [1, 2]
+    with pytest.raises(ConsultationClientError) as exc:
+        _post_chair_evidence(stack, mid, [_CHAIR_LATE_ITEM])
+    assert exc.value.status_code == 409
+    assert str(exc.value) == "meeting_closed_evidence_not_usable"
+    assert consultation_main.store.get_meeting(mid) == before
+
+
+def test_chair_evidence_identity_conflict_and_non_chair(stack):
+    mid = _open_chair_timing_meeting(stack, new_evidence=[_CHAIR_LATE_ITEM])
+    _post_chair_evidence(stack, mid, [_CHAIR_LATE_ITEM])  # replay: no-op
+    assert len(consultation_main.store.get_meeting(mid)["new_evidence"]) == 1
+    with pytest.raises(ConsultationClientError) as exc:
+        _post_chair_evidence(stack, mid, [{**_CHAIR_LATE_ITEM, "excerpt": "changed body"}])
+    assert exc.value.status_code == 409
+    with pytest.raises(ConsultationClientError) as exc:
+        stack["client"]._request_json(
+            "POST", f"/api/consult/meetings/{mid}/evidence",
+            {"chair_persona_id": "persona-beta", "evidence_items": [_CHAIR_LATE_ITEM]})
+    assert exc.value.status_code == 403
+    assert consultation_main.store.get_meeting(mid)["new_evidence"][0]["excerpt"] == _CHAIR_LATE_ITEM["excerpt"]
+
+
+def test_owner_sync_never_overwrites_acknowledged_chair_evidence():
+    stored = {"new_evidence": [{"item_id": "e1", "excerpt": "owner"}], "case_file_items": [{"item_id": "c0"}]}
+    stale = {"new_evidence": [{"item_id": "e1", "excerpt": "stale"}], "case_file_items": [{"item_id": "c0"}], "round": 2}
+    merged = meetings_mod.merge_owner_chair_evidence(stored, stale)
+    assert merged["new_evidence"] == [{"item_id": "e1", "excerpt": "owner"}]
+    assert [i["item_id"] for i in merged["case_file_items"]] == ["c0", "e1"]
+    assert meetings_mod.merge_owner_chair_evidence(None, {"x": 1}) == {"x": 1}
+
+
+def test_chair_evidence_during_synthesis_is_refused_not_silently_acknowledged(stack, monkeypatch):
+    mid = _open_chair_timing_meeting(stack, new_evidence=[])
+    double = stack["double"]
+    invoke = double.invoke
+    calls: list[int] = []
+    outcomes: list[Any] = []
+
+    def observe(prompt, **kwargs):
+        calls.append(1)
+        if len(calls) == 7:  # 3 personas x rounds 1-2, then chair synthesis (round 3 was skipped)
+            try:
+                outcomes.append(_post_chair_evidence(stack, mid, [_CHAIR_LATE_ITEM]))
+            except ConsultationClientError as exc:
+                outcomes.append(exc)
+        return invoke(prompt, **kwargs)
+
+    monkeypatch.setattr(double, "invoke", observe)
+    _tick(stack)
+    record = consultation_main.store.get_meeting(mid)
+    assert len(outcomes) == 1 and isinstance(outcomes[0], ConsultationClientError)
+    assert outcomes[0].status_code == 409 and str(outcomes[0]) == "evidence_cutoff_passed"
+    assert record["status"] == "closed" and [r["round"] for r in record["rounds"]] == [1, 2]
+    assert not record.get("new_evidence")
+    assert record["evidence_cutoff"]["item_ids"] == []
+
+
+class _MemStore:
+    def __init__(self, meeting):
+        self.meeting = meeting
+
+    def get_meeting(self, _mid):
+        return self.meeting
+
+    def put_meeting(self, meeting):
+        self.meeting = meeting
+
+
+def _evidence_meeting(**over):
+    base = {"meeting_id": "m", "tenant_id": "t", "chair_persona_id": "chair", "round": 1, "rounds": [],
+            "new_evidence": [], "case_file_items": [{"item_id": "orig", "excerpt": "original body", "source_owner": "research"}],
+            "case_file": {"groups": {"evidence": {"status": "ok", "truncated": False, "unavailable": [],
+                                                  "items": [{"item_id": "orig", "excerpt": "original body"}]}}}}
+    base.update(over)
+    return base
+
+
+def _record(store, items):
+    return meetings_mod.record_chair_new_evidence(
+        store=store, tenant_id="t", meeting_id="m", chair_persona_id="chair", evidence_items=items)
+
+
+def test_original_evidence_group_survives_chair_return_and_stale_sync():
+    store = _MemStore(_evidence_meeting())
+    _record(store, [{"item_id": "late", "excerpt": "late body"}])
+    ids = [i["item_id"] for i in store.meeting["case_file"]["groups"]["evidence"]["items"]]
+    assert ids == ["orig", "late"]
+    stale = _evidence_meeting(round=2)
+    merged = meetings_mod.merge_owner_chair_evidence(store.meeting, stale)
+    assert [i["item_id"] for i in merged["case_file"]["groups"]["evidence"]["items"]] == ["orig", "late"]
+    assert merged["case_file"]["groups"]["evidence"]["truncated"] is False
+    assert [i["item_id"] for i in merged["case_file_items"]] == ["orig", "late"]
+
+
+def test_chair_return_cannot_reuse_original_case_item_id_or_conflict_in_batch():
+    store = _MemStore(_evidence_meeting())
+    before = copy.deepcopy(store.meeting)
+    with pytest.raises(meetings_mod.MeetingRefusedError) as exc:
+        _record(store, [{"item_id": "orig", "excerpt": "replacement"}])
+    assert exc.value.status_code == 409
+    with pytest.raises(meetings_mod.MeetingRefusedError) as exc:
+        _record(store, [{"item_id": "x", "excerpt": "a"}, {"item_id": "x", "excerpt": "b"}])
+    assert exc.value.status_code == 409
+    assert store.meeting == before
+
+
+def test_stale_sync_cannot_drop_or_replace_stored_cutoff():
+    stored = {"new_evidence": [], "evidence_cutoff": {"item_ids": ["a"], "frozen_at": "t0"}}
+    merged = meetings_mod.merge_owner_chair_evidence(
+        stored, {"evidence_cutoff": {"item_ids": [], "frozen_at": "t1"}})
+    assert merged["evidence_cutoff"] == stored["evidence_cutoff"]
+
+
+# --- Independent-review regressions: provenance, privacy, owner body, shared case, budget ---
+import copy as _copy
+import json as _json
+from services.consultation.meetings import merge_owner_chair_evidence as _merge_owner_for_review
+
+def test_review_return_preserves_source_context():
+    store = _MemStore(_evidence_meeting())
+    item = {'item_id': 'research:result:x', 'excerpt': 'authorized result',
+            'source_owner': 'research', 'source_id': 'result-x',
+            'ticket_id': 'ticket-x', 'origin_meeting_id': 'origin-m',
+            'tenant_id': 't', 'relevance_scope': 'persona_and_committee'}
+    _record(store, [item])
+    recorded = store.meeting['new_evidence'][0]
+    assert all(recorded.get(k) == v for k, v in item.items()), recorded
+
+def test_review_return_rejects_explicit_private_visibility():
+    store = _MemStore(_evidence_meeting())
+    before = _copy.deepcopy(store.meeting)
+    try:
+        _record(store, [{'item_id': 'private-x', 'excerpt': 'private body',
+                             'visibility_scope': 'persona_private'}])
+    except meetings_mod.MeetingRefusedError:
+        pass
+    assert store.meeting == before, store.meeting['new_evidence']
+
+def test_review_owner_body_wins_in_every_projection():
+    item = {'item_id': 'e', 'excerpt': 'owner body'}
+    stale = {'item_id': 'e', 'excerpt': 'stale body'}
+    stored = {'new_evidence': [item], 'case_file_items': [item],
+              'case_file': {'groups': {'evidence': {'items': [item]}}}}
+    incoming = {'new_evidence': [stale], 'case_file_items': [stale],
+                'case_file': {'groups': {'evidence': {'items': [stale]}}}}
+    merged = _merge_owner_for_review(stored, incoming)
+    assert merged['new_evidence'][0]['excerpt'] == 'owner body'
+    assert merged['case_file_items'][0]['excerpt'] == 'owner body'
+    assert merged['case_file']['groups']['evidence']['items'][0]['excerpt'] == 'owner body'
+
+def test_review_in_round_return_reaches_shared_case_file(stack, monkeypatch):
+    mid = _open_chair_timing_meeting(stack, new_evidence=[])
+    invoke = stack['double'].invoke
+    posted = []
+    round3 = []
+    def observe(prompt, **kwargs):
+        req = _json.loads(prompt.split('Consultation envelope JSON: ', 1)[1].splitlines()[0])['request']
+        ctx = req.get('meeting') or (req.get('metadata') or {}).get('meeting') or {}
+        if ctx.get('round') == 2 and not posted:
+            _post_chair_evidence(stack, mid, [_CHAIR_LATE_ITEM])
+            posted.append(True)
+        if ctx.get('round') == 3:
+            round3.append(req['case_file'])
+        return invoke(prompt, **kwargs)
+    monkeypatch.setattr(stack['double'], 'invoke', observe)
+    _tick(stack)
+    assert round3
+    assert all(_CHAIR_LATE_ITEM['item_id'] in _json.dumps(cf) for cf in round3), round3
+
+def test_review_before_execution_return_honors_original_call_budget(stack):
+    created = stack['client'].open_persona_meeting(
+        meeting_type='MT-1', topic='Budget-preserving chair return',
+        convened_by={'kind': 'persona', 'id': 'persona-alpha'},
+        participants=[{'persona_id': 'persona-alpha', 'role': 'chair'},
+                      {'persona_id': 'persona-beta', 'role': 'trading_peer'},
+                      {'persona_id': 'persona-risk-officer', 'role': 'risk_reviewer'}],
+        evidence_refs=['facts:mt1:base'], new_evidence=[], iso_week='2026-W48',
+        metadata={'budget': {'max_calls_per_meeting': 7}})
+    mid = created['meeting_id']
+    _post_chair_evidence(stack, mid, [_CHAIR_LATE_ITEM])
+    _tick(stack)
+    record = consultation_main.store.get_meeting(mid)
+    assert record['status'] == 'closed', record
+    assert [r['round'] for r in record['rounds']] == [1, 2]
+    assert record['evidence_outcome']['status'] == 'not_used'
+
+
+def test_chair_evidence_round_three_execution_retry_replays_frozen_inputs(stack, monkeypatch):
+    """A blocked round-3 call retries with immutable round 1-2 inputs and the frozen round-3 evidence."""
+    from services.consultation.provider import ContributionBlocked
+
+    mid = _open_chair_timing_meeting(stack, new_evidence=[])
+    double = stack["double"]
+    invoke = double.invoke
+    state = {"posted": False, "blocked": False}
+
+    def observe(prompt, **kwargs):
+        request = json.loads(prompt.split("Consultation envelope JSON: ", 1)[1].splitlines()[0])["request"]
+        ctx = request.get("meeting") or (request.get("metadata") or {}).get("meeting") or {}
+        if ctx.get("round") == 2 and not state["posted"]:
+            _post_chair_evidence(stack, mid, [_CHAIR_LATE_ITEM])
+            state["posted"] = True
+        if ctx.get("round") == 3 and not state["blocked"]:
+            state["blocked"] = True
+            raise ContributionBlocked("injected one-time block before first round3 obtain")
+        return invoke(prompt, **kwargs)
+
+    monkeypatch.setattr(double, "invoke", observe)
+    for _ in range(4):
+        _tick(stack)
+        if consultation_main.store.get_meeting(mid)["status"] == "closed":
+            break
+    record = consultation_main.store.get_meeting(mid)
+    assert state["blocked"] is True
+    assert record["status"] == "closed"
+    assert [r["round"] for r in record["rounds"]] == [1, 2, 3]
+    assert [i["item_id"] for i in record["new_evidence"]] == [_CHAIR_LATE_ITEM["item_id"]]
+    assert sum(1 for i in record["case_file_items"] if i["item_id"] == _CHAIR_LATE_ITEM["item_id"]) == 1
+
+
+@pytest.mark.parametrize("marker", [
+    {"visibility_scope": "private_user"},
+    {"is_private": True},
+    {"kind": "persona_private_memory"},
+    {"memory_layer": "persona_private"},
+])
+def test_chair_evidence_rejects_private_items_without_writing(stack, marker):
+    mid = _open_chair_timing_meeting(stack, new_evidence=[])
+    before = consultation_main.store.get_meeting(mid)
+    with pytest.raises(ConsultationClientError) as exc:
+        _post_chair_evidence(stack, mid, [{**_CHAIR_LATE_ITEM, **marker}])
+    assert str(exc.value) == "private_memory_forbidden"
+    assert consultation_main.store.get_meeting(mid) == before

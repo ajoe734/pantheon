@@ -1,6 +1,6 @@
 """Consultation-owner client and console projections for deliberative persona meetings.
 
-The BFF keeps no meeting store: all reads and the operator convene action
+The BFF keeps no durable meeting store: fresh reads and the operator convene action
 forward to the consultation service (`services/consultation`).
 """
 from __future__ import annotations
@@ -14,6 +14,8 @@ import os
 import socket
 import time
 import threading
+import hashlib
+from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 import urllib.error
@@ -26,6 +28,8 @@ from urllib.parse import quote
 from services.consultation.client import ConsultationClientError, ConsultationServiceClient
 from services.control_plane.bff.core.display_names import current_resolver
 from services.control_plane.bff.core.owner_reads import (
+    ReadSnapshots,
+    authorization,
     remaining_management_read_budget,
     management_read_deadline,
     selected_tenant,
@@ -34,6 +38,81 @@ from services.control_plane.bff.core.owner_reads import (
 
 MEETING_OPERATOR_REVIEW_NOTE_MAX_CHARS = 2000
 MEETING_OWNER_WRITE_TIMEOUT_SECONDS = 30.0
+
+# Failure-only reuse, independent of the cockpit's short healthy-read reuse.
+_INBOX_MEETING_SNAPSHOTS = ReadSnapshots(
+    entries=64, bytes_limit=8 * 1024 * 1024, ttl=600.0, ttl_limit=600.0,
+)
+
+
+def _inbox_snapshot_key(owner: str, tenant_id: str, identity: Any) -> tuple:
+    # Research's authorized page and its can_respond projection both depend
+    # on the caller. Retain only a digest, never the bearer credential itself.
+    scope = None if owner == "consultation" else (
+        hashlib.sha256((authorization.get() or "").encode()).digest(),
+        getattr(identity, "operator_id", None),
+        tuple(sorted(getattr(identity, "roles", None) or [])),
+    )
+    return tenant_id, owner, scope
+
+
+def _inbox_tenant(tenant_id: Optional[str]) -> str:
+    from services.control_plane.bff.core.owner_reads import verified_caller_tenant
+    from services.control_plane.bff.research.client import resolve_orchestrator_base_url
+    if resolve_orchestrator_base_url():
+        return verified_caller_tenant(tenant_id=tenant_id)
+    return (tenant_id or selected_tenant.get() or os.getenv("PANTHEON_BFF_TENANT_ID")
+            or os.getenv("PANTHEON_BFF_DEFAULT_TENANT_ID")
+            or os.getenv("PANTHEON_TENANT_ID") or "tenant-dev")
+
+
+def _inbox_owner_last_good(owner, tenant_id, identity, items, surface):
+    key = _inbox_snapshot_key(owner, tenant_id, identity)
+    if surface["status"] == "ok":
+        snapshot_started = _INBOX_MEETING_SNAPSHOTS.clock()
+        last_known_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        _INBOX_MEETING_SNAPSHOTS.remember(key, {
+            "items": deepcopy(items), "last_known_at": last_known_at,
+        }, started_at=snapshot_started)
+        surface["snapshot_at"] = last_known_at
+    elif surface["status"] == "denied":
+        _INBOX_MEETING_SNAPSHOTS.discard(key)
+    elif (surface.get("reason") != "owner_page_has_more"
+          and not str(surface.get("reason", "")).endswith("unconfigured")):
+        cached = _INBOX_MEETING_SNAPSHOTS.lookup(key)
+        if cached is not None:
+            items = deepcopy(cached["items"])
+            surface = dict(surface, status="degraded", staleness={
+                "served_from": "cache", "last_known_at": cached["last_known_at"],
+            })
+    return items, surface
+
+
+def _inbox_meetings_surface(snapshot_at, surfaces, **extra):
+    states = [s["status"] for s in surfaces.values()]
+    surface = {"status": "ok" if all(s == "ok" for s in states) else "degraded" if any(
+        s in {"ok", "degraded"} for s in states) else "unavailable",
+        "source": "bff_composed", "snapshot_at": snapshot_at, "surfaces": surfaces, **extra}
+    cached_times = [s["staleness"]["last_known_at"] for s in surfaces.values()
+                    if s.get("staleness", {}).get("served_from") == "cache"]
+    if cached_times:
+        surface.update(status="degraded", staleness={
+            "served_from": "cache", "last_known_at": min(cached_times),
+        })
+    return surface
+
+
+def cached_human_inbox_meeting_items(snapshot_at, *, identity=None, tenant_id=None,
+                                    reason="read_timeout"):
+    """No owner I/O or waiting: fallback for the outer contributor deadline."""
+    tenant = _inbox_tenant(tenant_id)
+    items, surfaces = [], {}
+    for owner in ("consultation", "research"):
+        rows, surfaces[owner] = _inbox_owner_last_good(
+            owner, tenant, identity, [], {"status": "unavailable", "reason": reason},
+        )
+        items.extend(rows)
+    return items, _inbox_meetings_surface(snapshot_at, surfaces, reason=reason)
 
 
 def _meeting_owner_write_timeout_seconds() -> float:
@@ -539,28 +618,49 @@ def parse_topic_summary(topic: Any) -> Optional[Dict[str, Any]]:
     return None
 
 
-def _shape_meeting_conclusion(raw: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+def _non_negative_int(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
+
+
+def _shape_meeting_conclusion(
+    raw: Mapping[str, Any],
+    *,
+    allow_counts: bool = False,
+) -> Optional[Dict[str, Any]]:
     """Fixed-size summary of stored synthesis; never copy text or identities."""
     synthesis = raw.get("synthesis")
-    if not isinstance(synthesis, Mapping):
-        return None
     convened_by = raw.get("convened_by")
     kind = convened_by.get("kind") if isinstance(convened_by, Mapping) else None
     if not isinstance(kind, str) or kind not in {"persona", "operator", "agora_user", "trader"}:
         kind = None
 
-    def count(key: str) -> int:
-        items = synthesis.get(key)
-        return len(items) if isinstance(items, list) else 0
+    if isinstance(synthesis, Mapping):
+        def count(key: str) -> int:
+            items = synthesis.get(key)
+            return len(items) if isinstance(items, list) else 0
 
-    memo_id = synthesis.get("dissent_memo_id")
-    return {
-        "proposal_count": count("proposals"),
-        "adopted_action_count": count("actions"),
-        "rejected_action_count": count("rejected_actions"),
-        "has_dissent_memo": isinstance(memo_id, str) and bool(memo_id.strip()),
-        "convened_by_kind": kind,
-    }
+        memo_id = synthesis.get("dissent_memo_id")
+        return {
+            "proposal_count": count("proposals"),
+            "adopted_action_count": count("actions"),
+            "rejected_action_count": count("rejected_actions"),
+            "has_dissent_memo": isinstance(memo_id, str) and bool(memo_id.strip()),
+            "convened_by_kind": kind,
+        }
+
+    if allow_counts and synthesis is None:
+        counts = raw.get("conclusion_counts")
+        if isinstance(counts, Mapping):
+            return {
+                "proposal_count": _non_negative_int(counts.get("proposal_count")),
+                "adopted_action_count": _non_negative_int(counts.get("adopted_action_count")),
+                "rejected_action_count": _non_negative_int(counts.get("rejected_action_count")),
+                "has_dissent_memo": counts.get("has_dissent_memo") is True,
+                "convened_by_kind": kind,
+            }
+    return None
 
 
 def _execution_fields(raw: Mapping[str, Any]) -> Dict[str, Any]:
@@ -847,6 +947,7 @@ def shape_meeting_list_item(
         if isinstance(p, Mapping)
     ]
     shaped = _strip_private_fields(dict(raw)) or {}
+    shaped.pop("conclusion_counts", None)
     if not _can_view_trader(meeting_trader_id, is_operator=is_operator, caller_user_id=caller_user_id):
         for k in list(shaped.keys()):
             if k in _TRADER_IDENTITY_KEYS:
@@ -884,7 +985,7 @@ def shape_meeting_list_item(
         "created_at": raw.get("created_at"),
         "closed_at": raw.get("closed_at"),
         "topic_summary": parse_topic_summary(raw.get("topic")),
-        "conclusion": _shape_meeting_conclusion(raw),
+        "conclusion": _shape_meeting_conclusion(raw, allow_counts=True),
         **_execution_fields(raw),
         "href": f"/management/meetings/{quote(meeting_id, safe='')}" if meeting_id else None,
     })
@@ -2426,21 +2527,11 @@ def read_human_inbox_meeting_items(
         )
         return items, {"status": "ok", "source": "consultation", "snapshot_at": snapshot_at}
 
-    eff_tenant = (
-        tenant_id
-        or selected_tenant.get()
-        or os.getenv("PANTHEON_BFF_TENANT_ID")
-        or os.getenv("PANTHEON_BFF_DEFAULT_TENANT_ID")
-        or os.getenv("PANTHEON_TENANT_ID")
-        or "tenant-dev"
-    )
-    from services.control_plane.bff.core.owner_reads import verified_caller_tenant
+    eff_tenant = _inbox_tenant(tenant_id)
     from services.control_plane.bff.research.client import ResearchServiceClient, ResearchCommandError, resolve_orchestrator_base_url
 
     # Resolve from the authenticated caller, never the contributor service actor.
     research_configured = bool(resolve_orchestrator_base_url())
-    if research_configured:
-        eff_tenant = verified_caller_tenant(tenant_id=tenant_id)
     surfaces: Dict[str, Any] = {}
     items: List[Dict[str, Any]] = []
     # A partial owner failure must not hide work from a different owner.
@@ -2467,12 +2558,17 @@ def read_human_inbox_meeting_items(
             research_future.add_done_callback(lambda _future, slots=_INBOX_RESEARCH_SLOTS: slots.release())
 
         results, surfaces["consultation"] = _read_inbox_consultation(eff_tenant)
-        items.extend(project_human_inbox_meeting_items(
+        consultation_items = project_human_inbox_meeting_items(
             snapshot_at=snapshot_at,
             meetings=(results.get("list_meetings") or {}).get("items") or [],
             proposals=(results.get("list_proposals") or {}).get("items") or [],
             catalogue=results.get("get_catalogue") or {},
-        ))
+        )
+        consultation_items, surfaces["consultation"] = _inbox_owner_last_good(
+            "consultation", eff_tenant, identity, consultation_items, surfaces["consultation"],
+        )
+        items.extend(consultation_items)
+        research_items = []
         if research_future is not None:
             try:
                 done, _ = wait((research_future,), timeout=remaining_management_read_budget())
@@ -2480,8 +2576,8 @@ def read_human_inbox_meeting_items(
                     research_future.cancel()
                     raise TimeoutError("Research owner read deadline exceeded")
                 page = research_future.result()
-                items.extend(_human_input_ticket_items(page, tenant_id=eff_tenant, snapshot_at=snapshot_at,
-                                                      identity=identity))
+                research_items = _human_input_ticket_items(
+                    page, tenant_id=eff_tenant, snapshot_at=snapshot_at, identity=identity)
                 surfaces["research"] = {
                     "status": "degraded" if page["page_info"].get("next_page_token") else "ok",
                     "reason": "owner_page_has_more" if page["page_info"].get("next_page_token") else None,
@@ -2492,9 +2588,11 @@ def read_human_inbox_meeting_items(
                                         "reason": str(exc), "status_code": exc.status_code}
             except TimeoutError:
                 surfaces["research"] = {"status": "unavailable", "reason": "read_timeout:list_research_ticket_page"}
-    states = [s["status"] for s in surfaces.values()]
-    return items, {"status": "ok" if all(s == "ok" for s in states) else "degraded" if any(s in {"ok", "degraded"} for s in states) else "unavailable",
-                   "source": "bff_composed", "snapshot_at": snapshot_at, "surfaces": surfaces}
+        research_items, surfaces["research"] = _inbox_owner_last_good(
+            "research", eff_tenant, identity, research_items, surfaces["research"],
+        )
+        items.extend(research_items)
+    return items, _inbox_meetings_surface(snapshot_at, surfaces)
 
 
 # ---- Persona gate panels in the Management meetings center -------------------------

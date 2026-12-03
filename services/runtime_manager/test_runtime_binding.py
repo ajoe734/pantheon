@@ -779,3 +779,36 @@ class TestRetirementTelemetryEmission:
         svc = RuntimeManagerService(retirement_telemetry_sender=boom)
         svc.store.create(_base())
         assert svc.retire("rtb-aaa000000001").status == "retired"
+
+
+@pytest.mark.parametrize("paused", [False, True])
+def test_forward_replace_preserves_independent_operator_window(tmp_path, paused):
+    from services.runtime_manager import RuntimeManagerService
+    helper_path = Path(__file__).resolve().parents[1] / "runtime-manager/test_runtime_manager.py"
+    spec = _ilu.spec_from_file_location("pause_window_replace_helpers", helper_path)
+    helpers = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(helpers)
+    service = RuntimeManagerService(store_path=tmp_path / "bindings.json")
+    old = service.deploy(helpers._valid_deploy_request(runtime_id="rt-49c1c3d1"))
+    window = {"reason_code": "operator_requested_pause", "paused_at": "2026-12-02T03:06:23.284798Z",
+              "paused_by": "pantheon-dev-admin-test", "resumed_at": None if paused else "2026-12-02T07:42:50Z",
+              "resumed_by": None if paused else "pantheon-dev-admin-test"}
+    service.transition(old.binding_id, "pending_pause", metadata_patch={
+        "session_admission": {"reason_code": "operator_requested_pause", "paused_at": window["paused_at"]},
+        "operator_pause_window": window})
+    service.transition(old.binding_id, "paused")
+    if not paused:
+        service.transition(old.binding_id, "active", metadata_patch={"session_admission": {"reason_code": None}})
+    cutover = service._store.cutover
+    def observed(binding_id, child, **kwargs):
+        assert service.get(child.binding_id) is None
+        assert child.metadata["operator_pause_window"] == window
+        assert child.status == ("paused" if paused else "active")
+        return cutover(binding_id, child, **kwargs)
+    service._store.cutover = observed
+    request = helpers._valid_replace_request(old.binding_id, runtime_id=old.runtime_id)
+    result = service.replace(request)
+    assert result["new_binding"]["metadata"]["operator_pause_window"] == window
+    restarted = RuntimeBindingStore(tmp_path / "bindings.json")
+    assert restarted.get(result["new_binding"]["binding_id"]).metadata["operator_pause_window"] == window
+    assert service.replace(request)["replayed"] is True

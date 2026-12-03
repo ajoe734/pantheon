@@ -11,6 +11,142 @@ from pathlib import Path
 from services.telemetry.runtime_summary import RuntimeSummaryProjectionStore
 
 
+class TestPaperAccountSummaryCarry(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import Mock
+        from services.execution.lean_runtime.test_paper_runtime import PaperAccountCarryTest
+        from services.telemetry.ingest_svc import CanonicalFillHistoryReader
+        self.fixture = PaperAccountCarryTest
+        self.bindings = self.fixture.bindings()
+        self.rows = [self.fixture.fill("buy", "old", 1, 6, 100, 1)]
+        self.rows[0]["metadata"].update(ledger_initial_cash=100000, fee=1, tax=0)
+        self.owner = Mock()
+        self.owner.get_binding.side_effect = lambda bid: next(b for b in self.bindings if b["binding_id"] == bid)
+        self.owner.list_by_pool.side_effect = lambda _pool: self.bindings
+        self.source = Mock()
+        self.source.paper_account_snapshot.side_effect = lambda *_: {"complete": True, "events": self.rows}
+        self.reader = CanonicalFillHistoryReader(None, self.source)
+
+    def connect(self, store):
+        store.set_paper_account_history_source(self.owner, self.reader)
+        return store
+
+    def heartbeat(self, binding="new"):
+        event = dict(self.rows[0], event_id="heartbeat-" + binding, event_type="heartbeat",
+                     binding_id=binding, created_at="2026-12-02T10:00:00Z", metrics={"heartbeat": 1})
+        event["metadata"] = {"account_facts": {"fill_count": len(self.rows)}}
+        return event
+
+    def test_forward_rollover_keeps_account_book_then_sell_closes_long_and_retry_is_idempotent(self):
+        from services.execution.lean_runtime.paper_runtime import paper_account_identity
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "summaries.json"
+            store = self.connect(RuntimeSummaryProjectionStore(path))
+            store.project_event(self.rows[0])
+            summary = store.project_event(self.heartbeat())
+            self.assertEqual(summary["executed_trade_count"], 1)
+            self.assertEqual(summary["total_trades"], 1)
+            self.assertEqual(summary["ledger_cash"], 99399)
+            self.assertEqual(summary["positions"][0]["quantity"], 6)
+            self.assertEqual(summary["positions"][0]["average_price"], 100)
+            self.assertEqual(summary["positions"][0]["realized_pnl"], -1)
+            self.assertNotIn("mark_price", summary["positions"][0])
+            sell = self.fixture.fill("sell", "new", 2, -6, 110, 2)
+            sell["metadata"].update(paper_account=paper_account_identity(self.bindings[-1]),
+                                   ledger_cash=100057, fee=2, tax=0)
+            for event in (sell, sell, dict(sell, event_id="retry-new-id"), self.heartbeat()):
+                summary = store.project_event(event)
+            self.assertEqual(summary["executed_trade_count"], 2)
+            self.assertEqual(summary["ledger_cash"], 100057)
+            self.assertEqual(summary["positions"], [])
+            self.assertEqual(summary["_cost_by_symbol"]["2330.TW"]["realized_pnl"], 60)
+            self.assertEqual(summary["_cost_by_symbol"]["2330.TW"]["costs"], 3)
+            self.assertEqual(self.source.paper_account_snapshot.call_count, 1)
+            self.rows.append(sell)
+            restarted = self.connect(RuntimeSummaryProjectionStore(path))
+            summary = restarted.project_event(self.heartbeat())
+            self.assertEqual(summary["executed_trade_count"], 2)
+            self.assertEqual(summary["positions"], [])
+            self.assertEqual(summary["ledger_cash"], 100057)
+            late = store.project_event(dict(self.rows[0], event_id="late-parent"))
+            self.assertEqual(late["binding_id"], "new")
+
+    def test_recovery_of_already_reset_summary_includes_two_legacy_counter_ones(self):
+        second = self.fixture.fill("new-buy", "new", 1, 2, 110, 2)
+        self.rows.append(second)
+        store = RuntimeSummaryProjectionStore()
+        store.project_event(second)  # pre-release reset, missing predecessor
+        self.connect(store)
+        summary = store.project_event(self.heartbeat())
+        self.assertEqual(summary["executed_trade_count"], 2)
+        self.assertEqual(summary["positions"][0]["quantity"], 8)
+        self.assertEqual(summary["positions"][0]["average_price"], 102.5)
+        self.assertEqual(summary["ledger_cash"], 99179)
+        summary = store.project_event(second)  # legacy retry is recognized by ID
+        self.assertEqual(summary["executed_trade_count"], 2)
+        self.assertEqual(summary["positions"][0]["quantity"], 8)
+
+    def test_out_of_order_successor_fills_withhold_gap_and_retries_do_not_inflate(self):
+        from services.execution.lean_runtime.paper_runtime import paper_account_identity
+        store = self.connect(RuntimeSummaryProjectionStore())
+        store.project_event(self.heartbeat())
+        account = paper_account_identity(self.bindings[-1])
+        second = self.fixture.fill("fill-2", "new", 2, 2, 110, 2)
+        third = self.fixture.fill("fill-3", "new", 3, -1, 120, 3)
+        for event in (second, third):
+            event["metadata"]["paper_account"] = account
+        gap = store.project_event(third)
+        self.assertEqual(gap["positions_status"], "unavailable")
+        self.assertEqual(gap["executed_trade_count"], 2)
+        self.assertEqual(store.project_event(third)["executed_trade_count"], 2)
+        fixed = store.project_event(second)
+        self.assertEqual(fixed["executed_trade_count"], 3)
+        self.assertEqual(fixed["positions"][0]["quantity"], 7)
+        self.assertNotIn("positions_status", fixed)
+        # Cost availability is separate from account-event deduplication.
+        key = next(iter(store._summaries))
+        store._summaries[key]["_cost_withheld"] = True
+        self.assertEqual(store.project_event(second)["executed_trade_count"], 3)
+
+    def test_incomplete_duplicate_and_trailing_gap_refuse_without_partial_book(self):
+        import copy
+        bad_fill = copy.deepcopy(self.rows[0])
+        bad_fill["metadata"]["ledger_fill_count"] = 2
+        cases = [self.rows + self.rows, [bad_fill]]
+        for rows in cases:
+            with self.subTest(rows=rows):
+                self.rows = rows
+                store = self.connect(RuntimeSummaryProjectionStore())
+                summary = store.project_event(self.heartbeat())
+                self.assertEqual(summary["positions_status"], "unavailable")
+                self.assertEqual(summary["positions"], [])
+                self.assertNotIn("executed_trade_count", summary)
+        self.source.paper_account_snapshot.side_effect = lambda *_: {
+            "complete": False, "reason": "paper_account_history_page_limit"}
+        store = self.connect(RuntimeSummaryProjectionStore())
+        for _ in range(2):
+            summary = store.project_event(self.heartbeat())
+            self.assertEqual(summary["positions_unavailable_reason"], "paper_account_history_page_limit")
+
+    def test_foreign_identity_mode_and_unverified_edges_keep_rollover_isolation(self):
+        import copy
+        for field, value in (("tenant_id", "foreign"), ("runtime_id", "foreign"),
+                             ("capital_pool_id", "foreign"), ("deployment_mode", "live"),
+                             ("metadata", {})):
+            with self.subTest(field=field):
+                self.bindings = self.fixture.bindings()
+                self.bindings[-1][field] = copy.deepcopy(value)
+                store = self.connect(RuntimeSummaryProjectionStore())
+                store.project_event(self.rows[0])
+                event = self.heartbeat()
+                event["metadata"]["runtime_binding_effective_at"] = "2026-12-02T09:00:00Z"
+                summary = store.project_event(event)
+                self.assertNotIn("_paper_account", summary)
+                self.assertNotIn("executed_trade_count", summary)
+                self.assertEqual(summary["positions"], [])
+        self.source.paper_account_snapshot.assert_not_called()
+
+
 def _quarter_valuation_event(at, equity, *, runtime_id="return-runtime-0", started_at="2026-10-01T00:00:00Z", fills=1):
     event = _event("pnl_snapshot", created_at=at)
     event.update(runtime_id=runtime_id, event_id=f"valuation-{at}-{equity}", pnl_as_of=at)

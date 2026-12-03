@@ -3842,6 +3842,105 @@ def test_selection_continuation_negatives_keep_finished_cadence(overrides: dict[
     ) == []
 
 
+def test_resolved_partial_pull_selected_before_86400s_cadence(tmp_path: Path) -> None:
+    from services.source_ingestion.tests.test_collector_partial_bundle_resolution import (
+        T86,
+        _build_market,
+        _write_recorded_closures,
+    )
+
+    def _daily_actual_from_pull(result: Any) -> dict[str, Any]:
+        actual = _collector_actual(
+            connector_id=T86,
+            definition_id=T86,
+            is_due=False,
+        )
+        item = actual["connectors"][0]
+        item["schedule"]["interval_seconds"] = 86400
+        item["fetch_state"] = {
+            "last_error": None,
+            "collector_outcome": {
+                "observed": dict(result.observed),
+                "complete": result.complete,
+            },
+        }
+        item["freshness"]["status"] = "stale"
+        item["freshness"]["latest_run"] = {"status": "completed"}
+        item["freshness"]["last_success_at"] = "2026-12-02T06:38:09Z"
+        item["freshness"]["last_failure_at"] = "2026-12-02T06:20:00Z"
+        return actual
+
+    # Case 1: resolved empty partial + capped prefix -> continuation_pending True -> selected before 86400 s cadence.
+    capped_root = tmp_path / "capped"
+    capped_specs = [
+        ("backfill-2026-07-10", "2026-07-10", {
+            "finished": "2026-11-11T09:33:18Z", "status": "partial", "reason": "no_data_for_date", "rows": 0,
+        }),
+        ("backfill-2026-07-13", "2026-07-13", {
+            "finished": "2026-11-11T09:40:00Z", "status": "complete", "rows": 4,
+        }),
+    ]
+    capped_adapter = _build_market(
+        capped_root, T86, "tw_institutional_flow", capped_specs, cadence=86400, max_records=2
+    )
+    _write_recorded_closures(capped_root / "store", ["2026-07-10"])
+    capped_result = capped_adapter.pull(cursor="2026-11-11T09:33:18Z#backfill-2026-07-10|items=0")
+    assert not capped_result.complete and len(capped_result.records) == 2
+
+    capped_actual = _daily_actual_from_pull(capped_result)
+    capped_item = capped_actual["connectors"][0]
+    assert controller_worker._collector_continuation_pending(capped_item, capped_item["freshness"]) is True
+    assert controller_worker.select_collector_pull_connectors(
+        capped_actual, _collector_reconcile(T86)
+    ) == [T86]
+
+    # Case 2: unresolved partial in the window -> no continuation -> waits for 86400 s cadence.
+    unresolved_root = tmp_path / "unresolved"
+    unresolved_specs = [
+        ("backfill-2026-07-10", "2026-07-10", {
+            "finished": "2026-11-11T09:33:18Z", "status": "partial", "reason": "no_data_for_date", "rows": 0,
+        }),
+        ("backfill-2026-07-13", "2026-07-13", {
+            "finished": "2026-11-11T09:40:00Z", "status": "complete", "rows": 2,
+        }),
+        ("backfill-2026-07-14", "2026-07-14", {
+            "finished": "2026-11-11T09:50:00Z", "status": "partial", "reason": "no_data_for_date", "rows": 0,
+        }),
+        ("backfill-2026-07-15", "2026-07-15", {
+            "finished": "2026-11-11T10:00:00Z", "status": "complete", "rows": 2,
+        }),
+    ]
+    unresolved_adapter = _build_market(
+        unresolved_root, T86, "tw_institutional_flow", unresolved_specs, cadence=86400, max_records=10
+    )
+    _write_recorded_closures(unresolved_root / "store", ["2026-07-10"])
+    unresolved_result = unresolved_adapter.pull(cursor="2026-11-11T09:33:18Z#backfill-2026-07-10|items=0")
+    assert not unresolved_result.complete and len(unresolved_result.records) == 2
+
+    unresolved_actual = _daily_actual_from_pull(unresolved_result)
+    unresolved_item = unresolved_actual["connectors"][0]
+    assert controller_worker._collector_continuation_pending(unresolved_item, unresolved_item["freshness"]) is False
+    assert controller_worker.select_collector_pull_connectors(
+        unresolved_actual, _collector_reconcile(T86)
+    ) == []
+
+    # Case 3: pull finishes complete -> no continuation -> waits for 86400 s cadence.
+    done_root = tmp_path / "done"
+    done_adapter = _build_market(
+        done_root, T86, "tw_institutional_flow", capped_specs, cadence=86400, max_records=10
+    )
+    _write_recorded_closures(done_root / "store", ["2026-07-10"])
+    done_result = done_adapter.pull(cursor="2026-11-11T09:33:18Z#backfill-2026-07-10|items=0")
+    assert done_result.complete and len(done_result.records) == 4
+
+    done_actual = _daily_actual_from_pull(done_result)
+    done_item = done_actual["connectors"][0]
+    assert controller_worker._collector_continuation_pending(done_item, done_item["freshness"]) is False
+    assert controller_worker.select_collector_pull_connectors(
+        done_actual, _collector_reconcile(T86)
+    ) == []
+
+
 def test_host_not_offered_is_excluded_even_if_due_or_continuing():
     actual = _continuing(_collector_actual(is_due=True))
     actual["connectors"][0]["collector_offering"] = {"offered": False, "reason": "missing_credential"}

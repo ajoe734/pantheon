@@ -1200,7 +1200,11 @@ def test_pm12_quarterly_ranking_read_fanout_reduction_and_parity() -> None:
         assert response.status_code == 200, response.text
         body = response.json()
         items = body["data"]["items"]
-        assert len(items) == persona_count
+        # Trading-scope admission (BFF-COCKPIT-TRADING-OVERVIEW-20261201 AC 1):
+        # quarterly-ranking includes only personas with an admitted trading runtime binding
+        # (1 of the seeded personas in this fixture), not unbound personas.
+        assert len(items) == 1
+        assert items[0]["persona_id"] == "persona-alpha"
 
         # Read counters: Route policy and allowed actions must be completely eliminated (0 calls).
         # Runtime bindings must be fetched in bulk exactly once (1 call instead of 1 + N).
@@ -1258,7 +1262,7 @@ def test_pm12_quarterly_ranking_read_fanout_reduction_and_parity() -> None:
             assert store.calls["get_route_policy_for_persona"] == 0
             assert store.calls["get_persona_allowed_actions"] == 0
             assert store.calls["list_runtime_bindings"] == 1
-            assert len(empty_bulk_resp.json()["data"]["items"]) == persona_count
+            assert len(empty_bulk_resp.json()["data"]["items"]) == 1
         finally:
             store.raw_data["sessions"] = orig_sessions
             store.raw_data["persona_sessions"] = orig_persona_sessions
@@ -1323,8 +1327,8 @@ def test_pm12_quarterly_ranking_read_fanout_reduction_and_parity() -> None:
         page_body = page_resp.json()
         assert len(page_body["data"]["items"]) == 1
         assert page_body["data"]["items"][0]["persona_id"] == items[0]["persona_id"]
-        assert page_body["page_info"]["total"] == persona_count
-        assert page_body["page_info"]["next_page_token"] is not None
+        assert page_body["page_info"]["total"] == 1
+        assert page_body["page_info"]["next_page_token"] is None
 
         # 5. Tenant Boundary Isolation & Evaluator Read Contract:
         # Cross-tenant caller cannot see tenant personas or leak private state
