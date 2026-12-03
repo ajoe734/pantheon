@@ -114,6 +114,13 @@ def _action_case_file(case, observe):
     if not items:
         return case
     if len(json.dumps(items, ensure_ascii=False).encode()) > MEETING_ACTION_CASE_BYTES:
+        # Observe retains full bounded prior work. The citation anchor may shorten
+        # that duplicate preview while preserving every note identity and digest.
+        max_prior = _prior_submission_excerpt_max_bytes(observe)
+        if max_prior:
+            bounded = _bound_prior_submission_excerpts(observe, max_prior // 2)
+            if bounded != observe:
+                return _action_case_file(case, bounded)
         raise case_files.CaseFileError("meeting_action_case_budget_exceeded")
     case = copy.deepcopy(case)
     group = case["groups"]["facts"]
@@ -157,7 +164,7 @@ class CaseFileTurnOutput(BaseModel):
     memory_candidates: list[dict[str, Any]] = Field(default_factory=list, max_length=20)
 
 
-_DUPLICATED_ACTION_CASE_FIELDS = ("review_decision", "prior_submission")
+_DUPLICATED_ACTION_CASE_FIELDS = ("review_decision", "prior_submission", "reviewer_sources")
 
 
 def _prompt_json(value: Any) -> str:
@@ -176,8 +183,8 @@ def _truncate_utf8(text: str, max_bytes: int) -> str:
 def _project_case_file_for_prompt(case_file: Mapping[str, Any], observe: Mapping[str, Any]) -> dict[str, Any]:
     """Replace byte-identical CaseFile copies of Observe meeting_actions fields with citation anchors.
 
-    Persisted case files are never mutated; only duplicate review_decision / prior_submission
-    copies that match Observe verbatim become anchors pointing back to Observe.
+    Persisted case files are never mutated. Matching review metadata, source
+    identities and prior-work previews become anchors pointing back to Observe.
     """
     projected = dict(case_file)
     actions = observe.get("meeting_actions")
@@ -209,16 +216,44 @@ def _project_case_file_for_prompt(case_file: Mapping[str, Any], observe: Mapping
             continue
         lane, obs_row = match
         new_sf = dict(sf)
+        new_item = dict(item)
         item_changed = False
+        matching_fields = {k for k in sf if k in obs_row and sf[k] == obs_row[k]}
+        # Source identities are repeated in the case anchor; full bounded text
+        # and all snapshot fields already occur in Observe.
+        from services.consultation.meeting_outputs import source_identity
+        if item.get("evidence_refs") == [source_identity(r) for r in obs_row.get("evidence_refs", [])]:
+            anchor = {"observe_ref": f"Observe.meeting_actions.{lane}[ticket_id={tid}].evidence_refs"}
+            if len(_prompt_json(anchor)) < len(_prompt_json(item.get("evidence_refs"))):
+                new_item["evidence_refs"] = anchor
+                item_changed = True
         for field in _DUPLICATED_ACTION_CASE_FIELDS:
-            if field in new_sf and field in obs_row and new_sf[field] == obs_row[field]:
+            same = field in new_sf and field in obs_row and new_sf[field] == obs_row[field]
+            if field == "prior_submission" and not same:
+                # A large persisted anchor can carry a shorter duplicate note
+                # preview. Only collapse explicit truncation of the same text.
+                a, b = new_sf.get(field) or {}, obs_row.get(field) or {}
+                ar, br = a.get("evidence_refs") or [], b.get("evidence_refs") or []
+                same = (a.get("status") == b.get("status") and a.get("revision") == b.get("revision")
+                        and len(ar) == len(br) and bool(ar) and all(
+                            source_identity(x) == source_identity(y)
+                            and (x.get("excerpt") == y.get("excerpt") or (x.get("excerpt_truncated")
+                                 and str(y.get("excerpt") or "").startswith(x.get("excerpt") or "")))
+                            for x, y in zip(ar, br)))
+            if same:
+                matching_fields.add(field)
                 anchor = {"observe_ref": f"Observe.meeting_actions.{lane}[ticket_id={tid}].{field}"}
                 if len(_prompt_json(anchor).encode("utf-8")) < len(_prompt_json(new_sf[field]).encode("utf-8")):
                     new_sf[field] = anchor
                     item_changed = True
+        if set(sf) <= matching_fields:
+            new_sf = {"observe_ref": f"Observe.meeting_actions.{lane}[ticket_id={tid}]"}
+            item_changed = True
+            # The original source-preview excerpt is also repeated in Observe.
+            new_item["excerpt"] = f"[{obs_row.get('state')}] {obs_row.get('deliverable', '')}"[:400]
         if item_changed:
             changed = True
-            new_items.append({**item, "subject_fields": new_sf})
+            new_items.append({**new_item, "subject_fields": new_sf})
         else:
             new_items.append(item)
     if not changed:
@@ -278,7 +313,7 @@ def _bound_prior_submission_excerpts(observe: Mapping[str, Any], max_excerpt_byt
                 **ref,
                 "excerpt": kept,
                 "excerpt_truncated": True,
-                "excerpt_original_bytes": orig_bytes,
+                "excerpt_original_bytes": ref.get("excerpt_original_bytes", orig_bytes),
                 "excerpt_kept_bytes": kept_bytes,
             }
             if len(_prompt_json(candidate).encode("utf-8")) >= len(_prompt_json(ref).encode("utf-8")):
@@ -296,9 +331,58 @@ def _bound_prior_submission_excerpts(observe: Mapping[str, Any], max_excerpt_byt
     return {**observe, "meeting_actions": {**actions, "runnable": new_runnable}}
 
 
+def _bound_action_source_excerpts(observe: Mapping[str, Any], limit: int) -> dict:
+    """Prompt previews only; every selectable snapshot identity and stored Observe survive."""
+    result = copy.deepcopy(observe)
+    for lane in ("runnable", "verified_results"):
+        for row in (result.get("meeting_actions") or {}).get(lane, []):
+            for ref in row.get("evidence_refs", []):
+                text = ref.get("excerpt")
+                if isinstance(text, str) and len(text.encode()) > limit:
+                    if limit:
+                        ref.update(excerpt=_truncate_utf8(text, limit), excerpt_truncated=True)
+                    else:
+                        ref.pop("excerpt", None)
+                        ref.pop("excerpt_truncated", None)
+                        row["source_excerpts_omitted"] = True
+    return result
+
+
+def _compact_action_snapshot_fields(observe: Mapping[str, Any]) -> dict:
+    """Group repeated snapshot fields in a large prompt; keep exact digests on every reference.
+
+    A checksum with multiple meeting identities stays expanded. Selection still
+    resolves against the full stored allowlist, never against a model lookup.
+    """
+    result = copy.deepcopy(observe)
+    for lane in ("runnable", "verified_results"):
+        for row in (result.get("meeting_actions") or {}).get(lane, []):
+            refs = row.get("evidence_refs", [])
+            snapshots = {}
+            for ref in refs:
+                if ref.get("kind") == "meeting_case_item":
+                    identity = {k: ref[k] for k in ("meeting_id", "case_file_id") if k in ref}
+                    snapshots.setdefault(ref["checksum"], []).append(identity)
+            grouped = {checksum: values[0] for checksum, values in snapshots.items()
+                       if all(v == values[0] for v in values)}
+            if grouped:
+                row["source_snapshots"] = grouped
+                for ref in refs:
+                    if ref.get("kind") == "meeting_case_item" and ref.get("checksum") in grouped:
+                        ref.pop("meeting_id", None)
+                        ref.pop("case_file_id", None)
+            prior = row.get("prior_submission") or {}
+            for ref in prior.get("evidence_refs", []):
+                if ref.get("excerpt_truncated") and not ref.get("excerpt"):
+                    prior["excerpts_omitted"] = True
+                    for key in ("excerpt_original_bytes", "excerpt_kept_bytes", "excerpt", "excerpt_truncated"):
+                        ref.pop(key, None)
+    return result
+
+
 def _fit_prompt_within_budget(render: Callable[[Mapping[str, Any]], str], observe: Mapping[str, Any],
                               budget: int = TURN_INPUT_BYTES_BUDGET) -> str:
-    """Fit prompt under budget by bounding only prior_submission preview excerpts when needed.
+    """Fit prompt under budget by bounding duplicate prior-work and source previews when needed.
 
     Never cuts mandate, case file, review_decision reasons, ticket obligations, or artifact IDs/checksums.
     If immutable inputs still exceed budget even with zero preview bytes, returns the original prompt
@@ -308,11 +392,24 @@ def _fit_prompt_within_budget(render: Callable[[Mapping[str, Any]], str], observ
     if len(prompt.encode("utf-8")) <= budget:
         return prompt
     max_excerpt = _prior_submission_excerpt_max_bytes(observe)
-    if max_excerpt <= 0:
-        return prompt
     best = render(_bound_prior_submission_excerpts(observe, 0))
     if len(best.encode("utf-8")) > budget:
-        return prompt
+        # New reviewer snapshots share the existing turn ceiling. Bound their
+        # source previews as well, without shortening corrections or identities.
+        base = _bound_prior_submission_excerpts(observe, 0)
+        base = _compact_action_snapshot_fields(base)
+        best = render(_bound_action_source_excerpts(base, 0))
+        if len(best.encode("utf-8")) > budget:
+            return prompt
+        lo, hi = 0, 800
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            candidate = render(_bound_action_source_excerpts(base, mid))
+            if len(candidate.encode("utf-8")) <= budget:
+                best, lo = candidate, mid + 1
+            else:
+                hi = mid - 1
+        return best
     lo, hi = 0, max_excerpt - 1
     while lo <= hi:
         mid = (lo + hi) // 2
@@ -333,7 +430,9 @@ def _render_case_file_prompt(persona: Mapping[str, Any], observe_for_prompt: Map
         "Use only the ticket's evidence_refs as supplied source support. Issuing sources retain their meeting_id; "
         "reviewer_sources describes the verified reviewing snapshot and unavailable items. Select whichever sources "
         "bear on the correction and copy their full reference objects, including checksum and meeting_id; an equal "
-        "artifact_id may describe different snapshots.\n"
+        "artifact_id may describe different snapshots. source_snapshots, when present, groups the repeated "
+        "meeting_id/case_file_id by checksum; use that exact snapshot. Explicit omitted-preview flags mean "
+        "no content preview was supplied, never infer its contents.\n"
         if any(r.get("state") == "returned" or r.get("prior_submission")
                for r in (observe_for_prompt.get("meeting_actions") or {}).get("runnable", []))
         else "")
@@ -1796,7 +1895,12 @@ class CycleOwners:
                         try:
                             row.update(self._returned_action_context(persona, raw, action, source_cases))
                             # Independent reviewer evidence supplements the issuing sources, never prior work.
-                            row["evidence_refs"].extend(row.get("reviewer_sources", {}).get("evidence_refs", []))
+                            reviewer_refs = row.get("reviewer_sources", {}).pop("evidence_refs", [])
+                            if reviewer_refs and not blocking_reason and source_unavailable in _REPLACEABLE_ORIGIN_REASONS:
+                                # An unavailable issuing item cannot erase independently verified sources.
+                                row["evidence_refs"] = human_evidence + origin_evidence
+                                source_unavailable = None
+                            row["evidence_refs"].extend(reviewer_refs)
                         except Exception as exc:
                             reason = self._evidence_failure_reason(exc)
                             row["return_feedback_unavailable"] = reason
@@ -2021,10 +2125,16 @@ class CycleOwners:
                 ticket.get("human_evidence_refs")
                 or [r for r in ticket["evidence_refs"] if r.get("kind") in {"research_note", "research_artifact"}]
             )} if ticket.get("human_input") else set()
+            reviewer = ticket.get("reviewer_sources") or {}
+            replacements = [r for r in approved if (r["kind"], r["artifact_id"]) in human_approved]
+            if reviewer.get("status") in {"ok", "partial"}:
+                replacements.extend(r for r in approved if r.get("meeting_id") == reviewer.get("meeting_id")
+                                    and r.get("checksum") == reviewer.get("checksum"))
+            replacement_keys = {(r["kind"], r["artifact_id"], r.get("checksum")) for r in replacements}
             source_unavail = ticket.get("source_unavailable")
             if source_unavail and (
                     source_unavail not in _REPLACEABLE_ORIGIN_REASONS
-                    or not human_approved):
+                    or not replacement_keys):
                 raise ValueError("approved_source_unavailable:" + source_unavail)
             refs = params.get("evidence_refs") or []
             if not isinstance(refs, list) or len(refs) > 6 or any(not isinstance(r, dict) for r in refs):
@@ -2034,8 +2144,8 @@ class CycleOwners:
                 raise ValueError("analysis_must_link_supplied_evidence")
             missing_origin = ticket.get("original_source_unavailable") or source_unavail
             if missing_origin and (
-                    not human_approved
-                    or not any((r.get("kind"), r.get("artifact_id")) in human_approved for r in refs)):
+                    not replacement_keys
+                    or not any((r.get("kind"), r.get("artifact_id"), r.get("checksum")) in replacement_keys for r in refs)):
                 raise ValueError("approved_source_unavailable:" + missing_origin)
             provenance = f"persona:{persona['persona_id']};packet:{packet['packet_id']};run:{run['run_id']}"
             plan["note"] = {"meeting_ticket_id": tid, "idempotency_key": key, "title": title,

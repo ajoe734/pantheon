@@ -817,6 +817,71 @@ def check_return_feedback(packets, submission_packets, tickets, scope, fails, un
     return outcomes
 
 
+def check_return_sources(packets, tickets, feedback, fails):
+    """Observe availability separately from an owner-verified natural resubmission.
+
+    Historical packets lack reviewer_sources: unknown is neither inaccessible
+    nor proof of a correction. Public meeting projections omit full case
+    digests, so this reports the bound ordinary Observe, not a new owner read.
+    """
+    outcomes = []
+    identity = lambda r: tuple(r.get(k) for k in ("kind", "artifact_id", "checksum", "meeting_id", "case_file_id"))
+    by_ticket = {t["ticket_id"]: t for t in tickets}
+    for correction in feedback:
+        tid = correction["ticket_id"]
+        t = by_ticket[tid]
+        for returned in correction["returns"]:
+            item = {"ticket_id": tid, "returned_revision": returned["returned_revision"],
+                    "status": "legacy_unrecorded", "accessible_packets": [], "resubmitted_packets": []}
+            for pid in returned["seen_packets"]:
+                cycle = packets[pid].get("persona_cycle") or {}
+                row = next((r for r in _rows(((cycle.get("observe_bundle") or {}).get("meeting_actions") or {}).get("runnable"))
+                            if r.get("ticket_id") == tid), {})
+                meta = row.get("reviewer_sources")
+                if not isinstance(meta, dict):
+                    continue
+                review = row.get("review_decision") or {}
+                if (meta.get("meeting_id") != review.get("review_source")
+                        or meta.get("submission_revision") != review.get("submission_revision")):
+                    fails.append(f"return_source_snapshot_unbound:{tid}:{pid}")
+                    continue
+                if meta.get("status") == "unavailable":
+                    item["status"] = "unavailable_in_observe"
+                    continue
+                refs = [r for r in _rows(row.get("evidence_refs")) if r.get("kind") == "meeting_case_item"
+                        and r.get("meeting_id") == meta.get("meeting_id")]
+                if (meta.get("status") not in {"ok", "partial"} or not meta.get("checksum") or not refs
+                        or any(r.get("checksum") != meta["checksum"]
+                               or r.get("case_file_id") != meta.get("case_file_id") for r in refs)):
+                    fails.append(f"return_source_snapshot_unbound:{tid}:{pid}")
+                    continue
+                item["accessible_packets"].append(pid)
+                approved = {identity(r) for r in _rows(row.get("evidence_refs"))}
+                reviewer = {identity(r) for r in refs}
+                if pid not in returned["resubmitted_packets"]:
+                    continue  # Accessible inputs alone never prove a model correction.
+                for plan in _rows(cycle.get("meeting_action_attempts")):
+                    if plan.get("ticket_id") != tid or (plan.get("result") or {}).get("status") != "submitted":
+                        continue
+                    note = plan.get("note") or {}
+                    if not note:
+                        continue  # Historical packets did not expose a note/source selection.
+                    result_refs = _refs((plan.get("result") or {}).get("evidence_refs"))
+                    stored = next((n for n in _rows(t.get("evidence_notes"))
+                                   if ("research_note", n.get("note_id"), n.get("checksum")) in result_refs), {})
+                    selected = [r for r in _rows(note.get("source_refs")) if r.get("kind") == "meeting_case_item"]
+                    if (not stored or any(stored.get(k) != note.get(k) for k in ("title", "body", "source_refs"))
+                            or any(identity(r) not in approved for r in selected)):
+                        fails.append(f"return_source_note_unbound:{tid}:{pid}")
+                        continue
+                    if reviewer & {identity(r) for r in selected}:
+                        item["resubmitted_packets"].append(pid)
+            if item["accessible_packets"]:
+                item["status"] = "resubmitted_with_review_sources" if item["resubmitted_packets"] else "accessible_in_observe"
+            outcomes.append(item)
+    return outcomes
+
+
 def check_chain(fetch: Fetch, m1_id: str | None, m2_id: str | None, *, expected_scope: tuple | None = None,
                 packet_ids: list[str] | None = None) -> dict:
     report = {"passed": False, "pending": False, "failed": [], "unavailable": [],
@@ -897,6 +962,7 @@ def check_chain(fetch: Fetch, m1_id: str | None, m2_id: str | None, *, expected_
         fetch, packet_ids, tickets, expected_scope, fails, unavailable)
     report["return_feedback"] = check_return_feedback(
         packets, submission_packets, tickets, expected_scope, fails, unavailable)
+    report["return_sources"] = check_return_sources(packets, tickets, report["return_feedback"], fails)
     for outcome in report["return_feedback"]:
         if outcome["status"] in {"pending", "seen"}:
             pending.append(f"persona_return_correction:{outcome['ticket_id']}:{outcome['status']}")

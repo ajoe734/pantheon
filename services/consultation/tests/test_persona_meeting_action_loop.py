@@ -527,3 +527,135 @@ def test_chair_subject_validation_is_bounded_and_optional():
         actions, _r, _x = meetings_mod._validate_adopted_actions(
             {"actions": [{**base, "subject": raw}]}, meeting, set(base["source_refs"]))
         assert len(actions) == 1 and actions[0].get("subject") == expected
+
+
+@pytest.mark.parametrize('lost_reply', [False, True])
+def test_return_reviewer_snapshot_correction_and_independent_readback_pg(
+        world, action_system, tmp_path, monkeypatch, lost_reply):
+    """Real Research return -> ordinary broker -> durable note -> independent chair, across restart."""
+    from services.persona.test_meeting_action_execution import returned_ticket, local_review_sources
+    from services.research.write_owner import ResearchWriteOwner
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    pid = persona['persona_id']
+    stub, _ = returned_ticket(research, pid)
+    old, reviewing = local_review_sources(research, persona, stub)
+    payload = assignment(owner=pid, subject='pool:'+pid)
+    payload['meeting_action'].update(meeting_id=old['meeting_id'], source_refs=stub['meeting_action']['source_refs'])
+    original = create(world, payload)
+    submitted = advance(command(world, original, 'submit', actor=pid, evidence_refs=[note(world, original, actor=pid)]))
+    tid = original['ticket_id']
+    transport, owner_calls = _bridge(world[1])
+    reviewing['prior_actions'] = mo.read_meeting_actions(reviewing, transport=transport)['items']
+    reviewing['synthesis']['action_reviews'] = [{'action_id':tid, 'decision':'return',
+        'submitted_revision':submitted['revision'], 'evidence_refs':submitted['evidence_refs'],
+        'reason':'Compare the version 14 window and exact newer book snapshot.',
+        'acceptance_criterion':original['meeting_action']['acceptance_criterion']}]
+    assert mo.review_meeting_actions(reviewing, transport=transport, store_path=tmp_path/'return-ledger.json')[0]['status']=='recorded'
+    returned = advance(world[1].get(f'{URL}/{tid}', headers=headers()))
+    research['meetings'][reviewing['meeting_id']] = reviewing
+    calls, lost = [], False
+    def research_http(p, path, *, method='GET', body=None):
+        nonlocal lost
+        calls.append((method,path))
+        response = world[1].request(method, path, json=body, headers=headers('persona-pool-cycle',('service',),p['tenant_id']))
+        if method == 'PATCH' and lost_reply and not lost:
+            assert response.status_code == 200, response.text
+            lost = True
+            raise HTTPError(path, 503, 'lost committed response', None, None)
+        if response.status_code >= 400:
+            raise HTTPError(path,response.status_code,response.text,None,None)
+        return response.json()
+    monkeypatch.setattr(controller.owners,'_action_http',research_http)
+    current, = controller.owners.observe_meeting_actions(persona,{})['runnable']
+    assert current['reviewer_sources']['status']=='ok', current
+    newer = [r for r in current['evidence_refs'] if r['meeting_id']==reviewing['meeting_id']
+             and ('member_virtual_book' in r['artifact_id'] or r['artifact_id'].endswith('@14'))]
+    issuing = next(r for r in current['evidence_refs'] if r['artifact_id'].endswith('@8'))
+    selected = [issuing,*newer]
+    assert len(newer)==2
+    propose(gateway,tid,analysis='Corrected comparison uses the observed newer snapshot, with its coverage limitation.',
+            evidence_refs=[mo.source_identity(r) for r in selected])
+    packet = controller.consume_run(persona,'job-1',run(1))
+    plan, = packet['persona_cycle']['meeting_action_attempts']
+    prompt = gateway['prompts'][pid]
+    assert '@14' in prompt and reviewing['case_file']['digest'] in prompt
+    assert 'prior_submission' in prompt and returned['review_decision']['reason'] in prompt
+    assert packet['persona_cycle']['observe_bundle']['meeting_actions']['runnable'][0]['reviewer_sources']['status']=='ok'
+    assert plan['note']['source_refs'][:-1] == [mo.source_identity(r) for r in selected]
+    assert plan['result']['status'] == ('unavailable' if lost_reply else 'submitted')
+    # Independent owner restart uses the same PostgreSQL records, no in-process note cache.
+    fresh = ResearchWriteOwner(dsn=world[2].dsn,schema=world[2].schema)
+    world[0].set_write_owner(fresh)
+    restored = json.loads(json.dumps(plan))
+    receipt = controller.owners.meeting_action_execute(persona,restored)
+    assert receipt['status']=='submitted'
+    # Duplicate ordinary run is replayed without another broker turn.
+    assert controller.consume_run(persona,'job-1',run(1)) == packet
+    assert gateway['turns']==1
+    current_owner = advance(world[1].get(f'{URL}/{tid}',headers=headers()))
+    assert current_owner['revision']==returned['revision']+1 and current_owner['action_state']=='submitted'
+    notes = current_owner['evidence_notes']
+    assert len(notes)==1 and notes[0]['source_refs'][:-1]==[mo.source_identity(r) for r in selected]
+    assert len([x for x in calls if x[0]=='POST'])==1
+    assert len([x for x in current_owner['lifecycle_history'] if x.get('action')=='submit'])==2
+    with fresh._notes_store._connect() as conn:
+        count = conn.execute(f'SELECT count(*) FROM {fresh._notes_store.table}').fetchone()[0]
+        assert count==2  # original and exactly one correction, including lost-response retry
+    # The normal chair reader independently resolves each cited snapshot from its owner.
+    def source_read(mid, tenant, cache):
+        return controller.owners._action_meeting(persona,mid,cache)
+    monkeypatch.setattr(mo,'_source_meeting',source_read)
+    readback = mo.read_meeting_actions({'tenant_id':TENANT,'meeting_id':'mtg-next-independent',
+        'meeting_series':reviewing['meeting_series']},transport=transport)
+    result = next(e for e in readback['evidence'] if e['artifact_id']==notes[0]['note_id'])
+    assert result['status']=='ok' and result['source_status']=='ok',result
+    assert [mo.source_identity(r) for r in result['source_evidence']] == [mo.source_identity(r) for r in selected]
+    assert len([r for r in result['source_evidence'] if r['meeting_id']==reviewing['meeting_id']])==2
+    # An owner note is immutable; ref digests cannot be swapped by replay.
+    changed = copy.deepcopy(plan['note'])
+    changed['source_refs'][1]['checksum']=old['case_file']['digest']
+    conflict = world[1].post('/api/research/notes',json=changed,headers=headers('persona-pool-cycle',('service',)))
+    assert conflict.status_code==409
+
+
+@pytest.mark.parametrize('fault', [None,'swap','ambiguous','legacy','issuer_down','private','test','other_meeting','later_review'])
+def test_consumer_resolves_only_the_submitted_notes_own_snapshots(monkeypatch,fault):
+    from services.persona.test_meeting_action_execution import hosted_return_sources
+    fixture=hosted_return_sources()
+    ticket=copy.deepcopy(fixture['ticket'])
+    old,new=copy.deepcopy(fixture['meetings'])
+    tenant=ticket['tenant_id']
+    source_items=[i for g in new['case_file']['groups'].values() for i in g['items']]
+    newer=next(i for i in source_items if i['item_id'].endswith('@14'))
+    book=next(i for i in source_items if 'member_virtual_book' in i['item_id'])
+    ref=mo.source_identity(mo.public_meeting_source(new,newer['item_id'],tenant))
+    note={'note_id':'local-correction','_meeting_digest':'local-correction-digest','source_refs':[ref]}
+    ticket['lifecycle_history']=[{'action':'return','revision':2,'review_decision':ticket['review_decision'],
+        'evidence_refs':copy.deepcopy(ticket['evidence_refs'])}, {'action':'submit','revision':3,
+        'evidence_refs':[{'kind':'research_note','artifact_id':note['note_id'],'checksum':note['_meeting_digest']}]}]
+    expected='ok'
+    if fault=='swap': ref['checksum']=old['case_file']['digest'];expected='unavailable'
+    elif fault=='ambiguous': note['source_refs']=[{'kind':'meeting_case_item','artifact_id':book['item_id']}];expected='unavailable'
+    elif fault=='legacy': note['source_refs']=[{'kind':'meeting_case_item','artifact_id':next(i['item_id'] for g in old['case_file']['groups'].values() for i in g['items'] if i['item_id'].endswith('@8'))}]
+    elif fault in {'private','test'}:
+        newer['visibility' if fault=='private' else 'is_test']='private' if fault=='private' else True
+        expected='unavailable'
+    elif fault=='other_meeting': ref['meeting_id']='model-selected-foreign-meeting';expected='unavailable'
+    elif fault=='later_review':
+        ticket['review_decision']={'decision':'accept','review_source':'later-independent-meeting'}
+        ticket['lifecycle_history'].append({'action':'accept','revision':4,'review_decision':ticket['review_decision']})
+    reads=[]
+    def reader(mid,tenant_id,cache):
+        reads.append(mid)
+        assert mid in {old['meeting_id'],new['meeting_id']} and tenant_id==tenant
+        if fault=='issuer_down' and mid==old['meeting_id']: raise ValueError('owner_http_503')
+        return old if mid==old['meeting_id'] else new
+    monkeypatch.setattr(mo,'_source_meeting',reader)
+    result,=mo._note_meeting_sources(note,ticket,tenant,{})
+    assert result['status']==expected,result
+    if fault=='ambiguous': assert result['reason']=='ambiguous_analysis_reference'
+    if expected=='ok':
+        assert result['meeting_id']==(old['meeting_id'] if fault=='legacy' else new['meeting_id'])
+        assert result['checksum']==(old['case_file']['digest'] if fault=='legacy' else new['case_file']['digest'])
+    assert len(reads)==2
