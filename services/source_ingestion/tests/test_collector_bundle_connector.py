@@ -2999,12 +2999,28 @@ def test_nonmarket_rejection_overflow_records_every_rejection_across_pulls(tmp_p
     assert second.next_cursor.endswith("#run-g-25") and second.complete
 
 
+def _read_pressure(monkeypatch, adapter, after):
+    # Advance the monotonic clock past the read budget right after a chosen raw read.
+    import types
+    import time as real_time
+    import services.source_ingestion.connectors.collector_bundle as module
+    clock = [real_time.monotonic()]
+    monkeypatch.setattr(module, "time", types.SimpleNamespace(monotonic=lambda: clock[0]))
+    real_read = adapter.transport.read
+
+    def read(path, **kwargs):
+        data = real_read(path, **kwargs)
+        if "/raw/" in path and after(path):
+            clock[0] += 10_000.0
+        return data
+
+    monkeypatch.setattr(adapter.transport, "read", read)
+
+
 @pytest.mark.parametrize("cut", ["between_bundles", "inside_next_bundle"])
 def test_nonmarket_rejection_only_prefix_survives_deadline_across_scheduler_ticks(tmp_path, monkeypatch, cut):
     # All-rejected run-g, then a later complete run-g2 (also all rejected when the cut is inside it:
-    # the deadline stops its rejected-raw check after the first row).
-    import types
-    import services.source_ingestion.connectors.collector_bundle as module
+    # the deadline stops its ordered raw check after the first row).
     from services.source_ingestion.tests.test_collector_outcome_truth import run_scheduler
     adapter, store = _gdelt_scheduled(tmp_path, monkeypatch, all_rejected=True)
     files, entry2, _ = make_bundle(source_id="collector-gdelt", run_id="run-g2", date="2026-11-13",
@@ -3020,34 +3036,90 @@ def test_nonmarket_rejection_only_prefix_survives_deadline_across_scheduler_tick
     adapter.transport.files["bundles/index.json"] = json.dumps({"bundles": [*index["bundles"], entry2]}).encode()
     adapter.transport.files["status.json"] = json.dumps({"sources": {"collector-gdelt": {
         "status": "ok", "last_run_at": entry2["finished_at"], "last_run_id": entry2["run_id"]}}}).encode()
-    import time as real_time
-    clock, pressed = [real_time.monotonic()], set()
-    monkeypatch.setattr(module, "time", types.SimpleNamespace(monotonic=lambda: clock[0]))
-    real_window = module._verify_raw_window
+    reads: list[str] = []
 
-    def pressured(transport, bundle, **kw):
-        if cut == "inside_next_bundle" and bundle.run_id == "run-g2" and "run-g2" not in pressed:
-            pressed.add("run-g2")
-            clock[0] += 10_000.0  # deadline cut while examining the next bundle
-        checked = real_window(transport, bundle, **kw)
-        if cut == "between_bundles" and bundle.run_id == "run-g" and kw.get("item_window") is None:
-            clock[0] += 10_000.0  # deadline spent right after the rejected raw verified
-        return checked
+    def after(path):
+        reads.append(path)
+        if cut == "between_bundles":  # deadline spent right after run-g's last rejected raw verified
+            return "/run-g/" in path and sum("/run-g/" in p for p in reads) == 2
+        return "/run-g2/" in path and sum("/run-g2/" in p for p in reads) == 1
 
-    monkeypatch.setattr(module, "_verify_raw_window", pressured)
+    _read_pressure(monkeypatch, adapter, after)
     first = run_scheduler(tmp_path, store)
-    assert first.run.status.value == "completed" and not first.dlq_entries
-    assert first.watermark.value.endswith("#run-g") and first.records == ()
+    assert first.run.status.value == "completed" and not first.dlq_entries and first.records == ()
     outcome = JsonlConfiguredConnectorStore(store.path).get_fetch_state("conn-truth")["collector_outcome"]
     assert outcome["no_new_data"] is True and outcome["complete"] is False
     assert outcome["observed"]["continuation_pending"] is True
-    assert [r["item_id"] for r in outcome["observed"]["rejected_items"]] == ["a", "b"]
     assert "collector_rejection_deadline_continuation" in outcome["observed"]["reasons"]
+    if cut == "between_bundles":
+        assert first.watermark.value.endswith("#run-g")
+        assert [(r["run_id"], r["item_id"]) for r in outcome["observed"]["rejected_items"]] == [
+            ("run-g", "a"), ("run-g", "b")]
+    else:  # verified per-item progress inside the second bundle is kept
+        assert first.watermark.value.endswith("#run-g2|items=1")
+        assert [(r["run_id"], r["item_id"]) for r in outcome["observed"]["rejected_items"]] == [
+            ("run-g", "a"), ("run-g", "b"), ("run-g2", "a")]
     later = run_scheduler(tmp_path, store)  # continues from the acknowledged prefix
     assert later.run.status.value == "completed" and not later.dlq_entries
     assert later.watermark.value.endswith("#run-g2")
-    expected = [] if cut == "inside_next_bundle" else ["a", "b"]
-    assert sorted(r.source_id.split(":")[2] for r in later.records) == expected
+    outcome = JsonlConfiguredConnectorStore(store.path).get_fetch_state("conn-truth")["collector_outcome"]
+    if cut == "inside_next_bundle":
+        assert later.records == ()
+        assert [(r["run_id"], r["item_id"]) for r in outcome["observed"]["rejected_items"]] == [("run-g2", "b")]
+    else:
+        assert sorted(r.source_id.split(":")[2] for r in later.records) == ["a", "b"]
     steady = run_scheduler(tmp_path, store)
     assert steady.run.status.value == "completed" and not steady.dlq_entries and steady.records == ()
     assert JsonlConfiguredConnectorStore(store.path).get_fetch_state("conn-truth")["collector_outcome"]["no_new_data"]
+
+
+def test_first_rejected_bundle_progresses_per_item_under_read_budget(tmp_path, monkeypatch):
+    # Review P1: the first pending bundle holds two rejected items and every raw read spends
+    # the whole budget. Each scheduler tick keeps its hash-verified rejection progress.
+    from services.source_ingestion.tests.test_collector_outcome_truth import run_scheduler
+    adapter, store = _gdelt_scheduled(tmp_path, monkeypatch, all_rejected=True)
+    _read_pressure(monkeypatch, adapter, lambda path: True)
+    seen = []
+    for _ in range(3):
+        run = run_scheduler(tmp_path, store)
+        assert run.run.status.value == "completed" and not run.dlq_entries and run.records == ()
+        outcome = JsonlConfiguredConnectorStore(store.path).get_fetch_state("conn-truth")["collector_outcome"]
+        seen.extend(r["item_id"] for r in outcome["observed"].get("rejected_items", ()))
+        assert outcome["no_new_data"] is True
+    assert seen == ["a", "b"]  # each rejection recorded exactly once
+    assert run.watermark.value.endswith("#run-g")
+
+
+def test_first_bundle_mixed_rows_keep_manifest_order_under_read_budget(tmp_path, monkeypatch):
+    # Rejected "a" before kept "b": the cut after "a" acknowledges only "a"; "b" lands next tick.
+    from services.source_ingestion.tests.test_collector_outcome_truth import run_scheduler
+    adapter, store = _gdelt_scheduled(tmp_path, monkeypatch)
+    _read_pressure(monkeypatch, adapter, lambda path: True)
+    first = run_scheduler(tmp_path, store)
+    assert first.run.status.value == "completed" and not first.dlq_entries and first.records == ()
+    assert first.watermark.value.endswith("#run-g|items=1")
+    second = run_scheduler(tmp_path, store)
+    assert not second.dlq_entries and [r.source_id.split(":")[2] for r in second.records] == ["b"]
+    assert second.watermark.value.endswith("#run-g")
+    stored = {p.read_bytes() for p in tmp_path.rglob("*") if p.is_file() and p.read_bytes().startswith(b"<html>")}
+    assert stored == {b"<html>post b</html>"}  # rejected raw is never stored
+
+
+def test_nonmarket_connector_fault_still_fails_the_pull(tmp_path, monkeypatch):
+    # Owner B1: a connector allowed-use fault is not a per-item rejection. It fails the pull
+    # with no cursor advance and nothing acknowledged, even on a bundle with a PIT-late item.
+    from services.source_ingestion.connectors.collector_bundle import CollectorBundleAdapter
+    files, entry = _gdelt_bundle()
+    adapter = adapter_for(files, [entry], tmp_path, source_id="collector-gdelt", source_type="news",
+                          platform=None, publisher="gdelt")
+    real = CollectorBundleAdapter.connector
+
+    def unsafe(self):
+        c = real(self)
+        return replace(c, license_policy=replace(c.license_policy, allowed_use=("research", "broker_execution")))
+
+    monkeypatch.setattr(CollectorBundleAdapter, "connector", unsafe)
+    with pytest.raises(SourceEvidenceError, match="allowed_use"):
+        adapter.pull()
+    assert not list(Path(adapter.raw_root).rglob("*.html"))
+    assert not list(Path(adapter.raw_root).rglob("resume_cursor*"))
