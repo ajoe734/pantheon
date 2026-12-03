@@ -49,7 +49,7 @@ from services.source_ingestion.distillation_worker import (
 )
 from services.source_ingestion.hypothesis_card import ENABLED_ENV
 from services.source_ingestion.hypothesis_compiler import compiler_enabled, compiler_from_env
-from services.source_ingestion.pg_store import read_source_records_for_tenant
+from services.source_ingestion.pg_store import SourceAdmissionCache, read_source_records_for_tenant
 from services.source_ingestion.strategy_seed_store import StrategySpecSeedStore
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -89,6 +89,10 @@ class DistillationControllerConfig:
     retired_tenant_ids: tuple[str, ...] = ()
     retired_window_from: float = 0.0
     retired_window_to: float = 0.0
+    # Process-local only; never serialized into controller state or a new writer.
+    source_admission_cache: SourceAdmissionCache = field(
+        default_factory=SourceAdmissionCache, compare=False, repr=False,
+    )
 
 
 STATUS_WORKING = "working"
@@ -397,14 +401,15 @@ def resolve_card_dataset_binding(*, as_of: datetime, env: Mapping[str, str] | No
             raise governed.GovernedMarketDatasetError(
                 "daily_bars_store_stale", f"newest stored day {boundary.window_end} is {age} days before {end}"
                 f" (limit {boundary.policy.max_stale_calendar_days})")
-        symbols = list(boundary.symbols[:governed.MAX_DATASET_SYMBOLS])
+        symbols = governed.select_market_symbols(boundary)
         result: dict[str, Any] = {
             "status": "bound", "reason": None, "requested_dataset_id": requested,
             "dataset_id": boundary.snapshot_id, "source_dataset_refs": [f"daily_bars:{boundary.snapshot_id}"],
             "symbols": symbols, "scope": CARD_BINDING_SCOPE, "bar_frequency": "1d",
             "market_boundary": {"window_start": boundary.window_start, "window_end": boundary.window_end,
                                 "boundary_symbols": len(boundary.symbols), "bound_symbols": len(symbols),
-                                "store_symbols": boundary.store_symbol_count},
+                                "store_symbols": boundary.store_symbol_count,
+                                "symbol_selection": governed.selection_summary(boundary, symbols, default=True)},
         }
     except governed.GovernedMarketDatasetError as exc:
         # Kept only for _BINDING_RETRY_SECONDS: a stale store costs a full boundary build, so it is not rebuilt
@@ -429,7 +434,7 @@ def card_dataset_binding_from_env(env: Mapping[str, str] | None = None, *,
     resolved = resolve_card_dataset_binding(as_of=as_of or datetime.now(timezone.utc), env=env)
     if resolved["status"] != "bound":
         return None
-    return {k: resolved[k] for k in ("dataset_id", "source_dataset_refs", "symbols", "scope", "bar_frequency")}
+    return {k: resolved[k] for k in ("dataset_id", "source_dataset_refs", "symbols", "scope", "bar_frequency", "market_boundary")}
 
 
 def _binding_now() -> datetime:
@@ -715,6 +720,7 @@ def run_controller_tick(
     writer: Any,
     queue: DistillationJobQueue | None = None,
 ) -> dict[str, Any]:
+    tick_started = time.monotonic()
     state.record_tick_started()
     store.save(state)
     
@@ -748,6 +754,7 @@ def run_controller_tick(
                 limit=SOURCE_BATCH_LIMIT,
                 already_admitted=already_admitted,
                 summary=source_summary,
+                admission_cache=config.source_admission_cache,
             )
         except Exception as exc:
             raise DistillationControllerError("desired_read", f"Failed to read source evidence repo: {exc}")
@@ -841,6 +848,11 @@ def run_controller_tick(
                 limit=SOURCE_BATCH_LIMIT,
                 tenant_id=state.tenant_id,
             )
+            # catch_up admits every selected source before processing jobs.
+            # On exceptions, pending fingerprints remain unconfirmed for retry.
+            # Discovery cursors/dirty ids are independent: a canceled source
+            # page can still admit its completed pages in this successful tick.
+            config.source_admission_cache.confirm_admitted()
             # Lease-expired dead letters (e.g. an OOM burst) are redriven only
             # after this process completed normal work, bounded per tick/job.
             queue_key = str(config.job_queue_path)
@@ -1022,6 +1034,7 @@ def run_controller_tick(
         alive_status = controller_status
         return {
             "status": "success",
+            "tick_wall_seconds": time.monotonic() - tick_started,
             "controller_status": controller_status,
             "desired": desired_meta,
             "reconcile": reconcile_meta,

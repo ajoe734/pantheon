@@ -3104,6 +3104,365 @@ class PaperExecutionInputHardeningTest(unittest.TestCase):
             )
 
 
+class PaperAccountCarryTest(unittest.TestCase):
+    @staticmethod
+    def native_bindings():
+        """Use the real atomic writer and disk loader, without adapter backlinks."""
+        from services.runtime_manager.runtime_binding import RuntimeBinding, RuntimeBindingStore
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'bindings.json'
+            store = RuntimeBindingStore(path)
+            fields = dict(runtime_id='runtime-a', capital_pool_id='pool-a',
+                          artifact_id='artifact-a', artifact_version='1.0.0',
+                          deployment_mode='paper', status='active', plan_id='plan-a',
+                          persona_capital_binding_id='persona-capital-a')
+            store.create(RuntimeBinding(**fields, binding_id='old',
+                effective_at='2026-12-01T09:00:00Z',
+                metadata={'tenant_id': 'tenant-a', 'persona_id': 'persona-a'}))
+            store.cutover('old', RuntimeBinding(**fields, binding_id='new',
+                effective_at='2026-12-02T09:00:00Z', metadata={
+                    'tenant_id': 'tenant-a', 'persona_id': 'persona-a',
+                    'replacement_kind': 'forward', 'replacement_parent_binding_id': 'old'}),
+                retired_at='2026-12-02T09:00:00Z')
+            catalog = [row.to_dict() for row in RuntimeBindingStore(path).list_all()]
+        assert all('replacement_binding_id' not in row for row in catalog)
+        return sorted(catalog, key=lambda row: row['effective_at'])
+
+    def test_native_cutover_recovery_and_subsequent_adoption_keep_book(self):
+        from services.telemetry.ingest_svc import CanonicalFillHistoryReader
+        bindings = self.native_bindings()
+        fills = [self.fill('old:1', 'old', 1, 6, 100, 1),
+                 self.fill('new:1', 'new', 1, -6, 110, 2)]
+        fills[1]['created_at'] = '2026-12-02T10:02:00Z'
+        fills[0]['metadata']['ledger_initial_cash'] = 100000
+        reads = []
+
+        def source(*args, **kwargs):
+            raise AssertionError('partial history reader must not run')
+
+        def snapshot(ids, tenant):
+            reads.append((ids, tenant))
+            return {'complete': True, 'events': list(reversed(fills))}
+
+        source.paper_account_snapshot = snapshot
+        history = CanonicalFillHistoryReader(None, source).complete_paper_account_history(
+            bindings[-1], bindings)
+        self.assertTrue(history['complete'], history)
+        self.assertEqual(reads, [(['old', 'new'], 'tenant-a')])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'book.json'
+            algo = PaperExecutionAlgorithm(state_path=path)
+            self.assertTrue(algo.BindPerformanceAccount(bindings[-1], bindings, history=history),
+                            algo.performance_ledger())
+            before = algo.performance_ledger()
+            self.assertEqual(before['cash'], 100060)
+            self.assertEqual(before['positions'], [])
+            self.assertEqual(before['realized_pnl'], 60)
+            self.assertEqual(before['fill_count'], 2)
+            # A further genuine cutover must extend, rather than replace, the book.
+            from dataclasses import replace
+            from services.runtime_manager.runtime_binding import RuntimeBinding, RuntimeBindingStore
+            store_path = Path(directory) / 'bindings.json'
+            store = RuntimeBindingStore(store_path)
+            for row in bindings:
+                store.create(RuntimeBinding(**row))
+            child = replace(store.require('new'), binding_id='third',
+                effective_at='2026-12-03T09:00:00Z', metadata={
+                    'tenant_id': 'tenant-a', 'persona_id': 'persona-a',
+                    'replacement_kind': 'forward', 'replacement_parent_binding_id': 'new'})
+            store.cutover('new', child, retired_at=child.effective_at)
+            catalog = [row.to_dict() for row in RuntimeBindingStore(store_path).list_all()]
+            successor = PaperExecutionAlgorithm(state_path=path)
+            self.assertTrue(successor.BindPerformanceAccount(child.to_dict(), catalog, history=history),
+                            successor.performance_ledger())
+            after = successor.performance_ledger()
+            for key in ('cash', 'positions', 'realized_pnl', 'total_costs', 'fill_count'):
+                self.assertEqual(after[key], before[key])
+            self.assertEqual(after['binding_lineage'], ['old', 'new', 'third'])
+
+    def test_native_lineage_invalid_edges_refuse_without_replacing_book(self):
+        import copy
+        bindings = self.native_bindings()
+        fill = self.fill('old:1', 'old', 1, 6, 100, 1)
+        cases = {}
+        for field, value in (('runtime_id', 'other'), ('capital_pool_id', 'other'),
+                             ('tenant_id', 'other'), ('persona_id', 'other'),
+                             ('deployment_mode', 'live')):
+            bad = copy.deepcopy(bindings)
+            # RuntimeBinding persists tenant/persona inside metadata.
+            target = bad[0]['metadata'] if field in {'tenant_id', 'persona_id'} else bad[0]
+            target[field] = value
+            cases[field] = bad
+        for key, value in (('replacement_kind', 'rollback'), ('replacement_kind', None),
+                           ('replacement_parent_binding_id', 'missing')):
+            bad = copy.deepcopy(bindings)
+            bad[1]['metadata'][key] = value
+            cases[key + str(value)] = bad
+        for field in ('rollback_parent', 'rollback_action_type'):
+            for index in (0, 1):
+                bad = copy.deepcopy(bindings)
+                bad[index][field] = 'old' if field == 'rollback_parent' else 'replace'
+                cases[field + str(index)] = bad
+        bad = copy.deepcopy(bindings)
+        bad[0]['status'] = 'active'
+        cases['parent_not_retired'] = bad
+        bad = copy.deepcopy(bindings)
+        bad[0]['replacement_binding_id'] = 'other'
+        cases['conflicting_inverse'] = bad
+        bad = copy.deepcopy(bindings)
+        bad[0]['metadata'].update(replacement_kind='forward', replacement_parent_binding_id='new')
+        bad[1]['status'] = 'retired'
+        cases['cycle'] = bad
+        cases['missing_parent'] = bindings[1:]
+        cases['duplicate'] = bindings + [bindings[0]]
+        cases['disconnected'] = bindings + [dict(bindings[0], binding_id='unrelated')]
+        for foreign in (False, True):
+            other = copy.deepcopy(bindings[1])
+            other.update(binding_id='competitor', status='retired')
+            if foreign:
+                other.update(runtime_id='other-runtime', capital_pool_id='other-pool')
+            cases['ambiguous' + str(foreign)] = bindings + [other]
+        history = {'complete': True, 'initial_cash': 100000, 'events': [fill]}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'book.json'
+            original = PaperExecutionAlgorithm(state_path=path)
+            self.assertTrue(original.BindPerformanceAccount(bindings[0], bindings[:1], history=history))
+            before = path.read_bytes()
+            for name, catalog in cases.items():
+                with self.subTest(case=name):
+                    algo = PaperExecutionAlgorithm(state_path=path)
+                    self.assertFalse(algo.BindPerformanceAccount(bindings[1], catalog, history=history))
+                    self.assertTrue(algo.performance_ledger()['state_binding_error'])
+                    self.assertEqual(path.read_bytes(), before)
+                    self.assertEqual(algo.performance_ledger()['positions'], original.performance_ledger()['positions'])
+
+    def test_legacy_single_binding_and_consistent_adapter_inverse_remain_valid(self):
+        from services.execution.lean_runtime.paper_runtime import verified_paper_account_lineage
+        bindings = self.bindings()
+        self.assertEqual(verified_paper_account_lineage(bindings[0], bindings[:1]), bindings[:1])
+        bindings[0]['replacement_binding_id'] = 'new'
+        self.assertEqual(verified_paper_account_lineage(bindings[1], bindings), bindings)
+
+    def test_account_byte_cap_refuses_before_replacing_existing_book(self):
+        bindings = self.bindings()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'book.json'
+            algo = PaperExecutionAlgorithm(state_path=path)
+            self.assertTrue(algo.BindPerformanceAccount(bindings[-1], bindings, history={
+                'complete': True, 'initial_cash': 100000,
+                'events': [self.fill('original', 'old', 1, 6, 100, 1)]}))
+            before = path.read_bytes()
+            algo._performance_window_state = {'oversize': 'x' * (8 * 1024 * 1024)}
+            self.assertFalse(algo._persist_state())
+            self.assertIn('paper_account_ledger_byte_limit', algo._state_error)
+            self.assertEqual(path.read_bytes(), before)
+
+    def test_production_boot_reads_once_and_failure_preserves_account_bytes(self):
+        from io import BytesIO
+        from types import SimpleNamespace
+        from services.execution.lean_runtime.paper_runtime import paper_account_state_filename, paper_account_identity
+        bindings = self.native_bindings()
+        binding = bindings[-1]
+        history = {'complete': True, 'events': [self.fill('old:1', 'old', 1, 6, 100, 1)],
+                   'initial_cash': 100000, 'paper_account': paper_account_identity(binding),
+                   'binding_lineage': ['old', 'new']}
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {'PANTHEON_TENANT_ID': 'tenant-a'}):
+            path = Path(directory) / paper_account_state_filename(binding)
+            service = PaperRuntimeService.__new__(PaperRuntimeService)
+            service._algo = PaperExecutionAlgorithm(state_path=path)
+            service._identity = SimpleNamespace(runtime_id='runtime-a', capital_pool_id='pool-a', telemetry_url='http://telemetry')
+            service._runtime_manager_client = SimpleNamespace(list_by_pool=lambda pid: bindings)
+            service._account_ledger_enabled = True
+            service._account_adoption_attempt = None
+            with patch('urllib.request.urlopen', side_effect=lambda *a, **kw: BytesIO(json.dumps(history).encode())) as source:
+                self.assertTrue(service._bind_performance_ledger(binding), service._algo.performance_ledger())
+                self.assertTrue(service._bind_performance_ledger(binding))
+                self.assertEqual(source.call_count, 1)
+            before = path.read_bytes()
+            service._algo = PaperExecutionAlgorithm(state_path=path)
+            service._account_adoption_attempt = None
+            with patch('urllib.request.urlopen', side_effect=lambda *a, **kw: BytesIO(json.dumps({
+                'complete': False, 'reason': 'paper_account_history_page_limit'}).encode())) as source:
+                self.assertFalse(service._bind_performance_ledger(binding))
+                self.assertFalse(service._bind_performance_ledger(binding))
+                self.assertEqual(source.call_count, 1)
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(service._algo._state_binding_error, 'paper_account_history_page_limit')
+
+    def test_settled_predecessor_sell_consumed_by_successor_closes_long(self):
+        from services.execution.lean_runtime.test_paper_signal_producer import retirement_r2_case
+        from services.execution.lean_runtime.signal_consumer import SignalConsumer
+        producer, stores, old, new, pending = retirement_r2_case(with_replacement_decision=False)
+        # The recorded parked decision is released by the real producer into
+        # the successor queue. Make it a close of the predecessor's six shares.
+        pending[0]['decision_out'].update(action='SELL', direction='SHORT', quantity=6)
+        pending[0]['decision_out']['metadata']['target_notional'] = 0
+        stores[old['binding_id']]._decision_records[pending[0]['decision_id'] + '#intraday-pending'] = pending[0]
+        self.assertEqual(producer.tick([new, old], '2026-12-02T09:00:00Z')[old['binding_id']], 1)
+        queued = stores[new['binding_id']].get_pending()
+        self.assertEqual(queued[0]['binding_id'], new['binding_id'])
+        for signal in queued:
+            stores[new['binding_id']].enqueue(signal)
+        identity = {key: old[key] for key in ('runtime_id', 'capital_pool_id', 'deployment_mode')}
+        identity['tenant_id'] = old.get('tenant_id') or 'default'
+        old.update(identity)
+        new.update(identity)
+        symbol = queued[0]['symbol']
+        fill = self.fill('original-long', old['binding_id'], 1, 6, 100, 1)
+        fill.update({key: identity[key] for key in ('tenant_id', 'runtime_id', 'capital_pool_id')})
+        fill['metadata']['symbol'] = symbol
+        with tempfile.TemporaryDirectory() as directory:
+            observed = []
+            algo = PaperExecutionAlgorithm(state_path=Path(directory) / 'book.json', event_sink=observed.append,
+                                           in_process_broker=True)
+            self.assertTrue(algo.BindPerformanceAccount(new, [old, new], history={
+                'complete': True, 'events': [fill], 'initial_cash': 100000}), algo.performance_ledger())
+            consumer = SignalConsumer(store_client=stores[new['binding_id']], binding_id=new['binding_id'],
+                                      runtime_id=new['runtime_id'], capital_pool_id=new['capital_pool_id'])
+            algo.BindRuntimeBinding(new)
+            consumer.drain(algo=algo)
+            consumer.flush_rebalance(queued[0]['run_id'], algo)
+            self.assertEqual(algo._fill_count, 2, [(e.event_type, e.metadata.get('noop_reason'),
+                e.metadata.get('execution_error_message')) for e in observed])
+            self.assertFalse(any(abs(row['quantity']) > 1e-12 for row in algo.performance_ledger()['positions']))
+
+    @staticmethod
+    def bindings():
+        identity = {"tenant_id": "tenant-a", "runtime_id": "runtime-a",
+                    "capital_pool_id": "pool-a", "deployment_mode": "paper"}
+        return [
+            dict(identity, binding_id="old", status="retired"),
+            dict(identity, binding_id="new", status="active", metadata={
+                "replacement_kind": "forward", "replacement_parent_binding_id": "old"}),
+        ]
+
+    @classmethod
+    def fill(cls, eid, bid, number, quantity, price, minute):
+        identity = cls.bindings()[0]
+        return {
+            "event_id": eid, "event_type": "paper_fill_simulated", "binding_id": bid,
+            "tenant_id": identity["tenant_id"], "runtime_id": identity["runtime_id"],
+            "capital_pool_id": identity["capital_pool_id"], "deployment_stage": "paper",
+            "created_at": f"2026-12-01T10:{minute:02d}:00Z",
+            "metadata": {"symbol": "2330.TW", "ledger_committed": True,
+                         "ledger_fill_count": number, "fee": 0, "tax": 0},
+            "metrics": {"fill_quantity": quantity, "fill_price": price},
+        }
+
+    def test_forward_replacement_carries_book_and_sell_closes_long(self):
+        bindings = self.bindings()
+        first = self.fill("first", "old", 1, 6, 100, 1)
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "account.json")
+            old = PaperExecutionAlgorithm(initial_cash=100000, state_path=path)
+            self.assertTrue(old.BindPerformanceAccount(bindings[0], [bindings[0]], history={
+                "complete": True, "events": [first], "initial_cash": 100000}))
+            before = old.performance_ledger()
+            successor = PaperExecutionAlgorithm(state_path=path)
+            self.assertTrue(successor.BindPerformanceAccount(bindings[1], bindings, history={
+                "complete": True, "events": [first], "initial_cash": 100000}),
+                successor.performance_ledger()["state_binding_error"])
+            after = successor.performance_ledger()
+            for key in ("cash", "positions", "realized_pnl", "total_costs", "fill_count"):
+                self.assertEqual(after[key], before[key])
+            self.assertEqual(after["binding_lineage"], ["old", "new"])
+            successor._commit_fill("2330.TW", next_quantity=0, next_cash=100060,
+                                   execution_price=110)
+            ledger = successor.performance_ledger()
+            self.assertEqual(ledger["positions"], [])
+            self.assertEqual(ledger["fill_count"], 2)
+            self.assertEqual(ledger["realized_pnl"], 60)
+            self.assertFalse(successor.instrument_positions)
+            self.assertEqual(len(successor._instrument_positions), 1)
+            reloaded = PaperExecutionAlgorithm(state_path=path)
+            self.assertIsNone(reloaded.performance_ledger()["state_load_error"])
+            self.assertEqual(reloaded.performance_ledger()["binding_lineage"], ["old", "new"])
+
+    def test_missing_and_short_ledger_replay_all_bindings_including_new_fill(self):
+        from services.execution.lean_runtime.paper_runtime import paper_account_identity
+        bindings = self.bindings()
+        events = [self.fill("first", "old", 1, 6, 100, 1),
+                  self.fill("close", "new", 2, -6, 110, 2),
+                  self.fill("reopen", "new", 3, 6, 105, 3)]
+        account = paper_account_identity(bindings[-1])
+        for event in events[1:]:
+            event["metadata"]["paper_account"] = account
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "account.json")
+            algo = PaperExecutionAlgorithm(initial_cash=100000, state_path=path)
+            self.assertTrue(algo.BindPerformanceAccount(bindings[-1], bindings, history={
+                "complete": True, "events": list(reversed(events[:2])), "initial_cash": 100000}))
+            self.assertEqual(algo.performance_ledger()["cash"], 100060)
+            short = PaperExecutionAlgorithm(state_path=path)
+            self.assertTrue(short.BindPerformanceAccount(bindings[-1], bindings, history={
+                "complete": True, "events": list(reversed(events)), "initial_cash": 100000}),
+                short.performance_ledger()["state_binding_error"])
+            ledger = short.performance_ledger()
+            self.assertEqual(ledger["cash"], 99430)
+            self.assertEqual({item["symbol"]: item["quantity"] for item in ledger["positions"]},
+                             {"2330.TW": 6})
+            self.assertEqual(ledger["realized_pnl"], 60)
+            self.assertEqual(ledger["fill_count"], 3)
+            self.assertEqual(ledger["fill_replay"], {
+                "event_count": 3, "first_event_id": "first", "last_event_id": "reopen"})
+
+    def test_gap_unreadable_and_unverified_identity_leave_original_bytes(self):
+        bindings = self.bindings()
+        fill = self.fill("first", "old", 1, 6, 100, 1)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "account.json"
+            algo = PaperExecutionAlgorithm(initial_cash=100000, state_path=str(path))
+            self.assertTrue(algo.BindPerformanceAccount(bindings[0], [bindings[0]], history={
+                "complete": True, "events": [fill], "initial_cash": 100000}))
+            original = path.read_bytes()
+            cases = []
+            for field, value in (("runtime_id", "other"), ("capital_pool_id", "other"),
+                                 ("tenant_id", "other"), ("deployment_mode", "live")):
+                cases.append(([bindings[0], dict(bindings[1], **{field: value})], [fill]))
+            cases.append(([bindings[0], dict(bindings[1], metadata={})], [fill]))
+            cases.append((bindings, [dict(fill, metrics=[])]))
+            cases.append((bindings, [dict(fill, metadata=dict(fill["metadata"], ledger_fill_count=2))]))
+            for catalog, events in cases:
+                with self.subTest(catalog=catalog, events=events):
+                    candidate = PaperExecutionAlgorithm(state_path=str(path))
+                    self.assertFalse(candidate.BindPerformanceAccount(catalog[-1], catalog, history={
+                        "complete": True, "events": events, "initial_cash": 100000}))
+                    self.assertTrue(candidate.performance_ledger()["state_binding_error"])
+                    self.assertEqual(path.read_bytes(), original)
+                    self.assertEqual(candidate.performance_ledger()["positions"],
+                                     [{"symbol": "2330.TW", "quantity": 6, "price": 100}])
+
+    def test_probe_reads_account_bytes_and_detects_a_reset(self):
+        import io
+        import runpy
+        import sys
+        from contextlib import redirect_stdout
+        from services.execution.lean_runtime.paper_runtime import paper_account_state_filename
+        probe = runpy.run_path(str(Path(__file__).resolve().parents[3]
+                                   / "acceptance/probes/paper-ledger-carry-across-bindings"))
+        with patch.object(sys, "argv", ["paper-ledger-carry-across-bindings"]), \
+                patch.dict(os.environ, {}, clear=True), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(probe["main"](), 77)
+            self.assertEqual(json.loads(output.getvalue())["status"], "unverifiable")
+        bindings = self.bindings()
+        events = [self.fill("first", "old", 1, 6, 100, 1)]
+        history = {"complete": True, "initial_cash": 100000, "events": events}
+        snapshot = {"bindings": bindings, "histories": {"runtime-a": history}}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / paper_account_state_filename(bindings[-1])
+            algo = PaperExecutionAlgorithm(initial_cash=100000, state_path=str(path))
+            self.assertTrue(algo.BindPerformanceAccount(bindings[-1], bindings, history=history))
+            before = {item.name: item.read_bytes() for item in Path(directory).iterdir()}
+            result = probe["audit"](snapshot, directory, ["runtime-a"])
+            self.assertEqual(result[0]["status"], "passed")
+            self.assertEqual(before, {item.name: item.read_bytes() for item in Path(directory).iterdir()})
+            payload = json.loads(path.read_text())
+            payload.update(fill_count=0, holdings={}, cash=100000)
+            path.write_text(json.dumps(payload))
+            with self.assertRaisesRegex(ValueError, "paper_account_probe_cash_mismatch"):
+                probe["audit"](snapshot, directory, ["runtime-a"])
+
+
 class PaperLedgerLoadHardeningTest(unittest.TestCase):
     @staticmethod
     def _valid_payload() -> dict:
@@ -3921,6 +4280,7 @@ class TestPaperRuntimeObservabilityEnvelope(unittest.TestCase):
         binding = {
             "binding_id": "b-test",
             "runtime_id": "rt-test",
+            "deployment_mode": "paper",
             "plan_id": "p-test",
             "artifact_id": "art-test",
             "artifact_version": "1.0",
@@ -8540,3 +8900,52 @@ def test_r2_mixed_release_real_runtime_ordering_member_books_and_admission(tmp_p
         assert len(MemberVirtualBooks(tmp_path / "books.json").books[key]["observations"]) == 2
     finally:
         fixture.doCleanups()
+
+
+def test_runtime_completes_recorded_null_opens_from_the_official_bar_on_its_first_pass(tmp_path, monkeypatch):
+    """MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201: rows written before the release (open null) are
+    completed when the runtime starts; only the persona-scoped member-books/ store is written."""
+    from services.execution.lean_runtime import member_virtual_book as mvb
+    from services.paper_fleet_reconciler.paper_fleet_reconciler import _binding_state_filename
+
+    monkeypatch.setenv("PANTHEON_TENANT_ID", "tenant-dev")
+    monkeypatch.delenv("PANTHEON_LIFECYCLE_OUTBOX_PATH", raising=False)
+    monkeypatch.setenv("PANTHEON_PERFORMANCE_STATE_PATH", str(tmp_path / _binding_state_filename("rb-1")))
+    official = {"2026-11-27": 95.0, "2026-11-30": 95.35}
+    calls = []
+
+    def fake_source(**_kwargs):
+        def source(symbol, sessions):
+            calls.append((symbol, list(sessions)))
+            return {"latest_official_bar": "2026-11-30", "sessions": {
+                d: {"open": official[d], "source_ref": f"daily_bars:{d}:tw-official:q:TWSE:0050:h"}
+                for d in sessions if d in official}}
+        return source
+
+    def build():
+        return PaperRuntimeService(
+            store=InMemoryPendingSignalStore([]), identity=PaperRuntimeServiceTest._identity(None),
+            runtime_manager_client=_FakeRuntimeManagerClient([]), telemetry_emitter=_FakeTelemetryEmitter(),
+            poll_interval_seconds=3600)
+
+    monkeypatch.setattr(mvb, "governed_official_open_source", lambda **kw: (lambda symbol, sessions: {}))
+    first = build()
+    books = first._member_virtual_books
+    assert books.path.parent.name == "member-books"
+    member = {"artifact_id": "a", "version": "1", "checksum": "sha256:m", "virtual_only": True,
+              "view": {"direction": "LONG", "strength": 1}}
+    for day, close in (("2026-11-27", 96.0), ("2026-11-30", 97.0)):
+        books.observe(binding_id="rb-1", envelope_checksum="env", symbol="0050.TW",
+                      event_time=f"{day}T05:30:00Z", price=close, open_price=None,
+                      source_ref="collector-close", members={"m": member}, bar_frequency="1d")
+    assert [r["open"] for b in books.books.values() for r in b["observations"]] == [None, None]
+
+    monkeypatch.setattr(mvb, "governed_official_open_source", fake_source)
+    second = build()  # the deploy: a new runtime process reads the same persona store
+    [book] = second._member_virtual_books.books.values()
+    assert [r["open"] for r in book["observations"]] == [95.0, 95.35]
+    assert calls == [("0050.TW", ["2026-11-27", "2026-11-30"])]
+    [summary] = second._member_virtual_books.snapshot()
+    assert (summary["fills"][0]["filled"], summary["fills"][0]["price"]) == (True, 95.35)
+    assert sorted(p.name for p in tmp_path.rglob("*.json")) == sorted(
+        p.name for p in (books.path,))  # no new file: the store is the only one written

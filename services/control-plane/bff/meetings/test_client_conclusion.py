@@ -169,3 +169,114 @@ def test_list_and_detail_need_only_their_existing_owner_request(monkeypatch):
                                  is_operator=True, caller_user_id="operator", snapshot_at="t")
     assert len(listed["items"]) == 2 and detail["conclusion"] == listed["items"][0]["conclusion"]
     assert calls == [("GET", "/api/consult/meetings"), ("GET", "/api/consult/meetings/mtg-b6daec0bc86b1651")]
+
+
+def test_real_consultation_list_view_through_bff_matches_detail_for_recorded_w49():
+    from services.consultation.meetings import get_meeting_detail_view, list_meetings_view
+
+    class _Store:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def list_meetings(self):
+            return list(self._rows)
+
+        def get_meeting(self, meeting_id):
+            return next((r for r in self._rows if r["meeting_id"] == meeting_id), None)
+
+    b6da = copy.deepcopy(RECORDED_ROWS[0])
+    b6da.update({
+        "meeting_type": "MT-2", "tenant_id": "default", "status": "closed",
+        "chair_persona_id": "persona-2448c7053e33ea48da47", "participants": [],
+        "round": 2, "created_at": "2026-12-01T07:00:00Z", "closed_at": "2026-12-01T07:10:00Z",
+    })
+    c7bc = copy.deepcopy(RECORDED_ROWS[1])
+    c7bc.update({
+        "meeting_type": "MT-2", "tenant_id": "default", "status": "closed",
+        "topic": "Optimisation review for persona-6507750312870d03a241: lessons:4",
+        "chair_persona_id": "persona-6507750312870d03a241",
+        "convened_by": {"id": "persona-6507750312870d03a241", "kind": "persona"},
+        "participants": [], "round": 2,
+        "created_at": "2026-12-01T07:15:00Z", "closed_at": "2026-12-01T07:25:00Z",
+    })
+    open_row = {
+        "meeting_id": "mtg-derived-open-no-synthesis", "meeting_type": "MT-2",
+        "tenant_id": "default", "status": "in_round", "outcome": None,
+        "topic": "Optimisation review for persona-2448c7053e33ea48da47: lessons:4",
+        "chair_persona_id": "persona-2448c7053e33ea48da47",
+        "convened_by": {"id": "persona-2448c7053e33ea48da47", "kind": "persona"},
+        "participants": [], "round": 1, "created_at": "2026-12-01T07:30:00Z", "closed_at": None,
+    }
+    store = _Store([b6da, c7bc, open_row])
+
+    consult_list = list_meetings_view(store, tenant_id="default")
+    consult_list_before = copy.deepcopy(consult_list)
+    assert all("synthesis" not in item for item in consult_list["items"])
+
+    listed = shape_meeting_list(
+        consult_list, is_operator=True, caller_user_id="operator", snapshot_at="t",
+    )
+    assert consult_list == consult_list_before
+
+    listed_items = {row["meeting_id"]: row for row in listed["items"]}
+    listed_data_items = {row["meeting_id"]: row for row in listed["data"]["items"]}
+
+    for raw_row, expected_kind in (
+        (b6da, "operator"),
+        (c7bc, "persona"),
+    ):
+        mid = raw_row["meeting_id"]
+        consult_detail = get_meeting_detail_view(store, tenant_id="default", meeting_id=mid)
+        detail = shape_meeting_detail(
+            consult_detail, is_operator=True, caller_user_id="operator", snapshot_at="t",
+        )
+        expected = {
+            "proposal_count": 0, "adopted_action_count": 0, "rejected_action_count": 1,
+            "has_dissent_memo": True, "convened_by_kind": expected_kind,
+        }
+        assert listed_items[mid]["conclusion"] == expected
+        assert listed_data_items[mid]["conclusion"] == expected
+        assert detail["conclusion"] == expected
+        assert detail["data"]["conclusion"] == expected
+        assert "conclusion_counts" not in listed_items[mid]
+        assert "conclusion_counts" not in listed_data_items[mid]
+
+    assert listed_items["mtg-derived-open-no-synthesis"]["conclusion"] is None
+    assert listed_data_items["mtg-derived-open-no-synthesis"]["conclusion"] is None
+
+
+def test_list_conclusion_counts_validation_and_detail_path_unchanged():
+    raw_list_item = {
+        "meeting_id": "mtg-derived-counts",
+        "convened_by": {"id": "op-1", "kind": "operator"},
+        "conclusion_counts": {
+            "proposal_count": -3,
+            "adopted_action_count": True,
+            "rejected_action_count": "2",
+            "has_dissent_memo": "mem-should-not-count-as-true",
+        },
+    }
+    listed = shape_meeting_list(
+        {"items": [raw_list_item]}, is_operator=True, caller_user_id="operator", snapshot_at="t",
+    )
+    assert listed["items"][0]["conclusion"] == {
+        "proposal_count": 0, "adopted_action_count": 0, "rejected_action_count": 0,
+        "has_dissent_memo": False, "convened_by_kind": "operator",
+    }
+    assert "conclusion_counts" not in listed["items"][0]
+
+    # Detail path stays as merged: it reads stored synthesis only, not conclusion_counts.
+    detail = shape_meeting_detail(
+        raw_list_item, is_operator=True, caller_user_id="operator", snapshot_at="t",
+    )
+    assert detail["conclusion"] is None
+
+    # Explicit invalid synthesis still yields null even if conclusion_counts is present.
+    invalid_synth = dict(raw_list_item, synthesis="unreadable", conclusion_counts={
+        "proposal_count": 1, "adopted_action_count": 1, "rejected_action_count": 1,
+        "has_dissent_memo": True,
+    })
+    listed_invalid = shape_meeting_list(
+        {"items": [invalid_synth]}, is_operator=True, caller_user_id="operator", snapshot_at="t",
+    )
+    assert listed_invalid["items"][0]["conclusion"] is None

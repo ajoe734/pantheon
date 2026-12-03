@@ -168,11 +168,18 @@ def test_compiled_card_reaches_registry_spec_with_artifact_and_dataset_binding(t
     assert "screen" in artifact["strategy_logic"]  # the compiled screen (or the declared default) selects
     assert artifact["strategy_id"] == payload["strategy_spec"]["strategy_id"]
     # The governed boundary of the stored bars owns the universe: every stored symbol that passes it.
-    assert artifact["parameters"]["symbols"] == ["0050.TW", "2330.TW"]
+    from services.research import governed_market_dataset as gmd
+
+    boundary = gmd.build_market_boundary(tmp_path / "market_data_store", now=BINDING_AS_OF)
+    assert artifact["parameters"]["symbols"] == gmd.select_market_symbols(boundary)
     snapshot = meta["backtest_dataset"]["dataset_id"]
     assert snapshot.startswith("gmd-2026-10-30-") and artifact["parameters"]["data_source"] == snapshot
-    assert meta["backtest_dataset"] == {"dataset_id": snapshot, "source_dataset_refs": [f"daily_bars:{snapshot}"],
-                                        "binding": "governed_reference"}
+    binding = meta["backtest_dataset"]
+    assert binding["binding"] == "governed_reference" and binding["scope"] == "all_governed_tw"
+    assert binding["source_dataset_refs"] == [f"daily_bars:{snapshot}"]
+    assert binding["symbols"] == gmd.select_market_symbols(boundary)
+    assert binding["market_boundary"]["symbol_selection"] == {
+        "rule": gmd.LIQUIDITY_SELECTION_RULE, "limit": 60, "boundary_symbol_count": 2, "selected_count": 2}
     assert payload["strategy_spec"]["data_dependencies"][0] == {"ref": snapshot, "kind": "dataset"}
     # The pinned snapshot re-derives from the same store (what the alpha replication worker does at gate time).
     from services.research import governed_market_dataset as gmd

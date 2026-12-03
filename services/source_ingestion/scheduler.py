@@ -842,6 +842,10 @@ class JsonlIngestScheduleStore:
         self._watermarks: dict[str, SourceWatermark] = {}
         self._frontier: dict[str, CrawlFrontierItem] = {}
         self._receipts: dict[str, IngestReceipt] = {}
+        self._conn_runs: dict[str, dict[str, tuple[int, IngestRun]]] = {}
+        self._conn_receipts: dict[str, dict[str, tuple[int, IngestReceipt]]] = {}
+        self._conn_facts: dict[str, dict[str, Any]] = {}
+        self._conn_seq = 0
         self._read_key: tuple[int, int, int] | None = (-1, -1, -1)
         self._read_offset = 0
         self._read_line_no = 0
@@ -1058,6 +1062,10 @@ class JsonlIngestScheduleStore:
             self._watermarks = {}
             self._frontier = {}
             self._receipts = {}
+            self._conn_runs = {}
+            self._conn_receipts = {}
+            self._conn_facts = {}
+            self._conn_seq = 0
             self._read_offset = 0
             self._read_line_no = 0
             self._read_key = None
@@ -1091,7 +1099,7 @@ class JsonlIngestScheduleStore:
             raise SourceEvidenceError(f"Invalid ingest schedule payload at {self.path}:{line_no}")
         if record_type == "ingest_run":
             run = IngestRun.from_dict(payload)
-            self._runs[run.ingest_run_id] = run
+            self._put_run_unlocked(run)
         elif record_type == "source_watermark":
             watermark = SourceWatermark.from_dict(payload)
             self._watermarks[watermark.connector_id] = watermark
@@ -1102,9 +1110,134 @@ class JsonlIngestScheduleStore:
             self._note_receipt_line(len(line))
             payload, _ = compact_receipt_payload(payload)
             receipt = IngestReceipt.from_dict(payload)
-            self._receipts[receipt.ingest_run_id] = receipt
+            self._put_receipt_unlocked(receipt)
         else:
             raise SourceEvidenceError(f"Unsupported ingest schedule record: {record_type or '<missing>'}")
+
+    def _put_run_unlocked(self, run: IngestRun) -> None:
+        self._runs[run.ingest_run_id] = run
+        index = self._conn_runs.setdefault(run.connector_id, {})
+        if run.ingest_run_id in index:
+            seq = index[run.ingest_run_id][0]
+            index[run.ingest_run_id] = (seq, run)
+        else:
+            self._conn_seq += 1
+            seq = self._conn_seq
+            index[run.ingest_run_id] = (seq, run)
+        self._note_run_fact_unlocked(run, seq)
+
+    def _put_receipt_unlocked(self, receipt: IngestReceipt) -> None:
+        self._receipts[receipt.ingest_run_id] = receipt
+        index = self._conn_receipts.setdefault(receipt.connector_id, {})
+        if receipt.ingest_run_id in index:
+            seq = index[receipt.ingest_run_id][0]
+            index[receipt.ingest_run_id] = (seq, receipt)
+        else:
+            self._conn_seq += 1
+            seq = self._conn_seq
+            index[receipt.ingest_run_id] = (seq, receipt)
+        self._note_receipt_fact_unlocked(receipt, seq)
+
+    # Maintained per-connector freshness winners (latest run, latest receipt, latest completed
+    # receipt, latest typed-failure receipt).  Updated in O(1) per journal row; a winner that is
+    # replaced by a row that no longer outranks it marks the connector dirty and the next read
+    # rebuilds it once from that connector's own index.
+    _FACT_SLOTS = ("latest_receipt", "latest_success", "latest_failed")
+
+    @staticmethod
+    def _run_fact_key(run: IngestRun, seq: int) -> tuple[Any, ...]:
+        from .pipeline import _parse_utc_datetime
+
+        at = (
+            _parse_utc_datetime(getattr(run, "finished_at", None))
+            or _parse_utc_datetime(getattr(run, "started_at", None))
+            or datetime.min.replace(tzinfo=timezone.utc)
+        )
+        return (at, seq)
+
+    def _receipt_fact_key(self, receipt: IngestReceipt, seq: int) -> tuple[Any, ...]:
+        # Mirrors runtime._ordered_run_receipts: ties resolve by durable run position, with
+        # receipt-only rows (no run) before run-backed rows, then by run id.
+        ts = receipt.finished_at or receipt.started_at
+        run_entry = self._conn_runs.get(receipt.connector_id, {}).get(receipt.ingest_run_id)
+        if run_entry is not None:
+            return (ts, run_entry[0], receipt.ingest_run_id)
+        return (ts, -1, receipt.ingest_run_id)
+
+    @staticmethod
+    def _receipt_qualifies(slot: str, receipt: IngestReceipt) -> bool:
+        if slot == "latest_success":
+            return receipt.status == "completed"
+        if slot == "latest_failed":
+            return receipt.typed_failure is not None
+        return True
+
+    def _facts_for(self, connector_id: str) -> dict[str, Any]:
+        return self._conn_facts.setdefault(connector_id, {"dirty": False})
+
+    # Each slot keeps a short ascending candidate list (bounded by _FACT_DEPTH) so a normal
+    # demotion -- a completed receipt replaced by a failed one after a watermark failure --
+    # falls back to the previous winner without rebuilding from the whole connector history.
+    _FACT_DEPTH = 4
+
+    def _note_receipt_fact_unlocked(self, receipt: IngestReceipt, seq: int) -> None:
+        facts = self._facts_for(receipt.connector_id)
+        if facts["dirty"]:
+            return
+        key = self._receipt_fact_key(receipt, seq)
+        for slot in self._FACT_SLOTS:
+            entry = facts.setdefault(slot, {"items": [], "truncated": False})
+            items = entry["items"]
+            existing = next((i for i, h in enumerate(items) if h[1].ingest_run_id == receipt.ingest_run_id), None)
+            if existing is not None:
+                old_key = items[existing][0]
+                del items[existing]
+                if not self._receipt_qualifies(slot, receipt):
+                    if not items and entry["truncated"]:
+                        facts["dirty"] = True
+                        return
+                    continue
+                if key < old_key and entry["truncated"]:
+                    facts["dirty"] = True
+                    return
+            elif not self._receipt_qualifies(slot, receipt):
+                continue
+            elif entry["truncated"] and items and key < items[0][0]:
+                continue
+            items.append((key, receipt))
+            items.sort(key=lambda h: h[0])
+            if len(items) > self._FACT_DEPTH:
+                del items[0]
+                entry["truncated"] = True
+
+    def _note_run_fact_unlocked(self, run: IngestRun, seq: int) -> None:
+        facts = self._facts_for(run.connector_id)
+        if facts["dirty"]:
+            return
+        # A run arriving after its receipt re-keys that receipt (run-backed rows sort earlier).
+        for slot in self._FACT_SLOTS:
+            for held_key, held in facts.get(slot, {"items": []})["items"]:
+                if held.ingest_run_id == run.ingest_run_id and self._receipt_fact_key(held, 0) != held_key:
+                    facts["dirty"] = True
+                    return
+        key = self._run_fact_key(run, seq)
+        holder = facts.get("latest_run")
+        if holder is not None and holder[1].ingest_run_id == run.ingest_run_id:
+            if key >= holder[0]:
+                facts["latest_run"] = (key, run)
+            else:
+                facts["dirty"] = True
+        elif holder is None or key > holder[0]:
+            facts["latest_run"] = (key, run)
+
+    def _rebuild_facts_unlocked(self, connector_id: str) -> dict[str, Any]:
+        facts: dict[str, Any] = {"dirty": False}
+        self._conn_facts[connector_id] = facts
+        for seq, run in self._conn_runs.get(connector_id, {}).values():
+            self._note_run_fact_unlocked(run, seq)
+        for seq, receipt in self._conn_receipts.get(connector_id, {}).values():
+            self._note_receipt_fact_unlocked(receipt, seq)
+        return facts
 
     def _note_receipt_line(self, size: int) -> None:
         self._max_receipt_line = max(self._max_receipt_line, size)
@@ -1154,7 +1287,7 @@ class JsonlIngestScheduleStore:
                 },
             )
             self._append("ingest_receipt", terminal_receipt.ingest_run_id, terminal_receipt.to_dict())
-            self._receipts[ingest_run_id] = terminal_receipt
+            self._put_receipt_unlocked(terminal_receipt)
             recovered.append(terminal_receipt)
         return recovered
 
@@ -1162,7 +1295,7 @@ class JsonlIngestScheduleStore:
         with exclusive_file_lock(self._lock_path, self._lock):
             self._reload_if_changed_unlocked()
             self._append("ingest_run", run.ingest_run_id, run.to_dict())
-            self._runs[run.ingest_run_id] = run
+            self._put_run_unlocked(run)
             return run
 
     def update_watermark(self, watermark: SourceWatermark) -> SourceWatermark:
@@ -1229,7 +1362,7 @@ class JsonlIngestScheduleStore:
         with exclusive_file_lock(self._lock_path, self._lock):
             self._reload_if_changed_unlocked()
             self._append("ingest_receipt", receipt.ingest_run_id, receipt.to_dict())
-            self._receipts[receipt.ingest_run_id] = receipt
+            self._put_receipt_unlocked(receipt)
             if self.retention_days and time.monotonic() - self._last_retention_check > 86400:
                 self.enforce_retention_unlocked()
             return receipt
@@ -1278,6 +1411,62 @@ class JsonlIngestScheduleStore:
                 "runs": tuple(self._runs.values()),
                 "receipts": tuple(receipts),
                 "watermarks": dict(self._watermarks),
+            }
+
+    def read_connector_freshness_snapshot(self, connector_id: str) -> dict[str, Any]:
+        """Freshness inputs for one connector, bounded by that connector's own history.
+
+        Per-connector indexes are maintained incrementally with the journal tail, so cost does
+        not grow with unrelated connectors' runs or receipts. Ordering matches
+        ``_sort_receipts_unlocked`` using the global arrival sequence stored at first insert.
+        """
+
+        with exclusive_file_lock(self._lock_path, self._lock):
+            self._reload_if_changed_unlocked()
+            run_index = self._conn_runs.get(connector_id, {})
+            receipt_index = self._conn_receipts.get(connector_id, {})
+            runs = tuple(run for _, run in run_index.values())
+
+            def key(item: tuple[int, IngestReceipt]) -> tuple[Any, ...]:
+                seq, receipt = item
+                ts = receipt.finished_at or receipt.started_at
+                run_entry = run_index.get(receipt.ingest_run_id)
+                if run_entry is not None:
+                    return (ts, 0, run_entry[0], receipt.ingest_run_id)
+                return (ts, 1, seq, receipt.ingest_run_id)
+
+            receipts = tuple(receipt for _, receipt in sorted(receipt_index.values(), key=key))
+            return {
+                "runs": runs,
+                "receipts": receipts,
+                "watermarks": {connector_id: self._watermarks[connector_id]} if connector_id in self._watermarks else {},
+            }
+
+    def read_connector_latest_freshness_facts(self, connector_id: str) -> dict[str, Any]:
+        """Freshness inputs for one connector from maintained winners: O(1) in stored history.
+
+        Returns the latest run and the (at most three) distinct receipts the freshness rule reads
+        -- latest, latest completed, latest typed-failure -- in the same order as the full
+        snapshot, so ``receipts[-1]`` and the reversed scans pick the same rows.
+        """
+
+        with exclusive_file_lock(self._lock_path, self._lock):
+            self._reload_if_changed_unlocked()
+            facts = self._conn_facts.get(connector_id)
+            if facts is None or facts["dirty"]:
+                facts = self._rebuild_facts_unlocked(connector_id)
+            picked = {}
+            for slot in self._FACT_SLOTS:
+                items = facts.get(slot, {"items": []})["items"]
+                if items:
+                    holder = items[-1]
+                    picked[holder[1].ingest_run_id] = holder
+            receipts = tuple(r for _, r in sorted(picked.values(), key=lambda h: h[0]))
+            run_holder = facts.get("latest_run")
+            return {
+                "runs": (run_holder[1],) if run_holder is not None else (),
+                "receipts": receipts,
+                "watermarks": {connector_id: self._watermarks[connector_id]} if connector_id in self._watermarks else {},
             }
 
     def get_watermark(self, connector_id: str) -> SourceWatermark | None:

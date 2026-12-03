@@ -1094,6 +1094,75 @@ def test_the_run_is_registered_as_a_daily_cycle_before_dispatch_and_text_proposa
     assert "decisions" not in text_only["persona_cycle"] and state["turns"] == 2
 
 
+@pytest.mark.parametrize("elapsed", [20.0, 91.0])
+def test_slow_broker_registration_records_elapsed_and_keeps_timeout_reason(system, monkeypatch, elapsed):
+    from integrations.openclaw import persona_ooda_runtime as runtime
+    controller, state, owner, _ = system
+    original = controller._broker()
+    clock = [0.0]
+    monkeypatch.setattr(regime_consumer, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    budgets = []
+
+    def post(url, body, headers, timeout):
+        budgets.append(timeout)
+        clock[0] += min(elapsed, timeout)
+        if elapsed > timeout:
+            raise TimeoutError("SECRET registration detail")
+        payload = json.loads(body)
+        registered = original.register_run(**payload)
+        return json.dumps({"run": registered}).encode()
+
+    controller.tool_broker = runtime.AdapterToolBrokerClient(
+        controller.owners.env["PANTHEON_OPENCLAW_GATEWAY_ADAPTER_URL"], "fixture-adapter-token", post=post)
+    persona = owner.list_json()[0]
+    packet = controller.consume_run(persona, "job-1", run(1))
+    cycle = packet["persona_cycle"]
+    assert budgets == [runtime.BROKER_REGISTER_TIMEOUT_SECONDS]
+    assert cycle["broker_register_elapsed_ms"] == int(min(elapsed, budgets[0]) * 1000)
+    assert "revision_broker_register_elapsed_ms" not in cycle
+    if elapsed < budgets[0]:
+        assert cycle["failure_reason"] is None
+        assert cycle["turn"]["status"] == "completed" and state["turns"] == 1
+    else:
+        assert cycle["failure_reason"] == "tool_broker_unavailable:broker_unreachable:TimeoutError"
+        assert state["turns"] == 0 and state["broker_runs"] == {}
+        assert "turn" not in cycle and cycle["tool_use"] == {}
+        assert not cycle.get("decisions")
+    assert "SECRET" not in json.dumps(packet)
+    assert read_packets(controller.path)[packet["packet_id"]]["persona_cycle"] == cycle
+    assert controller.consume_run(persona, "job-1", run(1)) == packet
+    assert len(budgets) == 1  # no registration retry for an already-consumed run
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_revision_broker_registration_keeps_separate_elapsed_even_on_failure(system, monkeypatch, fails):
+    from integrations.openclaw.persona_ooda_runtime import ToolBrokerUnavailable
+    controller, state, owner, _ = system
+    broker = controller._broker()
+    original = broker.register_run
+    clock = [0.0]
+    monkeypatch.setattr(regime_consumer, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    def register(*args, **kwargs):
+        clock[0] += 24
+        if fails:
+            raise ToolBrokerUnavailable("broker_unreachable:TimeoutError")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(broker, "register_run", register)
+    cycle = {"broker_register_elapsed_ms": 20000}
+    if fails:
+        with pytest.raises(ToolBrokerUnavailable, match="^broker_unreachable:TimeoutError$"):
+            controller._brokered_turn(owner.list_json()[0], "revision", cycle=cycle, revision=True)
+        assert state["turns"] == 0
+    else:
+        controller._brokered_turn(owner.list_json()[0], 'revision {"harness_version": 1}',
+                                 cycle=cycle, revision=True)
+        assert state["turns"] == 1
+    assert cycle["broker_register_elapsed_ms"] == 20000
+    assert cycle["revision_broker_register_elapsed_ms"] == 24000
+
+
 def test_blocked_tools_and_auth_failure_are_named_with_the_backend_used(system):
     controller, state, owner, _ = system
     from types import SimpleNamespace as NS
@@ -1201,6 +1270,9 @@ def test_proposal_case_content_is_shown_before_finalising_and_citations_bind_to_
     cycle = packet["persona_cycle"]
     assert cycle["failure_reason"] is None and packet["status"] == "closed"
     assert len(prompts) == 2 and "REMOVAL-ONLY" in prompts[1]
+    for key in ("broker_register_elapsed_ms", "revision_broker_register_elapsed_ms"):
+        assert type(cycle[key]) is int and cycle[key] >= 0
+    assert read_packets(controller.path)[packet["packet_id"]]["persona_cycle"] == cycle
     decision = cycle["decisions"][0]
     attached = cycle["case_files"][decision["case_file_id"]]
     assert attached["subject"]["decision_type"] == "member_removal"
@@ -2409,3 +2481,276 @@ def test_revision_prompt_deduplicates_proposal_case_files_and_fits_budget():
         assert item["subject_fields"]["prior_submission"] == {
             "observe_ref": f"Observe.meeting_actions.runnable[ticket_id={tid}].prior_submission"
         }
+
+
+def test_daily_brokered_turn_wires_owner_tenant_and_original_snapshot_through_real_client_and_broker(
+    system, tmp_path, monkeypatch
+):
+    """P0-B: actual daily caller wires owner-authenticated tenant & original snapshot_id/profile_revision."""
+    from fastapi.testclient import TestClient
+    from integrations.openclaw.persona_agent_sync import (
+        PERSONA_AGENT_TOOL_PROFILE,
+        PERSONA_TOOL_PROFILE_REVISION,
+        persona_agent_runtime_policy,
+    )
+    from integrations.openclaw.persona_ooda_runtime import AdapterToolBrokerClient
+    from services.persona.write_owner import (
+        PersistentCapabilitySnapshotOwner,
+        UpsertCapabilitySnapshotRequest,
+        create_app as create_persona_app,
+    )
+
+    controller, state, owner, _ = system
+    cap_owner = PersistentCapabilitySnapshotOwner.from_json_path(tmp_path / "cap_snapshots.json")
+    cap_owner.upsert(
+        UpsertCapabilitySnapshotRequest(
+            actor_id="operator",
+            snapshot_id="snap-daily-v1",
+            persona_id="persona-cycle-test",
+            capabilities=["research_note"],
+            effective_tools=list(PERSONA_AGENT_TOOL_PROFILE["allow"]),
+            effective_workflows=["persona_daily_cycle"],
+            generated_at="2026-12-01T00:00:00Z",
+            metadata={
+                "tenant_id": TENANT_A,
+                "canonical_write_authority": "persona_service",
+                "profile_revision": PERSONA_TOOL_PROFILE_REVISION,
+            },
+        )
+    )
+    controller.owners._action_capability_owner = cap_owner
+
+    # Wire real Persona write_owner HTTP app + real PersonaToolBroker + real AdapterToolBrokerClient.
+    monkeypatch.setenv("PERSONA_SERVICE_TOKEN", "daily-persona-svc-token")
+    persona_app = create_persona_app(owner=owner, capability_owner=cap_owner)
+    persona_client = TestClient(persona_app)
+    owner_reads = []
+
+    def capability_get(persona_id: str, *, tenant_id: str, run_purpose: str, snapshot_id: str | None = None):
+        params = {"run_purpose": run_purpose}
+        if snapshot_id:
+            params["snapshot_id"] = snapshot_id
+        owner_reads.append((persona_id, tenant_id, run_purpose, snapshot_id))
+        resp = persona_client.get(
+            f"/api/personas/{persona_id}/action-capability",
+            params=params,
+            headers={"Authorization": "Bearer daily-persona-svc-token", "X-Tenant-Id": tenant_id},
+        )
+        assert resp.status_code == 200, resp.text
+        return resp.json()
+
+    def gateway_catalog_get(agent_id: str, *, session_key: str = ""):
+        return {
+            "status": "ok",
+            "runner": "anthropic/claude-sonnet-4-6",
+            "deployed_version": "2026.7.1",
+            "gateway_digest": "sha256:gw-daily-test",
+            "tools": [
+                {
+                    "name": t,
+                    "server_id": "openclaw-gateway-core" if t == "read" else "pantheon-persona-tools",
+                    "version": "2026.7.1" if t == "read" else "0.2.0",
+                    "schema_digest": f"sha256:{t}",
+                }
+                for t in PERSONA_AGENT_TOOL_PROFILE["allow"]
+            ],
+        }
+
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "openclaw-gateway-adapter"))
+    from persona_tool_broker import BrokerConfig, PersonaToolBroker
+
+    broker = PersonaToolBroker(
+        BrokerConfig(
+            enabled=True,
+            token="daily-broker-tok",
+            registry_ttl_seconds=0.0,
+            state_path=str(tmp_path / "daily_broker.sqlite3"),
+        ),
+        agent_lookup=lambda aid: (
+            {"id": aid, "tools": persona_agent_runtime_policy()["tools"]}
+            if aid == "persona-cycle-test"
+            else None
+        ),
+        memory_get=lambda *a, **kw: {"hits": []},
+        capability_get=capability_get,
+        gateway_catalog_get=gateway_catalog_get,
+    )
+
+    registered_payloads = []
+
+    def real_client_post(url: str, body: bytes, headers: dict, timeout: float) -> bytes:
+        payload = json.loads(body.decode("utf-8"))
+        registered_payloads.append(payload)
+        reg = broker.register_run(
+            payload["persona_id"],
+            payload["purpose"],
+            payload["session_user"],
+            tenant_id=payload.get("tenant_id"),
+            snapshot_id=payload.get("snapshot_id"),
+            profile_revision=payload.get("profile_revision"),
+        )
+        return json.dumps({"status": "ok", "run": reg}).encode("utf-8")
+
+    client = AdapterToolBrokerClient("http://adapter.local", "fixture-adapter-token", post=real_client_post)
+    client.run_record = broker.run_record  # type: ignore[method-assign]
+    controller.tool_broker = client
+
+    captured_snapshot = {}
+
+    def runner(persona_id: str, prompt: str, *, session_user: str):
+        # Advance the owner to snap-daily-v2 AFTER run registration to prove the session stays bound to snap-daily-v1.
+        cap_owner.upsert(
+            UpsertCapabilitySnapshotRequest(
+                actor_id="operator",
+                snapshot_id="snap-daily-v2",
+                persona_id="persona-cycle-test",
+                capabilities=["research_note"],
+                effective_tools=["read"],
+                effective_workflows=["persona_daily_cycle"],
+                generated_at="2026-12-02T00:00:00Z",
+                metadata={
+                    "tenant_id": TENANT_A,
+                    "canonical_write_authority": "persona_service",
+                    "profile_revision": "persona-tool-profile-v3",
+                },
+            )
+        )
+        session_key = f"agent:{persona_id}:openresponses-user:{session_user}"
+        auth_headers = "Bearer daily-broker-tok"
+        # Authorize and call persona_capability_snapshot through the broker.
+        auth = broker.handle(
+            authorization=auth_headers,
+            body={
+                "tool": "persona_capability_snapshot",
+                "agent_id": persona_id,
+                "run_id": "gw-daily-1",
+                "session_key": session_key,
+                "tool_call_id": "tc-snap-1",
+                "params": {},
+            },
+            authorize_only=True,
+        )
+        assert auth.status_code == 200
+        snap_resp = broker.handle(
+            authorization=auth_headers,
+            body={
+                "tool": "persona_capability_snapshot",
+                "agent_id": persona_id,
+                "run_id": "gw-daily-1",
+                "session_key": session_key,
+                "tool_call_id": "tc-snap-1",
+                "params": {},
+            },
+        )
+        assert snap_resp.status_code == 200
+        captured_snapshot["result"] = snap_resp.body["result"]
+        # Record a valid proposal so _brokered_turn completes cleanly.
+        for tc_id, tool_name, params in (
+            ("tc-mem-1", "persona_memory_recall", {"query": "daily", "bank": "own"}),
+            (
+                "tc-prop-1",
+                "persona_proposal_submit",
+                {
+                    "kind": "no_action",
+                    "reason": "Hold",
+                    "evidence_refs": [],
+                    "none_applicable_reason": "Nothing to change.",
+                },
+            ),
+        ):
+            a = broker.handle(
+                authorization=auth_headers,
+                body={
+                    "tool": tool_name,
+                    "agent_id": persona_id,
+                    "run_id": "gw-daily-1",
+                    "session_key": session_key,
+                    "tool_call_id": tc_id,
+                    "params": params,
+                },
+                authorize_only=True,
+            )
+            assert a.status_code == 200
+            c = broker.handle(
+                authorization=auth_headers,
+                body={
+                    "tool": tool_name,
+                    "agent_id": persona_id,
+                    "run_id": "gw-daily-1",
+                    "session_key": session_key,
+                    "tool_call_id": tc_id,
+                    "params": params,
+                },
+            )
+            assert c.status_code == 200
+        return SimpleNamespace(
+            status="completed",
+            persona_id=persona_id,
+            decision="done",
+            response_id="gw-daily-1",
+            to_dict=lambda: {"status": "completed"},
+        )
+
+    controller.turn_runner = runner
+    persona = owner.get("persona-cycle-test").model_dump(mode="json")
+    _, output, _ = controller._brokered_turn(persona, "daily prompt")
+    assert len(output.proposals) == 1
+    assert registered_payloads == [
+        {
+            "persona_id": "persona-cycle-test",
+            "purpose": "daily_cycle",
+            "session_user": registered_payloads[0]["session_user"],
+            "tenant_id": TENANT_A,
+            "snapshot_id": "snap-daily-v1",
+            "profile_revision": PERSONA_TOOL_PROFILE_REVISION,
+        }
+    ]
+    assert owner_reads == [("persona-cycle-test", TENANT_A, "daily_cycle", "snap-daily-v1")]
+    res = captured_snapshot["result"]
+    assert res["catalog_status"] == "verified", res
+    assert res["snapshot_id"] == "snap-daily-v1"
+    assert res["tenant_id"] == TENANT_A
+    assert res["profile_revision"] == PERSONA_TOOL_PROFILE_REVISION
+    assert res["degraded_reasons"] == []
+    assert {e["capability_id"] for e in res["effective"]} == set(PERSONA_AGENT_TOOL_PROFILE["allow"])
+
+
+def test_daily_run_capability_binding_fails_closed_on_mismatched_tenant_or_cross_tenant_snapshot(
+    system, tmp_path
+):
+    """Forged/mismatched tenant or cross-tenant snapshot never binds; missing owner evidence stays unknown."""
+    from services.persona.write_owner import (
+        PersistentCapabilitySnapshotOwner,
+        UpsertCapabilitySnapshotRequest,
+    )
+
+    controller, _, owner, _ = system
+    cap_owner = PersistentCapabilitySnapshotOwner.from_json_path(tmp_path / "cap_neg.json")
+    cap_owner.upsert(
+        UpsertCapabilitySnapshotRequest(
+            actor_id="operator",
+            snapshot_id="snap-other-tenant",
+            persona_id="persona-cycle-test",
+            capabilities=["research_note"],
+            effective_tools=["read"],
+            effective_workflows=["persona_daily_cycle"],
+            generated_at="2026-12-01T00:00:00Z",
+            metadata={
+                "tenant_id": "tenant-b",
+                "canonical_write_authority": "persona_service",
+                "profile_revision": "rev-other",
+            },
+        )
+    )
+    controller.owners._action_capability_owner = cap_owner
+    persona = owner.get("persona-cycle-test").model_dump(mode="json")
+
+    # 1. Cross-tenant snapshot is rejected while owner-authenticated tenant remains bound.
+    assert controller.owners.run_capability_binding(persona) == {"tenant_id": TENANT_A}
+
+    # 2. Forged/mismatched caller tenant_id fails closed completely (returns empty binding).
+    forged = {**persona, "tenant_id": "tenant-forged"}
+    assert controller.owners.run_capability_binding(forged) == {}
+
+    # 3. Missing/unknown persona fails closed completely.
+    assert controller.owners.run_capability_binding({"persona_id": "ghost", "tenant_id": TENANT_A}) == {}

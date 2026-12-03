@@ -504,3 +504,52 @@ def test_currency_needs_no_extra_request():
     probe.check(lambda path: calls.append(path) or fetch(path), "tenant-a")
     assert sum(1 for c in calls if c.startswith("/api/v1/telemetry/")) == 3
     assert not any("position" in c or "ledger" in c for c in calls)
+
+
+def test_exact_definition_prevents_same_dates_from_combining_unlike_pnl():
+    world = hosted_fixture()
+    raw = world["raw"]["r-p3"]
+    raw.update(pnl_at=AT, pnl_definition="fill_cash_ledger_mark_to_market")
+    world["pulse"]["runtime_rows"][2]["performance_context"]["pnl_at"] = AT
+    group = world["pulse"]["summary"]["pnl_groups"][1]
+    group.update(period_end_at=AT, as_of=AT, pnl_definition="fill_cash_ledger_mark_to_market")
+    assert probe.check(fetcher(world), "tenant-a")["passed"]
+    # Same stage, currency and dates still do not authorize a common subtotal.
+    group["value"] += world["raw"]["r-p1"]["pnl"]
+    assert "pnl_group_value_mismatch" in probe.check(fetcher(world), "tenant-a")["failed"]
+
+
+@pytest.mark.parametrize("mutation", ["end", "as_of", "definition", "duplicate"])
+def test_exact_group_dates_definition_and_uniqueness_remain_assertions(mutation):
+    world = hosted_fixture()
+    group = world["pulse"]["summary"]["pnl_groups"][1]
+    if mutation == "end":
+        group["period_end_at"] = "2026-11-24T23:34:52Z"
+    elif mutation == "as_of":
+        group["as_of"] = AT
+    elif mutation == "definition":
+        group["pnl_definition"] = "gross_pnl"
+    else:
+        world["pulse"]["summary"]["pnl_groups"].append(copy.deepcopy(group))
+    assert "pnl_group_scope_mismatch" in probe.check(fetcher(world), "tenant-a")["failed"]
+
+
+@pytest.mark.parametrize("patch", [
+    {"staleness": {"is_stale": True}},
+    {"staleness": {"status": "stale"}},
+    {"staleness": {"age_seconds": 301, "threshold_seconds": 300}},
+    {"_valuation_failure": {"code": "missing_market_marks"}},
+])
+def test_stale_historical_row_cannot_contribute_to_current_group_or_ranking(patch):
+    world = hosted_fixture()
+    world["raw"]["r-p3"].update(copy.deepcopy(patch))
+    assert "pnl_group_scope_mismatch" in probe.check(fetcher(world), "tenant-a")["failed"]
+    world["pulse"]["summary"]["pnl_groups"].pop()
+    for block in world["rankings"]["items"]:
+        removed = sum(i["runtime_id"] == "r-p3" for i in block["items"])
+        block["items"] = [i for i in block["items"] if i["runtime_id"] != "r-p3"]
+        block["eligible_item_count"] -= removed
+        block["missing_metric_count"] += removed
+    assert probe.check(fetcher(world), "tenant-a")["passed"]
+    # Per-row historic value stays visible: it is never converted to zero/null.
+    assert world["pulse"]["runtime_rows"][2]["telemetry_summary"]["metrics"]["pnl"] == 25.5

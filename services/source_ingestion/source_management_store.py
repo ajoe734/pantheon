@@ -46,6 +46,8 @@ def _utc_now() -> str:
 
 
 DEFAULT_MAX_OBSERVED_SNAPSHOTS_PER_INSTANCE = 100
+# Run-derived observed writes append one line each; compact the JSONL file after this many.
+OBSERVED_FILE_COMPACT_AFTER_APPENDS = 500
 
 
 def _resolve_max_observed_snapshots_per_instance(value: int | None = None) -> int:
@@ -180,6 +182,14 @@ class SourceManagementStore(ABC):
     def save_observed_snapshot(self, observed: SourceObservedState) -> None:
         """Save a source observed state snapshot."""
 
+    def save_run_observed_snapshot(self, observed: SourceObservedState) -> None:
+        """Bounded O(1) write of a run-derived observed record.
+
+        The caller reuses the instance's latest run-derived observed_revision, so this replaces
+        that one record instead of adding a revision. Backends override to avoid file rewrites.
+        """
+        self.save_observed_snapshot(observed)
+
     @abstractmethod
     def get_latest_observed_snapshot(self, source_instance_id: str) -> SourceObservedState | None:
         """Get most recent observed state snapshot for an instance."""
@@ -231,6 +241,7 @@ class JsonlSourceManagementStore(SourceManagementStore):
         self._canaries: dict[str, SourceCanaryResult] = {}  # canary_id -> canary
         self._canaries_by_instance: dict[str, list[str]] = {}  # instance_id -> [canary_id]
         self._observed: dict[str, dict[int, SourceObservedState]] = {}  # instance_id -> {obs_rev: state}
+        self._observed_appended_lines = 0
 
         self.reload()
 
@@ -293,20 +304,35 @@ class JsonlSourceManagementStore(SourceManagementStore):
                     self._canaries[can.canary_id] = can
                     self._canaries_by_instance.setdefault(can.source_instance_id, []).append(can.canary_id)
 
+            self._observed_appended_lines = 0
             if self._observed_path.exists():
+                disk_lines = 0
                 for line in self._observed_path.read_text(encoding="utf-8").splitlines():
                     if not line.strip():
                         continue
+                    disk_lines += 1
                     row = json.loads(line)
                     obs = SourceObservedState.from_dict(row["payload"])
                     self._observed.setdefault(obs.source_instance_id, {})[obs.observed_revision] = obs
-                self._prune_observed_in_memory_unlocked()
+                pruned = self._prune_observed_in_memory_unlocked()
+                live = sum(len(m) for m in self._observed.values())
+                # Restore the persisted stale-line count so the disk bound survives restarts.
+                stale = disk_lines - live
+                if pruned or stale > OBSERVED_FILE_COMPACT_AFTER_APPENDS:
+                    self._rewrite_observed_file_unlocked()
+                else:
+                    self._observed_appended_lines = max(0, stale)
 
-    def _prune_observed_in_memory_unlocked(self) -> bool:
+    def _prune_observed_in_memory_unlocked(self, source_instance_id: str | None = None) -> bool:
+        """Prune to the per-instance cap; with an instance id only that instance is touched."""
         pruned_any = False
         cap = self.max_observed_snapshots_per_instance
-        for inst_id, rev_map in list(self._observed.items()):
-            if len(rev_map) > cap:
+        if source_instance_id is not None:
+            targets = [(source_instance_id, self._observed.get(source_instance_id))]
+        else:
+            targets = list(self._observed.items())
+        for _inst_id, rev_map in targets:
+            if rev_map and len(rev_map) > cap:
                 keep_revs = set(sorted(rev_map.keys())[-cap:])
                 for rev in list(rev_map.keys()):
                     if rev not in keep_revs:
@@ -613,6 +639,28 @@ class JsonlSourceManagementStore(SourceManagementStore):
                     f"{observed.source_instance_id}::{observed.observed_revision}",
                     observed.to_dict(),
                 )
+
+    def save_run_observed_snapshot(self, observed: SourceObservedState) -> None:
+        """Append-only replace of one (instance, revision) record; the loader keeps the last line.
+
+        The file is compacted once appended lines exceed a fixed bound, so a run never rewrites it.
+        """
+        with self._thread_lock:
+            rev_map = self._observed.setdefault(observed.source_instance_id, {})
+            rev_map[observed.observed_revision] = observed
+            # Instance-scoped prune: no fleet iteration on the ingest write path.
+            pruned = self._prune_observed_in_memory_unlocked(observed.source_instance_id)
+            self._append_line(
+                self._observed_path,
+                "source_observed_snapshot",
+                f"{observed.source_instance_id}::{observed.observed_revision}",
+                observed.to_dict(),
+            )
+            # A pruned revision (or a replaced one) leaves one stale line on disk.
+            self._observed_appended_lines += 1 + (1 if pruned else 0)
+            if self._observed_appended_lines > OBSERVED_FILE_COMPACT_AFTER_APPENDS:
+                self._rewrite_observed_file_unlocked()
+                self._observed_appended_lines = 0
 
     def get_latest_observed_snapshot(self, source_instance_id: str) -> SourceObservedState | None:
         with self._thread_lock:

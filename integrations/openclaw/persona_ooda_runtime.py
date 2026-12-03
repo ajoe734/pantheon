@@ -20,6 +20,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from time import monotonic
 from typing import Any, Callable, Dict, Mapping, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -27,6 +28,9 @@ from integrations.openclaw.deadline_transport import _urlopen_with_deadline
 from typing import Literal
 
 DEFAULT_GATEWAY_HTTP_URL = "http://openclaw-gateway:18789"
+# Covers main.py _gateway_state_agent_runner's 60 s registry subprocess plus
+# persona_tool_broker.http_capability_get's 8 s timeout, with transport margin.
+BROKER_REGISTER_TIMEOUT_SECONDS = 90.0
 
 
 class CycleProposal(BaseModel):
@@ -113,16 +117,22 @@ class AdapterToolBrokerClient:
         self._timeout = timeout_seconds
         self._post = post
 
-    def _request(self, method: str, url: str, body: Optional[bytes] = None) -> Dict[str, Any]:
+    def _request(self, method: str, url: str, body: Optional[bytes] = None,
+                 *, timeout_seconds: Optional[float] = None) -> Dict[str, Any]:
         if not self._token:
             raise ToolBrokerUnavailable("adapter_service_token_missing")
         headers = {"X-Pantheon-Service-Token": self._token, "Content-Type": "application/json"}
+        timeout = self._timeout if timeout_seconds is None else timeout_seconds
         try:
             if method == "POST" and self._post is not None:
-                raw = self._post(url, body or b"", headers, self._timeout)
+                raw = self._post(url, body or b"", headers, timeout)
             else:
                 req = urllib.request.Request(url, data=body, method=method, headers=headers)
-                with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+                # Registration gets one deadline across headers and body; reads
+                # retain their existing short transport timeout.
+                response = (_urlopen_with_deadline(req, timeout=timeout, deadline=monotonic() + timeout)
+                            if method == "POST" else urllib.request.urlopen(req, timeout=timeout))
+                with response as resp:
                     raw = resp.read()
             data = json.loads(raw.decode("utf-8"))
         except urllib.error.HTTPError as exc:
@@ -133,9 +143,31 @@ class AdapterToolBrokerClient:
             raise ToolBrokerUnavailable("broker_response_invalid")
         return data
 
-    def register_run(self, persona_id: str, purpose: str, session_user: str) -> Dict[str, Any]:
-        data = self._request("POST", self._base, json.dumps(
-            {"persona_id": persona_id, "purpose": purpose, "session_user": session_user}).encode("utf-8"))
+    def register_run(
+        self,
+        persona_id: str,
+        purpose: str,
+        session_user: str,
+        *,
+        tenant_id: Optional[str] = None,
+        snapshot_id: Optional[str] = None,
+        profile_revision: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "persona_id": persona_id,
+            "purpose": purpose,
+            "session_user": session_user,
+        }
+        for key, value in (
+            ("tenant_id", tenant_id),
+            ("snapshot_id", snapshot_id),
+            ("profile_revision", profile_revision),
+        ):
+            clean = str(value or "").strip() if value is not None else ""
+            if clean:
+                payload[key] = clean
+        data = self._request("POST", self._base, json.dumps(payload).encode("utf-8"),
+                             timeout_seconds=BROKER_REGISTER_TIMEOUT_SECONDS)
         run = data.get("run")
         if not isinstance(run, dict) or not run.get("run_ref"):
             raise ToolBrokerUnavailable("broker_registration_invalid")

@@ -922,6 +922,117 @@ def _normalize_meeting_case_item(
     return item
 
 
+_CASE_FILE_REF_KIND_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_CASE_FILE_REF_TOKEN_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,191}$")
+_MEMORY_ID_PATTERN = re.compile(r"^(?:mem|pmem)-[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_NESTED_CASE_REF_PREFIXES = (
+    "facts:",
+    "similar_history:",
+    "lessons:",
+    "evidence:",
+    "meeting_action:",
+    "harness-patch:",
+    "attribution-record:",
+)
+_RECOGNISED_KIND_OWNER = {
+    "strategy_pool": "persona",
+    "registry_entry": "registry",
+    "member_virtual_book": "telemetry",
+    "backtest_gate_verdict": "research",
+    "attribution_record": "evaluation",
+    "search_excerpt": "search",
+    "retired_strategy": "registry",
+    "pool_refusal": "persona",
+    "removed_member": "persona",
+    "memory_institutional": "memory",
+    "memory_committee_shared": "memory",
+    "memory_negative_memory": "memory",
+    "meeting_action": "research",
+    "harness_patch": "persona",
+}
+
+
+def _parse_recognised_case_file_ref(raw_ref: str) -> Optional[Dict[str, str]]:
+    """Parse a consultation/case-file item id grammar, or return None if unrecognised.
+
+    Recognises:
+    - ``<group>:<kind>:<source_id>`` for ``group`` in ``facts``, ``similar_history``,
+      ``lessons``, ``evidence`` (rejecting nested/double-wrapped ``facts:registry_entry:<item-id>``
+      or nested group prefixes);
+    - ``meeting_action:<action_id>``;
+    - ``mem-<id>`` and ``pmem-<id>``;
+    - cycle trigger refs ``harness-patch:<id>`` and ``attribution-record:<id>``.
+    """
+    ref = str(raw_ref or "").strip()
+    if not ref or not ref.isprintable() or any(ch.isspace() for ch in ref):
+        return None
+    if _MEMORY_ID_PATTERN.fullmatch(ref):
+        kind = "memory_committee_shared" if ref.startswith("pmem-") else "memory_institutional"
+        return {
+            "ref": ref,
+            "group": "lessons",
+            "kind": kind,
+            "source_id": ref,
+            "source_owner": "memory",
+        }
+    for prefix, kind, owner in (
+        ("meeting_action:", "meeting_action", "research"),
+        ("harness-patch:", "harness_patch", "persona"),
+        ("attribution-record:", "attribution_record", "evaluation"),
+    ):
+        if ref.startswith(prefix):
+            token = ref[len(prefix):]
+            if (
+                token
+                and _CASE_FILE_REF_TOKEN_PATTERN.fullmatch(token)
+                and not token.startswith(_NESTED_CASE_REF_PREFIXES)
+            ):
+                return {
+                    "ref": ref,
+                    "group": "facts",
+                    "kind": kind,
+                    "source_id": token,
+                    "source_owner": owner,
+                }
+            return None
+    if ":" in ref:
+        parts = ref.split(":", 2)
+        if len(parts) == 3:
+            group, kind, source_id = parts
+            if (
+                group in {"facts", "similar_history", "lessons", "evidence"}
+                and _CASE_FILE_REF_KIND_PATTERN.fullmatch(kind)
+                and _CASE_FILE_REF_TOKEN_PATTERN.fullmatch(source_id)
+                and not source_id.startswith(_NESTED_CASE_REF_PREFIXES)
+            ):
+                if group == "facts" and kind == "registry_entry":
+                    if ":" in source_id or source_id.startswith(("mem-", "pmem-")):
+                        return None
+                return {
+                    "ref": ref,
+                    "group": group,
+                    "kind": kind,
+                    "source_id": source_id,
+                    "source_owner": _RECOGNISED_KIND_OWNER.get(kind, "consultation"),
+                }
+    return None
+
+
+def _attach_cited_ref(item: Dict[str, Any], cited_ref: str) -> None:
+    """Keep a caller-cited ref on the case-file item so meeting records retain it."""
+    ref = str(cited_ref or "").strip()
+    if not ref:
+        return
+    cited_refs = [str(r).strip() for r in (item.get("cited_refs") or []) if str(r or "").strip()]
+    if ref not in cited_refs:
+        cited_refs.append(ref)
+    item["cited_refs"] = cited_refs
+    citations = [str(c).strip() for c in (item.get("citations") or []) if str(c or "").strip()]
+    if ref not in citations:
+        citations.append(ref)
+    item["citations"] = citations
+
+
 def compose_meeting_case_file(
     *,
     meeting_id: str,
@@ -938,6 +1049,7 @@ def compose_meeting_case_file(
     owners: Optional[Any] = None,
     budgets: Optional[Any] = None,
     prior_actions: Sequence[Mapping[str, Any]] = (),
+    refuse_unresolved_refs: bool = False,
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]], Optional[Dict[str, Any]]]:
     """Compose and validate the shared case file for a deliberative meeting."""
     from dataclasses import replace
@@ -1103,8 +1215,38 @@ def compose_meeting_case_file(
         persona_id="",
     )
     unique_string_refs = list(dict.fromkeys(string_refs))
-    refs_truncated = len(unique_string_refs) > eff_budgets.max_items_per_group
-    bounded_string_refs = unique_string_refs[: eff_budgets.max_items_per_group]
+    supplied_or_explicit_ids: set[str] = set()
+    for it in [*supplied_items, *explicit_items]:
+        for key in ("item_id", "source_id"):
+            val = str(it.get(key) or "").strip()
+            if val:
+                supplied_or_explicit_ids.add(val)
+    if resolved_attr is not None and resolved_attr.get("attribution_record_id"):
+        attr_id_str = str(resolved_attr["attribution_record_id"]).strip()
+        if attr_id_str:
+            supplied_or_explicit_ids.update(
+                {
+                    attr_id_str,
+                    f"facts:attribution_record:{attr_id_str}",
+                    f"attribution-record:{attr_id_str}",
+                }
+            )
+
+    already_present_refs: List[str] = []
+    recognised_case_refs: List[Dict[str, str]] = []
+    bare_registry_refs: List[str] = []
+    for ref_str in unique_string_refs:
+        if ref_str in supplied_or_explicit_ids:
+            already_present_refs.append(ref_str)
+            continue
+        parsed_ref = _parse_recognised_case_file_ref(ref_str)
+        if parsed_ref is not None:
+            recognised_case_refs.append(parsed_ref)
+        else:
+            bare_registry_refs.append(ref_str)
+
+    refs_truncated = len(bare_registry_refs) > eff_budgets.max_items_per_group
+    bounded_registry_refs = bare_registry_refs[: eff_budgets.max_items_per_group]
 
     shared_case = decision_case.compose_case_file(
         decision_case.Subject(
@@ -1112,7 +1254,7 @@ def compose_meeting_case_file(
             persona_id=subject_persona_id or "general",
             tenant_id=tenant_id or "default",
             strategy_family=meeting_code or "consult",
-            member_artifact_refs=tuple(bounded_string_refs),
+            member_artifact_refs=tuple(bounded_registry_refs),
         ),
         caller,
         eff_owners,
@@ -1146,6 +1288,18 @@ def compose_meeting_case_file(
         for i in facts_items
         if isinstance(i, Mapping) and i.get("kind") == "registry_entry"
     }
+
+    if refuse_unresolved_refs and bare_registry_refs:
+        unresolved_bare = [r for r in bare_registry_refs if r not in resolved_registry_refs]
+        if unresolved_bare:
+            refs_csv = ",".join(unresolved_bare)
+            refs_list = ", ".join(unresolved_bare)
+            raise MeetingRefusedError(
+                f"unresolved_evidence_refs:{refs_csv}",
+                f"Unresolvable evidence_refs (neither a resolvable Registry id nor a recognised case-file item id): {refs_list}",
+                status_code=422,
+                meeting_type=meeting_code,
+            )
 
     # Add attribution record item for MT-4 at index 0
     if resolved_attr is not None:
@@ -1186,8 +1340,138 @@ def compose_meeting_case_file(
             if not any(existing.get("item_id") == item.get("item_id") for existing in facts_items):
                 facts_items.append(item)
 
-    # Unresolvable refs stay in the case file with a named unavailable reason instead of an excerpt equal to the ref id (AC2)
-    for ref_str in bounded_string_refs:
+    def _iter_group_items() -> Iterable[Dict[str, Any]]:
+        for it in facts_items:
+            if isinstance(it, dict):
+                yield it
+        for g_name in decision_case.GROUPS:
+            if g_name == "facts":
+                continue
+            grp_obj = groups.get(g_name)
+            if isinstance(grp_obj, Mapping):
+                for it in grp_obj.get("items") or []:
+                    if isinstance(it, dict):
+                        yield it
+
+    def _append_to_group(g_name: str, new_item: Dict[str, Any]) -> None:
+        if g_name == "facts" or g_name not in decision_case.GROUPS:
+            if not any(existing.get("item_id") == new_item.get("item_id") for existing in facts_items):
+                facts_items.append(new_item)
+        else:
+            target_grp = dict(groups.get(g_name) or {"status": "empty", "items": [], "truncated": False, "unavailable": []})
+            target_items = list(target_grp.get("items") or [])
+            if not any(existing.get("item_id") == new_item.get("item_id") for existing in target_items):
+                target_items.append(new_item)
+                target_grp["items"] = target_items
+                groups[g_name] = target_grp
+
+    # Keep caller citations on resolved bare Registry refs and already-supplied items.
+    for ref_str in already_present_refs:
+        for it in _iter_group_items():
+            if ref_str in {str(it.get("item_id") or ""), str(it.get("source_id") or "")} or (
+                it.get("kind") == "attribution_record" and ref_str == f"attribution-record:{it.get('source_id')}"
+            ):
+                _attach_cited_ref(it, ref_str)
+                break
+
+    for ref_str in bounded_registry_refs:
+        if ref_str in resolved_registry_refs:
+            for it in facts_items:
+                if isinstance(it, dict) and it.get("kind") == "registry_entry" and str(it.get("source_id") or "") == ref_str:
+                    _attach_cited_ref(it, ref_str)
+                    break
+
+    # Resolve or bind recognised consultation case-file item refs while staying within existing read budgets.
+    registry_reads_used = (
+        len(bounded_registry_refs)
+        if bounded_registry_refs
+        else len((shared_case.get("subject") or {}).get("member_artifact_refs") or [])
+    )
+    for parsed in recognised_case_refs:
+        ref_str = parsed["ref"]
+        p_group = parsed["group"]
+        p_kind = parsed["kind"]
+        p_sid = parsed["source_id"]
+        p_owner = parsed["source_owner"]
+
+        matched_item: Optional[Dict[str, Any]] = None
+        for it in _iter_group_items():
+            it_id = str(it.get("item_id") or "")
+            it_sid = str(it.get("source_id") or "")
+            it_kind = str(it.get("kind") or "")
+            if it_id == ref_str or (p_group == "lessons" and it_sid == p_sid) or (it_kind == p_kind and it_sid == p_sid):
+                matched_item = it
+                break
+        if matched_item is None and p_kind == "strategy_pool":
+            cited_persona = p_sid.split("@", 1)[0]
+            for it in facts_items:
+                if (
+                    isinstance(it, dict)
+                    and it.get("kind") == "strategy_pool"
+                    and str(it.get("source_id") or "").split("@", 1)[0] == cited_persona
+                ):
+                    matched_item = it
+                    break
+
+        if (
+            matched_item is None
+            and p_group == "facts"
+            and p_kind == "registry_entry"
+            and eff_owners.registry is not None
+            and registry_reads_used < eff_budgets.max_items_per_group
+        ):
+            registry_reads_used += 1
+            try:
+                raw_entry = decision_case.http_json(
+                    eff_owners.registry,
+                    f"/api/registry/entries/{urllib.parse.quote(p_sid, safe='')}",
+                    tenant_id=tenant_id or "default",
+                )
+                reg_excerpt, reg_subj, _raw = decision_case._summarize_registry_entry(raw_entry, eff_budgets)
+                resolved_item = decision_case._item(
+                    "facts",
+                    "registry_entry",
+                    "registry",
+                    p_sid,
+                    reg_excerpt,
+                    score=None,
+                    mode="owner_read",
+                    budgets=eff_budgets,
+                    subject_fields=reg_subj,
+                )
+                _append_to_group("facts", resolved_item)
+                resolved_registry_refs.add(p_sid)
+                matched_item = resolved_item
+            except decision_case.OwnerUnavailable:
+                matched_item = None
+
+        if matched_item is not None:
+            _attach_cited_ref(matched_item, ref_str)
+        else:
+            cited_item = _normalize_meeting_case_item(
+                {
+                    "item_id": ref_str,
+                    "group": p_group,
+                    "kind": "cited_case_ref",
+                    "source_owner": p_owner,
+                    "source_id": p_sid,
+                    "excerpt": f"Cited {p_kind} reference {ref_str}.",
+                    "retrieval_score": None,
+                    "retrieval_mode": "cited_ref",
+                    "citations": [ref_str],
+                    "cited_refs": [ref_str],
+                    "subject_fields": {
+                        "cited_ref": ref_str,
+                        "cited_kind": p_kind,
+                    },
+                },
+                budgets=eff_budgets,
+                default_group=p_group,
+            )
+            _append_to_group(p_group, cited_item)
+
+    # Unresolvable bare refs stay in the case file with a named unavailable reason when non-refusing (direct helper calls)
+    for ref_str in bounded_registry_refs:
         if ref_str not in resolved_registry_refs:
             reason = unavail_by_owner.get(f"registry:{ref_str}") or "registry_entry_unavailable"
             unavail_item = _normalize_meeting_case_item(
@@ -2675,8 +2959,11 @@ def convene_persona_meeting(
             tenant_id=tenant_id,
             chair_persona_id=chair_persona_id,
             convened_by=convened_by,
+            refuse_unresolved_refs=True,
         )
     except MeetingRefusedError as exc:
+        if exc.reason == "unresolved_evidence_refs" or exc.reason.startswith("unresolved_evidence_refs:"):
+            raise
         refusal_persona = exc.persona_id or convener_id
         refusal_type = exc.meeting_type or raw_type
         _record_refusal_in_store(
@@ -2759,7 +3046,16 @@ def convene_persona_meeting(
     store.put_meeting(meeting_record)
 
     # Also store the backing ConsultRequest so workflow_executor discovers it
-    ev_ids = [str(item["item_id"]) for item in case_file_items if item.get("item_id")]
+    ev_ids = list(
+        dict.fromkeys(
+            ref
+            for item in case_file_items
+            for ref in (
+                ([str(item["item_id"])] if item.get("item_id") else [])
+                + [str(r).strip() for r in (item.get("cited_refs") or []) if str(r or "").strip()]
+            )
+        )
+    )
     consult_request = ConsultRequest(
         request_id=meeting_id,
         tenant_id=tenant_id,
@@ -2784,6 +3080,107 @@ def convene_persona_meeting(
     return meeting_record, False
 
 
+_MEETING_FROZEN_STATUSES = frozenset({"closed", "refused", "review"})
+_PRIVATE_EVIDENCE_MARKERS = frozenset({"persona_private", "private", "user_private", "private_memory"})
+# Authorized provenance carried verbatim from the caller's evidence item.
+_EVIDENCE_PROVENANCE_KEYS = ("ticket_id", "origin_meeting_id", "tenant_id", "source_context",
+                             "visibility_scope", "relevance_scope", "source_ref", "source_url")
+
+
+def _evidence_body(item: Mapping[str, Any], chair: str = "") -> Dict[str, Any]:
+    """Comparable body; opening-time items may be raw, so apply the same defaults."""
+    item_id = str(item.get("item_id") or item.get("id") or "")
+    return {
+        "kind": str(item.get("kind") or "chair_new_evidence"),
+        "source_owner": str(item.get("source_owner") or chair),
+        "excerpt": str(item.get("excerpt") or item.get("claim") or item_id),
+        "source_id": str(item.get("source_id") or item_id),
+        "subject_fields": dict(item.get("subject_fields") or {}),
+        **{k: item[k] for k in _EVIDENCE_PROVENANCE_KEYS if item.get(k) not in (None, "", {}, [])},
+    }
+
+
+def merge_owner_chair_evidence(stored: Optional[Mapping[str, Any]], incoming: Dict[str, Any]) -> Dict[str, Any]:
+    """Keep chair evidence the owner already acknowledged when a whole-record executor sync arrives.
+
+    The executor writes a snapshot taken at an earlier round boundary. Items the owner
+    stored in the meantime are never dropped, and a stored body is never replaced by an
+    incoming body for the same item identity.
+    """
+    if not stored:
+        return incoming
+    if stored.get("evidence_cutoff"):
+        incoming["evidence_cutoff"] = dict(stored["evidence_cutoff"])  # the stored cutoff always wins
+    stored_new = [dict(i) for i in stored.get("new_evidence") or [] if isinstance(i, Mapping)]
+    if not stored_new:
+        return incoming
+    merged_new = list(stored_new)
+    seen = {str(i.get("item_id")) for i in merged_new}
+    for item in incoming.get("new_evidence") or []:
+        if isinstance(item, Mapping) and str(item.get("item_id")) not in seen:
+            seen.add(str(item.get("item_id")))
+            merged_new.append(dict(item))
+    incoming["new_evidence"] = merged_new
+    by_id = {str(i.get("item_id")): i for i in merged_new}
+
+    def _merge_by_identity(*lists: Any) -> List[Dict[str, Any]]:
+        """Original items first (kept as-is); owner-held chair items fill in or append."""
+        out: List[Dict[str, Any]] = []
+        index: Dict[str, int] = {}
+        for lst in lists:
+            for i in lst or []:
+                if not isinstance(i, Mapping):
+                    continue
+                key = str(i.get("item_id") or i.get("id"))
+                if key in index:
+                    continue
+                index[key] = len(out)
+                out.append(dict(i))
+        for key, item in by_id.items():
+            if key in index:
+                out[index[key]] = dict(item)  # the owner-held chair body is authoritative
+            else:
+                out.append(dict(item))
+        return out
+
+    incoming["case_file_items"] = _merge_by_identity(
+        incoming.get("case_file_items"), stored.get("case_file_items"))
+    incoming_cf = incoming.get("case_file") if isinstance(incoming.get("case_file"), Mapping) else None
+    stored_cf = stored.get("case_file") if isinstance(stored.get("case_file"), Mapping) else None
+    if incoming_cf is not None or stored_cf is not None:
+        cf = dict(incoming_cf or stored_cf or {})
+        groups = dict(cf.get("groups") or {})
+        default_group = {"status": "ok", "items": [], "truncated": False, "unavailable": []}
+        ev_group = dict(groups.get("evidence") or default_group)
+        stored_group = ((stored_cf or {}).get("groups") or {}).get("evidence") or {}
+        # Original evidence group items (opening research) stay; budget/metadata stay too.
+        ev_group["items"] = _merge_by_identity(ev_group.get("items"), stored_group.get("items"))
+        ev_group["status"] = "ok"
+        groups["evidence"] = ev_group
+        cf["groups"] = groups
+        incoming["case_file"] = cf
+    return incoming
+
+
+def freeze_chair_evidence(store: Any, meeting_id: str) -> Optional[Dict[str, Any]]:
+    """Atomically (under the owner's command lock) freeze the evidence set for round 3.
+
+    The first call records the accepted item ids at the cutoff; retries return the same
+    frozen record. Items arriving afterwards are refused, never silently acknowledged.
+    """
+    meeting = store.get_meeting(meeting_id)
+    if not meeting:
+        return None
+    if not meeting.get("evidence_cutoff"):
+        meeting["evidence_cutoff"] = {
+            "frozen_at": utc_now(),
+            "item_ids": [str(i.get("item_id")) for i in meeting.get("new_evidence") or []
+                         if isinstance(i, Mapping)],
+        }
+        store.put_meeting(meeting)
+    return meeting
+
+
 def record_chair_new_evidence(
     *,
     store: Any,
@@ -2792,7 +3189,12 @@ def record_chair_new_evidence(
     chair_persona_id: str,
     evidence_items: Sequence[Mapping[str, Any]],
 ) -> Dict[str, Any]:
-    """Allow the chair to record new evidence so Round 3 may run (AC2 & M3d)."""
+    """Allow the chair to record new evidence so Round 3 may run (AC2 & M3d).
+
+    Also accepted while rounds are running; the executor reads it back at the round-2
+    boundary. Replays of the same item identity are no-ops; a changed body is refused.
+    A meeting that can no longer use input keeps its record and refuses with the outcome.
+    """
     meeting = store.get_meeting(meeting_id)
     if not meeting or meeting.get("tenant_id") != tenant_id:
         raise KeyError(meeting_id)
@@ -2805,31 +3207,112 @@ def record_chair_new_evidence(
         )
     normalized_new: List[Dict[str, Any]] = list(meeting.get("new_evidence") or [])
     case_items: List[Dict[str, Any]] = list(meeting.get("case_file_items") or [])
+    existing_by_id = {str(i.get("item_id") or i.get("id")): i for i in normalized_new}
+    new_ids = set(existing_by_id)
+    original_by_id: Dict[str, Mapping[str, Any]] = {}
+    _cf_group = ((meeting.get("case_file") or {}).get("groups") or {}).get("evidence") or {}
+    for _i in list(case_items) + list(_cf_group.get("items") or []):
+        if isinstance(_i, Mapping):
+            _k = str(_i.get("item_id") or _i.get("id"))
+            if _k not in new_ids:
+                original_by_id.setdefault(_k, _i)
+    staged: List[Dict[str, Any]] = []
     for idx, raw in enumerate(evidence_items):
         if not isinstance(raw, Mapping):
             continue
-        if (
-            raw.get("memory_layer") == "persona_private"
-            or raw.get("relevance_scope") == "persona_private"
-        ):
+        if _is_private_meeting_item(raw) or any(
+                str(raw.get(k) or "").lower() in _PRIVATE_EVIDENCE_MARKERS
+                for k in ("memory_layer", "relevance_scope", "visibility_scope", "scope", "memory_scope")):
             raise MeetingRefusedError(
                 "private_memory_forbidden",
                 "private memory cannot be recorded as meeting evidence",
                 meeting_id=meeting_id,
             )
-        item_id = str(raw.get("item_id") or raw.get("id") or f"facts:new_evidence:{len(normalized_new) + idx + 1}")
+        raw_tenant = str(raw.get("tenant_id") or "").strip()
+        if raw_tenant and raw_tenant != str(tenant_id):
+            raise MeetingRefusedError(
+                "evidence_tenant_mismatch",
+                "evidence belongs to another tenant and cannot be recorded here",
+                status_code=403,
+                meeting_id=meeting_id,
+            )
+        item_id = str(raw.get("item_id") or raw.get("id") or f"facts:new_evidence:{len(normalized_new) + len(staged) + 1}")
         item = {
             "item_id": item_id,
             "group": "evidence",
             "kind": str(raw.get("kind") or "chair_new_evidence"),
             "source_owner": str(raw.get("source_owner") or chair_persona_id),
-            "source_id": item_id,
+            "source_id": str(raw.get("source_id") or item_id),
             "excerpt": str(raw.get("excerpt") or raw.get("claim") or item_id),
             "recorded_by": chair_persona_id,
             "subject_fields": dict(raw.get("subject_fields") or {}),
         }
+        for key in _EVIDENCE_PROVENANCE_KEYS:
+            if raw.get(key) not in (None, "", {}, []):
+                item[key] = raw[key]
+        original = original_by_id.get(item_id)
+        if original is not None:
+            # An id owned by the original case evidence is never reused or replaced.
+            raise MeetingRefusedError(
+                "evidence_identity_conflict",
+                f"evidence {item_id} collides with original case evidence",
+                status_code=409,
+                meeting_id=meeting_id,
+            )
+        prior = existing_by_id.get(item_id)
+        if prior is None:
+            prior = next((s_ for s_ in staged if s_["item_id"] == item_id), None)
+            if prior is not None and _evidence_body(prior, chair_persona_id) != _evidence_body(item, chair_persona_id):
+                raise MeetingRefusedError(
+                    "evidence_identity_conflict",
+                    f"evidence {item_id} appears twice in one batch with different bodies",
+                    status_code=409,
+                    meeting_id=meeting_id,
+                )
+            if prior is not None:
+                continue
+        if prior is not None:
+            if _evidence_body(prior, chair_persona_id) != _evidence_body(item, chair_persona_id):
+                raise MeetingRefusedError(
+                    "evidence_identity_conflict",
+                    f"evidence {item_id} was already recorded with a different body",
+                    status_code=409,
+                    meeting_id=meeting_id,
+                )
+            continue  # replay of the same identity
+        if any(s["item_id"] == item_id for s in staged):
+            continue
+        staged.append(item)
+    if not staged:
+        return meeting
+
+    rounds_done = [r.get("round") for r in meeting.get("rounds") or [] if isinstance(r, Mapping)]
+    if (
+        str(meeting.get("status") or "").lower() in _MEETING_FROZEN_STATUSES
+        or 3 in rounds_done
+        or (meeting.get("synthesis") or {}).get("outcome")
+    ):
+        raise MeetingRefusedError(
+            "meeting_closed_evidence_not_usable",
+            "meeting can no longer use new evidence; keep it on the existing Research ticket "
+            "or the next same-series review",
+            status_code=409,
+            meeting_id=meeting_id,
+        )
+    if meeting.get("evidence_cutoff"):
+        raise MeetingRefusedError(
+            "evidence_cutoff_passed",
+            "the meeting already fixed the evidence it discussed; keep this item on the existing "
+            "Research ticket or the next same-series review",
+            status_code=409,
+            meeting_id=meeting_id,
+        )
+    arrived_round = meeting.get("round")
+    for item in staged:
+        item["recorded_at"] = utc_now()
+        item["received_after_round"] = arrived_round
         normalized_new.append(item)
-        if not any(c.get("item_id") == item_id for c in case_items):
+        if not any(c.get("item_id") == item["item_id"] for c in case_items):
             case_items.append(item)
 
     meeting["new_evidence"] = normalized_new
@@ -2838,7 +3321,9 @@ def record_chair_new_evidence(
         cf = dict(meeting["case_file"])
         groups = dict(cf.get("groups") or {})
         ev_group = dict(groups.get("evidence") or {"status": "ok", "items": [], "truncated": False, "unavailable": []})
-        ev_group["items"] = list(normalized_new)
+        kept = [dict(i) for i in ev_group.get("items") or [] if isinstance(i, Mapping)
+                and str(i.get("item_id") or i.get("id")) not in new_ids | {s_["item_id"] for s_ in staged}]
+        ev_group["items"] = kept + [dict(i) for i in normalized_new]
         ev_group["status"] = "ok"
         groups["evidence"] = ev_group
         cf["groups"] = groups
@@ -3027,11 +3512,20 @@ def _collect_meeting_evidence_refs(
         ids = _extract_item_ref_ids(item)
         if _is_withheld(item):
             withheld_ids.update(ids)
+            for cref in item.get("cited_refs") or []:
+                s = str(cref or "").strip()
+                if s:
+                    withheld_ids.add(s)
         else:
             visible_item_ids.update(ids)
             primary = str(item.get("item_id") or item.get("id") or item.get("source_id") or "").strip()
             if primary:
                 visible_case_refs.append(primary)
+            for cref in item.get("cited_refs") or []:
+                s = str(cref or "").strip()
+                if s:
+                    visible_item_ids.add(s)
+                    visible_case_refs.append(s)
 
     raw_case_file = meeting.get("case_file")
     if isinstance(raw_case_file, Mapping):
@@ -3728,12 +4222,46 @@ def execute_persona_meeting(
         # retry's content (idempotency key) is unchanged.
         meeting["memory_read_refusals"] = dict(memory_refusals)
     meeting["status"] = "in_round"
+    # Rounds 1-2 always replay the immutable opening inputs (same provider idempotency
+    # content on an execution retry); chair evidence that arrived mid-run joins only round 3.
+    if "opening_item_ids" not in meeting:
+        meeting["opening_item_ids"] = sorted(
+            {str(i.get("item_id") or i.get("id")) for i in case_file_items if isinstance(i, Mapping)}
+            | {str(i.get("item_id") or i.get("id"))
+               for i in (((case_file.get("groups") or {}).get("evidence") or {}).get("items") or [])
+               if isinstance(i, Mapping)}
+        )
+        _og = ((case_file.get("groups") or {}).get("evidence") or {})
+        if _og.get("status"):
+            meeting["opening_evidence_status"] = str(_og["status"])
     store.put_meeting(meeting)
+    _opening_ids = set(meeting["opening_item_ids"])
+    _late_ids = {
+        str(i.get("item_id")) for i in meeting.get("new_evidence") or []
+        if isinstance(i, Mapping) and str(i.get("item_id")) not in _opening_ids
+    }
+    if _late_ids:
+        full_case_file, full_case_file_items = case_file, case_file_items
+        case_file_items = [i for i in full_case_file_items if str(i.get("item_id") or i.get("id")) not in _late_ids]
+        case_file = copy.deepcopy(dict(full_case_file))
+        _g = dict((case_file.get("groups") or {}))
+        if isinstance(_g.get("evidence"), Mapping):
+            _eg = dict(_g["evidence"])
+            _eg["items"] = [i for i in _eg.get("items") or []
+                            if str(i.get("item_id") or i.get("id")) not in _late_ids]
+            if meeting.get("opening_evidence_status"):
+                _eg["status"] = meeting["opening_evidence_status"]
+            _g["evidence"] = _eg
+            case_file["groups"] = _g
 
     allowed_case_ids = {
         str(cid)
         for item in case_file_items
-        for cid in (item.get("item_id"), item.get("source_id"))
+        for cid in (
+            item.get("item_id"),
+            item.get("source_id"),
+            *(item.get("cited_refs") or ()),
+        )
         if cid
     }
     if meeting.get("attribution_record_id"):
@@ -3964,7 +4492,21 @@ def execute_persona_meeting(
     store.put_meeting(meeting)
 
     # Execute Round 3 ONLY when the chair recorded new evidence (AC2 & M3d)
+    # Read the owner's authoritative record at the round boundary: the chair may have
+    # delivered evidence while rounds 1-2 were running.
+    # The owner freezes exactly the evidence set at this cutoff; later arrivals are refused.
+    freezer = getattr(store, "freeze_evidence", None) or (lambda mid: freeze_chair_evidence(store, mid))
+    fresh = freezer(meeting_id)
+    if isinstance(fresh, Mapping):
+        merge_owner_chair_evidence(fresh, meeting)
     new_evidence = list(meeting.get("new_evidence") or [])
+    if new_evidence:
+        max_rounds_ev = int((meeting.get("usage") or {}).get("max_rounds_with_evidence") or 3)
+        if max_rounds_ev < 3 or calls_made + len(participants) + 1 > max_calls:
+            meeting["evidence_outcome"] = {
+                "status": "not_used", "reason": "round_or_call_budget",
+                "item_ids": [str(i.get("item_id")) for i in new_evidence if isinstance(i, Mapping)]}
+            new_evidence = []
     if new_evidence:
         for item in new_evidence:
             if isinstance(item, Mapping) and item.get("item_id"):
@@ -3972,6 +4514,8 @@ def execute_persona_meeting(
                 if not any(ci.get("item_id") == item["item_id"] for ci in case_file_items):
                     case_file_items.append(dict(item))
         meeting["case_file_items"] = case_file_items
+        if isinstance(meeting.get("case_file"), Mapping):
+            case_file = meeting["case_file"]  # round 3 sees the same merged case context
         r3_positions = _run_round(3, prior_positions=r2_positions, round_new_evidence=new_evidence)
         rounds_recorded.append({"round": 3, "positions": r3_positions})
         meeting["round"] = 3
@@ -4442,8 +4986,9 @@ def _effective_status(meeting: Mapping[str, Any], execution_state: Optional[Mapp
         execution_state
         and execution_state.get("status") == "dead_letter"
         and stored.lower() in _ACTIVE_MEETING_STATUSES
-        and int(meeting.get("round") or 0) == 0
     ):
+        # Projection only: any round. A redriven work item leaves dead_letter
+        # and the meeting reads its stored status again.
         return "execution_failed"
     return stored
 
@@ -4457,6 +5002,25 @@ def _execution_states_by_request(
     return {
         str(r.get("request_id")): r
         for r in workflow_state.list_items(tenant_id=tenant_id)
+    }
+
+
+def _meeting_conclusion_counts(meeting: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    """Compact count/boolean summary from stored synthesis; never copy item content or text."""
+    synthesis = meeting.get("synthesis")
+    if not isinstance(synthesis, Mapping):
+        return None
+
+    def _list_len(key: str) -> int:
+        items = synthesis.get(key)
+        return len(items) if isinstance(items, list) else 0
+
+    memo_id = synthesis.get("dissent_memo_id")
+    return {
+        "proposal_count": _list_len("proposals"),
+        "adopted_action_count": _list_len("actions"),
+        "rejected_action_count": _list_len("rejected_actions"),
+        "has_dissent_memo": isinstance(memo_id, str) and bool(memo_id.strip()),
     }
 
 
@@ -4566,6 +5130,7 @@ def list_meetings_view(
                 "topic": str(m.get("topic") or ""),
                 "status": str(m.get("status") or "convened"),
                 "outcome": m.get("outcome"),
+                "conclusion_counts": _meeting_conclusion_counts(m),
                 "synthesis_unreadable_reason": cause,
                 "unreadable_reason": cause,
                 "operator_review": op_review,

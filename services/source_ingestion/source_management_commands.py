@@ -1595,3 +1595,184 @@ class SourceCommandEngine:
                 interval_seconds=int(sched.get("interval_seconds") or 86400),
                 enabled=bool(sched.get("enabled", False)),
             )
+
+
+RUN_DERIVED_REASON = "source:run_derived"
+# Legacy instance with no in-process winner and no persisted pointer: reads nothing, waits for its next run.
+PENDING_NEXT_COMPLETED_RUN = "pending_next_completed_run"
+_RUN_FAILURE_HEALTH_STATUSES = frozenset({"stale", "provider_publication_late"})
+
+
+def build_run_derived_observed_state(
+    *,
+    prior: SourceObservedState | None,
+    desired: Any,
+    instance: Any,
+    freshness: Mapping[str, Any],
+    run_status: str,
+    observed_at: str | None = None,
+    freshness_input: Mapping[str, Any] | None = None,
+    pending_reason: str | None = None,
+) -> SourceObservedState:
+    """Project one completed ingest run onto the instance's observed state.
+
+    Health and freshness come from the runtime's per-connector freshness summary
+    (``_connector_freshness_summary``); no age threshold or freshness rule is added here.
+    Only booleans about credentials are recorded; no secret value is read.
+    """
+    from services.source_ingestion.source_management_models import (
+        CanaryState,
+        CredentialState,
+        EffectiveLifecycleState,
+        HealthState,
+        ReconciliationStatus,
+        ValidationState,
+    )
+
+    fresh_status = str(freshness.get("status") or "")
+    latest_run = freshness.get("latest_run") if isinstance(freshness.get("latest_run"), Mapping) else {}
+    typed_failure = freshness.get("last_typed_failure") if isinstance(freshness.get("last_typed_failure"), Mapping) else None
+    completed = str(run_status).lower() == "completed"
+    reasons: list[str] = [RUN_DERIVED_REASON, f"freshness:{fresh_status or 'unknown'}"]
+    if not completed:
+        health = HealthState.DEGRADED
+        recon = ReconciliationStatus.DRIFTED
+        code = (typed_failure or {}).get("code") or (typed_failure or {}).get("category") or str(run_status)
+        reasons.append(f"run_failed:{str(code)[:120]}")
+    elif fresh_status in _RUN_FAILURE_HEALTH_STATUSES:
+        health = HealthState.STALE
+        recon = ReconciliationStatus.STALE
+        reasons.append(f"freshness_{fresh_status}")
+    else:
+        # fresh, due, not_yet_published, unscheduled, disabled: the run itself succeeded.
+        health = HealthState.HEALTHY
+        recon = ReconciliationStatus.CONVERGED
+        if fresh_status == "not_yet_published":
+            reasons.append("not_yet_published")
+
+    if pending_reason:
+        reasons.append(str(pending_reason))
+        if completed:
+            # No receipt-bound record to rank (no evidence-table read is made to find one): the existing
+            # ``unknown`` health value with the reason code, until the next completed run writes its pointer.
+            health = HealthState.UNKNOWN
+            recon = ReconciliationStatus.RECONCILING
+
+    prior_cred = CredentialState(
+        prior.credential_state.value if prior is not None and hasattr(prior.credential_state, "value")
+        else (str(prior.credential_state) if prior is not None else CredentialState.NOT_REQUIRED.value)
+    )
+    cred_required = prior_cred != CredentialState.NOT_REQUIRED
+    cred_state = prior_cred
+    prior_flags = (prior.usage or {}).get("credential") if prior is not None else None
+    prior_valid = prior_flags.get("valid") if isinstance(prior_flags, Mapping) else None
+    # Boolean-only contract: keep the last known validity, else False (not proven valid).
+    cred_valid: bool = bool(prior_valid) if cred_required else True
+    if cred_required:
+        if completed:
+            # A completed run proves the credential it needs was present and accepted.
+            cred_state, cred_valid = CredentialState.READY, True
+        elif str((typed_failure or {}).get("category") or "").lower() in {"auth", "authentication", "credential"}:
+            cred_state, cred_valid = CredentialState.INVALID, False
+    credential_flags = {
+        "required": cred_required,
+        "present": cred_state == CredentialState.READY or (not cred_required),
+        "valid": cred_valid,
+    }
+
+    defn = dict(prior.definition) if prior is not None else {
+        "definition_id": str(getattr(instance, "definition_id", "") or "unknown"),
+        "deployment_sha": os.getenv("PANTHEON_DEPLOYMENT_SHA", "").strip() or "unknown",
+        "state": "active",
+    }
+    prior_fresh = dict(prior.freshness) if prior is not None else {}
+    age = freshness.get("age_seconds")
+    observed_freshness = {
+        "last_success_at": freshness.get("last_success_at"),
+        "watermark": freshness.get("last_watermark"),
+        "age_seconds": age if isinstance(age, int) and age >= 0 else None,
+        "sla_seconds": prior_fresh.get("sla_seconds") or freshness.get("stale_threshold_seconds") or 86400,
+        "status": fresh_status or None,
+        "stale": bool(freshness.get("stale")),
+        "source_timestamp": freshness.get("source_timestamp"),
+        "next_due_at": freshness.get("next_due_at"),
+    }
+    last_run = {
+        "ingest_run_id": latest_run.get("ingest_run_id"),
+        # Final outcome wins: post-processing failure after a completed receipt reads failed.
+        "status": (str(run_status).lower() if not completed else latest_run.get("status")),
+        "trigger_type": latest_run.get("trigger_type"),
+        "row_count": int(latest_run.get("normalized_count") or 0),
+        "rejected_count": int(latest_run.get("rejected_count") or 0),
+        "evidence_bundle_id": None,
+        "search_snapshot_id": None,
+        "started_at": (freshness.get("latest_receipt") or {}).get("started_at")
+        if isinstance(freshness.get("latest_receipt"), Mapping) else None,
+        "completed_at": latest_run.get("finished_at"),
+    }
+    # Same revision when the latest record is already run-derived: one record per instance is rewritten.
+    reuse = prior is not None and RUN_DERIVED_REASON in tuple(prior.reasons)
+    revision = prior.observed_revision if reuse else ((prior.observed_revision + 1) if prior is not None else 1)
+    usage = dict(prior.usage) if prior is not None else {}
+    usage["credential"] = credential_flags
+    if freshness_input:
+        # Receipt-bound record pointer (run id + source id) so a restarted process can re-read the one
+        # record the freshness rule ranked, by key, instead of scanning history.
+        usage["freshness_input"] = {k: str(v) for k, v in freshness_input.items()}
+    return SourceObservedState(
+        source_instance_id=instance.data_source_id,
+        desired_revision=desired.revision,
+        observed_revision=revision,
+        reconciliation_status=recon,
+        effective_lifecycle=(prior.effective_lifecycle if prior is not None else EffectiveLifecycleState(
+            desired.desired_lifecycle.value if hasattr(desired.desired_lifecycle, "value") else str(desired.desired_lifecycle)
+        )),
+        definition=defn,
+        credential_state=cred_state,
+        validation_state=prior.validation_state if prior is not None else ValidationState.PENDING,
+        canary_state=prior.canary_state if prior is not None else CanaryState.NOT_RUN,
+        health_state=health,
+        freshness=observed_freshness,
+        last_run=last_run,
+        dlq_unresolved_count=prior.dlq_unresolved_count if prior is not None else 0,
+        quota=dict(prior.quota) if prior is not None else {},
+        usage=usage,
+        dependent_refs=tuple(prior.dependent_refs) if prior is not None else (),
+        reasons=tuple(reasons),
+        observed_at=observed_at or _utc_now(),
+    )
+
+
+def record_run_observed_state(
+    store: Any,
+    *,
+    connector_id: str,
+    freshness: Mapping[str, Any],
+    run_status: str,
+    observed_at: str | None = None,
+    freshness_input: Mapping[str, Any] | None = None,
+    pending_reason: str | None = None,
+) -> SourceObservedState | None:
+    """One bounded write: look up the instance by connector id, rewrite its run-derived record.
+
+    Returns None for connectors that are not registered source instances.
+    """
+    instance = store.get_instance_by_connector_id(connector_id)
+    if instance is None:
+        return None
+    desired = store.get_desired_state(instance.data_source_id)
+    if desired is None:
+        return None
+    prior = store.get_latest_observed_snapshot(instance.data_source_id)
+    observed = build_run_derived_observed_state(
+        prior=prior,
+        desired=desired,
+        instance=instance,
+        freshness=freshness,
+        run_status=run_status,
+        observed_at=observed_at,
+        freshness_input=freshness_input,
+        pending_reason=pending_reason,
+    )
+    store.save_run_observed_snapshot(observed)
+    return observed

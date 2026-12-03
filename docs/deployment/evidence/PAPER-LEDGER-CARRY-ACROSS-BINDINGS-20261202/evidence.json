@@ -1,0 +1,438 @@
+{
+  "task_id": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
+  "owner": "Codex2",
+  "reviewer": "Claude",
+  "register_class": "RC2",
+  "coordination_owner": "persona-loop owner 77b586b6",
+  "implementation_stage": "generation_2_native_forward_catalog_source_ready_for_independent_review",
+  "delivery": {
+    "source": "Generation 2 repairs the existing shared account-lineage reader to consume the authoritative RuntimeBindingStore child forward metadata. Original PR #8274 merged delivery is historical; the new exact head requires fresh Claude review and canonical integration.",
+    "anchor": "4e1077f0d",
+    "merged": false,
+    "hosted": "Original #8274 is included in Root 47007488353 BFF 6dcef8dc9540de541c5dc7e2351e8cb7fced7b28; its paper-fleet guard refused native catalog lineage. This source rework has no deployment or hosted acceptance receipt.",
+    "no_hosted_mutation_performed": true,
+    "source_anchors": [
+      "4e1077f0d",
+      "19a381f3d",
+      "025f3b393",
+      "5a5b7b72d",
+      "11c4f95d8",
+      "7a6f6a736",
+      "849ae0fe5",
+      "33d3a7d1d",
+      "a94e33ad9670e6bf9f83407cf9bbd4fe2f43bd4d",
+      "978814a36",
+      "a39f8a946"
+    ],
+    "previous_delivery": {
+      "pr": 8274,
+      "approved_head": "a54424735283488b7f173a26b80a030a9d83a3ba",
+      "merge_commit": "5677e1efe2775b7b8fb73d9144b15b03e19bf9de",
+      "status": "merged",
+      "current_generation": 2,
+      "hosted_acceptance": "pending"
+    }
+  },
+  "implemented": [
+    "Tenant/runtime/capital-pool/paper account identity and a path-safe account filename independent of RuntimeBinding id.",
+    "An isolated BindPerformanceAccount API verifies both ends of every forward replacement edge, same tenant/runtime/pool/persona and a complete connected catalog. It records account identity and served binding lineage in optional v1 ledger fields.",
+    "Cash-share fill replay sorts committed events by event timestamp then event id, requires recorded starting cash and contiguous binding-local legacy or account-global fill sequence numbers, includes replacement fills, and records replay count/first/last ids.",
+    "Replay has no event sink or persistent state path until the full candidate validates. The recovered ledger is atomically written before exposing the recovered portfolio. Invalid history preserves existing bytes.",
+    "Adoption rekeys the instrument cost book so a successor SELL closes the original long and retains realized PnL instead of leaving a predecessor instrument position behind.",
+    "Retired binding cleanup preserves a legacy ledger until an account ledger proves adoption. It continues cleanup of drained per-binding lifecycle outbox/temp files and never targets account ledger paths.",
+    "Executable read-only probe verifies account identity, lineage, cash, realized PnL, costs, fill_count and holdings against a complete owner history export. Its synthetic test also verifies byte-for-byte read-only behavior and detection of a reset.",
+    "Existing CanonicalFillHistoryReader now has a strict complete-account mode using the existing Postgres reader/pool, never retained-only fallback. A read-only repeatable-read transaction pages fills and settlements plus each binding latest pnl anchor in stable created_at/event_id order; <5000 rows, 32 MiB and 30 s DB deadline. Every failure returns complete=false plus a named reason without rows.",
+    "The strict reader checks authoritative forward lineage, tenant/runtime/pool/paper identity, duplicate IDs, committed binding-local and account-global counters, recorded starting cash, and latest-checkpoint trailing gaps. Distinct binding-local counter 1 fills retain their distinct IDs. tenant-capacity is explicitly refused because its retention exception cannot guarantee complete history.",
+    "GET /api/telemetry/paper-accounts/<runtime_id>/history authenticates caller tenant, reads the authoritative account binding catalog and exposes only a verified complete snapshot or typed 503 refusal; cross-tenant/runtime reads are 404.",
+    "Reconciler workers select one account-hashed ledger path and keep lifecycle outboxes binding-scoped. Runtime boot/adoption reads the complete source once per binding before consuming any queue item; failed attempts remain refused until restart. Pending/unreadable legacy state blocks adoption; incomplete source preserves account bytes. The standalone futures session entry also obeys the account binding gate.",
+    "Account ledger writes enforce an 8 MiB serialized cap; lineage is capped at 4096. Existing persona member-book identity is preserved despite the explicit per-binding outbox path.",
+    "Real producer.tick/settle_pending_intraday releases a recorded predecessor SELL into the successor store; real SignalConsumer and in-process paper broker close the replayed predecessor six-share long, producing fill_count=2 and no short. No network broker is used by this final test.",
+    "The read-only probe can now consume live runtime-manager/Telemetry owner GETs as well as previously captured complete exports; it keeps rt-3b65a843, rt-3252fa75, rt-ad81501b as the required default witnesses. This is still a ledger-invariant probe, not a claim of full BFF or next-replacement acceptance.",
+    "RuntimeSummaryProjectionStore uses the existing authoritative binding catalog and CanonicalFillHistoryReader once per paper binding per Telemetry process, on the first accepted event after boot/rollover. No recovery scan occurs on BFF summary GETs. Single-binding legacy consumers keep their existing behavior.",
+    "A complete verified forward account rebuild seeds the actual Trading Pulse/portfolio-book summary cash, executed_trade_count, total_trades, fill counts, quantities, average cost, gross realized PnL and recognized costs. Already-reset summaries can recover the predecessor fills as well as successor fills; legacy per-binding counter 1 events keep distinct IDs.",
+    "The successor does not inherit predecessor quotes, health, order observations or binding-scoped policies. Tenant/runtime/pool/paper and both endpoints of the forward edge are verified. Missing lineage, changed identities or modes never authorize account carry. A complete validated forward edge can establish generation ownership without trusting an event-created timestamp.",
+    "Complete source candidates are folded in a pathless temporary projection only after strict account replay validates every event. Partial/duplicate/gapped/unreadable histories produce a named refusal and no partial holdings. A snapshot behind the already-projected fill count is refused rather than moving the book backwards.",
+    "Recovered IDs prevent replayed legacy fills being counted again. A separate account-global contiguous watermark and bounded out-of-order counts keep live retries idempotent even when cost availability is withheld. Missing fills keep positions unavailable until the gap is filled.",
+    "The deployable Telemetry service bootstrap wires the strict reader into its summary store. HTTP tests prove both runtime summary GET routes expose carried counts/holdings/cash without an additional durable read.",
+    "The account probe now returns exit 77 with a typed unverifiable result when invoked by the release stage without read-only account inputs. Runtime replay imports are lazy in the probe, so a missing mount cannot turn into a dependency/argument failure. Exit 77 is pending acceptance, not a passing hosted witness.",
+    "The existing three-persona member-book retirement regression now requires byte-for-byte preservation of each unadopted predecessor ledger while still requiring drained outbox removal, legacy member-book survival, full admission replay and all recorded marks. No member-book assertion was relaxed.",
+    "The existing acceptance-stage repository inventory includes the account probe. With read-only account inputs absent it asserts skipped, exit 77, the exact task owner and the named unavailable-input reason. Historical persona-day exclusion and all other stage assertions remain unchanged. Only test fixtures changed in this handback; no runtime or pipeline behavior changed."
+  ],
+  "not_implemented": [
+    "Hosted read-only evidence for the three named accounts after an authorized Root deployment, and exact successor cash/holdings equality to predecessor at retired_at on the next natural replacement. No deployment or hosted account operation is authorized or performed in this worker turn.",
+    "Full futures settlement/margin replay is deliberately refused with paper_account_futures_recovery_requires_settlement_history, including when settlement rows are present but cannot prove complete policy state. No partial funded futures book is created.",
+    "Automatic whole-runtime deletion is not inferred from binding retirement. Account files are retained until separately verified whole-runtime retirement and operator/storage-owner cleanup."
+  ],
+  "blocker": {
+    "status": "resolved",
+    "kind": "artifact_contract_scope",
+    "required_actor": "Human/Ops",
+    "required_artifact": "docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json",
+    "reason": "Human/Ops added the exact inventory path to this existing task on 2026-12-02 at 20:26:18Z; the worker refreshed only the authorized runtime member-book row. Fresh validation and independent Claude review remain required.",
+    "prior_scope_resolution": "Human/Ops granted both exact fixture paths and reopened the existing task on 2026-12-02 at 19:49Z. Both authorized fixtures now pass locally; source still requires independent Claude review and canonical integration.",
+    "resolved_artifacts": [
+      "services/execution/lean_runtime/test_member_virtual_book.py",
+      "scripts/test_dev_acceptance_stage.py"
+    ]
+  },
+  "validation": [
+    {
+      "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory scripts/test_auto_deploy_dev_pair.py::test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201 scripts/test_auto_deploy_dev_pair.py::test_non_reader_rows_are_per_site_and_unrelated_rows_are_independent",
+      "exit_code": 1,
+      "result": "3 failed in 36.49s. Reproduces the latest Smoke acceptance failures on source head 11f585899. All three failures derive from the same unaudited paper_runtime.py member-book scan. Bounded foreground batch; terminal output and exit status collected. No passing CI claim."
+    },
+    {
+      "command": "timeout 90s .venv-pantheon/bin/python3 /tmp/paper-8274-reader-diagnosis.py (read-only inventory comparison; proposed row changed only in memory)",
+      "exit_code": 0,
+      "result": "Complete live repository reader scan reports exactly one inventory error. Replacing only that row's fingerprint in memory produces zero guard errors. Repository inventory bytes were not modified. Diagnostic result is recorded in ci_reader_inventory_handback below; this is not a passing run of the three pytest regressions. Terminal output and exit status collected."
+    },
+    {
+      "command": "timeout 300s /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_runtime.py services/paper_fleet_reconciler/test_paper_fleet_reconciler.py services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py services/telemetry/test_main_routes.py services/telemetry/test_ingest_svc_canonical_cost_recovery.py",
+      "exit_code": 0,
+      "result": "547 passed, 2 skipped, 47 warnings, 111 subtests passed in 68.44s. Includes real disposable PostgreSQL repeatable-read multi-page recovery and producer successor SELL. Terminal output collected. Skipped cases are not counted as passing proof."
+    },
+    {
+      "command": "timeout 120s /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_runtime.py::PaperAccountCarryTest services/telemetry/test_ingest_svc_canonical_cost_recovery.py services/telemetry/test_main_routes.py",
+      "exit_code": 0,
+      "result": "82 passed, 33 subtests passed in 15.96s after adding explicit account-wide page-limit and tenant-capacity refusal coverage. Terminal output collected."
+    },
+    {
+      "command": "timeout 120s uv run --no-project --python 3.12 --with-requirements dependencies/locks/services-telemetry.txt python -c 'from services.telemetry.ingest_svc import CanonicalFillHistoryReader; from services.execution.lean_runtime.paper_runtime import paper_account_identity, verified_paper_account_lineage, PaperExecutionAlgorithm; print(\"Telemetry lock imports account replay and lineage\")'",
+      "exit_code": 0,
+      "result": "Telemetry lock imports account replay and lineage in an isolated lock-only environment; no dependency change required."
+    },
+    {
+      "command": "python3 scripts/check_storage_manifest.py --output /tmp/paper-storage-manifest-check.json; decoded comparison of all pre-existing manifest fields and rows",
+      "exit_code": 0,
+      "result": "passed=true, failures=[]; all existing entries and runtime budgets preserved, including weekly OSS scope; only the new paper account runtime budget is appended."
+    },
+    {
+      "command": "timeout 60s /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_runtime.py::PaperAccountCarryTest",
+      "exit_code": 0,
+      "result": "7 passed, 7 subtests passed in 1.77s; final 8 MiB cap test proves oversize state refuses before replacing existing ledger bytes. Includes updated read-only probe audit. Terminal output collected."
+    },
+    {
+      "command": "python3 -m json.tool <task evidence>; git diff --check; <worker-test-python>/bin/python3 acceptance/probes/paper-ledger-carry-across-bindings --help",
+      "exit_code": 0,
+      "result": "Evidence JSON, whitespace and executable read-only probe CLI verified; not hosted acceptance."
+    },
+    {
+      "command": "timeout 60s /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_runtime.py::PaperAccountCarryTest services/telemetry/test_ingest_svc_canonical_cost_recovery.py",
+      "exit_code": 0,
+      "result": "30 passed, 20 subtests passed in 3.11s after refusing boolean starting cash and derivative instrument IDs even when kind is contradictory. Terminal output collected."
+    },
+    {
+      "command": "timeout 300s <worker-test-python>/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_runtime.py services/paper_fleet_reconciler/test_paper_fleet_reconciler.py services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py services/telemetry/test_main_routes.py services/telemetry/test_ingest_svc_canonical_cost_recovery.py services/telemetry/test_runtime_summary_projection.py",
+      "exit_code": 0,
+      "result": "683 passed, 2 skipped, 47 warnings, 148 subtests passed in 77.73s. Bounded foreground batch; terminal output collected. Skips are not proof. Follow-up source refinements are covered by the final batch below."
+    },
+    {
+      "command": "timeout 90s <worker-test-python>/bin/python3 -m pytest -q services/telemetry/test_runtime_summary_projection.py services/telemetry/test_main_routes.py services/telemetry/test_ingest_svc_canonical_cost_recovery.py services/execution/lean_runtime/test_paper_runtime.py::PaperAccountCarryTest",
+      "exit_code": 0,
+      "result": "218 passed, 70 subtests passed in 22.17s on final source after adding independent account retry watermarks, out-of-order gap recovery and probe exit-77 coverage. Bounded foreground batch; terminal output collected."
+    },
+    {
+      "command": "timeout 90s <worker-test-python>/bin/python3 -m pytest -q services/execution/lean_runtime/test_member_virtual_book.py::test_reconciler_retired_sweep_before_first_new_mark_keeps_legacy_book_files_for_three_hosted_personas scripts/test_dev_acceptance_stage.py::test_replay_root_44247825979_daily_probe_failure_does_not_fail_release",
+      "exit_code": 1,
+      "result": "2 failed in 4.62s; exact local reproduction of pre-existing PR head CI failures. test_member_virtual_book.py:722 expects unadopted state-file removal; test_dev_acceptance_stage.py:152 fixed list omits probe:paper-ledger-carry-across-bindings. These are blocking source integration findings, not passed checks."
+    },
+    {
+      "command": "timeout 30s <worker-test-python>/bin/python3 -c <offline account-summary measurement using TestPaperAccountSummaryCarry fixture>",
+      "exit_code": 0,
+      "result": "One-symbol, two-binding, one-fill account facts serialize to 797 B; entire summary 4782 B; one durable history read, zero new files. Offline measurement, not hosted size evidence."
+    },
+    {
+      "command": "timeout 90s /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python3 -m pytest -q services/execution/lean_runtime/test_member_virtual_book.py scripts/test_dev_acceptance_stage.py",
+      "exit_code": 0,
+      "result": "96 passed, 1 warning, 6 subtests passed in 30.18s. Both formerly failing fixtures and their complete files pass. Bounded foreground batch; terminal output collected."
+    },
+    {
+      "command": "timeout 180s /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python3 -m pytest -q -p no:cacheprovider services/paper_fleet_reconciler/test_paper_fleet_reconciler.py services/telemetry/test_main_routes.py services/telemetry/test_ingest_svc_canonical_cost_recovery.py services/telemetry/test_runtime_summary_projection.py",
+      "exit_code": 0,
+      "result": "325 passed, 2 skipped, 76 subtests passed in 30.78s. Bounded foreground batch; terminal output and exit status collected. Skips are not passing proof."
+    },
+    {
+      "command": "timeout 300s /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python3 -m pytest -q -p no:cacheprovider services/execution",
+      "exit_code": 0,
+      "result": "1074 passed, 13 skipped, 103 warnings, 124 subtests passed in 229.58s. Complete execution suite includes runtime account carry, producer settlement, member-book and retired outbox regressions. Bounded foreground batch; terminal output and exit status collected. Skips are not passing proof."
+    },
+    {
+      "command": "timeout 180s /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory scripts/test_auto_deploy_dev_pair.py::test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201 scripts/test_auto_deploy_dev_pair.py::test_non_reader_rows_are_per_site_and_unrelated_rows_are_independent",
+      "exit_code": 0,
+      "result": "3 passed in 39.70s. Includes the complete live repository reader scan with zero guard errors; all three original Smoke regressions now pass. Terminal output and exit status collected."
+    },
+    {
+      "command": "timeout 180s /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python3 -m pytest -q -p no:cacheprovider services/paper_fleet_reconciler/test_paper_fleet_reconciler.py services/telemetry/test_main_routes.py services/telemetry/test_ingest_svc_canonical_cost_recovery.py services/telemetry/test_runtime_summary_projection.py scripts/test_dev_acceptance_stage.py",
+      "exit_code": 0,
+      "result": "379 passed, 2 skipped, 1 warning, 76 subtests passed in 40.32s. Bounded foreground batch; terminal output and exit status collected. Skips are not passing proof."
+    },
+    {
+      "command": "timeout 300s /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python3 -m pytest -q -p no:cacheprovider services/execution",
+      "exit_code": 0,
+      "result": "1074 passed, 13 skipped, 103 warnings, 124 subtests passed in 236.06s. Includes complete runtime, producer settlement and member virtual-book scope. Bounded foreground batch; terminal output and exit status collected. Skips are not passing proof."
+    },
+    {
+      "command": "python3 scripts/check_storage_manifest.py --output /tmp/paper-8274-storage-resume.json; python3 -m json.tool <task evidence>; git diff --check; /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python3 acceptance/probes/paper-ledger-carry-across-bindings --help; decoded inventory comparison against a91cdef08",
+      "exit_code": 0,
+      "result": "Storage manifest passed=true, failures=[]; JSON/whitespace/probe CLI valid; every unrelated inventory field and row preserved. No hosted acceptance claim."
+    }
+  ],
+  "runtime_budget": {
+    "status": "registered and locally measured; no hosted measurement or activation",
+    "manifest": "docs/operations/storage-manifest.json runtime_budgets task=PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
+    "cadence": "Existing committed fills and publication checkpoints; one bounded source snapshot per worker boot/adoption, never every tick; no new job/emitter.",
+    "hosted_count": "One ledger per paper account; 3 named trading accounts today. One transient atomic sibling per active write. Existing legacy per-binding ledgers remain until adoption proof.",
+    "size": "Measured offline with real writer: 1495 B, one symbol, two bindings, three fills, zero pending publications. Three equivalent accounts about 4485 B; no hosted byte claim.",
+    "growth_per_day": "Zero new account files absent new accounts; in-place replacement. One binding ID per replacement up to 4096; positions/pending entries may grow within the 8 MiB/account cap. Retired accounts retained safely until whole-runtime cleanup.",
+    "cap": "8 MiB/account plus one transient sibling; three accounts <=24 MiB durable + <=24 MiB transient. Complete history <5000 rows across the account, <=32 MiB, <=30 s DB/35 s HTTP. No deployment-wide account-count cap introduced.",
+    "cleanup": "Existing atomic sibling cleanup. Binding cleanup removes drained per-binding outboxes/temp and only adopted legacy ledgers. Shared account files never deleted by binding retirement; whole-runtime retirement requires separate verified operator/storage-owner cleanup.",
+    "new_jobs": 0,
+    "summary_projection": {
+      "writer": "Existing RuntimeSummaryProjectionStore snapshot/delta writer only; no new file, table, queue, emitter or recurring job.",
+      "cadence": "One catalog lookup and at most one complete durable account snapshot per encountered paper binding per Telemetry process after boot/rollover; attempts including failures are cached in memory. No reads on summary GETs. Existing per-event summary persistence and 60 s full-snapshot compaction cadence unchanged.",
+      "hosted_count": "One account book embedded in each existing paper runtime summary; 3 trading accounts today. One in-memory attempt marker per encountered runtime summary. Other active paper bindings retain the same finite-per-binding lookup rule; no deployment-wide account count cap is introduced.",
+      "size": "Offline: 797 B account facts, 4782 B whole summary for one symbol, two bindings and one fill. Three equivalent added account books about 2391 B; not hosted measurements.",
+      "growth_per_day": "No new files/day. Account state replaces previous summary fields. Recovery IDs are replaced at recovery, never appended per poll or fill; <=4999 IDs and <=4096 lineage IDs. Live out-of-order count storage <=64 integers; the contiguous watermark is one integer.",
+      "cap": "Each recovered account projection candidate <=8 MiB serialized, history <5000 rows and <=32 MiB with existing 30 s DB deadline; lineage <=4096. Three recovery books <=24 MiB of existing summary content. Failures withhold positions. Existing position/mark summary storage and compaction bounds are unchanged.",
+      "cleanup": "Replacing a binding replaces its recovered account metadata; existing snapshot/delta compaction reclaims obsolete bytes. Process restart releases attempt markers. No replay log is added."
+    }
+  },
+  "residual_findings": [
+    {
+      "finding": "Source head 11f585899 changes the effective member-book reader scope by enabling the existing persona-book branch under PANTHEON_PAPER_ACCOUNT_LEDGER despite an explicit binding-scoped lifecycle path. The build-input inventory still carries its predecessor fingerprint, making three smoke regressions fail.",
+      "disposition": "Artifact-contract hold resolved by Human/Ops on 2026-12-02 at 20:26:18Z. Only the changed runtime member-book fingerprint is refreshed after read-only live mount verification. Scanner, test and workflow policy remain untouched. Fresh source validation and Claude exact-head review are required."
+    },
+    {
+      "finding": "The checked-in PaperSignalProducer._shared_successor checks replacement_binding_id and account/persona equality but does not require replacement_kind=forward and replacement_parent_binding_id. The new ledger helper deliberately requires both edge endpoints, so older lineage lacking these fields will refuse adoption.",
+      "disposition": "Return to persona-loop RC2 owner 77b586b6; catalog compatibility must be checked before production integration. Producer code is outside this task's declared artifacts."
+    },
+    {
+      "finding": "RuntimeSummaryProjectionStore explicitly clears metrics/positions/history when a runtime changes binding (runtime_summary.py around 1197). Account persistence alone therefore does not prove the BFF executed-trade count and portfolio views retain account history.",
+      "disposition": "Original RC2 handback scope was authorized 2026-12-02. Source now rebuilds complete verified account facts into this exact read path and HTTP regressions pass. Hosted BFF and next replacement witnesses remain required; the two authorized CI fixture corrections now pass locally."
+    },
+    {
+      "finding": "A cash-share fill-only replay cannot reconstruct futures session settlements/margin changes. The core refuses stock_future recovery with paper_account_futures_recovery_requires_settlement_history rather than inventing a book.",
+      "disposition": "Preserve for RC2 owner review. Do not activate this API for a funded futures account without complete non-fill settlement history support."
+    },
+    {
+      "finding": "Legacy account or per-binding pending publications cannot be safely reattributed to a successor. Adoption refuses them by name, preserving all bytes rather than replacing a possibly unpublished committed book.",
+      "disposition": "Existing lifecycle/outbox owner must settle publication completeness before recovery can succeed. No manual hosted drain, repair or deletion authorized. Account scan refuses rather than pretending incomplete history is complete."
+    },
+    {
+      "finding": "Whole-runtime retirement has no verified account-cleanup fact in the reconciler binding desired-state response. Treating all bindings as retired would not prove final runtime retirement.",
+      "disposition": "Retain shared account files safely; storage budget records no automatic retirement pruning or global account count cap. Persona-loop RC2 owner governs eventual whole-runtime cleanup; this task never deletes a live/unadopted account."
+    },
+    {
+      "finding": "Prior PR heads failed the member-book unadopted-ledger deletion expectation and the fixed acceptance-stage probe inventory. Both fixtures were outside the original artifact contract.",
+      "disposition": "Resolved in the same task after Human/Ops granted both paths on 2026-12-02 at 19:49Z. Tests now require unadopted ledger preservation and include the account probe with absent inputs skipped at exit 77. All member-book replay, retired outbox and historical persona-day assertions remain. No new task or product/pipeline behavior change."
+    }
+  ],
+  "review": {
+    "status": "generation_2_source_ready_for_fresh_exact_head_review",
+    "reason": "Native RuntimeBindingStore create/cutover/serialize/reload reproduces the real refusal before the fix and succeeds after it without any parent backlink. All original hosted obligations and residual dispositions remain. Claude independent review and canonical integration must precede source completion; this worker performs source/local validation only."
+  },
+  "ci_reader_inventory_handback": {
+    "head": "11f585899a45ec38dfecac840353451afe1bc627",
+    "run": "https://github.com/ajoe734/pantheon/actions/runs/46957742506",
+    "smoke_job": "143737428870",
+    "terminal_conclusion": "FAILURE",
+    "inventory_path": "docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json",
+    "reader": "services/execution/lean_runtime/paper_runtime.py:8044 books_dir.glob('*.member-books.json')",
+    "old_fingerprint": "14f54b3f03b6cf0ae855f18d26213267755e26d1e3a991c05de036f452ae60bf",
+    "proposed_fingerprint": "f741c55147efa103addc81796b0c00879fdb10936074f4bb0682ac3c13e38ed1",
+    "disposition": "audited_non_reader",
+    "audit": "books_dir is the parent of resolved_lifecycle_path, derived from an explicit lifecycle outbox path, the configured performance ledger path, or /data/runtime/lifecycle-outbox. The glob reads legacy runtime member-book files rather than repository test/evidence inputs. This task changes the branch guard to preserve persona books when the reconciler supplies a binding-scoped lifecycle path; the scanner correctly binds that guard into the fingerprint. No need to suppress scanning or alter product behavior.",
+    "in_memory_proposal_guard_errors": [],
+    "inventory_file_modified": true,
+    "required_followup": "Fresh independent Claude review on the new exact head and normal canonical integration after required checks. Original three-account/BFF/next-natural-replacement hosted acceptance remains pending.",
+    "current_base": "b8f53982b80051c5f07f34007f3f0a76335b608a",
+    "live_path_verification": {
+      "method": "Read-only SSH docker inspect of the current dev paper-fleet-reconciler, selecting only PANTHEON_PERFORMANCE_STATE_ROOT and mount metadata; exit 0.",
+      "performance_state_root": "/data/runtime/paper-performance",
+      "runtime_mount": {
+        "type": "volume",
+        "name": "pantheon_runtime-data",
+        "destination": "/data/runtime"
+      },
+      "conclusion": "Reconciler supplies binding-scoped lifecycle outbox paths under this mounted root. books_dir is that parent, and the glob reads legacy runtime member books outside the repository build context. Existing audited_non_reader disposition retained.",
+      "no_hosted_write": true
+    },
+    "inventory_preservation": "Decoded and byte diff comparison against a91cdef08: exactly one fingerprint replacement in non_reader_sites; restoring that fingerprint makes the entire inventory identical. Existing audited_non_reader disposition retained.",
+    "revalidation": [
+      {
+        "command": "timeout 180s /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python3 -m pytest -q -p no:cacheprovider scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory scripts/test_auto_deploy_dev_pair.py::test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201 scripts/test_auto_deploy_dev_pair.py::test_non_reader_rows_are_per_site_and_unrelated_rows_are_independent",
+        "exit_code": 0,
+        "result": "3 passed in 39.70s. Includes the complete live repository reader scan with zero guard errors; all three original Smoke regressions now pass. Terminal output and exit status collected."
+      },
+      {
+        "command": "timeout 180s /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python3 -m pytest -q -p no:cacheprovider services/paper_fleet_reconciler/test_paper_fleet_reconciler.py services/telemetry/test_main_routes.py services/telemetry/test_ingest_svc_canonical_cost_recovery.py services/telemetry/test_runtime_summary_projection.py scripts/test_dev_acceptance_stage.py",
+        "exit_code": 0,
+        "result": "379 passed, 2 skipped, 1 warning, 76 subtests passed in 40.32s. Bounded foreground batch; terminal output and exit status collected. Skips are not passing proof."
+      },
+      {
+        "command": "timeout 300s /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python3 -m pytest -q -p no:cacheprovider services/execution",
+        "exit_code": 0,
+        "result": "1074 passed, 13 skipped, 103 warnings, 124 subtests passed in 236.06s. Includes complete runtime, producer settlement and member virtual-book scope. Bounded foreground batch; terminal output and exit status collected. Skips are not passing proof."
+      },
+      {
+        "command": "python3 scripts/check_storage_manifest.py --output /tmp/paper-8274-storage-resume.json; python3 -m json.tool <task evidence>; git diff --check; /home/chloe_ong_dev_cctech_support_com/pantheon-ci-deploy/runtime/worker-test-python/045268d29bbfad84/bin/python3 acceptance/probes/paper-ledger-carry-across-bindings --help; decoded inventory comparison against a91cdef08",
+        "exit_code": 0,
+        "result": "Storage manifest passed=true, failures=[]; JSON/whitespace/probe CLI valid; every unrelated inventory field and row preserved. No hosted acceptance claim."
+      }
+    ]
+  },
+  "bff_read_path": {
+    "trading_pulse": [
+      "services/control-plane/bff/management_read_models/router.py:1754",
+      "services/control-plane/bff/management_read_models/service.py:4575",
+      "services/control-plane/bff/management_read_models/service.py:2021"
+    ],
+    "portfolio_book": [
+      "services/control-plane/bff/capital/router.py:598",
+      "services/control-plane/bff/pm12/service.py:1864",
+      "services/control-plane/bff/pm12/service.py:2769"
+    ],
+    "owner": [
+      "services/control-plane/bff/ports/lifecycle_telemetry_governance.py:1784",
+      "services/control-plane/bff/ports/lifecycle_telemetry_governance.py:1814",
+      "services/telemetry/runtime_summary.py:1197",
+      "services/telemetry/runtime_summary.py:529"
+    ],
+    "finding": "Both BFF paths consume Telemetry runtime summaries. The new bootstrap wiring reconstructs complete account counts, holdings, cash and recognized costs at that owner read path; it does not read account JSON through the BFF. No BFF contract changes. Hosted read-only evidence and next natural replacement equality remain pending.",
+    "verification": "Local projection and deployable bootstrap/HTTP summary-route regressions; not hosted BFF acceptance."
+  },
+  "prior_validation": [
+    {
+      "command": "timeout 300s .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_runtime.py services/paper_fleet_reconciler/test_paper_fleet_reconciler.py services/execution/lean_runtime/test_paper_signal_producer.py",
+      "exit_code": 0,
+      "result": "457 passed, 2 skipped, 47 warnings, 85 subtests passed in 88.35s; before adding the separately verified probe test"
+    },
+    {
+      "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_runtime.py -k PaperAccountCarryTest",
+      "exit_code": 0,
+      "result": "4 passed, 159 deselected, 7 subtests passed in 2.51s; includes the probe read-only/reset test"
+    },
+    {
+      "command": "timeout 180s .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_intraday_settlement.py",
+      "exit_code": 0,
+      "result": "12 passed in 1.26s"
+    },
+    {
+      "command": "python3 -m json.tool docs/deployment/evidence/PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202/evidence.json and git diff --check",
+      "exit_code": 0,
+      "result": "valid JSON and clean whitespace"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 acceptance/probes/paper-ledger-carry-across-bindings --help",
+      "exit_code": 0,
+      "result": "CLI entry point works; not a hosted acceptance run"
+    }
+  ],
+  "shared_writer_check": {
+    "task": "PERSONA-TOOL-OSS-A-20261201",
+    "observed": "canonical show: Claude2 in_progress, existing NumPy/Numba candidate and manifest merge conflict held through its recorded dependency path; this worker changes only a new paper runtime_budgets row and preserves every current manifest row. No weekly OSS candidate or hosted scope was changed."
+  },
+  "ci_findings": {
+    "head": "849ae0fe5525ff456311333ab5fb0d42e2943acc",
+    "run": "https://github.com/ajoe734/pantheon/actions/runs/46950495503",
+    "misc_job": "143710500403",
+    "sweep_job": "143710500234",
+    "status": "Historical failing head; both authorized fixture failures corrected and full fixture files pass locally. New PR head must run required checks; the canonical review gate awaits independent Claude approval."
+  },
+  "integration_fixture_handback": {
+    "base": "e96aaf77abb8d915eacf36c4b74adc03f245fd00",
+    "base_in_head": true,
+    "scope": "Two authorized test files and this evidence only relative to a94e33ad9670e6bf9f83407cf9bbd4fe2f43bd4d; no runtime/pipeline changes.",
+    "hosted_witnesses_pending": [
+      "rt-3b65a843",
+      "rt-3252fa75",
+      "rt-ad81501b",
+      "BFF trading-pulse executed_trade_count",
+      "BFF portfolio-book holdings",
+      "Next natural binding replacement cash and holdings equality to predecessor at retired_at"
+    ],
+    "no_hosted_mutation_performed": true,
+    "prior_ci_reproduction": {
+      "head": "a94e33ad9670e6bf9f83407cf9bbd4fe2f43bd4d",
+      "run": "https://github.com/ajoe734/pantheon/actions/runs/46955410114",
+      "execution_job": "143728606371",
+      "stage_fixture_sweep_job": "143728606594",
+      "result": "Terminal job logs confirmed the two authorized fixture failures. Both complete affected files and complete execution suite pass after alignment."
+    }
+  },
+  "native_catalog_rework_20261203": {
+    "scope": "Shared verified_paper_account_lineage reader, runtime and Telemetry regressions, and this existing evidence manifest. No Runtime Manager writer, catalog data, deployment, accounts, orders, risk gate, workflow or acceptance changes.",
+    "source_base": "9fb826f8d",
+    "anchor": "f961d9921",
+    "prior_delivery_receipts_preserved": true,
+    "incident": {
+      "root": "https://github.com/ajoe734/pantheon/actions/runs/47007488353",
+      "job": "143916417519",
+      "served_bff": "6dcef8dc9540de541c5dc7e2351e8cb7fced7b28",
+      "reported_reason": "paper_account_forward_lineage_unverified",
+      "coordinator_observation": "At 01:54Z the actual canonical catalog held 175 rows and four active paper bindings, three with valid child forward metadata and retired parents lacking replacement_binding_id. This is the dispatched coordinator evidence, not a new hosted observation by this worker."
+    },
+    "reproduction": {
+      "command": "timeout 90s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/execution/lean_runtime/test_paper_runtime.py::PaperAccountCarryTest::test_production_boot_reads_once_and_failure_preserves_account_bytes",
+      "exit_code": 1,
+      "result": "Before the production change: 1 failed in 1.57s, _bind_performance_ledger returned false with state_binding_error=paper_account_forward_lineage_unverified. The fixture calls native RuntimeBindingStore.create and cutover, writes a real temporary catalog and reloads it through RuntimeBindingStore; it asserts that no row has replacement_binding_id."
+    },
+    "contract": [
+      "Both endpoints must exist in the authoritative catalog. Each child must explicitly carry metadata.replacement_kind=forward and replacement_parent_binding_id; every parent must be retired. The full catalog must contain exactly one child referencing that parent, including foreign-account or retired competitors. No account matching alone can create an edge.",
+      "A supplied inverse projection remains compatible only if it agrees with the canonical forward edge. Its absence is normal for the native writer and no longer refuses valid cutovers. No synthetic parent backlink is injected into the native fixture.",
+      "Tenant/runtime/pool/paper identity and persona equality remain checked on all lineage members. Rollback_parent or rollback_action_type on any lineage member refuses. Missing parents, duplicate catalog ids, cycles/lineage limit and disconnected account records remain fail-closed.",
+      "Runtime boot, Telemetry complete history reads and the read-only acceptance probe consume the same verifier; no writer or adapter projection changes are required.",
+      "Native cutover/reload recovery covers predecessor and successor committed fills, then another real store cutover and reload extends the persisted lineage to a third binding with unchanged cash, positions, realized PnL, costs and fill_count. A native boot fixture exercises _bind_performance_ledger; legacy single-binding and consistent adapter projections remain accepted.",
+      "Negative native catalogs preserve existing ledger bytes and positions. Telemetry rejects ambiguous edges and rollback annotations before querying durable fill history. The existing Postgres pagination/trailing-gap test no longer inserts a reverse pointer."
+    ],
+    "validation": [
+      {
+        "command": "timeout 90s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/execution/lean_runtime/test_paper_runtime.py -k PaperAccountCarryTest services/telemetry/test_ingest_svc_canonical_cost_recovery.py -k 'PaperAccountCarryTest or CompletePaperAccountHistoryTest'",
+        "exit_code": 0,
+        "result": "15 passed, 177 deselected, 40 subtests passed in 2.49s; initial focused proof after the reader fix, before the additional Telemetry refusal regression."
+      },
+      {
+        "command": "timeout 180s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/execution/lean_runtime/test_paper_runtime.py services/telemetry/test_ingest_svc_canonical_cost_recovery.py services/telemetry/test_runtime_summary_projection.py services/telemetry/test_main_routes.py services/paper_fleet_reconciler/test_paper_fleet_reconciler.py",
+        "exit_code": 0,
+        "result": "495 passed, 2 skipped, 44 warnings, 155 subtests passed in 62.04s. Terminal output and exit status collected. Skips are not passed proof."
+      },
+      {
+        "command": "timeout 240s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py services/execution/lean_runtime/test_member_virtual_book.py",
+        "exit_code": 0,
+        "result": "237 passed, 3 warnings, 21 subtests passed in 32.78s. Terminal output and exit status collected."
+      },
+      {
+        "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest -q -rs -p no:cacheprovider services/telemetry/test_main_routes.py::TestTelemetryDurableLineageReadRestart::test_complete_paper_account_snapshot_pages_and_detects_terminal_gap",
+        "exit_code": 0,
+        "result": "1 passed in 4.03s after removing the explicit inverse from the existing Postgres integration fixture. Real complete snapshot pagination and terminal-gap refusal remain checked."
+      },
+      {
+        "command": "timeout 90s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/execution/lean_runtime/test_paper_runtime.py -k PaperAccountCarryTest services/telemetry/test_ingest_svc_canonical_cost_recovery.py -k 'PaperAccountCarryTest or CompletePaperAccountHistoryTest'",
+        "exit_code": 0,
+        "result": "Final focused batch: 16 passed, 177 deselected, 42 subtests passed in 2.55s. Includes the added Telemetry refusal regression and chronologically correct post-cutover fill timestamp."
+      },
+      {
+        "command": "python3 scripts/check_storage_manifest.py --output /tmp/paper-ledger-native-storage.json; python3 -m json.tool docs/deployment/evidence/PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202/evidence.json; git diff --check",
+        "exit_code": 0,
+        "result": "Storage manifest passed=true, failures=[]; valid evidence JSON and clean whitespace. No storage manifest edit or new writer."
+      }
+    ],
+    "runtime_budget": {
+      "change": "0 new recurring jobs, emitters, files, tables, queues or persistent writers. Existing registered runtime budget above is unchanged.",
+      "cadence": "Verifier still runs at existing boot/adoption and Telemetry recovery boundaries; no extra catalog/history fetches. It constructs a transient O(catalog rows) child index per invocation and releases it when the call returns.",
+      "hosted_scale": "Dispatch reported 175 catalog rows, four active paper bindings and three named trading accounts. The additional index contains at most one reference per catalog row; no durable bytes are added.",
+      "growth_per_day": "0 additional persistent growth per day.",
+      "cap_and_cleanup": "Existing 4096-member lineage cap, 8 MiB/account file cap, <5000-row/32 MiB history limits and retirement cleanup remain unchanged; no global catalog-count cap introduced. Temporary test catalogs are removed by TemporaryDirectory."
+    },
+    "residual_findings": {
+      "new_out_of_scope_defects": [],
+      "existing_dispositions": "All original residual_findings in this manifest remain assigned to their existing RC2/lifecycle/storage owners. The source guard symptom is repaired within this task, without altering the canonical writer or hosted data."
+    },
+    "hosted_obligations": [
+      "Read-only signed fill-history count/holdings equality for rt-3b65a843, rt-3252fa75 and rt-ad81501b after an authorized Root serves the repaired source.",
+      "Actual BFF trading-pulse executed_trade_count and portfolio-book holdings preservation.",
+      "Independent witness of the next natural predecessor-to-successor cash/holdings equality at retired_at."
+    ],
+    "hosted_authority": "Existing persona-loop owner 77b586b6 and release coordinator retain follow-through. No hosted write, synthetic witness, deployment, new implementation task or changed release gate is authorized or performed."
+  }
+}
