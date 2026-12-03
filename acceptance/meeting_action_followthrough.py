@@ -1063,3 +1063,135 @@ def check_in_round_evidence(fetch: Fetch, meeting_id: str | None, *, expected_sc
         if any(i not in frozen for i in report["in_round_item_ids"]):
             fails.append("in_round_item_missing_from_frozen_cutoff")
     return finish()
+
+
+_READBACK_OWNER_UNAVAILABLE_PREFIXES = (
+    "search_source_owner_",
+    "search_source_read_budget_",
+    "search_source_response_budget_",
+)
+
+
+def _safe_readback_reason(value: Any) -> str:
+    raw = str(value or "").strip()
+    if raw in {
+        "test_source_forbidden",
+        "private_source_forbidden",
+        "search_source_bundle_mismatch",
+        "search_source_not_accessible",
+        "search_source_type_ineligible",
+        "search_source_missing_citation",
+        "search_source_identity_unavailable",
+        "search_source_owner_unconfigured",
+        "search_source_owner_unavailable",
+        "search_source_owner_invalid_response",
+        "search_source_read_budget_exceeded",
+        "search_source_response_budget_exceeded",
+    }:
+        return raw
+    if raw.startswith("search_source_owner_http_") and raw.removeprefix("search_source_owner_http_").isdigit():
+        return raw
+    return "search_source_owner_unavailable"
+
+
+def check_archived_search_readback(
+    evaluate: Callable[[str, str, str], dict[str, Any]],
+    archived_cases: list[dict[str, Any]],
+    *,
+    readers: tuple[str, ...] = ("consultation_chair", "persona_ordinary"),
+    ordinary_candidate: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Verify frozen archived Search citations and optional ordinary source read-only.
+
+    Outputs only fixed status/reason codes, counts and IDs — never raw source
+    text, URLs or exception bodies. Distinguishes owner unavailability, missing
+    ordinary public sources and actual eligibility violations.
+    """
+    report: dict[str, Any] = {
+        "passed": False,
+        "failed": [],
+        "unavailable": [],
+        "archived_negative_count": 0,
+        "archived_cases": [],
+        "ordinary_source": {"status": "none_available", "verified": False, "readers": {}},
+    }
+    fails = report["failed"]
+    unavailable = report["unavailable"]
+
+    def _call(reader: str, source_id: str, bundle_id: str) -> tuple[bool, str | None, str | None]:
+        try:
+            res = evaluate(reader, source_id, bundle_id)
+        except ValueError as exc:
+            return False, _safe_readback_reason(exc), None
+        except Exception:
+            return False, "search_source_owner_unavailable", None
+        if not isinstance(res, dict) or not isinstance(res.get("eligible"), bool):
+            return False, "search_source_owner_invalid_response", None
+        if res["eligible"] is True:
+            if res.get("knowledge_object_id", source_id) != source_id or res.get("evidence_bundle_id", bundle_id) != bundle_id:
+                return False, "search_source_owner_invalid_response", None
+            return True, None, str(res.get("source_type") or "") or None
+        return False, _safe_readback_reason(res.get("reason")), None
+
+    for case in archived_cases:
+        mid = str(case.get("meeting_id") or "")
+        case_out = {"meeting_id": mid, "citations": []}
+        for cite in _rows(case.get("citations")):
+            sid = str(cite.get("source_id") or "")
+            bid = str(cite.get("evidence_bundle_id") or "")
+            row: dict[str, Any] = {"source_id": sid, "evidence_bundle_id": bid, "readers": {}}
+            for reader in readers:
+                eligible, reason, _stype = _call(reader, sid, bid)
+                if eligible:
+                    row["readers"][reader] = {"status": "admitted"}
+                    fails.append(f"archived_test_citation_admitted:{reader}:{mid}:{sid}")
+                elif reason == "test_source_forbidden":
+                    row["readers"][reader] = {"status": "rejected", "reason": reason}
+                elif reason and reason.startswith(_READBACK_OWNER_UNAVAILABLE_PREFIXES):
+                    row["readers"][reader] = {"status": "unavailable", "reason": reason}
+                    unavailable.append(f"{reader}:{mid}:{sid}:{reason}")
+                else:
+                    row["readers"][reader] = {"status": "rejected", "reason": reason}
+                    fails.append(f"archived_test_citation_unexpected_reason:{reader}:{mid}:{sid}:{reason}")
+            case_out["citations"].append(row)
+            report["archived_negative_count"] += 1
+        report["archived_cases"].append(case_out)
+
+    if ordinary_candidate is not None:
+        sid = str(ordinary_candidate.get("source_id") or "")
+        bid = str(ordinary_candidate.get("evidence_bundle_id") or "")
+        ord_out: dict[str, Any] = {
+            "source_id": sid,
+            "evidence_bundle_id": bid,
+            "status": "ineligible",
+            "verified": False,
+            "readers": {},
+        }
+        all_ok = True
+        any_unavail = False
+        for reader in readers:
+            eligible, reason, stype = _call(reader, sid, bid)
+            if eligible:
+                ord_out["readers"][reader] = {"status": "eligible", "source_type": stype}
+            elif reason and reason.startswith(_READBACK_OWNER_UNAVAILABLE_PREFIXES):
+                ord_out["readers"][reader] = {"status": "unavailable", "reason": reason}
+                unavailable.append(f"{reader}:ordinary:{sid}:{reason}")
+                all_ok = False
+                any_unavail = True
+            else:
+                ord_out["readers"][reader] = {"status": "ineligible", "reason": reason}
+                fails.append(f"ordinary_source_rejected:{reader}:{sid}:{reason}")
+                all_ok = False
+        if all_ok and readers:
+            ord_out["status"] = "eligible"
+            ord_out["verified"] = True
+        elif any_unavail:
+            ord_out["status"] = "unavailable"
+        report["ordinary_source"] = ord_out
+
+    report["denied"] = [s for s in unavailable if s.endswith((":search_source_owner_http_401", ":search_source_owner_http_403"))]
+    report["passed"] = not fails and not unavailable
+    report["verdict"] = (
+        "violation" if fails else "denied" if report["denied"] else "unavailable" if unavailable else "passed"
+    )
+    return report

@@ -1635,22 +1635,23 @@ def hosted_return_sources():
 
 
 @pytest.fixture
-def archived_search_owner(monkeypatch):
-    """Real Source builder/repository/read route and strict tenant auth; local HTTP bridge.
+def archived_search_owner(monkeypatch, tmp_path):
+    """Real installed Search service, evidence repository and strict JWT auth; local HTTP bridge.
 
     Historical provenance comes from the three original GET receipts. The
-    ordinary positive is independently built through Source, with comparable
-    text: content phrases confer neither test status nor permission.
+    ordinary positive is independently built as an ordinary business ``news``
+    record with ``access_scope=['research']`` (not literal ``public``) and
+    comparable natural-language text: content phrases confer neither test
+    status nor permission. Consultation needs no direct Source token.
     """
     from io import BytesIO
     from pathlib import Path
     from types import SimpleNamespace
-    from fastapi import FastAPI
     from services.consultation import meeting_outputs as mo
     from services.knowledge.evidence import EvidenceBundleBuilder, EvidenceItem, InMemoryEvidenceRepository
-    from services.source_ingestion.connectors import SourceRecord
-    from services.source_ingestion.routers.ingest_operations import create_ingest_operations_router
     from services.search.filters import is_test_origin_record
+    from services.search.main import create_app as create_search_app
+    from services.source_ingestion.connectors import SourceRecord
     import time
     provenance = json.loads((Path(__file__).resolve().parents[2] / 'docs/deployment/evidence/'
         'PERSONA-MEETING-ACTION-RETURN-SOURCES-20261203/archived-search-provenance.json').read_text())
@@ -1660,51 +1661,79 @@ def archived_search_owner(monkeypatch):
     text = 'Controlled research evidence for the deployed owner chain; compare the observed coverage.'
     for row in [*provenance['owner_receipt']['rows'], {'source_id':'ko-ordinary-research',
             'archived_bundle':'bundle-ordinary', 'connector_id':'research-desk',
-            'content_ref':'note:ordinary-research'}]:
+            'content_ref':'note:ordinary-research', 'source_type':'news'}]:
         sid = row['source_id']
+        stype = row.get('source_type', 'internal_note')
         source = SourceRecord(source_id='source-'+sid, connector_id=row['connector_id'],
-            source_type='internal_note', title='Coverage research', content_ref=row['content_ref'],
-            status='normalized', metadata={'tenant_id':'tenant-a','license_scope':'internal','access_scope':['public']})
+            source_type=stype, title='Coverage research', content_ref=row['content_ref'],
+            status='normalized', metadata={'tenant_id':'tenant-a','license_scope':'internal','access_scope':['research']})
         evidence = EvidenceItem(evidence_item_id='evi-'+sid, source_id=source.source_id,
             item_type='text_chunk', content_ref=row['content_ref'], citation_label=sid, body=text,
-            metadata={'tenant_id':'tenant-a'})
+            access_scope=['research'], metadata={'tenant_id':'tenant-a'})
         bundle = builder.build_bundle(source_records=[source], evidence_items=[evidence],
             summary=text, created_by='research-desk', evidence_bundle_id=row['archived_bundle'])
         ko = builder.build_knowledge_object(knowledge_object_id=sid, source_record=source,
             evidence_item=evidence, evidence_bundle=bundle, title=source.title, text=text,
             metadata={'connector_id':row['connector_id'],'content_ref':row['content_ref']})
-        assert is_test_origin_record(ko) == (sid != 'ko-ordinary-research')
+        assert is_test_origin_record(ko, evidence, bundle) == (sid != 'ko-ordinary-research')
         items.append({'item_id':'evidence:search_excerpt:'+sid, 'kind':'search_excerpt',
             'source_owner':'search','source_id':sid,'evidence_bundle_id':ko.evidence_bundle_id,
             'excerpt':text,'subject_fields':{}})
-    secret = 'isolated-source-owner-secret'
-    monkeypatch.setenv('PANTHEON_RUNTIME_JWT_SECRET',secret)
-    token = encode_jwt_hs256({'sub':'isolated-source-reader','roles':['source_ingest_reader'],
-        'tenant_id':'tenant-a','exp':int(time.time())+600},secret=secret)
-    app = FastAPI()
-    app.include_router(create_ingest_operations_router(SimpleNamespace(evidence_repository=repo)))
+    secret = 'isolated-search-owner-secret-0123456789'
+    monkeypatch.setenv('PANTHEON_SEARCH_AUTH_MODE', 'strict')
+    monkeypatch.setenv('PANTHEON_SEARCH_JWT_SECRET', secret)
+    monkeypatch.setenv('PANTHEON_SEARCH_BACKEND', 'jsonl')
+    monkeypatch.delenv('PANTHEON_SOURCE_INGEST_API_URL', raising=False)
+    monkeypatch.delenv('PANTHEON_SOURCE_INGEST_SERVICE_TOKEN', raising=False)
+    token = encode_jwt_hs256({'sub':'persona_cycle_controller','service':'persona_cycle_controller',
+        'roles':['researcher','persona_session'],'tenant_id':'tenant-a','allowed_tenants':['tenant-a'],
+        'access_scopes':['operator','research','public'],'exp':int(time.time())+600},secret=secret)
+
+    class _NoRankBackend:
+        def search(self, *args, **kwargs):
+            raise AssertionError('exact citation read must not run ranked search')
+        def record_query(self, *args, **kwargs):
+            raise AssertionError('exact citation read must not log ranked search queries')
+        def check_health(self):
+            return {'status':'ok','backend':'point_read_test'}
+
+    index_path = tmp_path / 'search-snapshots.jsonl'
+    app = create_search_app(
+        index_store_path=index_path,
+        evidence_store_path=tmp_path / 'unused-evidence.jsonl',
+        materialize_store_path=tmp_path / 'materialize.jsonl',
+        pipeline_store_path=tmp_path / 'pipeline.jsonl',
+        retrieval_backend=_NoRankBackend(),
+        evidence_repository=repo,
+    )
     client = TestClient(app)
     calls, faults = [], {}
     original = mo.urllib.request.urlopen
-    def get(request, **kwargs):
-        if not request.full_url.startswith('http://source-owner.invalid/'):
+    def post(request, **kwargs):
+        if not request.full_url.startswith('http://search-owner.invalid/'):
             return original(request, **kwargs)
-        assert request.method == 'GET' and 0 < kwargs['timeout'] <= 10
+        path = urlsplit(request.full_url).path
+        if path == '/api/search/v2/query':
+            # Normal daily case-file search query is separate from archived citation resolution.
+            return BytesIO(b'{"retrieval_mode":"hybrid","results":[]}')
+        assert request.method == 'POST' and 0 < kwargs['timeout'] <= 10
+        assert path == '/api/search/v2/citations/resolve'
         calls.append(request)
         if faults.get('http'):
             from urllib.error import HTTPError
             raise HTTPError(request.full_url,faults['http'],'private upstream body',None,None)
-        response = client.get(urlsplit(request.full_url).path,headers=dict(request.header_items()))
+        response = client.post(path,content=request.data,headers=dict(request.header_items()))
         if response.status_code != 200:
             from urllib.error import HTTPError
-            raise HTTPError(request.full_url,response.status_code,'scoped source refusal',None,None)
+            raise HTTPError(request.full_url,response.status_code,'scoped search refusal',None,None)
         return BytesIO(response.content)
-    monkeypatch.setattr(mo.urllib.request,'urlopen',get)
-    env = {'PANTHEON_SOURCE_INGEST_API_URL':'http://source-owner.invalid',
-        'PERSONA_SOURCE_INGEST_SERVICE_TOKEN':token,'PANTHEON_SOURCE_INGEST_SERVICE_TOKEN':token}
+    monkeypatch.setattr(mo.urllib.request,'urlopen',post)
+    env = {'PANTHEON_SEARCH_API_URL':'http://search-owner.invalid',
+        'PERSONA_SEARCH_SERVICE_TOKEN':token,'PANTHEON_SEARCH_SERVICE_TOKEN':token}
     for k,v in env.items():
         monkeypatch.setenv(k,v)
-    return SimpleNamespace(env=env,items=items,calls=calls,faults=faults,repo=repo,client=client,token=token)
+    return SimpleNamespace(env=env,items=items,calls=calls,faults=faults,repo=repo,
+        client=client,token=token,secret=secret,index_path=index_path,provenance=provenance)
 
 
 def test_archived_search_sources_checked_in_ordinary_observe_and_submission(action_system, archived_search_owner):
@@ -1723,6 +1752,7 @@ def test_archived_search_sources_checked_in_ordinary_observe_and_submission(acti
     assert review['status']=='partial'
     assert [r['reason'] for r in review['unavailable']]==['test_source_forbidden']*3
     assert len(source.calls)==4  # shared cache across original and reviewing cases
+    assert not source.index_path.exists() or not source.index_path.read_text().strip()
     assert research['meetings']==before
     from types import SimpleNamespace
     # Six attempts across the two snapshots cannot reintroduce the three
@@ -1749,9 +1779,14 @@ def test_archived_search_sources_checked_in_ordinary_observe_and_submission(acti
 
 @pytest.mark.parametrize('fault,expected', [('http401','search_source_owner_http_401'),
     ('http403','search_source_owner_http_403'),('http404','search_source_owner_http_404'),
-    ('http503','search_source_owner_http_503'),('tenant','search_source_scope_mismatch'),
-    ('bundle','search_source_bundle_mismatch'),('unconfigured','search_source_owner_unconfigured')])
+    ('http503','search_source_owner_http_503'),('deleted','search_source_not_accessible'),
+    ('foreign_tenant','search_source_not_accessible'),('private_persona','search_source_not_accessible'),
+    ('private_workspace','search_source_not_accessible'),('item_test_marker','test_source_forbidden'),
+    ('bundle_test_marker','test_source_forbidden'),('bundle','search_source_bundle_mismatch'),
+    ('unconfigured','search_source_owner_unconfigured')])
 def test_archived_search_owner_failure_preserves_independent_sources(action_system, archived_search_owner, fault, expected):
+    from services.knowledge.evidence import EvidenceBundle, EvidenceItem, KnowledgeObject
+    from services.source_ingestion.connectors import SourceRecord
     controller,gateway,owner,cap,research=action_system
     persona=owner.list_json()[0]
     raw,_=returned_ticket(research,persona['persona_id'])
@@ -1760,9 +1795,34 @@ def test_archived_search_owner_failure_preserves_independent_sources(action_syst
     controller.owners.env.update(source.env)
     item=copy.deepcopy(source.items[-1])
     if fault.startswith('http'): source.faults['http']=int(fault[4:])
-    if fault=='tenant': source.repo.get_knowledge_object(item['source_id'],tenant_id='tenant-a').metadata['tenant_id']='tenant-b'
-    if fault=='bundle': item['evidence_bundle_id']='swapped'
-    if fault=='unconfigured': controller.owners.env['PERSONA_SOURCE_INGEST_SERVICE_TOKEN']=''
+    elif fault=='deleted': item['source_id']='ko-deleted-upstream'
+    elif fault=='foreign_tenant':
+        src=SourceRecord(source_id='src-foreign',connector_id='desk',source_type='news',title='Foreign',
+            content_ref='note:foreign',status='normalized',metadata={'tenant_id':'tenant-b','license_scope':'internal','access_scope':['research']})
+        evi=EvidenceItem(evidence_item_id='evi-foreign',source_id=src.source_id,item_type='text_chunk',
+            content_ref='note:foreign',citation_label='f',body='Foreign body',access_scope=['research'],metadata={'tenant_id':'tenant-b'})
+        bun=EvidenceBundle(evidence_bundle_id='bundle-foreign',source_ids=[src.source_id],evidence_item_ids=[evi.evidence_item_id],
+            summary='s',citation_refs=['f'],confidence=0.9,license_scope='internal',access_scope=['research'],created_by='desk',metadata={'tenant_id':'tenant-b'})
+        ko=KnowledgeObject(knowledge_object_id='ko-foreign',source_id=src.source_id,evidence_item_id=evi.evidence_item_id,
+            evidence_bundle_id=bun.evidence_bundle_id,title='Foreign',text='Foreign body',source_type='news',
+            license_scope='internal',access_scope=['research'],metadata={'tenant_id':'tenant-b'})
+        source.repo.add_source_record(src); source.repo.add_evidence_item(evi); source.repo.add_bundle(bun); source.repo.add_knowledge_object(ko)
+        item.update(source_id='ko-foreign',evidence_bundle_id='bundle-foreign')
+    elif fault in {'private_persona','private_workspace'}:
+        ko=source.repo.get_knowledge_object(item['source_id'],tenant_id='tenant-a')
+        scoped=KnowledgeObject(**{**ko.to_dict(),'persona_scope':(persona['persona_id'],) if fault=='private_persona' else (),
+            'workspace_scope':('tenant-a',) if fault=='private_workspace' else ()})
+        source.repo.add_knowledge_object(scoped)
+    elif fault=='item_test_marker':
+        evi=source.repo.get_evidence_item('evi-ko-ordinary-research',tenant_id='tenant-a')
+        source.repo.add_evidence_item(EvidenceItem(**{**evi.to_dict(),'content_ref':'urn:pantheon:l12-e2e:item-only'}))
+    elif fault=='bundle_test_marker':
+        bun=source.repo.get_bundle('bundle-ordinary',tenant_id='tenant-a')
+        source.repo.add_bundle(EvidenceBundle(**{**bun.to_dict(),'metadata':{**bun.metadata,'connector_id':'conn-l12-e2e-bundle-only'}}))
+    elif fault=='bundle': item['evidence_bundle_id']='swapped'
+    elif fault=='unconfigured':
+        controller.owners.env['PERSONA_SEARCH_SERVICE_TOKEN']=''
+        controller.owners.env['PANTHEON_SEARCH_SERVICE_TOKEN']=''
     for m in (old,new): m['case_file']['groups']['evidence']={'items':[item]}
     observed,=controller.owners.observe_meeting_actions(persona,{})['runnable']
     review=observed['reviewer_sources']
@@ -1781,11 +1841,11 @@ def test_archived_search_source_bounds(archived_search_owner, monkeypatch, budge
     item=source.items[-1]
     cache={}
     if budget=='count':
-        cache={('search_source','tenant-a',str(i)):ValueError('unavailable') for i in range(64)}
+        cache={('search_source','tenant-a',str(i),'bundle'):ValueError('unavailable') for i in range(64)}
     elif budget=='deadline':
         cache={('search_deadline','tenant-a'):time.monotonic()-1}
     else:
-        monkeypatch.setattr(mo.urllib.request,'urlopen',lambda *a,**k:BytesIO(b'x'*1048577))
+        monkeypatch.setattr(mo.urllib.request,'urlopen',lambda *a,**k:BytesIO(b'x'*65537))
     expected='search_source_response_budget_exceeded' if budget=='bytes' else 'search_source_read_budget_exceeded'
     with pytest.raises(ValueError,match=expected):
         mo._archived_search_source(item,'tenant-a',cache,source.env,persona_reader=True)

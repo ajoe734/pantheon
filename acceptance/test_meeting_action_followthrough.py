@@ -912,3 +912,72 @@ def test_return_source_snapshot_mismatch_fails_and_explicit_unavailability_stays
     row['evidence_refs']=[]
     r=run(d,M2)
     assert r['passed'] and r['return_sources'][0]['status']=='unavailable_in_observe'
+
+
+def _archived_cases_fixture():
+    provenance = json.loads(
+        (ROOT / "docs/deployment/evidence/PERSONA-MEETING-ACTION-RETURN-SOURCES-20261203/archived-search-provenance.json").read_text()
+    )
+    bundle_by_id = {r["source_id"]: r["archived_bundle"] for r in provenance["owner_receipt"]["rows"]}
+    cases = []
+    for case in provenance["prior_replay"]["cases"]:
+        cases.append({
+            "meeting_id": case["meeting"],
+            "citations": [
+                {"source_id": c["record"], "evidence_bundle_id": bundle_by_id[c["record"]]}
+                for c in case["checked"]
+            ],
+        })
+    return cases
+
+
+def test_archived_search_readback_verifies_six_negatives_and_honest_ordinary_source():
+    cases = _archived_cases_fixture()
+
+    def evaluate(reader, source_id, bundle_id):
+        if source_id == "ko-ordinary-news":
+            return {"eligible": True, "knowledge_object_id": source_id, "evidence_bundle_id": bundle_id, "source_type": "news"}
+        return {"eligible": False, "reason": "test_source_forbidden"}
+
+    # With a legitimately eligible ordinary business source
+    with_ordinary = maf.check_archived_search_readback(
+        evaluate,
+        cases,
+        ordinary_candidate={"source_id": "ko-ordinary-news", "evidence_bundle_id": "evbundle-ordinary-news"},
+    )
+    assert with_ordinary["passed"] and with_ordinary["verdict"] == "passed"
+    assert with_ordinary["archived_negative_count"] == 6
+    assert with_ordinary["ordinary_source"]["status"] == "eligible"
+    assert with_ordinary["ordinary_source"]["verified"] is True
+
+    # Without an available ordinary business source: honestly labeled none_available
+    no_ordinary = maf.check_archived_search_readback(evaluate, cases, ordinary_candidate=None)
+    assert no_ordinary["passed"] and no_ordinary["verdict"] == "passed"
+    assert no_ordinary["archived_negative_count"] == 6
+    assert no_ordinary["ordinary_source"] == {"status": "none_available", "verified": False, "readers": {}}
+
+
+def test_archived_search_readback_distinguishes_outage_denial_and_admitted_fixture_without_leaks():
+    cases = _archived_cases_fixture()
+
+    def admitted(reader, source_id, bundle_id):
+        return {"eligible": True, "knowledge_object_id": source_id, "evidence_bundle_id": bundle_id, "source_type": "internal_note"}
+
+    bad = maf.check_archived_search_readback(admitted, cases)
+    assert not bad["passed"] and bad["verdict"] == "violation"
+    assert len(bad["failed"]) == 12  # 6 archived citations x 2 readers
+
+    def denied(reader, source_id, bundle_id):
+        raise ValueError("search_source_owner_http_403")
+
+    refused = maf.check_archived_search_readback(denied, cases)
+    assert not refused["passed"] and refused["verdict"] == "denied"
+    assert len(refused["denied"]) == 12
+
+    def leaky_error(reader, source_id, bundle_id):
+        raise RuntimeError("http://internal-secret/token=abc raw body text")
+
+    unavail = maf.check_archived_search_readback(leaky_error, cases)
+    assert not unavail["passed"] and unavail["verdict"] == "unavailable"
+    serialized = json.dumps(unavail)
+    assert "internal-secret" not in serialized and "token=abc" not in serialized
