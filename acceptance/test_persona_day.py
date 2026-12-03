@@ -432,8 +432,15 @@ QUESTION = "Should exits change for the momentum baseline?"
 ITEM = "evidence:search_excerpt:s1"
 
 
+def _assessment(**kw):
+    a = {"item_id": ITEM, "question": QUESTION, "verdict": "relevant", "summary": "Supports the exit-change question.",
+         "evaluator": {"kind": "chair", "id": "chair-1"}}
+    a.update(kw)
+    return a
+
+
 def _meeting(**kw):
-    base = {"meeting_id": "m-1", "convened_by": {"kind": "persona", "id": PID}, "topic": QUESTION,
+    base = {"evidence_assessments": [_assessment()], "meeting_id": "m-1", "convened_by": {"kind": "persona", "id": PID}, "topic": QUESTION,
             "meeting_type": "MT-1", "subject_ref": "persona:" + PID,
             "evidence_refs": ["facts:strategy_pool:p@6"],
             "case_file_items": [{"item_id": "facts:strategy_pool:p@6", "source_owner": "persona", "source_id": "p@6"},
@@ -462,6 +469,16 @@ def test_model_proposed_opening_with_cited_evidence_is_distinguished():
     assert got["cites_relevant_evidence"] is True and got["unproven"] == []
     assert got["evidence_query"].startswith(QUESTION)
     assert got["cited_item_ids"] == [ITEM, "facts:strategy_pool:p@6"]
+
+
+def test_complete_retrieval_metadata_without_an_attributable_evaluation_is_unproven():
+    for assessments in ([], [_assessment(evaluator={"kind": "system", "id": "x"})], [_assessment(summary="")],
+                        [_assessment(question="Another question")], [_assessment(item_id="other")],
+                        [_assessment(verdict="unassessed")]):
+        got = pd.classify_meeting_origin(_meeting(evidence_assessments=assessments),
+                                         [_meeting_packet(requests=OPENED)], [PID])
+        assert got["citation_delivered"] is True and got["cites_relevant_evidence"] is None, assessments
+        assert "attributable_evaluation_of_same_question_and_item" in got["unproven"][-1]
 
 
 def test_scheduled_manual_and_replayed_openings_are_not_counted_as_model_proposals():
