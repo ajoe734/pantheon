@@ -11,6 +11,7 @@ from typing import Any, Mapping, Sequence
 from services.knowledge.evidence.repository import InMemoryEvidenceRepository
 
 from .filters import (
+    CitationResolutionRequest,
     SearchAccessContext,
     SearchCapabilityUnavailableError,
     SearchFilters,
@@ -88,6 +89,37 @@ class GovernedSearchResponse:
         }
 
 
+@dataclass(frozen=True)
+class CitationResolutionResult:
+    request_id: str
+    trace_id: str
+    knowledge_object_id: str
+    evidence_bundle_id: str
+    eligible: bool
+    reason: str | None
+    source_type: str | None
+    shared_visibility: bool
+    checked_at: str
+    schema_version: str = "governed_search_citation_resolution.v1"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "request_id": self.request_id,
+            "trace_id": self.trace_id,
+            "knowledge_object_id": self.knowledge_object_id,
+            "evidence_bundle_id": self.evidence_bundle_id,
+            "eligible": bool(self.eligible),
+            "reason": self.reason,
+            "source_type": self.source_type,
+            "shared_visibility": bool(self.shared_visibility),
+            "checked_at": self.checked_at,
+        }
+
+
+_SHARED_CITATION_DISCLOSED_REASONS = frozenset({"test_origin", "source_type", "missing_citation"})
+
+
 class SearchGateway:
     """Applies pre-retrieval ACL/license/time filters before ranking evidence-backed objects."""
 
@@ -143,6 +175,84 @@ class SearchGateway:
                 "registered_datasets": list(self.alpha_engine.schemas.keys()),
             },
         }
+
+    def resolve_citation(
+        self,
+        request: CitationResolutionRequest,
+        context: SearchAccessContext,
+    ) -> CitationResolutionResult:
+        """Exact per-tenant point-read verification of one stored citation.
+
+        Uses at most three indexed point reads (KnowledgeObject, EvidenceItem,
+        EvidenceBundle), never scans/ranks corpora, never emits snapshots or
+        query logs, and collapses unauthorized/private/foreign/missing states
+        into ``citation_not_accessible`` to avoid leaking private existence.
+        """
+        now = datetime.now(timezone.utc)
+        checked_at = _now_iso()
+        filters: SearchFilters = (
+            request.filters
+            if isinstance(request.filters, SearchFilters)
+            else SearchFilters.from_dict(request.filters)
+        )
+
+        def _ineligible(reason: str) -> CitationResolutionResult:
+            return CitationResolutionResult(
+                request_id=request.request_id,
+                trace_id=request.trace_id,
+                knowledge_object_id=request.knowledge_object_id,
+                evidence_bundle_id=request.evidence_bundle_id,
+                eligible=False,
+                reason=reason,
+                source_type=None,
+                shared_visibility=bool(request.shared_visibility_only),
+                checked_at=checked_at,
+            )
+
+        ko = self.repository.get_knowledge_object(request.knowledge_object_id, tenant_id=context.tenant_id)
+        if ko is None or ko.knowledge_object_id != request.knowledge_object_id or ko.tenant_id != context.tenant_id:
+            return _ineligible("citation_not_accessible")
+
+        evidence_item = self.repository.get_evidence_item(ko.evidence_item_id, tenant_id=context.tenant_id)
+        bundle = self.repository.get_bundle(ko.evidence_bundle_id, tenant_id=context.tenant_id)
+        if (
+            evidence_item is None
+            or bundle is None
+            or evidence_item.evidence_item_id != ko.evidence_item_id
+            or bundle.evidence_bundle_id != ko.evidence_bundle_id
+            or evidence_item.tenant_id != context.tenant_id
+            or bundle.tenant_id != context.tenant_id
+        ):
+            return _ineligible("citation_not_accessible")
+
+        allowed, reason = context.permits(
+            ko,
+            evidence_item=evidence_item,
+            bundle=bundle,
+            filters=filters,
+            now=now,
+            require_citations=request.require_citations,
+            require_shared_visibility=request.shared_visibility_only,
+        )
+        if not allowed:
+            if reason in _SHARED_CITATION_DISCLOSED_REASONS:
+                return _ineligible(reason)
+            return _ineligible("citation_not_accessible")
+
+        if ko.evidence_bundle_id != request.evidence_bundle_id or bundle.evidence_bundle_id != request.evidence_bundle_id:
+            return _ineligible("bundle_mismatch")
+
+        return CitationResolutionResult(
+            request_id=request.request_id,
+            trace_id=request.trace_id,
+            knowledge_object_id=ko.knowledge_object_id,
+            evidence_bundle_id=bundle.evidence_bundle_id,
+            eligible=True,
+            reason=None,
+            source_type=ko.source_type,
+            shared_visibility=bool(request.shared_visibility_only),
+            checked_at=checked_at,
+        )
 
     def search(self, request: SearchRequest, context: SearchAccessContext) -> GovernedSearchResponse:
         now = datetime.now(timezone.utc)
