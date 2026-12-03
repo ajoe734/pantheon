@@ -130,7 +130,7 @@ def _validated_survivorship(owner: Mapping, sessions: list[str], memo: dict) -> 
     return result
 
 
-def _read_survivorship(root: Path, sessions: list[str], timeout_seconds: float) -> tuple[dict, dict]:
+def _read_survivorship(root: Path, sessions: list[str], timeout_seconds: float, *, symbols: list[str]) -> tuple[dict, dict]:
     started = time.monotonic()
     output: Queue = Queue(maxsize=1)
     abandoned = threading.Event()
@@ -138,7 +138,8 @@ def _read_survivorship(root: Path, sessions: list[str], timeout_seconds: float) 
     def read():
         try:
             try:
-                result = _validated_survivorship(attest_daily_bars_window(root, sessions), sessions, _SURVIVORSHIP_MEMO)
+                result = _validated_survivorship(
+                    attest_daily_bars_window(root, sessions, symbols=symbols), sessions, _SURVIVORSHIP_MEMO)
             except Exception as exc:
                 result = _survivorship_failure(sessions, "survivorship_read_error:" + type(exc).__name__)
             if not abandoned.is_set():
@@ -351,7 +352,7 @@ def market_from_dataset(dataset: Mapping, *, root: str | Path | None = None,
     from services.research.governed_market_dataset import store_root
 
     attestation, measurement = _read_survivorship(
-        Path(root) if root is not None else store_root(), ordered, timeout_seconds)
+        Path(root) if root is not None else store_root(), ordered, timeout_seconds, symbols=sorted(symbols))
     return {"schema_version": "candidate_pool_market.v1", "scope": "all_governed_tw",
             "source_refs": list(dataset["source_dataset_refs"]), "trading_sessions": ordered,
             "calendar_coverage_through": ordered[-1], "symbols": symbols,

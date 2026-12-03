@@ -252,19 +252,22 @@ def _read_bars_from_daily_bars(root: Path) -> tuple[dict[str, list[dict[str, Any
     return bars, sessions
 
 
-def _read_captures_from_daily_bars(root: Path, sessions: Sequence[str], *, include_symbols: bool = True) -> dict[tuple[str, str], dict[str, Any]]:
+def _read_captures_from_daily_bars(root: Path, sessions: Sequence[str], *, include_symbols: bool = True,
+                                   symbols: frozenset[str] | None = None) -> dict[tuple[str, str], dict[str, Any]]:
     """The all-market captures of the sessions from daily bars, in the shape ``_read_bars`` returns them.
 
     The capture identity (venue, collector source id, upstream endpoint, bundle sha) is read from the lineage
     entry of each run (once per run), and the listed securities that did not trade from the status only files
     of the day (``trading_status = not_traded``). A capture whose rows carried a status is ``non_traded`` known;
     one without is unknown (``non_traded`` absent), as the run file read reports an older capture.
-    Evidence-only callers set ``include_symbols=False`` to keep known/unknown and refs without materializing code sets."""
+    Evidence-only callers set ``include_symbols=False`` to keep known/unknown and refs without materializing code sets.
+    ``symbols`` projects only the code sets; every session and venue is still checked."""
     from .daily_bars_reader import DailyBarsReader
     from .daily_bars_store import DailyBarsError
     from .security_listing import bare_symbol
 
     reader = DailyBarsReader(root)
+    selected = symbols
     captures: dict[tuple[str, str], dict[str, Any]] = {}
     try:
         for session in sessions:
@@ -312,11 +315,16 @@ def _read_captures_from_daily_bars(root: Path, sessions: Sequence[str], *, inclu
                 if len(venues) == 1:  # a row that cannot be tied to one venue's capture is not counted
                     venue = next(iter(venues))
                     symbols = captures.setdefault((session, venue), {"ref": ""}).setdefault("non_traded", set())
-                    if include_symbols:
-                        symbols.add(f"{bare_symbol(row['symbol'])}.{venue}")
+                    symbol = f"{bare_symbol(row['symbol'])}.{venue}"
+                    if include_symbols and (selected is None or symbol in selected):
+                        symbols.add(symbol)
+            # This reader is local to the scan. Retaining every parsed day manifest
+            # (including row-to-capture identities) grows with the whole history.
+            reader._manifest_cache.clear()
     except DailyBarsError as exc:
         raise CandidatePoolMarketNeedsData(DAILY_BAR_DATASET, f"daily bars read refused: {exc}") from exc
-    _apply_status_captures(captures, _partitions(root, STATUS_CAPTURE_DATASET), include_symbols=include_symbols)
+    _apply_status_captures(captures, _partitions(root, STATUS_CAPTURE_DATASET),
+                           include_symbols=include_symbols, symbols=selected)
     return captures
 
 
@@ -345,7 +353,8 @@ def _status_captures(paths: Sequence[Path]):
                                "fetched_at": meta.get("available_time")}
 
 
-def _apply_status_captures(captures, paths, *, include_symbols: bool = True):
+def _apply_status_captures(captures, paths, *, include_symbols: bool = True,
+                           symbols: frozenset[str] | None = None):
     # Status proves no prices. A missing price capture remains missing, owned
     # by the venue-capture repair, even after a successful recollection.
     for key, summary in _status_captures(paths):
@@ -353,7 +362,8 @@ def _apply_status_captures(captures, paths, *, include_symbols: bool = True):
                 and summary.get("row_count", 0) > 0 and isinstance(summary.get("non_traded"), list)):
             # Evidence-only window reads need known/unknown, not a second
             # in-memory copy of every non-traded symbol over two years.
-            captures[key]["non_traded"] = ({f"{s}.{key[1]}" for s in summary["non_traded"]}
+            captures[key]["non_traded"] = ({f"{s}.{key[1]}" for s in summary["non_traded"]
+                                              if symbols is None or f"{s}.{key[1]}" in symbols}
                                              if include_symbols else set())
             captures[key]["ref"] += f" + {summary['ref']}"
 
@@ -436,6 +446,7 @@ def _suspension_windows(paths: Sequence[Path]) -> tuple[dict[str, list[tuple[str
 
 def _suspension_captures(
     paths: Sequence[Path], window: Sequence[str], price_captures: Mapping[tuple[str, str], Mapping[str, Any]],
+    *, symbols: frozenset[str] | None = None,
 ) -> tuple[dict[tuple[str, str], dict[str, Any]], dict[tuple[str, str], str]]:
     """Sessions whose suspended / non-traded securities are known, per venue, with the unknown ones' cause.
 
@@ -459,7 +470,8 @@ def _suspension_captures(
                 unknown[(session, venue)] = f"no official {SUSPENSION_DATASET} list fetched for {venue} covering {session}"
             else:
                 listed = {f"{sym}.{venue}" for sym, start, end in events.get(venue, [])
-                          if start <= session and (end is None or session < end)}
+                          if start <= session and (end is None or session < end)
+                          and (symbols is None or f"{sym}.{venue}" in symbols)}
                 known[(session, venue)] = {
                     "ref": f"{capture['ref']} + {covering[0][2]}",
                     "suspended_symbols": sorted(set(capture["non_traded"]) | listed),

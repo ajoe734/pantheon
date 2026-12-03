@@ -379,3 +379,83 @@ def test_feed_suspension_capture_tags_each_symbol_with_its_input(window_store):
     entry = known[(S[0], "TWSE")]
     assert entry["no_close_row"] == sorted(captures[(S[0], "TWSE")]["non_traded"]) and entry["suspension_record"] == []
     assert entry["suspended_symbols"] == entry["no_close_row"]  # existing field unchanged
+
+
+def test_projected_window_preserves_coverage_refs_and_selected_non_traded(window_store):
+    from services.source_ingestion.tests.test_candidate_pool_market_feed import _status_observation
+
+    for day in S:
+        for venue in ('TWSE', 'TPEx'):
+            _status_observation(window_store, day, venue, non_traded=['2317', '00631L', '9999'])
+    full = att.attest_daily_bars_window(window_store, S)
+    selected = ['2317.TW', '00631L.TWO']
+    projected = att.attest_daily_bars_window(window_store, S, symbols=selected)
+    assert projected['includes_delisted'] is projected['includes_suspended'] is True
+    assert projected['delisted'] == full['delisted']
+    assert projected['symbol_projection'] == ['00631L.TPEx', '2317.TWSE']
+    expected = json.loads(json.dumps(full['suspended']))
+    for venues in expected['non_traded']['sessions'].values():
+        for item in venues.values():
+            for name in ('no_close_row', 'suspension_record'):
+                item[name] = [s for s in item[name] if s in projected['symbol_projection']]
+    assert projected['suspended'] == expected
+    assert projected['evidence_digest'] != full['evidence_digest']
+    assert att.attest_daily_bars_window(window_store, S, symbols=['00631L.TPEX', '2317.TWSE']) == projected
+    other = att.attest_daily_bars_window(window_store, S, symbols=['9999.TW'])
+    assert other['evidence_digest'] != projected['evidence_digest']
+    assert att.attest_daily_bars_window(window_store, S) == full
+
+
+@pytest.mark.parametrize('bad', [[], '2317.TW', [None], ['2317'], ['2317.TW'] * 501])
+def test_invalid_projection_fails_closed_before_evidence_read(tmp_path, monkeypatch, bad):
+    def refuse(*args, **kwargs):
+        raise AssertionError('must not read')
+    monkeypatch.setattr(att, '_window_evidence', refuse)
+    result = att.attest_daily_bars_window(tmp_path, S, symbols=bad)
+    assert not result['includes_delisted'] and not result['includes_suspended']
+    assert 'ValueError' in result['delisted']['reasons'][0]
+
+
+def test_projection_preserves_other_venue_gap_and_invalidates_on_status_rewrite(window_store):
+    from services.source_ingestion.tests.test_candidate_pool_market_feed import _status_observation
+
+    before = att.attest_daily_bars_window(window_store, S, symbols=['2317.TW'])
+    _status_observation(window_store, S[0], 'TWSE', non_traded=['2317'])
+    after = att.attest_daily_bars_window(window_store, S, symbols=['2317.TW'])
+    assert after['evidence_digest'] != before['evidence_digest']
+    assert after['suspended']['non_traded']['sessions'][S[0]]['TWSE']['no_close_row'] == ['2317.TWSE']
+    path = window_store / 'normalized' / att.SUSPENSION_DATASET / f'date={S[0]}' / 'records.jsonl'
+    path.write_text(path.read_text().splitlines()[0] + '\n')  # only TWSE remains
+    gap = att.attest_daily_bars_window(window_store, S, symbols=['2317.TW'])
+    assert gap['includes_delisted'] and not gap['includes_suspended']
+    assert all('TPEx' in item['reason'] for item in gap['suspended']['gaps'])
+
+
+def test_capture_scan_retains_at_most_one_day_manifest(window_store, monkeypatch):
+    from services.source_ingestion import candidate_pool_market_feed as feed
+    from services.source_ingestion.daily_bars_reader import DailyBarsReader
+
+    original = DailyBarsReader._manifest
+    retained = []
+    def read(self, day):
+        result = original(self, day)
+        retained.append(len(self._manifest_cache))
+        return result
+    monkeypatch.setattr(DailyBarsReader, '_manifest', read)
+    assert len(feed._read_captures_from_daily_bars(window_store, S)) == 2 * len(S)
+    assert max(retained) == 1
+
+
+def test_projection_filters_suspension_records_without_changing_known_status(window_store):
+    path = window_store / 'normalized' / att.SUSPENSION_DATASET / f'date={S[0]}' / 'records.jsonl'
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    for row in rows:
+        row['metadata']['normalized_row'].update(symbol='00631L', suspended_date=S[0], resumed_date=S[2])
+    path.write_text('\n'.join(json.dumps(row) for row in rows))
+    projected = att.attest_daily_bars_window(window_store, S, symbols=['00631L.TW'])
+    assert projected['includes_suspended']
+    sessions = projected['suspended']['non_traded']['sessions']
+    assert sessions[S[0]]['TWSE']['suspension_record'] == ['00631L.TWSE']
+    assert sessions[S[1]]['TWSE']['suspension_record'] == ['00631L.TWSE']
+    assert S[2] not in sessions  # resume boundary is half-open
+    assert all('TPEx' not in venues for venues in sessions.values())
