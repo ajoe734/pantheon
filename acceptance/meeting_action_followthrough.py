@@ -942,7 +942,10 @@ def check_in_round_evidence(fetch: Fetch, meeting_id: str | None, *, expected_sc
             or m.get("tenant_id", expected_scope[0]) != expected_scope[0]):
         fails.append("meeting_series_or_identity_mismatch")
         return finish()
-    items = _rows(m.get("new_evidence"))
+    # The operator BFF projects case_file_items (stamped received_after_round) and rounds,
+    # but not owner-only new_evidence/evidence_cutoff/evidence_outcome; read either shape.
+    owner_items = _rows(m.get("new_evidence"))
+    items = owner_items or [i for i in _rows(m.get("case_file_items")) if "received_after_round" in i]
     inround = [i for i in items if i.get("received_after_round") in (1, 2)]
     report["in_round_item_ids"] = [str(i.get("item_id")) for i in inround]
     report["preloaded_item_ids"] = [str(i.get("item_id")) for i in items if i not in inround]
@@ -952,13 +955,15 @@ def check_in_round_evidence(fetch: Fetch, meeting_id: str | None, *, expected_sc
     if m.get("status") != "closed":
         pending.append("meeting_not_closed")
         return finish()
-    frozen = set((m.get("evidence_cutoff") or {}).get("item_ids") or [])
-    round3 = any(r.get("round") == 3 for r in _rows(m.get("rounds")))
+    round3 = [r for r in _rows(m.get("rounds")) if r.get("round") == 3]
     outcome = (m.get("evidence_outcome") or {}).get("status")
     if outcome == "not_used":
         fails.append("in_round_item_not_used_by_round_three")
-    elif not round3:
+    elif not any(_rows(r.get("positions")) for r in round3):
         fails.append("in_round_item_without_round_three")
-    if any(i not in frozen for i in report["in_round_item_ids"]):
-        fails.append("in_round_item_missing_from_frozen_cutoff")
+    cutoff = m.get("evidence_cutoff")
+    if cutoff is not None:  # owner-only view; absent in the operator projection
+        frozen = set((cutoff or {}).get("item_ids") or [])
+        if any(i not in frozen for i in report["in_round_item_ids"]):
+            fails.append("in_round_item_missing_from_frozen_cutoff")
     return finish()
