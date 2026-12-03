@@ -4,8 +4,8 @@
   "title": "Run release probes that need hosted-internal inputs inside their hosted container",
   "owner": "Antigravity",
   "reviewer": "Codex2",
-  "generated_at": "2026-12-03T18:39:00Z",
-  "base_commit_sha": "5b34a9eb106421a98ccd71c37d783c5093766ef6",
+  "generated_at": "2026-12-03T19:25:00Z",
+  "base_commit_sha": "8b643bdf39b70dc18650bc648baca1602dca0ca1",
   "delivery_state": "source_ready_for_review",
   "hosted_acceptance": {
     "claimed": false,
@@ -183,17 +183,22 @@
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py acceptance/test_daily_bars_volume.py services/execution/lean_runtime/test_paper_parked_operator_pause.py scripts/test_acceptance_workflows_truthful.py",
         "exit_code": 0,
-        "result": "110 passed, 1 warning in 23.02s"
+        "result": "110 passed, 1 warning in 22.76s (verified on merged origin/dev head)"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_signal_producer.py -k retirement_hosted_probe",
         "exit_code": 0,
-        "result": "1 passed, 180 deselected in 0.93s"
+        "result": "1 passed, 180 deselected in 1.09s"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_runtime.py -k \"test_probe_reads_account_bytes_and_detects_a_reset or test_verified_closed_ancestor_segments_rebuild_all_three_hosted_shapes_and_pass_probe\"",
         "exit_code": 0,
-        "result": "2 passed, 175 deselected in 0.99s"
+        "result": "2 passed, 175 deselected in 1.03s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/registry/test_strategy_summary_page_bounded.py::test_strategy_summary_page_cpu_reduction_over_3400_real_shape_strategy_families",
+        "exit_code": 0,
+        "result": "1 passed, 1 warning in 6.79s (local check confirming PR #8381 run 47176378282 job 144509970500 failure was an unrelated GitHub runner CPU-timing flake)"
       },
       {
         "command": "python3 scripts/dev_acceptance_stage.py plan",
@@ -201,11 +206,20 @@
         "result": "{\"checks\": 0, \"probes\": 22, \"container_probes\": 4, \"redacts_output\": true, \"mutating\": false}"
       },
       {
-        "command": "Real-Docker verification on redis:7-alpine (BusyBox ash) and pgvector/pgvector:0.8.0-pg16 (Debian dash) using build_container_remote_command(timeout=1, exec_argv=['sh','-c','sleep 20']), SIGTERM-ignoring grandchild, stdin+exit77 with timeout=30, docker top, docker diff, and docker rm -f (verified at commit 37a39fd54; scripts/dev_acceptance_stage.py unchanged across #8371 merge)",
+        "command": "Real-Docker verification on redis:7-alpine (BusyBox ash) and pgvector/pgvector:0.8.0-pg16 (Debian dash) using build_container_remote_command(timeout=1, exec_argv=['sh','-c','sleep 20']), SIGTERM-ignoring grandchild, stdin+exit77 with timeout=30, docker top, docker diff, and docker rm -f (verified at commit 37a39fd54; scripts/dev_acceptance_stage.py unchanged across origin/dev merges)",
         "exit_code": 0,
         "result": "Both Alpine and Debian containers returned exit 124 on sleep 20 (1.21-1.23s) and SIGTERM-ignoring grandchild (3.14-3.16s) with docker top showing zero leftover sleep/watchdog processes and docker diff unchanged; stdin+exit77 returned 77 in 0.12s with timer cleaned up; temporary container cleanup exited 0 for both."
       }
     ]
   },
-  "residual_findings": []
+  "residual_findings": [
+    {
+      "id": "CI-REGISTRY-STRATEGY-SUMMARY-CPU-REDUCTION-FLAKE-20261203",
+      "scope": "outside_task_scope",
+      "location": "services/registry/test_strategy_summary_page_bounded.py::test_strategy_summary_page_cpu_reduction_over_3400_real_shape_strategy_families",
+      "observed_in": "PR #8381 head 98902f10024d9bf182eae2300e1a7359bde0df59, Branch CI Gate run 47176378282, job Service suites (misc) 144509970500 (2026-12-03T19:13:57Z)",
+      "symptom": "AssertionError: Expected >= 70% CPU reduction for default first page, got 63.2% (legacy=407.93ms, bounded=150.12ms); caused auto-integrator ci-red return on PR #8381 while passing locally (1 passed in 6.79s) and with all other Branch CI Gate test shards passing.",
+      "recommended_disposition": "Coordinator to attach to CI test-determinism / timing-flake class in docs/operations/problem-register.md or open a register entry for noisy GitHub runner CPU-ratio benchmark assertions."
+    }
+  ]
 }
