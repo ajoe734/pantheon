@@ -1,0 +1,12 @@
+{
+  "task_id": "CONSULT-CHAIR-EVIDENCE-DURING-ROUNDS-20261203",
+  "pr": 8301,
+  "source_commit": "b1eef7bb5",
+  "verification": {
+    "command": "pytest services/consultation/tests/test_persona_meetings.py services/consultation/tests/test_persona_meeting_routes.py",
+    "result": "169 passed",
+    "scope": "local isolated Consultation HTTP fixture with model double"
+  },
+  "cases": ["before_start", "during_round_two", "during_synthesis_refused_409_evidence_cutoff_passed", "after_close_refused"],
+  "pending": "hosted naturally observed in-round return (Persona hosted acceptance)"
+}
