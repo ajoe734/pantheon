@@ -302,5 +302,75 @@
     "path": "twse-notice-6949.json",
     "source_digest_manifest": "twse-par-official-sha256.txt",
     "official_notice_id": "A14AFFB3A5B611F19A80005056BE3760"
+  },
+  {
+    "url": "https://www.twse.com.tw/zh/ETFortune/announcement?company=A00005&date=20241210&seq=1&fund=00632R&type=other",
+    "status": 200,
+    "fetched_at": "2026-12-03T10:51:12.636275+00:00",
+    "sha256": "712a3ea58e5d44e39b6f4cb46d0e6e55f695ea4854eb0bfad7d57b1797b4ef01",
+    "path": "twse-00632R-ann.html"
+  },
+  {
+    "url": "https://www.twse.com.tw/zh/ETFortune/announcement?company=A00010&date=20250218&seq=1&fund=00676R&type=other",
+    "status": 200,
+    "fetched_at": "2026-12-03T10:51:17.934991+00:00",
+    "sha256": "5d9191fc69bd3634c83560a41736d295f95dbc5db6bed162050ca9240c0221d4",
+    "path": "twse-00676R-ann.html"
+  },
+  {
+    "url": "https://www.twse.com.tw/zh/ETFortune/announcement?company=A00037&date=20250610&seq=1&fund=00663L&type=other",
+    "status": 200,
+    "fetched_at": "2026-12-03T10:51:23.213133+00:00",
+    "sha256": "2714598b7dd3b981da930bdc8713b4fa099125083d967481bc902e666e5af891",
+    "path": "twse-00663L-ann.html"
+  },
+  {
+    "url": "https://www.twse.com.tw/zh/ETFortune/announcement?company=A00005&date=20251021&seq=1&fund=00673R&type=other",
+    "status": 200,
+    "fetched_at": "2026-12-03T10:51:28.727948+00:00",
+    "sha256": "9998e7c68568a98e45866cb5dd5828e9d0c455e48115c7d325ad7e6dc93ff9f8",
+    "path": "twse-00673R-ann.html"
+  },
+  {
+    "url": "https://www.twse.com.tw/zh/ETFortune/announcement?company=A00005&date=20251021&seq=1&fund=00706L&type=other",
+    "status": 200,
+    "fetched_at": "2026-12-03T10:51:34.024829+00:00",
+    "sha256": "2a35cc2ad5918a6f2ca47f1a81016cc89b550bddeca4a5e754c6e87f33f6b7c0",
+    "path": "twse-00706L-ann.html"
+  },
+  {
+    "url": "https://www.twse.com.tw/zh/ETFortune/announcement?company=A00010&date=20251125&seq=1&fund=0052&type=other",
+    "status": 200,
+    "fetched_at": "2026-12-03T10:51:39.321457+00:00",
+    "sha256": "4772dd46b2a09bc27d5a9b2e1dd696ac8d9a4f1116113e0a597daa0ac1444dd7",
+    "path": "twse-0052-ann.html"
+  },
+  {
+    "url": "https://www.twse.com.tw/zh/ETFortune/announcement?company=A00043&date=20251209&seq=2&fund=00715L&type=other",
+    "status": 200,
+    "fetched_at": "2026-12-03T10:51:51.151252+00:00",
+    "sha256": "885893bdc3e8a73477865b7611917657cad58e853eaf39c26c93972c42069559",
+    "path": "twse-00715L-ann.html"
+  },
+  {
+    "url": "https://www.twse.com.tw/zh/ETFortune/announcement?company=A00005&date=20260421&seq=1&fund=00674R&type=other",
+    "status": 200,
+    "fetched_at": "2026-12-03T10:51:56.448736+00:00",
+    "sha256": "b28a2a12c438a23e0c5c514c301e61de267229aceed494fbc3dfc663cddb6a49",
+    "path": "twse-00674R-ann.html"
+  },
+  {
+    "url": "https://www.twse.com.tw/zh/ETFortune/announcement?company=A00016&date=20260706&seq=1&fund=00685L&type=other",
+    "status": 200,
+    "fetched_at": "2026-12-03T10:52:01.741916+00:00",
+    "sha256": "4bc15f3313e7d2da40c4d931f8f2694c983ab9e709b4485eb28e4009b25d042c",
+    "path": "twse-00685L-ann.html"
+  },
+  {
+    "url": "https://www.twse.com.tw/zh/ETFortune/announcement?company=A00010&date=20261116&seq=1&fund=00662&type=other",
+    "status": 200,
+    "fetched_at": "2026-12-03T10:52:07.032867+00:00",
+    "sha256": "06ff31139653715717d7bbe1f3a24de26bf1e37b0dd0aff7db7ca3223f1ef48c",
+    "path": "twse-00662-ann.html"
   }
 ]

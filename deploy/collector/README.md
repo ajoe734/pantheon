@@ -972,9 +972,52 @@ python -m collector_stack.backfill --root <collector-root> --policy <installed-p
 
 The installed policy must enable the source. The range must stay within
 2024-11-11..the run date and at most 800 calendar days (the fixed start is already
-slightly more than two years before December 2026). First refusal, parse failure
-or exhausted bound returns incomplete; partial/paused runs are not successes.
-No new resume ledger is created.
+slightly more than two years before December 2026). The command runs the
+requested range as consecutive windows of at most 92 calendar days (configurable
+via `--window-days` 1..92, default 92; one `capital-history-<start>-<end>` run
+id and bundle per window) so per-window `TWT49U` dividend tables stay well under
+the 30 s HTTP read timeout. First refusal, parse failure or exhausted bound
+stops immediately at that incomplete window and prints `stopped_window`
+(`start_date`, `end_date`, `run_id`) and `stopped_reason` in JSON output so the
+operator can resume from `--start-date <stopped_window.start_date>`; partial or
+paused runs are never reported as complete. No new resume ledger or writer is
+created.
+
+Full two-year windowed history runtime budget (`2024-11-11..2026-12-03`, 9
+consecutive windows of `<=92` days; offline measurement from recorded official
+reports, all 12 official ETF notices in `services/source_ingestion/tests/fixtures/tw_corporate_action/`,
+and 39 live `ETFortune/announcementList` page sizes sampled 2026-12-03, mean
+31,455 B):
+
+- **Total requests by report (689 requests total)**:
+  - 9 date-filtered official reports × 9 windows = 81 requests (`TWSE:TWTCAU` 9 / 7,331 B,
+    `TWSE:TWTB8U` 9 / 5,340 B, `TWSE:TWTAUU` 9 / 16,768 B, `TWSE:TWT49U` 9 / 621,961 B
+    with peak window 171,540 B vs 564,041 B single two-year query, `TPEx:etfSplitRslt` 9 / 2,862 B,
+    `TPEx:etfRvsRslt` 9 / 3,312 B, `TPEx:pvChgRslt` 9 / 6,111 B, `TPEx:revivt` 9 / 24,518 B,
+    `TPEx:exDailyQ` 9 / 595,874 B)
+  - 2 current TWSE previews × 9 windows = 18 requests (`TWTC9U` 9 / 1,665 B, `TWTB7U` 9 / 1,980 B)
+  - TWSE ETF archive list pages walked per window (`ETFortune/announcementList`,
+    newest-to-oldest, stopping once all window ETFs resolve): **259 requests** / 8,146,845 B
+    (windows 1–9: 56, 54, 41, 33, 31, 24, 15, 0, 5 pages)
+  - TWSE ETF split/reverse-split notices (`ETFortune/announcement`): **12 requests** / 316,844 B
+    (all 12 TWTCAU events: 6 reverse splits + 6 splits including blank-type `00631L`)
+  - TWSE par-value official letters (`announcement` + `announcement_detail`): **14 requests** / 14,986 B (7 search + 7 detail)
+  - TWSE capital-reduction details (`TWTAVUDetail`): **39 requests** / 19,968 B
+  - TWSE stock-dividend details (`TWT49UDetail`): **266 requests** / 135,664 B
+- **Totals, peak per window, and wall time**: **689 requests**, **9,922,029 B (~9.46 MiB)**
+  total responses, **>= 3,445 s (~57.4 min)** lower-bound wall time at `min_interval_seconds = 5.0`
+  (plus HTTP RTT). Peak single window is **113 requests** (window 4 `2025-08-14..2025-11-13`,
+  well under the `1,024`-request cap) and **1,868,548 B (~1.78 MiB)** responses (window 1
+  `2024-11-11..2025-02-10`, well under the `64 MiB` per-run response cap).
+- **Unchanged caps, cleanup, and daily 7-day budget**: Existing per-run caps
+  (`1,024` requests, `64 MiB` responses, `12,000` rows, `400` ETF archive pages,
+  `max_connections=1`, `>=5 s` spacing), existing 90-day collector bundle pruner,
+  and hosted `128 MiB` raw bundle cache / JSONL run-file cleanup remain unchanged.
+  The daily 7-day run budget from `COLLECTOR-TW-CORPORATE-ACTIONS-DAILY-TIMER-20261203`
+  is unchanged (1 run/day at 10:45 UTC / 18:45 Asia/Taipei; 11–31 requests/run,
+  median 13, p95 22; 7,141–110,904 B/run, median 16,835 B, p95 80,617 B; 1 bundle/day
+  retained <=90 days; hosted SQLite ~33 KiB/day and hosted JSONL ~0.94 MiB/day
+  before write-time pruning; 0 new writers).
 
 Consumer contract for dataset owner `2dc972b7`
 (`GOVERNED-PRICES-SPLIT-ADJUSTED-DATASET-AND-POOL-MARKET-20261202`), paper owner

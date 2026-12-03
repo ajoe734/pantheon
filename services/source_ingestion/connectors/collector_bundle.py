@@ -836,13 +836,44 @@ def observed_from_collector_status(
     }
 
 
-def source_offering(status_doc: Mapping[str, Any] | None, source_id: str) -> dict[str, Any]:
-    """Additive host admission. Legacy status without offered retains its old behaviour."""
-    sources = (status_doc or {}).get("sources", {})
+_MISSING_SOURCE_ENTRY = object()
+
+
+def source_offering(
+    status_doc: Mapping[str, Any] | None,
+    source_id: str,
+    *,
+    has_consumed: bool = True,
+) -> dict[str, Any]:
+    """Additive host admission. Legacy status without offered retains its old behaviour.
+
+    When ``status_doc`` was read successfully (a mapping with a valid ``sources``
+    collection), has no entry for ``source_id``, and the connector has never
+    consumed a collector bundle (``has_consumed=False``), return ``offered: False``
+    with reason ``collector_source_not_installed`` so the scheduler skips it
+    without minting failed runs or DLQ rows before the host installs the source.
+    Unreadable/malformed status documents, previously consumed connectors, and
+    present entries without a boolean ``offered`` field stay fail-closed.
+    """
+    if not isinstance(status_doc, Mapping) or "sources" not in status_doc:
+        return {"offered": None, "reason": "collector_offering_unverified"}
+    sources = status_doc.get("sources")
+    source_key = str(source_id or "").strip()
     if isinstance(sources, list):
-        entry = next((s for s in sources if isinstance(s, Mapping) and s.get("source_id") == source_id), {})
+        entry: Any = next(
+            (s for s in sources if isinstance(s, Mapping) and s.get("source_id") == source_key),
+            _MISSING_SOURCE_ENTRY,
+        )
+        valid_sources = all(isinstance(s, Mapping) for s in sources)
+    elif isinstance(sources, Mapping):
+        entry = sources.get(source_key, _MISSING_SOURCE_ENTRY)
+        valid_sources = all(isinstance(v, Mapping) for v in sources.values())
     else:
-        entry = sources.get(source_id, {}) if isinstance(sources, Mapping) else {}
+        return {"offered": None, "reason": "collector_offering_unverified"}
+    if entry is _MISSING_SOURCE_ENTRY:
+        if source_key and valid_sources and not has_consumed:
+            return {"offered": False, "reason": "collector_source_not_installed"}
+        return {"offered": None, "reason": "collector_offering_unverified"}
     if not isinstance(entry, Mapping) or not isinstance(entry.get("offered"), bool):
         return {"offered": None, "reason": "collector_offering_unverified"}
     state = str(entry.get("status") or "")
