@@ -6,8 +6,9 @@
   "register_class": "RC1 required-check reader-audit class (docs/operations/problem-register.md, PR #8329 at 057812a1bf, predecessor #8276)",
   "status": "implemented_source_verified_review_and_ci_pending",
   "delivery_state": "source change ready for normal required CI and independent Codex review; not yet merged, deployed, or accepted",
-  "origin_dev_sha": "501aa7e3905726e72223bbb875f8000d79ab5b78",
+  "origin_dev_sha": "37fbc57b14ff7389d4fa39a2dbf12ebae7f6a0e0",
   "initial_reproduction_dev_sha": "0ff54680f28a532c865bdbb0138fc38996cd2cc4",
+  "intermediate_synced_dev_sha": "501aa7e3905726e72223bbb875f8000d79ab5b78",
   "incident_and_lineage": {
     "ops_register_pr": 8329,
     "ops_register_commit": "057812a1bf",
@@ -300,7 +301,7 @@
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory scripts/test_auto_deploy_dev_pair.py::test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201 scripts/test_auto_deploy_dev_pair.py::test_reader_guard_runs_unconditionally_on_every_pull_request scripts/test_auto_deploy_dev_pair.py::test_non_reader_rows_are_per_site_and_unrelated_rows_are_independent",
       "exit_status": 0,
-      "result": "4 passed in 45.30s on exact candidate base 501aa7e3905726e72223bbb875f8000d79ab5b78 with both scoped evidence files present"
+      "result": "4 passed in 51.57s on exact synced candidate base 37fbc57b14ff7389d4fa39a2dbf12ebae7f6a0e0 (includes PR #8329, #8330, #8333; verified 0 new/changed reader sites in #8333)"
     },
     {
       "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py --output /tmp/ci-reader-inventory-refresh-storage-check.json",
