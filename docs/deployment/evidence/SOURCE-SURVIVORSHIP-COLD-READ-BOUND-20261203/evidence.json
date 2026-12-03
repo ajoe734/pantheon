@@ -9,7 +9,7 @@
   "source_base": "e6cb38fa10695efbcc2595f05a16b42412b25958",
   "anchor_commit": "91c7f34820e7830bfff8cfb2e7aaaae3b4319a9c",
   "delivery": {
-    "review": "pending independent Claude review",
+    "review": "pending fresh independent Claude review after real-data timeout return",
     "merge": "pending",
     "hosted": "pending original discovery/replay owner; no deployment or acceptance claimed"
   },
@@ -36,7 +36,9 @@
   "root_cause": [
     "The scan-local DailyBarsReader cached every parsed day manifest, including capture row identities, for the full window.",
     "Research requested every no-close code in both venues although its market contains only 60 symbols. Capture sets, suspension sorted lists, public lists and consumer copies scaled with the all-market symbol-days.",
-    "Large complete results exceed the existing 8 MiB memo entry budget and are never inserted. The second read rebuilds them while the preceding market/result may remain alive; it is not a warm cache hit."
+    "Large complete results exceed the existing 8 MiB memo entry budget and are never inserted. The second read rebuilds them while the preceding market/result may remain alive; it is not a warm cache hit.",
+    "DEC03_COLD_PROFILE_501 additionally measured capture 31.57 s (11.49 s reading 754,342,885 B legacy lineage) and suspension 20.96 s. Legacy days without status rows built unused row-ID joins; repeated suspension observations were rescanned for every session.",
+    "DEC03_PR8386_EXACT_HEAD_PREFLIGHT_FAIL reproduced the original 90-second deadline on bb33430f1 at 318804 KiB RSS, not an OOM. The earlier synthetic fixture lacked these legacy-capture and duplicate-event shapes and did not validate the real-data tail."
   ],
   "change_contract": {
     "source_call": "attest_daily_bars_window(root, sessions, *, symbols=None)",
@@ -45,7 +47,8 @@
     "default": "symbols=None preserves the full response and existing evidence digest. The default all-market builder remains unprojected.",
     "cache": "Same existing 8-entry / 8 MiB memo, no second cache. Key binds normalized projection plus existing exact evidence signatures; projected evidence_digest binds that projection. All original invalidation and post-read race refusal remain.",
     "caller": "TemplateDemandSearch explicitly calls market_from_dataset(..., project_non_traded=True), which supplies its sorted exact market symbols once per preflight before templates. The shared market_from_dataset default and card resolver keep the unprojected two-argument owner call. Deadline/read slot/trial/resource guards and template definitions unchanged.",
-    "release": "Only the scan-local reader clears its parsed manifest cache after each day. No shared reader semantics, writer, job, collector request, service memory cap or live container changes."
+    "release": "Only the scan-local reader clears its parsed manifest cache after each day. No shared reader semantics, writer, job, collector request, service memory cap or live container changes.",
+    "hotpaths": "Still read and validate every day lineage (including legacy fallback and committed manifest binding). Only build row identity/prefix indexes when actual status rows need a join; allocate each venue ref/known set once. Read all official suspension range evidence, deduplicate qualified symbol/start/end intervals and apply the optional projection once before session expansion. Resume boundary remains exclusive; distinct intervals are preserved."
   },
   "offline_replay": {
     "fixture": {
@@ -156,7 +159,7 @@
       "warm_parquet_reads": 0,
       "warm_seconds": 0.051533257006667554
     },
-    "reproduce": "Extract reproduction_source_lines below into /tmp/source-cold-replay.py. In this task checkout, run the build mode once, then baseline, unprojected and candidate in separate foreground timeout 180 processes with /tmp/source-survivorship-window-venv/bin/python. Use a fresh caller-selected /tmp directory. Exact prior official proof is required at PROOF. The probe command below needs no fixture writer on hosted.",
+    "reproduce": "Historical first-revision samples above are retained, not accepted hosted proof. Current reproduction_source_lines below exercise the rework: extract to /tmp/source-cold-hotpaths-replay.py, run build once with a fresh caller-selected /tmp root, then prior-projected, candidate-projected (twice fresh), prior-full and candidate-full in separate timeout 180 foreground processes with .venv-pantheon/bin/python3. Prior modes load bb33430f1. Compare complete attestation SHA256 for each pair. Require original official PROOF; delete only this generated fixture after all readers exit.",
     "reproduction_source_lines": [
       "import hashlib, importlib.util, json, re, resource, subprocess, sys, tempfile, time",
       "from datetime import date, timedelta",
@@ -172,19 +175,19 @@
       " root.mkdir(parents=True,exist_ok=True)",
       " md=root/'daily_bars'/'_manifest';md.mkdir(parents=True)",
       " ld=root/'lineage';ld.mkdir()",
-      " codes=[str(i) for i in range(100000,106000)]",
+      " codes=[str(i) for i in range(100000,101000)]",
       " for day in sessions:",
       "  caps=[]",
       "  for v,src,ep in [('TWSE','collector-tw-twse-price-history','MI_INDEX'),('TPEx','collector-tw-tpex-price-history','dailyQuotes')]:",
-      "   caps.append(dict(venue=v,collector_source_id=src,upstream_endpoint=ep,bundle_sha12='0123456789ab',status_known=True,row_source_ids=[f'src-{i}' for i in codes]))",
+      "   caps.extend(dict(venue=v,collector_source_id=src,upstream_endpoint=ep,bundle_sha12='0123456789ab',row_source_id=f'src-{i}') for i in codes)",
       "   p=root/'normalized'/'tw_market_status_capture'/f'date={day}'/f'{v}.jsonl';p.parent.mkdir(parents=True,exist_ok=True)",
       "   sha=('a' if v=='TWSE' else 'b')*64",
       "   p.write_text(json.dumps({'metadata':{'content_hash':'sha256:'+sha,'available_time':'2026-12-03T01:00:00Z','collector':{'source_id':src,'bundle_sha256':sha,'bundle_status':'complete'},'normalized_row':{'schema_version':'tw_market_status_capture.v1','dataset':'tw_market_status_capture','trade_date':day,'exchange':v,'venue':v,'upstream_endpoint':ep,'response_sha256':sha,'status_known':True,'no_data':False,'row_count':6000,'non_traded':codes}}})+'\\n')",
-      "  (md/f'date={day}.json').write_text(json.dumps({'content_digest':'fixture-'+day,'files':[],'lineage_captures':{'r':caps}}))",
+      "  (md/f'date={day}.json').write_text(json.dumps({'content_digest':'fixture-'+day,'files':[],'lineage_refs':['r']}))",
       "  (ld/f'date={day}.json').write_text(json.dumps({'runs':{'r':{'captures':caps}}}))",
       " p=root/'normalized'/'tw_trading_suspension'/'date=2026-12-02'/'records.jsonl';p.parent.mkdir(parents=True)",
       " endpoints=[('TWSE','https://www.twse.com.tw/rwd/zh/afterTrading/TWTAWU?startDate=20241111&endDate=20261202')]+[('TPEx',f'https://www.tpex.org.tw/www/zh-tw/bulletin/sprcHis?date={y}') for y in [2024,2025,2026]]",
-      " p.write_text('\\n'.join(json.dumps({'metadata':{'normalized_row':{'dataset':'tw_trading_suspension','venue':v,'api_endpoint':e}}}) for v,e in endpoints))",
+      " p.write_text('\\n'.join(json.dumps({'metadata':{'normalized_row':{'dataset':'tw_trading_suspension','venue':v,'api_endpoint':e,'symbol':code,'suspended_date':'2025-01-01','resumed_date':'2025-06-01'}}}) for v,e in endpoints for code in codes for repeat in range(25)))",
       " # All missing weekdays are fixture closures, NOT a new claim about real official records.",
       " p=root/'normalized'/'tw_trading_holidays'/'date=2026-12-02'/'records.jsonl';p.parent.mkdir(parents=True)",
       " rows=[];d=date.fromisoformat(sessions[0]);end=date.fromisoformat(sessions[-1]);known=set(sessions)",
@@ -194,16 +197,16 @@
       "    rows.append({'metadata':{'normalized_row':{'dataset':'tw_trading_holidays','venue':v,'api_endpoint':e,'date':d.isoformat(),'closed':True}}})",
       "  d+=timedelta(days=1)",
       " p.write_text('\\n'.join(json.dumps(r) for r in rows))",
-      " print(json.dumps({'fixture':'synthetic-status-cardinality-on-exact-exported-session-list','sessions':len(sessions),'codes_per_venue_day':6000,'files':sum(1 for p in root.rglob('*') if p.is_file()),'bytes':sum(p.stat().st_size for p in root.rglob('*') if p.is_file()),'proof_sha256':hashlib.sha256(PROOF.read_bytes()).hexdigest()}));sys.exit()",
-      "if MODE=='baseline':",
+      " print(json.dumps({'fixture':'synthetic-legacy-lineage-and-recollected-events-on-exact-exported-session-list','sessions':len(sessions),'codes_per_venue_day':1000,'suspension_rows':100000,'files':sum(1 for p in root.rglob('*') if p.is_file()),'bytes':sum(p.stat().st_size for p in root.rglob('*') if p.is_file()),'proof_sha256':hashlib.sha256(PROOF.read_bytes()).hexdigest()}));sys.exit()",
+      "if MODE.startswith('prior'):",
       " for name in ['candidate_pool_market_feed','survivorship_attestation']:",
       "  fullname='services.source_ingestion.'+name",
       "  path='services/source_ingestion/'+name+'.py'",
-      "  code=subprocess.check_output(['git','show','e6cb38fa10695efbcc2595f05a16b42412b25958:'+path],text=True)",
+      "  code=subprocess.check_output(['git','show','bb33430f11ec93c6e301eb8e2dd774303c934fe0:'+path],text=True)",
       "  spec=importlib.util.spec_from_loader(fullname,loader=None);module=importlib.util.module_from_spec(spec);sys.modules[fullname]=module",
       "  exec(compile(code,'<baseline '+path+'>','exec'),module.__dict__)",
       "from services.source_ingestion.survivorship_attestation import attest_daily_bars_window, _WINDOW_CACHE",
-      "kwargs={} if MODE in ('baseline','unprojected') else {'symbols':[str(i)+'.TW' for i in range(100000,100060)]}",
+      "kwargs={} if MODE.endswith('full') else {'symbols':[str(i)+'.TW' for i in range(100000,100060)]}",
       "from services.source_ingestion import candidate_pool_market_feed as feed",
       "phases=[]",
       "for name in ['_read_captures_from_daily_bars', '_suspension_captures', '_read_closed_days']:",
@@ -222,16 +225,6 @@
   },
   "validation": [
     {
-      "command": "timeout 180 /tmp/source-survivorship-window-venv/bin/python -m pytest -q services/source_ingestion/tests/test_survivorship_attestation.py services/source_ingestion/tests/test_candidate_pool_market_feed.py services/source_ingestion/tests/test_daily_bars_reader.py services/source_ingestion/tests/test_tw_suspension_holidays_intake.py",
-      "exit_code": 0,
-      "result": "104 passed in 85.45 s"
-    },
-    {
-      "command": "timeout 600 /tmp/template-refusals-venv/bin/python -m pytest -q services/research/tests/test_template_demand_search.py",
-      "exit_code": 0,
-      "result": "82 passed in 230.83 s"
-    },
-    {
       "command": "timeout 90 /tmp/source-survivorship-window-venv/bin/python -m pytest -q services/source_ingestion/tests/test_candidate_pool_market_feed.py::test_daily_bars_captures_equal_the_run_file_captures_on_the_real_pages",
       "exit_code": 0,
       "result": "1 passed in 6.18 s; real recorded official pages project identical refs/status sets"
@@ -242,44 +235,34 @@
       "result": "2 passed in 5.38 s after final read-metadata cleanup; same selected halt map and compiled artifact with full vs projected evidence"
     },
     {
-      "command": "python3 scripts/check_storage_manifest.py",
-      "exit_code": 0,
-      "result": "passed=true; failures=[]; 389 unchanged entries"
-    },
-    {
-      "command": "git diff --check",
-      "exit_code": 0,
-      "result": "Passed; commit trailers and diff_budget passed. Evidence remains below 400 lines; storage manifest unchanged and passed. Checkout-scoped packaging check-only passed."
-    },
-    {
-      "command": "initial timeout 240 Research full-file batch",
-      "exit_code": 124,
-      "result": "Not counted as passed. Rerun with a bounded 600 s batch completed, as recorded above."
-    },
-    {
-      "command": "initial focused Research projection test",
-      "exit_code": 1,
-      "result": "Test incorrectly expected artifact.checksum; fixed to compare the whole compiled artifact under identical dataset and selected symbols. Final focused test passed."
-    },
-    {
       "command": "python3 scripts/dev/provision_python_distribution.py --dependency-python /tmp/template-refusals-venv/bin/python",
       "exit_code": 0,
       "result": "Checkout-scoped .venv-pantheon verified from foreign cwd without PYTHONPATH; shared environments were not modified."
     },
     {
+      "command": "timeout 600 .venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_template_demand_search.py",
+      "exit_code": 0,
+      "result": "82 passed in 215.68 s on the final explicit template-search opt-in and unchanged shared default/card behavior. Last rebase adds only CI docs-classification files; product source unchanged."
+    },
+    {
+      "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_survivorship_attestation.py::test_legacy_capture_without_status_rows_keeps_unknown_without_expanding_row_ids services/source_ingestion/tests/test_survivorship_attestation.py::test_recollected_suspension_intervals_are_unique_and_projected_before_sessions",
+      "exit_code": 0,
+      "result": "2 passed in 1.86 s; focused new regressions."
+    },
+    {
       "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_survivorship_attestation.py services/source_ingestion/tests/test_candidate_pool_market_feed.py services/source_ingestion/tests/test_daily_bars_reader.py services/source_ingestion/tests/test_tw_suspension_holidays_intake.py",
       "exit_code": 0,
-      "result": "105 passed in 133.03 s after rebase; includes final executable probe regression."
+      "result": "107 passed in 86.78 s; includes actual recorded official pages, full/projected status proof, corrupt lineage refusal, checksum/known-halt behavior and rework regressions. Log: /tmp/source-cold-hotpaths-source.log."
     },
     {
       "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/research/alpha_replication/test_card_production_wiring.py services/research/tests/test_template_demand_search.py::test_source_owner_attests_exact_screened_sessions services/research/tests/test_template_demand_search.py::test_real_source_projection_matches_full_status_on_the_exact_market services/research/tests/test_template_demand_search.py::test_second_demand_reuses_source_memo_with_one_owner_call_per_search",
       "exit_code": 0,
-      "result": "40 passed in 17.07 s; original card/default consumers retain the unprojected owner call while the real template-search path opts into its exact symbol projection."
+      "result": "40 passed in 16.75 s; post-base-refresh consumer/default/card tests. Log: /tmp/source-cold-hotpaths-consumers.log."
     },
     {
-      "command": "timeout 600 .venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_template_demand_search.py",
+      "command": "python3 scripts/check_storage_manifest.py; git diff --check",
       "exit_code": 0,
-      "result": "82 passed in 215.68 s on the final explicit template-search opt-in and unchanged shared default/card behavior. Last rebase adds only CI docs-classification files; product source unchanged."
+      "result": "passed=true, failures=[], 389 unchanged entries; no whitespace errors."
     }
   ],
   "recorded_numeric_gate": {
@@ -295,46 +278,13 @@
       ],
       "export_sha256": "7af9415dfb654492d5b09ba18b143f6868dbb1b96d6f58de07275b9f08d74c43",
       "seconds": 54.87,
-      "load_average_before": [
-        3.89,
-        4.17,
-        3.58
-      ],
-      "load_average_after": [
-        4.35,
-        4.26,
-        3.65
-      ],
-      "baseline_rss_bytes": 120254464,
       "peak_rss_bytes": 543408128,
-      "end_rss_bytes": 533573632,
-      "post_gc_rss_bytes": 525213696,
-      "increment_bytes": 423153664,
-      "increment_mib": 403.55,
       "admission_status": "rejected",
       "real_backtest_validation": {
         "passed": false,
         "evidence": "Backtest must include both buy-and-hold same-symbol and 0050 benchmarks"
       },
-      "screened_protocols": 1,
-      "control_protocols": 0,
-      "protocols": [
-        {
-          "stage": "screened_protocol",
-          "status": "completed",
-          "backend": "vectorbt_portfolio",
-          "before_rss_bytes": 120283136,
-          "after_rss_bytes": 529891328,
-          "dataset_rows": 28246
-        }
-      ],
-      "versions": {
-        "vectorbt": "1.1.1",
-        "numba": "0.68.1",
-        "pandas": "3.0.6",
-        "numpy": "2.4.6",
-        "pydantic": "2.13.5"
-      }
+      "raw_receipt": "/tmp/source-cold-recorded-numeric.json (historical diagnostic; completed screened protocol, missing 0050 benchmark, not accepted)"
     },
     "interpretation": "Real recorded 58x487 protocol completed, but the existing benchmark-only exclusions remove 0050 and therefore fail real_backtest_validation before all numeric gates; this is not claimed as a full accepted gate or hosted proof.",
     "benchmark_only_diagnostic": {
@@ -349,11 +299,17 @@
     "memory_cap": "Unchanged one existing memo <=8 entries AND <=8388608 counted Python bytes total; oversize results bypass it. Replay measured 3124656 bytes for one projected result. One parsed day manifest retained by this local scan; no reader-wide policy change.",
     "growth_and_cleanup": "0 new persistent bytes/day, 0 new file/table/queue/cache/job. Existing memo evicts oldest first to both caps and vanishes on process exit; each day manifest is released during the scan. No additional persisted Research receipt fields.",
     "service_cap": "No compose change or permanent cap raise derived from synthetic replay. Declared Dev steady limit 1536m, fallback/staging unchanged. Existing owner must close the temporary live 3 GiB posture through the existing release workflow.",
-    "manual_replay_writer": "Developer fixture only: one caller-selected /tmp directory, 2006 files / 229595962 B at 501x6000; 0 scheduled growth/day. Only one fixture per invocation, measured caps are caller arguments fixed in reproduction, remove the task fixture on completion. Numeric harness uses existing TemporaryDirectory (<1 MiB files) removed on exit. No runtime storage-manifest addition.",
+    "manual_replay_writer": "One developer-only fixture per invocation: fixed 501 sessions, 1000 legacy capture IDs per venue/day, 100000 suspension observations, 2006 files / 211283516 B. No schedule or growth/day; caller chooses a fresh /tmp root, removes it after foreground readers exit. No new runtime writer, memo, queue, cap or storage-manifest entry. First-revision fixture budget/cleanup remains historical below.",
     "manual_fixture_cleanup": {
       "files_removed": 2006,
       "bytes_removed": 229595962,
       "path": "/tmp/source-cold-501-fixture",
+      "exists_after_cleanup": false
+    },
+    "hotpath_fixture_cleanup": {
+      "path": "/tmp/source-cold-hotpaths-fixture",
+      "files_removed": 2006,
+      "bytes_removed": 211283516,
       "exists_after_cleanup": false
     }
   },
@@ -389,5 +345,30 @@
       "finding": "The original full_eval.py diagnostic excludes 0050 entirely, so it lacks the required 0050 benchmark and rejects real_backtest_validation despite a completed protocol. Keep the missing-benchmark result visible; do not relax the gate or alter benchmark source semantics."
     }
   ],
-  "integration_base": "88c9797f64e3c06e22ded66c7c72a50ac48ebfda"
+  "integration_base": "d012459b8f2b0b0d46b680382360f60269603fe4",
+  "profile_rework": {
+    "prior_pr_head": "bb33430f11ec93c6e301eb8e2dd774303c934fe0",
+    "implementation_anchor": "13c12dc93",
+    "canonical_real_data_failure": "DEC03_PR8386_EXACT_HEAD_PREFLIGHT_FAIL: false/false at 90.004 s, peak cgroup 715866112 B, process RSS 318804 KiB, no memory failure. Raw: /tmp/pantheon-delivery-audit-20261201/research-capacity-pr8386-bb33430-first-20261203.jsonl",
+    "canonical_real_data_profile": "DEC03_COLD_PROFILE_501: capture 31.5667 s, lineage 11.4870 s, status overlay 2.2922 s, suspension 20.9620 s, calendar 3.9043 s, signatures/manifests 1.1135 s, read_not_traded 0.3509 s. Raw: /tmp/pantheon-delivery-audit-20261201/research-capacity-candidate-profile-2a135aed-20261203.jsonl. Diagnostic permitted 200 s solely to observe finish (57.57 s); production deadline stays 90 s.",
+    "fixture": {
+      "fixture": "synthetic-legacy-lineage-and-recollected-events-on-exact-exported-session-list",
+      "sessions": 501,
+      "codes_per_venue_day": 1000,
+      "suspension_rows": 100000,
+      "files": 2006,
+      "bytes": 211283516,
+      "proof_sha256": "ca59c4b85e06e8002b65fac78092bdad5067898db20373299246d5915ce0b03a"
+    },
+    "limitations": "Synthetic legacy fallback lineage, status overlays and repeated suspension records on the exact exported 501 session list. Holiday closures are fixture facts; no real price Parquet or combined native numeric caller. Fresh local processes/ru_maxrss only, not actual service cgroup evidence. No new hosted trials or container mutations; actual-data tail remains unverified until original coordinator runs the existing approved-head two-sample acceptance.",
+    "samples": [
+      {"mode":"prior-projected","attestation_sha256":"541b6c6854ee4e1aa2e225b8256342fb7e48a04a180950abf033d486291630e1","phase_samples":[{"phase":"_read_captures_from_daily_bars","seconds":3.3534757589222863,"peak_rss_bytes":90148864},{"phase":"_suspension_captures","seconds":4.481963854981586,"peak_rss_bytes":113479680},{"phase":"_read_closed_days","seconds":0.09390025399625301,"peak_rss_bytes":113479680}],"peak_after_warm_bytes":113479680,"cold_seconds":8.129448695923202,"warm_seconds":0.04779040697030723,"baseline_rss_bytes":45993984,"peak_rss_bytes":113479680,"window":{"first":"2024-11-11","last":"2026-12-02","sessions":501},"flags":[true,true],"memo_entries":1,"memo_bytes":3466661,"equal":true,"non_traded_symbols":30060},
+      {"mode":"candidate-projected","attestation_sha256":"541b6c6854ee4e1aa2e225b8256342fb7e48a04a180950abf033d486291630e1","phase_samples":[{"phase":"_read_captures_from_daily_bars","seconds":1.8884707430843264,"peak_rss_bytes":89710592},{"phase":"_suspension_captures","seconds":0.676311140996404,"peak_rss_bytes":90103808},{"phase":"_read_closed_days","seconds":0.09556224395055324,"peak_rss_bytes":90103808}],"peak_after_warm_bytes":93904896,"cold_seconds":2.871897266013548,"warm_seconds":0.0480718279723078,"baseline_rss_bytes":45928448,"peak_rss_bytes":91152384,"window":{"first":"2024-11-11","last":"2026-12-02","sessions":501},"flags":[true,true],"memo_entries":1,"memo_bytes":3466661,"equal":true,"non_traded_symbols":30060},
+      {"mode":"candidate-projected","attestation_sha256":"541b6c6854ee4e1aa2e225b8256342fb7e48a04a180950abf033d486291630e1","phase_samples":[{"phase":"_read_captures_from_daily_bars","seconds":1.8619839940220118,"peak_rss_bytes":89464832},{"phase":"_suspension_captures","seconds":0.6235521140042692,"peak_rss_bytes":89858048},{"phase":"_read_closed_days","seconds":0.09336039493791759,"peak_rss_bytes":89858048}],"peak_after_warm_bytes":93659136,"cold_seconds":2.7822790310019627,"warm_seconds":0.047024067025631666,"baseline_rss_bytes":45862912,"peak_rss_bytes":90906624,"window":{"first":"2024-11-11","last":"2026-12-02","sessions":501},"flags":[true,true],"memo_entries":1,"memo_bytes":3466661,"equal":true,"non_traded_symbols":30060},
+      {"mode":"prior-full","attestation_sha256":"9a45f3e31463658a1219b5129f7e4c16d81ba418e270a4210b57f3c9748824c6","phase_samples":[{"phase":"_read_captures_from_daily_bars","seconds":3.1950215080287308,"peak_rss_bytes":181116928},{"phase":"_suspension_captures","seconds":5.107760468963534,"peak_rss_bytes":234201088},{"phase":"_read_closed_days","seconds":0.10365503397770226,"peak_rss_bytes":234201088},{"phase":"_read_captures_from_daily_bars","seconds":3.050213536946103,"peak_rss_bytes":286314496},{"phase":"_suspension_captures","seconds":4.893771969946101,"peak_rss_bytes":321703936},{"phase":"_read_closed_days","seconds":0.09397622500546277,"peak_rss_bytes":321703936}],"peak_after_warm_bytes":348594176,"cold_seconds":9.006551866070367,"warm_seconds":8.70527147303801,"baseline_rss_bytes":46260224,"peak_rss_bytes":234201088,"window":{"first":"2024-11-11","last":"2026-12-02","sessions":501},"flags":[true,true],"memo_entries":0,"memo_bytes":0,"equal":true,"non_traded_symbols":1002000},
+      {"mode":"candidate-full","attestation_sha256":"9a45f3e31463658a1219b5129f7e4c16d81ba418e270a4210b57f3c9748824c6","phase_samples":[{"phase":"_read_captures_from_daily_bars","seconds":1.958772738929838,"peak_rss_bytes":180678656},{"phase":"_suspension_captures","seconds":1.1067515860777348,"peak_rss_bytes":198373376},{"phase":"_read_closed_days","seconds":0.09591552498750389,"peak_rss_bytes":198373376},{"phase":"_read_captures_from_daily_bars","seconds":1.9384581700433046,"peak_rss_bytes":274001920},{"phase":"_suspension_captures","seconds":1.0149784720269963,"peak_rss_bytes":274001920},{"phase":"_read_closed_days","seconds":0.0976304339710623,"peak_rss_bytes":274132992}],"peak_after_warm_bytes":319614976,"cold_seconds":3.84185981110204,"warm_seconds":3.7794353540521115,"baseline_rss_bytes":46243840,"peak_rss_bytes":208990208,"window":{"first":"2024-11-11","last":"2026-12-02","sessions":501},"flags":[true,true],"memo_entries":0,"memo_bytes":0,"equal":true,"non_traded_symbols":1002000}
+    ],
+    "parity": "Whole default and projected response SHA256 each match prior PR exactly; refs, both-venue flags, no-close lists and suspension-record intervals preserved.",
+    "acceptance": "pending original coordinator after fresh independent Claude review, merge and release; no cap change. Previous real bb33430 timeout remains the last hosted result, not superseded by offline measurements."
+  }
 }
