@@ -559,6 +559,7 @@ class MarketDataStorageWriter:
         *,
         result: Any,
         connector: SourceConnector,
+        extra_protected_corporate_action_paths: Sequence[Path] = (),
     ) -> MarketDataStorageManifest:
         records = [record for record in result.records if not record.is_rejected]
         skipped_not_listed = 0
@@ -707,6 +708,7 @@ class MarketDataStorageWriter:
                 )
 
         if protected_corporate_action_paths:
+            protected_corporate_action_paths.update(extra_protected_corporate_action_paths)
             self._cleanup_corporate_action_run_files(source=source, protected=protected_corporate_action_paths)
         self._dual_write_daily_bars(grouped, result=result, connector=connector)
         return MarketDataStorageManifest(

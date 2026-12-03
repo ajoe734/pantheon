@@ -19,7 +19,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, Sequence
 
 from fastapi import HTTPException
 
@@ -61,6 +61,7 @@ from .external_sources import (
 )
 from .ingest_manager import IngestManager
 from .corporate_action_reader import (
+    CorporateActionUnavailable,
     DATASET as CORPORATE_ACTION_DATASET,
     SOURCE_ID as CORPORATE_ACTION_SOURCE_ID,
     persist_verified_actions,
@@ -606,6 +607,8 @@ def persist_market_data_storage_refs(
     manager: IngestManager,
     market_data_storage_writer: MarketDataStorageWriter,
     result: Any,
+    *,
+    extra_protected_corporate_action_paths: Sequence[Path] = (),
 ) -> dict[str, Any]:
     connector = manager.get_connector(result.run.connector_id)
     if connector is None:
@@ -617,6 +620,12 @@ def persist_market_data_storage_refs(
             "feature_refs": [],
             "summary": {"raw_ref_count": 0, "normalized_ref_count": 0, "feature_ref_count": 0, "normalized_row_count": 0},
         }
+    if extra_protected_corporate_action_paths:
+        return market_data_storage_writer.write_run(
+            result=result,
+            connector=connector,
+            extra_protected_corporate_action_paths=extra_protected_corporate_action_paths,
+        ).to_dict()
     return market_data_storage_writer.write_run(result=result, connector=connector).to_dict()
 
 
@@ -1072,11 +1081,38 @@ def result_error(result: Any) -> str:
     return f"source ingest run ended with status={result.run.status.value}"
 
 
+_UNSET_WATERMARK = object()
+
+
+def _corporate_action_cursor_order(cursor: str) -> tuple[str, int, int]:
+    """Monotonic collector cursor ordering: partial ``<base>|items=<n>`` < complete ``<base>``."""
+    if "|items=" in cursor:
+        base, _, raw_n = cursor.rpartition("|items=")
+        try:
+            return (base, 0, int(raw_n))
+        except ValueError:
+            return (cursor, 1, 0)
+    return (cursor, 1, 0)
+
+
+def _corporate_action_cursor_committed(receipt_watermark: str | None, committed_watermark: str | None) -> bool:
+    """True when ``receipt_watermark`` is at or before ``committed_watermark``."""
+    if not receipt_watermark or not committed_watermark:
+        return False
+    return _corporate_action_cursor_order(receipt_watermark) <= _corporate_action_cursor_order(committed_watermark)
+
+
 class IngestPipelineService:
     """Consolidated ingest execution and post-processing pipeline service."""
 
     def __init__(self, runtime: Any) -> None:
         self.runtime = runtime
+        self.corporate_action_recovery_error: str | None = None
+        if getattr(runtime, "store", None) is not None and getattr(runtime, "market_data_storage_writer", None) is not None:
+            try:
+                self.recover_pending_corporate_action_index()
+            except (OSError, CorporateActionUnavailable, SourceEvidenceError) as exc:
+                self.corporate_action_recovery_error = f"{type(exc).__name__}: {exc}"[:300]
 
     @property
     def manager(self) -> IngestManager:
@@ -1301,6 +1337,12 @@ class IngestPipelineService:
             evidence_refs["market_snapshots"] = market_snapshots
             post_processing_stage = "source_health_usage"
             self.update_source_health_and_usage(connector=connector, result=result, storage_refs=storage_refs)
+            corporate_action_index_state = self._pending_corporate_action_index_state(
+                connector=connector,
+                result=result,
+            )
+            if corporate_action_index_state is not None:
+                evidence_refs["corporate_action_index"] = corporate_action_index_state
             post_processing_stage = "receipt_finalize"
             persist_ingest_receipt(
                 self.store,
@@ -1330,7 +1372,14 @@ class IngestPipelineService:
                     connector=connector,
                     result=result,
                     receipt=self.store.get_receipt(result.run.ingest_run_id),
+                    starting_watermark=starting_watermark,
                 )
+                self.corporate_action_recovery_error = None
+                if corporate_action_index_state is not None:
+                    evidence_refs["corporate_action_index"] = {
+                        **corporate_action_index_state,
+                        "status": "published",
+                    }
         except Exception as exc:
             if watermark_updated:
                 rollback_watermark = starting_watermark or SourceWatermark(
@@ -1368,12 +1417,188 @@ class IngestPipelineService:
             record_search_refresh_event(self.store, result.run, source_search_refresh)
         return result, evidence_refs, source_search_refresh
 
+    @staticmethod
+    def _pending_corporate_action_index_state(
+        *,
+        connector: SourceConnector,
+        result: Any,
+    ) -> dict[str, Any] | None:
+        """Compact durable marker recorded on verified corporate-action receipts pending index publication."""
+        if (
+            connector.connector_id != CORPORATE_ACTION_SOURCE_ID
+            or result.run.status.value != "completed"
+            or not isinstance(getattr(result, "collector_delivery", None), CollectorDelivery)
+        ):
+            return None
+        accepted = [
+            record for record in result.records
+            if not record.is_rejected and record.metadata.get("dataset") in CORPORATE_ACTION_RUN_FILE_DATASETS
+        ]
+        if not accepted:
+            return None
+        action_row_count = sum(
+            1 for record in accepted if record.metadata.get("dataset") == CORPORATE_ACTION_DATASET
+        )
+        return {
+            "status": "pending",
+            "verified_collector_delivery": True,
+            "accepted_count": len(accepted),
+            "action_row_count": action_row_count,
+        }
+
+    @staticmethod
+    def _corporate_action_pending_state(receipt: IngestReceipt) -> Mapping[str, Any] | None:
+        if receipt.connector_id != CORPORATE_ACTION_SOURCE_ID or receipt.status != "completed":
+            return None
+        state = receipt.evidence_refs.get("corporate_action_index")
+        if (
+            not isinstance(state, Mapping)
+            or state.get("status") != "pending"
+            or state.get("verified_collector_delivery") is not True
+        ):
+            return None
+        return state
+
+    def _load_corporate_action_rows_from_receipt(
+        self,
+        receipt: IngestReceipt,
+        state: Mapping[str, Any],
+    ) -> list[Mapping[str, Any]]:
+        """Read verified corporate-action rows from a committed receipt's normalized run files."""
+        storage_refs = receipt.storage_refs if isinstance(receipt.storage_refs, Mapping) else {}
+        if int(storage_refs.get("unlisted_ref_count") or 0) > 0:
+            raise CorporateActionUnavailable("pending corporate-action receipt has unlisted normalized refs")
+        normalized_refs = [
+            ref for ref in (storage_refs.get("normalized_refs") or ())
+            if isinstance(ref, Mapping) and str(ref.get("dataset") or "") in CORPORATE_ACTION_RUN_FILE_DATASETS
+        ]
+        ref_counts = storage_refs.get("ref_counts") if isinstance(storage_refs.get("ref_counts"), Mapping) else {}
+        expected_refs = int(ref_counts.get("normalized") or 0)
+        if expected_refs and len(normalized_refs) < expected_refs:
+            raise CorporateActionUnavailable("pending corporate-action normalized run file is missing")
+        expected_accepted = int(state.get("accepted_count") or 0)
+        expected_actions = int(state.get("action_row_count") or 0)
+        accepted_loaded = 0
+        rows: list[Mapping[str, Any]] = []
+        seen_uris: set[str] = set()
+        for ref in normalized_refs:
+            uri = str(ref.get("uri") or "")
+            if not uri or uri in seen_uris:
+                continue
+            seen_uris.add(uri)
+            path = Path(uri)
+            if not path.is_file():
+                raise CorporateActionUnavailable(f"pending corporate-action normalized file missing: {path.name}")
+            try:
+                with path.open("rt", encoding="utf-8") as handle:
+                    for line in handle:
+                        text = line.strip()
+                        if not text:
+                            continue
+                        entry = json.loads(text)
+                        if (
+                            not isinstance(entry, Mapping)
+                            or entry.get("connector_id") != CORPORATE_ACTION_SOURCE_ID
+                            or entry.get("dataset") not in CORPORATE_ACTION_RUN_FILE_DATASETS
+                        ):
+                            continue
+                        accepted_loaded += 1
+                        if entry.get("dataset") == CORPORATE_ACTION_DATASET:
+                            meta = entry.get("metadata")
+                            nrow = meta.get("normalized_row") if isinstance(meta, Mapping) else None
+                            if not isinstance(nrow, Mapping):
+                                raise CorporateActionUnavailable("pending corporate-action row missing normalized_row")
+                            rows.append(nrow)
+            except CorporateActionUnavailable:
+                raise
+            except (OSError, ValueError) as exc:
+                raise CorporateActionUnavailable("pending corporate-action normalized file is unreadable") from exc
+        if accepted_loaded < expected_accepted or len(rows) < expected_actions:
+            raise CorporateActionUnavailable("pending corporate-action normalized files are incomplete")
+        return rows
+
+    def _mark_corporate_action_receipt_status(self, receipt: IngestReceipt, status: str) -> IngestReceipt:
+        state = receipt.evidence_refs.get("corporate_action_index")
+        if not isinstance(state, Mapping) or state.get("status") == status:
+            return receipt
+        updated = replace(
+            receipt,
+            evidence_refs={
+                **receipt.evidence_refs,
+                "corporate_action_index": {**dict(state), "status": status},
+            },
+        )
+        return self.store.upsert_receipt(updated)
+
+    def _pending_corporate_action_protected_paths(self, connector_id: str) -> tuple[Path, ...]:
+        """Protect normalized run files of pending committed corporate-action receipts from B2 pruning."""
+        if connector_id != CORPORATE_ACTION_SOURCE_ID:
+            return ()
+        watermark = self.store.get_watermark(CORPORATE_ACTION_SOURCE_ID)
+        committed_value = watermark.value if watermark is not None else None
+        if not committed_value:
+            return ()
+        snapshot = self.store.read_connector_freshness_snapshot(CORPORATE_ACTION_SOURCE_ID)
+        protected: list[Path] = []
+        for receipt in snapshot.get("receipts", ()):
+            if self._corporate_action_pending_state(receipt) is None:
+                continue
+            if not _corporate_action_cursor_committed(receipt.watermark, committed_value):
+                continue
+            storage_refs = receipt.storage_refs if isinstance(receipt.storage_refs, Mapping) else {}
+            for ref in storage_refs.get("normalized_refs") or ():
+                if isinstance(ref, Mapping) and str(ref.get("dataset") or "") in CORPORATE_ACTION_RUN_FILE_DATASETS:
+                    uri = str(ref.get("uri") or "")
+                    if uri:
+                        protected.append(Path(uri))
+        return tuple(protected)
+
+    def recover_pending_corporate_action_index(
+        self,
+        *,
+        committed_watermark: Any = _UNSET_WATERMARK,
+        exclude_run_id: str | None = None,
+        mark_uncommitted_superseded: bool = False,
+    ) -> int:
+        """Idempotently publish pending committed corporate-action receipts in arrival order.
+
+        Only receipts with ``status == "completed"``, a verified Collector delivery
+        marker, and a watermark at or before ``committed_watermark`` are published.
+        Uncommitted receipts (interrupted before watermark commit) remain invisible
+        and, once a later committed run completes, are marked ``superseded_uncommitted``.
+        """
+        watermark = (
+            self.store.get_watermark(CORPORATE_ACTION_SOURCE_ID)
+            if committed_watermark is _UNSET_WATERMARK
+            else committed_watermark
+        )
+        committed_value = watermark.value if watermark is not None else None
+        if not committed_value and not mark_uncommitted_superseded:
+            return 0
+        snapshot = self.store.read_connector_freshness_snapshot(CORPORATE_ACTION_SOURCE_ID)
+        published_runs = 0
+        for receipt in snapshot.get("receipts", ()):
+            if exclude_run_id is not None and receipt.ingest_run_id == exclude_run_id:
+                continue
+            state = self._corporate_action_pending_state(receipt)
+            if state is None:
+                continue
+            if _corporate_action_cursor_committed(receipt.watermark, committed_value):
+                rows = self._load_corporate_action_rows_from_receipt(receipt, state)
+                persist_verified_actions(self.market_data_storage_writer.root, rows)
+                self._mark_corporate_action_receipt_status(receipt, "published")
+                published_runs += 1
+            elif mark_uncommitted_superseded:
+                self._mark_corporate_action_receipt_status(receipt, "superseded_uncommitted")
+        return published_runs
+
     def _publish_corporate_action_index(
         self,
         *,
         connector: SourceConnector,
         result: Any,
         receipt: IngestReceipt | None,
+        starting_watermark: Any = _UNSET_WATERMARK,
     ) -> int:
         """Publish verified corporate actions to the in-process index only after committed receipt."""
         if (
@@ -1385,19 +1610,30 @@ class IngestPipelineService:
             or receipt.ingest_run_id != result.run.ingest_run_id
         ):
             return 0
+        prior_watermark = (
+            self.store.get_watermark(CORPORATE_ACTION_SOURCE_ID)
+            if starting_watermark is _UNSET_WATERMARK
+            else starting_watermark
+        )
+        recovered = self.recover_pending_corporate_action_index(
+            committed_watermark=prior_watermark,
+            exclude_run_id=result.run.ingest_run_id,
+            mark_uncommitted_superseded=True,
+        )
         accepted = [
             record for record in result.records
             if not record.is_rejected and record.metadata.get("dataset") in CORPORATE_ACTION_RUN_FILE_DATASETS
         ]
         if not accepted:
-            return 0
+            return recovered
         rows = [
             record.metadata["normalized_row"]
             for record in accepted
             if record.metadata.get("dataset") == CORPORATE_ACTION_DATASET
         ]
         persist_verified_actions(self.market_data_storage_writer.root, rows)
-        return len(rows)
+        self._mark_corporate_action_receipt_status(receipt, "published")
+        return recovered + len(rows)
 
     def _persist_collector_market_storage(self, result: Any) -> dict[str, Any]:
         """Replay verified market rows through their completed persisted receipt.
@@ -1444,8 +1680,17 @@ class IngestPipelineService:
                 reused.append(stored)
             else:
                 fresh.append(record)
-        refs = persist_market_data_storage_refs(
-            self.manager, self.market_data_storage_writer, replace(result, records=tuple(fresh)))
+        protected = self._pending_corporate_action_protected_paths(connector.connector_id)
+        if protected:
+            refs = persist_market_data_storage_refs(
+                self.manager,
+                self.market_data_storage_writer,
+                replace(result, records=tuple(fresh)),
+                extra_protected_corporate_action_paths=protected,
+            )
+        else:
+            refs = persist_market_data_storage_refs(
+                self.manager, self.market_data_storage_writer, replace(result, records=tuple(fresh)))
         new_count = refs["summary"]["normalized_row_count"]
         for key in ("raw_refs", "normalized_refs", "feature_refs"):
             by_uri = {r["uri"]: r for r in refs[key]}

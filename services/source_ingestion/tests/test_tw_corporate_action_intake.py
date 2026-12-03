@@ -855,3 +855,398 @@ def test_b1_twse_par_value_seven_rows_end_to_end_pipeline_and_reader(tmp_path, m
     assert halt_8476["halt_windows"] == [{"action_id": "TWSE:8476:par_value_change:2024-11-11", "symbol": "8476", "venue": "TWSE", "halt_start": "2024-10-31", "resume_date": "2024-11-11"}]
     halt_2327 = read_corporate_actions(root, ["2327.TWSE"], "2025-08-14", "2025-08-15")
     assert halt_2327["halt_windows"] == [{"action_id": "TWSE:2327:par_value_change:2025-08-25", "symbol": "2327", "venue": "TWSE", "halt_start": "2025-08-14", "resume_date": "2025-08-25"}]
+
+
+def test_b3_crash_after_watermark_recovers_on_restart_and_no_new_data(tmp_path, monkeypatch):
+    from services.source_ingestion.runtime import create_runtime
+
+    runtime, connector, root, _ = setup_corporate_action_pipeline(tmp_path, monkeypatch)
+    interrupted_run_id = {}
+
+    def interrupt_before_index(**kwargs):
+        run_id = kwargs["result"].run.ingest_run_id
+        receipt = runtime.store.get_receipt(run_id)
+        interrupted_run_id["id"] = run_id
+        assert receipt is not None and receipt.status == "completed"
+        assert receipt.evidence_refs["corporate_action_index"]["status"] == "pending"
+        assert runtime.store.get_watermark(connector.connector_id) is not None
+        assert list(root.glob("raw/**/persisted_boundary.json"))
+        assert len(list(root.glob("normalized/tw_corporate_action/date=*/*.jsonl"))) == 2
+        raise SystemExit("simulated crash before SQLite publication")
+
+    monkeypatch.setattr(runtime.pipeline, "_publish_corporate_action_index", interrupt_before_index)
+    with pytest.raises(SystemExit, match="simulated crash"):
+        runtime.pipeline.run_job(
+            connector=connector,
+            trace_id="trace-crash-index",
+            trigger_type="scheduled",
+            fetch_batch=runtime.pipeline.configured_fetch(connector.connector_id, trace_id="trace-crash-index"),
+        )
+    with pytest.raises(CorporateActionUnavailable, match="not been ingested"):
+        read_corporate_actions(root, ["0050.TWSE", "00631L"], "2025-06-11", "2026-03-31")
+
+    # Restart recovers pending committed receipt idempotently; scheduled no_new_data pull stays clean.
+    restarted = create_runtime(data_dir=tmp_path / "data")
+    restarted._register_or_validate_connector(connector)
+    assert restarted.store.get_receipt(interrupted_run_id["id"]).evidence_refs["corporate_action_index"]["status"] == "published"
+    next_run, _, _ = restarted.pipeline.run_job(
+        connector=connector,
+        trace_id="trace-crash-restarted",
+        trigger_type="scheduled",
+        fetch_batch=restarted.pipeline.configured_fetch(connector.connector_id, trace_id="trace-crash-restarted"),
+    )
+    assert next_run.run.status.value == "completed" and next_run.run.normalized_count == 0
+    read = read_corporate_actions(root, ["0050.TWSE", "00631L"], "2025-06-11", "2026-03-31")
+    assert {r["symbol"]: r["quantity_factor"] for r in read["actions"]} == {"0050": 4, "00631L": 22}
+    with sqlite3.connect(root / "normalized/tw_corporate_action/actions.sqlite3") as conn:
+        assert conn.execute("SELECT COUNT(*) FROM revisions").fetchone()[0] == 2
+
+
+def test_b3_crash_recovers_on_no_new_data_after_transient_startup_refusal(tmp_path, monkeypatch):
+    from services.source_ingestion import corporate_action_reader as reader_mod
+    from services.source_ingestion.runtime import create_runtime
+
+    runtime, connector, root, _ = setup_corporate_action_pipeline(tmp_path, monkeypatch)
+    interrupted_run_id = {}
+
+    def interrupt_before_index(**kwargs):
+        interrupted_run_id["id"] = kwargs["result"].run.ingest_run_id
+        raise SystemExit("simulated crash before index")
+
+    monkeypatch.setattr(runtime.pipeline, "_publish_corporate_action_index", interrupt_before_index)
+    with pytest.raises(SystemExit, match="simulated crash"):
+        runtime.pipeline.run_job(
+            connector=connector,
+            trace_id="trace-crash-transient-cap",
+            trigger_type="scheduled",
+            fetch_batch=runtime.pipeline.configured_fetch(connector.connector_id, trace_id="trace-crash-transient-cap"),
+        )
+
+    # Startup recovery fails closed under cap without blocking boot; receipt stays pending.
+    monkeypatch.setattr(reader_mod, "MAX_REVISIONS", 1)
+    restarted = create_runtime(data_dir=tmp_path / "data")
+    restarted._register_or_validate_connector(connector)
+    assert restarted.pipeline.corporate_action_recovery_error is not None
+    assert restarted.store.get_receipt(interrupted_run_id["id"]).evidence_refs["corporate_action_index"]["status"] == "pending"
+
+    # Once cap is lifted, the next scheduled no_new_data pull (0 rows) recovers the pending receipt.
+    monkeypatch.setattr(reader_mod, "MAX_REVISIONS", 100_000)
+    next_run, _, _ = restarted.pipeline.run_job(
+        connector=connector,
+        trace_id="trace-crash-no-new-data-recover",
+        trigger_type="scheduled",
+        fetch_batch=restarted.pipeline.configured_fetch(connector.connector_id, trace_id="trace-crash-no-new-data-recover"),
+    )
+    assert next_run.run.status.value == "completed" and next_run.run.normalized_count == 0
+    assert restarted.pipeline.corporate_action_recovery_error is None
+    assert restarted.store.get_receipt(interrupted_run_id["id"]).evidence_refs["corporate_action_index"]["status"] == "published"
+    read = read_corporate_actions(root, ["0050.TWSE", "00631L"], "2025-06-11", "2026-03-31")
+    assert {r["symbol"]: r["quantity_factor"] for r in read["actions"]} == {"0050": 4, "00631L": 22}
+    with sqlite3.connect(root / "normalized/tw_corporate_action/actions.sqlite3") as conn:
+        assert conn.execute("SELECT COUNT(*) FROM revisions").fetchone()[0] == 2
+
+
+@pytest.mark.parametrize("crash_point", ["before_ack", "before_watermark"])
+def test_b3_crash_before_watermark_preserves_precommit_invisibility_and_supersedes(tmp_path, monkeypatch, crash_point):
+    from services.source_ingestion.runtime import create_runtime
+
+    runtime, connector, root, _ = setup_corporate_action_pipeline(tmp_path, monkeypatch)
+    orig_ack = CollectorBundleAdapter._acknowledge_boundary
+    orig_update_wm = runtime.store.update_watermark
+
+    if crash_point == "before_ack":
+        monkeypatch.setattr(
+            CollectorBundleAdapter,
+            "_acknowledge_boundary",
+            lambda self, bundle: (_ for _ in ()).throw(SystemExit("crash before ack")),
+        )
+    else:
+        monkeypatch.setattr(
+            runtime.store,
+            "update_watermark",
+            lambda wm: (_ for _ in ()).throw(SystemExit("crash before watermark")),
+        )
+
+    with pytest.raises(SystemExit, match="crash before"):
+        runtime.pipeline.run_job(
+            connector=connector,
+            trace_id=f"trace-{crash_point}",
+            trigger_type="scheduled",
+            fetch_batch=runtime.pipeline.configured_fetch(connector.connector_id, trace_id=f"trace-{crash_point}"),
+        )
+    aborted_receipt = runtime.store.list_receipts(connector_id=SOURCE)[-1]
+    assert aborted_receipt.status == "completed"
+    assert runtime.store.get_watermark(connector.connector_id) is None
+
+    monkeypatch.setattr(CollectorBundleAdapter, "_acknowledge_boundary", orig_ack)
+    monkeypatch.setattr(runtime.store, "update_watermark", orig_update_wm)
+
+    # Restart must NOT publish an uncommitted receipt that crashed before watermark commit.
+    restarted = create_runtime(data_dir=tmp_path / "data")
+    restarted._register_or_validate_connector(connector)
+    with pytest.raises(CorporateActionUnavailable, match="not been ingested"):
+        read_corporate_actions(root, ["0050.TWSE", "00631L"], "2025-06-11", "2026-03-31")
+
+    # Next scheduled pull re-fetches, commits cleanly, and supersedes the aborted receipt.
+    recovered, _, _ = restarted.pipeline.run_job(
+        connector=connector,
+        trace_id=f"trace-recover-{crash_point}",
+        trigger_type="scheduled",
+        fetch_batch=restarted.pipeline.configured_fetch(connector.connector_id, trace_id=f"trace-recover-{crash_point}"),
+    )
+    assert recovered.run.status.value == "completed" and recovered.run.normalized_count == 2
+    assert restarted.store.get_receipt(aborted_receipt.ingest_run_id).evidence_refs["corporate_action_index"]["status"] == "superseded_uncommitted"
+    assert restarted.store.get_receipt(recovered.run.ingest_run_id).evidence_refs["corporate_action_index"]["status"] == "published"
+    read = read_corporate_actions(root, ["0050.TWSE", "00631L"], "2025-06-11", "2026-03-31")
+    assert {r["symbol"]: r["quantity_factor"] for r in read["actions"]} == {"0050": 4, "00631L": 22}
+    with sqlite3.connect(root / "normalized/tw_corporate_action/actions.sqlite3") as conn:
+        assert conn.execute("SELECT COUNT(*) FROM revisions").fetchone()[0] == 2
+
+
+def test_b3_crash_preserves_correction_history_empty_capture_and_b2_bounds(tmp_path, monkeypatch):
+    from services.source_ingestion import corporate_action_reader as reader_mod
+    from services.source_ingestion import market_data_storage as mds
+    from services.source_ingestion.connectors import collector_bundle as cb_mod
+    from services.source_ingestion.runtime import create_runtime
+
+    runtime, connector, root, host = setup_corporate_action_pipeline(
+        tmp_path,
+        monkeypatch,
+        items=official_items(stamp="2026-12-01T12:00:00Z"),
+        run_id="crash-corr-1",
+        started_at="2026-12-01T12:00:00Z",
+        finished_at="2026-12-01T12:05:00Z",
+    )
+    first, _, _ = runtime.pipeline.run_job(
+        connector=connector,
+        trace_id="trace-crash-corr-1",
+        trigger_type="scheduled",
+        fetch_batch=runtime.pipeline.configured_fetch(connector.connector_id, trace_id="trace-crash-corr-1"),
+    )
+    assert first.run.status.value == "completed"
+
+    # Run 2 carries a business correction for 0050 and crashes before SQLite publication.
+    corrected = official_items(stamp="2026-12-02T12:00:00Z")
+    revised_extra = dict(corrected[0].extra_fields)
+    revised_extra.update(reference_price=47.17, price_factor=47.17 / 188.65)
+    corrected[0] = CollectedItem(
+        item_id=corrected[0].item_id,
+        url=corrected[0].url,
+        fetched_at="2026-12-02T12:00:00Z",
+        published_at="2026-12-02T12:00:00Z",
+        text=corrected[0].text,
+        lang=corrected[0].lang,
+        hashed_author=None,
+        raw_bytes=corrected[0].raw_bytes,
+        raw_extension=corrected[0].raw_extension,
+        extra_fields=revised_extra,
+    )
+    BundleWriter(host).write_bundle(
+        policy=load_collector_config(env={}).get_source(SOURCE),
+        run_id="crash-corr-2",
+        items=corrected,
+        started_at="2026-12-02T12:00:00Z",
+        finished_at="2026-12-02T12:05:00Z",
+    )
+    (host / "status.json").write_text(
+        json.dumps({"sources": {SOURCE: {"status": "complete", "last_run_at": "2026-12-02T12:05:00Z", "last_run_id": "crash-corr-2", "cadence_seconds": 86400}}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        cb_mod,
+        "observed_from_collector_status",
+        lambda *a, **kw: {"health_state": "healthy", "reasons": (), "freshness": {"collector_last_run_at": "2026-12-02T12:05:00Z"}, "last_run": "2026-12-02T12:05:00Z"},
+    )
+    run2_id = {}
+    monkeypatch.setattr(
+        runtime.pipeline,
+        "_publish_corporate_action_index",
+        lambda **kw: (run2_id.__setitem__("id", kw["result"].run.ingest_run_id), (_ for _ in ()).throw(SystemExit("crash on corr-2"))),
+    )
+    with pytest.raises(SystemExit, match="crash on corr-2"):
+        runtime.pipeline.run_job(
+            connector=connector,
+            trace_id="trace-crash-corr-2",
+            trigger_type="scheduled",
+            fetch_batch=runtime.pipeline.configured_fetch(connector.connector_id, trace_id="trace-crash-corr-2"),
+        )
+    assert read_corporate_actions(root, ["0050.TWSE"], "2025-06-11", "2025-06-18")["actions"][0]["reference_price"] == 47.16
+
+    # Block startup recovery transiently; publish Run 3 (empty capture) under tight B2 cap so Run 2's
+    # unpublished normalized files stay protected while old published files are pruned within cap.
+    raw_empty = (FIXTURES / "tpex-etf-ref.json").read_bytes()
+    proof_empty = next(p for p in json.loads((FIXTURES / "provenance.json").read_text()) if p["path"] == "tpex-etf-ref.json")
+    capture = CollectedItem(
+        item_id="capture-tpex-etf-after-corr",
+        url=proof_empty["url"],
+        fetched_at="2026-12-03T12:00:00Z",
+        published_at="2026-12-03T12:00:00Z",
+        text="official empty capture",
+        lang="zh-TW",
+        hashed_author=None,
+        raw_bytes=raw_empty,
+        raw_extension="json",
+        extra_fields={
+            "dataset": "tw_corporate_action_capture",
+            "venue": "TPEx",
+            "report": "etf_split",
+            "trade_date": "2026-12-03",
+            "exchange": "TPEx",
+            "api_endpoint": proof_empty["url"],
+            "response_sha256": hashlib.sha256(raw_empty).hexdigest(),
+            "coverage_start": "2024-11-11",
+            "coverage_end": "2026-12-03",
+        },
+    )
+    BundleWriter(host).write_bundle(
+        policy=load_collector_config(env={}).get_source(SOURCE),
+        run_id="crash-corr-3",
+        items=[capture],
+        started_at="2026-12-03T12:00:00Z",
+        finished_at="2026-12-03T12:05:00Z",
+    )
+    (host / "status.json").write_text(
+        json.dumps({"sources": {SOURCE: {"status": "complete", "last_run_at": "2026-12-03T12:05:00Z", "last_run_id": "crash-corr-3", "cadence_seconds": 86400}}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        cb_mod,
+        "observed_from_collector_status",
+        lambda *a, **kw: {"health_state": "healthy", "reasons": (), "freshness": {"collector_last_run_at": "2026-12-03T12:05:00Z"}, "last_run": "2026-12-03T12:05:00Z"},
+    )
+    monkeypatch.setattr(reader_mod, "MAX_REVISIONS", 2)
+    restarted = create_runtime(data_dir=tmp_path / "data")
+    restarted._register_or_validate_connector(connector)
+    assert restarted.pipeline.corporate_action_recovery_error is not None
+
+    # Lift cap and enforce tight B2 file cap (4 files: 2 protected Run 2 norm + 2 current Run 3 raw/norm).
+    monkeypatch.setattr(reader_mod, "MAX_REVISIONS", 100_000)
+    monkeypatch.setattr(mds, "CORPORATE_ACTION_RUN_FILES_MAX_FILES", 4)
+    run3, _, _ = restarted.pipeline.run_job(
+        connector=connector,
+        trace_id="trace-crash-corr-3",
+        trigger_type="scheduled",
+        fetch_batch=restarted.pipeline.configured_fetch(connector.connector_id, trace_id="trace-crash-corr-3"),
+    )
+    assert run3.run.status.value == "completed"
+    assert restarted.market_data_storage_writer.corporate_action_run_file_cleanup["retained_files"] <= 4
+    assert restarted.store.get_receipt(run2_id["id"]).evidence_refs["corporate_action_index"]["status"] == "published"
+    assert read_corporate_actions(root, ["0050.TWSE"], "2025-06-11", "2025-06-18")["actions"][0]["reference_price"] == 47.17
+    assert read_corporate_actions(root, ["0050.TWSE"], "2025-06-11", "2025-06-18", as_of="2026-12-01T13:00:00Z")["actions"][0]["reference_price"] == 47.16
+
+
+def test_b3_crash_after_sqlite_commit_before_receipt_mark_is_idempotent(tmp_path, monkeypatch):
+    from services.source_ingestion.runtime import create_runtime
+
+    runtime, connector, root, _ = setup_corporate_action_pipeline(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        runtime.pipeline,
+        "_mark_corporate_action_receipt_status",
+        lambda receipt, status: (_ for _ in ()).throw(SystemExit("crash after sqlite commit")),
+    )
+    with pytest.raises(SystemExit, match="crash after sqlite commit"):
+        runtime.pipeline.run_job(
+            connector=connector,
+            trace_id="trace-crash-after-sqlite",
+            trigger_type="scheduled",
+            fetch_batch=runtime.pipeline.configured_fetch(connector.connector_id, trace_id="trace-crash-after-sqlite"),
+        )
+    receipt_before = runtime.store.list_receipts(connector_id=SOURCE)[-1]
+    assert receipt_before.evidence_refs["corporate_action_index"]["status"] == "pending"
+
+    restarted = create_runtime(data_dir=tmp_path / "data")
+    restarted._register_or_validate_connector(connector)
+    assert restarted.store.get_receipt(receipt_before.ingest_run_id).evidence_refs["corporate_action_index"]["status"] == "published"
+    with sqlite3.connect(root / "normalized/tw_corporate_action/actions.sqlite3") as conn:
+        assert conn.execute("SELECT COUNT(*) FROM revisions").fetchone()[0] == 2
+
+
+def test_b3_crash_on_empty_capture_recovers_empty_index_on_restart_and_no_new_data(tmp_path, monkeypatch):
+    from services.source_ingestion.runtime import create_runtime
+
+    raw = (FIXTURES / "tpex-etf-ref.json").read_bytes()
+    proof = next(p for p in json.loads((FIXTURES / "provenance.json").read_text()) if p["path"] == "tpex-etf-ref.json")
+    capture = CollectedItem(
+        item_id="capture-tpex-etf-crash",
+        url=proof["url"],
+        fetched_at="2026-12-02T12:00:00Z",
+        published_at="2026-12-02T12:00:00Z",
+        text="official empty capture",
+        lang="zh-TW",
+        hashed_author=None,
+        raw_bytes=raw,
+        raw_extension="json",
+        extra_fields={
+            "dataset": "tw_corporate_action_capture",
+            "venue": "TPEx",
+            "report": "etf_split",
+            "trade_date": "2026-12-02",
+            "exchange": "TPEx",
+            "api_endpoint": proof["url"],
+            "response_sha256": hashlib.sha256(raw).hexdigest(),
+            "coverage_start": "2024-11-11",
+            "coverage_end": "2026-12-02",
+        },
+    )
+    runtime, connector, root, _ = setup_corporate_action_pipeline(tmp_path, monkeypatch, items=[capture])
+    monkeypatch.setattr(
+        runtime.pipeline,
+        "_publish_corporate_action_index",
+        lambda **kw: (_ for _ in ()).throw(SystemExit("crash on empty capture")),
+    )
+    with pytest.raises(SystemExit, match="crash on empty capture"):
+        runtime.pipeline.run_job(
+            connector=connector,
+            trace_id="trace-empty-crash",
+            trigger_type="scheduled",
+            fetch_batch=runtime.pipeline.configured_fetch(connector.connector_id, trace_id="trace-empty-crash"),
+        )
+    with pytest.raises(CorporateActionUnavailable, match="not been ingested"):
+        read_corporate_actions(root, ["0050"], "2026-12-02", "2026-12-02")
+
+    restarted = create_runtime(data_dir=tmp_path / "data")
+    restarted._register_or_validate_connector(connector)
+    next_run, _, _ = restarted.pipeline.run_job(
+        connector=connector,
+        trace_id="trace-empty-restarted",
+        trigger_type="scheduled",
+        fetch_batch=restarted.pipeline.configured_fetch(connector.connector_id, trace_id="trace-empty-restarted"),
+    )
+    assert next_run.run.status.value == "completed" and next_run.run.normalized_count == 0
+    assert read_corporate_actions(root, ["0050"], "2026-12-02", "2026-12-02")["actions"] == []
+
+
+def test_b3_crash_recovery_fails_closed_if_pending_normalized_file_missing(tmp_path, monkeypatch):
+    from services.source_ingestion.runtime import create_runtime
+
+    runtime, connector, root, _ = setup_corporate_action_pipeline(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        runtime.pipeline,
+        "_publish_corporate_action_index",
+        lambda **kw: (_ for _ in ()).throw(SystemExit("crash before index")),
+    )
+    with pytest.raises(SystemExit, match="crash before index"):
+        runtime.pipeline.run_job(
+            connector=connector,
+            trace_id="trace-missing-norm-crash",
+            trigger_type="scheduled",
+            fetch_batch=runtime.pipeline.configured_fetch(connector.connector_id, trace_id="trace-missing-norm-crash"),
+        )
+    pending_receipt = runtime.store.list_receipts(connector_id=SOURCE)[-1]
+    # Delete one pending normalized run file to simulate corruption/loss before recovery.
+    sorted(root.glob("normalized/tw_corporate_action/date=*/*.jsonl"))[0].unlink()
+
+    restarted = create_runtime(data_dir=tmp_path / "data")
+    restarted._register_or_validate_connector(connector)
+    assert restarted.pipeline.corporate_action_recovery_error is not None
+    assert restarted.store.get_receipt(pending_receipt.ingest_run_id).evidence_refs["corporate_action_index"]["status"] == "pending"
+    with pytest.raises(CorporateActionUnavailable, match="missing"):
+        restarted.pipeline.run_job(
+            connector=connector,
+            trace_id="trace-missing-norm-fail-closed",
+            trigger_type="scheduled",
+            fetch_batch=restarted.pipeline.configured_fetch(connector.connector_id, trace_id="trace-missing-norm-fail-closed"),
+        )
+    assert restarted.store.get_receipt(pending_receipt.ingest_run_id).evidence_refs["corporate_action_index"]["status"] == "pending"
+    with pytest.raises(CorporateActionUnavailable, match="not been ingested"):
+        read_corporate_actions(root, ["0050.TWSE", "00631L"], "2025-06-11", "2026-03-31")

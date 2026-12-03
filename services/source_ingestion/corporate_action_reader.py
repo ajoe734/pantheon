@@ -2,9 +2,11 @@
 
 The accepted ingest owner (``services.source_ingestion.pipeline``) publishes this
 projection only after the authoritative committed source receipt, delivery
-acknowledgement, watermark update, and observed-state write all succeed.
-Adapter verification, raw caching, run-file writes, and delivery acknowledgement
-alone never publish it; no timer or second commit authority is introduced here.
+acknowledgement, watermark update, and observed-state write all succeed, and
+durably recovers pending committed receipts idempotently on restart or subsequent
+verified runs. Adapter verification, raw caching, run-file writes, and delivery
+acknowledgement alone never publish it; no timer or second commit authority is
+introduced here.
 Normalized run files remain bounded evidence; SQLite retains business corrections
 under a stable event id. A missing projection is unavailable, never evidence that
 a symbol had no corporate action.
