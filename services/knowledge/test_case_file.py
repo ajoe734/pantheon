@@ -839,6 +839,9 @@ class CaseFileQueryAttributionTests(unittest.TestCase):
         def call(endpoint, path, **kw):
             if path == "/api/search/v2/query":
                 bodies.append(kw.get("body"))
+                if kw.get("body", {}).get("source_event_id") is None and (sub is not None):
+                    return {"retrieval_mode": "hybrid", "results": [{"result_id": "r1", "relevance_score": 0.5,
+                            "matched_items": [{"object_id": "s1", "excerpt": "an excerpt"}], "citations": []}]}
             return base(endpoint, path, **kw)
 
         with mock.patch.object(cf, "http_json", call):
@@ -869,6 +872,61 @@ class CaseFileQueryAttributionTests(unittest.TestCase):
         self.assertEqual(strip(plain), strip(attributed))
         self.assertEqual(out_plain["digest"], out_attr["digest"])
         self.assertNotIn("evt-1", json.dumps(out_attr))
+
+    def test_empty_and_unavailable_search_keep_the_query_actually_sent(self):
+        from dataclasses import replace
+        import jsonschema
+        from pathlib import Path
+        schema = json.loads(Path(cf.__file__).with_name("case_file.schema.json").read_text())
+        for mode in ("empty", "unavailable"):
+            sent = []
+            base = fake()
+
+            def call(endpoint, path, **kw):
+                if path == "/api/search/v2/query":
+                    sent.append(kw["body"])
+                    if mode == "unavailable":
+                        raise cf.OwnerUnavailable("controlled_owner_unavailable")
+                    return {"retrieval_mode": "hybrid", "results": []}
+                return base(endpoint, path, **kw)
+
+            with mock.patch.object(cf, "http_json", call):
+                out = cf.compose_case_file(replace(subject(), question="Why did exits lag in March?"), OP, OWNERS,
+                                           record_search_request=True)
+            group = out["groups"]["evidence"]
+            self.assertEqual(group["status"], mode)
+            self.assertEqual(group["search_query"], sent[0]["query"])
+            self.assertEqual(group["search_request_id"], sent[0]["request_id"])
+            self.assertNotEqual(group["search_query"], out["lesson_query"]["query"])  # not the Memory lesson query
+            self.assertFalse(group["items"])  # no fabricated hit
+            with mock.patch.object(cf, "http_json", call):
+                default = cf.compose_case_file(replace(subject(), question="Why did exits lag in March?"), OP, OWNERS)
+            self.assertNotIn("search_query", default["groups"]["evidence"])
+            jsonschema.validate(default, schema)  # the schema-conformant default is unchanged
+            with mock.patch.object(cf, "http_json", call):
+                plain = cf.compose_case_file(subject(), OP, OWNERS)
+            self.assertNotIn("search_query", plain["groups"]["evidence"])
+
+    def test_same_strategy_two_questions_issue_distinct_search_queries(self):
+        from dataclasses import replace
+        q1, out1 = self._search_body(OP, replace(subject(), question="Why did exits lag in March?"))
+        q2, out2 = self._search_body(OP, replace(subject(), question="Should the concentration cap be lowered?"))
+        plain, out_plain = self._search_body(OP, subject())
+        self.assertNotEqual(q1["query"], q2["query"])
+        self.assertTrue(q1["query"].startswith("Why did exits lag in March?"))
+        self.assertIn(subject().strategy_family, q1["query"])
+        for body, out in ((q1, out1), (q2, out2)):
+            items = out["groups"]["evidence"]["items"]
+            self.assertTrue(items)
+            self.assertTrue(all(i["subject_fields"]["search_query"] == body["query"] for i in items))
+        # existing consumers: no question -> identical query and no query field on items
+        self.assertEqual(plain["query"], cf.lesson_query(subject())[0])
+        self.assertTrue(all("search_query" not in i["subject_fields"] for i in out_plain["groups"]["evidence"]["items"]))
+        import jsonschema
+        from pathlib import Path
+        schema = json.loads(Path(cf.__file__).with_name("case_file.schema.json").read_text())
+        for out in (out1, out_plain):
+            jsonschema.validate(out, schema)
 
     def test_source_event_ref_bounds(self):
         self.assertEqual(cf.source_event_ref("  rd-abc  "), "rd-abc")

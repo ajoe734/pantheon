@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from services.research.tests.test_meeting_action_tickets import world  # noqa: F401  (owner fixture)
 from fastapi.testclient import TestClient
 
 from integrations.openclaw.persona_agent_sync import PERSONA_AGENT_TOOL_PROFILE
@@ -1474,3 +1475,150 @@ def test_request_receipt_must_bind_trusted_recipient(action_system, monkeypatch)
     propose(gateway, ticket()["ticket_id"], "request_input", missing_requirement="Supply the licensed dated excerpt")
     packet = controller.consume_run(persona, "job-1", run(1))
     assert packet["persona_cycle"]["decisions"][0]["status"] == "unavailable"
+
+
+def _duplicate_pair(research, persona_id, **dup_overrides):
+    """Historical original (returned by meeting mtg-dup) and the open duplicate created from that meeting."""
+    original, note = returned_ticket(research, persona_id)
+    original = copy.deepcopy(original)
+    original["ticket_id"] = original["action_id"] = f"rt-action-{2:032d}"
+    original["review_decision"]["review_source"] = "mtg-dup"
+    original["evidence_refs"] = []
+    dup = ticket(1)
+    dup["meeting_action"].update({"meeting_id": "mtg-dup", "source_action_id": original["ticket_id"], **dup_overrides})
+    research["tickets"] = {dup["ticket_id"]: dup, original["ticket_id"]: original}
+    return dup, original
+
+
+def test_open_duplicate_resolves_to_the_returned_original_work(action_system):
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    dup, original = _duplicate_pair(research, persona["persona_id"])
+    observed = controller.owners.observe_meeting_actions(persona, {})
+    row, = observed["runnable"]
+    assert row["ticket_id"] == original["ticket_id"] and row["state"] == "returned"
+    assert row["acceptance_criterion"] == original["meeting_action"]["acceptance_criterion"]
+    assert row["review_decision"]["reason"] and row["superseded_duplicate_ids"] == [dup["ticket_id"]]
+    assert observed["superseded_duplicates"] == [{"ticket_id": dup["ticket_id"],
+        "original_ticket_id": original["ticket_id"], "meeting_id": "mtg-dup"}]
+    # public receipts untouched: the owner still holds both tickets
+    assert set(research["tickets"]) == {dup["ticket_id"], original["ticket_id"]}
+
+
+def test_original_listed_first_is_not_listed_twice(action_system):
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    dup, original = _duplicate_pair(research, persona["persona_id"])
+    research["tickets"] = {original["ticket_id"]: original, dup["ticket_id"]: dup}
+    observed = controller.owners.observe_meeting_actions(persona, {})
+    assert [r["ticket_id"] for r in observed["runnable"]] == [original["ticket_id"]]
+
+
+@pytest.mark.parametrize("override,reason", [
+    ({"subject_ref": "pool:another"}, "original_series_mismatch"),
+    ({"meeting_id": "mtg-other"}, "original_not_returned_by_this_meeting"),
+])
+def test_unverified_citation_stays_independent_work_with_the_reason(action_system, override, reason):
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    dup, original = _duplicate_pair(research, persona["persona_id"], **override)
+    observed = controller.owners.observe_meeting_actions(persona, {})
+    by_id = {r["ticket_id"]: r for r in observed["runnable"]}
+    assert dup["ticket_id"] in by_id and by_id[dup["ticket_id"]]["cited_ticket_check"] == reason
+    assert "superseded_duplicates" not in observed
+
+
+def test_prose_source_action_id_is_never_matched(action_system):
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    dup, original = _duplicate_pair(research, persona["persona_id"])
+    dup["meeting_action"]["source_action_id"] = "Amend " + original["ticket_id"] + " please"
+    observed = controller.owners.observe_meeting_actions(persona, {})
+    assert len(observed["runnable"]) == 2 and "superseded_duplicates" not in observed
+
+
+def test_unavailable_original_is_named_and_the_duplicate_is_not_run(action_system):
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    dup, original = _duplicate_pair(research, persona["persona_id"])
+    del research["tickets"][original["ticket_id"]]  # owner read of the original fails (fixture crashes the GET)
+    observed = controller.owners.observe_meeting_actions(persona, {})
+    assert observed["runnable"] == [] and observed["status"] == "partial"
+    assert observed["unavailable"][0]["ticket_id"] == dup["ticket_id"]
+    assert observed["unavailable"][0]["reason"].startswith("original_ticket_unavailable")
+
+
+@pytest.mark.parametrize("state", ["submitted", "accepted", "waiting_for_input"])
+def test_duplicate_stays_covered_after_the_original_moves_on(action_system, state):
+    """Identity comes from the owner's lifecycle history, not from the original's current state."""
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    dup, original = _duplicate_pair(research, persona["persona_id"])
+    history = [{"action": "return", "review_decision": copy.deepcopy(original["review_decision"])}]
+    original.update(action_state=state, lifecycle_history=history,
+                    review_decision={"decision": "accept", "review_source": "mtg-later", "reason": "ok",
+                                     "reviewed_by": "chair"} if state == "accepted" else None)
+    observed = controller.owners.observe_meeting_actions(persona, {})
+    assert observed["runnable"] == []
+    assert observed["superseded_duplicates"] == [{"ticket_id": dup["ticket_id"],
+        "original_ticket_id": original["ticket_id"], "meeting_id": "mtg-dup", "original_state": state}]
+    assert set(research["tickets"]) == {dup["ticket_id"], original["ticket_id"]}
+
+
+def test_history_without_this_meetings_return_leaves_duplicate_independent(action_system):
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    dup, original = _duplicate_pair(research, persona["persona_id"])
+    original.update(action_state="submitted", review_decision=None, lifecycle_history=[
+        {"action": "return", "review_decision": {"decision": "return", "review_source": "mtg-other"}}])
+    observed = controller.owners.observe_meeting_actions(persona, {})
+    row, = observed["runnable"]
+    assert row["ticket_id"] == dup["ticket_id"] and row["cited_ticket_check"] == "original_not_returned_by_this_meeting"
+
+
+def test_historical_duplicate_follows_the_real_owner_through_resubmit_and_accept(world):
+    """Real Research routes + PostgreSQL owner (skipped without an isolated DSN): submit -> return ->
+    resubmit -> accept, with the ordinary Persona reader restarted at each state."""
+    from urllib.error import HTTPError
+    from services.persona.persona_cycle_controller import CycleOwners
+    import services.research.tests.test_meeting_action_tickets as rt
+    _owner_transition_scenario(world, rt, CycleOwners, HTTPError)
+
+
+def _owner_transition_scenario(world, rt, CycleOwners, HTTPError):
+    person, review_meeting = "persona-1", "mtg-original-correction-review"
+    target = {"persona_id": person, "tenant_id": "tenant-a", "lifecycle_state": "paper_owner"}
+    subject = "pool:" + person
+    original = rt.create(world, rt.assignment("original", owner=person, subject=subject))
+    oid = original["ticket_id"]
+    n1 = rt.note(world, original, actor=person, key="original-analysis")
+    submitted = rt.advance(rt.command(world, original, "submit", actor=person, evidence_refs=[n1]))
+    returned = rt.advance(rt.command(world, submitted, "return", actor="consultation-svc", roles=("service",),
+                                     reason="Reconcile the observations", review_source=review_meeting))
+    payload = rt.assignment(oid, owner=person, subject=subject)
+    payload["meeting_action"]["meeting_id"] = review_meeting
+    did = rt.create(world, payload)["ticket_id"]
+
+    def read():
+        ports = CycleOwners(None, None)
+
+        def http(persona, path, *, method="GET", body=None):
+            response = world[1].get(path, headers=rt.headers("persona-pool-cycle", ("service",), persona["tenant_id"]))
+            if response.status_code >= 400:
+                raise HTTPError(path, response.status_code, "isolated owner response", None, None)
+            return response.json()
+        ports._action_http = http
+        return ports.observe_meeting_actions(target, {})
+
+    first = read()
+    assert [r["ticket_id"] for r in first["runnable"]] == [oid]
+    corrected = rt.note(world, returned, actor=person, key="corrected", body="Reconciled revision-matched evidence.")
+    resubmitted = rt.advance(rt.command(world, returned, "submit", actor=person, evidence_refs=[corrected]))
+    waiting = read()
+    assert not any(r["ticket_id"] in {oid, did} for r in waiting["runnable"])
+    assert waiting["superseded_duplicates"][0]["original_ticket_id"] == oid
+    rt.advance(rt.command(world, resubmitted, "accept", actor="consultation-svc", roles=("service",),
+                          reason="Satisfies the original criterion", review_source="mtg-next-review"))
+    done = read()
+    assert not any(r["ticket_id"] in {oid, did} for r in done["runnable"])
+    assert done["superseded_duplicates"][0]["original_state"] == "accepted"

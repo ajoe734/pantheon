@@ -1112,6 +1112,36 @@ def _visible_action_data(
     return value
 
 
+def _bounded_text(value: Any, limit: int) -> Optional[str]:
+    text = value.strip() if isinstance(value, str) else ""
+    return text[:limit] if text else None
+
+
+def _shape_evidence_search(raw: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    """Bounded public Search outcome the meeting's case file recorded for its own question.
+
+    Read from the existing stored evidence group; carries no items, so an empty or
+    unavailable result keeps the query actually sent and its request ref without
+    adding hit rows or exposing the raw case file."""
+    case_file = raw.get("case_file")
+    groups = case_file.get("groups") if isinstance(case_file, Mapping) else None
+    group = groups.get("evidence") if isinstance(groups, Mapping) else None
+    if not isinstance(group, Mapping):
+        return None
+    query = _bounded_text(group.get("search_query"), 500)
+    request_ref = _bounded_text(group.get("search_request_id"), 128)
+    if not query and not request_ref:
+        return None
+    items = group.get("items") if isinstance(group.get("items"), list) else []
+    status = _bounded_text(group.get("status"), 32) or ("ok" if items else "empty")
+    unavailable = [
+        {"owner": _bounded_text(u.get("owner"), 64), "reason": _bounded_text(u.get("reason"), 200)}
+        for u in (group.get("unavailable") or [])[:5] if isinstance(u, Mapping)
+    ]
+    return {"status": status, "query": query, "request_ref": request_ref,
+            "result_count": len(items), "unavailable": unavailable}
+
+
 def shape_meeting_detail(
     raw: Mapping[str, Any],
     *,
@@ -1391,6 +1421,7 @@ def shape_meeting_detail(
         "participants": participants,
         "agenda": _strip_private_fields(raw.get("agenda")),
         "case_file_items": case_file_items,
+        "evidence_search": _shape_evidence_search(raw),
         "private_items_withheld": private_items_withheld,
         "pre_read": pre_read,
         "rounds": rounds,

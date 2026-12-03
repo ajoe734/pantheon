@@ -4644,3 +4644,39 @@ def test_chair_evidence_rejects_private_items_without_writing(stack, marker):
         _post_chair_evidence(stack, mid, [{**_CHAIR_LATE_ITEM, **marker}])
     assert str(exc.value) == "private_memory_forbidden"
     assert consultation_main.store.get_meeting(mid) == before
+
+
+@pytest.mark.parametrize("mode", ["matched", "empty", "unavailable"])
+def test_meeting_case_file_and_operator_readback_keep_the_actual_search_query(monkeypatch, mode) -> None:
+    from services.knowledge import case_file as cf
+
+    sent: list[dict] = []
+
+    def _read(endpoint: Any, path: str, **kwargs: Any) -> Any:
+        if path == "/api/search/v2/query":
+            sent.append(kwargs["body"])
+            if mode == "unavailable":
+                raise cf.OwnerUnavailable("controlled_owner_unavailable")
+            return {"retrieval_mode": "hybrid", "results": [] if mode == "empty" else [
+                {"result_id": "r1", "relevance_score": 0.8, "citations": ["source:s"],
+                 "matched_items": [{"object_id": "r1", "excerpt": "Illustrative reading."}]}]}
+        if path.endswith("/strategy-pool"):
+            return {"pool_version": 4, "members": []}
+        return {}
+
+    monkeypatch.setattr(cf, "http_json", _read)
+    question = "Which trading session should the baseline backtest align to?"
+    case_file, items, _ = meetings_mod.compose_meeting_case_file(
+        meeting_id="mtg-query-1", meeting_code="MT-2", topic=question, subject_ref="persona:persona-q",
+        evidence_refs=[], attribution_record_id=None, attribution_record=None, supplied_case_file=None,
+        tenant_id=TENANT, owners=cf.Owners(search=cf.OwnerEndpoint("http://search")))
+    assert len(sent) == 1 and sent[0]["query"].startswith(question)
+    group = case_file["groups"]["evidence"]
+    assert group["status"] == {"matched": "ok"}.get(mode, mode)
+    assert group["search_query"] == sent[0]["query"] and group["search_request_id"] == sent[0]["request_id"]
+    assert case_file["lesson_query"]["query"] != group["search_query"]
+    # the operator's meeting-detail readback returns the same stored request
+    row = {"meeting_id": "mtg-query-1", "tenant_id": TENANT, "status": "convened", "case_file": case_file,
+           "case_file_items": items}
+    detail = meetings_mod.get_meeting_detail_view(_FakeMeetingStore([row]), tenant_id=TENANT, meeting_id="mtg-query-1")
+    assert detail["case_file"]["groups"]["evidence"]["search_query"] == sent[0]["query"]
