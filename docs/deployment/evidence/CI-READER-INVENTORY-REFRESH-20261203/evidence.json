@@ -1,0 +1,312 @@
+{
+  "task_id": "CI-READER-INVENTORY-REFRESH-20261203",
+  "title": "Refresh the existing dev build-input reader inventory",
+  "owner": "Antigravity2",
+  "reviewer": "Codex",
+  "register_class": "RC1 required-check reader-audit class (docs/operations/problem-register.md, PR #8329 at 057812a1bf, predecessor #8276)",
+  "status": "implemented_source_verified_review_and_ci_pending",
+  "delivery_state": "source change ready for normal required CI and independent Codex review; not yet merged, deployed, or accepted",
+  "origin_dev_sha": "501aa7e3905726e72223bbb875f8000d79ab5b78",
+  "initial_reproduction_dev_sha": "0ff54680f28a532c865bdbb0138fc38996cd2cc4",
+  "incident_and_lineage": {
+    "ops_register_pr": 8329,
+    "ops_register_commit": "057812a1bf",
+    "ops_register_merge_commit": "501aa7e3905726e72223bbb875f8000d79ab5b78",
+    "predecessor_pr": 8276,
+    "predecessor_task_id": "CI-READER-GUARD-ISOLATION-20261202",
+    "blocked_pr": 8322,
+    "blocked_pr_task_id": "TW-REFRESH-TAIFEX-BROKER-PREPARE-PAYLOAD-MARKER-20261203",
+    "blocked_smoke_job_id": 144131149196,
+    "independent_paper_stale_signal_pr": 8333,
+    "downstream_sync_plan": "Once this PR passes normal required CI, independent Codex review, and canonical merge into dev, PR #8322 can perform a normal source sync from dev.",
+    "pre_refresh_reproduction": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_auto_deploy_dev_pair.py -k \"test_repository_readers_are_covered_by_build_input_inventory\"",
+      "base_sha": "0ff54680f28a532c865bdbb0138fc38996cd2cc4",
+      "exit_status": 1,
+      "unaudited_site_count": 15,
+      "counts_by_file": {
+        "scripts/security/oss_weekly_inventory.py": 4,
+        "services/source_ingestion/connectors/collector_bundle.py": 8,
+        "services/source_ingestion/market_data_storage.py": 3
+      }
+    }
+  },
+  "inventory_refresh": {
+    "inventory_path": "docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json",
+    "inventory_sha256": "d0cfb3fa0788f23bfa8cb50719bb3fbd199115544583998a71ceeec551e09e5c",
+    "non_reader_sites_before": 305,
+    "non_reader_sites_after": 320,
+    "added_non_reader_sites": 15,
+    "retained_build_inputs_changed": false,
+    "retained_build_inputs_note": "None of the 15 sites reads any repository candidate class (services/**/tests/**, services/**/test_*.py, services/**/conftest.py, acceptance/test_*.py, docs/deployment/evidence/**) in a release image or Root deploy path. Existing retained_build_inputs (including services/source_ingestion/ via controller_worker.py:2124) remain unchanged.",
+    "classified_sites": [
+      {
+        "file": "scripts/security/oss_weekly_inventory.py",
+        "line": 111,
+        "kind": "walk",
+        "expression": "(root / 'dependencies').glob('constraints-*.txt')",
+        "fingerprint": "d32db4275cd23dd6d4366bb6075b2667faf02f336db1aa44f065f63ecc904d25",
+        "introducing_pr": 8239,
+        "introducing_merge_commit": "c50baabc2",
+        "function_or_method": "scan_python",
+        "actual_input_path": "dependencies/constraints-*.txt",
+        "candidate_class_overlap": false,
+        "disposition": "audited_non_reader",
+        "rationale": "Offline weekly GitHub Actions inventory script (.github/workflows/dependency-alert-reachability.yml); scans dependencies/constraints-*.txt only, outside all candidate classes and not executed by any runtime service or Root deploy."
+      },
+      {
+        "file": "scripts/security/oss_weekly_inventory.py",
+        "line": 112,
+        "kind": "walk",
+        "expression": "(root / 'dependencies/locks').glob('*.txt')",
+        "fingerprint": "d32db4275cd23dd6d4366bb6075b2667faf02f336db1aa44f065f63ecc904d25",
+        "introducing_pr": 8239,
+        "introducing_merge_commit": "c50baabc2",
+        "function_or_method": "scan_python",
+        "actual_input_path": "dependencies/locks/*.txt",
+        "candidate_class_overlap": false,
+        "disposition": "audited_non_reader",
+        "rationale": "Offline weekly GitHub Actions inventory script; scans dependencies/locks/*.txt only, outside all candidate classes and not executed by any runtime service or Root deploy."
+      },
+      {
+        "file": "scripts/security/oss_weekly_inventory.py",
+        "line": 137,
+        "kind": "walk",
+        "expression": "root.rglob(pattern)",
+        "fingerprint": "edb496e361908fb62980ad29c000f938b6cdf3c900bca5a9db4d9d957757441b",
+        "introducing_pr": 8239,
+        "introducing_merge_commit": "c50baabc2",
+        "function_or_method": "iter_files (called by dockerfile_runners and scan_images with patterns 'Dockerfile*' and 'docker-compose*.yml')",
+        "actual_input_path": "Dockerfile* and docker-compose*.yml in checkout",
+        "candidate_class_overlap": false,
+        "disposition": "audited_non_reader",
+        "rationale": "Offline weekly GitHub Actions inventory script (.github/workflows/dependency-alert-reachability.yml), never invoked by runtime services, Dockerfiles, or nonprod-deploy.yml; verified via git ls-files that zero candidate files match Dockerfile* or docker-compose*.yml."
+      },
+      {
+        "file": "scripts/security/oss_weekly_inventory.py",
+        "line": 171,
+        "kind": "walk",
+        "expression": "wf.glob('*.y*ml')",
+        "fingerprint": "d09aa013c43ef33558241f3ca30786843b6b1b673efcc49dca3e702dcba8f90f",
+        "introducing_pr": 8239,
+        "introducing_merge_commit": "c50baabc2",
+        "function_or_method": "scan_actions",
+        "actual_input_path": ".github/workflows/*.y*ml",
+        "candidate_class_overlap": false,
+        "disposition": "audited_non_reader",
+        "rationale": "Offline weekly GitHub Actions inventory script; scans .github/workflows/*.y*ml only, outside all candidate classes and not executed by runtime services or Root deploy."
+      },
+      {
+        "file": "services/source_ingestion/connectors/collector_bundle.py",
+        "line": 2801,
+        "kind": "walk",
+        "expression": "os.scandir(raw_base)",
+        "fingerprint": "a7cceef90efde8c545a00536ba2d82fa7cd4f18b8ead7b1449e96f869672859c",
+        "introducing_pr": 8297,
+        "introducing_merge_commit": "1f099df3c",
+        "function_or_method": "_verify_priority_latest_inherited_raw_files",
+        "actual_input_path": "<raw_root>/raw/<connector_slug>/<dataset_slug> (default /data/source-ingest/market_data_store/raw/...)",
+        "candidate_class_overlap": false,
+        "disposition": "audited_non_reader",
+        "rationale": "Scans date=* directories in runtime collector raw bundle storage under self._raw_root() (external mounted volume /data/source-ingest/market_data_store or test tmpdir), never repository source or candidate trees."
+      },
+      {
+        "file": "services/source_ingestion/connectors/collector_bundle.py",
+        "line": 2811,
+        "kind": "walk",
+        "expression": "os.scandir(date_entry.path)",
+        "fingerprint": "2a4aa8d851f15a2a1cdf1ccaddd63f118ddac8d80335a2697113906d6bdecf86",
+        "introducing_pr": 8297,
+        "introducing_merge_commit": "1f099df3c",
+        "function_or_method": "_verify_priority_latest_inherited_raw_files",
+        "actual_input_path": "<raw_root>/raw/<connector_slug>/<dataset_slug>/date=<YYYY-MM-DD>",
+        "candidate_class_overlap": false,
+        "disposition": "audited_non_reader",
+        "rationale": "Scans bundle-* subdirectories within a runtime date=* partition under self._raw_root() to verify inherited priority-latest raw bundle files by content_sha256; external runtime storage only."
+      },
+      {
+        "file": "services/source_ingestion/connectors/collector_bundle.py",
+        "line": 2826,
+        "kind": "walk",
+        "expression": "os.scandir(candidate_dir)",
+        "fingerprint": "23a18a5cde78c87ffea194a8a1f88eb30bb7e85a971a33c8a93b4b648f259473",
+        "introducing_pr": 8297,
+        "introducing_merge_commit": "1f099df3c",
+        "function_or_method": "_verify_priority_latest_inherited_raw_files",
+        "actual_input_path": "<raw_root>/raw/<connector_slug>/<dataset_slug>/date=<YYYY-MM-DD>/bundle-<run_id>",
+        "candidate_class_overlap": false,
+        "disposition": "audited_non_reader",
+        "rationale": "Lists raw payload filenames inside a candidate runtime bundle-* directory under self._raw_root(); external runtime storage only."
+      },
+      {
+        "file": "services/source_ingestion/connectors/collector_bundle.py",
+        "line": 2948,
+        "kind": "walk",
+        "expression": "os.scandir(root)",
+        "fingerprint": "f944d191d4c550b2edf4e61dd0f018b11e4f11bc15ca7e6d45d83ee93e51b41b",
+        "introducing_pr": 8297,
+        "introducing_merge_commit": "1f099df3c",
+        "function_or_method": "_has_verified_boundary",
+        "actual_input_path": "self._raw_bundle_path(bundle) (<raw_root>/raw/<connector_slug>/<dataset_slug>/date=<date>/bundle-<run_id>)",
+        "candidate_class_overlap": false,
+        "disposition": "audited_non_reader",
+        "rationale": "Lists filenames in the bundle's runtime raw directory under self._raw_root() to check local verified raw files; external runtime storage only."
+      },
+      {
+        "file": "services/source_ingestion/connectors/collector_bundle.py",
+        "line": 3017,
+        "kind": "walk",
+        "expression": "os.walk(bundle_dir, onerror=_on_walk_error)",
+        "fingerprint": "d3e053a5b7975ca01a855c5ddb14da42a3db9a37668e1926a697773d4d07d99a",
+        "introducing_pr": 8298,
+        "introducing_merge_commit": "aec6ccbf0",
+        "function_or_method": "_measure_raw_bundle_dir",
+        "actual_input_path": "bundle-* directory under <raw_root>/raw/<connector_slug>/tw_corporate_action/date=*",
+        "candidate_class_overlap": false,
+        "disposition": "audited_non_reader",
+        "rationale": "Measures byte size and latest mtime of a runtime corporate-action raw bundle directory during bounded cache retention pruning; external runtime storage only."
+      },
+      {
+        "file": "services/source_ingestion/connectors/collector_bundle.py",
+        "line": 3045,
+        "kind": "walk",
+        "expression": "os.scandir(base)",
+        "fingerprint": "36f2c55e7cda864f756625d8c14af640066cb5513ceab37418d968ee9ede3900",
+        "introducing_pr": 8298,
+        "introducing_merge_commit": "aec6ccbf0",
+        "function_or_method": "_scan_corporate_action_raw_bundles",
+        "actual_input_path": "<raw_root>/raw/<connector_slug>/tw_corporate_action",
+        "candidate_class_overlap": false,
+        "disposition": "audited_non_reader",
+        "rationale": "Scans date=* partitions of runtime corporate-action raw bundle cache under self._raw_root() for bounded retention cleanup; external runtime storage only."
+      },
+      {
+        "file": "services/source_ingestion/connectors/collector_bundle.py",
+        "line": 3064,
+        "kind": "walk",
+        "expression": "os.scandir(date_dir)",
+        "fingerprint": "0aeaa6a55b3fd2fd4542d698c60e876fff61db4988f524a8f6cd58bdc645ca36",
+        "introducing_pr": 8298,
+        "introducing_merge_commit": "aec6ccbf0",
+        "function_or_method": "_scan_corporate_action_raw_bundles",
+        "actual_input_path": "<raw_root>/raw/<connector_slug>/tw_corporate_action/date=<YYYY-MM-DD>",
+        "candidate_class_overlap": false,
+        "disposition": "audited_non_reader",
+        "rationale": "Scans bundle-* directories inside a runtime corporate-action date=* directory under self._raw_root() for bounded retention cleanup; external runtime storage only."
+      },
+      {
+        "file": "services/source_ingestion/connectors/collector_bundle.py",
+        "line": 3162,
+        "kind": "walk",
+        "expression": "date_dir.iterdir()",
+        "fingerprint": "8c9d8e66d433f80552937acecd52d531e0a44e438f0513cf90b97aa169b6d5d6",
+        "introducing_pr": 8298,
+        "introducing_merge_commit": "aec6ccbf0",
+        "function_or_method": "_prune_corporate_action_raw_bundles",
+        "actual_input_path": "touched date=* parent directory under <raw_root>/raw/<connector_slug>/tw_corporate_action",
+        "candidate_class_overlap": false,
+        "disposition": "audited_non_reader",
+        "rationale": "Checks whether a pruned runtime corporate-action date=* directory is empty before rmdir; external runtime storage only."
+      },
+      {
+        "file": "services/source_ingestion/market_data_storage.py",
+        "line": 339,
+        "kind": "walk",
+        "expression": "os.scandir(base)",
+        "fingerprint": "fe05dd85582b556c196c746b08c3906f3016f940b6f836b7cb2660c269153d48",
+        "introducing_pr": 8298,
+        "introducing_merge_commit": "aec6ccbf0",
+        "function_or_method": "MarketDataStorageWriter._corporate_action_run_file_entries",
+        "actual_input_path": "<self.root>/raw/<source>/{tw_corporate_action,tw_corporate_action_capture} and <self.root>/normalized/{tw_corporate_action,tw_corporate_action_capture}",
+        "candidate_class_overlap": false,
+        "disposition": "audited_non_reader",
+        "rationale": "Scans date=* partitions of corporate-action JSONL run files inside runtime MarketDataStorageWriter.root (/data/source-ingest/market_data_store or test tmpdir); external runtime storage only."
+      },
+      {
+        "file": "services/source_ingestion/market_data_storage.py",
+        "line": 358,
+        "kind": "walk",
+        "expression": "os.scandir(date_dir)",
+        "fingerprint": "669a5d820709e3ba3f399f37688e84e204a815f4fdada68a086971329b5daeee",
+        "introducing_pr": 8298,
+        "introducing_merge_commit": "aec6ccbf0",
+        "function_or_method": "MarketDataStorageWriter._corporate_action_run_file_entries",
+        "actual_input_path": "<self.root>/{raw/<source>,normalized}/{tw_corporate_action,tw_corporate_action_capture}/date=<YYYY-MM-DD>",
+        "candidate_class_overlap": false,
+        "disposition": "audited_non_reader",
+        "rationale": "Lists .jsonl/.jsonl.gz run files within a runtime corporate-action date=* directory for retention enforcement; external runtime storage only."
+      },
+      {
+        "file": "services/source_ingestion/market_data_storage.py",
+        "line": 473,
+        "kind": "walk",
+        "expression": "parent.iterdir()",
+        "fingerprint": "a413ae1186989da75f82c0acd7fe28bc3bf2618c0508ba27d19a39301ba5effa",
+        "introducing_pr": 8298,
+        "introducing_merge_commit": "aec6ccbf0",
+        "function_or_method": "MarketDataStorageWriter._cleanup_corporate_action_run_files",
+        "actual_input_path": "touched date=* parent directory under MarketDataStorageWriter.root corporate-action run-file tree",
+        "candidate_class_overlap": false,
+        "disposition": "audited_non_reader",
+        "rationale": "Checks whether a pruned runtime corporate-action date=* directory is empty before rmdir; external runtime storage only."
+      }
+    ]
+  },
+  "coordination_check": {
+    "checked_canonical_ai_status": true,
+    "checked_open_github_prs": true,
+    "active_dev_inventory_writers_other_than_this_task": [],
+    "open_master_promote_prs_touching_inventory": [
+      8313
+    ],
+    "note": "No open Paper or hosted-closeout dev task or PR currently lists or modifies build-input-inventory.json. PR #8313 is a nightly promote PR to master (promote/v2026.12.03.5), not a dev task writer."
+  },
+  "constraints_kept": [
+    "Diff strictly limited to docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json and docs/deployment/evidence/CI-READER-INVENTORY-REFRESH-20261203/evidence.json",
+    "No changes to .github/workflows/branch-ci.yml, scripts/auto_deploy_dev_pair.py, scripts/test_auto_deploy_dev_pair.py, or any service source code",
+    "Preserved unconditional advisory reader guard and fail-open deploy selector behavior for intentionally stale inventories",
+    "Zero added recurring jobs, zero added emitters, zero added persistent writers"
+  ],
+  "runtime_budget": {
+    "new_recurring_job": false,
+    "new_emitter": false,
+    "new_persistent_writer": false,
+    "storage_manifest_check": {
+      "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py --output /tmp/ci-reader-inventory-refresh-storage-check.json",
+      "exit_status": 0,
+      "passed": true,
+      "entries": 389,
+      "waivers": 4,
+      "failures": []
+    },
+    "note": "Zero added recurring jobs and zero added persistent writers. Only static repository evidence JSON files are updated/added."
+  },
+  "validation": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_auto_deploy_dev_pair.py",
+      "exit_status": 0,
+      "result": "249 passed in 66.73s (includes test_repository_readers_are_covered_by_build_input_inventory, test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201, test_reader_guard_runs_unconditionally_on_every_pull_request, test_non_reader_rows_are_per_site_and_unrelated_rows_are_independent, and all fail-open reader-audit tests)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_ci_docs_only_change.py scripts/test_dev_green_commit_deploy_trigger.py scripts/test_component_boundary.py",
+      "exit_status": 0,
+      "result": "59 passed, 12 subtests passed in 5.13s"
+    },
+    {
+      "command": "intentionally-stale-inventory check via _reader_guard_errors (dropping each of the 15 new rows individually and all 15 together)",
+      "exit_status": 0,
+      "result": "STALE_INVENTORY_CHECK_PASSED: each of 15 dropped rows fails closed with 1 exact error; dropping all 15 yields 15 errors"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory scripts/test_auto_deploy_dev_pair.py::test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201 scripts/test_auto_deploy_dev_pair.py::test_reader_guard_runs_unconditionally_on_every_pull_request scripts/test_auto_deploy_dev_pair.py::test_non_reader_rows_are_per_site_and_unrelated_rows_are_independent",
+      "exit_status": 0,
+      "result": "4 passed in 45.30s on exact candidate base 501aa7e3905726e72223bbb875f8000d79ab5b78 with both scoped evidence files present"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py --output /tmp/ci-reader-inventory-refresh-storage-check.json",
+      "exit_status": 0,
+      "result": "passed=true, entries=389, waivers=4, failures=[]"
+    }
+  ],
+  "residual_findings": []
+}
