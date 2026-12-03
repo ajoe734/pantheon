@@ -475,3 +475,101 @@ def test_refuse_stale_boundary_names_the_end_day_and_limit(tmp_path):
         gmd.refuse_stale_boundary(boundary, "2026-12-02")
     assert raised.value.code == "daily_bars_store_stale"
     assert str(raised.value) == "daily_bars_store_stale: newest stored day 2026-11-24 is 8 days before 2026-12-02 (limit 7)"
+
+
+def test_min_history_calendar_days_leaves_default_snapshot_unchanged(tmp_path):
+    assert "min_history_calendar_days" not in gmd.MarketPolicy().as_dict()
+    ds = trading_days(30)
+    store = DailyBarsStore(tmp_path)
+    for i, d in enumerate(ds):
+        rows = [row("2330.TW", d, 100.0 + i)]
+        if i >= 5:  # 25 bars over 34 calendar days
+            rows.append(row("2317.TW", d, 50.0 + i))
+        store.write_day(d, rows, ingest_run_id=f"r-{d}")
+    base_policy = gmd.MarketPolicy(
+        window_days=30, min_history_days=25, liquidity_days=5,
+        min_liquidity_observations=3, min_median_traded_value=1_000_000.0,
+    )
+    cal_policy = gmd.MarketPolicy(
+        window_days=30, min_history_days=25, min_history_calendar_days=40,
+        liquidity_days=5, min_liquidity_observations=3, min_median_traded_value=1_000_000.0,
+    )
+    general = gmd.build_market_boundary(tmp_path, policy=base_policy, now=NOW)
+    strict = gmd.build_market_boundary(tmp_path, policy=cal_policy, now=NOW)
+    assert general.symbols == ("2317.TW", "2330.TW")
+    assert strict.symbols == ("2330.TW",)
+    assert strict.exclusions["2317.TW"].startswith("too_short_history: 34 calendar days, need 40")
+    assert gmd.verify_snapshot(general.snapshot_id, tmp_path, policy=base_policy)
+    assert gmd.verify_snapshot(strict.snapshot_id, tmp_path, policy=cal_policy)
+    assert not gmd.verify_snapshot(strict.snapshot_id, tmp_path, policy=base_policy)
+
+
+def test_dataset_for_pit_history_excludes_short_pit_and_replaces_in_liquidity_order(tmp_path):
+    ds = trading_days(30)  # 41 calendar days from ds[0] to ds[-1]
+    qualified = [f"Q{i:02d}.TW" for i in range(61)]
+    values = {"TOP1.TW": 500_000_000.0, "TOP2.TW": 490_000_000.0}
+    for i, sym in enumerate(qualified):
+        values[sym] = 400_000_000.0 - i * 1_000_000.0
+    late = NOW + timedelta(days=1)
+    store = DailyBarsStore(tmp_path)
+    for i, d in enumerate(ds):
+        rows = [
+            # TOP1 has 30 stored bars over 41 cal days, but 10 bars are not PIT -> 20 PIT bars (< 25)
+            row("TOP1.TW", d, 100.0 + i, traded_value=values["TOP1.TW"],
+                available=late if 5 <= i < 15 else None),
+            # TOP2 has 30 stored bars over 41 cal days, but earliest 5 bars are not PIT -> 25 PIT bars, 34 cal days (< 40)
+            row("TOP2.TW", d, 100.0 + i, traded_value=values["TOP2.TW"],
+                available=late if i < 5 else None),
+        ]
+        for sym in qualified:
+            rows.append(row(sym, d, 50.0 + i, traded_value=values[sym]))
+        store.write_day(d, rows, ingest_run_id=f"r-{d}")
+
+    policy = gmd.MarketPolicy(
+        window_days=30, min_history_days=25, min_history_calendar_days=40,
+        liquidity_days=5, min_liquidity_observations=3, min_median_traded_value=1_000_000.0,
+    )
+    boundary = gmd.build_market_boundary(tmp_path, policy=policy, now=NOW)
+    assert "TOP1.TW" in boundary.symbols and "TOP2.TW" in boundary.symbols
+
+    # General dataset_for leaves general consumers' selection unchanged.
+    general_ds = gmd.dataset_for(boundary, root=tmp_path)
+    general_syms = {r["instrument"] for r in general_ds["records"]}
+    assert "TOP1.TW" in general_syms and "TOP2.TW" in general_syms
+    assert "Q58.TW" not in general_syms and "Q59.TW" not in general_syms
+
+    # PIT-history-qualified selection excludes TOP1 and TOP2 and pulls in Q58 and Q59 in liquidity order.
+    pit_ds = gmd.dataset_for(boundary, root=tmp_path, require_pit_history=True)
+    pit_syms = {r["instrument"] for r in pit_ds["records"]}
+    assert pit_syms == set(qualified[:60])
+    assert "TOP1.TW" not in pit_syms and "TOP2.TW" not in pit_syms
+    assert "Q58.TW" in pit_syms and "Q59.TW" in pit_syms and "Q60.TW" not in pit_syms
+    mb = pit_ds["market_boundary"]
+    assert mb["included"] + mb["excluded"] == mb["store_symbol_count"]
+    assert mb["exclusion_reasons"]["too_short_pit_history"] == 2
+    assert mb["symbol_selection"] == {
+        "rule": gmd.LIQUIDITY_SELECTION_RULE, "limit": 60,
+        "boundary_symbol_count": 61, "selected_count": 60,
+    }
+    excluded_followup = mb["pit_history_qualification"]["excluded_in_pit_followup"]
+    assert set(excluded_followup) == {"TOP1.TW", "TOP2.TW"}
+    assert excluded_followup["TOP1.TW"].startswith("too_short_pit_history: 20 pit bars,")
+    assert excluded_followup["TOP2.TW"].startswith("too_short_pit_history: 25 pit bars, 34 calendar days,")
+
+    with pytest.raises(gmd.GovernedMarketDatasetError) as explicit_exc:
+        gmd.dataset_for(boundary, ["TOP1.TW"], root=tmp_path, require_pit_history=True)
+    assert explicit_exc.value.code == "symbols_outside_market_boundary"
+    assert "TOP1.TW" in str(explicit_exc.value) and "too_short_pit_history" in str(explicit_exc.value)
+
+    # Boundary where no symbol passes PIT history fails closed with market_boundary_empty.
+    empty_dir = tmp_path / "all_pit_short"
+    empty_store = DailyBarsStore(empty_dir)
+    for i, d in enumerate(ds):
+        empty_store.write_day(
+            d, [row("TOP1.TW", d, 100.0 + i, available=late if 5 <= i < 15 else None)],
+            ingest_run_id=f"r-{d}",
+        )
+    short_boundary = gmd.build_market_boundary(empty_dir, policy=policy, now=NOW)
+    with pytest.raises(gmd.GovernedMarketDatasetError) as empty_exc:
+        gmd.dataset_for(short_boundary, root=empty_dir, require_pit_history=True)
+    assert empty_exc.value.code == "market_boundary_empty"

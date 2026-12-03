@@ -1362,7 +1362,7 @@ def test_corporate_action_reader_timeout_fails_closed(monkeypatch, tmp_path):
 
 # --- TEMPLATE-SEARCH-WINDOW-ENDS-PREVIOUS-DAY-20261203: the search window ends at the settled end day ---
 
-def _settled_market(root, last: str, *, count: int = 70, holidays: tuple = ()) -> list[str]:
+def _settled_market(root, last: str, *, count: int = 530, holidays: tuple = ()) -> list[str]:
     """A fixture daily_bars store of ``count`` weekday sessions ending at ``last`` (minus ``holidays``); each
     session's bars are available at 08:00Z of that day, so the newest session is stored and readable by 10:00Z."""
     from services.research.tests.test_governed_market_dataset import row
@@ -1485,3 +1485,124 @@ def test_template_search_retrain_dataset_loader_override_is_unchanged(tmp_path, 
     monkeypatch.setattr(module, '_RETRAIN_DATASET_LOADER', lambda parent, params: seen.append((parent, params)) or sentinel)
     assert module._load_template_search_governed_dataset({'demand_id': 'demand-custom'}) is sentinel
     assert seen == [({'strategy_id': 'demand-custom'}, {})]
+
+
+def test_template_search_qualifies_pit_history_before_liquidity_ranking_and_replaces_short_names(
+    tmp_path, monkeypatch
+):
+    """Reproduces the real 2026-12-02 blocker (00406A=117 bars/174d, 7769=245/370d, 00981A=372/554d) plus
+    PIT-unavailable bar/span shortfalls: template search qualifies PIT-available history (>=480 bars and >=730
+    calendar days) before applying the unchanged liquidity order, pulling in valid replacements so the shipped
+    backtest history check passes while general consumers keep their 60-bar boundary."""
+    pytest.importorskip('pyarrow')
+    from services.research import governed_market_dataset as gmd
+    from services.research.replication.gate_config import GateConfig
+    from services.research.tests.test_governed_market_dataset import row
+    from services.research.vectorbt.adapter.vectorbt_adapter import _measure_pit_history
+    from services.source_ingestion.daily_bars_store import DailyBarsStore
+
+    # 537 weekday sessions ending 2026-12-02 spans 2024-11-11..2026-12-02 (751 calendar days), matching the
+    # real 2026-12-02 snapshot window and keeping 501+ sessions even if holidays are removed.
+    as_of = datetime(2026, 12, 3, 0, 30, tzinfo=timezone.utc)
+    late = as_of + timedelta(hours=6)
+    days, d = [], date.fromisoformat('2026-12-02')
+    while d >= date.fromisoformat('2024-11-11'):
+        if d.weekday() < 5:
+            days.append(d.isoformat())
+        d -= timedelta(days=1)
+    days.sort()
+    assert len(days) >= 501 and (date.fromisoformat(days[-1]) - date.fromisoformat(days[0])).days == 751
+
+    # Three real short-history names (above all replacements in liquidity) + two PIT-short names + 62 qualified names.
+    short_starts = {
+        '00406A.TWSE': len(days) - 117,  # 117 bars
+        '7769.TWSE': len(days) - 245,    # 245 bars
+        '00981A.TWSE': len(days) - 372,  # 372 bars
+    }
+    qualified = ['2330.TWSE'] + [f'{3001 + i}.TWSE' for i in range(61)]  # 62 fully qualified symbols
+    liquidity = {
+        '00406A.TWSE': 950_000_000.0,
+        '7769.TWSE': 900_000_000.0,
+        '00981A.TWSE': 850_000_000.0,
+        '9991.TWSE': 820_000_000.0,  # enough stored bars, but late bars drop PIT bars below 480
+        '9992.TWSE': 810_000_000.0,  # >=480 PIT bars, but earliest late bars drop PIT calendar span below 730
+    }
+    for idx, sym in enumerate(qualified):
+        liquidity[sym] = 500_000_000.0 - idx * 5_000_000.0
+
+    store_root = tmp_path / 'store'
+    store = DailyBarsStore(store_root)
+    pit_bar_drop = len(days) - 471  # leaves 471 PIT bars (< 480) for 9991.TWSE
+    for i, day in enumerate(days):
+        avail = datetime.fromisoformat(day + 'T08:00:00+00:00')
+        rows = []
+        for sym, start_idx in short_starts.items():
+            if i >= start_idx:
+                rows.append(row(sym, day, 50.0 + i * 0.05, traded_value=liquidity[sym], available=avail))
+        rows.append(row(
+            '9991.TWSE', day, 80.0 + i * 0.05, traded_value=liquidity['9991.TWSE'],
+            available=late if 10 <= i < 10 + pit_bar_drop else avail,
+        ))
+        # First 22 weekday bars (~30 calendar days) unavailable -> span drops from 751 to ~721 (< 730), bars >= 480
+        rows.append(row(
+            '9992.TWSE', day, 90.0 + i * 0.05, traded_value=liquidity['9992.TWSE'],
+            available=late if i < 22 else avail,
+        ))
+        for sym in qualified:
+            rows.append(row(sym, day, 100.0 + i * 0.05, traded_value=liquidity[sym], available=avail))
+        store.write_day(day, rows, ingest_run_id='r-' + day)
+
+    # 1. General consumers keep the 60-bar boundary and still include the short-history names.
+    general_boundary = gmd.build_market_boundary(store_root, end_date='2026-12-02', now=as_of)
+    general_ds = gmd.dataset_for(general_boundary, root=store_root)
+    general_syms = {r['instrument'] for r in general_ds['records']}
+    assert {'00406A.TWSE', '7769.TWSE', '00981A.TWSE', '9991.TWSE', '9992.TWSE'} <= general_syms
+
+    # 2. Template search qualifies PIT history (>=480 bars AND >=730 calendar days) before unchanged liquidity order.
+    dataset = _load_at(monkeypatch, tmp_path, as_of)
+    selected_syms = {r['instrument'] for r in dataset['records']}
+    expected_top_60 = qualified[:60]
+    assert selected_syms == set(expected_top_60)
+    assert not (selected_syms & {'00406A.TWSE', '7769.TWSE', '00981A.TWSE', '9991.TWSE', '9992.TWSE'})
+    # Valid replacements (ranks 56..60 of qualified) entered; ranks 61..62 stayed out.
+    assert set(qualified[55:60]) <= selected_syms
+    assert qualified[60] not in selected_syms and qualified[61] not in selected_syms
+
+    mb = dataset['market_boundary']
+    assert mb['end_day'] == '2026-12-02' and mb['window_end'] == '2026-12-02'
+    assert mb['policy']['min_history_days'] == GateConfig.DEFAULT_MIN_PIT_HISTORY_BARS == 480
+    assert mb['policy']['min_history_calendar_days'] == GateConfig.DEFAULT_MIN_PIT_HISTORY_DAYS == 730
+    assert mb['symbol_selection'] == {
+        'rule': gmd.LIQUIDITY_SELECTION_RULE, 'limit': 60,
+        'boundary_symbol_count': 62, 'selected_count': 60,
+    }
+    exclusions = dataset['boundary_exclusions']
+    for short_sym in ('00406A.TWSE', '7769.TWSE', '00981A.TWSE'):
+        assert exclusions[short_sym].startswith('too_short_history:')
+    assert exclusions['9991.TWSE'].startswith('too_short_pit_history: 471 pit bars,')
+    assert exclusions['9992.TWSE'].startswith('too_short_pit_history:') and 'need 480 bars and 730 calendar days' in exclusions['9992.TWSE']
+
+    # 3. Shipped backtest PIT history check fails on general_ds (reproducing the blocker) and passes on dataset.
+    tpl = entries('qlib_alpha158:KMID')[0]['entry']['metadata']['alpha_template']
+    gen_market = market_from_dataset(general_ds, root=store_root)
+    gen_artifact = compile_template(
+        tpl,
+        universe=sorted(general_syms),
+        demand={'tenant_id': 'tenant-a', 'persona_id': BODY['persona_id'], 'demand_id': 'rd-general'},
+        source_ref='alpha_template:qlib_alpha158:KMID',
+        dataset=general_ds,
+    )
+    gen_cal, gen_bars, _ = _measure_pit_history({**general_ds, 'candidate_pool_market': gen_market}, gen_artifact)
+    assert gen_bars == 117 and gen_cal < GateConfig.DEFAULT_MIN_PIT_HISTORY_DAYS
+
+    qual_market = market_from_dataset(dataset, root=store_root)
+    qual_artifact = compile_template(
+        tpl,
+        universe=sorted(selected_syms),
+        demand={'tenant_id': 'tenant-a', 'persona_id': BODY['persona_id'], 'demand_id': 'rd-qualified'},
+        source_ref='alpha_template:qlib_alpha158:KMID',
+        dataset=dataset,
+    )
+    qual_cal, qual_bars, _ = _measure_pit_history({**dataset, 'candidate_pool_market': qual_market}, qual_artifact)
+    assert qual_bars >= GateConfig.DEFAULT_MIN_PIT_HISTORY_BARS
+    assert qual_cal >= GateConfig.DEFAULT_MIN_PIT_HISTORY_DAYS

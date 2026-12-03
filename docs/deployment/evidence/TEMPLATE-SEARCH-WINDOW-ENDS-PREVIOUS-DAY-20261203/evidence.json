@@ -6,33 +6,63 @@
   "coordination_owner": "discovery class row (owner 2dc972b7); operator decision 2026-12-03",
   "delivery_state": "source_ready_for_exact_head_review",
   "source_anchor_commit": "583ba746a19a748e22abd7611be968053226b4af",
+  "prior_exact_head_approval": {
+    "head_sha": "0c74b261051565cedbddd59770c833728af40251",
+    "github_review_id": 6167060798,
+    "reopened_for": [
+      "DEC03_8334_SAME_PAPER_CLOCK_BLOCKS_THIRD_PR: synced origin/dev (37fbc57b14ff7389d4fa39a2dbf12ebae7f6a0e0) after PR #8333 merged the fixed algorithm clock for PaperAccountCarryTest.",
+      "DEC03_DISCOVERY_HISTORY_QUALIFICATION_ON_EXISTING_ENTRY: qualify template-search symbols on the replication gate's existing PIT-available history thresholds (>=480 observed PIT bars AND >=730 calendar days) before applying the unchanged liquidity order on _load_template_search_governed_dataset."
+    ]
+  },
+  "branch_sync_commit": "009711ef2c2492575a853f95f00e13cf3534e372",
+  "synced_dev_commit": "37fbc57b14ff7389d4fa39a2dbf12ebae7f6a0e0",
   "change": {
     "shared_rule": "Added public settled_end_day(as_of) (UTC date of as_of minus one day) and refuse_stale_boundary(boundary, end_day) (refuses with daily_bars_store_stale when newest stored session is older than policy.max_stale_calendar_days before end_day) in services/research/governed_market_dataset.py.",
     "card_binding": "Removed _binding_end_day from services/source_ingestion/distillation_controller.py; resolve_card_dataset_binding now calls governed.settled_end_day(as_of) and governed.refuse_stale_boundary(boundary, end). Card binding behavior and all existing tests are unchanged.",
-    "template_search": "services/research/main.py::_load_template_search_governed_dataset takes as_of from the run's own clock (_template_search_as_of -> utc_now), passes end_date=settled_end_day(as_of) to build_market_boundary, enforces refuse_stale_boundary(boundary, end_day), and sets dataset['market_boundary']['end_day'] = end_day. services/research/main.py::_execute_template_search wraps the demand store and context loader to copy market_boundary.end_day into record['survivorship']['end_day'] right next to survivorship.window on record_template_search, so both the research demand store and the rrun-* record carry it with zero extra writes and without touching services/research/template_demand_search.py.",
-    "unchanged": "_RETRAIN_DATASET_LOADER test path and services/research/template_demand_search.py are unchanged; docs/operations/problem-register.md was not edited; no other build_market_boundary/resolve_governed_dataset caller was changed.",
-    "runtime_budget": "No new writer, file, table, job, cadence, or cache. The governed market boundary is still built once per run."
+    "pit_history_qualification": "Added optional MarketPolicy.min_history_calendar_days (default 0, omitted from MarketPolicy.as_dict() when <= 0 so default gmd- snapshot IDs and verify_snapshot are byte-identical), optional check_stale=False on build_market_boundary (fails closed with daily_bars_store_stale before scanning symbols), and optional require_pit_history=False on dataset_for in services/research/governed_market_dataset.py. When require_pit_history=True with default liquidity selection, dataset_for walks select_market_symbols(boundary, len(boundary.symbols)) in bounded chunks of min(_READ_CHUNK, remaining), measures each symbol's observed PIT-available bars (available_time <= as_of) and PIT calendar-day span using the same rule as vectorbt_adapter._measure_pit_history, excludes any PIT-short symbol as too_short_pit_history, and pulls in the next most-liquid qualifying replacement in the exact unchanged liquidity order. Keeps one selection implementation in governed_market_dataset.py + main.py so the sibling price-adjustment task (GOVERNED-PRICES-SPLIT-ADJUSTED-DATASET-AND-POOL-MARKET-20261202) composes cleanly through dataset_for.",
+    "template_search": "services/research/main.py::_load_template_search_governed_dataset takes as_of from the run's own clock (_template_search_as_of -> utc_now), passes end_date=settled_end_day(as_of), policy=MarketPolicy(min_history_days=GateConfig.DEFAULT_MIN_PIT_HISTORY_BARS, min_history_calendar_days=GateConfig.DEFAULT_MIN_PIT_HISTORY_DAYS), and check_stale=True to build_market_boundary, enforces refuse_stale_boundary(boundary, end_day), materialises the top-60 PIT-qualified symbols via dataset_for(..., require_pit_history=True), sets dataset['market_boundary']['end_day'] = end_day, and merges boundary.exclusions with any pit_history_qualification.excluded_in_pit_followup into dataset['boundary_exclusions']. services/research/main.py::_execute_template_search copies market_boundary.end_day into record['survivorship']['end_day'] next to survivorship.window on record_template_search, so both the research demand store and rrun-* carry it with zero extra writes and without touching services/research/template_demand_search.py.",
+    "unchanged": "General consumers' 60-bar MarketPolicy eligibility, default MarketPolicy().as_dict() / gmd- snapshot IDs, _RETRAIN_DATASET_LOADER test path, and services/research/template_demand_search.py are unchanged; docs/operations/problem-register.md was not edited; no other build_market_boundary/resolve_governed_dataset caller was changed.",
+    "runtime_budget": "No new writer, file, table, job, cadence, or cache. The governed market boundary is still built once per run; on the normal case where all top-60 liquidity names pass PIT history, dataset_for reads the exact same 3 chunks of 20 symbols (60 symbols total) as before with bounded memory."
+  },
+  "repro_receipts_addressed": {
+    "blocker_repro": "/tmp/pantheon-real-evaluation.rnWD7Cfp/real-evaluation-receipt.json (selected 00406A=117 bars/174d, 7769=245/370d, 00981A=372/554d; stopped at insufficient_history)",
+    "history_qualified_rerun": "/tmp/pantheon-eval-history-qualified.eRgyG5Ij/real-evaluation-receipt.json (60 history-qualified names with >=480 observed PIT bars and >=730 calendar days)"
   },
   "validation": [
     {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_governed_market_dataset.py services/source_ingestion/tests/test_distillation_controller.py services/execution/lean_runtime/test_paper_runtime.py -k \"not slow_none\"",
+      "exit_code": 0,
+      "result": "261 passed, 46 warnings, 97 subtests passed in 137.41s"
+    },
+    {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_template_demand_search.py",
       "exit_code": 0,
-      "result": "75 passed, 459 warnings in 74.48s (post-refactor verification on services/research/main.py)"
+      "result": "76 passed, 471 warnings in 158.33s"
     },
     {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_governed_market_dataset.py services/source_ingestion/tests/test_distillation_controller.py",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_hypothesis_card_gate_candidate.py",
       "exit_code": 0,
-      "result": "82 passed, 2 warnings in 45.81s"
+      "result": "7 passed, 30 warnings in 63.62s"
     },
     {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_template_demand_search.py services/research/tests/test_persona_cycle_demand_integration.py services/research/tests/test_hypothesis_card_gate_candidate.py",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_persona_cycle_demand_integration.py",
       "exit_code": 0,
-      "result": "88 passed, 798 warnings in 278.19s"
+      "result": "6 passed, 315 warnings in 105.64s"
     },
     {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_card_admission_production_integration.py",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/alpha_replication/test_card_production_wiring.py",
       "exit_code": 0,
-      "result": "6 passed, 102 warnings in 176.34s"
+      "result": "33 passed, 15 warnings in 15.70s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_alpha_template_schedule.py",
+      "exit_code": 0,
+      "result": "12 passed, 13 warnings in 196.91s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_ingest_svc_canonical_cost_recovery.py services/telemetry/test_runtime_summary_projection.py",
+      "exit_code": 0,
+      "result": "166 passed, 58 subtests passed in 9.63s"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m py_compile services/research/governed_market_dataset.py services/research/main.py services/research/template_demand_search.py services/research/tests/test_governed_market_dataset.py services/research/tests/test_template_demand_search.py services/source_ingestion/distillation_controller.py services/source_ingestion/tests/test_distillation_controller.py",
@@ -47,7 +77,10 @@
     "A store whose newest session is older than policy.max_stale_calendar_days before end_day is refused with daily_bars_store_stale (11 days refused, 7 days accepted).",
     "Card binding resolves the exact same end day as before for the same as_of (UTC and UTC+09:00), now from governed_market_dataset.settled_end_day.",
     "Survivorship attestation (attest_daily_bars_window) is asked for exactly the trimmed window sessions (excluding D), and both the demand store row and rrun-* record survivorship.end_day next to survivorship.window with includes_delisted=True and includes_suspended=True.",
-    "_RETRAIN_DATASET_LOADER override path remains unchanged."
+    "_RETRAIN_DATASET_LOADER override path remains unchanged.",
+    "MarketPolicy.min_history_calendar_days omits itself from as_dict() when 0 (preserving legacy default snapshot IDs and verify_snapshot) and enforces calendar-day spans when > 0.",
+    "dataset_for(..., require_pit_history=True) excludes symbols whose observed PIT-available bars drop below min_history_days or whose PIT calendar-day span drops below min_history_calendar_days, replaces them with the next most-liquid qualified symbols in unchanged liquidity order, records excluded_in_pit_followup, and fails closed with market_boundary_empty / symbols_outside_market_boundary when no qualified symbols remain.",
+    "Real 2026-12-02 blocker reproduction (00406A=117 bars, 7769=245 bars, 00981A=372 bars, plus PIT-bar-short 9991.TWSE=471 PIT bars and PIT-span-short 9992.TWSE<730 cal days above 62 qualified symbols): general 60-bar boundary keeps those names eligible (and fails vectorbt_adapter._measure_pit_history with 117 bars), whereas _load_template_search_governed_dataset excludes all 5 short/PIT-short names, selects the exact top-60 qualified symbols with valid replacements in unchanged liquidity order, and passes vectorbt_adapter._measure_pit_history (>=480 PIT bars and >=730 calendar days) on compiled qlib_alpha158:KMID."
   ],
   "residual_callers_taking_newest_stored_session_not_changed_here": [
     {
@@ -57,10 +90,10 @@
       "why": "Checks pool candidate symbol membership against boundary.symbols and records boundary.snapshot_id; does not run a survivorship-gated screen or call market_from_dataset."
     },
     {
-      "caller": "services/research/main.py:3286 (now line 3298, _load_template_search_governed_dataset)",
+      "caller": "services/research/main.py:3286 (now line 3312, _load_template_search_governed_dataset)",
       "takes_newest_stored_session": false,
       "needs_survivorship_attestation": true,
-      "why": "Fixed in this task: now passes end_date=settled_end_day(as_of) and enforces refuse_stale_boundary(boundary, end_day); template_demand_search.market_from_dataset requires full survivorship attestation over the trimmed window."
+      "why": "Fixed in this task: passes end_date=settled_end_day(as_of), policy=MarketPolicy(min_history_days=480, min_history_calendar_days=730), check_stale=True, enforces refuse_stale_boundary(boundary, end_day), and qualifies PIT-available history via dataset_for(..., require_pit_history=True); template_demand_search.market_from_dataset requires full survivorship attestation over the trimmed window."
     },
     {
       "caller": "services/research/alpha_templates/schedule.py:163,200 (TemplateEvaluationScheduler._due -> _boundary() -> gmd.build_market_boundary(end_date=None, now=self._clock))",
@@ -69,10 +102,10 @@
       "why": "Starts a new standalone template evaluation cycle at the newest stored session (subsequent batches pin end_date=cycle['window_end']); reads bars via universe_from_dataset without calling market_from_dataset or requiring survivorship attestation."
     },
     {
-      "caller": "services/research/governed_market_dataset.py:496 (now line 516, probe_selection -> build_market_boundary(root, end_date=end) when snapshot_id is None)",
+      "caller": "services/research/governed_market_dataset.py:496 (now line 617, probe_selection -> build_market_boundary(root, end_date=end) when snapshot_id is None)",
       "takes_newest_stored_session": true,
       "needs_survivorship_attestation": false,
-      "why": "Read-only selection probe. Note: line 525 calls market_from_dataset(dataset, root=root) (which executes attest_daily_bars_window), but _market(...) only validates candidate_pool_market.v1 structure and does not gate on market_survivorship_attested."
+      "why": "Read-only selection probe. Note: calls market_from_dataset(dataset, root=root) (which executes attest_daily_bars_window), but _market(...) only validates candidate_pool_market.v1 structure and does not gate on market_survivorship_attested."
     },
     {
       "caller": "services/persona/pool_dataset_authority.py:218 (_load_price -> governed.resolve_governed_dataset(symbols=..., now=now, env=source) without snapshot_id or end_date)",
@@ -99,7 +132,7 @@
     "merged": false,
     "deployed": false,
     "accepted": false,
-    "to_verify_after_research_switch": "Read the first natural 10:00Z persona template-search run on a trading day after the research-service switch from the research demand store and its rrun-* record: template_search.survivorship.end_day == previous day, survivorship.window.last == that day, includes_delisted == true, includes_suspended == true, templates_attempted and excluded_by_reason recorded; report release, SHAs, and research container start time.",
+    "to_verify_after_research_switch": "Read the first natural 10:00Z persona template-search run on a trading day after the research-service switch from the research demand store and its rrun-* record: template_search.survivorship.end_day == previous day, survivorship.window.last == that day, includes_delisted == true, includes_suspended == true, templates_attempted and excluded_by_reason recorded (and PIT-history-qualified 60-symbol selection avoids insufficient_history); report release, SHAs, and research container start time.",
     "read_timeout_note": "If preflight fails only with survivorship_read_timeout, record elapsed seconds and timeout and repeat on the next trading day; read timeout is a separate register instance."
   }
 }

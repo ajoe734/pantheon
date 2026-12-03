@@ -3276,6 +3276,17 @@ def _template_search_as_of() -> datetime:
     return datetime.fromisoformat(utc_now().replace("Z", "+00:00"))
 
 
+def _template_search_market_policy():
+    """PIT history qualification thresholds for template search, sourced from the replication gate."""
+    from services.research import governed_market_dataset as _governed
+    from services.research.replication.gate_config import GateConfig
+
+    return _governed.MarketPolicy(
+        min_history_days=GateConfig.DEFAULT_MIN_PIT_HISTORY_BARS,
+        min_history_calendar_days=GateConfig.DEFAULT_MIN_PIT_HISTORY_DAYS,
+    )
+
+
 def _load_template_search_governed_dataset(demand: Dict[str, Any]) -> Dict[str, Any]:
     """Governed market dataset for template search, from the stored daily bars (read-only), or fail closed.
 
@@ -3288,18 +3299,31 @@ def _load_template_search_governed_dataset(demand: Dict[str, Any]) -> Dict[str, 
     TEMPLATE-SEARCH-WINDOW-ENDS-PREVIOUS-DAY-20261203: the window ends at the settled end day of the run's own
     clock (``governed_market_dataset.settled_end_day``, the rule card bindings use), so a search never screens a
     session whose suspension coverage has not landed yet; ``market_boundary.end_day`` records it. A store whose
-    newest session is too old for that end day is still refused with ``daily_bars_store_stale``."""
+    newest session is too old for that end day is still refused with ``daily_bars_store_stale``. Symbols must
+    also satisfy the replication gate's existing point-in-time history thresholds (observed PIT bars and
+    calendar-day span) before applying the unchanged liquidity order."""
     if _RETRAIN_DATASET_LOADER in (None, _default_retrain_dataset_loader):
         from services.research import governed_market_dataset as _governed
 
         try:
             as_of = _template_search_as_of()
             end_day = _governed.settled_end_day(as_of)
-            boundary = _governed.build_market_boundary(end_date=end_day, now=as_of)
+            policy = _template_search_market_policy()
+            boundary = _governed.build_market_boundary(
+                end_date=end_day, now=as_of, policy=policy, check_stale=True
+            )
             _governed.refuse_stale_boundary(boundary, end_day)
-            dataset = _governed.dataset_for(boundary, strategy_id=str(demand["demand_id"]))
+            dataset = _governed.dataset_for(
+                boundary, strategy_id=str(demand["demand_id"]), require_pit_history=True
+            )
             dataset["market_boundary"]["end_day"] = end_day
-            dataset["boundary_exclusions"] = dict(boundary.exclusions)
+            pit_exclusions = (
+                (dataset["market_boundary"].get("pit_history_qualification") or {}).get(
+                    "excluded_in_pit_followup"
+                )
+                or {}
+            )
+            dataset["boundary_exclusions"] = {**boundary.exclusions, **pit_exclusions}
             return dataset
         except _governed.GovernedMarketDatasetError as exc:
             raise ValueError(str(exc)) from exc
