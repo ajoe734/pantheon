@@ -543,3 +543,23 @@ test("omitted api.version/api.id, stale llm_input observations, and different ru
   );
   assert.equal(canonicalJson({ b: 2, a: 1 }), '{"a":1,"b":2}');
 });
+
+test("llm_input observation survives across register() instances for same api.id+api.version but isolates version changes", async () => {
+  const { calls, llmInputHook, registerAgain } = harness({ apiId: PLUGIN_ID, apiVersion: "1.0.1" });
+  const sameVer = registerAgain({ apiId: PLUGIN_ID, apiVersion: "1.0.1" });
+  const otherVer = registerAgain({ apiId: PLUGIN_ID, apiVersion: "1.0.2" });
+  await llmInputHook(
+    {
+      runId: HOOK_CTX.runId,
+      tools: TOOL_SPECS.map((s) => ({ name: s.name, description: s.description, parameters: s.parameters })),
+    },
+    HOOK_CTX,
+  );
+  // Second register() with matching api.id+api.version sees the observed llm_input schemas.
+  assert.equal(await sameVer.hook({ toolName: TOOL_CAPABILITY_SNAPSHOT, params: {}, toolCallId: "tc-same" }, HOOK_CTX), undefined);
+  assert.equal(calls[0]!.body.plugin_runtime?.plugin_version, "1.0.1");
+  assert.equal(calls[0]!.body.plugin_runtime?.provenance, "llm_input_observed");
+  // Different api.version does NOT inherit another version's llm_input observation.
+  assert.equal(await otherVer.hook({ toolName: TOOL_CAPABILITY_SNAPSHOT, params: {}, toolCallId: "tc-diff" }, HOOK_CTX), undefined);
+  assert.equal(calls[1]!.body.plugin_runtime, undefined);
+});

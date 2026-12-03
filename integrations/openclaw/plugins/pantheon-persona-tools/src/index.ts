@@ -372,6 +372,10 @@ export function createPlugin(deps: PluginDeps = {}) {
   const doFetch: FetchLike = deps.fetchImpl ?? ((url, init) => fetch(url, init) as ReturnType<FetchLike>);
   const now = deps.now ?? Date.now;
   const env = deps.env ?? process.env;
+  // Shared across register(api) calls on this plugin module (OpenClaw may invoke llm_input and
+  // before_tool_call across boot vs pre-warmed runtime registries), keyed by host plugin id+version
+  // plus (agentId, sessionKey, runId) so different versions, sessions, or runs never cross-contaminate.
+  const observedLlmTools = new Map<string, ObservedLlmRuntime>();
 
   return {
     id: PLUGIN_ID,
@@ -405,9 +409,6 @@ export function createPlugin(deps: PluginDeps = {}) {
       // Scoped per session so a daily_cycle run's cache cannot widen a concurrent panel_interpretation
       // session for the same persona agent (V02).
       const personaSessions = new Map<string, { tools: Set<string>; at: number }>();
-      // (agentId|sessionKey|runId) -> exact post-normalization Pantheon tool schemas observed in llm_input.
-      // Bounded LRU + TTL; strictly scoped to PANTHEON_TOOLS (core/MCP/foreign tools are ignored).
-      const observedLlmTools = new Map<string, ObservedLlmRuntime>();
 
       function sessionCacheKey(agentId: string | undefined, sessionKey: string | undefined): string | null {
         if (!agentId || !sessionKey) return null;
@@ -416,7 +417,7 @@ export function createPlugin(deps: PluginDeps = {}) {
 
       function llmRunCacheKey(agentId: string | undefined, sessionKey: string | undefined, runId: string | undefined): string | null {
         if (!agentId || !sessionKey || !runId) return null;
-        return `${agentId}|${sessionKey}|${runId}`;
+        return `${hostPluginId ?? ""}|${hostPluginVersion ?? ""}|${agentId}|${sessionKey}|${runId}`;
       }
 
       function rememberSessionTools(agentId: string, sessionKey: string, tools: string[]): void {
@@ -436,7 +437,8 @@ export function createPlugin(deps: PluginDeps = {}) {
         runId: string,
         entry: ObservedLlmRuntime,
       ): void {
-        const key = `${agentId}|${sessionKey}|${runId}`;
+        const key = llmRunCacheKey(agentId, sessionKey, runId);
+        if (!key) return;
         observedLlmTools.delete(key);
         observedLlmTools.set(key, entry);
         while (observedLlmTools.size > PERSONA_SESSION_CACHE_MAX) {
