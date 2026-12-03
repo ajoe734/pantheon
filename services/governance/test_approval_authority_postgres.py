@@ -1387,6 +1387,9 @@ def test_trade_lesson_canary_live_promotion_real_deployment_registry_governance_
         })
 
         with server(dep_env, "services.deployment.service:app") as dep_url:
+            import urllib.parse
+            from services.memory.test_lesson_governance_api import _apply_native_memory_owner_env
+
             candidate_path = tmp_path / "trade_lesson_candidates.json"
             persona_mem_path = tmp_path / "persona_memory_entries.json"
             inst_mem_path = tmp_path / "institutional_memory_entries.json"
@@ -1394,13 +1397,36 @@ def test_trade_lesson_canary_live_promotion_real_deployment_registry_governance_
             monkeypatch.setenv("PANTHEON_TRADE_LESSON_CANDIDATE_STORE", str(candidate_path))
             monkeypatch.setenv("PANTHEON_PERSONA_MEMORY_STORE", str(persona_mem_path))
             monkeypatch.setenv("PANTHEON_MEMORY_STORE", str(inst_mem_path))
-            monkeypatch.setenv("PANTHEON_MEMORY_AUTHZ_MODE", "local")
+            monkeypatch.delenv("PANTHEON_MEMORY_AUTHZ_MODE", raising=False)
             monkeypatch.setenv("PANTHEON_MEMORY_AUTH_MODE", "strict")
             monkeypatch.setenv("PANTHEON_MEMORY_JWT_SECRET", secret)
             monkeypatch.setenv("PANTHEON_MEMORY_JWT_ISSUER", "isolated-governance-test")
             monkeypatch.setenv("PANTHEON_MEMORY_JWT_AUDIENCE", "isolated-governance")
-            monkeypatch.setenv("PANTHEON_GOVERNANCE_API_URL", gov_url)
-            monkeypatch.setenv("PANTHEON_DEPLOYMENT_API_URL", dep_url)
+
+            # Load ONLY Memory's native docker-compose.yml owner origins (no test-only URL injection).
+            repo_root = Path(__file__).resolve().parents[2]
+            _apply_native_memory_owner_env(monkeypatch, repo_root)
+            assert memory_main._governance_base_url() == "http://governance:8082"
+            assert memory_main._deployment_base_url() == "http://deployment:8095"
+
+            dep_parsed = urllib.parse.urlsplit(dep_url)
+            gov_parsed = urllib.parse.urlsplit(gov_url)
+            real_create_connection = socket.create_connection
+            compose_dns = {
+                ("deployment", 8095): (dep_parsed.hostname or "127.0.0.1", int(dep_parsed.port or 8095)),
+                ("governance", 8082): (gov_parsed.hostname or "127.0.0.1", int(gov_parsed.port or 8082)),
+            }
+            routed_native_origins: list[tuple[str, int]] = []
+
+            def _compose_network_create_connection(address, *args, **kwargs):
+                host, port = address[0], int(address[1])
+                mapped = compose_dns.get((host, port))
+                if mapped is not None:
+                    routed_native_origins.append((host, port))
+                    return real_create_connection(mapped, *args, **kwargs)
+                return real_create_connection(address, *args, **kwargs)
+
+            monkeypatch.setattr(socket, "create_connection", _compose_network_create_connection)
 
             episodes = [
                 {"trade_episode_id": "ep-pg-1", "persona_id": persona, "tenant_id": tenant, "regime": "bull"},
@@ -1621,3 +1647,5 @@ def test_trade_lesson_canary_live_promotion_real_deployment_registry_governance_
             assert blocked.status_code == 422, blocked.text
             assert blocked.json()["detail"]["error"] == "deployment_plan_invalid"
             assert TradeLessonCandidateStore(candidate_path).get(cand_rev)["promotion_stage"] == "proposed"
+            assert ("deployment", 8095) in routed_native_origins
+            assert ("governance", 8082) in routed_native_origins

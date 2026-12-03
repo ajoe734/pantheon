@@ -5,11 +5,17 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import re
+import shutil
+import socket
+import subprocess
 import sys
 import uuid
 import pytest
+import yaml
 from pathlib import Path
 from fastapi.testclient import TestClient
+from yaml.nodes import MappingNode, ScalarNode, SequenceNode
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 main = importlib.import_module("services.memory.main")
@@ -17,6 +23,64 @@ from services.persona.lesson_governance import utc_now
 from services.runtime_auth_inbound import encode_jwt_hs256
 
 JWT_SECRET = "memory-lesson-test-secret"
+
+_ALL_OWNER_URL_ENV_KEYS = (
+    "PANTHEON_GOVERNANCE_APPROVAL_API_URL",
+    "PANTHEON_GOVERNANCE_API_URL",
+    "PANTHEON_GOVERNANCE_SERVICE_URL",
+    "PANTHEON_GOVERNANCE_AUTHZ_URL",
+    "PANTHEON_DEPLOYMENT_API_URL",
+    "PANTHEON_DEPLOYMENT_SERVICE_URL",
+    "DEPLOYMENT_API_URL",
+    "DEPLOYMENT_URL",
+)
+
+
+class _ComposeLoader(yaml.SafeLoader):
+    """Treat Compose's !override tag as its underlying YAML value."""
+
+
+def _construct_compose_override(loader: _ComposeLoader, node: yaml.Node) -> object:
+    if isinstance(node, MappingNode):
+        return loader.construct_mapping(node)
+    if isinstance(node, SequenceNode):
+        return loader.construct_sequence(node)
+    if isinstance(node, ScalarNode):
+        return loader.construct_scalar(node)
+    raise TypeError(f"unsupported !override node: {type(node).__name__}")
+
+
+_ComposeLoader.add_constructor("!override", _construct_compose_override)
+
+
+def _expand_compose_default(raw: object) -> str:
+    """Resolve Compose `${VAR:-default}` expressions with an empty host env."""
+    text = str(raw if raw is not None else "")
+    pattern = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*:-([^{}]*)\}")
+    while True:
+        updated = pattern.sub(r"\1", text)
+        if updated == text:
+            return updated
+        text = updated
+
+
+def _load_native_memory_compose_env(repo_root: Path, compose_filename: str = "docker-compose.yml") -> dict[str, str]:
+    """Return Memory's native rendered environment from the repo's Compose file."""
+    compose = yaml.load((repo_root / compose_filename).read_text(encoding="utf-8"), Loader=_ComposeLoader)
+    raw_env = compose["services"]["memory"]["environment"]
+    assert isinstance(raw_env, dict), f"Expected mapping environment on memory in {compose_filename}"
+    return {str(k): _expand_compose_default(v) for k, v in raw_env.items()}
+
+
+def _apply_native_memory_owner_env(monkeypatch: pytest.MonkeyPatch, repo_root: Path) -> dict[str, str]:
+    """Clear all owner URL env aliases and load ONLY Memory's native docker-compose.yml URLs."""
+    for key in _ALL_OWNER_URL_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    native_env = _load_native_memory_compose_env(repo_root, "docker-compose.yml")
+    for key in _ALL_OWNER_URL_ENV_KEYS:
+        if key in native_env:
+            monkeypatch.setenv(key, native_env[key])
+    return native_env
 
 
 @pytest.fixture
@@ -603,8 +667,28 @@ def test_api_promotion_gates(client: TestClient, tmp_path: Path, monkeypatch) ->
                 time.sleep(0.1)
         assert ready, "Real Deployment service failed to start within 15s"
 
-        monkeypatch.setenv("PANTHEON_GOVERNANCE_API_URL", owners_base)
-        monkeypatch.setenv("PANTHEON_DEPLOYMENT_API_URL", dep_base)
+        # Apply ONLY Memory's native docker-compose.yml owner origins (no test-only URL injection).
+        native_mem_env = _apply_native_memory_owner_env(monkeypatch, Path(repo_root))
+        assert main._governance_base_url() == "http://governance:8082"
+        assert main._deployment_base_url() == "http://deployment:8095"
+
+        # Simulate Compose default-network DNS resolution for the native service origins only.
+        real_create_connection = socket.create_connection
+        compose_dns = {
+            ("deployment", 8095): ("127.0.0.1", dep_port),
+            ("governance", 8082): ("127.0.0.1", owners_port),
+        }
+        routed_native_origins: list[tuple[str, int]] = []
+
+        def _compose_network_create_connection(address, *args, **kwargs):
+            host, port = address[0], int(address[1])
+            mapped = compose_dns.get((host, port))
+            if mapped is not None:
+                routed_native_origins.append((host, port))
+                return real_create_connection(mapped, *args, **kwargs)
+            return real_create_connection(address, *args, **kwargs)
+
+        monkeypatch.setattr(socket, "create_connection", _compose_network_create_connection)
 
         rollback_body = {
             "target_artifact_id": "reg-strat-lesson-0",
@@ -817,7 +901,9 @@ def test_api_promotion_gates(client: TestClient, tmp_path: Path, monkeypatch) ->
         )
         assert resp.status_code == 503
         assert resp.json()["detail"]["error"] == "deployment_owner_unconfigured"
-        monkeypatch.setenv("PANTHEON_DEPLOYMENT_API_URL", dep_base)
+        # Restore exact native docker-compose.yml origin (not a test-only localhost URL).
+        monkeypatch.setenv("PANTHEON_DEPLOYMENT_API_URL", native_mem_env["PANTHEON_DEPLOYMENT_API_URL"])
+        assert main._deployment_base_url() == "http://deployment:8095"
 
         # 6. Promote to canary with real DeploymentPlan + distinct registry_entry and trade_lesson_candidate approvals -> 200
         decide_canary_payload = {
@@ -882,6 +968,8 @@ def test_api_promotion_gates(client: TestClient, tmp_path: Path, monkeypatch) ->
         )
         assert resp.status_code == 200, resp.text
         assert resp.json()["review_state"] == "merged"
+        assert ("deployment", 8095) in routed_native_origins
+        assert ("governance", 8082) in routed_native_origins
     finally:
         dep_proc.terminate()
         try:
@@ -891,6 +979,54 @@ def test_api_promotion_gates(client: TestClient, tmp_path: Path, monkeypatch) ->
             dep_proc.wait(timeout=5)
         owners_httpd.shutdown()
         owners_httpd.server_close()
+
+
+@pytest.mark.parametrize("compose_filename", ["docker-compose.yml", "docker-compose.control.yml"])
+def test_memory_native_compose_wires_deployment_and_governance_owner_origins(
+    monkeypatch: pytest.MonkeyPatch, compose_filename: str
+) -> None:
+    """Memory's shipped Compose config must wire trusted Governance and Deployment owner origins."""
+    repo_root = Path(__file__).resolve().parents[2]
+    compose = yaml.load((repo_root / compose_filename).read_text(encoding="utf-8"), Loader=_ComposeLoader)
+    memory_svc = compose["services"]["memory"]
+    raw_env = memory_svc["environment"]
+
+    assert raw_env["PANTHEON_GOVERNANCE_AUTHZ_URL"] == "${PANTHEON_GOVERNANCE_AUTHZ_URL:-http://governance:8082}"
+    assert raw_env["PANTHEON_DEPLOYMENT_API_URL"] == "${PANTHEON_DEPLOYMENT_API_URL:-http://deployment:8095}"
+    assert compose["services"]["governance"]["environment"]["PORT"] == "8082"
+    assert compose["services"]["deployment"]["environment"]["PORT"] == "8095"
+    if compose_filename == "docker-compose.yml":
+        assert raw_env["PANTHEON_MEMORY_AUTH_MODE"] == "strict"
+        assert "PANTHEON_MEMORY_AUTHZ_MODE" not in raw_env
+        assert "default" in (memory_svc.get("networks") or [])
+
+    rendered_env = _load_native_memory_compose_env(repo_root, compose_filename)
+    assert rendered_env["PANTHEON_GOVERNANCE_AUTHZ_URL"] == "http://governance:8082"
+    assert rendered_env["PANTHEON_DEPLOYMENT_API_URL"] == "http://deployment:8095"
+
+    if compose_filename == "docker-compose.yml" and shutil.which("docker"):
+        proc = subprocess.run(
+            ["docker", "compose", "--profile", "root", "--env-file", "/dev/null", "-f", compose_filename, "config", "--format", "json"],
+            cwd=repo_root,
+            env={"PATH": os.environ["PATH"], "HOME": os.environ["HOME"]},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if proc.returncode == 0:
+            rendered_doc = json.loads(proc.stdout)
+            dc_env = rendered_doc["services"]["memory"]["environment"]
+            assert dc_env["PANTHEON_GOVERNANCE_AUTHZ_URL"] == "http://governance:8082"
+            assert dc_env["PANTHEON_DEPLOYMENT_API_URL"] == "http://deployment:8095"
+
+    for key in _ALL_OWNER_URL_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    for key in _ALL_OWNER_URL_ENV_KEYS:
+        if key in rendered_env:
+            monkeypatch.setenv(key, rendered_env[key])
+
+    assert main._governance_base_url() == "http://governance:8082"
+    assert main._deployment_base_url() == "http://deployment:8095"
 
 
 def test_api_promotion_stage_bypass_repro(client: TestClient, monkeypatch) -> None:
