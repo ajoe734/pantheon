@@ -7,7 +7,7 @@
   "reviewer": "Codex2",
   "review_independence": "Antigravity (owner) -> Codex2 (cross-family independent reviewer)",
   "base_branch": "dev",
-  "base_sha": "7f6aaa6fc1364639a7d22a5a93ff40a76b7cb99d",
+  "base_sha": "7f6aaa6fc6e887f9aefd7ad63ebc981b35219ff1",
   "branch": "task/RESEARCH-OSS-NUMBA-0681-CANDIDATE-20261202",
   "scoped_artifacts": [
     "dependencies/locks/services-research.txt",
