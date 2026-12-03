@@ -151,5 +151,47 @@
       "dev_base": "3a96e8abd",
       "method": "normal merge origin/dev without rewriting published task history; fresh exact-head independent review required"
     }
+  },
+  "latest_dev_refresh": {
+    "instruction": "DEC03_PR8355_SYNC_LATEST_DEV_AND_REVIEW",
+    "pr": 8355,
+    "prior_published_head": "dc3c04b3fbf593dd9a7eadbf5f184e811f6e6e35",
+    "dev_base": "1843d902d1a58fca8754b7ff9639670196c76e34",
+    "validated_source_head": "5ea0a81ff4b3c7e784279f8c4b7e89a827f8169b",
+    "method": "Normal non-force merge of origin/dev preserves published PR history. No code conflicts. Only this evidence manifest changes after the validated source head.",
+    "source_blobs": {
+      "acceptance/probes/cockpit-roster-under-concurrent-reads": "d6b9f99a7f698fcc89e614a2cb2ceeffe0711630",
+      "acceptance/test_cockpit_roster_under_concurrent_reads.py": "dfa31fe171912ba47ff7c7bdfa856c1dd73903ec",
+      "scripts/test_dev_acceptance_stage.py": "e89bef0221351261ebd94d598969ec5b5a5beefa",
+      "services/control-plane/bff/management_read_models/service.py": "104889a4aef1dd1782af55b3a949ecd06f140a4b",
+      "services/control-plane/bff/tests/bff_test_architecture_inventory.json": "116a31d239135104749805b9555c88144184c916",
+      "services/control-plane/bff/tests/test_cockpit_directory_timeout_roster.py": "e1b4f110dfeb34cf12470003aa4b2496c1214926",
+      "services/control-plane/bff/core/owner_reads.py": "0802c59af33b5c9819cadd38a9f99a39e7358649",
+      "services/control-plane/bff/ports/persona_capital_runtime.py": "d6292e84f5484f648b2097d3188d6247fed95235"
+    },
+    "source_trace_rechecked": "PersonaFleetPort._get_raw_records uses pcr_personas; _cached_port_records_with_error retains failures as unavailable/[]/exc; _cached_port_records and list_personas discard error/source; shared_persona_directory_list retains [] under persona_directory_list_shared. Deadline and concurrency implementations unchanged. Existing pre-change baseline evidence retained above.",
+    "validation": [
+      {
+        "command": "timeout 150 /tmp/pulse-roc-venv/bin/python -m pytest -q -p no:cacheprovider scripts/test_dev_acceptance_stage.py acceptance/test_cockpit_roster_under_concurrent_reads.py services/control-plane/bff/tests/test_cockpit_directory_timeout_roster.py services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_cockpit_section_start_order.py services/control-plane/bff/tests/test_cockpit_trading_overview.py services/control-plane/bff/tests/test_bff_test_architecture.py services/control-plane/bff/tests/test_trading_pulse_snapshot_freshness.py",
+        "exit_code": 124,
+        "result": "Combined expanded batch hit its 150-second watchdog; incomplete and NOT counted as passed. Replaced by the following two bounded batches, both collected to terminal status."
+      },
+      {
+        "command": "timeout 180 /tmp/pulse-roc-venv/bin/python -m pytest -q -p no:cacheprovider scripts/test_dev_acceptance_stage.py acceptance/test_cockpit_roster_under_concurrent_reads.py services/control-plane/bff/tests/test_cockpit_directory_timeout_roster.py services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_cockpit_section_start_order.py services/control-plane/bff/tests/test_cockpit_trading_overview.py services/control-plane/bff/tests/test_bff_test_architecture.py",
+        "exit_code": 0,
+        "result": "166 passed, 11 deprecation warnings in 96.60s"
+      },
+      {
+        "command": "timeout 180 /tmp/pulse-roc-venv/bin/python -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_trading_pulse_snapshot_freshness.py",
+        "exit_code": 0,
+        "result": "10 passed, 3 deprecation warnings in 61.99s"
+      },
+      {
+        "command": "python3 scripts/ci_test_inventory.py check && python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --delivery-class auto && git diff --check",
+        "exit_code": 0,
+        "result": "test inventory ok; task commit trailers valid; whitespace check passed"
+      }
+    ],
+    "review_and_hosted": "Fresh exact-head handoff to Claude required. Hosted ten-round/browser acceptance stays with cockpit coordinator fce0cde2; no hosted calls made by worker."
   }
 }
