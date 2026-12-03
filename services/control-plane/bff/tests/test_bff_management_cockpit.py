@@ -510,7 +510,6 @@ def test_cockpit_contributor_exception_degrades_only_that_section() -> None:
     "exc_name,reason",
     [
         ("ManagementReadTimeout", "read_timeout"),
-        ("TimeoutError", "read_timeout"),
         ("ManagementReadSaturated", "read_capacity_saturated"),
         ("RuntimeError", "read_error"),
     ],
@@ -518,7 +517,7 @@ def test_cockpit_contributor_exception_degrades_only_that_section() -> None:
 def test_cockpit_failure_reason_is_not_always_timeout(exc_name, reason) -> None:
     from services.control_plane.bff.personas.routes import common
 
-    exc_type = TimeoutError if exc_name == "TimeoutError" else getattr(common, exc_name, RuntimeError)
+    exc_type = getattr(common, exc_name, RuntimeError)
 
     async def _failing_read(*_args, **_kwargs):
         raise exc_type()

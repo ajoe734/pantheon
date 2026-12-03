@@ -1,0 +1,26 @@
+{
+  "task_id": "BFF-COCKPIT-PARALLEL-READS-REVERT-20261203",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "scope": "Revert PR #8287 only; functional evidence, no hosted execution",
+  "base": "8090f759484aee1559fc1ffd09168edc09dbe10d",
+  "reverted_merge": "90e582051479035b3466262b245fb2af8ea4bdf9",
+  "revert_command": "git revert --no-commit -m 1 90e582051479035b3466262b245fb2af8ea4bdf9",
+  "conflicts": [
+    {
+      "path": "docs/operations/problem-register.md",
+      "resolution": "Kept current dev row and later directory-timeout finding, replacing only round-four status with revert and round-five ownership."
+    }
+  ],
+  "preserved_round_four_evidence": "docs/deployment/evidence/BFF-COCKPIT-SECTION-PARALLEL-READS-20261202/evidence.json",
+  "removed_test": "tests/test_cockpit_section_start_order.py asserts the reverted parallel section behavior and is removed by the inverse merge patch, not to pass tests.",
+  "validation": {
+    "status": "pending"
+  },
+  "hosted_acceptance": {
+    "status": "pending",
+    "owner": "chain owner after deploy",
+    "requirement": "Ten rounds of six control-room reads; all 200, cockpit verified runtime count matches standalone pulse or surface reason read_timeout."
+  },
+  "residual_findings": []
+}

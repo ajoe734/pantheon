@@ -1736,7 +1736,7 @@ def create_management_router(
                 )
             except Exception as exc:
                 from ..personas.routes.common import ManagementReadSaturated, ManagementReadTimeout
-                if isinstance(exc, (ManagementReadTimeout, TimeoutError)):
+                if isinstance(exc, ManagementReadTimeout):
                     reason = "read_timeout"
                 elif isinstance(exc, ManagementReadSaturated):
                     reason = "read_capacity_saturated"

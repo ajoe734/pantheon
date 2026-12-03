@@ -24,8 +24,7 @@ DEFAULT_HOSTED_CONTROL_ROOM_ROUTES = (
     "portfolio-book",
     "quarterly-ranking",
     "quarterly-ranking/formula",
-    "data-sources/summary?page_size=200",
-    "shell-summary",
+    "data-sources/summary",
 )
 
 
@@ -670,7 +669,7 @@ def test_profile_background_jobs(hosted_client, tmp_path, monkeypatch):
 
 
 def test_hosted_acceptance_probe_records_surfaces_and_fails_on_read_timeout(monkeypatch, capsys):
-    """AC5: hosted_acceptance() reads the six served control-room routes, records body sizes
+    """AC5: hosted_acceptance() reads the 5 post-overview control-room routes, records body sizes
     and cockpit meta.surfaces status/reason per round, and fails bounds_pass on any read_timeout.
     """
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -708,7 +707,7 @@ def test_hosted_acceptance_probe_records_surfaces_and_fails_on_read_timeout(monk
         base_url = f"http://127.0.0.1:{server.server_port}"
         monkeypatch.setenv("COCKPIT_AUTHORIZATION", "Bearer test-readonly")
 
-        # 1. Clean 2-round run passes bounds_pass and records all six routes + bytes + cockpit surfaces
+        # 1. Clean 2-round run passes bounds_pass and records all 5 routes + bytes + cockpit surfaces
         rc_ok = hosted_acceptance([
             "--pid", str(os.getpid()),
             "--base-url", base_url,
@@ -720,13 +719,7 @@ def test_hosted_acceptance_probe_records_surfaces_and_fails_on_read_timeout(monk
         assert rc_ok == 0
         assert out_ok["bounds_pass"] is True
         assert out_ok["any_cockpit_read_timeout"] is False
-        assert out_ok["routes"] == [
-            "cockpit", "portfolio-book", "quarterly-ranking",
-            "quarterly-ranking/formula", "data-sources/summary?page_size=200", "shell-summary",
-        ]
-        assert set(state["seen_paths"]) == {
-            "/bff/management/" + route for route in DEFAULT_HOSTED_CONTROL_ROOM_ROUTES
-        }
+        assert out_ok["routes"] == list(DEFAULT_HOSTED_CONTROL_ROOM_ROUTES)
         assert len(out_ok["rounds"]) == 2
         for rnd in out_ok["rounds"]:
             assert set(rnd["body_bytes"].keys()) == set(DEFAULT_HOSTED_CONTROL_ROOM_ROUTES)
