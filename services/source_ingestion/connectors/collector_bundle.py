@@ -1594,6 +1594,7 @@ class CollectorBundleAdapter:
         rejected_keys: set[str] = set()
         rejected_items: list[Mapping[str, Any]] = []
         rejection_bound_hit = False
+        rejection_only_keys: set[str] = set()
         window_stops: dict[str, int] = {}
         remaining = max(total_cap, 1)
         unverified_pending = False
@@ -1724,6 +1725,7 @@ class CollectorBundleAdapter:
                             # All rejected: acknowledged (traversal only), never retried forever.
                             verified.append(replace(candidate, items=()))
                             acknowledged_only_keys.add(key)
+                            rejection_only_keys.add(key)
                             window_stops[key] = 0
                             continue
                         metadata_bundle = replace(candidate, items=tuple(kept_rows))
@@ -1883,14 +1885,18 @@ class CollectorBundleAdapter:
                            and all(b.cursor in acknowledged_only_keys | rejected_keys for b in verified) and complete
                            and not records and not feature_records and not feature_rejected
                            and observed["health_state"] == "healthy")
-        if (rejection_bound_hit and verified and not records and not feature_records and not feature_rejected
+        if (unverified_pending and verified and rejection_only_keys
+                and not records and not feature_records and not feature_rejected
                 and all(b.cursor in acknowledged_only_keys for b in verified)
                 and next_cursor == verified[-1].cursor):
-            # Only rejected items were consumed before the per-pull rejection bound: the
-            # consumed range holds no deliverable data and the rest continues next pull.
+            # A fully verified prefix holding only rejected items was consumed before the
+            # per-pull rejection bound or the read deadline stopped the pull: it holds no
+            # deliverable data, so it is acknowledged and the unverified rest continues
+            # next pull. Health stays as observed (a degraded source is still reported).
             no_new_data = True
             observed = {**observed, "continuation_pending": True,
-                        "reasons": (*observed["reasons"], "collector_rejection_bound_continuation")}
+                        "reasons": (*observed["reasons"], "collector_rejection_bound_continuation"
+                                    if rejection_bound_hit else "collector_rejection_deadline_continuation")}
         if not records and not feature_records and not verified and source_entries and cursor and not partial_cursor:
             # Revalidate the exact consumed boundary over the guarded transport. No raw
             # rows are fetched here: the acknowledged cursor represents their previous

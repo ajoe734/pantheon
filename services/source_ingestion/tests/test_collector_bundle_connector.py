@@ -2997,3 +2997,57 @@ def test_nonmarket_rejection_overflow_records_every_rejection_across_pulls(tmp_p
     assert [(r["run_id"], r["item_id"]) for r in second.observed["rejected_items"]] == [
         ("run-g-25", "a"), ("run-g-25", "b")]
     assert second.next_cursor.endswith("#run-g-25") and second.complete
+
+
+@pytest.mark.parametrize("cut", ["between_bundles", "inside_next_bundle"])
+def test_nonmarket_rejection_only_prefix_survives_deadline_across_scheduler_ticks(tmp_path, monkeypatch, cut):
+    # All-rejected run-g, then a later complete run-g2 (also all rejected when the cut is inside it:
+    # the deadline stops its rejected-raw check after the first row).
+    import types
+    import services.source_ingestion.connectors.collector_bundle as module
+    from services.source_ingestion.tests.test_collector_outcome_truth import run_scheduler
+    adapter, store = _gdelt_scheduled(tmp_path, monkeypatch, all_rejected=True)
+    files, entry2, _ = make_bundle(source_id="collector-gdelt", run_id="run-g2", date="2026-11-13",
+                                   finished="2026-11-13T15:40:00Z", fetched="2026-11-13T15:35:00Z")
+    base = "bundles/collector-gdelt/2026-11-13/run-g2"
+    if cut == "inside_next_bundle":
+        rows = [json.loads(x) for x in files[f"{base}/items.jsonl"].decode().splitlines()]
+        for r in rows:
+            r["published_at"] = "2026-11-13T15:45:00Z"
+        files[f"{base}/items.jsonl"] = "\n".join(json.dumps(r) for r in rows).encode()
+    index = json.loads(adapter.transport.files["bundles/index.json"])
+    adapter.transport.files.update(files)
+    adapter.transport.files["bundles/index.json"] = json.dumps({"bundles": [*index["bundles"], entry2]}).encode()
+    adapter.transport.files["status.json"] = json.dumps({"sources": {"collector-gdelt": {
+        "status": "ok", "last_run_at": entry2["finished_at"], "last_run_id": entry2["run_id"]}}}).encode()
+    import time as real_time
+    clock, pressed = [real_time.monotonic()], set()
+    monkeypatch.setattr(module, "time", types.SimpleNamespace(monotonic=lambda: clock[0]))
+    real_window = module._verify_raw_window
+
+    def pressured(transport, bundle, **kw):
+        if cut == "inside_next_bundle" and bundle.run_id == "run-g2" and "run-g2" not in pressed:
+            pressed.add("run-g2")
+            clock[0] += 10_000.0  # deadline cut while examining the next bundle
+        checked = real_window(transport, bundle, **kw)
+        if cut == "between_bundles" and bundle.run_id == "run-g" and kw.get("item_window") is None:
+            clock[0] += 10_000.0  # deadline spent right after the rejected raw verified
+        return checked
+
+    monkeypatch.setattr(module, "_verify_raw_window", pressured)
+    first = run_scheduler(tmp_path, store)
+    assert first.run.status.value == "completed" and not first.dlq_entries
+    assert first.watermark.value.endswith("#run-g") and first.records == ()
+    outcome = JsonlConfiguredConnectorStore(store.path).get_fetch_state("conn-truth")["collector_outcome"]
+    assert outcome["no_new_data"] is True and outcome["complete"] is False
+    assert outcome["observed"]["continuation_pending"] is True
+    assert [r["item_id"] for r in outcome["observed"]["rejected_items"]] == ["a", "b"]
+    assert "collector_rejection_deadline_continuation" in outcome["observed"]["reasons"]
+    later = run_scheduler(tmp_path, store)  # continues from the acknowledged prefix
+    assert later.run.status.value == "completed" and not later.dlq_entries
+    assert later.watermark.value.endswith("#run-g2")
+    expected = [] if cut == "inside_next_bundle" else ["a", "b"]
+    assert sorted(r.source_id.split(":")[2] for r in later.records) == expected
+    steady = run_scheduler(tmp_path, store)
+    assert steady.run.status.value == "completed" and not steady.dlq_entries and steady.records == ()
+    assert JsonlConfiguredConnectorStore(store.path).get_fetch_state("conn-truth")["collector_outcome"]["no_new_data"]
