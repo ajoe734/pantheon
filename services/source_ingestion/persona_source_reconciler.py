@@ -19,7 +19,11 @@ from jsonschema import Draft7Validator
 from .configured import JsonlConfiguredConnectorStore, JsonlConnectorScheduleStore
 from .connectors import SourceConnector, SourceConnectorProvider, SourceEvidenceError
 from .connectors.finmind_taiwan import (
-    FINMIND_TAIWAN_DATASETS, FinMindLiveFetcher, FinMindTaiwanDatasetAdapter, FinMindTaiwanFundamentalsAdapter,
+    FINMIND_TAIWAN_DATASETS,
+    FinMindLiveFetcher,
+    FinMindTaiwanBrokerDailyReportAdapter,
+    FinMindTaiwanDatasetAdapter,
+    FinMindTaiwanFundamentalsAdapter,
 )
 from .connectors.taiwan_official import (
     TAIWAN_OFFICIAL_ENDPOINTS,
@@ -97,6 +101,13 @@ _OFFICIAL_TW_DATASETS = {
     if endpoint.get("dataset") and endpoint.get("venue") in {"TWSE", "TPEx"}
     and str(endpoint.get("status") or "").startswith("implemented")
 }
+_TAIFEX_CHIP_CONNECTOR_ID = "tw-taifex-futures-options-chip"
+_TAIFEX_CHIP_DATASETS = frozenset(
+    {"taifex_futures_chip", "taifex_options_chip", "taifex_ssf_contracts", "taifex_tx_daily"}
+)
+_FINMIND_BROKER_CONNECTOR_ID = "tw-finmind-broker-daily-report"
+_FINMIND_BROKER_DATASET = "tw_broker_top"
+_FINMIND_BROKER_MAX_RECORDS = 1000
 
 
 @dataclass(frozen=True)
@@ -328,6 +339,16 @@ class SourceProvisioningReconciler:
         self.controller_name = controller_name
         self.provider_factories: dict[str, ProviderFactory] = {
             "tw-finmind-datasets": lambda connector_id: FinMindTaiwanDatasetAdapter(connector_id=connector_id),
+            # Code-reviewed FinMind Sponsor Pro broker report connector: allowlisted by exact
+            # connector id here (never by provider name alone) so the reconciler stays the
+            # single writer of persona_source_reconciliation and require_connector_approved.
+            _FINMIND_BROKER_CONNECTOR_ID: lambda connector_id: FinMindTaiwanBrokerDailyReportAdapter(
+                connector_id=connector_id
+            ),
+            # Code-reviewed official TAIFEX derivatives/SSF connector: exact connector id only.
+            _TAIFEX_CHIP_CONNECTOR_ID: lambda connector_id: TaifexDerivativesChipAdapter(
+                connector_id=connector_id, dataset="taifex_ssf_contracts"
+            ),
             TW_OFFICIAL_CONNECTOR_ID: lambda connector_id: TaiwanOfficialMarketDatasetAdapter(
                 connector_id=connector_id, **margin_chain_wiring(connector_id)
             ),
@@ -459,7 +480,8 @@ class SourceProvisioningReconciler:
 
         finmind_candidates = [
             c for c in requirement.connector_candidates
-            if (TW_CHIP_REFRESH_PROFILES.get(c) or {}).get("base") == "tw-finmind-fundamentals"
+            if c == _FINMIND_BROKER_CONNECTOR_ID
+            or (TW_CHIP_REFRESH_PROFILES.get(c) or {}).get("base") == "tw-finmind-fundamentals"
         ]
         if finmind_candidates and not (FinMindLiveFetcher().resolve_token() or "").strip():
             return SourceProvisioningAction(
@@ -630,7 +652,7 @@ class SourceProvisioningReconciler:
                 continue
             # Configuration availability is not proof of live provider health.
             if (
-                candidate == "tw-finmind-datasets"
+                candidate in {"tw-finmind-datasets", _FINMIND_BROKER_CONNECTOR_ID}
                 or (TW_CHIP_REFRESH_PROFILES.get(candidate) or {}).get("base") == "tw-finmind-fundamentals"
             ) and not (
                 FinMindLiveFetcher(secret_ref_id=connector.secret_ref_id or "").resolve_token() or ""
@@ -658,6 +680,10 @@ class SourceProvisioningReconciler:
         definition = collector_definition(connector_id)
         if definition is not None:
             return collector_host_configured() and requirement.dataset in definition.datasets
+        if connector_id == _TAIFEX_CHIP_CONNECTOR_ID:
+            return requirement.market.upper() == "TW" and requirement.dataset in _TAIFEX_CHIP_DATASETS
+        if connector_id == _FINMIND_BROKER_CONNECTOR_ID:
+            return requirement.market.upper() == "TW" and requirement.dataset == _FINMIND_BROKER_DATASET
         if connector_id == "tw-finmind-datasets":
             return requirement.market.upper() == "TW" and requirement.dataset in _FINMIND_DATASET_BY_NORMALIZED
         if connector_id == TW_OFFICIAL_CONNECTOR_ID:
@@ -699,6 +725,24 @@ class SourceProvisioningReconciler:
             request.update({k: v for k, v in profile.items() if k in {"dataset", "venues", "contracts"}})
             payload["request"] = request
             # Empty or changed tables are provider failures, never provisioning success.
+            payload["allow_empty"] = False
+            payload.pop("empty_reason", None)
+            return payload
+        if connector_id == _TAIFEX_CHIP_CONNECTOR_ID:
+            adapter_cfg = dict(payload.get("adapter_config") or {})
+            adapter_cfg["dataset"] = requirement.dataset
+            payload["adapter_config"] = adapter_cfg
+            request["dataset"] = requirement.dataset
+            if requirement.dataset != "taifex_ssf_contracts" and request.get("contracts") is None:
+                request["contracts"] = ["TX", "MTX"]
+            payload["request"] = request
+            payload["allow_empty"] = False
+            payload.pop("empty_reason", None)
+            return payload
+        if connector_id == _FINMIND_BROKER_CONNECTOR_ID:
+            request["dataset"] = requirement.dataset
+            payload["request"] = request
+            payload["max_records"] = _FINMIND_BROKER_MAX_RECORDS
             payload["allow_empty"] = False
             payload.pop("empty_reason", None)
             return payload
@@ -871,8 +915,23 @@ def _reconciliation_owner(connector: SourceConnector) -> str | None:
 
 
 def _same_fetch_adapter(stored: Mapping[str, Any], desired: Mapping[str, Any]) -> bool:
-    keys = ("mode", "adapter", "adapter_config")
-    return all(stored.get(key) == desired.get(key) for key in keys) and bool(stored.get("adapter"))
+    if (
+        not stored.get("adapter")
+        or stored.get("mode") != desired.get("mode")
+        or stored.get("adapter") != desired.get("adapter")
+    ):
+        return False
+    stored_cfg = dict(stored.get("adapter_config") or {})
+    desired_cfg = dict(desired.get("adapter_config") or {})
+    if (
+        stored.get("adapter") == "TaifexDerivativesChipAdapter.records_from_payload"
+        and desired_cfg.get("dataset") == "taifex_ssf_contracts"
+        and desired_cfg.get("contracts") is None
+    ):
+        # Active-universe SSF refresh binds run-specific underlying codes in adapter_config.contracts.
+        stored_cfg.pop("contracts", None)
+        desired_cfg.pop("contracts", None)
+    return stored_cfg == desired_cfg
 
 
 def _without_reconciliation(connector: SourceConnector) -> dict[str, Any]:
