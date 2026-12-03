@@ -31,15 +31,20 @@
     "cleanup": "leaves active task state when the task transitions to terminal (`done`/`superseded`) and is archived into its existing per-task snapshot under `ai-task-archive/tasks/<task-id>.json`"
   },
   "acceptance_coverage": {
-    "1_assign_and_lifecycle_preservation": "command_assign stores TASK_NEXT in `task['brief']` on creation (omitting placeholder 'Assignment created' when TASK_NEXT is empty); start, progress, note, milestone, handoff, blocker, reopen, reassignment, approve, and done never overwrite `brief`, while `next` retains its existing meaning.",
-    "2_explicit_replace_and_16kb_cap": "Coordinator-only `set-brief <task-id> <brief> [reason]` replaces `brief` without modifying `next`, records a `brief_replaced` activity event (hashes + byte counts) plus TaskStore commit, and `validate_task_brief` refuses texts > 16384 UTF-8 bytes on both `assign` and `set-brief` with a clear error; reassigning with `TASK_BRIEF` via `assign` is refused.",
-    "3_worker_brief_and_dispatch_payload": "`supervisor._generated_worker_task_brief` includes `## Brief` next to `## Task` (`- Next:`) and `supervisor.build_dispatch_event` includes `task['brief']` next to `task['next']` on every owner, re-dispatch, reviewer, and finalize dispatch.",
+    "1_assign_and_lifecycle_preservation": "command_assign stores TASK_NEXT in `task['brief']` on creation (omitting placeholder 'Assignment created' when TASK_NEXT is empty), refuses `TASK_METADATA_JSON` brief injection so metadata merge cannot overwrite or bypass validation, and start, progress, note, milestone, handoff, blocker, reopen, reassignment, approve, and done never overwrite `brief` while `next` retains its existing meaning.",
+    "2_explicit_replace_and_16kb_cap": "Coordinator-only `set-brief <task-id> <brief> [reason]` replaces `brief` without modifying `next`, records a `brief_replaced` activity event (hashes + byte counts) plus TaskStore commit, and `validate_task_brief` refuses texts > 16384 UTF-8 bytes on both `assign` and `set-brief` with a clear error; `assign` refuses `TASK_METADATA_JSON.brief` injection and refuses reassignment with `TASK_BRIEF`.",
+    "3_worker_brief_and_dispatch_payload": "`supervisor._generated_worker_task_brief` includes `## Brief` next to `## Task` (`- Next:`), `supervisor.materialize_worker_context_files` carries current canonical `brief` next to `next` across all Pantheon context paths (generated briefs, untracked status-root static briefs via enriched ignored runtime copies, and git-tracked reviewed briefs via read-only preservation plus an ignored companion runtime context file), `supervisor.bind_external_worker_context` inlines canonical `brief` next to `next` even when a static status-root brief exists without dirtying external repos, and `supervisor.build_dispatch_event` includes `task['brief']` next to `task['next']` on every owner, re-dispatch, reviewer, and finalize dispatch.",
     "4_show_and_archive": "`show` prints `brief` for active tasks (`task.brief`) and archived tasks (`snapshot.task.brief`); archive snapshots deep-copy the full task row and retain `brief`.",
     "5_recovery_command_and_copy_dry_run": "`recover-briefs` defaults to dry-run (read-only shared lock, zero writes) and streams the V2 TaskStore event log to locate each open task's first recorded row, accepting it only when `status=='todo'`, `generation in (None, 1)`, non-placeholder/non-lifecycle `next`, and <= 16 KB; `--apply` requires explicit local Human/Ops + authoritative TaskStore mode and commits only through `authoritative_task_state_transaction` / `sync_all`.",
     "6_runtime_budget": "Documented in `runtime_budget` above.",
-    "7_tests_and_red_on_base": "Covered by `scripts/test_ai_status.py::TaskBriefLifecycleAndRecoveryTests` (4 tests) and `.orchestrator/test_supervisor.py::TaskBriefDispatchPersistenceTests` (1 test); red-on-base proof recorded below against unmodified base `61046bd01`.",
+    "7_tests_and_red_on_base": "Covered by `scripts/test_ai_status.py::TaskBriefLifecycleAndRecoveryTests` (5 tests incl. TASK_METADATA_JSON brief-injection regression) and `.orchestrator/test_supervisor.py::TaskBriefDispatchPersistenceTests` (4 tests incl. tracked brief, untracked status-root static brief, and external-repo static brief materialization across owner/redispatch/set-brief/reviewer/finalize); red-on-base proof recorded below against unmodified base `61046bd01`.",
     "8_hosted_acceptance": "Deferred to the development-host operator acceptance step after merge; chain reported as merged until then.",
     "9_no_weakened_tests": "Zero existing tests were weakened, modified, or deleted."
+  },
+  "review_rework_generation_2": {
+    "reopened_from_head": "7db3b703cc4259fbb0052f65a5eb89a4bca0add0",
+    "finding_1_p1_materialization": "Fixed `materialize_worker_context_files` (tracked brief emits ignored companion runtime context without mutating tracked files; untracked status-root static brief enriches ignored runtime copy without mutating source) and `bind_external_worker_context` (inlines canonical brief even when static status-root brief exists); added 3 materialization/dispatch regression tests covering owner, start+note redispatch, explicit set-brief, reviewer, and finalize.",
+    "finding_2_p2_metadata_brief": "Rejected `brief` key in `TASK_METADATA_JSON` in `command_assign` and placed `task['brief'] = initial_brief` after `task.update(metadata)` as defense-in-depth; added regression test covering oversized, overriding, and non-string metadata `brief` injection."
   },
   "red_on_base_proof": {
     "base_commit": "61046bd01",
@@ -100,24 +105,19 @@
   },
   "verification": {
     "test_supervisor": {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_supervisor.py",
+      "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_supervisor.py",
       "exit_code": 0,
-      "result": "444 passed, 168 subtests passed in 117.63s"
+      "result": "447 passed, 168 subtests passed in 83.81s"
     },
     "test_ai_status": {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_ai_status.py",
+      "command": "timeout 300 .venv-pantheon/bin/python3 -m pytest -q scripts/test_ai_status.py",
       "exit_code": 0,
-      "result": "553 passed, 413 subtests passed in 104.08s"
+      "result": "554 passed, 416 subtests passed in 60.04s"
     },
-    "test_rewrite_store_and_contract": {
-      "command": "PYTHONPATH=.orchestrator .venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_task_state_store.py .orchestrator/rewrite/test_task_contract.py",
+    "test_rewrite_watch_and_boundary": {
+      "command": "PYTHONPATH=.orchestrator timeout 120 .venv-pantheon/bin/python3 -m pytest -q .orchestrator/rewrite/test_task_state_store.py .orchestrator/rewrite/test_task_contract.py .orchestrator/test_watch_events.py .orchestrator/test_supervisor_import_boundary.py",
       "exit_code": 0,
-      "result": "61 passed in 6.26s"
-    },
-    "test_watch_events_and_import_boundary": {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q .orchestrator/test_watch_events.py .orchestrator/test_supervisor_import_boundary.py",
-      "exit_code": 0,
-      "result": "17 passed in 8.69s"
+      "result": "78 passed in 8.76s"
     }
   },
   "existing_tests_modified": [],

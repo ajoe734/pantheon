@@ -20734,6 +20734,39 @@ class TaskBriefLifecycleAndRecoveryTests(unittest.TestCase):
         shown_after = json.loads(self._run_cli(["show", "BRIEF-CAP-OK-001"]))
         self.assertEqual(shown_after["task"]["brief"], exact_16kb)
 
+    def test_assign_rejects_brief_injection_via_task_metadata_json(self) -> None:
+        self._seed_authoritative_board()
+        oversized = "x" * (16 * 1024 + 1)
+        for task_id, bad_metadata in (
+            ("BRIEF-META-OVER-001", {"brief": oversized}),
+            ("BRIEF-META-OVERRIDE-002", {"brief": "injected metadata brief"}),
+            ("BRIEF-META-TYPE-003", {"brief": 12345}),
+        ):
+            with self.subTest(task_id=task_id):
+                with self.assertRaisesRegex(SystemExit, "TASK_METADATA_JSON"):
+                    self._run_cli(
+                        ["assign", task_id, "Antigravity2", "Codex2", "Metadata brief blocked"],
+                        env_overrides={
+                            "TASK_NEXT": "original brief",
+                            "TASK_ARTIFACTS": "scripts/ai_status.py",
+                            "TASK_METADATA_JSON": json.dumps(bad_metadata),
+                        },
+                    )
+                self.assertIsNone(ai_status.get_task(ai_status.load_state(), task_id))
+
+        # Unrelated metadata still works alongside TASK_NEXT -> brief.
+        self._run_cli(
+            ["assign", "BRIEF-META-OK-004", "Antigravity2", "Codex2", "Normal metadata ok"],
+            env_overrides={
+                "TASK_NEXT": "original brief",
+                "TASK_ARTIFACTS": "scripts/ai_status.py",
+                "TASK_METADATA_JSON": json.dumps({"priority": "P1"}),
+            },
+        )
+        shown = json.loads(self._run_cli(["show", "BRIEF-META-OK-004"]))
+        self.assertEqual(shown["task"]["brief"], "original brief")
+        self.assertEqual(shown["task"]["priority"], "P1")
+
     def test_recover_briefs_dry_run_and_apply_from_task_state_event_log(self) -> None:
         # Build a realistic pre-feature V2 journal where tasks were created without `brief`
         # and then overwritten by supervisor auto-start and lifecycle notes.

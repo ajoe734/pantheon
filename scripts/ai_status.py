@@ -4699,6 +4699,11 @@ def command_assign(state: dict[str, Any], args: list[str]) -> bool | None:
             "Bridge provenance can only be created by "
             f"{DEV_BRIDGE_BATCH_MATERIALIZE_COMMAND}."
         )
+    if "brief" in metadata:
+        raise SystemExit(
+            "Task brief cannot be set via TASK_METADATA_JSON; "
+            "use TASK_NEXT (or TASK_BRIEF) on creation or the explicit set-brief command."
+        )
     ensure_agent(owner)
     ensure_agent(reviewer)
     if owner == reviewer:
@@ -4889,11 +4894,11 @@ def command_assign(state: dict[str, Any], args: list[str]) -> bool | None:
             "next": assignment_next or DEFAULT_ASSIGNMENT_NEXT,
             "last_update": timestamp,
         }
-        if initial_brief:
-            task["brief"] = initial_brief
         if target_repo:
             task["target_repo"] = str(target_repo).strip()
         task.update(metadata)
+        if initial_brief:
+            task["brief"] = initial_brief
         review_exception = _coordinator_review_independence_exception(owner, reviewer, task)
         state["tasks"].append(task)
     else:
