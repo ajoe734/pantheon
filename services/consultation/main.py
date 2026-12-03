@@ -59,6 +59,7 @@ from .meetings import (
     get_meeting_detail_view,
     list_meeting_proposals_view,
     list_meetings_view,
+    merge_owner_chair_evidence,
     record_chair_new_evidence,
     record_meeting_operator_review,
     resolve_meeting_type_spec,
@@ -1830,7 +1831,8 @@ def sync_persona_meeting_from_executor(
                 raise HTTPException(status_code=403, detail="Tenant mismatch")
             meeting_data["meeting_id"] = meeting_id
             meeting_data["tenant_id"] = identity.tenant_id
-            store.put_meeting(meeting_data)
+            # Owner guard: never overwrite chair evidence acknowledged after the executor's snapshot.
+            store.put_meeting(merge_owner_chair_evidence(store.get_meeting(meeting_id), meeting_data))
         recovery = payload.get("action_review_recovery")
         if recovery is not None:
             # Narrow owner merge onto the authoritative stored record; never a

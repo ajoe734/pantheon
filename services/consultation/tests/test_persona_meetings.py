@@ -32,7 +32,7 @@ if str(_ADAPTER_DIR) not in sys.path:
 from consultation_provider import consult_agent_id, create_app as create_adapter_app  # noqa: E402
 from services.consultation import main as consultation_main  # noqa: E402
 from services.consultation import meetings as meetings_mod  # noqa: E402
-from services.consultation.client import ConsultationServiceClient, open_persona_meeting  # noqa: E402
+from services.consultation.client import ConsultationClientError, ConsultationServiceClient, open_persona_meeting  # noqa: E402
 from services.consultation.meeting_outputs import (  # noqa: E402
     configure_output_routing,
     output_routing_context,
@@ -4158,3 +4158,99 @@ def test_compose_meeting_case_file_recognises_case_file_item_ids_pool_shift_and_
     assert exc_info.value.status_code == 422
     assert "not-a-registry-id" in exc_info.value.reason
     assert f"facts:registry_entry:facts:strategy_pool:{pid}@11" in exc_info.value.reason
+
+
+# --- WP2.3 chair evidence delivered while rounds run (CONSULT-CHAIR-EVIDENCE-DURING-ROUNDS-20261203) ---
+
+_CHAIR_LATE_ITEM = {"item_id": "facts:research:during-round-two", "excerpt": "New research supplied by the chair."}
+
+
+def _open_chair_timing_meeting(stack: dict[str, Any], *, new_evidence: list[dict[str, Any]]) -> str:
+    created = stack["client"].open_persona_meeting(
+        meeting_type="MT-1",
+        topic="Compare the timing of chair research delivery",
+        convened_by={"kind": "persona", "id": "persona-alpha"},
+        participants=[
+            {"persona_id": "persona-alpha", "role": "chair"},
+            {"persona_id": "persona-beta", "role": "trading_peer"},
+            {"persona_id": "persona-risk-officer", "role": "risk_reviewer"},
+        ],
+        evidence_refs=["facts:mt1:base"],
+        new_evidence=new_evidence,
+        iso_week="2026-W48",
+    )
+    return created["meeting_id"]
+
+
+def _post_chair_evidence(stack: dict[str, Any], mid: str, items: list[dict[str, Any]]) -> Any:
+    return stack["client"]._request_json(
+        "POST", f"/api/consult/meetings/{mid}/evidence",
+        {"chair_persona_id": "persona-alpha", "evidence_items": items})
+
+
+def test_chair_evidence_during_round_two_reaches_round_three(stack, monkeypatch):
+    mid = _open_chair_timing_meeting(stack, new_evidence=[])
+    double = stack["double"]
+    invoke = double.invoke
+    posted: list[bool] = []
+    round3_prompts: list[str] = []
+
+    def observe(prompt, **kwargs):
+        request = json.loads(prompt.split("Consultation envelope JSON: ", 1)[1].splitlines()[0])["request"]
+        ctx = request.get("meeting") or (request.get("metadata") or {}).get("meeting") or {}
+        if ctx.get("round") == 2 and not posted:
+            _post_chair_evidence(stack, mid, [_CHAIR_LATE_ITEM])
+            # replay of the same identity must not duplicate
+            _post_chair_evidence(stack, mid, [_CHAIR_LATE_ITEM])
+            posted.append(True)
+        if ctx.get("round") == 3:
+            round3_prompts.append(prompt)
+        return invoke(prompt, **kwargs)
+
+    monkeypatch.setattr(double, "invoke", observe)
+    _tick(stack)
+    record = consultation_main.store.get_meeting(mid)
+    assert posted == [True]
+    assert record["status"] == "closed"
+    assert [r["round"] for r in record["rounds"]] == [1, 2, 3]
+    assert [i["item_id"] for i in record["new_evidence"]] == [_CHAIR_LATE_ITEM["item_id"]]
+    assert sum(1 for i in record["case_file_items"] if i["item_id"] == _CHAIR_LATE_ITEM["item_id"]) == 1
+    assert record["new_evidence"][0]["recorded_by"] == "persona-alpha"
+    assert record["new_evidence"][0]["received_after_round"] == 1
+    assert round3_prompts and all(_CHAIR_LATE_ITEM["item_id"] in p for p in round3_prompts)
+
+
+def test_chair_evidence_after_close_is_refused_and_record_preserved(stack):
+    mid = _open_chair_timing_meeting(stack, new_evidence=[])
+    _tick(stack)
+    before = consultation_main.store.get_meeting(mid)
+    assert before["status"] == "closed" and [r["round"] for r in before["rounds"]] == [1, 2]
+    with pytest.raises(ConsultationClientError) as exc:
+        _post_chair_evidence(stack, mid, [_CHAIR_LATE_ITEM])
+    assert exc.value.status_code == 409
+    assert str(exc.value) == "meeting_closed_evidence_not_usable"
+    assert consultation_main.store.get_meeting(mid) == before
+
+
+def test_chair_evidence_identity_conflict_and_non_chair(stack):
+    mid = _open_chair_timing_meeting(stack, new_evidence=[_CHAIR_LATE_ITEM])
+    _post_chair_evidence(stack, mid, [_CHAIR_LATE_ITEM])  # replay: no-op
+    assert len(consultation_main.store.get_meeting(mid)["new_evidence"]) == 1
+    with pytest.raises(ConsultationClientError) as exc:
+        _post_chair_evidence(stack, mid, [{**_CHAIR_LATE_ITEM, "excerpt": "changed body"}])
+    assert exc.value.status_code == 409
+    with pytest.raises(ConsultationClientError) as exc:
+        stack["client"]._request_json(
+            "POST", f"/api/consult/meetings/{mid}/evidence",
+            {"chair_persona_id": "persona-beta", "evidence_items": [_CHAIR_LATE_ITEM]})
+    assert exc.value.status_code == 403
+    assert consultation_main.store.get_meeting(mid)["new_evidence"][0]["excerpt"] == _CHAIR_LATE_ITEM["excerpt"]
+
+
+def test_owner_sync_never_overwrites_acknowledged_chair_evidence():
+    stored = {"new_evidence": [{"item_id": "e1", "excerpt": "owner"}], "case_file_items": [{"item_id": "c0"}]}
+    stale = {"new_evidence": [{"item_id": "e1", "excerpt": "stale"}], "case_file_items": [{"item_id": "c0"}], "round": 2}
+    merged = meetings_mod.merge_owner_chair_evidence(stored, stale)
+    assert merged["new_evidence"] == [{"item_id": "e1", "excerpt": "owner"}]
+    assert [i["item_id"] for i in merged["case_file_items"]] == ["c0", "e1"]
+    assert meetings_mod.merge_owner_chair_evidence(None, {"x": 1}) == {"x": 1}
