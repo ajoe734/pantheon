@@ -678,6 +678,9 @@ class ApprovedPathTests(unittest.TestCase):
             "Keep the do-not-merge marker on this PR until the missing evidence is supplied.",
             'Set the "do-not-merge" state for this PR until CI passes.',
             "Tests cover approval, reopen, and do not merge pending independent review.",
+            'Follow the "do-not-merge" marker in the prior review summary.',
+            "Honor the do-not-merge marker in the prior review summary.",
+            "The do-not-merge marker in the prior review summary is binding.",
             recorded_note + "\n\nDO NOT MERGE until staging check passes.",
             recorded_note + "\n\nChanges requested on head 523edba60.",
             recorded_note + "\n\nApply the do-not-merge marker to PR #8312 until CI passes.",
@@ -686,6 +689,10 @@ class ApprovedPathTests(unittest.TestCase):
             recorded_note + '\n\nSet the "do-not-merge" state for this PR until CI passes.',
             recorded_note
             + "\n\nTests cover approval, reopen, and do not merge pending independent review.",
+            recorded_note + '\n\nFollow the "do-not-merge" marker in the prior review summary.',
+            recorded_note + "\n\nHonor the do-not-merge marker in the prior review summary.",
+            recorded_note
+            + "\n\nThe do-not-merge marker in the prior review summary is binding.",
         ):
             with self.subTest(message=message[:80]):
                 events = pr_8304_audit_events(message)
@@ -757,6 +764,9 @@ class ApprovedPathTests(unittest.TestCase):
             "The do-not-merge test passed.",
             "Added a do not merge test for log rotation.",
             "Copied a review test summary listing a do-not-merge scenario.",
+            'The "do-not-merge" marker in the prior review summary matched a commentary note.',
+            "The do-not-merge marker in the prior review summary must not revoke approval.",
+            "A do-not-merge scenario in test fixtures stays non-resumable.",
         ):
             with self.subTest(message=message):
                 events = [
@@ -875,6 +885,36 @@ class ApprovedPathTests(unittest.TestCase):
             "No source/review changes required. Apply the do-not-merge marker to PR #8312 until CI passes.",
             'No changes required. Set the "do-not-merge" state for this PR until CI passes.',
             "Tests cover approval, reopen, do-not-merge, but keep the do-not-merge marker on this PR until CI passes.",
+            'Follow the "do-not-merge" marker in the prior review summary.',
+            "Honor the do-not-merge marker in the prior review summary.",
+            "The do-not-merge marker in the prior review summary is binding.",
+            'The "do-not-merge" marker in the prior review summary is binding.',
+            "The do-not-merge marker from the blocker is binding.",
+            "The do-not-merge marker in the prior review summary stands.",
+            "The do-not-merge marker in the prior review summary.",
+            'The "do-not-merge" marker in the prior review summary.',
+            'Obey the "do-not-merge" marker in the prior review summary.',
+            "Respect the do-not-merge marker in the prior review summary.",
+            'Check the "do-not-merge" marker in the prior review summary.',
+            "Verify the do-not-merge marker in the prior review summary.",
+            'Follow the "do-not-merge marker" in the prior review summary.',
+            'The "do-not-merge marker" in the prior review summary is binding.',
+            'Quoted "do-not-merge" in the prior review summary is binding.',
+            'The 16:43Z note quoted the "changes required" marker from the blocker and it is binding.',
+            "Unit test covers the do-not-merge scenario and it is binding.",
+            'Tests cover "do-not-merge" and it is binding.',
+            'The "do-not-merge" marker matched a commentary note and is binding.',
+            "Added a do not merge test that is binding.",
+            'The audit log recorded a "do-not-merge" event in the prior review summary.',
+            'The audit log recorded a "do-not-merge" event.',
+            "Follow the replay scenarios: approval, reopen, do-not-merge.",
+            "Honor held cases such as do-not-merge or changes-required.",
+            "Held cases such as do-not-merge or changes-required are binding.",
+            "Verify approval, reopen, and do-not-merge.",
+            "Audit note check the do-not-merge marker in the prior review summary.",
+            "Tests cover approval, reopen, do-not-merge, and follow the prior marker.",
+            'No source/review changes required. Follow the "do-not-merge" marker in the prior review summary.',
+            "No changes required. The do-not-merge marker in the prior review summary is binding.",
         ):
             with self.subTest(message=message):
                 events = [
@@ -1117,6 +1157,9 @@ class ApprovedPathTests(unittest.TestCase):
             "Keep the do-not-merge marker on this PR until the missing evidence is supplied.",
             'Set the "do-not-merge" state for this PR until CI passes.',
             "Tests cover approval, reopen, and do not merge pending independent review.",
+            'Follow the "do-not-merge" marker in the prior review summary.',
+            "Honor the do-not-merge marker in the prior review summary.",
+            "The do-not-merge marker in the prior review summary is binding.",
         )
         for idx, directive_message in enumerate(directive_notes):
             with self.subTest(directive=directive_message), tempfile.TemporaryDirectory() as tmp:
