@@ -45,19 +45,22 @@ RUN_BUDGET = 50
 #    protocol errors): peak RSS increment grew linearly at +2.65 KiB/symbol-day (intercept 307.52 MiB), from
 #    329.7-329.9 MiB (20x487) to 375.5-376.1 MiB (58x487, max 394,326,016 B). A supplementary 58x487 diagnostic
 #    running screened + entry-only control protocols back-to-back peaked at +386.25 MiB (405,008,384 B).
-#    Extrapolating +1,754 symbol-days to hosted 60x500 (30,000 symbol-days) adds +4.53 MiB (380.6 MiB screened /
-#    390.8 MiB screened+control); adding margin gives 400 MiB (419,430,400 B) over the process baseline.
+#    Extrapolating from 28,246 to hosted 60x501 (30,060 symbol-days, +1,814) adds +4.69 MiB (380.75 MiB screened /
+#    390.93 MiB screened+control); extrapolating to the 2-year 60x520 ceiling (31,200 symbol-days, +2,954) adds
+#    +7.64 MiB (383.69 MiB screened / 393.88 MiB screened+control); adding margin gives 400 MiB (419,430,400 B)
+#    over the process baseline.
 #    Before evaluating, we read process RSS (/proc/self/statm) and the container memory limit (/sys/fs/cgroup/memory.max,
 #    falling back to RESEARCH_TEMPLATE_SEARCH_MEMORY_LIMIT_BYTES or the 1024 MiB compose limit of research-orchestrator-svc)
 #    and refuse with market_evaluation_over_memory:<rss>+<increment>:<limit> when RSS + 400 MiB exceeds 90% of the limit
 #    (or when RSS or the limit is unreadable).
 # 2. Symbol-day guard (second bound): the replay is linear in bars (0.156 ms/symbol-day at 60x240 and 0.180 ms at
 #    60x485, ratio 1.15); complete evaluate_template_candidate runs took 19.8-22.2 s at 20x487, 36.1-37.8 s at 40x487,
-#    45.2-46.7 s at 50x487, and 52.6-54.1 s at 58x487 (OLS 3.28 s + 1.757 ms/symbol-day -> 56.0 s at 60x500;
-#    screened+control diagnostic 157.6 s at 58x487 under load 5.9-9.6), well within the 287 s at which the former
-#    10x520 bound (5,200 symbol-days) was measured. Using the fitted memory slope (+2.65 KiB/symbol-day) and +9.2 MiB
-#    margin over screened+control extrapolation, MAX_EVALUATION_SYMBOL_DAYS is set to 30,000 (+6.2% above 58x487),
-#    admitting hosted 60x500; a boundary above either guard is refused before compiling or spending a trial, never truncated.
+#    45.2-46.7 s at 50x487, and 52.6-54.1 s at 58x487 (OLS 3.28 s + 1.757 ms/symbol-day -> 56.10 s at hosted 60x501
+#    and 58.10 s at 60x520; screened+control diagnostic 157.6 s at 58x487 under load 5.9-9.6), well within the 287 s at
+#    which the former 10x520 bound (5,200 symbol-days) was measured. Using the fitted memory slope (+2.65 KiB/symbol-day)
+#    and +6.12 MiB margin below 400 MiB at 60x520, MAX_EVALUATION_SYMBOL_DAYS is set to 31,200 (60x520, +10.5% above
+#    measured 58x487), admitting hosted 60x500 and observed 60x501 (30,060) plus 2-year calendar variance; any boundary
+#    above either guard is refused before compiling or spending a trial, never truncated.
 # Service cap evidence: docs/deployment/evidence/TEMPLATE-SEARCH-SCREEN-REPLAY-LINEAR-20261202/evidence.json.
 # The source-attestation preflight runs before either resource guard.
 EVALUATION_MEMORY_INCREMENT_BYTES = 400 * 1024 * 1024
@@ -65,7 +68,7 @@ DEFAULT_MEMORY_LIMIT_BYTES = 1024 * 1024 * 1024
 MEMORY_LIMIT_ENV = "RESEARCH_TEMPLATE_SEARCH_MEMORY_LIMIT_BYTES"
 CGROUP_MEMORY_MAX_PATH = Path("/sys/fs/cgroup/memory.max")
 PROC_STATM_PATH = Path("/proc/self/statm")
-MAX_EVALUATION_SYMBOL_DAYS = 30000
+MAX_EVALUATION_SYMBOL_DAYS = 31200
 _UNSET = object()
 # Provisional bound authorized by the RC2 coordinator (2026-11-30): the real
 # hosted combined cold read took 64.399 s; allow 25.601 s margin (39.8%). No

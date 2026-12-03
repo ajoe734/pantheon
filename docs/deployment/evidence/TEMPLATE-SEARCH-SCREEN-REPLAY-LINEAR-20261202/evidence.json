@@ -103,8 +103,8 @@
         {"symbols": 58, "days": 487, "symbol_days": 28246, "seconds": [54.07, 52.61, 53.68], "load1_before_after": [[5.54, 4.98], [4.98, 5.60], [5.60, 4.95]], "increment_bytes": [393781248, 393981952, 394326016], "max_increment_mib": 376.06, "post_gc_rss_mib": [477.3, 477.7, 475.3]}
       ],
       "ols_fit": {
-        "time_seconds": "3.28 + 0.001757 * symbol_days (60x500 projected 56.0 s screened)",
-        "memory_increment_bytes": "322456645 + 2710.4 * symbol_days (307.52 MiB + 2.65 KiB/symbol-day; +4.53 MiB from 28,246 to 30,000 symbol-days -> 380.59 MiB from 12-run max)"
+        "time_seconds": "3.28 + 0.001757 * symbol_days (60x500 projected 55.99 s, hosted 60x501 projected 56.10 s, 60x520 ceiling projected 58.10 s screened)",
+        "memory_increment_bytes": "322456645 + 2710.4 * symbol_days (307.52 MiB + 2.65 KiB/symbol-day; from 28,246 to 30,000 adds +4.53 MiB -> 380.59 MiB screened / 390.78 MiB screened+control; to hosted 60x501 = 30,060 adds +4.69 MiB -> 380.75 MiB screened / 390.93 MiB screened+control; to 60x520 = 31,200 adds +7.64 MiB -> 383.69 MiB screened / 393.88 MiB screened+control)"
       },
       "supplementary_screened_plus_control_58x487": {
         "purpose": "Direct back-to-back screened_protocol + _whole_boundary_control_artifact entry_control_protocol in one process at 58x487 (what runs when tw_0050 benchmark is present)",
@@ -120,37 +120,71 @@
         "increment_screened_bytes": 394244096,
         "increment_both_bytes": 405008384,
         "increment_both_mib": 386.25,
-        "extrapolated_60x500_mib": 390.78
+        "extrapolated_60x500_mib": 390.78,
+        "extrapolated_60x501_mib": 390.93,
+        "extrapolated_60x520_mib": 393.88
       }
     }
   },
   "guards": {
     "MAX_EVALUATION_SYMBOL_DAYS": {
       "before": 5200,
-      "after": 30000,
-      "derivation": "Largest measured size is 58x487 = 28,246 symbol-days. Fitted time slope 1.757 ms/symbol-day projects 56.0 s at 30,000 symbol-days (~112-167 s with entry-only control), well within 287 s. Fitted memory slope +2.65 KiB/symbol-day adds +4.53 MiB over the +1,754 symbol-day (+6.2%) step to 30,000, covered with margin by EVALUATION_MEMORY_INCREMENT_BYTES = 400 MiB."
+      "after": 31200,
+      "derivation": "Largest measured size is 58x487 = 28,246 symbol-days. Observed hosted boundary in /tmp/pantheon-discovery-20261203.Eno5Olag/research-after-source.json (sha256 e268c97789680248385dcd8412f277b974623e811812cad78b5bacb6d02db5d2, dataset gmd-2026-12-02-d016f2ef0f88eafdd40a7a70119ca5c902a1d2c3, 2024-11-11..2026-12-02) is 60 usable x 501 sessions = 30,060 symbol-days (with includes_delisted=true and includes_suspended=true), which exceeded the prior 30,000 cap. Setting the cap to 60x520 = 31,200 (+10.5% above measured 58x487, matching the 520-session 2-year ceiling of the original 10x520 bound) admits 60x500, observed hosted 60x501, and natural 2-year calendar variance. Fitted time slope 1.757 ms/symbol-day projects 56.10 s at 60x501 and 58.10 s at 60x520 (~116-174 s with entry-only control), well within 287 s. Fitted memory slope +2.65 KiB/symbol-day adds +4.69 MiB to 60x501 (390.93 MiB screened+control) and +7.64 MiB to 60x520 (393.88 MiB screened+control), leaving +6.12 MiB margin below EVALUATION_MEMORY_INCREMENT_BYTES = 400 MiB."
     },
     "EVALUATION_MEMORY_INCREMENT_BYTES": {
       "before": 257949696,
       "after": 419430400,
       "after_mib": 400,
-      "derivation": "Largest observed increment in 12 complete runs is 394,326,016 B (376.06 MiB at 58x487); largest observed including back-to-back screened+control diagnostic is 405,008,384 B (386.25 MiB). Adding +4.53 MiB slope to 30,000 symbol-days (390.78 MiB) plus +9.22 MiB margin rounds to 400 MiB (419,430,400 B)."
+      "derivation": "Largest observed increment in 12 complete runs is 394,326,016 B (376.06 MiB at 58x487); largest observed including back-to-back screened+control diagnostic is 405,008,384 B (386.25 MiB). Extrapolating to hosted 60x501 gives 390.93 MiB and to 60x520 ceiling gives 393.88 MiB; adding +6.12 MiB margin rounds to 400 MiB (419,430,400 B)."
     },
     "ordering_unchanged": "survivorship preflight runs first; both resource guards refuse before compile_template or spending a family trial; boundary is never truncated",
-    "hosted_60x500_admission": {
-      "symbol_day_guard": "PASS (30000 <= 30000)",
+    "hosted_60x501_admission": {
+      "observed_hosted_boundary_snapshot": {
+        "path": "/tmp/pantheon-discovery-20261203.Eno5Olag/research-after-source.json",
+        "sha256": "e268c97789680248385dcd8412f277b974623e811812cad78b5bacb6d02db5d2",
+        "dataset_id": "gmd-2026-12-02-d016f2ef0f88eafdd40a7a70119ca5c902a1d2c3",
+        "usable_symbols": 60,
+        "evaluation_sessions": 501,
+        "evaluation_symbol_days": 30060,
+        "includes_delisted": true,
+        "includes_suspended": true
+      },
+      "symbol_day_guard": "PASS (30000 <= 31200 and observed hosted 60x501 = 30060 <= 31200; above-cap 60x521 = 31260 fails closed before compile or trial)",
       "memory_guard_at_1024_mib_90pct_and_330_mib_idle": "PASS on first evaluation: 330.66 MiB (346,726,400 B reported idle RSS) + 400.00 MiB (419,430,400 B) = 730.66 MiB (766,156,800 B) <= 921.60 MiB (966,367,641.6 B = 90% of 1024 MiB), headroom 190.94 MiB (service must stay below 521.60 MiB RSS before starting). Arithmetic on reported hosted idle RSS, not a hosted measurement.",
-      "second_evaluation_rss_retention_residual": "Standalone post_gc_rss stayed +360-363 MiB above baseline after one 58x487 run (glibc/numba/pandas arenas). If hosted research-orchestrator-svc retains ~360 MiB (~691 MiB RSS), a second evaluation in the same process would check 691 + 400 = 1091 MiB > 921.6 MiB and be refused market_evaluation_over_memory unless RSS drops or the container limit rises."
+      "second_evaluation_rss_retention_residual": "Standalone post_gc_rss stayed +360-363 MiB above baseline after one 58x487 run (glibc/numba/pandas arenas). If hosted research-orchestrator-svc retains ~360 MiB (~691 MiB RSS), a second evaluation in the same process would check 691 + 400 = 1091 MiB > 921.6 MiB at 1024 MiB limit (passes at >=1280 MiB limit where 90% is 1152 MiB)."
     }
   },
-  "runtime_budget": "no new persistent writer, job, emitter, file, queue, cache file or process-level cache; replay memory is bounded by one market and released on return",
+  "runtime_budget": {
+    "production_runtime": "no new persistent writer, job, emitter, file, queue, cache file or process-level cache; replay memory is bounded by one market and released on return",
+    "measurement_scripts": {
+      "cadence": "manual developer one-off evidence runs only; never scheduled, never imported by production services, never executed in CI",
+      "full_eval.py": {
+        "files": "t.json and r.json inside tempfile.TemporaryDirectory(prefix='pantheon-full-eval-')",
+        "count_and_size": "2 JSON files per manual invocation (< 1 MiB combined for 1 template evaluation)",
+        "growth_per_day": "0 B/day (not recurring)",
+        "cap_and_cleanup": "bounded to 1 temporary directory per invocation, automatically removed on exit (both success and exception) by TemporaryDirectory context manager"
+      },
+      "eq_new.py": {
+        "files": "1 caller-selected output pickle path passed as sys.argv[3], opened via context manager",
+        "count_and_size": "1 file (~2-5 MiB for 60x485 equality digests) per manual parity run",
+        "growth_per_day": "0 B/day (not recurring)",
+        "cap_and_cleanup": "written only to caller-chosen scratch path (e.g. /tmp) for eq_ref.py shard comparison and removed by caller after parity check"
+      }
+    }
+  },
   "residual_findings": {
-    "out_of_scope_compose_memory_limit_contract": {
-      "where": "scripts/test_compose_memory_limits.py::ComposeMemoryLimits::test_research_limit_covers_hosted_shape_evaluation_and_guard (CI required check Service suites / Test sweep shard 1)",
-      "local_failure": "FAILED: line 105 asserts budget['guard_increment_bytes'] (257949696 in TEMPLATE-SEARCH-HOSTED-REFUSALS-20261129/evidence.json) == EVALUATION_MEMORY_INCREMENT_BYTES (419430400); line 109 also asserts 0.9*1024 MiB (921.6 MiB) >= projected 575.27 MiB + EVALUATION_MEMORY_INCREMENT_BYTES (975.27 MiB, needing >=1280m under that formula).",
-      "disposition": "Out of task artifact scope (docker-compose.yml, docs/deployment/dev-container-memory-budget.md, TEMPLATE-SEARCH-HOSTED-REFUSALS-20261129/evidence.json, scripts/test_compose_memory_limits.py not in artifacts; operator has not authorized changing 1024m here). Reported transparently; requires coordinator/Human/Ops decision on Dev cap / contract test alignment."
+    "blocked_compose_memory_limit_contract_reconciliation": {
+      "where": "scripts/test_compose_memory_limits.py::ComposeMemoryLimits::test_research_limit_covers_hosted_shape_evaluation_and_guard (CI required check Test sweep shard 1)",
+      "local_failure": "FAILED: line 105 asserts budget['guard_increment_bytes'] (257949696 in TEMPLATE-SEARCH-HOSTED-REFUSALS-20261129/evidence.json) == EVALUATION_MEMORY_INCREMENT_BYTES (419430400); line 109 also asserts 0.9*1024 MiB (921.60 MiB) >= projected + EVALUATION_MEMORY_INCREMENT_BYTES (old projected 575.27 + 400 = 975.27 MiB -> min cap /0.9 = 1083.64 MiB -> 1280m; updated 60x501 projected 330.66 + 390.93 = 721.60 + 400 = 1121.60 MiB -> min cap /0.9 = 1246.22 MiB -> 1280m, where 0.9*1280 = 1152.00 MiB also accommodates post-run arena retention for back-to-back evaluations; 1536m adds extra cgroup page-cache headroom given owner_read cgroup peak 768 MiB).",
+      "disposition": "BLOCKED on Human/Ops / memory-budget owner authorization: cannot weaken EVALUATION_MEMORY_INCREMENT_BYTES below measured 376-391 MiB peak RSS increment, and cannot edit out-of-scope files (docker-compose.yml, scripts/test_compose_memory_limits.py, docs/deployment/dev-container-memory-budget.md, and/or superseded research memory evidence) without explicit cap decision and artifact-contract update."
     },
-    "post_evaluation_rss_retention": "Standalone 58x487 post-gc RSS remained ~475-478 MiB (+360 MiB above post-load baseline). Under 1024 MiB limit (921.6 MiB 90% threshold), first hosted evaluation passes from ~330 MiB idle, but a second back-to-back evaluation in the same process may trip market_evaluation_over_memory if arenas are not returned to the OS.",
+    "dev_baseline_reader_audit_collector_bundle": {
+      "where": "scripts/test_auto_deploy_dev_pair.py (test_repository_readers_are_covered_by_build_input_inventory & test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201)",
+      "local_failure": "FAILED on 4 unaudited os.scandir sites in services/source_ingestion/connectors/collector_bundle.py (lines 2757, 2767, 2782, 2904) from origin/dev (touched by COLLECTOR-INTAKE-* commits 414bc8583/ca26cc86f/5f34a2ead); zero failures in any file touched by this task.",
+      "disposition": "Pre-existing origin/dev defect outside this task scope; recorded as residual finding for collector/CI owner."
+    },
+    "post_evaluation_rss_retention": "Standalone 58x487 post-gc RSS remained ~475-478 MiB (+360 MiB above post-load baseline). Under 1024 MiB limit (921.6 MiB 90% threshold), first hosted evaluation passes from ~330 MiB idle, but a second back-to-back evaluation in the same process may trip market_evaluation_over_memory unless arenas are returned or limit rises to >=1280 MiB.",
     "non_traded_session_and_price_adjustment": "Execution semantics for a screen decision on an officially non-traded session (0050/00631L/2317/3665) and corporate-action price adjustments remain separate registered work; ETF split interval source coverage stays with market-data owner cb4f6795 under SURVIVORSHIP-DATA-COLLECTOR-DEPLOY-20261115.",
     "per_bar_member_history": {
       "where": "vectorbt _portfolio_target_sequence -> evaluate_portfolio_bar -> screened_member_history (one full replay per bar; template demand search does not call it)",
@@ -160,11 +194,12 @@
     "fast_path_fallbacks": "payloads with overlapping feature keys, sparse/malformed price fields, mixed bar columns, or lagged/non-price inputs fall back to the general path (parse count stays linear via replay-scoped timestamp_memo; per-day dict lookup remains O(history))."
   },
   "validation": {
-    "batch_a": "pytest services/registry/test_candidate_pool.py services/registry/test_factor_rule.py services/registry/test_portfolio_envelope.py services/registry/test_sector_features.py services/research/tests/test_candidate_pool_parity.py services/research/tests/test_portfolio_envelope_parity.py services/source_ingestion/tests/test_hypothesis_compiler.py -> 184 passed, 12 subtests passed (exit 0)",
-    "batch_b": "pytest services/research/vectorbt/test_adapter.py services/research/tests/test_template_demand_search.py services/execution/lean_runtime/test_current_artifact_signal.py -> 135 passed, 5 subtests passed (exit 0)",
-    "batch_c": "pytest services/execution/lean_runtime/test_paper_signal_producer.py services/research/tests/test_screen_survivorship_gate_integration.py -> 191 passed, 15 subtests passed (exit 0)",
-    "reader_audit": "pytest scripts/test_auto_deploy_dev_pair.py -k 'test_repository_readers_are_covered_by_build_input_inventory or test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201' -> 2 passed (exit 0)",
-    "compose_memory_contract_out_of_scope": "pytest scripts/test_compose_memory_limits.py -> 7 passed, 1 failed (AssertionError: 257949696 != 419430400; out-of-scope contract residual documented above)"
+    "anchor_20261203_scoped_batch": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_template_demand_search.py services/registry/test_candidate_pool.py services/registry/test_factor_rule.py services/registry/test_portfolio_envelope.py services/registry/test_sector_features.py services/research/tests/test_candidate_pool_parity.py services/research/tests/test_portfolio_envelope_parity.py -> 190 passed, 12 subtests passed in 128.77s (exit 0)",
+    "anchor_20261203_vectorbt_adapter": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/research/vectorbt/test_adapter.py -> 61 passed, 5 subtests passed in 52.66s (exit 0)",
+    "measure_scripts_py_compile": "py_compile docs/deployment/evidence/TEMPLATE-SEARCH-SCREEN-REPLAY-LINEAR-20261202/measure/*.py -> exit 0",
+    "compose_memory_contract_blocked": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q scripts/test_compose_memory_limits.py -> 7 passed, 1 failed (AssertionError: 257949696 != 419430400 at line 105; exit 1; blocked on Human/Ops memory-budget & artifact-contract reconciliation)",
+    "reader_audit_dev_baseline": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q scripts/test_auto_deploy_dev_pair.py -k 'test_repository_readers_are_covered_by_build_input_inventory or test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201' -> 2 failed (exit 1) solely on 4 pre-existing origin/dev os.scandir sites in services/source_ingestion/connectors/collector_bundle.py; zero failures in task-touched files",
+    "prior_batches_unchanged_code": "test_hypothesis_compiler.py, test_current_artifact_signal.py, test_paper_signal_producer.py, test_screen_survivorship_gate_integration.py passed on unchanged replay/caller code in 55efce5f3"
   },
   "scripts": "measure/ (harness.py, eq_new.py, eq_ref.py, full_eval.py); read the uncommitted recorded TWSE export"
 }

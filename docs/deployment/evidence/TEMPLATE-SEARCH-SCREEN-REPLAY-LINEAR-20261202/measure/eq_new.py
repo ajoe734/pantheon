@@ -15,6 +15,7 @@ def after(day,v):
         pv=pos[s]; pos[s]={'current_direction':view.get('target_direction',pv['current_direction']),'holding_bars':view.get('holding_bars',pv['holding_bars'])}
 t=time.time(); cp.replay_screened_views(art,market,days,pos,before_day=before,after_day=after)
 el=time.time()-t
-pickle.dump(rec,open(out,'wb'))
+with open(out, 'wb') as fh:
+    pickle.dump(rec, fh)
 held=sum(1 for _,p,_ in rec if any(x['current_direction']!='FLAT' for x in p.values()))
 print('replay secs',round(el,2),'days',len(rec),'days_with_held',held)

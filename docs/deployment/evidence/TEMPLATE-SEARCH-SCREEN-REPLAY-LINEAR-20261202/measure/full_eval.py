@@ -20,11 +20,6 @@ ds, market = dataset_and_market(n, d, exclude_symbols=OFFICIAL_NON_TRADED_SYMBOL
 assert len(market["symbols"]) == n, (len(market["symbols"]), n)
 assert len(market["trading_sessions"]) == d, (len(market["trading_sessions"]), d)
 art = artifact(ds, sorted(market["symbols"]))
-tmp = Path(tempfile.mkdtemp())
-gate = SharedReplicationGate(
-    trial_counter_path=tmp / "t.json",
-    backtest_run_store=SharedBacktestRunStore(tmp / "r.json"),
-)
 gds = {**ds, "candidate_pool_market": market}
 
 page_size = os.sysconf("SC_PAGE_SIZE")
@@ -69,41 +64,46 @@ def tracked_protocol(*args, **kwargs):
         raise
 
 
-gate_module.run_replication_backtest_protocol = tracked_protocol
-
-gc.collect()
-load_before = [round(x, 2) for x in os.getloadavg()]
-base = rss()
-peak = [base]
-stop = threading.Event()
-
-
-def sample():
-    while not stop.is_set():
-        peak[0] = max(peak[0], rss())
-        stop.wait(0.02)
-
-
-th = threading.Thread(target=sample, daemon=True)
-th.start()
-demand = {"tenant_id": "t", "demand_id": "d", "persona_id": "p"}
-t0 = time.monotonic()
-try:
-    resp = evaluate_template_candidate(
-        gate=gate,
-        artifact=art,
-        dataset=gds,
-        demand=demand,
-        family_id="template:qlib_alpha158:KMID",
-        source_ref="registry:x",
-        timestamp="2026-11-13T00:00:00Z",
+with tempfile.TemporaryDirectory(prefix="pantheon-full-eval-") as tmpdir:
+    tmp = Path(tmpdir)
+    gate = SharedReplicationGate(
+        trial_counter_path=tmp / "t.json",
+        backtest_run_store=SharedBacktestRunStore(tmp / "r.json"),
     )
-    end_rss = rss()
-    peak[0] = max(peak[0], end_rss)
-finally:
-    elapsed = time.monotonic() - t0
-    stop.set()
-    th.join()
+    gate_module.run_replication_backtest_protocol = tracked_protocol
+
+    gc.collect()
+    load_before = [round(x, 2) for x in os.getloadavg()]
+    base = rss()
+    peak = [base]
+    stop = threading.Event()
+
+    def sample():
+        while not stop.is_set():
+            peak[0] = max(peak[0], rss())
+            stop.wait(0.02)
+
+    th = threading.Thread(target=sample, daemon=True)
+    th.start()
+    demand = {"tenant_id": "t", "demand_id": "d", "persona_id": "p"}
+    t0 = time.monotonic()
+    try:
+        resp = evaluate_template_candidate(
+            gate=gate,
+            artifact=art,
+            dataset=gds,
+            demand=demand,
+            family_id="template:qlib_alpha158:KMID",
+            source_ref="registry:x",
+            timestamp="2026-11-13T00:00:00Z",
+        )
+        end_rss = rss()
+        peak[0] = max(peak[0], end_rss)
+    finally:
+        elapsed = time.monotonic() - t0
+        stop.set()
+        th.join()
+        gate_module.run_replication_backtest_protocol = original_protocol
 
 load_after = [round(x, 2) for x in os.getloadavg()]
 status = resp.admission_status.value
