@@ -75,8 +75,10 @@ _LIFECYCLE_IDENTITY_EVENT_TYPES = frozenset(
     }
 )
 _DEFAULT_RECENT_LIFECYCLE_EVENT_LIMIT = 512
+_PAPER_ACCOUNT_SERIES_KEYS = ("quarter_equity_observations", "order_execution_observations")
 # Account facts only. Quotes, health, lifecycle identity and binding-scoped
 # policy/metrics must still be replaced by the successor's own observations.
+# The two account series are handled separately on a verified forward only.
 _PAPER_ACCOUNT_BOOK_KEYS = (
     "executed_trade_count", "total_trades", "ledger_fill_count", "initial_cash",
     "ledger_cash", "ledger_cash_fill_count", "ledger_cash_as_of", "last_fill",
@@ -890,6 +892,42 @@ def _append_recent_lifecycle_event_id(
     return recent[-limit:]
 
 
+def _bound_account_series(current: dict[str, Any], *, event_at: Optional[datetime]) -> None:
+    """Keep original facts in the current and previous UTC calendar quarters.
+
+    Use the newest observed boundary, never arrival order or wall time, so a
+    delayed delivery/restart cannot move retention backwards. Undated evidence
+    stays visible to fail-closed consumers rather than inventing a timestamp.
+    """
+    lineage = current.get("paper_account_lineage_binding_ids")
+    if not lineage:
+        return  # Unverified/binding-scoped histories keep their existing behaviour.
+    boundaries = [event_at] if event_at is not None else []
+    _, prior_at = _strict_rfc3339(current.get("_binding_latest_event_at") or current.get("last_event_at"))
+    if prior_at is not None:
+        boundaries.append(prior_at)
+    for key in _PAPER_ACCOUNT_SERIES_KEYS:
+        if key not in current:
+            continue
+        history = current[key]
+        history = [row for row in history if row.get("binding_id") in lineage]
+        current[key] = history
+        for row in history:
+            _, at = _strict_rfc3339(row.get("as_of"))
+            if at is not None:
+                boundaries.append(at)
+    if not boundaries:
+        return
+    newest = max(boundaries)
+    quarter_month = ((newest.month - 1) // 3) * 3 + 1
+    floor = datetime(newest.year if quarter_month > 1 else newest.year - 1,
+                     quarter_month - 3 if quarter_month > 1 else 10, 1, tzinfo=timezone.utc)
+    for key in _PAPER_ACCOUNT_SERIES_KEYS:
+        if key in current:
+            current[key] = [row for row in current[key]
+                            if (at := _strict_rfc3339(row.get("as_of"))[1]) is None or at >= floor]
+
+
 def _order_execution_observations(event: dict[str, Any]) -> list[dict[str, Any]]:
     """Retain facts, not event-level fill rates or process-local counters."""
     kind = event.get("event_type")
@@ -1307,6 +1345,7 @@ class RuntimeSummaryProjectionStore:
                 current["_retired_binding_ids"] = sorted(retired_binding_ids)
                 # Reset old metrics, positions, and history to prevent carrying them across rollover
                 keys_to_clear = [
+                    "paper_account_lineage_binding_ids",
                     "pnl", "pnl_at", "pnl_binding_id", "pnl_event_id",
                     "initial_cash", "pnl_period_start_at", "pnl_currency", "quarter_equity_observations",
                     "drawdown", "drawdown_at", "drawdown_binding_id", "drawdown_event_id",
@@ -1334,6 +1373,8 @@ class RuntimeSummaryProjectionStore:
                     "retired_binding_id",
                 ]
                 for key in keys_to_clear:
+                    if verified_forward and key in _PAPER_ACCOUNT_SERIES_KEYS:
+                        continue
                     current.pop(key, None)
                 for key in _PAPER_ACCOUNT_BOOK_KEYS:
                     current.pop(key, None)
@@ -1374,6 +1415,12 @@ class RuntimeSummaryProjectionStore:
                                 "positions_status", "positions_unavailable_reason"):
                         current.pop(key, None)
                 current.update(recovered_book)
+                current.pop("paper_account_lineage_binding_ids", None)
+                if "_paper_account" in recovered_book:
+                    current["paper_account_lineage_binding_ids"] = list(recovered_book["_paper_account_lineage"])
+            # Trim before last_event_at is replaced, preserving its watermark
+            # for out-of-order deliveries even when neither series appends.
+            _bound_account_series(current, event_at=event_boundary_at)
             current.update(
                 {
                     "id": runtime_id,
@@ -1557,7 +1604,14 @@ class RuntimeSummaryProjectionStore:
                     history.extend(fact for fact in facts if fact not in history)
                     current["order_execution_observations"] = history
                 # Recompute from retained facts, never from a heartbeat's scalar.
-                current.update(period_fill_rate([runtime_id], [{**current, "runtime_id": runtime_id}]))
+                # The latest scalar remains binding-scoped; account consumers
+                # use the retained series and verified public lineage instead.
+                _bound_account_series(current, event_at=event_boundary_at)
+                scalar_record = {**current, "runtime_id": runtime_id,
+                                 "order_execution_observations": [
+                                     row for row in current.get("order_execution_observations", [])
+                                     if row.get("binding_id") == binding_id]}
+                current.update(period_fill_rate([runtime_id], [scalar_record]))
                 for field in ("fill_rate_at", "fill_rate_binding_id", "fill_rate_event_id"):
                     current.pop(field, None)
                 if current["fill_rate_details"]["status"] == "known":
@@ -1605,6 +1659,8 @@ class RuntimeSummaryProjectionStore:
                     history.append(observation)
                 history.sort(key=lambda item: str(item.get("as_of") or ""))
                 current["quarter_equity_observations"] = history
+
+            _bound_account_series(current, event_at=event_boundary_at)
 
             rebuild_positions_needed = (
                 isinstance(current.get("_positions_by_symbol"), dict)

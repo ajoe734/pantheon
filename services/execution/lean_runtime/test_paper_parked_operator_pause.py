@@ -72,7 +72,7 @@ def test_operator_pause_replays_hosted_open_before_and_inside_pause(replacement,
     assert store._decision_records == before  # no settlement, grade, journey or marker writes
     producer._produce_current.assert_not_called()
     assert producer.degraded_bindings == {}
-    assert producer.settlement_waits[0]["reason"] == "successor_paused"
+    assert producer.settlement_waits[0]["reason"] == ("successor_paused" if replacement else "operator_paused_hold")
     health = {}
     psp._update_producer_health(health, producer, bindings, "2026-12-02T10:10:00Z", None)
     assert health["status"] == "ok" and health["functional_status"] == "ok"
@@ -122,6 +122,185 @@ def test_paused_successor_closes_before_record_retention_not_silently_at_day_45(
     assert settled["reason"] == "held_past_discovery_window" and settled["fill"] is None
     assert all(s.queue_depth() == 0 for s in stores.values())
     assert producer.degraded_bindings == {}
+
+
+DEADLINE = "2026-12-30T07:00:00Z"
+
+
+@pytest.mark.parametrize("paused_at,reason", [
+    ("2026-12-02T00:30:00Z", "operator_paused"),
+    ("2026-12-02T03:06:23.284798Z", "held_past_retention"),
+])
+def test_standalone_operator_hold_closes_at_deadline_and_resume_is_immutable(paused_at, reason):
+    from services.execution.lean_runtime.paper_signal_producer import _carrier_still_holds
+    producer, stores, binding, _, pending = world(paused_at, replacement=False)
+    store = stores[binding["binding_id"]]
+    did = pending["decision_id"]
+    store._decision_records[did + "#intraday-pending"]["grading_marks"] = [["prior", {"status": "done"}]]
+    producer._produce_current = Mock(return_value=0)
+    producer._daily_bar_reader = Mock(side_effect=AssertionError("hold must not read prices"))
+    before = deepcopy(store._decision_records)
+    assert producer.tick([binding], "2026-12-30T06:59:59Z") == {binding["binding_id"]: 0}
+    assert store._decision_records == before
+    assert producer.settlement_waits[0]["reason"] == "operator_paused_hold"
+    assert _carrier_still_holds(store, did, "prior")
+    assert producer.tick([binding], DEADLINE) == {binding["binding_id"]: 0}
+    producer._produce_current.assert_not_called()
+    producer._daily_bar_reader.assert_not_called()
+    settled = store.get_decision_record(did + "#intraday-settlement")
+    assert settled["status"] == "expired_no_price" and settled["reason"] == reason
+    assert settled["fill"] is None and settled["target_day"] == "2026-12-02"
+    assert settled["hold_reason"] == "operator_paused_hold"
+    assert settled["operator_pause_window"]["resumed_at"] is None
+    assert parse_ts(settled["expired_at"]) == parse_ts(DEADLINE)
+    assert store.get_decision_record(did + "#intraday-enqueued") is None and store.queue_depth() == 0
+    assert store.get_decision_record(did + "#intraday-grade") is None
+    assert not _carrier_still_holds(store, did, "prior")
+    journey = store.get_decision_record(did + "#journey")
+    assert journey["metadata"]["target_day"] == "2026-12-02"
+    event = producer._telemetry_for(binding).events[-1]
+    assert event["journey_id"] == journey["journey_id"]
+    assert event["metadata"]["reason_code"] == reason
+    assert event["metadata"]["reason_detail"]["target_day"] == "2026-12-02"
+    assert producer.degraded_bindings == {}
+    health = {}
+    psp._update_producer_health(health, producer, [binding], DEADLINE, None)
+    assert health["status"] == "ok" and health["functional_status"] == "ok"
+    assert producer.tick([binding], DEADLINE) == {binding["binding_id"]: 0}
+    closed = deepcopy(store._decision_records)
+    events = deepcopy(producer._telemetry_for(binding).events)
+    resume(binding)
+    binding["metadata"]["operator_pause_window"]["resumed_at"] = "2026-12-31T02:00:00Z"
+    producer._daily_bar_reader = lambda *_: []
+    assert producer.tick([binding], "2026-12-31T02:00:00Z") == {binding["binding_id"]: 0}
+    assert store._decision_records == closed
+    assert producer._telemetry_for(binding).events == events
+    assert store.queue_depth() == 0
+
+
+@pytest.mark.parametrize("reason", ["market_input_stale", "market_input_missing", "market_input_invalid"])
+def test_standalone_market_pause_never_closes_at_operator_deadline(reason):
+    producer, stores, binding, _, pending = world(replacement=False, reason=reason)
+    # Even an old operator window must not make a later market pause terminal.
+    binding["metadata"]["operator_pause_window"] = {
+        "reason_code": "operator_requested_pause", "paused_at": "2026-12-02T00:30:00Z", "resumed_at": None}
+    before = deepcopy(stores[binding["binding_id"]]._decision_records)
+    assert not producer._hold_deadline_reached(binding, pending, parse_ts(DEADLINE))
+    assert producer.tick([binding], DEADLINE) == {binding["binding_id"]: 0}
+    assert stores[binding["binding_id"]]._decision_records == before
+    assert producer.degraded_bindings == {}
+
+
+def test_operator_hold_discovery_window_and_replacement_guards():
+    producer, _, binding, _, pending = world(replacement=False)
+    # A late decision clock can make the 45-day index horizon win instead.
+    pending["plan"]["decision_time"] = "2026-12-25T07:00:00Z"
+    assert not producer._hold_deadline_reached(binding, pending, parse_ts("2027-01-13T07:00:00Z"))
+    assert producer._hold_deadline_reached(binding, pending, parse_ts("2027-01-14T07:00:00Z"))
+    binding["replacement_binding_id"] = "a-forward-successor"
+    assert not producer._hold_deadline_reached(binding, pending, parse_ts("2027-01-14T07:00:00Z"))
+
+
+def test_operator_hold_retries_terminal_journey_delivery_while_paused():
+    producer, stores, binding, _, pending = world(replacement=False)
+    emitter = producer._telemetry_for(binding)
+    emit = emitter.emit_payload
+    emitter.emit_payload = lambda payload: False
+    producer.tick([binding], DEADLINE)
+    store = stores[binding["binding_id"]]
+    did = pending["decision_id"]
+    assert store.get_decision_record(did + "#intraday-settlement")["reason"] == "operator_paused"
+    assert store.get_decision_record(did + "#lifecycle-sent:expired_no_price") is None
+    emitter.emit_payload = emit
+    producer.tick([binding], "2026-12-30T07:01:00Z")
+    assert store.get_decision_record(did + "#lifecycle-sent:expired_no_price")["reason_code"] == "operator_paused"
+    assert producer.degraded_bindings == {} and store.queue_depth() == 0
+
+
+def test_discovery_carries_only_unreplaced_operator_pauses_as_hold_only(monkeypatch):
+    producer, stores, binding, _, pending = world(replacement=False)
+    market = deepcopy(binding)
+    market["binding_id"] = "market-paused"
+    market["metadata"]["session_admission"]["reason_code"] = "market_input_stale"
+    market["metadata"].pop("operator_pause_window")
+    resumed = deepcopy(binding)
+    resumed["binding_id"] = "old-operator-window"
+    resumed["metadata"]["operator_pause_window"]["resumed_at"] = NOW
+    replaced = deepcopy(binding)
+    replaced.update(binding_id="already-replaced", replacement_binding_id="another-binding")
+    live = deepcopy(binding)
+    live.update(binding_id="live", deployment_mode="live")
+    details = {b["binding_id"]: b for b in (binding, market, resumed, replaced, live)}
+    requests = []
+    def read(request, **kwargs):
+        assert request.get_method() == "GET"
+        requests.append(request.full_url)
+        payload = ({"bindings": [], "excluded": list(details.values())} if "desired-state?" in request.full_url
+                   else details[request.full_url.rsplit("/", 1)[-1]])
+        return io.BytesIO(json.dumps(payload).encode())
+    monkeypatch.setattr("urllib.request.urlopen", read)
+    snapshot = []
+    found = psp.fetch_eligible_paper_bindings("http://runtime-manager", now_iso=NOW,
+        raise_on_error=True, discovery_snapshot=snapshot)
+    assert found == [binding] and snapshot == [binding]
+    assert len(requests) == 2  # the ordinary list plus one authoritative detail GET
+    producer._produce_current = Mock(side_effect=AssertionError("paused strategy invoked"))
+    before = deepcopy(stores[binding["binding_id"]]._decision_records)
+    assert producer.tick(found, NOW) == {binding["binding_id"]: 0}
+    assert stores[binding["binding_id"]]._decision_records == before
+    assert producer.degraded_bindings == {}
+
+
+def test_standalone_hold_discovery_requires_authoritative_read(monkeypatch):
+    _, _, binding, _, _ = world(replacement=False)
+    def read(request, **kwargs):
+        if "desired-state?" in request.full_url:
+            return io.BytesIO(json.dumps({"bindings": [], "excluded": [binding]}).encode())
+        raise OSError("standalone hold detail unavailable")
+    monkeypatch.setattr("urllib.request.urlopen", read)
+    with pytest.raises(OSError, match="standalone hold detail unavailable"):
+        psp.fetch_eligible_paper_bindings("http://runtime-manager", now_iso=NOW, raise_on_error=True)
+
+
+def test_standalone_discovery_revalidates_operator_window_after_detail_read(monkeypatch):
+    _, _, binding, _, _ = world(replacement=False)
+    authoritative = deepcopy(binding)
+    authoritative["metadata"]["operator_pause_window"]["resumed_at"] = NOW
+    def read(request, **kwargs):
+        payload = ({"bindings": [], "excluded": [binding]} if "desired-state?" in request.full_url else authoritative)
+        return io.BytesIO(json.dumps(payload).encode())
+    monkeypatch.setattr("urllib.request.urlopen", read)
+    assert psp.fetch_eligible_paper_bindings("http://runtime-manager", now_iso=NOW, raise_on_error=True) == []
+
+
+@pytest.mark.parametrize("paused_at", ["2026-12-02T00:30:00Z", "2026-12-02T03:06:23.284798Z"])
+def test_probe_accepts_deadline_close_and_rejects_corruption_before_and_after_resume(paused_at):
+    probe = load_probe("paper-parked-operator-pause")
+    producer, stores, binding, _, pending = world(paused_at, replacement=False)
+    store = stores[binding["binding_id"]]
+    store_for = lambda _: store
+    report = probe.check([binding], store_for, now=parse_ts(DEADLINE))
+    assert report["exit_code"] == 1 and report["failures"] == ["held_past_limit_without_outcome:" + pending["decision_id"]]
+    producer.tick([binding], DEADLINE)
+    before = deepcopy(store._decision_records)
+    assert probe.check([binding], store_for, now=parse_ts(DEADLINE))["exit_code"] == 0
+    assert store._decision_records == before
+    resume(binding)
+    binding["metadata"]["operator_pause_window"]["resumed_at"] = "2026-12-31T02:00:00Z"
+    assert probe.check([binding], store_for, now=parse_ts("2026-12-31T02:00:00Z"))["exit_code"] == 0
+    did = pending["decision_id"]
+    receipt = store._decision_records.pop(did + "#lifecycle-sent:expired_no_price")
+    assert probe.check([binding], store_for, now=parse_ts(DEADLINE))["exit_code"] == 77
+    store._decision_records[did + "#lifecycle-sent:expired_no_price"] = receipt
+    settled = store._decision_records[did + "#intraday-settlement"]
+    for key, value in [("reason", "held_past_discovery_window"), ("target_day", "2026-12-03"),
+                       ("expired_at", "2026-12-29T07:00:00Z"), ("fill", {"price": 220})]:
+        original = settled[key]
+        settled[key] = value
+        assert probe.check([binding], store_for, now=parse_ts(DEADLINE))["exit_code"] == 1
+        settled[key] = original
+    store.put_decision_record(did + "#intraday-enqueued", {"released_to_binding_id": binding["binding_id"]})
+    assert probe.check([binding], store_for, now=parse_ts(DEADLINE))["exit_code"] == 1
 
 
 def test_discovery_hydrates_paused_successor_once_and_validates_shared_lineage(monkeypatch):

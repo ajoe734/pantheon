@@ -3,7 +3,7 @@
   "owner": "Codex",
   "reviewer": "Claude",
   "scope": "Revert PR #8287 only; functional evidence, no hosted execution",
-  "base": "8f3739ce9187626b6a3bd468adbfc8a716e226a7",
+  "base": "5b34a9eb106421a98ccd71c37d783c5093766ef6",
   "reverted_merge": "90e582051479035b3466262b245fb2af8ea4bdf9",
   "revert_command": "git revert --no-commit -m 1 90e582051479035b3466262b245fb2af8ea4bdf9",
   "conflicts": [
@@ -243,5 +243,15 @@
     "verification": "git diff --cached --exit-code -- services/control-plane/bff acceptance: exit 0 before manifest update; all previous passing source batches remain applicable.",
     "assertion_parity": "All 27 assertion AST nodes and all three roster test functions match origin/dev, including the shared request snapshot assertion.",
     "round_four_evidence_unchanged": true
+  },
+  "current_dev_conflict_refresh": {
+    "prior_reviewed_head": "feda225354c691fb758143941083ce2c8934eac0",
+    "base": "5b34a9eb106421a98ccd71c37d783c5093766ef6",
+    "method": "Normal merge of latest origin/dev preserving all published task commits.",
+    "conflict": "Only docs/operations/problem-register.md, WP3.4 cockpit row.",
+    "resolution": "Retained the reviewed round-four revert disposition and unchanged round-four evidence. Preserved every newer dev register line and the chain-owner follow-up paragraph naming BFF-COCKPIT-SHARED-READ-DEADLINE-20261203 and BFF-INBOX-READINESS-READ-LESS-20261203. Corrected the revert reviewer label from Claude2 to the canonical assigned reviewer Claude; follow-up task identities stay as recorded by dev.",
+    "runtime_and_test_scope": "BFF source/tests unchanged from reviewed head feda225354c691fb758143941083ce2c8934eac0; incoming dev changes in other services and their evidence are retained from the merge parent, with no task edits.",
+    "validation": "Pending focused Cockpit and inventory rerun; previous validation remains historical evidence.",
+    "hosted": "Ten hosted six-read rounds remain the chain owner post-deployment obligation; no deployed or accepted claim."
   }
 }

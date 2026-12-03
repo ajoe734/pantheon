@@ -983,7 +983,7 @@ def _evidence(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets
             "persona_id": subject.persona_id, "workspace_id": subject.tenant_id,
             "request_id": f"case-file-{caller.session_id}", "trace_id": f"case-file-{caller.session_id}",
             "top_k": budgets.max_items_per_group, "require_citations": True,
-            "source_types": ["internal_note", "research_finding", "source_document"],
+            "source_types": ["news", "social", "paper", "filing", "macro", "internal_note"],
             # Existing nullable Search query-log attribution fields.
             "caller_decision_type": subject.decision_type,
             "source_event_id": source_event_ref(caller.source_event_id)}
