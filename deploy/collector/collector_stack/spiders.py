@@ -13,6 +13,7 @@ from typing import Any, Callable, Collection, Mapping, Sequence
 from urllib.parse import parse_qs, quote, urlparse
 
 from .real_parsers import (
+    _payload_confirms_no_data,
     parse_cmoney_forum,
     parse_instagram_tag,
     parse_ptt_index,
@@ -855,19 +856,6 @@ def latest_published_trading_date(reference_iso: str, *, holidays: Collection[st
     while day.weekday() >= 5 or day.isoformat() in holidays:
         day -= timedelta(days=1)
     return day.isoformat()
-
-
-def _payload_confirms_no_data(payload: Mapping[str, Any]) -> bool:
-    """True when an exchange page positively says there is no data for the date (holiday / closure)."""
-    stat = str(payload.get("stat") or "")
-    if "沒有符合條件" in stat or "no data" in stat.lower():
-        return True
-    if stat.lower() != "ok":
-        return False
-    tables = payload.get("tables")
-    if isinstance(tables, list):
-        return not any(isinstance(t, Mapping) and t.get("data") for t in tables)
-    return not payload.get("data")
 
 
 STATUS_CAPTURE_DATASET = "tw_market_status_capture"
