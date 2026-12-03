@@ -70,7 +70,15 @@ acceptance.
        capital_pool_id, persona_id)` and `canary`/`live` `ApprovalUsageContext`
        (both at `/decide` and at `/merge`).
 
-3. **Memory ↔ Governance & Deployment owner wiring (`services/memory/main.py`)**:
+3. **Memory ↔ Governance & Deployment owner wiring (`services/memory/main.py`,
+   `docker-compose.yml`, `docker-compose.control.yml`)**:
+   - Wired Memory's installed Compose configuration (`docker-compose.yml` and
+     `docker-compose.control.yml`) with
+     `PANTHEON_DEPLOYMENT_API_URL: ${PANTHEON_DEPLOYMENT_API_URL:-http://deployment:8095}`
+     alongside `PANTHEON_GOVERNANCE_AUTHZ_URL: ${PANTHEON_GOVERNANCE_AUTHZ_URL:-http://governance:8082}`
+     (matching `registry` and `operator-bff` on the shared `default` compose
+     network; no `PANTHEON_MEMORY_AUTHZ_MODE=local` bypass; unconfigured
+     environments still fail closed with `503 deployment_owner_unconfigured`).
    - Reused existing Governance origin aliases including
      `PANTHEON_GOVERNANCE_AUTHZ_URL` (the hosted dev origin) and forwarded the
      already authenticated caller's verified JWT through `ApprovalReader` and

@@ -6,7 +6,7 @@
     "repository": "ajoe734/pantheon",
     "branch": "task/TRADE-LESSON-ORIGINAL-GOVERNANCE-REVIEW-20261203",
     "target": "dev",
-    "base_commit": "7b9afe15eb442e26aef1bca2a3f8a05a1cade581",
+    "base_commit": "ca49a017fc2a5e356662bc0554a205be06a37d27",
     "source_status": "pending_independent_review_and_merge",
     "hosted_status": "not_accepted",
     "approval": "Reviewer Codex must independently review the handoff-bound exact PR head. This owner manifest is not an approval."
@@ -15,9 +15,9 @@
     "owned": [
       "Governance trade_lesson_candidate target enum, propose validation, SQL-bounded exact target_id/target_version/target_ref/persona_id/limit query with truncation headers, and contract documentation",
       "Language-independent verifiable evaluation gates, Governance decision classification, and owner-verified DeploymentPlan + typed evidence validation in lesson_governance.py",
-      "Memory submit-review/decide/merge wiring to real Governance and Deployment owners via existing origin aliases and caller JWT",
+      "Memory submit-review/decide/merge wiring to real Governance and Deployment owners via existing origin aliases and caller JWT, plus native Compose wiring (PANTHEON_DEPLOYMENT_API_URL=${PANTHEON_DEPLOYMENT_API_URL:-http://deployment:8095} and PANTHEON_GOVERNANCE_AUTHZ_URL=${PANTHEON_GOVERNANCE_AUTHZ_URL:-http://governance:8082} on memory in docker-compose.yml and docker-compose.control.yml)",
       "BFF trade_journal.py elimination of gov-approval-default, distinct receipt/decision payloads, and bounded exact-target/version Governance readback with row/byte overflow fail-closed handling and malformed unrelated row isolation",
-      "Focused unit, scale/overflow, mounted-Postgres E2E, architecture/tenant guard tests, and read-only hosted probe"
+      "Focused unit, native-compose contract, scale/overflow, mounted-Postgres E2E (using native Compose Memory origins without test-only URL injection), architecture/tenant guard tests, and read-only hosted probe"
     ],
     "unchanged": [
       "Ordinary clean paper endorsement, reject, quarantine, expire flows",
@@ -32,7 +32,7 @@
   "acceptance": {
     "submit_review_governance_proposal": "Human submit-review on qualifying sensitive or canary/live candidates (both proposed and pre-existing pending_review) queries Governance, reuses pending/decided work for the exact (tenant, persona, candidate, reflection_version), or proposes one deterministic pending trade_lesson_candidate decision (apv-tlc-...) with stable idempotency and 409-conflict recovery. Pending proposals never endorse or deploy anything. Zero automatic proposals filed for the 9 live candidates.",
     "caller_authority_and_scoped_reader": "Memory reuses PANTHEON_GOVERNANCE_AUTHZ_URL/API/SERVICE/APPROVAL origin aliases and forwards the authenticated caller JWT through ApprovalReader/NoOwnerRedirect. Validates tenant, persona, target_type=trade_lesson_candidate, exact target_id/target_version, subject, current decided approved state, authoritative provenance, unexpired future expires_at, and genuine human role (governance_reviewer/risk_owner/governance_committee). Eliminates gov-approval-default.",
-    "language_independent_gates_and_deployment_owner_check": "English magic words removed from check_evaluation_gates. Natural zh-TW and en-US rationales behave identically; English keywords without verified Governance approval fail closed. Canary/live promotion preserves distinct trade_lesson_candidate and registry_entry Governance approval authorities: resolves DeploymentPlan from the real Deployment owner (GET /api/deployment/plans/{plan_id}), verifies tenant, persona, Registry artifact identity, explicit metadata.lesson_candidate_id/reflection_version linkage (plus optional lesson_approval_decision_id and Governance-bound Registry refs), stage, approved status, supersession, schedule window, and rollback linkage, AND re-verifies DeploymentPlan.approval_decision_id in Governance as a distinct human-approved, unrevoked, unexpired registry_entry decision valid for the canary/live usage context (at /decide and /merge). Proven against the real installed Deployment, Registry, Governance, and Memory services on isolated PostgreSQL; bare client strings, wrong-link plans, conflated approval IDs, paper-scoped/revoked approvals, and unrelated evidence_refs fail closed without mutation. Paper endorsement requires no deployment plan.",
+    "language_independent_gates_and_deployment_owner_check": "English magic words removed from check_evaluation_gates. Natural zh-TW and en-US rationales behave identically; English keywords without verified Governance approval fail closed. Canary/live promotion preserves distinct trade_lesson_candidate and registry_entry Governance approval authorities: docker-compose.yml and docker-compose.control.yml wire Memory to PANTHEON_DEPLOYMENT_API_URL=${PANTHEON_DEPLOYMENT_API_URL:-http://deployment:8095} (alongside PANTHEON_GOVERNANCE_AUTHZ_URL=${PANTHEON_GOVERNANCE_AUTHZ_URL:-http://governance:8082}); Memory resolves DeploymentPlan from the real Deployment owner (GET /api/deployment/plans/{plan_id}), verifies tenant, persona, Registry artifact identity, explicit metadata.lesson_candidate_id/reflection_version linkage (plus optional lesson_approval_decision_id and Governance-bound Registry refs), stage, approved status, supersession, schedule window, and rollback linkage, AND re-verifies DeploymentPlan.approval_decision_id in Governance as a distinct human-approved, unrevoked, unexpired registry_entry decision valid for the canary/live usage context (at /decide and /merge). Proven against the real installed Deployment, Registry, Governance, and Memory services on isolated PostgreSQL using ONLY Memory's native rendered docker-compose.yml owner origins (http://deployment:8095 and http://governance:8082, zero test-only URL injection); unconfigured environments fail closed with 503 deployment_owner_unconfigured; bare client strings, wrong-link plans, conflated approval IDs, paper-scoped/revoked approvals, and unrelated evidence_refs fail closed without mutation. Paper endorsement requires no deployment plan.",
     "bounded_governance_readback": "BFF GET /bff/personas/{persona_id}/trade-reflections scopes Governance GET /api/governance/approvals at the owner to exact (persona_id, target_id, target_version, target_ref) for displayed sensitive candidates with limit=256 (1 HTTP call up to 64 sensitive candidates; 0 for empty/clean-paper-only pages; never N+1). Enforces 256-row and 256 KiB byte bounds plus X-Pantheon-Approvals-Truncated overflow detection failing closed as status=unavailable (never false not_requested), and isolates displayed candidates from unrelated malformed same-tenant rows while failing closed on cross-tenant rows.",
     "fe_contract_handoff": {
       "target_task": "FE-TRADE-LESSON-DECISION-READBACK-20261203",
@@ -45,12 +45,12 @@
     "hosted_probe": "probe_hosted.py"
   },
   "validation": {
-    "focused_persona_memory_bff_governance_unit": "188 passed, 3 warnings in 65.28s (incl. real installed services.deployment.service:app HTTP canary/live proof); exit 0",
-    "isolated_postgres_governance_targets_and_e2e": "155 passed, 3 warnings in 70.21s (real postgres:16-alpine + mounted uvicorn Governance + real Registry + real Deployment + real installed BFF/Memory/Persona, zero mocked approval dicts, container removed); exit 0",
-    "governance_api_postgres": "44 passed, 1 warning in 8.36s (real postgres:16-alpine, container removed); exit 0",
-    "persona_reflection_and_deployment_service": "52 passed, 1 warning in 11.51s; exit 0",
-    "companion_regressions_reflections_memory_consultation": "104 passed, 97 warnings, 2 subtests passed in 23.39s; exit 0",
-    "architecture_and_tenant_guards": "179 passed, 1 skipped, 3 warnings in 93.80s; exit 0",
+    "focused_persona_memory_bff_governance_unit": "190 passed, 3 warnings in 68.24s (incl. native docker-compose.yml/docker-compose.control.yml Memory origin contract and real installed services.deployment.service:app HTTP canary/live proof via native http://deployment:8095 + http://governance:8082 with zero test-only URL injection); exit 0",
+    "isolated_postgres_governance_targets_and_e2e": "155 passed, 3 warnings in 71.70s (real postgres:16-alpine + mounted uvicorn Governance + real Registry + real Deployment + real installed BFF/Memory/Persona using ONLY native docker-compose.yml Memory owner origins, zero mocked approval dicts, container removed); exit 0",
+    "governance_api_postgres": "44 passed, 1 warning in 8.74s (real postgres:16-alpine, container removed); exit 0",
+    "compose_and_topology_contracts": "41 passed, 1 skipped in 5.46s + test_journal_compose_contract.py PASS + 8 passed in 2.35s + 10 passed in 3.20s + native docker compose config --format json verified memory._deployment_base_url()==http://deployment:8095 and memory._governance_base_url()==http://governance:8082; exit 0",
+    "persona_deployment_and_companion_regressions": "156 passed, 97 warnings, 2 subtests passed in 34.92s; exit 0",
+    "architecture_and_tenant_guards": "179 passed, 1 skipped, 3 warnings in 91.77s; exit 0",
     "probe_syntax_and_cli": "py_compile and --help exit 0",
     "terminal_output": "validation.log"
   },
