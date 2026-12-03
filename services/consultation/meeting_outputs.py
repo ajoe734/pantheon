@@ -16,6 +16,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import tempfile
 import threading
 import time
@@ -1428,10 +1429,13 @@ def read_meeting_actions(meeting: Mapping[str, Any], *, transport: HttpTransport
 
 
 def action_source_identity_error(source: Any, meeting: Mapping[str, Any]) -> str | None:
-    """Compare only the tenant/series-scoped owner identities already loaded.
+    """Reserve Research ticket references, also protecting loaded legacy IDs.
 
     Evidence citations remain valid support for distinct work. A ticket identity
-    itself is a continuation, never an independent source of new work.
+    itself is a continuation, never an independent source of new work. Research
+    write_owner._create_meeting_ticket issues rt-action- plus 32 lowercase hex
+    digits. Reserve that exact namespace without looking up an unloaded ID:
+    pagination, outages and foreign/nonexistent IDs must behave identically.
     """
     if not isinstance(source, str) or not source.strip() or len(source) > 256:
         return "invalid_source_action_id"
@@ -1441,6 +1445,8 @@ def action_source_identity_error(source: Any, meeting: Mapping[str, Any]) -> str
     source = source.strip()
     if source in identities or source.removeprefix("meeting_action:") in identities:
         return "source_action_id_is_prior_ticket_use_action_reviews"
+    if re.fullmatch(r"rt-action-[0-9a-f]{32}", source.removeprefix("meeting_action:")):
+        return "source_action_id_is_unresolved_research_ticket_reference"
     return None
 
 

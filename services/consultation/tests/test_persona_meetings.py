@@ -3134,17 +3134,81 @@ def test_original_identity_refusal_never_manufactures_or_suppresses_review(sourc
     assert not actions and not reviews and rejected  # collision never invents a return
 
 
+@pytest.mark.parametrize('typed', [False, True])
+@pytest.mark.parametrize('prior_status', ['ok', 'unavailable', 'denied'])
+def test_paged_research_ticket_source_is_unresolved_without_owner_lookup(
+        tmp_path, monkeypatch, typed, prior_status):
+    import jsonschema
+    from consultation_provider import _meeting_event_content_schema
+    from services.consultation import meeting_outputs as mo
+
+    monkeypatch.setenv('PANTHEON_RESEARCH_JWT_SECRET', 'test-action-secret-with-enough-length')
+    tid = 'rt-action-978778a2e816de5292558b64c31fb79e'
+    source = ('meeting_action:' if typed else '') + tid
+    owner = _ActionResearchBoundary()
+    meeting = {'tenant_id': TENANT, 'meeting_id': 'paged-source',
+               'meeting_series': {'meeting_type': 'MT-1', 'subject_ref': 'pool:persona-alpha'},
+               'prior_actions': [], 'prior_actions_source': {'status': prior_status,
+                   'pages': {'submitted': {'status': prior_status, 'has_more': True}}},
+               'participant_action_capabilities': [{'persona_id': 'persona-alpha', 'status': 'allowed',
+                   'can_receive_persona_action': True, 'allowed_deliverables': ['research_note']}]}
+    collision = _adopted_action(source=source)
+    # A citation of previous work remains valid support for an independent source.
+    citation = 'meeting_action:' + tid
+    independent = _adopted_action(citation, source='independent-work')
+    event = {'claims': [{'claim': 'Distinct work', 'evidence_refs': [citation]}],
+             'summary_evidence_refs': [citation], 'synthesis': {'summary': 'Review pending evidence',
+                 'outcome': 'actions_adopted', 'proposals': [],
+                 'actions': [collision, independent], 'action_reviews': []}}
+    jsonschema.validate(event, _meeting_event_content_schema({'round': 'synthesis'}))
+    actions, reviews, rejected = meetings_mod._validate_adopted_actions(
+        event['synthesis'], meeting, {'facts:source', citation})
+    reason = 'source_action_id_is_unresolved_research_ticket_reference'
+    assert actions == [{**independent, 'state': 'dispatch_pending'}] and reviews == []
+    assert rejected == [{'index': 0, 'reason': reason}]
+    assert owner.requests == []  # No existence oracle or continuation scan.
+    # An older frozen response reaches the same guard, then closes/retries using
+    # the independent action's ordinary receipt rather than another chair turn.
+    meeting.update(action_decision_frozen=True, synthesis=copy.deepcopy(event['synthesis']))
+    ledger = tmp_path / 'dispatch.json'
+    refused, issued = mo.dispatch_meeting_actions(meeting, transport=owner, store_path=ledger)
+    assert refused['state'] == 'rejected' and refused['rejection_reason'] == reason
+    assert not refused.get('ticket_id') and not refused.get('dispatch_error')
+    assert issued['ticket_id'] and len(owner.tickets) == 1
+    assert len(owner.requests) == 1 and owner.requests[0][0] == 'POST'
+    assert len(json.loads(ledger.read_text())['proposals']) == 1
+    before = len(owner.requests)
+    restored = json.loads(json.dumps(meeting))
+    assert mo.dispatch_meeting_actions(restored, transport=owner, store_path=ledger) == [refused, issued]
+    assert len(owner.requests) == before
+
+
+@pytest.mark.parametrize('source', [
+    'rt-action-' + 'a' * 31, 'rt-action-' + 'a' * 33, 'rt-action-' + 'A' * 32,
+    'rt-action-' + 'g' * 32, 'independent:rt-action-' + 'a' * 32,
+    'rt-action-' + 'a' * 32 + ':new-work', 'meeting_action:independent-source',
+])
+def test_only_exact_research_ticket_namespace_is_reserved(source):
+    from services.consultation.meeting_outputs import action_source_identity_error
+    assert action_source_identity_error(source, {'prior_actions': []}) is None
+
+
+@pytest.mark.parametrize('source', ['original-ticket', 'rt-action-' + 'a' * 32,
+                                    'meeting_action:rt-action-' + 'b' * 32])
 @pytest.mark.parametrize('keep_ledger', [True, False])
-def test_historical_duplicate_receipt_and_origin_are_retained(tmp_path, monkeypatch, keep_ledger):
+def test_historical_duplicate_receipt_and_origin_are_retained(tmp_path, monkeypatch, keep_ledger, source):
     from services.consultation.meeting_outputs import dispatch_meeting_actions
     monkeypatch.setenv('PANTHEON_RESEARCH_JWT_SECRET', 'test-action-secret-with-enough-length')
     owner = _ActionResearchBoundary()
     meeting = {'tenant_id': TENANT, 'meeting_id': 'historical-duplicate',
                'meeting_series': {'meeting_type': 'MT-1', 'subject_ref': 'pool:persona-alpha'},
-               'synthesis': {'actions': [_adopted_action(source='original-ticket')]}}
+               'synthesis': {'actions': [_adopted_action(source=source)]}}
     ledger = tmp_path / 'dispatch.json'
-    delivered = dispatch_meeting_actions(meeting, transport=owner, store_path=ledger)
-    meeting.update(prior_actions=[{'action_id': 'original-ticket'}], actions=copy.deepcopy(delivered))
+    # Produce a historical receipt under the old writer, then restore the guard.
+    with monkeypatch.context() as old_writer:
+        old_writer.setattr('services.consultation.meeting_outputs.action_source_identity_error', lambda *_: None)
+        delivered = dispatch_meeting_actions(meeting, transport=owner, store_path=ledger)
+    meeting.update(prior_actions=[{'action_id': source}], actions=copy.deepcopy(delivered))
     historical = copy.deepcopy(meeting)
     if not keep_ledger:
         ledger = tmp_path / 'fresh-ledger.json'
