@@ -25,3 +25,11 @@ Natural hosted same-meeting return: executable GET-only check = `acceptance/meet
 ## Writer accounting (changed)
 - `freeze_chair_evidence` adds ONE extra full `persona_meeting` lifecycle upsert plus its outbox event per meeting (at the round-2 boundary, idempotent on retry: no second write once `evidence_cutoff` exists). A chair return adds one upsert it already had. Cap: one freeze per meeting; meetings/day = existing MT cadence (<= a handful/day), so +1 upsert and +1 event per meeting/day. Bytes: the record (existing size, unchanged order of magnitude) plus ~100 B cutoff and ~150 B per item (`recorded_at`, `received_after_round`). Cleanup: existing RC3 retention owner of persona_meeting rows; no new store, queue or cleanup.
 - Owner sync merges by item identity: original case/evidence-group items and their budget metadata are kept; the stored cutoff always wins over a stale snapshot; tenant is validated before any write.
+## Review follow-up (this revision)
+
+- Chair evidence keeps authorized provenance (`source_id`, `ticket_id`, `origin_meeting_id`, `source_context`, visibility markers); private markers and other-tenant items are refused before normalization; provenance is part of replay-conflict comparison.
+- The owner-held body is authoritative in `new_evidence`, `case_file_items` and the evidence group; original items are kept.
+- The round-3 budget check applies to every contemplated round 3 (not only when no opening evidence exists); round 3 receives the merged `case_file`.
+- Existing read-only probe `acceptance/probes/meeting-action-followthrough` accepts optional `ACCEPTANCE_MEETING_ACTION_INROUND=<meeting_id>`. `check_in_round_evidence` reads the operator BFF projection (`case_file_items[].received_after_round`, round 3 positions); owner-only `new_evidence`/`evidence_cutoff` are optional. Preloaded-only or unrelated items stay pending; a missing round 3 is a violation.
+- Storage: `docs/operations/storage-manifest.json` `consult_lifecycle_events.jsonl` covers the event-driven upserts (no new cadence).
+- Hosted natural in-round observation remains pending; no served-pair claim.

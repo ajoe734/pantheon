@@ -4336,3 +4336,77 @@ def test_stale_sync_cannot_drop_or_replace_stored_cutoff():
     merged = meetings_mod.merge_owner_chair_evidence(
         stored, {"evidence_cutoff": {"item_ids": [], "frozen_at": "t1"}})
     assert merged["evidence_cutoff"] == stored["evidence_cutoff"]
+
+
+# --- Independent-review regressions: provenance, privacy, owner body, shared case, budget ---
+import copy as _copy
+import json as _json
+from services.consultation.meetings import merge_owner_chair_evidence as _merge_owner_for_review
+
+def test_review_return_preserves_source_context():
+    store = _MemStore(_evidence_meeting())
+    item = {'item_id': 'research:result:x', 'excerpt': 'authorized result',
+            'source_owner': 'research', 'source_id': 'result-x',
+            'ticket_id': 'ticket-x', 'origin_meeting_id': 'origin-m',
+            'tenant_id': 't', 'relevance_scope': 'persona_and_committee'}
+    _record(store, [item])
+    recorded = store.meeting['new_evidence'][0]
+    assert all(recorded.get(k) == v for k, v in item.items()), recorded
+
+def test_review_return_rejects_explicit_private_visibility():
+    store = _MemStore(_evidence_meeting())
+    before = _copy.deepcopy(store.meeting)
+    try:
+        _record(store, [{'item_id': 'private-x', 'excerpt': 'private body',
+                             'visibility_scope': 'persona_private'}])
+    except meetings_mod.MeetingRefusedError:
+        pass
+    assert store.meeting == before, store.meeting['new_evidence']
+
+def test_review_owner_body_wins_in_every_projection():
+    item = {'item_id': 'e', 'excerpt': 'owner body'}
+    stale = {'item_id': 'e', 'excerpt': 'stale body'}
+    stored = {'new_evidence': [item], 'case_file_items': [item],
+              'case_file': {'groups': {'evidence': {'items': [item]}}}}
+    incoming = {'new_evidence': [stale], 'case_file_items': [stale],
+                'case_file': {'groups': {'evidence': {'items': [stale]}}}}
+    merged = _merge_owner_for_review(stored, incoming)
+    assert merged['new_evidence'][0]['excerpt'] == 'owner body'
+    assert merged['case_file_items'][0]['excerpt'] == 'owner body'
+    assert merged['case_file']['groups']['evidence']['items'][0]['excerpt'] == 'owner body'
+
+def test_review_in_round_return_reaches_shared_case_file(stack, monkeypatch):
+    mid = _open_chair_timing_meeting(stack, new_evidence=[])
+    invoke = stack['double'].invoke
+    posted = []
+    round3 = []
+    def observe(prompt, **kwargs):
+        req = _json.loads(prompt.split('Consultation envelope JSON: ', 1)[1].splitlines()[0])['request']
+        ctx = req.get('meeting') or (req.get('metadata') or {}).get('meeting') or {}
+        if ctx.get('round') == 2 and not posted:
+            _post_chair_evidence(stack, mid, [_CHAIR_LATE_ITEM])
+            posted.append(True)
+        if ctx.get('round') == 3:
+            round3.append(req['case_file'])
+        return invoke(prompt, **kwargs)
+    monkeypatch.setattr(stack['double'], 'invoke', observe)
+    _tick(stack)
+    assert round3
+    assert all(_CHAIR_LATE_ITEM['item_id'] in _json.dumps(cf) for cf in round3), round3
+
+def test_review_before_execution_return_honors_original_call_budget(stack):
+    created = stack['client'].open_persona_meeting(
+        meeting_type='MT-1', topic='Budget-preserving chair return',
+        convened_by={'kind': 'persona', 'id': 'persona-alpha'},
+        participants=[{'persona_id': 'persona-alpha', 'role': 'chair'},
+                      {'persona_id': 'persona-beta', 'role': 'trading_peer'},
+                      {'persona_id': 'persona-risk-officer', 'role': 'risk_reviewer'}],
+        evidence_refs=['facts:mt1:base'], new_evidence=[], iso_week='2026-W48',
+        metadata={'budget': {'max_calls_per_meeting': 7}})
+    mid = created['meeting_id']
+    _post_chair_evidence(stack, mid, [_CHAIR_LATE_ITEM])
+    _tick(stack)
+    record = consultation_main.store.get_meeting(mid)
+    assert record['status'] == 'closed', record
+    assert [r['round'] for r in record['rounds']] == [1, 2]
+    assert record['evidence_outcome']['status'] == 'not_used'

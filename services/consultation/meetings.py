@@ -3081,6 +3081,10 @@ def convene_persona_meeting(
 
 
 _MEETING_FROZEN_STATUSES = frozenset({"closed", "refused", "review"})
+_PRIVATE_EVIDENCE_MARKERS = frozenset({"persona_private", "private", "user_private", "private_memory"})
+# Authorized provenance carried verbatim from the caller's evidence item.
+_EVIDENCE_PROVENANCE_KEYS = ("ticket_id", "origin_meeting_id", "tenant_id", "source_context",
+                             "visibility_scope", "relevance_scope", "source_ref", "source_url")
 
 
 def _evidence_body(item: Mapping[str, Any], chair: str = "") -> Dict[str, Any]:
@@ -3090,7 +3094,9 @@ def _evidence_body(item: Mapping[str, Any], chair: str = "") -> Dict[str, Any]:
         "kind": str(item.get("kind") or "chair_new_evidence"),
         "source_owner": str(item.get("source_owner") or chair),
         "excerpt": str(item.get("excerpt") or item.get("claim") or item_id),
+        "source_id": str(item.get("source_id") or item_id),
         "subject_fields": dict(item.get("subject_fields") or {}),
+        **{k: item[k] for k in _EVIDENCE_PROVENANCE_KEYS if item.get(k) not in (None, "", {}, [])},
     }
 
 
@@ -3131,7 +3137,9 @@ def merge_owner_chair_evidence(stored: Optional[Mapping[str, Any]], incoming: Di
                 index[key] = len(out)
                 out.append(dict(i))
         for key, item in by_id.items():
-            if key not in index:
+            if key in index:
+                out[index[key]] = dict(item)  # the owner-held chair body is authoritative
+            else:
                 out.append(dict(item))
         return out
 
@@ -3212,13 +3220,19 @@ def record_chair_new_evidence(
     for idx, raw in enumerate(evidence_items):
         if not isinstance(raw, Mapping):
             continue
-        if (
-            raw.get("memory_layer") == "persona_private"
-            or raw.get("relevance_scope") == "persona_private"
-        ):
+        if any(str(raw.get(k) or "").lower() in _PRIVATE_EVIDENCE_MARKERS
+               for k in ("memory_layer", "relevance_scope", "visibility_scope", "scope", "memory_scope")):
             raise MeetingRefusedError(
                 "private_memory_forbidden",
                 "private memory cannot be recorded as meeting evidence",
+                meeting_id=meeting_id,
+            )
+        raw_tenant = str(raw.get("tenant_id") or "").strip()
+        if raw_tenant and raw_tenant != str(tenant_id):
+            raise MeetingRefusedError(
+                "evidence_tenant_mismatch",
+                "evidence belongs to another tenant and cannot be recorded here",
+                status_code=403,
                 meeting_id=meeting_id,
             )
         item_id = str(raw.get("item_id") or raw.get("id") or f"facts:new_evidence:{len(normalized_new) + len(staged) + 1}")
@@ -3227,11 +3241,14 @@ def record_chair_new_evidence(
             "group": "evidence",
             "kind": str(raw.get("kind") or "chair_new_evidence"),
             "source_owner": str(raw.get("source_owner") or chair_persona_id),
-            "source_id": item_id,
+            "source_id": str(raw.get("source_id") or item_id),
             "excerpt": str(raw.get("excerpt") or raw.get("claim") or item_id),
             "recorded_by": chair_persona_id,
             "subject_fields": dict(raw.get("subject_fields") or {}),
         }
+        for key in _EVIDENCE_PROVENANCE_KEYS:
+            if raw.get(key) not in (None, "", {}, []):
+                item[key] = raw[key]
         original = original_by_id.get(item_id)
         if original is not None:
             # An id owned by the original case evidence is never reused or replaced.
@@ -4446,19 +4463,18 @@ def execute_persona_meeting(
     # Execute Round 3 ONLY when the chair recorded new evidence (AC2 & M3d)
     # Read the owner's authoritative record at the round boundary: the chair may have
     # delivered evidence while rounds 1-2 were running.
-    opening_ids = {str(i.get("item_id")) for i in meeting.get("new_evidence") or [] if isinstance(i, Mapping)}
     # The owner freezes exactly the evidence set at this cutoff; later arrivals are refused.
     freezer = getattr(store, "freeze_evidence", None) or (lambda mid: freeze_chair_evidence(store, mid))
     fresh = freezer(meeting_id)
     if isinstance(fresh, Mapping):
         merge_owner_chair_evidence(fresh, meeting)
     new_evidence = list(meeting.get("new_evidence") or [])
-    late_ids = [str(i.get("item_id")) for i in new_evidence if str(i.get("item_id")) not in opening_ids]
-    if new_evidence and late_ids and not opening_ids:
+    if new_evidence:
         max_rounds_ev = int((meeting.get("usage") or {}).get("max_rounds_with_evidence") or 3)
         if max_rounds_ev < 3 or calls_made + len(participants) + 1 > max_calls:
             meeting["evidence_outcome"] = {
-                "status": "not_used", "reason": "round_or_call_budget", "item_ids": late_ids}
+                "status": "not_used", "reason": "round_or_call_budget",
+                "item_ids": [str(i.get("item_id")) for i in new_evidence if isinstance(i, Mapping)]}
             new_evidence = []
     if new_evidence:
         for item in new_evidence:
@@ -4467,6 +4483,8 @@ def execute_persona_meeting(
                 if not any(ci.get("item_id") == item["item_id"] for ci in case_file_items):
                     case_file_items.append(dict(item))
         meeting["case_file_items"] = case_file_items
+        if isinstance(meeting.get("case_file"), Mapping):
+            case_file = meeting["case_file"]  # round 3 sees the same merged case context
         r3_positions = _run_round(3, prior_positions=r2_positions, round_new_evidence=new_evidence)
         rounds_recorded.append({"round": 3, "positions": r3_positions})
         meeting["round"] = 3
