@@ -7,7 +7,7 @@ Run inside the hosted reconciler (or against read-only copies):
     --state-root /data/runtime/paper-performance
 
 The export has bindings (the complete runtime-manager catalog), histories
-(runtime_id -> {complete, initial_cash, events}) and must come from owner reads.
+(runtime_id -> {complete, initial_cash, events, pnl_snapshots?}) and must come from owner reads.
 This checks account ledger invariants only. Next-replacement continuity and
 BFF trading-pulse/portfolio-book acceptance still require their hosted reads.
 No ledger is instantiated with a state_path: even temp-file sweeping is avoided.
@@ -93,6 +93,7 @@ def audit(snapshot, state_root, runtime_ids):
             raise ValueError("paper_account_probe_history_incomplete")
         replay = PaperExecutionAlgorithm._replay_account_fills(
             identity, ids, history["events"], history["initial_cash"],
+            pnl_snapshots=history.get("pnl_snapshots"),
         )
         expected = replay.performance_ledger()
         for field in ("cash", "initial_cash", "realized_pnl", "total_costs"):
@@ -101,7 +102,7 @@ def audit(snapshot, state_root, runtime_ids):
                 actual, expected[field], rel_tol=1e-12, abs_tol=1e-8,
             ):
                 raise ValueError(f"paper_account_probe_{field}_mismatch")
-        if ledger.get("fill_count") != len(history["events"]):
+        if ledger.get("fill_count") != expected["fill_count"] or ledger.get("fill_count") != len(history["events"]):
             raise ValueError("paper_account_probe_fill_count_mismatch")
         positions = {item["symbol"]: item["quantity"] for item in expected["positions"]}
         if ledger.get("holdings") != positions:
