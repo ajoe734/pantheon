@@ -499,30 +499,31 @@ def classify_meeting_initiative(
     if mtgs.get("status") in {"unavailable", "not_run"} or mtgs.get("error"):
         return {**base_out, "state": "unavailable_data", "packet_id": pkt_id,
                 "reason": str(mtgs.get("reason") or mtgs.get("error") or mtgs.get("status"))[:120], **meta}
+    if not isinstance(mtgs.get("requests"), list) or not isinstance(mtgs.get("convened"), list):
+        return {**base_out, "state": "unavailable_data", "packet_id": pkt_id,
+                "reason": "meetings_record_malformed", **meta}
 
     lg = cycle.get("lesson_governance")
-    waiting = (cycle.get("observe_bundle") or {}).get("lesson_endorsement_waiting")
-    if isinstance(lg, Mapping) and lg.get("status") != "completed":
-        return {**base_out, "state": "unavailable_data", "packet_id": pkt_id,
-                "reason": str(lg.get("reason") or "lesson_governance_unavailable")[:120], **meta}
-    if lg is None and isinstance(waiting, Mapping) and waiting.get("status") == "unavailable":
-        return {**base_out, "state": "unavailable_data", "packet_id": pkt_id,
-                "reason": str(waiting.get("reason") or "lesson_governance_unavailable")[:120], **meta}
-    if lg is None and any(
-        isinstance(n, Mapping) and n.get("meeting_type") == "MT-2" and n.get("reason") == "pending_lesson_count_unavailable"
-        for n in (mtgs.get("not_fired") or [])
-    ):
-        return {**base_out, "state": "unavailable_data", "packet_id": pkt_id,
-                "reason": "pending_lesson_count_unavailable", **meta}
+    obs = cycle.get("observe_bundle")
+    waiting = obs.get("lesson_endorsement_waiting") if isinstance(obs, Mapping) else None
 
     human_ids: list[str] = []
     pending_count = 0
     other_pending = 0
-    if isinstance(lg, Mapping) and lg.get("status") == "completed" and isinstance(lg.get("results"), list):
+    if lg is not None:
+        if not isinstance(lg, Mapping):
+            return {**base_out, "state": "unavailable_data", "packet_id": pkt_id,
+                    "reason": "lesson_governance_malformed", **meta}
+        if lg.get("status") != "completed":
+            return {**base_out, "state": "unavailable_data", "packet_id": pkt_id,
+                    "reason": str(lg.get("reason") or "lesson_governance_unavailable")[:120], **meta}
+        results = lg.get("results")
+        if not isinstance(results, list) or any(not isinstance(r, Mapping) for r in results):
+            return {**base_out, "state": "unavailable_data", "packet_id": pkt_id,
+                    "reason": "lesson_governance_results_malformed", **meta}
         pending_rows = [
-            r for r in lg["results"]
-            if isinstance(r, Mapping) and r.get("status") in _PENDING_LESSON_STATUS
-            and r.get("reason") != "foreign_candidate"
+            r for r in results
+            if r.get("status") in _PENDING_LESSON_STATUS and r.get("reason") != "foreign_candidate"
         ]
         pending_count = len(pending_rows)
         human_ids = sorted(
@@ -531,13 +532,35 @@ def classify_meeting_initiative(
         )
         human_count = sum(1 for r in pending_rows if r.get("reason") == "human_endorsement_required")
         other_pending = pending_count - human_count
-    elif isinstance(waiting, Mapping) and type(waiting.get("human_endorsement_required_count")) is int:
-        human_count = waiting["human_endorsement_required_count"]
-        pending_count = waiting.get("pending_count") if type(waiting.get("pending_count")) is int else human_count
-        other_pending = max(0, pending_count - human_count)
-        human_ids = list(waiting.get("human_endorsement_candidate_ids") or waiting.get("candidate_ids") or [])[:8]
     else:
-        human_count = 0
+        if any(
+            isinstance(n, Mapping) and n.get("meeting_type") == "MT-2" and n.get("reason") == "pending_lesson_count_unavailable"
+            for n in (mtgs.get("not_fired") or [])
+        ):
+            return {**base_out, "state": "unavailable_data", "packet_id": pkt_id,
+                    "reason": "pending_lesson_count_unavailable", **meta}
+        if waiting is None:
+            return {**base_out, "state": "unavailable_data", "packet_id": pkt_id,
+                    "reason": "lesson_governance_missing", **meta}
+        if not isinstance(waiting, Mapping):
+            return {**base_out, "state": "unavailable_data", "packet_id": pkt_id,
+                    "reason": "lesson_waiting_malformed", **meta}
+        if waiting.get("status") == "unavailable":
+            return {**base_out, "state": "unavailable_data", "packet_id": pkt_id,
+                    "reason": str(waiting.get("reason") or "lesson_governance_unavailable")[:120], **meta}
+        raw_human = waiting.get("human_endorsement_required_count")
+        raw_pending = waiting.get("pending_count")
+        if type(raw_human) is not int or raw_human < 0:
+            return {**base_out, "state": "unavailable_data", "packet_id": pkt_id,
+                    "reason": "lesson_waiting_malformed", **meta}
+        if raw_pending is not None and (type(raw_pending) is not int or raw_pending < 0):
+            return {**base_out, "state": "unavailable_data", "packet_id": pkt_id,
+                    "reason": "lesson_waiting_malformed", **meta}
+        human_count = raw_human
+        pending_count = raw_pending if raw_pending is not None else human_count
+        other_pending = max(0, pending_count - human_count)
+        raw_ids = waiting.get("human_endorsement_candidate_ids") or waiting.get("candidate_ids") or []
+        human_ids = [str(cid) for cid in raw_ids if cid][:8] if isinstance(raw_ids, list) else []
 
     if human_count > 0:
         return {
@@ -644,7 +667,12 @@ def meeting_initiative(
     reg = list(registered) if registered is not None else pids
     try:
         listing = fetch("/bff/ooda/packets?page_size=200")
-        packets = listing.get("items") or listing.get("data") or []
+        if not isinstance(listing, Mapping):
+            raise ValueError("packets_payload_malformed")
+        raw_packets = listing.get("items") if "items" in listing else listing.get("data")
+        if not isinstance(raw_packets, list):
+            raise ValueError("packets_payload_malformed")
+        packets = raw_packets
     except Exception as exc:
         return [
             classify_meeting_initiative(pid, None, read_error="read_failed:" + type(exc).__name__)

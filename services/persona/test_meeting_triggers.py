@@ -1259,6 +1259,155 @@ def test_mixed_consult_request_covering_patch_does_not_double_open_while_unrelat
     assert rec_dup["requests"][1]["reason"] == "duplicate_consult_request"
 
 
+def test_consult_request_patch_and_window_coverage_persists_across_days_restarts_and_retries():
+    base_persona = {**PERSONA, "metadata": {"meeting_evolution_weekday": 0}}  # Monday, so Tue/Wed isolate MT-2
+    persona_patch = {
+        **PERSONA,
+        "metadata": {"meeting_evolution_weekday": 0, "persona_harness": {"patches": {"p-1": {"status": "previewed"}}}},
+    }
+    tue = at_weekday(1)  # Tuesday of 2026-W47
+    wed = at_weekday(2)  # Wednesday of 2026-W47
+    next_week = tue + timedelta(days=7)
+
+    # 1. Tuesday consult_request covering harness-patch:p-1, persisted in snapshots ->
+    #    Wednesday no_action after restart (fresh MeetingTriggers) does NOT open a second MT-2.
+    tue_pkt = proposal_packet(
+        {"meeting_type": "MT-2", "question": "Review harness patch p-1 shadow diffs", "subject_ref": "harness-patch:p-1"}
+    )
+    tue_pkt["packet_id"] = "pkt-tue-patch"
+    op_tue = Opener()
+    t_tue = triggers(op_tue, day=tue)
+    rec_tue = run(t_tue, persona=persona_patch, packet=tue_pkt)
+    assert len(op_tue.calls) == 1
+    assert rec_tue["convened"][0]["covered_targets"] == ["harness-patch:p-1"]
+    assert {"meeting_type": "MT-2", "reason": "covered_by_consult_request"} in rec_tue["not_fired"]
+
+    snaps_patch = {
+        "pkt-tue-patch": {
+            "packet_id": "pkt-tue-patch",
+            "tenant_id": "t1",
+            "persona_ids": ["persona-b"],
+            "persona_cycle": {"meetings": rec_tue},
+        }
+    }
+    no_act = proposal_packet({}, kind="no_action")
+    no_act["packet_id"] = "pkt-wed-no-action"
+    op_wed = Opener()
+    rec_wed = run(triggers(op_wed, day=wed), persona=persona_patch, packet=no_act, snapshots=snaps_patch)
+    assert not op_wed.calls and rec_wed["convened"] == []
+    assert {"meeting_type": "MT-2", "reason": "covered_by_consult_request"} in rec_wed["not_fired"]
+
+    # Unrelated new patch p-2 on Wednesday is NOT suppressed while p-1 stays covered.
+    persona_two = {
+        **PERSONA,
+        "metadata": {
+            "meeting_evolution_weekday": 0,
+            "persona_harness": {"patches": {"p-1": {"status": "previewed"}, "p-2": {"status": "previewed"}}},
+        },
+    }
+    op_p2 = Opener()
+    rec_p2 = run(triggers(op_p2, day=wed), persona=persona_two, packet=no_act, snapshots=snaps_patch)
+    assert len(op_p2.calls) == 1 and rec_p2["convened"][0]["trigger"] == "harness_patch:p-2"
+
+    # Another persona with the same patch ID is NOT suppressed by persona-b's request.
+    other_patch = {
+        **OTHER,
+        "metadata": {"meeting_evolution_weekday": 0, "persona_harness": {"patches": {"p-1": {"status": "previewed"}}}},
+    }
+    op_other_p = Opener()
+    rec_other_p = run(triggers(op_other_p, day=wed), persona=other_patch, packet=no_act, snapshots=snaps_patch)
+    assert any(c["trigger"] == "harness_patch:p-1" for c in rec_other_p["convened"])
+
+    # Dead-lettered (recovery_exhausted) Tuesday consult_request was never held -> Wednesday MT-2 DOES open.
+    op_dl = Opener()
+    t_dl = triggers(op_dl, day=wed)
+    t_dl._reader = lambda mid: {"execution_state": {"status": "dead_letter", "recovery_exhausted": True}}
+    rec_dl = run(t_dl, persona=persona_patch, packet=no_act, snapshots=snaps_patch)
+    assert len(op_dl.calls) == 1 and rec_dl["convened"][0]["trigger"] == "harness_patch:p-1"
+
+    # Legacy snapshot without covered_targets on convened reconstructs coverage from requests + output.proposals.
+    legacy_convened = [{k: v for k, v in rec_tue["convened"][0].items() if k != "covered_targets"}]
+    legacy_snaps = {
+        "pkt-tue-legacy": {
+            "packet_id": "pkt-tue-patch",
+            "tenant_id": "t1",
+            "persona_ids": ["persona-b"],
+            "persona_cycle": {
+                "output": tue_pkt["persona_cycle"]["output"],
+                "meetings": {**rec_tue, "convened": legacy_convened},
+            },
+        }
+    }
+    op_leg = Opener()
+    rec_leg = run(triggers(op_leg, day=wed), persona=persona_patch, packet=no_act, snapshots=legacy_snaps)
+    assert not op_leg.calls
+    assert {"meeting_type": "MT-2", "reason": "covered_by_consult_request"} in rec_leg["not_fired"]
+
+    # 2. Replaying the exact same Tuesday consult_request hits already_convened (both same-instance and
+    #    after restart with snapshots) and MUST NOT lose coverage and open an automatic MT-2.
+    rec_replay_same = run(t_tue, persona=persona_patch, packet=tue_pkt)
+    assert len(op_tue.calls) == 1 and rec_replay_same["convened"] == []
+    assert rec_replay_same["requests"][0]["reason"] == "already_convened"
+    assert {"meeting_type": "MT-2", "reason": "covered_by_consult_request"} in rec_replay_same["not_fired"]
+
+    op_replay_restart = Opener()
+    rec_replay_restart = run(
+        triggers(op_replay_restart, day=tue), persona=persona_patch, packet=tue_pkt, snapshots=snaps_patch
+    )
+    assert not op_replay_restart.calls and rec_replay_restart["convened"] == []
+    assert rec_replay_restart["requests"][0]["reason"] == "already_convened"
+    assert {"meeting_type": "MT-2", "reason": "covered_by_consult_request"} in rec_replay_restart["not_fired"]
+
+    # 3. Completed counterfactual window w-20: consult_request covers w-20 across days AND across week rollover,
+    #    including replay (already_convened), without suppressing a new window w-21.
+    win_obs = {"counterfactual_window": {"window_id": "w-20", "trading_days": 20}}
+    win_pkt = proposal_packet(
+        {"meeting_type": "MT-2", "question": "Review counterfactual window w-20", "subject_ref": "counterfactual-window:w-20"}
+    )
+    win_pkt["packet_id"] = "pkt-tue-win"
+    op_w1 = Opener()
+    t_w1 = triggers(op_w1, day=tue)
+    rec_w1 = run(t_w1, persona=base_persona, observe=win_obs, packet=win_pkt)
+    assert len(op_w1.calls) == 1
+    assert rec_w1["convened"][0]["covered_targets"] == ["counterfactual-window:w-20"]
+
+    snaps_win = {
+        "pkt-tue-win": {
+            "packet_id": "pkt-tue-win",
+            "tenant_id": "t1",
+            "persona_ids": ["persona-b"],
+            "persona_cycle": {"meetings": rec_w1},
+        }
+    }
+    for check_day in (wed, next_week):
+        op_wn = Opener()
+        rec_wn = run(triggers(op_wn, day=check_day), persona=base_persona, observe=win_obs, packet=no_act, snapshots=snaps_win)
+        assert not op_wn.calls and rec_wn["convened"] == []
+        assert {"meeting_type": "MT-2", "reason": "covered_by_consult_request"} in rec_wn["not_fired"]
+
+    # Replaying window consult_request (same-instance already_convened) also keeps w-20 covered.
+    rec_w_replay = run(t_w1, persona=base_persona, observe=win_obs, packet=win_pkt)
+    assert len(op_w1.calls) == 1 and rec_w_replay["requests"][0]["reason"] == "already_convened"
+    assert {"meeting_type": "MT-2", "reason": "covered_by_consult_request"} in rec_w_replay["not_fired"]
+
+    # New unrelated completed window w-21 is NOT suppressed.
+    op_w21 = Opener()
+    rec_w21 = run(
+        triggers(op_w21, day=wed),
+        persona=base_persona,
+        observe={"counterfactual_window": {"window_id": "w-21", "trading_days": 20}},
+        packet=no_act,
+        snapshots=snaps_win,
+    )
+    assert len(op_w21.calls) == 1 and rec_w21["convened"][0]["trigger"] == "counterfactual_window:w-21"
+
+    # 4. A refused consult_request (never opened) must NOT suppress automatic MT-2.
+    op_ref = Opener(refuse="meeting_budget_exhausted")
+    rec_ref = run(triggers(op_ref, day=tue), persona=persona_patch, packet=tue_pkt)
+    assert len(op_ref.calls) == 2  # consult_request refused, so MT-2 still attempted harness_patch:p-1
+    assert any(r["trigger"] == "harness_patch:p-1" for r in rec_ref["refused"])
+
+
 @pytest.mark.parametrize("params_extra", [
     {"continue_ticket_id": "rt-action-ac71eba28b4007b1941a4c4adceab910"},
     {"continue_series": True},

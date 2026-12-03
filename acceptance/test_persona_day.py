@@ -751,3 +751,61 @@ def test_run_with_meeting_initiative_is_read_only_and_does_not_force_any_meeting
     default_report = pd.run(fetch, NOW)
     assert "meeting_initiative" not in default_report
     assert not any("ooda/packets" in p for p in paths)
+
+
+def test_meeting_initiative_missing_or_malformed_governance_and_waiting_return_unavailable_data():
+    # Absent lesson_governance + absent waiting on a terminal no_action packet with empty meetings
+    # must report unavailable_data, never assert a healthy no_new_occurrence.
+    absent_pkt = _init_packet("missing-lg", requests=[], convened=[])
+    got_absent = pd.classify_meeting_initiative(PID, [absent_pkt], registered_persona_ids=[PID])
+    assert got_absent["state"] == "unavailable_data" and got_absent["reason"] == "lesson_governance_missing"
+
+    # Malformed completed lesson_governance (missing/non-list/corrupt results) and non-mapping governance.
+    for bad_lg, expected_reason in (
+        ({"status": "completed"}, "lesson_governance_results_malformed"),
+        ({"status": "completed", "results": None}, "lesson_governance_results_malformed"),
+        ({"status": "completed", "results": "not-a-list"}, "lesson_governance_results_malformed"),
+        ({"status": "completed", "results": ["not-a-mapping"]}, "lesson_governance_results_malformed"),
+        ("corrupt", "lesson_governance_malformed"),
+        ([], "lesson_governance_malformed"),
+    ):
+        pkt_bad = _init_packet("bad-lg", lesson_governance=bad_lg)
+        got_bad = pd.classify_meeting_initiative(PID, [pkt_bad], registered_persona_ids=[PID])
+        assert got_bad["state"] == "unavailable_data" and got_bad["reason"] == expected_reason, (bad_lg, got_bad)
+
+    # Absent lesson_governance with malformed waiting data also returns unavailable_data.
+    for bad_waiting in (
+        "corrupt",
+        {"status": "unavailable", "reason": "memory_503"},
+        {},
+        {"human_endorsement_required_count": True},
+        {"human_endorsement_required_count": -1},
+        {"human_endorsement_required_count": 0, "pending_count": "bad"},
+        {"human_endorsement_required_count": 0, "pending_count": -2},
+    ):
+        pkt_w = _init_packet("bad-wait", waiting=bad_waiting)
+        got_w = pd.classify_meeting_initiative(PID, [pkt_w], registered_persona_ids=[PID])
+        assert got_w["state"] == "unavailable_data", (bad_waiting, got_w)
+
+    # Malformed meetings payload (non-list requests/convened) returns unavailable_data.
+    for bad_mtgs in ({}, {"requests": [], "convened": "bad"}, {"requests": None, "convened": []}):
+        pkt_m = _init_packet("bad-mtgs", meetings_override=bad_mtgs, lesson_governance={"status": "completed", "results": []})
+        got_m = pd.classify_meeting_initiative(PID, [pkt_m], registered_persona_ids=[PID])
+        assert got_m["state"] == "unavailable_data" and got_m["reason"] == "meetings_record_malformed"
+
+    # Valid fallback lesson_endorsement_waiting (when lesson_governance is omitted) still classifies cleanly.
+    wait_human = _init_packet(
+        "wait-human",
+        waiting={"human_endorsement_required_count": 2, "pending_count": 3, "human_endorsement_candidate_ids": ["lc-1", "lc-2"]},
+    )
+    got_wh = pd.classify_meeting_initiative(PID, [wait_human], registered_persona_ids=[PID])
+    assert got_wh["state"] == "human_waiting" and got_wh["human_endorsement_required_count"] == 2 and got_wh["other_pending_count"] == 1
+
+    wait_zero = _init_packet("wait-zero", waiting={"human_endorsement_required_count": 0, "pending_count": 0})
+    got_wz = pd.classify_meeting_initiative(PID, [wait_zero], registered_persona_ids=[PID])
+    assert got_wz["state"] == "no_new_occurrence"
+
+    # Malformed /bff/ooda/packets payload in meeting_initiative() returns unavailable_data instead of empty [].
+    for bad_payload in ({}, {"items": "not-a-list"}, "bad"):
+        rows = pd.meeting_initiative(lambda _path: bad_payload, [PID])
+        assert rows[0]["state"] == "unavailable_data" and rows[0]["reason"] == "read_failed:ValueError"
