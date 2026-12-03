@@ -2331,11 +2331,30 @@ class PaperRuntimeServiceTest(unittest.TestCase):
         )
         replay_started = threading.Event()
         release_replay = threading.Event()
+        heartbeat_seen = threading.Condition()
+        blocked_heartbeats = []
+        original_emit_heartbeat = telemetry.emit_heartbeat
+        # Bounded waits only: generous so CI load cannot flake the test, and
+        # each one ends the test early once its condition holds.
+        wait_timeout = 30
 
         def slow_replay():
             replay_started.set()
-            release_replay.wait(timeout=3)
+            release_replay.wait(timeout=wait_timeout * 2)
             return True
+
+        def counting_emit_heartbeat(*args, **kwargs):
+            emitted = original_emit_heartbeat(*args, **kwargs)
+            with heartbeat_seen:
+                # Only heartbeats emitted after the drain thread entered the
+                # blocked replay and before it was released count here, so
+                # they can only come from the dedicated heartbeat thread.
+                if replay_started.is_set() and not release_replay.is_set():
+                    blocked_heartbeats.append(emitted)
+                heartbeat_seen.notify_all()
+            return emitted
+
+        telemetry.emit_heartbeat = counting_emit_heartbeat
 
         with (
             patch.dict(
@@ -2344,16 +2363,21 @@ class PaperRuntimeServiceTest(unittest.TestCase):
             ),
             patch.object(service, "_flush_lifecycle_outbox", side_effect=slow_replay),
         ):
-            service.start()
-            self.assertTrue(replay_started.wait(timeout=1))
-            time.sleep(1.2)
-            heartbeat_count = sum(
-                event.get("event_type") == "heartbeat" for event in telemetry.events
-            )
-            release_replay.set()
-            service.stop()
-
-        self.assertGreaterEqual(heartbeat_count, 2)
+            try:
+                service.start()
+                self.assertTrue(replay_started.wait(timeout=wait_timeout))
+                with heartbeat_seen:
+                    saw_two = heartbeat_seen.wait_for(
+                        lambda: len(blocked_heartbeats) >= 2,
+                        timeout=wait_timeout,
+                    )
+                self.assertTrue(
+                    saw_two,
+                    f"expected 2 heartbeats while replay was blocked, saw {len(blocked_heartbeats)}",
+                )
+            finally:
+                release_replay.set()
+                service.stop()
 
     def _cadence_service(self, telemetry):
         service = PaperRuntimeService(
@@ -3105,6 +3129,144 @@ class PaperExecutionInputHardeningTest(unittest.TestCase):
 
 
 class PaperAccountCarryTest(unittest.TestCase):
+    @staticmethod
+    def native_bindings():
+        """Use the real atomic writer and disk loader, without adapter backlinks."""
+        from services.runtime_manager.runtime_binding import RuntimeBinding, RuntimeBindingStore
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'bindings.json'
+            store = RuntimeBindingStore(path)
+            fields = dict(runtime_id='runtime-a', capital_pool_id='pool-a',
+                          artifact_id='artifact-a', artifact_version='1.0.0',
+                          deployment_mode='paper', status='active', plan_id='plan-a',
+                          persona_capital_binding_id='persona-capital-a')
+            store.create(RuntimeBinding(**fields, binding_id='old',
+                effective_at='2026-12-01T09:00:00Z',
+                metadata={'tenant_id': 'tenant-a', 'persona_id': 'persona-a'}))
+            store.cutover('old', RuntimeBinding(**fields, binding_id='new',
+                effective_at='2026-12-02T09:00:00Z', metadata={
+                    'tenant_id': 'tenant-a', 'persona_id': 'persona-a',
+                    'replacement_kind': 'forward', 'replacement_parent_binding_id': 'old'}),
+                retired_at='2026-12-02T09:00:00Z')
+            catalog = [row.to_dict() for row in RuntimeBindingStore(path).list_all()]
+        assert all('replacement_binding_id' not in row for row in catalog)
+        return sorted(catalog, key=lambda row: row['effective_at'])
+
+    def test_native_cutover_recovery_and_subsequent_adoption_keep_book(self):
+        from services.telemetry.ingest_svc import CanonicalFillHistoryReader
+        bindings = self.native_bindings()
+        fills = [self.fill('old:1', 'old', 1, 6, 100, 1),
+                 self.fill('new:1', 'new', 1, -6, 110, 2)]
+        fills[1]['created_at'] = '2026-12-02T10:02:00Z'
+        fills[0]['metadata']['ledger_initial_cash'] = 100000
+        reads = []
+
+        def source(*args, **kwargs):
+            raise AssertionError('partial history reader must not run')
+
+        def snapshot(ids, tenant):
+            reads.append((ids, tenant))
+            return {'complete': True, 'events': list(reversed(fills))}
+
+        source.paper_account_snapshot = snapshot
+        history = CanonicalFillHistoryReader(None, source).complete_paper_account_history(
+            bindings[-1], bindings)
+        self.assertTrue(history['complete'], history)
+        self.assertEqual(reads, [(['old', 'new'], 'tenant-a')])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'book.json'
+            algo = PaperExecutionAlgorithm(state_path=path)
+            self.assertTrue(algo.BindPerformanceAccount(bindings[-1], bindings, history=history),
+                            algo.performance_ledger())
+            before = algo.performance_ledger()
+            self.assertEqual(before['cash'], 100060)
+            self.assertEqual(before['positions'], [])
+            self.assertEqual(before['realized_pnl'], 60)
+            self.assertEqual(before['fill_count'], 2)
+            # A further genuine cutover must extend, rather than replace, the book.
+            from dataclasses import replace
+            from services.runtime_manager.runtime_binding import RuntimeBinding, RuntimeBindingStore
+            store_path = Path(directory) / 'bindings.json'
+            store = RuntimeBindingStore(store_path)
+            for row in bindings:
+                store.create(RuntimeBinding(**row))
+            child = replace(store.require('new'), binding_id='third',
+                effective_at='2026-12-03T09:00:00Z', metadata={
+                    'tenant_id': 'tenant-a', 'persona_id': 'persona-a',
+                    'replacement_kind': 'forward', 'replacement_parent_binding_id': 'new'})
+            store.cutover('new', child, retired_at=child.effective_at)
+            catalog = [row.to_dict() for row in RuntimeBindingStore(store_path).list_all()]
+            successor = PaperExecutionAlgorithm(state_path=path)
+            self.assertTrue(successor.BindPerformanceAccount(child.to_dict(), catalog, history=history),
+                            successor.performance_ledger())
+            after = successor.performance_ledger()
+            for key in ('cash', 'positions', 'realized_pnl', 'total_costs', 'fill_count'):
+                self.assertEqual(after[key], before[key])
+            self.assertEqual(after['binding_lineage'], ['old', 'new', 'third'])
+
+    def test_native_lineage_invalid_edges_refuse_without_replacing_book(self):
+        import copy
+        bindings = self.native_bindings()
+        fill = self.fill('old:1', 'old', 1, 6, 100, 1)
+        cases = {}
+        for field, value in (('runtime_id', 'other'), ('capital_pool_id', 'other'),
+                             ('tenant_id', 'other'), ('persona_id', 'other'),
+                             ('deployment_mode', 'live')):
+            bad = copy.deepcopy(bindings)
+            # RuntimeBinding persists tenant/persona inside metadata.
+            target = bad[0]['metadata'] if field in {'tenant_id', 'persona_id'} else bad[0]
+            target[field] = value
+            cases[field] = bad
+        for key, value in (('replacement_kind', 'rollback'), ('replacement_kind', None),
+                           ('replacement_parent_binding_id', 'missing')):
+            bad = copy.deepcopy(bindings)
+            bad[1]['metadata'][key] = value
+            cases[key + str(value)] = bad
+        for field in ('rollback_parent', 'rollback_action_type'):
+            for index in (0, 1):
+                bad = copy.deepcopy(bindings)
+                bad[index][field] = 'old' if field == 'rollback_parent' else 'replace'
+                cases[field + str(index)] = bad
+        bad = copy.deepcopy(bindings)
+        bad[0]['status'] = 'active'
+        cases['parent_not_retired'] = bad
+        bad = copy.deepcopy(bindings)
+        bad[0]['replacement_binding_id'] = 'other'
+        cases['conflicting_inverse'] = bad
+        bad = copy.deepcopy(bindings)
+        bad[0]['metadata'].update(replacement_kind='forward', replacement_parent_binding_id='new')
+        bad[1]['status'] = 'retired'
+        cases['cycle'] = bad
+        cases['missing_parent'] = bindings[1:]
+        cases['duplicate'] = bindings + [bindings[0]]
+        cases['disconnected'] = bindings + [dict(bindings[0], binding_id='unrelated')]
+        for foreign in (False, True):
+            other = copy.deepcopy(bindings[1])
+            other.update(binding_id='competitor', status='retired')
+            if foreign:
+                other.update(runtime_id='other-runtime', capital_pool_id='other-pool')
+            cases['ambiguous' + str(foreign)] = bindings + [other]
+        history = {'complete': True, 'initial_cash': 100000, 'events': [fill]}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'book.json'
+            original = PaperExecutionAlgorithm(state_path=path)
+            self.assertTrue(original.BindPerformanceAccount(bindings[0], bindings[:1], history=history))
+            before = path.read_bytes()
+            for name, catalog in cases.items():
+                with self.subTest(case=name):
+                    algo = PaperExecutionAlgorithm(state_path=path)
+                    self.assertFalse(algo.BindPerformanceAccount(bindings[1], catalog, history=history))
+                    self.assertTrue(algo.performance_ledger()['state_binding_error'])
+                    self.assertEqual(path.read_bytes(), before)
+                    self.assertEqual(algo.performance_ledger()['positions'], original.performance_ledger()['positions'])
+
+    def test_legacy_single_binding_and_consistent_adapter_inverse_remain_valid(self):
+        from services.execution.lean_runtime.paper_runtime import verified_paper_account_lineage
+        bindings = self.bindings()
+        self.assertEqual(verified_paper_account_lineage(bindings[0], bindings[:1]), bindings[:1])
+        bindings[0]['replacement_binding_id'] = 'new'
+        self.assertEqual(verified_paper_account_lineage(bindings[1], bindings), bindings)
+
     def test_account_byte_cap_refuses_before_replacing_existing_book(self):
         bindings = self.bindings()
         with tempfile.TemporaryDirectory() as directory:
@@ -3123,7 +3285,7 @@ class PaperAccountCarryTest(unittest.TestCase):
         from io import BytesIO
         from types import SimpleNamespace
         from services.execution.lean_runtime.paper_runtime import paper_account_state_filename, paper_account_identity
-        bindings = self.bindings()
+        bindings = self.native_bindings()
         binding = bindings[-1]
         history = {'complete': True, 'events': [self.fill('old:1', 'old', 1, 6, 100, 1)],
                    'initial_cash': 100000, 'paper_account': paper_account_identity(binding),
@@ -3150,6 +3312,196 @@ class PaperAccountCarryTest(unittest.TestCase):
                 self.assertEqual(source.call_count, 1)
             self.assertEqual(path.read_bytes(), before)
             self.assertEqual(service._algo._state_binding_error, 'paper_account_history_page_limit')
+
+    def test_transient_account_reads_retry_after_backoff_without_restart(self):
+        from io import BytesIO
+        from types import SimpleNamespace
+        from urllib.error import HTTPError, URLError
+        from services.execution.lean_runtime.paper_runtime import paper_account_state_filename, paper_account_identity
+        bindings = self.native_bindings()
+        binding = bindings[-1]
+        history = {'complete': True, 'events': [self.fill('old:1', 'old', 1, 6, 100, 1)],
+                   'initial_cash': 100000, 'paper_account': paper_account_identity(binding),
+                   'binding_lineage': ['old', 'new']}
+        for failure in ('timeout', 'connection', '503', 'page_timeout', 'deadline', 'read_failed'):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory, \
+                    patch.dict(os.environ, {'PANTHEON_TENANT_ID': 'tenant-a'}):
+                path = Path(directory) / paper_account_state_filename(binding)
+                service = PaperRuntimeService.__new__(PaperRuntimeService)
+                service._algo = PaperExecutionAlgorithm(state_path=path)
+                service._identity = SimpleNamespace(runtime_id='runtime-a', capital_pool_id='pool-a', telemetry_url='http://telemetry')
+                service._runtime_manager_client = SimpleNamespace(list_by_pool=lambda pid: bindings)
+                service._account_ledger_enabled = True
+                service._account_adoption_attempt = None
+                before = path.read_bytes() if path.exists() else None
+                reason = {'page_timeout': 'paper_account_history_page_timeout',
+                          'deadline': 'paper_account_history_deadline',
+                          'read_failed': 'paper_account_durable_history_read_failed'}.get(failure)
+                first = (TimeoutError('slow source') if failure == 'timeout' else
+                         URLError('connection refused') if failure == 'connection' else
+                         HTTPError('http://telemetry', 503, 'Unavailable', {}, BytesIO(b'busy')) if failure == '503' else
+                         BytesIO(json.dumps({'complete': False, 'reason': reason}).encode()))
+                with patch('urllib.request.urlopen', side_effect=[first, BytesIO(json.dumps(history).encode())]) as source, \
+                        patch('services.execution.lean_runtime.paper_runtime.time.monotonic', return_value=100) as clock, \
+                        self.assertLogs('services.execution.lean_runtime.paper_runtime', level='WARNING') as logs:
+                    self.assertFalse(service._bind_performance_ledger(binding))
+                    self.assertEqual(service._account_adoption_retry[1:], (1, 105))
+                    self.assertIn('retry_in_seconds=5', logs.output[0])
+                    self.assertEqual(path.read_bytes() if path.exists() else None, before)
+                    clock.return_value = 104.9
+                    self.assertFalse(service._bind_performance_ledger(binding))
+                    self.assertEqual(source.call_count, 1)
+                    clock.return_value = 105
+                    self.assertTrue(service._bind_performance_ledger(binding), service._algo.performance_ledger())
+                    self.assertTrue(service._bind_performance_ledger(binding))
+                    self.assertEqual(source.call_count, 2)
+                    self.assertIsNone(service._account_adoption_retry)
+                    self.assertEqual(service._algo.performance_ledger()['fill_count'], 1)
+
+    def test_loopback_short_http_bodies_retry_without_replacing_book(self):
+        from http.server import BaseHTTPRequestHandler
+        from types import SimpleNamespace
+        from services.execution.lean_runtime.paper_runtime import paper_account_state_filename, paper_account_identity
+        bindings = self.native_bindings()
+        binding = bindings[-1]
+        history = {'complete': True, 'events': [self.fill('old:1', 'old', 1, 6, 100, 1)],
+                   'initial_cash': 100000, 'paper_account': paper_account_identity(binding),
+                   'binding_lineage': ['old', 'new']}
+        payload = json.dumps(history).encode()
+        # Exercise urllib/http.client framing, including a short body which is
+        # already valid JSON. A complete malformed JSON response stays final.
+        for failure in ('chunked', 'fixed_length', 'fixed_length_valid_json', 'typed_503',
+                        'malformed_json', 'byte_limit'):
+            for existing_book in (False, True):
+                with self.subTest(failure=failure, existing_book=existing_book), \
+                        tempfile.TemporaryDirectory() as directory, \
+                        patch.dict(os.environ, {'PANTHEON_TENANT_ID': 'tenant-a'}):
+                    reads = []
+
+                    class HistoryHandler(BaseHTTPRequestHandler):
+                        protocol_version = 'HTTP/1.1'
+
+                        def do_GET(self):
+                            reads.append((self.path, self.headers.get('X-Tenant-Id')))
+                            first = len(reads) == 1
+                            body = payload
+                            if first and failure == 'typed_503':
+                                body = b'{"complete":false,"reason":"paper_account_history_page_timeout"}'
+                            elif first and failure == 'malformed_json':
+                                body = b'{invalid json}'
+                            elif first and failure == 'byte_limit':
+                                body = b' ' * (32 * 1024 * 1024 + 1)
+                            self.send_response(503 if first and failure == 'typed_503' else 200)
+                            self.send_header('Connection', 'close')
+                            if first and failure == 'chunked':
+                                self.send_header('Transfer-Encoding', 'chunked')
+                            else:
+                                advertised = len(body) + (10 if first and failure in
+                                                         ('fixed_length_valid_json', 'byte_limit') else 0)
+                                self.send_header('Content-Length', str(advertised))
+                            self.end_headers()
+                            if first and failure == 'chunked':
+                                # Close mid-chunk, without a terminal zero chunk.
+                                body = b'%x\r\n' % len(body) + body[:len(body) // 2]
+                            elif first and failure == 'fixed_length':
+                                body = body[:len(body) // 2]
+                            self.wfile.write(body)
+                            self.wfile.flush()
+                            self.close_connection = True
+
+                        def log_message(self, *args):
+                            pass
+
+                    server = ThreadingHTTPServer(('127.0.0.1', 0), HistoryHandler)
+                    thread = threading.Thread(target=lambda: server.serve_forever(poll_interval=0.01), daemon=True)
+                    thread.start()
+                    try:
+                        path = Path(directory) / paper_account_state_filename(binding)
+                        if existing_book:
+                            original = PaperExecutionAlgorithm(state_path=path)
+                            self.assertTrue(original.BindPerformanceAccount(bindings[0], bindings[:1], history=history))
+                        before = path.read_bytes() if path.exists() else None
+                        service = PaperRuntimeService.__new__(PaperRuntimeService)
+                        service._algo = PaperExecutionAlgorithm(state_path=path)
+                        service._identity = SimpleNamespace(runtime_id='runtime-a', capital_pool_id='pool-a',
+                            telemetry_url=f'http://127.0.0.1:{server.server_port}')
+                        service._runtime_manager_client = SimpleNamespace(list_by_pool=lambda pid: bindings)
+                        service._account_ledger_enabled = True
+                        service._account_adoption_attempt = None
+                        with patch('services.execution.lean_runtime.paper_runtime.time.monotonic', return_value=100) as clock:
+                            self.assertFalse(service._bind_performance_ledger(binding))
+                            self.assertEqual(path.read_bytes() if path.exists() else None, before)
+                            retryable = failure not in ('malformed_json', 'byte_limit')
+                            expected_reason = ('paper_account_history_byte_limit' if failure == 'byte_limit' else
+                                               'paper_account_history_page_timeout' if failure == 'typed_503' else
+                                               'paper_account_history_owner_unavailable')
+                            self.assertEqual(service._algo._state_binding_error, expected_reason)
+                            if retryable:
+                                self.assertEqual(service._account_adoption_retry[1:], (1, 105))
+                            else:
+                                self.assertIsNone(service._account_adoption_retry)
+                            clock.return_value = 104.9
+                            self.assertFalse(service._bind_performance_ledger(binding))
+                            self.assertEqual(len(reads), 1)
+                            # Same process and binding; no sleep/restart or mocked HTTP read.
+                            clock.return_value = 406
+                            self.assertEqual(service._bind_performance_ledger(binding), retryable)
+                            self.assertEqual(service._bind_performance_ledger(binding), retryable)
+                            self.assertEqual(len(reads), 2 if retryable else 1)
+                            self.assertIsNone(service._account_adoption_retry)
+                            if retryable:
+                                ledger = service._algo.performance_ledger()
+                                self.assertEqual(ledger['cash'], 99400)
+                                self.assertEqual(ledger['fill_count'], 1)
+                                self.assertEqual(ledger['positions'][0]['quantity'], 6)
+                                self.assertEqual(ledger['binding_lineage'], ['old', 'new'])
+                            else:
+                                self.assertEqual(path.read_bytes() if path.exists() else None, before)
+                        self.assertEqual(reads, [('/api/telemetry/paper-accounts/runtime-a/history?binding_id=new', 'tenant-a')]
+                                         * (2 if retryable else 1))
+                    finally:
+                        server.shutdown()
+                        server.server_close()
+                        thread.join(timeout=3)
+                    self.assertFalse(thread.is_alive())
+
+    def test_retry_backoff_is_capped_and_semantic_refusals_remain_final(self):
+        from io import BytesIO
+        from types import SimpleNamespace
+        from urllib.error import HTTPError
+        from services.execution.lean_runtime.paper_runtime import paper_account_state_filename
+        bindings = self.native_bindings()
+        binding = bindings[-1]
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {'PANTHEON_TENANT_ID': 'tenant-a'}):
+            service = PaperRuntimeService.__new__(PaperRuntimeService)
+            service._algo = PaperExecutionAlgorithm(state_path=Path(directory) / paper_account_state_filename(binding))
+            service._identity = SimpleNamespace(runtime_id='runtime-a', capital_pool_id='pool-a', telemetry_url='http://telemetry')
+            service._runtime_manager_client = SimpleNamespace(list_by_pool=lambda pid: bindings)
+            service._account_ledger_enabled = True
+            service._account_adoption_attempt = None
+            with patch('urllib.request.urlopen', side_effect=TimeoutError('slow')) as source, \
+                    patch('services.execution.lean_runtime.paper_runtime.time.monotonic', return_value=0) as clock:
+                for delay in (5, 10, 20, 40, 80, 160, 300, 300):
+                    self.assertFalse(service._bind_performance_ledger(binding))
+                    self.assertEqual(service._account_adoption_retry[2] - clock.return_value, delay)
+                    clock.return_value = service._account_adoption_retry[2]
+                self.assertEqual(source.call_count, 8)
+            # Even an HTTP 503 must not turn a typed semantic refusal into a retry.
+            for reason in ('paper_account_history_identity_mismatch', 'paper_account_forward_lineage_unverified',
+                           'paper_account_committed_fill_history_gap', 'paper_account_history_event_id_conflict',
+                           'paper_account_history_lineage_mismatch', 'paper_account_history_page_limit',
+                           'paper_account_history_byte_limit'):
+                service._account_adoption_attempt = None
+                service._account_adoption_retry = None
+                response = HTTPError('http://telemetry', 503, 'Refused', {},
+                                     BytesIO(json.dumps({'complete': False, 'reason': reason}).encode()))
+                with patch('urllib.request.urlopen', side_effect=response) as source, \
+                        patch('services.execution.lean_runtime.paper_runtime.time.monotonic', return_value=10000):
+                    self.assertFalse(service._bind_performance_ledger(binding))
+                    self.assertIsNone(service._account_adoption_retry)
+                    self.assertFalse(service._bind_performance_ledger(binding))
+                    self.assertEqual(source.call_count, 1)
+                    self.assertEqual(service._algo._state_binding_error, reason)
 
     def test_settled_predecessor_sell_consumed_by_successor_closes_long(self):
         from services.execution.lean_runtime.test_paper_signal_producer import retirement_r2_case
@@ -3193,7 +3545,7 @@ class PaperAccountCarryTest(unittest.TestCase):
         identity = {"tenant_id": "tenant-a", "runtime_id": "runtime-a",
                     "capital_pool_id": "pool-a", "deployment_mode": "paper"}
         return [
-            dict(identity, binding_id="old", status="retired", replacement_binding_id="new"),
+            dict(identity, binding_id="old", status="retired"),
             dict(identity, binding_id="new", status="active", metadata={
                 "replacement_kind": "forward", "replacement_parent_binding_id": "old"}),
         ]

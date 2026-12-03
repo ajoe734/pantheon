@@ -314,10 +314,10 @@
     "file": "services/consultation/store.py"
    },
    "bound_status": "unreviewed",
-   "cap": "none verified in code for whole-writer historical row/byte retention (append-only JSONL journal of full record snapshots tracked under RC3 WP3.1); incremental operator_review field on persona_meeting (MEETING-REVIEW-DISPOSITION-20261121, RC2) is bounded per record (note <= 2000 Unicode chars via MEETING_OPERATOR_REVIEW_NOTE_MAX_CHARS = 2000, operator_review object <= 16384 UTF-8 bytes via MEETING_OPERATOR_REVIEW_MAX_BYTES = 16384 in _validate_meeting_operator_review_write), immutable once status=reviewed, and bounded to at most 1 full-snapshot persona_meeting upsert per closed REVIEW meeting",
-   "cleanup": "none in this task: startup replay into in-memory map and duplicate suppression do not delete or compact historical JSONL lines (whole-writer compaction/retention remains open under RC3 WP3.1); unchanged put_meeting calls and idempotent operator_review retries write 0 new lifecycle events",
-   "growth_driver": "append-only consultation lifecycle full-record upserts (persona_meeting convene, rounds, close, plus at most 1 full-snapshot upsert when operator_review is recorded on a closed REVIEW meeting; no recurring background emitter)",
-   "growth_per_day": "whole-writer total unmeasured on hosted (RC3 WP3.3); at hosted scale (3 enrolled trading personas, <= 3 meetings/persona/ISO week = <= 9 meetings/week, ~1.3 meetings/day), each persona_meeting upsert writes a full meeting snapshot (~15-40 KB base snapshot, up to ~45-56 KB with a max 2000-char Unicode operator_review <= 16 KB): base meeting lifecycle is ~4-6 full-snapshot upserts/meeting (~90-320 KB/day) and incremental operator_review disposition adds at most 1 full-snapshot upsert per closed REVIEW meeting (~20-75 KB/day worst case)",
+   "cap": "none verified in code for whole-writer historical row/byte retention (append-only JSONL journal of full record snapshots tracked under RC3 WP3.1); incremental operator_review field on persona_meeting (MEETING-REVIEW-DISPOSITION-20261121, RC2) is bounded per record (note <= 2000 Unicode chars via MEETING_OPERATOR_REVIEW_NOTE_MAX_CHARS = 2000, operator_review object <= 16384 UTF-8 bytes via MEETING_OPERATOR_REVIEW_MAX_BYTES = 16384 in _validate_meeting_operator_review_write), immutable once status=reviewed, and bounded to at most 1 full-snapshot persona_meeting upsert per closed REVIEW meeting; CONSULT-CHAIR-EVIDENCE-DURING-ROUNDS-20261203 adds one full-snapshot upsert per accepted chair evidence POST (replays/refusals write 0) and one evidence_cutoff freeze upsert per meeting at the round-2 boundary; a chair POST carries <= the existing request body cap and new_evidence/case_file copies stay inside the same record (~1-8 KB per item)",
+   "cleanup": "none in this task: startup replay into in-memory map and duplicate suppression do not delete or compact historical JSONL lines (whole-writer compaction/retention remains open under RC3 WP3.1); unchanged put_meeting calls, idempotent operator_review retries and replayed chair evidence write 0 new lifecycle events; no cleanup added for chair evidence upserts (same RC3 WP3.1 compaction applies)",
+   "growth_driver": "append-only consultation lifecycle full-record upserts (persona_meeting convene, rounds, close, plus at most 1 full-snapshot upsert when operator_review is recorded on a closed REVIEW meeting; no recurring background emitter; chair evidence POST and freeze upserts are event-driven only, no new cadence)",
+   "growth_per_day": "whole-writer total unmeasured on hosted (RC3 WP3.3); at hosted scale (3 enrolled trading personas, <= 3 meetings/persona/ISO week = <= 9 meetings/week, ~1.3 meetings/day), each persona_meeting upsert writes a full meeting snapshot (~15-40 KB base snapshot, up to ~45-56 KB with a max 2000-char Unicode operator_review <= 16 KB): base meeting lifecycle is ~4-6 full-snapshot upserts/meeting (~90-320 KB/day) and incremental operator_review disposition adds at most 1 full-snapshot upsert per closed REVIEW meeting (~20-75 KB/day worst case); chair in-round evidence adds <= (1 freeze + N accepted POSTs) upserts per meeting, N usually 0-2 (<= ~3 x 40-56 KB per meeting, <= ~160 KB/day at ~1.3 meetings/day); growth is bounded by meeting count and 1 frozen cutoff per meeting",
    "kind": "jsonl",
    "name": "consult_lifecycle_events.jsonl",
    "owner": "consultation",
@@ -5000,6 +5000,16 @@
     "growth_per_day": "0-16 new journeys/day observed over 14 days; about 0-14.4 KiB/day combined at the 139 MiB / 158131 row estimate, excluding page splits/bloat",
     "cap": "one entry per journey per index; bounded by journeys row count; no separate retention cap",
     "cleanup": "entries removed with journey deletion; indexes removed with table; no new cleanup job"
+   },
+   "created_event_order_indexes": {
+    "task": "TRADE-JOURNEY-CREATED-SORT-INDEX-20261202",
+    "migration": "services/trade_journey/migrations/005_add_journeys_first_occurred_indexes.sql",
+    "cadence": "two one-time concurrent index builds; maintained on every journey insert/update",
+    "count_at_hosted_scale": "2 indexes, each one entry per journey; hosted 158142 journeys in tenant-dev/paper",
+    "size": "estimated 14 MiB + 16 MiB at 158142 journeys, using the hosted 004 last_occurred_at indexes as analogues; new hosted sizes pending release",
+    "growth_per_day": "0-16 new journeys/day; about 0-3.2 KiB/day combined at the 30 MiB / 158142 row estimate, excluding page splits/bloat",
+    "cap": "one entry per journey per index; bounded by journeys row count; no separate retention cap",
+    "cleanup": "entries removed with journey deletion; indexes removed with table; no new cleanup job"
    }
   },
   {
@@ -5083,7 +5093,7 @@
    "bound_status": "bounded",
    "cap": "each row is at most 20 KB (TRADER_REPORT_MAX_BYTES = 20480 enforced in AgoraStore.put_trader_report); recurring weekly job ServantTurnWorker.maybe_run_weekly_tick in scripts/run_agora_interaction_worker.py runs at most once per 3600s (DEFAULT_WEEKLY_TICK_INTERVAL_SECONDS = 3600), scans at most 50 active trader/strategy scopes (WEEKLY_TICK_MAX_TRADER_SCOPES = 50), requests POST /api/attribution/runs via HttpAttributionPort idempotently once per (tenant_id, iso_week), and writes at most 1 weekly report per (tenant_id, user_id, strategy_id, iso_week) capped at 26 weekly reports per trader and strategy (~6 months, TRADER_REPORT_WEEKLY_HISTORY_CAP = 26); on-demand reports are capped at 3 per trader per day (TRADER_REPORT_ONDEMAND_DAILY_CAP = 3) with 7-day retention (TRADER_REPORT_ONDEMAND_RETENTION_DAYS = 7), leaving at most 780 rows (<= 16 MB) at hosted scale (10 traders x 3 strategies)",
    "cleanup": "AgoraStore.prune_trader_reports on each write deletes weekly reports beyond the newest 26 per trader and strategy and deletes expired on-demand reports; AgoraStore.purge_expired_trader_reports (invoked hourly via ServantTurnWorker.maybe_purge in scripts/run_agora_interaction_worker.py) purges on-demand reports older than 7 days",
-   "growth_driver": "recurring weekly tick ServantTurnWorker.maybe_run_weekly_tick in scripts/run_agora_interaction_worker.py (3600s check interval, idempotent per tenant_id + ISO week, calling MeetingTriggers.run_without_persona_cycle -> ensure_weekly_attribution_run via HttpAttributionPort and writing 1 weekly report per active trader and strategy after weekly attribution) + at most 3 on-demand reports per trader per day via POST /bff/agora/servant/reports or command bar \u6574\u7406\u672c\u9031\u5831\u8868 (SD 9.3)",
+   "growth_driver": "recurring weekly tick ServantTurnWorker.maybe_run_weekly_tick in scripts/run_agora_interaction_worker.py (3600s check interval, idempotent per tenant_id + ISO week, calling MeetingTriggers.run_without_persona_cycle -> ensure_weekly_attribution_run via HttpAttributionPort and writing 1 weekly report per active trader and strategy after weekly attribution) + at most 3 on-demand reports per trader per day via POST /bff/agora/servant/reports or command bar 整理本週報表 (SD 9.3)",
    "growth_per_day": "at hosted scale (10 traders x 3 strategies): recurring weekly job writes 30 weekly rows/week (<= 600 KB/week, ~86 KB/day; 0 B on repeat ticks in the same ISO week) plus <= 30 on-demand rows/day (<= 600 KB/day) = <= 686 KB/day before pruning; steady-state bounded to <= 780 rows (<= 16 MB)",
    "kind": "schema_table",
    "name": "agora.trader_reports",
@@ -6008,8 +6018,8 @@
    "bound_status": "unreviewed",
    "cap": "none verified in code",
    "cleanup": "none found by the static inventory",
-   "growth_driver": "owner-store or SQL table rows written by the owner service; BFF-EVIDENCE-DETAIL-AND-PAGING-20261125 adds partial index source_evidence_page_idx (evidence_tenant_id, append_id DESC) WHERE record_type='evidence_item': ~3.0 MB for 43000 rows (table total ~41 MB in the local measurement), built in ~0.08 s, one extra index entry per evidence write; SOURCE-INGEST-COLD-START-CONSTRUCTION-STAGES-20261201 adds two concurrent lookup indexes that lazy write dedupe reads instead of replaying the table at start. (1) source_evidence_dedupe_pystr_tenant_lookup_idx (record_type, Python str(key).strip(), Python str(tenant).strip(), append_id DESC) over every row: cadence one index entry per owner write (maintained by PostgreSQL in the same statement, no job), hosted-scale count one entry per row (158,968 rows in the 2026-11-30 hosted mix), size 12.0 MB measured locally for those rows (~79 B per row), growth ~0.47 MB a day at ~6,000 rows a day, first build once over the whole table on the first start after deploy by CREATE INDEX CONCURRENTLY IF NOT EXISTS (0.59 s locally at hosted scale, SHARE UPDATE EXCLUSIVE, writers not blocked), later starts only read pg_index. (2) source_evidence_dedupe_nontext_lookup_idx (record_type, append_id DESC) partial WHERE the stored key or tenant is a float or an object/array: 0 rows locally and expected 0 hosted (writers emit string keys), 8 KB empty, 0.61 s first build (one table scan), growth only with such rows. Cap and cleanup: both indexes are derived from and bounded by the table rows; an index entry is removed by PostgreSQL when its row is deleted or updated (vacuum reclaims), so they follow the table's cap and retention, which stay with this entry's RC3 WP3.1 owner (bound_status unchanged); DROP INDEX CONCURRENTLY removes either without data loss, and an invalid build is dropped and rebuilt on the next start",
-   "growth_per_day": "unmeasured: no hosted measurement yet (RC3 WP3.3)",
+   "growth_driver": "owner-store or SQL table rows written by the owner service; BFF-EVIDENCE-DETAIL-AND-PAGING-20261125 adds partial index source_evidence_page_idx (evidence_tenant_id, append_id DESC) WHERE record_type='evidence_item': ~3.0 MB for 43000 rows (table total ~41 MB in the local measurement), built in ~0.08 s, one extra index entry per evidence write; SOURCE-INGEST-COLD-START-CONSTRUCTION-STAGES-20261201 adds two concurrent lookup indexes that lazy write dedupe reads instead of replaying the table at start. (1) source_evidence_dedupe_pystr_tenant_lookup_idx (record_type, Python str(key).strip(), Python str(tenant).strip(), append_id DESC) over every row: cadence one index entry per owner write (maintained by PostgreSQL in the same statement, no job), hosted-scale count one entry per row (158,968 rows in the 2026-11-30 hosted mix), size 12.0 MB measured locally for those rows (~79 B per row), growth ~0.47 MB a day at ~6,000 rows a day, first build once over the whole table on the first start after deploy by CREATE INDEX CONCURRENTLY IF NOT EXISTS (0.59 s locally at hosted scale, SHARE UPDATE EXCLUSIVE, writers not blocked), later starts only read pg_index. (2) source_evidence_dedupe_nontext_lookup_idx (record_type, append_id DESC) partial WHERE the stored key or tenant is a float or an object/array: 0 rows locally and expected 0 hosted (writers emit string keys), 8 KB empty, 0.61 s first build (one table scan), growth only with such rows. Cap and cleanup: both indexes are derived from and bounded by the table rows; an index entry is removed by PostgreSQL when its row is deleted or updated (vacuum reclaims), so they follow the table's cap and retention, which stay with this entry's RC3 WP3.1 owner (bound_status unchanged); DROP INDEX CONCURRENTLY removes either without data loss, and an invalid build is dropped and rebuilt on the next start; DISTILLATION-SOURCE-CHANGE-DETECT-WITHOUT-PAYLOAD-READ-20261202 adds nullable change_xid xid8 (no default/backfill, 8 data B per newly written row plus tuple overhead) in every existing _upsert, and concurrent partial source_evidence_change_xid_idx (evidence_tenant_id, change_xid) WHERE record_type=source_record. One entry/source row, maintained in the owner statement, no job or new cadence. Legacy NULL shape 434176 B/58422 rows (~7.43 B/row); all-distinct markers 2392064 B/58422 rows (~40.94 B/source row), 23748608 B/584220 at 10x. First full-owner concurrent build locally 0.094s at 201858 total/58422 source rows; 2241-byte upsert payload, 200 timed no-op writes after 20 warmups, p50/p95 before 2.756/3.725ms and after 3.631/4.810ms. Index shares table retention: deleted/updated tuples reclaimed by PostgreSQL vacuum, invalid build concurrently dropped/rebuilt at next start. The table remains uncapped and RC3 WP3.1 status is unchanged. Details and first/warm startup comparison in task evidence.",
+   "growth_per_day": "Coordinator-supplied 2026-12-02 hosted inflow: about 16000 total rows/day, including 4900 source_record/day. Marker data up to 128000 B/day (8 B/written row, excluding tuple overhead); partial index about 200628 B/day at the measured distinct-marker 40.94 B/source row. Whole table/payload growth remains unmeasured/unbounded; these increments do not close RC3 WP3.1.",
    "kind": "schema_table",
    "name": "source_ingest.source_evidence",
    "owner": "schema:source_ingest",
@@ -6319,6 +6329,64 @@
     "measurement_ref": "docs/deployment/evidence/BFF-PERSONA-LEDGER-SLIM-DIRECTORY-20261128/evidence.json"
    },
    "measurement_ref": "docs/deployment/evidence/BFF-PERSONA-LEDGER-READ-REUSE-20261127/evidence.json"
+  },
+  {
+   "bound_proof": {
+    "contains": "MAX_REVISIONS = 100_000",
+    "file": "services/source_ingestion/corporate_action_reader.py"
+   },
+   "bound_status": "bounded",
+   "cap": "128 MiB database (PRAGMA max_page_count=32768 x 4096-byte pages), 100000 revisions (MAX_REVISIONS = 100_000), 16 KiB/row (MAX_ROW_BYTES = 16 * 1024); capacity refusal fails closed atomically and rolls back watermark/receipt",
+   "cleanup": "SQLite removes rollback journal on commit; history is never silently evicted (capacity requires owner-approved archive/rebuild preserving prior revisions as evidence)",
+   "growth_driver": "official Taiwan corporate-action revision rows published by IngestPipelineService._publish_corporate_action_index after committed source receipt (identical/older replays add zero revisions)",
+   "growth_per_day": "about 33 KiB/calendar day at 6000 events/year and ~2 KiB/event including indexes; offline measurement 6,561,792 B for 5,621 base reference rows (1,167.37 B/row)",
+   "kind": "sqlite",
+   "name": "actions.sqlite3",
+   "owner": "source_ingestion",
+   "readers": [
+    "services/source_ingestion/corporate_action_reader.py"
+   ],
+   "register_class": "RC2 / RC3",
+   "task": "SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202"
+  },
+  {
+   "bound_proof": {
+    "contains": "MAX_REVISIONS = 100_000",
+    "file": "services/source_ingestion/corporate_action_reader.py"
+   },
+   "bound_status": "bounded",
+   "cap": "opens normalized/tw_corporate_action/actions.sqlite3 with PRAGMA max_page_count=32768 (128 MiB), MAX_REVISIONS = 100_000, MAX_ROW_BYTES = 16 KiB; readers open URI mode=ro and never create files or journals",
+   "cleanup": "SQLite rollback journal removed on transaction completion; history preserved without silent eviction",
+   "growth_driver": "in-process SQLite revision index writer invoked only after authoritative committed source receipt in services/source_ingestion/pipeline.py",
+   "growth_per_day": "about 33 KiB/calendar day steady-state (6000 events/year); 0 bytes on duplicate or older replays",
+   "kind": "sqlite_connect",
+   "name": "services/source_ingestion/corporate_action_reader.py",
+   "owner": "source_ingestion",
+   "readers": [
+    "services/source_ingestion/corporate_action_reader.py",
+    "services/source_ingestion/pipeline.py"
+   ],
+   "register_class": "RC2 / RC3",
+   "task": "SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202"
+  },
+  {
+   "bound_proof": {
+    "contains": "MAX_REVISIONS = 100_000",
+    "file": "services/source_ingestion/corporate_action_reader.py"
+   },
+   "bound_status": "bounded",
+   "cap": "MAX_REVISIONS = 100_000 rows, MAX_ROW_BYTES = 16 KiB/row, 128 MiB SQLite database (PRAGMA max_page_count=32768)",
+   "cleanup": "no silent history eviction; capacity refuses atomically so owner archives/rebuilds while preserving audit history",
+   "growth_driver": "append-only business revisions keyed by (venue, symbol, action_type, effective_date) with supersession links; duplicate or older-timestamp replays add zero rows",
+   "growth_per_day": "about 16.4 rows/calendar day at 6000 events/year (~33 KiB/day including indexes); 5,621 base rows offline = 6,561,792 B",
+   "kind": "table",
+   "name": "revisions",
+   "owner": "source_ingestion",
+   "readers": [
+    "services/source_ingestion/corporate_action_reader.py"
+   ],
+   "register_class": "RC2 / RC3",
+   "task": "SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202"
   }
  ],
  "generated_from": "scripts/check_storage_manifest.py discover() at origin/dev 922594b2d",
@@ -6762,7 +6830,7 @@
    "writer": "AgoraPaperIntentConsumer.consume once per paper-signal-producer tick (PAPER_PRODUCER_INTERVAL_SECONDS, 60 s): drains at most 100 open paper_execution handoffs per tenant through GET /internal/agora/paper-execution/handoffs, writes state back through POST /internal/agora/paper-execution/handoffs/{id}/state, and enqueues one paper signal per accepted handoff through DecisionSignalProducer",
    "task": "AGORA-PAPER-INTENT-EXECUTION-20261127",
    "register_class": "RC4",
-   "cadence": "event-driven by trader decisions (\u78ba\u8a8d\u57f7\u884c / \u4fee\u6539\u90e8\u4f4d with stage paper); one handoff, one paper signal and one broker paper order per confirmed decision; one drain GET per tenant per tick and at most three state writes per handoff (accepted, then filled / partially_filled / rejected)",
+   "cadence": "event-driven by trader decisions (確認執行 / 修改部位 with stage paper); one handoff, one paper signal and one broker paper order per confirmed decision; one drain GET per tenant per tick and at most three state writes per handoff (accepted, then filled / partially_filled / rejected)",
    "cap": "AGORA_PAPER_INTENT_DAILY_CAP = 50 executed (accepted) intents per trader servant per Taipei day, enforced by the consumer with write-once slot records agora-intent-cap:<servant>:<day>:<1..50>; the 51st is rejected with reason_code daily_cap (the BFF stamps daily_cap 50 on each request). Drain page capped at 100 (route maximum 200); state_history capped at 10 entries per handoff",
    "size": "measured: handoff record 1,073 B at submit, 1,816 B after filled (paper_execution block about 740 B); Redis per admitted intent: admission record 324 B, cap slot 48 B, enqueued marker 92 B (464 B); paper signal 1,925 B (queue item, removed on ack; processed marker 24 h)",
    "size_per_day": "at the cap: 50 x 1.8 KB = about 91 KB of handoff JSONB and 50 x 464 B = about 23 KB of Redis records per trader per day; hosted Dev today has no trader decision locks (decision-events items=[] on 2026-11-26), so expected near 0",
@@ -6862,8 +6930,14 @@
    "growth_per_day": "0 persistent bytes/records per day. In-memory net growth stops at 64 entries or 8 MiB charged key/value bytes, whichever comes first.",
    "cap": "64 entries and 8 MiB per process; oldest successful write evicted first. Inbox-only TTL 600 s from successful snapshot completion; hits never extend it. Existing ReadSnapshots users retain 10 s defaults and 30 s TTL ceiling. Oversized snapshots are not retained. Existing unpaged proposal/catalogue auxiliary rows share the same byte cap.",
    "cleanup": "Expired entries are unusable and pruned on lookup/write; overflow evicts oldest writes; successful empty reads replace old pending rows; denied reads discard the scope; BFF restart releases all entries. No file, table, queue, image or temporary-directory writer.",
-   "readers": ["services/control-plane/bff/meetings/client.py", "services/control-plane/bff/management_read_models/service.py"],
-   "bound_proof": {"file": "services/control-plane/bff/meetings/client.py", "contains": "_INBOX_MEETING_SNAPSHOTS = ReadSnapshots("}
+   "readers": [
+    "services/control-plane/bff/meetings/client.py",
+    "services/control-plane/bff/management_read_models/service.py"
+   ],
+   "bound_proof": {
+    "file": "services/control-plane/bff/meetings/client.py",
+    "contains": "_INBOX_MEETING_SNAPSHOTS = ReadSnapshots("
+   }
   },
   {
    "name": "BFF cockpit read snapshots (process memory)",
@@ -7074,38 +7148,38 @@
    }
   },
   {
-  "name": "BFF data-sources summary cache (process memory)",
-  "kind": "in_process_cache",
-  "owner": "control-plane BFF read path",
-  "task": "BFF-COCKPIT-HOSTED-SCALE-ROUTES-20261201",
-  "register_class": "RC3",
-  "bound_status": "bounded",
-  "cadence": "On-demand GET /bff/management/data-sources/summary and GET /bff/management/data-sources?view=summary reads only; no timer, recurring job, emitter, workflow input, or persistent writer.",
-  "count_at_hosted_scale": "1 entry per active caller/tenant/source-ingest URL combination (39 compact 6-field source summaries per entry).",
-  "size": "Measured 23,411 B accounted Python graph size (6,389 B serialized JSON response) per entry for 39 hosted-shape sources, well under the 2 MiB byte cap.",
-  "growth_driver": "Caller identity hash, tenant, and source-ingest base URL; bounded independently of request count.",
-  "growth_per_day": "0 persistent bytes and records/day; net retained memory cannot exceed 16 entries and 2 MiB.",
-  "cap": "16 entries / 2 MiB byte cap via ReadSnapshots(entries=16, bytes_limit=2 * 1024 * 1024, ttl=30.0) with single-flight coalescing; TTL 30 s from computation start; unavailable results never retained; invalidated on successful source write commands.",
-  "cleanup": "Expired entries are unusable immediately after 30 s and pruned on the next access; LRU overflow eviction by entries and bytes; write commands call clear_data_sources_summary_cache(); process restart releases all memory. No disk/table/queue/image/temp-directory state.",
-  "readers": [
-   "services/control-plane/bff/console_gap/datasources.py"
-  ],
-  "bound_proof": {
-   "file": "services/control-plane/bff/console_gap/datasources.py",
-   "contains": "_DATA_SOURCES_SUMMARY_CACHE = ReadSnapshots(entries=16, bytes_limit=2 * 1024 * 1024, ttl=30.0)"
-  }
- },
+   "name": "BFF data-sources summary cache (process memory)",
+   "kind": "in_process_cache",
+   "owner": "control-plane BFF read path",
+   "task": "BFF-COCKPIT-HOSTED-SCALE-ROUTES-20261201",
+   "register_class": "RC3",
+   "bound_status": "bounded",
+   "cadence": "On-demand GET /bff/management/data-sources/summary and GET /bff/management/data-sources?view=summary reads only; no timer, recurring job, emitter, workflow input, or persistent writer.",
+   "count_at_hosted_scale": "1 entry per active caller/tenant/source-ingest URL combination (39 compact 6-field source summaries per entry).",
+   "size": "Measured 23,411 B accounted Python graph size (6,389 B serialized JSON response) per entry for 39 hosted-shape sources, well under the 2 MiB byte cap.",
+   "growth_driver": "Caller identity hash, tenant, and source-ingest base URL; bounded independently of request count.",
+   "growth_per_day": "0 persistent bytes and records/day; net retained memory cannot exceed 16 entries and 2 MiB.",
+   "cap": "16 entries / 2 MiB byte cap via ReadSnapshots(entries=16, bytes_limit=2 * 1024 * 1024, ttl=30.0) with single-flight coalescing; TTL 30 s from computation start; unavailable results never retained; invalidated on successful source write commands.",
+   "cleanup": "Expired entries are unusable immediately after 30 s and pruned on the next access; LRU overflow eviction by entries and bytes; write commands call clear_data_sources_summary_cache(); process restart releases all memory. No disk/table/queue/image/temp-directory state.",
+   "readers": [
+    "services/control-plane/bff/console_gap/datasources.py"
+   ],
+   "bound_proof": {
+    "file": "services/control-plane/bff/console_gap/datasources.py",
+    "contains": "_DATA_SOURCES_SUMMARY_CACHE = ReadSnapshots(entries=16, bytes_limit=2 * 1024 * 1024, ttl=30.0)"
+   }
+  },
   {
    "name": "Paper account performance ledger across forward bindings",
    "task": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
    "register_class": "RC2 / RC3",
    "owner": "paper execution / persona-loop",
    "writer": "PaperExecutionAlgorithm._persist_state atomic replacement at paper-performance/paper-account-<sha256(tenant,runtime,pool,paper)>.json; existing temporary sibling only",
-   "cadence": "Existing committed fills and publication checkpoints; no new job or emitter. One bounded recovery read per worker boot/adoption, cached for that binding even on refusal; no scan on subsequent drain ticks.",
+   "cadence": "Existing committed fills and publication checkpoints; no new job or emitter. One bounded recovery read per worker boot/adoption; successful adoption and semantic refusals cached per binding. Transient durable-read failures retry on drain ticks after 5, 10, 20, 40, 80, 160 then at most every 300 seconds (single in-memory retry tuple per worker, four hosted workers today; 0 persistent retry bytes/day; cleared on success, final refusal or restart). One warning per actual failed attempt to the existing runtime logger, never per skipped tick; no new log sink. A continuous one-day outage across four workers produces at most 4*(7+288)=1180 short warnings including initial backoff; existing runtime log rotation/retention owns cleanup.",
    "count_at_hosted_scale": "One ledger per paper account, three named trading accounts today, plus one transient sibling per active atomic write. Legacy per-binding ledgers remain until adoption proof; per-binding lifecycle outboxes remain independent.",
    "size": "Offline measurement: 1495 B for one symbol, two bindings, three fills, zero pending publications; three equivalent hosted-shape books about 4485 B. Pending entries and positions share an enforced 8 MiB serialized ledger cap. This is an offline measurement, not a hosted measurement.",
    "growth_per_day": "0 new ledger files/day without new accounts. Rewrites replace prior bytes. Binding lineage adds one binding id per natural replacement, bounded at 4096; position/pending contents may grow until the 8 MiB cap. No append-only replay log. Account additions/retirements change retained file count.",
-   "cap": "8 MiB/account (24 MiB for three account books, plus at most another 24 MiB transient atomic siblings). Forward lineage <=4096 bindings. Durable recovery <=49 full 100-row pages plus one short page (<5000 rows), <=32 MiB payload, 30 s overall DB deadline (35 s HTTP timeout); limits refuse without partial history. No deployment-wide account-count cap is introduced.",
+   "cap": "8 MiB/account (24 MiB for three account books, plus at most another 24 MiB transient atomic siblings). Forward lineage <=4096 bindings. Durable recovery uses one indexed server cursor, <=49 full 100-row batches plus one short batch (<5000 rows), 5 s per cursor operation, <=32 MiB payload, 30 s overall DB deadline (35 s HTTP timeout); limits refuse without partial history. No deployment-wide account-count cap is introduced.",
    "cleanup": "Atomic replacement removes prior snapshot and existing atomic helper cleans temporary siblings. Drained retired per-binding lifecycle outboxes/temp files keep existing cleanup. A legacy ledger is deleted only after account metadata proves adoption. Binding retirement never removes the shared account file; final account removal requires separately verified whole-runtime retirement and operator/storage-owner cleanup. Retired account files are retained safely, not automatically pruned by binding churn.",
    "readers": [
     "services/execution/lean_runtime/paper_runtime.py",
@@ -7124,6 +7198,94 @@
     "growth_per_day": "No new files/day. Account state replaces previous summary fields. Recovery IDs are replaced at recovery, never appended per poll or fill; <=4999 IDs and <=4096 lineage IDs. Live out-of-order count storage <=64 integers; the contiguous watermark is one integer.",
     "cap": "Each recovered account projection candidate <=8 MiB serialized, history <5000 rows and <=32 MiB with existing 30 s DB deadline; lineage <=4096. Three recovery books <=24 MiB of existing summary content. Failures withhold positions. Existing position/mark summary storage and compaction bounds are unchanged.",
     "cleanup": "Replacing a binding replaces its recovered account metadata; existing snapshot/delta compaction reclaims obsolete bytes. Process restart releases attempt markers. No replay log is added."
+   }
+  },
+  {
+    "name": "Weekly OSS inventory CI artifact (oss-weekly-inventory-<ISO week>)",
+    "kind": "ci_artifact",
+    "owner": "security / dependency owners (OSS_INTEGRATION_CHECKLIST.md)",
+    "task": "PERSONA-TOOL-OSS-A-20261201",
+    "register_class": "RC3",
+    "bound_status": "bounded",
+    "writer": ".github/workflows/dependency-alert-reachability.yml job weekly-oss-inventory (scripts/security/oss_weekly_inventory.py)",
+    "cadence": "Tuesday 01:00 UTC (09:00 Asia/Taipei) schedule plus workflow_dispatch; dev ref only; concurrency group oss-weekly-inventory serializes runs; at most 3 manual dispatches per UTC day (step 'Bound manual reruns per day' fails the 4th before upload)",
+    "size": "one JSON file, at most 10485760 bytes measured on the exact written bytes (enforce_cap/serialize); measured 2026-12-03 with every lock/runner row evaluated (304 distinct PyPI lookups, default budget 400): 816706 bytes online (the hosted mode, deterministic injected fetch), 610041 bytes offline",
+    "count_at_hosted_scale": "one artifact per ISO week after supersession; at most 5 weeks live (MAX_LIVE_WEEKS); transiently one extra same-week artifact between upload and the supersede step of the same run",
+    "growth_per_day": "0 net after the first 5 weeks (one new week in, one week expired or deleted); about 0.82 MB/week before that",
+    "cap": "<= 5 live artifacts x <= 10 MiB = <= 50 MiB, plus one transient <= 10 MiB",
+    "cleanup": "step 'Supersede same-week and over-count artifacts' deletes older same-week artifacts, artifacts from non-dev branches and weeks beyond 5 via the artifacts API (plan_artifacts); 30-day retention-days expiry as backstop",
+    "readers": [
+      ".github/workflows/dependency-alert-reachability.yml steps 'Select previous weekly report' and 'Fail on missing or stale previous report' (staleness, > 8 days or missing/unreadable fails the job)"
+    ],
+    "bound_proof": {
+      "file": "scripts/security/oss_weekly_inventory.py",
+      "contains": "def plan_artifacts("
+    }
+  },
+  {
+   "name": "Official Taiwan corporate-action revision index",
+   "task": "SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202",
+   "owner": "source_ingestion / cb4f6795",
+   "kind": "sqlite",
+   "register_class": "RC2 / RC3",
+   "bound_status": "bounded",
+   "writer": "IngestPipelineService._publish_corporate_action_index -> corporate_action_reader.persist_verified_actions; invoked only after authoritative committed source receipt, delivery ack, watermark, and observed-state write in services/source_ingestion/pipeline.py",
+   "cadence": "Per committed collector-tw-corporate-actions ingest run (intended once daily after 18:30 Asia/Taipei once enabled); source remains disabled pending B1 and operator install/backfill approval; no new timer, queue, or second commit authority.",
+   "count_at_hosted_scale": "One database; <=100000 distinct revisions. Budget 6000 new events/year, 12000/fixed-start two-year recovery; recorded base inventory 5621 events.",
+   "size": "Offline base-only: 6561792 B / 5621 rows = 1167.37 B/input row including indexes; median base JSON 719 B, max 779 B; 500-event collector pull SQLite 774144 B. Detail/provenance expansion excluded. Plan <=24 MiB/two-year index; no hosted measurement.",
+   "growth_per_day": "At 6000 events/year and 2 KiB/event including indexes: about 33 KiB/calendar day plus corrections. Identical/old replays add zero revisions.",
+   "cap": "128 MiB database (32768 x 4096-byte pages), 100000 revisions, 16 KiB/row; failure rolls back watermark/receipt atomically and leaves no partial reader visibility. Rollback journal may transiently add another 128 MiB; no WAL.",
+   "cleanup": "SQLite removes the transaction journal. History never silently expires: capacity requires owner-approved archive/rebuild preserving the old database as evidence. No archive writer is added.",
+   "readers": [
+    "services/source_ingestion/corporate_action_reader.py",
+    "services/source_ingestion/pipeline.py"
+   ],
+   "bound_proof": {
+    "file": "services/source_ingestion/corporate_action_reader.py",
+    "contains": "MAX_REVISIONS = 100_000"
+   }
+  },
+  {
+   "name": "Official Taiwan corporate-action collector bundles",
+   "task": "SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202",
+   "owner": "collector / cb4f6795",
+   "kind": "collector_bundle.v1",
+   "register_class": "RC2 / RC3",
+   "bound_status": "bounded",
+   "writer": "TwCorporateActionSpider -> existing BundleWriter; existing index/status and venue gates reused",
+   "cadence": "Proposed once daily after 18:30 Asia/Taipei with seven-day lookback; no timer installed. One operator-approved recovery from 2024-11-11 through run date, <=800 calendar days.",
+   "count_at_hosted_scale": "At intended cadence <=90 daily bundle directories plus approved recovery within existing 90-day retention; <=1024 captures and <=12000 event items/run; one connection, >=5 s spacing shared per venue.",
+   "size": "Recorded full dividend responses: TWSE 564041 B/2888 rows, TPEx 536252 B/2633 rows. ETF archive page about 31 KiB. B1 TWSE par-value public letters (7 historical rows, 14 responses): 3868 B search + 11118 B detail = 14986 B total (14 requests, ~70 s at >=5 s spacing; worst-case <=6 req/unresolved par-value row = 1 search + <=5 candidate details). <=64 MiB aggregate responses/run, <=8 MiB/response; bundle metadata additional.",
+   "growth_per_day": "One bundle/day; raw target <=2 MiB/day (0 extra steady-state requests when no new unresolved par-value row occurs), hard response bound <=64 MiB/run plus bounded item metadata. Recovery <=64 MiB raw plus metadata. Request ceiling 1024, minimum spacing time about 85.3 min.",
+   "cap": "1024 requests/run, 400 ETF archive pages, <=6 requests/unresolved TWSE par-value row (60-day lookback, <=5 candidate detail fetches), 64 MiB responses, 12000 action rows; existing 90-day pruner. No new aggregate bundle/index byte cap (existing RC3 residual).",
+   "cleanup": "Existing daily pruner removes expired bundle directories; no new resume ledger/temp tree. Existing atomic index/status replacement and bounded venue gate files reused.",
+   "bound_proof": {
+    "file": "deploy/collector/collector_stack/spiders.py",
+    "contains": "MAX_RESPONSE_BYTES_PER_RUN = 64 * 1024 * 1024"
+   }
+  },
+  {
+   "name": "Corporate-action hosted raw cache and JSONL run files",
+   "task": "SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202",
+   "owner": "source_ingestion / cb4f6795",
+   "kind": "raw cache and JSONL",
+   "register_class": "RC2 / RC3",
+   "bound_status": "bounded",
+   "writer": "MarketDataStorageWriter raw/normalized JSONL run files (tw_corporate_action, tw_corporate_action_capture) plus CollectorBundleAdapter._write_raw bundle cache",
+   "cadence": "Per collector-tw-corporate-actions ingest run (intended once daily after 18:30 Asia/Taipei; 1000-record prefixes). Source remains disabled pending independent Codex2 review, consumer contract receipts, explicit operator install/backfill approval, and hosted proof.",
+   "count_at_hosted_scale": "Offline base recovery (5,621 events, 450 effective dates): 450 raw + 450 normalized = 900 JSONL run files; 500-event collector pull: 140 raw + 140 normalized = 280 run files + 5 raw bundle cache files. Capped at <=4,096 run files and <=120 cached bundle directories.",
+   "size": "Offline measurements (not hosted): 5,621 base rows = 21,366,297 B raw + 20,871,649 B normalized = 42,237,946 B combined (7,514.31 B/row); 500-event collector pull = 2,067,961 B raw + 2,020,461 B normalized = 4,088,422 B combined (8,176.84 B/row) plus 2,678,331 B raw bundle cache.",
+   "growth_per_day": "Steady-state ~16.4 new events/calendar day (~115 events/run with 7-day lookback) = ~0.94 MiB/day combined raw+normalized JSONL before write-time retention/cap pruning; net retained size capped at <=128 MiB JSONL run files and <=128 MiB raw bundle cache.",
+   "cap": "Run files (market_data_storage.py): CORPORATE_ACTION_RUN_FILES_MAX_BYTES = 128 MiB, CORPORATE_ACTION_RUN_FILES_MAX_FILES = 4096, CORPORATE_ACTION_RUN_FILES_RETENTION_DAYS = 90; oversized single batch fails closed before write. Raw bundle cache (collector_bundle.py): CORPORATE_ACTION_RAW_CACHE_MAX_BYTES = 128 MiB, CORPORATE_ACTION_RAW_CACHE_MAX_BUNDLES = 120, CORPORATE_ACTION_RAW_CACHE_RETENTION_DAYS = 90.",
+   "cleanup": "Write-time oldest-first pruning in MarketDataStorageWriter._cleanup_corporate_action_run_files removes corporate-action run files older than 90 days or above byte/file caps and cleans empty date=* dirs, protecting current-run files, actions.sqlite3, and all other datasets, using error-reporting os.scandir traversal and failing closed on unreadable parents/entries or cap excess after recount. CollectorBundleAdapter._prune_corporate_action_raw_bundles prunes expired/oldest bundle-* dirs while protecting active pull bundles and newest persisted_boundary.json, enumerating dataset/date parents via error-reporting os.scandir (distinguishing absent cache from enumeration/stat failures), accounting only actually removed bytes/directories, and failing closed on any incomplete scan (initial empty/partial scan or final recount) or cap excess.",
+   "readers": [
+    "services/source_ingestion/market_data_storage.py",
+    "services/source_ingestion/connectors/collector_bundle.py",
+    "services/source_ingestion/pipeline.py"
+   ],
+   "bound_proof": {
+    "file": "services/source_ingestion/market_data_storage.py",
+    "contains": "CORPORATE_ACTION_RUN_FILES_MAX_BYTES = 128 * 1024 * 1024"
    }
   }
  ]
