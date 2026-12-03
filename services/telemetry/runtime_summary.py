@@ -1142,9 +1142,12 @@ class RuntimeSummaryProjectionStore:
             rows = history.get("events")
             if not isinstance(rows, list) or len(rows) >= 5000:
                 raise ValueError("paper_account_history_page_limit")
-            replay = PaperExecutionAlgorithm._replay_account_fills(identity, ids, rows, history.get("initial_cash"))
-            if len(rows) < max(int(current.get("executed_trade_count") or 0),
-                               int(current.get("ledger_fill_count") or 0)):
+            replay = PaperExecutionAlgorithm._replay_account_fills(
+                identity, ids, rows, history.get("initial_cash"),
+                pnl_snapshots=history.get("pnl_snapshots"),
+            )
+            if replay._fill_count < max(int(current.get("executed_trade_count") or 0),
+                                        int(current.get("ledger_fill_count") or 0)):
                 raise ValueError("paper_account_projection_history_behind")
             # Reuse the normal fill fold with account-global ordinals. Original
             # legacy counters restart at 1 for each binding; their distinct IDs
@@ -1159,11 +1162,11 @@ class RuntimeSummaryProjectionStore:
                 book = folded.project_event(normalized) or {}
             book.update(
                 initial_cash=replay._initial_cash, ledger_cash=replay._cash,
-                ledger_cash_fill_count=len(rows), ledger_fill_count=len(rows),
-                executed_trade_count=len(rows), total_trades=len(rows),
+                ledger_cash_fill_count=replay._fill_count, ledger_fill_count=replay._fill_count,
+                executed_trade_count=replay._fill_count, total_trades=replay._fill_count,
                 _paper_account=identity, _paper_account_lineage=ids,
                 _paper_account_replayed_event_ids=[row["event_id"] for row in ordered],
-                _paper_account_fill_watermark=len(rows),
+                _paper_account_fill_watermark=replay._fill_count,
             )
             if ordered:
                 book["ledger_cash_as_of"] = ordered[-1]["created_at"]
