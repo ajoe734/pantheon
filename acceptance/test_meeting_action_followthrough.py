@@ -914,6 +914,77 @@ def test_return_source_snapshot_mismatch_fails_and_explicit_unavailability_stays
     assert r['passed'] and r['return_sources'][0]['status']=='unavailable_in_observe'
 
 
+def retired_duplicate_chain():
+    d = submission_review_chain()
+    m1, m2, original = d[MP]["data"], d[maf.MEETING_PATH.format(M2)]["data"], d[TP]
+    original["action_state"] = "returned"
+    original["review_decision"]["decision"] = "return"
+    original["lifecycle_history"][-1].update(action="return", review_decision=copy.deepcopy(original["review_decision"]))
+    m2["prior_action_reviews"][0]["decision"] = "return"
+    m2["case_file_items"] = copy.deepcopy(m1["case_file_items"])
+    aid = "rt-action-" + maf._digest([SCOPE[0], M2, TID])[:32]
+    action = {**copy.deepcopy(m1["actions"][0]), "source_action_id": TID, "action_id": aid, "ticket_id": aid}
+    disposition = {"original_ticket_id": TID, "original_revision": 4, "original_meeting_id": M1,
+                   "duplicate_meeting_id": M2, "reason": "Historical duplicate of returned work",
+                   "recorded_by": "operator", "recorded_at": "2026-12-03T12:00:00Z"}
+    t = {**copy.deepcopy(original), "ticket_id": aid, "action_id": aid, "action_state": "superseded",
+         "status": "closed", "revision": 1, "required_actor": None, "closed_at": disposition["recorded_at"],
+         "submitted_at": None, "reviewed_at": None, "review_decision": None, "human_input": None,
+         "input_request": None, "evidence_refs": [], "evidence_notes": [], "linked_artifacts": [], "linked_experiments": [],
+         "duplicate_disposition": disposition,
+         "meeting_action": {**original["meeting_action"], "meeting_id": M2, "source_action_id": TID},
+         "lifecycle_history": [{"from_status": None, "to_status": "open"}, {
+             "action": "retire_duplicate", "from_action_state": "open", "to_action_state": "superseded",
+             "to_status": "closed", "revision": 1, "transitioned_by": "operator",
+             "transitioned_at": disposition["recorded_at"], "idempotency_key": "disposition", "command_digest": "owner-digest",
+             "duplicate_disposition": copy.deepcopy(disposition)}]}
+    d[maf.TICKET_PATH.format(aid)] = t
+    m2["actions"] = [action]
+    return d, original, t
+
+
+def test_terminal_duplicate_disposition_preserves_historical_minutes_and_original_obligation():
+    d, original, duplicate = retired_duplicate_chain()
+    m1, m2 = d[MP]["data"], d[maf.MEETING_PATH.format(M2)]["data"]
+    before = copy.deepcopy((m2, original))
+    result, fails = maf.check_next_meeting([original], m1, m2, [], fetch(d))
+    assert fails == []
+    assert result["new_work"][0]["status"] == "retired_duplicate"
+    assert (m2, original) == before
+    assert original["action_state"] == "returned" and not maf._retired_duplicate(original, [duplicate], M2)
+    assert duplicate["review_decision"] is None and duplicate["evidence_refs"] == []
+
+
+@pytest.mark.parametrize("change", [
+    lambda t: t.update(action_state="open", status="open"),
+    lambda t: t.update(status="in_progress"),
+    lambda t: t.update(required_actor="persona-1"),
+    lambda t: t.update(revision=2),
+    lambda t: t.update(tenant_id="foreign"),
+    lambda t: t.update(owner="another-persona"),
+    lambda t: t.update(submitted_at="2026-12-03T10:00:00Z"),
+    lambda t: t.update(evidence_refs=[{"kind": "research_note", "artifact_id": "work"}]),
+    lambda t: t.update(duplicate_disposition={}),
+    lambda t: t["duplicate_disposition"].update(original_ticket_id="another-original"),
+    lambda t: t["duplicate_disposition"].update(original_revision=True),
+    lambda t: t["duplicate_disposition"].update(original_revision=3),
+    lambda t: t["duplicate_disposition"].update(duplicate_meeting_id="another-meeting"),
+    lambda t: t["duplicate_disposition"].update(original_meeting_id="another-meeting"),
+    lambda t: t["meeting_action"].update(source_action_id="independent"),
+    lambda t: t["meeting_action"].update(subject_ref="foreign-pool"),
+    lambda t: t["lifecycle_history"].pop(),
+    lambda t: t["lifecycle_history"][-1].update(action="accept"),
+    lambda t: t["lifecycle_history"][-1].update(duplicate_disposition={}),
+    lambda t: t["lifecycle_history"][-1].update(transitioned_by="another-actor"),
+])
+def test_probe_rejects_open_or_unbound_duplicate_despite_retirement_claim(change):
+    d, original, duplicate = retired_duplicate_chain()
+    change(duplicate)
+    assert not maf._retired_duplicate(duplicate, [original], M2)
+    fails = maf.check_next_meeting([original], d[MP]["data"], d[maf.MEETING_PATH.format(M2)]["data"], [], fetch(d))[1]
+    assert any(f.startswith("m2_new_action_reuses_original_ticket:") for f in fails)
+
+
 def _archived_cases_fixture():
     provenance = json.loads(
         (ROOT / "docs/deployment/evidence/PERSONA-MEETING-ACTION-RETURN-SOURCES-20261203/archived-search-provenance.json").read_text()
