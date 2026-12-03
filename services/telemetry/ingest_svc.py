@@ -1128,30 +1128,45 @@ def build_postgres_event_reader(
         return _sync(sql, clean_bid, tid, page, off)
 
     async def _account_snapshot(binding_ids: list[str], tenant_id: str) -> dict[str, Any]:
-        """One repeatable-read snapshot, bounded across the entire account.
+        """Execute history once; fetch bounded batches from one read-only cursor.
 
-        Keep the existing pool and decoder. Offset pages are safe only inside
-        this transaction; concurrent ingestion cannot shift their boundaries.
-        Snapshot anchors prove recorded starting cash and trailing fill counts.
+        Separate binding expressions so the primary key expression uses its
+        btree and legacy aliases use payload GIN. Per-binding limits also keep
+        the planner from flattening the lateral probes into an event-type scan.
+        UNION preserves conflicting aliases for validation without duplicate rows.
         """
-        sql = (f"WITH history AS (SELECT event_id, payload, ingested_seq, created_at FROM {table}"
-               " WHERE event_type IN ('paper_fill_simulated', 'paper_futures_settled')"
-               " AND (payload->>'tenant_id' = $2 OR payload->'metadata'->>'tenant_id' = $2)"
-               " AND (payload->>'binding_id' = ANY($1::text[]) OR payload->>'runtime_binding_id' = ANY($1::text[])"
-               " OR payload->'metadata'->>'binding_id' = ANY($1::text[]))),"
-               f" anchors AS (SELECT DISTINCT ON (payload->>'binding_id') event_id, payload, ingested_seq, created_at FROM {table}"
-               " WHERE event_type = 'pnl_snapshot'"
-               " AND (payload->>'tenant_id' = $2 OR payload->'metadata'->>'tenant_id' = $2)"
-               " AND payload->>'binding_id' = ANY($1::text[])"
-               " ORDER BY payload->>'binding_id', created_at DESC, ingested_seq DESC)"
-               " SELECT * FROM (SELECT * FROM history UNION ALL SELECT * FROM anchors) account_events"
-               " ORDER BY created_at, event_id LIMIT $3 OFFSET $4")
+        tenant = "(payload->>'tenant_id' = $2 OR payload->'metadata'->>'tenant_id' = $2)"
+        columns = "event_id, payload, ingested_seq, created_at"
+        branches = []
+        for predicate in (
+            "payload->>'binding_id' = bid",
+            "payload @> jsonb_build_object('runtime_binding_id', bid)",
+            "payload @> jsonb_build_object('metadata', jsonb_build_object('binding_id', bid))",
+        ):
+            branches.append(
+                f"SELECT probe.* FROM unnest($1::text[]) AS ids(bid) CROSS JOIN LATERAL "
+                f"(SELECT {columns} FROM {table} WHERE {predicate} AND {tenant} "
+                "AND event_type IN ('paper_fill_simulated', 'paper_futures_settled') LIMIT 5000) probe")
+        sql = ("WITH history AS (" + " UNION ".join(branches) + "), anchors AS ("
+               f"SELECT probe.* FROM unnest($1::text[]) AS ids(bid) CROSS JOIN LATERAL "
+               f"(SELECT {columns} FROM {table} WHERE payload->>'binding_id' = bid "
+               f"AND event_type = 'pnl_snapshot' AND {tenant} "
+               "ORDER BY created_at DESC, ingested_seq DESC LIMIT 1) probe) "
+               "SELECT * FROM (SELECT * FROM history UNION SELECT * FROM anchors) account_events "
+               "ORDER BY created_at, event_id LIMIT 5000")
         pool = await _get_pool(5.0)
         out, size = [], 0
         async with pool.acquire(timeout=5.0) as conn:
             async with conn.transaction(isolation='repeatable_read', readonly=True):
-                for page_no in range(50):
-                    records = await conn.fetch(sql, binding_ids, tenant_id, 100, page_no * 100, timeout=5.0)
+                try:
+                    cursor = await conn.cursor(sql, binding_ids, tenant_id, timeout=5.0)
+                except asyncio.TimeoutError:
+                    return {'complete': False, 'reason': 'paper_account_history_page_timeout'}
+                for _ in range(50):
+                    try:
+                        records = await cursor.fetch(100, timeout=5.0)
+                    except asyncio.TimeoutError:
+                        return {'complete': False, 'reason': 'paper_account_history_page_timeout'}
                     for row in records:
                         payload = row['payload']
                         raw = payload if isinstance(payload, str) else _json.dumps(dict(payload))
@@ -1289,6 +1304,8 @@ class CanonicalFillHistoryReader:
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
             reason = str(exc) if str(exc).startswith('paper_account_') else 'paper_account_history_unreadable'
             return incomplete(reason)
+        except TimeoutError:
+            return incomplete('paper_account_history_deadline')
         except Exception:  # durable source failure must not fall back to retained rows
             return incomplete('paper_account_durable_history_read_failed')
 

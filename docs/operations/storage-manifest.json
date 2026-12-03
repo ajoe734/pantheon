@@ -7175,11 +7175,11 @@
    "register_class": "RC2 / RC3",
    "owner": "paper execution / persona-loop",
    "writer": "PaperExecutionAlgorithm._persist_state atomic replacement at paper-performance/paper-account-<sha256(tenant,runtime,pool,paper)>.json; existing temporary sibling only",
-   "cadence": "Existing committed fills and publication checkpoints; no new job or emitter. One bounded recovery read per worker boot/adoption, cached for that binding even on refusal; no scan on subsequent drain ticks.",
+   "cadence": "Existing committed fills and publication checkpoints; no new job or emitter. One bounded recovery read per worker boot/adoption; successful adoption and semantic refusals cached per binding. Transient durable-read failures retry on drain ticks after 5, 10, 20, 40, 80, 160 then at most every 300 seconds (single in-memory retry tuple per worker, four hosted workers today; 0 persistent retry bytes/day; cleared on success, final refusal or restart). One warning per actual failed attempt to the existing runtime logger, never per skipped tick; no new log sink. A continuous one-day outage across four workers produces at most 4*(7+288)=1180 short warnings including initial backoff; existing runtime log rotation/retention owns cleanup.",
    "count_at_hosted_scale": "One ledger per paper account, three named trading accounts today, plus one transient sibling per active atomic write. Legacy per-binding ledgers remain until adoption proof; per-binding lifecycle outboxes remain independent.",
    "size": "Offline measurement: 1495 B for one symbol, two bindings, three fills, zero pending publications; three equivalent hosted-shape books about 4485 B. Pending entries and positions share an enforced 8 MiB serialized ledger cap. This is an offline measurement, not a hosted measurement.",
    "growth_per_day": "0 new ledger files/day without new accounts. Rewrites replace prior bytes. Binding lineage adds one binding id per natural replacement, bounded at 4096; position/pending contents may grow until the 8 MiB cap. No append-only replay log. Account additions/retirements change retained file count.",
-   "cap": "8 MiB/account (24 MiB for three account books, plus at most another 24 MiB transient atomic siblings). Forward lineage <=4096 bindings. Durable recovery <=49 full 100-row pages plus one short page (<5000 rows), <=32 MiB payload, 30 s overall DB deadline (35 s HTTP timeout); limits refuse without partial history. No deployment-wide account-count cap is introduced.",
+   "cap": "8 MiB/account (24 MiB for three account books, plus at most another 24 MiB transient atomic siblings). Forward lineage <=4096 bindings. Durable recovery uses one indexed server cursor, <=49 full 100-row batches plus one short batch (<5000 rows), 5 s per cursor operation, <=32 MiB payload, 30 s overall DB deadline (35 s HTTP timeout); limits refuse without partial history. No deployment-wide account-count cap is introduced.",
    "cleanup": "Atomic replacement removes prior snapshot and existing atomic helper cleans temporary siblings. Drained retired per-binding lifecycle outboxes/temp files keep existing cleanup. A legacy ledger is deleted only after account metadata proves adoption. Binding retirement never removes the shared account file; final account removal requires separately verified whole-runtime retirement and operator/storage-owner cleanup. Retired account files are retained safely, not automatically pruned by binding churn.",
    "readers": [
     "services/execution/lean_runtime/paper_runtime.py",
@@ -7199,6 +7199,28 @@
     "cap": "Each recovered account projection candidate <=8 MiB serialized, history <5000 rows and <=32 MiB with existing 30 s DB deadline; lineage <=4096. Three recovery books <=24 MiB of existing summary content. Failures withhold positions. Existing position/mark summary storage and compaction bounds are unchanged.",
     "cleanup": "Replacing a binding replaces its recovered account metadata; existing snapshot/delta compaction reclaims obsolete bytes. Process restart releases attempt markers. No replay log is added."
    }
+  },
+  {
+    "name": "Weekly OSS inventory CI artifact (oss-weekly-inventory-<ISO week>)",
+    "kind": "ci_artifact",
+    "owner": "security / dependency owners (OSS_INTEGRATION_CHECKLIST.md)",
+    "task": "PERSONA-TOOL-OSS-A-20261201",
+    "register_class": "RC3",
+    "bound_status": "bounded",
+    "writer": ".github/workflows/dependency-alert-reachability.yml job weekly-oss-inventory (scripts/security/oss_weekly_inventory.py)",
+    "cadence": "Tuesday 01:00 UTC (09:00 Asia/Taipei) schedule plus workflow_dispatch; dev ref only; concurrency group oss-weekly-inventory serializes runs; at most 3 manual dispatches per UTC day (step 'Bound manual reruns per day' fails the 4th before upload)",
+    "size": "one JSON file, at most 10485760 bytes measured on the exact written bytes (enforce_cap/serialize); measured 2026-12-03 with every lock/runner row evaluated (304 distinct PyPI lookups, default budget 400): 816706 bytes online (the hosted mode, deterministic injected fetch), 610041 bytes offline",
+    "count_at_hosted_scale": "one artifact per ISO week after supersession; at most 5 weeks live (MAX_LIVE_WEEKS); transiently one extra same-week artifact between upload and the supersede step of the same run",
+    "growth_per_day": "0 net after the first 5 weeks (one new week in, one week expired or deleted); about 0.82 MB/week before that",
+    "cap": "<= 5 live artifacts x <= 10 MiB = <= 50 MiB, plus one transient <= 10 MiB",
+    "cleanup": "step 'Supersede same-week and over-count artifacts' deletes older same-week artifacts, artifacts from non-dev branches and weeks beyond 5 via the artifacts API (plan_artifacts); 30-day retention-days expiry as backstop",
+    "readers": [
+      ".github/workflows/dependency-alert-reachability.yml steps 'Select previous weekly report' and 'Fail on missing or stale previous report' (staleness, > 8 days or missing/unreadable fails the job)"
+    ],
+    "bound_proof": {
+      "file": "scripts/security/oss_weekly_inventory.py",
+      "contains": "def plan_artifacts("
+    }
   },
   {
    "name": "Official Taiwan corporate-action revision index",
