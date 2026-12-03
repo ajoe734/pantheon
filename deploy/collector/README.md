@@ -588,6 +588,35 @@ done
 docker compose run --rm collector-worker --policy-file /app/fetch-policy.json validate-config
 ```
 
+### 3b. Same-Day Suspension Coverage After the 15:00 Taipei Publish Rule
+
+The generic `pantheon-collector@collector-tw-trading-suspension` timer (00/06/12/18:15Z) asks TWTAWU only
+through `latest_published_trading_date`, which is the previous weekday before 15:00 Taipei (07:00Z). The
+first bundle that named session D was therefore D's 12:15Z run, and hosted only pulled it the next UTC day.
+
+`capture-close` (the existing `pantheon-collector-close.timer`, Mon-Fri 14:40-23:00 Taipei) now also runs
+`capture_post_close_suspension` after the price close in the same process:
+
+- From 15:00 Taipei, on a trading day, once the publish rule names D: one TWSE TWTAWU request with
+  `startDate=20240101&endDate=<D>` and one TPEx `sprcHis?date=<D's year>` request, each its own bundle
+  (`postclose-twse-<D>-HHMM`, `postclose-tpex-<D>-HHMM`). Each request goes through the source's fetcher: allowed
+  hosts only, one connection, the shared per-host gate and `min_interval_seconds` (5 s) spacing.
+- Hard cap: at most 2 post-close requests per trading day in total, failures included (each venue run is one
+  request, counted before it is made). A venue that failed is retried on a later tick only while the daily total is
+  below 2; otherwise the 6-hourly runs remain the fallback. State lives in the existing close-capture state entry
+  (`close_capture["collector-tw-trading-suspension"]` in the collector state store, published to `status.json` by the
+  existing close-capture status writer); there is no separate ledger file.
+- Disabled while `collector-tw-trading-suspension` is `"enabled": false`; no request is made before 15:00 Taipei,
+  on weekends or on listed closures. The 6-hourly runs and the 15:00 publish rule are unchanged.
+- Extra requests per day: at most 2, also on a degraded day (about 181 KB TWSE + about 2.4 KB TPEx, the sizes of the recorded responses).
+
+Hosted: `collector-tw-trading-suspension` keeps its persisted `interval_seconds` 86400 (due at
+`last_success + 86400`, about 00:16Z each UTC day, then continuations while the bundle cursor is behind) and is
+additionally due at 15:30 Taipei (07:30Z) on session days, defined in
+`services/source_ingestion/chip_publication_schedule.py` (`COLLECTOR_PUBLICATION_DUE_SCHEDULES`) and applied in the
+runtime freshness readback. No hosted state edit is needed. No operator step beyond deploying this directory to
+`/opt/pantheon-collector` and `systemctl daemon-reload` is required; the timer file is unchanged.
+
 ### 4. Two-Year History Recovery Analysis and Bounded Re-Collection Plan
 
 Nothing is re-collected by `COLLECTOR-TW-SUSPENSION-HOLIDAYS-20261115`:
@@ -893,16 +922,49 @@ ETF archive `/zh/ETFortune/announcementList?type=other&max=10&offset=N` is globa
 requested notices/date floor or refuses after 400 pages. Notices are fetched
 only from the official `/zh/ETFortune/announcement` route.
 
-The intended cadence is once after 18:30 Asia/Taipei, with seven calendar days
-of correction lookback. This change installs no timer. The runner supplies the
-venue gate; policy enforces one connection and >=5 seconds between requests,
-a fixed allowlist and 1024 requests/run. Runs refuse above 64 MiB of responses
-or 12,000 event rows. There is no proxy, stealth, login or refusal retry.
-Every response, including an empty table, has a hashed `collector_bundle.v1`
-observation in companion dataset `tw_corporate_action_capture`.
+The intended cadence is once per day after 18:30 Asia/Taipei, with seven
+calendar days of correction lookback. `deploy/collector/systemd/pantheon-collector-daily@.timer`
+schedules that single daily slot (`OnCalendar=*-*-* 10:45:00 UTC` = 18:45
+Asia/Taipei, `Persistent=true`, `RandomizedDelaySec=300`) and starts the
+existing `pantheon-collector@%i.service`. **Never enable the 6-hourly
+`pantheon-collector@` timer** (`pantheon-collector@collector-tw-corporate-actions.timer`)
+or the hourly timer for this source: `collector_stack` has no cadence gate
+(`cadence_seconds` in `fetch-policy.json` is metadata only), so the 6-hourly
+timer would run four 7-day lookbacks per day and quadruple exchange requests.
+Merging this timer unit does not touch the collector host or hosted; market-data
+owner `cb4f6795` installs and enables it after merge under the operator approval
+of 2026-12-03:
+
+```bash
+sudo cp /opt/pantheon-collector/systemd/pantheon-collector-daily@.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl disable --now pantheon-collector@collector-tw-corporate-actions.timer pantheon-collector-hourly@collector-tw-corporate-actions.timer || true
+sudo systemctl enable --now pantheon-collector-daily@collector-tw-corporate-actions.timer
+```
+
+Daily timer runtime budget (no new writer): one collector run per day. Each
+seven-calendar-day lookback issues 11 base requests (9 date-filtered official
+report endpoints + 2 current TWSE previews `TWTC9U`/`TWTB7U`) plus conditional
+per-event detail/archive fetches when matching TWSE capital events occur in the
+window. Measured across all 746 seven-day windows sliced from the recorded
+2024-11-11..2026-12-02 fixtures (`services/source_ingestion/tests/fixtures/tw_corporate_action/`),
+one run makes 11–31 requests (median 13, p95 22; 182/746 days at the 11-request
+base) and receives 7,141–110,904 B of responses (median 16,835 B, p95 80,617 B;
+the full two-year 11 base fixtures total 1,140,102 B), bounded by the existing
+1,024 requests/run and 64 MiB (67,108,864 B) responses/run caps. Daily growth
+at 1 run/day is 1 collector bundle/day (pruned at 90 days by existing
+`pantheon-collector-prune.timer`, <=90 daily runs retained), plus unchanged
+hosted targets (~33 KiB/day SQLite, ~0.94 MiB/day hosted JSONL before write-time
+pruning). The runner supplies the venue gate; policy enforces one connection and
+>=5 seconds between requests, a fixed allowlist and 1024 requests/run. Runs
+refuse above 64 MiB of responses or 12,000 event rows. There is no proxy,
+stealth, login or refusal retry. Every response, including an empty table, has a
+hashed `collector_bundle.v1` observation in companion dataset
+`tw_corporate_action_capture`.
 
 After the market-data owner obtains operator approval and installs/enables the
-source, the bounded backfill entry point is:
+source, the bounded one-time two-year backfill entry point (unaffected by the
+daily timer) is:
 
 ```bash
 python -m collector_stack.backfill --root <collector-root> --policy <installed-policy> --salt-file <existing-hmac-file> --start-date 2024-11-11 --end-date YYYY-MM-DD
@@ -910,9 +972,52 @@ python -m collector_stack.backfill --root <collector-root> --policy <installed-p
 
 The installed policy must enable the source. The range must stay within
 2024-11-11..the run date and at most 800 calendar days (the fixed start is already
-slightly more than two years before December 2026). First refusal, parse failure
-or exhausted bound returns incomplete; partial/paused runs are not successes.
-No new resume ledger is created.
+slightly more than two years before December 2026). The command runs the
+requested range as consecutive windows of at most 92 calendar days (configurable
+via `--window-days` 1..92, default 92; one `capital-history-<start>-<end>` run
+id and bundle per window) so per-window `TWT49U` dividend tables stay well under
+the 30 s HTTP read timeout. First refusal, parse failure or exhausted bound
+stops immediately at that incomplete window and prints `stopped_window`
+(`start_date`, `end_date`, `run_id`) and `stopped_reason` in JSON output so the
+operator can resume from `--start-date <stopped_window.start_date>`; partial or
+paused runs are never reported as complete. No new resume ledger or writer is
+created.
+
+Full two-year windowed history runtime budget (`2024-11-11..2026-12-03`, 9
+consecutive windows of `<=92` days; offline measurement from recorded official
+reports, all 12 official ETF notices in `services/source_ingestion/tests/fixtures/tw_corporate_action/`,
+and 39 live `ETFortune/announcementList` page sizes sampled 2026-12-03, mean
+31,455 B):
+
+- **Total requests by report (689 requests total)**:
+  - 9 date-filtered official reports × 9 windows = 81 requests (`TWSE:TWTCAU` 9 / 7,331 B,
+    `TWSE:TWTB8U` 9 / 5,340 B, `TWSE:TWTAUU` 9 / 16,768 B, `TWSE:TWT49U` 9 / 621,961 B
+    with peak window 171,540 B vs 564,041 B single two-year query, `TPEx:etfSplitRslt` 9 / 2,862 B,
+    `TPEx:etfRvsRslt` 9 / 3,312 B, `TPEx:pvChgRslt` 9 / 6,111 B, `TPEx:revivt` 9 / 24,518 B,
+    `TPEx:exDailyQ` 9 / 595,874 B)
+  - 2 current TWSE previews × 9 windows = 18 requests (`TWTC9U` 9 / 1,665 B, `TWTB7U` 9 / 1,980 B)
+  - TWSE ETF archive list pages walked per window (`ETFortune/announcementList`,
+    newest-to-oldest, stopping once all window ETFs resolve): **259 requests** / 8,146,845 B
+    (windows 1–9: 56, 54, 41, 33, 31, 24, 15, 0, 5 pages)
+  - TWSE ETF split/reverse-split notices (`ETFortune/announcement`): **12 requests** / 316,844 B
+    (all 12 TWTCAU events: 6 reverse splits + 6 splits including blank-type `00631L`)
+  - TWSE par-value official letters (`announcement` + `announcement_detail`): **14 requests** / 14,986 B (7 search + 7 detail)
+  - TWSE capital-reduction details (`TWTAVUDetail`): **39 requests** / 19,968 B
+  - TWSE stock-dividend details (`TWT49UDetail`): **266 requests** / 135,664 B
+- **Totals, peak per window, and wall time**: **689 requests**, **9,922,029 B (~9.46 MiB)**
+  total responses, **>= 3,445 s (~57.4 min)** lower-bound wall time at `min_interval_seconds = 5.0`
+  (plus HTTP RTT). Peak single window is **113 requests** (window 4 `2025-08-14..2025-11-13`,
+  well under the `1,024`-request cap) and **1,868,548 B (~1.78 MiB)** responses (window 1
+  `2024-11-11..2025-02-10`, well under the `64 MiB` per-run response cap).
+- **Unchanged caps, cleanup, and daily 7-day budget**: Existing per-run caps
+  (`1,024` requests, `64 MiB` responses, `12,000` rows, `400` ETF archive pages,
+  `max_connections=1`, `>=5 s` spacing), existing 90-day collector bundle pruner,
+  and hosted `128 MiB` raw bundle cache / JSONL run-file cleanup remain unchanged.
+  The daily 7-day run budget from `COLLECTOR-TW-CORPORATE-ACTIONS-DAILY-TIMER-20261203`
+  is unchanged (1 run/day at 10:45 UTC / 18:45 Asia/Taipei; 11–31 requests/run,
+  median 13, p95 22; 7,141–110,904 B/run, median 16,835 B, p95 80,617 B; 1 bundle/day
+  retained <=90 days; hosted SQLite ~33 KiB/day and hosted JSONL ~0.94 MiB/day
+  before write-time pruning; 0 new writers).
 
 Consumer contract for dataset owner `2dc972b7`
 (`GOVERNED-PRICES-SPLIT-ADJUSTED-DATASET-AND-POOL-MARKET-20261202`), paper owner

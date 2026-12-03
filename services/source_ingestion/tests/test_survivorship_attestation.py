@@ -82,6 +82,8 @@ def window_store(tmp_path):
         for venue, endpoint in (
             ("TWSE", "https://www.twse.com.tw/rwd/zh/afterTrading/TWTAWU?startDate=20260101&endDate=20261231"),
             ("TPEx", "https://www.tpex.org.tw/www/zh-tw/bulletin/sprcHis?date=2026"))))
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
+    persist_verified_actions(tmp_path, [])
     return tmp_path
 
 
@@ -333,3 +335,47 @@ def test_full_window_evidence_keeps_status_known_without_retaining_symbol_sets(w
     result = att.attest_daily_bars_window(window_store, S)
     assert result['includes_suspended'] == expected['includes_suspended'] is True
     assert result['suspended'] == expected['suspended']
+
+
+def test_non_traded_symbols_are_exposed_per_session_venue_with_their_explaining_input():
+    known = caps(S)
+    known[(S[0], "TWSE")] = {"ref": "page+twtawu", "no_close_row": ["2317.TWSE"], "suspension_record": ["2317.TWSE", "1234.TWSE"]}
+    known[(S[1], "TPEx")] = {"ref": "page2+sprc", "no_close_row": [], "suspension_record": ["3665.TPEx"]}
+    a = attest_survivorship(S, caps(S), known)
+    nt = a["suspended"]["non_traded"]
+    assert nt["sessions"] == {
+        S[0]: {"TWSE": {"ref": "page+twtawu", "no_close_row": ["2317.TWSE"],
+                         "suspension_record": ["2317.TWSE", "1234.TWSE"]}},
+        S[1]: {"TPEx": {"ref": "page2+sprc", "no_close_row": [], "suspension_record": ["3665.TPEx"]}}}
+    assert nt["status_unknown"] == {} and a["schema_version"] == "survivorship_attestation.v1"
+
+
+def test_non_traded_status_unknown_sessions_are_listed_not_treated_as_traded():
+    a = attest_survivorship(S, caps(S), caps(S[:2]) | caps(S[2:], ("TWSE",)))
+    assert a["suspended"]["non_traded"]["status_unknown"] == {"TPEx": [S[2]]}
+    assert attest_survivorship(S, caps(S), {})["suspended"]["non_traded"]["status_unknown"] == {
+        v: S for v in ("TWSE", "TPEx")}
+
+
+def test_window_read_exposes_non_traded_and_the_memo_stays_bounded(window_store):
+    first = att.attest_daily_bars_window(window_store, S)
+    nt = first["suspended"]["non_traded"]
+    assert nt["status_unknown"] == {}
+    for day in S:
+        for venue in ("TWSE", "TPEx"):
+            item = nt["sessions"][day][venue]
+            assert item["no_close_row"] and all(sym.endswith("." + venue) for sym in item["no_close_row"])
+            assert item["suspension_record"] == [] and item["ref"]
+    (size, _), = att._WINDOW_CACHE.values()
+    assert size <= att._WINDOW_CACHE_BYTE_LIMIT
+    assert att.attest_daily_bars_window(window_store, S) == first  # warm read returns the same field
+
+
+def test_feed_suspension_capture_tags_each_symbol_with_its_input(window_store):
+    from services.source_ingestion import candidate_pool_market_feed as feed
+
+    captures = feed._read_captures_from_daily_bars(window_store, S)
+    known, _ = feed._suspension_captures(feed._partitions(window_store, att.SUSPENSION_DATASET), S, captures)
+    entry = known[(S[0], "TWSE")]
+    assert entry["no_close_row"] == sorted(captures[(S[0], "TWSE")]["non_traded"]) and entry["suspension_record"] == []
+    assert entry["suspended_symbols"] == entry["no_close_row"]  # existing field unchanged

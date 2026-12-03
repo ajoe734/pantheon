@@ -2874,7 +2874,8 @@ def test_action_http_fault_then_genuine_receipt_and_tenant_isolation(tmp_path, m
 
 
 @pytest.mark.parametrize('decision', ['accept', 'return'])
-def test_two_meetings_adoption_actual_round_inputs_review_same_ticket(tmp_path, monkeypatch, decision):
+@pytest.mark.parametrize('followup', ['none', 'collision', 'collision_and_independent', 'legacy_frozen'])
+def test_two_meetings_adoption_actual_round_inputs_review_same_ticket(tmp_path, monkeypatch, decision, followup):
     import jsonschema
     from consultation_provider import _meeting_event_content_schema
     from services.consultation.meeting_outputs import read_meeting_actions
@@ -2906,6 +2907,10 @@ def test_two_meetings_adoption_actual_round_inputs_review_same_ticket(tmp_path, 
                                  'reason': 'Compared the stated criterion to the measured result: ' + decision,
                                  'acceptance_criterion': submitted['acceptance_criterion'],
                                  'evidence_refs': submitted['evidence_refs']}]}
+                if ctx['prior_actions'] and followup != 'none':
+                    synth['actions'] = [_adopted_action(cid, submitted['action_id'])]
+                    if followup in {'collision_and_independent', 'legacy_frozen'}:
+                        synth['actions'].append(_adopted_action(cid, 'independent-work'))
                 event = {'claims': [{'claim': 'Review the available evidence', 'evidence_refs': [cid]}], 'summary_evidence_refs': [cid], 'synthesis': synth}
                 jsonschema.validate(event, _meeting_event_content_schema(ctx))
                 return SimpleNamespace(event_content=event, summary=synth['summary'], evidence=[])
@@ -2949,11 +2954,49 @@ def test_two_meetings_adoption_actual_round_inputs_review_same_ticket(tmp_path, 
                                 'title': 'Actual result', 'source_refs': ['registered-input']}
         owner.more = 'remaining-keyset-token'
         second = convene('2026-W48')
+        if followup == 'legacy_frozen':
+            close = meetings_mod._close_persona_meeting
+            def crash(**kwargs):
+                raise RuntimeError('interrupted before dispatch')
+            monkeypatch.setattr(meetings_mod, '_close_persona_meeting', crash)
+            with pytest.raises(RuntimeError, match='interrupted before dispatch'):
+                meetings_mod.execute_persona_meeting(store=store, meeting_id=second['meeting_id'],
+                                                    tenant_id=TENANT, provider=Provider())
+            frozen = store.get_meeting(second['meeting_id'])
+            assert frozen['action_decision_frozen']
+            # Restore the exact older writer shape: collision still adopted,
+            # independent work plus valid review frozen before any dispatch.
+            cid = frozen['synthesis']['actions'][0]['source_refs'][0]
+            frozen['synthesis']['actions'].insert(0, _adopted_action(cid, t1['ticket_id']))
+            store.put_meeting(frozen)
+            monkeypatch.setattr(meetings_mod, '_close_persona_meeting', close)
+        if followup == 'collision_and_independent':
+            owner.malformed_once = True
+            with pytest.raises(MeetingOutputRoutingError, match='frozen decision retained'):
+                meetings_mod.execute_persona_meeting(store=store, meeting_id=second['meeting_id'],
+                                                    tenant_id=TENANT, provider=Provider())
+            frozen = store.get_meeting(second['meeting_id'])
+            assert frozen['action_decision_frozen'] and frozen['status'] != 'closed'
+            assert frozen['action_review_dispatches'][0]['status'] == 'recorded'
         m2 = meetings_mod.execute_persona_meeting(store=store, meeting_id=second['meeting_id'],
                                                tenant_id=TENANT, provider=Provider())
         assert m2['meeting_id'] != m1['meeting_id']
         assert m2['agenda'][0].startswith('Review previous work')
-        assert len(m2['prior_actions']) == 2 and m2['actions'] == []
+        assert len(m2['prior_actions']) == 2
+        assert len(m2['actions']) == (2 if followup == 'legacy_frozen' else
+                                      1 if followup == 'collision_and_independent' else 0)
+        if followup == 'legacy_frozen':
+            assert m2['actions'][0]['state'] == 'rejected'
+            assert m2['actions'][0]['rejection_reason'] == 'source_action_id_is_prior_ticket_use_action_reviews'
+            detail = meetings_mod.get_meeting_detail_view(store, tenant_id=TENANT, meeting_id=m2['meeting_id'])
+            assert detail['actions'][0]['state'] == 'rejected'
+            assert detail['actions'][0]['rejection_reason'] == m2['actions'][0]['rejection_reason']
+        if followup != 'none':
+            assert m2['synthesis']['rejected_actions'] == [{'index': 0,
+                'reason': 'source_action_id_is_prior_ticket_use_action_reviews'}]
+        assert len(owner.tickets) == (3 if followup in {'collision_and_independent', 'legacy_frozen'} else 2)
+        assert not any(r['meeting_action']['source_action_id'] == t1['ticket_id']
+                       for r in owner.tickets.values())
         assert all(p['has_more'] for p in m2['prior_actions_source']['pages'].values())
         for request in [c for c in calls if c['request_id'] == m2['meeting_id']]:
             ctx = request['meeting']
@@ -3069,6 +3112,110 @@ def test_action_review_cannot_accept_criterion_mismatch_or_unread_evidence():
         assert not reviews and rejected
     submitted['evidence_available'] = False
     assert not meetings_mod._validate_adopted_actions({'action_reviews': [review]}, meeting, set())[1]
+
+
+@pytest.mark.parametrize('source', ['owner-id', ' owner-id ', 'meeting_action:owner-id', ['owner-id']])
+def test_original_identity_refusal_never_manufactures_or_suppresses_review(source):
+    evidence = {'kind': 'research_note', 'artifact_id': 'result', 'checksum': 'digest', 'tenant_id': TENANT}
+    snapshot = {'action_id': 'owner-id', 'ticket_id': 'owner-id', 'state': 'submitted', 'revision': 1,
+                'acceptance_criterion': 'Compare costs', 'evidence_available': True, 'evidence_refs': [evidence]}
+    review = {'action_id': 'owner-id', 'decision': 'return', 'submitted_revision': 1,
+              'acceptance_criterion': 'Compare costs', 'reason': 'Supply the missing cost baseline',
+              'evidence_refs': [evidence]}
+    meeting = {'tenant_id': TENANT, 'prior_actions': [snapshot], 'prior_action_evidence': [
+        {'action_id': 'owner-id', 'artifact_id': 'result', 'status': 'ok', 'checksum': 'digest'}]}
+    for raw in ([_adopted_action(source=source)], 'malformed', [_adopted_action(source=source)] * 9):
+        actions, reviews, rejected = meetings_mod._validate_adopted_actions(
+            {'actions': raw, 'action_reviews': [review]}, meeting, {'facts:source'})
+        assert not actions and reviews == [review] and rejected
+    snapshot['evidence_available'] = False
+    actions, reviews, rejected = meetings_mod._validate_adopted_actions(
+        {'actions': [_adopted_action(source=source)], 'action_reviews': [review]}, meeting, {'facts:source'})
+    assert not actions and not reviews and rejected  # collision never invents a return
+
+
+@pytest.mark.parametrize('typed', [False, True])
+@pytest.mark.parametrize('prior_status', ['ok', 'unavailable', 'denied'])
+def test_paged_research_ticket_source_is_unresolved_without_owner_lookup(
+        tmp_path, monkeypatch, typed, prior_status):
+    import jsonschema
+    from consultation_provider import _meeting_event_content_schema
+    from services.consultation import meeting_outputs as mo
+
+    monkeypatch.setenv('PANTHEON_RESEARCH_JWT_SECRET', 'test-action-secret-with-enough-length')
+    tid = 'rt-action-978778a2e816de5292558b64c31fb79e'
+    source = ('meeting_action:' if typed else '') + tid
+    owner = _ActionResearchBoundary()
+    meeting = {'tenant_id': TENANT, 'meeting_id': 'paged-source',
+               'meeting_series': {'meeting_type': 'MT-1', 'subject_ref': 'pool:persona-alpha'},
+               'prior_actions': [], 'prior_actions_source': {'status': prior_status,
+                   'pages': {'submitted': {'status': prior_status, 'has_more': True}}},
+               'participant_action_capabilities': [{'persona_id': 'persona-alpha', 'status': 'allowed',
+                   'can_receive_persona_action': True, 'allowed_deliverables': ['research_note']}]}
+    collision = _adopted_action(source=source)
+    # A citation of previous work remains valid support for an independent source.
+    citation = 'meeting_action:' + tid
+    independent = _adopted_action(citation, source='independent-work')
+    event = {'claims': [{'claim': 'Distinct work', 'evidence_refs': [citation]}],
+             'summary_evidence_refs': [citation], 'synthesis': {'summary': 'Review pending evidence',
+                 'outcome': 'actions_adopted', 'proposals': [],
+                 'actions': [collision, independent], 'action_reviews': []}}
+    jsonschema.validate(event, _meeting_event_content_schema({'round': 'synthesis'}))
+    actions, reviews, rejected = meetings_mod._validate_adopted_actions(
+        event['synthesis'], meeting, {'facts:source', citation})
+    reason = 'source_action_id_is_unresolved_research_ticket_reference'
+    assert actions == [{**independent, 'state': 'dispatch_pending'}] and reviews == []
+    assert rejected == [{'index': 0, 'reason': reason}]
+    assert owner.requests == []  # No existence oracle or continuation scan.
+    # An older frozen response reaches the same guard, then closes/retries using
+    # the independent action's ordinary receipt rather than another chair turn.
+    meeting.update(action_decision_frozen=True, synthesis=copy.deepcopy(event['synthesis']))
+    ledger = tmp_path / 'dispatch.json'
+    refused, issued = mo.dispatch_meeting_actions(meeting, transport=owner, store_path=ledger)
+    assert refused['state'] == 'rejected' and refused['rejection_reason'] == reason
+    assert not refused.get('ticket_id') and not refused.get('dispatch_error')
+    assert issued['ticket_id'] and len(owner.tickets) == 1
+    assert len(owner.requests) == 1 and owner.requests[0][0] == 'POST'
+    assert len(json.loads(ledger.read_text())['proposals']) == 1
+    before = len(owner.requests)
+    restored = json.loads(json.dumps(meeting))
+    assert mo.dispatch_meeting_actions(restored, transport=owner, store_path=ledger) == [refused, issued]
+    assert len(owner.requests) == before
+
+
+@pytest.mark.parametrize('source', [
+    'rt-action-' + 'a' * 31, 'rt-action-' + 'a' * 33, 'rt-action-' + 'A' * 32,
+    'rt-action-' + 'g' * 32, 'independent:rt-action-' + 'a' * 32,
+    'rt-action-' + 'a' * 32 + ':new-work', 'meeting_action:independent-source',
+])
+def test_only_exact_research_ticket_namespace_is_reserved(source):
+    from services.consultation.meeting_outputs import action_source_identity_error
+    assert action_source_identity_error(source, {'prior_actions': []}) is None
+
+
+@pytest.mark.parametrize('source', ['original-ticket', 'rt-action-' + 'a' * 32,
+                                    'meeting_action:rt-action-' + 'b' * 32])
+@pytest.mark.parametrize('keep_ledger', [True, False])
+def test_historical_duplicate_receipt_and_origin_are_retained(tmp_path, monkeypatch, keep_ledger, source):
+    from services.consultation.meeting_outputs import dispatch_meeting_actions
+    monkeypatch.setenv('PANTHEON_RESEARCH_JWT_SECRET', 'test-action-secret-with-enough-length')
+    owner = _ActionResearchBoundary()
+    meeting = {'tenant_id': TENANT, 'meeting_id': 'historical-duplicate',
+               'meeting_series': {'meeting_type': 'MT-1', 'subject_ref': 'pool:persona-alpha'},
+               'synthesis': {'actions': [_adopted_action(source=source)]}}
+    ledger = tmp_path / 'dispatch.json'
+    # Produce a historical receipt under the old writer, then restore the guard.
+    with monkeypatch.context() as old_writer:
+        old_writer.setattr('services.consultation.meeting_outputs.action_source_identity_error', lambda *_: None)
+        delivered = dispatch_meeting_actions(meeting, transport=owner, store_path=ledger)
+    meeting.update(prior_actions=[{'action_id': source}], actions=copy.deepcopy(delivered))
+    historical = copy.deepcopy(meeting)
+    if not keep_ledger:
+        ledger = tmp_path / 'fresh-ledger.json'
+    def no_call(*args):
+        pytest.fail('historical receipt must not issue a new owner call')
+    assert dispatch_meeting_actions(meeting, transport=no_call, store_path=ledger) == delivered
+    assert meeting == historical and len(owner.tickets) == 1
 
 
 def test_new_review_dispositions_use_schedule_watermark_without_archival_scan(tmp_path, monkeypatch):
@@ -3648,6 +3795,45 @@ def test_frozen_invented_human_target_is_unresolved_without_dispatch(tmp_path):
                                        store_path=tmp_path / 'ledger.json')
     assert pending['state'] == 'dispatch_pending' and 'ticket_id' not in pending
     assert pending['dispatch_error'] == 'human_assignee_unresolvable_use_operator_inbox'
+
+
+@pytest.mark.parametrize('assignee,requirement,error', [
+    ('obsolete-recipient', 'Retrieve the signed statement',
+     'human_assignee_unresolvable_use_operator_inbox'),
+    *[('operator', requirement, 'human_requirement_required_or_unbounded')
+      for requirement in (None, '', '   ', ['invented text'], 23, 'x' * 2001)],
+    ('operator', 'Retrieve the signed statement', None),
+])
+@pytest.mark.parametrize('historical_collision', [False, True])
+def test_cached_human_receipt_preserves_validation_and_historical_collision(
+        tmp_path, assignee, requirement, error, historical_collision):
+    from services.consultation.meeting_outputs import _DispatchLedger, dispatch_meeting_actions
+
+    source = 'rt-action-' + '1' * 32 if historical_collision else 'request-external-statement'
+    tid = 'rt-action-' + '2' * 32
+    receipt = {'action_id': tid, 'ticket_id': tid, 'state': 'open',
+               'downstream': {'target': 'research_tickets', 'id': tid}, 'dispatch_error': None}
+    raw = {**_adopted_action(source=source), 'assignee_kind': 'human',
+           'assignee': assignee, 'human_requirement': requirement}
+    meeting = {'tenant_id': TENANT, 'meeting_id': 'cached-human', 'prior_actions': [],
+               'action_decision_frozen': True, 'synthesis': {'actions': [raw]}}
+    path = tmp_path / 'ledger.json'
+    _DispatchLedger(path).put(f'meeting-action:{TENANT}:cached-human:{source}', {'receipt': receipt})
+    original_ledger = path.read_bytes()
+
+    def no_owner_call(*args, **kwargs):
+        pytest.fail('Cached human receipt must not cause an owner call')
+
+    for _ in range(2):
+        # Restart with the original frozen action, without receipt fields.
+        restored = json.loads(json.dumps(meeting))
+        result, = dispatch_meeting_actions(restored, transport=no_owner_call, store_path=path)
+        if error and not historical_collision:
+            assert result['state'] == 'dispatch_pending' and result['dispatch_error'] == error
+            assert 'ticket_id' not in result
+        else:
+            assert result == {**raw, **receipt}
+        assert path.read_bytes() == original_ledger  # Preserve history even when not replayed.
 
 
 def test_human_reason_frozen_across_lost_receipt_real_owner_create(

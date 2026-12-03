@@ -16,6 +16,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import tempfile
 import threading
 import time
@@ -1427,6 +1428,28 @@ def read_meeting_actions(meeting: Mapping[str, Any], *, transport: HttpTransport
     return result
 
 
+def action_source_identity_error(source: Any, meeting: Mapping[str, Any]) -> str | None:
+    """Reserve Research ticket references, also protecting loaded legacy IDs.
+
+    Evidence citations remain valid support for distinct work. A ticket identity
+    itself is a continuation, never an independent source of new work. Research
+    write_owner._create_meeting_ticket issues rt-action- plus 32 lowercase hex
+    digits. Reserve that exact namespace without looking up an unloaded ID:
+    pagination, outages and foreign/nonexistent IDs must behave identically.
+    """
+    if not isinstance(source, str) or not source.strip() or len(source) > 256:
+        return "invalid_source_action_id"
+    identities = {row[key] for row in meeting.get("prior_actions") or []
+                  if isinstance(row, Mapping) for key in ("action_id", "ticket_id")
+                  if isinstance(row.get(key), str) and row[key]}
+    source = source.strip()
+    if source in identities or source.removeprefix("meeting_action:") in identities:
+        return "source_action_id_is_prior_ticket_use_action_reviews"
+    if re.fullmatch(r"rt-action-[0-9a-f]{32}", source.removeprefix("meeting_action:")):
+        return "source_action_id_is_unresolved_research_ticket_reference"
+    return None
+
+
 def dispatch_meeting_actions(meeting: dict[str, Any], *, store_path: str | Path | None = None,
                              transport: HttpTransport | None = None) -> list[dict[str, Any]]:
     """Reserve work at its existing owner, with an unchanged source on ambiguous retries."""
@@ -1437,6 +1460,58 @@ def dispatch_meeting_actions(meeting: dict[str, Any], *, store_path: str | Path 
         raise ValueError("at most 8 adopted actions per meeting")
     results = []
     for action in actions:
+        source = action.get("source_action_id")
+        error = action_source_identity_error(source, meeting)
+        key = f"meeting-action:{tenant}:{mid}:{source}"
+        saved = ledger.get(key) or {}
+        if error and saved.get("receipt"):
+            # Delivered history is evidence, including historical duplicates.
+            # Never erase it or silently claim its Research ticket was resolved.
+            action.update(copy.deepcopy(saved["receipt"]))
+            results.append(action)
+            continue
+        if error:
+            delivered = next((r for r in [action, *(meeting.get("actions") or [])]
+                              if r.get("source_action_id") == source and r.get("ticket_id")
+                              and r.get("action_id") == r["ticket_id"]
+                              and not r.get("dispatch_error")
+                              and (r.get("downstream") or {}).get("id") == r["ticket_id"]
+                              and (r.get("downstream") or {}).get("target") == "research_tickets"), None)
+            if delivered is not None:
+                action.update(copy.deepcopy(delivered))
+                results.append(action)
+                continue
+            if saved.get("request") is not None:
+                # An older producer may have committed its POST and lost the
+                # response before saving a receipt. Resolve that uncertainty
+                # by the existing deterministic Research identity, never POST
+                # the now-refused source again or hide an open duplicate.
+                digest = hashlib.sha256(json.dumps([tenant, mid, str(source).strip()],
+                    sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
+                tid = "rt-action-" + digest[:32]
+                try:
+                    ticket = _ticket_receipt(_action_request("GET", "/api/research/tickets/" + tid,
+                        tenant, transport=transport), tenant, ticket_id=tid,
+                        origin=saved["request"]["meeting_action"])
+                    if ticket.get("owner") != saved["request"].get("owner"):
+                        raise MeetingOutputRoutingError("research_owner_assignment_mismatch", status_code=502)
+                    receipt = {"action_id": tid, "ticket_id": tid, "state": ticket["action_state"],
+                               "downstream": action_snapshot(ticket)["downstream"], "dispatch_error": None}
+                    ledger.put(key, {"request": saved["request"], "receipt": receipt})
+                    action.update(receipt)
+                    results.append(action)
+                    continue
+                except Exception as exc:
+                    if not isinstance(exc, MeetingOutputRoutingError) or exc.status_code != 404:
+                        action.update(state="dispatch_pending",
+                                      dispatch_error="prior_ticket_source_dispatch_receipt_unresolved")
+                        results.append(action)
+                        continue
+            # Terminal refusal, not an owner outage. In particular do not block
+            # the valid action_reviews in this same frozen chair response.
+            action.update(state="rejected", rejection_reason=error, dispatch_error=None)
+            results.append(action)
+            continue
         # Also guard frozen decisions from older producers/retries. A model's
         # username is not delivery evidence; leave it visibly unresolved and
         # do not create an unreachable ticket or reuse a misleading receipt.
@@ -1451,10 +1526,9 @@ def dispatch_meeting_actions(meeting: dict[str, Any], *, store_path: str | Path 
                 action.update(state="dispatch_pending", dispatch_error=error)
                 results.append(action)
                 continue
-        source = str(action["source_action_id"])
-        key = f"meeting-action:{tenant}:{mid}:{source}"
-        saved = ledger.get(key) or {}
         if saved.get("receipt"):
+            # Ordinary receipt replay follows the existing human validations.
+            # Only identity-collision history is read back before those checks.
             action.update(copy.deepcopy(saved["receipt"]))
             results.append(action)
             continue

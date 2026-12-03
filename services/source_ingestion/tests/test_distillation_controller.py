@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 import copy
 from dataclasses import replace
@@ -1509,10 +1509,12 @@ def test_card_binding_resolves_the_governed_boundary_once_per_day_and_fails_clos
 
     from services.research.tests.test_governed_market_dataset import row
     from services.source_ingestion import distillation_controller as controller
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
     from services.source_ingestion.daily_bars_store import DailyBarsStore
 
     as_of = datetime(2026, 11, 25, 6, 0, tzinfo=timezone.utc)
     store = DailyBarsStore(tmp_path / "store")
+    persist_verified_actions(tmp_path / "store", [])
     days, day = [], date(2026, 11, 24)
     while len(days) < 70:
         if day.weekday() < 5:
@@ -2357,3 +2359,81 @@ def test_controller_confirms_admission_cache_only_after_catch_up(tmp_path, monke
     assert reads == [{}, {}, {7: "fingerprint"}]
     # A separately constructed controller config (process restart) starts cold.
     assert ctl.config_from_env().source_admission_cache.checked == {}
+
+
+@pytest.mark.parametrize("as_of", [
+    datetime(2026, 11, 25, 6, 0, tzinfo=timezone.utc),
+    datetime(2026, 11, 25, 23, 59, tzinfo=timezone.utc),
+    datetime(2026, 11, 26, 0, 30, tzinfo=timezone.utc),
+    datetime(2026, 11, 26, 8, 0, tzinfo=timezone(timedelta(hours=9))),
+])
+def test_card_binding_end_day_is_the_shared_settled_rule(tmp_path, as_of) -> None:
+    """TEMPLATE-SEARCH-WINDOW-ENDS-PREVIOUS-DAY-20261203: the card binding resolves the same end day as before
+    (UTC date of as_of minus one day), now from governed_market_dataset.settled_end_day."""
+    pytest.importorskip("pyarrow")
+    from datetime import date
+
+    from services.research import governed_market_dataset as governed
+    from services.research.tests.test_governed_market_dataset import row
+    from services.source_ingestion import distillation_controller as controller
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
+    from services.source_ingestion.daily_bars_store import DailyBarsStore
+
+    before = (as_of.astimezone(timezone.utc).date() - timedelta(days=1)).isoformat()
+    assert governed.settled_end_day(as_of) == before
+    store = DailyBarsStore(tmp_path / "store")
+    days, day = [], date(2026, 11, 26)
+    while len(days) < 70:
+        if day.weekday() < 5:
+            days.append(day.isoformat())
+        day -= timedelta(days=1)
+    for i, d in enumerate(sorted(days)):
+        store.write_day(d, [row(s, d, 100.0 + i) for s in ("2330.TW", "2317.TW")], ingest_run_id=f"r-{d}")
+    persist_verified_actions(tmp_path / "store", [])
+    env = {"PANTHEON_L2_CARD_DATASET_ID": "governed-market:tw-daily",
+           "GOVERNED_MARKET_STORE_ROOT": str(tmp_path / "store")}
+    controller._BINDING_CACHE.clear()
+    binding = controller.resolve_card_dataset_binding(as_of=as_of, env=env)
+    assert binding["status"] == "bound"
+    assert binding["market_boundary"]["window_end"] == max(d for d in days if d <= before)
+    assert binding["dataset_id"].startswith("gmd-" + binding["market_boundary"]["window_end"] + "-")
+    controller._BINDING_CACHE.clear()
+
+
+def test_card_binding_records_price_adjustment_refreshes_on_new_action_and_fails_closed(tmp_path) -> None:
+    pytest.importorskip("pyarrow")
+    from services.research.tests.test_governed_market_dataset import NOW, build_store
+    from services.source_ingestion import distillation_controller as controller
+    from services.source_ingestion.corporate_action_reader import action_id, persist_verified_actions
+    from services.source_ingestion.price_adjustment import PRICE_ADJUSTMENT_MODE
+
+    store_dir = tmp_path / "store"
+    ds = build_store(store_dir, days=70, symbols=("0050.TW", "2330.TW"), seed_corporate_actions=False)
+    env = {"PANTHEON_L2_CARD_DATASET_ID": "governed-market:tw-daily", "GOVERNED_MARKET_STORE_ROOT": str(store_dir)}
+    controller._BINDING_CACHE.clear()
+    # Missing corporate-action index fails closed.
+    unavailable = controller.resolve_card_dataset_binding(as_of=NOW, env=env)
+    assert unavailable["status"] == "unavailable"
+    assert "corporate_action_reader_unavailable" in unavailable["reason"]
+
+    # Seed empty index -> bound with empty applied_actions.
+    persist_verified_actions(store_dir, [])
+    controller._BINDING_CACHE.clear()
+    first = controller.resolve_card_dataset_binding(as_of=NOW, env=env)
+    assert first["status"] == "bound"
+    assert first["price_adjustment"]["mode"] == PRICE_ADJUSTMENT_MODE
+    assert first["price_adjustment"]["applied_actions"] == []
+
+    # New action lands the same day -> binding cache refreshes automatically without manual clear.
+    act = {
+        "dataset": "tw_corporate_action",
+        "action_id": action_id("TWSE", "0050", "split", ds[-5]),
+        "venue": "TWSE", "symbol": "0050", "action_type": "split", "effective_date": ds[-5],
+        "price_factor": 0.25, "quantity_factor": 4.0, "adjustment_eligible": True,
+        "available_time": f"{ds[-6]}T12:00:00Z",
+    }
+    persist_verified_actions(store_dir, [act])
+    refreshed = controller.resolve_card_dataset_binding(as_of=NOW, env=env)
+    assert refreshed["status"] == "bound"
+    assert [a["action_id"] for a in refreshed["price_adjustment"]["applied_actions"]] == [act["action_id"]]
+    assert refreshed["price_adjustment"]["digest"] != first["price_adjustment"]["digest"]

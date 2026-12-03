@@ -591,6 +591,8 @@ def test_close_capture_both_disabled_and_cli_exits_zero(
         },
         "state": "attempted",
         "trade_date": "2026-11-12",
+        # SOURCE-TW-SUSPENSION-SAME-DAY-COVERAGE: 14:40 is before the 15:00 publish rule -> no request
+        "post_close_suspension": {"sources": {}, "state": "outside_window", "trade_date": "2026-11-12"},
     }
 
 

@@ -306,6 +306,20 @@ class _MockSourceIngestHandler(BaseHTTPRequestHandler):
                 "selected_entry_ids": replayed_entries[:1] if replayed_entries else [],
                 "correlated_resolutions": correlated_resolutions,
             }).encode("utf-8"))
+        elif self.path == "/api/source-ingest/persona-source-provisioning/reconcile":
+            content_len = int(self.headers.get("Content-Length", 0))
+            body = json.loads(self.rfile.read(content_len).decode("utf-8")) if content_len > 0 else {}
+            state_file = getattr(self.server, "state_file", None)
+            if state_file and state_file.exists():
+                state = json.loads(state_file.read_text(encoding="utf-8"))
+                state.setdefault("reconcile_requests", []).append(body)
+                state_file.write_text(json.dumps(state), encoding="utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({
+                "summary": {"conflicts": 0, "unsupported": 0, "skipped": 0, "mutated": 1, "satisfied": 0},
+            }).encode("utf-8"))
         elif self.path == "/api/source-ingest/connectors":
             content_len = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(content_len).decode("utf-8")) if content_len > 0 else {}

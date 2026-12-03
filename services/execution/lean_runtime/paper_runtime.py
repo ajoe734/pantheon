@@ -5888,7 +5888,13 @@ class PaperExecutionAlgorithm:
             events = history.get("events")
             if not isinstance(events, list):
                 raise ValueError("paper_account_fill_history_unreadable")
-            replay = self._replay_account_fills(identity, ids, events, history.get("initial_cash"))
+            pnl_snapshots = history.get("pnl_snapshots")
+            if pnl_snapshots is not None and not isinstance(pnl_snapshots, Mapping):
+                raise ValueError("paper_account_fill_history_unreadable")
+            replay = self._replay_account_fills(
+                identity, ids, events, history.get("initial_cash"),
+                pnl_snapshots=pnl_snapshots,
+            )
             if self._starting_cash_resolved and not math.isclose(
                 self._initial_cash, replay._initial_cash, abs_tol=1e-9, rel_tol=0.0
             ):
@@ -5912,6 +5918,10 @@ class PaperExecutionAlgorithm:
                     "first_event_id": replay._replay_event_ids[0] if events else None,
                     "last_event_id": replay._replay_event_ids[-1] if events else None,
                 }
+                if replay._verified_closed_segments:
+                    replay._fill_replay["verified_closed_segments"] = list(
+                        replay._verified_closed_segments
+                    )
                 if not replay._persist_state():
                     raise ValueError("paper_account_replay_persistence_failed")
                 # Copy only durable book fields; retain runtime dependencies,
@@ -5951,11 +5961,178 @@ class PaperExecutionAlgorithm:
             self._state_binding_error = str(exc)
             return False
 
+    @staticmethod
+    def _is_futures_fill_metadata(metadata: Mapping[str, Any]) -> bool:
+        return (
+            metadata.get("kind") in {"stock_future", "future", "futures"}
+            or str(metadata.get("instrument_id", "")).startswith("ssf:")
+            or str(metadata.get("symbol", "")).startswith("ssf:")
+        )
+
+    @classmethod
+    def _is_legacy_missing_cost_cash_fill(
+        cls, symbol: Any, metadata: Mapping[str, Any],
+    ) -> bool:
+        return (
+            isinstance(symbol, str)
+            and bool(symbol.strip())
+            and cls._taiwan_underlying_key(symbol) is not None
+            and any(key not in metadata for key in ("fee", "tax"))
+        )
+
+    @classmethod
+    def _verify_closed_ancestor_segment(
+        cls,
+        identity: dict[str, str],
+        closed_bid: str,
+        seg_events: list[tuple[datetime, str, dict[str, Any]]],
+        starting_cash: float,
+        pnl_snapshots: Mapping[str, Any] | None,
+    ) -> tuple[float, float]:
+        """Verify a retired ancestor segment ended flat with matching terminal snapshot.
+
+        Covers legacy Taiwan cash-share fills lacking fee/tax keys and
+        stock-future round trips without settlement rows. Retains explicitly
+        recorded non-negative fee/tax components without inventing missing
+        costs, and fails closed on any open position, sequence gap,
+        missing/mismatched snapshot, or cash drift.
+        """
+        net_by_instrument: dict[tuple[str, Any], float] = {}
+        last_fill_ledger_cash: float | None = None
+        known_costs = 0.0
+        for idx, (_at, _eid, event) in enumerate(seg_events, 1):
+            metadata, metrics = event["metadata"], event["metrics"]
+            if metadata.get("paper_account") not in (None, identity):
+                raise ValueError("paper_account_fill_account_mismatch")
+            count = metadata.get("ledger_fill_count")
+            if isinstance(count, bool) or not isinstance(count, int) or count != idx:
+                raise ValueError("paper_account_committed_fill_sequence_gap")
+            raw_cash = metadata.get("ledger_cash")
+            if raw_cash is None or isinstance(raw_cash, bool):
+                raise ValueError("paper_account_closed_segment_ledger_cash_missing")
+            try:
+                fill_ledger_cash = _finite_float(
+                    raw_cash, field="paper_account_closed_segment_ledger_cash",
+                )
+            except ValueError:
+                raise ValueError("paper_account_closed_segment_ledger_cash_invalid") from None
+            symbol = metadata.get("symbol")
+            if not isinstance(symbol, str) or not symbol.strip():
+                raise ValueError("paper_account_fill_symbol_missing")
+            raw_qty = metrics.get("fill_quantity")
+            if isinstance(raw_qty, bool):
+                raise ValueError("paper_account_fill_quantity_invalid")
+            quantity = _finite_float(raw_qty, field="paper_account_fill_quantity")
+            if quantity == 0:
+                raise ValueError("paper_account_zero_fill_quantity")
+            raw_price = metrics.get("fill_price")
+            if isinstance(raw_price, bool):
+                raise ValueError("paper_account_fill_price_invalid")
+            _finite_float(raw_price, field="paper_account_fill_price", positive=True)
+            for key in ("fee", "tax"):
+                if key in metadata:
+                    raw_cost = metadata[key]
+                    if raw_cost is None or isinstance(raw_cost, bool):
+                        raise ValueError(f"paper_account_fill_{key}_invalid")
+                    cost_val = _finite_float(raw_cost, field=f"paper_account_fill_{key}")
+                    if cost_val < 0:
+                        raise ValueError("paper_account_negative_fill_cost")
+                    known_costs += cost_val
+            if cls._is_futures_fill_metadata(metadata):
+                inst_id = str(metadata.get("instrument_id") or "").strip()
+                if not inst_id:
+                    if symbol.strip().startswith("ssf:"):
+                        inst_id = symbol.strip()
+                    else:
+                        raise ValueError("paper_account_closed_segment_instrument_missing")
+                inst_key: tuple[str, Any] = ("stock_future", inst_id)
+            else:
+                tw_key = cls._taiwan_underlying_key(symbol)
+                inst_key = ("cash_share", tw_key if tw_key is not None else symbol.strip())
+            net_by_instrument[inst_key] = net_by_instrument.get(inst_key, 0.0) + quantity
+            last_fill_ledger_cash = fill_ledger_cash
+        if not net_by_instrument or any(abs(qty) > 1e-12 for qty in net_by_instrument.values()):
+            raise ValueError("paper_account_closed_segment_open_position")
+        if (
+            not isinstance(pnl_snapshots, Mapping)
+            or closed_bid not in pnl_snapshots
+            or not isinstance(pnl_snapshots[closed_bid], Mapping)
+        ):
+            raise ValueError("paper_account_closed_segment_snapshot_missing")
+        snap = pnl_snapshots[closed_bid]
+        snap_meta = snap.get("metadata")
+        if snap_meta is not None and not isinstance(snap_meta, Mapping):
+            raise ValueError("paper_account_closed_segment_snapshot_invalid")
+        snap_meta = snap_meta or {}
+        snap_bid = snap.get("binding_id") or snap.get("runtime_binding_id")
+        if (
+            snap.get("event_type") != "pnl_snapshot"
+            or snap_bid != closed_bid
+            or snap.get("runtime_binding_id", snap_bid) != snap_bid
+            or snap_meta.get("binding_id") not in (None, snap_bid)
+            or snap_meta.get("runtime_binding_id") not in (None, snap_bid)
+            or snap.get("deployment_stage") != "paper"
+            or any(snap.get(key) != value for key, value in identity.items() if key != "deployment_mode")
+            or any(snap_meta.get(key) not in (None, value) for key, value in identity.items() if key != "deployment_mode")
+            or snap_meta.get("paper_account") not in (None, identity)
+        ):
+            raise ValueError("paper_account_closed_segment_snapshot_identity_mismatch")
+        if snap.get("created_at") is not None:
+            _, snap_dt = _parse_ledger_timestamp(
+                snap.get("created_at"), field="paper_account_closed_segment_snapshot_time",
+            )
+            if snap_dt < seg_events[-1][0]:
+                raise ValueError("paper_account_closed_segment_snapshot_predates_fill")
+        snap_metrics = snap.get("metrics")
+        if not isinstance(snap_metrics, Mapping):
+            raise ValueError("paper_account_closed_segment_snapshot_invalid")
+        snap_fill_count = snap_metrics.get("fill_count")
+        if (
+            isinstance(snap_fill_count, bool)
+            or not isinstance(snap_fill_count, int)
+            or snap_fill_count != len(seg_events)
+        ):
+            raise ValueError("paper_account_closed_segment_snapshot_fill_count_mismatch")
+        snap_open = snap_metrics.get("open_position_count")
+        if isinstance(snap_open, bool) or not isinstance(snap_open, int):
+            raise ValueError("paper_account_closed_segment_snapshot_invalid")
+        if snap_open != 0:
+            raise ValueError("paper_account_closed_segment_open_position")
+        raw_snap_init = snap_metrics.get("initial_cash")
+        if raw_snap_init is None or isinstance(raw_snap_init, bool):
+            raise ValueError("paper_account_closed_segment_initial_cash_mismatch")
+        try:
+            snap_init = _finite_float(
+                raw_snap_init, field="paper_account_closed_segment_initial_cash", positive=True,
+            )
+        except ValueError:
+            raise ValueError("paper_account_closed_segment_initial_cash_mismatch") from None
+        if not math.isclose(snap_init, starting_cash, abs_tol=1e-9, rel_tol=0.0):
+            raise ValueError("paper_account_closed_segment_initial_cash_mismatch")
+        raw_snap_cash = snap_metrics.get("cash")
+        if raw_snap_cash is None or isinstance(raw_snap_cash, bool):
+            raise ValueError("paper_account_closed_segment_ledger_cash_mismatch")
+        try:
+            snap_cash = _finite_float(raw_snap_cash, field="paper_account_closed_segment_cash")
+        except ValueError:
+            raise ValueError("paper_account_closed_segment_ledger_cash_mismatch") from None
+        if last_fill_ledger_cash is None or not math.isclose(
+            snap_cash, last_fill_ledger_cash, rel_tol=1e-12, abs_tol=1e-8,
+        ):
+            raise ValueError("paper_account_closed_segment_ledger_cash_mismatch")
+        total_known_costs = _finite_float(
+            known_costs, field="paper_account_closed_segment_known_costs",
+        )
+        return float(snap_cash), float(total_known_costs)
+
     @classmethod
     def _replay_account_fills(
         cls, identity: dict[str, str], binding_ids: list[str],
         events: list[Any], initial_cash: Any,
+        *, pnl_snapshots: Mapping[str, Any] | None = None,
     ) -> PaperExecutionAlgorithm:
+        if isinstance(initial_cash, bool):
+            raise ValueError("paper_account_recorded_starting_cash_invalid")
         starting_cash = _finite_float(initial_cash, field="paper_account_recorded_starting_cash", positive=True)
         replay = cls(initial_cash=starting_cash)
         ordered: list[tuple[datetime, str, dict[str, Any]]] = []
@@ -5982,9 +6159,61 @@ class PaperExecutionAlgorithm:
         ordered.sort(key=lambda item: (item[0], item[1]))
         local_counts: dict[str, int] = {}
         replay._replay_event_ids = []
+        replay._verified_closed_segments = []
         if ordered:
             replay._ledger_started_at = ordered[0][2]["created_at"]
-        for _at, eid, event in ordered:
+        non_strict_bindings: list[str] = []
+        non_strict_seen: set[str] = set()
+        for _at, _eid, event in ordered:
+            meta = event["metadata"]
+            bid = event.get("binding_id") or event.get("runtime_binding_id")
+            if (
+                cls._is_futures_fill_metadata(meta)
+                or cls._is_legacy_missing_cost_cash_fill(meta.get("symbol"), meta)
+            ) and bid not in non_strict_seen:
+                non_strict_seen.add(bid)
+                non_strict_bindings.append(bid)
+        start_index = 0
+        if non_strict_bindings:
+            ancestors = set(binding_ids[:-1])
+            for bid in non_strict_bindings:
+                if bid not in ancestors:
+                    if any(
+                        cls._is_futures_fill_metadata(ev["metadata"])
+                        for _at, _eid, ev in ordered
+                        if (ev.get("binding_id") or ev.get("runtime_binding_id")) == bid
+                    ):
+                        raise ValueError("paper_account_futures_recovery_requires_settlement_history")
+                    raise ValueError("paper_account_fill_costs_missing")
+            if len(non_strict_bindings) > 1:
+                raise ValueError("paper_account_closed_segment_multiple_unsupported")
+            closed_bid = non_strict_bindings[0]
+            seg_events = [
+                item for item in ordered
+                if (item[2].get("binding_id") or item[2].get("runtime_binding_id")) == closed_bid
+            ]
+            if ordered[:len(seg_events)] != seg_events:
+                raise ValueError("paper_account_closed_segment_not_initial")
+            snap_cash, known_costs = cls._verify_closed_ancestor_segment(
+                identity, closed_bid, seg_events, starting_cash, pnl_snapshots,
+            )
+            gross_segment_pnl = _finite_float(
+                (float(snap_cash) - float(starting_cash)) + float(known_costs),
+                field="paper_account_closed_segment_realized_pnl",
+            )
+            replay._performance_binding_id = binding_ids[-1]
+            replay._paper_account = identity
+            replay._cash = float(snap_cash)
+            replay._realized_pnl = gross_segment_pnl
+            replay._total_costs = float(known_costs)
+            replay._fill_count = len(seg_events)
+            replay._first_fill_at = seg_events[0][2]["created_at"]
+            replay._last_fill_at = seg_events[-1][2]["created_at"]
+            replay._replay_event_ids.extend(eid for _at, eid, _ev in seg_events)
+            replay._verified_closed_segments.append(closed_bid)
+            local_counts[closed_bid] = len(seg_events)
+            start_index = len(seg_events)
+        for _at, eid, event in ordered[start_index:]:
             metadata, metrics = event["metadata"], event.get("metrics") or {}
             bid = event.get("binding_id") or event.get("runtime_binding_id")
             local_counts[bid] = local_counts.get(bid, 0) + 1
@@ -5996,9 +6225,7 @@ class PaperExecutionAlgorithm:
                 raise ValueError("paper_account_fill_account_mismatch")
             # Futures need settlement/margin events too: refusing them is safer
             # than inventing a cash-share book from a derivative fill.
-            if (metadata.get("kind") in {"stock_future", "future", "futures"}
-                    or str(metadata.get('instrument_id', '')).startswith('ssf:')
-                    or str(metadata.get('symbol', '')).startswith('ssf:')):
+            if cls._is_futures_fill_metadata(metadata):
                 raise ValueError("paper_account_futures_recovery_requires_settlement_history")
             symbol = metadata.get("symbol")
             if not isinstance(symbol, str) or not symbol.strip():
@@ -6007,9 +6234,7 @@ class PaperExecutionAlgorithm:
             price = _finite_float(metrics.get("fill_price"), field="paper_account_fill_price", positive=True)
             if quantity == 0:
                 raise ValueError("paper_account_zero_fill_quantity")
-            if replay._taiwan_underlying_key(symbol) is not None and any(
-                key not in metadata for key in ("fee", "tax")
-            ):
+            if cls._is_legacy_missing_cost_cash_fill(symbol, metadata):
                 raise ValueError("paper_account_fill_costs_missing")
             costs = 0.0
             for key in ("fee", "tax"):
@@ -9727,6 +9952,8 @@ class PaperRuntimeService:
                 ledger["positions"], {symbol: mark.price for symbol, mark in provider_marks.items()}
             ),
         }
+        if ledger.get("paper_account") is not None:
+            metadata["paper_account"] = dict(ledger["paper_account"])
         common_metrics = {
             "portfolio_value": sample.portfolio_value,
             "initial_cash": sample.initial_cash,

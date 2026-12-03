@@ -3902,34 +3902,11 @@ else:
     if list(adapter_cfg.get("contracts") or []) != contracts:
         raise SystemExit(f"Adapter fetch_config contracts mismatch: {adapter_cfg.get('contracts')!r} != {contracts!r}")
 
-desired_requirement = {
-    "connector_id": connector_id,
-    "provider": "FinMind" if is_finmind else "TAIFEX",
-    "dataset": dataset,
-    "source_class": "live_pull" if is_fund else "taiwan_chip" if is_finmind else "derivatives_chip",
-    "cadence": "daily",
-    "schedule_interval_seconds": interval_seconds,
-    "priority": priority,
-    "enabled": True,
-}
-if not is_fund:
-    conn_meta = dict(conn_dict.get("metadata") or {})
-    if is_finmind:
-        # Code-reviewed FinMind Sponsor Pro connector: mark it approved through the same connector
-        # metadata marker the persona reconciler's require_connector_approved gate reads for
-        # registered custom connectors (TAIFEX precedent). The gate stays enforced.
-        conn_meta["approval_status"] = "approved"
-        conn_meta["approval_authority"] = "code_reviewed_finmind_sponsorpro_connector"
-    conn_meta["persona_source_reconciliation"] = {
-        "managed_by": "persona_source_provisioning_reconciler",
-        "desired_state": desired_requirement,
-    }
-    conn_dict["metadata"] = conn_meta
-# FinMind fundamentals connectors (monthly revenue, quarterly statements, valuation) are provider
-# allowlisted in the persona source reconciler, which is the single writer of their
-# persona_source_reconciliation marker and decides require_connector_approved from that allowlist.
-# The refresh registers the bare adapter contract so a repeated run can never differ from what the
-# reconciler stored (RC2: "Connector already registered with different contract").
+# All bounded refresh connectors (FinMind fundamentals, FinMind broker, and TAIFEX SSF) are
+# allowlisted by exact connector id in the persona source reconciler, which is the single writer
+# of persona_source_reconciliation and decides require_connector_approved from that allowlist.
+# The refresh registers the bare adapter contract (no marker and no injected approval metadata)
+# so a repeated run matches the reconciler-owned persisted contract (RC2).
 
 
 def request_json(url: str, *, method: str = "GET", payload: dict | None = None, timeout: float = 30.0) -> dict:
@@ -3951,6 +3928,77 @@ def request_json(url: str, *, method: str = "GET", payload: dict | None = None, 
     except Exception as exc:
         raise SystemExit(f"Request {method} {url} failed: {exc}") from exc
 
+
+default_desired_path = (
+    Path(os.environ.get("PANTHEON_REMOTE_DIR") or os.getcwd())
+    / "services"
+    / "source_ingestion"
+    / "default_desired_state.json"
+)
+if default_desired_path.is_file():
+    desired_payload = json.loads(default_desired_path.read_text(encoding="utf-8"))
+else:
+    desired_payload = {
+        "authority": "deployment://source-ingest/default-public-market-requirement",
+        "personas": [
+            {
+                "created_at": "2026-07-14T00:00:00Z",
+                "lifecycle_state": "research_only",
+                "mandate": "Maintain a credential-free official Taiwan market reference feed for governed research.",
+                "name": "Source Ingest Public Market Baseline",
+                "persona_id": "persona-source-ingest-public-market",
+                "required_data_sources": [],
+            }
+        ],
+        "schema_version": "source_ingest_desired_state.v1",
+    }
+target_requirement = {
+    "cadence": "daily",
+    "connector_candidates": [connector_id],
+    "dataset": dataset,
+    "market": "TW",
+    "policy_gates": [
+        "require_connector_approved",
+        "require_schedule_active",
+        "require_source_health_ok",
+        "no_live_capital",
+    ],
+    "source_class": "live_pull",
+}
+personas = list(desired_payload.get("personas") or [])
+reconcile_persona = None
+if personas and isinstance(personas[0], dict):
+    req_sources = [
+        r
+        for r in (personas[0].get("required_data_sources") or [])
+        if isinstance(r, dict) and connector_id not in (r.get("connector_candidates") or [])
+    ]
+    req_sources.append(target_requirement)
+    personas[0]["required_data_sources"] = req_sources
+    desired_payload["personas"] = personas
+    reconcile_persona = {
+        **personas[0],
+        "required_data_sources": [target_requirement],
+    }
+
+if not is_fund and reconcile_persona is not None:
+    # TAIFEX SSF and FinMind broker are not in default_desired_state.json, so the steady
+    # authoritative snapshot retires them (status=disabled + retired_by_authoritative_snapshot)
+    # between runs, and a fresh store does not yet hold them. Reconcile the single target
+    # requirement through the reconciler first so it writes/restores its own marker and enabled
+    # status before the bare adapter contract registration binds the run-scoped fetch config.
+    reconcile_resp = request_json(
+        f"{api_url}/api/source-ingest/persona-source-provisioning/reconcile",
+        method="POST",
+        payload={"persona": reconcile_persona, "dry_run": False, "authoritative_snapshot": False},
+    )
+    reconcile_summary = reconcile_resp.get("summary") if isinstance(reconcile_resp, dict) else None
+    if isinstance(reconcile_summary, dict) and (
+        int(reconcile_summary.get("conflicts") or 0) > 0
+        or int(reconcile_summary.get("unsupported") or 0) > 0
+        or int(reconcile_summary.get("skipped") or 0) > 0
+    ):
+        raise SystemExit(f"Persona source reconciliation did not converge for {connector_id}: {reconcile_resp}")
 
 request_json(
     f"{api_url}/api/source-ingest/connectors",
@@ -4017,53 +4065,6 @@ if enqueued_items:
                 f"Active-universe schedule did not cover full FinMind universe; missing={uncovered}"
             )
 
-default_desired_path = (
-    Path(os.environ.get("PANTHEON_REMOTE_DIR") or os.getcwd())
-    / "services"
-    / "source_ingestion"
-    / "default_desired_state.json"
-)
-if default_desired_path.is_file():
-    desired_payload = json.loads(default_desired_path.read_text(encoding="utf-8"))
-else:
-    desired_payload = {
-        "authority": "deployment://source-ingest/default-public-market-requirement",
-        "personas": [
-            {
-                "created_at": "2026-07-14T00:00:00Z",
-                "lifecycle_state": "research_only",
-                "mandate": "Maintain a credential-free official Taiwan market reference feed for governed research.",
-                "name": "Source Ingest Public Market Baseline",
-                "persona_id": "persona-source-ingest-public-market",
-                "required_data_sources": [],
-            }
-        ],
-        "schema_version": "source_ingest_desired_state.v1",
-    }
-personas = list(desired_payload.get("personas") or [])
-if personas and isinstance(personas[0], dict):
-    req_sources = [
-        r
-        for r in (personas[0].get("required_data_sources") or [])
-        if isinstance(r, dict) and connector_id not in (r.get("connector_candidates") or [])
-    ]
-    req_sources.append(
-        {
-            "cadence": "daily",
-            "connector_candidates": [connector_id],
-            "dataset": dataset,
-            "market": "TW",
-            "policy_gates": [
-                "require_connector_approved",
-                "require_schedule_active",
-                "require_source_health_ok",
-                "no_live_capital",
-            ],
-            "source_class": "live_pull",
-        }
-    )
-    personas[0]["required_data_sources"] = req_sources
-    desired_payload["personas"] = personas
 print(json.dumps(desired_payload))
 PREPARE_DATASET_PY
   )" || error "failed to prepare bounded source refresh dataset ${dataset} for ${connector_id}"
