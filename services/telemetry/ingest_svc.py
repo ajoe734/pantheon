@@ -1243,7 +1243,8 @@ class CanonicalFillHistoryReader:
             if not rows and len(lineage) == 1:
                 return {'complete': True, 'initial_cash': None, 'unfunded': True, 'events': [],
                         'paper_account': identity, 'binding_lineage': ids, 'bindings': lineage}
-            seen, cash_values, fills, checkpoints = set(), set(), [], {}
+            seen, cash_values, fills, checkpoints, pnl_snapshots = set(), set(), [], {}, {}
+            pnl_snapshot_keys: dict[str, tuple[datetime, str]] = {}
             for event in rows:
                 meta = event.get('metadata') or {}
                 bid = event.get('binding_id') or event.get('runtime_binding_id')
@@ -1266,8 +1267,6 @@ class CanonicalFillHistoryReader:
                     cash_values.add(float(meta['ledger_initial_cash']))
                 kind = event.get('event_type')
                 if kind == 'paper_fill_simulated':
-                    if meta.get('kind') == 'stock_future':
-                        return incomplete('paper_account_futures_recovery_requires_settlement_history')
                     fills.append(event)
                 elif kind == 'paper_futures_settled':
                     # Fill-only cash replay cannot recreate daily margin/session
@@ -1283,7 +1282,17 @@ class CanonicalFillHistoryReader:
                     count = metrics.get('fill_count')
                     if isinstance(count, bool) or not isinstance(count, int) or count < 0:
                         return incomplete('paper_account_history_checkpoint_invalid')
-                    checkpoints[bid] = (count, bool(meta.get('paper_account')))
+                    created_at = event.get('created_at')
+                    if not isinstance(created_at, str) or not created_at.strip():
+                        return incomplete('paper_account_history_checkpoint_invalid')
+                    parsed_snap_at = datetime.fromisoformat(created_at.strip().replace('Z', '+00:00'))
+                    if parsed_snap_at.tzinfo is None or parsed_snap_at.utcoffset() is None:
+                        return incomplete('paper_account_history_checkpoint_invalid')
+                    snap_key = (parsed_snap_at.astimezone(timezone.utc), eid)
+                    if bid not in pnl_snapshot_keys or snap_key > pnl_snapshot_keys[bid]:
+                        pnl_snapshot_keys[bid] = snap_key
+                        pnl_snapshots[bid] = event
+                        checkpoints[bid] = (count, bool(meta.get('paper_account')))
                 else:
                     return incomplete('paper_account_history_event_type_unavailable')
             if len(cash_values) != 1:
@@ -1292,15 +1301,28 @@ class CanonicalFillHistoryReader:
             # checkpoint: missing terminal fills cannot look like a new account.
             from services.execution.lean_runtime.paper_runtime import PaperExecutionAlgorithm
             initial_cash = next(iter(cash_values))
-            replay = PaperExecutionAlgorithm._replay_account_fills(identity, ids, fills, initial_cash)
+            replay = PaperExecutionAlgorithm._replay_account_fills(
+                identity, ids, fills, initial_cash, pnl_snapshots=pnl_snapshots,
+            )
             for bid, (count, global_count) in checkpoints.items():
-                available = len(fills) if global_count else sum(e.get('binding_id') == bid for e in fills)
+                available = len(fills) if global_count else sum(
+                    (e.get('binding_id') or e.get('runtime_binding_id')) == bid for e in fills
+                )
                 if count > available:
                     return incomplete('paper_account_committed_fill_history_gap')
             ordered = sorted(fills, key=lambda e: (
-                datetime.fromisoformat(e['created_at'].replace('Z', '+00:00')), e['event_id']))
-            return {'complete': True, 'initial_cash': replay._initial_cash, 'events': ordered,
-                    'paper_account': identity, 'binding_lineage': ids, 'bindings': lineage}
+                datetime.fromisoformat(e['created_at'].replace('Z', '+00:00')).astimezone(timezone.utc), e['event_id']))
+            result = {
+                'complete': True,
+                'initial_cash': replay._initial_cash,
+                'events': ordered,
+                'paper_account': identity,
+                'binding_lineage': ids,
+                'bindings': lineage,
+            }
+            if pnl_snapshots:
+                result['pnl_snapshots'] = pnl_snapshots
+            return result
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
             reason = str(exc) if str(exc).startswith('paper_account_') else 'paper_account_history_unreadable'
             return incomplete(reason)
