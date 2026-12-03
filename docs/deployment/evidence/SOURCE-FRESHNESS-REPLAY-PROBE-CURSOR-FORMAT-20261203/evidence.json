@@ -9,7 +9,14 @@
     "replay_hosted.py": "Added _watermark_run_label(watermark) using rpartition('#') and matched incident receipt ingest-3ec22b9a1f2f (status 'completed') by the bundle run label after the final '#' ('status-recollect-2025-12-02'). Any other label, non-string, or missing '#' still returns exit 77. Baseline commit/SHA-256 and all verdict logic are unchanged.",
     "verify_replay_local.py": "Updated synthetic journals to use the real hosted collector cursor form ('2026-12-02T16:04:55Z#status-recollect-2025-12-02') and proved exit 0 (real cursor passes), exit 77 (wrong label, missing '#', missing incident receipt), and exit 1 (baseline-fresh and candidate-stale), while keeping the write/network audit hook, clock cutoff, and snapshot byte-immutability checks.",
     "README.md": "Updated the documented docker run command to set -w /workspace and -e PYTHONPATH=/workspace (alongside --pull never --network none --read-only --memory 1g --cpus 1 --cap-drop ALL --security-opt no-new-privileges -e PYTHONDONTWRITEBYTECODE=1 and read-only mounts) and documented the cursor run-label match and local verifier coverage.",
-    "problem-register.md": "Registered SOURCE-FRESHNESS-REPLAY-PROBE-CURSOR-FORMAT-20261203 in the RC2 row 'Same class, health that lies: source freshness (market-data owner cb4f6795)'."
+    "problem-register.md": "Registered SOURCE-FRESHNESS-REPLAY-PROBE-CURSOR-FORMAT-20261203 in the RC2 row 'Same class, health that lies: source freshness (market-data owner cb4f6795)', preserving both the PR #8318 (c1e5259d9) follow-up sentence and the updated status column (3 Markdown table columns, NF=5)."
+  },
+  "dev_sync": {
+    "prior_reviewed_head": "7d70e8f01b14d0be5fe7e31b708d478b62bc319a",
+    "merged_origin_dev": "aec6ccbf0",
+    "sync_commit": "e7d906c87",
+    "conflict_resolved": "docs/operations/problem-register.md line 359 (RC2 source-freshness row) conflicted with PR #8318 (c1e5259d9); resolved by keeping both the #8318 follow-up sentence and the updated status column while preserving 3 table columns (NF=5).",
+    "probe_files_diff_vs_prior_head": "empty (zero changes to replay_hosted.py, verify_replay_local.py, or README.md vs 7d70e8f01)"
   },
   "scope": {
     "docs_only": true,
