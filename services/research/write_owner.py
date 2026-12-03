@@ -665,8 +665,13 @@ class ResearchWriteOwner:
                 self._action_error("Stale expected_original_revision")
             if (ticket["revision"] != 0 or ticket["status"] != "open"
                     or len(ticket["lifecycle_history"]) != 1
+                    or ticket["lifecycle_history"][0].get("from_status") is not None
+                    or ticket["lifecycle_history"][0].get("to_status") != "open"
+                    or ticket["lifecycle_history"][0].get("action") is not None
+                    or ticket.get("required_actor") != ticket["owner"]
                     or any(ticket.get(k) for k in ("submitted_at", "reviewed_at", "review_decision", "human_input",
-                                                   "input_request", "evidence_refs", "linked_artifacts", "linked_experiments"))):
+                                                   "input_request", "evidence_refs", "linked_artifacts", "linked_experiments",
+                                                   "closed_at", "archived_at"))):
                 self._action_error("Only untouched, unsubmitted historical duplicate work can be retired")
             notes = conn.execute(f"SELECT 1 FROM {self._notes_store.table} "
                 "WHERE payload->'_meeting_binding'->>'tenant_id' = %s "

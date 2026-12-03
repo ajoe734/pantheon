@@ -1045,3 +1045,35 @@ def test_duplicate_retirement_preserves_existing_work_and_current_original(world
     before = copy.deepcopy(world[2]._tickets_store.list_all())
     assert retire(world, original, duplicate).status_code == 409
     assert world[2]._tickets_store.list_all() == before
+
+
+def test_duplicate_saved_work_and_retirement_serialize(world):
+    original, duplicate = duplicate_pair(world)
+    def save():
+        return world[1].post("/api/research/notes", headers=headers("persona-1", ("persona",)), json={
+            "meeting_ticket_id": duplicate["ticket_id"], "idempotency_key": "racing-work",
+            "title": "Actual work", "body": "Must prevent retirement if acknowledged first"})
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        write, disposition = pool.submit(save), pool.submit(retire, world, original, duplicate)
+        codes = (write.result().status_code, disposition.result().status_code)
+    assert codes in {(200, 409), (409, 200)}
+    assert world[2]._tickets_store.get(original["ticket_id"])["revision"] == original["revision"]
+
+
+def test_duplicate_budget_and_fields_changed(world):
+    original, duplicate = duplicate_pair(world)
+    store = world[2]._tickets_store
+    before = store.get(duplicate["ticket_id"])
+    advance(retire(world, original, duplicate))
+    after = store.get(duplicate["ticket_id"])
+    changed = sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
+    assert changed == sorted(["action_state", "status", "revision", "updated_at", "closed_at", "required_actor",
+                              "duplicate_disposition", "lifecycle_history"])
+    growth = len(json.dumps(after).encode()) - len(json.dumps(before).encode())
+    assert growth < 8192 and len(after["lifecycle_history"]) == 2
+    with store._connect() as conn:
+        pg_bytes = conn.execute(f"SELECT octet_length(payload::text) FROM {store.table} WHERE record_id = %s",
+                                (duplicate["ticket_id"],)).fetchone()[0]
+    print("DUPLICATE_BUDGET " + json.dumps({"changed_fields": changed, "growth_encoded_bytes": growth,
+        "event_encoded_bytes": len(json.dumps(after["lifecycle_history"][-1]).encode()),
+        "row_postgres_text_bytes": pg_bytes, "history_entries": len(after["lifecycle_history"])}))
