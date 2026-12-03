@@ -13,6 +13,8 @@ import os
 import queue
 import re
 import time
+from collections import deque
+from itertools import islice
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -134,6 +136,10 @@ _DEDUPE_FIELDS_BY_RECORD_TYPE: Dict[str, str] = {
     "evidence_item": "evidence_dedupe_key",
 }
 _CONCURRENT_LOOKUP_INDEX_SPECS: tuple[tuple[str, str], ...] = (
+    (
+        "source_evidence_change_xid_idx",
+        "(evidence_tenant_id, change_xid) WHERE record_type = 'source_record'",
+    ),
     (
         "source_evidence_dedupe_lookup_idx",
         f"(record_type, {_DEDUPE_KEY_EXPR}, append_id DESC, {_TENANT_SCOPE_EXPR})",
@@ -535,7 +541,7 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
                 }
                 # Catalog-only check (pg_attribute/pg_attrdef/pg_index): a schema that is already current takes no
                 # ACCESS EXCLUSIVE (ALTER TABLE) and no SHARE (CREATE INDEX) lock, so a busy table cannot fail the start.
-                state = self._read_projection_state(conn, projections)
+                state = self._read_projection_state(conn, {**projections, "change_xid": None})
                 missing = [name for name in projections if name not in state]
                 marker_current = state.get("evidence_verified", {}).get("comment") == marker
                 # Bound the wait for ACCESS EXCLUSIVE so a busy old container cannot hang
@@ -550,16 +556,21 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
                 )
                 executed: list[str] = []
                 try:
-                    if missing or rewrite_columns:
-                        alterations = ", ".join(
+                    if missing or rewrite_columns or "change_xid" not in state:
+                        alterations = [
                             ("DROP COLUMN " + name + ", ADD COLUMN " if rewrite_columns and name in _REWRITTEN_PROJECTIONS and name in state else "ADD COLUMN IF NOT EXISTS ")
                             + f"{name} {kind} GENERATED ALWAYS AS ({expr}) STORED"
                             for name, (kind, expr) in projections.items()
                             if name in missing or (rewrite_columns and name in _REWRITTEN_PROJECTIONS)
-                        )
+                        ]
+                        if "change_xid" not in state:
+                            # Nullable, no default: a catalog addition, no rewrite
+                            # or payload backfill on an already current table.
+                            alterations.append("ADD COLUMN IF NOT EXISTS change_xid xid8")
+                        alterations = ", ".join(alterations)
                         self._execute_ddl_with_lock_retry(conn, f"ALTER TABLE {self.table} {alterations}", "alter_table", budget)
                         executed.append("alter_table")
-                        state = self._read_projection_state(conn, projections)
+                        state = self._read_projection_state(conn, {**projections, "change_xid": None})
                     if state.get("evidence_verified", {}).get("comment") != marker:
                         self._execute_ddl_with_lock_retry(
                             conn, f"COMMENT ON COLUMN {self.table}.evidence_verified IS '{marker}'", "comment_marker", budget
@@ -636,7 +647,7 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
                 generated = generated.decode()
             # A same-named column that is not a stored generated one is not the projection: treat it as missing so the
             # ALTER (ADD COLUMN IF NOT EXISTS) behaves as before; it never rewrites a plain column.
-            if generated != "s":
+            if generated != "s" and values[0] != "change_xid":
                 continue
             state[values[0]] = {"expression": values[2], "comment": values[3]}
         return state
@@ -872,10 +883,10 @@ class PostgresSourceEvidenceRepository(InMemoryEvidenceRepository):
         with self._get_connection() as conn:
             conn.execute(
                 f"""
-                INSERT INTO {self.table} (record_id, record_type, payload)
-                VALUES (%s, %s, %s::jsonb)
+                INSERT INTO {self.table} (record_id, record_type, payload, change_xid)
+                VALUES (%s, %s, %s::jsonb, pg_current_xact_id())
                 ON CONFLICT (record_type, record_id)
-                DO UPDATE SET payload = EXCLUDED.payload
+                DO UPDATE SET payload = EXCLUDED.payload, change_xid = pg_current_xact_id()
                 """,
                 (
                     scoped_id,
@@ -1665,28 +1676,56 @@ def read_source_records_page(
     return matching[start:end], (end if end < len(matching) else None)
 
 
+class SourceAdmissionCapacityError(RuntimeError):
+    """Discovery cannot advance safely beyond its configured row cap."""
+
+
 @dataclass
 class SourceAdmissionCache:
-    """Disposable receipt memo, owned by one controller/queue configuration.
+    """Disposable, bounded discovery and admission memo for one controller.
 
-    Only confirmed durable admissions are cached. Clearing/restarting is safe:
-    the queue's version receipts remain authoritative. Beyond the cap, reads
-    fall back to checking receipts, never to dropping sources.
+    Only ``checked`` is a confirmed durable admission. Scan cursors and dirty
+    ids survive a canceled statement; payloads never live here. The commit
+    watermark is a snapshot xmin (xid8), not an append/sequence watermark.
+    The cap includes ineligible rows. Exhaustion fails explicitly before a
+    cursor can skip an untracked row; restart always rebuilds from receipts.
     """
 
     max_entries: int = 1_000_000
     checked: dict[int, str] = field(default_factory=dict)
     pending: dict[int, str] = field(default_factory=dict)
     scope: tuple[str, str, str] | None = None
+    revisions: dict[int, str | None] = field(default_factory=dict)
+    eligible: set[int] = field(default_factory=set)
+    dirty: set[int] = field(default_factory=set)
+    ready: dict[int, str] = field(default_factory=dict)
+    prune_ids: deque[int] = field(default_factory=deque)
+    baseline_after: int = -1
+    low_bound: str | None = None
+    high_bound: str | None = None
+    change_after: tuple[str, int] | None = None
+    baseline_complete: bool = False
+
+    def reset(self, scope: tuple[str, str, str]) -> None:
+        fresh = SourceAdmissionCache(max_entries=self.max_entries, scope=scope)
+        self.__dict__.update(fresh.__dict__)
+
+    def forget(self, append_id: int) -> None:
+        for mapping in (self.revisions, self.checked, self.ready, self.pending):
+            mapping.pop(append_id, None)
+        self.eligible.discard(append_id)
+        self.dirty.discard(append_id)
 
     def remember(self, append_id: int, fingerprint: str) -> None:
         if append_id in self.checked or len(self.checked) < self.max_entries:
             self.checked[append_id] = fingerprint
 
     def confirm_admitted(self) -> None:
-        """Call only after catch_up returned and admitted the whole batch."""
+        """Only after catch_up durably admitted the whole returned batch."""
         for append_id, fingerprint in self.pending.items():
             self.remember(append_id, fingerprint)
+            if self.ready.get(append_id) == fingerprint:
+                self.ready.pop(append_id)
         self.pending.clear()
 
 
@@ -1705,11 +1744,11 @@ def read_source_records_for_tenant(
     statements and constrain rows by their persisted tenant claim. JSONL is
     retained for local/test configurations, but the caller still supplies an
     explicit tenant and the repository's tenant index enforces that scope.
-    With ``limit``, a compact fingerprint projection detects old-id revisions;
-    only unknown/changed rows need payloads, Python decoding or receipt reads.
-    Each payload query fetches at most that batch size. The projection also
-    supplies the eligible count, without a second full COUNT. Concurrent writes
-    after the projection are observed next tick; fetches recheck eligibility.
+    With ``limit``, stored change_xid ranges detect old-id revisions. Only
+    new/rewritten rows need payloads, eligibility checks or receipt reads.
+    A restart baselines all tenant source ids once, including legacy NULL
+    markers. Every statement releases its snapshot before Python processing.
+    The memo supplies the eligibility count; no per-tick COUNT or JSON filter.
     Without ``limit`` the original read API remains available to other callers.
     """
     tenant = str(tenant_id or "").strip()
@@ -1755,16 +1794,6 @@ def read_source_records_for_tenant(
     records: list[SourceRecord] = []
     where = "record_type = %s AND payload->'metadata'->>'tenant_id' = %s"
     params: tuple[Any, ...] = ("source_record", tenant)
-    if limit is not None:
-        # Match SourceRecord's missing-status default and Python truthiness for
-        # the collector marker, including legacy boolean/container values.
-        where += (
-            " AND COALESCE(payload->>'status', 'normalized') = 'normalized'"
-            " AND NOT (payload->>'source_type' = 'market' AND "
-            "COALESCE(payload->'metadata'->'collector_market_bundle', 'null'::jsonb) "
-            "NOT IN ('null'::jsonb, 'false'::jsonb, '0'::jsonb, "
-            "'\"\"'::jsonb, '[]'::jsonb, '{}'::jsonb))"
-        )
 
     def read_rows(sql: str, values: tuple[Any, ...]) -> list[Any]:
         # execute() consumes the result before returning; autocommit releases
@@ -1796,7 +1825,7 @@ def read_source_records_for_tenant(
 
     read_started = time.monotonic()
     if summary is not None:
-        summary.update(source_read_statements=0, source_longest_read_upper_seconds=0.0)
+        summary.update(source_read_statements=0, source_longest_read_upper_seconds=0.0, source_payloads_decoded=0)
     try:
         if limit is None:
             rows = read_rows(f"SELECT payload FROM {table} WHERE {where} ORDER BY append_id ASC", params)
@@ -1805,67 +1834,181 @@ def read_source_records_for_tenant(
         cache = admission_cache if admission_cache is not None else SourceAdmissionCache()
         scope = (dsn, table, tenant)
         if cache.scope != scope:
-            cache.checked.clear()
-            cache.scope = scope
+            cache.reset(scope)
         cache.pending.clear()
-        live_ids = set()
-        changed = []
-        after = -1
-        projection_page_size = 10_000
-        while True:
-            # Page physical append ids before filtering eligibility. Putting
-            # JSON predicates in WHERE makes Postgres underestimate the page
-            # and repeatedly sort/scan history. Here the primary key supplies
-            # the page; only compact ids/fingerprints are materialized, and
-            # noneligible rows advance the cursor without hashing their JSON.
-            projection = read_rows(
-                f"WITH batch AS MATERIALIZED (SELECT append_id, CASE WHEN {where} "
-                f"THEN md5(payload::text) END AS payload_fingerprint FROM {table} "
-                "WHERE append_id > %s ORDER BY append_id ASC LIMIT %s) "
-                "SELECT append_id, payload_fingerprint FROM batch ORDER BY append_id ASC",
-                (*params, after, projection_page_size),
+        stored_scope = "record_type = 'source_record' AND evidence_tenant_id = %s"
+        partial = False
+
+        def values(row: Any, *names: str) -> tuple[Any, ...]:
+            return tuple(row[name] for name in names) if isinstance(row, dict) else tuple(row)
+
+        def resumable_read(sql: str, params: tuple[Any, ...]) -> list[Any] | None:
+            nonlocal partial
+            try:
+                return read_rows(sql, params)
+            except Exception as exc:
+                if getattr(exc, "sqlstate", None) != "57014" and type(exc).__name__ != "QueryCanceled":
+                    raise
+                partial = True
+                logger.warning("Source discovery statement canceled; retaining cursor and pending ids")
+                return None
+
+        # Fixed-cost, payload-free deletion reconciliation on the existing tick,
+        # independent of change discovery: at most 1000 known ids. There is no
+        # delete writer today. A future retention owner must accept this bounded
+        # delay or provide deletion revisions before enabling retention.
+        probe = list(islice(cache.prune_ids, 1000))
+        if probe:
+            rows = resumable_read(
+                f"SELECT append_id FROM {table} WHERE {stored_scope} AND append_id = ANY(%s)",
+                (tenant, probe),
             )
-            for row in projection:
-                append_id, fingerprint = ((row[0], row[1]) if isinstance(row, tuple)
-                                          else (row["append_id"], row["payload_fingerprint"]))
-                after = append_id
-                if fingerprint is not None:
-                    live_ids.add(append_id)
-                    if cache.checked.get(append_id) != fingerprint:
-                        changed.append(append_id)
-            if len(projection) < projection_page_size:
+            if rows is not None:
+                live = {int(values(row, "append_id")[0]) for row in rows}
+                for append_id in probe:
+                    cache.prune_ids.popleft()
+                    if append_id in live:
+                        cache.prune_ids.append(append_id)
+                    else:
+                        cache.forget(append_id)
+
+        if cache.high_bound is None:
+            rows = resumable_read("SELECT pg_snapshot_xmin(pg_current_snapshot())::text AS high_bound", ())
+            if rows is not None:
+                cache.high_bound = str(values(rows[0], "high_bound")[0])
+                if cache.low_bound is None:
+                    # Capture BEFORE the baseline. A transaction that allocated
+                    # an old append_id but commits after that page remains >= low.
+                    cache.low_bound = cache.high_bound
+        page_size = 10_000
+        while cache.high_bound is not None:
+            if not cache.baseline_complete:
+                projection = resumable_read(
+                    # Bound physical work even across a long run of other
+                    # record types/tenants. Filtering before LIMIT could scan
+                    # the entire remaining heap just to prove end-of-baseline.
+                    f"WITH batch AS MATERIALIZED (SELECT append_id, record_type, evidence_tenant_id, change_xid "
+                    f"FROM {table} WHERE append_id > %s ORDER BY append_id LIMIT %s) "
+                    "SELECT append_id, change_xid::text AS change_xid, "
+                    "(record_type = 'source_record' AND evidence_tenant_id = %s) AS in_scope "
+                    "FROM batch ORDER BY append_id",
+                    (cache.baseline_after, page_size, tenant),
+                )
+            else:
+                # The fixed high came from an earlier snapshot xmin. Recheck it
+                # in this statement's snapshot too: no transaction spans pages.
+                # No transaction with xid < high can still commit later. A lower
+                # xid still in progress pins xmin, so it cannot be skipped by a
+                # higher xid that happens to commit first.
+                cursor = "" if cache.change_after is None else " AND (change_xid, append_id) > (%s::xid8, %s)"
+                projection = resumable_read(
+                    f"SELECT append_id, change_xid::text AS change_xid FROM {table} "
+                    f"WHERE {stored_scope} AND change_xid >= %s::xid8 AND change_xid < %s::xid8 "
+                    "AND change_xid < pg_snapshot_xmin(pg_current_snapshot())" + cursor +
+                    " ORDER BY change_xid, append_id LIMIT %s",
+                    (tenant, cache.low_bound, cache.high_bound,
+                     *((cache.change_after or ()) if cursor else ()), page_size),
+                )
+            if projection is None:
                 break
-        # Prune deleted/ineligible rows so the memo cannot retain old history.
-        for append_id in cache.checked.keys() - live_ids:
-            del cache.checked[append_id]
-        if summary is not None:
-            summary.update(eligible_source_count=len(live_ids), source_read_limit=limit,
-                           source_summary_origin="source-ingest.postgres.eligible_fingerprints",
-                           source_changed_count=len(changed), source_payloads_decoded=0,
-                           source_cached_count=len(cache.checked))
-        del projection, live_ids
-        for start in range(0, len(changed), limit):
-            rows = read_rows(
-                f"SELECT payload, append_id, md5(payload::text) AS payload_fingerprint FROM {table} "
-                f"WHERE {where} AND append_id = ANY(%s) ORDER BY append_id ASC",
-                (*params, changed[start:start + limit]),
+            for row in projection:
+                if not cache.baseline_complete:
+                    append_id, revision, in_scope = values(row, "append_id", "change_xid", "in_scope")
+                    if not in_scope:
+                        cache.baseline_after = int(append_id)
+                        continue
+                else:
+                    append_id, revision = values(row, "append_id", "change_xid")
+                append_id = int(append_id)
+                if append_id not in cache.revisions:
+                    if len(cache.revisions) >= cache.max_entries or len(cache.prune_ids) >= cache.max_entries:
+                        raise SourceAdmissionCapacityError("source admission memo capacity exceeded; increase cap before retry")
+                    cache.prune_ids.append(append_id)
+                    cache.dirty.add(append_id)
+                elif cache.revisions[append_id] != revision:
+                    cache.dirty.add(append_id)
+                cache.revisions[append_id] = revision
+                if not cache.baseline_complete:
+                    cache.baseline_after = append_id
+                else:
+                    cache.change_after = (str(revision), append_id)
+            if len(projection) < page_size:
+                if not cache.baseline_complete:
+                    cache.baseline_complete = True
+                    # Reconcile writes committed during the baseline next tick.
+                else:
+                    cache.low_bound = cache.high_bound
+                cache.high_bound = None
+                cache.change_after = None
+                break
+
+        available: dict[int, SourceRecord] = {}
+
+        def fetch(ids: list[int]) -> bool:
+            rows = resumable_read(
+                f"SELECT payload, append_id, md5(payload::text) AS payload_fingerprint, "
+                f"change_xid::text AS change_xid FROM {table} "
+                f"WHERE {stored_scope} AND append_id = ANY(%s) ORDER BY append_id",
+                (tenant, ids),
             )
+            if rows is None:
+                return False
+            found = set()
             for row in rows:
                 source = decode(row)
+                _, append_id, fingerprint, revision = values(row, "payload", "append_id", "payload_fingerprint", "change_xid")
+                append_id = int(append_id)
+                found.add(append_id)
+                cache.revisions[append_id] = revision
+                cache.dirty.discard(append_id)
                 if summary is not None:
-                    summary["source_payloads_decoded"] += 1
-                append_id, fingerprint = ((row[1], row[2]) if isinstance(row, tuple)
-                                          else (row["append_id"], row["payload_fingerprint"]))
+                    summary["source_payloads_decoded"] = summary.get("source_payloads_decoded", 0) + 1
                 if not eligible(source):
+                    cache.eligible.discard(append_id)
+                    cache.checked.pop(append_id, None)
+                    cache.ready.pop(append_id, None)
                     continue
-                if already_admitted is not None and already_admitted(source):
+                cache.eligible.add(append_id)
+                if cache.checked.get(append_id) == fingerprint:
+                    cache.ready.pop(append_id, None)
+                elif already_admitted is not None and already_admitted(source):
                     cache.remember(append_id, fingerprint)
+                    cache.ready.pop(append_id, None)
                 else:
-                    records.append(source)
-                    cache.pending[append_id] = fingerprint
-                    if len(records) == limit:
-                        return records
-    except EvidenceValidationError:
+                    cache.ready[append_id] = fingerprint
+                    # Keep at most the first admission batch of decoded bodies.
+                    if len(available) < limit or append_id < max(available):
+                        available[append_id] = source
+                        if len(available) > limit:
+                            del available[max(available)]
+            for append_id in set(ids) - found:
+                cache.forget(append_id)
+            return True
+
+        # Seed/update eligibility even when admission is limited to one batch.
+        # Dirty ids retain canceled payload work independently of the scan cursor.
+        dirty = sorted(cache.dirty)
+        for start in range(0, len(dirty), limit):
+            if not fetch(dirty[start:start + limit]):
+                break
+        selected = sorted(cache.ready)[:limit]
+        missing = [i for i in selected if i not in available and i not in cache.dirty]
+        if missing:
+            fetch(missing)
+        for append_id in selected:
+            if append_id in available and append_id in cache.ready and append_id not in cache.dirty:
+                records.append(available[append_id])
+                cache.pending[append_id] = cache.ready[append_id]
+        if summary is not None:
+            summary.update(eligible_source_count=len(cache.eligible), source_read_limit=limit,
+                           source_summary_origin="source-ingest.postgres.change_xid_memo",
+                           source_scan_complete=cache.baseline_complete and cache.high_bound is None,
+                           source_read_partial=partial, source_eligibility_complete=cache.baseline_complete and not cache.dirty,
+                           source_changed_count=len(dirty), source_cached_count=len(cache.checked),
+                           source_payloads_decoded=summary.get("source_payloads_decoded", 0),
+                           source_pending_reads=len(cache.dirty), source_memo_rows=len(cache.revisions))
+
+    except (EvidenceValidationError, SourceAdmissionCapacityError):
         raise
     except Exception as exc:
         raise RuntimeError(f"PostgreSQL evidence query failed: {type(exc).__name__}") from None

@@ -2294,7 +2294,8 @@ def test_answer_shape_hosted_probe_counts_outcomes_and_fails_duplicate(tmp_path,
     assert bool(result["rows_retried_twice"]) is duplicate
 
 
-def test_controller_confirms_admission_cache_only_after_catch_up(tmp_path, monkeypatch):
+@pytest.mark.parametrize("partial", [False, True])
+def test_controller_confirms_admission_cache_only_after_catch_up(tmp_path, monkeypatch, partial):
     from services.source_ingestion import distillation_controller as ctl
     from services.source_ingestion.distillation_worker import RegistrySyncResult
 
@@ -2311,6 +2312,7 @@ def test_controller_confirms_admission_cache_only_after_catch_up(tmp_path, monke
         cache = kwargs["admission_cache"]
         assert cache is config.source_admission_cache
         reads.append(dict(cache.checked))
+        kwargs["summary"].update(source_read_partial=partial, eligible_source_count=1234)
         if cache.checked:
             return []
         cache.pending = {7: "fingerprint"}
@@ -2346,7 +2348,10 @@ def test_controller_confirms_admission_cache_only_after_catch_up(tmp_path, monke
     with pytest.raises(DistillationControllerError, match="admission failed before commit"):
         tick()
     assert config.source_admission_cache.checked == {}
-    assert tick()["status"] == "success"
+    result = tick()
+    assert result["status"] == "success"
+    assert result["desired"]["source_read_partial"] is partial
+    assert result["desired"]["eligible_source_count"] == 1234
     assert config.source_admission_cache.checked == {7: "fingerprint"}
     assert tick()["status"] == "success"
     assert reads == [{}, {}, {7: "fingerprint"}]
