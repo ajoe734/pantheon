@@ -42,7 +42,10 @@ def row(symbol: str, day: str, close: float, *, traded_value: float | None = 9_0
 
 
 def build_store(root: Path, days: int = 30, *, symbols=("2330.TW", "2317.TW"), skip: dict | None = None,
-                thin: tuple = (), short: tuple = (), low_tv: tuple = (), traded_values: dict | None = None) -> list[str]:
+                thin: tuple = (), short: tuple = (), low_tv: tuple = (), traded_values: dict | None = None,
+                seed_corporate_actions: bool = True) -> list[str]:
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
+
     store = DailyBarsStore(root)
     ds = trading_days(days)
     for i, d in enumerate(ds):
@@ -55,6 +58,8 @@ def build_store(root: Path, days: int = 30, *, symbols=("2330.TW", "2317.TW"), s
             tv = (traded_values or {}).get(s, 100.0 if s in low_tv else 9_000_000.0)
             rows.append(row(s, d, 100.0 + i, traded_value=tv))
         store.write_day(d, rows, ingest_run_id=f"r-{d}")
+    if seed_corporate_actions:
+        persist_verified_actions(root, [])
     return ds
 
 
@@ -175,9 +180,11 @@ if __name__ == "__main__":
     print(json.dumps(measure_hosted_shape(), sort_keys=True))
 
 
-def store_from_records(root: Path, records: list[dict]) -> Path:
+def store_from_records(root: Path, records: list[dict], *, seed_corporate_actions: bool = True) -> Path:
     """A daily_bars store written from recorded official OHLCV records (fixture only: traded_value is
     close*volume and available_time is 08:00Z of the day; the boundary reads both, nothing else does)."""
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
+
     by_day: dict[str, list[dict]] = {}
     for r in records:
         by_day.setdefault(r["date"], []).append(r)
@@ -190,6 +197,8 @@ def store_from_records(root: Path, records: list[dict]) -> Path:
             built.update(open=r["open"], high=r["high"], low=r["low"], volume=r["volume"])
             out.append(built)
         store.write_day(day, out, ingest_run_id="fixture-" + day)
+    if seed_corporate_actions:
+        persist_verified_actions(root, [])
     return root
 
 
@@ -224,11 +233,14 @@ def test_empty_authority_directory_reaches_a_dataset(tmp_path, monkeypatch):
 
 
 def test_point_in_time_by_stored_available_time_and_nothing_imputed(tmp_path):
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
+
     store = DailyBarsStore(tmp_path)
     ds = trading_days(30)
     for i, d in enumerate(ds):
         late = datetime(2026, 11, 26, tzinfo=timezone.utc) if d == ds[-1] else None
         store.write_day(d, [row("2330.TW", d, 100.0 + i, available=late), row("2317.TW", d, 50.0 + i)], ingest_run_id=d)
+    persist_verified_actions(tmp_path, [])
     dataset = gmd.resolve_governed_dataset(symbols=["2330.TW"], root=tmp_path, now=NOW, policy=SMALL)
     assert [r["date"] for r in dataset["records"] if r["instrument"] == "2330.TW"] == ds[:-1]  # the bar not yet available is left out, not filled
     assert dataset["bars_not_point_in_time"] == 1
@@ -453,3 +465,99 @@ print("LOCK_ONLY_OK", len(summary["dates"]))
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
     assert "LOCK_ONLY_OK" in proc.stdout
+
+
+def test_dataset_for_and_symbol_sessions_apply_split_adjustment_and_keep_snapshot_id_valid(tmp_path):
+    """Acceptance 1-3: recorded 0050, 00631L, and 6669 become continuous, peer 2330 is unchanged,
+    existing gmd- snapshot id keeps identifying the raw bars and still passes verify_snapshot, and
+    price_adjustment is recorded next to market_boundary."""
+    import math
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
+    from services.source_ingestion.price_adjustment import PRICE_ADJUSTMENT_MODE
+
+    fixture = json.loads(
+        (Path(__file__).parent / "fixtures" / "price_adjustment" / "recorded_tw_events.json").read_text(encoding="utf-8")
+    )
+    store_from_records(tmp_path, fixture["bars"], seed_corporate_actions=True)
+    policy = gmd.MarketPolicy(
+        window_days=800, min_history_days=1, liquidity_days=5, min_liquidity_observations=1,
+        min_median_traded_value=0.0, max_stale_calendar_days=400,
+    )
+    as_of_time = datetime(2026, 12, 3, 0, 0, tzinfo=timezone.utc)
+    boundary_raw = gmd.build_market_boundary(tmp_path, policy=policy, now=as_of_time)
+    raw_ds = gmd.dataset_for(boundary_raw, ["0050.TW", "2330.TW"], root=tmp_path)
+    assert raw_ds["price_adjustment"]["applied_actions"] == []
+
+    # Persist official recorded corporate actions (0050 split, 00631L split, 6669 stock dividend).
+    persist_verified_actions(tmp_path, fixture["actions"])
+
+    # Snapshot id identifies the raw bars -> unchanged and still verifies!
+    boundary_adj = gmd.build_market_boundary(tmp_path, policy=policy, now=as_of_time)
+    assert boundary_adj.snapshot_id == boundary_raw.snapshot_id
+    assert gmd.verify_snapshot(boundary_raw.snapshot_id, tmp_path, policy=policy)
+
+    # dataset_for on 0050 + 2330
+    adj_ds = gmd.dataset_for(boundary_adj, ["0050.TW", "2330.TW"], root=tmp_path)
+    assert adj_ds["dataset_id"] == boundary_raw.snapshot_id
+    pa_block = adj_ds["price_adjustment"]
+    assert pa_block["mode"] == PRICE_ADJUSTMENT_MODE
+    assert pa_block["anchor"] == boundary_adj.window_end
+    assert [a["action_id"] for a in pa_block["applied_actions"]] == ["TWSE:0050:split:2025-06-18"]
+    assert pa_block["applied_actions"][0]["version"] == 1
+    assert pa_block["digest"].startswith("sha256:")
+
+    bars_0050 = [r for r in adj_ds["records"] if r["instrument"] == "0050.TW"]
+    pre = next(r for r in bars_0050 if r["date"] == "2025-06-10")
+    post = next(r for r in bars_0050 if r["date"] == "2025-06-18")
+    assert math.isclose(pre["close"], 47.16, rel_tol=1e-9)
+    assert math.isclose(post["close"], 47.57, rel_tol=1e-9)
+    assert abs((post["close"] - pre["close"]) / pre["close"]) < 0.02
+    # Traded value unchanged; newest bar equals stored raw bar; peer 2330 identical.
+    raw_pre = next(r for r in raw_ds["records"] if r["instrument"] == "0050.TW" and r["date"] == "2025-06-10")
+    assert pre["traded_value"] == raw_pre["traded_value"]
+    assert math.isclose(pre["volume"], raw_pre["volume"] * 4.0, rel_tol=1e-12)
+    assert bars_0050[-1] == [r for r in raw_ds["records"] if r["instrument"] == "0050.TW"][-1]
+    assert [r for r in adj_ds["records"] if r["instrument"] == "2330.TW"] == [
+        r for r in raw_ds["records"] if r["instrument"] == "2330.TW"
+    ]
+
+    # _resolve_symbol_sessions path (00631L and 6669)
+    sess_ds = gmd.resolve_governed_dataset(
+        symbols=["00631L.TW", "6669.TW"], root=tmp_path, now=as_of_time, policy=policy, min_instruments=1,
+    )
+    assert {a["action_id"] for a in sess_ds["price_adjustment"]["applied_actions"]} == {
+        "TWSE:00631L:split:2026-03-31",
+        "TWSE:6669:stock_dividend:2026-09-02",
+    }
+    b_631 = {r["date"]: r for r in sess_ds["records"] if r["instrument"] == "00631L.TW"}
+    assert math.isclose(b_631["2026-03-24"]["close"], 20.14, rel_tol=1e-9)
+    assert math.isclose(b_631["2026-03-31"]["close"], 19.26, rel_tol=1e-9)
+    b_6669 = {r["date"]: r for r in sess_ds["records"] if r["instrument"] == "6669.TW"}
+    assert math.isclose(b_6669["2026-09-01"]["close"], 2614.99, rel_tol=1e-9)
+    assert math.isclose(b_6669["2026-09-02"]["close"], 2610.0, rel_tol=1e-9)
+
+    # Action after anchor changes nothing in _resolve_symbol_sessions when sessions end before the split.
+    pre_split = gmd.resolve_governed_dataset(
+        symbols=["0050.TW"], sessions=["2025-06-09", "2025-06-10"], root=tmp_path,
+        now=as_of_time, policy=policy, min_instruments=1,
+    )
+    assert pre_split["price_adjustment"]["applied_actions"] == []
+    assert next(r for r in pre_split["records"] if r["date"] == "2025-06-10")["close"] == 188.65
+
+
+def test_dataset_for_fails_closed_when_corporate_action_reader_missing_or_times_out(tmp_path, monkeypatch):
+    import time as _time
+    from services.source_ingestion import price_adjustment as pa
+
+    build_store(tmp_path, seed_corporate_actions=False)
+    boundary = gmd.build_market_boundary(tmp_path, policy=SMALL, now=NOW)
+    with pytest.raises(gmd.GovernedMarketDatasetError) as missing:
+        gmd.dataset_for(boundary, root=tmp_path)
+    assert missing.value.code == "corporate_action_reader_unavailable"
+
+    # Timeout fails closed with named reason.
+    monkeypatch.setattr(pa, "DEFAULT_READ_TIMEOUT_SECONDS", 0.02)
+    monkeypatch.setattr(pa, "read_corporate_actions", lambda *a, **k: _time.sleep(0.2) or {"actions": []})
+    with pytest.raises(gmd.GovernedMarketDatasetError) as timed:
+        gmd.dataset_for(boundary, root=tmp_path)
+    assert timed.value.code == "corporate_action_reader_timeout"

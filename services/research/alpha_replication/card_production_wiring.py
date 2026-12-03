@@ -336,10 +336,35 @@ def build_dataset_resolver(env: Mapping[str, str],
                 "dataset_id_not_governed_market", f"{dataset_id!r} is neither a gmd- snapshot nor {LOGICAL_DATASET_IDS}")
         symbols = binding.get("symbols")
         whole_market = _whole_market_binding(binding)
+        boundary_meta = binding.get("market_boundary") if isinstance(binding.get("market_boundary"), Mapping) else {}
+        pinned_adjustment = binding.get("price_adjustment")
+        if pinned_adjustment is None and isinstance(boundary_meta, Mapping):
+            pinned_adjustment = boundary_meta.get("price_adjustment")
+        adjustment_as_of: datetime | str | None = None
+        adjustment_resolution = "live_cutoff"
+        if pinned_adjustment is None and pinned:
+            # Legacy binding written before price_adjustment existed: resolve with actions
+            # available at its snapshot's cutoff and record that it did.
+            explicit_as_of = binding.get("as_of") or boundary_meta.get("as_of")
+            if explicit_as_of:
+                adjustment_as_of = str(explicit_as_of)
+            else:
+                parts = pinned.split("-")
+                if len(parts) == 5 and parts[0] == "gmd":
+                    end_day = "-".join(parts[1:4])
+                    snap_cutoff = datetime.fromisoformat(f"{end_day}T23:59:59.999999+00:00")
+                    current_now = now() if callable(now) else datetime.now(timezone.utc)
+                    if current_now.tzinfo is None:
+                        current_now = current_now.replace(tzinfo=timezone.utc)
+                    adjustment_as_of = min(current_now.astimezone(timezone.utc), snap_cutoff)
+            adjustment_resolution = "legacy_binding_snapshot_cutoff"
         dataset = governed.resolve_governed_dataset(
             symbols=None if whole_market else (list(symbols) if symbols else None),
             snapshot_id=pinned, strategy_id=dataset_id,
-            now=now, env=env)
+            now=now, env=env,
+            pinned_adjustment=pinned_adjustment,
+            adjustment_as_of=adjustment_as_of,
+            adjustment_resolution=adjustment_resolution)
         snapshot = dataset["dataset_id"]
         resolved = {**dataset, "dataset_id": dataset_id, "snapshot_id": snapshot,
                     "source_dataset_refs": [f"daily_bars:{snapshot}"]}
