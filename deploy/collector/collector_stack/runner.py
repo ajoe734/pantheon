@@ -879,6 +879,7 @@ def capture_post_close_suspension(
     venues = dict(snapshot.get("venues") or {})
     changed = False
     requested = after_requests
+    listing_exc_types = _listing_unavailable_types()
     for venue in POST_CLOSE_SUSPENSION_VENUES:
         key = f"{POST_CLOSE_SUSPENSION_SOURCE}:{venue}"
         if venues.get(venue) == "captured":
@@ -900,9 +901,11 @@ def capture_post_close_suspension(
             if requested and interval > 0:
                 sleep_fn(interval)
             requested = True
-            # Counted before the request so a crash or exception can never exceed the cap.
+            # Counted and persisted before the request so a crash or unhandled exception can never exceed the cap.
             snapshot["attempt_count"] = int(snapshot["attempt_count"]) + 1
             snapshot["last_attempt_at"] = utc_iso(now)
+            snapshot["venues"] = dict(venues)
+            runner.state_store.record_close_capture(POST_CLOSE_SUSPENSION_SOURCE, snapshot)
             changed = True
             outcome = runner.run_source(
                 POST_CLOSE_SUSPENSION_SOURCE, run_id=run_id, started_at=now, finished_at=now,
@@ -911,8 +914,15 @@ def capture_post_close_suspension(
         except SourceDisabledError:
             result.sources[key] = "disabled"
             continue
-        except (SourcePausedError, FetchAccessBlockedError, FetchBackendUnavailableError, CollectorConfigError) as exc:
+        except (
+            SourcePausedError,
+            FetchAccessBlockedError,
+            FetchBackendUnavailableError,
+            CollectorConfigError,
+            *listing_exc_types,
+        ) as exc:
             result.sources[key] = f"failed:{type(exc).__name__}"
+            changed = True
         else:
             if outcome.status == "complete":
                 result.sources[key] = "captured"
@@ -924,7 +934,7 @@ def capture_post_close_suspension(
         if result.sources[key] != "captured":
             snapshot["first_failure_at"] = snapshot["first_failure_at"] or utc_iso(now)
             snapshot["last_reason"] = result.sources[key]
-        # Persist after every request so the cap survives a crash between venues.
+        # Persist after every request so the outcome survives a crash between venues.
         snapshot["venues"] = dict(venues)
         runner.state_store.record_close_capture(POST_CLOSE_SUSPENSION_SOURCE, snapshot)
     if changed:

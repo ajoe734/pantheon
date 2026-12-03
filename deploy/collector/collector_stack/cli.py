@@ -209,14 +209,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         runner = CollectorRunner(config, root_dir=args.root_dir, hasher=AuthorHasher.from_file(args.salt_file))
         result = capture_same_day_close(runner, now=now_dt)
         # SOURCE-TW-SUSPENSION-SAME-DAY-COVERAGE: same tick, same process, after the price close.
-        suspension = capture_post_close_suspension(
-            runner, now=now_dt,
-            after_requests=any(v == "captured" or v.startswith(("retry:", "failed:")) for v in result.sources.values()),
-        )
+        try:
+            suspension = capture_post_close_suspension(
+                runner, now=now_dt,
+                after_requests=any(v == "captured" or v.startswith(("retry:", "failed:")) for v in result.sources.values()),
+            )
+            suspension_payload = suspension.to_dict()
+            suspension_retry = suspension.retry_needed
+        except Exception as exc:  # noqa: BLE001 - never suppress an already-captured price-close result
+            suspension_payload = {
+                "trade_date": result.trade_date,
+                "state": f"failed:{type(exc).__name__}",
+                "sources": {},
+            }
+            suspension_retry = True
         payload = result.to_dict()
-        payload["post_close_suspension"] = suspension.to_dict()
+        payload["post_close_suspension"] = suspension_payload
         print(json.dumps(payload, indent=2, sort_keys=True))
-        return 2 if result.retry_needed or suspension.retry_needed else 0
+        return 2 if result.retry_needed or suspension_retry else 0
 
     if args.command == "backfill":
         now_iso = utc_iso()

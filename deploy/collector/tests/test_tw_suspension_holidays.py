@@ -759,6 +759,134 @@ def test_post_close_capture_cap_holds_when_fetch_raises(tmp_path: Path, monkeypa
     assert len(calls) == POST_CLOSE_SUSPENSION_MAX_REQUESTS
 
 
+def test_post_close_capture_cap_persists_before_run_source_on_oserror(tmp_path: Path, monkeypatch) -> None:
+    """Unhandled exceptions (e.g. OSError(28) after the HTTP call) must not bypass the 2-request daily cap."""
+    transport = _post_close_transport("20261110")
+    runner = _enabled_suspension_runner(tmp_path, transport)
+    calls: list[tuple[str, int]] = []
+
+    def disk_full(source_id, **kwargs):
+        # Attempt count must already be durably persisted on disk BEFORE run_source executes.
+        persisted = runner.state_store.close_capture_state(_SUSPENSION_ID, "2026-11-10")
+        calls.append((kwargs["run_id"], int(persisted.get("attempt_count", 0))))
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(runner, "run_source", disk_full)
+    results = []
+    os_errors = 0
+    for tick in _ALL_TICKS:
+        try:
+            results.append(capture_post_close_suspension(runner, now=_taipei_dt("2026-11-10", tick), sleep_fn=lambda _s: None))
+        except OSError:
+            os_errors += 1
+    assert os_errors == POST_CLOSE_SUSPENSION_MAX_REQUESTS
+    assert len(calls) == POST_CLOSE_SUSPENSION_MAX_REQUESTS
+    assert [count for _, count in calls] == [1, 2]
+    assert len(results) == len(_ALL_TICKS) - POST_CLOSE_SUSPENSION_MAX_REQUESTS
+    assert set(results[-1].sources.values()) == {"gave_up"} and not results[-1].retry_needed
+    snap = runner.state_store.close_capture_state(_SUSPENSION_ID, "2026-11-10")
+    assert snap["attempt_count"] == POST_CLOSE_SUSPENSION_MAX_REQUESTS and snap["state"] == "gave_up"
+
+    # Fail-closed: if persisting the attempt itself raises OSError(28), run_source is never called.
+    runner_ro = _enabled_suspension_runner(tmp_path / "state-full", _post_close_transport("20261110"))
+    ro_calls: list[str] = []
+    monkeypatch.setattr(runner_ro, "run_source", lambda source_id, **kw: ro_calls.append(kw["run_id"]))
+    monkeypatch.setattr(
+        runner_ro.state_store,
+        "record_close_capture",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError(28, "No space left on device")),
+    )
+    with pytest.raises(OSError):
+        capture_post_close_suspension(runner_ro, now=_taipei_dt("2026-11-10", "15:00"), sleep_fn=lambda _s: None)
+    assert ro_calls == []
+
+
+def test_post_close_capture_handles_listing_unavailable_without_crashing(tmp_path: Path) -> None:
+    """collector-tw-trading-suspension is in LISTING_FILTERED_SOURCES: stale listing returns failed:ListingUnavailable."""
+    from services.source_ingestion import security_listing as sl
+
+    transport = _post_close_transport("20261110")
+    raw = json.loads(DEFAULT_POLICY_PATH.read_text(encoding="utf-8"))
+    raw["sources"][_SUSPENSION_ID]["enabled"] = True
+    runner = CollectorRunner(
+        validate_collector_config(raw, env={}),
+        root_dir=tmp_path,
+        hasher=AuthorHasher(b"test-salt-suspension-32-bytes-ok!"),
+        transport=transport,
+        warrants_mode="listed_only",
+    )
+    stale = sl.ListingState(last_success_date="2026-11-02")
+    stale.allowlist["2330"] = {
+        "venue": "TWSE", "category": "股票", "cfi": "ESVUFR", "is_warrant": False,
+        "first_seen": "2026-11-02", "last_seen": "2026-11-02",
+    }
+    stale.save(runner.listing_state_path)
+
+    first = capture_post_close_suspension(runner, now=_taipei_dt("2026-11-10", "15:00"), sleep_fn=lambda _s: None)
+    assert first.sources == {
+        f"{_SUSPENSION_ID}:TWSE": "failed:ListingUnavailable",
+        f"{_SUSPENSION_ID}:TPEX": "failed:ListingUnavailable",
+    }
+    assert first.retry_needed
+    assert transport.calls == []
+    snap = runner.state_store.close_capture_state(_SUSPENSION_ID, "2026-11-10")
+    assert snap["attempt_count"] == POST_CLOSE_SUSPENSION_MAX_REQUESTS
+    assert snap["last_reason"] == "failed:ListingUnavailable" and snap["state"] == "gave_up"
+    second = capture_post_close_suspension(runner, now=_taipei_dt("2026-11-10", "15:10"), sleep_fn=lambda _s: None)
+    assert set(second.sources.values()) == {"gave_up"} and not second.retry_needed and transport.calls == []
+
+
+def test_capture_close_cli_isolates_post_close_suspension_exception(
+    tmp_path: Path, monkeypatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An unhandled exception from capture_post_close_suspension must not hide the price-close JSON."""
+    from collector_stack import runner as runner_mod
+    from collector_stack.cli import main as cli_main
+
+    raw = json.loads(DEFAULT_POLICY_PATH.read_text(encoding="utf-8"))
+    policy_path = tmp_path / "fetch-policy.json"
+    policy_path.write_text(json.dumps(raw), encoding="utf-8")
+    salt_path = tmp_path / "salt"
+    salt_path.write_bytes(b"test-salt-suspension-32-bytes-ok!")
+
+    price_close = runner_mod.CloseCaptureResult(
+        trade_date="2026-11-10",
+        state="attempted",
+        sources={
+            "collector-tw-twse-price-history": "captured",
+            "collector-tw-tpex-price-history": "captured",
+        },
+    )
+    monkeypatch.setattr(runner_mod, "capture_same_day_close", lambda *_a, **_kw: price_close)
+
+    def explode(*_a, **_kw):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(runner_mod, "capture_post_close_suspension", explode)
+    rc = cli_main([
+        "--policy-file", str(policy_path),
+        "--root-dir", str(tmp_path),
+        "--salt-file", str(salt_path),
+        "capture-close",
+        "--now", "2026-11-10T15:00:00+08:00",
+    ])
+    assert rc == 2
+    out = json.loads(capsys.readouterr().out)
+    assert out == {
+        "trade_date": "2026-11-10",
+        "state": "attempted",
+        "sources": {
+            "collector-tw-twse-price-history": "captured",
+            "collector-tw-tpex-price-history": "captured",
+        },
+        "post_close_suspension": {
+            "trade_date": "2026-11-10",
+            "state": "failed:OSError",
+            "sources": {},
+        },
+    }
+
+
 def test_post_close_capture_reuses_existing_close_capture_state_and_status_writer(tmp_path: Path) -> None:
     transport = _post_close_transport("20261110")
     runner = _enabled_suspension_runner(tmp_path, transport)

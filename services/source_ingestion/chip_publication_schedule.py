@@ -405,7 +405,8 @@ def governed_chip_session_day(day: date) -> bool:
 # only the due time does.  Today the hosted due time is ``last_success_at + interval_seconds``
 # (86400 for this connector: due once per UTC day from about 00:16Z, then continuations while the
 # bundle cursor is behind).  Session D's suspension bundle is written by the collector's
-# ``capture-close`` tick at 15:00 Taipei (07:00Z; retries 15:10 and 15:20), so the hosted pull is
+# ``capture-close`` tick at 15:00 Taipei (07:00Z; hard total cap of 2 post-close requests per
+# trading day across both venues), so the hosted pull is
 # additionally due at 15:30 Taipei (07:30Z) on every governed session day whose slot is later than
 # the last successful pull.  The rule is code keyed on the connector id and reads the existing
 # schedule row unchanged, so the persisted ``connector_schedule`` row needs no hand edit.
@@ -423,7 +424,8 @@ COLLECTOR_PUBLICATION_DUE_SCHEDULES: dict[str, ChipPublicationSchedule] = {
         body_date_field=None,
         notes=(
             "Collector capture-close asks TWTAWU with endDate = D (and TPEx sprcHis for D's year) at the "
-            "15:00 Taipei tick, the existing latest_published_trading_date rule; retries at 15:10/15:20. "
+            "15:00 Taipei tick, the existing latest_published_trading_date rule (hard total cap of 2 "
+            "post-close requests per trading day, failures included). "
             "Hosted pull slot 15:30 Taipei = 07:30Z, steady controller tick 60 s, so D lands before 07:45Z."
         ),
     ),
