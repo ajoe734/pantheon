@@ -37,7 +37,9 @@ from review_independence import (
     agent_family,
     attach_review_independence_exception,
     build_review_independence_exception,
+    find_audited_manual_reviewer_recovery_exception,
     review_exception_capacity_evidence,
+    validate_manual_review_independence_exception,
 )
 import model_rotation
 import pi_runtime
@@ -47,7 +49,11 @@ from approval_queue import prune_stale_approvals
 from adapters import ADAPTERS, build_adapter
 from adapters.base import DeliveryRequest
 from common import (
+    ACTIVITY_LOG_ARCHIVE_SUBDIR,
     LockContentionError,
+    _activity_source_payload,
+    _recent_activity_sources_unlocked,
+    activity_audit_lock_file,
     agent_config_for,
     bound_commit_subject,
     canonical_task_state_lock_file,
@@ -10641,6 +10647,184 @@ def other_review_families_terminal(
     return True
 
 
+_MANUAL_REVIEW_AUDIT_ROTATION_WINDOW_SECONDS = 86400
+
+
+def _extract_task_governance_events(
+    payload: bytes,
+    task_id: str,
+) -> list[dict[str, Any]]:
+    needle = task_id.encode("utf-8")
+    events: list[dict[str, Any]] = []
+    for raw_line in payload.splitlines():
+        if not raw_line.strip() or needle not in raw_line:
+            continue
+        try:
+            event = json.loads(raw_line.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if (
+            isinstance(event, dict)
+            and str(event.get("task_id") or "").strip() == task_id
+            and str(event.get("type") or "") in GOVERNANCE_LIFECYCLE_EVENT_TYPES
+        ):
+            events.append(event)
+    return events
+
+
+def _task_governance_activity_events(
+    config: dict[str, Any],
+    task_id: str,
+    *,
+    include_recent_archives: bool = False,
+) -> list[dict[str, Any]] | None:
+    """Read task-scoped governance events from the active log (and recent archives).
+
+    Acquires only the rank-3 shared activity_audit lock, so it is safe both
+    unlocked and under rank-2 task_state. Fails closed (None) on missing or
+    unreadable audit files.
+    """
+
+    normalized_task_id = str(task_id or "").strip()
+    if not normalized_task_id:
+        return None
+    try:
+        log_path = config_path(config, "activity_log")
+    except (KeyError, ValueError):
+        return None
+    if not log_path.exists() or log_path.is_symlink() or not log_path.is_file():
+        return None
+    events: list[dict[str, Any]] = []
+    try:
+        with activity_audit_lock_file(log_path, shared=True, nonblocking=False):
+            if include_recent_archives:
+                archive_dir = log_path.parent / ACTIVITY_LOG_ARCHIVE_SUBDIR
+                if archive_dir.is_dir():
+                    sources = _recent_activity_sources_unlocked(
+                        log_path,
+                        not_before=time.time() - _MANUAL_REVIEW_AUDIT_ROTATION_WINDOW_SECONDS,
+                    )
+                    for _source, payload in sources:
+                        events.extend(
+                            _extract_task_governance_events(payload, normalized_task_id)
+                        )
+                    return events
+            payload = _activity_source_payload(log_path)
+            events.extend(_extract_task_governance_events(payload, normalized_task_id))
+    except Exception:  # noqa: BLE001 - unreadable audit must fail closed
+        return None
+    return events
+
+
+def _has_eligible_cross_family_reviewer_fallback(
+    config: dict[str, Any],
+    state: dict[str, Any] | None,
+    task: dict[str, Any],
+    *,
+    owner: str,
+    reviewer: str,
+    previous_owner: str = "",
+    previous_reviewer: str = "",
+    lost_agent: str = "",
+) -> bool:
+    """Whether any configured cross-family reviewer fallback is currently eligible."""
+
+    owner_family = agent_family(owner)
+    if owner_family is None:
+        return False
+    settings = worker_reassignment_settings(config)
+    candidates = reassignment_candidate_order(
+        config,
+        settings.get("reviewer_fallbacks", {}) or {},
+        roots=[reviewer, owner, previous_reviewer, previous_owner],
+        exclude={reviewer, owner, lost_agent},
+    )
+    for candidate in candidates:
+        if agent_family(candidate) == owner_family:
+            continue
+        if agent_can_take_task(config, candidate, task, state=state):
+            return True
+    return False
+
+
+def _audited_manual_reviewer_recovery_exception(
+    config: dict[str, Any],
+    status: Mapping[str, Any],
+    task: Mapping[str, Any],
+    receipt: Mapping[str, Any],
+    *,
+    owner: str,
+    reviewer: str,
+) -> dict[str, Any] | None:
+    """Return the validated audited manual exception for unchanged review recovery."""
+
+    if (
+        not isinstance(receipt, Mapping)
+        or str(task.get("status") or "").strip().lower() != "review"
+        or str(receipt.get("recovery_role") or "").strip().lower() != "reviewer"
+        or str(receipt.get("reason_kind") or "").strip().lower() != "worker_process_missing"
+        or str(receipt.get("status") or "").strip().lower() != "pending"
+    ):
+        return None
+    canonical_owner = canonical_agent_name(config, owner)
+    canonical_reviewer = canonical_agent_name(config, reviewer)
+    owner_family = agent_family(canonical_owner)
+    if (
+        owner_family is None
+        or owner_family != agent_family(canonical_reviewer)
+        or reviewer_is_explicit_human_gate(canonical_reviewer)
+    ):
+        return None
+    task_id = str(task.get("id") or "").strip()
+    active_events = _task_governance_activity_events(
+        config, task_id, include_recent_archives=False
+    )
+    if active_events is None:
+        return None
+    canonicalize = lambda name: canonical_agent_name(config, name)
+    result = find_audited_manual_reviewer_recovery_exception(
+        task=task,
+        status=status,
+        receipt=receipt,
+        activity_events=active_events,
+        owner=canonical_owner,
+        reviewer=canonical_reviewer,
+        canonicalize=canonicalize,
+        validate_reassignment_event=rewrite_task_machine.validate_assignment_activity_event,
+        validate_assign_event=_ai_status_activity_event_id_matches,
+    )
+    has_prior_handoff = any(
+        str(event.get("type") or "").strip() == "handoff" for event in active_events
+    )
+    if result is not None and has_prior_handoff:
+        return result
+    # Active log either rotated after the appointment/prior handoff or held only
+    # a chained recovery hop: check recent rotated archives if present.
+    try:
+        log_path = config_path(config, "activity_log")
+        has_archives = (log_path.parent / ACTIVITY_LOG_ARCHIVE_SUBDIR).is_dir()
+    except (KeyError, ValueError, OSError):
+        has_archives = False
+    if not has_archives:
+        return result
+    recent_events = _task_governance_activity_events(
+        config, task_id, include_recent_archives=True
+    )
+    if not recent_events:
+        return None
+    return find_audited_manual_reviewer_recovery_exception(
+        task=task,
+        status=status,
+        receipt=receipt,
+        activity_events=recent_events,
+        owner=canonical_owner,
+        reviewer=canonical_reviewer,
+        canonicalize=canonicalize,
+        validate_reassignment_event=rewrite_task_machine.validate_assignment_activity_event,
+        validate_assign_event=_ai_status_activity_event_id_matches,
+    )
+
+
 def _persist_task_reassignment_locked(
     config: dict[str, Any],
     *,
@@ -10726,15 +10910,64 @@ def _persist_task_reassignment_locked(
             review_state = load_runtime_state_snapshot(config)
         except Exception:  # noqa: BLE001
             return False
-        if not other_review_families_terminal(config, review_state, new_owner):
-            return False
-        exception = build_review_independence_exception(
-            owner=new_owner,
-            reviewer=new_reviewer,
-            capacity_evidence=_review_exception_capacity_evidence(
-                config, new_owner, new_reviewer, task, state=review_state
-            ),
-        )
+        if other_review_families_terminal(config, review_state, new_owner):
+            exception = build_review_independence_exception(
+                owner=new_owner,
+                reviewer=new_reviewer,
+                capacity_evidence=_review_exception_capacity_evidence(
+                    config, new_owner, new_reviewer, task, state=review_state
+                ),
+            )
+        else:
+            same_pair = (
+                canonical_agent_name(config, old_owner).casefold()
+                == canonical_agent_name(config, new_owner).casefold()
+                and canonical_agent_name(config, old_reviewer).casefold()
+                == canonical_agent_name(config, new_reviewer).casefold()
+            )
+            previous = (
+                recovery_receipt.get("previous")
+                if isinstance(recovery_receipt, Mapping)
+                and isinstance(recovery_receipt.get("previous"), Mapping)
+                else {}
+            )
+            lost_agent = (
+                str((recovery_receipt.get("worker") or {}).get("agent") or "")
+                if isinstance(recovery_receipt, Mapping)
+                and isinstance(recovery_receipt.get("worker"), Mapping)
+                else ""
+            )
+            if (
+                recovery_receipt is None
+                or lifecycle_action is not None
+                or not same_pair
+                or _has_eligible_cross_family_reviewer_fallback(
+                    config,
+                    review_state,
+                    task,
+                    owner=new_owner,
+                    reviewer=new_reviewer,
+                    previous_owner=canonical_agent_name(
+                        config, str(previous.get("owner") or "")
+                    ),
+                    previous_reviewer=canonical_agent_name(
+                        config, str(previous.get("reviewer") or "")
+                    ),
+                    lost_agent=lost_agent,
+                )
+                or not agent_can_take_task(config, new_reviewer, task, state=review_state)
+            ):
+                return False
+            exception = _audited_manual_reviewer_recovery_exception(
+                config,
+                status,
+                task,
+                recovery_receipt,
+                owner=new_owner,
+                reviewer=new_reviewer,
+            )
+            if exception is None:
+                return False
         reasons = "; ".join(
             f"{entry['family']}={entry['reason']}" for entry in exception["considered"]
         )
@@ -13896,6 +14129,30 @@ def worker_recovery_assignment_pair(
                 allowed_reviewers=[reviewer],
                 require_owner_ready=False,
             )
+            if (
+                pair is None
+                and not _has_eligible_cross_family_reviewer_fallback(
+                    config,
+                    state,
+                    task,
+                    owner=owner,
+                    reviewer=reviewer,
+                    previous_owner=previous_owner,
+                    previous_reviewer=previous_reviewer,
+                    lost_agent=lost_agent,
+                )
+                and _audited_manual_reviewer_recovery_exception(
+                    config,
+                    status,
+                    task,
+                    receipt,
+                    owner=owner,
+                    reviewer=reviewer,
+                )
+                is not None
+                and agent_can_take_task(config, reviewer, task, state=state)
+            ):
+                pair = (owner, reviewer)
             if pair and _worker_recovery_candidate_has_capacity(
                 config, state, status, task,
                 owner=pair[0], reviewer=pair[1], target_agent=pair[1],
