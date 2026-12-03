@@ -1108,6 +1108,7 @@ class IngestPipelineService:
     def __init__(self, runtime: Any) -> None:
         self.runtime = runtime
         self.corporate_action_recovery_error: str | None = None
+        self._corporate_action_index_committed_runs: set[str] = set()
         if getattr(runtime, "store", None) is not None and getattr(runtime, "market_data_storage_writer", None) is not None:
             try:
                 self.recover_pending_corporate_action_index()
@@ -1381,6 +1382,16 @@ class IngestPipelineService:
                         "status": "published",
                     }
         except Exception as exc:
+            if result.run.ingest_run_id in self._corporate_action_index_committed_runs:
+                # SQLite already committed this run's verified corporate actions.
+                # Preserve the committed Source receipt (corporate_action_index.status="pending"),
+                # watermark, and observed state so restart or the next verified run
+                # idempotently marks the receipt "published" without Source/index drift.
+                self._corporate_action_index_committed_runs.discard(result.run.ingest_run_id)
+                self.corporate_action_recovery_error = f"{type(exc).__name__}: {exc}"[:300]
+                raise
+            if post_processing_stage == "corporate_action_index":
+                self.corporate_action_recovery_error = f"{type(exc).__name__}: {exc}"[:300]
             if watermark_updated:
                 rollback_watermark = starting_watermark or SourceWatermark(
                     connector_id=connector.connector_id,
@@ -1403,6 +1414,8 @@ class IngestPipelineService:
             )
             self.runtime.record_run_observed_state(connector.connector_id, run_status="failed")
             raise
+        finally:
+            self._corporate_action_index_committed_runs.discard(result.run.ingest_run_id)
         source_search_refresh: dict[str, Any] | None = None
         if result.run.status.value == "completed":
             source_search_refresh = notify_search_index_refresh(
@@ -1632,7 +1645,9 @@ class IngestPipelineService:
             if record.metadata.get("dataset") == CORPORATE_ACTION_DATASET
         ]
         persist_verified_actions(self.market_data_storage_writer.root, rows)
+        self._corporate_action_index_committed_runs.add(result.run.ingest_run_id)
         self._mark_corporate_action_receipt_status(receipt, "published")
+        self._corporate_action_index_committed_runs.discard(result.run.ingest_run_id)
         return recovered + len(rows)
 
     def _persist_collector_market_storage(self, result: Any) -> dict[str, Any]:

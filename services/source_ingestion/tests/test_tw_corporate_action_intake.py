@@ -1250,3 +1250,249 @@ def test_b3_crash_recovery_fails_closed_if_pending_normalized_file_missing(tmp_p
     assert restarted.store.get_receipt(pending_receipt.ingest_run_id).evidence_refs["corporate_action_index"]["status"] == "pending"
     with pytest.raises(CorporateActionUnavailable, match="not been ingested"):
         read_corporate_actions(root, ["0050.TWSE", "00631L"], "2025-06-11", "2026-03-31")
+
+
+@pytest.mark.parametrize("recovery_mode", ["retry", "restart"])
+def test_b3_post_sqlite_publication_mark_failure_preserves_source_and_recovers(tmp_path, monkeypatch, recovery_mode):
+    from services.source_ingestion.runtime import create_runtime
+
+    runtime, connector, root, _ = setup_corporate_action_pipeline(tmp_path, monkeypatch)
+    real_upsert = runtime.store.upsert_receipt
+    failed: list[str] = []
+
+    def fail_publication_mark_once(receipt):
+        state = receipt.evidence_refs.get("corporate_action_index", {})
+        if state.get("status") == "published" and not failed:
+            failed.append(receipt.ingest_run_id)
+            raise OSError("simulated publication receipt journal write failure")
+        return real_upsert(receipt)
+
+    monkeypatch.setattr(runtime.store, "upsert_receipt", fail_publication_mark_once)
+    with pytest.raises(OSError, match="publication receipt journal"):
+        runtime.pipeline.run_job(
+            connector=connector,
+            trace_id=f"trace-pub-mark-{recovery_mode}",
+            trigger_type="scheduled",
+            fetch_batch=runtime.pipeline.configured_fetch(connector.connector_id, trace_id=f"trace-pub-mark-{recovery_mode}"),
+        )
+
+    assert len(failed) == 1
+    run_id = failed[0]
+    receipt = runtime.store.get_receipt(run_id)
+    wm = runtime.store.get_watermark(connector.connector_id)
+    assert receipt is not None and receipt.status == "completed" and receipt.typed_failure is None
+    assert receipt.evidence_refs["corporate_action_index"]["status"] == "pending"
+    assert wm is not None and wm.value == receipt.watermark and wm.last_ingest_run_id == run_id
+    assert runtime.pipeline.corporate_action_recovery_error and "OSError" in runtime.pipeline.corporate_action_recovery_error
+    read = read_corporate_actions(root, ["0050.TWSE", "00631L"], "2025-06-11", "2026-03-31")
+    assert {r["symbol"]: r["quantity_factor"] for r in read["actions"]} == {"0050": 4, "00631L": 22}
+
+    monkeypatch.setattr(runtime.store, "upsert_receipt", real_upsert)
+    if recovery_mode == "retry":
+        next_run, _, _ = runtime.pipeline.run_job(
+            connector=connector,
+            trace_id="trace-pub-mark-retry",
+            trigger_type="scheduled",
+            fetch_batch=runtime.pipeline.configured_fetch(connector.connector_id, trace_id="trace-pub-mark-retry"),
+        )
+        assert next_run.run.status.value == "completed" and next_run.run.normalized_count == 0
+        target_rt = runtime
+    else:
+        restarted = create_runtime(data_dir=tmp_path / "data")
+        restarted._register_or_validate_connector(connector)
+        assert restarted.store.get_receipt(run_id).evidence_refs["corporate_action_index"]["status"] == "published"
+        next_run, _, _ = restarted.pipeline.run_job(
+            connector=connector,
+            trace_id="trace-pub-mark-restarted",
+            trigger_type="scheduled",
+            fetch_batch=restarted.pipeline.configured_fetch(connector.connector_id, trace_id="trace-pub-mark-restarted"),
+        )
+        assert next_run.run.status.value == "completed" and next_run.run.normalized_count == 0
+        target_rt = restarted
+
+    assert target_rt.pipeline.corporate_action_recovery_error is None
+    final_receipt = target_rt.store.get_receipt(run_id)
+    assert final_receipt is not None and final_receipt.status == "completed"
+    assert final_receipt.evidence_refs["corporate_action_index"]["status"] == "published"
+    assert target_rt.store.get_watermark(connector.connector_id).value == wm.value
+    with sqlite3.connect(root / "normalized/tw_corporate_action/actions.sqlite3") as conn:
+        assert conn.execute("SELECT COUNT(*) FROM revisions").fetchone()[0] == 2
+
+
+@pytest.mark.parametrize("recovery_mode", ["retry", "restart"])
+def test_b3_post_sqlite_publication_mark_failure_on_correction_preserves_history_and_recovers(
+    tmp_path, monkeypatch, recovery_mode
+):
+    from services.source_ingestion.connectors import collector_bundle as cb_mod
+    from services.source_ingestion.runtime import create_runtime
+
+    runtime, connector, root, host = setup_corporate_action_pipeline(
+        tmp_path,
+        monkeypatch,
+        items=official_items(stamp="2026-12-01T12:00:00Z"),
+        run_id="pubmark-corr-1",
+        started_at="2026-12-01T12:00:00Z",
+        finished_at="2026-12-01T12:05:00Z",
+    )
+    first, _, _ = runtime.pipeline.run_job(
+        connector=connector,
+        trace_id="trace-pubmark-corr-1",
+        trigger_type="scheduled",
+        fetch_batch=runtime.pipeline.configured_fetch(connector.connector_id, trace_id="trace-pubmark-corr-1"),
+    )
+    assert first.run.status.value == "completed"
+    wm1 = runtime.store.get_watermark(connector.connector_id)
+    assert wm1 is not None and wm1.value is not None
+
+    corrected = official_items(stamp="2026-12-02T12:00:00Z")
+    revised_extra = dict(corrected[0].extra_fields)
+    revised_extra.update(reference_price=47.17, price_factor=47.17 / 188.65)
+    corrected[0] = CollectedItem(
+        item_id=corrected[0].item_id,
+        url=corrected[0].url,
+        fetched_at="2026-12-02T12:00:00Z",
+        published_at="2026-12-02T12:00:00Z",
+        text=corrected[0].text,
+        lang=corrected[0].lang,
+        hashed_author=None,
+        raw_bytes=corrected[0].raw_bytes,
+        raw_extension=corrected[0].raw_extension,
+        extra_fields=revised_extra,
+    )
+    BundleWriter(host).write_bundle(
+        policy=load_collector_config(env={}).get_source(SOURCE),
+        run_id="pubmark-corr-2",
+        items=corrected,
+        started_at="2026-12-02T12:00:00Z",
+        finished_at="2026-12-02T12:05:00Z",
+    )
+    (host / "status.json").write_text(
+        json.dumps({"sources": {SOURCE: {"status": "complete", "last_run_at": "2026-12-02T12:05:00Z", "last_run_id": "pubmark-corr-2", "cadence_seconds": 86400}}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        cb_mod,
+        "observed_from_collector_status",
+        lambda *a, **kw: {"health_state": "healthy", "reasons": (), "freshness": {"collector_last_run_at": "2026-12-02T12:05:00Z"}, "last_run": "2026-12-02T12:05:00Z"},
+    )
+
+    real_upsert = runtime.store.upsert_receipt
+    failed: list[str] = []
+
+    def fail_corr_mark_once(receipt):
+        state = receipt.evidence_refs.get("corporate_action_index", {})
+        if state.get("status") == "published" and not failed:
+            failed.append(receipt.ingest_run_id)
+            raise OSError("simulated correction publication mark failure")
+        return real_upsert(receipt)
+
+    monkeypatch.setattr(runtime.store, "upsert_receipt", fail_corr_mark_once)
+    with pytest.raises(OSError, match="correction publication mark failure"):
+        runtime.pipeline.run_job(
+            connector=connector,
+            trace_id=f"trace-pubmark-corr-2-{recovery_mode}",
+            trigger_type="scheduled",
+            fetch_batch=runtime.pipeline.configured_fetch(connector.connector_id, trace_id=f"trace-pubmark-corr-2-{recovery_mode}"),
+        )
+
+    assert len(failed) == 1
+    run2_id = failed[0]
+    receipt2 = runtime.store.get_receipt(run2_id)
+    wm2 = runtime.store.get_watermark(connector.connector_id)
+    assert receipt2 is not None and receipt2.status == "completed" and receipt2.typed_failure is None
+    assert receipt2.evidence_refs["corporate_action_index"]["status"] == "pending"
+    assert wm2 is not None and wm2.value == receipt2.watermark and wm2.value != wm1.value
+    assert read_corporate_actions(root, ["0050.TWSE"], "2025-06-11", "2025-06-18")["actions"][0]["reference_price"] == 47.17
+    assert read_corporate_actions(root, ["0050.TWSE"], "2025-06-11", "2025-06-18", as_of="2026-12-01T13:00:00Z")["actions"][0]["reference_price"] == 47.16
+
+    monkeypatch.setattr(runtime.store, "upsert_receipt", real_upsert)
+    if recovery_mode == "retry":
+        next_run, _, _ = runtime.pipeline.run_job(
+            connector=connector,
+            trace_id="trace-pubmark-corr-retry",
+            trigger_type="scheduled",
+            fetch_batch=runtime.pipeline.configured_fetch(connector.connector_id, trace_id="trace-pubmark-corr-retry"),
+        )
+        assert next_run.run.status.value == "completed" and next_run.run.normalized_count == 0
+        target_rt = runtime
+    else:
+        restarted = create_runtime(data_dir=tmp_path / "data")
+        restarted._register_or_validate_connector(connector)
+        assert restarted.store.get_receipt(run2_id).evidence_refs["corporate_action_index"]["status"] == "published"
+        next_run, _, _ = restarted.pipeline.run_job(
+            connector=connector,
+            trace_id="trace-pubmark-corr-restarted",
+            trigger_type="scheduled",
+            fetch_batch=restarted.pipeline.configured_fetch(connector.connector_id, trace_id="trace-pubmark-corr-restarted"),
+        )
+        assert next_run.run.status.value == "completed" and next_run.run.normalized_count == 0
+        target_rt = restarted
+
+    assert target_rt.pipeline.corporate_action_recovery_error is None
+    assert target_rt.store.get_receipt(run2_id).evidence_refs["corporate_action_index"]["status"] == "published"
+    assert target_rt.store.get_watermark(connector.connector_id).value == wm2.value
+    assert read_corporate_actions(root, ["0050.TWSE"], "2025-06-11", "2025-06-18")["actions"][0]["reference_price"] == 47.17
+    assert read_corporate_actions(root, ["0050.TWSE"], "2025-06-11", "2025-06-18", as_of="2026-12-01T13:00:00Z")["actions"][0]["reference_price"] == 47.16
+    with sqlite3.connect(root / "normalized/tw_corporate_action/actions.sqlite3") as conn:
+        assert conn.execute("SELECT COUNT(*) FROM revisions").fetchone()[0] == 3
+
+
+def test_b3_post_sqlite_publication_mark_failure_on_empty_capture_preserves_and_recovers(tmp_path, monkeypatch):
+    from services.source_ingestion.runtime import create_runtime
+
+    raw = (FIXTURES / "tpex-etf-ref.json").read_bytes()
+    proof = next(p for p in json.loads((FIXTURES / "provenance.json").read_text()) if p["path"] == "tpex-etf-ref.json")
+    capture = CollectedItem(
+        item_id="capture-tpex-etf-pubmark",
+        url=proof["url"],
+        fetched_at="2026-12-02T12:00:00Z",
+        published_at="2026-12-02T12:00:00Z",
+        text="official empty capture",
+        lang="zh-TW",
+        hashed_author=None,
+        raw_bytes=raw,
+        raw_extension="json",
+        extra_fields={
+            "dataset": "tw_corporate_action_capture",
+            "venue": "TPEx",
+            "report": "etf_split",
+            "trade_date": "2026-12-02",
+            "exchange": "TPEx",
+            "api_endpoint": proof["url"],
+            "response_sha256": hashlib.sha256(raw).hexdigest(),
+            "coverage_start": "2024-11-11",
+            "coverage_end": "2026-12-02",
+        },
+    )
+    runtime, connector, root, _ = setup_corporate_action_pipeline(tmp_path, monkeypatch, items=[capture])
+    real_upsert = runtime.store.upsert_receipt
+    failed: list[str] = []
+
+    def fail_empty_mark_once(receipt):
+        state = receipt.evidence_refs.get("corporate_action_index", {})
+        if state.get("status") == "published" and not failed:
+            failed.append(receipt.ingest_run_id)
+            raise OSError("simulated empty capture publication mark failure")
+        return real_upsert(receipt)
+
+    monkeypatch.setattr(runtime.store, "upsert_receipt", fail_empty_mark_once)
+    with pytest.raises(OSError, match="empty capture publication mark failure"):
+        runtime.pipeline.run_job(
+            connector=connector,
+            trace_id="trace-empty-pubmark",
+            trigger_type="scheduled",
+            fetch_batch=runtime.pipeline.configured_fetch(connector.connector_id, trace_id="trace-empty-pubmark"),
+        )
+    run_id = failed[0]
+    receipt = runtime.store.get_receipt(run_id)
+    assert receipt is not None and receipt.status == "completed" and receipt.typed_failure is None
+    assert receipt.evidence_refs["corporate_action_index"]["status"] == "pending"
+    assert runtime.store.get_watermark(connector.connector_id) is not None
+    assert read_corporate_actions(root, ["0050"], "2026-12-02", "2026-12-02")["actions"] == []
+
+    monkeypatch.setattr(runtime.store, "upsert_receipt", real_upsert)
+    restarted = create_runtime(data_dir=tmp_path / "data")
+    restarted._register_or_validate_connector(connector)
+    assert restarted.pipeline.corporate_action_recovery_error is None
+    assert restarted.store.get_receipt(run_id).evidence_refs["corporate_action_index"]["status"] == "published"
+    assert read_corporate_actions(root, ["0050"], "2026-12-02", "2026-12-02")["actions"] == []

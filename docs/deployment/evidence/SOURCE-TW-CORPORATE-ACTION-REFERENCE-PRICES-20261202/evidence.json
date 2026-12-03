@@ -4,9 +4,9 @@
   "reviewer": "Codex2",
   "prior_draft_owner": "Codex",
   "prior_draft_reviewer": "Claude2",
-  "rework_id": "SOURCE_TW_CA_B3_CRASH_RECOVERY_20261203",
-  "updated_at": "2026-12-03T01:45:00Z",
-  "status": "source_only_ready_for_review; B1+B2+B3 (including durable B3 crash recovery on restart/no-new-data) implemented and verified offline; source disabled; operator hold on collector install/backfill and 3-day hosted proof preserved",
+  "rework_id": "SOURCE_TW_CA_B3_PUBMARK_PRESERVE_20261203",
+  "updated_at": "2026-12-03T02:11:00Z",
+  "status": "B1+B2+B3 (including post-SQLite publication-mark preservation and idempotent recovery) implemented and verified offline; blocked on Human/Ops artifact-contract admission for two out-of-scope Smoke acceptance test files with hardcoded connector counts (58->59, 39->40, 32->33); source disabled; operator hold on collector install/backfill and 3-day hosted proof preserved",
   "pr": "https://github.com/ajoe734/pantheon/pull/8298",
   "delivery": {
     "merged": false,
@@ -93,8 +93,8 @@
     "cost": "<=4 indexed range probes per bare code, <=2 per venue-qualified code, plus one indexed revision lookup per matched action. No HTTP, directory enumeration or whole-store scan.",
     "limits": "10000 symbols, 800 calendar days; SQLite 128 MiB, 100000 revisions, 16 KiB/row. Missing index raises CorporateActionUnavailable; absent events do not prove complete coverage.",
     "history": "as_of selects the latest already observed correction. Same-content, changed query-window provenance and older replays do not overwrite newer business corrections.",
-    "publication": "B3 in services/source_ingestion/pipeline.py (IngestPipelineService._publish_corporate_action_index + recover_pending_corporate_action_index): verified CollectorDelivery runs record a compact durable corporate_action_index pending marker on the completed receipt; index publication runs only after committed receipt, delivery ack, watermark update, and observed_state succeed. Post-ack caught exceptions roll back watermark and mark receipt failed with zero uncommitted visibility. Uncaught interruptions (SystemExit/SIGKILL) after watermark commit recover idempotently in arrival order on restart (IngestPipelineService.__init__) and subsequent verified runs including no_new_data (0 normalized rows), loading verified normalized run files (failing closed if missing/incomplete), protecting unpublished committed files from B2 pruning within cap, and marking receipts published. Interruptions before watermark commit stay invisible on restart and are marked superseded_uncommitted once a later committed run succeeds.",
-    "tests": "Real SourceIngestionRuntime pipeline.run_job integration tests prove pre-commit invisibility, caught post-ack rollback/retry (market_storage/source_evidence/receipt_finalize/delivery_acknowledgement/watermark/observed_state/corporate_action_index), uncaught crash-boundary recovery on restart and no_new_data (including Codex2 reproducer, transient startup cap refusal, pre-watermark crash invisibility/supersession, correction history + B2 cap protection, post-SQLite-commit idempotency, empty-capture crash recovery, missing normalized file fail-closed refusal), unverified-inline refusal, and full 7-row B1 TWSE par-value end-to-end delivery.",
+    "publication": "B3 in services/source_ingestion/pipeline.py (IngestPipelineService._publish_corporate_action_index + recover_pending_corporate_action_index): verified CollectorDelivery runs record a compact durable corporate_action_index pending marker on the completed receipt; index publication runs only after committed receipt, delivery ack, watermark update, and observed_state succeed. Pre-SQLite caught exceptions roll back watermark and mark receipt failed with zero uncommitted visibility. Post-SQLite publication-mark exceptions (e.g. OSError from store.upsert_receipt when marking status=published after persist_verified_actions committed SQLite) preserve the committed Source receipt (status=completed, corporate_action_index.status=pending), committed watermark, and observed_state, record corporate_action_recovery_error, and re-raise rather than rolling Source back after irreversible SQLite publication; restart (IngestPipelineService.__init__) or the next verified run (including no_new_data) idempotently finishes marking published with zero duplicate revisions. Uncaught interruptions (SystemExit/SIGKILL) after watermark commit recover identically in arrival order, protecting unpublished committed files from B2 pruning within cap, failing closed if missing/incomplete, and superseding pre-watermark interruptions.",
+    "tests": "Real SourceIngestionRuntime pipeline.run_job integration tests prove pre-commit invisibility, caught pre-SQLite post-ack rollback/retry (market_storage/source_evidence/receipt_finalize/delivery_acknowledgement/watermark/observed_state/corporate_action_index), post-SQLite publication-mark OSError preservation and idempotent retry/restart recovery across first ingest (Codex2 reproducer), business corrections with PIT as_of history, and empty captures, uncaught crash-boundary recovery on restart/no_new_data (including transient startup cap refusal, pre-watermark invisibility/supersession, B2 cap protection, post-SQLite-commit idempotency, missing normalized file fail-closed refusal), unverified-inline refusal, and full 7-row B1 TWSE par-value end-to-end delivery.",
     "consumer_contract_receipts": [
       {
         "consumer": "2dc972b7",
@@ -156,39 +156,46 @@
   },
   "validation": [
     {
-      "name": "B1+B2+B3+crash-recovery batch 1 (post origin/dev 4686b0c81 sync): focused parsers/intake/crash-boundaries/Codex2 reproducer/storage/manifest",
-      "command": "PYTHONPATH=.:deploy/collector timeout 180 .venv-pantheon/bin/python3 -m pytest deploy/collector/tests/test_tw_corporate_action_reports.py services/source_ingestion/tests/test_tw_corporate_action_intake.py services/source_ingestion/tests/test_market_data_storage.py scripts/test_check_storage_manifest.py /tmp/codex2-ca-review/test_restart_recovery.py -q && .venv-pantheon/bin/python3 scripts/check_storage_manifest.py",
+      "name": "B1+B2+B3+pubmark-preserve batch 1: focused parsers/intake/crash+pubmark/Codex2 reproducers/storage/manifest",
+      "command": "PYTHONPATH=.:deploy/collector timeout 180 .venv-pantheon/bin/python3 -m pytest deploy/collector/tests/test_tw_corporate_action_reports.py services/source_ingestion/tests/test_tw_corporate_action_intake.py services/source_ingestion/tests/test_market_data_storage.py scripts/test_check_storage_manifest.py /tmp/codex2-ca-review/test_restart_recovery.py /tmp/codex2-ca-review/test_publication_finalize_failure.py -q && .venv-pantheon/bin/python3 scripts/check_storage_manifest.py",
       "exit_code": 0,
-      "result": "83 passed, 1 warning in 14.28s; storage-manifest passed=true (0 failures)",
-      "terminal_output_sha256": "4387ecf8c3cd3725996aa52b26a49a01db5daec85cce77354138ab690a583389 / b58748f5b0ef91e5e8ce3a9b23917b925fa5e243a4425121803f319aed835f59"
+      "result": "89 passed, 1 warning in 15.83s; storage-manifest passed=true (0 failures)",
+      "terminal_output_sha256": "2756a9ad6dd539e58d2e99cb6411b52d8c47bdd431a83e810b5c55195010d712 / b58748f5b0ef91e5e8ce3a9b23917b925fa5e243a4425121803f319aed835f59"
     },
     {
-      "name": "B1+B2+B3+crash-recovery batch 2: complete collector test suite",
+      "name": "B1+B2+B3+pubmark-preserve batch 2: complete collector test suite",
       "command": "PYTHONPATH=.:deploy/collector timeout 180 .venv-pantheon/bin/python3 -m pytest deploy/collector/tests -q",
       "exit_code": 0,
-      "result": "374 passed, 6 skipped in 55.50s",
-      "terminal_output_sha256": "fe5ce213cf9d44ffe4a64f199580b6917077ec16314c18b1d0625bd9180daf1f"
+      "result": "374 passed, 6 skipped in 33.73s",
+      "terminal_output_sha256": "e2c0fa2a19432baba38d5e58140754197367fac2d73076901812be82e5af3c3a"
     },
     {
-      "name": "B1+B2+B3+crash-recovery batch 3: collector bundle connector contracts",
+      "name": "B1+B2+B3+pubmark-preserve batch 3: collector bundle connector contracts",
       "command": "PYTHONPATH=.:deploy/collector timeout 240 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_collector_bundle_connector.py -q",
       "exit_code": 0,
-      "result": "129 passed, 1 skipped, 1 warning in 73.26s",
-      "terminal_output_sha256": "d2075bd9e112d0669ced5f46fbc8da630f884bbcff4f0aaa46e7f5a327e249da"
+      "result": "129 passed, 1 skipped, 1 warning in 66.04s",
+      "terminal_output_sha256": "eff2d1c2437e5804d32213e3a908965b91cf718283e04dddec930277d3efad8a"
     },
     {
-      "name": "B1+B2+B3+crash-recovery batch 4: pipeline outcome truth, provenance bound, partial bundle resolution, observed-from-runs, newest-valid-receipt",
-      "command": "PYTHONPATH=.:deploy/collector timeout 180 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_collector_outcome_truth.py services/source_ingestion/tests/test_collector_market_provenance_bound.py services/source_ingestion/tests/test_collector_partial_bundle_resolution.py services/source_ingestion/tests/test_source_observed_from_runs.py services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py -q",
+      "name": "B1+B2+B3+pubmark-preserve batch 4: pipeline outcome truth, provenance bound, partial bundle resolution, observed-from-runs, newest-valid-receipt",
+      "command": "PYTHONPATH=.:deploy/collector timeout 240 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_collector_outcome_truth.py services/source_ingestion/tests/test_collector_market_provenance_bound.py services/source_ingestion/tests/test_collector_partial_bundle_resolution.py services/source_ingestion/tests/test_source_observed_from_runs.py services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py -q",
       "exit_code": 0,
-      "result": "247 passed, 3 skipped, 1 warning in 75.09s",
-      "terminal_output_sha256": "6af5758eceb5b45d702df592fe6690389820232d2d557d17386b0d3c9d25b183"
+      "result": "247 passed, 3 skipped, 1 warning in 47.10s",
+      "terminal_output_sha256": "70d46f349f9722f47da617f864137260fe32794205f2c9d776c6dc3ac5a92845"
     },
     {
-      "name": "prior cf2208b05 / 4b43e70f7 / 5cc5925b8 preserved validations",
-      "command": "cf2208b05 B1+B2+B3 (74p, 374p/6s, 129p/1s, 211p/3s); 4b43e70f7 B2/B3; 5cc5925b8 Codex draft + origin/dev red baseline (exit 2, 1 error in 0.15s); contended exit-124 runs not counted as passed",
+      "name": "Smoke acceptance out-of-scope hardcoded-count reproduction (CI run 47014380666/job/143940435878)",
+      "command": "PYTHONPATH=.:deploy/collector timeout 180 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_source_management_import.py services/source_ingestion/tests/test_source_registry_read_cost.py services/source_ingestion/tests/test_reconcile_tolerates_newer_state.py -q",
+      "exit_code": 1,
+      "result": "12 failed, 15 passed in 21.24s (out-of-scope hardcoded 58->59, 39->40, 32->33 counts after adding collector-tw-corporate-actions)",
+      "terminal_output_sha256": "ee5b65f46a404d09966f3784337e3e44abdc1c4e49d02cce3ca3ab1b57c0e925"
+    },
+    {
+      "name": "prior 4f6f95916 / cf2208b05 / 4b43e70f7 / 5cc5925b8 preserved validations",
+      "command": "4f6f95916 (83p, 374p/6s, 129p/1s, 247p/3s); cf2208b05 B1+B2+B3 (74p, 374p/6s, 129p/1s, 211p/3s); 4b43e70f7 B2/B3; 5cc5925b8 Codex draft + origin/dev red baseline (exit 2, 1 error in 0.15s); contended exit-124 runs not counted as passed",
       "exit_code": 0,
-      "result": "preserved; digests: 4f1b954b / ff9e5507 / 3520e824 / 0f0121d1 / 047e5ab7 / c08b3822 / fadc33ca / e87733cb / 0c424b27 / 982b85cc / ce9efdce / 8b2bb7fa / 9a8bcba6 (origin/dev red baseline)",
-      "terminal_output_sha256": "4f1b954b5359e6621263298d2f2e254ef8b32045594956952f49cecdeeb88c45"
+      "result": "preserved; digests: 4387ecf8 / fe5ce213 / d2075bd9 / 6af5758e / 4f1b954b / ff9e5507 / 3520e824 / 0f0121d1 / 047e5ab7 / c08b3822 / fadc33ca / e87733cb / 0c424b27 / 982b85cc / ce9efdce / 8b2bb7fa / 9a8bcba6 (origin/dev red baseline)",
+      "terminal_output_sha256": "4387ecf8c3cd3725996aa52b26a49a01db5daec85cce77354138ab690a583389"
     }
   ],
   "independent_candidate_finding": {
@@ -226,7 +233,13 @@
       "id": "B3",
       "status": "implemented_pending_review",
       "owner": "Antigravity (implemented) / Codex2 (independent review)",
-      "reason": "Consumer index published at existing authoritative committed source receipt in pipeline.py with pre-commit invisibility, caught post-ack failure rollback, durable idempotent crash recovery on restart/no_new_data (protecting unpublished committed run files within B2 bounds, preserving correction history, failing closed on missing normalized files, and superseding pre-watermark interruptions), and safe retry proven."
+      "reason": "Consumer index published at existing authoritative committed source receipt in pipeline.py with pre-commit invisibility, pre-SQLite caught failure rollback, post-SQLite publication-mark failure preservation (keeping committed receipt/watermark/observed_state for idempotent retry/restart recovery across first ingest, corrections with PIT as_of history, and empty captures), durable idempotent crash recovery on restart/no_new_data (protecting unpublished committed run files within B2 bounds, failing closed on missing normalized files, and superseding pre-watermark interruptions), and safe retry proven."
+    },
+    {
+      "id": "B4_CI_SCOPE",
+      "status": "blocked_waiting_human_ops",
+      "owner": "Human/Ops (artifact-contract admission)",
+      "reason": "Required CI check Smoke acceptance failed on 12/3820 tests (run 47014380666/job/143940435878) solely due to hardcoded connector counts in two out-of-scope test files: services/source_ingestion/tests/test_source_management_import.py (hardcodes 58 definitions -> 59, 39 configured connectors -> 40, also breaking 2 callers in test_source_registry_read_cost.py) and services/source_ingestion/tests/test_reconcile_tolerates_newer_state.py:608,618 (hardcodes 32 bindings -> 33). Requires Human/Ops artifact-contract admission (or separate dev fix) before re-handoff."
     }
   ],
   "residual_findings": [
@@ -265,7 +278,8 @@
     "probe_test": "Offline test requires all three positive events, proves fail before 6669 evidence and success after, and verifies database mtime/size unchanged. Not hosted evidence."
   },
   "acceptance_remaining": [
-    "Independent Codex2 review of exact B1+B2+B3 head and required CI checks",
+    "Human/Ops artifact-contract admission (or dev fix) for out-of-scope hardcoded connector counts in test_source_management_import.py and test_reconcile_tolerates_newer_state.py so required Smoke acceptance CI passes",
+    "Independent Codex2 review of exact B1+B2+B3 head and green required CI checks",
     "Coordinator relay/acknowledgement of frozen consumer contract from 2dc972b7, 77b586b6, and 5724fc3b before merge",
     "Separate explicit operator hold: collector install/backfill, first serving Root, known-instance read-only probe, three trading days without dead letters"
   ],
