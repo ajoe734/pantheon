@@ -423,6 +423,8 @@ class MeetingTriggers:
             if (str(persona.get("tenant_id") or ""), candidate) in self._convened_keys:
                 return None, not_held
             entries = self._convened_entries(snapshots, persona, candidate)
+            for old in (ctx.get("key_aliases") or {}).get(key, ()):
+                entries += self._convened_entries(snapshots, persona, old if attempt == 0 else f"{old}:retry-{attempt}")
             if not entries:
                 return candidate, not_held
             failed = self._not_held(persona, entries)
@@ -556,17 +558,42 @@ class MeetingTriggers:
         candidates = _pending_candidates(cycle) if type(pending) is int and pending >= cfg.lesson_candidate_threshold else []
         identity = window_id
         if not identity and candidates:
-            # The same unresolved obligation is not a new reason each week; a changed candidate set is.
-            identity = hashlib.sha256(",".join(c["lesson_candidate_id"] for c in candidates).encode()).hexdigest()[:16]
+            # The same unresolved obligation is not a new reason each week; a changed candidate set,
+            # status or governance reason is.
+            identity = _candidate_identity(candidates)
         refs: list[Any] = [f"harness-patch:{p}" for p in open_patches[:5]]
         refs += [{"item_id": f"lessons:lesson_candidate:{c['lesson_candidate_id']}", "group": "lessons",
                   "kind": "lesson_candidate", "source_owner": "memory", "source_id": c["lesson_candidate_id"],
                   "excerpt": f"Pending lesson candidate {c['lesson_candidate_id']}: {c['status']}"
                              + (f" ({c['reason']})" if c["reason"] else "") + "; content not shared."}
                  for c in candidates[:MAX_LESSON_REFS]]
+        key = _key("MT-2", persona["tenant_id"], pid, sorted(reasons), identity or ctx["week"])
+        if identity and identity != window_id:
+            # Openings recorded before this identity existed carry week-based keys. Read their own retained
+            # governance in the same tenant/persona history so the same obligation is not opened again.
+            legacy = self._legacy_lesson_keys(ctx, persona, ";".join(reasons), identity)
+            if legacy:
+                ctx.setdefault("key_aliases", {})[key] = legacy
         self._convene(ctx, "MT-2", ";".join(reasons), f"Optimisation review for {pid}: {'; '.join(reasons)}",
-                      _key("MT-2", persona["tenant_id"], pid, sorted(reasons), identity or ctx["week"]),
-                      subject_ref=f"persona:{pid}", evidence_refs=refs)
+                      key, subject_ref=f"persona:{pid}", evidence_refs=refs)
+
+    def _legacy_lesson_keys(self, ctx, persona, trigger: str, identity: str) -> list[str]:
+        keys: list[str] = []
+        for p in ctx["snapshots"].values():
+            if p.get("tenant_id") != persona["tenant_id"] or persona["persona_id"] not in p.get("persona_ids", []):
+                continue
+            cycle = p.get("persona_cycle") or {}
+            opened = [c for c in (cycle.get("meetings") or {}).get("convened", [])
+                      if c.get("meeting_type") == "MT-2" and c.get("trigger") == trigger and c.get("idempotency_key")]
+            if not opened:
+                continue
+            try:
+                old = _pending_candidates(cycle)
+            except Exception:
+                continue
+            if old and _candidate_identity(old) == identity:
+                keys += [str(c["idempotency_key"]).split(":retry-")[0] for c in opened]
+        return list(dict.fromkeys(keys))
 
     def _mt3(self, ctx, pid, first, enrolled=()):
         week = ctx["week"]
@@ -904,6 +931,11 @@ class MeetingTriggers:
 
 MAX_REQUEST_EVIDENCE_REFS = 8
 MAX_LESSON_REFS = 12
+
+
+def _candidate_identity(candidates: Sequence[Mapping[str, str]]) -> str:
+    rows = sorted(f"{c['lesson_candidate_id']}|{c['status']}|{c['reason']}" for c in candidates)
+    return hashlib.sha256("\n".join(rows).encode()).hexdigest()[:16]
 
 
 def _pending_candidates(cycle: Mapping[str, Any]) -> list[dict[str, str]]:

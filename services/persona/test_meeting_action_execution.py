@@ -1545,3 +1545,31 @@ def test_unavailable_original_is_named_and_the_duplicate_is_not_run(action_syste
     assert observed["runnable"] == [] and observed["status"] == "partial"
     assert observed["unavailable"][0]["ticket_id"] == dup["ticket_id"]
     assert observed["unavailable"][0]["reason"].startswith("original_ticket_unavailable")
+
+
+@pytest.mark.parametrize("state", ["submitted", "accepted", "waiting_for_input"])
+def test_duplicate_stays_covered_after_the_original_moves_on(action_system, state):
+    """Identity comes from the owner's lifecycle history, not from the original's current state."""
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    dup, original = _duplicate_pair(research, persona["persona_id"])
+    history = [{"action": "return", "review_decision": copy.deepcopy(original["review_decision"])}]
+    original.update(action_state=state, lifecycle_history=history,
+                    review_decision={"decision": "accept", "review_source": "mtg-later", "reason": "ok",
+                                     "reviewed_by": "chair"} if state == "accepted" else None)
+    observed = controller.owners.observe_meeting_actions(persona, {})
+    assert observed["runnable"] == []
+    assert observed["superseded_duplicates"] == [{"ticket_id": dup["ticket_id"],
+        "original_ticket_id": original["ticket_id"], "meeting_id": "mtg-dup", "original_state": state}]
+    assert set(research["tickets"]) == {dup["ticket_id"], original["ticket_id"]}
+
+
+def test_history_without_this_meetings_return_leaves_duplicate_independent(action_system):
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    dup, original = _duplicate_pair(research, persona["persona_id"])
+    original.update(action_state="submitted", review_decision=None, lifecycle_history=[
+        {"action": "return", "review_decision": {"decision": "return", "review_source": "mtg-other"}}])
+    observed = controller.owners.observe_meeting_actions(persona, {})
+    row, = observed["runnable"]
+    assert row["ticket_id"] == dup["ticket_id"] and row["cited_ticket_check"] == "original_not_returned_by_this_meeting"

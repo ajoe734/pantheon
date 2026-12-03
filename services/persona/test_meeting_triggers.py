@@ -1070,3 +1070,46 @@ def test_readback_recovered_meeting_counts_in_budgets_and_unknown_does_not():
     rec2 = run(unknown)
     assert rec2["convened"] == [] and unknown._day_counts == {}
     assert {r["reason"] for r in rec2["refused"]} == {"owner_write_outcome_unknown"}
+
+
+def _preupgrade_history(ids, *, reason="human_endorsement_required", week="2026-W47"):
+    """A packet recorded before candidate identity existed: week-keyed opening plus its retained governance."""
+    packet = _lesson_packet(*ids, reason=reason)
+    packet.update(packet_id="old", tenant_id="t1", persona_ids=["persona-b"])
+    packet["persona_cycle"]["meetings"] = {"convened": [{
+        "meeting_type": "MT-2", "trigger": f"lessons:{len(ids)}", "meeting_id": "mtg-old", "iso_week": week,
+        "idempotency_key": mt._key("MT-2", "t1", "persona-b", [f"lessons:{len(ids)}"], week)}]}
+    return {"old": packet}
+
+
+def _later_run(ids, *, reason="human_endorsement_required"):
+    op = Opener()
+    t = triggers(op, day=at_weekday(6) + timedelta(days=14), max_meetings_per_persona_per_week=3)
+    t._reader = lambda mid: {"meeting_id": mid, "execution_state": {"status": "completed"}}
+    rec = run(t, observe={"pending_lesson_candidates": len(ids)}, packet=_lesson_packet(*ids, reason=reason),
+              snapshots=_preupgrade_history(["lc-a", "lc-b", "lc-c", "lc-d"]))
+    return op, rec
+
+
+def test_mt2_same_unresolved_obligation_recorded_before_the_upgrade_is_not_reopened():
+    op, rec = _later_run(["lc-a", "lc-b", "lc-c", "lc-d"])
+    assert not [c for c in op.calls if c["meeting_type"] == "MT-2"]
+    assert any(n.get("meeting_type") == "MT-2" and n["reason"] == "already_convened" for n in rec["not_fired"])
+
+
+def test_mt2_changed_reason_or_candidate_after_the_upgrade_still_convenes():
+    for ids, reason in ((["lc-a", "lc-b", "lc-c", "lc-d"], "insufficient_supporting_episodes"),
+                        (["lc-a", "lc-b", "lc-c", "lc-e"], "human_endorsement_required")):
+        op, _ = _later_run(ids, reason=reason)
+        assert len([c for c in op.calls if c["meeting_type"] == "MT-2"]) == 1
+
+
+def test_mt2_preupgrade_dead_lettered_opening_is_still_recovered():
+    op = Opener()
+    t = triggers(op, day=at_weekday(6) + timedelta(days=14), max_meetings_per_persona_per_week=3)
+    t._reader = lambda mid: {"execution_state": {"status": "dead_letter", "recovery_exhausted": True}}
+    ids = ["lc-a", "lc-b", "lc-c", "lc-d"]
+    rec = run(t, observe={"pending_lesson_candidates": 4}, packet=_lesson_packet(*ids),
+              snapshots=_preupgrade_history(ids))
+    assert len([c for c in op.calls if c["meeting_type"] == "MT-2"]) == 1
+    assert rec["not_held"][0]["meeting_id"] == "mtg-old"

@@ -1661,6 +1661,14 @@ class CycleOwners:
                                 out["unavailable"].append({"lane": lane, "ticket_id": tid, "reason": detail})
                                 out["status"] = "partial"
                                 continue
+                            if outcome == "covered":
+                                # The original was returned by this meeting and has since moved on (waiting for
+                                # the chair, a human, or accepted). Neither ticket is a new correction.
+                                out.setdefault("superseded_duplicates", []).append(
+                                    {"ticket_id": tid, "original_ticket_id": original["ticket_id"],
+                                     "meeting_id": action.get("meeting_id"),
+                                     "original_state": original.get("action_state")})
+                                continue
                             if outcome == "duplicate":
                                 out.setdefault("superseded_duplicates", []).append(
                                     {"ticket_id": tid, "original_ticket_id": original["ticket_id"],
@@ -1843,8 +1851,11 @@ class CycleOwners:
 
     def _resolve_historical_duplicate(self, persona, raw, action, cache):
         """Structured identity only: a runnable ticket whose source_action_id is a canonical Research ticket
-        id. Returns None (not a reference), ("duplicate", original_raw, None), ("independent", None, reason)
-        or ("unavailable", None, reason). Never infers from prose; never writes."""
+        id. Returns None (not a reference), ("duplicate", original_raw, None) while the original is runnable,
+        ("covered", original_raw, None) once the original, still returned by this meeting in its lifecycle
+        history, waits or is accepted, ("independent", None, reason) or ("unavailable", None, reason).
+        The identity is read from the owner's history, never from the original's current state or from
+        prose; never writes."""
         sid = action.get("source_action_id")
         if not isinstance(sid, str):
             return None
@@ -1866,6 +1877,15 @@ class CycleOwners:
             error = original["_error"]
             return ("independent", None, error) if error == "original_ticket_not_found" else ("unavailable", None, error)
         origin, review = original.get("meeting_action") or {}, original.get("review_decision")
+        meeting_id = action.get("meeting_id")
+        events = original.get("lifecycle_history")
+        returned_here = (isinstance(review, Mapping) and review.get("decision") == "return"
+                         and review.get("review_source") == meeting_id) or any(
+            isinstance(e, Mapping) and e.get("action") == "return"
+            and isinstance(e.get("review_decision"), Mapping)
+            and e["review_decision"].get("decision") == "return"
+            and e["review_decision"].get("review_source") == meeting_id
+            for e in (events if isinstance(events, list) else []))
         checks = (
             ("original_identity_mismatch", original.get("ticket_id") == sid and original.get("action_id") == sid),
             ("original_tenant_mismatch", original.get("tenant_id") == persona["tenant_id"] == raw.get("tenant_id")),
@@ -1873,14 +1893,14 @@ class CycleOwners:
              and origin.get("assignee_kind") == action.get("assignee_kind")),
             ("original_series_mismatch", origin.get("subject_ref") == action.get("subject_ref")
              and origin.get("meeting_type") == action.get("meeting_type")),
-            ("original_not_returned_by_this_meeting", isinstance(review, Mapping) and review.get("decision") == "return"
-             and review.get("review_source") == action.get("meeting_id")),
-            ("original_not_runnable", original.get("action_state") in {"open", "in_progress", "returned"}),
+            ("original_not_returned_by_this_meeting", returned_here),
         )
         for reason, ok in checks:
             if not ok:
                 return ("independent", None, reason)
-        return ("duplicate", original, None)
+        if original.get("action_state") in {"open", "in_progress", "returned"}:
+            return ("duplicate", original, None)
+        return ("covered", original, None)
 
     def _returned_action_context(self, persona, raw, action, source_cases):
         """Read the current scoped owner's return, separate from approved source support."""
