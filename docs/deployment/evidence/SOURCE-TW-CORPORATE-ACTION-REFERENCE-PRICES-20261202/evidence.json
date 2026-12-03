@@ -4,9 +4,9 @@
   "reviewer": "Codex2",
   "prior_draft_owner": "Codex",
   "prior_draft_reviewer": "Claude2",
-  "rework_id": "DEC03_8298_CONNECTOR_CONTRACT_TEST_REWORK",
-  "updated_at": "2026-12-03T02:50:30Z",
-  "status": "B1+B2+B3, admitted connector-contract test alignments (59/40/33 preserving 32 pre-change & read-cost import), and config.py dual-import spider fix verified offline; CI run 47020132662 passed Commit trailers, Runtime mirror guard, Test inventory guard, all 4 Service suites, both Test sweep shards, and 3822/3825 source_ingestion tests (shards 1/2/3 zero failures); blocked on Human/Ops artifact-contract admission for 1 remaining out-of-scope test file (services/source_ingestion/tests/test_scheduled_connector.py) whose _admission_bundle_files helper synthesizes generic daily-bar rows without official corporate-action provenance for collector-tw-corporate-actions; source disabled; operator hold preserved",
+  "rework_id": "DEC03_8298_SCHEDULED_FIXTURE_SCOPE",
+  "updated_at": "2026-12-03T03:03:30Z",
+  "status": "B1+B2+B3, admitted connector-contract test alignments (59/40/33 preserving 32 pre-change & read-cost import), config.py dual-import spider fix, and admitted scheduled-connector corporate-action admission fixture (DEC03_8298_SCHEDULED_FIXTURE_SCOPE: valid tw_corporate_action observations with matching raw JSON SHA-256 and official TWSE provenance while keeping production proof checks and full admission assertions) verified offline (test_scheduled_connector.py 74p/1s, focused corporate-action + admission_stack regressions 80p, storage-manifest passed=true); ready for Codex2 independent review; source disabled; operator hold preserved",
   "pr": "https://github.com/ajoe734/pantheon/pull/8298",
   "delivery": {
     "merged": false,
@@ -156,6 +156,20 @@
   },
   "validation": [
     {
+      "name": "DEC03_8298_SCHEDULED_FIXTURE_SCOPE: full scheduled-connector suite after extending _admission_bundle_files for tw_corporate_action",
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_scheduled_connector.py -q",
+      "exit_code": 0,
+      "result": "74 passed, 1 skipped, 1 warning in 143.42s (previously 1 failed, 73 passed, 1 skipped on fcab81350)",
+      "terminal_output_sha256": "782b8a999ec277d1a0808400dc55be64404cc684902d65e96149945f6eafffba"
+    },
+    {
+      "name": "DEC03_8298_SCHEDULED_FIXTURE_SCOPE: corporate-action parsers/intake + admission_stack callers + storage-manifest check",
+      "command": "PYTHONPATH=.:deploy/collector timeout 180 .venv-pantheon/bin/python3 -m pytest deploy/collector/tests/test_tw_corporate_action_reports.py services/source_ingestion/tests/test_tw_corporate_action_intake.py services/source_ingestion/tests/test_collector_market_early_fetch_pit.py services/source_ingestion/tests/test_collector_held_symbols_live.py -q && .venv-pantheon/bin/python3 scripts/check_storage_manifest.py",
+      "exit_code": 0,
+      "result": "80 passed, 1 warning in 32.17s; storage-manifest passed=true (0 failures)",
+      "terminal_output_sha256": "ec0e96c188afdd503e175860488a529763eb85fce7e5a3aff85f3190548cbd39"
+    },
+    {
       "name": "DEC03_8298 connector-contract test alignment + dependent read-cost tests (59 defs, 40 configured, 33 current / 32 pre-change bindings)",
       "command": "PYTHONPATH=.:deploy/collector timeout 180 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_source_management_import.py services/source_ingestion/tests/test_source_registry_read_cost.py services/source_ingestion/tests/test_reconcile_tolerates_newer_state.py -q",
       "exit_code": 0,
@@ -250,9 +264,9 @@
     },
     {
       "id": "B5_CI_SCHEDULED_ADMISSION_FIXTURE",
-      "status": "blocked_waiting_human_ops",
-      "owner": "Human/Ops (artifact-contract admission)",
-      "reason": "Remaining 1/3825 failure in Smoke acceptance CI run 47020132662/job/143959822160 (reproduced locally: 1 failed, 73 passed, 1 skipped in test_scheduled_connector.py): services/source_ingestion/tests/test_scheduled_connector.py::test_full_collector_steady_tick_from_default_desired_state_pulls_every_admitted_source. Its out-of-scope helper _admission_bundle_files (lines 2033-2053) falls back to generic daily-bar rows (url=https://example.test/..., symbol/trade_date/close) for collector-tw-corporate-actions without official TWSE/TPEx provenance (https://www.twse.com.tw/..., response_sha256, venue, action_type, effective_date, action_id), so fail-closed CollectorBundleAdapter rightly raises SourceEvidenceError('invalid official corporate-action provenance'). Same precedent as TW-SUSPENSION-HOLIDAYS-INTAKE-20261115 at lines 2044-2051. Requires Human/Ops artifact-contract admission for services/source_ingestion/tests/test_scheduled_connector.py."
+      "status": "resolved_pending_review",
+      "owner": "Antigravity (extended fixture after Human/Ops artifact-contract admission) / Codex2 (independent review)",
+      "reason": "Human/Ops admitted services/source_ingestion/tests/test_scheduled_connector.py (DEC03_8298_SCHEDULED_FIXTURE_SCOPE). Extended _admission_bundle_files so collector-tw-corporate-actions emits valid tw_corporate_action observations backed by actual JSON raw bytes with matching content_sha256/response_sha256 digest and official https://www.twse.com.tw/rwd/zh/split/TWTCAU provenance metadata while keeping production CollectorBundleAdapter proof checks and all full admission assertions unchanged (74 passed, 1 skipped, 0 failed; admission_stack callers + corporate-action regressions 80 passed)."
     }
   ],
   "residual_findings": [
@@ -298,8 +312,7 @@
     "probe_test": "Offline test requires all three positive events, proves fail before 6669 evidence and success after, and verifies database mtime/size unchanged. Not hosted evidence."
   },
   "acceptance_remaining": [
-    "Human/Ops artifact-contract admission for out-of-scope services/source_ingestion/tests/test_scheduled_connector.py (_admission_bundle_files lines 2033-2053) so Smoke acceptance passes 3825/3825",
-    "Green required Branch CI Gate checks (including Smoke acceptance) on the new PR #8298 head and independent Codex2 review of exact B1+B2+B3+connector-contract-test head",
+    "Green required Branch CI Gate checks (including Smoke acceptance) on the new PR #8298 head and independent Codex2 review of exact B1+B2+B3+test-alignment head",
     "Coordinator relay/acknowledgement of frozen consumer contract from 2dc972b7, 77b586b6, and 5724fc3b before merge",
     "Separate explicit operator hold: collector install/backfill, first serving Root, known-instance read-only probe, three trading days without dead letters"
   ],

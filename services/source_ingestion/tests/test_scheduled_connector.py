@@ -2031,11 +2031,28 @@ def _admission_bundle_files(source_ids, *, item_counts=None):
         base = f"bundles/{cid}/{date}/{run_id}"
         manifest_items, rows = [], []
         for n, item_id in enumerate(f"i{n:03d}" for n in range((item_counts or {}).get(source_id, 2))):
-            body = f"<html>{cid} {item_id}</html>".encode()
+            is_corp_action = stype == "market" and collector["dataset"] == "tw_corporate_action"
+            if is_corp_action:
+                symbol, eff = f"23{30 + n}", f"2024-11-{12 + n:02d}"
+                item_url = (
+                    f"https://www.twse.com.tw/rwd/zh/split/TWTCAU"
+                    f"?startDate=202411{12 + n:02d}&endDate=202411{12 + n:02d}&response=json"
+                )
+                body = json.dumps(
+                    {"stat": "OK", "data": [[f"113/11/{12 + n:02d}", symbol, f"Stock {n}", "分割",
+                                             f"{100.0 + n:.2f}", f"{(100.0 + n) / 2.0:.2f}"]]},
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                ext = "json"
+            else:
+                item_url = f"https://example.test/{cid}/{item_id}"
+                body = f"<html>{cid} {item_id}</html>".encode()
+                ext = "html"
             sha = hashlib.sha256(body).hexdigest()
-            manifest_items.append({"item_id": item_id, "url": f"https://example.test/{cid}/{item_id}", "http_status": 200,
-                                   "content_sha256": sha, "raw_path": f"raw/{sha}.html", "bytes": len(body)})
-            row = {"id": item_id, "url": f"https://example.test/{cid}/{item_id}", "fetched_at": "2026-11-10T02:00:00Z",
+            raw_path = f"raw/{sha}.{ext}"
+            manifest_items.append({"item_id": item_id, "url": item_url, "http_status": 200,
+                                   "content_sha256": sha, "raw_path": raw_path, "bytes": len(body)})
+            row = {"id": item_id, "url": item_url, "fetched_at": "2026-11-10T02:00:00Z",
                    "text": f"text {cid} {item_id}", "lang": "zh-TW", "title": f"t {item_id}", "metrics": {"likes": 1}}
             if stype == "market" and collector["dataset"] == "tw_index_daily":
                 # Index rows are keyed by index name (no symbol); the TAIEX history source emits its own row dataset.
@@ -2049,6 +2066,18 @@ def _admission_bundle_files(source_ids, *, item_counts=None):
                     row.update(is_closed=True, holiday_name=f"holiday {n}")
                 else:
                     row.update(symbol=f"23{30 + n}", suspended_date=f"2024-11-{12 + n}")
+            elif is_corp_action:
+                # SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202: valid corporate-action observation with matching raw digest and official provenance.
+                row.update(
+                    dataset="tw_corporate_action", venue="TWSE", exchange="TWSE", symbol=symbol,
+                    action_type="split", effective_date=eff, trade_date=eff,
+                    action_id=f"TWSE:{symbol}:split:{eff}", published_at="2026-11-10T01:00:00Z",
+                    halt_start=f"2024-11-{10 + n:02d}", halt_end_inclusive=f"2024-11-{11 + n:02d}", resume_date=eff,
+                    previous_close=100.0 + n, reference_price=(100.0 + n) / 2.0,
+                    ratio_as_published="1:2", price_factor=0.5, quantity_factor=2.0, adjustment_eligible=True,
+                    api_endpoint=item_url, response_sha256=sha,
+                    provenance=[{"endpoint": item_url, "response_sha256": sha}],
+                )
             elif stype == "market":
                 row.update(symbol=f"23{30 + n}", trade_date=f"2024-11-{12 + n}", close=100.0 + n, dataset=collector["dataset"])
             else:
@@ -2056,7 +2085,7 @@ def _admission_bundle_files(source_ids, *, item_counts=None):
             if stype == "social":
                 row["hashed_author"] = "hmac-abc"
             rows.append(row)
-            files[f"{base}/raw/{sha}.html"] = body
+            files[f"{base}/{raw_path}"] = body
         manifest = {
             "schema_version": "collector_bundle.v1", "source_id": cid, "run_id": run_id, "collector_version": "1.0.0",
             "started_at": "2026-11-10T02:00:00Z", "finished_at": finished, "fetch_policy_hash": "fph",
