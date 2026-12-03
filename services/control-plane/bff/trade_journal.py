@@ -95,20 +95,195 @@ def _memory_base() -> str:
     return (os.getenv("PANTHEON_MEMORY_API_URL") or os.getenv("PANTHEON_MEMORY_SERVICE_URL") or os.getenv("MEMORY_URL") or "").strip().rstrip("/")
 
 
+def _governance_base() -> str:
+    return (
+        os.getenv("PANTHEON_GOVERNANCE_APPROVAL_API_URL")
+        or os.getenv("PANTHEON_GOVERNANCE_API_URL")
+        or os.getenv("PANTHEON_GOVERNANCE_SERVICE_URL")
+        or ""
+    ).strip().rstrip("/")
+
+
+_GOVERNANCE_APPROVALS_MAX_ROWS = 256
+_GOVERNANCE_APPROVALS_MAX_BYTES = 262_144
+_GOVERNANCE_APPROVALS_MAX_TARGETS_PER_CALL = 64
+_GOVERNANCE_APPROVALS_MAX_TARGETS_PER_PAGE = 256
+
+
+def _read_bounded(stream: Any, max_bytes: int) -> tuple[bytes, bool]:
+    chunks: list[bytes] = []
+    remaining = max_bytes + 1
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    data = b"".join(chunks)
+    return data[:max_bytes], len(data) > max_bytes
+
+
+def _read_lesson_governance_approvals(
+    tenant: str,
+    authorization: str | None,
+    *,
+    persona_id: str | None = None,
+    targets: list[tuple[str, str]] | None = None,
+    max_rows: int = _GOVERNANCE_APPROVALS_MAX_ROWS,
+    max_bytes: int = _GOVERNANCE_APPROVALS_MAX_BYTES,
+) -> tuple[list[dict[str, Any]], str]:
+    """Bounded Governance list scoped to the displayed page's exact candidate/version set."""
+    base = _governance_base()
+    if not base:
+        return [], "governance_owner_unconfigured"
+    if not authorization or not authorization.strip():
+        return [], "governance_owner_http_401"
+    from services.governance.approval_authority import ApprovalEvidence, NoOwnerRedirect
+    from services.persona.lesson_governance import TRADE_LESSON_APPROVAL_TARGET_TYPE
+
+    clean_targets: list[tuple[str, str]] = []
+    seen_targets: set[tuple[str, str]] = set()
+    for raw_pair in targets or []:
+        tid = str(raw_pair[0] or "").strip()
+        tver = str(raw_pair[1] or "").strip() if len(raw_pair) > 1 else ""
+        if tid and (tid, tver) not in seen_targets:
+            seen_targets.add((tid, tver))
+            clean_targets.append((tid, tver))
+    if not clean_targets:
+        return [], ""
+    if len(clean_targets) > _GOVERNANCE_APPROVALS_MAX_TARGETS_PER_PAGE:
+        return [], "governance_approvals_target_limit_exceeded"
+
+    bounded_rows = max(1, int(max_rows))
+    bounded_bytes = max(1, int(max_bytes))
+    opener = urllib_request.build_opener(NoOwnerRedirect())
+    validated: list[dict[str, Any]] = []
+    seen_decision_ids: set[str] = set()
+
+    for start in range(0, len(clean_targets), _GOVERNANCE_APPROVALS_MAX_TARGETS_PER_CALL):
+        chunk = clean_targets[start : start + _GOVERNANCE_APPROVALS_MAX_TARGETS_PER_CALL]
+        chunk_ids = sorted({tid for tid, _ in chunk})
+        all_versioned = all(bool(tver) for _, tver in chunk)
+        query_params: list[tuple[str, str]] = [
+            ("target_type", TRADE_LESSON_APPROVAL_TARGET_TYPE),
+        ]
+        if persona_id and persona_id.strip():
+            query_params.append(("persona_id", persona_id.strip()))
+        for tid in chunk_ids:
+            query_params.append(("target_id", tid))
+        if all_versioned:
+            for tver in sorted({tver for _, tver in chunk}):
+                query_params.append(("target_version", tver))
+            for tid, tver in sorted(chunk):
+                query_params.append(("target_ref", f"{tid}@{tver}"))
+        query_params.append(("limit", str(bounded_rows)))
+
+        url = f"{base}/api/governance/approvals?{urlencode(query_params)}"
+        req = urllib_request.Request(
+            url,
+            headers={
+                "Accept": "application/json",
+                "Authorization": authorization,
+                "X-Tenant-Id": tenant,
+            },
+            method="GET",
+        )
+        try:
+            with opener.open(req, timeout=5) as response:
+                if response.status != 200 or response.headers.get_content_type() != "application/json":
+                    return [], "governance_owner_unavailable"
+                raw_bytes, exceeded_bytes = _read_bounded(response, bounded_bytes)
+                if exceeded_bytes:
+                    return [], "governance_approvals_response_too_large"
+                truncated_header = str(response.headers.get("X-Pantheon-Approvals-Truncated") or "").strip().lower()
+                if truncated_header == "true":
+                    return [], "governance_approvals_row_limit_exceeded"
+                raw = json.loads(raw_bytes.decode("utf-8"))
+        except urllib_error.HTTPError as exc:
+            return [], f"governance_owner_http_{exc.code}"
+        except (OSError, ValueError, RuntimeError):
+            return [], "governance_owner_unavailable"
+        if not isinstance(raw, list):
+            return [], "invalid_governance_approvals_payload"
+        if len(raw) > bounded_rows:
+            return [], "governance_approvals_row_limit_exceeded"
+
+        chunk_id_set = set(chunk_ids)
+        chunk_pair_set = set(chunk) if all_versioned else set()
+        for item in raw:
+            if not isinstance(item, Mapping):
+                return [], "invalid_governance_approvals_payload"
+            if item.get("tenant_id") != tenant or item.get("target_type") != TRADE_LESSON_APPROVAL_TARGET_TYPE:
+                return [], "invalid_governance_approval_scope"
+            item_tid = str(item.get("target_id") or "").strip()
+            item_tver = str(item.get("target_version") or "").strip()
+            if item_tid not in chunk_id_set or (all_versioned and (item_tid, item_tver) not in chunk_pair_set):
+                # Ignore unrelated same-tenant history rows (e.g. from an unfiltering stub) without
+                # validating or retaining them so a malformed unrelated row cannot break displayed candidates.
+                continue
+            try:
+                evidence = ApprovalEvidence.model_validate(dict(item))
+            except ValueError:
+                return [], "invalid_governance_approvals_payload"
+            if evidence.decision_id not in seen_decision_ids:
+                seen_decision_ids.add(evidence.decision_id)
+                validated.append(evidence.model_dump())
+                if len(validated) > bounded_rows:
+                    return [], "governance_approvals_row_limit_exceeded"
+    return validated, ""
+
+
 def _caller_authorization(request: Request) -> str | None:
     return request.headers.get("Authorization") or (
         f"Bearer {request.cookies['pantheon_session']}" if request.cookies.get("pantheon_session") else None
     )
 
 
+def _governance_review_placeholder(
+    *,
+    required: bool | None,
+    status: str,
+    target_id: Any,
+    target_version: Any,
+    reason: str | None,
+    endorsement_ready: bool = False,
+) -> dict[str, Any]:
+    return {
+        "required": required,
+        "status": status,
+        "source": "governance_approvals",
+        "decision_id": None,
+        "decision_state": None,
+        "decision": None,
+        "target_type": "trade_lesson_candidate",
+        "target_id": target_id,
+        "target_version": target_version,
+        "risk_level": None,
+        "actor_id": None,
+        "actor_role": None,
+        "created_at": None,
+        "decided_at": None,
+        "expires_at": None,
+        "version": None,
+        "endorsement_ready": endorsement_ready,
+        "reason": reason,
+    }
+
+
 def _enrich_lesson_reviews(page: list[dict[str, Any]], persona_id: str, tenant: str, authorization: str | None) -> None:
-    """One scoped Memory list per nonempty page, never a read per candidate.
+    """One scoped Memory list and at most one scoped Governance list per nonempty page.
 
     Reflection state describes the reflection, not all of its siblings. Only
-    exact candidate identities get the owner's current state and receipt.
+    exact candidate identities get the owner's current state, receipt and
+    Governance approval decision reference/status.
     """
     if not any(row["lesson_candidates"] for row in page):
         return
+    from services.persona.lesson_governance import (
+        requires_governance_approval,
+        select_candidate_governance_decision,
+    )
+
     current: dict[str, Mapping[str, Any]] = {}
     reason = "memory_owner_unconfigured"
     if _memory_base():
@@ -138,6 +313,31 @@ def _enrich_lesson_reviews(page: list[dict[str, Any]], persona_id: str, tenant: 
         except (RuntimeError, ValueError) as exc:
             current = {}
             reason = str(exc) if isinstance(exc, ValueError) else "memory_owner_unavailable"
+
+    sensitive_targets: list[tuple[str, str]] = []
+    seen_targets: set[tuple[str, str]] = set()
+    for row in page:
+        for candidate in row["lesson_candidates"]:
+            cid = candidate.get("id")
+            owner = current.get(cid) if isinstance(cid, str) else None
+            if owner is not None and requires_governance_approval(owner):
+                pair = (
+                    str(owner["lesson_candidate_id"]).strip(),
+                    str(owner.get("reflection_version") or "").strip(),
+                )
+                if pair[0] and pair not in seen_targets:
+                    seen_targets.add(pair)
+                    sensitive_targets.append(pair)
+    gov_decisions: list[dict[str, Any]] = []
+    gov_reason = ""
+    if sensitive_targets:
+        gov_decisions, gov_reason = _read_lesson_governance_approvals(
+            tenant,
+            authorization,
+            persona_id=persona_id,
+            targets=sensitive_targets,
+        )
+
     for row in page:
         for candidate in row["lesson_candidates"]:
             candidate_id = candidate.get("id")
@@ -149,6 +349,44 @@ def _enrich_lesson_reviews(page: list[dict[str, Any]], persona_id: str, tenant: 
                 "source": "memory_trade_lessons",
                 "reason": reason or (None if owner else "candidate_not_found"),
             }
+            if owner is None:
+                candidate["governance_review"] = _governance_review_placeholder(
+                    required=None,
+                    status="unknown",
+                    target_id=candidate_id,
+                    target_version=candidate.get("reflection_version"),
+                    reason=reason or "candidate_not_found",
+                )
+            else:
+                if owner.get("reflection_version") is not None:
+                    candidate["reflection_version"] = owner["reflection_version"]
+                if owner.get("target_env") is not None:
+                    candidate["target_env"] = owner["target_env"]
+                if not requires_governance_approval(owner):
+                    candidate["governance_review"] = _governance_review_placeholder(
+                        required=False,
+                        status="not_required",
+                        target_id=owner["lesson_candidate_id"],
+                        target_version=owner.get("reflection_version"),
+                        reason=None,
+                        endorsement_ready=True,
+                    )
+                elif gov_reason:
+                    gov_status = (
+                        "unconfigured"
+                        if gov_reason == "governance_owner_unconfigured"
+                        else ("unauthorized" if gov_reason in {"governance_owner_http_401", "governance_owner_http_403"} else "unavailable")
+                    )
+                    candidate["governance_review"] = _governance_review_placeholder(
+                        required=True,
+                        status=gov_status,
+                        target_id=owner["lesson_candidate_id"],
+                        target_version=owner.get("reflection_version"),
+                        reason=gov_reason,
+                    )
+                else:
+                    summary, _, _ = select_candidate_governance_decision(owner, gov_decisions)
+                    candidate["governance_review"] = summary
 
 
 def _decode_command_owner_body(raw: bytes) -> dict[str, Any]:
@@ -503,7 +741,26 @@ def _dispatch_command(payload: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
         decision = payload.get("decision") or "endorse"
         if isinstance(decision, str):
             decision = {"endorsed": "endorse", "rejected": "reject", "quarantined": "quarantine"}.get(decision, decision)
-        body = {"reason": payload.get("reason")} if sub else {"action": decision, "operator_id": payload.get("actor") or "operator", "reason": payload.get("reason"), "audit_receipt_id": payload.get("facts_snapshot_ref") or "gov-approval-default", "episodes": payload.get("episodes"), "target_env": payload.get("target_env"), "promotion_stage": payload.get("promotion_stage")}
+        explicit_ref = (
+            payload.get("approval_decision_id")
+            or payload.get("audit_receipt_id")
+            or payload.get("facts_snapshot_ref")
+        )
+        body = (
+            {"reason": payload.get("reason")}
+            if sub
+            else {
+                "action": decision,
+                "operator_id": payload.get("actor") or "operator",
+                "reason": payload.get("reason"),
+                "audit_receipt_id": explicit_ref,
+                "approval_decision_id": payload.get("approval_decision_id"),
+                "deployment_plan_ref": payload.get("deployment_plan_ref"),
+                "episodes": payload.get("episodes"),
+                "target_env": payload.get("target_env"),
+                "promotion_stage": payload.get("promotion_stage"),
+            }
+        )
         st, res = _http_call(path, body, headers)
         if st not in (200, 202): return st, res
         rev = res.get("review_state")
@@ -512,7 +769,25 @@ def _dispatch_command(payload: Mapping[str, Any]) -> tuple[int, dict[str, Any]]:
                     "proposed", "pending_review", "endorsed", "rejected", "quarantined", "expired", "merged"}
                 or (not sub and not isinstance(res.get("receipt"), Mapping))):
             raise RuntimeError("Memory command result is missing scoped state or receipt")
-        return 202, {"data": {"receipt_id": f"lesson-{r_id}", "commandId": f"lesson-{r_id}", "action": act, "persona_id": res.get("persona_id", p_id), "resource_id": r_id, "status": "accepted", "review_state": rev, "receipt": res.get("receipt")}, "audit": {"durable": True, "record_ref": f"memory:trade-lesson:{r_id}:{rev}"}, "meta": res.get("meta", {})}
+        gov_decision = res.get("governance_decision") if isinstance(res.get("governance_decision"), Mapping) else None
+        gov_decision_id = gov_decision.get("decision_id") if gov_decision else None
+        data_out: dict[str, Any] = {
+            "receipt_id": f"lesson-{r_id}",
+            "commandId": f"lesson-{r_id}",
+            "action": act,
+            "persona_id": res.get("persona_id", p_id),
+            "resource_id": r_id,
+            "status": "accepted",
+            "review_state": rev,
+            "receipt": res.get("receipt"),
+        }
+        if gov_decision is not None:
+            data_out["governance_decision"] = dict(gov_decision)
+            data_out["governance_decision_id"] = gov_decision_id
+        audit_out: dict[str, Any] = {"durable": True, "record_ref": f"memory:trade-lesson:{r_id}:{rev}"}
+        if gov_decision_id:
+            audit_out["governance_decision_id"] = gov_decision_id
+        return 202, {"data": data_out, "audit": audit_out, "meta": res.get("meta", {})}
     raise RuntimeError(f"unsupported action: {act}")
 
 
@@ -647,6 +922,13 @@ def create_trade_journal_router(*, extract_identity: Callable[..., Any], require
         payload = {
             "action": action, "persona_id": persona_id, "resource_id": resource_id,
             "reason": body["reason"], "facts_snapshot_ref": body.get("facts_snapshot_ref"),
+            "approval_decision_id": (
+                body.get("approval_decision_id")
+                or body.get("governance_decision_id")
+                or body.get("decision_id")
+            ),
+            "audit_receipt_id": body.get("audit_receipt_id"),
+            "deployment_plan_ref": body.get("deployment_plan_ref") or body.get("deployment_plan_id"),
             "decision": body.get("decision"), "variance_attribution": body.get("variance_attribution"),
             "actor": who.operator_id, "idempotency_key": idempotency_key,
             "authorization": _caller_authorization(request),

@@ -3406,7 +3406,14 @@ class PaperSignalProducer:
                     for did in self._pending_ids(source, now):
                         pending = store.get_decision_record(did + PENDING_RECORD_SUFFIX)
                         if isinstance(pending, Mapping):
-                            schedule.append((parse_ts(pending["plan"]["execution_target_bar_start"]), bid, did))
+                            target_open = parse_ts(pending["plan"]["execution_target_bar_start"])
+                            if source.get("status") == "retired" and target_open >= parse_ts(source["retired_at"]):
+                                # This terminal outcome needs no price or ordered mark.
+                                # Close/retry it before a missing official open can hold
+                                # the shared release schedule, regardless of binding id.
+                                self._supersede_one(store, source, did)
+                                continue
+                            schedule.append((target_open, bid, did))
                 schedule.sort()
                 for target_open, bid, did in schedule:
                     source = by_id[bid]
@@ -3589,6 +3596,37 @@ def fetch_eligible_paper_bindings(
     return hydrated
 
 
+_ACCEPTED_SUBMISSION_NO_TRADE_REASONS = frozenset({
+    "position_already_closed",
+    "already_at_target",
+    "no_trade_at_submission",
+})
+
+
+def _submission_no_trade_reason(event, metadata):
+    if event.get("event_type") != "paper_order_simulated":
+        return None
+    qty = event.get("quantity")
+    if isinstance(qty, bool) or not isinstance(qty, (int, float)) or qty != 0:
+        return None
+    if event.get("submitted_to_broker") is True:
+        return None
+    order_status = metadata.get("order_status") if "order_status" in metadata else event.get("order_status")
+    if order_status != "not_submitted":
+        return None
+    for candidate in (
+        metadata.get("noop_reason"),
+        metadata.get("reason_code"),
+        metadata.get("reason"),
+        event.get("broker_submission_status"),
+        metadata.get("broker_submission_status"),
+    ):
+        if isinstance(candidate, str) and candidate.strip():
+            reason = candidate.strip()
+            return reason if reason in _ACCEPTED_SUBMISSION_NO_TRADE_REASONS else None
+    return None
+
+
 def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since):
     """Read-only first-publication proof. GET records/state only, never drain queues.
 
@@ -3680,7 +3718,10 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
                     continue
                 event = outcomes[0]
                 metadata = event.get("metadata") or {}
-                zero_resize = event.get("quantity") == 0 and metadata.get("resized_quantity") == 0 and metadata.get("resized_at_submission") is True
+                qty = event.get("quantity")
+                zero_qty = isinstance(qty, (int, float)) and not isinstance(qty, bool) and qty == 0
+                zero_resize = zero_qty and metadata.get("resized_quantity") == 0 and metadata.get("resized_at_submission") is True
+                no_trade_reason = _submission_no_trade_reason(event, metadata)
                 journey = store.get_decision_record(did + DECISION_JOURNEY_SUFFIX) or {}
                 fill = settled["fill"]
                 if (len(outcomes) != 1 or not store_for(dest_id).is_processed(sid)
@@ -3690,12 +3731,14 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
                         or (metadata.get("journey_id") or (metadata.get("correlation_envelope") or {}).get("journey_id")) != journey.get("journey_id")
                         or parse_ts(fill["bar_start"]) != parse_ts(pending["plan"]["execution_target_bar_start"])
                         or parse_ts(fill["price_observed_at"]) > parse_ts(pending["plan"]["expires_at"])
-                        or (event.get("event_type") != "paper_fill_simulated" and not zero_resize)):
+                        or (event.get("event_type") != "paper_fill_simulated" and not zero_resize and not no_trade_reason)):
                     failures.append("runtime_outcome:" + did)
                     continue
                 row.update(signal_id=sid, journey_id=journey.get("journey_id"), runtime_id=runtime_id,
                            retired_artifact_version=binding.get("artifact_version"),
-                           released_to_binding_id=dest_id, price=fill["price"], quantity=event.get("quantity"))
+                           released_to_binding_id=dest_id, price=fill["price"], quantity=qty)
+                if no_trade_reason is not None:
+                    row["no_trade_reason"] = no_trade_reason
                 proven += 1
     code = 1 if failures else 77 if not retired or not proven or waiting else 0
     return {"exit_code": code, "status": "failed" if code == 1 else "skipped" if code == 77 else "passed",

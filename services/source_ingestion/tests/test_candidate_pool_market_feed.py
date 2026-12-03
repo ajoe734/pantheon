@@ -313,6 +313,13 @@ def test_daily_bars_captures_equal_the_run_file_captures_on_the_real_pages(_offi
         assert new[key]["ref"] == old[key]["ref"], key
         assert new[key]["non_traded"] == old[key]["non_traded"], key
     assert len(new[("2026-11-10", "TWSE")]["non_traded"]) == 14
+    selected = frozenset({sorted(new[("2026-11-10", "TWSE")]["non_traded"])[0]})
+    projected = feed._read_captures_from_daily_bars(root, sorted({s for s, _ in new}), symbols=selected)
+    assert projected.keys() == new.keys()
+    for key, cap in new.items():
+        assert projected[key]['ref'] == cap['ref']
+        assert projected[key].get('non_traded') == (
+            cap['non_traded'] & selected if cap.get('non_traded') is not None else None)
     assert "@MI_INDEX#" in new[("2026-11-10", "TWSE")]["ref"] and "@dailyQuotes#" in new[("2026-06-18", "TPEx")]["ref"]
 
 

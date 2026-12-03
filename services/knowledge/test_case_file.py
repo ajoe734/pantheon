@@ -1005,3 +1005,160 @@ class CaseFileSearchSourceTypesTests(unittest.TestCase):
                 if "source_ingestion" in mod or any("source_ingestion" in a.name for a in node.names):
                     ingestion_imports.append(mod or ",".join(a.name for a in node.names))
         self.assertEqual(ingestion_imports, [])
+
+
+class CaseFileSearchCitationResolutionTests(unittest.TestCase):
+    """CONSULT-MEETING-SEARCH-SOURCE-READBACK-20261203: common CaseFile exact Search citation client."""
+
+    def test_search_owner_from_env_uses_existing_chair_and_persona_credentials(self):
+        import os
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            chair_file = Path(td) / "chair_search_token"
+            persona_file = Path(td) / "persona_search_token"
+            chair_file.write_text("chair-jwt-token\n", encoding="utf-8")
+            persona_file.write_text("persona-jwt-token\n", encoding="utf-8")
+            os.chmod(chair_file, 0o600)
+            os.chmod(persona_file, 0o600)
+            env = {
+                "PANTHEON_SEARCH_API_URL": "http://search-svc:8098/",
+                "PANTHEON_SEARCH_SERVICE_TOKEN_FILE": str(chair_file),
+                "PERSONA_SEARCH_SERVICE_TOKEN_FILE": str(persona_file),
+            }
+            chair_ep = cf.search_owner_from_env(env, persona_reader=False)
+            persona_ep = cf.search_owner_from_env(env, persona_reader=True)
+            self.assertEqual(chair_ep, cf.OwnerEndpoint("http://search-svc:8098", "chair-jwt-token"))
+            self.assertEqual(persona_ep, cf.OwnerEndpoint("http://search-svc:8098", "persona-jwt-token"))
+            # Persona falls back to shared PANTHEON_SEARCH_SERVICE_TOKEN when PERSONA_SEARCH_SERVICE_TOKEN is absent.
+            shared_only = {
+                "PANTHEON_SEARCH_API_URL": "http://search-svc:8098",
+                "PANTHEON_SEARCH_SERVICE_TOKEN": "shared-search-token",
+            }
+            self.assertEqual(
+                cf.search_owner_from_env(shared_only, persona_reader=True),
+                cf.OwnerEndpoint("http://search-svc:8098", "shared-search-token"),
+            )
+            # Unreadable configured token file fails closed rather than falling back.
+            broken = {**shared_only, "PERSONA_SEARCH_SERVICE_TOKEN_FILE": str(Path(td) / "missing")}
+            self.assertEqual(
+                cf.search_owner_from_env(broken, persona_reader=True),
+                cf.OwnerEndpoint("http://search-svc:8098", ""),
+            )
+
+    def test_resolve_search_citation_against_installed_search_app_and_fault_bounds(self):
+        import io
+        import os
+        import tempfile
+        import time
+        from urllib.error import HTTPError
+        from fastapi.testclient import TestClient
+        from services.knowledge.evidence import EvidenceBundle, EvidenceItem, InMemoryEvidenceRepository, KnowledgeObject
+        from services.runtime_auth_inbound import encode_jwt_hs256
+        from services.search.main import create_app
+        from services.source_ingestion.connectors import SourceRecord
+
+        secret = "case-file-citation-test-secret-0123456789"
+        repo = InMemoryEvidenceRepository()
+        src = SourceRecord(
+            source_id="src-news-1", connector_id="collector-news-rss", source_type="news",
+            title="Real market news", content_ref="https://news.example/secret-url",
+            status="normalized", metadata={"tenant_id": "tenant-a", "license_scope": "internal", "access_scope": ["research"]},
+        )
+        item = EvidenceItem(
+            evidence_item_id="evi-news-1", source_id=src.source_id, item_type="text_chunk",
+            content_ref="https://news.example/secret-url", citation_label="news#1",
+            body="Private raw body text that must not appear in citation receipt.",
+            access_scope=["research"], metadata={"tenant_id": "tenant-a"},
+        )
+        bundle = EvidenceBundle(
+            evidence_bundle_id="evbundle-news-1", source_ids=[src.source_id], evidence_item_ids=[item.evidence_item_id],
+            summary="s", citation_refs=[item.citation_label], confidence=0.9, license_scope="internal",
+            access_scope=["research"], created_by="source-ingest", metadata={"tenant_id": "tenant-a"},
+        )
+        ko = KnowledgeObject(
+            knowledge_object_id="ko-news-1", source_id=src.source_id, evidence_item_id=item.evidence_item_id,
+            evidence_bundle_id=bundle.evidence_bundle_id, title=src.title, text=item.body, source_type="news",
+            license_scope="internal", access_scope=["research"], metadata={"tenant_id": "tenant-a"},
+        )
+        repo.add_source_record(src)
+        repo.add_evidence_item(item)
+        repo.add_bundle(bundle)
+        repo.add_knowledge_object(ko)
+
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {
+                "PANTHEON_SEARCH_AUTH_MODE": "strict",
+                "PANTHEON_SEARCH_JWT_SECRET": secret,
+                "PANTHEON_SEARCH_BACKEND": "jsonl",
+            }):
+                app = create_app(
+                    index_store_path=Path(td) / "idx.jsonl",
+                    evidence_store_path=Path(td) / "ev.jsonl",
+                    materialize_store_path=Path(td) / "mat.jsonl",
+                    pipeline_store_path=Path(td) / "pipe.jsonl",
+                    evidence_repository=repo,
+                )
+                client = TestClient(app)
+                token = encode_jwt_hs256({
+                    "sub": "persona_cycle_controller", "service": "persona_cycle_controller",
+                    "tenant_id": "tenant-a", "allowed_tenants": ["tenant-a"],
+                    "roles": ["researcher", "persona_session"],
+                    "access_scopes": ["operator", "research", "public"],
+                    "exp": int(time.time()) + 600,
+                }, secret=secret)
+                ep = cf.OwnerEndpoint("http://search.invalid", token)
+                captured = []
+
+                def fake_urlopen(req, timeout=None):
+                    captured.append((req.method, req.full_url, json.loads(req.data.decode("utf-8")), timeout))
+                    resp = client.post(
+                        "/api/search/v2/citations/resolve",
+                        content=req.data,
+                        headers=dict(req.header_items()),
+                    )
+                    if resp.status_code >= 400:
+                        raise HTTPError(req.full_url, resp.status_code, "secret-upstream-detail", None, io.BytesIO(resp.content))
+                    return io.BytesIO(resp.content)
+
+                with mock.patch.object(cf.urllib.request, "urlopen", fake_urlopen):
+                    receipt = cf.resolve_search_citation(
+                        ep, knowledge_object_id="ko-news-1", evidence_bundle_id="evbundle-news-1",
+                        tenant_id="tenant-a", persona_id="persona-1",
+                    )
+                    self.assertEqual(receipt, {
+                        "eligible": True, "knowledge_object_id": "ko-news-1",
+                        "evidence_bundle_id": "evbundle-news-1", "source_type": "news",
+                    })
+                    sent_body = captured[0][2]
+                    self.assertEqual(sent_body["purpose"], "decision_case_file")
+                    self.assertEqual(sent_body["source_types"], list(cf.CASE_FILE_SEARCH_SOURCE_TYPES))
+                    self.assertTrue(sent_body["shared_visibility_only"])
+                    self.assertEqual(sent_body["actor_ref"], "persona_cycle_controller")
+                    self.assertEqual(sent_body["role_refs"], ["researcher", "persona_session"])
+                    self.assertEqual(sent_body["access_context"]["tenant_id"], "tenant-a")
+
+                    mismatch = cf.resolve_search_citation(
+                        ep, knowledge_object_id="ko-news-1", evidence_bundle_id="evbundle-old",
+                        tenant_id="tenant-a", persona_id="persona-1",
+                    )
+                    self.assertEqual(mismatch["eligible"], False)
+                    self.assertEqual(mismatch["reason"], "search_source_bundle_mismatch")
+
+                    with self.assertRaisesRegex(ValueError, "search_source_owner_http_403"):
+                        cf.resolve_search_citation(
+                            ep, knowledge_object_id="ko-news-1", evidence_bundle_id="evbundle-news-1",
+                            tenant_id="tenant-b", persona_id="persona-1",
+                        )
+
+                # Unconfigured, timeout, oversized reply, and non-JSON errors stay fixed and leak-free.
+                with self.assertRaisesRegex(ValueError, "search_source_owner_unconfigured"):
+                    cf.resolve_search_citation(None, knowledge_object_id="k", evidence_bundle_id="b", tenant_id="t")
+                with mock.patch.object(cf.urllib.request, "urlopen", side_effect=TimeoutError("secret-timeout")):
+                    with self.assertRaisesRegex(ValueError, "^search_source_read_budget_exceeded$"):
+                        cf.resolve_search_citation(ep, knowledge_object_id="k", evidence_bundle_id="b", tenant_id="tenant-a")
+                with mock.patch.object(cf.urllib.request, "urlopen", return_value=io.BytesIO(b"x" * (cf.CITATION_RESOLVE_MAX_REPLY_BYTES + 1))):
+                    with self.assertRaisesRegex(ValueError, "^search_source_response_budget_exceeded$"):
+                        cf.resolve_search_citation(ep, knowledge_object_id="k", evidence_bundle_id="b", tenant_id="tenant-a")
+                with mock.patch.object(cf.urllib.request, "urlopen", side_effect=OSError("secret-url-and-token")):
+                    with self.assertRaisesRegex(ValueError, "^search_source_owner_unavailable$"):
+                        cf.resolve_search_citation(ep, knowledge_object_id="k", evidence_bundle_id="b", tenant_id="tenant-a")

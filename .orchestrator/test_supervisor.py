@@ -14973,6 +14973,904 @@ class ReviewIndependenceExceptionEvidenceTests(unittest.TestCase):
         self.assertEqual(evidence["claude"], "available:claude2")
 
 
+class ManualReviewerRecoveryExceptionTests(unittest.TestCase):
+    TASK_ID = "BFF-COCKPIT-PARALLEL-READS-REVERT-20261203"
+    HEAD_SHA = "ceeedc06c4177f570804ee30ac455b6047a711c3"
+    PR_NUMBER = 8369
+
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        temp_root = Path(self.temp.name)
+        self.root = temp_root / "status"
+        (self.root / ".orchestrator").mkdir(parents=True)
+        (temp_root / "runtime").mkdir()
+        self.config = config_fixture(self.root)
+        self.config["paths"]["activity_log"] = str(self.root / "ai-activity-log.jsonl")
+        event_log = temp_root / "runtime" / "tasks.jsonl"
+        self.config["task_state_store"] = {
+            "mode": "authoritative",
+            "event_log": str(event_log),
+        }
+        self._configure_pr_8369_topology()
+
+    def _configure_pr_8369_topology(self) -> None:
+        self.config["agents"]["codex2"].update(
+            max_parallel=4,
+            worker_slots=["codex2_1", "codex2_4"],
+        )
+        self.config["agents"]["codex2_1"] = {
+            "id": "codex2_1",
+            "display_name": "Codex2",
+            "provider": "codex2-1",
+            "adapter": "codex",
+            "dispatch_slot_for": "codex2",
+            "slot_id": "codex2-1",
+        }
+        self.config["agents"]["codex2_4"] = {
+            "id": "codex2_4",
+            "display_name": "Codex2",
+            "provider": "codex2-4",
+            "adapter": "codex",
+            "dispatch_slot_for": "codex2",
+            "slot_id": "codex2-4",
+        }
+        self.config["providers"]["codex"]["account"] = "codex1"
+        self.config["providers"]["codex2"]["account"] = "lupinchen"
+        self.config["providers"]["codex2-1"] = {
+            "delivery_mode": "codex",
+            "account": "lupinchen",
+        }
+        self.config["providers"]["codex2-4"] = {
+            "delivery_mode": "codex",
+            "account": "codex1",
+        }
+        self.config["ready_dispatcher"]["max_concurrent_per_account"]["lupinchen"] = 1
+        self.config["ready_dispatcher"]["max_concurrent_per_account"]["codex1"] = 1
+        for agent_id, display_name in (
+            ("claude", "Claude"),
+            ("claude2", "Claude2"),
+            ("antigravity", "Antigravity"),
+        ):
+            self.config["agents"][agent_id] = {
+                "id": agent_id,
+                "display_name": display_name,
+                "provider": agent_id,
+                "adapter": "claude" if agent_id.startswith("claude") else "antigravity",
+                "max_parallel": 1,
+            }
+            self.config["providers"][agent_id] = {
+                "delivery_mode": "claude_cli" if agent_id.startswith("claude") else "antigravity",
+                "account": f"{agent_id}_account",
+            }
+            self.config["ready_dispatcher"]["max_concurrent_per_account"][
+                f"{agent_id}_account"
+            ] = 1
+        # Live PR #8369 routing: Claude/Claude2 are Codex reviewer fallbacks;
+        # Antigravity is configured/healthy in agents but absent from Codex fallbacks.
+        self.config["worker_reassignment"]["reviewer_fallbacks"] = {
+            "Codex": ["Claude", "Claude2"],
+            "Codex2": ["Claude", "Claude2"],
+            "Claude": ["Claude2"],
+            "Claude2": ["Claude"],
+        }
+
+    def _task(self, *, generation: int = 3, head_sha: str | None = None) -> dict[str, Any]:
+        head = head_sha or self.HEAD_SHA
+        task = task_fixture(
+            self.TASK_ID,
+            status="review",
+            owner="Codex",
+            reviewer="Codex2",
+        )
+        task["generation"] = generation
+        task["review_file"] = f"docs/deployment/evidence/{self.TASK_ID}/evidence.json"
+        task["delivery_binding"] = {
+            "kind": "pull_request",
+            "pr": self.PR_NUMBER,
+            "head_sha": head,
+            "head_branch": f"task/{self.TASK_ID}",
+            "base": "dev",
+            "base_sha": "88c9797f64e3c06e22ded66c7c72a50ac48ebfda",
+            "required_merge_method": "MERGE",
+            "evidence_manifest": {
+                "path": task["review_file"],
+                "blob_sha": "44f8af6678ee8d2755ef9ea3c082f7f0b24d088d",
+            },
+        }
+        return task
+
+    def _manual_exception(self) -> dict[str, Any]:
+        return {
+            "owner_family": "codex",
+            "reviewer_family": "codex",
+            "considered": [
+                {
+                    "family": "antigravity",
+                    "reason": "Operator excludes AGY from reviewer selection",
+                },
+                {
+                    "family": "claude",
+                    "reason": "Claude and Claude2 returned retryable OAuth HTTP 429",
+                },
+                {"family": "copilot", "reason": "Configured review execution capacity zero"},
+                {"family": "piastra", "reason": "Configured review execution capacity zero"},
+            ],
+            "source": "caller",
+            "stated_evidence": (
+                "claude=Claude and Claude2 returned retryable OAuth HTTP 429;"
+                "antigravity=Operator excludes AGY from reviewer selection;"
+                "copilot=Configured review execution capacity zero;"
+                "piastra=Configured review execution capacity zero"
+            ),
+        }
+
+    def _handoff_event(
+        self,
+        *,
+        head_sha: str | None = None,
+        ts: str = "2026-12-03T18:43:42Z",
+    ) -> dict[str, Any]:
+        head = head_sha or self.HEAD_SHA
+        return {
+            "ts": ts,
+            "agent": "Codex",
+            "type": "handoff",
+            "task_id": self.TASK_ID,
+            "message": "Ready for exact-head review",
+            "delivery_binding": {
+                "kind": "pull_request",
+                "pr": self.PR_NUMBER,
+                "head_sha": head,
+                "head_branch": f"task/{self.TASK_ID}",
+                "base": "dev",
+            },
+        }
+
+    def _human_ops_reassign_event(
+        self,
+        *,
+        old_owner: str = "Codex",
+        new_owner: str = "Codex",
+        old_reviewer: str = "Claude",
+        new_reviewer: str = "Codex2",
+        old_generation: int = 2,
+        new_generation: int = 3,
+        actor: str = "Human/Ops",
+        exception: dict[str, Any] | None = None,
+        ts: str = "2026-12-03T22:04:03Z",
+    ) -> dict[str, Any]:
+        transition = supervisor.rewrite_task_machine.assignment_transition(
+            old_owner,
+            old_reviewer,
+            new_owner,
+            new_reviewer,
+            actor=actor,
+            reason="DEC03_8369_SCOPED_REVIEW_CAPACITY_EXCEPTION",
+        )
+        event = supervisor.rewrite_task_machine.build_assignment_activity_event(
+            task_id=self.TASK_ID,
+            timestamp=ts,
+            assignment=transition,
+            old_generation=old_generation,
+            new_generation=new_generation,
+        )
+        if exception is not None:
+            event["review_independence_exception"] = exception
+        event["operator_mode"] = "local_human_ops"
+        return event
+
+    def _write_activity(self, events: list[dict[str, Any]]) -> None:
+        log_path = Path(self.config["paths"]["activity_log"])
+        log_path.write_text(
+            "".join(json.dumps(event, ensure_ascii=False) + "\n" for event in events),
+            encoding="utf-8",
+        )
+
+    def _pr_8369_state(self) -> dict[str, Any]:
+        state = runtime_state.default_state()
+        state["delivery_health"] = healthy_delivery_health(self.config)
+        # Failed physical slot codex2_4 shares quota-limited account codex1.
+        state["delivery_health"]["accounts"]["codex1"].update(
+            state="retry_after",
+            reason_kind="quota_terminal",
+            retry_at="2999-01-02T06:00:00Z",
+        )
+        # Cross-family fallback Claude/Claude2 are retryable HTTP 429 (not terminal).
+        for account in ("claude_account", "claude2_account"):
+            state["delivery_health"]["accounts"][account].update(
+                state="retry_after",
+                reason_kind="rate_limit",
+                retry_at="2999-01-01T22:30:00Z",
+            )
+        return state
+
+    def _failed_reviewer_worker(self, *, generation: int = 3) -> dict[str, Any]:
+        run_id = "codex-20261203T220708Z-dc4c957e"
+        queue_event_id = "evt-20261203T220652Z-ef276273"
+        worker: dict[str, Any] = {
+            "run_id": run_id,
+            "task_id": self.TASK_ID,
+            "task_generation": generation,
+            "provider": "codex2-4",
+            "agent_id": "codex2_4",
+            "logical_agent_id": "codex2",
+            "queue_event_id": queue_event_id,
+            "status": "running",
+            "pid": 819527,
+            "pid_start_ticks": 98983859,
+            "lease_acquired_at": "2026-12-03T22:07:08Z",
+            "lease_expires_at": "2026-12-04T00:07:08Z",
+            "request_snapshot": {
+                "reason": supervisor.REASON_REVIEW_READY,
+                "task_generation": generation,
+                "metadata": {"task_generation": generation},
+            },
+        }
+        worker["process_generation"] = supervisor.worker_process_generation_id(
+            task_id=self.TASK_ID,
+            worker_run_id=run_id,
+            queue_event_id=queue_event_id,
+            pid=819527,
+            pid_start_ticks=98983859,
+        )
+        return worker
+
+    def _seed_status(self, status: dict[str, Any]) -> None:
+        supervisor.rewrite_task_state_store.append_state_commit(
+            self.config["task_state_store"]["event_log"],
+            status,
+            source="test-manual-reviewer-recovery-seed",
+        )
+        Path(self.config["paths"]["status_file"]).write_text(
+            json.dumps(status), encoding="utf-8"
+        )
+
+    def _drain_and_append_outbox(self, captured: list[dict[str, Any]]):
+        def drain(config: dict[str, Any]) -> bool:
+            status = supervisor.load_status(config)
+            outbox = status.get("status_activity_outbox")
+            if outbox in (None, {}, []):
+                return True
+            events = list(outbox.get("events") or [])
+            captured.extend(copy.deepcopy(events))
+            log_path = Path(config["paths"]["activity_log"])
+            if log_path.exists():
+                with log_path.open("a", encoding="utf-8") as handle:
+                    for event in events:
+                        handle.write(json.dumps(event, ensure_ascii=False) + "\n")
+            status.pop("status_activity_outbox", None)
+            supervisor.write_status(config, status, source="test-outbox-drain")
+            return True
+
+        return drain
+
+    def test_pr_8369_replay_recovers_audited_manual_reviewer_on_healthy_slot_once(self) -> None:
+        human_event = self._human_ops_reassign_event(exception=self._manual_exception())
+        note_event = {
+            "ts": "2026-12-03T22:11:33Z",
+            "agent": "Human/Ops",
+            "type": "note",
+            "task_id": self.TASK_ID,
+            "message": "DEC03_8369_REVIEW_SLOT_USAGE_LIMIT",
+        }
+        self._write_activity([self._handoff_event(), human_event, note_event])
+
+        task = self._task(generation=3)
+        status = {
+            "tasks": [task],
+            "blockers": [
+                {
+                    "task_id": self.TASK_ID,
+                    "status": "resolved",
+                    "waiting_for": "Human/Ops",
+                }
+            ],
+            "handoffs": [
+                {
+                    "task_id": self.TASK_ID,
+                    "from": "Codex",
+                    "to": "Claude",
+                    "status": "pending",
+                }
+            ],
+        }
+        self._seed_status(status)
+
+        state = self._pr_8369_state()
+        worker = self._failed_reviewer_worker(generation=3)
+        state["workers"][worker["run_id"]] = worker
+        state["queue"]["events"][worker["queue_event_id"]] = {
+            "status": "processing",
+            "intent": {
+                "event_id": worker["queue_event_id"],
+                "task_id": self.TASK_ID,
+                "reason": supervisor.REASON_REVIEW_READY,
+                "target_agent": "Codex2",
+                "task_generation": 3,
+            },
+        }
+        runtime_state.save_runtime_state(self.config, state)
+        self.assertFalse(supervisor.other_review_families_terminal(self.config, state, "Codex"))
+
+        captured: list[dict[str, Any]] = []
+        with mock.patch.object(
+            supervisor, "sync_status_pipeline", side_effect=self._drain_and_append_outbox(captured)
+        ):
+            recovered = supervisor.recover_lost_worker_lease(
+                self.config,
+                state,
+                worker,
+                reason_kind="worker_process_missing",
+                reason="Worker process missing after usage limit on codex2_4.",
+                status=supervisor.load_status(self.config),
+            )
+        self.assertTrue(recovered)
+        latest_status = supervisor.load_status(self.config)
+        latest_task = latest_status["tasks"][0]
+        # Native lease fence once (3 -> 4) and recovery assignment once (4 -> 5).
+        self.assertEqual(latest_task["status"], "review")
+        self.assertEqual((latest_task["owner"], latest_task["reviewer"]), ("Codex", "Codex2"))
+        self.assertEqual(latest_task["generation"], 5)
+        self.assertEqual(latest_task["delivery_binding"]["head_sha"], self.HEAD_SHA)
+        self.assertEqual(
+            latest_task["review_file"], f"docs/deployment/evidence/{self.TASK_ID}/evidence.json"
+        )
+        receipt = supervisor._canonical_worker_recovery_receipt(latest_status, latest_task)
+        self.assertIsNotNone(receipt)
+        self.assertEqual(receipt["status"], "reassigned")
+        self.assertEqual(receipt["task_generation"], 3)
+        self.assertEqual(receipt["fence_generation"], 4)
+        self.assertEqual(receipt["replacement"]["owner"], "Codex")
+        self.assertEqual(receipt["replacement"]["reviewer"], "Codex2")
+        self.assertEqual(receipt["replacement"]["agent"], "Codex2")
+        self.assertEqual(receipt["replacement"]["task_generation"], 5)
+
+        reassign_events = [e for e in captured if e.get("type") == "task_reassigned"]
+        self.assertEqual(len(reassign_events), 1)
+        reused_exc = reassign_events[0]["review_independence_exception"]
+        self.assertEqual(reused_exc["source"], "caller")
+        self.assertEqual(reused_exc["preserved_from_event_id"], human_event["event_id"])
+        self.assertIn("Claude and Claude2", reused_exc["stated_evidence"])
+
+        # Existing account limit evidence and failed queue proof remain intact.
+        self.assertEqual(state["delivery_health"]["accounts"]["codex1"]["state"], "retry_after")
+        self.assertEqual(
+            state["delivery_health"]["accounts"]["codex1"]["reason_kind"], "quota_terminal"
+        )
+        self.assertEqual(
+            state["delivery_health"]["accounts"]["codex1"]["retry_at"], "2999-01-02T06:00:00Z"
+        )
+        self.assertEqual(state["queue"]["events"][worker["queue_event_id"]]["status"], "failed")
+        self.assertEqual(
+            state["queue"]["events"][worker["queue_event_id"]]["lost_lease_receipt_id"],
+            receipt["receipt_id"],
+        )
+
+        # Next reconciliation reserves ONE replacement on the separate healthy slot codex2_1.
+        with mock.patch.object(
+            supervisor, "sync_status_pipeline", side_effect=self._drain_and_append_outbox(captured)
+        ):
+            self.assertTrue(supervisor.reconcile_pending_worker_recoveries(self.config, state))
+        queued_replacements = [
+            record
+            for event_id, record in state["queue"]["events"].items()
+            if event_id != worker["queue_event_id"]
+        ]
+        self.assertEqual(len(queued_replacements), 1)
+        intent = queued_replacements[0]["intent"]
+        self.assertEqual(intent["target_agent"], "codex2")
+        self.assertEqual(intent["target_display_name"], "Codex2")
+        self.assertEqual(intent["reason"], supervisor.REASON_REVIEW_READY)
+        self.assertEqual(intent["task_generation"], 5)
+        self.assertEqual(intent["recovery_receipt_id"], receipt["receipt_id"])
+        self.assertEqual(intent["delivery_endpoint_id"], "codex2_1")
+        self.assertEqual(
+            supervisor.agent_account_id(self.config, intent["delivery_endpoint_id"]),
+            "lupinchen",
+        )
+
+        # Duplicate launch protection: repeated reconciliation and planning emit zero duplicates.
+        with mock.patch.object(
+            supervisor, "sync_status_pipeline", side_effect=self._drain_and_append_outbox(captured)
+        ):
+            supervisor.reconcile_pending_worker_recoveries(self.config, state)
+        queued_after = [
+            record
+            for event_id, record in state["queue"]["events"].items()
+            if event_id != worker["queue_event_id"]
+        ]
+        self.assertEqual(len(queued_after), 1)
+        plan = supervisor.build_dispatch_plan(
+            self.config, state, supervisor.load_status(self.config),
+            supervisor.queue_events(state), live_total=0,
+        )
+        self.assertEqual(plan["events"], [])
+        self.assertEqual(supervisor.load_status(self.config)["tasks"][0]["generation"], 5)
+
+    def _pending_receipt_fixture(
+        self,
+        *,
+        task_generation: int = 3,
+        fence_generation: int = 4,
+        head_sha: str | None = None,
+        owner: str = "Codex",
+        reviewer: str = "Codex2",
+        role: str = "reviewer",
+        reason_kind: str = "worker_process_missing",
+        receipt_status: str = "pending",
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        head = head_sha or self.HEAD_SHA
+        task = self._task(generation=fence_generation, head_sha=head)
+        task["owner"] = owner
+        task["reviewer"] = reviewer
+        receipt_id = "lost-lease-5db1fe821a5b6ff547fcba123968cd523c523f2ea4eae695a6b28b613fa05de4"
+        receipt = {
+            "receipt_id": receipt_id,
+            "type": "worker_lost_lease",
+            "schema_version": 1,
+            "status": receipt_status,
+            "task_id": self.TASK_ID,
+            "task_generation": task_generation,
+            "fence_generation": fence_generation,
+            "recovery_role": role,
+            "reason_kind": reason_kind,
+            "worker_run_id": "codex-20261203T220708Z-dc4c957e",
+            "worker": {
+                "agent": reviewer,
+                "agent_id": "codex2_4",
+                "logical_agent_id": reviewer.casefold(),
+                "provider": "codex2-4",
+            },
+            "previous": {
+                "agent": reviewer,
+                "owner": owner,
+                "reviewer": reviewer,
+                "status": "review",
+                "task_generation": task_generation,
+                "continuation": {
+                    "source": {
+                        "pr": self.PR_NUMBER,
+                        "head_sha": head,
+                        "head_branch": f"task/{self.TASK_ID}",
+                        "base": "dev",
+                    }
+                },
+            },
+        }
+        task[supervisor.WORKER_RECOVERY_TASK_KEY] = {
+            "receipt_id": receipt_id,
+            "status": receipt_status,
+            "task_generation": task_generation,
+            "fence_generation": fence_generation,
+            "replacement_generation": None,
+        }
+        status = {
+            "tasks": [task],
+            "blockers": [],
+            "handoffs": [],
+            supervisor.WORKER_RECOVERY_RECEIPTS_KEY: {receipt_id: receipt},
+        }
+        return status, task, receipt
+
+    def test_newly_eligible_cross_family_reviewer_wins_and_busy_cross_family_waits(self) -> None:
+        self._write_activity(
+            [self._handoff_event(), self._human_ops_reassign_event(exception=self._manual_exception())]
+        )
+        status, task, receipt = self._pending_receipt_fixture()
+        self._seed_status(status)
+
+        # Case 1: Claude recovers and is idle -> newly eligible cross-family wins.
+        state_idle = self._pr_8369_state()
+        state_idle["delivery_health"]["accounts"]["claude_account"].update(
+            state="healthy", reason_kind="", retry_at=None
+        )
+        self.assertEqual(
+            supervisor.worker_recovery_assignment_pair(
+                self.config, state_idle, status, task, receipt
+            ),
+            ("Codex", "Claude"),
+        )
+
+        # Case 2: Claude recovers and is healthy, but momentarily busy -> must NOT
+        # reuse same-family manual exception; must wait under existing eligibility.
+        state_busy = copy.deepcopy(state_idle)
+        state_busy["workers"]["w-claude-busy"] = {
+            "run_id": "w-claude-busy",
+            "provider": "claude",
+            "agent_id": "claude",
+            "logical_agent_id": "claude",
+            "queue_event_id": "evt-claude-busy",
+            "status": "running",
+            "task_id": "OTHER-TASK",
+        }
+        state_busy["queue"]["events"]["evt-claude-busy"] = {
+            "status": "processing",
+            "intent": {
+                "event_id": "evt-claude-busy",
+                "task_id": "OTHER-TASK",
+                "reason": supervisor.REASON_REVIEW_READY,
+                "target_agent": "Claude",
+                "task_generation": 1,
+            },
+        }
+        runtime_state.save_runtime_state(self.config, state_busy)
+        self.assertIsNone(
+            supervisor.worker_recovery_assignment_pair(
+                self.config, state_busy, status, task, receipt
+            )
+        )
+        self.assertFalse(
+            supervisor.persist_task_reassignment(
+                self.config,
+                task_id=self.TASK_ID,
+                new_owner="Codex",
+                new_reviewer="Codex2",
+                message="must not bypass newly eligible Claude",
+                expected_owner="Codex",
+                expected_reviewer="Codex2",
+                expected_status="review",
+                expected_generation=4,
+                worker_recovery_receipt=receipt,
+            )
+        )
+
+    def test_ordinary_cross_family_retry_and_new_reassignment_keep_cross_family_policy(self) -> None:
+        # Without manual exception: same-family recovery waits while Claude is retryable,
+        # and picks Claude once Claude becomes healthy.
+        status, task, receipt = self._pending_receipt_fixture()
+        self._seed_status(status)
+        state = self._pr_8369_state()
+        runtime_state.save_runtime_state(self.config, state)
+        self.assertIsNone(
+            supervisor.worker_recovery_assignment_pair(
+                self.config, state, status, task, receipt
+            )
+        )
+        state["delivery_health"]["accounts"]["claude_account"].update(
+            state="healthy", reason_kind="", retry_at=None
+        )
+        self.assertEqual(
+            supervisor.worker_recovery_assignment_pair(
+                self.config, state, status, task, receipt
+            ),
+            ("Codex", "Claude"),
+        )
+
+        # New reassignment (different reviewer or no recovery receipt) still enforces
+        # cross-family policy even when an audited manual exception exists.
+        self._write_activity(
+            [self._handoff_event(), self._human_ops_reassign_event(exception=self._manual_exception())]
+        )
+        self.config["agents"]["codex3"] = {
+            "id": "codex3",
+            "display_name": "Codex3",
+            "provider": "codex2-1",
+            "adapter": "codex",
+            "max_parallel": 1,
+        }
+        retryable_state = self._pr_8369_state()
+        runtime_state.save_runtime_state(self.config, retryable_state)
+        self.assertFalse(
+            supervisor.persist_task_reassignment(
+                self.config,
+                task_id=self.TASK_ID,
+                new_owner="Codex",
+                new_reviewer="Codex3",
+                message="changed reviewer must follow cross-family policy",
+                expected_owner="Codex",
+                expected_reviewer="Codex2",
+                expected_status="review",
+                expected_generation=4,
+                worker_recovery_receipt=receipt,
+            )
+        )
+        # Ordinary reassignment without recovery receipt also stays rejected.
+        plain_task = self._task(generation=3)
+        self._seed_status({"tasks": [plain_task], "blockers": [], "handoffs": []})
+        self.assertFalse(
+            supervisor.persist_task_reassignment(
+                self.config,
+                task_id=self.TASK_ID,
+                new_owner="Codex",
+                new_reviewer="Codex2",
+                message="non-recovery reassignment must stay cross-family",
+                expected_owner="Codex",
+                expected_reviewer="Codex2",
+                expected_status="review",
+                expected_generation=3,
+            )
+        )
+
+    def test_stale_missing_or_invalidated_authority_fails_closed(self) -> None:
+        other_head = "1111111111111111111111111111111111111111"
+        base_state = self._pr_8369_state()
+        runtime_state.save_runtime_state(self.config, base_state)
+
+        cases = (
+            "absent_audit_log",
+            "missing_appointment",
+            "forged_event_id",
+            "unauthorized_actor",
+            "runtime_snapshot_not_manual",
+            "changed_head_vs_receipt",
+            "changed_head_handoff_after_appointment",
+            "reopen_after_appointment",
+            "prior_handoff_head_mismatch",
+            "stale_generation",
+            "wrong_receipt_role",
+            "wrong_reason_kind",
+            "changed_prior_identity",
+            "explicit_hold_waiting_for",
+            "explicit_hold_open_blocker",
+            "explicit_hold_blocked_status",
+            "explicit_hold_review_decision_intent",
+            "held_receipt_status",
+        )
+        for case in cases:
+            with self.subTest(case=case):
+                log_path = Path(self.config["paths"]["activity_log"])
+                if log_path.exists():
+                    log_path.unlink()
+                status, task, receipt = self._pending_receipt_fixture()
+                events: list[dict[str, Any]] = [
+                    self._handoff_event(),
+                    self._human_ops_reassign_event(exception=self._manual_exception()),
+                ]
+                if case == "absent_audit_log":
+                    events = []
+                elif case == "missing_appointment":
+                    events = [self._handoff_event()]
+                elif case == "forged_event_id":
+                    events[1]["event_id"] = "human-ops-task-reassigned-" + "0" * 64
+                elif case == "unauthorized_actor":
+                    events[1] = self._human_ops_reassign_event(
+                        actor="Orchestrator", exception=self._manual_exception()
+                    )
+                elif case == "runtime_snapshot_not_manual":
+                    snap_exc = self._manual_exception()
+                    snap_exc["source"] = "runtime_snapshot"
+                    snap_exc.pop("stated_evidence", None)
+                    events[1] = self._human_ops_reassign_event(exception=snap_exc)
+                elif case == "changed_head_vs_receipt":
+                    task["delivery_binding"]["head_sha"] = other_head
+                elif case == "changed_head_handoff_after_appointment":
+                    events.append(
+                        self._handoff_event(
+                            head_sha=other_head, ts="2026-12-03T22:05:00Z"
+                        )
+                    )
+                    task["delivery_binding"]["head_sha"] = other_head
+                    receipt["previous"]["continuation"]["source"]["head_sha"] = other_head
+                elif case == "reopen_after_appointment":
+                    events.append(
+                        {
+                            "ts": "2026-12-03T22:05:00Z",
+                            "agent": "Codex2",
+                            "type": "reopen",
+                            "task_id": self.TASK_ID,
+                            "message": "Reopened for changes",
+                        }
+                    )
+                elif case == "prior_handoff_head_mismatch":
+                    events[0] = self._handoff_event(head_sha=other_head)
+                elif case == "stale_generation":
+                    events[1] = self._human_ops_reassign_event(
+                        old_generation=1,
+                        new_generation=2,
+                        exception=self._manual_exception(),
+                    )
+                elif case == "wrong_receipt_role":
+                    receipt["recovery_role"] = "owner"
+                elif case == "wrong_reason_kind":
+                    receipt["reason_kind"] = "worker_lease_expired"
+                elif case == "changed_prior_identity":
+                    receipt["previous"]["reviewer"] = "Claude"
+                elif case == "explicit_hold_waiting_for":
+                    task["waiting_for"] = "Human/Ops"
+                elif case == "explicit_hold_open_blocker":
+                    status["blockers"] = [
+                        {
+                            "task_id": self.TASK_ID,
+                            "status": "open",
+                            "waiting_for": "Human/Ops",
+                        }
+                    ]
+                elif case == "explicit_hold_blocked_status":
+                    task["status"] = "blocked"
+                elif case == "explicit_hold_review_decision_intent":
+                    task["review_decision_intent"] = {"nonce": "n-1", "actor": "Codex2"}
+                elif case == "held_receipt_status":
+                    receipt["status"] = "held"
+                    task[supervisor.WORKER_RECOVERY_TASK_KEY]["status"] = "held"
+
+                if events:
+                    self._write_activity(events)
+                self._seed_status(status)
+                if case != "wrong_receipt_role":
+                    self.assertIsNone(
+                        supervisor.worker_recovery_assignment_pair(
+                            self.config, copy.deepcopy(base_state), status, task, receipt
+                        )
+                    )
+                self.assertFalse(
+                    supervisor.persist_task_reassignment(
+                        self.config,
+                        task_id=self.TASK_ID,
+                        new_owner="Codex",
+                        new_reviewer="Codex2",
+                        message=f"must fail closed for {case}",
+                        expected_owner="Codex",
+                        expected_reviewer="Codex2",
+                        expected_status=str(task["status"]),
+                        expected_generation=int(task["generation"]),
+                        worker_recovery_receipt=receipt,
+                    )
+                )
+
+    def test_account_quota_saturation_holds_pending_until_separate_slot_is_free(self) -> None:
+        self._write_activity(
+            [self._handoff_event(), self._human_ops_reassign_event(exception=self._manual_exception())]
+        )
+        status, task, receipt = self._pending_receipt_fixture()
+        self._seed_status(status)
+
+        # lupinchen account limit (1) is occupied by another active worker on codex2_1,
+        # while codex1 (codex2_4) is quota_terminal.
+        state_full = self._pr_8369_state()
+        state_full["workers"]["w-lupin-busy"] = {
+            "run_id": "w-lupin-busy",
+            "provider": "codex2-1",
+            "agent_id": "codex2_1",
+            "logical_agent_id": "codex2",
+            "queue_event_id": "evt-lupin-busy",
+            "status": "running",
+            "task_id": "OTHER-TASK",
+        }
+        state_full["queue"]["events"]["evt-lupin-busy"] = {
+            "status": "processing",
+            "intent": {
+                "event_id": "evt-lupin-busy",
+                "task_id": "OTHER-TASK",
+                "reason": supervisor.REASON_REVIEW_READY,
+                "target_agent": "Codex2",
+                "task_generation": 1,
+                "delivery_endpoint_id": "codex2_1",
+                "delivery_account_id": "lupinchen",
+            },
+        }
+        runtime_state.save_runtime_state(self.config, state_full)
+        self.assertIsNone(
+            supervisor.worker_recovery_assignment_pair(
+                self.config, state_full, status, task, receipt
+            )
+        )
+        captured: list[dict[str, Any]] = []
+        with mock.patch.object(
+            supervisor, "sync_status_pipeline", side_effect=self._drain_and_append_outbox(captured)
+        ):
+            supervisor.reconcile_pending_worker_recoveries(self.config, state_full)
+        rechecked = supervisor.load_status(self.config)
+        self.assertEqual(rechecked["tasks"][0]["generation"], 4)
+        self.assertEqual(
+            rechecked[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][receipt["receipt_id"]]["status"],
+            "pending",
+        )
+        self.assertEqual(
+            state_full["delivery_health"]["accounts"]["codex1"]["retry_at"],
+            "2999-01-02T06:00:00Z",
+        )
+
+        # Once the unrelated worker on codex2_1 completes, recovery succeeds once.
+        state_free = self._pr_8369_state()
+        runtime_state.save_runtime_state(self.config, state_free)
+        with mock.patch.object(
+            supervisor, "sync_status_pipeline", side_effect=self._drain_and_append_outbox(captured)
+        ):
+            self.assertTrue(supervisor.reconcile_pending_worker_recoveries(self.config, state_free))
+        recovered = supervisor.load_status(self.config)
+        self.assertEqual(recovered["tasks"][0]["generation"], 5)
+        self.assertEqual(
+            recovered[supervisor.WORKER_RECOVERY_RECEIPTS_KEY][receipt["receipt_id"]]["status"],
+            "reassigned",
+        )
+
+    def test_chained_second_slot_loss_and_gen1_assign_manual_exception(self) -> None:
+        # Part A: chained second lost lease after recovery #1 preserves originating Human/Ops id.
+        human_event = self._human_ops_reassign_event(
+            old_generation=2, new_generation=3, exception=self._manual_exception()
+        )
+        first_recovery_transition = supervisor.rewrite_task_machine.assignment_transition(
+            "Codex",
+            "Codex2",
+            "Codex",
+            "Codex2",
+            actor="Orchestrator",
+            reason="Supervisor recovered lost lease #1",
+        )
+        first_recovery_event = supervisor.rewrite_task_machine.build_assignment_activity_event(
+            task_id=self.TASK_ID,
+            timestamp="2026-12-03T22:08:00Z",
+            assignment=first_recovery_transition,
+            old_generation=4,
+            new_generation=5,
+        )
+        first_recovery_event["review_independence_exception"] = {
+            **self._manual_exception(),
+            "preserved_from_event_id": human_event["event_id"],
+        }
+        first_recovery_event["worker_recovery_receipt"] = {
+            "receipt_id": "lost-lease-first",
+            "task_id": self.TASK_ID,
+            "task_generation": 3,
+            "fence_generation": 4,
+            "recovery_role": "reviewer",
+            "reason_kind": "worker_process_missing",
+            "previous": {
+                "continuation": {"source": {"head_sha": self.HEAD_SHA, "pr": self.PR_NUMBER}}
+            },
+        }
+        self._write_activity([self._handoff_event(), human_event, first_recovery_event])
+        status, task, receipt = self._pending_receipt_fixture(
+            task_generation=5, fence_generation=6
+        )
+        self._seed_status(status)
+        state = self._pr_8369_state()
+        runtime_state.save_runtime_state(self.config, state)
+        exc = supervisor._audited_manual_reviewer_recovery_exception(
+            self.config, status, task, receipt, owner="Codex", reviewer="Codex2"
+        )
+        self.assertIsNotNone(exc)
+        self.assertEqual(exc["preserved_from_event_id"], human_event["event_id"])
+        self.assertEqual(
+            supervisor.worker_recovery_assignment_pair(self.config, state, status, task, receipt),
+            ("Codex", "Codex2"),
+        )
+
+        # Part B: generation-1 Human/Ops assign with manual exception + single matching handoff.
+        assign_event: dict[str, Any] = {
+            "ts": "2026-12-03T18:00:00Z",
+            "agent": "Human/Ops",
+            "type": "assign",
+            "task_id": self.TASK_ID,
+            "message": f"Assigned {self.TASK_ID} to Codex with reviewer Codex2",
+            "old_owner": "",
+            "new_owner": "Codex",
+            "old_reviewer": "",
+            "new_reviewer": "Codex2",
+            "review_independence_exception": self._manual_exception(),
+        }
+        assign_event["event_id"] = "ai-status-event-" + hashlib.sha256(
+            json.dumps(assign_event, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
+                "utf-8"
+            )
+        ).hexdigest()
+        self._write_activity([assign_event, self._handoff_event()])
+        status_g1, task_g1, receipt_g1 = self._pending_receipt_fixture(
+            task_generation=1, fence_generation=2
+        )
+        self._seed_status(status_g1)
+        self.assertEqual(
+            supervisor.worker_recovery_assignment_pair(
+                self.config, state, status_g1, task_g1, receipt_g1
+            ),
+            ("Codex", "Codex2"),
+        )
+        # Adding a second handoff (changed head) invalidates the gen-1 exception.
+        self._write_activity(
+            [
+                assign_event,
+                self._handoff_event(head_sha="2222222222222222222222222222222222222222"),
+                self._handoff_event(ts="2026-12-03T19:00:00Z"),
+            ]
+        )
+        self.assertIsNone(
+            supervisor.worker_recovery_assignment_pair(
+                self.config, state, status_g1, task_g1, receipt_g1
+            )
+        )
+
+
 class SupervisorCycleLatencyRecoveryTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()

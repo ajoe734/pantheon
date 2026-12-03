@@ -46,7 +46,7 @@ from urllib.parse import quote, urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from acceptance.trading_pulse_facts import (  # noqa: E402
-    fill_rate_facts, ledger_currency, pnl_definition, pnl_groups, source_stale,
+    capital_return, fill_rate_facts, ledger_currency, pnl_definition, pnl_groups, source_stale,
 )
 
 CLI_RELATIVE = "scripts/accept-persona-strategy-hosted-readonly.mjs"
@@ -331,7 +331,9 @@ class Caller:
                 continue
             raw = self._get(bff, f"/api/v1/telemetry/{quote(runtime, safe='')}/summary")
             if not isinstance(raw, dict) or raw.get("tenant_id") != tenant or (
-                    raw.get("binding_id") or raw.get("runtime_binding_id")) != bid:
+                    raw.get("binding_id") or raw.get("runtime_binding_id")) != bid or (
+                    raw.get("runtime_id") not in (None, "") and raw.get("runtime_id") != runtime) or (
+                    raw.get("pnl_binding_id") not in (None, "") and raw.get("pnl_binding_id") != bid):
                 raise Unproven("telemetry_scope", "ledger telemetry is not scoped to the tested binding")
             ledger[runtime] = raw
             meta = b.get("metadata") if isinstance(b.get("metadata"), dict) else {}
@@ -345,11 +347,12 @@ class Caller:
                 "persona_id": pid, "persona_name": str(person.get("name") or ""), "runtime_id": runtime,
                 "binding_id": bid, "underlying_symbol": str(symbol or ""), "stage": stage,
                 "ledger_fill_count": _number(fills), "pnl": _number(raw.get("pnl")),
+                "return_on_capital": _number(capital_return(raw, stage, bid)),
                 "pnl_currency": currency,
                 "pnl_period": period,
                 "pnl_period_start_at": raw.get("pnl_period_start_at"),
                 "pnl_period_end_at": raw.get("pnl_at"), "pnl_definition": pnl_definition(raw),
-                "source_status": "stale" if source_stale(raw) else "available",
+                "source_status": "stale" if source_stale(raw, binding_id=bid) else "available",
                 **fill_rate_facts(raw, symbol),
             }
             if not row["persona_name"]:
