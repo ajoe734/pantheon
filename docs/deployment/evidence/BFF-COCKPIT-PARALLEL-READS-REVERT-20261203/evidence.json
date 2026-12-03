@@ -252,6 +252,9 @@
     "resolution": "Retained the reviewed round-four revert disposition and unchanged round-four evidence. Preserved every newer dev register line and the chain-owner follow-up paragraph naming BFF-COCKPIT-SHARED-READ-DEADLINE-20261203 and BFF-INBOX-READINESS-READ-LESS-20261203. Corrected the revert reviewer label from Claude2 to the canonical assigned reviewer Claude; follow-up task identities stay as recorded by dev.",
     "runtime_and_test_scope": "BFF source/tests unchanged from reviewed head feda225354c691fb758143941083ce2c8934eac0; incoming dev changes in other services and their evidence are retained from the merge parent, with no task edits.",
     "validation": "Pending focused Cockpit and inventory rerun; previous validation remains historical evidence.",
-    "hosted": "Ten hosted six-read rounds remain the chain owner post-deployment obligation; no deployed or accepted claim."
+    "hosted": "Ten hosted six-read rounds remain the chain owner post-deployment obligation; no deployed or accepted claim.",
+    "conflict_base": "9d5fc9f3a750701a03fa53fe0fad6f7ab4aff7be",
+    "conflict_anchor": "b21156ac2f28eb6f766be39cfc0027f17df8d0ff",
+    "subsequent_base_refresh": "Dev advanced to 5b34a9eb106421a98ccd71c37d783c5093766ef6 with one unrelated register row only; merged cleanly while validations ran. BFF source/tests remain unchanged."
   }
 }
