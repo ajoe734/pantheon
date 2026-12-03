@@ -869,9 +869,12 @@ def test_quarterly_ranking_formula_exclusion_names_rule_with_numbers(monkeypatch
     assert data["formula"]["formula_version"] == "pm12-return-on-capital-v2"
     assert data["formula"]["weights"] == {"pnl": 0.35, "risk": 0.25, "execution": 0.25, "activity": 0.15}
     for row in data["items"]:
-        assert row["eligible"] is False
-        assert "unknown_fill_rate" in row["exclusion_codes"]
-        detail = next(d for d in row["exclusion_details"] if d["code"] == "unknown_fill_rate")
+        # BFF-QUARTERLY-RANK-LEDGER-GAPS-20261203: unknown fill rate on a valued
+        # paper ledger is a visible reason code with its numbers, not an exclusion.
+        assert row["eligible"] is True
+        assert "unknown_fill_rate" not in row["exclusion_codes"]
+        assert "unknown_fill_rate" in row["row_reason_codes"]
+        detail = next(d for d in row["row_reason_details"] if d["code"] == "unknown_fill_rate")
         assert detail["numbers"]["reason"] == "no_submitted_orders"
         assert detail["numbers"]["denominator"] is None
         assert detail["numbers"]["fill_count"] in {1, 3}

@@ -8343,16 +8343,21 @@ def _pm12_quarterly_ranking_items(
             quarter_window=quarter_window,
         )
 
-    ranked = sorted(
-        (ranking_item(row) for row in rows),
-        key=lambda item: (
-            item.get("overall_score") is not None,
-            _management_number(item.get("overall_score")) or 0.0,
-            str(item.get("persona_id") or ""),
-        ),
-        reverse=True,
-    )
+    def _roc_rank_value(item: Dict[str, Any]) -> Optional[float]:
+        # Same rule as the league overall block: eligible rows rank by return
+        # on capital from the ledger.
+        return _management_number(item.get("return_on_capital")) if item.get("eligible") is True else None
+
+    def _sort_key(item: Dict[str, Any]) -> Tuple[bool, float, str]:
+        roc = _roc_rank_value(item)
+        if roc is not None:
+            return (True, roc, str(item.get("persona_id") or ""))
+        score_val = _management_number(item.get("overall_score"))
+        return (score_val is not None, score_val or 0.0, str(item.get("persona_id") or ""))
+
+    ranked = sorted((ranking_item(row) for row in rows), key=_sort_key, reverse=True)
     items: List[Dict[str, Any]] = []
+    rank_counter = 0
     commands_by_persona = (
         _pm12_quarterly_governance_command_index(
             _get_active_command_store()._get_all_commands(),
@@ -8361,8 +8366,17 @@ def _pm12_quarterly_ranking_items(
         if ranked
         else {}
     )
-    for rank, item in enumerate(ranked, start=1):
+    for item in ranked:
         score = _management_number(item.get("overall_score"))
+        roc = _roc_rank_value(item)
+        rankable = roc is not None or score is not None
+        rank = None
+        if rankable:
+            rank_counter += 1
+            rank = rank_counter
+        score_field = "overall_score"
+        if score is None and roc is not None:
+            score, score_field = roc, "return_on_capital"
         persona_id = str(item.get("persona_id") or "")
         quarter = quarter_window["quarter"]
         gov_state = _pm12_quarterly_ranking_governance_state(
@@ -8370,9 +8384,9 @@ def _pm12_quarterly_ranking_items(
         )
         ranking_item = {
             **item,
-            "rank": rank if score is not None else None,
+            "rank": rank,
             "score": score,
-            "score_field": "overall_score",
+            "score_field": score_field,
             "quarter": quarter,
             "quarter_window": quarter_window,
             "formula_version": _PM12_LEAGUE_FORMULA_VERSION,
@@ -8382,7 +8396,8 @@ def _pm12_quarterly_ranking_items(
             "governance_state": gov_state,
         }
         ranking_item["allocation_policy_input"] = (
-            build_pm12_allocation_policy_input(ranking_item) if score is not None else None
+            build_pm12_allocation_policy_input(ranking_item)
+            if rank is not None and _management_number(item.get("overall_score")) is not None else None
         )
         items.append(ranking_item)
     return items
@@ -10075,7 +10090,15 @@ def _pm12_persona_league_ranking_item(
         snapshot_at=snap_ref,
         persona=row,
     )
-    if quarter_window is None and ledger_perf["has_valued_sample"] and metrics.get("pnl_return") is None:
+    quarter_series_fallback = False
+    if (
+        ledger_perf["has_valued_sample"] and metrics.get("pnl_return") is None
+        and (quarter_window is None or _pm12_quarter_ledger_fallback_allowed(metrics, ledger_perf, quarter_window))
+    ):
+        quarter_series_fallback = quarter_window is not None
+        if quarter_series_fallback:
+            metrics["quarter_series_reason"] = metrics.get("pnl_return_reason")
+            metrics["pnl_return_basis"] = "latest_ledger_valuation"
         metrics["pnl"] = ledger_perf["pnl"]
         metrics["pnl_capital"] = ledger_perf["initial_cash"]
         metrics["pnl_return"] = ledger_perf["return_on_capital"]
@@ -10134,18 +10157,25 @@ def _pm12_persona_league_ranking_item(
             exclusion_reasons.append(reason)
             exclusion_details.append({"code": code, "reason": reason, "numbers": dict(numbers or {})})
 
-    if metrics.get("fill_rate") is None and not (quarter_window is None and has_valued_paper_ledger):
+    row_reason_codes: List[Dict[str, Any]] = []
+    if metrics.get("fill_rate") is None:
         fill_details = metrics.get("fill_rate_details") if isinstance(metrics.get("fill_rate_details"), dict) else {}
-        _add_exclusion(
-            "unknown_fill_rate",
-            "Submitted order quantity or matching fill period is unknown",
-            {
-                "numerator": fill_details.get("numerator"),
-                "denominator": fill_details.get("denominator"),
-                "fill_count": ledger_perf["fill_count"] if ledger_perf["fill_count"] is not None else metrics.get("total_trades"),
-                "reason": fill_details.get("reason") or "no_submitted_orders",
-            },
-        )
+        fill_numbers = {
+            "numerator": fill_details.get("numerator"),
+            "denominator": fill_details.get("denominator"),
+            "fill_count": ledger_perf["fill_count"] if ledger_perf["fill_count"] is not None else metrics.get("total_trades"),
+            "reason": fill_details.get("reason") or "no_submitted_orders",
+        }
+        if has_valued_paper_ledger:
+            # Visible, but a valued paper ledger is not withheld for it.
+            row_reason_codes.append({"code": "unknown_fill_rate", "numbers": fill_numbers,
+                                     "reason": "Submitted order quantity or matching fill period is unknown"})
+        else:
+            _add_exclusion(
+                "unknown_fill_rate",
+                "Submitted order quantity or matching fill period is unknown",
+                fill_numbers,
+            )
     if scores["pnl_score"] is None:
         _add_exclusion(
             "unknown_pnl_return",
@@ -10157,15 +10187,25 @@ def _pm12_persona_league_ranking_item(
             },
         )
     if quarter_window is not None and metrics.get("drawdown") is None:
-        _add_exclusion(
-            "unknown_quarter_drawdown",
-            "Owner-backed quarter equity series is unknown",
-            {
-                "observed_samples": metrics.get("telemetry_coverage_count"),
-                "drawdown_reason": metrics.get("drawdown_reason"),
-                "quarter": quarter_window.get("quarter"),
-            },
-        )
+        drawdown_numbers = {
+            "observed_samples": metrics.get("telemetry_coverage_count"),
+            "drawdown_reason": metrics.get("drawdown_reason"),
+            "quarter": quarter_window.get("quarter"),
+        }
+        if quarter_series_fallback and has_valued_paper_ledger:
+            # Ranked from the latest valued ledger sample; drawdown stays unknown.
+            row_reason_codes.append({
+                "code": "missing_quarter_series",
+                "reason": "Quarter equity series could not be built; ranked from the latest valued ledger sample",
+                "numbers": {**drawdown_numbers, "return_basis": "latest_ledger_valuation",
+                            "quarter_series_reason": metrics.get("quarter_series_reason")},
+            })
+        else:
+            _add_exclusion(
+                "unknown_quarter_drawdown",
+                "Owner-backed quarter equity series is unknown",
+                drawdown_numbers,
+            )
     if not lifecycle_operational:
         _add_exclusion("inactive_lifecycle", f"Inactive lifecycle state: {state}", {"state": state})
     if stage not in active_stages:
@@ -10311,6 +10351,8 @@ def _pm12_persona_league_ranking_item(
         "exclusion_reasons": exclusion_reasons,
         "exclusion_codes": exclusion_codes,
         "exclusion_details": exclusion_details,
+        "row_reason_codes": [entry["code"] for entry in row_reason_codes],
+        "row_reason_details": row_reason_codes,
         "evidence_coverage": evidence_coverage,
         "evidence_refs": telemetry_evidence_refs,
         "evidence_ref_ids": sorted({
@@ -16075,6 +16117,57 @@ def _pm12_fill_rate_metrics(
     return period_fill_rate(runtime_ids, records, window)
 
 
+_PM12_QUARTER_VALUATION_GAP_REASONS = frozenset({
+    "invalid_ledger", "invalid_drawdown_series", "marks_unavailable", "missing_market_marks",
+})
+
+
+# Reasons that mean "no quarter series could be built" and not "the quarter
+# evidence is contradictory". Only these allow the latest-ledger fallback.
+_PM12_QUARTER_SERIES_ABSENT_REASONS = frozenset({
+    "missing_quarter_series", "missing_quarter_opening_equity",
+}) | _PM12_QUARTER_VALUATION_GAP_REASONS
+
+
+def _pm12_quarter_ledger_fallback_allowed(
+    metrics: Dict[str, Any], ledger_perf: Dict[str, Any], quarter_window: Dict[str, Any],
+) -> bool:
+    reasons = {part for part in str(metrics.get("pnl_return_reason") or "").split(";") if part}
+    if not reasons or not reasons <= _PM12_QUARTER_SERIES_ABSENT_REASONS:
+        return False
+    as_of = _audit_datetime(ledger_perf.get("as_of"))
+    start = _audit_datetime(quarter_window.get("start_at"))
+    end = _audit_datetime(quarter_window.get("end_exclusive_at"))
+    return bool(as_of and start and end and start <= as_of < end)
+
+
+def _pm12_record_lineage_binding_ids(record: Dict[str, Any]) -> Set[str]:
+    raw = record.get("paper_account_lineage_binding_ids")
+    if not isinstance(raw, list):
+        return set()
+    ids = [item for item in raw if isinstance(item, str) and item.strip()]
+    return set(ids) if len(ids) == len(raw) else set()
+
+
+def _pm12_lineage_normalized_records(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Let order facts from any binding in a verified paper-account lineage count.
+
+    period_fill_rate requires facts to equal the record binding. For a record
+    that publishes a lineage whose every fact binding is inside it, drop the
+    record binding so the lineage governs; any fact outside the lineage keeps
+    the record untouched and so still fails closed.
+    """
+    out: List[Dict[str, Any]] = []
+    for record in records:
+        lineage = _pm12_record_lineage_binding_ids(record)
+        facts = record.get("order_execution_observations")
+        if (lineage and record.get("binding_id") and isinstance(facts, list)
+                and all(isinstance(f, dict) and f.get("binding_id") in lineage for f in facts)):
+            record = {k: v for k, v in record.items() if k != "binding_id"}
+        out.append(record)
+    return out
+
+
 def _pm12_quarter_metrics(
     runtime_ids: List[str], records: List[Dict[str, Any]], window: Dict[str, Any],
 ) -> Dict[str, Any]:
@@ -16093,10 +16186,15 @@ def _pm12_quarter_metrics(
     post_close_failures: List[str] = []
     evidence: List[Dict[str, Any]] = []
     covered_days: Set[str] = set()
+    valuation_gaps: List[Dict[str, Any]] = []
+    lineage_runtimes: Set[str] = set()
     for record in records:
         runtime_id = record.get("runtime_id")
         if runtime_id not in by_runtime:
             continue
+        lineage = _pm12_record_lineage_binding_ids(record)
+        if lineage:
+            lineage_runtimes.add(runtime_id)
         for sample in record.get("quarter_equity_observations") or []:
             if not isinstance(sample, dict):
                 reasons.append("malformed_quarter_observation")
@@ -16113,11 +16211,16 @@ def _pm12_quarter_metrics(
             if not start <= at < end:
                 continue
             if (sample.get("runtime_id") != runtime_id or not sample.get("binding_id")
-                    or (record.get("binding_id") and sample["binding_id"] != record["binding_id"])):
+                    or (record.get("binding_id") and sample["binding_id"] != record["binding_id"]
+                        and sample["binding_id"] not in lineage)):
                 reasons.append("quarter_observation_identity_mismatch")
                 continue
-            if sample.get("status") == "unknown" and sample.get("reason") in {"marks_unavailable", "missing_market_marks"}:
+            if sample.get("status") == "unknown" and sample.get("reason") in _PM12_QUARTER_VALUATION_GAP_REASONS:
+                # A failed valuation is a gap in the series, not a verdict on
+                # the known samples around it.
                 post_close_failures.append(str(sample.get("reason")))
+                valuation_gaps.append({"reason": str(sample.get("reason")), "as_of": _pm12_iso_z(at),
+                                       "runtime_id": runtime_id, "binding_id": sample.get("binding_id")})
                 continue
             covered_days.add(at.date().isoformat())
             values = [_pm12_finite_number(sample.get(key)) for key in ("pnl", "equity", "initial_cash")]
@@ -16152,7 +16255,7 @@ def _pm12_quarter_metrics(
         "partial_period": False, "partial_period_start_at": None, "partial_period_date": None,
         "currency": None, "portfolio_value": None, "fill_count": None,
         "valuation_failure_reason": post_close_failures[-1] if post_close_failures else None,
-        **_pm12_fill_rate_metrics(runtime_ids, records, window),
+        **_pm12_fill_rate_metrics(runtime_ids, _pm12_lineage_normalized_records(records), window),
         "avg_slippage_bps": None, "total_trades": None,
         "latest_telemetry_at": None, "telemetry_evidence_refs": evidence,
         "runtime_coverage": {"observed": observed, "expected": len(runtime_ids),
@@ -16161,6 +16264,8 @@ def _pm12_quarter_metrics(
             "observed_utc_days": len(covered_days), "quarter_utc_days": days,
             "ratio": len(covered_days) / days, "basis": "distinct_utc_days_with_observations",
             "complete_intraday_history_proven": False,
+            "valuation_gap_count": len(valuation_gaps),
+            "valuation_gaps": valuation_gaps,
         },
         "trading_sample_sufficiency": {"status": "unknown", "total_trades": None,
                                        "reason": "no_trading_sample_threshold_declared"},
@@ -16182,9 +16287,10 @@ def _pm12_quarter_metrics(
         if inception is None or inception > ordered[0][0]:
             reasons.append("missing_quarter_opening_equity")
             continue
-        if any((p.get("initial_cash"), p.get("period_start_at"), p.get("currency"), p.get("binding_id"))
-               != (first.get("initial_cash"), first.get("period_start_at"), first.get("currency"), first.get("binding_id"))
-               for _, p in ordered):
+        funding_key = (lambda p: (p.get("initial_cash"), p.get("period_start_at"), p.get("currency"))
+                       if runtime_id in lineage_runtimes
+                       else (p.get("initial_cash"), p.get("period_start_at"), p.get("currency"), p.get("binding_id")))
+        if any(funding_key(p) != funding_key(first) for _, p in ordered):
             reasons.append("incompatible_ledger_funding_or_binding")
             continue
         if inception >= start:
@@ -19494,7 +19600,7 @@ class PersonaService:
                 "quarter": quarter_window["quarter"],
                 "formula_version": formula["formula_version"],
                 "persona_count": len(rows),
-                "ranked_count": len(ranked_items),
+                "ranked_count": sum(1 for item in ranked_items if item.get("rank") is not None),
                 "recommendation_count": total,
                 "returned_count": len(page_items),
                 "top_persona_id": (top_item or {}).get("persona_id") if isinstance(top_item, dict) else None,
@@ -19721,13 +19827,14 @@ class PersonaService:
                     **source_surfaces,
                 }.items()
             }
-            top_item = filtered_items[0] if filtered_items else None
+            carried_rank_items = [item for item in filtered_items if item.get("rank") is not None]
+            top_item = next((item for item in carried_rank_items if item.get("rank") == 1), None)
             summary = {
                 "quarter": quarter_window["quarter"],
                 "formula_version": formula["formula_version"],
                 "persona_count": total,
                 "ranking_universe_count": len(rows),
-                "ranked_count": total,
+                "ranked_count": len(carried_rank_items),
                 "returned_count": len(page_items),
                 "top_persona_id": (top_item or {}).get("persona_id") if isinstance(top_item, dict) else None,
                 "evidence_ref_count": len(public_evidence_refs),
@@ -19886,7 +19993,7 @@ class PersonaService:
                 item=ranking_item,
                 row=row,
                 quarter_window=quarter_window,
-                ranked_count=len(ranked_items),
+                ranked_count=sum(1 for item in ranked_items if item.get("rank") is not None),
                 evidence_refs=item_evidence_refs,
             )
 

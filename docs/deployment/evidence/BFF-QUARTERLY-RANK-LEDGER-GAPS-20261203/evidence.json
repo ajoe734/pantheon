@@ -1,0 +1,36 @@
+{
+  "task_id": "BFF-QUARTERLY-RANK-LEDGER-GAPS-20261203",
+  "owner": "Claude",
+  "reviewer": "Codex",
+  "root_cause_class": "RC2 (done means merged, not working); register row WP6.4 Ranking Center",
+  "base_dev_sha": "8090f7594",
+  "delivery": {
+    "source": "pending independent exact-head review and supervisor merge",
+    "hosted": "pending: coordinator runs the read-only Ranking Center probe (min_ranked 3) after release; no hosted pass claimed"
+  },
+  "changes": {
+    "file": "services/control-plane/bff/personas/service.py",
+    "acceptance_2": "_pm12_quarter_metrics treats unknown samples with reason invalid_ledger, invalid_drawdown_series, marks_unavailable or missing_market_marks as gaps listed in metrics.temporal_observation_coverage.valuation_gaps (reason, as_of); known samples still produce return and drawdown. Conflicting boundary values, identity mismatches and other invalid samples still fail closed.",
+    "acceptance_3": "Unknown fill rate on a valued paper ledger becomes row_reason_codes/row_reason_details unknown_fill_rate with numbers and no longer an exclusion, on quarterly and rolling paths.",
+    "acceptance_4": "When the quarter series cannot be built only because it is absent (missing_quarter_series, missing_quarter_opening_equity or valuation gaps) and the latest ledger valuation is inside the quarter, the row takes return from the ledger (metrics.pnl_return_basis=latest_ledger_valuation), drawdown stays null, and row reason code missing_quarter_series carries the numbers. Any other quarter-series defect still fails closed.",
+    "acceptance_1": "_pm12_quarterly_ranking_items orders and ranks like the league overall block: eligible rows by return on capital. allocation_policy_input is still built only for rows with an overall score.",
+    "acceptance_5": "Quarterly summary ranked_count counts rows with a rank; top_persona_id is the rank 1 persona or null. Recommendations summary and drilldown ranked_count use the same rule.",
+    "lineage_addendum": "_pm12_quarter_metrics accepts samples whose binding_id is in the record paper_account_lineage_binding_ids; funding consistency ignores binding_id for lineage runtimes; _pm12_lineage_normalized_records lets order facts across the lineage feed period_fill_rate without editing runtime_summary.py. Field absent keeps the equality rule; bindings outside the lineage still fail as quarter_observation_identity_mismatch."
+  },
+  "tests": {
+    "new": "services/control-plane/bff/tests/test_quarterly_rank_ledger_gaps.py (7 tests: hosted-shape three personas with equal league ranks and summary, row-count-not-ranked, conflicting boundary still excludes, absent series ranks from ledger, two-binding lineage one series/drawdown, binding outside or absent lineage fails closed, lineage fill rate)",
+    "inventory": "bff_test_architecture_inventory.json registers the new file (410 files)",
+    "result": "test_bff_pm12_persona_league.py + test_cockpit_trading_overview.py + new file pass; test_bff_test_architecture.py 39 passed. A wider 12-file run shows 81 failed/6 errors identically on unmodified dev HEAD and on this branch (environment related, not regressions)."
+  },
+  "changed_assertions": [
+    {"test": "test_bff_pm12_persona_league.py::test_quarterly_route_unknown_pnl_stays_unknown_and_fails_closed[pnl_period_start_at 2026-09-30]", "why": "Ledger opened before the quarter with no opening sample means no quarter series; acceptance 4 now ranks it from the ledger with drawdown unknown. Moved to test_quarterly_route_opening_before_quarter_ranks_from_ledger_without_drawdown."},
+    {"test": "test_quarterly_http_route_unknown_series_fails_closed[missing_series, missing_open]", "why": "Absent series now ranks from the ledger (acceptance 4). Moved to test_quarterly_http_route_absent_series_ranks_from_ledger_with_unknown_drawdown; missing_marks, conflict, cash_flow and timezone remain fail-closed in the original test."},
+    {"test": "test_quarterly_route_legacy_summary_never_supplies_quarter_equity", "why": "Legacy scalar still never becomes a quarter series or drawdown (asserted); pnl now shows from ledger fallback with reason code."},
+    {"test": "test_quarterly_fill_rate_zero_and_unknown_admission[unknown cases]", "why": "Acceptance 3: unknown fill rate is a reason code, row still ranks; overall score and allocation input stay null."},
+    {"test": "test_cockpit_trading_overview.py::test_quarterly_ranking_formula_exclusion_names_rule_with_numbers", "why": "Acceptance 3 on the hosted-shape fixture: rows eligible, unknown_fill_rate in row_reason_details with the same numbers."}
+  ],
+  "residual_findings": [
+    "services/telemetry/runtime_summary.py clears quarter_equity_observations and order_execution_observations at every binding rollover; owned by the binding-replacement class (77b586b6) and the paired telemetry carry task. Not edited here.",
+    "Fallback return uses the latest ledger valuation (cumulative since ledger opening), same as the league; it is not a quarter-opening-based return."
+  ]
+}
