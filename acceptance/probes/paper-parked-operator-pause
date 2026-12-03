@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-# acceptance-owner: PAPER-PARKED-OPERATOR-PAUSE-R2-20261202
-"""Read-only operator-window and paused-successor proof (runtime GET and Redis GET).
+# acceptance-owner: PAPER-PAUSED-PARKED-RETENTION-20261203
+"""Read-only operator-window, hold deadline and paused-successor proof.
 
 Run in the paper producer environment with SIGNAL_STORE_URL and
 PANTHEON_RUNTIME_MANAGER_URL and its existing read authentication. Never ticks
 production, reads a queue, mints credentials, pauses a runtime or writes Redis.
 Reads at most 45 day indexes and 2000 decisions per binding; excess fails.
 Exit 77 until an operator-window or paused-successor parked decision exists.
+Retains the R2 resume/replacement checks and checks standalone deadline closes
+using their frozen operator window, settlement, journey and accepted event receipt.
 """
 from datetime import datetime, timedelta, timezone
 import json
@@ -79,6 +81,30 @@ def check(bindings, store_for, *, now):
                 failures.append("invalid_hold_expiry:" + did)
             if pre and paused_successor and settled and settled.get("reason") == "superseded_by_publication":
                 failures.append("pre_retirement_superseded:" + did)
+            if (settled or {}).get("hold_reason") == "operator_paused_hold":
+                frozen_window = settled.get("operator_pause_window") or {}
+                held_source = {**binding, "status": "paused", "metadata": {
+                    "operator_pause_window": frozen_window}}
+                closed_at = parse_ts(settled["expired_at"]) if settled.get("expired_at") else None
+                covered_at_close = (operator_pause_covers_target(pending, frozen_window)
+                                    and closed_at is not None and target <= closed_at)
+                expected_reason = "operator_paused" if covered_at_close else "held_past_retention"
+                journey = store.get_decision_record(did + "#journey") or {}
+                terminal_event = store.get_decision_record(did + "#lifecycle-sent:expired_no_price") or {}
+                if (retired or closed_at is None or not PaperSignalProducer._hold_deadline_reached(held_source, pending, closed_at)
+                        or frozen_window.get("resumed_at") or not frozen_window.get("paused_at")
+                        or closed_at < parse_ts(frozen_window["paused_at"])
+                        or settled.get("status") != "expired_no_price" or settled.get("reason") != expected_reason
+                        or marker is not None or settled.get("fill") is not None
+                        or settled.get("target_day") != pending["plan"]["target_day"]
+                        or (journey.get("metadata") or {}).get("target_day") != pending["plan"]["target_day"]):
+                    failures.append("invalid_operator_hold_expiry:" + did)
+                if not terminal_event:
+                    waiting.append("expiry_event_pending:" + did)
+                elif (terminal_event.get("reason_code") != expected_reason
+                        or terminal_event.get("target_day") != pending["plan"]["target_day"]):
+                    failures.append("operator_hold_expiry_event:" + did)
+                continue
             if destination.get("status") == "paused":
                 pause_start = (window or {}).get("paused_at") or (destination.get("metadata") or {}).get("session_admission", {}).get("paused_at")
                 released_at = (marker or {}).get("released_at")

@@ -2,7 +2,7 @@
   "task_id": "BFF-TEST-ARCH-001",
   "version": "2.0",
   "description": "BFF test architecture inventory. imports_main / disposition are derived from a live AST scan of the tests on disk (see test_bff_test_architecture.py), not self-reported. live_scan_non_whitelisted_main_importer_ceiling is the process-controlled cap on non-whitelisted BFF main importers; it may only be lowered in a PR.",
-  "total_test_files": 409,
+  "total_test_files": 410,
   "migrated_in_task_count": 33,
   "composition_allowlist": [
     "auth/test_composition_root_smoke.py",
@@ -3047,6 +3047,13 @@
       "imports_main": false,
       "disposition": "DECOUPLED",
       "rationale": "Data-sources summary marker-only test-connector exclusion, full-route preservation, cache invalidation, and read-only acceptance probe tests mounted directly on create_datasources_router with zero main.py imports."
+    },
+    {
+      "file": "tests/test_cockpit_directory_timeout_roster.py",
+      "layer": "application",
+      "imports_main": false,
+      "disposition": "DECOUPLED",
+      "rationale": "Event-controlled fake-owner directory failures through the real narrow port and concurrent cockpit sections; no main imports."
     }
   ],
   "live_scan_non_whitelisted_main_importer_ceiling": 0,

@@ -188,6 +188,19 @@ def test_the_classifier_and_its_tests_do_not_count_as_readers(repo):
     assert result["docs_only"] is True, result
 
 
+def test_no_file_in_this_repository_counts_as_a_reader_of_the_problem_register():
+    """Register rows are most markdown-only pull requests. On 2026-12-03 a test
+    fixture quoting a handoff note named the register (71cb53161), and register
+    pull requests ran the whole suite until the pair was listed as data only."""
+    named_by = docs.readers("docs/operations/problem-register.md")
+    assert named_by == [], (
+        f"{named_by} name docs/operations/problem-register.md, so every register pull "
+        "request now runs the whole suite. If the file only quotes the path (a fixture, "
+        "a note or an example), add the pair to DATA_ONLY_MENTIONS in "
+        "scripts/ci_docs_only_change.py with the reason. If it really reads the "
+        "register, delete this test in the same pull request and say why.")
+
+
 def test_more_than_the_file_limit_is_not_docs_only(repo):
     _, classify = repo
     result = classify(lambda r: [write(r, f"docs/bulk/{i}.md") for i in range(docs.MAX_FILES + 1)])
