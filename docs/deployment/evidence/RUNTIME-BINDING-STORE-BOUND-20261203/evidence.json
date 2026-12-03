@@ -1,0 +1,135 @@
+{
+  "task_id": "RUNTIME-BINDING-STORE-BOUND-20261203",
+  "owner": "Codex2",
+  "reviewer": "Antigravity",
+  "result": "blocked_before_runtime_implementation",
+  "source_commit": "8090f759484aee1559fc1ffd09168edc09dbe10d",
+  "register_class": "RC3 WP3.1 remaining writers: runtime_bindings.json",
+  "scope": "Static reader-contract investigation; this is not functional or hosted acceptance evidence.",
+  "blocker": {
+    "reason": "No finite longest reader age can be established from the existing contracts. A bounded archive with age/count/byte eviction cannot preserve all currently permitted reads. Keeping every referenced predecessor forever also provides no aggregate storage bound. An archive-only detail fallback does not satisfy the existing full-pool ledger catalog reader.",
+    "conflicting_acceptance": [1, 2, 3, 6, 8],
+    "required_resolution": "The task coordinator must specify an authorized historical-read and account-lifetime/compaction contract, including safe disposal of unreferenced history and pending retirement evidence, or revise the aggregate-bound requirement. If that resolution changes reader behavior, extend the artifact contract to the exact affected reader files before redispatch. Do not substitute a guessed 45-day TTL, silently truncate lineage, or reject normal lifecycle writes at archive capacity.",
+    "affected_paths_outside_artifact_contract": [
+      "services/execution/lean_runtime/paper_runtime.py",
+      "services/telemetry/ingest_svc.py",
+      "services/telemetry/main.py",
+      "services/paper_fleet_reconciler/paper_fleet_reconciler.py"
+    ]
+  },
+  "reader_inventory": {
+    "complete": false,
+    "reason": "Investigation stopped at the task brief's explicit instruction to block when the required reader contract cannot be satisfied within scope. Trade-journey and all secondary callers still require a complete audit after resolution.",
+    "readers": [
+      {
+        "service": "paper signal producer",
+        "call": "GET /api/runtime-fleet/desired-state?stage=paper&include_excluded=true, then GET /api/runtime-bindings/{id}",
+        "maximum_age": "Recent retired discovery is strictly less than 45 days; forward successor hydration also requires reachable lineage.",
+        "references": [
+          "services/execution/lean_runtime/intraday_settlement.py:63",
+          "services/execution/lean_runtime/paper_signal_producer.py:2070",
+          "services/execution/lean_runtime/paper_signal_producer.py:3414",
+          "services/execution/lean_runtime/paper_signal_producer.py:3497"
+        ]
+      },
+      {
+        "service": "paper account ledger carry",
+        "call": "_bind_performance_ledger calls list_by_pool, then verified_paper_account_lineage; BindPerformanceAccount verifies the complete lineage again.",
+        "maximum_age": "No elapsed-age bound. Requires the account's entire forward ancestry. The 4096-node safety guard is not an age or fleet storage retention contract.",
+        "failure_if_truncated": "paper_account_forward_lineage_unverified, paper_account_disconnected_binding, or paper_account_ledger_lineage_mismatch; adoption fails closed.",
+        "references": [
+          "services/execution/lean_runtime/paper_runtime.py:140",
+          "services/execution/lean_runtime/paper_runtime.py:5876",
+          "services/execution/lean_runtime/paper_runtime.py:8423",
+          "services/telemetry/main.py:379",
+          "services/runtime-manager/main.py:691"
+        ]
+      },
+      {
+        "service": "paper fleet reconciler",
+        "call": "GET desired-state with include_excluded=true; _cleanup_retired_state_files consumes excluded retired bindings.",
+        "maximum_age": "No elapsed-age bound. Pending fill/performance publications, pending lifecycle outbox rows, or unreadable files defer cleanup. Legacy account adoption must be proven before unlinking its per-binding ledger.",
+        "failure_if_truncated": "Once an old retirement disappears from excluded, this cleanup loop no longer discovers its retained files; a finite hot window alone is insufficient.",
+        "references": [
+          "services/paper_fleet_reconciler/paper_fleet_reconciler.py:1322",
+          "services/paper_fleet_reconciler/paper_fleet_reconciler.py:2041"
+        ]
+      },
+      {
+        "service": "telemetry Evidence E-4",
+        "call": "_RuntimeBindingAdapter.get_binding uses GET /api/runtime-bindings/{id}; ingest verifies event.created_at lies between effective_at and retired_at.",
+        "maximum_age": "The binding lookup and E-4 check impose no wall-clock age limit on historical binding reads. E-4 compares event time with the binding interval, not retirement time with now.",
+        "failure_if_evicted": "404 becomes an unknown binding and evidence validation fails closed.",
+        "references": [
+          "services/telemetry/main.py:329",
+          "services/telemetry/main.py:351",
+          "services/telemetry/ingest_svc.py:1865"
+        ]
+      },
+      {
+        "service": "BFF persona and runtime read surfaces",
+        "call": "RuntimePort reads GET /api/runtime-bindings; persona detail reads list_runtime_bindings; runtime API exposes list and detail.",
+        "maximum_age": "No explicit history-age parameter or retention limit at these call sites; exact historical UI requirements remain to be established.",
+        "references": [
+          "services/control-plane/bff/core/owner_reads.py:836",
+          "services/control-plane/bff/personas/routes/detail.py:284",
+          "services/control-plane/bff/runtime/router.py:574",
+          "services/control-plane/bff/runtime/router.py:661"
+        ]
+      },
+      {
+        "service": "persona provisioning receipts and retirement",
+        "call": "_runtime_bindings_for_case unions list_by_plan and list_by_pool; _retire_runtime_bindings observes terminal status by binding id.",
+        "maximum_age": "No elapsed-age bound on the case reader or terminal observation.",
+        "references": [
+          "services/control-plane/bff/personas/service.py:1415",
+          "services/control-plane/bff/persona_provisioning_coordinator.py:1209"
+        ]
+      }
+    ],
+    "direct_file_readers_checked": [
+      {
+        "reference": "services/source_ingestion/provider_adapters.py:1238",
+        "behavior": "Only active paper bindings and market-input-paused paper bindings contribute held symbols; retaining all nonterminal bindings covers this reader."
+      },
+      {
+        "reference": "services/deployment/service.py:1287",
+        "behavior": "Reads the canonical JSON file and filters by _ACTIVE_RUNTIME_STATUSES; this investigation does not propose changing this reader."
+      }
+    ]
+  },
+  "hosted_baseline": {
+    "source": "Supervisor-generated task brief; not independently remeasured by this worker.",
+    "canonical_bytes": 1856026,
+    "canonical_records": 175,
+    "active": 4,
+    "retired": 168,
+    "failed": 3,
+    "record_bytes_min": 5193,
+    "record_bytes_median": 9241,
+    "record_bytes_max": 11970,
+    "old_copies": [
+      "runtime_bindings.json.bak.pre-null-lineage-retire-20261002T161440Z",
+      "runtime_bindings.json.pre-null-lineage-retire-20261002T161440Z"
+    ],
+    "old_copies_disposition": "Untouched. Shipped cleanup or a named release dry-run is still required; no hosted file operation was performed."
+  },
+  "runtime_budget": {
+    "new_runtime_writers": 0,
+    "new_recurring_jobs": 0,
+    "cadence_size_count_growth_cap_cleanup": "No runtime change. Existing writer remains unreviewed and unbounded; no cap or growth reduction is claimed. Archive cadence, record size, count/day, growth/day, cap, cleanup, atomic movement and recovery remain unimplemented pending contract resolution."
+  },
+  "validation": {
+    "method": "Static source reads and call-site searches only; JSON syntax and reference paths checked before commit.",
+    "functional_tests_run": false,
+    "hosted_verification_run": false,
+    "existing_tests_changed": false,
+    "ssh_or_vm_access": false
+  },
+  "residual_findings": [
+    {
+      "finding": "Retirement cleanup is acknowledgment-driven with no age deadline, while full account ancestry and historical telemetry lookup have no finite age contract. A hot-store TTL needs an archive-aware list policy and a proven disposal rule, not only detail fallback.",
+      "disposition": "Attached to this existing RC3 task blocker; coordinator must resolve contract and artifact scope before implementation. No new root-cause class or replacement task was opened."
+    }
+  ]
+}
