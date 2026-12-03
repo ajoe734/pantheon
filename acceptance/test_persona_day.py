@@ -426,3 +426,40 @@ def test_isolated_stdlib_probe_loads_shared_owner_rule(tmp_path):
                             cwd=tmp_path, env=env, capture_output=True, text=True, timeout=10)
     assert result.returncode == 77, result.stderr
     assert result.stdout.strip() == "skipped: ACCEPTANCE_BFF_URL not set"
+
+
+def _meeting(**kw):
+    base = {"meeting_id": "m-1", "convened_by": {"kind": "persona", "id": PID},
+            "evidence_refs": ["facts:strategy_pool:p@6"], "case_file_items": [{"item_id": "facts:registry_entry:a"}],
+            "case_file": {"evidence_query": "Should exits change? momentum"}}
+    base.update(kw)
+    return base
+
+
+def _meeting_packet(requests=(), convened=()):
+    pkt = packet(output={"proposals": [{"kind": "consult_request", "case_file_item_ids": ["facts:strategy_pool:p@6", "x"]}]})
+    pkt["persona_cycle"]["meetings"] = {"requests": list(requests), "convened": list(convened)}
+    return pkt
+
+
+def test_model_proposed_opening_with_cited_evidence_is_distinguished():
+    pkt = _meeting_packet(requests=[{"proposal_index": 0, "status": "meeting_opened", "meeting_id": "m-1"}])
+    got = pd.classify_meeting_origin(_meeting(), [pkt], [PID])
+    assert got["origin"] == "persona_consult_request" and got["cites_relevant_evidence"] is True
+    assert got["cited_item_ids"] == ["facts:strategy_pool:p@6"] and got["unproven"] == []
+
+
+def test_scheduled_manual_and_replayed_openings_are_not_counted_as_model_proposals():
+    sched = _meeting_packet(convened=[{"meeting_id": "m-1", "trigger": "lessons:4"}])
+    assert pd.classify_meeting_origin(_meeting(), [sched], [PID])["origin"] == "scheduled_trigger"
+    assert pd.classify_meeting_origin(_meeting(convened_by={"kind": "human", "id": "op"}), [sched], [PID])["origin"] == "manual_or_other"
+    assert pd.classify_meeting_origin(_meeting(convened_by={"kind": "persona", "id": "ghost"}), [sched], [PID])["origin"] == "unproven"
+    replay = pd.classify_meeting_origin(_meeting(), [], [PID])
+    assert replay["origin"] == "unproven" and "no_matching_persona_cycle_receipt" in replay["unproven"]
+
+
+def test_model_opening_without_reaching_evidence_or_query_reports_unproven_sections():
+    pkt = _meeting_packet(requests=[{"proposal_index": 0, "status": "meeting_opened", "meeting_id": "m-1"}])
+    got = pd.classify_meeting_origin(_meeting(evidence_refs=[], case_file_items=[], case_file={}), [pkt], [PID])
+    assert got["origin"] == "persona_consult_request" and got["cites_relevant_evidence"] is False
+    assert set(got["unproven"]) == {"no_cited_evidence_reached_the_meeting", "search_query_not_recorded"}

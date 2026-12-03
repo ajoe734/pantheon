@@ -236,6 +236,58 @@ def evaluate_persona_day(persona_id: str, *, lifecycle_state: Optional[str], cro
             "no_consultation_in_7_days": last is None or last < now - timedelta(days=CONSULT_WINDOW_DAYS)}
 
 
+def classify_meeting_origin(meeting: Mapping[str, Any], packets: Iterable[Mapping[str, Any]],
+                            registered_persona_ids: Iterable[str]) -> dict[str, Any]:
+    """Read-only provenance of one meeting: a registered Persona's own consult_request that opened it and the
+    evidence it cited, versus a scheduled trigger, manual/operator or unproven (e.g. replayed) opening.
+    Joins only recorded owner facts: the meeting's convened_by and the persona cycle's meeting receipts."""
+    mid = meeting.get("meeting_id")
+    convened = meeting.get("convened_by") if isinstance(meeting.get("convened_by"), Mapping) else {}
+    registered = set(registered_persona_ids)
+    out: dict[str, Any] = {"meeting_id": mid, "origin": "unproven", "cites_relevant_evidence": None,
+                           "evidence_query": None, "unproven": []}
+    if convened.get("kind") != "persona":
+        out["origin"] = "manual_or_other"
+        out["unproven"].append("no_persona_convener")
+        return out
+    persona_id = convened.get("id")
+    if persona_id not in registered:
+        out["unproven"].append("convener_not_a_registered_persona")
+        return out
+    for packet in packets:
+        if persona_id not in (packet.get("persona_ids") or []):
+            continue
+        cycle = packet.get("persona_cycle") or {}
+        meetings = cycle.get("meetings") if isinstance(cycle.get("meetings"), Mapping) else {}
+        proposals = (cycle.get("output") or {}).get("proposals") or []
+        for req in meetings.get("requests") or []:
+            if req.get("meeting_id") != mid or req.get("status") != "meeting_opened":
+                continue
+            index = req.get("proposal_index")
+            proposal = proposals[index] if type(index) is int and 0 <= index < len(proposals) else {}
+            cited = {*(proposal.get("case_file_item_ids") or []), *(proposal.get("evidence_refs") or [])}
+            opened = {str(r.get("item_id") if isinstance(r, Mapping) else r) for r in meeting.get("evidence_refs") or []}
+            opened |= {str(i.get("item_id")) for i in meeting.get("case_file_items") or [] if isinstance(i, Mapping)}
+            shared = sorted(cited & opened)
+            case = meeting.get("case_file") if isinstance(meeting.get("case_file"), Mapping) else {}
+            out.update(origin="persona_consult_request", persona_id=persona_id, packet_id=packet.get("packet_id"),
+                       cites_relevant_evidence=bool(shared), cited_item_ids=shared[:8],
+                       evidence_query=case.get("evidence_query"))
+            if not shared:
+                out["unproven"].append("no_cited_evidence_reached_the_meeting")
+            if not case.get("evidence_query"):
+                out["unproven"].append("search_query_not_recorded")
+            return out
+        for entry in meetings.get("convened") or []:
+            if entry.get("meeting_id") == mid:
+                out.update(origin="scheduled_trigger", persona_id=persona_id, trigger=entry.get("trigger"),
+                           packet_id=packet.get("packet_id"))
+                out["unproven"].append("not_a_model_proposal")
+                return out
+    out["unproven"].append("no_matching_persona_cycle_receipt")
+    return out
+
+
 def aggregate(results: list[dict[str, Any]], left_out: Optional[list] = None) -> dict[str, Any]:
     ok = bool(results) and all(r["passed"] for r in results)
     days = {r.get("cycle_day") for r in results if r.get("cycle_day")}
