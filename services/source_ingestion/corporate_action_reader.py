@@ -84,37 +84,44 @@ def persist_verified_actions(root: str | Path, rows: Sequence[Mapping[str, Any]]
         prepared.append((item, available, digest, payload))
     path = _path(root)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(path, timeout=5) as conn:
-        conn.execute("PRAGMA max_page_count=32768")  # 128 MiB at the required 4096-byte pages
-        if conn.execute("PRAGMA page_size").fetchone()[0] != 4096:
-            raise CorporateActionUnavailable("unexpected corporate-action database page size")
-        conn.executescript("""
-            CREATE TABLE IF NOT EXISTS revisions (
-                seq INTEGER PRIMARY KEY, action_id TEXT NOT NULL, venue TEXT NOT NULL,
-                symbol TEXT NOT NULL, effective_date TEXT NOT NULL, halt_start TEXT,
-                resume_date TEXT, available_time TEXT NOT NULL, business_sha TEXT NOT NULL,
-                payload TEXT NOT NULL, supersedes INTEGER);
-            CREATE INDEX IF NOT EXISTS action_sessions ON revisions(venue,symbol,effective_date);
-            CREATE INDEX IF NOT EXISTS action_halts ON revisions(venue,symbol,halt_start);
-            CREATE INDEX IF NOT EXISTS action_versions ON revisions(action_id,available_time,seq);
-        """)
-        conn.execute("BEGIN IMMEDIATE")
-        count = conn.execute("SELECT COUNT(*) FROM revisions").fetchone()[0]
-        for item, available, digest, payload in prepared:
-            previous = conn.execute(
-                "SELECT seq,business_sha,available_time FROM revisions WHERE action_id=? ORDER BY available_time DESC,seq DESC LIMIT 1",
-                (item["action_id"],)).fetchone()
-            if previous and (previous[1] == digest or available < previous[2]):
-                continue  # identical observation or an older backfill cannot replace a correction
-            if previous and available == previous[2]:
-                raise CorporateActionUnavailable("conflicting corporate actions at the same observation time")
-            count += 1
-            if count > MAX_REVISIONS:
-                raise CorporateActionUnavailable("corporate-action revision cap reached; archive before resuming")
-            conn.execute("INSERT INTO revisions(action_id,venue,symbol,effective_date,halt_start,resume_date,available_time,business_sha,payload,supersedes) VALUES(?,?,?,?,?,?,?,?,?,?)",
-                         (item["action_id"], item["venue"], item["symbol"], item["effective_date"],
-                          item.get("halt_start"), item.get("resume_date"), available, digest, payload,
-                          previous[0] if previous else None))
+    try:
+        conn = sqlite3.connect(path, timeout=5)
+        try:
+            with conn:
+                conn.execute("PRAGMA max_page_count=32768")  # 128 MiB at the required 4096-byte pages
+                if conn.execute("PRAGMA page_size").fetchone()[0] != 4096:
+                    raise CorporateActionUnavailable("unexpected corporate-action database page size")
+                conn.executescript("""
+                    CREATE TABLE IF NOT EXISTS revisions (
+                        seq INTEGER PRIMARY KEY, action_id TEXT NOT NULL, venue TEXT NOT NULL,
+                        symbol TEXT NOT NULL, effective_date TEXT NOT NULL, halt_start TEXT,
+                        resume_date TEXT, available_time TEXT NOT NULL, business_sha TEXT NOT NULL,
+                        payload TEXT NOT NULL, supersedes INTEGER);
+                    CREATE INDEX IF NOT EXISTS action_sessions ON revisions(venue,symbol,effective_date);
+                    CREATE INDEX IF NOT EXISTS action_halts ON revisions(venue,symbol,halt_start);
+                    CREATE INDEX IF NOT EXISTS action_versions ON revisions(action_id,available_time,seq);
+                """)
+                conn.execute("BEGIN IMMEDIATE")
+                count = conn.execute("SELECT COUNT(*) FROM revisions").fetchone()[0]
+                for item, available, digest, payload in prepared:
+                    previous = conn.execute(
+                        "SELECT seq,business_sha,available_time FROM revisions WHERE action_id=? ORDER BY available_time DESC,seq DESC LIMIT 1",
+                        (item["action_id"],)).fetchone()
+                    if previous and (previous[1] == digest or available < previous[2]):
+                        continue  # identical observation or an older backfill cannot replace a correction
+                    if previous and available == previous[2]:
+                        raise CorporateActionUnavailable("conflicting corporate actions at the same observation time")
+                    count += 1
+                    if count > MAX_REVISIONS:
+                        raise CorporateActionUnavailable("corporate-action revision cap reached; archive before resuming")
+                    conn.execute("INSERT INTO revisions(action_id,venue,symbol,effective_date,halt_start,resume_date,available_time,business_sha,payload,supersedes) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                                 (item["action_id"], item["venue"], item["symbol"], item["effective_date"],
+                                  item.get("halt_start"), item.get("resume_date"), available, digest, payload,
+                                  previous[0] if previous else None))
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        raise CorporateActionUnavailable(f"official corporate-action index write failed: {exc}") from exc
 
 
 def read_corporate_actions(
