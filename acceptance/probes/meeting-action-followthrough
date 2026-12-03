@@ -131,6 +131,21 @@ def main() -> int:
     except Exception:
         print(json.dumps({"passed": False, "verdict": "unavailable", "unavailable": ["BFF:login_or_response_contract"]}))
         return 1
+    inround_id = os.environ.get("ACCEPTANCE_MEETING_ACTION_INROUND", "").strip()
+    if inround_id:  # optional, GET-only: a chair return received during rounds 1-2 reached round 3
+        try:
+            inround = module.check_in_round_evidence(operator, inround_id, expected_scope=scope)
+        except Exception:
+            inround = {"passed": False, "pending": False, "verdict": "unavailable",
+                       "unavailable": ["BFF:in_round_evidence_contract"]}
+        report["in_round_evidence"] = inround
+        report["failed"] = list(report.get("failed") or []) + [f"in_round_evidence:{x}" for x in inround.get("failed") or []]
+        report["unavailable"] = list(report.get("unavailable") or []) + [
+            f"in_round_evidence:{x}" for x in inround.get("unavailable") or []]
+        if inround.get("pending") and report.get("passed"):
+            report["passed"], report["pending"] = False, True
+        elif not inround.get("passed") and not inround.get("pending"):
+            report["passed"], report["pending"] = False, False
     print(json.dumps(report, sort_keys=True))
     return 0 if report["passed"] else 77 if report["pending"] else 1
 
