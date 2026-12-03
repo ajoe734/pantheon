@@ -1474,3 +1474,74 @@ def test_request_receipt_must_bind_trusted_recipient(action_system, monkeypatch)
     propose(gateway, ticket()["ticket_id"], "request_input", missing_requirement="Supply the licensed dated excerpt")
     packet = controller.consume_run(persona, "job-1", run(1))
     assert packet["persona_cycle"]["decisions"][0]["status"] == "unavailable"
+
+
+def _duplicate_pair(research, persona_id, **dup_overrides):
+    """Historical original (returned by meeting mtg-dup) and the open duplicate created from that meeting."""
+    original, note = returned_ticket(research, persona_id)
+    original = copy.deepcopy(original)
+    original["ticket_id"] = original["action_id"] = f"rt-action-{2:032d}"
+    original["review_decision"]["review_source"] = "mtg-dup"
+    original["evidence_refs"] = []
+    dup = ticket(1)
+    dup["meeting_action"].update({"meeting_id": "mtg-dup", "source_action_id": original["ticket_id"], **dup_overrides})
+    research["tickets"] = {dup["ticket_id"]: dup, original["ticket_id"]: original}
+    return dup, original
+
+
+def test_open_duplicate_resolves_to_the_returned_original_work(action_system):
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    dup, original = _duplicate_pair(research, persona["persona_id"])
+    observed = controller.owners.observe_meeting_actions(persona, {})
+    row, = observed["runnable"]
+    assert row["ticket_id"] == original["ticket_id"] and row["state"] == "returned"
+    assert row["acceptance_criterion"] == original["meeting_action"]["acceptance_criterion"]
+    assert row["review_decision"]["reason"] and row["superseded_duplicate_ids"] == [dup["ticket_id"]]
+    assert observed["superseded_duplicates"] == [{"ticket_id": dup["ticket_id"],
+        "original_ticket_id": original["ticket_id"], "meeting_id": "mtg-dup"}]
+    # public receipts untouched: the owner still holds both tickets
+    assert set(research["tickets"]) == {dup["ticket_id"], original["ticket_id"]}
+
+
+def test_original_listed_first_is_not_listed_twice(action_system):
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    dup, original = _duplicate_pair(research, persona["persona_id"])
+    research["tickets"] = {original["ticket_id"]: original, dup["ticket_id"]: dup}
+    observed = controller.owners.observe_meeting_actions(persona, {})
+    assert [r["ticket_id"] for r in observed["runnable"]] == [original["ticket_id"]]
+
+
+@pytest.mark.parametrize("override,reason", [
+    ({"subject_ref": "pool:another"}, "original_series_mismatch"),
+    ({"meeting_id": "mtg-other"}, "original_not_returned_by_this_meeting"),
+])
+def test_unverified_citation_stays_independent_work_with_the_reason(action_system, override, reason):
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    dup, original = _duplicate_pair(research, persona["persona_id"], **override)
+    observed = controller.owners.observe_meeting_actions(persona, {})
+    by_id = {r["ticket_id"]: r for r in observed["runnable"]}
+    assert dup["ticket_id"] in by_id and by_id[dup["ticket_id"]]["cited_ticket_check"] == reason
+    assert "superseded_duplicates" not in observed
+
+
+def test_prose_source_action_id_is_never_matched(action_system):
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    dup, original = _duplicate_pair(research, persona["persona_id"])
+    dup["meeting_action"]["source_action_id"] = "Amend " + original["ticket_id"] + " please"
+    observed = controller.owners.observe_meeting_actions(persona, {})
+    assert len(observed["runnable"]) == 2 and "superseded_duplicates" not in observed
+
+
+def test_unavailable_original_is_named_and_the_duplicate_is_not_run(action_system):
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    dup, original = _duplicate_pair(research, persona["persona_id"])
+    del research["tickets"][original["ticket_id"]]  # owner read of the original fails (fixture crashes the GET)
+    observed = controller.owners.observe_meeting_actions(persona, {})
+    assert observed["runnable"] == [] and observed["status"] == "partial"
+    assert observed["unavailable"][0]["ticket_id"] == dup["ticket_id"]
+    assert observed["unavailable"][0]["reason"].startswith("original_ticket_unavailable")
