@@ -3054,6 +3054,13 @@
       "imports_main": false,
       "disposition": "DECOUPLED",
       "rationale": "Data-sources summary marker-only test-connector exclusion, full-route preservation, cache invalidation, and read-only acceptance probe tests mounted directly on create_datasources_router with zero main.py imports."
+    },
+    {
+      "file": "tests/test_cockpit_directory_timeout_roster.py",
+      "layer": "application",
+      "imports_main": false,
+      "disposition": "DECOUPLED",
+      "rationale": "Event-controlled fake-owner directory failures through the real narrow port and concurrent cockpit sections; no main imports."
     }
   ],
   "live_scan_non_whitelisted_main_importer_ceiling": 0,
