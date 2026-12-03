@@ -112,6 +112,16 @@ class DirectoryLedger:
 @pytest.fixture
 def hosted_client(monkeypatch, request):
     source._setup_env.__wrapped__(monkeypatch)
+    from http.server import ThreadingHTTPServer
+
+    class ConcurrentOwners(ThreadingHTTPServer):
+        # One fixture socket represents independent hosted owner services.
+        # Serial handlers and TCPServer's five-slot backlog inject connection
+        # timeouts into the parallel section contract, before an owner reads.
+        request_queue_size = 128
+        daemon_threads = True
+
+    monkeypatch.setattr(source, "HTTPServer", ConcurrentOwners)
     dataset = hosted_dataset(getattr(request, "param", 165))
     ledger = DirectoryLedger(dataset["personas"])
     monkeypatch.setattr(ps, "_persona_provisioning_store", lambda: ledger)
