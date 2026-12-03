@@ -659,3 +659,21 @@ def test_consumer_resolves_only_the_submitted_notes_own_snapshots(monkeypatch,fa
         assert result['meeting_id']==(old['meeting_id'] if fault=='legacy' else new['meeting_id'])
         assert result['checksum']==(old['case_file']['digest'] if fault=='legacy' else new['case_file']['digest'])
     assert len(reads)==2
+
+
+def test_independent_source_reader_bounds_and_caches_failed_meeting_reads(monkeypatch):
+    from services.consultation.client import ConsultationServiceClient
+    calls=[]
+    def unavailable(self,mid,**kw):
+        calls.append(mid)
+        assert kw['max_response_bytes']==1048576
+        raise ValueError('owner_http_503')
+    monkeypatch.setattr(ConsultationServiceClient,'get_meeting',unavailable)
+    cache={}
+    for n in range(8):
+        for retry in range(2):
+            with pytest.raises(ValueError,match='owner_http_503'):
+                mo._source_meeting(f'mtg-{n}',TENANT,cache)
+    with pytest.raises(ValueError,match='source_meeting_read_budget_exceeded'):
+        mo._source_meeting('mtg-over-budget',TENANT,cache)
+    assert len(calls)==8

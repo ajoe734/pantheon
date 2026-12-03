@@ -1809,3 +1809,25 @@ def test_return_source_full_page_preserves_existing_byte_and_owner_read_budgets(
     if os.environ.get('RETURN_SOURCE_BUDGET_REPORT'):
         from pathlib import Path
         Path(os.environ['RETURN_SOURCE_BUDGET_REPORT']).write_text(json.dumps(measurement,indent=2)+'\n')
+
+
+def test_unavailable_issuing_item_keeps_independent_sources_and_requires_citing_replacement(action_system):
+    from types import SimpleNamespace
+    controller,gateway,owner,cap,research=action_system
+    persona=owner.list_json()[0]
+    row,_=returned_ticket(research,persona['persona_id'])
+    old,new=local_review_sources(research,persona,row)
+    row['meeting_action']['source_refs'].insert(0,'facts:missing-original')
+    current,=controller.owners.observe_meeting_actions(persona,{})['runnable']
+    assert not current.get('source_unavailable')
+    assert current['original_source_unavailable']=='meeting_source_not_resolved'
+    issuing=next(r for r in current['evidence_refs'] if r['meeting_id']==old['meeting_id'])
+    reviewer=next(r for r in current['evidence_refs'] if r['meeting_id']==new['meeting_id'])
+    packet={'packet_id':'local-only','persona_cycle':{'tool_use':{'run_id':'local','run_ref':'local'}}}
+    def plan(refs):
+        return controller.owners.meeting_action_plan(persona,current,SimpleNamespace(parameters={
+            'action':'submit','title':'Corrected','analysis':'Use verified independent evidence.',
+            'evidence_refs':refs}),packet)
+    assert plan([reviewer])
+    with pytest.raises(ValueError,match='approved_source_unavailable:meeting_source_not_resolved'):
+        plan([issuing])

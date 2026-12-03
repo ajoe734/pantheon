@@ -246,7 +246,7 @@ def _project_case_file_for_prompt(case_file: Mapping[str, Any], observe: Mapping
                 if len(_prompt_json(anchor).encode("utf-8")) < len(_prompt_json(new_sf[field]).encode("utf-8")):
                     new_sf[field] = anchor
                     item_changed = True
-        if set(sf) <= matching_fields:
+        if "reviewer_sources" in obs_row and set(sf) <= matching_fields:
             new_sf = {"observe_ref": f"Observe.meeting_actions.{lane}[ticket_id={tid}]"}
             item_changed = True
             # The original source-preview excerpt is also repeated in Observe.
