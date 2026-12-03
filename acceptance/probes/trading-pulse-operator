@@ -7,6 +7,7 @@ Uses the stage's BFF URL and viewer client ID/secret, verifies its tenant via
 Daily storage growth zero; the stage owns its existing bounded stdout verdict.
 PnL currency comes from each runtime's ledger/position facts in the raw telemetry
 summary (the #7872 rule), never from the pulse; it adds no request.
+Return rankings use initial cash from that same exact ledger sample, in fractions.
 """
 from __future__ import annotations
 
@@ -171,7 +172,7 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
         bid = raw.get("binding_id") or raw.get("runtime_binding_id")
         if (raw.get("tenant_id") != tenant or bid != key[1]
                 or raw.get("runtime_id") != key[0]
-                or raw.get("pnl_binding_id", bid) != key[1]):
+                or (raw.get("pnl_binding_id") or bid) != key[1]):
             raise Unverifiable("independent_telemetry_scope_changed")
         ctx = row.get("performance_context") or {}
         raw_by_key[key] = raw
@@ -303,6 +304,9 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
             key = (item.get("runtime_id"), item.get("runtime_binding_id"))
             if key not in expected:
                 failures.append("ranked_identity_outside_scope")
+                continue
+            if key not in raw_by_key:
+                failures.append("ranked_identity_missing_from_pulse")
                 continue
             row = by_key.get(key) or {}
             metric = block.get("metric")

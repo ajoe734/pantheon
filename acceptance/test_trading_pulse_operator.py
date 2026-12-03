@@ -517,6 +517,7 @@ def test_exact_definition_prevents_same_dates_from_combining_unlike_pnl():
     raw = world["raw"]["r-p3"]
     raw.update(pnl_at=AT, pnl_definition="fill_cash_ledger_mark_to_market")
     world["pulse"]["runtime_rows"][2]["performance_context"]["pnl_at"] = AT
+    world["rankings"]["items"][0]["items"][1]["performance_context"]["pnl_at"] = AT
     group = world["pulse"]["summary"]["pnl_groups"][1]
     group.update(period_end_at=AT, as_of=AT, pnl_definition="fill_cash_ledger_mark_to_market")
     assert probe.check(fetcher(world), "tenant-a")["passed"]
@@ -559,3 +560,102 @@ def test_stale_historical_row_cannot_contribute_to_current_group_or_ranking(patc
     assert probe.check(fetcher(world), "tenant-a")["passed"]
     # Per-row historic value stays visible: it is never converted to zero/null.
     assert world["pulse"]["runtime_rows"][2]["telemetry_summary"]["metrics"]["pnl"] == 25.5
+
+
+def return_fixture(capital_source="observation", pnl=16957.40970875):
+    world = hosted_fixture()
+    raw = world["raw"]["r-p3"]
+    raw.update(pnl=pnl, pnl_definition="fill_cash_ledger_mark_to_market")
+    if capital_source == "top_level":
+        raw["initial_cash"] = 100000
+    else:
+        raw["quarter_equity_observations"] = [{
+            "runtime_id": "r-p3", "binding_id": "b-p3", "status": "known",
+            "as_of": PNL3_AT, "period_start_at": START, "currency": "TWD",
+            "valuation_method": "fill_cash_ledger_mark_to_market",
+            "initial_cash": 100000, "equity": 100000 + pnl, "pnl": pnl}]
+    row = world["pulse"]["runtime_rows"][2]
+    row["telemetry_summary"]["metrics"]["pnl"] = pnl
+    # Deliberately bogus derived values: acceptance must use raw capital.
+    row.update(initial_cash=1, return_on_capital=999)
+    group = world["pulse"]["summary"]["pnl_groups"][1]
+    group.update(value=pnl, pnl_definition="fill_cash_ledger_mark_to_market")
+    item = world["rankings"]["items"][0]["items"][1]
+    item.update(ranking_metric_value=round(pnl / 100000, 8), ranking_unit="fraction",
+                comparison_scope={"stage": "paper", "unit": "fraction", "currency": "TWD",
+                    "definition": "fill_cash_ledger_mark_to_market",
+                    "period": {"basis": "return_on_capital"}, "basis": "return_on_capital"})
+    return world
+
+
+@pytest.mark.parametrize("capital_source", ["observation", "top_level"])
+@pytest.mark.parametrize("pnl", [16957.40970875, -168.085, 0])
+def test_return_fraction_and_absolute_twd_coexist(capital_source, pnl):
+    world = return_fixture(capital_source, pnl)
+    calls = []
+    fetch = fetcher(world)
+    assert probe.check(lambda path: calls.append(path) or fetch(path), "tenant-a")["passed"]
+    assert sum(c.startswith("/api/v1/telemetry/") for c in calls) == 3
+    assert world["pulse"]["summary"]["pnl_groups"][1]["value"] == pnl
+    assert world["rankings"]["items"][0]["items"][0]["ranking_unit"] == "TWD"
+
+
+@pytest.mark.parametrize("mutation,failure", [
+    ("cash_instead_of_ratio", "ranked_metric_mismatch"),
+    ("false_ratio", "ranked_metric_mismatch"),
+    ("unit", "ranked_unit_mismatch"),
+    ("scope_unit", "ranked_unit_mismatch"),
+    ("currency", "ranked_comparison_scope_mismatch"),
+    ("basis", "ranked_comparison_scope_mismatch"),
+    ("stage", "ranked_comparison_scope_mismatch"),
+    ("definition", "ranked_comparison_scope_mismatch"),
+])
+def test_return_probe_rejects_corrupted_ratio_or_cohort(mutation, failure):
+    world = return_fixture()
+    item = world["rankings"]["items"][0]["items"][1]
+    if mutation == "cash_instead_of_ratio":
+        item["ranking_metric_value"] = 16957.40970875
+    elif mutation == "false_ratio":
+        item["ranking_metric_value"] = 0.2
+    elif mutation == "unit":
+        item["ranking_unit"] = "TWD"
+    else:
+        key = "unit" if mutation == "scope_unit" else mutation
+        item["comparison_scope"][key] = "wrong"
+    report = probe.check(fetcher(world), "tenant-a")
+    assert failure in report["failed"]
+
+
+@pytest.mark.parametrize("mutation", [
+    "missing", "zero", "negative", "boolean", "nan", "binding", "runtime",
+    "at", "period", "currency", "definition", "pnl", "equity", "conflicting_capital",
+])
+def test_return_needs_independent_exact_capital_sample(mutation):
+    world = return_fixture()
+    raw = world["raw"]["r-p3"]
+    obs = raw["quarter_equity_observations"][0]
+    if mutation == "missing":
+        raw.pop("quarter_equity_observations")
+    elif mutation in {"zero", "negative", "boolean", "nan"}:
+        obs["initial_cash"] = {"zero": 0, "negative": -1, "boolean": True, "nan": float("nan")}[mutation]
+    elif mutation == "conflicting_capital":
+        raw["initial_cash"] = 200000
+    else:
+        key = {"binding": "binding_id", "runtime": "runtime_id", "at": "as_of",
+               "period": "period_start_at", "definition": "valuation_method"}.get(mutation, mutation)
+        obs[key] = 1 if mutation in {"pnl", "equity"} else "wrong"
+    with pytest.raises(probe.Unverifiable, match="independent_capital_evidence_missing"):
+        probe.check(fetcher(world), "tenant-a")
+
+
+def test_return_rank_sample_moving_is_unverifiable():
+    world = return_fixture()
+    world["rankings"]["items"][0]["items"][1]["performance_context"]["pnl_at"] = AT
+    with pytest.raises(probe.Unverifiable, match="ranking_sample_changed_during_read"):
+        probe.check(fetcher(world), "tenant-a")
+
+
+def test_ordinary_cash_ranking_still_requires_currency_unit():
+    world = fixture()
+    world["rankings"]["items"][0]["items"][0]["ranking_unit"] = "fraction"
+    assert "ranked_unit_mismatch" in probe.check(fetcher(world), "tenant-a")["failed"]
