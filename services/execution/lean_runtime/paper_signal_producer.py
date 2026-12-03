@@ -3406,7 +3406,14 @@ class PaperSignalProducer:
                     for did in self._pending_ids(source, now):
                         pending = store.get_decision_record(did + PENDING_RECORD_SUFFIX)
                         if isinstance(pending, Mapping):
-                            schedule.append((parse_ts(pending["plan"]["execution_target_bar_start"]), bid, did))
+                            target_open = parse_ts(pending["plan"]["execution_target_bar_start"])
+                            if source.get("status") == "retired" and target_open >= parse_ts(source["retired_at"]):
+                                # This terminal outcome needs no price or ordered mark.
+                                # Close/retry it before a missing official open can hold
+                                # the shared release schedule, regardless of binding id.
+                                self._supersede_one(store, source, did)
+                                continue
+                            schedule.append((target_open, bid, did))
                 schedule.sort()
                 for target_open, bid, did in schedule:
                     source = by_id[bid]

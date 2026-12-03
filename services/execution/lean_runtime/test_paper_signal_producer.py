@@ -5687,14 +5687,14 @@ def test_runner_keeps_retired_bindings_out_of_agora_consumer_and_active_count(tm
     assert json.loads(health.read_text())["active_binding_count"] == 1
 
 
-def retirement_r2_case(*, with_replacement_decision=True):
+def retirement_r2_case(*, with_replacement_decision=True, replacement_id="rb-r2-new"):
     """Recorded hosted order shape, retimed to the December 1 publication."""
     from copy import deepcopy
     from services.execution.lean_runtime.intraday_settlement import index_slot_id
     raw, old = recorded_parked_decision()
     old.update(status="retired", deployment_mode="paper", retired_at="2026-12-01T10:00:00Z",
-               replacement_binding_id="rb-r2-new")
-    new = {**old, "binding_id": "rb-r2-new", "status": "active", "artifact_version": "1.3.0",
+               replacement_binding_id=replacement_id)
+    new = {**old, "binding_id": replacement_id, "status": "active", "artifact_version": "1.3.0",
            "artifact_id": "artifact-pool-v3", "effective_at": old["retired_at"],
            "metadata": {"replacement_kind": "forward", "replacement_parent_binding_id": old["binding_id"]}}
     new.pop("retired_at")
@@ -6334,3 +6334,81 @@ def test_failed_discovery_does_not_parse_malformed_partial_diagnostics():
                                 "2026-12-01T01:00:00Z", None, "desired-state binding_id is required")
     assert health["status"] == "ok" and health["degraded_bindings"] == {}
     assert health["functional_reasons"] == {"tick": "desired-state binding_id is required"}
+
+
+@pytest.mark.parametrize("replacement_id", ["0-active-fixture", "zz-active-fixture"])
+@pytest.mark.parametrize("reverse_discovery", [False, True])
+@pytest.mark.parametrize("target_open", ["2026-12-02T01:00:00Z", "2026-12-02T01:01:00Z"])
+def test_r2_post_retirement_terminal_ignores_missing_successor_open(
+    replacement_id, reverse_discovery, target_open,
+):
+    producer, stores, old, new, pending = retirement_r2_case(replacement_id=replacement_id)
+    retired, active = pending
+    # Same-open (or later) retired decision behind an active missing-price wait.
+    # At the exact retirement boundary it must also terminate, without a price.
+    old["retired_at"] = "2026-12-02T01:00:00Z"
+    retired["plan"].update(target_day="2026-12-02", execution_target_bar_start=target_open,
+                           expires_at="2026-12-03T00:55:00Z")
+    old_store, new_store = stores[old["binding_id"]], stores[new["binding_id"]]
+    did = retired["decision_id"]
+    old_store._decision_records[did + "#intraday-pending"] = retired
+    original_pending = json.dumps(retired, sort_keys=True)
+    producer._daily_bar_reader = MagicMock(return_value=[])
+    producer._intraday_bar_reader = MagicMock(side_effect=AssertionError("unexpected intraday read"))
+    producer._produce_current = MagicMock(return_value=0)
+    emitter = producer._telemetry_for(old)
+    emitter.fail = True
+    bindings = [new, old] if reverse_discovery else [old, new]
+    now = "2026-12-02T21:00:00Z"
+    assert sum(producer.tick(bindings, now).values()) == 0
+    settled = old_store.get_decision_record(did + "#intraday-settlement")
+    assert settled is not None
+    assert settled["reason"] == "superseded_by_publication"
+    assert settled["status"] == "expired_no_price" and settled["fill"] is None
+    assert not settled["target_open_before_retirement"]
+    assert settled["retired_at"] == old["retired_at"]
+    assert settled["retired_binding_id"] == old["binding_id"]
+    assert settled["replacement_binding_id"] == new["binding_id"]
+    assert old["binding_id"] in producer.degraded_bindings
+    assert old_store.get_decision_record(did + "#lifecycle-sent:expired_no_price") is None
+    attempts = list(emitter.attempts)
+    assert len(attempts) == 2
+    emitter.fail = False
+    assert sum(producer.tick(bindings, now).values()) == 0
+    assert emitter.events == attempts  # identical retry, through real telemetry builder
+    park, expired = emitter.events
+    assert expired["metadata"]["reason_code"] == "superseded_by_publication"
+    assert expired["metadata"]["decision_id"] == did
+    assert expired["journey_id"] == park["journey_id"]
+    assert expired["causal_parent_id"] == park["event_id"]
+    assert expired["created_at"] == old["retired_at"]
+    before = dict(old_store._decision_records)
+    assert sum(producer.tick(bindings, now).values()) == 0
+    assert old_store._decision_records == before and emitter.events == attempts
+    assert json.dumps(old_store.get_decision_record(did + "#intraday-pending"), sort_keys=True) == original_pending
+    assert old_store.get_decision_record(did + "#intraday-enqueued") is None
+    assert old_store.get_decision_record(did + "#intraday-grade") is None
+    assert new_store.get_decision_record(active["decision_id"] + "#intraday-settlement") is None
+    assert all(s.queue_depth() == 0 for s in stores.values())
+    assert producer.degraded_bindings == {} and producer.settlement_waits == []
+    assert producer._daily_bar_reader.call_count == 3  # active only, once per tick
+    producer._intraday_bar_reader.assert_not_called()
+    assert producer._produce_current.call_count == 3
+
+
+@pytest.mark.parametrize("pause_reason", ["operator_requested_pause", "market_input_stale"])
+def test_r2_post_retirement_terminal_preserves_paused_successor(pause_reason):
+    producer, stores, old, new, pending = retirement_r2_case()
+    old["retired_at"] = "2026-12-01T01:00:00Z"  # target equals retirement
+    new["status"] = "paused"
+    new["metadata"]["session_admission"] = {"reason_code": pause_reason}
+    producer._daily_bar_reader = MagicMock(side_effect=AssertionError("paused price read"))
+    producer._produce_current = MagicMock(side_effect=AssertionError("paused strategy"))
+    before = {bid: dict(store._decision_records) for bid, store in stores.items()}
+    assert sum(producer.tick([new, old], "2026-12-01T23:30:00Z").values()) == 0
+    assert all(store._decision_records == before[bid] for bid, store in stores.items())
+    assert all(store.queue_depth() == 0 for store in stores.values())
+    assert {wait["reason"] for wait in producer.settlement_waits} == {"successor_paused"}
+    assert producer.degraded_bindings == {}
+    producer._daily_bar_reader.assert_not_called()
+    producer._produce_current.assert_not_called()
