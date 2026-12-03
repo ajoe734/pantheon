@@ -5,7 +5,7 @@
   "recorded_utc": "2026-12-03",
   "register_class": "RC2 WP2.3 (meeting action source readback + Search E2E citation exclusion)",
   "merge_target": "dev",
-  "base_sha": "7b9afe15eb442e26aef1bca2a3f8a05a1cade581",
+  "base_sha": "ca49a017fc2a5e356662bc0554a205be06a37d27",
   "scope": "Resolve frozen meeting search_excerpt citations via the existing authenticated Search service (exact per-tenant point reads and origin/access/license/sensitivity/purpose/shared-visibility filters) through the common CaseFile client for both formal Consultation chair backend and ordinary Persona reader, replacing #8377's unreachable Consultation direct Source branch and literal public-only check.",
   "delivery_states": {
     "source": "implemented_and_locally_verified",
@@ -105,11 +105,11 @@
     },
     {
       "prior_head": "322714d90f210d02c348af9822a7e99beed7ba1c",
-      "merged_dev_sha": "7b9afe15eb442e26aef1bca2a3f8a05a1cade581",
-      "merge_commit": "6e9d99639",
+      "merged_dev_sha": "ca49a017fc2a5e356662bc0554a205be06a37d27",
+      "merge_commits": ["6e9d99639", "3d9a7f68c"],
       "reason": "DEC03_8392_8374_ACTUAL_TEST_CONFLICT",
       "fixed_findings": [
-        "Merged origin/dev 7b9afe15eb442e26aef1bca2a3f8a05a1cade581 (PR #8374 superseded Research meeting actions + PR #8390 problem-register update) into task/CONSULT-MEETING-SEARCH-SOURCE-READBACK-20261203 without rewriting reviewed history.",
+        "Merged origin/dev 7b9afe15eb442e26aef1bca2a3f8a05a1cade581 (PR #8374 superseded Research meeting actions + PR #8390 problem-register update) via 6e9d99639 and subsequent disjoint origin/dev ca49a017fc2a5e356662bc0554a205be06a37d27 (PR #8381, zero overlapping files) via 3d9a7f68c into task/CONSULT-MEETING-SEARCH-SOURCE-READBACK-20261203 without rewriting reviewed history.",
         "Resolved the single EOF content conflict in acceptance/test_meeting_action_followthrough.py preserving both #8374 duplicate-retirement assertions (retired_duplicate_chain, test_terminal_duplicate_disposition_preserves_historical_minutes_and_original_obligation, test_probe_rejects_open_or_unbound_duplicate_despite_retirement_claim) and #8392 archived Search readback assertions (_archived_cases_fixture, test_archived_search_readback_verifies_six_negatives_and_honest_ordinary_source, test_archived_search_readback_distinguishes_outage_denial_and_admitted_fixture_without_leaks).",
         "Verified all auto-merged files (acceptance/meeting_action_followthrough.py, services/consultation/meeting_outputs.py, services/persona/test_meeting_action_execution.py, docs/operations/problem-register.md) compose cleanly with zero regressions to exact-input scope, redaction, or natural hosted acceptance handoff; refreshed problem-register attachment line numbers (401, 509) and post-merge bounded validation results."
       ]
