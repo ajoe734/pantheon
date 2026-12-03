@@ -1,0 +1,184 @@
+{
+  "task_id": "RESEARCH-MEETING-ACTION-DUPLICATE-DISPOSITION-20261203",
+  "owner": "Codex2",
+  "reviewer": "Claude2",
+  "register_class": "RC2 WP2.3; existing historical Research duplicate disposition obligation",
+  "delivery": {
+    "merged": false,
+    "deployed": false,
+    "accepted": false,
+    "source": "awaiting exact-head independent review and supervisor merge",
+    "binding": "Canonical review_binding records exact PR, base, head and this manifest blob; no self-referential head claim."
+  },
+  "scope": {
+    "owner": "Existing Research ticket PATCH action retire_duplicate; same owner table, transaction, CAS, history and projections.",
+    "supporting_changes": [
+      "acceptance/meeting_action_followthrough.py and its tests implement acceptance item 3 for historical terminal duplicates; open duplicates remain failures.",
+      "docs/operations/storage-manifest.json updates the already-registered research.research_tickets writer budget.",
+      "services/consultation/meeting_outputs.py admits the real superseded owner receipt during lost-reply recovery; no replay of a dispatch and no mutation of frozen minutes."
+    ],
+    "unchanged": [
+      "Consultation frozen minutes/history",
+      "BFF operator route and service already pass explicit meeting commands and full receipts to the owner",
+      "Persona scheduling and normal runnable filters",
+      "original ticket submission, return review and evidence",
+      "capital, trading, model execution, generic deletes, service topology"
+    ]
+  },
+  "historical_identity": {
+    "tenant_id": "tenant-dev",
+    "accountable_persona": "persona-2448c7053e33ea48da47",
+    "meeting_type": "MT-1",
+    "subject_ref": "pool:persona-2448c7053e33ea48da47",
+    "original_ticket_id": "rt-action-978778a2e816de5292558b64c31fb79e",
+    "expected_original_revision": 2,
+    "original_state": "returned",
+    "original_meeting_id": "mtg-dab680d691cfab61",
+    "duplicate_ticket_id": "rt-action-5ee04f8ab2ab649d87a377035cdac83e",
+    "expected_duplicate_revision": 0,
+    "duplicate_state": "open",
+    "duplicate_meeting_id": "mtg-1c19d48e07b2e695",
+    "source_action_id": "rt-action-978778a2e816de5292558b64c31fb79e"
+  },
+  "historical_sources": {
+    "docs/deployment/evidence/CONSULT-CHAIR-ORIGINAL-RETURN-20261203/qinghe-dec3-two-ticket-requirements.json": "ca3178327d31675066cfa665b19d0dacfa9fb0683c00dc6fd703592a8ecc0a05",
+    "docs/deployment/evidence/CONSULT-CHAIR-ORIGINAL-RETURN-20261203/qinghe-dec3-review-after-rounds.json": "0c23495213e1527b4fece009d15d4c5bde6321bc22c32f884120c11fdb14552a",
+    "docs/deployment/evidence/CONSULT-CHAIR-ORIGINAL-RETURN-20261203/qinghe-ordinary-runnable-preview.json": "812d219389a08f36c6281209f3db9734ffe2e54f2d5d52226bf7b10daa069884"
+  },
+  "historical_source_warning": "These are prior hosted reads on Root 47058752143, BFF aec6ccbf0614165aa3b461a734b38b48de4a3668 and FE 7c8db4d5a5f47d6dc05e3c6ade59053fbf273f8c. They are not current preflight or proof of this repair.",
+  "write_contract": {
+    "authorization": "Authenticated tenant human operator/admin; reject Persona, service and internal-controller principals even when carrying operator, including on replay.",
+    "request": {
+      "action": "retire_duplicate",
+      "expected_revision": 0,
+      "idempotency_key": "research-duplicate-disposition-20261203-qinghe-r0",
+      "original_ticket_id": "rt-action-978778a2e816de5292558b64c31fb79e",
+      "expected_original_revision": 2,
+      "reason": "Historical chair reissued the returned original; preserve and continue the original Research ticket."
+    },
+    "qualification": [
+      "Lock both exact record identities in sorted order, in the existing ticket transaction.",
+      "Same persisted tenant, accountable Persona, meeting type and business subject; distinct meetings; source_action_id must exactly equal the stored original ID.",
+      "Original must remain at the requested revision in returned state with a matching real return event whose review_source is the duplicate origin meeting.",
+      "Duplicate must be open revision zero with only its untouched creation event, required_actor equal to owner, no submission/review/input/evidence/linked work/close/archive markers and no saved meeting-bound notes.",
+      "Standalone note writes now lock their ticket in the existing transaction so retirement and saved work cannot both win.",
+      "Replay checks its actor-bound command digest before revision/state checks; exact retry writes zero additional events. Changed-key, changed-payload, stale or advanced work fails closed."
+    ],
+    "result": "Only duplicate becomes status closed, action_state superseded, revision 1 and required_actor null. duplicate_disposition links exact original ID/revision and both origin meetings with actor/time/reason. closed_at and updated_at are written; one retire_duplicate event is appended. No accept, return, submit or provide_input is synthesized."
+  },
+  "projection_and_probe": {
+    "owner_detail": "Includes duplicate_disposition and complete existing lifecycle_history; original and duplicate remain readable to authorized operator.",
+    "ordinary_persona": "Existing action_state=open,in_progress,returned query excludes superseded; original remains eligible. No shadow suppression or extra dispatcher.",
+    "minutes": "Historical Consultation action receipt stays open as recorded; current disposition comes from the real Research owner.",
+    "read_only_followthrough": "Only an exact superseded/closed revision-1 owner row with creation plus matching retire_duplicate event, source pointer, tenant/persona/series and original historical return revision may resolve M2 identity collision. All ordinary canonical adoption/citation joins remain enforced, as do original correction, submission, later acceptance and subsequent citation checks. The retired duplicate never counts as submitted or accepted.",
+    "executable_probe": "acceptance/probes/meeting-action-followthrough",
+    "owner_read_only_probe": "docs/deployment/evidence/RESEARCH-MEETING-ACTION-TICKETS-20261123/probe.py --base-url <reviewed Research owner> --tenant tenant-dev --ticket-id rt-action-5ee04f8ab2ab649d87a377035cdac83e --require-state superseded"
+  },
+  "runtime_budget": {
+    "cadence": "One explicitly authorized bounded request for this qualified historical row; zero recurring jobs.",
+    "hosted_count": "One duplicate row updated, original read/locked only; zero new ticket/note/store rows.",
+    "growth_per_day": "For this repair: one event total, no daily growth after that. For K separately qualified duplicates explicitly authorized in a day: at most K events in existing bounded rows; K=1 for the scoped hosted incident.",
+    "measured_local_fixture": {
+      "changed_fields": [
+        "action_state",
+        "closed_at",
+        "duplicate_disposition",
+        "lifecycle_history",
+        "required_actor",
+        "revision",
+        "status",
+        "updated_at"
+      ],
+      "growth_encoded_bytes": 1145,
+      "event_encoded_bytes": 801,
+      "row_postgres_text_bytes": 2280,
+      "history_entries": 2
+    },
+    "cap": "Existing 16 KiB command, reason <=2000 chars, idempotency key <=256 chars, row <=262144 encoded bytes, history <=256 entries; exact retry adds 0 bytes/events. Qualification requires the one creation event, so a successful row has exactly two history entries.",
+    "cleanup_and_retention": "No deletion of original/duplicate/history or open work. Existing research.research_tickets owner and RC3 WP3.1 database maintenance/retention remain authoritative; no new growing store. Full-table cap remains a pre-existing unbounded RC3 obligation.",
+    "registration": "docs/operations/storage-manifest.json: schema_table research.research_tickets"
+  },
+  "verification": [
+    {
+      "command": "PYTHONPATH=/tmp/research-duplicate-deps:. RESEARCH_MEETING_TEST_DSN=<isolated-local-PostgreSQL16> timeout 180s /tmp/meeting-adoption-venv/bin/python -m pytest services/research/tests/test_meeting_action_tickets.py tests/research_write_owner/test_research_write_owner.py services/research/tests/test_research_single_owner_routes.py services/research/tests/test_research_orchestrator_http_service.py services/consultation/tests/test_persona_meeting_action_loop.py acceptance/test_meeting_action_followthrough.py -q -rs --disable-warnings",
+      "exit_code": 0,
+      "terminal_output": "........................................................................ [ 18%]\n........................................................................ [ 36%]\n..............................................................ss........ [ 55%]\n........................................................................ [ 73%]\n........................................................................ [ 92%]\n..............................                                           [100%]\n=========================== short test summary info ============================\nSKIPPED [1] services/research/tests/test_research_orchestrator_http_service.py:1231: real vectorbt is not installed\nSKIPPED [1] services/research/tests/test_research_orchestrator_http_service.py:1265: real vectorbt is not installed\n388 passed, 2 skipped, 1959 warnings in 135.08s (0:02:15)",
+      "note": "Final complete Research/owner/parent read-only regression batch before the final receipt-enum compatibility adjustment; that adjustment is covered by the next focused batch."
+    },
+    {
+      "command": "RESEARCH_MEETING_TEST_DSN=<isolated-local-PostgreSQL16> timeout 120s /tmp/meeting-adoption-venv/bin/python -m pytest services/research/tests/test_meeting_action_tickets.py::test_duplicate_retirement_is_atomic_auditable_idempotent_and_not_completion services/consultation/tests/test_persona_meeting_action_loop.py acceptance/test_meeting_action_followthrough.py -q --disable-warnings",
+      "exit_code": 0,
+      "terminal_output": "........................................................................ [ 41%]\n........................................................................ [ 83%]\n.............................                                            [100%]\n173 passed, 181 warnings in 56.50s"
+    },
+    {
+      "command": "RESEARCH_MEETING_TEST_DSN=<isolated-local-PostgreSQL16> timeout 30s /tmp/meeting-adoption-venv/bin/python -m pytest services/research/tests/test_meeting_action_tickets.py::test_duplicate_budget_and_fields_changed -q -s --disable-warnings",
+      "exit_code": 0,
+      "terminal_output": "DUPLICATE_BUDGET {\"changed_fields\": [\"action_state\", \"closed_at\", \"duplicate_disposition\", \"lifecycle_history\", \"required_actor\", \"revision\", \"status\", \"updated_at\"], \"growth_encoded_bytes\": 1145, \"event_encoded_bytes\": 801, \"row_postgres_text_bytes\": 2280, \"history_entries\": 2}\n.\n1 passed, 13 warnings in 3.20s"
+    },
+    {
+      "command": "timeout 60s python3 scripts/check_storage_manifest.py --output /tmp/research-duplicate-storage-check.json",
+      "exit_code": 0,
+      "report": {
+        "bound_status": {
+          "bounded": 39,
+          "unbounded": 19,
+          "unreviewed": 331
+        },
+        "discovered": {
+          "compose_path": 83,
+          "jsonl": 89,
+          "schema_table": 64,
+          "sqlite": 15,
+          "sqlite_connect": 16,
+          "table": 126
+        },
+        "entries": 389,
+        "failures": [],
+        "passed": true,
+        "schema_version": "storage_manifest_check.v1",
+        "waivers": 4
+      }
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0,
+      "result": "passed"
+    }
+  ],
+  "hosted_acceptance": {
+    "status": "pending; no hosted mutation performed in this source review dispatch",
+    "required_sequence": [
+      "After independent exact-head review, supervisor merge and a healthy exact dev FE/BFF/Research stack serving the reviewed code, capture manifest/image/commit identity and steady-service health.",
+      "Capture current owner details and bytes/digests for both historical IDs plus ordinary CycleOwners.observe_meeting_actions output, with actual authorized operator and Persona reads. Check tenant/persona/series/source and revisions 0/2; verify original return event and duplicate absent submission/saved notes. Abort on any change; never refresh expected revisions merely to force a write.",
+      "Use only the reviewed existing PATCH owner path with the exact request above and a real authorized human operator principal. Do not forge credentials or invent a human response.",
+      "Read back both records and ordinary Persona runnable listing; prove original full owner row byte-stable, duplicate superseded revision 1 and absent from runnable, original present when eligible, and all historical creation/minute/reference events retained. Retry exact command and prove zero second event.",
+      "Run existing read-only owner and parent follow-through probes. Preserve genuine later correction, accepted original result and subsequent citation requirements; do not replay a model or trigger a capital event."
+    ],
+    "parent_acceptance_owner": "PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112"
+  },
+  "residual_findings": [
+    {
+      "class": "RC3 WP3.1",
+      "owner": "Existing storage retention work package",
+      "finding": "Existing full research ticket table has no verified global retention/count cap; this change keeps existing per-row caps and preserves all audit/open obligations."
+    }
+  ],
+  "source_sha256": {
+    "services/research/write_owner.py": "f15003b99dbe54cf037f8d5694e14dac6624845c1b68129aa223c16ed2ac388c",
+    "services/research/tests/test_meeting_action_tickets.py": "481481d86ae2ddd3dc47b70ae8a14f31d22c09507b40bb1fcb3a86c4d107a0a6",
+    "services/consultation/meeting_outputs.py": "0a3efe675a8da893a01d096e460d600aa6ce586feb4b6a746d1735bd8a23c52e",
+    "acceptance/meeting_action_followthrough.py": "680a335ac9785394fce4dc1e832eb6e2a110528102f897ef0d1fcecc29e88827",
+    "acceptance/test_meeting_action_followthrough.py": "d1ef15fb105f01ee2a9f8fb708fa04d29eded2151d5ad38c74a602443a477f6c",
+    "docs/operations/storage-manifest.json": "fb13b800030e4f4356131b5bd8c8b4ab2d83fca6150abdea29a8e74c33f7909a"
+  },
+  "verification_environment": {
+    "database": "Owned temporary postgres:16-alpine container research-duplicate-test-20261203, isolated fresh schema per test; never a hosted database.",
+    "dependencies": "Existing /tmp/meeting-adoption-venv; missing repository-pinned QuantLib==1.43 installed only to /tmp/research-duplicate-deps via pip --target. No repository dependency changes and no shared venv mutation.",
+    "skips": "Two pre-existing real-vectorbt optional tests skipped because real vectorbt is absent; every meeting-action/retirement test executed. Skips are not passes.",
+    "local_cleanup": "After terminal outputs collected, remove only this task test container (also its disposable volume) and /tmp/research-duplicate-deps. Other workers containers and environments untouched."
+  },
+  "prior_validation_corrections": [
+    "The initial broad batch failed (13 failures) because QuantLib was absent in the local test environment; pinned temporary install resolved all 13 in the final batch.",
+    "A first budget assertion expected updated_at to differ even within the same timestamp second; the fixture now fixes a later command time, and the budget/full batches pass."
+  ]
+}

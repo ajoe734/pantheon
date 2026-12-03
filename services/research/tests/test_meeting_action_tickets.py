@@ -959,6 +959,12 @@ def test_duplicate_retirement_is_atomic_auditable_idempotent_and_not_completion(
         responses = list(pool.map(lambda _: retire(world, original, duplicate), range(4)))
     assert {r.status_code for r in responses} == {200}
     retired = responses[0].json()
+    # Lost-reply recovery of historical assignment reads must still accept
+    # the real owner receipt, without changing frozen minutes or dispatching.
+    from services.consultation import meeting_outputs as mo
+    receipt = mo._ticket_receipt(retired, "tenant-a", ticket_id=duplicate["ticket_id"],
+                                 origin=duplicate["meeting_action"])
+    assert mo.action_snapshot(receipt)["state"] == "superseded"
     assert all(r.json() == retired for r in responses)
     assert retired["action_state"] == "superseded" and retired["status"] == "closed"
     assert retired["revision"] == 1 and retired["required_actor"] is None
@@ -1006,6 +1012,8 @@ def test_duplicate_retirement_requires_human_operator_even_for_replay(world, act
     ("source_action_id", "legitimate-independent-followup"), ("meeting_id", "mtg-week-47"),
     ("assignee_kind", "human"), ("revision", 1), ("expected_original_revision", 1),
     ("expected_revision", 1), ("expected_original_revision", True), ("submitted_at", "2026-12-03T00:00:00Z"),
+    ("closed_at", "2026-12-03T00:00:00Z"), ("archived_at", "2026-12-03T00:00:00Z"),
+    ("required_actor", "another-actor"),
 ])
 def test_duplicate_retirement_fails_closed_on_identity_work_or_revision_mismatch(world, field, value):
     original, duplicate = duplicate_pair(world)
@@ -1060,10 +1068,13 @@ def test_duplicate_saved_work_and_retirement_serialize(world):
     assert world[2]._tickets_store.get(original["ticket_id"])["revision"] == original["revision"]
 
 
-def test_duplicate_budget_and_fields_changed(world):
+def test_duplicate_budget_and_fields_changed(world, monkeypatch):
     original, duplicate = duplicate_pair(world)
     store = world[2]._tickets_store
     before = store.get(duplicate["ticket_id"])
+    # Owner timestamps have second precision; force a later command time
+    # instead of depending on wall-clock rollover inside this fast fixture.
+    monkeypatch.setattr("services.research.write_owner._utc_now_rfc3339", lambda: "2026-12-04T00:00:00Z")
     advance(retire(world, original, duplicate))
     after = store.get(duplicate["ticket_id"])
     changed = sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))

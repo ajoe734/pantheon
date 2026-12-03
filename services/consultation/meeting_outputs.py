@@ -1237,7 +1237,7 @@ ACTION_PAGE_SIZE = 8
 ACTION_REVIEW_PAGE_SIZE = 1
 ACTION_EVIDENCE_REFS = 8
 ACTION_SNAPSHOT_MAX_BYTES = 8192
-ACTION_STATES = frozenset({"open", "in_progress", "waiting_for_input", "submitted", "returned", "accepted"})
+ACTION_STATES = frozenset({"open", "in_progress", "waiting_for_input", "submitted", "returned", "accepted", "superseded"})
 
 
 def _action_headers(tenant_id: str, key: str | None = None) -> dict[str, str]:
