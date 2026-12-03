@@ -34,13 +34,24 @@
       "command": "git diff --check",
       "result": "passed",
       "exit_code": 0
+    },
+    {
+      "command": "timeout 120s /tmp/meeting-adoption-venv/bin/python -m pytest services/consultation/tests/test_persona_meetings.py -q -k 'two_meetings_adoption_actual or original_identity or historical_duplicate or action_dispatch or action_http_fault' --disable-warnings",
+      "result": "19 passed, 142 deselected, 1 warning; after rebase and final owner-detail refusal readback fix",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 120s /tmp/meeting-adoption-venv/bin/python -m pytest acceptance/test_meeting_action_followthrough.py services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py -q --disable-warnings",
+      "result": "193 passed, 1 warning; after rebase",
+      "exit_code": 0
     }
   ],
   "verification_limits": [
     "Model doubled at adapter/Consultation boundary; real Research HTTP routes and isolated PostgreSQL16.",
     "System python3 lacks pytest; validation uses the existing meeting-adoption venv.",
     "Initial new-test failures were corrected: creation history has no action key, and same-lane owner results require continuation after the existing one-ticket page. Final batches all exited zero.",
-    "Full Consultation batch ran before the final legacy request-only GET recovery was added; the full real-owner loop batch covers that addition."
+    "Full Consultation batch preceded the final legacy request-only GET recovery and detail-projection assertion; final post-rebase 19-case focused batch and full 11-case real-owner batch cover those additions.",
+    "One post-rebase real-owner setup attempt failed because Docker reassigned its ephemeral host port after restart. Read the actual port and reran: terminal result 11 passed, zero skipped; setup errors are not counted as passes."
   ],
   "fixtures": {
     "qinghe-dec3-two-ticket-requirements.json": "ca3178327d31675066cfa665b19d0dacfa9fb0683c00dc6fd703592a8ecc0a05",

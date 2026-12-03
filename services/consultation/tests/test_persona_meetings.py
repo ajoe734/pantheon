@@ -2988,6 +2988,9 @@ def test_two_meetings_adoption_actual_round_inputs_review_same_ticket(tmp_path, 
         if followup == 'legacy_frozen':
             assert m2['actions'][0]['state'] == 'rejected'
             assert m2['actions'][0]['rejection_reason'] == 'source_action_id_is_prior_ticket_use_action_reviews'
+            detail = meetings_mod.get_meeting_detail_view(store, tenant_id=TENANT, meeting_id=m2['meeting_id'])
+            assert detail['actions'][0]['state'] == 'rejected'
+            assert detail['actions'][0]['rejection_reason'] == m2['actions'][0]['rejection_reason']
         if followup != 'none':
             assert m2['synthesis']['rejected_actions'] == [{'index': 0,
                 'reason': 'source_action_id_is_prior_ticket_use_action_reviews'}]

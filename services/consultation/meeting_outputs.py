@@ -1472,7 +1472,8 @@ def dispatch_meeting_actions(meeting: dict[str, Any], *, store_path: str | Path 
                               and (r.get("downstream") or {}).get("id") == r["ticket_id"]
                               and (r.get("downstream") or {}).get("target") == "research_tickets"), None)
             if delivered is not None:
-                results.append(copy.deepcopy(delivered))
+                action.update(copy.deepcopy(delivered))
+                results.append(action)
                 continue
             if saved.get("request") is not None:
                 # An older producer may have committed its POST and lost the
@@ -1491,17 +1492,19 @@ def dispatch_meeting_actions(meeting: dict[str, Any], *, store_path: str | Path 
                     receipt = {"action_id": tid, "ticket_id": tid, "state": ticket["action_state"],
                                "downstream": action_snapshot(ticket)["downstream"], "dispatch_error": None}
                     ledger.put(key, {"request": saved["request"], "receipt": receipt})
-                    results.append({**action, **receipt})
+                    action.update(receipt)
+                    results.append(action)
                     continue
                 except Exception as exc:
                     if not isinstance(exc, MeetingOutputRoutingError) or exc.status_code != 404:
-                        results.append({**action, "state": "dispatch_pending",
-                                        "dispatch_error": "prior_ticket_source_dispatch_receipt_unresolved"})
+                        action.update(state="dispatch_pending",
+                                      dispatch_error="prior_ticket_source_dispatch_receipt_unresolved")
+                        results.append(action)
                         continue
             # Terminal refusal, not an owner outage. In particular do not block
             # the valid action_reviews in this same frozen chair response.
-            results.append({**action, "state": "rejected", "rejection_reason": error,
-                            "dispatch_error": None})
+            action.update(state="rejected", rejection_reason=error, dispatch_error=None)
+            results.append(action)
             continue
         # Also guard frozen decisions from older producers/retries. A model's
         # username is not delivery evidence; leave it visibly unresolved and
