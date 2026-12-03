@@ -1,0 +1,189 @@
+{
+  "task_id": "MARKET-DATA-BUDGET-TIMING-OFF-REQUIRED-PATH-20261203",
+  "owner": "Codex2",
+  "reviewer": "Claude",
+  "base_dev_commit": "3c70c5bdbd501652784479a1e6ff2ff51c8e391d",
+  "problem_class": "RC1 / Same class, writer-transaction timing on the required path (market-data owner cb4f6795)",
+  "delivery": {
+    "state": "source prepared for independent review; not merged, deployed or accepted",
+    "target": "dev"
+  },
+  "incidents": [
+    {
+      "pr": 8159,
+      "date": "2026-12-01T07:35:00Z",
+      "writer_txn_ms_max": 640,
+      "alarm_ms": 500,
+      "job": "https://github.com/ajoe734/pantheon/actions/runs/46592340464/job/142462591420",
+      "scope": "docs-only problem-register change; same-head rerun passed at 09:57Z"
+    },
+    {
+      "pr": 8360,
+      "date": "2026-12-03T16:54:00Z",
+      "writer_txn_ms_max": 1549,
+      "alarm_ms": 500,
+      "job": "https://github.com/ajoe734/pantheon/actions/runs/47149576370/job/144409621581",
+      "scope": "problem-register.md only; every other required check passed; coordinator reran job"
+    }
+  ],
+  "wall_clock_inventory": [
+    {
+      "value": "market_snapshot_current writer_txn_ms_max",
+      "clock": "measure_snapshot_sqlite: clock (defaults to time.perf_counter)",
+      "samples": "Each 500-key begin immediate/executemany/commit pair. Initial-load samples are collected then cleared; replacement maximum is reported.",
+      "bound": 500,
+      "unit": "ms",
+      "operator": "<=",
+      "bound_source": "design section 6 transaction > N ms alarm, parsed unchanged",
+      "default": "status=measured, blocking=false, within_bound reports comparison; never changes report ok",
+      "opt_in": "--enforce-timing: failed comparison sets status=fail and exit 1"
+    },
+    {
+      "value": "market_snapshot_current reader_call_ms_max",
+      "clock": "measure_snapshot_sqlite reader thread: same injectable clock",
+      "samples": "Maximum select/fetchone duration during replacement, or existing 0.0 fallback when no samples.",
+      "bound": 100,
+      "unit": "ms",
+      "operator": "<=",
+      "bound_source": "design section 6 reader call > N ms alarm, parsed unchanged",
+      "default": "status=measured, blocking=false, within_bound reports comparison; never changes report ok",
+      "opt_in": "--enforce-timing: failed comparison sets status=fail and exit 1"
+    },
+    {
+      "value": "budget_check elapsed_seconds (also top-level elapsed_seconds)",
+      "clock": "build_report: time.perf_counter end minus start; covers measurement/evaluation and live checks",
+      "bound": 120,
+      "unit": "s",
+      "operator": "<",
+      "bound_source": "historical HostedShapedTests test assertion, not a design table limit",
+      "default": "report result status=measured, blocking=false; full hosted-shaped test checks timing metadata, no stopwatch assertion",
+      "opt_in": "--enforce-timing: whole-report elapsed >=120 fails; no independent test elapsed threshold remains"
+    }
+  ],
+  "non_measurement_time_values": [
+    "SQLite busy_timeout=2000 ms and reader thread join(timeout=5) are unchanged operational waits, not measured-value CI assertions.",
+    "Deterministic test injects writer 1549 ms, reader 101 ms and report elapsed 121 s; no sleep or intentionally slow I/O. Two real SQLite keys prove the clock boundary; file_bytes is normalized to live_bytes only in that tiny timing fixture because page overhead is not amortized. Full-volume tests exercise the actual file/live ratio.",
+    "Live stats still accept caller-supplied writer/reader maxima, with the existing 0.0 fallback when absent; this task does not add hosted latency collection."
+  ],
+  "blocking_bounds_preserved": [
+    "daily_bars row count must equal DAILY_BARS_SYMBOLS (52,958) inside real measurement; day bytes, day alarm, 500-day ceiling and bytes-per-row test unchanged",
+    "lineage day bytes and 500-day total",
+    "snapshot key count must equal LISTED_SYMBOLS (22,500) inside real measurement; max record bytes, live bytes, file/live ratio and WAL bytes block in both timing modes",
+    "listing generated rows and day/total bytes",
+    "every keyed dataset day bytes and declared budget vs design; existing real-store/declaration tests unchanged",
+    "unknown or removed design rows, missing design files/limits, missing live fields fail closed; existing shrunk-design-row full-run test still fails as expected"
+  ],
+  "required_ci": {
+    "workflow": ".github/workflows/branch-ci.yml",
+    "commands": [
+      "python3 -m pytest -q scripts/test_check_market_data_budget.py",
+      "python3 scripts/check_market_data_budget.py --output /tmp/market-data-budget-report.json"
+    ],
+    "timing_opt_in_set": false,
+    "change": "Comment documents default measurement mode; command selection, step/job timeouts and required checks unchanged"
+  },
+  "scope_boundary": {
+    "owned": "budget checker, focused tests, CI comment, incident register and this evidence",
+    "unchanged": [
+      "design document including 500/100 ms alarms",
+      "all production stores",
+      "hosted release/deploy pipeline"
+    ]
+  },
+  "runtime_budget": {
+    "new_jobs": 0,
+    "new_writers": 0,
+    "new_emitters": 0,
+    "hosted_daily_growth_bytes": 0,
+    "cadence": "Existing CI invocation cadence; no hosted schedule added or changed",
+    "size_count": "Existing one JSON report per invocation gains one elapsed result plus timing metadata; three timing results, no time series. Hosted-shaped volume/batch counts unchanged.",
+    "cap": "Existing single --output path overwritten per invocation; existing temp dataset count and sizes unchanged",
+    "cleanup": "Existing measure_* finally blocks remove temp stores; ephemeral CI runner cleans /tmp report; no hosted retained artifact",
+    "wall_time": "Same full-volume measurement work; no sleep, retries, load generator or additional full-volume run added to required CI",
+    "storage_manifest": "No new persistent writer to register"
+  },
+  "validation": [
+    {
+      "command": "timeout 300 /tmp/codex2-src-observed-review-venv/bin/python scripts/check_market_data_budget.py --output /tmp/market-data-budget-report.json",
+      "exit_code": 0,
+      "summary": {
+        "ok": true,
+        "checks": 46,
+        "passed": 35,
+        "measured": 3,
+        "waived": 8,
+        "failed": 0,
+        "elapsed_seconds": 72.3,
+        "timing_enforced": false
+      },
+      "timings": [
+        {
+          "blocking": false,
+          "limit": 500.0,
+          "measured": 45.864,
+          "metric": "writer_txn_ms_max",
+          "op": "<=",
+          "reason": null,
+          "source": "sec6 alarm",
+          "status": "measured",
+          "store": "market_snapshot_current",
+          "unit": "ms",
+          "within_bound": true
+        },
+        {
+          "blocking": false,
+          "limit": 100.0,
+          "measured": 30.788,
+          "metric": "reader_call_ms_max",
+          "op": "<=",
+          "reason": null,
+          "source": "sec6 alarm",
+          "status": "measured",
+          "store": "market_snapshot_current",
+          "unit": "ms",
+          "within_bound": true
+        },
+        {
+          "blocking": false,
+          "limit": 120,
+          "measured": 72.324,
+          "metric": "elapsed_seconds",
+          "op": "<",
+          "reason": null,
+          "source": "historical hosted-shaped test budget",
+          "status": "measured",
+          "store": "budget_check",
+          "unit": "s",
+          "within_bound": true
+        }
+      ],
+      "report_sha256": "b22572bc6258455da932b7ccf1e82475e35f91124e683b1b010da1e8043524e0"
+    },
+    {
+      "command": "timeout 60 /tmp/codex2-src-observed-review-venv/bin/python -m pytest -q scripts/test_check_market_data_budget.py -k 'not HostedShapedTests'",
+      "exit_code": 0,
+      "result": "19 passed, 2 deselected, 2 subtests passed in 7.26s; before strengthening default-mode structural bounds loop"
+    },
+    {
+      "command": "timeout 300 /tmp/codex2-src-observed-review-venv/bin/python -m pytest -q scripts/test_check_market_data_budget.py",
+      "exit_code": 0,
+      "result": "21 passed, 2 subtests passed in 76.40s; includes full hosted-shaped run and shrunk design row failure test",
+      "log_sha256": "e633a3513cbe4408f29dfc556c0dd9592ae794de569c55a60a6a5cb3ee881b80"
+    },
+    {
+      "command": "timeout 60 /tmp/market-data-budget-20261203-venv/bin/python -m pytest -q scripts/test_branch_ci_gate_selection.py",
+      "exit_code": 0,
+      "result": "28 passed, 5 subtests passed in 7.16s; required Market data budget check command selection unchanged",
+      "log_sha256": "df8d42295fed89b6881f1ad321fe951e0160ed312e719ad77e48cc5d40ee4fc5"
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0
+    }
+  ],
+  "residual_findings": [],
+  "validation_notes": [
+    "Initial injected-clock test failed on unrelated file/live ratio for a two-key SQLite fixture; normalized only the tiny timing fixture file_bytes. Full-volume capacity measurement passed.",
+    "The existing test venv has pytest and pyarrow 26.0.1; a separate task venv supplies pytest/PyYAML for workflow selection validation. Initial combined collection lacked PyYAML and was rerun separately; no skips count as passes."
+  ]
+}

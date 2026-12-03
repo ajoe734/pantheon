@@ -100,8 +100,13 @@ class ByteLimitTests(unittest.TestCase):
                                    ("wal_bytes", 64_000_001, "wal_bytes"),
                                    ("writer_txn_ms_max", 501, "writer_txn_ms_max"),
                                    ("reader_call_ms_max", 101, "reader_call_ms_max")):
-            res = cmb.check_snapshot(cells, {**good, field: bad}, enforce_timing=True)
-            self.assertIn(metric, [r["metric"] for r in res if r["status"] == "fail"], field)
+            for enforce in (False, True):
+                res = cmb.check_snapshot(cells, {**good, field: bad}, enforce_timing=enforce)
+                failed = [r["metric"] for r in res if r["status"] == "fail"]
+                if field.endswith("_ms_max") and not enforce:
+                    self.assertEqual(failed, [], field)
+                else:
+                    self.assertIn(metric, failed, field)
 
     def test_listing_and_6a_dataset_over_limit_fail(self) -> None:
         listing = cmb.check_listing(self.rows["listing_allowlist"]["cells"], {"day_bytes": 4_000_001})
@@ -159,6 +164,9 @@ class TimingPolicyTests(unittest.TestCase):
         with mock.patch.object(cmb, "LISTED_SYMBOLS", 2), mock.patch.object(cmb, "BATCH", 1):
             stats = cmb.measure_snapshot_sqlite(clock=clock)
         self.assertAlmostEqual(stats["writer_txn_ms_max"], 1549)
+        # Two keys do not amortize SQLite page overhead; isolate timing policy
+        # from that intentionally tiny fixture. Full-volume tests check file/live.
+        stats["file_bytes"] = stats["live_bytes"]
         with mock.patch.dict(cmb.CHECKERS, {"market_snapshot_current": (lambda: stats, cmb.check_snapshot)}):
             for enforce in (False, True):
                 with self.subTest(enforce=enforce), mock.patch.object(cmb.time, "perf_counter", side_effect=[0, 121]):
