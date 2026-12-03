@@ -4,9 +4,9 @@
   "reviewer": "Codex2",
   "prior_draft_owner": "Codex",
   "prior_draft_reviewer": "Claude2",
-  "rework_id": "SOURCE_TW_CA_B3_PUBMARK_PRESERVE_20261203",
-  "updated_at": "2026-12-03T02:11:00Z",
-  "status": "B1+B2+B3 (including post-SQLite publication-mark preservation and idempotent recovery) implemented and verified offline; blocked on Human/Ops artifact-contract admission for two out-of-scope Smoke acceptance test files with hardcoded connector counts (58->59, 39->40, 32->33); source disabled; operator hold on collector install/backfill and 3-day hosted proof preserved",
+  "rework_id": "DEC03_8298_CONNECTOR_CONTRACT_TEST_REWORK",
+  "updated_at": "2026-12-03T02:27:30Z",
+  "status": "B1+B2+B3 (including post-SQLite publication-mark preservation and idempotent recovery) and Human/Ops-admitted connector-contract test alignments (59 definitions, 40 configured connectors, 33 current-revision bindings preserving 32 pre-change assertion and existing read-cost import) implemented and verified offline; ready for Smoke CI and independent Codex2 review; source disabled; operator hold on collector install/backfill and 3-day hosted proof preserved",
   "pr": "https://github.com/ajoe734/pantheon/pull/8298",
   "delivery": {
     "merged": false,
@@ -156,6 +156,13 @@
   },
   "validation": [
     {
+      "name": "DEC03_8298 connector-contract test alignment + dependent read-cost tests (59 defs, 40 configured, 33 current / 32 pre-change bindings)",
+      "command": "PYTHONPATH=.:deploy/collector timeout 180 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_source_management_import.py services/source_ingestion/tests/test_source_registry_read_cost.py services/source_ingestion/tests/test_reconcile_tolerates_newer_state.py -q",
+      "exit_code": 0,
+      "result": "27 passed, 1 warning in 31.53s (previously 12 failed, 15 passed on 42c54cc09 before artifact-contract admission)",
+      "terminal_output_sha256": "b46c48bd462affcab5599a36f64923e235d7df535c681814d88ff0f4fa0df1a6"
+    },
+    {
       "name": "B1+B2+B3+pubmark-preserve batch 1: focused parsers/intake/crash+pubmark/Codex2 reproducers/storage/manifest",
       "command": "PYTHONPATH=.:deploy/collector timeout 180 .venv-pantheon/bin/python3 -m pytest deploy/collector/tests/test_tw_corporate_action_reports.py services/source_ingestion/tests/test_tw_corporate_action_intake.py services/source_ingestion/tests/test_market_data_storage.py scripts/test_check_storage_manifest.py /tmp/codex2-ca-review/test_restart_recovery.py /tmp/codex2-ca-review/test_publication_finalize_failure.py -q && .venv-pantheon/bin/python3 scripts/check_storage_manifest.py",
       "exit_code": 0,
@@ -166,36 +173,29 @@
       "name": "B1+B2+B3+pubmark-preserve batch 2: complete collector test suite",
       "command": "PYTHONPATH=.:deploy/collector timeout 180 .venv-pantheon/bin/python3 -m pytest deploy/collector/tests -q",
       "exit_code": 0,
-      "result": "374 passed, 6 skipped in 33.73s",
-      "terminal_output_sha256": "e2c0fa2a19432baba38d5e58140754197367fac2d73076901812be82e5af3c3a"
+      "result": "374 passed, 6 skipped in 34.22s",
+      "terminal_output_sha256": "a064a2981067362d065088b134af55dc7cab4d16557351d1b190ef4a9e8da370"
     },
     {
       "name": "B1+B2+B3+pubmark-preserve batch 3: collector bundle connector contracts",
       "command": "PYTHONPATH=.:deploy/collector timeout 240 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_collector_bundle_connector.py -q",
       "exit_code": 0,
-      "result": "129 passed, 1 skipped, 1 warning in 66.04s",
-      "terminal_output_sha256": "eff2d1c2437e5804d32213e3a908965b91cf718283e04dddec930277d3efad8a"
+      "result": "129 passed, 1 skipped, 1 warning in 65.45s",
+      "terminal_output_sha256": "1dc6cdb45660de9b6efa65520068b9d0e36e92a2f15bed7999e8fd4c5d99c2a9"
     },
     {
       "name": "B1+B2+B3+pubmark-preserve batch 4: pipeline outcome truth, provenance bound, partial bundle resolution, observed-from-runs, newest-valid-receipt",
       "command": "PYTHONPATH=.:deploy/collector timeout 240 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_collector_outcome_truth.py services/source_ingestion/tests/test_collector_market_provenance_bound.py services/source_ingestion/tests/test_collector_partial_bundle_resolution.py services/source_ingestion/tests/test_source_observed_from_runs.py services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py -q",
       "exit_code": 0,
-      "result": "247 passed, 3 skipped, 1 warning in 47.10s",
-      "terminal_output_sha256": "70d46f349f9722f47da617f864137260fe32794205f2c9d776c6dc3ac5a92845"
+      "result": "247 passed, 3 skipped, 1 warning in 45.82s",
+      "terminal_output_sha256": "dd246f9ff44a139f8c1508e06f8b6feb6390306b465ec49a0bcdd3a3698719a3"
     },
     {
-      "name": "Smoke acceptance out-of-scope hardcoded-count reproduction (CI run 47014380666/job/143940435878)",
-      "command": "PYTHONPATH=.:deploy/collector timeout 180 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_source_management_import.py services/source_ingestion/tests/test_source_registry_read_cost.py services/source_ingestion/tests/test_reconcile_tolerates_newer_state.py -q",
-      "exit_code": 1,
-      "result": "12 failed, 15 passed in 21.24s (out-of-scope hardcoded 58->59, 39->40, 32->33 counts after adding collector-tw-corporate-actions)",
-      "terminal_output_sha256": "ee5b65f46a404d09966f3784337e3e44abdc1c4e49d02cce3ca3ab1b57c0e925"
-    },
-    {
-      "name": "prior 4f6f95916 / cf2208b05 / 4b43e70f7 / 5cc5925b8 preserved validations",
-      "command": "4f6f95916 (83p, 374p/6s, 129p/1s, 247p/3s); cf2208b05 B1+B2+B3 (74p, 374p/6s, 129p/1s, 211p/3s); 4b43e70f7 B2/B3; 5cc5925b8 Codex draft + origin/dev red baseline (exit 2, 1 error in 0.15s); contended exit-124 runs not counted as passed",
+      "name": "prior 42c54cc09 / 4f6f95916 / cf2208b05 / 4b43e70f7 / 5cc5925b8 preserved validations",
+      "command": "42c54cc09 pre-fix repro (12f/15p ee5b65f4) + B3 batches (89p, 374p/6s, 129p/1s, 247p/3s); 4f6f95916 (83p, 374p/6s, 129p/1s, 247p/3s); cf2208b05 B1+B2+B3; 4b43e70f7 B2/B3; 5cc5925b8 Codex draft + origin/dev red baseline (exit 2, 1 error in 0.15s); contended exit-124 runs not counted as passed",
       "exit_code": 0,
-      "result": "preserved; digests: 4387ecf8 / fe5ce213 / d2075bd9 / 6af5758e / 4f1b954b / ff9e5507 / 3520e824 / 0f0121d1 / 047e5ab7 / c08b3822 / fadc33ca / e87733cb / 0c424b27 / 982b85cc / ce9efdce / 8b2bb7fa / 9a8bcba6 (origin/dev red baseline)",
-      "terminal_output_sha256": "4387ecf8c3cd3725996aa52b26a49a01db5daec85cce77354138ab690a583389"
+      "result": "preserved; digests: ee5b65f4 / e2c0fa2a / eff2d1c2 / 70d46f34 / 4387ecf8 / fe5ce213 / d2075bd9 / 6af5758e / 4f1b954b / ff9e5507 / 3520e824 / 0f0121d1 / 047e5ab7 / c08b3822 / fadc33ca / e87733cb / 0c424b27 / 982b85cc / ce9efdce / 8b2bb7fa / 9a8bcba6 (origin/dev red baseline)",
+      "terminal_output_sha256": "ee5b65f46a404d09966f3784337e3e44abdc1c4e49d02cce3ca3ab1b57c0e925"
     }
   ],
   "independent_candidate_finding": {
@@ -237,9 +237,9 @@
     },
     {
       "id": "B4_CI_SCOPE",
-      "status": "blocked_waiting_human_ops",
-      "owner": "Human/Ops (artifact-contract admission)",
-      "reason": "Required CI check Smoke acceptance failed on 12/3820 tests (run 47014380666/job/143940435878) solely due to hardcoded connector counts in two out-of-scope test files: services/source_ingestion/tests/test_source_management_import.py (hardcodes 58 definitions -> 59, 39 configured connectors -> 40, also breaking 2 callers in test_source_registry_read_cost.py) and services/source_ingestion/tests/test_reconcile_tolerates_newer_state.py:608,618 (hardcodes 32 bindings -> 33). Requires Human/Ops artifact-contract admission (or separate dev fix) before re-handoff."
+      "status": "resolved_pending_review",
+      "owner": "Antigravity (aligned after Human/Ops artifact-contract admission) / Codex2 (independent review)",
+      "reason": "Human/Ops admitted test_source_management_import.py and test_reconcile_tolerates_newer_state.py into the task artifact contract. Updated exact counts for the added default collector-tw-corporate-actions connector (59 code definitions, 40 hosted-shaped configured connectors, 33 current-revision bindings and readback snapshots) while preserving the historical PRE_CHANGE_REVISION 32-binding assertion, named identity/behavior tests, and test_source_registry_read_cost.py's existing import (27 passed, 0 failed)."
     }
   ],
   "residual_findings": [
@@ -278,8 +278,7 @@
     "probe_test": "Offline test requires all three positive events, proves fail before 6669 evidence and success after, and verifies database mtime/size unchanged. Not hosted evidence."
   },
   "acceptance_remaining": [
-    "Human/Ops artifact-contract admission (or dev fix) for out-of-scope hardcoded connector counts in test_source_management_import.py and test_reconcile_tolerates_newer_state.py so required Smoke acceptance CI passes",
-    "Independent Codex2 review of exact B1+B2+B3 head and green required CI checks",
+    "Green required Branch CI Gate checks (including Smoke acceptance) on the new PR #8298 head and independent Codex2 review of exact B1+B2+B3+connector-contract-test head",
     "Coordinator relay/acknowledgement of frozen consumer contract from 2dc972b7, 77b586b6, and 5724fc3b before merge",
     "Separate explicit operator hold: collector install/backfill, first serving Root, known-instance read-only probe, three trading days without dead letters"
   ],
