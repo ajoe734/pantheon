@@ -110,8 +110,38 @@
     "Full Consultation batch preceded the final legacy request-only GET recovery and detail-projection assertion; final post-rebase 19-case focused batch and full 11-case real-owner batch cover those additions.",
     "One post-rebase real-owner setup attempt failed because Docker reassigned its ephemeral host port after restart. Read the actual port and reran: terminal result 11 passed, zero skipped; setup errors are not counted as passes."
   ],
-  "source_tested_commit": "9449bfe59e2979bb79bc7a7e1dfb700de894a34d",
-  "verification": [
+  "source_tested_commit": "42da4f8dd55b0ce864261d3883e64da077c75e59",
+  "verification_limits": [
+    "No new model turn or hosted product write; source proof is local fixture validation, not hosted acceptance.",
+    "The model is doubled at the adapter/Consultation seam. Actual Research HTTP routes and PostgreSQL16 exercise real one-ticket page continuation, original return/review, independent dispatch and restart readback.",
+    "The supplied historical verifier at a1fde34752f55e829c2615f79b0c9849cb543572 reported exactly one genuine historical duplicate and zero unavailable owner reads. That GET-only verifier implementation is unchanged in this continuation.",
+    "No shared Research canonical-ID validator was found; the exact rt-action- plus 32 lowercase hex namespace matches ResearchWriteOwner._create_meeting_ticket. The namespace guard performs no existence lookup.",
+    "The new exact head still requires independent Antigravity review and canonical integration; prior approval/checks do not attest the new head."
+  ],
+  "failed_attempts": [
+    {
+      "scope": "First real-owner batch",
+      "result": "2 failed, 11 passed; new schema fixture could not import adapter siblings. Fixed fixture with monkeypatch.syspath_prepend and normal schema import.",
+      "exit_code": 1
+    },
+    {
+      "scope": "Second real-owner batch on full root filesystem",
+      "result": "1 failed, 12 passed; truncated OODA JSONL. Root filesystem was 100% used; tmpfs rerun passed all 13. Storage interference inferred from contemporaneous ENOSPC and isolated rerun.",
+      "exit_code": 1
+    },
+    {
+      "scope": "First full Consultation batch on full root filesystem",
+      "result": "1 failed, 241 passed; explicit OSError ENOSPC. Tmpfs rerun passed all 242.",
+      "exit_code": 1
+    }
+  ],
+  "supplied_reproducer_sha256": "a74d89282febe44b31c5db88a1716b6432760d00a7e32dea68485dcbce456811",
+  "recovery": {
+    "preserved_source_head": "f454649ec3f0d06f6e8c562ae099e8f3230a149e",
+    "quarantined_diff_sha256": "e91d1085006b62b3dde0730660530074dce7fa75e98fa2b73f780551babc7b32",
+    "restoration": "Inspected manifest and patch; restored task-owned files only, then anchored in 21ce0673a. Corrected test-only adapter import in 9449bfe59."
+  },
+  "paged_identity_verification": [
     {
       "command": "TMPDIR=/dev/shm/consult-original-return-validation timeout 240s .venv-pantheon/bin/python -m pytest services/consultation/tests/test_persona_meetings.py services/consultation/tests/test_meeting_action_review_evidence_binding.py -q --disable-warnings -p no:cacheprovider --basetemp=/dev/shm/consult-original-return-validation/consultation",
       "result": "242 passed, 1 warning in 175.01s",
@@ -143,34 +173,65 @@
       "exit_code": 0
     }
   ],
-  "verification_limits": [
-    "No new model turn or hosted product write; source proof is local fixture validation, not hosted acceptance.",
-    "The model is doubled at the adapter/Consultation seam. Actual Research HTTP routes and PostgreSQL16 exercise real one-ticket page continuation, original return/review, independent dispatch and restart readback.",
-    "The supplied historical verifier at a1fde34752f55e829c2615f79b0c9849cb543572 reported exactly one genuine historical duplicate and zero unavailable owner reads. That GET-only verifier implementation is unchanged in this continuation.",
-    "No shared Research canonical-ID validator was found; the exact rt-action- plus 32 lowercase hex namespace matches ResearchWriteOwner._create_meeting_ticket. The namespace guard performs no existence lookup.",
-    "The new exact head still requires independent Antigravity review and canonical integration; prior approval/checks do not attest the new head."
-  ],
-  "failed_attempts": [
+  "paged_identity_source_tested_commit": "9449bfe59e2979bb79bc7a7e1dfb700de894a34d",
+  "cached_human_receipt_followup": {
+    "review_rejected_head": "cb7517c539824821fbb4c72720e40b55740873f6",
+    "scope": "Restore normal cached receipt replay after existing human validations; retain historical identity-collision receipt readback before them.",
+    "regression_before_fix": {
+      "exit_code": 1,
+      "result": "7 failed, 9 passed, 178 deselected, 1 warning in 4.16s; expected red regression run against cb7517c product code with the 16 new controls."
+    },
+    "controls": "Unresolvable target; None/empty/whitespace/list/integer/overlong requirement; valid operator. Each with normal source and historical collision, two restarted frozen replays, zero owner calls and byte-identical ledger.",
+    "supplied_reproducer_sha256": "199907b27522336745c6be9927f2283e47bc44ebb370e610d7439bc2909f6768",
+    "supplied_reproducer_result": {
+      "unresolvable": {
+        "state": "dispatch_pending",
+        "error": "human_assignee_unresolvable_use_operator_inbox",
+        "ticket_visible": false
+      },
+      "missing_reason": {
+        "state": "dispatch_pending",
+        "error": "human_requirement_required_or_unbounded",
+        "ticket_visible": false
+      },
+      "valid": {
+        "state": "open",
+        "error": null,
+        "ticket_visible": true
+      }
+    },
+    "runtime_budget": "Unchanged existing cadence, caps, request/receipt schema and cleanup; no additional ledger writes on these cache paths. README runtime budget still applies."
+  },
+  "verification": [
     {
-      "scope": "First real-owner batch",
-      "result": "2 failed, 11 passed; new schema fixture could not import adapter siblings. Fixed fixture with monkeypatch.syspath_prepend and normal schema import.",
-      "exit_code": 1
+      "command": "timeout 60s .venv-pantheon/bin/python -m pytest services/consultation/tests/test_persona_meetings.py -q -k 'cached_human_receipt or historical_duplicate or paged_research_ticket_source or human_reason_frozen or human_action_requires or frozen_invented_human' --disable-warnings -p no:cacheprovider --basetemp=/dev/shm/consult-original-return-validation/cached-after",
+      "result": "37 passed, 157 deselected, 1 warning in 4.59s",
+      "exit_code": 0
     },
     {
-      "scope": "Second real-owner batch on full root filesystem",
-      "result": "1 failed, 12 passed; truncated OODA JSONL. Root filesystem was 100% used; tmpfs rerun passed all 13. Storage interference inferred from contemporaneous ENOSPC and isolated rerun.",
-      "exit_code": 1
+      "command": "RESEARCH_MEETING_TEST_DSN=postgresql://postgres@127.0.0.1:32907/postgres TMPDIR=/dev/shm/consult-original-return-validation timeout 120s .venv-pantheon/bin/python -m pytest services/consultation/tests/test_persona_meeting_action_loop.py -q --disable-warnings -p no:cacheprovider --basetemp=/dev/shm/consult-original-return-validation/human-research",
+      "result": "13 passed, 157 warnings in 19.79s; zero skips; actual Research HTTP and isolated PostgreSQL16",
+      "exit_code": 0
     },
     {
-      "scope": "First full Consultation batch on full root filesystem",
-      "result": "1 failed, 241 passed; explicit OSError ENOSPC. Tmpfs rerun passed all 242.",
-      "exit_code": 1
+      "command": "TMPDIR=/dev/shm/consult-original-return-validation timeout 120s .venv-pantheon/bin/python -m pytest services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py acceptance/test_meeting_action_followthrough.py -q --disable-warnings -p no:cacheprovider --basetemp=/dev/shm/consult-original-return-validation/human-adapter-acceptance",
+      "result": "193 passed, 1 warning in 13.79s",
+      "exit_code": 0
+    },
+    {
+      "command": "PYTHONPATH=. timeout 30s .venv-pantheon/bin/python <supplied evidence directory>/replay-chair-cached-human-receipt.py",
+      "result": "Two invalid human cached receipts remain pending without ticket; valid operator replays open; no owner calls",
+      "exit_code": 0
+    },
+    {
+      "command": "PYTHONPATH=. timeout 30s .venv-pantheon/bin/python docs/deployment/evidence/CONSULT-CHAIR-ORIGINAL-RETURN-20261203/replay.py",
+      "result": "Ten asserted historical-ID replay cases passed; no owner writes",
+      "exit_code": 0
+    },
+    {
+      "command": "PYTHONPATH=. timeout 30s .venv-pantheon/bin/python <supplied evidence directory>/replay-chair-paged-prior-identity.py docs/deployment/evidence/CONSULT-CHAIR-ORIGINAL-RETURN-20261203/qinghe-dec3-two-ticket-requirements.json 42da4f8dd55b0ce864261d3883e64da077c75e59",
+      "result": "Loaded/plain-next-page/typed-next-page refused; independent-v14-valuation adopted; no writes",
+      "exit_code": 0
     }
-  ],
-  "supplied_reproducer_sha256": "a74d89282febe44b31c5db88a1716b6432760d00a7e32dea68485dcbce456811",
-  "recovery": {
-    "preserved_source_head": "f454649ec3f0d06f6e8c562ae099e8f3230a149e",
-    "quarantined_diff_sha256": "e91d1085006b62b3dde0730660530074dce7fa75e98fa2b73f780551babc7b32",
-    "restoration": "Inspected manifest and patch; restored task-owned files only, then anchored in 21ce0673a. Corrected test-only adapter import in 9449bfe59."
-  }
+  ]
 }

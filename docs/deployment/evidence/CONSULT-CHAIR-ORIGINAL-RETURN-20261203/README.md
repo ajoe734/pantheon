@@ -77,6 +77,18 @@ receipt is acknowledged. A lost response can require replay of an independent
 request under its unchanged idempotency key; it cannot create a second ticket.
 No async preparation, native child, P0-B rollout, trading or capital path changes.
 
+The cached human-receipt follow-up restores the ordinary replay order: validate
+the human assignee and bounded human requirement before reading an ordinary
+cached receipt. An unresolvable target or invalid requirement stays
+`dispatch_pending` with its existing specific error, without copying the cached
+ticket into the frozen action or calling Research. A valid operator assignment
+still replays `open`. Historical identity-collision receipts retain their earlier
+readback exception, even with invalid human fields; the ledger remains unchanged
+and no ticket is re-dispatched. Sixteen regression controls cover both paths,
+all six invalid requirement shapes, the unresolvable target, the valid operator,
+and repeated restart from the original frozen action. Before this repair, seven
+ordinary invalid cases failed while the nine positive/history controls passed.
+
 The unchanged supplied capture `8340-paged-prior-identity.json` and external
 `replay-chair-paged-prior-identity.py` captured a controlled counterexample at
 `a1fde34752f55e829c2615f79b0c9849cb543572`: the same actual original was refused
