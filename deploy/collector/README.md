@@ -1046,6 +1046,15 @@ and 39 live `ETFortune/announcementList` page sizes sampled 2026-12-03, mean
   retained <=90 days; hosted SQLite ~33 KiB/day and hosted JSONL ~0.94 MiB/day
   before write-time pruning; 0 new writers).
 
+- **Preferred-share stock-dividend detail** (`SOURCE-TW-CORPORATE-ACTION-PREFERRED-SHARE-DETAIL-20261203`):
+  `TWT49UDetail` for preferred shares (e.g. `1312A`, `8112A`) publishes
+  `F. 按特別股股東持股比例每千股無償配股`, `G. 按特別股股東持股比例每千股有償認股` and `每股認購金額`
+  instead of the common `A.` and `按股東持股比例每千股認購` labels. Both layouts are read by label
+  (`parse_twse_stock_dividend_detail`); a non-zero G (or common subscription) makes a `rights_issue` row, and
+  a layout with neither label set fails closed naming the symbol, effective date and missing label. No new
+  request kinds, detail requests per window unchanged, per-run caps / 128 MiB cache cleanup unchanged, daily
+  7-day run budget unchanged (1 run/day, 11-31 requests, 1 bundle/day).
+
 Consumer contract for dataset owner `2dc972b7`
 (`GOVERNED-PRICES-SPLIT-ADJUSTED-DATASET-AND-POOL-MARKET-20261202`), paper owner
 `77b586b6` (`PAPER-QUANTITY-CORPORATE-ACTION-ADJUST-20261202`), and

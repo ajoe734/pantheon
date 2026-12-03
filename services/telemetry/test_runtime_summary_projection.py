@@ -37,6 +37,110 @@ class TestPaperAccountSummaryCarry(unittest.TestCase):
         event["metadata"] = {"account_facts": {"fill_count": len(self.rows)}}
         return event
 
+    def series_store(self, path=None):
+        store = self.connect(RuntimeSummaryProjectionStore(path))
+        store.project_event(self.rows[0])
+        for status in ("marks_unavailable", "invalid_ledger"):
+            event = self.heartbeat("old")
+            event["event_id"] = status
+            event["metadata"]["performance_telemetry"] = {
+                "status": status, "attempted_at": event["created_at"]}
+            store.project_event(event)
+        return store
+
+    def test_verified_forward_keeps_original_series_and_publishes_lineage_on_restart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "summary.json"
+            store = self.series_store(path)
+            before = store.get(self.rows[0]["runtime_id"], tenant_id=self.rows[0]["tenant_id"])
+            summary = store.project_event(self.heartbeat())
+            self.assertEqual(summary["paper_account_lineage_binding_ids"], ["old", "new"])
+            for key in ("quarter_equity_observations", "order_execution_observations"):
+                self.assertTrue(before[key])
+                self.assertEqual(summary[key], before[key])
+            self.assertEqual([row["reason"] for row in summary["quarter_equity_observations"]],
+                             ["marks_unavailable", "invalid_ledger"])
+            # Latest scalars remain scoped to the successor, even with old facts.
+            self.assertIsNone(summary["fill_rate"])
+            self.assertNotIn("pnl", summary)
+            self.assertNotIn("drawdown", summary)
+            new_order = self.heartbeat()
+            new_order.update(event_type="order_rejection", event_id="new-order",
+                             metrics={"order_quantity": 4})
+            summary = store.project_event(new_order)
+            self.assertEqual(summary["fill_rate_details"]["denominator"], 4)
+            self.assertEqual(summary["order_execution_observations"][:-1], before["order_execution_observations"])
+            unknown = self.heartbeat()
+            unknown["metadata"]["performance_telemetry"] = {
+                "status": "marks_unavailable", "attempted_at": unknown["created_at"]}
+            summary = store.project_event(unknown)
+            self.assertEqual(summary["quarter_equity_observations"][:-1], before["quarter_equity_observations"])
+            self.assertEqual(summary["quarter_equity_observations"][-1]["binding_id"], "new")
+            restarted = self.connect(RuntimeSummaryProjectionStore(path))
+            after = restarted.project_event(self.heartbeat())
+            for key in ("quarter_equity_observations", "order_execution_observations",
+                        "paper_account_lineage_binding_ids"):
+                self.assertEqual(after[key], summary[key])
+            # A rejected predecessor reclaim cannot erase the accepted carry.
+            late = restarted.project_event(self.heartbeat("old"))
+            self.assertEqual(late["binding_id"], "new")
+            self.assertEqual(late["paper_account_lineage_binding_ids"], ["old", "new"])
+
+    def test_unverified_forward_and_failed_recovery_clear_series_and_public_lineage(self):
+        for failure in ("unverified", "incomplete"):
+            with self.subTest(failure=failure):
+                self.bindings = self.fixture.bindings()
+                store = self.series_store()
+                if failure == "unverified":
+                    self.bindings[-1]["metadata"] = {}
+                else:
+                    self.source.paper_account_snapshot.side_effect = lambda *_: {"complete": False}
+                # Simulate an earlier carry field: an unverified replacement
+                # must remove it along with the historical series.
+                current = next(iter(store._summaries.values()))
+                current["paper_account_lineage_binding_ids"] = ["ancestor", "old"]
+                event = self.heartbeat()
+                event["metadata"]["runtime_binding_effective_at"] = event["created_at"]
+                summary = store.project_event(event)
+                self.assertEqual(summary["binding_id"], "new")
+                for key in ("quarter_equity_observations", "order_execution_observations",
+                            "paper_account_lineage_binding_ids"):
+                    self.assertFalse(summary.get(key), key)
+
+    def test_verified_forward_drops_foreign_binding_samples_only(self):
+        store = self.series_store()
+        current = next(iter(store._summaries.values()))
+        for key in ("quarter_equity_observations", "order_execution_observations"):
+            current[key].append({**current[key][0], "binding_id": "foreign"})
+        summary = store.project_event(self.heartbeat())
+        for key in ("quarter_equity_observations", "order_execution_observations"):
+            self.assertTrue(summary[key])
+            self.assertEqual({row["binding_id"] for row in summary[key]}, {"old"})
+
+    def test_carried_series_trim_previous_quarter_boundary_and_delayed_replay(self):
+        store = self.series_store()
+        current = next(iter(store._summaries.values()))
+        times = ["2026-06-30T23:59:59Z", "2026-07-01T00:00:00Z",
+                 "2026-10-01T00:00:00Z", "2026-12-02T09:59:59Z"]
+        expected = {}
+        for key in ("quarter_equity_observations", "order_execution_observations"):
+            current[key] = [{**current[key][0], "as_of": at, "event_id": at} for at in times]
+            expected[key] = current[key][1:]
+        summary = store.project_event(self.heartbeat())
+        for key, rows in expected.items():
+            self.assertEqual(summary[key], rows)
+        # Jan 1 moves the lower boundary to Oct 1, including on a heartbeat
+        # that appends no fact. Subsequent old deliveries cannot undo pruning.
+        event = self.heartbeat()
+        event["created_at"] = "2027-01-01T00:00:00Z"
+        store.project_event(event)
+        delayed = self.heartbeat()
+        delayed["metadata"]["performance_telemetry"] = {
+            "status": "invalid_ledger", "attempted_at": "2026-07-01T00:00:00Z"}
+        summary = store.project_event(delayed)
+        for key, rows in expected.items():
+            self.assertEqual(summary[key], rows[1:])
+
     def test_forward_rollover_keeps_account_book_then_sell_closes_long_and_retry_is_idempotent(self):
         from services.execution.lean_runtime.paper_runtime import paper_account_identity
         with tempfile.TemporaryDirectory() as tmp:

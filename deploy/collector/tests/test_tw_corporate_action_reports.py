@@ -287,6 +287,50 @@ def test_etf_notice_parser_fails_closed_on_missing_or_contradictory_fields():
         )
 
 
+RECORDED_TWT49U_DETAILS = {
+    ("1312A", "20260611"): "twse-1312A-20260611-detail.json",
+    ("8112A", "20260706"): "twse-8112A-20260706-detail.json",
+    ("1312", "20260611"): "twse-1312-20260611-detail.json",
+    ("3717", "20260528"): "twse-3717-20260528-detail.json",
+}
+
+
+def _detail_row(name, symbol, effective):
+    from collector_stack.real_parsers import corporate_action_table, parse_twse_stock_dividend_detail
+    fields, values = corporate_action_table(json.loads((FIXTURES / name).read_bytes()), "TWSE")
+    return parse_twse_stock_dividend_detail(dict(zip(fields, values[0])), symbol, effective)
+
+
+def test_preferred_share_detail_layout_is_read_from_published_labels():
+    one = _detail_row("twse-1312A-20260611-detail.json", "1312A", "2026-06-11")
+    assert one["ratio_as_published"] == "0 股" and one["quantity_factor"] == 1.0
+    assert one["cash_dividend"] == 0 and one["rights"] is True
+    assert one["rights_subscription_per_thousand_as_published"] == "284.04 股"
+    assert one["subscription_price_as_published"] == "14 元／股"
+    two = _detail_row("twse-8112A-20260706-detail.json", "8112A", "2026-07-06")
+    assert two["cash_dividend"] == 2.025 and two["rights"] is True
+    assert two["rights_subscription_per_thousand_as_published"] == "57.94 股"
+    assert two["subscription_price_as_published"] == "66 元／股"
+
+
+@pytest.mark.parametrize("name,symbol,effective", [("twse-1312-20260611-detail.json", "1312", "2026-06-11"),
+                                                   ("twse-3717-20260528-detail.json", "3717", "2026-05-28")])
+def test_common_share_detail_layout_keeps_rights_result(name, symbol, effective):
+    got = _detail_row(name, symbol, effective)
+    assert got["ratio_as_published"] == "0 股" and got["quantity_factor"] == 1.0
+    assert got["cash_dividend"] == 0 and got["rights"] is True
+    assert not any(k.startswith(("rights_subscription", "subscription_price")) for k in got)
+
+
+def test_unknown_detail_layout_fails_closed_naming_symbol_date_and_label():
+    from collector_stack.real_parsers import CorporateActionParseError, parse_twse_stock_dividend_detail
+    with pytest.raises(CorporateActionParseError, match=r"9999A 2026-07-06.*missing label"):
+        parse_twse_stock_dividend_detail({"(每股配發現金股利)除息": "0 元／股", "Z. 其他": "1 股"}, "9999A", "2026-07-06")
+    partial = {"(每股配發現金股利)除息": "0 元／股", "F. 按特別股股東持股比例每千股無償配股": "0 股"}
+    with pytest.raises(CorporateActionParseError, match=r"9999A 2026-07-06.*G\. 按特別股"):
+        parse_twse_stock_dividend_detail(partial, "9999A", "2026-07-06")
+
+
 def test_6669_is_stock_dividend_not_unexplained_crash():
     rows = parse_corporate_action_report(json.loads((FIXTURES / "twse-dividend.json").read_bytes()),venue="TWSE",report="dividend")
     row = next(r for r in rows if r["symbol"] == "6669")
@@ -618,9 +662,13 @@ def _build_two_year_sliced_transport() -> tuple[FixtureTransport, dict[str, int]
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         elif parsed.path == "/rwd/zh/exRight/TWT49UDetail":
             sym = qs["STK_NO"][0]
-            payload = json.loads(json.dumps(div_detail_template))
-            payload["data"][0][0] = sym
-            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            recorded = RECORDED_TWT49U_DETAILS.get((sym, qs["T1"][0]))
+            if recorded:
+                body = (FIXTURES / recorded).read_bytes()
+            else:
+                payload = json.loads(json.dumps(div_detail_template))
+                payload["data"][0][0] = sym
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         elif parsed.path in loaded_reports:
             venue, raw_payload, date_col = loaded_reports[parsed.path]
             start_iso = corporate_action_date(qs["startDate"][0])
@@ -841,3 +889,27 @@ def test_windowed_history_stops_at_first_incomplete_window_with_range(tmp_path, 
         "end_date": "2025-05-13",
         "run_id": "capital-history-2025-02-11-2025-05-13",
     }
+
+
+def test_recorded_window_seven_with_preferred_shares_completes(tmp_path, test_hasher):
+    from datetime import datetime, timezone
+    from collector_stack.backfill import run_corporate_action_backfill
+    from collector_stack.runner import CollectorRunner
+
+    transport, stats = _build_two_year_sliced_transport()
+    start, end = "2026-05-17", "2026-08-16"
+    runner = CollectorRunner(load_collector_config(env={}), root_dir=tmp_path,
+                             hasher=test_hasher, transport=transport)
+    result = run_corporate_action_backfill(runner, start_date=start, end_date=end, allow_disabled=True,
+                                          now=datetime(2026, 12, 3, 12, tzinfo=timezone.utc))
+    assert result["complete"] is True
+    bundle = tmp_path / "bundles" / TwCorporateActionSpider.source_id / "2026-12-03" / result["run_id"]
+    rows = [json.loads(line) for line in (bundle / "items.jsonl").read_text().splitlines()]
+    actions = {(r["symbol"], r["effective_date"]): r for r in rows
+               if r["dataset"] == "tw_corporate_action" and r["venue"] == "TWSE"}
+    for key, cash in ((("1312A", "2026-06-11"), 0), (("8112A", "2026-07-06"), 2.025)):
+        assert actions[key]["action_type"] == "rights_issue"
+        assert actions[key]["ratio_as_published"] == "0 股" and actions[key]["quantity_factor"] == 1.0
+        assert actions[key]["cash_dividend"] == cash
+    assert actions[("1312", "2026-06-11")]["action_type"] == "rights_issue"
+    assert len(transport.calls) <= 1024 and stats["response_bytes"] <= 64 * 1024 * 1024
