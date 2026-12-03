@@ -323,11 +323,13 @@ def classify_meeting_origin(meeting: Mapping[str, Any], packets: Iterable[Mappin
                             "cited_item_sourced": sourced and bool(i.get("citations")),
                             "retrieved_with_the_question": bool(question) and question[:200] in used,
                             "not_test_or_unavailable": not tested and search.get("status") in (None, "ok")}
-                owner_fact = sourced and i.get("retrieval_mode") == "owner_read" and "@" in str(i.get("source_id"))
+                owner_fact = sourced and i.get("retrieval_mode") == "owner_read"
                 return {"persona_assessed_same_question_and_item": assessed,
                         "cited_item_sourced": sourced,
                         "retrieved_with_the_question": owner_fact,
-                        "not_test_or_unavailable": not tested}
+                        # An owner row that itself reports unavailable/zero-evidence is not a usable fact.
+                        "not_test_or_unavailable": not tested and not fields.get("unavailable_reason")
+                        and str(fields.get("status") or "").lower() != "unavailable"}
 
             candidates = [_item_checks(i) for i in items if i.get("item_id") in shared]
             best = max(candidates, key=lambda c: (all(c.values()), sum(c.values())),

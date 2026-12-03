@@ -586,11 +586,24 @@ def test_direct_owner_fact_controls_stay_unproven():
             (_direct_packet(role="unresolved"), _direct_meeting()),
             (_direct_packet(item_id="other"), _direct_meeting()),
             (_direct_packet(), _direct_meeting(case_file_items=[{"item_id": DIRECT, "kind": "strategy_pool", "source_owner": "persona",
-                                                               "source_id": "persona-alpha", "retrieval_mode": "owner_read"}])),
-            (_direct_packet(), _direct_meeting(case_file_items=[{"item_id": DIRECT, "kind": "strategy_pool", "source_owner": "persona",
                                                                "source_id": "persona-alpha@6", "retrieval_mode": "search"}])),
             (_direct_packet(), _direct_meeting(case_file_items=[{"item_id": DIRECT, "kind": "strategy_pool", "source_owner": "persona",
                                                                "source_id": "persona-alpha@6", "retrieval_mode": "owner_read",
                                                                "origin": "test"}]))):
         got = pd.classify_meeting_origin(meeting, [packet], [PID])
         assert got["cites_relevant_evidence"] is None
+
+
+@pytest.mark.parametrize("kind,owner,source_id,fields,proven", [
+    ("strategy_pool", "persona", "persona-alpha@6", {"pool_version": 6}, True),
+    ("registry_entry", "registry", "artifact-x", {"strategy_family": "momentum"}, True),
+    ("member_virtual_book", "telemetry", "artifact-x", {"observation_count": 6}, True),
+    ("member_virtual_book", "telemetry", "artifact-x",
+     {"observation_count": 0, "status": "unavailable", "unavailable_reason": "zero_observations"}, False),
+])
+def test_three_original_owner_kinds_judged_on_owner_read_not_id_punctuation(kind, owner, source_id, fields, proven):
+    item = {"item_id": "facts:" + kind, "kind": kind, "source_owner": owner, "source_id": source_id,
+            "retrieval_mode": "owner_read", "subject_fields": fields}
+    meeting = _direct_meeting(evidence_refs=[item["item_id"]], case_file_items=[item])
+    got = pd.classify_meeting_origin(meeting, [_direct_packet(item_id=item["item_id"])], [PID])
+    assert got["cites_relevant_evidence"] is (True if proven else None)
