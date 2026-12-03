@@ -15,12 +15,106 @@
   "preserved_round_four_evidence": "docs/deployment/evidence/BFF-COCKPIT-SECTION-PARALLEL-READS-20261202/evidence.json",
   "removed_test": "tests/test_cockpit_section_start_order.py asserts the reverted parallel section behavior and is removed by the inverse merge patch, not to pass tests.",
   "validation": {
-    "status": "pending"
+    "status": "in_progress",
+    "batches": [
+      {
+        "name": "combined_focused",
+        "limit_seconds": 300,
+        "exit_code": 124,
+        "result": "Timed out after 158 progress dots, no assertion failure output; not passed. Replaced by independently bounded profiling and contract batches."
+      },
+      {
+        "name": "local_roster",
+        "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q -s -p no:cacheprovider services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py::test_reverted_cockpit_keeps_hosted_roster_under_six_concurrent_reads",
+        "exit_code": 0,
+        "result": "1 passed, 3 warnings in 31.06s"
+      },
+      {
+        "name": "control_plane_service_slice",
+        "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control_plane services/control-plane/bff/pm12/test_holdings_serving_binding.py services/control-plane/bff/test_persona_provisioning_route_security.py",
+        "exit_code": 0,
+        "result": "36 passed, 3 warnings in 14.22s"
+      }
+    ]
   },
   "hosted_acceptance": {
     "status": "pending",
     "owner": "chain owner after deploy",
-    "requirement": "Ten rounds of six control-room reads; all 200, cockpit verified runtime count matches standalone pulse or surface reason read_timeout."
+    "requirement": "Ten rounds of six control-room reads; all 200, cockpit verified runtime count matches standalone pulse or surface reason read_timeout.",
+    "routes": [
+      "cockpit",
+      "portfolio-book",
+      "quarterly-ranking",
+      "quarterly-ranking/formula",
+      "data-sources/summary?page_size=200",
+      "shell-summary"
+    ]
   },
-  "residual_findings": []
+  "residual_findings": [
+    {
+      "finding": "Restored hosted_acceptance defaults cover five routes, without shell-summary and without page_size=200. This is the required inverse of #8287, not a six-route hosted acceptance result.",
+      "disposition": "RC3 WP3.4 chain owner must use an explicit six-read harness (or #8355 probe when merged); round five owns future defaults. New local regression lists all six current routes explicitly."
+    }
+  ],
+  "source_invariants": {
+    "anchor_commit": "0620c0c2105deaa9dfd1e7feedd98fa7c9825daf",
+    "round_four_evidence_sha256": "ada67d374f08352fadfa0fc120d7a4ae3ba866a21d9be7d4e621e691b23e7e05",
+    "round_four_evidence_unchanged": true,
+    "later_commit_kept": "0bccea65ae57c7f09340f450d2a34ee3b5d01b7f: currency cohort key and dimensionless fraction unit; only service delta against pre-#8287 tree.",
+    "pre_round_four_bytes_match": [
+      "management_read_models/router.py",
+      "tests/test_bff_management_cockpit.py",
+      "tests/test_cockpit_idle_and_routes_cpu.py",
+      "tests/test_cockpit_fanout_cpu.py"
+    ],
+    "hosted_scale_test_delta": "Pre-#8287 fixture and assertions restored byte-for-byte, plus one new ten-round identity regression test.",
+    "pr_8355": "Still OPEN at validation time; no #8355 source is present in the base and no #8355 line was edited. PR diff inspected: its new tests do not assert parallel section start order. Refresh onto it if merged before admission.",
+    "unreverted_source_or_test_hunks": []
+  },
+  "test_change_justifications": [
+    {
+      "path": "tests/test_cockpit_section_start_order.py",
+      "change": "Delete all 356 lines from #8287 as required by acceptance 1: section start/dependency order, queue/deadline and parallel/reference parity tests belong to the removed implementation."
+    },
+    {
+      "path": "tests/test_bff_management_cockpit.py",
+      "change": "Exact inverse of #8287: restore ManagementReadTimeout, saturation and generic-error cases; remove built-in TimeoutError case with the reverted router mapping."
+    },
+    {
+      "path": "tests/test_cockpit_fanout_cpu.py",
+      "change": "Exact inverse: restore the pre-round-four owner fixture instead of the concurrent-server substitution."
+    },
+    {
+      "path": "tests/test_cockpit_hosted_scale_routes.py",
+      "change": "Exact inverse: restore server listen backlog and direct instance method resolver; keep all existing assertions. Add identity/roster regression using existing hosted-scale owner rows."
+    },
+    {
+      "path": "tests/test_cockpit_idle_and_routes_cpu.py",
+      "change": "Exact inverse: restore five-route probe defaults and original assertion; new roster test explicitly sends all six current reads."
+    },
+    {
+      "path": "tests/bff_test_architecture_inventory.json",
+      "change": "Remove only the deleted start-order test entry and decrement total/router counts; existing migration/import ceilings remain unchanged."
+    }
+  ],
+  "local_roster_evidence": {
+    "test": "test_reverted_cockpit_keeps_hosted_roster_under_six_concurrent_reads",
+    "fixture": "Existing hosted_scale_dataset: 173 personas (3 hosted trading personas, 1 Agora servant persona, 169 retired), 172 pools, 39 sources, 9 inbox items including 4 large incidents; real bound persona/runtime row identities and telemetry shapes.",
+    "runtime_ids": [
+      "rt-3b65a843",
+      "rt-3252fa75",
+      "rt-ad81501b"
+    ],
+    "rounds": 10,
+    "http_200": true,
+    "verified_runtime_count_each_round": 3,
+    "today_items_each_round": 3,
+    "cockpit_bytes_each_round": 126829,
+    "standalone_pulse_runtime_ids_match_each_round": true,
+    "read_timeout_surfaces": 0,
+    "limits": "Local owner HTTP fixture only. No hosted latency/CPU claim; rounds are immediate cold-cache rounds, not hosted 20-second samples. Fixture includes a non-trading servant persona but no active servant runtime binding; hosted acceptance must verify the actual excluded runtime too."
+  },
+  "runtime_budget": {
+    "change": "Removes the lazy process-wide 40-thread cockpit section executor. No added or changed persistent writer, recurring job or cache. Existing owner pool, cache caps/TTLs and jobs are restored to pre-#8287 behavior."
+  }
 }
