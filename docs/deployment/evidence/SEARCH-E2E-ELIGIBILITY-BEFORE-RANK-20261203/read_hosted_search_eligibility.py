@@ -177,8 +177,7 @@ def _inspect_postgres_readonly(
 
     test_pred = _test_origin_sql_predicate()
     entitlement_pred = (
-        "(license_scope <> %(collector_license)s::text "
-        "OR NOT (metadata ? 'entitlement_tags') OR jsonb_typeof(metadata -> 'entitlement_tags') <> 'array' "
+        "(NOT (metadata ? 'entitlement_tags') OR jsonb_typeof(metadata -> 'entitlement_tags') <> 'array' "
         "OR jsonb_array_length(metadata -> 'entitlement_tags') = 0 OR ("
         "ARRAY(SELECT btrim(v) FROM jsonb_array_elements_text(metadata -> 'entitlement_tags') AS v WHERE btrim(v) <> '') "
         "<@ %(entitlements)s::text[]))"

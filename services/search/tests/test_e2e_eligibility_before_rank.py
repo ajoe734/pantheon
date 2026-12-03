@@ -463,39 +463,81 @@ def test_source_license_policy_entitlement_redistribution_attribution_and_audien
         False, "attribution_required",
     )
 
-    # 6. Legacy non-collector license scopes carrying descriptive entitlement_tags stay
-    # accessible to existing callers authorizing via access_scopes + license_scopes alone
-    # (no global change to product-wide Search defaults), while bundle-only
-    # collector_public_web still strictly requires matching entitlements.
-    for legacy_license, legacy_tag in (
-        ("vendor", "news-e2e-search-smoke-research"),
-        ("community_admitted", "social-research"),
-        ("official_reference", "official_reference"),
+    # 6. Explicit source-owner entitlement_tags are enforced uniformly across
+    # all license categories (SD §8.3 / SA-16 §13.1 — no blanket non-collector
+    # exemption), while classification metadata (tags, source_class,
+    # official_reference_truth) without explicit entitlement_tags is not
+    # conflated with an access right.
+    for owned_license, owned_type, owned_right in (
+        ("vendor", "news", "news-research"),
+        ("community_admitted", "social", "social-research"),
+        ("restricted", "alpha_db", "alpha_db-research"),
+        ("official_reference", "market", "official_reference"),
     ):
-        legacy_ko = _seed_doc(
+        owned_ko = _seed_doc(
             repo,
-            ko_id=f"legacy-{legacy_license}",
-            bundle_id=f"b-legacy-{legacy_license}",
+            ko_id=f"owned-{owned_license}",
+            bundle_id=f"b-owned-{owned_license}",
             tenant_id="tenant-a",
-            source_type="news",
-            license_scope=legacy_license,
-            entitlement_tags=(legacy_tag,),
-            title=f"{legacy_license} legacy source",
+            source_type=owned_type,
+            license_scope=owned_license,
+            entitlement_tags=(owned_right,),
+            bundle_metadata={"external_source_policy": "news_social_alpha_pit_v1"} if owned_type != "market" else {},
+            title=f"{owned_license} owned source",
         )
-        legacy_ctx = SearchAccessContext(
+        owned_item = repo.get_evidence_item(owned_ko.evidence_item_id, tenant_id="tenant-a")
+        owned_bundle = repo.get_bundle(owned_ko.evidence_bundle_id, tenant_id="tenant-a")
+        no_right_ctx = SearchAccessContext(
             persona_id="operator-workbench",
             workspace_id="research-workbench",
             tenant_id="tenant-a",
             access_scopes=("research",),
-            license_scopes=(legacy_license,),
+            license_scopes=(owned_license,),
             entitlements=(),
         )
-        assert legacy_ctx.permits(
-            legacy_ko,
-            repo.get_evidence_item(legacy_ko.evidence_item_id, tenant_id="tenant-a"),
-            repo.get_bundle(legacy_ko.evidence_bundle_id, tenant_id="tenant-a"),
-            purpose="research",
-        ) == (True, None)
+        assert no_right_ctx.permits(owned_ko, owned_item, owned_bundle, purpose="research") == (False, "entitlement")
+        granted_right_ctx = SearchAccessContext(
+            persona_id="operator-workbench",
+            workspace_id="research-workbench",
+            tenant_id="tenant-a",
+            access_scopes=("research",),
+            license_scopes=(owned_license,),
+            entitlements=(owned_right,),
+        )
+        assert granted_right_ctx.permits(owned_ko, owned_item, owned_bundle, purpose="research") == (True, None)
+
+    # Classification tags on official_reference records (no explicit entitlement_tags)
+    # remain accessible to callers holding license_scope=official_reference alone.
+    official_class_ko = _seed_doc(
+        repo,
+        ko_id="official-class-only",
+        bundle_id="b-official-class-only",
+        tenant_id="tenant-a",
+        source_type="market",
+        license_scope="official_reference",
+        entitlement_tags=(),
+        ko_metadata={
+            "source_class": "official_reference",
+            "official_reference_truth": True,
+            "license_policy": {"license_scope": "official_reference", "tags": ["taiwan", "tdcc", "official_reference"]},
+        },
+        bundle_metadata={"source_class": "official_reference", "official_reference_truth": True},
+        title="TDCC official classification-only record",
+    )
+    official_ctx = SearchAccessContext(
+        persona_id="operator-workbench",
+        workspace_id="research-workbench",
+        tenant_id="tenant-a",
+        access_scopes=("research",),
+        license_scopes=("official_reference",),
+        entitlements=(),
+    )
+    assert official_ctx.permits(
+        official_class_ko,
+        repo.get_evidence_item(official_class_ko.evidence_item_id, tenant_id="tenant-a"),
+        repo.get_bundle(official_class_ko.evidence_bundle_id, tenant_id="tenant-a"),
+        purpose="research",
+    ) == (True, None)
 
     ko_mixed = KnowledgeObject(
         knowledge_object_id="mixed-bundle-collector",
@@ -510,6 +552,98 @@ def test_source_license_policy_entitlement_redistribution_attribution_and_audien
         metadata={"tenant_id": "tenant-a", "attribution": "arXiv isolated local fixture"},
     )
     assert no_ent.permits(ko_mixed, item, bundle, purpose="decision_case_file") == (False, "entitlement")
+
+
+def test_strict_http_enforces_explicit_source_entitlements_across_all_license_scopes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Strict JWT ranked and exact endpoints enforce explicit source-owner rights across every license scope."""
+    monkeypatch.setenv("PANTHEON_SEARCH_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_SEARCH_JWT_SECRET", JWT_SECRET)
+    monkeypatch.setenv("PANTHEON_SEARCH_BACKEND", "jsonl")
+
+    cases = (
+        ("vendor", "news", "news-research", {"external_source_policy": "news_social_alpha_pit_v1"}),
+        ("community_admitted", "social", "social-research", {"external_source_policy": "news_social_alpha_pit_v1"}),
+        ("restricted", "alpha_db", "alpha_db-research", {"external_source_policy": "news_social_alpha_pit_v1"}),
+        ("collector_public_web", "paper", "paper-research", {}),
+    )
+    for license_scope, source_type, right, bmeta in cases:
+        repo = InMemoryEvidenceRepository()
+        ko = _seed_doc(
+            repo,
+            ko_id="owned-source-2330",
+            bundle_id="owned-bundle",
+            source_type=source_type,
+            license_scope=license_scope,
+            entitlement_tags=(right,),
+            bundle_metadata=bmeta,
+        )
+        d = tmp_path / license_scope
+        d.mkdir(parents=True, exist_ok=True)
+        app = create_app(
+            index_store_path=d / "idx.jsonl",
+            evidence_store_path=d / "ev.jsonl",
+            materialize_store_path=d / "mat.jsonl",
+            pipeline_store_path=d / "pipe.jsonl",
+            evidence_repository=repo,
+        )
+        with TestClient(app) as client:
+            for has_right in (False, True):
+                entitlements = [right] if has_right else []
+                token = encode_jwt_hs256(
+                    {
+                        "sub": "verified-reader",
+                        "roles": ["researcher"],
+                        "tenant_id": "tenant-a",
+                        "license_scopes": [license_scope],
+                        "access_scopes": ["research"],
+                        "entitlements": entitlements,
+                        "exp": int(time.time()) + 600,
+                    },
+                    secret=JWT_SECRET,
+                )
+                headers = {"Authorization": f"Bearer {token}"}
+                ctx = {
+                    "actor_ref": "verified-reader",
+                    "persona_id": "p1",
+                    "workspace_id": "tenant-a",
+                    "role_refs": ["researcher"],
+                    "environment": "paper",
+                    "access_scopes": ["research"],
+                    "license_scopes": [license_scope],
+                    "entitlements": entitlements,
+                    "tenant_id": "tenant-a",
+                }
+                common = {
+                    "actor_ref": "verified-reader",
+                    "role_refs": ["researcher"],
+                    "purpose": "decision_case_file",
+                    "persona_id": "p1",
+                    "workspace_id": "tenant-a",
+                    "source_types": [source_type],
+                    "access_context": ctx,
+                }
+                ranked = client.post(
+                    "/api/search/v2/query",
+                    json={**common, "query": "2330 momentum", "retrieval_mode": "keyword", "top_k": 1},
+                    headers=headers,
+                )
+                exact = client.post(
+                    "/api/search/v2/citations/resolve",
+                    json={
+                        **common,
+                        "knowledge_object_id": ko.knowledge_object_id,
+                        "evidence_bundle_id": ko.evidence_bundle_id,
+                        "shared_visibility_only": True,
+                    },
+                    headers=headers,
+                )
+                assert ranked.status_code == 200
+                assert exact.status_code == 200
+                expected_ids = ["owned-source-2330"] if has_right else []
+                assert [r["result_id"] for r in ranked.json().get("results", [])] == expected_ids
+                assert exact.json().get("eligible") is has_right
 
 
 def test_strict_http_rejects_forged_license_and_entitlement_and_honors_verified_jwt(
@@ -760,7 +894,8 @@ def test_pg_pre_ranking_excludes_legacy_and_upstream_e2e_across_all_modes() -> N
     )
     rec_foreign = _knowledge_object_to_retrieval_record(ko_foreign, repo)
 
-    # 6. Unentitled collector_public_web news row vs legacy vendor row with descriptive entitlement_tags
+    # 6. Unentitled collector_public_web news row, explicit-right vendor news row,
+    # and classification-only official_reference row (no explicit entitlement_tags)
     ko_news_unent = _seed_doc(
         repo,
         ko_id="collector-news-2330",
@@ -774,18 +909,33 @@ def test_pg_pre_ranking_excludes_legacy_and_upstream_e2e_across_all_modes() -> N
     )
     rec_news_unent = _knowledge_object_to_retrieval_record(ko_news_unent, repo)
 
-    ko_vendor_legacy = _seed_doc(
+    ko_vendor_owned = _seed_doc(
         repo,
-        ko_id="legacy-vendor-2330",
-        bundle_id="b-legacy-vendor-2330",
+        ko_id="vendor-news-2330",
+        bundle_id="b-vendor-news-2330",
         tenant_id=tenant,
         source_type="news",
         license_scope="vendor",
         entitlement_tags=("news-e2e-search-smoke-research",),
+        bundle_metadata={"external_source_policy": "news_social_alpha_pit_v1"},
         title="2330 momentum baseline vendor feed",
         body="2330 Taiwan equities daily momentum vendor news feed.",
     )
-    rec_vendor_legacy = _knowledge_object_to_retrieval_record(ko_vendor_legacy, repo)
+    rec_vendor_owned = _knowledge_object_to_retrieval_record(ko_vendor_owned, repo)
+
+    ko_official_class = _seed_doc(
+        repo,
+        ko_id="official-market-2330",
+        bundle_id="b-official-market-2330",
+        tenant_id=tenant,
+        source_type="market",
+        license_scope="official_reference",
+        entitlement_tags=(),
+        ko_metadata={"source_class": "official_reference", "official_reference_truth": True},
+        title="2330 momentum baseline official shareholding",
+        body="2330 Taiwan equities official reference shareholding distribution.",
+    )
+    rec_official_class = _knowledge_object_to_retrieval_record(ko_official_class, repo)
 
     assert backend.index_documents(
         [
@@ -795,9 +945,10 @@ def test_pg_pre_ranking_excludes_legacy_and_upstream_e2e_across_all_modes() -> N
             rec_paper,
             rec_foreign,
             rec_news_unent,
-            rec_vendor_legacy,
+            rec_vendor_owned,
+            rec_official_class,
         ]
-    ) == 9
+    ) == 10
 
     gw = SearchGateway(repo, retrieval_backend=backend)
     ctx = SearchAccessContext(
@@ -820,11 +971,20 @@ def test_pg_pre_ranking_excludes_legacy_and_upstream_e2e_across_all_modes() -> N
             resp = gw.search(req, ctx)
             assert [r.result_id for r in resp.results] == ["paper-2330"], (mode, top_k, resp.results)
 
-    # Legacy non-collector vendor record carrying descriptive entitlement_tags remains
-    # queryable in PostgreSQL by callers authorized via license_scopes without entitlements.
-    vendor_ctx = SearchAccessContext(
+    # Explicit source-owner entitlement_tags on vendor/news are enforced before PG ranking
+    # across all 4 modes: ungranted caller gets [], granted caller gets ["vendor-news-2330"].
+    vendor_ungranted = SearchAccessContext(
         persona_id="p-2330", workspace_id=tenant, tenant_id=tenant,
         access_scopes=("research",), license_scopes=("vendor",), entitlements=(),
+    )
+    vendor_granted = SearchAccessContext(
+        persona_id="p-2330", workspace_id=tenant, tenant_id=tenant,
+        access_scopes=("research",), license_scopes=("vendor",),
+        entitlements=("news-e2e-search-smoke-research",),
+    )
+    official_class_ctx = SearchAccessContext(
+        persona_id="p-2330", workspace_id=tenant, tenant_id=tenant,
+        access_scopes=("research",), license_scopes=("official_reference",), entitlements=(),
     )
     for mode in ("keyword", "full_text", "semantic", "hybrid"):
         vendor_req = SearchRequest(
@@ -836,7 +996,19 @@ def test_pg_pre_ranking_excludes_legacy_and_upstream_e2e_across_all_modes() -> N
             source_types=("news",),
             top_k=3,
         )
-        assert [r.result_id for r in gw.search(vendor_req, vendor_ctx).results] == ["legacy-vendor-2330"], mode
+        assert [r.result_id for r in gw.search(vendor_req, vendor_ungranted).results] == [], mode
+        assert [r.result_id for r in gw.search(vendor_req, vendor_granted).results] == ["vendor-news-2330"], mode
+
+        official_req = SearchRequest(
+            query="2330 momentum baseline official shareholding",
+            retrieval_mode=mode,
+            purpose="research",
+            persona_id="p-2330",
+            workspace_id=tenant,
+            source_types=("market",),
+            top_k=3,
+        )
+        assert [r.result_id for r in gw.search(official_req, official_class_ctx).results] == ["official-market-2330"], mode
 
     # Restricted l12_e2e_readback with explicit opt-in includes E2E rows; without opt-in still excludes them.
     opt_in_req = SearchRequest(

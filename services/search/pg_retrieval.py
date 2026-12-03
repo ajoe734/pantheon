@@ -20,7 +20,6 @@ except ImportError:
     _PGVECTOR_AVAILABLE = False
 
 from services.search.filters import (
-    COLLECTOR_RESEARCH_LICENSE_SCOPE,
     E2E_CONNECTOR_ID_PREFIXES,
     E2E_CONTENT_REF_PREFIXES,
     E2E_DATA_ORIGINS,
@@ -679,7 +678,6 @@ class PostgresRetrievalBackend:
             "environment": ctx.environment,
             "allowed_access_scopes": list(effective_access),
             "license_scopes": list(effective_licenses),
-            "collector_license_scope": COLLECTOR_RESEARCH_LICENSE_SCOPE,
             "entitlements": list(ctx.entitlements),
             "persona_id": ctx.persona_id,
             "workspace_id": ctx.workspace_id,
@@ -708,8 +706,7 @@ class PostgresRetrievalBackend:
             AND ('public' = ANY(access_scope) OR access_scope && %(allowed_access_scopes)s::text[])
             AND (license_scope = ANY(%(license_scopes)s::text[]))
             AND (
-                license_scope <> %(collector_license_scope)s::text
-                OR NOT (metadata ? 'entitlement_tags')
+                NOT (metadata ? 'entitlement_tags')
                 OR jsonb_typeof(metadata -> 'entitlement_tags') <> 'array'
                 OR jsonb_array_length(metadata -> 'entitlement_tags') = 0
                 OR (
