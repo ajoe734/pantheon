@@ -56,6 +56,9 @@ CONTAINER_UNAVAILABLE_MARKER = "__PANTHEON_STAGE_CONTAINER_UNAVAILABLE__:"
 CONTAINER_TRANSPORT_MARKER = "__PANTHEON_STAGE_TRANSPORT_FAILED__:"
 CONTAINER_UNAVAILABLE_EXIT = 253
 CONTAINER_TRANSPORT_EXIT = 254
+CONTAINER_KILL_GRACE_SECONDS = 2
+CONTAINER_VM_TIMEOUT_BUFFER_SECONDS = 10
+CONTAINER_LOCAL_TIMEOUT_BUFFER_SECONDS = 15
 MAX_BUNDLE_MODULES = 32
 MAX_BUNDLE_BYTES = 2 * 1024 * 1024
 SSH_TRANSPORT_ENV_KEYS = (
@@ -64,6 +67,68 @@ SSH_TRANSPORT_ENV_KEYS = (
     "DEV_DEPLOY_SSH_HOST", "DEV_DEPLOY_SSH_USER", "REMOTE_USER",
     "DEV_DEPLOY_SSH_PORT", "DEV_DEPLOY_SSH_TIMEOUT",
     "DEV_DEPLOY_SSH_KEY_FILE", "DEV_DEPLOY_SSH_KNOWN_HOSTS_FILE",
+)
+
+# In-container POSIX sh watchdog: enforces per-probe timeout inside the container without
+# writing any file to the container filesystem. Runs the probe in its own session/process
+# group (setsid when available), streams stdin intact on fd 3, terminates the entire probe
+# process group (SIGTERM -> grace -> SIGKILL) and exits 124 on timeout, and kills its own
+# timer process group immediately when the probe finishes early.
+CONTAINER_TIMEOUT_WATCHDOG = (
+    "T=\"$1\"; shift; "
+    "timed_out=0; child=''; timer=''; pg=''; "
+    "cleanup() { "
+    "if [ -n \"$child\" ]; then "
+    "kill -TERM \"${pg}${child}\" 2>/dev/null || kill -TERM \"$child\" 2>/dev/null || true; "
+    "kill -KILL \"${pg}${child}\" 2>/dev/null || kill -KILL \"$child\" 2>/dev/null || true; "
+    "fi; "
+    "if [ -n \"$timer\" ]; then "
+    "kill -TERM \"${pg}${timer}\" 2>/dev/null || kill -TERM \"$timer\" 2>/dev/null || true; "
+    "kill -KILL \"${pg}${timer}\" 2>/dev/null || kill -KILL \"$timer\" 2>/dev/null || true; "
+    "fi; "
+    "}; "
+    "trap 'timed_out=1' ALRM; "
+    "trap 'cleanup; exit 143' TERM INT HUP; "
+    "exec 3<&0; "
+    "if command -v setsid >/dev/null 2>&1; then "
+    "pg='-'; "
+    "setsid \"$@\" <&3 3<&- & "
+    "child=$!; "
+    "exec 3<&-; "
+    "setsid sh -c 'sleep \"$1\" && kill -ALRM \"$2\" 2>/dev/null' _ \"$T\" \"$$\" </dev/null >/dev/null 2>&1 & "
+    "timer=$!; "
+    "else "
+    "\"$@\" <&3 3<&- & "
+    "child=$!; "
+    "exec 3<&-; "
+    "sh -c 'sleep \"$1\" & s=$!; trap \"kill -KILL $s 2>/dev/null; exit 0\" TERM; "
+    "wait \"$s\" && kill -ALRM \"$2\" 2>/dev/null' _ \"$T\" \"$$\" </dev/null >/dev/null 2>&1 & "
+    "timer=$!; "
+    "fi; "
+    "if [ \"$timed_out\" -eq 0 ]; then wait \"$child\"; rc=$?; fi; "
+    "if [ \"$timed_out\" -eq 1 ]; then "
+    "kill -TERM \"${pg}${child}\" 2>/dev/null || kill -TERM \"$child\" 2>/dev/null || true; "
+    "i=0; "
+    "while [ \"$i\" -lt 20 ]; do "
+    "kill -0 \"${pg}${child}\" 2>/dev/null || break; "
+    "if sleep 0.1 2>/dev/null; then i=$((i + 1)); else sleep 1; i=$((i + 10)); fi; "
+    "done; "
+    "kill -KILL \"${pg}${child}\" 2>/dev/null || kill -KILL \"$child\" 2>/dev/null || true; "
+    "wait \"$child\" 2>/dev/null || true; "
+    "kill -TERM \"${pg}${timer}\" 2>/dev/null || kill -TERM \"$timer\" 2>/dev/null || true; "
+    "kill -KILL \"${pg}${timer}\" 2>/dev/null || kill -KILL \"$timer\" 2>/dev/null || true; "
+    "wait \"$timer\" 2>/dev/null || true; "
+    "exit 124; "
+    "fi; "
+    "trap '' ALRM; "
+    "kill -TERM \"${pg}${timer}\" 2>/dev/null || kill -TERM \"$timer\" 2>/dev/null || true; "
+    "kill -KILL \"${pg}${timer}\" 2>/dev/null || kill -KILL \"$timer\" 2>/dev/null || true; "
+    "wait \"$timer\" 2>/dev/null || true; "
+    "if [ -n \"$pg\" ]; then "
+    "kill -TERM \"${pg}${child}\" 2>/dev/null || true; "
+    "kill -KILL \"${pg}${child}\" 2>/dev/null || true; "
+    "fi; "
+    "exit \"$rc\""
 )
 
 # Runs a streamed Python probe in memory inside its owning container:
@@ -375,10 +440,15 @@ def build_container_remote_command(service: str, *, exec_argv: list[str], timeou
     """Remote POSIX sh command to locate the running compose container in project pantheon and exec."""
     if not COMPOSE_SERVICE_RE.match(service):
         raise ValueError(f"invalid compose service: {service!r}")
+    if not exec_argv:
+        raise ValueError("exec_argv must not be empty")
     if timeout < 1:
         raise ValueError("timeout must be positive")
     svc_q = shlex.quote(service)
     proj_q = shlex.quote(COMPOSE_PROJECT)
+    inner_timeout = int(timeout)
+    outer_timeout = inner_timeout + CONTAINER_KILL_GRACE_SECONDS + CONTAINER_VM_TIMEOUT_BUFFER_SECONDS
+    watchdog_q = shlex.quote(CONTAINER_TIMEOUT_WATCHDOG)
     exec_cmd = " ".join(shlex.quote(part) for part in exec_argv)
     return (
         f"lines=\"$(docker ps --filter label=com.docker.compose.project={proj_q} "
@@ -395,7 +465,7 @@ def build_container_remote_command(service: str, *, exec_argv: list[str], timeou
         "__PANTHEON_PS_EOF__\n"
         f"if [ -z \"$cid\" ]; then printf '%s%s\\n' {shlex.quote(CONTAINER_UNAVAILABLE_MARKER)} {svc_q} >&2; "
         f"exit {CONTAINER_UNAVAILABLE_EXIT}; fi; "
-        f"exec timeout {int(timeout)}s docker exec -i \"$cid\" {exec_cmd}"
+        f"exec timeout {outer_timeout}s docker exec -i \"$cid\" sh -c {watchdog_q} _ {inner_timeout} {exec_cmd}"
     )
 
 
@@ -411,7 +481,7 @@ def _ssh_exec(remote_command: str, *, stdin_text: str, env: dict, timeout: int,
         done = subprocess.run(
             [str(ssh_script), "exec", remote_command],
             input=stdin_text, env=env, capture_output=True, text=True,
-            timeout=timeout + 5, check=False,
+            timeout=timeout + CONTAINER_KILL_GRACE_SECONDS + CONTAINER_LOCAL_TIMEOUT_BUFFER_SECONDS, check=False,
         )
     except subprocess.TimeoutExpired:
         return 124, "", f"timed out after {timeout}s"
@@ -464,8 +534,10 @@ def _run_container_probe(probe: dict, *, base_env: dict, probe_env: dict, timeou
         if any(token in err_text for token in ("not running", "No such container", "is restarting")):
             return ("failed", code, f"probe_container_unavailable: {err_text}", "probe_container_unavailable")
         return "failed", code, f"probe_transport_failed: docker exec failed ({err_text})", "probe_transport_failed"
-    if code == 124 and not combined_raw.strip():
-        return "failed", 124, f"timed out after {timeout}s", ""
+    if code == 124:
+        redacted = redact(combined_raw, probe_env).strip()
+        detail = f"timed out after {timeout}s" if not redacted else _clip(f"timed out after {timeout}s; {redacted}")
+        return "failed", 124, detail, ""
     status = "passed" if code == 0 else "skipped" if code == SKIP_EXIT else "failed"
     return status, code, _clip(redact(combined_raw, probe_env)), ""
 

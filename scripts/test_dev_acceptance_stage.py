@@ -1364,6 +1364,151 @@ def test_remote_shell_command_skips_oneoff_and_reports_unavailable_and_docker_er
     assert f"{stage.CONTAINER_TRANSPORT_MARKER}docker_ps_failed" in err.stderr
 
 
+def _assert_pid_gone(pid: int, *, wait_seconds: float = 1.0) -> None:
+    import time as _time
+    deadline = _time.monotonic() + wait_seconds
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        if _time.monotonic() >= deadline:
+            pytest.fail(f"in-container probe process {pid} survived timeout")
+        _time.sleep(0.05)
+
+
+def test_container_timeout_terminates_in_container_probe_and_children_without_disk_writes(tmp_path):
+    """Regression for PR #8381 P2: timeout must terminate the probe and its process group inside the container
+    (not only the VM docker exec client), leave no timer process behind, and write nothing to container disk."""
+    import signal as _signal
+    import time as _time
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    container_dir = tmp_path / "container_fs"
+    container_dir.mkdir()
+    docker_shim = fake_bin / "docker"
+    docker_shim.write_text(
+        f"#!{sys.executable}\n"
+        "import os, signal, subprocess, sys\n"
+        "if len(sys.argv) > 1 and sys.argv[1] == 'ps':\n"
+        "    sys.stdout.write('steady222|False\\n')\n"
+        "    sys.exit(0)\n"
+        "if len(sys.argv) > 1 and sys.argv[1] == 'exec':\n"
+        "    args = sys.argv[2:]\n"
+        "    if args and args[0] == '-i':\n"
+        "        args = args[1:]\n"
+        "    _cid, cmd = args[0], args[1:]\n"
+        "    # Real docker exec does not forward client signals into the container.\n"
+        "    signal.signal(signal.SIGTERM, lambda *_: os._exit(143))\n"
+        "    signal.signal(signal.SIGINT, lambda *_: os._exit(130))\n"
+        "    proc = subprocess.Popen(cmd, start_new_session=True, cwd=os.environ['FAKE_CONTAINER_DIR'])\n"
+        "    sys.exit(proc.wait())\n"
+        "sys.exit(99)\n",
+        encoding="utf-8",
+    )
+    docker_shim.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "FAKE_CONTAINER_DIR": str(container_dir),
+        "TMPDIR": str(container_dir),
+    }
+    tracked_pids: list[int] = []
+    try:
+        # 1. Hanging probe (same shape as real-Docker repro): must exit 124 and kill the probe process.
+        cmd_hang = stage.build_container_remote_command(
+            "paper-signal-producer",
+            exec_argv=["sh", "-c", "echo probe_pid=$$; exec sleep 20 >/dev/null 2>&1"],
+            timeout=1,
+        )
+        res_hang = subprocess.run(["/bin/sh", "-c", cmd_hang], input="", env=env,
+                                  capture_output=True, text=True, timeout=12, check=False)
+        assert res_hang.returncode == 124, res_hang.stderr
+        probe_pid = int(res_hang.stdout.strip().split("probe_pid=", 1)[1].splitlines()[0])
+        tracked_pids.append(probe_pid)
+        _assert_pid_gone(probe_pid)
+
+        # 2. SIGTERM-ignoring grandchild: grace expires and SIGKILL terminates the entire process group.
+        cmd_stubborn = stage.build_container_remote_command(
+            "paper-signal-producer",
+            exec_argv=["sh", "-c", "(trap '' TERM; exec sleep 20 >/dev/null 2>&1) & echo child_pid=$!; wait"],
+            timeout=1,
+        )
+        res_stubborn = subprocess.run(["/bin/sh", "-c", cmd_stubborn], input="", env=env,
+                                      capture_output=True, text=True, timeout=12, check=False)
+        assert res_stubborn.returncode == 124, res_stubborn.stderr
+        child_pid = int(res_stubborn.stdout.strip().split("child_pid=", 1)[1].splitlines()[0])
+        tracked_pids.append(child_pid)
+        _assert_pid_gone(child_pid)
+
+        # 3. Streamed Python probe (CONTAINER_PYTHON_BOOTSTRAP) hanging past timeout: killed, mapped to
+        # failed/124, and partial output is redacted before reaching the verdict.
+        probes_dir = tmp_path / "probes"
+        probes_dir.mkdir()
+        py_probe = probe(probes_dir, "hang_py", (
+            "#!/usr/bin/env python3\n"
+            "# acceptance-owner: OWN-HANG\n"
+            "# acceptance-compose-service: paper-signal-producer\n"
+            "import os, time\n"
+            "os.write(1, f'py_pid={os.getpid()} leak=runner-viewer-secret-xyz\\n'.encode())\n"
+            "time.sleep(20)\n"
+        ))
+        py_stdout_holder: list[str] = []
+
+        def detached_transport(remote_command, *, stdin_text, env, timeout):
+            done = subprocess.run(["/bin/sh", "-c", remote_command], input=stdin_text, env={**env, **transport_base},
+                                  capture_output=True, text=True, timeout=timeout + 15, check=False)
+            py_stdout_holder.append(done.stdout)
+            return done.returncode, done.stdout, done.stderr
+
+        transport_base = env
+        status, code, detail, reason = stage._run_container_probe(
+            {"id": "probe:hang_py", "kind": "probe", "path": py_probe, "owner": "OWN-HANG",
+             "executable": True, "compose_service": "paper-signal-producer"},
+            base_env=_SSH_ENV, probe_env=_SSH_ENV, timeout=1, transport=detached_transport,
+        )
+        assert status == "failed" and code == 124 and reason == ""
+        assert "timed out after 1s" in detail
+        assert "runner-viewer-secret-xyz" not in detail and "[redacted]" in detail
+        py_pid = int(py_stdout_holder[0].strip().split("py_pid=", 1)[1].split()[0])
+        tracked_pids.append(py_pid)
+        _assert_pid_gone(py_pid)
+
+        # 4. Fast exit with stdin streaming + long timeout: preserves exit code/stdin, exits quickly,
+        # kills its timer immediately, and writes nothing to the container filesystem.
+        cmd_fast = stage.build_container_remote_command(
+            "paper-signal-producer", exec_argv=["sh", "-c", "cat; exit 77"], timeout=47,
+        )
+        started = _time.monotonic()
+        res_fast = subprocess.run(["/bin/sh", "-c", cmd_fast], input="stream-ok\n", env=env,
+                                  capture_output=True, text=True, timeout=10, check=False)
+        elapsed = _time.monotonic() - started
+        assert res_fast.returncode == 77 and res_fast.stdout == "stream-ok\n" and elapsed < 5.0
+        # Verify no lingering 'sleep 47' timer process owned by our uid survived.
+        proc_root = Path("/proc")
+        if proc_root.is_dir():
+            my_uid = os.getuid()
+            for entry in proc_root.iterdir():
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    if entry.stat().st_uid != my_uid:
+                        continue
+                    cmdline = (entry / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip()
+                except OSError:
+                    continue
+                assert cmdline != "sleep 47", f"watchdog timer survived fast exit: pid={entry.name}"
+
+        assert list(container_dir.iterdir()) == []
+    finally:
+        for pid in tracked_pids:
+            try:
+                os.kill(pid, _signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
 def test_real_hosted_input_probes_execute_via_stdin_bootstrap_with_compose_env_names(tmp_path):
     """End-to-end proof that daily-bars-volume and paper-parked-decision-superseded work with their real
     compose container env names (SOURCE_INGEST_API_URL; PANTHEON_TELEMETRY_API_URL + PANTHEON_TELEMETRY_SERVICE_TOKEN
