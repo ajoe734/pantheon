@@ -60,9 +60,13 @@ class MarketPolicy:
     min_median_traded_value: float = 5_000_000.0  # TWD per day; below it = illiquid
     max_stale_calendar_days: int = 7  # newest stored day older than this vs the as-of date = stale
     min_symbols: int = 1
+    min_history_calendar_days: int = 0  # 0 disables calendar-span filtering and preserves historical default gmd- ids
 
     def as_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        if self.min_history_calendar_days <= 0:
+            data.pop("min_history_calendar_days", None)
+        return data
 
 
 @dataclass(frozen=True)
@@ -247,11 +251,17 @@ def build_market_boundary(
     exclusions: dict[str, str] = {}
     survivors: list[str] = []
     for symbol in sorted(stats):
-        days, _first, last = stats[symbol]
+        days, first, last = stats[symbol]
+        span_days = (date.fromisoformat(last) - date.fromisoformat(first)).days if days >= 2 else 0
         if last != latest:
             exclusions[symbol] = f"suspended: last bar {last}, no bar on {latest}"
         elif days < policy.min_history_days:
             exclusions[symbol] = f"too_short_history: {days} bars, need {policy.min_history_days}"
+        elif policy.min_history_calendar_days > 0 and span_days < policy.min_history_calendar_days:
+            exclusions[symbol] = (
+                f"too_short_history: {span_days} calendar days ({first}..{last}), "
+                f"need {policy.min_history_calendar_days}"
+            )
         else:
             survivors.append(symbol)
     liquidity_window = window[-policy.liquidity_days:]
@@ -331,12 +341,43 @@ def _apply_price_adjustment(
         raise GovernedMarketDatasetError(exc.code, str(exc)) from exc
 
 
+def _verify_pit_history(
+    wanted: Sequence[str],
+    records: Sequence[Mapping[str, Any]],
+    policy: MarketPolicy,
+) -> None:
+    """Verify PIT-filtered observed bars for each selected symbol without reading any further symbols."""
+    dates_by_symbol: dict[str, set[str]] = {symbol: set() for symbol in wanted}
+    for record in records:
+        instrument = record["instrument"]
+        if instrument in dates_by_symbol:
+            dates_by_symbol[instrument].add(record["date"])
+    short: list[str] = []
+    for symbol in wanted:
+        dates = sorted(dates_by_symbol[symbol])
+        bars = len(dates)
+        span_days = (date.fromisoformat(dates[-1]) - date.fromisoformat(dates[0])).days if bars >= 2 else 0
+        if bars < policy.min_history_days or (
+            policy.min_history_calendar_days > 0 and span_days < policy.min_history_calendar_days
+        ):
+            short.append(f"{symbol} ({bars}b/{span_days}d)")
+    if short:
+        need = f">={policy.min_history_days} bars"
+        if policy.min_history_calendar_days > 0:
+            need += f", >={policy.min_history_calendar_days}d"
+        raise GovernedMarketDatasetError(
+            "insufficient_pit_history",
+            f"{len(short)}/{len(wanted)} selected symbols fail PIT history ({need}): {', '.join(short[:5])}",
+        )
+
+
 def dataset_for(
     boundary: MarketBoundary, symbols: Sequence[str] | None = None, *, root: str | Path | None = None,
     strategy_id: str = "governed-market-dataset", env: Mapping[str, str] | None = None,
     pinned_adjustment: Mapping[str, Any] | None = None,
     adjustment_as_of: str | datetime | None = None,
     adjustment_resolution: str = "live_cutoff",
+    verify_pit_history: bool = False,
 ) -> dict[str, Any]:
     """Records for ``symbols`` of the boundary (default: the most liquid ``MAX_DATASET_SYMBOLS``), in the shape the
     gate and the template search read: ``dataset_id`` is the snapshot id; nothing is filled or imputed."""
@@ -372,6 +413,8 @@ def dataset_for(
                     "traded_value": r["traded_value"], "available_time": _iso(available)})
     if not records:
         raise GovernedMarketDatasetError("dataset_records_missing", f"no bar of {len(wanted)} symbols is available")
+    if verify_pit_history:
+        _verify_pit_history(wanted, records, boundary.policy)
     records, price_adjustment = _apply_price_adjustment(
         records,
         root=resolved_root,
