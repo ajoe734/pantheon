@@ -15,6 +15,140 @@ from collector_stack.real_parsers import (
 from collector_stack.spiders import TwCorporateActionSpider
 
 FIXTURES = Path(__file__).resolve().parents[3] / "services/source_ingestion/tests/fixtures/tw_corporate_action"
+EMPTY_TWSE_CAPTURE = "twse-reduction-empty-20260214-20260516.json"
+
+
+@pytest.mark.parametrize("report", ["etf", "par", "reduction", "dividend"])
+def test_recorded_twse_stat_only_is_an_empty_report(report):
+    payload = json.loads((FIXTURES / EMPTY_TWSE_CAPTURE).read_bytes())
+    assert parse_corporate_action_report(payload, venue="TWSE", report=report) == []
+    assert parse_twse_par_announcement_ids(payload, "8476") == []
+
+
+@pytest.mark.parametrize("stat", ["service unavailable", "no data", "沒有符合條件", "很抱歉，沒有符合條件的資料! "])
+def test_other_twse_non_ok_stats_fail_closed(stat):
+    with pytest.raises(CorporateActionParseError, match="stat=OK"):
+        parse_corporate_action_report({"stat": stat}, venue="TWSE", report="reduction")
+
+
+@pytest.mark.parametrize("mutation", ["rows", "shape", "columns", "count", "nested", "unknown"])
+def test_twse_no_data_never_masks_rows_or_changed_shape(mutation):
+    payload = json.loads((FIXTURES / "twse-reduction-ref.json").read_bytes())
+    payload["stat"] = json.loads((FIXTURES / EMPTY_TWSE_CAPTURE).read_bytes())["stat"]
+    if mutation != "rows":
+        payload["data"] = []
+    if mutation == "shape":
+        payload["data"] = {}
+    elif mutation == "columns":
+        payload["fields"] = ["changed-column"]
+    elif mutation == "count":
+        payload["totalCount"] = 1
+    elif mutation == "nested":
+        payload["tables"] = [{"data": [["hidden-row"]]}]
+    elif mutation == "unknown":
+        payload = {"stat": payload["stat"], "unexpected": []}
+    with pytest.raises(CorporateActionParseError):
+        parse_corporate_action_report(payload, venue="TWSE", report="reduction")
+
+
+def test_no_data_announcement_search_still_validates_tables_and_tpex_is_unchanged():
+    empty = json.loads((FIXTURES / EMPTY_TWSE_CAPTURE).read_bytes())
+    with pytest.raises(CorporateActionParseError, match="stat=OK"):
+        parse_corporate_action_report(empty, venue="TPEx", report="reduction")
+    search = json.loads((FIXTURES / "twse-announcement-8476.json").read_bytes())
+    search["stat"] = empty["stat"]
+    with pytest.raises(CorporateActionParseError):
+        parse_twse_par_announcement_ids(search, "8476")
+    search["data"] = []
+    search["total"] = 0
+    assert parse_twse_par_announcement_ids(search, "8476") == []
+    search["fields"] = ["changed-column"]
+    with pytest.raises(CorporateActionParseError, match="columns"):
+        parse_twse_par_announcement_ids(search, "8476")
+
+
+def _empty_corporate_action_transport(start, end):
+    """Synthetic empty tables with recorded schemas, mixed with exact captured no-data bytes."""
+    transport = FixtureTransport()
+    files = ["twse-etf", "twse-par-ref", "twse-reduction-ref", "twse-dividend-full",
+             "tpex-etf-ref", "tpex-rev-ref", "tpex-par-ref", "tpex-reduction-ref", "tpex-dividend-full"]
+    for (venue, report, endpoint), name in zip(TwCorporateActionSpider.REPORTS, files):
+        url = TwCorporateActionSpider.report_url(venue, endpoint, start, end)
+        if venue == "TWSE" and report in {"par", "reduction"}:
+            body = (FIXTURES / EMPTY_TWSE_CAPTURE).read_bytes()
+        else:
+            payload = json.loads((FIXTURES / f"{name}.json").read_bytes())
+            table = payload if venue == "TWSE" else payload["tables"][0]
+            table["data"] = []
+            if "totalCount" in table:
+                table["totalCount"] = 0
+            for key in ("strDate", "startDate"):
+                if key in payload:
+                    payload[key] = start.replace("-", "")
+            if "endDate" in payload:
+                payload["endDate"] = end.replace("-", "")
+            if venue == "TPEx":
+                payload["date"] = f"{start.replace('-', '')}~{end.replace('-', '')}"
+            body = json.dumps(payload, ensure_ascii=False).encode()
+        transport.register(url, body)
+    transport.register("https://www.twse.com.tw/rwd/zh/split/TWTC9U?response=json",
+                       (FIXTURES / EMPTY_TWSE_CAPTURE).read_bytes())
+    transport.register("https://www.twse.com.tw/rwd/zh/change/TWTB7U?response=json",
+                       json.dumps({"stat": "OK", "fields": ["停止買賣日期", "股票代號", "恢復買賣日期", "變更股票面額換股率"], "data": []}))
+    return transport
+
+
+def test_daily_seven_day_empty_run_completes_and_keeps_all_capture_hashes(tmp_path, test_hasher):
+    from datetime import datetime, timezone
+    from collector_stack.runner import CollectorRunner
+
+    transport = _empty_corporate_action_transport("2026-11-20", "2026-11-26")
+    runner = CollectorRunner(load_collector_config(env={}), root_dir=tmp_path,
+                             hasher=test_hasher, transport=transport)
+    now = datetime(2026, 11, 26, 12, tzinfo=timezone.utc)
+    # No explicit range: exercise the actual daily seven-day default.
+    outcome = runner.run_source(TwCorporateActionSpider.source_id, run_id="empty-daily",
+                                allow_disabled=True, started_at=now, finished_at=now)
+    assert outcome.status == "complete"
+    assert outcome.bundle.manifest.get("reason") is None
+    rows = [json.loads(line) for line in outcome.bundle.items_path.read_text().splitlines()]
+    assert len(rows) == len(transport.calls) == 11
+    assert all(row["dataset"] == "tw_corporate_action_capture" for row in rows)
+    recorded_sha = hashlib.sha256((FIXTURES / EMPTY_TWSE_CAPTURE).read_bytes()).hexdigest()
+    for row in rows:
+        assert (row["coverage_start"], row["coverage_end"]) == ("2026-11-20", "2026-11-26")
+        if row["report"] in {"TWSE:par", "TWSE:reduction", "TWSE:etf:preview"}:
+            assert row["response_sha256"] == recorded_sha
+    raw_bodies = [p.read_bytes() for p in (outcome.bundle.bundle_dir / "raw").iterdir()]
+    assert (FIXTURES / EMPTY_TWSE_CAPTURE).read_bytes() in raw_bodies
+
+
+@pytest.mark.parametrize("resume_day", [3, 4])
+def test_history_resume_preserves_original_partial_bundle_bytes(tmp_path, test_hasher, resume_day):
+    from datetime import datetime, timezone
+    from collector_stack.backfill import run_corporate_action_backfill
+    from collector_stack.runner import CollectorRunner
+
+    start, end = "2026-02-14", "2026-05-16"
+    transport = _empty_corporate_action_transport(start, end)
+    reduction_url = TwCorporateActionSpider.report_url("TWSE", TwCorporateActionSpider.REPORTS[2][2], start, end)
+    transport.register(reduction_url, '{"stat":"service unavailable"}')
+    runner = CollectorRunner(load_collector_config(env={}), root_dir=tmp_path,
+                             hasher=test_hasher, transport=transport)
+    kwargs = dict(start_date=start, end_date=end, allow_disabled=True)
+    failed = run_corporate_action_backfill(runner, now=datetime(2026, 12, 3, 12, tzinfo=timezone.utc), **kwargs)
+    assert failed["stopped_reason"] == "parse_failed"
+    original_id = "capital-history-2026-02-14-2026-05-16"
+    original = tmp_path / "bundles" / TwCorporateActionSpider.source_id / "2026-12-03" / original_id
+    before = {str(p.relative_to(original)): p.read_bytes() for p in original.rglob("*") if p.is_file()}
+    transport.register(reduction_url, (FIXTURES / EMPTY_TWSE_CAPTURE).read_bytes())
+    resumed = run_corporate_action_backfill(runner, now=datetime(2026, 12, resume_day, 12, tzinfo=timezone.utc), **kwargs)
+    assert resumed["complete"] is True
+    assert resumed["run_id"].startswith(original_id + "-resume-")
+    new_bundle = tmp_path / "bundles" / TwCorporateActionSpider.source_id / f"2026-12-{resume_day:02d}" / resumed["run_id"]
+    assert new_bundle.is_dir()
+    assert json.loads((new_bundle / "manifest.json").read_text())["status"] == "complete"
+    assert {str(p.relative_to(original)): p.read_bytes() for p in original.rglob("*") if p.is_file()} == before
 
 
 @pytest.mark.parametrize("name,venue,report,count", [
@@ -589,6 +723,34 @@ def test_windowed_two_year_history_runs_under_caps_and_resolves_all_twelve_etfs(
         assert row["adjustment_eligible"] is True
     assert len(resolved_pars) == 7
     assert all(r["adjustment_eligible"] is True for r in resolved_pars.values())
+
+
+def test_recorded_window_six_no_reductions_completes_with_other_official_events(tmp_path, test_hasher):
+    from datetime import datetime, timezone
+    from collector_stack.backfill import run_corporate_action_backfill
+    from collector_stack.runner import CollectorRunner
+
+    transport, stats = _build_two_year_sliced_transport()
+    start, end = "2026-02-14", "2026-05-16"
+    url = TwCorporateActionSpider.report_url("TWSE", TwCorporateActionSpider.REPORTS[2][2], start, end)
+    raw = (FIXTURES / EMPTY_TWSE_CAPTURE).read_bytes()
+    transport.register(url, raw)
+    runner = CollectorRunner(load_collector_config(env={}), root_dir=tmp_path,
+                             hasher=test_hasher, transport=transport)
+    result = run_corporate_action_backfill(runner, start_date=start, end_date=end,
+                                          allow_disabled=True,
+                                          now=datetime(2026, 12, 3, 12, tzinfo=timezone.utc))
+    assert result["complete"] is True
+    bundle = tmp_path / "bundles" / TwCorporateActionSpider.source_id / "2026-12-03" / result["run_id"]
+    rows = [json.loads(line) for line in (bundle / "items.jsonl").read_text().splitlines()]
+    captures = [row for row in rows if row["dataset"] == "tw_corporate_action_capture" and row["report"] == "TWSE:reduction"]
+    assert len(captures) == 1 and captures[0]["response_sha256"] == hashlib.sha256(raw).hexdigest()
+    actions = [row for row in rows if row["dataset"] == "tw_corporate_action"]
+    assert not any(row["venue"] == "TWSE" and row["action_type"] == "capital_reduction" for row in actions)
+    assert {(row["symbol"], row["effective_date"]) for row in actions if row["venue"] == "TWSE" and row["action_type"] in {"split", "reverse_split"}} == {
+        ("00631L", "2026-03-31"), ("00674R", "2026-04-22"),
+    }
+    assert len(transport.calls) <= 1024 and stats["response_bytes"] + len(raw) <= 64 * 1024 * 1024
 
 
 def test_windowed_history_stops_at_first_incomplete_window_with_range(tmp_path, capsys, monkeypatch):

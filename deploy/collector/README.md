@@ -962,6 +962,15 @@ stealth, login or refusal retry. Every response, including an empty table, has a
 hashed `collector_bundle.v1` observation in companion dataset
 `tw_corporate_action_capture`.
 
+TWSE's exact `stat: 很抱歉，沒有符合條件的資料!` answer with only that
+field is an explicit empty report, including `TWTAUU` capital reductions,
+the other three reference reports, current previews and par-value announcement
+search. It still emits a capture with the response SHA-256. If the answer
+contains a table, normal shape/column/count validation still applies and rows
+contradicting no-data fail closed. Other non-OK statuses remain failures; TPEx
+handling is unchanged. An entirely empty daily window makes the same 11 base
+requests, emits 11 captures and zero action rows, and completes.
+
 After the market-data owner obtains operator approval and installs/enables the
 source, the bounded one-time two-year backfill entry point (unaffected by the
 daily timer) is:
@@ -982,6 +991,24 @@ stops immediately at that incomplete window and prints `stopped_window`
 operator can resume from `--start-date <stopped_window.start_date>`; partial or
 paused runs are never reported as complete. No new resume ledger or writer is
 created.
+
+If any existing bundle has the window's `capital-history-<start>-<end>` id
+(on the same or an earlier run date), a resumed attempt uses
+`capital-history-<start>-<end>-resume-<unique-id>` and writes its own bundle.
+The earlier partial bundle is retained byte-for-byte; no automatic retry,
+request, ledger or new writer is added. These bundles use the existing
+`Official Taiwan corporate-action collector bundles` storage-manifest entry
+and its 90-day pruning; the daily 1,024-request / 64 MiB caps and hosted
+128 MiB raw cache cleanup remain unchanged. Each explicitly authorized resumed
+window adds one bounded bundle, independent of the one-bundle/day daily cadence.
+
+Incident 2026-12-03: window 6 (`2026-02-14..2026-05-16`) stopped on the
+stat-only empty `TWTAUU` response after windows 1–5 completed. This repair is
+source-only; workers do not access the collector host or hosted. Market-data
+owner `cb4f6795` must ask the operator before reinstalling this fix, then resume
+with `--start-date 2026-02-14`; the daily timer remains disabled until the
+history completes. Recorded provenance and local acceptance are in
+`docs/deployment/evidence/SOURCE-TW-CORPORATE-ACTION-TWSE-EMPTY-REPORT-20261203/evidence.json`.
 
 Full two-year windowed history runtime budget (`2024-11-11..2026-12-03`, 9
 consecutive windows of `<=92` days; offline measurement from recorded official

@@ -9,7 +9,7 @@ from __future__ import annotations
 import html
 import json
 import re
-from typing import Any
+from typing import Any, Mapping
 
 _TAG = re.compile(r"<[^>]+>")
 
@@ -87,8 +87,27 @@ def corporate_action_number(value: str | float | int | None) -> float | None:
     return float(match[1])
 
 
+def _payload_confirms_no_data(payload: Mapping[str, Any]) -> bool:
+    """True when an exchange page positively says there is no data for the date (holiday / closure)."""
+    stat = str(payload.get("stat") or "")
+    if "沒有符合條件" in stat or "no data" in stat.lower():
+        return True
+    if stat.lower() != "ok":
+        return False
+    tables = payload.get("tables")
+    if isinstance(tables, list):
+        return not any(isinstance(t, Mapping) and t.get("data") for t in tables)
+    return not payload.get("data")
+
+
 def corporate_action_table(payload: dict, venue: str) -> tuple[list[str], list[list]]:
-    if str(payload.get("stat", "")).lower() != "ok":
+    # Reuse the exchange no-data rule, restricted to the exact recorded TWSE
+    # answer. Its stat-only shape is distinct from an ordinary empty table.
+    explicit_empty = (venue == "TWSE" and _payload_confirms_no_data(payload)
+                      and payload.get("stat") == "很抱歉，沒有符合條件的資料!")
+    if explicit_empty and set(payload) == {"stat"}:
+        return [], []
+    if str(payload.get("stat", "")).lower() != "ok" and not explicit_empty:
         raise CorporateActionParseError(f"{venue} report is not stat=OK")
     table = payload
     if venue == "TPEx":
@@ -103,6 +122,8 @@ def corporate_action_table(payload: dict, venue: str) -> tuple[list[str], list[l
         raise CorporateActionParseError("changed official report shape")
     if "totalCount" in table and table["totalCount"] != len(rows):
         raise CorporateActionParseError("truncated official report")
+    if explicit_empty and (rows or "tables" in payload or "aaData" in payload):
+        raise CorporateActionParseError("contradictory TWSE no-data report")
     return fields, rows
 
 
@@ -120,6 +141,8 @@ def parse_corporate_action_report(payload: dict, *, venue: str, report: str) -> 
     Missing source details stay null and adjustment_eligible stays false.
     """
     fields, rows = corporate_action_table(payload, venue)
+    if not fields and not rows:
+        return []  # validated stat-only TWSE response
     symbol_key = next((k for k in ("股票代號", "ETF代號", "證券代號", "代號") if k in fields), None)
     name_key = next((k for k in ("股票名稱", "證券名稱", "名稱") if k in fields), None)
     effective_key = ("資料日期" if venue == "TWSE" else "除權息日期") if report == "dividend" else "恢復買賣日期"
@@ -293,6 +316,8 @@ def parse_twse_etf_split_announcement(
 def parse_twse_par_announcement_ids(payload: dict, symbol: str) -> list[dict[str, str]]:
     """Extract par-value official letter IDs from TWSE公文公告 search JSON."""
     fields, rows = corporate_action_table(payload, "TWSE")
+    if not fields and not rows:
+        return []  # validated stat-only TWSE response; unresolved par rows still fail
     if "total" in payload and payload["total"] != len(rows):
         raise CorporateActionParseError("truncated TWSE announcement search result")
     required = ("發文日期", "發文字號", "主旨", "id")
