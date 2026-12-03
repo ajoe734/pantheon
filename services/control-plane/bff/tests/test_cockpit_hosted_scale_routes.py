@@ -910,7 +910,14 @@ class HostedScaleOwnerServer(source.CountingOwnerServer):
                     outer._record(f"other:{path}", self.path)
                     self.send_raw_json(200, b'{"items":[]}')
 
-        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        class OwnerServer(ThreadingHTTPServer):
+            # All hosted owners share this one test socket. Threading the
+            # handlers does not enlarge TCPServer's default five-slot listen
+            # backlog; cold concurrent section reads otherwise time out while
+            # connecting, before any fake owner has handled the request.
+            request_queue_size = 128
+
+        self._server = OwnerServer(("127.0.0.1", 0), Handler)
         self._server.daemon_threads = True
         self.port = self._server.server_address[1]
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
@@ -969,7 +976,10 @@ def hosted_scale_client(monkeypatch, tmp_path, _saved_evaluator_result_stub):
     def compose(**kwargs):
         def resolve(name, deps):
             if name == "_build_management_cockpit_payload":
-                return ManagementService(read_store=deps.read_surface).get_management_cockpit
+                server.cockpit_service = ManagementService(read_store=deps.read_surface)
+                # Bind this fixture's instance, allowing a reference composer
+                # without patching a production domain class globally.
+                return lambda **kwargs: server.cockpit_service.get_management_cockpit(**kwargs)
             return source.resolve_with_stand_ins(name, deps)
         return original(dependency_resolver=resolve)
 
