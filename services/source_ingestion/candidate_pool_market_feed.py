@@ -435,7 +435,10 @@ def _suspension_captures(
                           if start <= session and (end is None or session < end)}
                 known[(session, venue)] = {
                     "ref": f"{capture['ref']} + {covering[0][2]}",
-                    "suspended_symbols": sorted(set(capture["non_traded"]) | listed)}
+                    "suspended_symbols": sorted(set(capture["non_traded"]) | listed),
+                    # Which of the two inputs names each symbol (exposed by the attestation; nothing new is read).
+                    "no_close_row": sorted(capture["non_traded"]),
+                    "suspension_record": sorted(listed)}
     return known, unknown
 
 
