@@ -6848,6 +6848,24 @@
    }
   },
   {
+   "name": "BFF inbox meeting last-good owner snapshots (process memory)",
+   "kind": "in_process_cache",
+   "owner": "control-plane BFF human inbox",
+   "task": "BFF-INBOX-MEETINGS-LAST-GOOD-20261202",
+   "register_class": "RC1 / WP1.2 crawl-load instance",
+   "bound_status": "bounded",
+   "writer": "meetings.client._inbox_owner_last_good uses existing core.owner_reads.ReadSnapshots.remember; retains projected read DTOs only",
+   "cadence": "Once per successful complete owner read on an inbox GET; no timer or recurring job. Fresh owner reads always run; failures and cache hits never refresh the snapshot.",
+   "count_at_hosted_scale": "One entry per tenant/owner/visibility scope, <=64 total per BFF process. Consultation is tenant scoped; Research also partitions by bearer digest, operator id and roles. Existing owner calls request <=100 meetings and <=100 tickets; no new owner calls.",
+   "size": "Functional real-row fixture: 100 incident-shaped projected meeting rows serialize to 169949 B and charge 135297 B; 100 full owner-contract projected ticket rows serialize to 214749 B and charge 218312 B (key and snapshot timestamp included). Functional Python graph charges, not hosted RSS; repeated retained subtrees are conservatively charged by the existing helper.",
+   "growth_driver": "Successful reads replace a scope entry; additional tenant/caller scopes consume bounded entries and bytes.",
+   "growth_per_day": "0 persistent bytes/records per day. In-memory net growth stops at 64 entries or 8 MiB charged key/value bytes, whichever comes first.",
+   "cap": "64 entries and 8 MiB per process; oldest successful write evicted first. Inbox-only TTL 600 s from successful snapshot completion; hits never extend it. Existing ReadSnapshots users retain 10 s defaults and 30 s TTL ceiling. Oversized snapshots are not retained. Existing unpaged proposal/catalogue auxiliary rows share the same byte cap.",
+   "cleanup": "Expired entries are unusable and pruned on lookup/write; overflow evicts oldest writes; successful empty reads replace old pending rows; denied reads discard the scope; BFF restart releases all entries. No file, table, queue, image or temporary-directory writer.",
+   "readers": ["services/control-plane/bff/meetings/client.py", "services/control-plane/bff/management_read_models/service.py"],
+   "bound_proof": {"file": "services/control-plane/bff/meetings/client.py", "contains": "_INBOX_MEETING_SNAPSHOTS = ReadSnapshots("}
+  },
+  {
    "name": "BFF cockpit read snapshots (process memory)",
    "kind": "in_process_cache",
    "owner": "control-plane BFF read path",
@@ -6860,7 +6878,7 @@
    "growth_driver": "Caller/tenant, owner source collection, service projection, query/filter/page/viewer scope; bounded independently of request count.",
    "growth_per_day": "0 persistent bytes and records/day; net retained memory cannot exceed the entry and byte caps.",
    "cap": "Cockpit 128 entries / 64 MiB, league 16 / 16 MiB, fleet 32 / 8 MiB, each with at most its entry cap in-flight keys; retained value+key bytes <= 88 MiB total, plus bounded map/event metadata. 10 s TTL from computation start (hard ceiling 30 s); auth+tenant+scope partition; failures not retained; oversized values not retained.",
-   "validity": "BFF-PULSE-SNAPSHOT-TELEMETRY-FRESH-20261130 replaces whole trading-pulse and rankings DTO keys with a nontelemetry source projection keyed by caller, tenant, service and include_outcomes. Roster/admitted persona metadata, monitoring, strategy and journey/rollback inputs do not derive from telemetry summaries. Every pulse/rankings request reads the telemetry owner once (request-local dedupe only), bypassing cross-request telemetry HTTP snapshots, then rebuilds all telemetry-derived rows, health, freshness, cards, coverage, PnL groups and ranking blocks. Other seven cockpit GETs retain their existing source/DTO reuse. Caps, 10 s TTL and cleanup are unchanged. BFF-COCKPIT-CPU-IDLE-AND-ROUTES-20261130 keeps the directory wrapper and nested pcr_* HTTP reads request-local, since the port source already retains the same data. Transport calls outside such a source keep ordinary scoped reuse. No new cache, writer or job; failure, caller/tenant partition and pulse freshness semantics remain unchanged. Review repair reuses conservative charges of retained subtree roots across the three existing pools. A weak registry has three production pool references; the call-local root map holds at most 176 existing entry references and is released after sizing. No independent index survives a call or extends value TTL. Fleet HTTP encodes a borrowed read-only DTO; other callers still clone. SQL background state filtering adds no cache or writer.",
+   "validity": "BFF-PULSE-SNAPSHOT-TELEMETRY-FRESH-20261130 replaces whole trading-pulse and rankings DTO keys with a nontelemetry source projection keyed by caller, tenant, service and include_outcomes. Roster/admitted persona metadata, monitoring, strategy and journey/rollback inputs do not derive from telemetry summaries. Every pulse/rankings request reads the telemetry owner once (request-local dedupe only), bypassing cross-request telemetry HTTP snapshots, then rebuilds all telemetry-derived rows, health, freshness, cards, coverage, PnL groups and ranking blocks. Other seven cockpit GETs retain their existing source/DTO reuse. Caps, 10 s TTL and cleanup are unchanged. BFF-COCKPIT-CPU-IDLE-AND-ROUTES-20261130 keeps the directory wrapper and nested pcr_* HTTP reads request-local, since the port source already retains the same data. Transport calls outside such a source keep ordinary scoped reuse. No new cache, writer or job; failure, caller/tenant partition and pulse freshness semantics remain unchanged. Review repair reuses conservative charges of retained subtree roots across the three existing pools. Cockpit/league/fleet contribute three production pool references and at most 176 existing entry references to the weak registry; the separately registered inbox last-good pool adds at most one reference and 64 entries. The call-local root map is released after sizing. No independent index survives a call or extends value TTL. Fleet HTTP encodes a borrowed read-only DTO; other callers still clone. SQL background state filtering adds no cache or writer.",
    "cleanup": "Expired entries are unusable immediately and pruned on the next access; LRU overflow eviction by entries and bytes. Process restart releases all memory. No disk/table/queue/image/temp-directory state.",
    "readers": [
     "services/control-plane/bff/core/owner_reads.py",
