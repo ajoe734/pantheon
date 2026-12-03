@@ -249,6 +249,7 @@ class ReadBudget:
     owner_reads_succeeded: int = 0
     owner_reads_failed: int = 0
     owner_reads_skipped_budget: int = 0
+    owner_reads_truncated: bool = False
     owner_bytes_read: int = 0
     writes_performed: int = 0
     started_monotonic: float = field(default_factory=time.perf_counter)
@@ -263,6 +264,7 @@ class ReadBudget:
             "owner_reads_succeeded": self.owner_reads_succeeded,
             "owner_reads_failed": self.owner_reads_failed,
             "owner_reads_skipped_budget": self.owner_reads_skipped_budget,
+            "owner_reads_truncated": self.owner_reads_truncated,
             "owner_bytes_read": self.owner_bytes_read,
             "owner_timeout_seconds": self.timeout_seconds,
             "max_owner_response_bytes": self.max_response_bytes,
@@ -347,6 +349,7 @@ class OwnerReceiptReader:
         self.budget = budget
         self._http_get = http_get or _bounded_owner_get_json
         self._cache: dict[tuple[Any, ...], tuple[bool, Any]] = {}
+        self._research_runs_cache: dict[str, tuple[list[Mapping[str, Any]] | None, str | None]] = {}
         self.unavailable_by_owner_reason: dict[tuple[str, str], int] = Counter()
 
     def _note_unavailable(self, owner: str, reason: str) -> None:
@@ -442,6 +445,10 @@ class OwnerReceiptReader:
                 for line in text.splitlines():
                     if not line.strip():
                         continue
+                    if count >= MAX_LOCAL_STORE_RECORDS:
+                        self.budget.owner_reads_truncated = True
+                        self._note_unavailable("ooda_packets", "owner_store_truncated")
+                        break
                     row = json.loads(line)
                     if not isinstance(row, Mapping):
                         continue
@@ -449,11 +456,12 @@ class OwnerReceiptReader:
                     if isinstance(pkt, Mapping) and pkt.get("packet_id"):
                         packets[str(pkt["packet_id"])] = dict(pkt)
                         count += 1
-                        if count >= MAX_LOCAL_STORE_RECORDS:
-                            break
             else:
                 parsed = json.loads(text)
                 rows = parsed if isinstance(parsed, list) else [parsed]
+                if len(rows) > MAX_LOCAL_STORE_RECORDS:
+                    self.budget.owner_reads_truncated = True
+                    self._note_unavailable("ooda_packets", "owner_store_truncated")
                 for row in rows[:MAX_LOCAL_STORE_RECORDS]:
                     if not isinstance(row, Mapping):
                         continue
@@ -506,12 +514,12 @@ class OwnerReceiptReader:
         return None, "owner_invalid_payload"
 
     def list_research_runs(self) -> tuple[list[Mapping[str, Any]] | None, str | None]:
-        key = ("research_runs_paged", self.tenant_id)
-        if key in self._cache:
-            ok, val = self._cache[key]
-            return (val, None) if ok else (None, str(val))
+        if self.tenant_id in self._research_runs_cache:
+            return self._research_runs_cache[self.tenant_id]
         collected: list[Mapping[str, Any]] = []
         cursor: str | None = None
+        seen_cursors: set[str] = set()
+        completed = False
         for _ in range(MAX_RUN_PAGES):
             params: list[tuple[str, str]] = [("limit", str(RUN_PAGE_SIZE))]
             if cursor:
@@ -521,24 +529,42 @@ class OwnerReceiptReader:
             )
             if err:
                 if collected:
-                    self._cache[key] = (True, collected)
+                    self.budget.owner_reads_truncated = True
+                    self._research_runs_cache[self.tenant_id] = (collected, err)
                     return collected, err
-                self._cache[key] = (False, err)
+                self._research_runs_cache[self.tenant_id] = (None, err)
                 return None, err
             if isinstance(data, list):
                 collected.extend(r for r in data if isinstance(r, Mapping))
+                completed = True
                 break
             if isinstance(data, Mapping) and isinstance(data.get("items"), list):
                 collected.extend(r for r in data["items"] if isinstance(r, Mapping))
                 next_cursor = data.get("next_cursor")
                 if not next_cursor:
+                    completed = True
                     break
-                cursor = str(next_cursor)
+                next_cursor_str = str(next_cursor)
+                if next_cursor_str in seen_cursors:
+                    self.budget.owner_reads_truncated = True
+                    self._note_unavailable("research", "owner_pagination_loop")
+                    self._research_runs_cache[self.tenant_id] = (collected, "owner_pagination_loop")
+                    return collected, "owner_pagination_loop"
+                seen_cursors.add(next_cursor_str)
+                cursor = next_cursor_str
             else:
+                if collected:
+                    self.budget.owner_reads_truncated = True
                 self._note_unavailable("research", "owner_invalid_payload")
-                self._cache[key] = (False, "owner_invalid_payload")
-                return None, "owner_invalid_payload"
-        self._cache[key] = (True, collected)
+                result_runs = collected if collected else None
+                self._research_runs_cache[self.tenant_id] = (result_runs, "owner_invalid_payload")
+                return result_runs, "owner_invalid_payload"
+        if not completed:
+            self.budget.owner_reads_truncated = True
+            self._note_unavailable("research", "owner_pagination_truncated")
+            self._research_runs_cache[self.tenant_id] = (collected, "owner_pagination_truncated")
+            return collected, "owner_pagination_truncated"
+        self._research_runs_cache[self.tenant_id] = (collected, None)
         return collected, None
 
     def list_memory_entries(self) -> tuple[list[Mapping[str, Any]] | None, str | None]:
@@ -588,6 +614,9 @@ class OwnerReceiptReader:
             else:
                 raise ValueError("owner_invalid_payload")
             self.budget.owner_reads_succeeded += 1
+            if len(rows) > MAX_LOCAL_STORE_RECORDS:
+                self.budget.owner_reads_truncated = True
+                self._note_unavailable("memory_persona_store", "owner_store_truncated")
             self._cache[key] = (True, rows[:MAX_LOCAL_STORE_RECORDS])
             return rows[:MAX_LOCAL_STORE_RECORDS], None
         except Exception as exc:  # noqa: BLE001
@@ -743,17 +772,28 @@ def _extract_source_id_from_item_id(item_id: str) -> str | None:
     return None
 
 
-def _case_file_item_index(case_file: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
+def _case_file_item_index(
+    case_file: Mapping[str, Any],
+    *,
+    allow_projected: bool = False,
+) -> dict[str, Mapping[str, Any]]:
     items: dict[str, Mapping[str, Any]] = {}
     groups = case_file.get("groups")
     if not isinstance(groups, Mapping):
         return items
-    for grp in groups.values():
+    for group_name, grp in groups.items():
         if not isinstance(grp, Mapping):
             continue
         for item in grp.get("items") or []:
-            if isinstance(item, Mapping) and item.get("item_id"):
+            if not isinstance(item, Mapping) or not item.get("item_id"):
+                continue
+            item_group = str(item.get("group") or "").strip()
+            if item_group:
+                if item_group != str(group_name):
+                    continue
                 items[str(item["item_id"])] = item
+            elif allow_projected:
+                items[str(item["item_id"])] = {**item, "group": str(group_name)}
     return items
 
 
@@ -832,6 +872,58 @@ def _verify_raw_case_file(
     return case_file, None
 
 
+def _verify_projected_case_file(
+    case_file: Any,
+    *,
+    packet_tenant: str,
+    expected_tenant: str,
+    expected_persona: str | None,
+    expected_decision_type: str | None = None,
+    expected_case_file_id: str | None = None,
+    expected_digest: str | None = None,
+) -> tuple[Mapping[str, Any] | None, str | None]:
+    """Validate a BFF project_packet/project_case_file projected case file.
+
+    BFF GET /bff/ooda/packets/{packet_id} strips raw persona_cycle.case_files and
+    attaches case_file_view = project_packet(data), where each projected case file
+    omits subject and per-item group while exposing top-level persona_id,
+    decision_type, case_file_id, digest, and groups under the packet's tenant_id.
+    """
+    if not isinstance(case_file, Mapping):
+        return None, "case_file_missing"
+    if not isinstance(case_file.get("groups"), Mapping):
+        return None, "case_file_binding_invalid"
+    if not packet_tenant or packet_tenant != expected_tenant:
+        return None, "unverified_scope"
+    nested_subject = case_file.get("subject")
+    if isinstance(nested_subject, Mapping):
+        if str(nested_subject.get("tenant_id") or "").strip() != expected_tenant:
+            return None, "unverified_scope"
+    cf_persona = str(
+        case_file.get("persona_id")
+        or (nested_subject.get("persona_id") if isinstance(nested_subject, Mapping) else "")
+        or ""
+    ).strip()
+    if expected_persona is not None and cf_persona != expected_persona:
+        return None, "unverified_scope"
+    cf_decision_type = str(
+        case_file.get("decision_type")
+        or (nested_subject.get("decision_type") if isinstance(nested_subject, Mapping) else "")
+        or ""
+    ).strip()
+    if expected_decision_type and cf_decision_type != expected_decision_type:
+        return None, "decision_type_mismatch"
+    cf_id = str(case_file.get("case_file_id") or "").strip()
+    cf_digest = str(case_file.get("digest") or "").strip()
+    if not cf_id or (expected_case_file_id and cf_id != expected_case_file_id):
+        return None, "case_file_binding_invalid"
+    if expected_digest and cf_digest != expected_digest:
+        return None, "case_file_binding_invalid"
+    if cf_digest and cf_id != f"casefile-{cf_digest[:24]}":
+        return None, "case_file_binding_invalid"
+    return case_file, None
+
+
 def _recover_for_persona_cycle(
     row: Mapping[str, Any],
     *,
@@ -871,11 +963,20 @@ def _recover_for_persona_cycle(
             else:
                 raw_cases = cycle.get("case_files") if isinstance(cycle.get("case_files"), Mapping) else {}
                 projected_view = packet.get("case_file_view") if isinstance(packet.get("case_file_view"), Mapping) else {}
-                projected_cases = {
-                    str(c["case_file_id"]): c
-                    for c in (projected_view.get("case_files") or [])
-                    if isinstance(c, Mapping) and c.get("case_file_id")
-                }
+                projected_cases: dict[str, Mapping[str, Any]] = {}
+                duplicate_projected_ids: set[str] = set()
+                for c in projected_view.get("case_files") or []:
+                    if not isinstance(c, Mapping) or not c.get("case_file_id"):
+                        continue
+                    cid_str = str(c["case_file_id"]).strip()
+                    if not cid_str:
+                        continue
+                    if cid_str in projected_cases:
+                        duplicate_projected_ids.add(cid_str)
+                    else:
+                        projected_cases[cid_str] = c
+                for dup_cid in duplicate_projected_ids:
+                    projected_cases.pop(dup_cid, None)
                 decisions = [d for d in (cycle.get("decisions") or []) if isinstance(d, Mapping)]
                 for dec in decisions:
                     cited = [str(x).strip() for x in (dec.get("cited_case_file_item_ids") or []) if str(x or "").strip()]
@@ -902,14 +1003,14 @@ def _recover_for_persona_cycle(
                         assert verified_cf is not None
                         citation_refs.extend(_refs_from_case_file_items(cited, _case_file_item_index(verified_cf)))
                     elif cf_id and cf_id in projected_cases and projected_view.get("status") == "ok":
-                        verified_cf, cf_err = _verify_raw_case_file(
+                        verified_cf, cf_err = _verify_projected_case_file(
                             projected_cases[cf_id],
+                            packet_tenant=pkt_tenant,
                             expected_tenant=tenant_id,
                             expected_persona=persona_id or None,
                             expected_decision_type=decision_type,
                             expected_case_file_id=cf_id,
-                            expected_digest=None,
-                            require_exact_digest=False,
+                            expected_digest=cf_digest or None,
                         )
                         if cf_err:
                             if cf_err == "unverified_scope":
@@ -918,7 +1019,14 @@ def _recover_for_persona_cycle(
                                 saw_binding_error = True
                             continue
                         assert verified_cf is not None
-                        citation_refs.extend(_refs_from_case_file_items(cited, _case_file_item_index(verified_cf)))
+                        citation_refs.extend(
+                            _refs_from_case_file_items(
+                                cited,
+                                _case_file_item_index(verified_cf, allow_projected=True),
+                            )
+                        )
+                    else:
+                        saw_binding_error = True
 
     # 2. Read Persona owner metadata.case_file_outcomes (existing GET /api/personas/{persona_id}).
     verified_outcome_decisions: dict[str, Mapping[str, Any]] = {}
@@ -1291,19 +1399,29 @@ def _recover_for_evolution_child(
         return [], f"owner_unavailable:research:{err or 'unavailable'}"
     matches = []
     for run in runs:
-        params = run.get("params") if isinstance(run.get("params"), Mapping) else {}
-        run_dec = str(params.get("decision_id") or run.get("decision_id") or "").strip()
+        parameters = run.get("parameters") if isinstance(run.get("parameters"), Mapping) else {}
+        run_dec = str(parameters.get("decision_id") or run.get("decision_id") or "").strip()
         if run_dec == decision_id:
             matches.append(run)
-    if not matches:
-        if err:
-            return [], f"owner_unavailable:research:{err}"
-        return [], "owner_record_missing"
     if len(matches) > 1:
         return [], "unverified_request_binding"
+    if err:
+        # Uniqueness of the matching run (or confirmed absence) requires a complete paginated read.
+        return [], f"owner_unavailable:research:{err}"
+    if not matches:
+        return [], "owner_record_missing"
     run = matches[0]
     if str(run.get("tenant_id") or "").strip() != tenant_id:
         return [], "unverified_scope"
+    parameters = run.get("parameters") if isinstance(run.get("parameters"), Mapping) else {}
+    pool_member = parameters.get("pool_member") if isinstance(parameters.get("pool_member"), Mapping) else {}
+    member_persona = str(pool_member.get("persona_id") or "").strip()
+    if persona_id and member_persona and member_persona != persona_id:
+        return [], "unverified_scope"
+    if str(run.get("status") or "").strip().lower() in {"failed", "rejected", "canceled", "cancelled"}:
+        return [], "owner_decision_not_accepted"
+    if run.get("evolution_case_file_refusal"):
+        return [], "owner_decision_not_accepted"
     child_ctx = run.get("evolution_child_context")
     if not isinstance(child_ctx, Mapping):
         return [], "no_owner_citation"

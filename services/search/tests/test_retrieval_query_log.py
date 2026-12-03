@@ -606,8 +606,8 @@ def test_owner_label_recovery_verified_citation_and_helped_mark_excludes_unrelat
         if path == "/api/research-orchestrator/runs":
             return {
                 "items": [{
-                    "run_id": "run-1", "tenant_id": "t1",
-                    "params": {"decision_id": evd_id},
+                    "run_id": "run-1", "tenant_id": "t1", "status": "completed", "outcome": "candidate_created",
+                    "parameters": {"decision_id": evd_id, "tenant_id": "t1", "pool_member": {"persona_id": "p1"}},
                     "evolution_case_file": cf_evd,
                     "evolution_child_context": {
                         "case_file_id": cf_evd["case_file_id"],
@@ -917,8 +917,10 @@ def test_owner_label_recovery_enforces_owner_read_budget_and_reports_cost():
 
 
 def test_owner_label_recovery_persona_outcomes_bff_view_ambiguous_map_and_http_auth_bounds():
-    """Covers Persona case_file_outcomes receipts, BFF projected case_file_view, ambiguous return maps, and real HTTP GET auth/bytes bounds."""
+    """Covers Persona case_file_outcomes receipts, real BFF project_packet case_file_view, ambiguous return maps, and real HTTP GET auth/bytes bounds."""
+    import copy
     from http.server import BaseHTTPRequestHandler, HTTPServer
+    import importlib
     import json
     import threading
     from services.knowledge.case_file import OwnerEndpoint
@@ -929,6 +931,29 @@ def test_owner_label_recovery_persona_outcomes_bff_view_ambiguous_map_and_http_a
         recover_owner_labels,
     )
 
+    project_packet = importlib.import_module("services.control-plane.bff.agora.committee.owner").project_packet
+
+    def _bff_projected_packet(pkt_id: str, case_file: dict, cited_ids: list[str]) -> dict:
+        raw_pkt = {
+            "packet_id": pkt_id,
+            "tenant_id": "t1",
+            "persona_ids": ["p1"],
+            "status": "closed",
+            "persona_cycle": {
+                "phase": "terminal",
+                "case_files": {case_file["case_file_id"]: case_file},
+                "decisions": [{
+                    "case_file_id": case_file["case_file_id"],
+                    "case_file_digest": case_file["digest"],
+                    "cited_case_file_item_ids": list(cited_ids),
+                }],
+            },
+        }
+        projected = copy.deepcopy(raw_pkt)
+        projected["case_file_view"] = project_packet(raw_pkt)
+        projected["persona_cycle"] = {k: v for k, v in projected["persona_cycle"].items() if k != "case_files"}
+        return projected
+
     pkt_outcomes = "ooda-persona-" + "e" * 64
     pkt_bff = "ooda-persona-" + "d" * 64
     pkt_ambig = "ooda-persona-" + "9" * 64
@@ -937,6 +962,12 @@ def test_owner_label_recovery_persona_outcomes_bff_view_ambiguous_map_and_http_a
                                evidence_ids=["ko-bff-1", "ko-bff-2"])
     cf_ambig = _signed_case_file(decision_type="weight_change", tenant_id="t1", persona_id="p1",
                                  evidence_ids=["ko-dup-id"])
+    bff_pkt_payload = _bff_projected_packet(pkt_bff, cf_bff, ["evidence:search_excerpt:ko-bff-1"])
+    ambig_pkt_payload = _bff_projected_packet(pkt_ambig, cf_ambig, ["evidence:search_excerpt:ko-dup-id"])
+    # Confirm real project_packet omits subject & per-item group and strips raw persona_cycle.case_files.
+    assert "case_files" not in bff_pkt_payload["persona_cycle"]
+    assert "subject" not in bff_pkt_payload["case_file_view"]["case_files"][0]
+    assert "group" not in bff_pkt_payload["case_file_view"]["case_files"][0]["groups"]["evidence"]["items"][0]
 
     seen_requests: list[tuple[str, str, str, str]] = []
 
@@ -990,33 +1021,9 @@ def test_owner_label_recovery_persona_outcomes_bff_view_ambiguous_map_and_http_a
                     },
                 }
             elif self.path == f"/bff/ooda/packets/{pkt_bff}":
-                payload = {
-                    "data": {
-                        "packet_id": pkt_bff, "tenant_id": "t1", "persona_ids": ["p1"], "status": "closed",
-                        "persona_cycle": {
-                            "phase": "terminal",
-                            "decisions": [{
-                                "case_file_id": cf_bff["case_file_id"],
-                                "cited_case_file_item_ids": ["evidence:search_excerpt:ko-bff-1"],
-                            }],
-                        },
-                        "case_file_view": {"status": "ok", "case_files": [cf_bff]},
-                    }
-                }
+                payload = {"data": bff_pkt_payload}
             elif self.path == f"/bff/ooda/packets/{pkt_ambig}":
-                payload = {
-                    "data": {
-                        "packet_id": pkt_ambig, "tenant_id": "t1", "persona_ids": ["p1"], "status": "closed",
-                        "persona_cycle": {
-                            "phase": "terminal",
-                            "decisions": [{
-                                "case_file_id": cf_ambig["case_file_id"],
-                                "cited_case_file_item_ids": ["evidence:search_excerpt:ko-dup-id"],
-                            }],
-                        },
-                        "case_file_view": {"status": "ok", "case_files": [cf_ambig]},
-                    }
-                }
+                payload = {"data": ambig_pkt_payload}
             elif self.path.startswith("/api/memory/entries"):
                 # Oversized response test when requested on the second run; empty here.
                 payload = {"entries": []}
@@ -1078,6 +1085,400 @@ def test_owner_label_recovery_persona_outcomes_bff_view_ambiguous_map_and_http_a
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_owner_label_recovery_real_research_list_runs_parameters_contract(tmp_path, monkeypatch):
+    """Exercises real Research list_runs serialized rows (parameters.decision_id) and refusal handling."""
+    from fastapi.testclient import TestClient
+    from services.knowledge.case_file import OwnerEndpoint
+    from services.research.tests.test_persona_demand_routes_auth import (
+        AUDIENCE,
+        ISSUER,
+        SECRET,
+        TENANT,
+        _headers,
+    )
+    from services.research.tests.test_research_orchestrator_http_service import _load_service_module
+    from services.search.evaluation.run_retrieval_eval import (
+        OwnerEvidenceConfig,
+        ReadBudget,
+        _OwnerReadError,
+        recover_owner_labels,
+    )
+
+    for key, value in {
+        "AUTH_MODE": "strict",
+        "JWT_SECRET": SECRET,
+        "JWT_ISSUER": ISSUER,
+        "JWT_AUDIENCE": AUDIENCE,
+        "MFA_REQUIRED": "false",
+    }.items():
+        monkeypatch.setenv("PANTHEON_RESEARCH_" + key, value)
+    research_mod = _load_service_module(data_dir=str(tmp_path))
+    client = TestClient(research_mod.app)
+
+    evd_ok = "evd-real-000000000000000000000001"
+    evd_refused = "evd-real-000000000000000000000002"
+    evd_legacy_params = "evd-real-000000000000000000000003"
+    cf_ok = _signed_case_file(
+        decision_type="evolution_proposal", tenant_id=TENANT, persona_id="p1",
+        evidence_ids=["ko-evd-real-1", "ko-evd-real-unused"],
+    )
+    cf_refused = _signed_case_file(
+        decision_type="evolution_proposal", tenant_id=TENANT, persona_id="p1",
+        evidence_ids=["ko-evd-refused"],
+    )
+    cf_legacy = _signed_case_file(
+        decision_type="evolution_proposal", tenant_id=TENANT, persona_id="p1",
+        evidence_ids=["ko-evd-legacy"],
+    )
+
+    # Create a real task + run via create_run (persists canonical `parameters`, never `params`).
+    task_resp = client.post(
+        "/api/research-orchestrator/tasks",
+        json={
+            "title": evd_ok,
+            "objective": "approved mutate",
+            "constraints": {"tenant_id": TENANT},
+            "actor_id": "evolution-dispatch-worker",
+            "idempotency_key": f"task-{evd_ok}",
+        },
+    )
+    assert task_resp.status_code in {200, 201}, task_resp.text
+    task_id = task_resp.json()["task_id"]
+    run_resp = client.post(
+        f"/api/research-orchestrator/tasks/{task_id}/runs",
+        json={
+            "parameters": {
+                "tenant_id": TENANT,
+                "decision_id": evd_ok,
+                "pool_member": {"persona_id": "p1"},
+            },
+            "actor_id": "evolution-dispatch-worker",
+            "idempotency_key": f"run-{evd_ok}",
+        },
+    )
+    assert run_resp.status_code in {200, 201}, run_resp.text
+    created = run_resp.json()
+    assert "parameters" in created and "params" not in created
+    created["status"] = "completed"
+    created["outcome"] = "candidate_created"
+    created["evolution_case_file"] = cf_ok
+    created["evolution_child_context"] = {
+        "case_file_id": cf_ok["case_file_id"],
+        "case_file_digest": cf_ok["digest"],
+        "addresses_lessons": {"lesson_ids": ["evidence:search_excerpt:ko-evd-real-1"]},
+    }
+    research_mod.store.put_run(created)
+
+    # Refused run with canonical parameters -> must NOT produce labels.
+    research_mod.store.put_run({
+        "run_id": "run-refused-1",
+        "tenant_id": TENANT,
+        "status": "completed",
+        "outcome": "no_candidate",
+        "created_at": "2026-12-03T10:01:00Z",
+        "parameters": {"tenant_id": TENANT, "decision_id": evd_refused, "pool_member": {"persona_id": "p1"}},
+        "evolution_case_file": cf_refused,
+        "evolution_case_file_refusal": {"reason": "addresses_lessons_unknown_citation"},
+        "evolution_child_context": {
+            "case_file_id": cf_refused["case_file_id"],
+            "case_file_digest": cf_refused["digest"],
+            "addresses_lessons": {"lesson_ids": ["evidence:search_excerpt:ko-evd-refused"]},
+        },
+    })
+    # Non-canonical `params`-only row -> must NOT match canonical parameters contract.
+    research_mod.store.put_run({
+        "run_id": "run-legacy-params-1",
+        "tenant_id": TENANT,
+        "status": "completed",
+        "created_at": "2026-12-03T10:02:00Z",
+        "params": {"decision_id": evd_legacy_params},
+        "evolution_case_file": cf_legacy,
+        "evolution_child_context": {
+            "case_file_id": cf_legacy["case_file_id"],
+            "case_file_digest": cf_legacy["digest"],
+            "addresses_lessons": {"lesson_ids": ["evidence:search_excerpt:ko-evd-legacy"]},
+        },
+    })
+
+    auth_headers = _headers(tenant=TENANT)
+
+    def research_http_get(endpoint, owner, path, *, tenant_id, budget, params=None):
+        budget.owner_reads_attempted += 1
+        resp = client.get(path, params=list(params or ()), headers={**auth_headers, "X-Tenant-Id": tenant_id})
+        if resp.status_code != 200:
+            budget.owner_reads_failed += 1
+            raise _OwnerReadError(owner, f"http_{resp.status_code}")
+        budget.owner_reads_succeeded += 1
+        return resp.json()
+
+    cfg = OwnerEvidenceConfig(research=OwnerEndpoint("http://research.local", token="tok"))
+    rows = [
+        _query_row("q-evd-ok", tenant_id=TENANT, caller_decision_type="evolution_proposal", source_event_id=evd_ok,
+                   returned_ids=["ko-evd-real-1", "ko-evd-real-unused"],
+                   returned_source_event_ids=["src-evd-real-1", "src-evd-real-unused"]),
+        _query_row("q-evd-refused", tenant_id=TENANT, caller_decision_type="evolution_proposal", source_event_id=evd_refused,
+                   returned_ids=["ko-evd-refused"], returned_source_event_ids=["src-evd-refused"]),
+        _query_row("q-evd-legacy", tenant_id=TENANT, caller_decision_type="evolution_proposal", source_event_id=evd_legacy_params,
+                   returned_ids=["ko-evd-legacy"], returned_source_event_ids=["src-evd-legacy"]),
+    ]
+    labels, summary = recover_owner_labels(
+        rows, tenant_id=TENANT, personas=["p1"], owner_config=cfg, budget=ReadBudget(), http_get=research_http_get,
+    )
+    assert labels == {"q-evd-ok": {"src-evd-real-1"}}
+    assert summary["bounds_and_cost"]["owner_reads_truncated"] is False
+    evd_excl = summary["by_caller_path"]["evolution_child"]["excluded_by_reason"]
+    assert evd_excl["owner_decision_not_accepted"] == 1
+    assert evd_excl["owner_record_missing"] == 1
+
+
+def test_owner_label_recovery_real_bff_project_packet_decoding_and_scope_guards():
+    """Real project_packet output: recovers evidence/lessons, ignores facts, enforces persona/digest/uniqueness."""
+    import copy
+    import hashlib
+    import importlib
+    import json
+    from services.knowledge.case_file import OwnerEndpoint
+    from services.search.evaluation.run_retrieval_eval import (
+        OwnerEvidenceConfig,
+        ReadBudget,
+        _OwnerReadError,
+        recover_owner_labels,
+    )
+
+    project_packet = importlib.import_module("services.control-plane.bff.agora.committee.owner").project_packet
+
+    def _signed_case_with_groups(*, persona_id: str, tenant_id: str = "t1") -> dict:
+        body = {
+            "schema_version": 1,
+            "subject": {"decision_type": "weight_change", "tenant_id": tenant_id, "persona_id": persona_id},
+            "composed_at": "2026-12-03T10:00:00Z",
+            "execution_may_read": False,
+            "groups": {
+                "facts": {
+                    "status": "ok", "reason": None, "unavailable": [], "truncated": False,
+                    "items": [{
+                        "item_id": "facts:pool:ko-fact-1", "group": "facts", "kind": "pool",
+                        "source_owner": "persona", "source_id": "ko-fact-1", "excerpt": "fact only",
+                    }],
+                },
+                "similar_history": {"status": "empty", "reason": None, "items": [], "unavailable": [], "truncated": False},
+                "lessons": {
+                    "status": "ok", "reason": None, "unavailable": [], "truncated": False,
+                    "items": [{
+                        "item_id": "lessons:memory_persona_private:pm-priv-1",
+                        "group": "lessons", "kind": "memory_persona_private",
+                        "relevance_scope": "persona_private",
+                        "source_owner": "memory", "source_id": "pm-priv-1", "excerpt": "private lesson",
+                    }],
+                },
+                "evidence": {
+                    "status": "ok", "reason": None, "unavailable": [], "truncated": False,
+                    "items": [{
+                        "item_id": "evidence:search_excerpt:ko-ev-1", "group": "evidence",
+                        "kind": "search_excerpt", "source_owner": "search", "source_id": "ko-ev-1",
+                        "excerpt": "cited evidence",
+                    }],
+                },
+            },
+        }
+        digest = hashlib.sha256(
+            json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+        return {"case_file_id": f"casefile-{digest[:24]}", "digest": digest, **body}
+
+    def _project_detail(pkt_id: str, case_file: dict, cited_ids: list[str], *, digest_override: str | None = None) -> dict:
+        raw = {
+            "packet_id": pkt_id, "tenant_id": "t1", "persona_ids": ["p1"], "status": "closed",
+            "persona_cycle": {
+                "phase": "terminal",
+                "case_files": {case_file["case_file_id"]: case_file},
+                "decisions": [{
+                    "case_file_id": case_file["case_file_id"],
+                    "case_file_digest": digest_override if digest_override is not None else case_file["digest"],
+                    "cited_case_file_item_ids": cited_ids,
+                }],
+            },
+        }
+        out = copy.deepcopy(raw)
+        out["case_file_view"] = project_packet(raw)
+        out["persona_cycle"] = {k: v for k, v in out["persona_cycle"].items() if k != "case_files"}
+        return out
+
+    cf_ok = _signed_case_with_groups(persona_id="p1")
+    cf_wrong_persona = _signed_case_with_groups(persona_id="p2")
+
+    pkt_ok = "ooda-persona-" + "1" * 64
+    pkt_fact_only = "ooda-persona-" + "2" * 64
+    pkt_wrong_p = "ooda-persona-" + "3" * 64
+    pkt_bad_digest = "ooda-persona-" + "4" * 64
+    pkt_dup_cf = "ooda-persona-" + "5" * 64
+
+    det_ok = _project_detail(pkt_ok, cf_ok, ["evidence:search_excerpt:ko-ev-1", "lessons:memory_persona_private:pm-priv-1"])
+    det_fact = _project_detail(pkt_fact_only, cf_ok, ["facts:pool:ko-fact-1"])
+    det_wrong_p = _project_detail(pkt_wrong_p, cf_wrong_persona, ["evidence:search_excerpt:ko-ev-1"])
+    det_bad_digest = _project_detail(pkt_bad_digest, cf_ok, ["evidence:search_excerpt:ko-ev-1"], digest_override="0" * 64)
+    det_dup_cf = _project_detail(pkt_dup_cf, cf_ok, ["evidence:search_excerpt:ko-ev-1"])
+    det_dup_cf["case_file_view"]["case_files"].append(copy.deepcopy(det_dup_cf["case_file_view"]["case_files"][0]))
+
+    # Assert real BFF projection output omits subject and item.group.
+    proj_cf = det_ok["case_file_view"]["case_files"][0]
+    assert "subject" not in proj_cf
+    assert proj_cf["persona_id"] == "p1" and proj_cf["decision_type"] == "weight_change"
+    assert all("group" not in item for g in proj_cf["groups"].values() for item in g["items"])
+
+    by_path = {
+        f"/bff/ooda/packets/{pkt_ok}": {"data": det_ok},
+        f"/bff/ooda/packets/{pkt_fact_only}": {"data": det_fact},
+        f"/bff/ooda/packets/{pkt_wrong_p}": {"data": det_wrong_p},
+        f"/bff/ooda/packets/{pkt_bad_digest}": {"data": det_bad_digest},
+        f"/bff/ooda/packets/{pkt_dup_cf}": {"data": det_dup_cf},
+    }
+
+    def fake_http_get(endpoint, owner, path, *, tenant_id, budget, params=None):
+        budget.owner_reads_attempted += 1
+        if path in by_path:
+            budget.owner_reads_succeeded += 1
+            return by_path[path]
+        if path == "/api/personas/p1":
+            budget.owner_reads_succeeded += 1
+            return {"persona_id": "p1", "tenant_id": tenant_id, "metadata": {}}
+        if path == "/api/memory/entries":
+            budget.owner_reads_succeeded += 1
+            return {"entries": []}
+        budget.owner_reads_failed += 1
+        raise _OwnerReadError(owner, "http_404")
+
+    ep = OwnerEndpoint("http://owner.local", token="tok")
+    cfg = OwnerEvidenceConfig(persona=ep, memory=ep, bff=ep)
+    rows = [
+        _query_row("q-proj-ok", source_event_id=pkt_ok,
+                   returned_ids=["ko-ev-1", "pm-priv-1", "ko-fact-1"],
+                   returned_source_event_ids=["src-ev-1", "src-priv-1", "src-fact-1"]),
+        _query_row("q-proj-fact", source_event_id=pkt_fact_only,
+                   returned_ids=["ko-fact-1"], returned_source_event_ids=["src-fact-1"]),
+        _query_row("q-proj-wrong-p", source_event_id=pkt_wrong_p,
+                   returned_ids=["ko-ev-1"], returned_source_event_ids=["src-ev-1"]),
+        _query_row("q-proj-bad-digest", source_event_id=pkt_bad_digest,
+                   returned_ids=["ko-ev-1"], returned_source_event_ids=["src-ev-1"]),
+        _query_row("q-proj-dup-cf", source_event_id=pkt_dup_cf,
+                   returned_ids=["ko-ev-1"], returned_source_event_ids=["src-ev-1"]),
+    ]
+    labels, summary = recover_owner_labels(
+        rows, tenant_id="t1", personas=["p1"], owner_config=cfg, budget=ReadBudget(), http_get=fake_http_get,
+    )
+    assert labels == {"q-proj-ok": {"src-ev-1", "src-priv-1"}}
+    excl = summary["by_caller_path"]["persona_cycle"]["excluded_by_reason"]
+    assert excl["no_owner_citation_or_helped_mark"] == 1
+    assert excl["unverified_scope"] == 1
+    assert excl["case_file_binding_invalid"] == 2
+
+
+def test_owner_label_recovery_incomplete_research_pagination_cache_and_max_pages():
+    """Incomplete or MAX_RUN_PAGES-truncated Research run reads preserve errors across cache and never label."""
+    from services.knowledge.case_file import OwnerEndpoint
+    from services.search.evaluation.run_retrieval_eval import (
+        MAX_RUN_PAGES,
+        OwnerEvidenceConfig,
+        ReadBudget,
+        _OwnerReadError,
+        recover_owner_labels,
+    )
+
+    evd_1 = "evd-page-000000000000000000000001"
+    evd_2 = "evd-page-000000000000000000000002"
+    evd_dup = "evd-page-000000000000000000000003"
+    cf_1 = _signed_case_file(decision_type="evolution_proposal", tenant_id="t1", persona_id="p1", evidence_ids=["ko-p1"])
+    cf_2 = _signed_case_file(decision_type="evolution_proposal", tenant_id="t1", persona_id="p1", evidence_ids=["ko-p2"])
+    cf_dup = _signed_case_file(decision_type="evolution_proposal", tenant_id="t1", persona_id="p1", evidence_ids=["ko-p3"])
+
+    def _run_row(run_id: str, evd_id: str, cf: dict, cited: str) -> dict:
+        return {
+            "run_id": run_id, "tenant_id": "t1", "status": "completed", "outcome": "candidate_created",
+            "parameters": {"tenant_id": "t1", "decision_id": evd_id, "pool_member": {"persona_id": "p1"}},
+            "evolution_case_file": cf,
+            "evolution_child_context": {
+                "case_file_id": cf["case_file_id"],
+                "case_file_digest": cf["digest"],
+                "addresses_lessons": {"lesson_ids": [cited]},
+            },
+        }
+
+    # Case 1: Page 1 has matching runs for evd_1 & evd_2 (and 2x evd_dup), Page 2 returns http_503.
+    # Both first call (evd_1) and cache hit (evd_2) must stay unlabelled with http_503.
+    calls_503: list[tuple[tuple[str, str], ...]] = []
+
+    def http_page2_503(endpoint, owner, path, *, tenant_id, budget, params=None):
+        budget.owner_reads_attempted += 1
+        param_tuple = tuple(params or ())
+        calls_503.append(param_tuple)
+        param_map = dict(param_tuple)
+        if "cursor" not in param_map:
+            budget.owner_reads_succeeded += 1
+            return {
+                "items": [
+                    _run_row("r1", evd_1, cf_1, "evidence:search_excerpt:ko-p1"),
+                    _run_row("r2", evd_2, cf_2, "evidence:search_excerpt:ko-p2"),
+                    _run_row("r3a", evd_dup, cf_dup, "evidence:search_excerpt:ko-p3"),
+                    _run_row("r3b", evd_dup, cf_dup, "evidence:search_excerpt:ko-p3"),
+                ],
+                "next_cursor": "cursor-page-2",
+            }
+        budget.owner_reads_failed += 1
+        raise _OwnerReadError(owner, "http_503")
+
+    cfg = OwnerEvidenceConfig(research=OwnerEndpoint("http://research.local", token="tok"))
+    rows_503 = [
+        _query_row("q-p1", caller_decision_type="evolution_proposal", source_event_id=evd_1,
+                   returned_ids=["ko-p1"], returned_source_event_ids=["src-p1"]),
+        _query_row("q-p2", caller_decision_type="evolution_proposal", source_event_id=evd_2,
+                   returned_ids=["ko-p2"], returned_source_event_ids=["src-p2"]),
+        _query_row("q-p3-dup", caller_decision_type="evolution_proposal", source_event_id=evd_dup,
+                   returned_ids=["ko-p3"], returned_source_event_ids=["src-p3"]),
+    ]
+    labels_503, summary_503 = recover_owner_labels(
+        rows_503, tenant_id="t1", personas=["p1"], owner_config=cfg, budget=ReadBudget(), http_get=http_page2_503,
+    )
+    assert labels_503 == {}
+    assert len(calls_503) == 2  # page 1 + failed page 2; q-p2 and q-p3-dup used cached incomplete result
+    assert summary_503["bounds_and_cost"]["owner_reads_truncated"] is True
+    excl_503 = summary_503["by_caller_path"]["evolution_child"]["excluded_by_reason"]
+    assert excl_503["owner_unavailable:research:http_503"] == 2
+    assert excl_503["unverified_request_binding"] == 1
+    assert any(u["owner"] == "research" and u["reason"] == "http_503" for u in summary_503["unavailable_sources"])
+
+    # Case 2: MAX_RUN_PAGES exhausted with non-empty next_cursor -> treated as truncated, never labels, cached across hits.
+    calls_trunc: list[tuple[tuple[str, str], ...]] = []
+
+    def http_endless_pages(endpoint, owner, path, *, tenant_id, budget, params=None):
+        budget.owner_reads_attempted += 1
+        budget.owner_reads_succeeded += 1
+        param_tuple = tuple(params or ())
+        calls_trunc.append(param_tuple)
+        page_num = len(calls_trunc)
+        items = (
+            [
+                _run_row("r1", evd_1, cf_1, "evidence:search_excerpt:ko-p1"),
+                _run_row("r2", evd_2, cf_2, "evidence:search_excerpt:ko-p2"),
+            ]
+            if page_num == 1
+            else []
+        )
+        return {"items": items, "next_cursor": f"cursor-{page_num + 1}"}
+
+    labels_trunc, summary_trunc = recover_owner_labels(
+        rows_503[:2], tenant_id="t1", personas=["p1"], owner_config=cfg, budget=ReadBudget(), http_get=http_endless_pages,
+    )
+    assert labels_trunc == {}
+    assert len(calls_trunc) == MAX_RUN_PAGES
+    assert summary_trunc["bounds_and_cost"]["owner_reads_truncated"] is True
+    excl_trunc = summary_trunc["by_caller_path"]["evolution_child"]["excluded_by_reason"]
+    assert excl_trunc["owner_unavailable:research:owner_pagination_truncated"] == 2
+    assert any(
+        u["owner"] == "research" and u["reason"] == "owner_pagination_truncated"
+        for u in summary_trunc["unavailable_sources"]
+    )
 
 
 def test_pg_owner_label_recovery_tenant_and_persona_isolation_end_to_end(tmp_path, monkeypatch):
