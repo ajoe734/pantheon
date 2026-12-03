@@ -33,15 +33,20 @@ Set `SERVED_SOURCE_INGEST_IMAGE` to that immutable image digest and
 host that holds the snapshot; no deployment, service restart or hosted mutation:
 
 ```bash
-timeout 180s docker run --rm --network none --read-only \
+timeout 180s docker run --rm --pull never --network none --read-only \
+  --memory 1g --cpus 1 \
   --cap-drop ALL --security-opt no-new-privileges \
   -e PYTHONDONTWRITEBYTECODE=1 \
+  -e PYTHONPATH=/workspace \
+  -w /workspace \
   --mount "type=bind,src=${INCIDENT_SNAPSHOT},dst=/snapshot,readonly" \
   --mount type=bind,src=/tmp/source-freshness-baseline-runtime.py,dst=/baseline-runtime.py,readonly \
   --entrypoint python "$SERVED_SOURCE_INGEST_IMAGE" \
   /workspace/docs/deployment/evidence/SOURCE-FRESHNESS-NEWEST-VALID-RECEIPT-20261202/replay_hosted.py \
   --snapshot-dir /snapshot --baseline-runtime /baseline-runtime.py
 ```
+
+`-e PYTHONPATH=/workspace` and `-w /workspace` ensure `services.*` imports resolve when Python executes the probe script by path inside the served image. The incident receipt (`ingest-3ec22b9a1f2f`, status `completed`) is matched by the collector bundle run label after the final `#` of its cursor watermark (`status-recollect-2025-12-02`); any other label or a watermark missing `#` exits 77. If running the committed `origin/dev` probe against an already-served image built before the probe-only update, bind-mount the committed `replay_hosted.py` read-only and pass that mounted path instead of `/workspace/.../replay_hosted.py`.
 
 Exit 0 requires baseline `stale` and served code `fresh`, a current-session
 source timestamp, and unchanged completion/run/scheduling/failure fields.
@@ -68,7 +73,10 @@ Reproduce local executable verification with the provisioned Python interpreter:
 .venv-pantheon/bin/python3 docs/deployment/evidence/SOURCE-FRESHNESS-NEWEST-VALID-RECEIPT-20261202/verify_replay_local.py --baseline-runtime /tmp/source-freshness-baseline-runtime.py
 ```
 
-It creates temporary synthetic journals, runs the actual replay under a Python
-audit hook that rejects file writes and sockets, checks exit 0/1/77 and the
-historical clock cutoff, verifies snapshot bytes remain unchanged, then cleans
-the temporary directory. These inputs are explicitly synthetic local tests.
+It creates temporary synthetic journals using the collector cursor watermark
+format (`<timestamp>#<run-label>`), runs the actual replay under a Python audit
+hook that rejects file writes and sockets, checks exit 0 (real cursor form),
+exit 77 (wrong label, missing `#`, and missing incident receipt), exit 1
+(baseline-fresh and candidate-stale), and the historical clock cutoff, verifies
+snapshot bytes remain unchanged, then cleans the temporary directory. These
+inputs are explicitly synthetic local tests.
