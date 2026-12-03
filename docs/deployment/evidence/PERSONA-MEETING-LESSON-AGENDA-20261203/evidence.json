@@ -4,7 +4,7 @@
   "reviewer": "Codex2",
   "register_class": "RC2 WP2.3 (with RC6 WP6.4 cross-link for FE-MEETING-ACTION-ORIGINAL-REVIEW-READABILITY-20261203)",
   "merge_target": "dev",
-  "base_sha": "7b9afe15eb442e26aef1bca2a3f8a05a1cade581",
+  "base_sha": "ca49a017fc2a5e356662bc0554a205be06a37d27",
   "delivery_state": {
     "source_and_tests": "completed",
     "independent_review": "pending assigned reviewer Codex2 exact-head decision in canonical TaskStore after addressing R1, R2, and R3; no approval manufactured",
