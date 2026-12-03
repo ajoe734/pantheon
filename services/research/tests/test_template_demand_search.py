@@ -1353,3 +1353,31 @@ def test_corporate_action_reader_timeout_fails_closed(monkeypatch, tmp_path):
     release.set()
     assert market["corporate_action_halts"]["status"] == "unknown"
     assert market["corporate_action_halts"]["reason"] == "corporate_action_read_timeout"
+
+
+def test_market_from_dataset_carries_split_adjusted_records_and_adjustment_block(tmp_path):
+    """Acceptance 2: governed dataset feeds split-adjusted records into market_from_dataset without
+    extra adjustment passes, preserving continuity and the price_adjustment block."""
+    pytest.importorskip("pyarrow")
+    import math
+    from datetime import datetime, timezone
+    from services.research import governed_market_dataset as gmd
+    from services.research.tests.test_governed_market_dataset import store_from_records
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
+
+    fixture = json.loads(
+        (Path(__file__).parent / "fixtures" / "price_adjustment" / "recorded_tw_events.json").read_text(encoding="utf-8")
+    )
+    store_from_records(tmp_path, fixture["bars"], seed_corporate_actions=True)
+    persist_verified_actions(tmp_path, fixture["actions"])
+    policy = gmd.MarketPolicy(
+        window_days=800, min_history_days=1, liquidity_days=5, min_liquidity_observations=1,
+        min_median_traded_value=0.0, max_stale_calendar_days=400,
+    )
+    boundary = gmd.build_market_boundary(tmp_path, policy=policy, now=datetime(2026, 12, 3, tzinfo=timezone.utc))
+    dataset = gmd.dataset_for(boundary, ["0050.TW", "2330.TW"], root=tmp_path)
+    market = market_from_dataset(dataset, root=tmp_path)
+    bars_0050 = {b["event_time"][:10]: b for b in market["symbols"]["0050.TW"]["bars"]}
+    assert math.isclose(bars_0050["2025-06-10"]["close"], 47.16, rel_tol=1e-9)
+    assert math.isclose(bars_0050["2025-06-18"]["close"], 47.57, rel_tol=1e-9)
+    assert market["price_adjustment"] == dataset["price_adjustment"]

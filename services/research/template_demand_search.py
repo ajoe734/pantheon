@@ -360,7 +360,9 @@ def market_from_dataset(dataset: Mapping, *, root: str | Path | None = None,
                 Path(root) if root is not None else store_root(), sorted(symbols), ordered),
             "includes_delisted": attestation["includes_delisted"],
             "includes_suspended": attestation["includes_suspended"],
-            "survivorship_attestation": attestation, "survivorship_read": measurement}
+            "survivorship_attestation": attestation, "survivorship_read": measurement,
+            **({"price_adjustment": copy.deepcopy(dataset["price_adjustment"])}
+               if isinstance(dataset.get("price_adjustment"), Mapping) else {})}
 
 
 def compile_template(template: Mapping, *, universe: list[str], demand: Mapping,

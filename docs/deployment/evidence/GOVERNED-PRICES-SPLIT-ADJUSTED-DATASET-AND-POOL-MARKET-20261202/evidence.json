@@ -1,0 +1,259 @@
+{
+  "task_id": "GOVERNED-PRICES-SPLIT-ADJUSTED-DATASET-AND-POOL-MARKET-20261202",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "problem_register_class": "RC2",
+  "problem_register_row": "Governed daily prices are raw, so splits and other capital changes read as crashes (#8290, #8293)",
+  "implementation": {
+    "shared_module": "services/source_ingestion/price_adjustment.py",
+    "import_cycle_guarantee": "Imports only Python stdlib plus services.source_ingestion.corporate_action_reader; zero services.research imports (AST-verified). Both services/research/* and services/source_ingestion/candidate_pool_market_feed.py import it without any research-to-source cycle.",
+    "public_signatures_for_77b586b6": {
+      "adjust_daily_bars": "adjust_daily_bars(rows: Sequence[Mapping[str, Any]], actions: Sequence[Mapping[str, Any]], *, anchor: str | None = None, as_of: str | datetime | None = None, symbol_key: str = 'instrument', date_key: str = 'date', volume_key: str = 'volume', price_keys: Sequence[str] = ('open', 'high', 'low', 'close')) -> tuple[list[dict[str, Any]], dict[str, Any]]",
+      "select_applicable_actions": "select_applicable_actions(actions: Sequence[Mapping[str, Any]], *, anchor: str, as_of: str | datetime | None = None) -> list[dict[str, Any]]",
+      "read_corporate_actions_for_window": "read_corporate_actions_for_window(root: str | Path, symbols: Sequence[str], start_session: str, end_session: str, *, as_of: str | datetime | None = None, timeout_seconds: float | None = None) -> dict[str, Any]",
+      "plan_price_adjustment": "plan_price_adjustment(root: str | Path, symbols: Sequence[str], window_start: str, window_end: str, *, as_of: str | datetime, timeout_seconds: float | None = None) -> dict[str, Any]",
+      "resolve_pinned_actions": "resolve_pinned_actions(root: str | Path, symbols: Sequence[str], start_session: str, end_session: str, pinned_adjustment: Mapping[str, Any], *, timeout_seconds: float | None = None) -> tuple[list[dict[str, Any]], dict[str, Any]]",
+      "corporate_actions_store_signature": "corporate_actions_store_signature(root: str | Path) -> tuple[bool, int, int, int, int]"
+    },
+    "adjustment_semantics": {
+      "schema_version": "price_adjustment.v1",
+      "mode": "split_adjusted_reference_price",
+      "switch_key": "effective_date (from corporate_action_reader.read_corporate_actions)",
+      "eligible_action_types": [
+        "split",
+        "reverse_split",
+        "par_value_change",
+        "capital_reduction",
+        "stock_dividend"
+      ],
+      "excluded_action_types": [
+        "cash_dividend",
+        "rights_issue",
+        "unclassified"
+      ],
+      "bar_rule": "For each bar strictly before an applied action's effective_date (bar_date < effective_date <= anchor) where available_time <= as_of (when cutoff supplied) and adjustment_eligible is True: OHLC multiplied by product of price_factor of all applied actions after that bar; volume multiplied by product of quantity_factor; traded_value unchanged; newest bar at anchor equals stored raw bar; symbols with no applied action returned numerically identical.",
+      "fail_closed": "Missing/corrupt/unreadable corporate-action store raises PriceAdjustmentError('corporate_action_reader_unavailable'); timeout raises PriceAdjustmentError('corporate_action_reader_timeout'); missing or altered pinned revision raises PriceAdjustmentError('pinned_price_adjustment_unavailable' | 'pinned_price_adjustment_mismatch'). Raw prices are never served as adjusted."
+    },
+    "pool_market_and_paper_quantity_coupling_77b586b6": {
+      "agreed_switch_key": "effective_date",
+      "same_session_alignment": "Both candidate_pool_market_feed._read_bars_from_daily_bars (anchored at newest session D) and PAPER-QUANTITY-CORPORATE-ACTION-ADJUST-20261202 (77b586b6, adjusting paper quantities, average cost, and last execution price before session D open) read the exact same corporate_action_reader rows and key on effective_date <= D (with available_time <= cutoff). On session D == effective_date, paper positions scale by quantity_factor and cost/price by price_factor before open, while pool market history back-adjusts all bars with bar_date < effective_date to session D's post-event scale (leaving session D raw). Both switch in the exact same session from one factor source."
+    },
+    "wired_paths": [
+      "services/research/governed_market_dataset.py: dataset_for, _resolve_symbol_sessions, resolve_governed_dataset, probe_selection (records price_adjustment next to market_boundary; existing gmd- snapshot_id still hashes raw day manifests and passes verify_snapshot)",
+      "services/research/template_demand_search.py: market_from_dataset receives split-adjusted records from governed_market_dataset and forwards price_adjustment when present",
+      "services/research/alpha_templates/evaluator.py: _read_daily_bars_rows / _read_daily_bars_rows_with_adjustment / load_tw_price_daily_snapshot (adjusts daily_bars mode anchored at newest session, records price_adjustment in provenance, fails closed on reader error)",
+      "services/source_ingestion/candidate_pool_market_feed.py: _read_bars_from_daily_bars / _read_bars_from_daily_bars_with_adjustment / build_candidate_pool_market (anchored at newest session; _CACHE key includes corporate_actions_store_signature(root) so a new action or correction refreshes history the same day; source_refs appends tw_corporate_action@<digest>; fails closed with CandidatePoolMarketNeedsData('tw_corporate_action', ...))",
+      "services/source_ingestion/distillation_controller.py: resolve_card_dataset_binding & card_dataset_binding_from_env (pins price_adjustment next to market_boundary; _BINDING_CACHE tracks _ca_sig so same-day corporate-action arrival refreshes bindings; fails closed when reader unavailable)",
+      "services/research/strategy_spec/conversion.py: preserves price_adjustment alongside market_boundary on metadata.backtest_dataset for compiled card specs",
+      "services/research/alpha_replication/card_production_wiring.py: build_dataset_resolver re-applies exact pinned action versions (fails closed if any pinned version is unreadable, never silently re-adjusting with newer actions); legacy bindings with no price_adjustment block resolve with actions available at their snapshot cutoff and record resolution='legacy_binding_snapshot_cutoff'"
+    ]
+  },
+  "price_path_search_audit": {
+    "command": "AST/regex scan across services/**/*.py (non-test) for DailyBarsReader, daily_bars_reader, _read_daily_bars, _read_bars_from_daily_bars, _read_snapshot_rows, load_tw_price_daily_snapshot, build_candidate_pool_market, dataset_for, resolve_governed_dataset, join_snapshot_with_daily_bars",
+    "paths_covered_directly_or_transitively": [
+      "services/research/governed_market_dataset.py (direct)",
+      "services/research/main.py:3287 -> governed_market_dataset.dataset_for (transitive)",
+      "services/research/alpha_templates/schedule.py:168 -> governed_market_dataset.dataset_for (transitive)",
+      "services/research/alpha_templates/evaluator.py:589 -> _read_daily_bars_rows (direct)",
+      "services/research/alpha_replication/card_production_wiring.py:339 -> governed_market_dataset.resolve_governed_dataset (direct + transitive)",
+      "services/research/template_demand_search.py:320 -> market_from_dataset receives adjusted records (direct + transitive)",
+      "services/persona/pool_dataset_authority.py:218 -> governed_market_dataset.resolve_governed_dataset (transitive)",
+      "services/control-plane/bff/agora/research/dispatcher.py & service.py:741 -> resolve_governed_dataset (transitive)",
+      "services/source_ingestion/candidate_pool_market_feed.py:179,502 -> _read_bars_from_daily_bars (direct)"
+    ],
+    "other_daily_price_readers_classified_as_residuals_or_non_research": [
+      {
+        "path": "services/execution/lean_runtime/instrument_candidates.py & member_virtual_book.py",
+        "role": "Execution valuation, open-price replay, and paper virtual books",
+        "disposition": "Residual owned by 77b586b6 (PAPER-QUANTITY-CORPORATE-ACTION-ADJUST-20261202)"
+      },
+      {
+        "path": "services/source_ingestion/snapshot_universe.py & services/source_ingestion/routers/ingest_operations.py (join_snapshot_with_daily_bars)",
+        "role": "Single-symbol raw close snapshot seeding for quote/execution surfaces",
+        "disposition": "Residual (not research dataset or pool market; raw quote snapshots)"
+      },
+      {
+        "path": "services/source_ingestion/intraday_reconcile.py",
+        "role": "Reconciles raw tw_price_1m minute bars against raw official tw_price_daily closes",
+        "disposition": "Intentionally raw (intraday-vs-daily official price reconciliation)"
+      },
+      {
+        "path": "services/source_ingestion/candidate_pool_market_feed.py (_read_bars) & services/research/alpha_templates/evaluator.py (_read_snapshot_rows)",
+        "role": "Legacy run_files rollback path (production uses PANTHEON_DAILY_PRICE_READER=daily_bars)",
+        "disposition": "Residual rollback path only; daily_bars production readers are adjusted"
+      }
+    ]
+  },
+  "price_level_constant_comparison_audit": {
+    "scope_searched": [
+      "services/registry/alpha_templates/alpha101_time_series.v1.json (13 templates)",
+      "services/registry/alpha_templates/alpha101_cross_sectional.v1.json (11 templates)",
+      "services/registry/alpha_templates/qlib_alpha158.v1.json (158 templates)",
+      "services/source_ingestion/hypothesis_compiler.py (whole_governed_tw_boundary.v1 screen)",
+      "services/registry/candidate_pool.py & factor_rule.py"
+    ],
+    "residuals_seeing_adjusted_levels_before_events": [
+      {
+        "artifact": "alpha101:#46 (services/registry/alpha_templates/alpha101_time_series.v1.json)",
+        "expression_issue": "Compares TWD/day price-level second difference ((lag(close,20)-lag(close,10))/10 - (lag(close,10)-close)/10) directly against constant 0.25 (non-scale-invariant under split adjustment)"
+      },
+      {
+        "artifact": "alpha101:#28 (services/registry/alpha_templates/alpha101_cross_sectional.v1.json)",
+        "expression_issue": "Adds dimensionless ts_corr(adv, low) to TWD-denominated (high+low)/2 - close (non-scale-invariant)"
+      },
+      {
+        "artifact": "alpha101:#101 (services/registry/alpha_templates/alpha101_time_series.v1.json)",
+        "expression_issue": "Adds TWD constant 0.001 to price range (high - low) in denominator (negligible at normal prices, technically TWD-scale)"
+      },
+      {
+        "artifact": "qlib_alpha158:{KMID2,KUP2,KLOW2,KSFT2,RSV5,RSV10,RSV20,RSV30,RSV60} (services/registry/alpha_templates/qlib_alpha158.v1.json)",
+        "expression_issue": "Add 1e-12 numerical guard to TWD price range denominator (negligible, technically TWD-scale)"
+      },
+      {
+        "artifact": "LLM-compiled card rules (hypothesis_compiler.py)",
+        "expression_issue": "Default whole_governed_tw_boundary.v1 screen uses split-invariant min_median_traded_value and scale-invariant close > 0 (no fixed TWD price floor), but model-proposed card rules comparing close/open/high/low to a literal TWD constant will see adjusted pre-event price levels"
+      }
+    ]
+  },
+  "two_year_twse_export_measurement": {
+    "export": "~/pantheon-collector-real-fixtures-20261110/twse_daily_2y_20241111_20261113/twse_daily_2y.json.gz",
+    "export_sha256": "7af9415dfb654492d5b09ba18b143f6868dbb1b96d6f58de07275b9f08d74c43",
+    "corporate_action_fixtures": "services/source_ingestion/tests/fixtures/tw_corporate_action/{twse-etf.json,twse-0050-ann.html,twse-00631L-ann.html,twse-par-ref.json,twse-reduction-ref.json,twse-dividend-full.json,twse-6669-detail.json}",
+    "symbols": 62,
+    "sessions": 487,
+    "records": 30183,
+    "applied_actions": [
+      {
+        "action_id": "TWSE:0050:split:2025-06-18",
+        "action_type": "split",
+        "effective_date": "2025-06-18",
+        "price_factor": 0.2499867479459316,
+        "quantity_factor": 4.0
+      },
+      {
+        "action_id": "TWSE:00631L:split:2026-03-31",
+        "action_type": "split",
+        "effective_date": "2026-03-31",
+        "price_factor": 0.0454473654518786,
+        "quantity_factor": 22.0
+      },
+      {
+        "action_id": "TWSE:6669:stock_dividend:2026-09-02",
+        "action_type": "stock_dividend",
+        "effective_date": "2026-09-02",
+        "price_factor": 0.33525512820512815,
+        "quantity_factor": 2.9828
+      }
+    ],
+    "continuity": {
+      "0050.TW": {
+        "prev_date": "2025-06-10",
+        "effective_date": "2025-06-18",
+        "raw_prev_close": 188.65,
+        "raw_eff_close": 47.57,
+        "raw_pct_change": -74.784,
+        "adj_prev_close": 47.16,
+        "adj_eff_close": 47.57,
+        "adj_pct_change": 0.869,
+        "newest_bar_equals_raw": true
+      },
+      "00631L.TW": {
+        "prev_date": "2026-03-24",
+        "effective_date": "2026-03-31",
+        "raw_prev_close": 443.15,
+        "raw_eff_close": 19.26,
+        "raw_pct_change": -95.654,
+        "adj_prev_close": 20.14,
+        "adj_eff_close": 19.26,
+        "adj_pct_change": -4.369,
+        "newest_bar_equals_raw": true
+      },
+      "6669.TW": {
+        "prev_date": "2026-09-01",
+        "effective_date": "2026-09-02",
+        "raw_prev_close": 7800.0,
+        "raw_eff_close": 2610.0,
+        "raw_pct_change": -66.538,
+        "adj_prev_close": 2614.99,
+        "adj_eff_close": 2610.0,
+        "adj_pct_change": -0.191,
+        "newest_bar_equals_raw": true
+      }
+    },
+    "strict_over_10pct_after_adjustment": [
+      {"symbol": "00631L.TW", "prev_date": "2025-04-02", "prev_close_adj": 9.1031, "date": "2025-04-07", "close_adj": 7.2829, "pct_change": -19.995, "explanation": "2x leveraged ETF (TWSE daily price limit is +/-20%, not +/-10%)"},
+      {"symbol": "00631L.TW", "prev_date": "2025-04-07", "prev_close_adj": 7.2829, "date": "2025-04-08", "close_adj": 6.4672, "pct_change": -11.201, "explanation": "2x leveraged ETF (TWSE daily price limit is +/-20%, not +/-10%)"},
+      {"symbol": "00631L.TW", "prev_date": "2025-04-08", "prev_close_adj": 6.4672, "date": "2025-04-09", "close_adj": 5.7468, "pct_change": -11.138, "explanation": "2x leveraged ETF (TWSE daily price limit is +/-20%, not +/-10%)"},
+      {"symbol": "00631L.TW", "prev_date": "2025-04-09", "prev_close_adj": 5.7468, "date": "2025-04-10", "close_adj": 6.8944, "pct_change": 19.968, "explanation": "2x leveraged ETF (TWSE daily price limit is +/-20%, not +/-10%)"},
+      {"symbol": "00631L.TW", "prev_date": "2026-03-06", "prev_close_adj": 21.7261, "date": "2026-03-09", "close_adj": 19.5515, "pct_change": -10.009, "explanation": "2x leveraged ETF (TWSE daily price limit is +/-20%, not +/-10%)"},
+      {"symbol": "00631L.TW", "prev_date": "2026-04-07", "prev_close_adj": 20.65, "date": "2026-04-08", "close_adj": 22.93, "pct_change": 11.041, "explanation": "2x leveraged ETF (TWSE daily price limit is +/-20%, not +/-10%)"},
+      {"symbol": "00631L.TW", "prev_date": "2026-07-16", "prev_close_adj": 37.19, "date": "2026-07-17", "close_adj": 32.17, "pct_change": -13.498, "explanation": "2x leveraged ETF (TWSE daily price limit is +/-20%, not +/-10%)"},
+      {"symbol": "00631L.TW", "prev_date": "2026-07-30", "prev_close_adj": 28.38, "date": "2026-07-31", "close_adj": 33.7, "pct_change": 18.746, "explanation": "2x leveraged ETF (TWSE daily price limit is +/-20%, not +/-10%)"},
+      {"symbol": "2449.TW", "prev_date": "2026-07-27", "prev_close_adj": 276.0, "date": "2026-07-28", "close_adj": 236.0, "pct_change": -14.493, "explanation": "unquantified stock_dividend in offline fixture (quantity_factor=null, ref=261.9, prev=276.0; live collector fetches TWT49U detail page)"},
+      {"symbol": "2603.TW", "prev_date": "2025-06-18", "prev_close_adj": 246.5, "date": "2025-06-19", "close_adj": 212.5, "pct_change": -13.793, "explanation": "unadjusted cash_dividend (32.5 TWD, ref=214.0, prev=246.5); cash dividends await separate operator decision"},
+      {"symbol": "2603.TW", "prev_date": "2026-06-16", "prev_close_adj": 220.5, "date": "2026-06-17", "close_adj": 194.0, "pct_change": -12.018, "explanation": "unadjusted cash_dividend (16.0 TWD, ref=204.5, prev=220.5); cash dividends await separate operator decision"},
+      {"symbol": "2609.TW", "prev_date": "2025-07-08", "prev_close_adj": 72.1, "date": "2025-07-09", "close_adj": 64.6, "pct_change": -10.402, "explanation": "unadjusted cash_dividend (7.5 TWD, ref=64.6, prev=72.1); cash dividends await separate operator decision"},
+      {"symbol": "3706.TW", "prev_date": "2026-09-08", "prev_close_adj": 91.3, "date": "2026-09-09", "close_adj": 81.8, "pct_change": -10.405, "explanation": "unquantified stock_dividend in offline fixture (quantity_factor=null, ref=80.27, prev=91.3; live collector fetches TWT49U detail page)"},
+      {"symbol": "6515.TW", "prev_date": "2026-07-16", "prev_close_adj": 6735.0, "date": "2026-07-17", "close_adj": 6055.0, "pct_change": -10.097, "explanation": "unadjusted cash_dividend (49.43752 TWD, ref=6685.56, prev=6735.0); cash dividends await separate operator decision"}
+    ],
+    "exact_10pct_twse_limit_moves_count": 188,
+    "unexplained_over_10pct_count": 0,
+    "performance_and_memory_isolated_subprocesses": {
+      "default_dataset_60_symbols": {
+        "records": 29209,
+        "before_raw": {"boundary_seconds": 1.0954, "dataset_seconds": 1.8123, "total_seconds": 2.9078, "peak_mib": 178.67, "reader_calls": 0, "reader_seconds": 0.0},
+        "after_adjusted": {"boundary_seconds": 1.005, "dataset_seconds": 1.9872, "total_seconds": 2.9923, "peak_mib": 178.67, "reader_calls": 1, "reader_seconds": 0.00722},
+        "budget_256_mib_holds": true
+      },
+      "weekly_template_evaluation_62_symbols": {
+        "before_raw": {"total_seconds": 4.3248, "peak_mib": 227.39, "reader_calls": 0, "reader_seconds": 0.0},
+        "after_adjusted": {"total_seconds": 4.3879, "peak_mib": 228.53, "reader_calls": 1, "reader_seconds": 0.01003},
+        "budget_256_mib_holds": true
+      },
+      "paper_pool_market_62_symbols": {
+        "before_raw": {"total_seconds": 2.3675, "cache_hit_seconds": 0.019423, "peak_mib": 198.55, "reader_calls": 0, "reader_seconds": 0.0},
+        "after_adjusted": {"total_seconds": 2.3068, "cache_hit_seconds": 0.010786, "cache_reused": true, "peak_mib": 197.43, "reader_calls": 1, "reader_seconds": 0.00778}
+      }
+    }
+  },
+  "runtime_budget": {
+    "reader_calls_per_build": "1 indexed SQLite read_corporate_actions call per <=800-day build (2 calls if span >800 calendar days); measured 7.22 ms (60-symbol dataset), 10.03 ms (62-symbol weekly evaluation), 7.78 ms (62-symbol pool market). Zero HTTP calls, zero filesystem scans.",
+    "new_writers_tables_files_jobs_cadence": "none",
+    "bounded_caches": [
+      {"cache": "services.source_ingestion.candidate_pool_market_feed._CACHE", "max_entries": 8, "key_update": "includes corporate_actions_store_signature(root) (exists, size, mtime_ns, SQLite header change_counter, version_valid_for) via read-only 100-byte header read (no sqlite3.connect handle) so any new action or correction invalidates the same day"},
+      {"cache": "services.source_ingestion.distillation_controller._BINDING_CACHE", "max_entries": 4, "key_update": "tracks _ca_sig on bound entries so same-day corporate-action arrival refreshes card bindings while preserving unavailable retry window"},
+      {"cache": "services.research.alpha_templates.evaluator._DAILY_BARS_READERS", "max_entries": 8, "key_update": "unchanged (DailyBarsReader handle pool only; corporate actions read on every load)"}
+    ]
+  },
+  "hosted_proof": {
+    "status": "pending_after_merge_and_deploy",
+    "reason": "Worker implements and verifies code locally in task worktree; read-only hosted proof runs after PR merges to dev, SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202 hosted data is present, and the first serving Dev Root deploys the updated research and source-ingestion images.",
+    "required_read_only_checks": [
+      "Throwaway --rm --read-only --network none container of deployed research image with store mounted read-only: dataset holding 0050 and 00631L across their events is continuous and records price_adjustment; python -m services.research.governed_market_dataset passes; a pinned pre-change gmd- id still verifies.",
+      "Read from pool market feed: 0050 adjusted history is continuous and newest bar equals stored raw bar.",
+      "First card binding after switch records price_adjustment next to market_boundary.",
+      "Report release, SHAs, and container start times."
+    ]
+  },
+  "residual_findings": [
+    "Other datasets in share units (margin, institutional flows, broker branches) are not adjusted.",
+    "Cash dividends remain unadjusted pending a separate operator decision (4 >10% ex-cash-dividend moves in the 2-year TWSE export: 2603 x2, 2609, 6515).",
+    "Execution valuation and paper quantities (services/execution/lean_runtime, member virtual books) belong to 77b586b6 (PAPER-QUANTITY-CORPORATE-ACTION-ADJUST-20261202); aligned via effective_date switch key and shared price_adjustment signatures.",
+    "Non-scale-invariant templates/rules comparing price levels to constants see adjusted pre-event prices: alpha101:#46 (0.25 TWD/day threshold), alpha101:#28, TWD-epsilon denominators (alpha101:#101, qlib_alpha158 KMID2/KUP2/KLOW2/KSFT2/RSV5..60), and any future model-compiled card rules with fixed TWD price thresholds.",
+    "Two stock_dividend rows in the offline TWSE fixture (2449 2026-07-28, 3706 2026-09-09) lack offline TWT49U detail JSON (quantity_factor=null, adjustment_eligible=false); live collector populates them from TWT49U detail pages.",
+    "Legacy run_files rollback readers and snapshot_universe.py / intraday_reconcile.py remain unadjusted by design."
+  ],
+  "verification": {
+    "committed_fixture": "services/research/tests/fixtures/price_adjustment/recorded_tw_events.json",
+    "test_batches": [
+      {"suite": "test_price_adjustment, test_governed_market_dataset, test_card_production_wiring, test_candidate_pool_market_feed, test_alpha_template_snapshot_loader, test_survivorship_attestation, test_conversion, test_pool_dataset_authority", "result": "170 passed"},
+      {"suite": "test_distillation_controller, test_hypothesis_card_gate_candidate", "result": "64 passed"},
+      {"suite": "test_alpha_template_evaluation", "result": "28 passed"},
+      {"suite": "test_template_demand_search", "result": "68 passed"},
+      {"suite": "test_card_admission_production_integration", "result": "6 passed"},
+      {"suite": "test_tw_corporate_action_intake", "result": "63 passed"},
+      {"suite": "post-header-signature recheck (test_price_adjustment, test_candidate_pool_market_feed, test_distillation_controller -k card_binding)", "result": "37 passed"},
+      {"suite": "CI guards (check_storage_manifest, check_market_data_budget, ci_test_inventory, AST import cycle check)", "result": "all passed"}
+    ]
+  }
+}

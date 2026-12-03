@@ -161,10 +161,12 @@ def _bars_state():
 def _backfilled(tmp_path):
     pytest.importorskip("pyarrow")
     from scripts import backfill_daily_bars as bf
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
 
     _write(tmp_path, [_row(s, d, 100 + i, volume=i * 10, value=(100 + i) * i * 10) for s in ("2330.TW", "2317.TW")
                       for i, d in enumerate(["2026-10-29", "2026-10-30"])])
     bf.backfill(tmp_path, _bars_state(), today="2026-11-17", apply=True)
+    persist_verified_actions(tmp_path, [])
 
 
 def _core(market):
@@ -193,7 +195,7 @@ def test_daily_bars_mode_has_no_run_files_needed_for_bars_and_attestation_fails_
     import shutil
 
     _backfilled(tmp_path)
-    shutil.rmtree(tmp_path / "normalized")
+    shutil.rmtree(tmp_path / "normalized" / "tw_price_daily")
     monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "daily_bars")
     market = feed.build_candidate_pool_market(tmp_path, INPUTS)
     assert set(market["symbols"]) == {"2330.TW", "2317.TW"}
@@ -256,6 +258,8 @@ def test_daily_bars_feed_available_time_and_traded_value_equal_the_run_file_read
     del rows[3]["metadata"]["normalized_row"]["value"]  # the source gave no value: no traded_value, never zero
     _write(tmp_path, rows)
     bf.backfill(tmp_path, _bars_state(), today="2026-11-17", apply=True)
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
+    persist_verified_actions(tmp_path, [])
     monkeypatch.delenv("PANTHEON_DAILY_PRICE_READER", raising=False)
     old = feed.build_candidate_pool_market(tmp_path, INPUTS)
     feed._CACHE.clear()
@@ -320,6 +324,8 @@ def test_survivorship_attestation_in_daily_bars_mode_equals_the_run_file_read_wi
 
     root = tmp_path / "store"
     intake.store_all(_official_files, root, tmp_path, monkeypatch)
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
+    persist_verified_actions(root, [])
     monkeypatch.delenv("PANTHEON_DAILY_PRICE_READER", raising=False)
     old = feed.build_candidate_pool_market(root, INPUTS)["survivorship_attestation"]
     feed._CACHE.clear()
@@ -372,3 +378,46 @@ def test_status_observation_cannot_invent_missing_prices_or_use_an_unrelated_sou
     p.write_text(json.dumps(doc))
     feed._apply_status_captures(captures, [p])
     assert 'non_traded' not in captures[('2026-10-12', 'TWSE')]
+
+
+def test_daily_bars_pool_market_applies_split_adjustment_refreshes_cache_and_fails_closed(tmp_path, monkeypatch):
+    """Acceptance 2 & 3: pool market adjusts history anchored at newest session, keeps newest bar raw,
+    invalidates cache the same day when a new action lands, and fails closed if the reader fails."""
+    pytest.importorskip("pyarrow")
+    import math
+    from pathlib import Path
+    from services.research.tests.test_governed_market_dataset import store_from_records
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
+
+    fixture = json.loads(
+        (Path(__file__).resolve().parents[2] / "research" / "tests" / "fixtures"
+         / "price_adjustment" / "recorded_tw_events.json").read_text(encoding="utf-8")
+    )
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "daily_bars")
+    store_from_records(tmp_path, fixture["bars"], seed_corporate_actions=False)
+
+    # Missing corporate-action index fails closed (never serves raw prices as adjusted).
+    with pytest.raises(feed.CandidatePoolMarketNeedsData) as missing:
+        feed.build_candidate_pool_market(tmp_path, INPUTS)
+    assert missing.value.dataset == "tw_corporate_action"
+
+    # Empty index -> serves unadjusted bars and caches them.
+    persist_verified_actions(tmp_path, [])
+    first = feed.build_candidate_pool_market(tmp_path, INPUTS)
+    assert feed.build_candidate_pool_market(tmp_path, INPUTS) is first
+    raw_0050 = {b["event_time"][:10]: b for b in first["symbols"]["0050.TW"]["bars"]}
+    assert raw_0050["2025-06-10"]["close"] == 188.65
+
+    # Ingesting official actions invalidates the cache the same day and refreshes history!
+    persist_verified_actions(tmp_path, fixture["actions"])
+    refreshed = feed.build_candidate_pool_market(tmp_path, INPUTS)
+    assert refreshed is not first
+    adj_0050 = {b["event_time"][:10]: b for b in refreshed["symbols"]["0050.TW"]["bars"]}
+    assert math.isclose(adj_0050["2025-06-10"]["close"], 47.16, rel_tol=1e-9)
+    assert math.isclose(adj_0050["2025-06-18"]["close"], 47.57, rel_tol=1e-9)
+    assert adj_0050["2025-06-10"]["traded_value"] == raw_0050["2025-06-10"]["traded_value"]
+    # Newest bar at anchor equals stored raw bar.
+    assert refreshed["symbols"]["0050.TW"]["bars"][-1] == first["symbols"]["0050.TW"]["bars"][-1]
+    assert refreshed["price_adjustment"]["applied_actions"]
+    assert any(ref.startswith("tw_corporate_action@sha256:") for ref in refreshed["source_refs"])
+    _market(refreshed)
