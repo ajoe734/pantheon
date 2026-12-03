@@ -192,24 +192,102 @@ def finalize_corporate_action(row: dict) -> None:
                                        and row.get("price_factor") and quantity and quantity > 0)
 
 
-def parse_twse_etf_split_announcement(page: str, symbol: str) -> dict:
-    """Official ETF e添富 archived issuer notice, never a NAV-only announcement."""
+def parse_twse_etf_split_announcement(
+    page: str,
+    symbol: str,
+    *,
+    notice_url: str | None = None,
+) -> dict:
+    """Official ETF e添富 archived issuer notice, never a NAV-only announcement.
+
+    Derives quantity_factor, halt window, resume date, and action_type strictly
+    from published text for both split and reverse-split wording; fails closed
+    when any required field is absent, malformed, or internally contradictory.
+    """
     import html
+    from urllib.parse import parse_qs, urlsplit
+
     article = re.search(r"<article[^>]*>(.*?)</article>", page, re.S | re.I)
     if not article:
         raise CorporateActionParseError("ETF announcement has no article")
     text = re.sub(r"\s+", "", html.unescape(re.sub(r"<[^>]*>", "", article[1])))
-    if symbol not in text or "每受益權單位參考價" not in text:
+    if "每受益權單位參考價" not in text:
         raise CorporateActionParseError("not a split-reference-price announcement for this fund")
-    ratio = re.search(r"分割比率[（(]分割後受益權單位數/分割前受益權單位數[）)][:：]([\d,.]+)", text)
-    halt = re.search(r"受益憑證停止交易期間[:：](\d+年\d+月\d+日)至(\d+年\d+月\d+日)", text)
-    resume = re.search(r"新受益憑證上市[（(]櫃[）)]買賣日[:：](\d+年\d+月\d+日)", text)
-    if not all((ratio, halt, resume)):
+
+    declared_codes = re.findall(r"證券代[碼號][:：]?([0-9A-Za-z]{4,6})", text)
+    if declared_codes and any(code != symbol for code in declared_codes):
+        raise CorporateActionParseError("not a split-reference-price announcement for this fund")
+    url_fund: str | None = None
+    if notice_url is not None:
+        parsed_url = urlsplit(notice_url)
+        url_fund = (parse_qs(parsed_url.query).get("fund") or [""])[0].strip()
+        if parsed_url.netloc and parsed_url.netloc.lower() != "www.twse.com.tw":
+            raise CorporateActionParseError("ETF notice URL is not on official TWSE host")
+        if "/ETFortune/announcement" not in parsed_url.path or url_fund != symbol:
+            raise CorporateActionParseError("ETF notice URL does not match symbol")
+    if symbol not in text and url_fund != symbol:
+        raise CorporateActionParseError("not a split-reference-price announcement for this fund")
+
+    kind_match = re.search(r"辦理受益憑證[:：](反?分割)", text)
+    if not kind_match:
+        raise CorporateActionParseError("ETF reference notice lacks published split/reverse-split type")
+    action_type = "reverse_split" if kind_match[1] == "反分割" else "split"
+
+    ratio = re.search(
+        r"(反?分割)比率[（(](反?分割)後受益權單位數[/／](反?分割)前受益權單位數[）)][:：為]([\d,.]+)",
+        text,
+    )
+    halt = re.search(
+        r"受益憑證停止交易期間[:：](?:民國)?(\d+年\d+月\d+日)至(?:民國)?(\d+年\d+月\d+日)",
+        text,
+    )
+    resume_matches = re.findall(
+        r"新受益憑證上市(?:[（(]櫃[）)])?買賣日期?[:：](?:民國)?(\d+年\d+月\d+日|\d{2,4}/\d{2}/\d{2})",
+        text,
+    )
+    if not (ratio and halt and resume_matches):
         raise CorporateActionParseError("ETF reference notice lacks published ratio/halt/resume")
-    return {"ratio_as_published": ratio[1], "quantity_factor": corporate_action_number(ratio[1]),
-            "halt_start": corporate_action_date(halt[1]), "halt_end_inclusive": corporate_action_date(halt[2]),
-            "resume_date": corporate_action_date(resume[1]),
-            "action_type": "reverse_split" if "辦理受益憑證：反分割" in text else "split"}
+
+    expected_word = "反分割" if action_type == "reverse_split" else "分割"
+    if any(word != expected_word for word in (ratio[1], ratio[2], ratio[3])):
+        raise CorporateActionParseError("ETF reference notice ratio wording conflicts with action_type")
+
+    quantity_factor = corporate_action_number(ratio[4])
+    if quantity_factor is None or quantity_factor <= 0:
+        raise CorporateActionParseError("ETF reference notice has non-positive ratio")
+    if (action_type == "reverse_split" and quantity_factor >= 1) or (action_type == "split" and quantity_factor <= 1):
+        raise CorporateActionParseError("ETF reference notice ratio direction conflicts with action_type")
+
+    unit_ratio = re.search(
+        r"(反?分割)後受益權單位數[:：](反?分割)前受益權單位數[=＝](\d+)[:：](\d+)",
+        text,
+    )
+    if unit_ratio:
+        if unit_ratio[1] != expected_word or unit_ratio[2] != expected_word:
+            raise CorporateActionParseError("ETF reference notice unit-ratio wording conflicts with action_type")
+        after_units, before_units = int(unit_ratio[3]), int(unit_ratio[4])
+        if after_units <= 0 or before_units <= 0:
+            raise CorporateActionParseError("ETF reference notice has invalid unit ratio")
+        if abs((after_units / before_units) - quantity_factor) > 1e-6:
+            raise CorporateActionParseError("ETF reference notice unit ratio conflicts with published decimal ratio")
+
+    halt_start = corporate_action_date(halt[1])
+    halt_end = corporate_action_date(halt[2])
+    resume_dates = {corporate_action_date(match) for match in resume_matches}
+    if len(resume_dates) != 1:
+        raise CorporateActionParseError("ETF reference notice contains conflicting resume dates")
+    resume_date = next(iter(resume_dates))
+    if not halt_start <= halt_end < resume_date:
+        raise CorporateActionParseError("ETF reference notice has inconsistent halt/resume dates")
+
+    return {
+        "ratio_as_published": ratio[4],
+        "quantity_factor": quantity_factor,
+        "halt_start": halt_start,
+        "halt_end_inclusive": halt_end,
+        "resume_date": resume_date,
+        "action_type": action_type,
+    }
 
 
 def parse_twse_par_announcement_ids(payload: dict, symbol: str) -> list[dict[str, str]]:
