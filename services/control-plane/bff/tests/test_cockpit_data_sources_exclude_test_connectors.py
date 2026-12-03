@@ -797,3 +797,130 @@ def test_probe_cli_reads_env_token_and_returns_expected_exit_codes(
     fail_out = capsys.readouterr().out
     assert fail_exit == 1
     assert json.loads(fail_out)["passed"] is False
+
+
+def test_summary_burst_failure_and_recovery_across_cache_window_never_caches_fabricated_health(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AC3 (BFF-DATA-SOURCE-OBSERVATION-AUTHORITY-20261203):
+    Exercises concurrent summary burst during a single-source 503 failure, followed by
+    recovery inside the 30 s cache window, warm burst hit, and post-TTL refresh.
+    Verifies fabricated health is never cached, bounded single-flight owner reads and
+    existing cap/TTL are preserved, and test-connector exclusion stays intact.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    from services.control_plane.bff.source_management_client import SourceManagementClientError
+
+    now = [5000.0]
+    monkeypatch.setattr(ds_mod._DATA_SOURCES_SUMMARY_CACHE, "clock", lambda: now[0])
+
+    stale_entry = _make_v2_source_entry("one-stale-source", provider="TWSE", health_state="stale")
+    stale_entry[0].pop("status", None)  # Mirror real DataSourceEntryV2.to_dict() without list status
+    healthy_entry = _make_v2_source_entry("healthy-sibling", provider="TAIFEX", health_state="healthy")
+    test_entry = _make_v2_source_entry(
+        "dev-paper-us-equity-simulation",
+        provider="Explicit controlled simulation",
+        health_state="stale",
+        connector_metadata={"is_real": False, "dev_only": True},
+    )
+
+    fake_client = _FakeV2SourceManagementClient([stale_entry, healthy_entry, test_entry])
+    http = _mount_datasources_app(client=fake_client)
+
+    fail_stale = {"active": True}
+    orig_get_source = fake_client.get_source
+    gate = threading.Event()
+    entered = threading.Event()
+
+    def _controlled_get_source(source_instance_id: str) -> Dict[str, Any]:
+        if source_instance_id == "one-stale-source" and fail_stale["active"]:
+            fake_client.calls["get_source"] += 1
+            entered.set()
+            gate.wait(timeout=2.0)
+            raise SourceManagementClientError(
+                "source detail 503",
+                status_code=503,
+                error_code="DEPENDENCY_UNAVAILABLE",
+            )
+        return orig_get_source(source_instance_id)
+
+    fake_client.get_source = _controlled_get_source  # type: ignore[method-assign]
+
+    # 1. Fault + 4-request concurrent burst single-flights to 1 list_sources + 3 get_source
+    #    and never caches the partial-unavailable degraded summary.
+    def _release_soon() -> None:
+        entered.wait(timeout=2.0)
+        gate.set()
+
+    releaser = threading.Thread(target=_release_soon, daemon=True)
+    releaser.start()
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        fault_resps = list(
+            pool.map(lambda _: http.get("/bff/management/data-sources/summary", headers=OPERATOR_HEADERS), range(4))
+        )
+    releaser.join(timeout=2.0)
+
+    assert [r.status_code for r in fault_resps] == [200] * 4
+    for resp in fault_resps:
+        body = resp.json()
+        assert body["meta"]["status"] == "degraded"
+        assert body["data"]["status"] == "degraded"
+        assert body["data"]["summary"]["total_items"] == 2
+        assert body["data"]["summary"]["degraded_items"] == 1
+        assert body["data"]["summary"]["excluded_test_items"] == 1
+        by_id = {row["id"]: row for row in body["data"]["items"]}
+        assert by_id["one-stale-source"]["status"] == "unavailable"
+        assert by_id["one-stale-source"]["freshness"] is None
+        assert by_id["one-stale-source"]["reason"] == "source_observation_unavailable"
+        assert by_id["healthy-sibling"]["status"] == "healthy"
+        assert by_id["healthy-sibling"]["freshness"] == "fresh"
+        assert by_id["healthy-sibling"]["reason"] is None
+
+    assert fake_client.calls["list_sources"] == 1
+    assert fake_client.calls["get_source"] == 3
+    assert fake_client.calls["list_connector_definitions"] == 0
+    assert len(ds_mod._DATA_SOURCES_SUMMARY_CACHE.entries) == 0
+
+    # 2. Recovery INSIDE the 30 s cache window (+5 s): misses cache and reads actual stale state
+    fail_stale["active"] = False
+    now[0] += 5.0
+    recovered_resp = http.get("/bff/management/data-sources/summary", headers=OPERATOR_HEADERS)
+    assert recovered_resp.status_code == 200, recovered_resp.text
+    rec_body = recovered_resp.json()
+    assert rec_body["meta"]["status"] == "ok"
+    assert rec_body["data"]["summary"]["total_items"] == 2
+    assert rec_body["data"]["summary"]["degraded_items"] == 1
+    assert rec_body["data"]["summary"]["excluded_test_items"] == 1
+    rec_by_id = {row["id"]: row for row in rec_body["data"]["items"]}
+    assert rec_by_id["one-stale-source"]["status"] == "stale"
+    assert rec_by_id["one-stale-source"]["freshness"] == "stale"
+    assert rec_by_id["one-stale-source"]["reason"] == "stale_feed"
+    assert rec_by_id["healthy-sibling"]["status"] == "healthy"
+    assert rec_by_id["healthy-sibling"]["freshness"] == "fresh"
+    assert fake_client.calls["list_sources"] == 2
+    assert fake_client.calls["get_source"] == 6
+
+    # Verify existing bounded cache cap/TTL are preserved (zero new cache)
+    assert ds_mod._DATA_SOURCES_SUMMARY_CACHE.limit == 16
+    assert ds_mod._DATA_SOURCES_SUMMARY_CACHE.bytes_limit == 2 * 1024 * 1024
+    assert ds_mod._DATA_SOURCES_SUMMARY_CACHE.ttl == 30.0
+    assert len(ds_mod._DATA_SOURCES_SUMMARY_CACHE.entries) == 1
+
+    # 3. Warm burst inside the 30 s window (+10 s): 0 extra owner calls
+    now[0] += 10.0
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        warm_resps = list(
+            pool.map(lambda _: http.get("/bff/management/data-sources?view=summary", headers=OPERATOR_HEADERS), range(4))
+        )
+    assert [r.status_code for r in warm_resps] == [200] * 4
+    assert fake_client.calls["list_sources"] == 2
+    assert fake_client.calls["get_source"] == 6
+
+    # 4. After 30 s TTL expiry (+21 s => 31 s since recovery): refreshes from owner
+    now[0] += 21.0
+    expired_resp = http.get("/bff/management/data-sources/summary", headers=OPERATOR_HEADERS)
+    assert expired_resp.status_code == 200, expired_resp.text
+    assert fake_client.calls["list_sources"] == 3
+    assert fake_client.calls["get_source"] == 9
