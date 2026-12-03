@@ -165,6 +165,50 @@ def check_ticket(action, t, meeting, scope, fetch, unavailable):
     return summary, fails
 
 
+def _retired_duplicate(ticket, originals, meeting_id):
+    """A frozen historical mistake is resolved only by a bound terminal owner event.
+
+    Never rewrite minutes or infer completion from a chair comment. The real
+    original still has to satisfy the ordinary submission/correction checks.
+    """
+    disposition = ticket.get("duplicate_disposition") or {}
+    if not isinstance(disposition, dict):
+        return False
+    original = next((t for t in originals if t.get("ticket_id") == disposition.get("original_ticket_id")), None)
+    if not original:
+        return False
+    origin, prior = ticket.get("meeting_action") or {}, original.get("meeting_action") or {}
+    history = _rows(ticket.get("lifecycle_history"))
+    event = history[-1] if history else {}
+    revision = disposition.get("original_revision")
+    return (ticket.get("action_state") == "superseded" and ticket.get("status") == "closed"
+            and type(ticket.get("revision")) is int and ticket["revision"] == 1 and len(history) == 2
+            and history[0].get("to_status") == "open" and history[0].get("from_status") is None
+            and not history[0].get("action")
+            and not ticket.get("required_actor") and bool(ticket.get("closed_at"))
+            and not any(ticket.get(k) for k in ("submitted_at", "reviewed_at", "review_decision", "human_input",
+                                                "input_request", "evidence_refs", "linked_artifacts", "linked_experiments"))
+            and ticket.get("tenant_id") == original.get("tenant_id")
+            and ticket.get("owner") == original.get("owner")
+            and origin.get("assignee_kind") == prior.get("assignee_kind") == "persona"
+            and all(origin.get(k) and origin.get(k) == prior.get(k) for k in ("meeting_type", "subject_ref"))
+            and origin.get("source_action_id") == original.get("ticket_id") != ticket.get("ticket_id")
+            and origin.get("meeting_id") == disposition.get("duplicate_meeting_id") == meeting_id
+            and disposition.get("original_meeting_id") == prior.get("meeting_id") != meeting_id
+            and type(revision) is int and revision > 0
+            and bool(disposition.get("reason")) and bool(disposition.get("recorded_by"))
+            and event.get("action") == "retire_duplicate" and event.get("revision") == 1
+            and event.get("from_action_state") == "open" and event.get("to_action_state") == "superseded"
+            and event.get("to_status") == "closed" and event.get("duplicate_disposition") == disposition
+            and event.get("transitioned_by") == disposition.get("recorded_by")
+            and event.get("transitioned_at") == disposition.get("recorded_at") == ticket.get("closed_at")
+            and bool(event.get("idempotency_key")) and bool(event.get("command_digest"))
+            and any(e.get("action") == "return" and e.get("revision") == revision
+                    and (e.get("review_decision") or {}).get("decision") == "return"
+                    and (e.get("review_decision") or {}).get("review_source") == meeting_id
+                    for e in _rows(original.get("lifecycle_history"))))
+
+
 def check_next_meeting(tickets, m1, m2, unavailable, fetch):
     """Use frozen owner snapshots; today's acceptance never excuses an omission."""
     fails = []
@@ -258,8 +302,6 @@ def check_next_meeting(tickets, m1, m2, unavailable, fetch):
         collision = isinstance(source, str) and source.strip().removeprefix("meeting_action:") in identities
         new_work.append({"ticket_id": aid, "source_action_id": source,
                          "status": "original_identity_collision" if collision else "independent"})
-        if collision:
-            fails.append(f"m2_new_action_reuses_original_ticket:{aid}:{source}")
         if not isinstance(aid, str) or not aid:
             fails.append("m2_new_action_missing_ticket")
             continue
@@ -270,6 +312,13 @@ def check_next_meeting(tickets, m1, m2, unavailable, fetch):
         _, errors = check_ticket(action, ticket, m2,
                                  (tickets[0].get("tenant_id"), *_series(m2)) if tickets else
                                  (m2.get("tenant_id"), *_series(m2)), fetch, unavailable)
+        if collision and _retired_duplicate(ticket, tickets, m2id):
+            new_work[-1]["status"] = "retired_duplicate"
+            # All the adoption, tenant, series, owner and citation joins above
+            # still apply; only this strictly verified terminal state is allowed.
+            errors = [e for e in errors if e != f"ticket_state_invalid:{aid}"]
+        elif collision:
+            fails.append(f"m2_new_action_reuses_original_ticket:{aid}:{source}")
         fails.extend(errors)
     return {"presented": presented, "decision_answered": answered, "new_work": new_work}, fails
 

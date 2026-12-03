@@ -1237,7 +1237,7 @@ ACTION_PAGE_SIZE = 8
 ACTION_REVIEW_PAGE_SIZE = 1
 ACTION_EVIDENCE_REFS = 8
 ACTION_SNAPSHOT_MAX_BYTES = 8192
-ACTION_STATES = frozenset({"open", "in_progress", "waiting_for_input", "submitted", "returned", "accepted"})
+ACTION_STATES = frozenset({"open", "in_progress", "waiting_for_input", "submitted", "returned", "accepted", "superseded"})
 
 
 def _action_headers(tenant_id: str, key: str | None = None) -> dict[str, str]:
@@ -1305,7 +1305,7 @@ def action_snapshot(ticket: Mapping[str, Any]) -> dict[str, Any]:
     if "required_data" in origin:
         row["required_data"] = copy.deepcopy(origin["required_data"])
     due = origin.get("due_at")
-    row["overdue"] = bool(due and str(due) < _iso(_utc_now()) and row["state"] != "accepted")
+    row["overdue"] = bool(due and str(due) < _iso(_utc_now()) and row["state"] not in {"accepted", "superseded"})
     if len(json.dumps(row, ensure_ascii=True).encode()) > ACTION_SNAPSHOT_MAX_BYTES:
         # Preserve identity, criteria and continuation link; never pretend omitted evidence was read.
         row.update(evidence_refs=[], review_decision=None, input_request=None, evidence_omitted=True)
