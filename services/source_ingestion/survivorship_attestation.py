@@ -180,7 +180,9 @@ def attest_daily_bars_window(root: str | Path, sessions: Sequence[str]) -> dict[
         from .candidate_pool_market_feed import (
             _read_captures_from_daily_bars, _read_closed_days, _suspension_captures)
 
-        captures = _read_captures_from_daily_bars(root, [s for s in window if s in stored], include_symbols=False)
+        # The non-traded symbols are exposed per session and venue (additive ``suspended.non_traded``), so the
+        # capture read keeps them; the memo holds only the result and is bounded by _WINDOW_CACHE_BYTE_LIMIT.
+        captures = _read_captures_from_daily_bars(root, [s for s in window if s in stored], include_symbols=True)
         known, unknown = _suspension_captures(paths[SUSPENSION_DATASET], window, captures)
         result = attest_survivorship(window, captures, known, _read_closed_days(paths[HOLIDAY_DATASET], paths[STATUS_CAPTURE_DATASET]),
                                      suspension_unknown=unknown)
@@ -241,6 +243,30 @@ def _evidence(attested: bool, covered: list[str], gaps: list[Any], refs: list[st
             "evidence_refs": refs, "gaps": gaps, "reasons": reasons, **extra}
 
 
+def _non_traded(window: Sequence[str], suspension_captures: Captures) -> dict[str, Any]:
+    """Per session and venue, the non-traded symbols the suspension evidence already computed.
+
+    ``no_close_row`` lists symbols on the venue's all-market page without a close and ``suspension_record``
+    those inside a listed official suspension; ``ref`` is the provenance of both inputs. Sessions without
+    any such symbol are omitted. ``status_unknown`` lists the (venue, session) pairs for which neither input
+    is known: absence there means nothing, and a consumer must not treat it as "traded".
+    """
+    sessions: dict[str, dict[str, Any]] = {}
+    unknown: dict[str, list[str]] = {}
+    for session in window:
+        for venue in VENUES:
+            capture = suspension_captures.get((session, venue))
+            if capture is None:
+                unknown.setdefault(venue, []).append(session)
+                continue
+            no_close, record = capture.get("no_close_row"), capture.get("suspension_record")
+            if no_close or record:
+                sessions.setdefault(session, {})[venue] = {
+                    "ref": str(capture.get("ref") or ""),
+                    "no_close_row": list(no_close or ()), "suspension_record": list(record or ())}
+    return {"sessions": sessions, "status_unknown": unknown}
+
+
 def attest_survivorship(
     sessions: Iterable[str], price_captures: Captures, suspension_captures: Captures,
     closed_days: Mapping[str, Mapping[str, Any]] | None = None,
@@ -282,6 +308,7 @@ def attest_survivorship(
         s_reasons.append("suspension evidence is only attested for a window without price-capture gaps")
     suspended_block = _evidence(suspended, s_covered, s_gaps, s_refs, s_reasons,
                                 **({"missing_dataset": missing} if missing else {}))
+    suspended_block["non_traded"] = _non_traded(window, suspension_captures)
     return {"schema_version": SCHEMA_VERSION, "includes_delisted": delisted, "includes_suspended": suspended,
             "window": {"first": window[0], "last": window[-1], "sessions": len(window)},
             "delisted": delisted_block, "suspended": suspended_block}
