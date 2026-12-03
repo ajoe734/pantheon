@@ -11,7 +11,7 @@
   "delivery": {
     "repository": "ajoe734/pantheon",
     "branch": "task/SUP-REVIEW-NOTE-TEST-CONTEXT-20261203",
-    "base_sha": "b6414d45277df32a739e1b6d2373583e4c98ba8b",
+    "base_sha": "b2aa279afeb7f8bb4ec9304b4e2c0458f4a0fc81",
     "scope": "Development tooling shared rejection-note classifier predicate, focused regression/replay tests, WP4.3 register update, and task evidence. Source review pending; no live command-runtime promotion or operational acceptance performed."
   },
   "implementation": [
@@ -116,6 +116,12 @@
     {
       "command": "git diff --check",
       "exit_code": 0
+    },
+    {
+      "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+      "exit_code": 0,
+      "checked_head": "71cb53161",
+      "result": "production +212/-13 net +199; test +512/-0 net +512; docs/evidence +145/-1 net +144. Final commit adds only this base_sha and diff_budget receipt."
     }
   ],
   "test_integrity": {
