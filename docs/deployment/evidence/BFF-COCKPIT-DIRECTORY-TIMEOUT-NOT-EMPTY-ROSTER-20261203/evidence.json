@@ -134,7 +134,22 @@
         "command": "timeout 150 /tmp/pulse-roc-venv/bin/python -m pytest -q -p no:cacheprovider scripts/test_dev_acceptance_stage.py acceptance/test_cockpit_roster_under_concurrent_reads.py services/control-plane/bff/tests/test_cockpit_directory_timeout_roster.py services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_cockpit_section_start_order.py services/control-plane/bff/tests/test_cockpit_trading_overview.py",
         "exit_code": 0,
         "result": "127 passed, 11 warnings in 35.56s"
+      },
+      {
+        "command": "timeout 150 /tmp/pulse-roc-venv/bin/python -m pytest -q -p no:cacheprovider scripts/test_dev_acceptance_stage.py acceptance/test_cockpit_roster_under_concurrent_reads.py services/control-plane/bff/tests/test_cockpit_directory_timeout_roster.py services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_cockpit_section_start_order.py services/control-plane/bff/tests/test_cockpit_trading_overview.py services/control-plane/bff/tests/test_bff_test_architecture.py",
+        "exit_code": 0,
+        "result": "166 passed, 11 warnings in 77.64s on merge head 03d66041ae9ea59c5edf2a078d267613231d127e, containing dev 3a96e8abd"
+      },
+      {
+        "command": "python3 scripts/ci_test_inventory.py check && python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --delivery-class auto && git diff --check",
+        "exit_code": 0,
+        "result": "test inventory ok; all task commits have required trailers; whitespace check passed"
       }
-    ]
+    ],
+    "integration": {
+      "anchor_commit": "890e00b2a736bb1e9a4d2f85a667e110059b4c7c",
+      "dev_base": "3a96e8abd",
+      "method": "normal merge origin/dev without rewriting published task history; fresh exact-head independent review required"
+    }
   }
 }
