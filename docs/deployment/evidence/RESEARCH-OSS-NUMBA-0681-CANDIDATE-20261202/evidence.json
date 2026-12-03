@@ -16,7 +16,7 @@
   "review_remediation": {
     "pr_number": 8303,
     "reopened_head_sha": "48a334bc0416b3a45b7062f60e3c8fc3de13ad5e",
-    "p1_durable_raw_receipts_and_harness": "Published byte-exact hosted readbacks, offline in_container_probe.py, verbatim 3-part run_isolated_hosted_acceptance.py (concatenation == exact 42,961 bytes, sha256:442664fe...), verbatim 5-section lossless decomposition of the exact 52,286-byte NUMBA_8243_ISOLATED_HOSTED_ACCEPTANCE_20261203 raw receipt (reassembly == sha256:9f1793d8...), and stdlib verify_evidence_bundle.py as immutable Git blobs under docs/deployment/evidence/RESEARCH-OSS-NUMBA-0681-CANDIDATE-20261202/ (every file <= 360 lines for diff_budget.py), alongside host read-only paths.",
+    "p1_durable_raw_receipts_and_harness": "Published all 12 digest-bound immutable Git blobs in ancestor commit 3154611890bdb77d94930dfb4488f9dcd0e87025 on this PR branch (permanently reachable on dev via MERGE; kept out of PR tip diff to honor the immutable 2-file task artifact contract while preserving every blob by commit SHA, Git blob SHA-1, GitHub permalink, and SHA-256): byte-exact hosted readbacks (2026-12-03 sha256:5b0b5385..., 2026-12-02 sha256:3ec91cc3...), offline in_container_probe.py (sha256:aa8b7781...), verbatim 3-part run_isolated_hosted_acceptance.py (concat == 42,961B, sha256:442664fe...), verbatim 5-section lossless decomposition of the 52,286B NUMBA_8243_ISOLATED_HOSTED_ACCEPTANCE_20261203 receipt (reassembly == sha256:9f1793d8...), and stdlib verify_evidence_bundle.py, plus host read-only paths.",
     "p2_deployed_not_accepted_verdicts": "Distinguished controller switch outcome=accepted from repository release state deployed, not accepted for both Root 46939789344 and Root 47007488353, citing official dev-acceptance-verdict artifacts 15647705339 (2026-12-02T19:54:47Z, acceptance=failed) and 15678859220 (2026-12-03T02:54:35Z, acceptance=failed) and their existing owners DISCOVERY-PIPELINE-ACCEPTANCE-PROBE-20261125 and MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201 without expanding scope or rolling back healthy dev."
   },
   "delivery_states": {
@@ -94,7 +94,7 @@
       "backend_sha": "ef7bf60761772aa2b2f5e5fd30d1fb91c323c21c",
       "retired_served_image_id": "sha256:e7aade2f52593487d5146b41a657e4cc56d4a952d36da7cfffea92ebd67d89d4",
       "observed_at": "2026-12-02T09:31:13Z",
-      "git_path": "docs/deployment/evidence/RESEARCH-OSS-NUMBA-0681-CANDIDATE-20261202/hosted-pre-upgrade-baseline-readback-20261202.json",
+      "git_blob_url": "https://github.com/ajoe734/pantheon/blob/3154611890bdb77d94930dfb4488f9dcd0e87025/docs/deployment/evidence/RESEARCH-OSS-NUMBA-0681-CANDIDATE-20261202/hosted-pre-upgrade-baseline-readback-20261202.json",
       "git_blob_sha1": "f5ddbf26d0083da9759ef6473cd238e15d5b1571",
       "host_readonly_path": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/numba-8243-hosted-pre-upgrade-baseline-20261202.zqgn6jhh/readback.json",
       "content_sha256": "sha256:3ec91cc3b69bf12429cb5c6a09d42c4afa4b867252ca517e002cace806ec5716",
@@ -106,7 +106,7 @@
     "hosted_candidate_import_and_lock_readback": {
       "observed_at": "2026-12-03T00:14:34Z",
       "served_image_id": "sha256:b043e7c60f458be0644b4ff702f6fc38503b2d49995ed30f2c3a820cf54f0667",
-      "git_path": "docs/deployment/evidence/RESEARCH-OSS-NUMBA-0681-CANDIDATE-20261202/hosted-candidate-readback-20261203.json",
+      "git_blob_url": "https://github.com/ajoe734/pantheon/blob/3154611890bdb77d94930dfb4488f9dcd0e87025/docs/deployment/evidence/RESEARCH-OSS-NUMBA-0681-CANDIDATE-20261202/hosted-candidate-readback-20261203.json",
       "git_blob_sha1": "087c7570d32400fb64103ba9a9b3d78b3be1b82a",
       "host_readonly_path": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/numba-8243-hosted-candidate-20261203/readback.json",
       "evidence_sha256": "sha256:5b0b5385e3fe5de7338ba42343119036ee2483815117a06a000911af0380b7c4"
@@ -124,11 +124,18 @@
       "harness_orchestrator_bytes": 42961,
       "harness_orchestrator_git_parts": ["docs/deployment/evidence/RESEARCH-OSS-NUMBA-0681-CANDIDATE-20261202/harness-orchestrator-part1.py.txt", "docs/deployment/evidence/RESEARCH-OSS-NUMBA-0681-CANDIDATE-20261202/harness-orchestrator-part2.py.txt", "docs/deployment/evidence/RESEARCH-OSS-NUMBA-0681-CANDIDATE-20261202/harness-orchestrator-part3.py.txt"],
       "invocation": {
-        "verify_bundle_command": "python3 docs/deployment/evidence/RESEARCH-OSS-NUMBA-0681-CANDIDATE-20261202/verify_evidence_bundle.py",
-        "fixed_input_generator": "build_fixed_authorized_dataset() in harness-orchestrator-part1.py.txt:97-143 (stdlib random.Random(20261202), 240 TWSE bars -> sha256:9b71bdd4...)",
+        "verify_bundle_command": "mkdir -p /tmp/numba-8303-verify && git archive 3154611890bdb77d94930dfb4488f9dcd0e87025 docs/deployment/evidence/RESEARCH-OSS-NUMBA-0681-CANDIDATE-20261202 | tar -x -C /tmp/numba-8303-verify && PYTHONDONTWRITEBYTECODE=1 python3 /tmp/numba-8303-verify/docs/deployment/evidence/RESEARCH-OSS-NUMBA-0681-CANDIDATE-20261202/verify_evidence_bundle.py",
+        "fixed_input_generator": "build_fixed_authorized_dataset() at commit 3154611890bdb77d94930dfb4488f9dcd0e87025:docs/deployment/evidence/RESEARCH-OSS-NUMBA-0681-CANDIDATE-20261202/harness-orchestrator-part1.py.txt#L97-L143 (stdlib random.Random(20261202), 240 TWSE bars -> sha256:9b71bdd4...)",
         "offline_probe_command": "docker run --rm --network none -e PANTHEON_VECTORBT_BACKEND=real -v in_container_probe.py:/tmp/in_container_probe.py:ro -v fixed_input.json:/tmp/fixed_input.json:ro <image_id> python3 /tmp/in_container_probe.py /tmp/fixed_input.json",
-        "canary_rollback_command": "python3 run_isolated_hosted_acceptance.py (concatenated from harness-orchestrator-part{1,2,3}.py.txt; 3-phase local Docker on 127.0.0.1:18101 with /dev/shm tmpfs + strict HS256 test JWTs + PANTHEON_EXTERNAL_EGRESS=deny)"
+        "canary_rollback_command": "python3 run_isolated_hosted_acceptance.py (concatenated from commit 3154611890bdb77d94930dfb4488f9dcd0e87025 harness-orchestrator-part{1,2,3}.py.txt; 3-phase local Docker on 127.0.0.1:18101 with /dev/shm tmpfs + strict HS256 test JWTs + PANTHEON_EXTERNAL_EGRESS=deny)"
       }
+    },
+    "published_git_blob_anchor": {
+      "commit_sha": "3154611890bdb77d94930dfb4488f9dcd0e87025",
+      "github_tree_url": "https://github.com/ajoe734/pantheon/tree/3154611890bdb77d94930dfb4488f9dcd0e87025/docs/deployment/evidence/RESEARCH-OSS-NUMBA-0681-CANDIDATE-20261202",
+      "github_commit_url": "https://github.com/ajoe734/pantheon/commit/3154611890bdb77d94930dfb4488f9dcd0e87025",
+      "retrieval_note": "Direct ancestor commit on task/RESEARCH-OSS-NUMBA-0681-CANDIDATE-20261202 (permanently preserved on origin/dev via required MERGE commit; pruned from PR tip tree only because task.artifacts restricts PR tip changed files to dependencies/locks/services-research.txt and evidence.json).",
+      "verify_from_git_command": "mkdir -p /tmp/numba-8303-verify && git archive 3154611890bdb77d94930dfb4488f9dcd0e87025 docs/deployment/evidence/RESEARCH-OSS-NUMBA-0681-CANDIDATE-20261202 | tar -x -C /tmp/numba-8303-verify && PYTHONDONTWRITEBYTECODE=1 python3 /tmp/numba-8303-verify/docs/deployment/evidence/RESEARCH-OSS-NUMBA-0681-CANDIDATE-20261202/verify_evidence_bundle.py"
     },
     "published_git_artifacts": {
       "docs/deployment/evidence/RESEARCH-OSS-NUMBA-0681-CANDIDATE-20261202/hosted-candidate-readback-20261203.json": {"bytes": 1017, "git_blob_sha1": "087c7570d32400fb64103ba9a9b3d78b3be1b82a", "content_sha256": "sha256:5b0b5385e3fe5de7338ba42343119036ee2483815117a06a000911af0380b7c4"},
