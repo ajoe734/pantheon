@@ -1,0 +1,137 @@
+{
+  "task_id": "KNOWLEDGE-CASE-FILE-SEARCH-SOURCE-TYPES-20261203",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "recorded_utc": "2026-12-03",
+  "register_class": "RC2 (memory/knowledge case-file work package; register PR #8362; blocks MEMORY-KNOWLEDGE-HOSTED-ACCEPTANCE-20261113 AC3)",
+  "scope": "Source change to services/knowledge/case_file.py _evidence source_types plus unit tests in services/knowledge/test_case_file.py. Source-only proof; no hosted mutation, no deploy, and no synthetic Search queries sent on hosted.",
+  "base_dev_commit": "ad5e76a3053783ca0cf081de3ef4dcb193d18420",
+  "problem_reproduction": {
+    "composer_path": "services/knowledge/case_file.py",
+    "request_line": 986,
+    "source_types_before": [
+      "internal_note",
+      "research_finding",
+      "source_document"
+    ],
+    "search_vocabulary_path": "services/source_ingestion/connectors/base.py",
+    "search_vocabulary_enum": "SourceType",
+    "search_vocabulary_values": [
+      "paper",
+      "repo",
+      "internal_note",
+      "filing",
+      "news",
+      "social",
+      "alpha_db",
+      "macro",
+      "market",
+      "telemetry"
+    ],
+    "invalid_before": [
+      "research_finding",
+      "source_document"
+    ],
+    "hosted_readonly_cited": {
+      "source": "~/claude-evidence/meetings-center-20261201/search_source_types_20261203.txt (traced read-only by meetings coordinator e181450a on 2026-12-03T16:22:05Z; no hosted queries executed by this task)",
+      "search_retrieval_index_total_rows": 53493,
+      "counts_by_source_type": {
+        "market": 45559,
+        "news": 4693,
+        "social": 2400,
+        "macro": 534,
+        "paper": 304,
+        "internal_note": 3
+      },
+      "internal_note_e2e_test_records": [
+        "ko-evi-1217cd1c8ccc7274-94a73ebc0814",
+        "ko-evi-7cc5f89d925599f2-8a53b61dd533",
+        "ko-evi-04275e27f59d0886-15f6d52a7ec6"
+      ],
+      "symptom": "After #8217 excluded the 3 E2E internal_note records and because research_finding/source_document are not in SourceType, meeting case-file evidence excerpts returned 0 items."
+    }
+  },
+  "change": {
+    "composer_path": "services/knowledge/case_file.py",
+    "diff_summary": "Single-line update in _evidence (line 986): source_types changed from [\"internal_note\", \"research_finding\", \"source_document\"] to [\"news\", \"social\", \"paper\", \"filing\", \"macro\", \"internal_note\"].",
+    "source_types_after": [
+      "news",
+      "social",
+      "paper",
+      "filing",
+      "macro",
+      "internal_note"
+    ],
+    "removed_source_types": [
+      "research_finding",
+      "source_document"
+    ],
+    "excluded_owner_fact_source_types": [
+      "market",
+      "telemetry",
+      "alpha_db",
+      "repo"
+    ],
+    "exclusion_rationale": "Structured owner facts (registry, research verdicts, strategy pool, telemetry virtual books) are read directly by the facts group from owner APIs per SD-MEMORY-KNOWLEDGE-INTEGRATION M3.",
+    "production_imports_source_ingestion": false,
+    "unchanged_evidence_contract": {
+      "query_construction": "unchanged (evidence_query)",
+      "retrieval_mode": "hybrid",
+      "top_k": "budgets.max_items_per_group (default 8)",
+      "require_citations": true,
+      "attribution_fields": [
+        "caller_decision_type",
+        "source_event_id"
+      ],
+      "search_gateway_missing_handling": "unchanged (records owner='search_gateway' in evidence.unavailable)",
+      "questionless_digest_before": "3077faeb867f242f9fcadd907091fbd7d9e9cc6b794c39c412dc2ae15c5e98f4",
+      "questionless_digest_after": "3077faeb867f242f9fcadd907091fbd7d9e9cc6b794c39c412dc2ae15c5e98f4",
+      "questionless_digest_unchanged": true
+    }
+  },
+  "runtime_budget": {
+    "new_recurring_job": false,
+    "new_emitter": false,
+    "new_persistent_writer": false,
+    "storage_manifest_change_required": false,
+    "cadence": "unchanged: 1 Search HTTP POST (/api/search/v2/query) per compose_case_file call",
+    "request_body_bytes_before": 454,
+    "request_body_bytes_after": 461,
+    "request_body_delta_bytes": 7,
+    "excerpt_bounds": "unchanged: bounded by Budgets.max_items_per_group (default 8), max_excerpt_chars (default 400), and max_total_chars (default 12000)",
+    "growth_per_day": "0 new persistent storage added; retrieval_query_log row count per query is unchanged (1 row per served query)",
+    "cap_and_cleanup": "no new store or retention surface introduced; existing retrieval_query_log remains registered in docs/operations/storage-manifest.json under Search"
+  },
+  "verification": {
+    "python_environment": ".venv-pantheon/bin/python3 (provisioned via scripts/dev/provision_python_distribution.py)",
+    "added_tests": [
+      "services/knowledge/test_case_file.py::CaseFileSearchSourceTypesTests::test_every_composer_source_type_is_a_valid_search_source_type",
+      "services/knowledge/test_case_file.py::CaseFileSearchSourceTypesTests::test_composer_requests_exact_narrative_evidence_source_types",
+      "services/knowledge/test_case_file.py::CaseFileSearchSourceTypesTests::test_case_file_production_module_does_not_import_source_ingestion"
+    ],
+    "commands": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -v services/knowledge/test_case_file.py services/knowledge/test_case_file_integration.py",
+        "exit_code": 0,
+        "result": "33 passed, 1 skipped, 7 subtests passed in 13.38s (CaseFileHindsightAnchors skipped without PANTHEON_HINDSIGHT_IT_URL/KEY)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/knowledge/test_case_file.py services/knowledge/test_case_file_integration.py services/search/tests/test_retrieval_query_log.py services/search/tests/test_e2e_record_exclusion.py services/consultation/tests/test_panel_case_file.py services/persona/test_case_file_outcomes.py services/research/tests/test_retrieval_influence_case_file.py",
+        "exit_code": 0,
+        "result": "120 passed, 6 skipped, 7 subtests passed in 85.18s"
+      }
+    ],
+    "synthetic_hosted_queries_sent": 0
+  },
+  "hosted_acceptance": {
+    "status": "pending_deploy_and_natural_meeting",
+    "synthetic_queries_forbidden": true,
+    "expected_after_root_serves_change": "Next natural trading-persona meeting case file shows source_types [\"news\", \"social\", \"paper\", \"filing\", \"macro\", \"internal_note\"] in its persisted Search request and holds at least one search_excerpt not in {ko-evi-1217cd1c8ccc7274-94a73ebc0814, ko-evi-7cc5f89d925599f2-8a53b61dd533, ko-evi-04275e27f59d0886-15f6d52a7ec6}; if Search returns none, record the persisted request, the empty result, and read-only search_retrieval_index row counts for those 6 types."
+  },
+  "residual_findings": [
+    {
+      "location": "services/search/tests/test_e2e_record_exclusion.py:80",
+      "detail": "Test helper still constructs SearchRequest with hardcoded source_types=[\"internal_note\", \"research_finding\", \"source_document\"]. Outside this task's scoped artifacts; test passes because fixture seeds internal_note records. Recorded for visibility."
+    }
+  ]
+}
