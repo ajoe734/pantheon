@@ -5,7 +5,21 @@
   "owner": "Antigravity2",
   "reviewer": "Codex",
   "target_repo": "pantheon",
-  "base_commit": "918c0ac2f23aea1580ec7c4cac795bbd1e030c70",
+  "base_commit": "0ffa33bbc1ab1bdfeeffd28796dc849269b1ef08",
+  "initial_base_commit": "918c0ac2f23aea1580ec7c4cac795bbd1e030c70",
+  "dev_sync": {
+    "reopen_reason": "DEC03_8347_CURRENT_DEV_REGISTER_CONFLICT",
+    "pr_number": 8347,
+    "prior_approved_head": "0cbbfc448f3dd5588adbf597563a4f1c47b8e83d",
+    "prior_approval_id": "6168862994",
+    "merged_dev_commit": "0ffa33bbc1ab1bdfeeffd28796dc849269b1ef08",
+    "merge_commit": "9393d62337979f3e4e46a913264ae2f16d03def9",
+    "conflict_resolved": "docs/operations/problem-register.md (retained both origin/dev's updated RC3 WP3.1 OPS-REVIEW-AUDIT-TASK-SCOPED-PAYLOAD-20261203 row and this task's RC3 WP3.1 OPS-TASKSTORE-HEAD-TEMP-FAILURE-CLEANUP-20261203 row)",
+    "unchanged_reviewed_files_sha256": {
+      ".orchestrator/rewrite/task_state_store.py": "28147a14a406cf0faddb8819041da2cff351aeec69cb31a38cd1b748136adec9",
+      ".orchestrator/rewrite/test_task_state_store.py": "4a5a80809567a72b90942e76100bb801329d7ea705969a03d9c37a0fcb9e7fc9"
+    }
+  },
   "delivery_state": "source_ready_for_independent_review",
   "prerequisites": [],
   "problem_register_class": {
@@ -74,10 +88,10 @@
     ],
     "results": [
       "Checkout-scoped .venv-pantheon provisioned from supervisor PANTHEON_DEPENDENCY_PYTHON; imports verified from foreign cwd without PYTHONPATH",
-      "52 passed in 1.79s (.orchestrator/rewrite/test_task_state_store.py, including all 7 new atomic-write failure/ENOSPC/retry/O_EXCL/replace regressions)",
-      "174 passed, 30 subtests passed in 8.95s across task_state_store, integration_receipt, task_authority_helper_identity, and seed_task_state_v2 suites",
+      "52 passed in 1.76s on merged dev tree (.orchestrator/rewrite/test_task_state_store.py, including all 7 new atomic-write failure/ENOSPC/retry/O_EXCL/replace regressions; unchanged from prior 52 passed on 0cbbfc448)",
+      "174 passed, 30 subtests passed in 8.43s on merged dev tree across task_state_store, integration_receipt, task_authority_helper_identity, and seed_task_state_v2 suites",
       "py_compile exited 0 on modified Python modules",
-      "git diff --check exited 0 with no whitespace errors"
+      "git diff --check exited 0 with no whitespace errors; git diff 0cbbfc448 -- .orchestrator/rewrite/task_state_store.py .orchestrator/rewrite/test_task_state_store.py is empty"
     ]
   },
   "residual_findings": [
