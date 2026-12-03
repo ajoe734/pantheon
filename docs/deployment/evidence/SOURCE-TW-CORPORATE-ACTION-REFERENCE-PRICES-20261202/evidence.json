@@ -4,9 +4,9 @@
   "reviewer": "Codex2",
   "prior_draft_owner": "Codex",
   "prior_draft_reviewer": "Claude2",
-  "rework_id": "DEC03_8298_B2_RAW_CACHE_FALSE_RECLAMATION_FIX",
-  "updated_at": "2026-12-03T04:36:00Z",
-  "status": "Fixed P2 B2_RAW_CACHE_FALSE_RECLAMATION in collector_bundle.py (_prune_corporate_action_raw_bundles now accounts only actually removed bytes/directories, performs final physical recount, and fails closed if retained contents still exceed caps or are unreadable, protecting active and newest persisted-boundary bundles across age and over-cap paths); synced origin/dev b2aa279af; reader blob b9aa88be and consumer contract relay notes unchanged; ready for Codex2 independent review; source disabled; operator hold preserved",
+  "rework_id": "DEC03_8298_B2_RAW_CACHE_UNREADABLE_PARENT_FIX",
+  "updated_at": "2026-12-03T05:01:00Z",
+  "status": "Fixed P2 B2_RAW_CACHE_UNREADABLE_PARENT in collector_bundle.py (and sibling run-file scanner in market_data_storage.py): dataset/date parents now use error-reporting os.scandir traversal distinguishing FileNotFoundError (absent cache) from enumeration/stat OSError, failing closed on any incomplete scan (initial empty/partial scans and final recount) while preserving active and newest persisted-boundary protection; synced origin/dev 50559ed95; reader blob b9aa88be and consumer contract relay notes unchanged; ready for Codex2 independent review; source disabled; operator hold preserved",
   "pr": "https://github.com/ajoe734/pantheon/pull/8298",
   "delivery": {
     "merged": false,
@@ -181,51 +181,51 @@
     "cadence": "Proposed source daily after 18:30 Asia/Taipei; no timer installed; source disabled pending operator approval.",
     "growth_target": "6000 events/year, 12000/fixed-start recovery; SQLite ~33 KiB/day at 2 KiB/event; JSONL run files ~0.94 MiB/day with 7-day lookback before write-time retention/cap cleanup.",
     "collector": "<=1024 requests/run, 400 archive pages, <=6 req/unresolved TWSE par row, 64 MiB responses, 12000 events; existing 90-day bundle pruner. Existing aggregate bundle/index byte-cap residual remains.",
-    "hosted_b2_caps": "Enforced in market_data_storage.py (CORPORATE_ACTION_RUN_FILES_MAX_BYTES=128 MiB, MAX_FILES=4096, RETENTION_DAYS=90; protects pending unpublished committed corporate-action normalized run files until recovery publishes them while still enforcing cap) and collector_bundle.py (CORPORATE_ACTION_RAW_CACHE_MAX_BYTES=128 MiB, MAX_BUNDLES=120, RETENTION_DAYS=90; _prune_corporate_action_raw_bundles accounts only actually removed bytes/directories via post-delete measurement plus final physical recount and fails closed if retained contents still exceed caps or are unreadable, never deleting active or newest persisted-boundary bundles). Pipeline _persist_collector_market_storage tolerates pruned already-published corporate-action historical run files.",
-    "cleanup": "SQLite transaction journal removed; history never silently evicted. Corporate-action JSONL run files and raw bundle caches auto-prune on write per B2 caps and fail closed on failed/partial deletions."
+    "hosted_b2_caps": "Enforced in market_data_storage.py (CORPORATE_ACTION_RUN_FILES_MAX_BYTES=128 MiB, MAX_FILES=4096, RETENTION_DAYS=90; protects pending unpublished committed corporate-action normalized run files until recovery publishes them; enumerates via error-reporting os.scandir and fails closed on unreadable parents/entries or cap excess after recount) and collector_bundle.py (CORPORATE_ACTION_RAW_CACHE_MAX_BYTES=128 MiB, MAX_BUNDLES=120, RETENTION_DAYS=90; _scan_corporate_action_raw_bundles/_prune_corporate_action_raw_bundles enumerate dataset/date parents via error-reporting os.scandir, distinguish FileNotFoundError absent cache from enumeration/stat failures, account only actually removed bytes/directories via post-delete measurement plus final physical recount, and fail closed on any incomplete scan or cap excess, never deleting active or newest persisted-boundary bundles). Pipeline _persist_collector_market_storage tolerates pruned already-published corporate-action historical run files.",
+    "cleanup": "SQLite transaction journal removed; history never silently evicted. Corporate-action JSONL run files and raw bundle caches auto-prune on write per B2 caps and fail closed on failed/partial deletions or unreadable cache directories."
   },
   "validation": [
     {
-      "name": "DEC03_8298_B2_RAW_CACHE_FALSE_RECLAMATION_FIX batch 1: focused parsers/intake/new B2 raw-cache regressions/Codex2 3 reproducers/storage/manifest",
-      "command": "PYTHONPATH=.:deploy/collector timeout 180 .venv-pantheon/bin/python3 -m pytest deploy/collector/tests/test_tw_corporate_action_reports.py services/source_ingestion/tests/test_tw_corporate_action_intake.py services/source_ingestion/tests/test_market_data_storage.py scripts/test_check_storage_manifest.py /tmp/codex2-ca-review/test_raw_cache_cleanup_failure.py /tmp/codex2-ca-review/test_restart_recovery.py /tmp/codex2-ca-review/test_publication_finalize_failure.py -q && .venv-pantheon/bin/python3 scripts/check_storage_manifest.py",
+      "name": "DEC03_8298_B2_RAW_CACHE_UNREADABLE_PARENT_FIX batch 1: focused parsers/intake/new B2 unreadable-parent+run-file regressions/Codex2 4 reproducers/storage/manifest",
+      "command": "PYTHONPATH=.:deploy/collector timeout 180 .venv-pantheon/bin/python3 -m pytest deploy/collector/tests/test_tw_corporate_action_reports.py services/source_ingestion/tests/test_tw_corporate_action_intake.py services/source_ingestion/tests/test_market_data_storage.py scripts/test_check_storage_manifest.py /tmp/codex2-ca-review/test_raw_cache_unreadable_parent.py /tmp/codex2-ca-review/test_raw_cache_cleanup_failure.py /tmp/codex2-ca-review/test_restart_recovery.py /tmp/codex2-ca-review/test_publication_finalize_failure.py -q && .venv-pantheon/bin/python3 scripts/check_storage_manifest.py",
       "exit_code": 0,
-      "result": "98 passed, 1 warning in 16.24s (Codex2 test_raw_cache_cleanup_failure.py 2f->2p plus 7 new age/over_cap/partial/readonly/unreadable regressions); storage-manifest passed=true (389 entries, 0 failures); reader blob b9aa88be / sha256 267930da unchanged; 37 provenance hashes verified",
-      "terminal_output_sha256": "12074171f7f780b57f0156c3f75ba2a4e14402d91fe7a53d81c589a7d640db24"
+      "result": "111 passed, 1 warning in 16.88s (Codex2 test_raw_cache_unreadable_parent.py 2f->2p, test_raw_cache_cleanup_failure.py 2p, plus 11 new connector/dataset/date unreadable-parent, final-recount, and run-file regressions); storage-manifest passed=true (389 entries, 0 failures); reader blob b9aa88be / sha256 267930da unchanged; 37 provenance hashes verified",
+      "terminal_output_sha256": "b591d9b3d9ab41671a3ceda24fb741c88bd00e9ea033584ed72a0c49d48fa4f3"
     },
     {
-      "name": "DEC03_8298_B2_RAW_CACHE_FALSE_RECLAMATION_FIX batch 2: collector bundle connector contracts",
+      "name": "DEC03_8298_B2_RAW_CACHE_UNREADABLE_PARENT_FIX batch 2: collector bundle connector contracts",
       "command": "PYTHONPATH=.:deploy/collector timeout 240 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_collector_bundle_connector.py -q",
       "exit_code": 0,
-      "result": "129 passed, 1 skipped, 1 warning in 68.61s",
-      "terminal_output_sha256": "6fe9b85191ebb9c6ebc7550e18445fd8c15fe9b080df99c98770dfcf671d0ce4"
+      "result": "129 passed, 1 skipped, 1 warning in 70.29s",
+      "terminal_output_sha256": "f2619526fe0db6a4b4ad669c118bfb1bf76741e7001b565520801910ab1bad1b"
     },
     {
-      "name": "DEC03_8298_B2_RAW_CACHE_FALSE_RECLAMATION_FIX batch 3: outcome truth, source_management_import, reconcile, read_cost, provenance, partial bundle, observed, freshness",
+      "name": "DEC03_8298_B2_RAW_CACHE_UNREADABLE_PARENT_FIX batch 3: outcome truth, source_management_import, reconcile, read_cost, provenance, partial bundle, observed, freshness",
       "command": "PYTHONPATH=.:deploy/collector timeout 240 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_collector_outcome_truth.py services/source_ingestion/tests/test_source_management_import.py services/source_ingestion/tests/test_reconcile_tolerates_newer_state.py services/source_ingestion/tests/test_source_registry_read_cost.py services/source_ingestion/tests/test_collector_market_provenance_bound.py services/source_ingestion/tests/test_collector_partial_bundle_resolution.py services/source_ingestion/tests/test_source_observed_from_runs.py services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py -q",
       "exit_code": 0,
-      "result": "274 passed, 3 skipped, 1 warning in 86.12s",
-      "terminal_output_sha256": "46482f8a047df1bcdfa16fd7e42b157df311ae88a519ee73a13e4156d7dac978"
+      "result": "274 passed, 3 skipped, 1 warning in 85.75s",
+      "terminal_output_sha256": "72a4893edaa475048afd3ea4860a5f245691d99a0dc5bac93918dfb397867653"
     },
     {
-      "name": "DEC03_8298_B2_RAW_CACHE_FALSE_RECLAMATION_FIX batch 4: complete collector test suite",
+      "name": "DEC03_8298_B2_RAW_CACHE_UNREADABLE_PARENT_FIX batch 4: complete collector test suite",
       "command": "PYTHONPATH=.:deploy/collector timeout 180 .venv-pantheon/bin/python3 -m pytest deploy/collector/tests -q",
       "exit_code": 0,
-      "result": "374 passed, 6 skipped in 36.47s",
-      "terminal_output_sha256": "533df270b452ca689cfd48fd469b377a4618cc0e248f0c4f05766d4ac725adb4"
+      "result": "374 passed, 6 skipped in 36.40s",
+      "terminal_output_sha256": "a330b88a42279c2a5ce73ea6f45f5aaac7859227888a1c5afcd9e128b0f4f2af"
     },
     {
-      "name": "DEC03_8298_B2_RAW_CACHE_FALSE_RECLAMATION_FIX batch 5: full scheduled-connector suite + no-PYTHONPATH dual-import + early-fetch/held-symbols + trailers",
-      "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_scheduled_connector.py -q && timeout 180 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_collector_outcome_truth.py services/source_ingestion/tests/test_tw_corporate_action_intake.py -q",
+      "name": "DEC03_8298_B2_RAW_CACHE_UNREADABLE_PARENT_FIX batch 5: full scheduled-connector suite + no-PYTHONPATH dual-import + early-fetch/held-symbols + CI guards",
+      "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_scheduled_connector.py -q && timeout 180 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_collector_outcome_truth.py services/source_ingestion/tests/test_tw_corporate_action_intake.py -q && timeout 180 .venv-pantheon/bin/python3 -m pytest services/source_ingestion/tests/test_collector_held_symbols_live.py services/source_ingestion/tests/test_collector_market_early_fetch_pit.py -q",
       "exit_code": 0,
-      "result": "scheduled: 74 passed, 1 skipped, 1 warning in 146.89s; no-PYTHONPATH shard-0: 147 passed in 26.11s; early-fetch+held-symbols: 16 passed in 26.38s; commit trailers exit 0",
-      "terminal_output_sha256": "a0351c3de212735e2144b36a1085b554a9fefcacc394e385c3359d0046377cae / db43d70c7f495d93bf39a06dff5b40a8702d217da15ad2c6cc5179dc61041520"
+      "result": "scheduled: 74 passed, 1 skipped, 1 warning in 146.81s; no-PYTHONPATH shard-0: 158 passed in 29.62s; early-fetch+held-symbols: 16 passed, 1 warning in 26.27s; commit trailers, staged generated files, nonfixture whitespace, and diff_budget all exit 0",
+      "terminal_output_sha256": "634dbcb80cff66828932d1b5215cc87881b608254c9412e34f3b6ff8cebd442c / 5fa7017a4c535edec4837231a6c813780d48496f37b7969258685169df444b96 / 5928748ed9fcafc6ce8f3b696339dd62e1a14ade6411b24801e036d585600a14"
     },
     {
-      "name": "DEC03_8298_CONSUMER_RELAY_EVIDENCE_READY + prior fffa5dba2/ae88f6ffe/42c54cc09/4f6f95916/cf2208b05/4b43e70f7/5cc5925b8 preserved validations",
-      "command": "Preserved consumer-relay verification (0c3b5a16), scheduled/admission/connector-contract/shard-0/B1-B3 batches, and origin/dev red baseline (9a8bcba6); contended exit-124 runs not counted as passed",
+      "name": "DEC03_8298_B2_RAW_CACHE_FALSE_RECLAMATION_FIX + prior f3dccf448/fffa5dba2/ae88f6ffe/42c54cc09/4f6f95916/cf2208b05/4b43e70f7/5cc5925b8 preserved validations",
+      "command": "Preserved B2 false-reclamation fix (12074171/6fe9b851/46482f8a/533df270/a0351c3d/db43d70c), consumer-relay verification (0c3b5a16), scheduled/admission/connector-contract/shard-0/B1-B3 batches, and origin/dev red baseline (9a8bcba6); contended exit-124 runs not counted as passed",
       "exit_code": 0,
-      "result": "preserved; digests: 0c3b5a16 / 782b8a99 / ec0e96c1 / b46c48bd / 2756a9ad / b58748f5 / 5269a254 / fc56e4eb / 1dc6cdb4 / dd246f9f / ee5b65f4 / e2c0fa2a / eff2d1c2 / 70d46f34 / 4387ecf8 / fe5ce213 / d2075bd9 / 6af5758e / 4f1b954b / ff9e5507 / 3520e824 / 0f0121d1 / 047e5ab7 / c08b3822 / fadc33ca / e87733cb / 0c424b27 / 982b85cc / ce9efdce / 8b2bb7fa / 9a8bcba6",
-      "terminal_output_sha256": "0c3b5a16b417ff486552098012cc524870db7a15293851d1cfa329b89b9f8235"
+      "result": "preserved; digests: 12074171 / 6fe9b851 / 46482f8a / 533df270 / a0351c3d / db43d70c / 0c3b5a16 / 782b8a99 / ec0e96c1 / b46c48bd / 2756a9ad / b58748f5 / 5269a254 / fc56e4eb / 1dc6cdb4 / dd246f9f / ee5b65f4 / e2c0fa2a / eff2d1c2 / 70d46f34 / 4387ecf8 / fe5ce213 / d2075bd9 / 6af5758e / 4f1b954b / ff9e5507 / 3520e824 / 0f0121d1 / 047e5ab7 / c08b3822 / fadc33ca / e87733cb / 0c424b27 / 982b85cc / ce9efdce / 8b2bb7fa / 9a8bcba6",
+      "terminal_output_sha256": "12074171f7f780b57f0156c3f75ba2a4e14402d91fe7a53d81c589a7d640db24"
     }
   ],
   "independent_candidate_finding": {
@@ -257,7 +257,7 @@
       "id": "B2",
       "status": "resolved_pending_review",
       "owner": "Antigravity (implemented) / Codex2 (independent review)",
-      "reason": "Bounded run-file caps/cleanup (128 MiB / 4096 files / 90d) and raw bundle cache pruning (128 MiB / 120 bundles / 90d) implemented, measured offline, tested, and registered in storage-manifest.json. Fixed P2 B2_RAW_CACHE_FALSE_RECLAMATION in collector_bundle.py: _prune_corporate_action_raw_bundles accounts only actually removed bytes/directories, performs a final physical recount, and fails closed if retained contents still exceed caps or are unreadable, across both age and over-cap pruning paths without touching active or newest persisted-boundary bundles."
+      "reason": "Bounded run-file caps/cleanup (128 MiB / 4096 files / 90d) and raw bundle cache pruning (128 MiB / 120 bundles / 90d) implemented, measured offline, tested, and registered in storage-manifest.json. Fixed P2 B2_RAW_CACHE_FALSE_RECLAMATION and P2 B2_RAW_CACHE_UNREADABLE_PARENT in collector_bundle.py (and sibling run-file scanner in market_data_storage.py): dataset/date parents now enumerate via error-reporting os.scandir distinguishing absent cache (FileNotFoundError) from enumeration/stat OSError, accounting only actually removed bytes/directories via post-delete measurement plus final physical recount, and failing closed on any incomplete scan (initial empty/partial scan or final recount) or cap excess across both age and over-cap pruning paths without touching active or newest persisted-boundary bundles."
     },
     {
       "id": "B3",
@@ -304,7 +304,7 @@
       "id": "R4",
       "class": "RC4",
       "owner": "delivery-ci",
-      "finding": "Advisory fail-open Build-input reader inventory guard (scripts/test_auto_deploy_dev_pair.py) flags 10 new runtime-store directory scan sites added by B2 pruning in collector_bundle.py (8) and market_data_storage.py (2).",
+      "finding": "Advisory fail-open Build-input reader inventory guard (scripts/test_auto_deploy_dev_pair.py) flags 11 new runtime-store directory scan sites added by B2 pruning in collector_bundle.py (8) and market_data_storage.py (3).",
       "disposition": "Advisory step (continue-on-error: true per CI-READER-GUARD-ADVISORY-FAIL-OPEN-20261202) passes Smoke acceptance; inventory refresh belongs to docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json owner."
     }
   ],
