@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from services.research.tests.test_meeting_action_tickets import world  # noqa: F401  (owner fixture)
 from fastapi.testclient import TestClient
 
 from integrations.openclaw.persona_agent_sync import PERSONA_AGENT_TOOL_PROFILE
@@ -1573,3 +1574,51 @@ def test_history_without_this_meetings_return_leaves_duplicate_independent(actio
     observed = controller.owners.observe_meeting_actions(persona, {})
     row, = observed["runnable"]
     assert row["ticket_id"] == dup["ticket_id"] and row["cited_ticket_check"] == "original_not_returned_by_this_meeting"
+
+
+def test_historical_duplicate_follows_the_real_owner_through_resubmit_and_accept(world):
+    """Real Research routes + PostgreSQL owner (skipped without an isolated DSN): submit -> return ->
+    resubmit -> accept, with the ordinary Persona reader restarted at each state."""
+    from urllib.error import HTTPError
+    from services.persona.persona_cycle_controller import CycleOwners
+    import services.research.tests.test_meeting_action_tickets as rt
+    _owner_transition_scenario(world, rt, CycleOwners, HTTPError)
+
+
+def _owner_transition_scenario(world, rt, CycleOwners, HTTPError):
+    person, review_meeting = "persona-1", "mtg-original-correction-review"
+    target = {"persona_id": person, "tenant_id": "tenant-a", "lifecycle_state": "paper_owner"}
+    subject = "pool:" + person
+    original = rt.create(world, rt.assignment("original", owner=person, subject=subject))
+    oid = original["ticket_id"]
+    n1 = rt.note(world, original, actor=person, key="original-analysis")
+    submitted = rt.advance(rt.command(world, original, "submit", actor=person, evidence_refs=[n1]))
+    returned = rt.advance(rt.command(world, submitted, "return", actor="consultation-svc", roles=("service",),
+                                     reason="Reconcile the observations", review_source=review_meeting))
+    payload = rt.assignment(oid, owner=person, subject=subject)
+    payload["meeting_action"]["meeting_id"] = review_meeting
+    did = rt.create(world, payload)["ticket_id"]
+
+    def read():
+        ports = CycleOwners(None, None)
+
+        def http(persona, path, *, method="GET", body=None):
+            response = world[1].get(path, headers=rt.headers("persona-pool-cycle", ("service",), persona["tenant_id"]))
+            if response.status_code >= 400:
+                raise HTTPError(path, response.status_code, "isolated owner response", None, None)
+            return response.json()
+        ports._action_http = http
+        return ports.observe_meeting_actions(target, {})
+
+    first = read()
+    assert [r["ticket_id"] for r in first["runnable"]] == [oid]
+    corrected = rt.note(world, returned, actor=person, key="corrected", body="Reconciled revision-matched evidence.")
+    resubmitted = rt.advance(rt.command(world, returned, "submit", actor=person, evidence_refs=[corrected]))
+    waiting = read()
+    assert not any(r["ticket_id"] in {oid, did} for r in waiting["runnable"])
+    assert waiting["superseded_duplicates"][0]["original_ticket_id"] == oid
+    rt.advance(rt.command(world, resubmitted, "accept", actor="consultation-svc", roles=("service",),
+                          reason="Satisfies the original criterion", review_source="mtg-next-review"))
+    done = read()
+    assert not any(r["ticket_id"] in {oid, did} for r in done["runnable"])
+    assert done["superseded_duplicates"][0]["original_state"] == "accepted"

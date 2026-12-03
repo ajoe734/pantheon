@@ -5,8 +5,30 @@
   "register_class": "RC2 WP2.3",
   "scope": "Source-level proof through controller, MeetingTriggers, shared case composer and owner-reader entry points; Research HTTP and Search are contract stubs. No hosted mutation, deployment or model event claimed.",
   "narrative": "evidence.md",
-  "persistent_size_bytes": {"lesson_endorsement_waiting_max": 691, "superseded_duplicates_entry": 165, "superseded_duplicate_ids_field": 76},
-  "proven_in_source": ["daily prompt fields", "consult_request refs and question-driven Search query", "MT-2 candidate identity and links", "prior lesson readback", "structured duplicate resolves to returned original", "meeting origin classifier"],
-  "unproven_until_fresh_hosted_events": ["real model consult_request with question and cited items", "hosted Search queries", "owner resubmission of rt-action-978778a2e816de5292558b64c31fb79e", "later decision use"],
-  "hosted_handoff": "PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112"
+  "persistent_size_bytes": {
+    "lesson_endorsement_waiting_max": 691,
+    "superseded_duplicates_entry": 165,
+    "superseded_duplicate_ids_field": 76,
+    "search_group_fields_max": "search_query<=~560 chars + search_request_id (question-driven calls only)"
+  },
+  "proven_in_source": [
+    "daily prompt fields",
+    "consult_request refs and question-driven Search query",
+    "MT-2 candidate identity and links",
+    "prior lesson readback",
+    "structured duplicate resolves to returned original",
+    "meeting origin classifier",
+    "duplicate identity independent of original state",
+    "MT-2 pre-upgrade identity alias",
+    "Search request retained for empty/unavailable",
+    "origin classifier citation vs relevance"
+  ],
+  "unproven_until_fresh_hosted_events": [
+    "real model consult_request with question and cited items",
+    "hosted Search queries",
+    "owner resubmission of rt-action-978778a2e816de5292558b64c31fb79e",
+    "later decision use"
+  ],
+  "hosted_handoff": "PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112",
+  "superseded_duplicates_covered_extra_bytes": 36
 }

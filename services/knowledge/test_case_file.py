@@ -873,6 +873,36 @@ class CaseFileQueryAttributionTests(unittest.TestCase):
         self.assertEqual(out_plain["digest"], out_attr["digest"])
         self.assertNotIn("evt-1", json.dumps(out_attr))
 
+    def test_empty_and_unavailable_search_keep_the_query_actually_sent(self):
+        from dataclasses import replace
+        import jsonschema
+        from pathlib import Path
+        schema = json.loads(Path(cf.__file__).with_name("case_file.schema.json").read_text())
+        for mode in ("empty", "unavailable"):
+            sent = []
+            base = fake()
+
+            def call(endpoint, path, **kw):
+                if path == "/api/search/v2/query":
+                    sent.append(kw["body"])
+                    if mode == "unavailable":
+                        raise cf.OwnerUnavailable("controlled_owner_unavailable")
+                    return {"retrieval_mode": "hybrid", "results": []}
+                return base(endpoint, path, **kw)
+
+            with mock.patch.object(cf, "http_json", call):
+                out = cf.compose_case_file(replace(subject(), question="Why did exits lag in March?"), OP, OWNERS)
+            group = out["groups"]["evidence"]
+            self.assertEqual(group["status"], mode)
+            self.assertEqual(group["search_query"], sent[0]["query"])
+            self.assertEqual(group["search_request_id"], sent[0]["request_id"])
+            self.assertNotEqual(group["search_query"], out["lesson_query"]["query"])  # not the Memory lesson query
+            self.assertFalse(group["items"])  # no fabricated hit
+            jsonschema.validate(out, schema)
+            with mock.patch.object(cf, "http_json", call):
+                plain = cf.compose_case_file(subject(), OP, OWNERS)
+            self.assertNotIn("search_query", plain["groups"]["evidence"])
+
     def test_same_strategy_two_questions_issue_distinct_search_queries(self):
         from dataclasses import replace
         q1, out1 = self._search_body(OP, replace(subject(), question="Why did exits lag in March?"))

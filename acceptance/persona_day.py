@@ -254,6 +254,10 @@ def classify_meeting_origin(meeting: Mapping[str, Any], packets: Iterable[Mappin
     if persona_id not in registered:
         out["unproven"].append("convener_not_a_registered_persona")
         return out
+    def norm(value: Any) -> str:
+        return " ".join(str(value or "").split())
+
+    items = [i for i in meeting.get("case_file_items") or [] if isinstance(i, Mapping)]
     for packet in packets:
         if persona_id not in (packet.get("persona_ids") or []):
             continue
@@ -265,20 +269,46 @@ def classify_meeting_origin(meeting: Mapping[str, Any], packets: Iterable[Mappin
                 continue
             index = req.get("proposal_index")
             proposal = proposals[index] if type(index) is int and 0 <= index < len(proposals) else {}
+            if not isinstance(proposal, Mapping) or proposal.get("kind") != "consult_request":
+                # A receipt without its matching consult_request proposal is not a model opening.
+                out["unproven"].append("no_matching_consult_request_proposal")
+                return out
+            params = proposal.get("parameters") if isinstance(proposal.get("parameters"), Mapping) else {}
             cited = {*(proposal.get("case_file_item_ids") or []), *(proposal.get("evidence_refs") or [])}
             opened = {str(r.get("item_id") if isinstance(r, Mapping) else r) for r in meeting.get("evidence_refs") or []}
-            opened |= {str(i.get("item_id")) for i in meeting.get("case_file_items") or [] if isinstance(i, Mapping)}
+            opened |= {str(i.get("item_id")) for i in items}
             shared = sorted(cited & opened)
             queries = sorted({str((i.get("subject_fields") or {}).get("search_query"))
-                              for i in meeting.get("case_file_items") or []
-                              if isinstance(i, Mapping) and (i.get("subject_fields") or {}).get("search_query")})
+                              for i in items if (i.get("subject_fields") or {}).get("search_query")})
             out.update(origin="persona_consult_request", persona_id=persona_id, packet_id=packet.get("packet_id"),
-                       cites_relevant_evidence=bool(shared), cited_item_ids=shared[:8],
+                       citation_delivered=bool(shared), cited_item_ids=shared[:8],
                        evidence_query=queries[0] if queries else None)
             if not shared:
                 out["unproven"].append("no_cited_evidence_reached_the_meeting")
             if not queries:
                 out["unproven"].append("search_query_not_recorded")
+            # Delivery of a citation is not relevance. Relevance stays unproven unless the opening's real
+            # question, scope and the cited item's own sourced retrieval all line up; no wording is judged.
+            question = norm(params.get("question"))
+            checks = {
+                "question_recorded_and_asked": bool(question) and norm(meeting.get("topic"))[:len(question)] == question[:500],
+                "scope_matches": (not params.get("meeting_type") or params.get("meeting_type") in
+                                  {meeting.get("meeting_type"), meeting.get("meeting_code")})
+                                 and (not params.get("subject_ref") or params.get("subject_ref") == meeting.get("subject_ref")),
+                "cited_item_sourced": any(
+                    i.get("item_id") in shared and i.get("source_owner") and i.get("source_id")
+                    and (i.get("kind") != "search_excerpt" or bool(i.get("citations")))
+                    for i in items),
+                "retrieved_with_the_question": bool(question) and any(
+                    i.get("item_id") in shared and question[:200] in norm((i.get("subject_fields") or {}).get("search_query"))
+                    for i in items),
+            }
+            out["relevance_checks"] = checks
+            if all(checks.values()):
+                out["cites_relevant_evidence"] = True
+            else:
+                out["cites_relevant_evidence"] = None
+                out["unproven"].append("relevance_unproven:" + ",".join(k for k, v in checks.items() if not v))
             return out
         for entry in meetings.get("convened") or []:
             if entry.get("meeting_id") == mid:
@@ -332,7 +362,28 @@ def _get(base: str, path: str, token: str) -> Any:
     return _call(request, "read")
 
 
-def run(fetch, now: Optional[datetime] = None) -> dict[str, Any]:
+def meeting_origins(fetch, meeting_ids: Iterable[str], registered: Iterable[str]) -> list[dict[str, Any]]:
+    """Read-only: join each named meeting to the registered Personas' own recorded cycle receipts."""
+    from urllib.parse import quote
+    registered = list(registered)
+    rows = []
+    packets: Optional[list] = None
+    for meeting_id in meeting_ids:
+        try:
+            meeting = fetch("/bff/management/meetings/" + quote(str(meeting_id), safe=""))
+            meeting = meeting.get("data") if isinstance(meeting.get("data"), Mapping) else meeting
+            if packets is None:
+                listing = fetch("/bff/ooda/packets?page_size=200")
+                packets = listing.get("items") or listing.get("data") or []
+        except Exception as exc:  # unreadable is reported, never promoted
+            rows.append({"meeting_id": meeting_id, "origin": "unproven", "cites_relevant_evidence": None,
+                         "unproven": ["read_failed:" + type(exc).__name__]})
+            continue
+        rows.append(classify_meeting_origin(meeting, packets, registered))
+    return rows
+
+
+def run(fetch, now: Optional[datetime] = None, meeting_ids: Iterable[str] = ()) -> dict[str, Any]:
     """``fetch(path)`` performs a GET and returns decoded JSON; the probe issues no other verb."""
     now = now or datetime.now(timezone.utc)
     listing = fetch("/bff/personas?page_size=200")
@@ -351,7 +402,12 @@ def run(fetch, now: Optional[datetime] = None) -> dict[str, Any]:
         results.append(day_status if isinstance(day_status, dict) and "preconditions" in day_status else
                        {"persona_id": pid, "passed": False, "first_failed_precondition": "terminal_packet_today",
                         "preconditions": [], "reason": "day_status_unavailable"})
-    return aggregate(results, left_out)
+    report = aggregate(results, left_out)
+    ids = [m for m in meeting_ids if m]
+    if ids:  # a separate, read-only section; unproven origin never changes the daily-cycle verdict
+        report["meeting_origins"] = meeting_origins(
+            fetch, ids, [p.get("persona_id") or p.get("id") for p in items])
+    return report
 
 
 def _fail(reason: str) -> int:
@@ -370,7 +426,8 @@ def main() -> int:
         return _fail("credential_missing:viewer_client")  # never green, never skipped
     try:
         token = _login(base, client_id, client_secret)
-        report = run(lambda path: _get(base, path, token))
+        report = run(lambda path: _get(base, path, token),
+                     meeting_ids=os.environ.get("ACCEPTANCE_MEETING_IDS", "").replace(",", " ").split())
     except ProbeHttpError as exc:
         return _fail(str(exc))
     except Exception as exc:  # never echo bodies or headers

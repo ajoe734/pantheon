@@ -65,6 +65,8 @@
       "properties": {
         "status": {"enum": ["ok", "partial", "empty", "unavailable"]},
         "reason": {"type": "string"},
+        "search_query": {"type": "string"},
+        "search_request_id": {"type": "string"},
         "truncated": {"type": "boolean"},
         "items": {"type": "array", "items": {"$ref": "#/$defs/item"}},
         "unavailable": {"type": "array", "items": {

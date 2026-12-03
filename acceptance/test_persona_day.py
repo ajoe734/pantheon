@@ -428,26 +428,40 @@ def test_isolated_stdlib_probe_loads_shared_owner_rule(tmp_path):
     assert result.stdout.strip() == "skipped: ACCEPTANCE_BFF_URL not set"
 
 
+QUESTION = "Should exits change for the momentum baseline?"
+ITEM = "evidence:search_excerpt:s1"
+
+
 def _meeting(**kw):
-    base = {"meeting_id": "m-1", "convened_by": {"kind": "persona", "id": PID},
-            "evidence_refs": ["facts:strategy_pool:p@6"], "case_file_items": [{"item_id": "facts:registry_entry:a"},
-                                {"item_id": "evidence:search_excerpt:s1", "subject_fields": {"search_query": "Should exits change? momentum"}}]}
+    base = {"meeting_id": "m-1", "convened_by": {"kind": "persona", "id": PID}, "topic": QUESTION,
+            "meeting_type": "MT-1", "subject_ref": "persona:" + PID,
+            "evidence_refs": ["facts:strategy_pool:p@6"],
+            "case_file_items": [{"item_id": "facts:strategy_pool:p@6", "source_owner": "persona", "source_id": "p@6"},
+                                {"item_id": ITEM, "kind": "search_excerpt", "source_owner": "search", "source_id": "s1",
+                                 "citations": ["source:s1"],
+                                 "subject_fields": {"search_query": QUESTION + " strategy-p 2330 consult"}}]}
     base.update(kw)
     return base
 
 
-def _meeting_packet(requests=(), convened=()):
-    pkt = packet(output={"proposals": [{"kind": "consult_request", "case_file_item_ids": ["facts:strategy_pool:p@6", "x"]}]})
+def _meeting_packet(requests=(), convened=(), proposal=None):
+    prop = {"kind": "consult_request", "case_file_item_ids": ["facts:strategy_pool:p@6", ITEM, "x"],
+            "parameters": {"meeting_type": "MT-1", "question": QUESTION, "subject_ref": "persona:" + PID}}
+    prop.update(proposal or {})
+    pkt = packet(output={"proposals": [prop]})
     pkt["persona_cycle"]["meetings"] = {"requests": list(requests), "convened": list(convened)}
     return pkt
 
 
+OPENED = [{"proposal_index": 0, "status": "meeting_opened", "meeting_id": "m-1"}]
+
+
 def test_model_proposed_opening_with_cited_evidence_is_distinguished():
-    pkt = _meeting_packet(requests=[{"proposal_index": 0, "status": "meeting_opened", "meeting_id": "m-1"}])
-    got = pd.classify_meeting_origin(_meeting(), [pkt], [PID])
-    assert got["origin"] == "persona_consult_request" and got["cites_relevant_evidence"] is True
-    assert got["evidence_query"] == "Should exits change? momentum"
-    assert got["cited_item_ids"] == ["facts:strategy_pool:p@6"] and got["unproven"] == []
+    got = pd.classify_meeting_origin(_meeting(), [_meeting_packet(requests=OPENED)], [PID])
+    assert got["origin"] == "persona_consult_request" and got["citation_delivered"] is True
+    assert got["cites_relevant_evidence"] is True and got["unproven"] == []
+    assert got["evidence_query"].startswith(QUESTION)
+    assert got["cited_item_ids"] == [ITEM, "facts:strategy_pool:p@6"]
 
 
 def test_scheduled_manual_and_replayed_openings_are_not_counted_as_model_proposals():
@@ -460,7 +474,57 @@ def test_scheduled_manual_and_replayed_openings_are_not_counted_as_model_proposa
 
 
 def test_model_opening_without_reaching_evidence_or_query_reports_unproven_sections():
-    pkt = _meeting_packet(requests=[{"proposal_index": 0, "status": "meeting_opened", "meeting_id": "m-1"}])
-    got = pd.classify_meeting_origin(_meeting(evidence_refs=[], case_file_items=[]), [pkt], [PID])
-    assert got["origin"] == "persona_consult_request" and got["cites_relevant_evidence"] is False
-    assert set(got["unproven"]) == {"no_cited_evidence_reached_the_meeting", "search_query_not_recorded"}
+    got = pd.classify_meeting_origin(_meeting(evidence_refs=[], case_file_items=[]),
+                                     [_meeting_packet(requests=OPENED)], [PID])
+    assert got["origin"] == "persona_consult_request" and got["citation_delivered"] is False
+    assert got["cites_relevant_evidence"] is None
+    assert {"no_cited_evidence_reached_the_meeting", "search_query_not_recorded"} <= set(got["unproven"])
+
+
+def test_receipt_without_a_consult_request_proposal_is_not_a_model_opening():
+    for proposal in ({"kind": "no_action"}, {"kind": "research_request"}):
+        got = pd.classify_meeting_origin(_meeting(), [_meeting_packet(requests=OPENED, proposal=proposal)], [PID])
+        assert got["origin"] == "unproven" and "no_matching_consult_request_proposal" in got["unproven"]
+        assert got["cites_relevant_evidence"] is None
+
+
+def test_known_e2e_excerpt_delivered_by_an_unrelated_query_is_not_relevant():
+    meeting = _meeting(case_file_items=[{"item_id": ITEM, "kind": "search_excerpt", "source_owner": "search",
+        "source_id": "ko-evi-7cc5f89d925599f2-8a53b61dd533", "excerpt": "Controlled research evidence for the deployed owner chain",
+        "subject_fields": {"search_query": "Taiwan momentum baseline"}}])
+    got = pd.classify_meeting_origin(meeting, [_meeting_packet(requests=OPENED)], [PID])
+    assert got["citation_delivered"] is True and got["cites_relevant_evidence"] is None
+    assert any(u.startswith("relevance_unproven:") for u in got["unproven"])
+    assert got["relevance_checks"]["cited_item_sourced"] is False and got["relevance_checks"]["retrieved_with_the_question"] is False
+
+
+def test_question_or_scope_mismatch_keeps_relevance_unproven():
+    for meeting, proposal in ((_meeting(topic="An unrelated review"), None),
+                              (_meeting(meeting_type="MT-3"), None),
+                              (_meeting(), {"parameters": {"meeting_type": "MT-1", "subject_ref": "pool:other",
+                                                           "question": QUESTION}})):
+        got = pd.classify_meeting_origin(meeting, [_meeting_packet(requests=OPENED, proposal=proposal)], [PID])
+        assert got["citation_delivered"] is True and got["cites_relevant_evidence"] is None, got
+
+
+def test_entry_point_reads_a_named_meeting_and_stays_get_only():
+    paths = []
+    pkt = _meeting_packet(requests=OPENED)
+
+    def fetch(path):
+        paths.append(path)
+        if path.startswith("/bff/management/meetings/"):
+            return {"data": _meeting()}
+        if path.startswith("/bff/ooda/packets"):
+            return {"items": [pkt]}
+        if path.startswith("/bff/personas?"):
+            return {"items": [{"persona_id": PID}]}
+        return {"data": {}}
+
+    report = pd.run(fetch, NOW, meeting_ids=["m-1"])
+    row, = report["meeting_origins"]
+    assert row["origin"] == "persona_consult_request" and row["cites_relevant_evidence"] is True
+    assert all(p.startswith("/bff/") for p in paths)
+    unregistered = pd.run(lambda path: fetch(path) if "personas?" not in path else {"items": []}, NOW, meeting_ids=["m-1"])
+    assert unregistered["meeting_origins"][0]["origin"] == "unproven"
+    assert "meeting_origins" not in pd.run(fetch, NOW)

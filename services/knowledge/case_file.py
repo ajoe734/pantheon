@@ -321,6 +321,7 @@ def _item(group: str, kind: str, owner: str, source_id: str, excerpt: Any, *,
 class _Group:
     def __init__(self, name: str):
         self.name, self.items, self.unavailable, self.truncated = name, [], [], False
+        self.search = None  # the bounded Search request actually sent (question-driven queries only)
 
     def missing(self, owner: str, reason: str) -> None:
         self.unavailable.append({"owner": owner, "reason": reason})
@@ -338,6 +339,8 @@ class _Group:
                "unavailable": list(self.unavailable)}
         if status == "unavailable":
             out["reason"] = "; ".join(f"{u['owner']}:{u['reason']}" for u in self.unavailable)
+        if self.search:
+            out.update(self.search)
         return out
 
 
@@ -984,6 +987,10 @@ def _evidence(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets
             # Existing nullable Search query-log attribution fields.
             "caller_decision_type": subject.decision_type,
             "source_event_id": source_event_ref(caller.source_event_id)}
+    if subject.question:
+        # Keep the request that was actually sent even when Search returns nothing or is unavailable.
+        # Questionless callers keep their existing group shape and digest.
+        g.search = {"search_query": query, "search_request_id": body["request_id"]}
     try:
         resp = http_json(owners.search, "/api/search/v2/query", tenant_id=subject.tenant_id,
                          method="POST", body=body, timeout=search_timeout_seconds()) or {}
