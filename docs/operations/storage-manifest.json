@@ -6847,6 +6847,26 @@
    }
   },
   {
+   "name": "Agora decision-projection writer (POST /bff/agora/decision-projection/events -> agora.trading_room_store_state decision events)",
+   "owner": "Agora decision-projection router (services/control-plane/bff/agora/decision_projection/router.py); storage owned by the Agora trading-room store (services/control-plane/bff/agora/trading_room/store.py)",
+   "writer": "TradingRoomStore.create_decision_event_if_absent via DecisionEventProducer.project_to_trading_room(create_only=True), one create-if-absent per projected POST inside the PostgresTradingRoomStore FOR UPDATE transaction; no new table, no recurring job",
+   "task": "AGORA-DECISION-PROJECTION-TRADING-ROOM-WIRE-20261203",
+   "register_class": "RC4",
+   "cadence": "caller-driven by POST /bff/agora/decision-projection/events; no scheduler and no rate limit in this lane (idempotent per decision_event_id, invalidated/stale records are rejected and not written)",
+   "count": "hosted Dev: 0 decision events before this task; not re-measured post-deploy. pending_review part capped at 200; decided/terminal part has no cap",
+   "size": "about 2 KB per decision event JSONB entry (estimate, not measured on hosted)",
+   "cap": "pending_review events: MAX_PENDING_REVIEW_EVENTS = 200 (about 400 KB), enforced in the same locked transaction, evicting oldest by persisted triggered_at (tie-break decision_event_id). Decided/terminal events (decided, rejected, deferred, approved-but-never-executed) are NOT capped; the paper-execution daily cap of 50 does not bound them",
+   "growth_per_day": "pending part: 0 beyond the cap. Terminal part: one ~2 KB entry per trader decision on a projected event plus its decision record; bounded only by trader decision rate, not by any enforced limit (RC4 residual)",
+   "cleanup": "pending_review: oldest evicted on overflow, no job. Decided/terminal events and trader decision records: no retention or cleanup today; recorded as an RC4 residual for the trading-room store owner (disposition: retention/archival of terminal events to be opened by the RC4 coordinator; not implemented here because evicting decided events would orphan TradingIntents and handoffs)",
+   "readers": [
+    "services/control-plane/bff/agora/trading_room/routes (GET /bff/agora/trading-room/decision-events)"
+   ],
+   "bound_proof": {
+    "file": "services/control-plane/bff/agora/trading_room/store.py",
+    "contains": "MAX_PENDING_REVIEW_EVENTS = 200"
+   }
+  },
+  {
    "task": "TRADE-JOURNEY-DECISION-PARK-EXPIRE-EVENTS-20261127",
    "owner": "execution.paper-signal-producer",
    "writers": [

@@ -647,6 +647,7 @@ def test_projection_create_caps_pending_review_events_and_keeps_decided():
         return {
             "decision_event_id": f"ev-{i}",
             "state": state,
+            "triggered_at": f"2026-12-03T00:{i // 60:02d}:{i % 60:02d}Z" if isinstance(i, int) else "2026-12-02T00:00:00Z",
             "no_order_route_proof": "agora_decision_support_only",
         }
 
@@ -658,3 +659,28 @@ def test_projection_create_caps_pending_review_events_and_keeps_decided():
     assert store.get_decision_event("ev-decided") is not None
     assert store.get_decision_event("ev-0") is None
     assert store.get_decision_event(f"ev-{cap + 24}") is not None
+
+
+def test_projection_cap_evicts_by_triggered_at_after_reordered_reload():
+    from agora.trading_room.store import TradingRoomStore
+
+    store = TradingRoomStore()
+    store.MAX_PENDING_REVIEW_EVENTS = 2
+
+    def ev(eid, ts):
+        return {
+            "decision_event_id": eid,
+            "state": "pending_review",
+            "triggered_at": ts,
+            "no_order_route_proof": "agora_decision_support_only",
+        }
+
+    # JSONB reload may return keys in arbitrary order (newer first here).
+    store._decision_events = {
+        "evt-0000": ev("evt-0000", "2026-12-03T02:00:00Z"),
+        "evt-ffff": ev("evt-ffff", "2026-12-03T01:00:00Z"),
+    }
+    store.create_decision_event_if_absent(ev("evt-new", "2026-12-03T03:00:00Z"))
+    assert store.get_decision_event("evt-ffff") is None
+    assert store.get_decision_event("evt-0000") is not None
+    assert store.get_decision_event("evt-new") is not None

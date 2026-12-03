@@ -71,15 +71,20 @@ class TradingRoomStore:
         created = self.upsert_decision_event(event)
         # Bound the projection write path: keep at most
         # MAX_PENDING_REVIEW_EVENTS undecided events, evicting the oldest
-        # pending_review ones (insertion order). Decided/terminal events
+        # pending_review ones (oldest triggered_at). Decided/terminal events
         # are never evicted.
-        pending = [
-            k for k, v in self._decision_events.items()
-            if v.get("state") == "pending_review" and k != event["decision_event_id"]
-        ]
+        # Order by persisted triggered_at (tie-break on id): dict order is not
+        # event age after a PostgreSQL JSONB reload.
+        pending = sorted(
+            (
+                v for k, v in self._decision_events.items()
+                if v.get("state") == "pending_review" and k != event["decision_event_id"]
+            ),
+            key=lambda v: (str(v.get("triggered_at", "")), str(v["decision_event_id"])),
+        )
         overflow = len(pending) + 1 - self.MAX_PENDING_REVIEW_EVENTS
-        for k in pending[: max(0, overflow)]:
-            del self._decision_events[k]
+        for v in pending[: max(0, overflow)]:
+            del self._decision_events[v["decision_event_id"]]
         return created
 
     def get_decision_event(self, decision_event_id: str) -> Optional[Dict[str, Any]]:
