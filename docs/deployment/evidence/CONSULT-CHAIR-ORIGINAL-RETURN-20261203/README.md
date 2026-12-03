@@ -77,7 +77,7 @@ receipt is acknowledged. A lost response can require replay of an independent
 request under its unchanged idempotency key; it cannot create a second ticket.
 No async preparation, native child, P0-B rollout, trading or capital path changes.
 
-The supplied `8340-paged-prior-identity.json` and
+The unchanged supplied capture `8340-paged-prior-identity.json` and external
 `replay-chair-paged-prior-identity.py` captured a controlled counterexample at
 `a1fde34752f55e829c2615f79b0c9849cb543572`: the same actual original was refused
 when loaded but adopted as new work on a later page in both plain and typed
@@ -124,12 +124,21 @@ historical duplicate with an explicit authorized disposition. They must preserve
 the genuine return, receipts, minutes and note provenance. This task neither
 mutates hosted records nor calls an open duplicate completed. This residual is
 attached to the existing WP2.3 register row and carried in the review handoff.
-The supplied `qinghe-ordinary-runnable-preview.json` also shows the original
+The unchanged supplied capture `qinghe-ordinary-runnable-preview.json` also shows the original
 returned row and the open historical duplicate together on the ordinary Observe
 path. Keeping that historical work on the original in ordinary prompt/read
 context belongs to P0-C; blocking new duplicate adoption does not dispose of the
 existing duplicate. The supplied `qinghe-8340-on-original-owner-history.json`
-is historical owner-read evidence, not a fresh hosted fix observation.
+is historical owner-read evidence, not a fresh hosted fix observation. Both
+captures are retained here with their original release and timestamps.
+
+Validation initially hit host filesystem exhaustion (`ENOSPC`, root filesystem
+100% used). One full Consultation attempt and one broader Persona loop attempt
+failed; neither counts as a passing batch. Temporary test files were moved to
+`/dev/shm/consult-original-return-validation` and only this worker's finished
+pytest scratch directories were removed. Host storage pressure remains a
+development-host operations / RC3 retention residual; this task performs no
+broad cleanup or retention-policy change.
 
 ## Runtime budget
 

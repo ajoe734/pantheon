@@ -1,10 +1,67 @@
 {
   "task_id": "CONSULT-CHAIR-ORIGINAL-RETURN-20261203",
-  "owner": "Codex2",
+  "owner": "Codex",
   "reviewer": "Antigravity",
   "register_class": "RC2 WP2.3",
-  "scope": "Chair original-ticket identity at existing prompt/adoption/frozen-dispatch boundary; read-only followthrough comparison.",
-  "verification": [
+  "scope": "Chair original-ticket identity at existing prompt/adoption/frozen-dispatch boundary; read-only followthrough comparison. Exact canonical Research ticket sources remain reserved across page boundaries and owner read outages.",
+  "fixtures": {
+    "qinghe-dec3-two-ticket-requirements.json": "ca3178327d31675066cfa665b19d0dacfa9fb0683c00dc6fd703592a8ecc0a05",
+    "qinghe-dec3-review-after-rounds.json": "0c23495213e1527b4fece009d15d4c5bde6321bc22c32f884120c11fdb14552a",
+    "historical-validator-replay.json": "7a4f9ae5a1c974a1cafd7edcd27d64c2186b180ea51ad62777c2d218673fde04",
+    "replay-result.json": "59216a0b3d9417acecab73a936648da911b6017ca2d25a1ee56b3e16073516cb",
+    "qinghe-ordinary-runnable-preview.json": "812d219389a08f36c6281209f3db9734ffe2e54f2d5d52226bf7b10daa069884",
+    "8340-paged-prior-identity.json": "b9c9985c45c40fb1c673e55eff66ad285ec88d4c52d540f70a47682ad13290de",
+    "qinghe-8340-on-original-owner-history.json": "56e90fe6cec7c44a9932dd206d5fbc3c25275ba7a1f742c40d75a3b077536a06"
+  },
+  "historical_release": {
+    "fe": "7c8db4d5a5f47d6dc05e3c6ade59053fbf273f8c",
+    "fe_expected_bff": "aec6ccbf0614165aa3b461a734b38b48de4a3668",
+    "bff": "aec6ccbf0614165aa3b461a734b38b48de4a3668",
+    "root": "47058752143"
+  },
+  "historical_duplicate": {
+    "ticket_id": "rt-action-5ee04f8ab2ab649d87a377035cdac83e",
+    "state": "open",
+    "revision": 0,
+    "disposition": "Unchanged; requires WP2.3 coordinator and Research owner decision; no close/archive/duplicate-cancel action exists for meeting tickets."
+  },
+  "hosted": {
+    "accepted": false,
+    "followup_task": "PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112",
+    "required": "Exact served FE/BFF and Consultation source identity plus real fresh chair return and independent original/new ticket reads. Historical pair and local replay do not attest fix."
+  },
+  "runtime_budget": "README.md#runtime-budget; no new writer/cadence or ledger shape; existing storage-manifest entries retained; no deletion of open work.",
+  "residual_findings": [
+    {
+      "class": "RC2 WP2.3",
+      "owner": "WP2.3 coordinator / Research write owner",
+      "finding": "Historical open duplicate remains an obligation; explicit owner disposition needed, not fabricated completion."
+    },
+    {
+      "class": "RC3 WP3.1",
+      "owner": "Existing storage-retention work package",
+      "finding": "Existing ledger and Consultation historical retention have no verified whole-store cap; unchanged, registered pre-existing limitation."
+    },
+    {
+      "class": "RC2 WP2.3",
+      "owner": "P0-C ordinary prompt/read owner and WP2.3 coordinator",
+      "finding": "Historical ordinary Observe returns both the new open duplicate and original returned row. Preserve work on the original in the ordinary prompt/read path; the adoption repair neither resolves nor hides the already-published duplicate.",
+      "evidence": "qinghe-ordinary-runnable-preview.json"
+    },
+    {
+      "class": "RC3 WP3.1",
+      "owner": "Development-host operations / existing storage-retention owner",
+      "finding": "Host root filesystem reached 100% used, as low as 7.1 MiB available, disrupting tests and a Git index write. Only this worker finished pytest scratch directories were removed, and validation moved to tmpfs. Later read showed 7.7 GiB available without broader cleanup by this task; cause and durable host retention disposition remain outside scope."
+    }
+  ],
+  "not_changing": [
+    "P0-C async/native-child preparation",
+    "P0-B rollout gate",
+    "Research owner semantics/history",
+    "product frontend",
+    "capital or trading state"
+  ],
+  "previous_verification": [
     {
       "command": "timeout 180s /tmp/meeting-adoption-venv/bin/python -m pytest services/consultation/tests/test_persona_meetings.py services/consultation/tests/test_meeting_action_review_evidence_binding.py -q --disable-warnings",
       "result": "225 passed, 1 warning",
@@ -46,54 +103,74 @@
       "exit_code": 0
     }
   ],
-  "verification_limits": [
+  "previous_verification_limits": [
     "Model doubled at adapter/Consultation boundary; real Research HTTP routes and isolated PostgreSQL16.",
     "System python3 lacks pytest; validation uses the existing meeting-adoption venv.",
     "Initial new-test failures were corrected: creation history has no action key, and same-lane owner results require continuation after the existing one-ticket page. Final batches all exited zero.",
     "Full Consultation batch preceded the final legacy request-only GET recovery and detail-projection assertion; final post-rebase 19-case focused batch and full 11-case real-owner batch cover those additions.",
     "One post-rebase real-owner setup attempt failed because Docker reassigned its ephemeral host port after restart. Read the actual port and reran: terminal result 11 passed, zero skipped; setup errors are not counted as passes."
   ],
-  "fixtures": {
-    "qinghe-dec3-two-ticket-requirements.json": "ca3178327d31675066cfa665b19d0dacfa9fb0683c00dc6fd703592a8ecc0a05",
-    "qinghe-dec3-review-after-rounds.json": "0c23495213e1527b4fece009d15d4c5bde6321bc22c32f884120c11fdb14552a",
-    "historical-validator-replay.json": "7a4f9ae5a1c974a1cafd7edcd27d64c2186b180ea51ad62777c2d218673fde04",
-    "replay-result.json": "b8e8428259d04952937beea136cf56d513d75fef56751a0019f600ed74dd37ed"
-  },
-  "historical_release": {
-    "fe": "7c8db4d5a5f47d6dc05e3c6ade59053fbf273f8c",
-    "fe_expected_bff": "aec6ccbf0614165aa3b461a734b38b48de4a3668",
-    "bff": "aec6ccbf0614165aa3b461a734b38b48de4a3668",
-    "root": "47058752143"
-  },
-  "historical_duplicate": {
-    "ticket_id": "rt-action-5ee04f8ab2ab649d87a377035cdac83e",
-    "state": "open",
-    "revision": 0,
-    "disposition": "Unchanged; requires WP2.3 coordinator and Research owner decision; no close/archive/duplicate-cancel action exists for meeting tickets."
-  },
-  "hosted": {
-    "accepted": false,
-    "followup_task": "PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112",
-    "required": "Exact served FE/BFF and Consultation source identity plus real fresh chair return and independent original/new ticket reads. Historical pair and local replay do not attest fix."
-  },
-  "runtime_budget": "README.md#runtime-budget; no new writer/cadence or ledger shape; existing storage-manifest entries retained; no deletion of open work.",
-  "residual_findings": [
+  "source_tested_commit": "9449bfe59e2979bb79bc7a7e1dfb700de894a34d",
+  "verification": [
     {
-      "class": "RC2 WP2.3",
-      "owner": "WP2.3 coordinator / Research write owner",
-      "finding": "Historical open duplicate remains an obligation; explicit owner disposition needed, not fabricated completion."
+      "command": "TMPDIR=/dev/shm/consult-original-return-validation timeout 240s .venv-pantheon/bin/python -m pytest services/consultation/tests/test_persona_meetings.py services/consultation/tests/test_meeting_action_review_evidence_binding.py -q --disable-warnings -p no:cacheprovider --basetemp=/dev/shm/consult-original-return-validation/consultation",
+      "result": "242 passed, 1 warning in 175.01s",
+      "exit_code": 0
     },
     {
-      "class": "RC3 WP3.1",
-      "owner": "Existing storage-retention work package",
-      "finding": "Existing ledger and Consultation historical retention have no verified whole-store cap; unchanged, registered pre-existing limitation."
+      "command": "RESEARCH_MEETING_TEST_DSN=postgresql://postgres@127.0.0.1:32907/postgres TMPDIR=/dev/shm/consult-original-return-validation timeout 120s .venv-pantheon/bin/python -m pytest services/consultation/tests/test_persona_meeting_action_loop.py -q --disable-warnings -p no:cacheprovider --basetemp=/dev/shm/consult-original-return-validation/research",
+      "result": "13 passed, 157 warnings in 22.63s; zero skips; local isolated PostgreSQL16 and real Research HTTP routes",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 120s .venv-pantheon/bin/python -m pytest services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py acceptance/test_meeting_action_followthrough.py -q --disable-warnings",
+      "result": "193 passed, 1 warning in 15.23s",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 30s .venv-pantheon/bin/python docs/deployment/evidence/CONSULT-CHAIR-ORIGINAL-RETURN-20261203/replay.py",
+      "result": "Four loaded-original cases and six unloaded-original cases asserted; valid independent work retained, unread reviews refused; no owner writes",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 30s .venv-pantheon/bin/python <supplied evidence directory>/replay-chair-paged-prior-identity.py docs/deployment/evidence/CONSULT-CHAIR-ORIGINAL-RETURN-20261203/qinghe-dec3-two-ticket-requirements.json 9449bfe59",
+      "result": "Supplied independent reproducer: loaded/plain-next-page/typed-next-page all refused, independent-v14-valuation accepted; controlled local replay only",
+      "exit_code": 0
+    },
+    {
+      "command": "git diff --check",
+      "result": "passed",
+      "exit_code": 0
     }
   ],
-  "not_changing": [
-    "P0-C async/native-child preparation",
-    "P0-B rollout gate",
-    "Research owner semantics/history",
-    "product frontend",
-    "capital or trading state"
-  ]
+  "verification_limits": [
+    "No new model turn or hosted product write; source proof is local fixture validation, not hosted acceptance.",
+    "The model is doubled at the adapter/Consultation seam. Actual Research HTTP routes and PostgreSQL16 exercise real one-ticket page continuation, original return/review, independent dispatch and restart readback.",
+    "The supplied historical verifier at a1fde34752f55e829c2615f79b0c9849cb543572 reported exactly one genuine historical duplicate and zero unavailable owner reads. That GET-only verifier implementation is unchanged in this continuation.",
+    "No shared Research canonical-ID validator was found; the exact rt-action- plus 32 lowercase hex namespace matches ResearchWriteOwner._create_meeting_ticket. The namespace guard performs no existence lookup.",
+    "The new exact head still requires independent Antigravity review and canonical integration; prior approval/checks do not attest the new head."
+  ],
+  "failed_attempts": [
+    {
+      "scope": "First real-owner batch",
+      "result": "2 failed, 11 passed; new schema fixture could not import adapter siblings. Fixed fixture with monkeypatch.syspath_prepend and normal schema import.",
+      "exit_code": 1
+    },
+    {
+      "scope": "Second real-owner batch on full root filesystem",
+      "result": "1 failed, 12 passed; truncated OODA JSONL. Root filesystem was 100% used; tmpfs rerun passed all 13. Storage interference inferred from contemporaneous ENOSPC and isolated rerun.",
+      "exit_code": 1
+    },
+    {
+      "scope": "First full Consultation batch on full root filesystem",
+      "result": "1 failed, 241 passed; explicit OSError ENOSPC. Tmpfs rerun passed all 242.",
+      "exit_code": 1
+    }
+  ],
+  "supplied_reproducer_sha256": "a74d89282febe44b31c5db88a1716b6432760d00a7e32dea68485dcbce456811",
+  "recovery": {
+    "preserved_source_head": "f454649ec3f0d06f6e8c562ae099e8f3230a149e",
+    "quarantined_diff_sha256": "e91d1085006b62b3dde0730660530074dce7fa75e98fa2b73f780551babc7b32",
+    "restoration": "Inspected manifest and patch; restored task-owned files only, then anchored in 21ce0673a. Corrected test-only adapter import in 9449bfe59."
+  }
 }
