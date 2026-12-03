@@ -3346,7 +3346,8 @@ class PaperAccountCarryTest(unittest.TestCase):
         payload = json.dumps(history).encode()
         # Exercise urllib/http.client framing, including a short body which is
         # already valid JSON. A complete malformed JSON response stays final.
-        for failure in ('chunked', 'fixed_length', 'fixed_length_valid_json', 'typed_503', 'malformed_json'):
+        for failure in ('chunked', 'fixed_length', 'fixed_length_valid_json', 'typed_503',
+                        'malformed_json', 'byte_limit'):
             for existing_book in (False, True):
                 with self.subTest(failure=failure, existing_book=existing_book), \
                         tempfile.TemporaryDirectory() as directory, \
@@ -3364,12 +3365,15 @@ class PaperAccountCarryTest(unittest.TestCase):
                                 body = b'{"complete":false,"reason":"paper_account_history_page_timeout"}'
                             elif first and failure == 'malformed_json':
                                 body = b'{invalid json}'
+                            elif first and failure == 'byte_limit':
+                                body = b' ' * (32 * 1024 * 1024 + 1)
                             self.send_response(503 if first and failure == 'typed_503' else 200)
                             self.send_header('Connection', 'close')
                             if first and failure == 'chunked':
                                 self.send_header('Transfer-Encoding', 'chunked')
                             else:
-                                advertised = len(body) + (10 if first and failure == 'fixed_length_valid_json' else 0)
+                                advertised = len(body) + (10 if first and failure in
+                                                         ('fixed_length_valid_json', 'byte_limit') else 0)
                                 self.send_header('Content-Length', str(advertised))
                             self.end_headers()
                             if first and failure == 'chunked':
@@ -3403,7 +3407,11 @@ class PaperAccountCarryTest(unittest.TestCase):
                         with patch('services.execution.lean_runtime.paper_runtime.time.monotonic', return_value=100) as clock:
                             self.assertFalse(service._bind_performance_ledger(binding))
                             self.assertEqual(path.read_bytes() if path.exists() else None, before)
-                            retryable = failure != 'malformed_json'
+                            retryable = failure not in ('malformed_json', 'byte_limit')
+                            expected_reason = ('paper_account_history_byte_limit' if failure == 'byte_limit' else
+                                               'paper_account_history_page_timeout' if failure == 'typed_503' else
+                                               'paper_account_history_owner_unavailable')
+                            self.assertEqual(service._algo._state_binding_error, expected_reason)
                             if retryable:
                                 self.assertEqual(service._account_adoption_retry[1:], (1, 105))
                             else:
@@ -3456,7 +3464,9 @@ class PaperAccountCarryTest(unittest.TestCase):
                 self.assertEqual(source.call_count, 8)
             # Even an HTTP 503 must not turn a typed semantic refusal into a retry.
             for reason in ('paper_account_history_identity_mismatch', 'paper_account_forward_lineage_unverified',
-                           'paper_account_committed_fill_history_gap', 'paper_account_history_event_id_conflict'):
+                           'paper_account_committed_fill_history_gap', 'paper_account_history_event_id_conflict',
+                           'paper_account_history_lineage_mismatch', 'paper_account_history_page_limit',
+                           'paper_account_history_byte_limit'):
                 service._account_adoption_attempt = None
                 service._account_adoption_retry = None
                 response = HTTPError('http://telemetry', 503, 'Refused', {},

@@ -558,5 +558,59 @@
     "hosted_obligations": "Unchanged original three-account replay/count/holdings, BFF trading-pulse/portfolio-book readbacks and next natural successor cash/holdings equality. Existing RC2 owner 77b586b6 and release coordinator retain authority. No hosted mutation or deployment performed.",
     "reader_control_sha256": "7e8212a623c4e736e667ceac1927c7a0f0b0fce75e79fc2c11f538fbb52713ec",
     "all_bounded_batches_collected": true
+  },
+  "short_http_body_rework_20261203": {
+    "generation": 3,
+    "reopened_candidate": "1f3239760d8672c98edcb17e1d4c89c6e3875387",
+    "pr": "https://github.com/ajoe734/pantheon/pull/8311",
+    "anchor": "59fbe88d91692ef74fe3d297658c60bee5aaa253",
+    "scope": "PaperRuntimeService account-history response framing, production-path loopback regressions and this existing manifest only. Original SQL/cursor and all prior delivery receipts remain preserved.",
+    "dispatch_evidence": {
+      "path": "/tmp/pantheon-delivery-audit-20261201/pr8311-1f3239760-loopback-ledger-recovery-20261203.json",
+      "sha256": "b07666110878c2fe4af91a4e5a32c1ec6ba827f5198f75b13deb14ad281e6476",
+      "result": "Actual HTTP 200 short chunked/fixed-length bodies permanently cached owner_unavailable on the original candidate. No second HTTP request after 306 seconds. Typed 503 control recovered without restart. No partial ledger was written in the dispatched reproduction."
+    },
+    "root_cause": "Chunked short bodies raise http.client.IncompleteRead, outside the prior transient exception tuple. HTTPResponse.read(amt) silently returns a fixed-length short body at EOF while retaining a positive response.length. JSON decode failure was consequently cached as final; a valid-JSON short prefix could instead be adopted without verifying transport completeness.",
+    "contract": [
+      "Catch IncompleteRead specifically alongside existing transport interruption exceptions at the bounded response read. Do not catch all HTTPException or turn general JSON/semantic errors into retries.",
+      "Check HTTPResponse's positive remaining length after the bounded read and before JSON decoding. This proves a short fixed-length body even when the received prefix is already valid JSON. Reject it before any account mutation and use the existing monotonic backoff.",
+      "The existing 32 MiB check runs before the fixed-length short-body classification, so an over-limit response with bytes still outstanding remains a final byte-limit refusal. No unbounded read or additional read is introduced.",
+      "Backoff, cached successful adoption, typed lineage/identity/gap/conflict/page/byte refusals, source validation and atomic replay are unchanged. Complete malformed JSON remains final. No hosted write, catalog writer change, new task, gate or deployment."
+    ],
+    "loopback_witness": {
+      "entry_point": "Unmodified production _bind_performance_ledger entry point with real urllib.request.urlopen and a temporary loopback ThreadingHTTPServer; only monotonic time is advanced. Native RuntimeBindingStore lineage fixtures are reused.",
+      "cases": "Short chunked; short advertised Content-Length with truncated JSON; short advertised Content-Length whose received body is valid JSON; typed 503 control; complete malformed JSON; body over 32 MiB with outstanding advertised bytes. Each runs with both missing and existing ledger files.",
+      "assertions": "First refusal leaves the account file absent or byte-identical. Retryable cases arm 5-second backoff, make no request at 4.9 seconds and request valid history at 306 seconds without restart. Success has cash 99400, six long shares, one fill and old/new lineage, then is cached. Final controls never request the offered success, even at 306 seconds. Servers/threads/sockets and temporary ledgers are cleaned in finally/TemporaryDirectory.",
+      "before_fix": "New original-scenario test on production 1f3239760: exit 1, six failed subtests, four control subtests passed in 2.79s. Chunked/fixed failures had no retry tuple; valid-JSON fixed short prefixes unexpectedly adopted, confirming the framing check is required before decode. This failed batch is reproduction evidence, not passing validation."
+    },
+    "validation": [
+      {
+        "command": "timeout 90s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/execution/lean_runtime/test_paper_runtime.py::PaperAccountCarryTest",
+        "exit_code": 0,
+        "result": "13 passed, 43 subtests passed in 2.50s after the production fix and before adding byte-limit controls."
+      },
+      {
+        "command": "timeout 180s .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/execution/lean_runtime/test_paper_runtime.py services/telemetry/test_ingest_svc_canonical_cost_recovery.py services/telemetry/test_main_routes.py services/paper_fleet_reconciler/test_paper_fleet_reconciler.py",
+        "exit_code": 0,
+        "result": "367 passed, 2 skipped, 44 warnings, 138 subtests passed in 58.41s on final production/test code. Includes all twelve loopback cases, typed semantic refusal controls, capped backoff, real PostgreSQL cursor/scale and existing replay/lineage regressions. Terminal output and exit status collected; skips are not passing proof."
+      },
+      {
+        "command": "python3 scripts/check_storage_manifest.py --output /tmp/paper-ledger-short-http-storage.json; git diff --check",
+        "exit_code": 0,
+        "result": "Storage manifest passed=true, failures=[]; clean whitespace. No storage writer/manifest change."
+      }
+    ],
+    "runtime_budget": {
+      "cadence": "Same existing drain ticks and 5/10/20/40/80/160/300-second capped retry schedule; success/final refusal cached. This change only classifies proven interrupted HTTP reads for that schedule.",
+      "size_and_count": "Same one in-memory capped retry tuple per worker, four hosted workers today; no new persistent writer, job, emitter or history read on skipped ticks. The existing history read remains <=32 MiB plus one sentinel byte.",
+      "growth_per_day": "0 additional persistent bytes or files/day. Already registered maximum outage logging budget <=1180 short warnings/day across four workers remains unchanged; no new sink.",
+      "cap_and_cleanup": "Existing storage-manifest task budget, 8 MiB/account, <5000-row/32 MiB history and existing time limits unchanged. Retry tuple replaced in place and cleared on success/final refusal/restart; existing log retention owns cleanup. Loopback resources are test-only and closed before each subtest returns."
+    },
+    "residual_findings": {
+      "new_out_of_scope_defects": [],
+      "existing_dispositions": "Original manifest residuals retain their RC1/RC2/domain owners, including separate Telemetry summary failed-attempt caching. Runtime adoption recovery does not prove summary/BFF recovery."
+    },
+    "review_required": "Fresh exact-head review by original independent reviewer Claude, including the original short chunked/fixed HTTP reproduction. The old 1f3239760 approval remains historical only.",
+    "hosted_obligations": "Unchanged three-account signed fill/count/holdings reconciliation, BFF trading-pulse and portfolio-book readbacks, and next natural successor cash/holdings equality after an authorized Root serves the change. Existing RC2 owner 77b586b6 and release coordinator retain follow-through; hosted remains external_wait, no acceptance claim."
   }
 }
