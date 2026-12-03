@@ -1512,3 +1512,348 @@ def test_formal_search_screening_respects_64_read_budget_and_sanitizes_prior_pos
     assert anon[0]['citations'] == ['facts:ok']
     assert anon[0]['proposals'][0]['citations'] == ['facts:ok']
     assert 'sponsor_persona_id' not in anon[0]['proposals'][0]
+
+
+@pytest.mark.parametrize(
+    'sample,expected_public,expected_delivered,expected_search_calls',
+    [
+        ('ordinary_search', 'eligible', True, 1),
+        ('search_with_only_source_id', 'meeting_source_content_missing', False, 0),
+        ('search_with_only_item_id', 'meeting_source_content_missing', False, 0),
+        ('search_with_blank_excerpt', 'meeting_source_content_missing', False, 0),
+        ('research_note', 'eligible', True, 0),
+        ('research_note_with_bundle', 'eligible', True, 0),
+        ('legacy_search_source_kind', 'eligible', True, 1),
+        ('legacy_search_kind_default_owner', 'eligible', True, 1),
+        ('legacy_search_item_prefix_default_owner', 'eligible', True, 1),
+        ('legacy_search_fixture_source_kind', 'test_source_forbidden', False, 1),
+        ('ambiguous_duplicate_id', 'meeting_source_not_resolved', False, 0),
+    ],
+)
+def test_formal_and_public_meeting_reader_share_one_consolidated_source_policy(
+    archived_search_owner,
+    tmp_path,
+    sample,
+    expected_public,
+    expected_delivered,
+    expected_search_calls,
+):
+    """Formal opening/late screening and public_meeting_source agree on content, owner, aliases, and ambiguity."""
+    from types import SimpleNamespace
+    from services.consultation import meetings
+    from services.consultation.store import ConsultationStore
+    from services.consultation.workflow_state import WorkflowStateStore
+
+    ordinary = copy.deepcopy(archived_search_owner.items[-1])
+    fixture = copy.deepcopy(archived_search_owner.items[0])
+    note_body = 'The estimated momentum signal and its universe-matched comparison use the same period.'
+
+    if sample == 'ordinary_search':
+        ev_items = [{**ordinary, 'group': 'evidence'}]
+    elif sample == 'search_with_only_source_id':
+        ev_items = [{**ordinary, 'group': 'evidence', 'excerpt': ordinary['source_id']}]
+    elif sample == 'search_with_only_item_id':
+        ev_items = [{**ordinary, 'group': 'evidence', 'excerpt': ordinary['item_id']}]
+    elif sample == 'search_with_blank_excerpt':
+        ev_items = [{**ordinary, 'group': 'evidence', 'excerpt': '   '}]
+    elif sample == 'research_note':
+        ev_items = [{
+            'group': 'evidence',
+            'kind': 'research_note',
+            'source_owner': 'research',
+            'source_id': 'note-momentum-baseline-comparison',
+            'item_id': 'evidence:research_note:note-momentum-baseline-comparison',
+            'excerpt': note_body,
+            'subject_fields': {},
+        }]
+    elif sample == 'research_note_with_bundle':
+        ev_items = [{
+            'group': 'evidence',
+            'kind': 'research_note',
+            'source_owner': 'research',
+            'source_id': 'note-momentum-baseline-comparison',
+            'item_id': 'evidence:research_note:note-momentum-baseline-comparison',
+            'excerpt': note_body,
+            'evidence_bundle_id': ordinary['evidence_bundle_id'],
+            'subject_fields': {},
+        }]
+    elif sample == 'legacy_search_source_kind':
+        ev_items = [{
+            'group': 'evidence',
+            'kind': 'evidence_ref',
+            'source_kind': 'search_excerpt',
+            'source_owner': 'consultation',
+            'source_id': ordinary['source_id'],
+            'item_id': 'evidence:legacy_ref:ordinary-1',
+            'evidence_bundle_id': ordinary['evidence_bundle_id'],
+            'excerpt': ordinary['excerpt'],
+            'subject_fields': {},
+        }]
+    elif sample == 'legacy_search_kind_default_owner':
+        ev_items = [{
+            'group': 'evidence',
+            'kind': 'search_excerpt',
+            'source_owner': 'consultation',
+            'source_id': ordinary['source_id'],
+            'item_id': 'evidence:legacy_kind:ordinary-2',
+            'evidence_bundle_id': ordinary['evidence_bundle_id'],
+            'excerpt': ordinary['excerpt'],
+            'subject_fields': {},
+        }]
+    elif sample == 'legacy_search_item_prefix_default_owner':
+        ev_items = [{
+            'group': 'evidence',
+            'kind': 'evidence_ref',
+            'source_owner': 'consultation',
+            'source_id': ordinary['source_id'],
+            'item_id': ordinary['item_id'],
+            'evidence_bundle_id': ordinary['evidence_bundle_id'],
+            'excerpt': ordinary['excerpt'],
+            'subject_fields': {},
+        }]
+    elif sample == 'legacy_search_fixture_source_kind':
+        ev_items = [{
+            'group': 'evidence',
+            'kind': 'evidence_ref',
+            'source_kind': 'search_excerpt',
+            'source_owner': 'consultation',
+            'source_id': fixture['source_id'],
+            'item_id': 'evidence:legacy_ref:fixture-1',
+            'evidence_bundle_id': fixture['evidence_bundle_id'],
+            'excerpt': fixture['excerpt'],
+            'subject_fields': {},
+        }]
+    elif sample == 'ambiguous_duplicate_id':
+        ev_items = [
+            {**ordinary, 'group': 'evidence'},
+            {**ordinary, 'group': 'evidence', 'excerpt': 'Second conflicting excerpt under same item_id.'},
+        ]
+    else:
+        raise AssertionError(sample)
+
+    target = ev_items[0]
+    store = ConsultationStore(str(tmp_path / 'meetings'))
+    created, _ = meetings.convene_persona_meeting(
+        store=store,
+        workflow_state=WorkflowStateStore(tmp_path / 'wf.sqlite'),
+        tenant_id=TENANT,
+        payload={
+            'meeting_id': f'mtg-parity-{sample}',
+            'meeting_type': 'MT-2',
+            'topic': 'Single consolidated public source policy check',
+            'subject_ref': 'persona:persona-alpha',
+            'participants': ['persona-alpha', 'persona-risk-officer'],
+            'convened_by': {'kind': 'persona', 'id': 'persona-alpha'},
+            'iso_week': '2026-W49',
+            'case_file': {'groups': {'evidence': {'status': 'ok', 'items': copy.deepcopy(ev_items)}}},
+        },
+        persona_directory={'persona-alpha': {'status': 'active', 'strategy_family': 'momentum'}},
+    )
+    stored = store.get_meeting(created['meeting_id'])
+    if sample == 'ambiguous_duplicate_id':
+        # convene_persona_meeting deduplicates within a supplied group; simulate a stored
+        # legacy/corrupted case_file containing two conflicting entries with the same item_id.
+        stored['case_file']['groups']['evidence']['items'] = copy.deepcopy(ev_items)
+        store.put_meeting(stored)
+        stored = store.get_meeting(created['meeting_id'])
+    original_digest = stored['case_file']['digest']
+
+    try:
+        resolved = mo.public_meeting_source(stored, target['item_id'], TENANT, env=archived_search_owner.env)
+        public_outcome = 'eligible' if resolved['artifact_id'] == target['item_id'] else 'wrong_item'
+    except ValueError as exc:
+        public_outcome = str(exc)
+    assert public_outcome == expected_public
+
+    before_formal_calls = len(archived_search_owner.calls)
+    observed_turns = []
+
+    class _ParityProvider:
+        def obtain(self, *, tenant_id, request, participant_scope):
+            ev_grp = request['case_file']['groups']['evidence']
+            visible = any(
+                row.get('item_id') == target['item_id'] and row.get('excerpt') == target['excerpt']
+                for row in (ev_grp.get('items') or [])
+            )
+            observed_turns.append({
+                'scope': participant_scope,
+                'delivered': visible,
+                'unavailable': ev_grp.get('unavailable') or [],
+            })
+            fact_id = request['case_file']['groups']['facts']['items'][0]['item_id']
+            chosen = [target['item_id']] if visible else [fact_id]
+            if participant_scope.endswith(':synthesis'):
+                return SimpleNamespace(
+                    tenant_id=tenant_id,
+                    request_id=created['meeting_id'],
+                    participant_type='persona',
+                    participant_ref=request['participant']['persona_id'],
+                    summary='Parity synthesis',
+                    recommendation='approve',
+                    confidence=0.8,
+                    event_content={
+                        'claims': [{'claim': 'Synthesis check', 'evidence_refs': chosen}],
+                        'summary_evidence_refs': chosen,
+                        'synthesis': {
+                            'summary': 'Parity synthesis',
+                            'outcome': 'completed_no_proposal',
+                            'proposals': [],
+                        },
+                    },
+                    evidence=[],
+                )
+            return SimpleNamespace(
+                summary='Parity round position',
+                recommendation='approve',
+                confidence=0.8,
+                event_content={
+                    'stance': 'approve',
+                    'confidence': 0.8,
+                    'citations': chosen,
+                    'claims': [{'claim': 'Round check', 'evidence_refs': chosen}],
+                },
+                evidence=[],
+            )
+
+    completed = meetings.execute_persona_meeting(
+        store=store,
+        meeting_id=created['meeting_id'],
+        tenant_id=TENANT,
+        provider=_ParityProvider(),
+    )
+    assert completed['status'] == 'closed'
+    assert completed['case_file']['digest'] == original_digest
+    assert len(observed_turns) == 5
+    assert all(turn['delivered'] is expected_delivered for turn in observed_turns)
+    if not expected_delivered:
+        assert all(
+            any(u.get('reason') == expected_public for u in turn['unavailable'])
+            for turn in observed_turns
+        )
+    cited_count = sum(
+        target['item_id'] in (pos.get('citations') or [])
+        for rec in completed['rounds']
+        for pos in rec['positions']
+    )
+    assert cited_count == (4 if expected_delivered else 0)
+    assert len(archived_search_owner.calls) - before_formal_calls == expected_search_calls
+
+
+@pytest.mark.parametrize('late_sample', ['search_with_only_id', 'research_note_with_bundle'])
+def test_formal_late_chair_evidence_reuses_consolidated_public_source_policy(
+    archived_search_owner,
+    tmp_path,
+    late_sample,
+):
+    """Late chair evidence applies the same content and explicit-owner rules as opening and public_meeting_source."""
+    from types import SimpleNamespace
+    from services.consultation import meetings
+    from services.consultation.store import ConsultationStore
+    from services.consultation.workflow_state import WorkflowStateStore
+
+    ordinary = copy.deepcopy(archived_search_owner.items[-1])
+    if late_sample == 'search_with_only_id':
+        late_item = {**ordinary, 'excerpt': ordinary['source_id']}
+        expected_round3 = False
+    else:
+        late_item = {
+            'item_id': 'evidence:research_note:note-late-benchmark',
+            'kind': 'research_note',
+            'source_owner': 'research',
+            'source_id': 'note-late-benchmark',
+            'excerpt': 'Late persisted Research note carrying its analysed bundle id.',
+            'evidence_bundle_id': ordinary['evidence_bundle_id'],
+            'subject_fields': {},
+        }
+        expected_round3 = True
+
+    store = ConsultationStore(str(tmp_path / 'meetings'))
+    created, _ = meetings.convene_persona_meeting(
+        store=store,
+        workflow_state=WorkflowStateStore(tmp_path / 'wf.sqlite'),
+        tenant_id=TENANT,
+        payload={
+            'meeting_id': f'mtg-late-parity-{late_sample}',
+            'meeting_type': 'MT-2',
+            'topic': 'Late chair parity check',
+            'subject_ref': 'persona:persona-alpha',
+            'participants': ['persona-alpha', 'persona-risk-officer'],
+            'convened_by': {'kind': 'persona', 'id': 'persona-alpha'},
+            'iso_week': '2026-W49',
+        },
+        persona_directory={'persona-alpha': {'status': 'active', 'strategy_family': 'momentum'}},
+    )
+    mid = created['meeting_id']
+    posted = []
+    seen_rounds = []
+    before_calls = len(archived_search_owner.calls)
+
+    class _LateParityProvider:
+        def obtain(self, *, tenant_id, request, participant_scope):
+            rnd = request['meeting']['round']
+            ev_items = request['case_file']['groups']['evidence'].get('items') or []
+            visible = any(row.get('item_id') == late_item['item_id'] for row in ev_items)
+            seen_rounds.append((rnd, visible))
+            if rnd == 2 and not posted:
+                meetings.record_chair_new_evidence(
+                    store=store,
+                    tenant_id=TENANT,
+                    meeting_id=mid,
+                    chair_persona_id='persona-alpha',
+                    evidence_items=[late_item],
+                )
+                posted.append(True)
+            fact_id = request['case_file']['groups']['facts']['items'][0]['item_id']
+            chosen = [late_item['item_id']] if visible else [fact_id]
+            if participant_scope.endswith(':synthesis'):
+                return SimpleNamespace(
+                    tenant_id=tenant_id,
+                    request_id=mid,
+                    participant_type='persona',
+                    participant_ref=request['participant']['persona_id'],
+                    summary='Late parity synthesis',
+                    recommendation='approve',
+                    confidence=0.8,
+                    event_content={
+                        'claims': [{'claim': 'Synthesis', 'evidence_refs': chosen}],
+                        'summary_evidence_refs': chosen,
+                        'synthesis': {
+                            'summary': 'Late parity synthesis',
+                            'outcome': 'completed_no_proposal',
+                            'proposals': [],
+                        },
+                    },
+                    evidence=[],
+                )
+            return SimpleNamespace(
+                summary='Late parity position',
+                recommendation='approve',
+                confidence=0.8,
+                event_content={
+                    'stance': 'approve',
+                    'confidence': 0.8,
+                    'citations': chosen,
+                    'claims': [{'claim': 'Round', 'evidence_refs': chosen}],
+                },
+                evidence=[],
+            )
+
+    completed = meetings.execute_persona_meeting(
+        store=store,
+        meeting_id=mid,
+        tenant_id=TENANT,
+        provider=_LateParityProvider(),
+    )
+    assert completed['status'] == 'closed'
+    assert len(archived_search_owner.calls) - before_calls == 0
+    if expected_round3:
+        assert [r['round'] for r in completed['rounds']] == [1, 2, 3]
+        assert any(rnd == 3 and vis for rnd, vis in seen_rounds)
+        assert seen_rounds[-1] == ('synthesis', True)
+        assert mo.public_meeting_source(completed, late_item['item_id'], TENANT)['artifact_id'] == late_item['item_id']
+    else:
+        assert [r['round'] for r in completed['rounds']] == [1, 2]
+        assert all(not vis for _, vis in seen_rounds)
+        assert (completed.get('evidence_outcome') or {}).get('reason') == 'meeting_source_content_missing'
+        with pytest.raises(ValueError, match='^meeting_source_content_missing$'):
+            mo.public_meeting_source(completed, late_item['item_id'], TENANT)

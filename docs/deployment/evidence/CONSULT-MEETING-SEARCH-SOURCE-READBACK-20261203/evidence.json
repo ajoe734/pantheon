@@ -1,25 +1,25 @@
 {
   "task_id": "CONSULT-MEETING-SEARCH-SOURCE-READBACK-20261203",
   "owner": "Antigravity",
-  "reviewer": "Codex",
+  "reviewer": "Codex2",
   "recorded_utc": "2026-12-03",
-  "register_class": "RC2 WP2.3 (meeting action source readback + Search E2E citation exclusion + formal prompt screening)",
+  "register_class": "RC2 WP2.3 (meeting action source readback + Search E2E citation exclusion + consolidated public/formal prompt screening)",
   "merge_target": "dev",
-  "base_sha": "1bccff40a73d2ac984a0799c47c33403cb6775df",
+  "base_sha": "3b181ca6baa900a53f6ab7a31c77b84702cf8f57",
   "prior_merged_pr": {
     "pr_number": 8392,
     "reviewed_head_sha": "ebf6edb1c566a55dba52f6cdad51f94a3781bb19",
     "merge_commit_sha": "1980373579c5047e79420c9ab0b63f5dc6b92bdd",
     "retained_for_downstream_rank_consumer": true
   },
-  "scope": "Formal-path continuation (DEC03_FORMAL_SHARED_ARCHIVE_SOURCE) after #8392 merge 1980373579: consume the existing authenticated common exact Search citation check (_archived_search_source -> resolve_search_citation) in services/consultation/meetings.py for saved/supplied and late chair shared Search evidence before formal participant/chair prompts and effective citation validation (including all exposed aliases, summary_evidence_refs, round proposal citations, anonymise_round_positions, late chair evidence on round 3, and retry/restart) while preserving original stored minutes/digest, valid ordinary citations even with test-resembling wording, prompt idempotency/replay fences, fail-closed denied/unavailable semantics, and existing shared read budgets.",
+  "scope": "Formal-path continuation (DEC03_FORMAL_SHARED_ARCHIVE_SOURCE + DEC03_8397_FORMAL_AND_ORIGINAL_SOURCE_DISAGREEMENT) after #8392 merge 1980373579: consolidate public shared-item owner identification (is_search_case_item), eligibility/content/Search validation (validate_public_meeting_item), and leak-free error normalization (normalize_public_source_error) in services/consultation/meeting_outputs.py and reuse that single policy in services/consultation/meetings.py for formal effective opening (stored_resume and supplied_at_open) and late chair Round-3 evidence screening (removing the duplicate _is_search_evidence_item / _check_formal_search_item policy). Retains legitimate legacy Search aliases, missing/ambiguous duplicate-ID refusal, non-empty non-reference excerpt enforcement (meeting_source_content_missing), explicit non-Search owners carrying a dependent evidence_bundle_id (e.g. persisted Research notes), all exposed alias stripping, prompt idempotency/replay fences, original stored minutes/digest, and existing shared read budgets (0 B/day storage).",
   "delivery_states": {
     "prior_8392_source": "merged_on_dev_1980373579",
     "formal_path_source": "implemented_and_locally_verified",
     "deployed": "not_yet_deployed",
     "hosted_readback": "pending_post_deploy_on_exact_fe_bff_pair"
   },
-  "independent_review": "Pending assigned reviewer Codex exact-head decision in canonical TaskStore for this formal-path follow-up PR; no approval manufactured.",
+  "independent_review": "Pending assigned reviewer Codex2 exact-head decision in canonical TaskStore for this consolidated formal-path follow-up PR #8397; no approval manufactured.",
   "narrative": "docs/deployment/evidence/CONSULT-MEETING-SEARCH-SOURCE-READBACK-20261203/README.md",
   "read_only_hosted_script": "docs/deployment/evidence/CONSULT-MEETING-SEARCH-SOURCE-READBACK-20261203/read_hosted_search_readback.py",
   "pre_deploy_hosted_observations_cited": {
@@ -122,50 +122,51 @@
     "Prompt idempotency and restart/replay fence verified: interrupting before chair synthesis and restarting against a fresh ConsultationStore produces byte-identical adapter ConsultationContributionRequest fingerprints across rounds 1, 2, and synthesis.",
     "Late chair Search evidence via record_chair_new_evidence preserves evidence_bundle_id (and refuses swapped-bundle replays with evidence_identity_conflict), stays excluded from rounds 1-2, merges safely on local ConsultationStore as well as HTTP /sync, refreshes only the per-phase Search deadline after rounds 1-2 while preserving cached opening verdicts and the shared 64-read cap, admits eligible late ordinary Search evidence (item_id and bare source_id) in round 3 and synthesis, and withholds ineligible late fixtures (recording evidence_outcome=not_used when zero eligible late items survive).",
     "Denied/outage/unconfigured/swapped/missing-bundle/deleted/foreign-tenant/private Search items fail closed with fixed leak-free reasons (no raw source text, URLs, tokens, or exception bodies) while independent non-Search facts survive even if a withheld Search item lists a non-Search fact in its secondary citations; shared 64-read cap bounds formal screening.",
+    "Consolidated single public shared-item source policy (DEC03_8397_FORMAL_AND_ORIGINAL_SOURCE_DISAGREEMENT): services/consultation/meeting_outputs.py owns is_search_case_item, validate_public_meeting_item, and normalize_public_source_error, shared by both public_meeting_source and services/consultation/meetings.py (duplicate _is_search_evidence_item and _check_formal_search_item removed). All 13 external reproducer observations pass (moved from 2 failed / 11 passed on 3d7159992 to 13 passed / 0 failed): 6 archived stored_resume/supplied_at_open controls, 3 actual during-round-2 late chair Search arrivals, and all 4 public-vs-formal parity cases (ordinary_search delivered with 1 Search read, search_with_only_id withheld with meeting_source_content_missing and 0 Search reads, research_note delivered with 0 Search reads, and PostgreSQL-persisted research_note_with_bundle carrying evidence_bundle_id delivered with 0 Search reads and 4 accepted citations).",
     "Read-only hosted script read_hosted_search_readback.py verified end-to-end against real installed strict Search service covering both #8392 archived citation readback (6 negatives + ordinary source) and in-memory formal prompt screening (0 admitted fixtures across all 3 historical cases, 9 blocked aliases on Qinghe/Chengchuan, ordinary admitted, 0 writes/meetings/model calls)."
   ],
   "validation": [
     {
-      "batch": "external-formal-archived-prompt-reproducer",
-      "command": "PYTHONPATH=services/openclaw-gateway-adapter .venv-pantheon/bin/python3 -m pytest -q /home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/persona-meeting-openclaw-20261203.LFTW4k9a/formal-archived-search-68a5c8c1/test_archived_formal_prompt.py",
+      "batch": "external-13-observations-replay-original-formal",
+      "command": "disposable postgres:16-alpine + PYTHONPATH=<worktree>:<worktree>/services/openclaw-gateway-adapter:<repro> .venv-pantheon/bin/python3 -B -m pytest -q -s --tb=short -p no:cacheprovider test_archived_formal_prompt.py test_chair_late_source.py test_original_reader_and_formal_evidence.py",
       "exit_status": 0,
-      "result": "6 passed, 0 failed in 4.19s (reproduced 4 failed / 2 passed before fix)"
+      "result": "13 passed, 0 failed in 14.38s (6 archived formal cases, 3 late chair Round-2 cases, 4 public-vs-formal parity cases including search_with_only_id -> meeting_source_content_missing with 0 Search reads and PostgreSQL /api/research/notes research_note_with_bundle -> eligible with 0 Search reads and 4 accepted citations)"
     },
     {
       "batch": "read-only-hosted-script-isolated-strict-search",
       "command": ".venv-pantheon/bin/python3 -m py_compile docs/deployment/evidence/CONSULT-MEETING-SEARCH-SOURCE-READBACK-20261203/read_hosted_search_readback.py && isolated main(--tenant-id tenant-a --reader consultation_chair --ordinary-source-id ko-ordinary-research --ordinary-bundle-id bundle-ordinary)",
       "exit_status": 0,
-      "result": "exit 0; verdict=passed, archived_negative_count=6, formal_prompt_screening.passed=true (0 admitted fixtures, 9 blocked aliases each on mtg-4aa14e1dff8715bf and mtg-c7bc36c4e4522551, 0 on reopen control, ordinary_admitted=true)"
+      "result": "exit 0; passed=True, formal_prompt_screening.passed=True"
     },
     {
-      "batch": "consultation-formal-action-loop-outputs-panel",
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_persona_meeting_action_loop.py services/consultation/tests/test_meeting_outputs.py services/consultation/tests/test_panel_case_file.py",
+      "batch": "consultation-formal-screening-and-parity-suite",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_persona_meeting_action_loop.py -k \"formal_\"",
       "exit_status": 0,
-      "result": "72 passed, 18 skipped (PG-only without DSN; run in Postgres batch below), 0 failed in 42.46s (includes 18 new formal-path / late-chair / fault / 64-read-budget tests)"
-    },
-    {
-      "batch": "consultation-meetings-routes-and-adapter-rounds",
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_persona_meetings.py services/consultation/tests/test_persona_meeting_routes.py services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py",
-      "exit_status": 0,
-      "result": "288 passed, 0 failed in 166.92s"
-    },
-    {
-      "batch": "search-casefile-persona-and-acceptance",
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/search/tests/test_citation_resolve.py services/knowledge/test_case_file.py services/persona/test_meeting_action_execution.py acceptance/test_meeting_action_followthrough.py",
-      "exit_status": 0,
-      "result": "344 passed, 1 skipped, 7 subtests passed, 0 failed in 137.25s"
+      "result": "31 passed, 38 deselected, 0 failed in 68.01s (includes 13 new opening/late-chair consolidated-policy parity tests for content-missing, research_note_with_bundle, legacy Search aliases, and ambiguous duplicate IDs)"
     },
     {
       "batch": "real-postgres-consultation-action-loop",
       "command": "RESEARCH_MEETING_TEST_DSN=<disposable-postgres-16-alpine> .venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_persona_meeting_action_loop.py -k \"not formal_\"",
       "exit_status": 0,
-      "result": "38 passed, 0 skipped, 0 failed in 38.46s (disposable container removed via EXIT trap)"
+      "result": "38 passed, 31 deselected, 0 skipped, 0 failed in 31.87s (disposable container removed via EXIT trap)"
     },
     {
-      "batch": "consultation-review-binding-recovery-and-executor",
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_meeting_action_review_evidence_binding.py services/consultation/tests/test_meeting_action_review_recovery_http.py services/consultation/tests/test_meeting_list_conclusion.py services/consultation/test_workflow_executor.py",
+      "batch": "consultation-meetings-routes-and-outputs",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_persona_meetings.py services/consultation/tests/test_persona_meeting_routes.py services/consultation/tests/test_meeting_outputs.py",
       "exit_status": 0,
-      "result": "131 passed, 0 failed in 62.39s"
+      "result": "239 passed, 0 failed in 100.46s"
+    },
+    {
+      "batch": "consultation-panel-adapter-review-binding-recovery-and-executor",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_panel_case_file.py services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py services/consultation/tests/test_meeting_action_review_evidence_binding.py services/consultation/tests/test_meeting_action_review_recovery_http.py services/consultation/tests/test_meeting_list_conclusion.py services/consultation/test_workflow_executor.py",
+      "exit_status": 0,
+      "result": "214 passed, 0 failed in 87.41s"
+    },
+    {
+      "batch": "search-casefile-persona-and-acceptance",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/search/tests/test_citation_resolve.py services/knowledge/test_case_file.py services/persona/test_meeting_action_execution.py acceptance/test_meeting_action_followthrough.py",
+      "exit_status": 0,
+      "result": "344 passed, 1 skipped, 7 subtests passed, 0 failed in 147.50s"
     }
   ],
   "residual_findings": [
