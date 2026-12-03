@@ -372,5 +372,30 @@
     "fetched_at": "2026-12-03T10:52:07.032867+00:00",
     "sha256": "06ff31139653715717d7bbe1f3a24de26bf1e37b0dd0aff7db7ca3223f1ef48c",
     "path": "twse-00662-ann.html"
+  },
+  {
+    "url": "https://www.twse.com.tw/rwd/zh/reducation/TWTAUU?response=json&startDate=20260214&endDate=20260516",
+    "status": 200,
+    "headers": {
+      "Server": "HiNetCDN",
+      "Date": "Thu, 03 Dec 2026 13:04:22 GMT",
+      "Content-Type": "application/json;charset=UTF-8",
+      "Transfer-Encoding": "chunked",
+      "Connection": "close",
+      "Vary": "Accept-Encoding",
+      "X-Application-Context": "application:production",
+      "vary": "Accept-Encoding",
+      "Content-Security-Policy": "frame-ancestors 'self' *.twse.com.tw *.tdcc.com.tw http://digitalprocesssyst-epassbook.cdn.hinet.net digitalprocesssys-epassbook.cdn.hinet.net;",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "strict-origin-when-cross-origin",
+      "Permissions-Policy": "camera=(),microphone=(),geolocation=(),sync-xhr=*,gyroscope=()",
+      "Strict-Transport-Security": "max-age=31536000; includeSubDomains; preload",
+      "Access-Control-Allow-Origin": "*",
+      "X-Cache": "MISS, MISS, MISS",
+      "x-request-id": "d84d3dd55769b2a4b971bab719cad748"
+    },
+    "path": "twse-reduction-empty-20260214-20260516.json",
+    "sha256": "2bc084ac1baf83d0dcbfd05912fa194882fa4364bf03d32dfbf56a0bcd3f9098",
+    "fetched_at": "2026-12-03T13:04:22.998395+00:00"
   }
 ]
