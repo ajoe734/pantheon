@@ -1224,6 +1224,43 @@ resumed in place at startup, so the same item reaches a terminal state.
 
 Read-only; no new route. These fields extend the existing `GET /bff/management/portfolio-book/holdings` items and the performance-attribution facts and `summary` from the telemetry runtime summary `positions` rows. A cash share row is unchanged apart from the new fields reading `null` / `1.0`.
 
+### Unavailable positions (BFF-PM12-POSITIONS-UNAVAILABLE-20261203)
+
+`GET /bff/management/portfolio-book/holdings` preserves a coverage placeholder
+when a runtime's telemetry summary reports `positions_status: "unavailable"`.
+Its `source_issues` contains `code: "POSITIONS_UNAVAILABLE"`, `reason` equal to
+`positions_unavailable_reason` before its first colon, and `detail` equal to the
+full original reason. For example, `fill_event_gap: runtime ledger fill_count=12
+but 7 fill event(s) projected` becomes reason `fill_event_gap` without discarding
+the counts in `detail`. Account recovery codes such as
+`paper_account_fill_costs_missing` remain intact. The issue is also carried in
+`meta.incidents[].source_issues`. `MISSING_HOLDING_ROW` applies only to a summary
+with neither a position row nor `positions_status`; absent telemetry continues
+to report `MISSING_TELEMETRY`. An explicitly flat book remains coverage only.
+
+Each item adds nullable `positions_status` and `positions_unavailable_reason`
+(the reason code, without the detail suffix). An unavailable placeholder keeps
+`symbol: ""`, `instrument_id: null`, `quantity: null`, and null prices, values,
+notional and PnL; runtime totals are never substituted for a withheld holding.
+It remains visible in `data.items` and source incidents.
+
+`data.summary.holding_count`, `page_info.total` and `meta.total` count only
+filtered rows identifying an instrument (`symbol` or `instrument_id`), including
+legacy telemetry's top-level symbol. The new
+`data.summary.positions_unavailable_runtime_count` counts distinct runtimes with
+instrument-less placeholders, including missing-row and missing-telemetry
+placeholders. Explicit-flat coverage is excluded from both counts. Summary and
+incident counts cover the full filtered set before pagination. Page tokens
+continue to page over all visible items, including placeholders; consequently
+`items.length` can exceed `page_info.total`, and a zero holding total can still
+have a next page token.
+
+`meta.surfaces.portfolio_book_holdings.status` is `unavailable` when telemetry
+is unreachable (missing/unavailable telemetry source or no summaries), otherwise
+`degraded` if any filtered coverage row, including an explicit-flat runtime,
+has degraded or stale source status, and `ok` otherwise. Quote availability
+continues to use the separate mark fields below.
+
 ### Holdings item fields
 
 | Field | Meaning |

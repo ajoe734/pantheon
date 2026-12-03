@@ -99,7 +99,7 @@
   ],
   "layer_summary": {
     "adapter": 53,
-    "application": 191,
+    "application": 192,
     "composition": 19,
     "hosted": 12,
     "router": 130
@@ -110,7 +110,7 @@
     "hosted": 1
   },
   "disposition_summary": {
-    "DECOUPLED": 339,
+    "DECOUPLED": 340,
     "MIGRATED": 45,
     "ALLOWLIST": 21
   },
@@ -2067,6 +2067,13 @@
       "imports_main": false,
       "disposition": "DECOUPLED",
       "rationale": "Registered persona HTTP routes exercise v2 return-on-capital scoring, unknown provenance, allocation adaptation and historical snapshot identity using owner-read adapters; no main composition globals"
+    },
+    {
+      "file": "tests/test_quarterly_rank_ledger_gaps.py",
+      "layer": "application",
+      "imports_main": false,
+      "disposition": "DECOUPLED",
+      "rationale": "Registered persona HTTP routes exercise quarterly ranking from the paper ledger across valuation gaps, lineage bindings and summary counts using owner-read adapters; no main composition globals"
     },
     {
       "file": "tests/test_bff_rebalance_proposals.py",

@@ -952,6 +952,7 @@ def _management_portfolio_holding_entry(
     pool_dict = capital_pool or {}
     telemetry_dict = telemetry or {}
     summary = telemetry_dict.get("summary") if isinstance(telemetry_dict.get("summary"), dict) else {}
+    positions_status, positions_reason, _ = _management_portfolio_positions_state(telemetry_dict)
     instrument = _management_nested_dict(position, "instrument", "asset", "contract")
     mark = _management_nested_dict(position, "mark", "mark_price", "market_price")
 
@@ -1330,6 +1331,18 @@ def _management_portfolio_holding_entry(
             is None
         ):
             notional = None
+    if positions_status == "unavailable" and position_source_count <= 0:
+        # Runtime-level financial totals are not an instrument holding. Keep
+        # the coverage row without borrowing a symbol, quantity or valuation.
+        symbol = ""
+        instrument_id = ""
+        quantity = average_price = mark_price = market_value = notional = None
+        weight = unrealized_pnl = realized_pnl = total_pnl = None
+        margin_reserved = last_known_mark_price = None
+        last_mark_at = None
+        side = "unknown"
+        mark_status = "unavailable"
+
     source_issues = _management_portfolio_source_issues(
         runtime_id=runtime_id,
         persona_id=persona_id,
@@ -1396,6 +1409,8 @@ def _management_portfolio_holding_entry(
         "exposure_pct": weight,
         "currency": currency,
         "deployment_stage": deployment_stage,
+        "positions_status": positions_status,
+        "positions_unavailable_reason": positions_reason,
         "source_status": source_status,
         "source_row_count": position_source_count,
         "source_issues": source_issues,
@@ -1422,6 +1437,21 @@ def _management_optional_text(value: Any) -> Optional[str]:
     return None
 
 
+def _management_portfolio_positions_state(
+    telemetry: Dict[str, Any],
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    summary = telemetry.get("summary") if isinstance(telemetry.get("summary"), dict) else {}
+    status = _management_optional_text(
+        _management_first_non_empty(telemetry.get("positions_status"), summary.get("positions_status"))
+    )
+    detail = _management_first_non_empty(
+        telemetry.get("positions_unavailable_reason"), summary.get("positions_unavailable_reason")
+    )
+    detail = detail if isinstance(detail, str) else None
+    reason = detail.split(":", 1)[0] if detail else None
+    return status.lower() if status else None, reason, detail
+
+
 def _management_portfolio_source_issues(
     *,
     runtime_id: str,
@@ -1432,6 +1462,7 @@ def _management_portfolio_source_issues(
     explicit_flat: bool = False,
 ) -> List[Dict[str, Any]]:
     issues: List[Dict[str, Any]] = []
+    positions_status, positions_reason, positions_detail = _management_portfolio_positions_state(telemetry)
     if not persona_id or not persona_binding_id:
         issues.append({
             "source_name": "persona_bindings",
@@ -1444,7 +1475,15 @@ def _management_portfolio_source_issues(
             "code": "MISSING_TELEMETRY",
             "message": f"Telemetry summary is unavailable for runtime {runtime_id or 'unknown'}.",
         })
-    elif position_source_count <= 0 and not explicit_flat:
+    elif positions_status == "unavailable":
+        issues.append({
+            "source_name": "portfolio_holdings",
+            "code": "POSITIONS_UNAVAILABLE",
+            "reason": positions_reason,
+            "detail": positions_detail,
+            "message": f"Positions for runtime {runtime_id or 'unknown'} are unavailable.",
+        })
+    elif position_source_count <= 0 and not explicit_flat and not positions_status:
         issues.append({
             "source_name": "portfolio_holdings",
             "code": "MISSING_HOLDING_ROW",
@@ -2767,7 +2806,10 @@ def _pm12_portfolio_book_holdings_response(
         pool_id = str(runtime.get("capital_pool_id") or plan.get("capital_pool_id") or plan.get("target_pool_id") or persona_binding.get("capital_pool_id") or "").strip()
         capital_pool = pools_by_id.get(pool_id, {})
         position_records = telemetry.get("positions") if isinstance(telemetry.get("positions"), list) else []
-        explicit_flat = _management_telemetry_is_explicit_flat(telemetry)
+        positions_status, _, _ = _management_portfolio_positions_state(telemetry)
+        explicit_flat = (
+            positions_status != "unavailable" and _management_telemetry_is_explicit_flat(telemetry)
+        )
         positions = position_records or [{}]
         position_source_count = len(position_records)
         for index, position in enumerate(positions):
@@ -2838,7 +2880,7 @@ def _pm12_portfolio_book_holdings_response(
             str(item.get("holding_id") or ""),
         ),
     )
-    total = len(holding_items)
+    total = sum(bool(item.get("symbol") or item.get("instrument_id")) for item in holding_items)
     page_items, next_page_token = _pm12_page_slice(holding_items, page_token, page_size)
     coverage_items = holding_items + flat_runtime_items
     incidents = [
@@ -2855,6 +2897,10 @@ def _pm12_portfolio_book_holdings_response(
     }
     summary = {
         "holding_count": total,
+        "positions_unavailable_runtime_count": len({
+            str(item.get("runtime_id")) for item in holding_items
+            if item.get("runtime_id") and not (item.get("symbol") or item.get("instrument_id"))
+        }),
         "incident_count": len(incidents),
         "source_coverage": source_coverage,
         "source_row_count": source_coverage["source_row_count"],
@@ -2867,9 +2913,13 @@ def _pm12_portfolio_book_holdings_response(
     dataset_source = getattr(read_store, "dataset_source", None) or (lambda ds: "canonical")
     tel_src = dataset_source("telemetry_summaries")
     tel_status = "unavailable" if tel_src in ("missing", "unavailable") or not telemetry_by_runtime_id else "ok"
+    holdings_status = (
+        "unavailable" if tel_status == "unavailable"
+        else "degraded" if source_coverage["degraded_source_count"] else "ok"
+    )
 
     surfaces = {
-        "portfolio_book_holdings": {"status": "degraded" if tel_status == "unavailable" else "ok", "source": "bff_composed", "snapshot_at": snapshot_at},
+        "portfolio_book_holdings": {"status": holdings_status, "source": "bff_composed", "snapshot_at": snapshot_at},
         "runtime_bindings": {"status": "ok", "source": dataset_source("runtime_bindings"), "snapshot_at": snapshot_at},
         "telemetry_summaries": {"status": tel_status, "source": tel_src, "snapshot_at": snapshot_at},
     }
