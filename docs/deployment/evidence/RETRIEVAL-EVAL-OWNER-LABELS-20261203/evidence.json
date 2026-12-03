@@ -1,0 +1,164 @@
+{
+  "task_id": "RETRIEVAL-EVAL-OWNER-LABELS-20261203",
+  "owner": "Antigravity2",
+  "reviewer": "Codex",
+  "recorded_utc": "2026-12-03T23:16:00Z",
+  "base_commit": "3b181ca6baa900a53f6ab7a31c77b84702cf8f57",
+  "evidence_level": "local_source_and_real_pg_rls_integration",
+  "delivery_state": "source_ready_for_independent_review",
+  "review_status": "pending_independent_review",
+  "scope": "RC2 case-file and Search evaluation-label input gap under RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113. Read-only owner-receipt label recovery in run_retrieval_eval.py plus unit and real PostgreSQL RLS tests. No runtime writer, migration, endpoint, job, backfill, ranking, or model change.",
+  "changed_files": {
+    "services/search/evaluation/run_retrieval_eval.py": {
+      "sha256": "9d8f8b1b47f8312dfddc1c0a913520b5d62ad5ff0cc603a424b10642ef2f1198",
+      "summary": "Extends the existing read-only retrieval evaluator with bounded PostgreSQL RLS cohort reads (SET TRANSACTION READ ONLY + SET LOCAL ROLE pantheon_retrieval) and strictly read-only owner-receipt label recovery across all 5 canonical case-file caller paths plus durable Memory usefulness helped marks."
+    },
+    "services/search/tests/test_retrieval_query_log.py": {
+      "sha256": "882c367ba75e9a404ccd31bb1b54fef5e1fac53f020754741492c82326011210",
+      "summary": "Adds unit tests covering all 5 caller paths, durable Memory helped marks, unrelated returned items, prompt/timestamp/candidate non-promotion, absent/unavailable owners, unverified scope, duplicate requests, synthetic requests, ambiguous return-ID maps, HTTP GET auth/byte bounds, read budgets, and a real pgvector/pgvector:0.8.0-pg16 end-to-end tenant+persona RLS isolation test."
+    }
+  },
+  "design_and_invariants": {
+    "reused_evaluator_contract": {
+      "entrypoint": "services/search/evaluation/run_retrieval_eval.py",
+      "preserved_exports": [
+        "MIN_QUERIES (150)",
+        "MAX_TEMPLATE_SHARE (0.5)",
+        "validate_local_dsn",
+        "refuse_templated",
+        "load_recorded",
+        "score",
+        "main"
+      ],
+      "preserved_result_contract": "Retains task_id, accepted=false, status=unavailable (exit 2) while <150 real labelled queries or templated, and status=measured_pending_independent_review (exit 0) with labelled_queries and recall@10/ndcg@10/p95_latency_ms metrics; additively attaches read-only label_recovery summary."
+    },
+    "postgresql_rls_and_read_only": {
+      "role": "pantheon_retrieval",
+      "transaction_mode": "SET TRANSACTION READ ONLY",
+      "scopes": "'' (non-private rows only) plus each explicitly passed --persona in its own transaction setting pantheon.current_tenant and pantheon.current_persona; no RLS bypass.",
+      "writes_performed": 0
+    },
+    "caller_paths_and_existing_owner_reads": {
+      "persona_cycle": {
+        "source_event_id_prefix": "ooda-persona-",
+        "expected_request_id": "case-file-<source_event_id>",
+        "existing_reads": [
+          "OODA packet read-only store (PANTHEON_BFF_OODA_PACKET_STORE / --ooda-packet-store) or GET /bff/ooda/packets/{packet_id}",
+          "Persona owner GET /api/personas/{persona_id} (metadata.case_file_outcomes.decisions and delivered outbox Memory receipts)",
+          "Memory owner GET /api/memory/entries?active_only=false (strictly read-only; never calls mutating GET /api/memory/retrieve) plus optional read-only persona memory store (--persona-memory-store)"
+        ],
+        "citation_and_helped_proof": "Verifies exact tenant_id, authorized persona_id, terminal packet status, SHA-256 case-file digest (or BFF case_file_view status=ok), decision cited_case_file_item_ids membership in the case file, and for Memory helped marks: outcome=='helped', evidence_refs[0]==packet_id (never snapshot packet at index>=1), and exact decision_id binding to sha256([tenant_id, persona_id, packet_id, index]) or verified Persona case_file_outcomes receipt."
+      },
+      "meeting": {
+        "source_event_id_prefix": "mtg-",
+        "expected_request_id": "case-file-meeting-<source_event_id>",
+        "existing_reads": [
+          "Consultation owner GET /api/consult/meetings/{meeting_id}"
+        ],
+        "citation_proof": "Verifies tenant_id, subject persona_id when private, non-refused/non-failed status, case_file.groups.evidence.search_request_id when present, and extracts citations only from accepted synthesis.proposals and accepted rounds[*].positions (never case_file_items, top-level evidence_refs candidates, rejected_proposals, or topic prompt text)."
+      },
+      "panel": {
+        "source_event_id_prefix": "cr-",
+        "expected_request_id": "case-file-consult-<source_event_id>",
+        "existing_reads": [
+          "Consultation owner GET /api/consult/requests/{request_id}",
+          "Consultation owner GET /api/consult/requests/{request_id}/transcript"
+        ],
+        "citation_proof": "Verifies tenant_id, non-cancelled/non-failed status, unique panel_case_file_attached case-file SHA-256 digest and initiator/subject persona_id, and extracts citations only from accepted persona contribution claims/summary_evidence_refs (never panel_contribution_rejected)."
+      },
+      "research_demand": {
+        "source_event_id_prefix": "rd-",
+        "expected_request_id": "case-file-<source_event_id>",
+        "existing_reads": [
+          "Research owner GET /api/research/persona-demands"
+        ],
+        "citation_proof": "Verifies tenant_id, persona_id, exact case-file SHA-256 digest, and requires retrieval_influence.influence_state=='confirmed_influence'; automatic candidate attachments with influence_unknown are explicitly excluded as unconfirmed_candidate_attachment."
+      },
+      "evolution_child": {
+        "source_event_id_prefix": "evd-",
+        "expected_request_id": "case-file-<source_event_id>",
+        "existing_reads": [
+          "Research owner paginated GET /api/research-orchestrator/runs?limit=50&cursor=..."
+        ],
+        "citation_proof": "Verifies unique run matching decision_id, tenant_id, persona_id, exact evolution_case_file SHA-256 digest, and non-none_applicable evolution_child_context.addresses_lessons.lesson_ids."
+      }
+    },
+    "strict_refusals_and_non_promotion": [
+      "Unrelated returned items on a labelled query are never promoted into labels.",
+      "Prompt references, turn_prompt/orient mentions, timestamp-only neighbors, and un-cited case-file candidates are never promoted.",
+      "Cited or helped items not present in the served request's actual returned_ids / returned_source_event_ids are excluded as cited_item_not_in_returned_results.",
+      "Duplicate live requests for the same (tenant_id, source_event_id) are refused fail-closed as duplicate_requests_for_event (including duplicates outside the --max-queries window via an RLS-scoped SQL count check).",
+      "Synthetic/probe/smoke/fixture requests, non-live origins, missing attributions, and mismatched request_ids are excluded.",
+      "Ambiguous returned_id -> returned_source_event_id mappings are refused as ambiguous_returned_source_mapping.",
+      "Unconfigured, unreachable, HTTP error, oversized, or budget-exhausted owner reads stay visible in unavailable_sources and per-caller-path excluded_by_reason."
+    ],
+    "bounds_and_cost": {
+      "max_queries_default": 1000,
+      "max_queries_ceiling": 5000,
+      "max_owner_reads_default": 500,
+      "max_owner_reads_ceiling": 2000,
+      "owner_timeout_seconds": 8.0,
+      "max_owner_response_bytes": 4194304,
+      "max_run_pages": 20,
+      "max_local_store_records": 5000,
+      "runtime_writers_added": 0,
+      "database_migrations_added": 0,
+      "endpoints_added": 0,
+      "jobs_or_backfills_added": 0
+    }
+  },
+  "validation": [
+    {
+      "name": "unit_and_case_file_regression_suite",
+      "command": ".venv-pantheon/bin/python3 -m pytest -v services/search/tests/test_retrieval_query_log.py services/search/tests/test_retrieval_activation.py services/search/tests/test_local_retrieval_isolation.py services/knowledge/test_case_file.py",
+      "exit_code": 0,
+      "result": "65 passed, 13 skipped (optional PG/ranx tests without DSN/ranx), 11 subtests passed in 9.88s"
+    },
+    {
+      "name": "real_pgvector_rls_and_tenant_persona_isolation_suite",
+      "command": "docker run pgvector/pgvector:0.8.0-pg16 (127.0.0.1 ephemeral port, cleaned up via trap) + PANTHEON_RETRIEVAL_INTEGRATION_DSN=<ephemeral_local_dsn> .venv-pantheon/bin/python3 -m pytest -v services/search/tests/test_retrieval_query_log.py -k 'not test_pg_query_log_private_scope_and_eval_unavailable'",
+      "exit_code": 0,
+      "result": "20 passed, 1 skipped (ranx not installed in worker venv; ships in Search image), 1 deselected (pre-existing jieba-only index upsert test; jieba ships in Search image) in 3.83s",
+      "verified_pg_cases": [
+        "test_pg_query_log_private_regardless_of_hits_and_labels_inherit_scope",
+        "test_pg_eval_reads_private_rows_only_in_authorized_persona_scope",
+        "test_pg_case_file_attribution_row_and_private_scope",
+        "test_pg_owner_label_recovery_tenant_and_persona_isolation_end_to_end (Tenant A owner vs Tenant A public vs Tenant A other vs Tenant B owner, citation + durable Memory helped mark, unrelated hit excluded, duplicate retry refused including under --max-queries 1 truncation, SET TRANSACTION READ ONLY + pantheon_retrieval RLS, 0 writes to retrieval_query_labels)"
+      ]
+    }
+  ],
+  "hosted_verification": {
+    "status": "pending",
+    "reason": "Source change on task/RETRIEVAL-EVAL-OWNER-LABELS-20261203 is not yet merged to dev or deployed to hosted dev; worker sandbox does not hold hosted Search DB or owner service credentials. Source merge and hosted verification are kept strictly distinct per Acceptance 4 & 5.",
+    "current_hosted_dev_observed_readonly": {
+      "observed_at_utc": "2026-12-03T23:08:09Z",
+      "sources": [
+        "https://api.dev.mvl-cap.tw/bff/version",
+        "https://app.dev.mvl-cap.tw/deployment.json"
+      ],
+      "release_name": "20261203T205641Z-c3e036c5a1b4-gate-47193331838-47197290139-1-3706641",
+      "deployed_at": "20261203T205641Z",
+      "accepted_at": "2026-12-03T21:00:33Z",
+      "bff_commit": "8090f759484aee1559fc1ffd09168edc09dbe10d",
+      "fe_commit": "c3e036c5a1b462a501679b81a518a51c3c15dd82",
+      "writes_performed": 0
+    },
+    "public_only_historic_sample_cited": {
+      "path": "/tmp/pantheon-delivery-audit-20261201/memory-retrieval-root47-public-read-20261202.json",
+      "observed_at": "2026-12-02T23:09:52.420106+00:00",
+      "scope": "tenant-dev non-private live requests only, aggregate counts",
+      "requests": 0,
+      "attributed": 0,
+      "labelled": 0,
+      "note": "Zero public-scope rows and zero scoped labels; makes no private-scope claim."
+    },
+    "post_deploy_hosted_command": "python -m services.search.evaluation.run_retrieval_eval --tenant tenant-dev --persona <authorized-persona-1> [--persona <authorized-persona-2> ...] --max-queries 1000 --max-owner-reads 500 --report <readonly-report.json>",
+    "post_deploy_hosted_requirements": "Run read-only inside the deployed Search runtime release with existing owner URL/token configuration; verify writes_performed==0, publish aggregate eligible/excluded counts by caller path and unavailable source reasons, and independently match eligible served request + returned source_event_id against the persisted citation or Memory usefulness receipt (or keep hosted verification pending and name the missing natural receipt if none is retained)."
+  },
+  "boundaries_preserved": [
+    "Retains the separately tracked 150 genuine queries threshold and recall@10/nDCG@10/p95 comparison in RETRIEVAL-MODEL-EVAL-REAL-QUERIES-20261113.",
+    "Keeps the current runtime embedding model, ranking, retrieval_mode, and PostgreSQL schema unchanged.",
+    "Keeps #8395 retrieval eligibility and #8397 meeting acceptance outside this task's file scope.",
+    "No synthetic queries, labels, or backfills written."
+  ]
+}
