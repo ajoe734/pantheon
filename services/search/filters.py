@@ -28,6 +28,130 @@ E2E_PROVIDER_MARKER = "l12 deployed e2e"
 E2E_DATA_ORIGINS = frozenset({"test", "fixture", "synthetic"})
 # Only this purpose may opt in; shared case-file composers use other purposes.
 E2E_OPT_IN_PURPOSE = "l12_e2e_readback"
+# Index-projection metadata key written ONLY by the Search index pipeline from
+# is_test_origin_record(ko, evidence_item, bundle) so upstream-only markers on
+# EvidenceItem or EvidenceBundle are also excluded in PostgreSQL before LIMIT.
+INDEX_TEST_ORIGIN_METADATA_KEY = "_index_test_origin"
+
+# Named collector license category whose source owner policy permits internal
+# research/search_index/experiment only (never open/public, redistribution_allowed=False).
+COLLECTOR_RESEARCH_LICENSE_SCOPE = "collector_public_web"
+INTERNAL_RESEARCH_PURPOSES = frozenset({"research", "decision_case_file", "experiment"})
+_EXTERNAL_AUDIENCE_ROLE_PREFIXES = ("external", "agora_external", "guest", "public")
+
+
+def extract_record_entitlement_tags(
+    knowledge_object: KnowledgeObject,
+    evidence_item: EvidenceItem | None = None,
+    bundle: EvidenceBundle | None = None,
+) -> set[str]:
+    """Return all recorded entitlement tags across bundle and metadata layers."""
+    tags: set[str] = set()
+    bundle_tags = getattr(bundle, "entitlement_tags", None)
+    if bundle_tags:
+        tags.update(_strings(bundle_tags))
+    for meta in (
+        dict(knowledge_object.metadata or {}),
+        dict(getattr(evidence_item, "metadata", None) or {}),
+        dict(getattr(bundle, "metadata", None) or {}),
+    ):
+        raw = meta.get("entitlement_tags")
+        if raw in (None, "", [], ()):
+            continue
+        if isinstance(raw, str):
+            tags.update(_strings([raw]))
+        elif isinstance(raw, (list, tuple, set)):
+            tags.update(_strings(list(raw)))
+        else:
+            tags.update(_strings([str(raw)]))
+    return tags
+
+
+def _is_external_audience_role(role: str) -> bool:
+    norm = str(role or "").strip().lower()
+    if not norm:
+        return False
+    if norm.startswith(_EXTERNAL_AUDIENCE_ROLE_PREFIXES):
+        return True
+    tokens = norm.replace("-", "_").split("_")
+    return "external" in tokens
+
+
+def _check_source_license_policy(
+    knowledge_object: KnowledgeObject,
+    evidence_item: EvidenceItem | None,
+    bundle: EvidenceBundle | None,
+    *,
+    purpose: str | None,
+    role_refs: Sequence[str],
+    require_citations: bool,
+) -> tuple[bool, str | None]:
+    """Enforce recorded source license_policy (allowed_use, redistribution, attribution, audience)."""
+    layers = (
+        dict(knowledge_object.metadata or {}),
+        dict(getattr(evidence_item, "metadata", None) or {}),
+        dict(getattr(bundle, "metadata", None) or {}),
+    )
+    eff_purpose = str(purpose or "research").strip().lower() or "research"
+
+    # 1. allowed_use vs purpose
+    for meta in layers:
+        policy = meta.get("license_policy") if isinstance(meta.get("license_policy"), Mapping) else {}
+        for raw_uses in (meta.get("allowed_use"), policy.get("allowed_use")):
+            if raw_uses in (None, "", [], ()):
+                continue
+            uses = {
+                u.lower()
+                for u in _strings(raw_uses if isinstance(raw_uses, (list, tuple, set)) else [str(raw_uses)])
+            }
+            if not uses:
+                continue
+            if eff_purpose == "decision_case_file":
+                allowed = "research" in uses or "decision_case_file" in uses
+            else:
+                allowed = eff_purpose in uses
+            if not allowed:
+                return False, "license_use"
+
+    # 2. redistribution_allowed=False and collector_public_web stay internal research only
+    redistribution_forbidden = any(
+        meta.get("redistribution_allowed") is False
+        or (
+            isinstance(meta.get("license_policy"), Mapping)
+            and meta["license_policy"].get("redistribution_allowed") is False
+        )
+        for meta in layers
+    )
+    is_collector_research = any(
+        str(raw or "").strip() == COLLECTOR_RESEARCH_LICENSE_SCOPE
+        for raw in (knowledge_object.license_scope, getattr(bundle, "license_scope", None))
+    )
+    if redistribution_forbidden or is_collector_research:
+        if eff_purpose not in INTERNAL_RESEARCH_PURPOSES:
+            return False, "redistribution_forbidden"
+        if any(_is_external_audience_role(role) for role in role_refs):
+            return False, "redistribution_forbidden"
+
+    # 3. attribution_required demands citations and non-empty recorded attribution
+    attribution_req = any(
+        meta.get("attribution_required") is True
+        or (
+            isinstance(meta.get("license_policy"), Mapping)
+            and meta["license_policy"].get("attribution_required") is True
+        )
+        for meta in layers
+    )
+    if attribution_req:
+        if not require_citations:
+            return False, "attribution_required"
+        has_attribution = any(
+            str(meta.get("attribution") or meta.get("attribution_text") or "").strip()
+            for meta in layers
+        )
+        if not has_attribution:
+            return False, "attribution_required"
+
+    return True, None
 
 
 def is_test_origin_record(
@@ -431,6 +555,7 @@ class SearchAccessContext:
         now: datetime | None = None,
         require_citations: bool = True,
         require_shared_visibility: bool = False,
+        purpose: str | None = None,
     ) -> tuple[bool, str | None]:
         shared_only = bool(require_shared_visibility or (filters and filters.shared_visibility_only))
 
@@ -479,6 +604,23 @@ class SearchAccessContext:
                     return False, "license_scope"
                 if filters and filters.license_scopes and object_license not in set(filters.license_scopes):
                     return False, "license_scope"
+
+        # 3b. Entitlement tags (EvidenceBundle plus metadata layers)
+        required_entitlements = extract_record_entitlement_tags(knowledge_object, evidence_item, bundle)
+        if required_entitlements and not required_entitlements.issubset(set(self.entitlements)):
+            return False, "entitlement"
+
+        # 3c. Source license policy (allowed_use, redistribution, attribution, audience)
+        policy_ok, policy_reason = _check_source_license_policy(
+            knowledge_object,
+            evidence_item,
+            bundle,
+            purpose=purpose,
+            role_refs=self.role_refs,
+            require_citations=require_citations,
+        )
+        if not policy_ok:
+            return False, policy_reason
 
         # 4. Persona scope
         if knowledge_object.persona_scope:

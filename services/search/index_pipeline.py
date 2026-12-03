@@ -16,6 +16,11 @@ from typing import Any
 
 from services.knowledge.evidence.repository import InMemoryEvidenceRepository
 
+from .filters import (
+    INDEX_TEST_ORIGIN_METADATA_KEY,
+    extract_record_entitlement_tags,
+    is_test_origin_record,
+)
 from .index_adapter import KeywordIndexAdapter, _parse_time
 
 
@@ -200,9 +205,22 @@ class JsonlIndexPipelineStore:
 
 def _knowledge_object_to_retrieval_record(ko: Any, repository: InMemoryEvidenceRepository) -> Any:
     from services.search.pg_retrieval import RetrievalIndexRecord
-    evidence_item = repository.get_evidence_item(ko.evidence_item_id)
-    bundle = repository.get_bundle(ko.evidence_bundle_id)
+    ko_tenant = getattr(ko, "tenant_id", None)
+    evidence_item = repository.get_evidence_item(ko.evidence_item_id, tenant_id=ko_tenant)
+    bundle = repository.get_bundle(ko.evidence_bundle_id, tenant_id=ko_tenant)
     metadata = dict(ko.metadata) if ko.metadata else {}
+    # Project canonical multi-layer provenance (KO + EvidenceItem + EvidenceBundle)
+    # into the index metadata copy so upstream-only E2E markers and bundle
+    # entitlement_tags are enforced in PostgreSQL before ranking/LIMIT.
+    if is_test_origin_record(ko, evidence_item, bundle):
+        metadata[INDEX_TEST_ORIGIN_METADATA_KEY] = True
+    else:
+        metadata.pop(INDEX_TEST_ORIGIN_METADATA_KEY, None)
+    entitlement_tags = sorted(extract_record_entitlement_tags(ko, evidence_item, bundle))
+    if entitlement_tags:
+        metadata["entitlement_tags"] = entitlement_tags
+    elif "entitlement_tags" in metadata:
+        metadata.pop("entitlement_tags", None)
 
     search_parts = [
         ko.title,

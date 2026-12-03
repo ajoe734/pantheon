@@ -1055,6 +1055,7 @@ class CaseFileSearchCitationResolutionTests(unittest.TestCase):
         from services.knowledge.evidence import EvidenceBundle, EvidenceItem, InMemoryEvidenceRepository, KnowledgeObject
         from services.runtime_auth_inbound import encode_jwt_hs256
         from services.search.main import create_app
+        from services.search.retriever import MockVectorEmbeddingBackend
         from services.source_ingestion.connectors import SourceRecord
 
         secret = "case-file-citation-test-secret-0123456789"
@@ -1096,6 +1097,7 @@ class CaseFileSearchCitationResolutionTests(unittest.TestCase):
                     evidence_store_path=Path(td) / "ev.jsonl",
                     materialize_store_path=Path(td) / "mat.jsonl",
                     pipeline_store_path=Path(td) / "pipe.jsonl",
+                    vector_embedding_backend=MockVectorEmbeddingBackend(),
                     evidence_repository=repo,
                 )
                 client = TestClient(app)
@@ -1162,3 +1164,177 @@ class CaseFileSearchCitationResolutionTests(unittest.TestCase):
                 with mock.patch.object(cf.urllib.request, "urlopen", side_effect=OSError("secret-url-and-token")):
                     with self.assertRaisesRegex(ValueError, "^search_source_owner_unavailable$"):
                         cf.resolve_search_citation(ep, knowledge_object_id="k", evidence_bundle_id="b", tenant_id="tenant-a")
+
+    def test_case_file_ranked_and_exact_align_for_verified_collector_grants_and_preserve_legacy(self):
+        import io
+        import os
+        import tempfile
+        import time
+        from datetime import datetime, timedelta, timezone
+        from urllib.error import HTTPError
+        from fastapi.testclient import TestClient
+        from services.knowledge.evidence import EvidenceBundleBuilder, EvidenceItem, InMemoryEvidenceRepository
+        from services.runtime_auth_inbound import encode_jwt_hs256
+        from services.search.main import create_app
+        from services.search.retriever import MockVectorEmbeddingBackend
+        from services.source_ingestion.connectors import SourceRecord
+        from services.source_ingestion.connectors.collector_bundle import CollectorBundleAdapter
+
+        secret = "case-file-collector-scope-secret-0123456789"
+        repo = InMemoryEvidenceRepository()
+        builder = EvidenceBundleBuilder(repo)
+        connector = CollectorBundleAdapter(
+            connector_id="isolated-collector",
+            source_id="isolated-paper",
+            source_type="paper",
+            attribution_required=True,
+        ).connector()
+        now = datetime.now(timezone.utc)
+        tenant = "tenant-collector"
+        meta = {
+            **connector.metadata,
+            "license_scope": connector.license_policy.license_scope,
+            "tenant_id": tenant,
+            "license_policy": connector.license_policy.to_dict(),
+            "attribution": "Isolated local paper fixture",
+        }
+        src = SourceRecord(
+            source_id="src-2330",
+            connector_id=connector.connector_id,
+            source_type="paper",
+            title="2330 momentum strategy baseline",
+            content_ref="note://isolated/2330",
+            metadata=meta,
+            trace_id="trace-2330",
+        )
+        item = EvidenceItem(
+            evidence_item_id="ei-2330",
+            source_id=src.source_id,
+            item_type="text_chunk",
+            content_ref=src.content_ref,
+            citation_label="2330 momentum baseline",
+            body="2330 Taiwan daily momentum evaluation research note.",
+            event_time=now - timedelta(days=2),
+            available_time=now - timedelta(days=1),
+            access_scope=["research"],
+            metadata={"tenant_id": tenant},
+        )
+        bundle = builder.build_bundle(
+            source_records=[src], evidence_items=[item], summary="2330 paper",
+            created_by="isolated-owner", evidence_bundle_id="b-2330", metadata=meta,
+        )
+        builder.build_knowledge_object(
+            knowledge_object_id="paper-2330", source_record=src, evidence_item=item,
+            evidence_bundle=bundle, title=src.title, text=item.body, metadata=meta,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {
+                "PANTHEON_SEARCH_AUTH_MODE": "strict",
+                "PANTHEON_SEARCH_JWT_SECRET": secret,
+                "PANTHEON_SEARCH_BACKEND": "jsonl",
+            }):
+                app = create_app(
+                    index_store_path=Path(td) / "idx.jsonl",
+                    evidence_store_path=Path(td) / "ev.jsonl",
+                    materialize_store_path=Path(td) / "mat.jsonl",
+                    pipeline_store_path=Path(td) / "pipe.jsonl",
+                    vector_embedding_backend=MockVectorEmbeddingBackend(),
+                    evidence_repository=repo,
+                )
+                client = TestClient(app)
+
+                def _bridge_http(endpoint, path, *, tenant_id, method="GET", body=None, params=None, timeout=15.0):
+                    if path == "/api/search/v2/query":
+                        headers = {"X-Tenant-Id": tenant_id}
+                        if endpoint and endpoint.token:
+                            headers["Authorization"] = f"Bearer {endpoint.token}"
+                        resp = client.post(path, json=body, headers=headers)
+                        if resp.status_code >= 400:
+                            raise cf.OwnerUnavailable(f"http_{resp.status_code}")
+                        return resp.json()
+                    return {} if path != "/api/memory/retrieve" else {"hits": []}
+
+                def _bridge_urlopen(req, timeout=None):
+                    resp = client.post(
+                        "/api/search/v2/citations/resolve",
+                        content=req.data,
+                        headers=dict(req.header_items()),
+                    )
+                    if resp.status_code >= 400:
+                        raise HTTPError(req.full_url, resp.status_code, "err", None, io.BytesIO(resp.content))
+                    return io.BytesIO(resp.content)
+
+                # 1. Legacy token without collector_public_web / paper-research returns empty & exact rejects.
+                legacy_jwt = encode_jwt_hs256({
+                    "sub": "legacy-reader", "roles": ["researcher"], "tenant_id": tenant,
+                    "allowed_personas": ["p-2330"], "allowed_workspaces": [tenant],
+                    "exp": int(time.time()) + 600,
+                }, secret=secret)
+                legacy_ep = cf.OwnerEndpoint("http://search.invalid", legacy_jwt)
+                sub = cf.Subject("consult", "p-2330", tenant, "momentum", ("2330",), question="2330 momentum")
+                caller = cf.Caller("legacy-reader", ("researcher",), "sess-legacy")
+                with mock.patch.object(cf, "http_json", _bridge_http):
+                    legacy_cf = cf.compose_case_file(sub, caller, cf.Owners(search=legacy_ep), record_search_request=True)
+                self.assertEqual(legacy_cf["groups"]["evidence"]["status"], "empty")
+                self.assertEqual(legacy_cf["groups"]["evidence"]["items"], [])
+                with mock.patch.object(cf.urllib.request, "urlopen", _bridge_urlopen):
+                    legacy_exact = cf.resolve_search_citation(
+                        legacy_ep, knowledge_object_id="paper-2330", evidence_bundle_id="b-2330",
+                        tenant_id=tenant, persona_id="p-2330",
+                    )
+                self.assertEqual(legacy_exact["eligible"], False)
+                self.assertEqual(legacy_exact["reason"], "search_source_not_accessible")
+
+                # 2. Explicitly granted principal gets paper-2330 in BOTH ranked compose_case_file and exact citation resolve.
+                granted_jwt = encode_jwt_hs256({
+                    "sub": "granted-reader", "roles": ["researcher"], "tenant_id": tenant,
+                    "allowed_personas": ["p-2330"], "allowed_workspaces": [tenant],
+                    "access_scopes": ["operator", "research", "public"],
+                    "license_scopes": ["internal", "open", "collector_public_web"],
+                    "entitlements": ["paper-research"],
+                    "exp": int(time.time()) + 600,
+                }, secret=secret)
+                granted_ep = cf.OwnerEndpoint("http://search.invalid", granted_jwt)
+                with mock.patch.object(cf, "http_json", _bridge_http):
+                    granted_cf = cf.compose_case_file(
+                        sub, cf.Caller("granted-reader", ("researcher",), "sess-granted"),
+                        cf.Owners(search=granted_ep), record_search_request=True,
+                    )
+                self.assertEqual(granted_cf["groups"]["evidence"]["status"], "ok")
+                self.assertEqual([i["source_id"] for i in granted_cf["groups"]["evidence"]["items"]], ["paper-2330"])
+                with mock.patch.object(cf.urllib.request, "urlopen", _bridge_urlopen):
+                    granted_exact = cf.resolve_search_citation(
+                        granted_ep, knowledge_object_id="paper-2330", evidence_bundle_id="b-2330",
+                        tenant_id=tenant, persona_id="p-2330",
+                    )
+                self.assertEqual(granted_exact, {
+                    "eligible": True,
+                    "knowledge_object_id": "paper-2330",
+                    "evidence_bundle_id": "b-2330",
+                    "source_type": "paper",
+                })
+
+                # 3. License without entitlement still fails closed on both ranked and exact.
+                lic_only_jwt = encode_jwt_hs256({
+                    "sub": "lic-only-reader", "roles": ["researcher"], "tenant_id": tenant,
+                    "allowed_personas": ["p-2330"], "allowed_workspaces": [tenant],
+                    "access_scopes": ["research"],
+                    "license_scopes": ["internal", "open", "collector_public_web"],
+                    "entitlements": [],
+                    "exp": int(time.time()) + 600,
+                }, secret=secret)
+                lic_only_ep = cf.OwnerEndpoint("http://search.invalid", lic_only_jwt)
+                with mock.patch.object(cf, "http_json", _bridge_http):
+                    lic_only_cf = cf.compose_case_file(
+                        sub, cf.Caller("lic-only-reader", ("researcher",), "sess-lic-only"),
+                        cf.Owners(search=lic_only_ep), record_search_request=True,
+                    )
+                self.assertEqual(lic_only_cf["groups"]["evidence"]["status"], "empty")
+                with mock.patch.object(cf.urllib.request, "urlopen", _bridge_urlopen):
+                    lic_only_exact = cf.resolve_search_citation(
+                        lic_only_ep, knowledge_object_id="paper-2330", evidence_bundle_id="b-2330",
+                        tenant_id=tenant, persona_id="p-2330",
+                    )
+                self.assertEqual(lic_only_exact["eligible"], False)
+                self.assertEqual(lic_only_exact["reason"], "search_source_not_accessible")

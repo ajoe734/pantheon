@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Mapping, Sequence
@@ -120,8 +122,26 @@ class CitationResolutionResult:
 _SHARED_CITATION_DISCLOSED_REASONS = frozenset({"test_origin", "source_type", "missing_citation"})
 
 
+def _backend_supports_exclude_ids(backend: Any) -> bool:
+    target = getattr(backend, "_inner", backend)
+    search_fn = getattr(target, "search", None)
+    if search_fn is None:
+        return False
+    try:
+        params = inspect.signature(search_fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if "exclude_ids" in params:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 class SearchGateway:
     """Applies pre-retrieval ACL/license/time filters before ranking evidence-backed objects."""
+
+    _MAX_BACKEND_REFILL_ROUNDS = 8
+    _MAX_BACKEND_EXCLUDED_IDS = 512
+    _BACKEND_REFILL_TIME_BUDGET_SECONDS = 5.0
 
     def __init__(
         self,
@@ -233,6 +253,7 @@ class SearchGateway:
             now=now,
             require_citations=request.require_citations,
             require_shared_visibility=request.shared_visibility_only,
+            purpose=request.purpose,
         )
         if not allowed:
             if reason in _SHARED_CITATION_DISCLOSED_REASONS:
@@ -272,14 +293,6 @@ class SearchGateway:
 
         mode = request.retrieval_mode
         if self.retrieval_backend is not None and mode in ("keyword", "full_text", "semantic", "hybrid"):
-            hits = self.retrieval_backend.search(
-                query=request.query,
-                context=context,
-                filters=filters,
-                top_k=request.top_k,
-                mode=mode,
-                record_kind="knowledge_object",
-            )
             filters_applied = {
                 **dict(request.filters_applied),
                 "source_types": list(filters.source_types),
@@ -305,39 +318,117 @@ class SearchGateway:
                 filters_applied["strategy_id"] = filters.strategy_id
 
             query_fp = hashlib.sha256(f"{request.query}:{mode}:{sorted(filters_applied.items())}".encode("utf-8")).hexdigest()[:16]
-            ranker_ver = hits[0].ranker_version if hits else f"postgres-{mode}-v1"
 
-            results: list[RetrievalResult] = []
-            backend_rejected = 0
+            supports_exclude_ids = _backend_supports_exclude_ids(self.retrieval_backend)
+            rejected_ids: set[str] = set()
             backend_rejected_by_reason: dict[str, int] = {}
-            for hit in hits:
-                ko = self.repository.get_knowledge_object(hit.id, tenant_id=context.tenant_id)
+            validated_cache: dict[str, tuple[bool, str | None, tuple[Any, Any, Any] | None]] = {}
+            refill_deadline = time.monotonic() + self._BACKEND_REFILL_TIME_BUDGET_SECONDS
+
+            def _validate_hit(hit_id: str) -> tuple[bool, str | None, tuple[Any, Any, Any] | None]:
+                cached = validated_cache.get(hit_id)
+                if cached is not None:
+                    return cached
+                ko = self.repository.get_knowledge_object(hit_id, tenant_id=context.tenant_id)
                 if ko is None:
-                    backend_rejected += 1
-                    backend_rejected_by_reason["missing_owner"] = backend_rejected_by_reason.get("missing_owner", 0) + 1
-                    continue
+                    outcome: tuple[bool, str | None, tuple[Any, Any, Any] | None] = (False, "missing_owner", None)
+                else:
+                    evidence_item = self.repository.get_evidence_item(ko.evidence_item_id, tenant_id=ko.tenant_id)
+                    bundle = self.repository.get_bundle(ko.evidence_bundle_id, tenant_id=ko.tenant_id)
+                    if evidence_item is None or bundle is None:
+                        outcome = (False, "missing_evidence", None)
+                    else:
+                        allowed, reason = context.permits(
+                            ko,
+                            evidence_item=evidence_item,
+                            bundle=bundle,
+                            filters=filters,
+                            now=now,
+                            require_citations=request.require_citations,
+                            purpose=request.purpose,
+                        )
+                        outcome = (
+                            (True, None, (ko, evidence_item, bundle))
+                            if allowed
+                            else (False, reason or "access_scope", None)
+                        )
+                validated_cache[hit_id] = outcome
+                return outcome
 
-                evidence_item = self.repository.get_evidence_item(ko.evidence_item_id, tenant_id=ko.tenant_id)
-                bundle = self.repository.get_bundle(ko.evidence_bundle_id, tenant_id=ko.tenant_id)
-                if evidence_item is None or bundle is None:
-                    backend_rejected += 1
-                    backend_rejected_by_reason["missing_evidence"] = backend_rejected_by_reason.get("missing_evidence", 0) + 1
-                    continue
+            accepted_pairs: list[tuple[Any, Any, Any, Any]] = []
+            ranker_ver = f"postgres-{mode}-v1"
+            fetch_k = request.top_k
+            discovery_step = 0
 
-                allowed, reason = context.permits(
-                    ko,
-                    evidence_item=evidence_item,
-                    bundle=bundle,
-                    filters=filters,
-                    now=now,
-                    require_citations=request.require_citations,
-                )
-                if not allowed:
-                    backend_rejected += 1
-                    r_key = reason or "access_scope"
-                    backend_rejected_by_reason[r_key] = backend_rejected_by_reason.get(r_key, 0) + 1
-                    continue
+            for round_idx in range(self._MAX_BACKEND_REFILL_ROUNDS + 1):
+                search_kwargs: dict[str, Any] = {
+                    "query": request.query,
+                    "context": context,
+                    "filters": filters,
+                    "top_k": fetch_k,
+                    "mode": mode,
+                    "record_kind": "knowledge_object",
+                }
+                if supports_exclude_ids and rejected_ids:
+                    search_kwargs["exclude_ids"] = sorted(rejected_ids)
 
+                hits = self.retrieval_backend.search(**search_kwargs)
+                if hits:
+                    ranker_ver = hits[0].ranker_version
+
+                round_accepted: list[tuple[Any, Any, Any, Any]] = []
+                round_new_rejections = 0
+                for hit in hits:
+                    allowed, reason, records = _validate_hit(hit.id)
+                    if not allowed:
+                        if hit.id not in rejected_ids:
+                            rejected_ids.add(hit.id)
+                            r_key = reason or "access_scope"
+                            backend_rejected_by_reason[r_key] = backend_rejected_by_reason.get(r_key, 0) + 1
+                            round_new_rejections += 1
+                        continue
+                    assert records is not None
+                    ko, evidence_item, bundle = records
+                    round_accepted.append((hit, ko, evidence_item, bundle))
+                    if len(round_accepted) >= request.top_k:
+                        break
+
+                accepted_pairs = round_accepted
+                exhausted = len(hits) < fetch_k
+
+                if not supports_exclude_ids:
+                    break
+                if round_new_rejections == 0:
+                    if (
+                        mode == "hybrid"
+                        and fetch_k != request.top_k
+                        and max(60, fetch_k * 5) != max(60, request.top_k * 5)
+                        and accepted_pairs
+                        and round_idx < self._MAX_BACKEND_REFILL_ROUNDS
+                        and len(rejected_ids) < self._MAX_BACKEND_EXCLUDED_IDS
+                        and time.monotonic() < refill_deadline
+                    ):
+                        fetch_k = request.top_k
+                        continue
+                    break
+                if not accepted_pairs and exhausted:
+                    break
+                if (
+                    round_idx >= self._MAX_BACKEND_REFILL_ROUNDS
+                    or len(rejected_ids) >= self._MAX_BACKEND_EXCLUDED_IDS
+                    or time.monotonic() >= refill_deadline
+                ):
+                    break
+
+                if len(accepted_pairs) >= request.top_k or exhausted:
+                    fetch_k = request.top_k
+                else:
+                    discovery_step += 1
+                    fetch_k = min(100, max(request.top_k, 12 * (2 ** (discovery_step - 1))))
+
+            backend_rejected = len(rejected_ids)
+            results: list[RetrievalResult] = []
+            for hit, ko, evidence_item, bundle in accepted_pairs[: request.top_k]:
                 results.append(
                     RetrievalResult(
                         result_id=ko.knowledge_object_id,
@@ -419,6 +510,7 @@ class SearchGateway:
                 filters=filters,
                 now=now,
                 require_citations=request.require_citations,
+                purpose=request.purpose,
             )
             if not allowed:
                 rejected += 1

@@ -20,6 +20,12 @@ except ImportError:
     _PGVECTOR_AVAILABLE = False
 
 from services.search.filters import (
+    E2E_CONNECTOR_ID_PREFIXES,
+    E2E_CONTENT_REF_PREFIXES,
+    E2E_DATA_ORIGINS,
+    E2E_METADATA_KEYS,
+    E2E_PROVIDER_MARKER,
+    INDEX_TEST_ORIGIN_METADATA_KEY,
     SearchAccessContext,
     SearchCapabilityUnavailableError,
     SearchFilters,
@@ -514,6 +520,7 @@ class PostgresRetrievalBackend:
         *,
         access_context: SearchAccessContext | None = None,
         limit: int | None = None,
+        exclude_ids: Sequence[str] | None = None,
     ) -> list[RetrievalHitItem]:
         ctx = context or access_context
         if ctx is None:
@@ -567,6 +574,7 @@ class PostgresRetrievalBackend:
             else:
                 effective_pools = set(filters.capital_pool_scope)
 
+        excluded = [str(item).strip() for item in (exclude_ids or ()) if str(item).strip()]
         params: dict[str, Any] = {
             "query": query,
             "lexical_query": lex_query,
@@ -574,6 +582,7 @@ class PostgresRetrievalBackend:
             "environment": ctx.environment,
             "allowed_access_scopes": list(effective_access),
             "license_scopes": list(effective_licenses),
+            "entitlements": list(ctx.entitlements),
             "persona_id": ctx.persona_id,
             "workspace_id": ctx.workspace_id,
             "role_refs": list(ctx.role_refs),
@@ -586,6 +595,14 @@ class PostgresRetrievalBackend:
             "event_time_lte": _parse_iso(filters.event_time_lte) if (filters and filters.event_time_lte) else None,
             "available_time_cutoff": cutoff_dt,
             "record_kind": record_kind,
+            "exclude_ids": excluded or None,
+            "include_test_origin": bool(filters and filters.include_test_origin),
+            "index_test_origin_key": INDEX_TEST_ORIGIN_METADATA_KEY,
+            "e2e_connector_id_prefixes": list(E2E_CONNECTOR_ID_PREFIXES),
+            "e2e_content_ref_prefixes": list(E2E_CONTENT_REF_PREFIXES),
+            "e2e_metadata_keys": list(E2E_METADATA_KEYS),
+            "e2e_provider_marker": E2E_PROVIDER_MARKER,
+            "e2e_data_origins": sorted(E2E_DATA_ORIGINS),
             "top_k": actual_top_k,
         }
 
@@ -593,9 +610,22 @@ class PostgresRetrievalBackend:
             is_active = TRUE
             AND tenant_id = %(tenant_id)s::text
             AND (%(record_kind)s::text IS NULL OR record_kind = %(record_kind)s::text)
+            AND (%(exclude_ids)s::text[] IS NULL OR NOT (id = ANY(%(exclude_ids)s::text[])))
             AND (%(environment)s::text = ANY(environment_scope) OR environment_scope = '{}')
             AND ('public' = ANY(access_scope) OR access_scope && %(allowed_access_scopes)s::text[])
             AND (license_scope = ANY(%(license_scopes)s::text[]))
+            AND (
+                NOT (metadata ? 'entitlement_tags')
+                OR jsonb_typeof(metadata -> 'entitlement_tags') <> 'array'
+                OR jsonb_array_length(metadata -> 'entitlement_tags') = 0
+                OR (
+                    ARRAY(
+                        SELECT btrim(v)
+                        FROM jsonb_array_elements_text(metadata -> 'entitlement_tags') AS v
+                        WHERE btrim(v) <> ''
+                    ) <@ %(entitlements)s::text[]
+                )
+            )
             AND (persona_id IS NULL OR (%(persona_id)s::text IS NOT NULL AND persona_id = %(persona_id)s::text))
             AND (workspace_id IS NULL OR (%(workspace_id)s::text IS NOT NULL AND workspace_id = %(workspace_id)s::text))
             AND (cardinality(role_scope) = 0 OR role_scope && %(role_refs)s::text[])
@@ -607,6 +637,35 @@ class PostgresRetrievalBackend:
             AND (%(event_time_gte)s::timestamptz IS NULL OR event_time >= %(event_time_gte)s::timestamptz)
             AND (%(event_time_lte)s::timestamptz IS NULL OR event_time <= %(event_time_lte)s::timestamptz)
             AND (available_time IS NULL OR available_time <= %(available_time_cutoff)s::timestamptz)
+            AND (
+                %(include_test_origin)s::boolean = TRUE
+                OR NOT (
+                    COALESCE((metadata -> %(index_test_origin_key)s::text) = 'true'::jsonb, FALSE)
+                    OR EXISTS (
+                        SELECT 1
+                        FROM unnest(%(e2e_connector_id_prefixes)s::text[]) AS p
+                        WHERE starts_with(btrim(COALESCE(metadata ->> 'connector_id', '')), p)
+                    )
+                    OR EXISTS (
+                        SELECT 1
+                        FROM unnest(%(e2e_content_ref_prefixes)s::text[]) AS p
+                        WHERE starts_with(btrim(COALESCE(metadata ->> 'content_ref', '')), p)
+                           OR starts_with(btrim(COALESCE(metadata ->> 'canonical_url', '')), p)
+                           OR starts_with(COALESCE(content_ref, ''), p)
+                    )
+                    OR EXISTS (
+                        SELECT 1
+                        FROM unnest(%(e2e_metadata_keys)s::text[]) AS k
+                        WHERE metadata ? k
+                          AND metadata -> k IS NOT NULL
+                          AND metadata -> k NOT IN ('null'::jsonb, 'false'::jsonb, '""'::jsonb, '0'::jsonb, '[]'::jsonb, '{}'::jsonb)
+                    )
+                    OR strpos(lower(COALESCE(metadata ->> 'provider', '')), %(e2e_provider_marker)s::text) > 0
+                    OR COALESCE((metadata -> 'is_test') = 'true'::jsonb, FALSE)
+                    OR COALESCE((metadata -> 'test_only') = 'true'::jsonb, FALSE)
+                    OR lower(btrim(COALESCE(metadata ->> 'data_origin', ''))) = ANY(%(e2e_data_origins)s::text[])
+                )
+            )
         """
 
         tsquery_sql = "plainto_tsquery('simple', %(lexical_query)s)"

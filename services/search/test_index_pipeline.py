@@ -769,3 +769,78 @@ def test_inactive_canonical_object_is_not_treated_as_missing(tmp_path):
         again = pipeline.run(triggered_by="scheduled_refresh")
         assert again.incremental_count == 0
     assert len(backend.indexed_batches) == 1
+
+
+def test_index_record_projects_upstream_test_origin_and_entitlement_tags_and_clears_on_correction():
+    from services.search.filters import INDEX_TEST_ORIGIN_METADATA_KEY
+    from services.search.index_pipeline import _knowledge_object_to_retrieval_record
+
+    repo = InMemoryEvidenceRepository()
+    src = SourceRecord(
+        source_id="src-up-1",
+        connector_id="conn-ordinary",
+        source_type="paper",
+        title="Deployed E2E wording discussion",
+        content_ref="note://research/up-1",
+        metadata={"tenant_id": "tenant-x"},
+    )
+    item = EvidenceItem(
+        evidence_item_id="evi-up-1",
+        source_id=src.source_id,
+        item_type="text_chunk",
+        content_ref="note://research/up-1",
+        citation_label="cite-up-1",
+        body="Meaningful wording resembling test run_token without test provenance.",
+        metadata={"tenant_id": "tenant-x", "e2e_run_token": "tok-item-only"},
+    )
+    bundle = EvidenceBundle(
+        evidence_bundle_id="evb-up-1",
+        source_ids=[src.source_id],
+        evidence_item_ids=[item.evidence_item_id],
+        summary="Bundle",
+        citation_refs=[item.citation_label],
+        confidence=1.0,
+        license_scope="collector_public_web",
+        access_scope=["research"],
+        created_by="source-ingest",
+        entitlement_tags=["paper-research"],
+        metadata={"tenant_id": "tenant-x"},
+    )
+    ko = KnowledgeObject(
+        knowledge_object_id="ko-up-1",
+        source_id=src.source_id,
+        evidence_item_id=item.evidence_item_id,
+        evidence_bundle_id=bundle.evidence_bundle_id,
+        title=src.title,
+        text=item.body,
+        source_type="paper",
+        license_scope="collector_public_web",
+        access_scope=["research"],
+        environment_scope=["paper"],
+        metadata={"tenant_id": "tenant-x"},
+    )
+    repo.add_source_record(src)
+    repo.add_evidence_item(item)
+    repo.add_bundle(bundle)
+    repo.add_knowledge_object(ko)
+
+    # Upstream-only marker on EvidenceItem projects _index_test_origin=True without mutating ko.metadata.
+    rec_marked = _knowledge_object_to_retrieval_record(ko, repo)
+    assert rec_marked.metadata.get(INDEX_TEST_ORIGIN_METADATA_KEY) is True
+    assert rec_marked.metadata.get("entitlement_tags") == ["paper-research"]
+    assert INDEX_TEST_ORIGIN_METADATA_KEY not in ko.metadata
+
+    # When corrected (upstream marker removed), re-indexing clears _index_test_origin.
+    clean_item = EvidenceItem(
+        evidence_item_id="evi-up-1",
+        source_id=src.source_id,
+        item_type="text_chunk",
+        content_ref="note://research/up-1",
+        citation_label="cite-up-1",
+        body=item.body,
+        metadata={"tenant_id": "tenant-x"},
+    )
+    repo.add_evidence_item(clean_item)
+    rec_clean = _knowledge_object_to_retrieval_record(ko, repo)
+    assert INDEX_TEST_ORIGIN_METADATA_KEY not in rec_clean.metadata
+    assert rec_clean.metadata.get("entitlement_tags") == ["paper-research"]
