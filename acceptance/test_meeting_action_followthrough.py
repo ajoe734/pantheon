@@ -171,6 +171,44 @@ def test_complete_contract_example_passes_only_as_component_validation():
     assert r["result_use"] == [{"ticket_id": TID, "status": "used", "observed_packets": [RPID], "used_packets": [RPID]}]
 
 
+@pytest.mark.parametrize("collision", [False, True])
+def test_next_meeting_compares_new_work_with_original_identity_alongside_valid_return(collision):
+    d = submission_review_chain()
+    m1, m2, original = d[MP]["data"], d[maf.MEETING_PATH.format(M2)]["data"], d[TP]
+    m2["case_file_items"] = copy.deepcopy(m1["case_file_items"])
+    # The original owner really returned its submitted revision. That alone
+    # must never conceal a second ticket created from the original identity.
+    original["action_state"] = "returned"
+    original["review_decision"]["decision"] = "return"
+    original["lifecycle_history"][-1]["action"] = "return"
+    original["lifecycle_history"][-1]["review_decision"]["decision"] = "return"
+    m2["prior_action_reviews"][0]["decision"] = "return"
+    sources = ["independent-work"] + ([TID] if collision else [])
+    m2["actions"] = []
+    for source in sources:
+        aid = "rt-action-" + maf._digest([SCOPE[0], M2, source])[:32]
+        action = {**copy.deepcopy(m1["actions"][0]), "source_action_id": source,
+                  "action_id": aid, "ticket_id": aid}
+        ticket = {**copy.deepcopy(original), "ticket_id": aid, "action_id": aid,
+                  "action_state": "open", "revision": 0, "lifecycle_history": [],
+                  "review_decision": None, "evidence_refs": [], "evidence_notes": [],
+                  "meeting_action": {**original["meeting_action"], "meeting_id": M2, "source_action_id": source}}
+        d[maf.TICKET_PATH.format(aid)] = ticket
+        m2["actions"].append(action)
+    unavailable = []
+    result, fails = maf.check_next_meeting([original], m1, m2, unavailable, fetch(d))
+    assert unavailable == [] and result["decision_answered"] == [TID]
+    assert result["new_work"][0]["status"] == "independent"
+    if collision:
+        assert len(fails) == 1 and fails[0].startswith("m2_new_action_reuses_original_ticket:")
+        assert result["new_work"][1]["status"] == "original_identity_collision"
+    else:
+        assert fails == []
+    d[maf.TICKET_PATH.format(m2["actions"][0]["action_id"])]["tenant_id"] = "foreign"
+    assert any(f.startswith("ticket_wrong_tenant:") for f in
+               maf.check_next_meeting([original], m1, m2, [], fetch(d))[1])
+
+
 def test_original_single_packet_submission_and_m2_counterexample_stays_pending():
     r = run(submission_review_chain(), M2)
     assert r["pending"] and not r["passed"] and r["failed"] == [] and r["unavailable"] == []

@@ -785,6 +785,9 @@ def test_normal_chair_provider_schema_carries_explicit_adoption_and_prior_result
     assert 'Real saved comparison costs 12 bps' in prompt
     assert 'Round suggestions are advisory' in prompt and 'criterion' in prompt
     assert 'zero proposals is valid' in prompt and 'can_receive_persona_action' in prompt
+    assert 'decision=return' in prompt and 'correction required' in prompt
+    assert 'Never repeat a prior action_id or ticket_id' in prompt
+    assert 'same assignee' in prompt and 'prior research as cited support' in prompt
     assert 'execution_authority=none' in prompt
     schema = _extract_prompt_schema(prompt)['properties']['event_content']
     jsonschema.validate(event, schema)

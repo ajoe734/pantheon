@@ -1,0 +1,88 @@
+{
+  "task_id": "CONSULT-CHAIR-ORIGINAL-RETURN-20261203",
+  "owner": "Codex2",
+  "reviewer": "Antigravity",
+  "register_class": "RC2 WP2.3",
+  "scope": "Chair original-ticket identity at existing prompt/adoption/frozen-dispatch boundary; read-only followthrough comparison.",
+  "verification": [
+    {
+      "command": "timeout 180s /tmp/meeting-adoption-venv/bin/python -m pytest services/consultation/tests/test_persona_meetings.py services/consultation/tests/test_meeting_action_review_evidence_binding.py -q --disable-warnings",
+      "result": "225 passed, 1 warning",
+      "exit_code": 0
+    },
+    {
+      "command": "RESEARCH_MEETING_TEST_DSN=<isolated local PostgreSQL16> timeout 120s /tmp/meeting-adoption-venv/bin/python -m pytest services/consultation/tests/test_persona_meeting_action_loop.py -q --disable-warnings",
+      "result": "11 passed, 133 warnings; no skips",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 120s /tmp/meeting-adoption-venv/bin/python -m pytest services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py -q --disable-warnings",
+      "result": "57 passed, 1 warning",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 120s /tmp/meeting-adoption-venv/bin/python -m pytest acceptance/test_meeting_action_followthrough.py -q --disable-warnings",
+      "result": "136 passed",
+      "exit_code": 0
+    },
+    {
+      "command": "PYTHONPATH=. /tmp/meeting-adoption-venv/bin/python docs/deployment/evidence/CONSULT-CHAIR-ORIGINAL-RETURN-20261203/replay.py",
+      "result": "four exact historical-ID replay assertions passed; local synthetic evidence; no owner write",
+      "exit_code": 0
+    },
+    {
+      "command": "git diff --check",
+      "result": "passed",
+      "exit_code": 0
+    }
+  ],
+  "verification_limits": [
+    "Model doubled at adapter/Consultation boundary; real Research HTTP routes and isolated PostgreSQL16.",
+    "System python3 lacks pytest; validation uses the existing meeting-adoption venv.",
+    "Initial new-test failures were corrected: creation history has no action key, and same-lane owner results require continuation after the existing one-ticket page. Final batches all exited zero.",
+    "Full Consultation batch ran before the final legacy request-only GET recovery was added; the full real-owner loop batch covers that addition."
+  ],
+  "fixtures": {
+    "qinghe-dec3-two-ticket-requirements.json": "ca3178327d31675066cfa665b19d0dacfa9fb0683c00dc6fd703592a8ecc0a05",
+    "qinghe-dec3-review-after-rounds.json": "0c23495213e1527b4fece009d15d4c5bde6321bc22c32f884120c11fdb14552a",
+    "historical-validator-replay.json": "7a4f9ae5a1c974a1cafd7edcd27d64c2186b180ea51ad62777c2d218673fde04",
+    "replay-result.json": "b8e8428259d04952937beea136cf56d513d75fef56751a0019f600ed74dd37ed"
+  },
+  "historical_release": {
+    "fe": "7c8db4d5a5f47d6dc05e3c6ade59053fbf273f8c",
+    "fe_expected_bff": "aec6ccbf0614165aa3b461a734b38b48de4a3668",
+    "bff": "aec6ccbf0614165aa3b461a734b38b48de4a3668",
+    "root": "47058752143"
+  },
+  "historical_duplicate": {
+    "ticket_id": "rt-action-5ee04f8ab2ab649d87a377035cdac83e",
+    "state": "open",
+    "revision": 0,
+    "disposition": "Unchanged; requires WP2.3 coordinator and Research owner decision; no close/archive/duplicate-cancel action exists for meeting tickets."
+  },
+  "hosted": {
+    "accepted": false,
+    "followup_task": "PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112",
+    "required": "Exact served FE/BFF and Consultation source identity plus real fresh chair return and independent original/new ticket reads. Historical pair and local replay do not attest fix."
+  },
+  "runtime_budget": "README.md#runtime-budget; no new writer/cadence or ledger shape; existing storage-manifest entries retained; no deletion of open work.",
+  "residual_findings": [
+    {
+      "class": "RC2 WP2.3",
+      "owner": "WP2.3 coordinator / Research write owner",
+      "finding": "Historical open duplicate remains an obligation; explicit owner disposition needed, not fabricated completion."
+    },
+    {
+      "class": "RC3 WP3.1",
+      "owner": "Existing storage-retention work package",
+      "finding": "Existing ledger and Consultation historical retention have no verified whole-store cap; unchanged, registered pre-existing limitation."
+    }
+  ],
+  "not_changing": [
+    "P0-C async/native-child preparation",
+    "P0-B rollout gate",
+    "Research owner semantics/history",
+    "product frontend",
+    "capital or trading state"
+  ]
+}

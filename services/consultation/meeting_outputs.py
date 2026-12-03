@@ -1474,6 +1474,30 @@ def dispatch_meeting_actions(meeting: dict[str, Any], *, store_path: str | Path 
             if delivered is not None:
                 results.append(copy.deepcopy(delivered))
                 continue
+            if saved.get("request") is not None:
+                # An older producer may have committed its POST and lost the
+                # response before saving a receipt. Resolve that uncertainty
+                # by the existing deterministic Research identity, never POST
+                # the now-refused source again or hide an open duplicate.
+                digest = hashlib.sha256(json.dumps([tenant, mid, str(source).strip()],
+                    sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
+                tid = "rt-action-" + digest[:32]
+                try:
+                    ticket = _ticket_receipt(_action_request("GET", "/api/research/tickets/" + tid,
+                        tenant, transport=transport), tenant, ticket_id=tid,
+                        origin=saved["request"]["meeting_action"])
+                    if ticket.get("owner") != saved["request"].get("owner"):
+                        raise MeetingOutputRoutingError("research_owner_assignment_mismatch", status_code=502)
+                    receipt = {"action_id": tid, "ticket_id": tid, "state": ticket["action_state"],
+                               "downstream": action_snapshot(ticket)["downstream"], "dispatch_error": None}
+                    ledger.put(key, {"request": saved["request"], "receipt": receipt})
+                    results.append({**action, **receipt})
+                    continue
+                except Exception as exc:
+                    if not isinstance(exc, MeetingOutputRoutingError) or exc.status_code != 404:
+                        results.append({**action, "state": "dispatch_pending",
+                                        "dispatch_error": "prior_ticket_source_dispatch_receipt_unresolved"})
+                        continue
             # Terminal refusal, not an owner outage. In particular do not block
             # the valid action_reviews in this same frozen chair response.
             results.append({**action, "state": "rejected", "rejection_reason": error,
