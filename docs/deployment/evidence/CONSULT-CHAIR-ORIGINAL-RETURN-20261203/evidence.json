@@ -110,7 +110,7 @@
     "Full Consultation batch preceded the final legacy request-only GET recovery and detail-projection assertion; final post-rebase 19-case focused batch and full 11-case real-owner batch cover those additions.",
     "One post-rebase real-owner setup attempt failed because Docker reassigned its ephemeral host port after restart. Read the actual port and reran: terminal result 11 passed, zero skipped; setup errors are not counted as passes."
   ],
-  "source_tested_commit": "42da4f8dd55b0ce864261d3883e64da077c75e59",
+  "source_tested_commit": "c812f7bcd63570d27eb4b97a213acd914015339f",
   "verification_limits": [
     "No new model turn or hosted product write; source proof is local fixture validation, not hosted acceptance.",
     "The model is doubled at the adapter/Consultation seam. Actual Research HTTP routes and PostgreSQL16 exercise real one-ticket page continuation, original return/review, independent dispatch and restart readback.",
@@ -200,9 +200,19 @@
         "ticket_visible": true
       }
     },
-    "runtime_budget": "Unchanged existing cadence, caps, request/receipt schema and cleanup; no additional ledger writes on these cache paths. README runtime budget still applies."
+    "runtime_budget": "Unchanged existing cadence, caps, request/receipt schema and cleanup; no additional ledger writes on these cache paths. README runtime budget still applies.",
+    "base_refresh": {
+      "dev": "918c0ac2f23aea1580ec7c4cac795bbd1e030c70",
+      "merge": "c812f7bcd63570d27eb4b97a213acd914015339f",
+      "scope": "Current dev changed Research template-search dates, outside this task. Consultation product/test bytes are unchanged by merge. Repeat actual Research loop and focused human/history/page controls passed after refresh."
+    }
   },
   "verification": [
+    {
+      "command": "TMPDIR=/dev/shm/consult-original-return-validation timeout 240s .venv-pantheon/bin/python -m pytest services/consultation/tests/test_persona_meetings.py services/consultation/tests/test_meeting_action_review_evidence_binding.py -q --disable-warnings -p no:cacheprovider --basetemp=/dev/shm/consult-original-return-validation/human-consultation",
+      "result": "258 passed, 1 warning in 198.83s; before base refresh, identical Consultation product/test bytes",
+      "exit_code": 0
+    },
     {
       "command": "timeout 60s .venv-pantheon/bin/python -m pytest services/consultation/tests/test_persona_meetings.py -q -k 'cached_human_receipt or historical_duplicate or paged_research_ticket_source or human_reason_frozen or human_action_requires or frozen_invented_human' --disable-warnings -p no:cacheprovider --basetemp=/dev/shm/consult-original-return-validation/cached-after",
       "result": "37 passed, 157 deselected, 1 warning in 4.59s",
@@ -231,6 +241,21 @@
     {
       "command": "PYTHONPATH=. timeout 30s .venv-pantheon/bin/python <supplied evidence directory>/replay-chair-paged-prior-identity.py docs/deployment/evidence/CONSULT-CHAIR-ORIGINAL-RETURN-20261203/qinghe-dec3-two-ticket-requirements.json 42da4f8dd55b0ce864261d3883e64da077c75e59",
       "result": "Loaded/plain-next-page/typed-next-page refused; independent-v14-valuation adopted; no writes",
+      "exit_code": 0
+    },
+    {
+      "command": "RESEARCH_MEETING_TEST_DSN=postgresql://postgres@127.0.0.1:32907/postgres TMPDIR=/dev/shm/consult-original-return-validation timeout 120s .venv-pantheon/bin/python -m pytest services/consultation/tests/test_persona_meeting_action_loop.py -q --disable-warnings -p no:cacheprovider --basetemp=/dev/shm/consult-original-return-validation/human-research-merged",
+      "result": "13 passed, 157 warnings in 18.47s; zero skips; after base refresh",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 60s .venv-pantheon/bin/python -m pytest services/consultation/tests/test_persona_meetings.py -q -k 'cached_human_receipt or historical_duplicate or paged_research_ticket_source or human_reason_frozen or human_action_requires or frozen_invented_human' --disable-warnings -p no:cacheprovider --basetemp=/dev/shm/consult-original-return-validation/human-focused-merged",
+      "result": "37 passed, 157 deselected, 1 warning in 5.05s; after base refresh",
+      "exit_code": 0
+    },
+    {
+      "command": "git diff --check",
+      "result": "passed",
       "exit_code": 0
     }
   ]
