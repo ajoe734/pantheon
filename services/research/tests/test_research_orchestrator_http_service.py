@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from unittest import mock
 
@@ -1537,3 +1538,610 @@ def test_retry_applies_the_same_retrain_action_gate_as_run_creation(
     assert spy.call_count == 1
     client.post(f"/api/research-orchestrator/runs/{parent2['run_id']}/retry", json={"idempotency_key": "gate-retry-2"})
     assert spy.call_count == 2
+
+
+def test_cancel_run_stores_typed_cancellation_field_and_event() -> None:
+    module = _load_service_module()
+    client = TestClient(module.app)
+
+    task = client.post(
+        "/api/research-orchestrator/tasks",
+        json={"title": "Cancel run typed reason", "objective": "template search"},
+    ).json()
+    run = client.post(
+        f"/api/research-orchestrator/tasks/{task['task_id']}/runs",
+        json={
+            "idempotency_key": "cancel-typed-1",
+            "adapter": "stub",
+            "parameters": {"action_type": "template_search", "demand_id": "rd-cancel-1"},
+        },
+    ).json()
+
+    reason = "Stop this Dev paper attempt after two confirmed 3 GiB Research memory kills"
+    canceled_at = "2026-12-03T18:26:25Z"
+    resp = client.post(
+        f"/api/research-orchestrator/runs/{run['run_id']}/cancel",
+        json={"reason": reason, "actor_id": "operator", "canceled_at": canceled_at},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["status"] == "canceled"
+    assert body["cancellation_fence"] == canceled_at
+    assert body["completed_at"] == canceled_at
+    assert body["cancellation"] == {
+        "code": "run_canceled",
+        "reason": reason,
+        "actor": "operator",
+        "canceled_at": canceled_at,
+    }
+    cancel_events = [e for e in body["events"] if e["event_type"] == "run_canceled"]
+    assert len(cancel_events) == 1
+    assert cancel_events[0]["summary"] == reason
+    assert cancel_events[0]["actor"] == "operator"
+
+    # Persisted on research_runs.json and exposed on /runs/{id}/status.
+    persisted = module.store.get_run(run["run_id"])
+    assert persisted is not None
+    assert persisted["cancellation"] == body["cancellation"]
+    status_resp = client.get(f"/api/research-orchestrator/runs/{run['run_id']}/status")
+    assert status_resp.status_code == 200
+    assert status_resp.json()["cancellation"] == body["cancellation"]
+
+    # Repeat cancel is idempotent and does not duplicate events or mutate cancellation.
+    again = client.post(
+        f"/api/research-orchestrator/runs/{run['run_id']}/cancel",
+        json={"reason": "different reason", "actor_id": "other"},
+    )
+    assert again.status_code == 200
+    assert again.json()["cancellation"] == body["cancellation"]
+    assert len([e for e in again.json()["events"] if e["event_type"] == "run_canceled"]) == 1
+
+
+def test_cancel_task_writes_typed_cancellation_field_and_event_on_active_runs() -> None:
+    module = _load_service_module()
+    client = TestClient(module.app)
+
+    task_id = "rtask-cancel-typed"
+    module.store.put_task({"task_id": task_id, "id": task_id, "status": "running", "tenant_id": "tenant-dev"})
+    module.store.put_run(
+        {
+            "run_id": "rrun-active-queued",
+            "id": "rrun-active-queued",
+            "task_id": task_id,
+            "tenant_id": "tenant-dev",
+            "status": "queued",
+            "adapter": "stub",
+            "parameters": {"action_type": "template_search", "demand_id": "rd-task-cancel"},
+            "events": [],
+        }
+    )
+    module.store.put_run(
+        {
+            "run_id": "rrun-active-running",
+            "id": "rrun-active-running",
+            "task_id": task_id,
+            "tenant_id": "tenant-dev",
+            "status": "running",
+            "adapter": "stub",
+            "parameters": {"action_type": "template_search", "demand_id": "rd-task-cancel"},
+            "events": [],
+        }
+    )
+    module.store.put_run(
+        {
+            "run_id": "rrun-already-completed",
+            "id": "rrun-already-completed",
+            "task_id": task_id,
+            "tenant_id": "tenant-dev",
+            "status": "completed",
+            "adapter": "stub",
+            "parameters": {"action_type": "template_search", "demand_id": "rd-task-cancel"},
+            "events": [],
+        }
+    )
+
+    reason = "Operator canceled parent task due to memory spike"
+    canceled_at = "2026-12-03T19:00:00Z"
+    resp = client.post(
+        f"/api/research-orchestrator/tasks/{task_id}/cancel",
+        json={"reason": reason, "actor_id": "ops-lead", "canceled_at": canceled_at},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == "canceled"
+
+    for rid in ("rrun-active-queued", "rrun-active-running"):
+        run = module.store.get_run(rid)
+        assert run is not None
+        assert run["status"] == "canceled"
+        assert run["cancellation_fence"] == canceled_at
+        assert run["completed_at"] == canceled_at
+        assert run["cancellation"] == {
+            "code": "run_canceled",
+            "reason": reason,
+            "actor": "ops-lead",
+            "canceled_at": canceled_at,
+        }
+        cancel_events = [e for e in run["events"] if e["event_type"] == "run_canceled"]
+        assert len(cancel_events) == 1
+        assert cancel_events[0]["summary"] == reason
+        assert cancel_events[0]["actor"] == "ops-lead"
+
+    completed = module.store.get_run("rrun-already-completed")
+    assert completed is not None
+    assert completed["status"] == "completed"
+    assert "cancellation" not in completed
+    assert completed["events"] == []
+
+
+@pytest.mark.parametrize("initial_status", ["queued", "running"])
+def test_startup_recovery_writes_typed_cancellation_field_naming_startup_recovery(
+    initial_status: str,
+) -> None:
+    module = _load_service_module()
+    stage = {"stage_id": "s1", "stage_type": "prototype_backtest", "dependencies": []}
+
+    # Case 1: fenced run recovered on startup.
+    task_fenced = f"rtask-fenced-{initial_status}"
+    plan_fenced = {"plan_id": f"plan-{task_fenced}", "task_id": task_fenced, "stages": [stage]}
+    module.store.put_task({"task_id": task_fenced, "id": task_fenced, "status": "running"})
+    module.store.put_run(
+        {
+            "run_id": f"rrun-fenced-{initial_status}",
+            "id": f"rrun-fenced-{initial_status}",
+            "task_id": task_fenced,
+            "stage_id": "s1",
+            "status": initial_status,
+            "cancellation_fence": "2026-12-03T18:00:00Z",
+            "adapter": "prototype_backtest",
+            "parameters": {"stage": stage, "plan": plan_fenced},
+            "events": [],
+        }
+    )
+
+    # Case 2: active run persisted while task was running, then parent task became canceled/fenced before crash.
+    task_canceled = f"rtask-parent-canceled-{initial_status}"
+    plan_canceled = {"plan_id": f"plan-{task_canceled}", "task_id": task_canceled, "stages": [stage]}
+    module.store.put_task({"task_id": task_canceled, "id": task_canceled, "status": "running"})
+    module.store.put_run(
+        {
+            "run_id": f"rrun-parent-canceled-{initial_status}",
+            "id": f"rrun-parent-canceled-{initial_status}",
+            "task_id": task_canceled,
+            "stage_id": "s1",
+            "status": initial_status,
+            "adapter": "prototype_backtest",
+            "parameters": {"stage": stage, "plan": plan_canceled},
+            "events": [],
+        }
+    )
+    module.store.put_task(
+        {
+            "task_id": task_canceled,
+            "id": task_canceled,
+            "status": "canceled",
+            "cancellation_fence": "2026-12-03T18:05:00Z",
+        }
+    )
+
+    module.resume_queued_plan_stages()
+
+    fenced = module.store.get_run(f"rrun-fenced-{initial_status}")
+    assert fenced is not None
+    assert fenced["status"] == "canceled"
+    assert fenced["cancellation_fence"] == "2026-12-03T18:00:00Z"
+    assert fenced["completed_at"]
+    assert fenced["cancellation"]["code"] == "run_canceled"
+    assert "startup recovery" in fenced["cancellation"]["reason"].lower()
+    assert fenced["cancellation"]["actor"] == "startup_recovery"
+    assert any(e["event_type"] == "run_canceled" for e in fenced["events"])
+
+    parent_canceled = module.store.get_run(f"rrun-parent-canceled-{initial_status}")
+    assert parent_canceled is not None
+    assert parent_canceled["status"] == "canceled"
+    assert parent_canceled["cancellation_fence"]
+    assert parent_canceled["completed_at"]
+    assert parent_canceled["cancellation"]["code"] == "run_canceled"
+    assert "startup recovery" in parent_canceled["cancellation"]["reason"].lower()
+    assert parent_canceled["cancellation"]["actor"] == "startup_recovery"
+    assert any(e["event_type"] == "run_canceled" for e in parent_canceled["events"])
+
+
+def test_stale_worker_put_run_preserves_cancellation_provenance_and_events() -> None:
+    module = _load_service_module()
+    client = TestClient(module.app)
+
+    # 1. Real run cancel HTTP route -> stale pre-cancel snapshot put_run (including stale failure/search fields).
+    task_id = "rtask-stale-run-cancel"
+    module.store.put_task({"task_id": task_id, "id": task_id, "status": "running", "tenant_id": "tenant-dev"})
+    module.store.put_run(
+        {
+            "run_id": "rrun-stale-run-cancel",
+            "id": "rrun-stale-run-cancel",
+            "task_id": task_id,
+            "tenant_id": "tenant-dev",
+            "status": "running",
+            "adapter": "template_demand_gate",
+            "parameters": {"action_type": "template_search", "demand_id": "rd-stale-1"},
+            "events": [
+                {
+                    "event_id": "revt-stale-001",
+                    "event_type": "run_queued",
+                    "summary": "Queued",
+                    "actor": "scheduler",
+                    "run_id": "rrun-stale-run-cancel",
+                    "emitted_at": "2026-12-03T18:20:00Z",
+                    "sequence_number": 1,
+                }
+            ],
+        }
+    )
+    stale_run_snapshot = module.store.get_run("rrun-stale-run-cancel")
+    assert stale_run_snapshot is not None
+
+    reason = "Stop this Dev paper attempt after two confirmed 3 GiB Research memory kills"
+    canceled_at = "2026-12-03T18:26:25Z"
+    resp = client.post(
+        "/api/research-orchestrator/runs/rrun-stale-run-cancel/cancel",
+        json={"reason": reason, "actor_id": "operator", "canceled_at": canceled_at},
+    )
+    assert resp.status_code == 200, resp.text
+
+    stale_run_snapshot["status"] = "running"
+    stale_run_snapshot["updated_at"] = "2026-12-03T18:26:26Z"
+    fenced = module.store.put_run(stale_run_snapshot)
+    assert fenced["status"] == "canceled"
+    assert fenced["cancellation_fence"] == canceled_at
+    assert fenced["completed_at"] == canceled_at
+    assert fenced["cancellation"] == {
+        "code": "run_canceled",
+        "reason": reason,
+        "actor": "operator",
+        "canceled_at": canceled_at,
+    }
+    assert any(e["event_type"] == "run_canceled" and e["summary"] == reason for e in fenced["events"])
+
+    # A stale failure/result snapshot cannot inject rejection/template_search over the canceled run.
+    stale_late_result = dict(stale_run_snapshot)
+    stale_late_result["status"] = "failed"
+    stale_late_result["rejection"] = {"detail": "stale_worker_error"}
+    stale_late_result["template_search"] = {"reason": "stale_search_reason"}
+    fenced_late = module.store.put_run(stale_late_result)
+    assert fenced_late["status"] == "canceled"
+    assert fenced_late["cancellation"]["reason"] == reason
+    assert "rejection" not in fenced_late
+    assert "template_search" not in fenced_late
+
+    # 2. Real task cancel HTTP route -> stale pre-cancel snapshot put_run.
+    task2_id = "rtask-stale-task-cancel"
+    module.store.put_task({"task_id": task2_id, "id": task2_id, "status": "running", "tenant_id": "tenant-dev"})
+    module.store.put_run(
+        {
+            "run_id": "rrun-stale-task-cancel",
+            "id": "rrun-stale-task-cancel",
+            "task_id": task2_id,
+            "tenant_id": "tenant-dev",
+            "status": "running",
+            "adapter": "template_demand_gate",
+            "parameters": {"action_type": "template_search", "demand_id": "rd-stale-2"},
+            "events": [],
+        }
+    )
+    stale_task_run = module.store.get_run("rrun-stale-task-cancel")
+    assert stale_task_run is not None
+
+    task_reason = "Operator canceled parent task during in-flight template search"
+    task_canceled_at = "2026-12-03T18:30:00Z"
+    task_resp = client.post(
+        f"/api/research-orchestrator/tasks/{task2_id}/cancel",
+        json={"reason": task_reason, "actor_id": "ops-lead", "canceled_at": task_canceled_at},
+    )
+    assert task_resp.status_code == 200, task_resp.text
+
+    stale_task_run["status"] = "running"
+    stale_task_run["updated_at"] = "2026-12-03T18:30:01Z"
+    fenced_task_run = module.store.put_run(stale_task_run)
+    assert fenced_task_run["status"] == "canceled"
+    assert fenced_task_run["cancellation_fence"] == task_canceled_at
+    assert fenced_task_run["completed_at"] == task_canceled_at
+    assert fenced_task_run["cancellation"] == {
+        "code": "run_canceled",
+        "reason": task_reason,
+        "actor": "ops-lead",
+        "canceled_at": task_canceled_at,
+    }
+    assert any(e["event_type"] == "run_canceled" and e["summary"] == task_reason for e in fenced_task_run["events"])
+
+    # 3. Legacy event-only canceled run (no cancellation dict) -> stale put_run still preserves run_canceled event.
+    module.store.put_run(
+        {
+            "run_id": "rrun-legacy-stale",
+            "id": "rrun-legacy-stale",
+            "task_id": "rtask-legacy-stale",
+            "status": "canceled",
+            "cancellation_fence": "2026-12-03T18:26:25Z",
+            "completed_at": "2026-12-03T18:26:25Z",
+            "events": [
+                {
+                    "event_id": "revt-legacy-cancel",
+                    "event_type": "run_canceled",
+                    "summary": reason,
+                    "actor": "operator",
+                    "run_id": "rrun-legacy-stale",
+                    "emitted_at": "2026-12-03T18:26:25Z",
+                    "sequence_number": 2,
+                }
+            ],
+        }
+    )
+    fenced_legacy = module.store.put_run(
+        {
+            "run_id": "rrun-legacy-stale",
+            "id": "rrun-legacy-stale",
+            "task_id": "rtask-legacy-stale",
+            "status": "running",
+            "events": [],
+        }
+    )
+    assert fenced_legacy["status"] == "canceled"
+    assert any(e["event_type"] == "run_canceled" and e["summary"] == reason for e in fenced_legacy["events"])
+
+
+def test_execute_template_search_cancel_in_read_put_window_preserves_reason(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = _load_service_module()
+    demand = module.research_demand_store.open(
+        "tenant-dev",
+        {
+            "persona_id": "persona-a",
+            "mandate": "TW equity",
+            "missing_datasets": [],
+            "tried_families": [],
+            "short_measure": "effective_bets",
+            "pool_version": 0,
+        },
+    )
+    task_id = "rtask-ts-window"
+    run_id = "rrun-ts-window"
+    params = {
+        "action_type": "template_search",
+        "tenant_id": "tenant-dev",
+        "persona_id": "persona-a",
+        "demand_id": demand["demand_id"],
+    }
+    module.store.put_task({"task_id": task_id, "id": task_id, "status": "running", "tenant_id": "tenant-dev"})
+    module.store.put_run(
+        {
+            "run_id": run_id,
+            "id": run_id,
+            "task_id": task_id,
+            "tenant_id": "tenant-dev",
+            "status": "queued",
+            "created_at": "2026-12-03T18:20:00Z",
+            "adapter": "template_demand_gate",
+            "parameters": params,
+            "events": [],
+        }
+    )
+
+    context_called = []
+    monkeypatch.setattr(module, "_template_search_context", lambda *_a, **_kw: context_called.append(True))
+
+    real_put_run = module.store.put_run
+    fired = []
+    cancel_reason = "Operator canceled inside template_search read/put window"
+    canceled_at = "2026-12-03T18:26:25Z"
+
+    def interleaved_put_run(record: Dict[str, Any]) -> Dict[str, Any]:
+        if record.get("run_id") == run_id and record.get("status") == "running" and not fired:
+            fired.append(True)
+            module.cancel_run(
+                run_id,
+                module.CancelRunBody(reason=cancel_reason, actor_id="operator", canceled_at=canceled_at),
+            )
+        return real_put_run(record)
+
+    monkeypatch.setattr(module.store, "put_run", interleaved_put_run)
+    module._execute_template_search(run_id, params)
+
+    assert fired == [True]
+    assert context_called == []
+    persisted = module.store.get_run(run_id)
+    assert persisted is not None
+    assert persisted["status"] == "canceled"
+    assert persisted["cancellation_fence"] == canceled_at
+    assert persisted["completed_at"] == canceled_at
+    assert persisted["cancellation"] == {
+        "code": "run_canceled",
+        "reason": cancel_reason,
+        "actor": "operator",
+        "canceled_at": canceled_at,
+    }
+    assert any(e["event_type"] == "run_canceled" and e["summary"] == cancel_reason for e in persisted["events"])
+
+
+def test_cancel_task_stale_worker_put_run_race_finalizes_event_completed_at_and_claim() -> None:
+    module = _load_service_module()
+    store = module.store
+    task_id = "rtask-cancel-put-run-race"
+    run_id = "rrun-cancel-put-run-race"
+    prior_run_id = "rrun-prior-canceled-sibling"
+    completed_run_id = "rrun-completed-sibling"
+
+    store.put_task({"task_id": task_id, "id": task_id, "status": "running", "tenant_id": "tenant-dev"})
+    store.put_run(
+        {
+            "run_id": run_id,
+            "id": run_id,
+            "task_id": task_id,
+            "stage_id": "s1",
+            "tenant_id": "tenant-dev",
+            "status": "running",
+            "adapter": "template_demand_gate",
+            "parameters": {"action_type": "template_search", "demand_id": "rd-race-1"},
+            "events": [
+                {
+                    "event_id": "revt-race-start",
+                    "event_type": "run_started",
+                    "summary": "Started",
+                    "actor": "worker",
+                    "run_id": run_id,
+                    "emitted_at": "2026-12-03T23:55:00Z",
+                    "sequence_number": 1,
+                }
+            ],
+        }
+    )
+    prior_event = {
+        "event_id": "revt-prior-cancel",
+        "event_type": "run_canceled",
+        "summary": "Earlier run cancel",
+        "actor": "ops-prior",
+        "run_id": prior_run_id,
+        "emitted_at": "2026-12-03T23:00:00Z",
+        "sequence_number": 1,
+    }
+    store.put_run(
+        {
+            "run_id": prior_run_id,
+            "id": prior_run_id,
+            "task_id": task_id,
+            "tenant_id": "tenant-dev",
+            "status": "canceled",
+            "cancellation_fence": "2026-12-03T23:00:00Z",
+            "completed_at": "2026-12-03T23:00:00Z",
+            "cancellation": {
+                "code": "run_canceled",
+                "reason": "Earlier run cancel",
+                "actor": "ops-prior",
+                "canceled_at": "2026-12-03T23:00:00Z",
+            },
+            "events": [prior_event],
+        }
+    )
+    store.append_event(prior_event)
+    store.put_run(
+        {
+            "run_id": completed_run_id,
+            "id": completed_run_id,
+            "task_id": task_id,
+            "tenant_id": "tenant-dev",
+            "status": "completed",
+            "completed_at": "2026-12-03T22:00:00Z",
+            "events": [],
+        }
+    )
+    claim_key = f"agora-stage-claim:{run_id}:s1"
+    exec_path = store.data_dir / "stage_executions.json"
+    store._put_record(
+        exec_path,
+        claim_key,
+        {
+            "status": "in_progress",
+            "claim_token": "worker-race",
+            "claimed_at": "2026-12-03T23:55:00Z",
+            "run_id": run_id,
+            "stage_id": "s1",
+        },
+    )
+
+    stale = store.get_run(run_id)
+    assert stale is not None
+    parent_persisted = threading.Event()
+    worker_done = threading.Event()
+    errors: list[str] = []
+
+    def stale_worker() -> None:
+        try:
+            assert parent_persisted.wait(5), "timed out waiting for parent task cancellation"
+            stale["updated_at"] = "2026-12-04T00:00:01Z"
+            store.put_run(stale)
+        except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+            errors.append(str(exc))
+        finally:
+            worker_done.set()
+
+    real_put_task = store.put_task
+    interleaved = []
+
+    def interleave_parent_cancel(task: dict) -> dict:
+        result = real_put_task(task)
+        if task.get("status") == "canceled" and not interleaved:
+            interleaved.append(True)
+            parent_persisted.set()
+            assert worker_done.wait(5), "timed out waiting for interleaved stale put_run"
+        return result
+
+    canceled_at = "2026-12-04T00:00:00Z"
+    reason = "Operator canceled task during concurrent stale worker write"
+    thread = threading.Thread(target=stale_worker)
+    thread.start()
+    try:
+        with mock.patch.object(store, "put_task", interleave_parent_cancel):
+            canceled_task = module.cancel_task(
+                task_id,
+                module.CancelRunBody(reason=reason, actor_id="operator", canceled_at=canceled_at),
+            )
+    finally:
+        parent_persisted.set()
+        thread.join(5)
+
+    assert not thread.is_alive()
+    assert not errors, errors
+    assert interleaved == [True]
+    assert canceled_task["status"] == "canceled"
+    assert canceled_task["cancellation_fence"] == canceled_at
+
+    persisted = store.get_run(run_id)
+    assert persisted is not None
+    assert persisted["status"] == "canceled"
+    assert persisted["cancellation_fence"] == canceled_at
+    assert persisted["completed_at"] == canceled_at
+    assert persisted["cancellation"] == {
+        "code": "run_canceled",
+        "reason": reason,
+        "actor": "operator",
+        "canceled_at": canceled_at,
+    }
+    assert any(e["event_type"] == "run_started" for e in persisted["events"])
+    embedded_cancel_events = [e for e in persisted["events"] if e["event_type"] == "run_canceled"]
+    assert len(embedded_cancel_events) == 1
+    assert embedded_cancel_events[0]["summary"] == reason
+    assert embedded_cancel_events[0]["actor"] == "operator"
+
+    stored_cancel_events = [e for e in store.list_events(run_id) if e["event_type"] == "run_canceled"]
+    assert len(stored_cancel_events) == 1
+    assert stored_cancel_events[0]["event_id"] == embedded_cancel_events[0]["event_id"]
+    assert stored_cancel_events[0]["summary"] == reason
+    assert stored_cancel_events[0]["actor"] == "operator"
+
+    claim = store._get_record(exec_path, claim_key)
+    assert claim is not None
+    assert claim["status"] == "canceled"
+    assert claim["updated_at"] == canceled_at
+
+    # Prior canceled and completed siblings remain untouched.
+    prior = store.get_run(prior_run_id)
+    assert prior is not None
+    assert prior["cancellation"]["reason"] == "Earlier run cancel"
+    assert prior["completed_at"] == "2026-12-03T23:00:00Z"
+    assert len([e for e in prior["events"] if e["event_type"] == "run_canceled"]) == 1
+    assert len([e for e in store.list_events(prior_run_id) if e["event_type"] == "run_canceled"]) == 1
+
+    completed = store.get_run(completed_run_id)
+    assert completed is not None
+    assert completed["status"] == "completed"
+    assert "cancellation" not in completed
+    assert completed["events"] == []
+
+    # Repeat cancel_task is idempotent: no duplicate run_canceled events or metadata overwrite.
+    repeat_task = module.cancel_task(
+        task_id,
+        module.CancelRunBody(reason="Repeat cancel", actor_id="other", canceled_at="2026-12-04T00:05:00Z"),
+    )
+    assert repeat_task["cancellation_fence"] == canceled_at
+    assert repeat_task["cancellation"]["reason"] == reason
+    persisted_after_repeat = store.get_run(run_id)
+    assert persisted_after_repeat is not None
+    assert persisted_after_repeat["cancellation"] == persisted["cancellation"]
+    assert persisted_after_repeat["completed_at"] == canceled_at
+    assert len([e for e in persisted_after_repeat["events"] if e["event_type"] == "run_canceled"]) == 1
+    assert len([e for e in store.list_events(run_id) if e["event_type"] == "run_canceled"]) == 1
