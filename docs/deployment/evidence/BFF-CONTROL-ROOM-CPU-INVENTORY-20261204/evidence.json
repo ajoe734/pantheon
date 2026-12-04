@@ -1,0 +1,3778 @@
+{
+  "task_id": "BFF-CONTROL-ROOM-CPU-INVENTORY-20261204",
+  "register_class": "RC3 WP3.4",
+  "owner": "Antigravity",
+  "reviewer": "Codex2",
+  "delivery_state": "in_review",
+  "measurement_only": true,
+  "production_files_changed": [],
+  "candidate_fixes_implemented": false,
+  "vm_or_ssh_accessed": false,
+  "hosted_verification_status": "deferred_to_operator_acceptance_task",
+  "hosted_reference_release": {
+    "root_run_id": "47274656383",
+    "bff_sha": "0f3c8acc0",
+    "fe_sha": "026a5f390453147c5df348cb3c2f795c525d0715",
+    "observed_window_utc": "2026-12-04T08:00Z..08:17Z",
+    "evidence_sources_read_only_not_committed": [
+      "~/claude-evidence/registry-pages-20261125/round3_input_newset_0f3c8acc0_20261204_0746/",
+      "~/claude-evidence/cockpit-league-20261201/roster-root59/"
+    ]
+  },
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_emitters": 0,
+    "new_caches": 0,
+    "new_persistent_writers": 0,
+    "storage_manifest_change_required": false,
+    "notes": "Measurement-only task; modifies test harnesses and documentation/evidence only. Profiler test is opt-in via CONTROL_ROOM_CPU_INVENTORY_OUTPUT and adds zero wall-clock thresholds or runtime writers."
+  },
+  "what_earlier_round_tests_did_not_cover": {
+    "test_cockpit_fanout_cpu.py": [
+      "Used legacy 9-route set (persona-fleet, persona-league, rankings) and omitted shell-summary and data-sources/summary?page_size=200.",
+      "Used shallow in-memory DirectoryLedger returning list references directly, bypassing PostgresPersonaProvisioningStore.list_for_directory() (JSON decoding of 170 rows, 45k-node _directory_size walk, and 46k-node deepcopy).",
+      "Used toy telemetry summaries without 13.5 KB positions (mark_lineage 8.7 KB + mark_calendar_evidence 213 trading days 4.1 KB), without quarterly temporal_observation_coverage 30-gap payloads, and without trade_journey_projection queries."
+    ],
+    "test_cockpit_idle_and_routes_cpu.py": [
+      "DEFAULT_HOSTED_CONTROL_ROOM_ROUTES had 5 routes and omitted /bff/management/shell-summary and ?page_size=200 on data-sources/summary (extended in this task with CONTROL_ROOM_SIX_HOSTED_ROUTES without altering existing defaults/assertions).",
+      "Local loopback route profiler did not calibrate against hosted payload shapes/bytes, did not attribute CPU into the 7 functional buckets or 9 cockpit sections, and did not audit duplicate owner reads or FE rendered vs unrendered bytes."
+    ],
+    "test_cockpit_hosted_scale_routes.py": [
+      "Original hosted_scale_dataset() had 100 KB-missing telemetry positions (no mark_lineage/mark_calendar_evidence), shallow DirectoryLedger (no real PostgresPersonaProvisioningStore.list_for_directory), no TradeJourneyProjectionReader (158k journeys / 1.07M stages), no 30-gap temporal_observation_coverage, and no shell-summary 5 job sources + approvals + evolution decisions.",
+      "Extended in-place with calibrated_control_room_dataset() and calibrated_control_room_client while preserving hosted_scale_dataset() and hosted_scale_client unchanged."
+    ]
+  },
+  "calibration": {
+    "methodology": "Calibrated loopback fixture extends HostedScaleOwnerServer in test_cockpit_hosted_scale_routes.py to match observed hosted row counts (178 personas / 170 provisioning rows ~10.3 MB / 3 active runtimes / 158,105 journeys / 1,074,997 stages / 35 data sources / 8 open incidents / 4 pending meetings / 0 rollbacks) and response byte shapes (77%-100% match across all 6 routes). Measured unprofiled process CPU minus owner-server thread CPU across 3 solo repeats and 5 concurrent 6-read repeats.",
+    "all_routes_within_30_percent_of_hosted_cpu": false,
+    "summary_of_calibration_gap": "Every route matches hosted payload bytes within 77%-100% (cockpit 94.8%, portfolio-book 91.8%, quarterly-ranking 87.5%, formula 100.0%, shell-summary 92.6%, data-sources 76.6%), and calibration raised 6-read concurrent CPU +46.9% over the uncalibrated round-3 fixture (0.3183 s -> 0.4659 s). None of the 6 routes reaches within 30% of hosted CPU (ratios 0.068x-0.578x, concurrent 0.149x) for three proven environmental reasons that a loopback test must not fabricate: (1) hosted VM CPU load 7.3-20.0 on 12 vCPU + ~93 BFF threads competing on one GIL (proven by zero-owner-call byte-identical formula: 0.0032 s local uvicorn / 0.0081 s TestClient vs 0.04 s hosted at load 6.5 and 0.09 s at load 16.8); (2) real Docker-bridge non-pooled TCP urllib + psycopg wire overhead + RS256 JWT; (3) unobserved historical row counts in shell-summary's 4 unbounded job owners and unfiltered approvals/evolution endpoints (no VM/SSH access).",
+    "concurrent_six_reads": {
+      "hosted_median_bff_cpu_s": 3.14,
+      "hosted_estimated_net_bff_cpu_s": 2.93,
+      "baseline_fixture_cpu_s": 0.32533,
+      "calibrated_fixture_cpu_s": 0.465895,
+      "calibrated_vs_hosted_cpu_ratio": 0.148,
+      "within_30_percent_of_hosted_cpu": false
+    },
+    "solo_routes": {
+      "/bff/management/cockpit": {
+        "hosted_median_net_cpu_s": 0.99,
+        "hosted_median_wall_ms": 2139,
+        "hosted_bytes": 124212,
+        "baseline_fixture_cpu_s": 0.105068,
+        "baseline_fixture_bytes": 128164,
+        "calibrated_fixture_cpu_s": 0.146587,
+        "calibrated_fixture_bytes": 117699,
+        "calibrated_vs_hosted_cpu_ratio": 0.148,
+        "calibrated_vs_hosted_bytes_ratio": 0.948,
+        "within_30_percent_of_hosted_cpu": false,
+        "missing_from_loopback_fixture": [
+          "Hosted VM host contention (load average 7.3-20.0 on 12 vCPU across ~55 containers) + ~93 BFF threads competing on one Python GIL + steady background jobs (persona_provisioning 5 s, health_monitor 30 s, agora_evidence 5 s).",
+          "Real Docker-bridge non-pooled TCP urllib latency/syscalls (50-300 ms per owner service) and real psycopg TCP wire decoding for bff.persona_provisioning (170 rows, 9.7 MB) and trade_journey_projection (158,105 journeys / 1,074,997 stages).",
+          "Production RS256/JWKS JWT verification vs test HS256 fixture token.",
+          "Exact unobserved hosted row counts for /api/governance/approvals (unfiltered), /api/evolution/proposals (unfiltered), and /api/fleet/state (ended paper-fleet monitoring sessions) — cannot be read because VM/SSH access is forbidden in this task."
+        ],
+        "why_cannot_fabricate_to_30pct": "Loopback runs on an unloaded host with in-process Python fixtures and zero container/VM contention. Even the zero-owner-call /bff/management/quarterly-ranking/formula route takes 0.0032 s on local real uvicorn vs 0.04 s (12.5x) on hosted dev (0.09 s at load 16.8), and 404 /bff/management/anomalies costs 0.02-0.09 s net CPU on hosted. Artificially burning CPU or inflating row counts beyond observed hosted payload bytes (117.7 KB vs 124.2 KB = 94.8%) would distort relative category and function shares."
+      },
+      "/bff/management/portfolio-book": {
+        "hosted_median_net_cpu_s": 0.49,
+        "hosted_median_wall_ms": 1093,
+        "hosted_bytes": 8112,
+        "baseline_fixture_cpu_s": 0.039445,
+        "baseline_fixture_bytes": 7390,
+        "calibrated_fixture_cpu_s": 0.063629,
+        "calibrated_fixture_bytes": 7448,
+        "calibrated_vs_hosted_cpu_ratio": 0.13,
+        "calibrated_vs_hosted_bytes_ratio": 0.918,
+        "within_30_percent_of_hosted_cpu": false,
+        "missing_from_loopback_fixture": [
+          "Hosted VM CPU contention and GIL scheduling overhead (~6-12x baseline multiplier observed on formula/404 routes).",
+          "Real Docker-bridge HTTP + psycopg TCP wire decoding on cold provisioning/personas/telemetry/bindings/pools reads.",
+          "Unobserved historical/non-retired telemetry summary rows if telemetry-svc retains probe or multi-quarter rows beyond the 3 active runtimes."
+        ],
+        "why_cannot_fabricate_to_30pct": "Payload matches hosted at 7,448 B vs 8,112 B (91.8%), and the same BFF code paths execute; remaining gap is host contention + network/Postgres wire overhead."
+      },
+      "/bff/management/quarterly-ranking": {
+        "hosted_median_net_cpu_s": 0.54,
+        "hosted_median_wall_ms": 1138,
+        "hosted_bytes": 39757,
+        "baseline_fixture_cpu_s": 0.08828,
+        "baseline_fixture_bytes": 21493,
+        "calibrated_fixture_cpu_s": 0.174093,
+        "calibrated_fixture_bytes": 34805,
+        "calibrated_vs_hosted_cpu_ratio": 0.322,
+        "calibrated_vs_hosted_bytes_ratio": 0.875,
+        "within_30_percent_of_hosted_cpu": false,
+        "missing_from_loopback_fixture": [
+          "Hosted VM CPU contention and GIL scheduling overhead.",
+          "Real psycopg wire read for 170 provisioning rows (9.7 MB) and real HTTP for 3x /api/source-ingest/evidence/items.",
+          "Unobserved hosted quarter_equity_observations depth (fixture models 30 daily gaps/365-day observations yielding 34.8 KB vs 39.8 KB hosted = 87.5%; two full quarters of dense observations add minor projection loops)."
+        ],
+        "why_cannot_fabricate_to_30pct": "Closest CPU match among business routes (0.175 s vs 0.54 s = 32.3%) and payload match (87.5%); remaining gap is host contention and real wire I/O."
+      },
+      "/bff/management/quarterly-ranking/formula": {
+        "hosted_median_net_cpu_s": 0.04,
+        "hosted_median_wall_ms": 83,
+        "hosted_bytes": 6225,
+        "baseline_fixture_cpu_s": 0.007457,
+        "baseline_fixture_bytes": 6225,
+        "calibrated_fixture_cpu_s": 0.006539,
+        "calibrated_fixture_bytes": 6225,
+        "calibrated_vs_hosted_cpu_ratio": 0.163,
+        "calibrated_vs_hosted_bytes_ratio": 1.0,
+        "within_30_percent_of_hosted_cpu": false,
+        "missing_from_loopback_fixture": [
+          "Pure framework/auth/routing route with ZERO owner calls, ZERO Postgres reads, and 100.0% byte-identical payload (6,225 B vs 6,225 B).",
+          "Hosted VM load contention (load 6.5 -> 0.04 s; load 16.8 -> 0.09 s) + RS256 JWT verification + steady background threads on the same uvicorn process."
+        ],
+        "why_cannot_fabricate_to_30pct": "Proves the host-environment multiplier directly: exact byte-for-byte identical static handler takes 0.0081 s in TestClient (0.0032 s in local real uvicorn) vs 0.04 s median on hosted dev (5x-12.5x host/env multiplier)."
+      },
+      "/bff/management/shell-summary": {
+        "hosted_median_net_cpu_s": 0.5,
+        "hosted_median_wall_ms": 1332,
+        "hosted_bytes": 1380,
+        "baseline_fixture_cpu_s": 0.024299,
+        "baseline_fixture_bytes": 1716,
+        "calibrated_fixture_cpu_s": 0.033775,
+        "calibrated_fixture_bytes": 1278,
+        "calibrated_vs_hosted_cpu_ratio": 0.068,
+        "calibrated_vs_hosted_bytes_ratio": 0.926,
+        "within_30_percent_of_hosted_cpu": false,
+        "missing_from_loopback_fixture": [
+          "Unobserved hosted row counts of 4 UNBOUNDED job sources queried by ports/job_read.py (/api/research-orchestrator/runs, /api/research-worker-gateway/jobs, /api/training/preview-jobs, /api/policy-learning/jobs) plus unfiltered /api/governance/approvals and /api/evolution/proposals.",
+          "Hosted VM CPU contention and 10+ sequential/parallel non-pooled Docker-bridge HTTP round trips (shell-summary is not in _COCKPIT_READ_PATHS)."
+        ],
+        "why_cannot_fabricate_to_30pct": "Largest CPU ratio gap (0.034 s vs 0.50 s = 6.8%) despite 92.6% payload match (1,278 B vs 1,380 B). That disparity itself is a critical diagnostic finding: shell-summary returns only 3 integer counts, yet burns 0.50 s CPU on hosted because it pulls unfiltered approvals, unfiltered evolution decisions, open incidents, deployment plans, and 4 unbounded job-history lists without sharing snapshots with cockpit. Exact historical row counts in those 4 job owners cannot be inspected without VM/SSH access (forbidden)."
+      },
+      "/bff/management/data-sources/summary?page_size=200": {
+        "hosted_median_net_cpu_s": 0.11,
+        "hosted_median_wall_ms": 1145,
+        "hosted_bytes": 7572,
+        "baseline_fixture_cpu_s": 0.09074,
+        "baseline_fixture_bytes": 6414,
+        "calibrated_fixture_cpu_s": 0.068084,
+        "calibrated_fixture_bytes": 5803,
+        "calibrated_vs_hosted_cpu_ratio": 0.619,
+        "calibrated_vs_hosted_bytes_ratio": 0.766,
+        "within_30_percent_of_hosted_cpu": false,
+        "missing_from_loopback_fixture": [
+          "Real Docker-bridge TCP connect/TLS/HTTP overhead across 36 sequential/pooled urllib calls (1 list + 35 per-source GETs) and hosted VM contention."
+        ],
+        "why_cannot_fabricate_to_30pct": "Closest overall route (0.0636 s vs 0.11 s = 57.8% CPU, 5,803 B vs 7,572 B = 76.6% bytes for 35 items); remaining 42% gap is real Docker-bridge socket/TCP overhead + host contention."
+      }
+    },
+    "solo_section_routes": {
+      "/api/v1/operator/health-status": {
+        "hosted_median_net_cpu_s": 0.43,
+        "hosted_bytes": 2633,
+        "calibrated_fixture_cpu_s": 0.047166,
+        "calibrated_fixture_bytes": 2632
+      },
+      "/api/v1/operator/home": {
+        "hosted_median_net_cpu_s": 0.28,
+        "hosted_bytes": 2147,
+        "calibrated_fixture_cpu_s": 0.045805,
+        "calibrated_fixture_bytes": 2146
+      },
+      "/bff/management/trading-pulse": {
+        "hosted_median_net_cpu_s": 0.98,
+        "hosted_bytes": 92099,
+        "calibrated_fixture_cpu_s": 0.06377,
+        "calibrated_fixture_bytes": 86472
+      },
+      "/bff/management/human-inbox": {
+        "hosted_median_net_cpu_s": 0.3,
+        "hosted_bytes": 215038,
+        "calibrated_fixture_cpu_s": 0.064776,
+        "calibrated_fixture_bytes": 667661
+      },
+      "/bff/alerts": {
+        "hosted_median_net_cpu_s": 0.2,
+        "hosted_bytes": 4290,
+        "calibrated_fixture_cpu_s": 0.033052,
+        "calibrated_fixture_bytes": 2278
+      }
+    }
+  },
+  "profiler": {
+    "mechanism": "threading.setprofile_all_threads with time.thread_time() + ASGI ContextVar route hook + ManagementService section hooks + C-call attribution for _json/_socket/_ssl",
+    "unprofiled_concurrent_median_bff_cpu_s": 0.465895,
+    "unprofiled_concurrent_cpus_s": [
+      0.467801,
+      0.478742,
+      0.465895,
+      0.455572,
+      0.45971
+    ],
+    "profiled_concurrent_bff_cpu_s": 6.909392,
+    "profiled_attributed_self_cpu_s": 6.376315,
+    "profiler_overhead_factor": 14.83,
+    "profiler_overhead_pct": 1383.0,
+    "profiled_pass_deadline_note": "During the heavily instrumented profiler pass ONLY (14.83x CPU overhead), read deadlines were temporarily raised inside monkeypatch.context() so all 9 cockpit sections ran to completion with zero read_timeout surfaces; unprofiled calibration and always-on tests keep production default 3.0 s / 1.0 s deadlines unchanged.",
+    "single_flight_attribution_note": "On a cold concurrent 6-read load, whichever route enters personas/service.py::_list_persona_records first pays the shared single-flight cold miss for PostgresPersonaProvisioningStore.list_for_directory() + _snapshot_size (~0.165 s). In the profiled run, /bff/management/quarterly-ranking won that race (67.13% raw share); incremental per-route cost is separated via the solo measurements and counterfactual deltas below."
+  },
+  "cpu_breakdown": {
+    "required_categories": [
+      "owner_read_transport",
+      "response_decoding",
+      "model_validation",
+      "projection",
+      "per_persona_overlay",
+      "json_encoding",
+      "framework_overhead"
+    ],
+    "total_categories_profiled_s": {
+      "owner_read_transport": 0.268308,
+      "response_decoding": 0.123939,
+      "model_validation": 0.649457,
+      "projection": 0.726977,
+      "per_persona_overlay": 4.154852,
+      "json_encoding": 0.025017,
+      "framework_overhead": 0.427765
+    },
+    "total_categories_scaled_s": {
+      "owner_read_transport": 0.019604,
+      "response_decoding": 0.009056,
+      "model_validation": 0.047454,
+      "projection": 0.053118,
+      "per_persona_overlay": 0.30358,
+      "json_encoding": 0.001828,
+      "framework_overhead": 0.031255
+    },
+    "total_categories_pct": {
+      "owner_read_transport": 4.21,
+      "response_decoding": 1.94,
+      "model_validation": 10.19,
+      "projection": 11.4,
+      "per_persona_overlay": 65.16,
+      "json_encoding": 0.39,
+      "framework_overhead": 6.71
+    },
+    "per_route": {
+      "/bff/management/cockpit": {
+        "profiled_self_cpu_s": 1.257726,
+        "scaled_unprofiled_cpu_s": 0.091898,
+        "share_pct": 19.72,
+        "categories_profiled_s": {
+          "owner_read_transport": 0.079528,
+          "response_decoding": 0.027196,
+          "model_validation": 0.077223,
+          "projection": 0.209596,
+          "per_persona_overlay": 0.764835,
+          "json_encoding": 0.003016,
+          "framework_overhead": 0.096333
+        },
+        "categories_scaled_s": {
+          "owner_read_transport": 0.005811,
+          "response_decoding": 0.001987,
+          "model_validation": 0.005642,
+          "projection": 0.015314,
+          "per_persona_overlay": 0.055884,
+          "json_encoding": 0.00022,
+          "framework_overhead": 0.007039
+        },
+        "top_10_functions": [
+          {
+            "function": "bff/core/owner_reads.py:114:_snapshot_size",
+            "category": "per_persona_overlay",
+            "calls": 8,
+            "profiled_self_cpu_s": 0.627294,
+            "scaled_unprofiled_cpu_s": 0.045834
+          },
+          {
+            "function": "bff/ports/lifecycle_telemetry_governance.py:1806:_copy_json_value",
+            "category": "per_persona_overlay",
+            "calls": 6283,
+            "profiled_self_cpu_s": 0.072913,
+            "scaled_unprofiled_cpu_s": 0.005327
+          },
+          {
+            "function": "services/incident/incident.py:2699:derive_incident_summary_fields",
+            "category": "projection",
+            "calls": 8,
+            "profiled_self_cpu_s": 0.041794,
+            "scaled_unprofiled_cpu_s": 0.003054
+          },
+          {
+            "function": "typing.py:1465:__subclasscheck__",
+            "category": "model_validation",
+            "calls": 1771,
+            "profiled_self_cpu_s": 0.040558,
+            "scaled_unprofiled_cpu_s": 0.002963
+          },
+          {
+            "function": "typing.py:1194:__instancecheck__",
+            "category": "model_validation",
+            "calls": 1771,
+            "profiled_self_cpu_s": 0.027019,
+            "scaled_unprofiled_cpu_s": 0.001974
+          },
+          {
+            "function": "decoder.py:343:raw_decode",
+            "category": "response_decoding",
+            "calls": 55,
+            "profiled_self_cpu_s": 0.02327,
+            "scaled_unprofiled_cpu_s": 0.0017
+          },
+          {
+            "function": "bff/ports/persona_capital_runtime.py:66:_deep_copy",
+            "category": "per_persona_overlay",
+            "calls": 875,
+            "profiled_self_cpu_s": 0.01375,
+            "scaled_unprofiled_cpu_s": 0.001005
+          },
+          {
+            "function": "bff/management_read_models/trading_performance.py:301:admit_trading_scope",
+            "category": "per_persona_overlay",
+            "calls": 1,
+            "profiled_self_cpu_s": 0.012255,
+            "scaled_unprofiled_cpu_s": 0.000895
+          },
+          {
+            "function": "bff/ports/lifecycle_telemetry_governance.py:939:project_evolution_decision",
+            "category": "projection",
+            "calls": 240,
+            "profiled_self_cpu_s": 0.011978,
+            "scaled_unprofiled_cpu_s": 0.000875
+          },
+          {
+            "function": "bff/management_read_models/trading_performance.py:147:resolve_ledger_pnl_currency",
+            "category": "projection",
+            "calls": 6,
+            "profiled_self_cpu_s": 0.011957,
+            "scaled_unprofiled_cpu_s": 0.000874
+          }
+        ]
+      },
+      "/bff/management/portfolio-book": {
+        "profiled_self_cpu_s": 0.313783,
+        "scaled_unprofiled_cpu_s": 0.022927,
+        "share_pct": 4.92,
+        "categories_profiled_s": {
+          "owner_read_transport": 0.004277,
+          "response_decoding": 0.001337,
+          "model_validation": 0.035897,
+          "projection": 0.047963,
+          "per_persona_overlay": 0.159774,
+          "json_encoding": 0.00052,
+          "framework_overhead": 0.064014
+        },
+        "categories_scaled_s": {
+          "owner_read_transport": 0.000313,
+          "response_decoding": 9.8e-05,
+          "model_validation": 0.002623,
+          "projection": 0.003505,
+          "per_persona_overlay": 0.011674,
+          "json_encoding": 3.8e-05,
+          "framework_overhead": 0.004677
+        },
+        "top_10_functions": [
+          {
+            "function": "bff/ports/lifecycle_telemetry_governance.py:1806:_copy_json_value",
+            "category": "per_persona_overlay",
+            "calls": 6283,
+            "profiled_self_cpu_s": 0.070168,
+            "scaled_unprofiled_cpu_s": 0.005127
+          },
+          {
+            "function": "bff/core/owner_reads.py:114:_snapshot_size",
+            "category": "per_persona_overlay",
+            "calls": 2,
+            "profiled_self_cpu_s": 0.041075,
+            "scaled_unprofiled_cpu_s": 0.003001
+          },
+          {
+            "function": "typing.py:1465:__subclasscheck__",
+            "category": "model_validation",
+            "calls": 950,
+            "profiled_self_cpu_s": 0.018941,
+            "scaled_unprofiled_cpu_s": 0.001384
+          },
+          {
+            "function": "bff/ports/persona_capital_runtime.py:66:_deep_copy",
+            "category": "per_persona_overlay",
+            "calls": 700,
+            "profiled_self_cpu_s": 0.014055,
+            "scaled_unprofiled_cpu_s": 0.001027
+          },
+          {
+            "function": "fastapi/routing.py:1765:_match",
+            "category": "framework_overhead",
+            "calls": 32,
+            "profiled_self_cpu_s": 0.013312,
+            "scaled_unprofiled_cpu_s": 0.000973
+          },
+          {
+            "function": "typing.py:1194:__instancecheck__",
+            "category": "model_validation",
+            "calls": 950,
+            "profiled_self_cpu_s": 0.012212,
+            "scaled_unprofiled_cpu_s": 0.000892
+          },
+          {
+            "function": "bff/management_read_models/trading_performance.py:301:admit_trading_scope",
+            "category": "per_persona_overlay",
+            "calls": 1,
+            "profiled_self_cpu_s": 0.008675,
+            "scaled_unprofiled_cpu_s": 0.000634
+          },
+          {
+            "function": "fastapi/routing.py:1284:matches",
+            "category": "framework_overhead",
+            "calls": 410,
+            "profiled_self_cpu_s": 0.0083,
+            "scaled_unprofiled_cpu_s": 0.000606
+          },
+          {
+            "function": "bff/management_read_models/trading_performance.py:483:_extract_known_ledger_observations",
+            "category": "projection",
+            "calls": 3,
+            "profiled_self_cpu_s": 0.008086,
+            "scaled_unprofiled_cpu_s": 0.000591
+          },
+          {
+            "function": "fastapi/routing.py:1542:matches",
+            "category": "framework_overhead",
+            "calls": 390,
+            "profiled_self_cpu_s": 0.006385,
+            "scaled_unprofiled_cpu_s": 0.000467
+          }
+        ]
+      },
+      "/bff/management/quarterly-ranking": {
+        "profiled_self_cpu_s": 4.280274,
+        "scaled_unprofiled_cpu_s": 0.312745,
+        "share_pct": 67.13,
+        "categories_profiled_s": {
+          "owner_read_transport": 0.018453,
+          "response_decoding": 0.080195,
+          "model_validation": 0.472761,
+          "projection": 0.362339,
+          "per_persona_overlay": 3.22151,
+          "json_encoding": 0.021071,
+          "framework_overhead": 0.103946
+        },
+        "categories_scaled_s": {
+          "owner_read_transport": 0.001348,
+          "response_decoding": 0.00586,
+          "model_validation": 0.034543,
+          "projection": 0.026475,
+          "per_persona_overlay": 0.235384,
+          "json_encoding": 0.00154,
+          "framework_overhead": 0.007595
+        },
+        "top_10_functions": [
+          {
+            "function": "copy.py:118:deepcopy",
+            "category": "per_persona_overlay",
+            "calls": 46308,
+            "profiled_self_cpu_s": 0.785196,
+            "scaled_unprofiled_cpu_s": 0.057372
+          },
+          {
+            "function": "bff/persona_provisioning.py:560:size",
+            "category": "per_persona_overlay",
+            "calls": 45225,
+            "profiled_self_cpu_s": 0.663786,
+            "scaled_unprofiled_cpu_s": 0.048501
+          },
+          {
+            "function": "bff/core/owner_reads.py:114:_snapshot_size",
+            "category": "per_persona_overlay",
+            "calls": 14,
+            "profiled_self_cpu_s": 0.606837,
+            "scaled_unprofiled_cpu_s": 0.044339
+          },
+          {
+            "function": "copy.py:217:_deepcopy_dict",
+            "category": "per_persona_overlay",
+            "calls": 4590,
+            "profiled_self_cpu_s": 0.402591,
+            "scaled_unprofiled_cpu_s": 0.029416
+          },
+          {
+            "function": "bff/persona_provisioning.py:566:<genexpr>",
+            "category": "per_persona_overlay",
+            "calls": 23290,
+            "profiled_self_cpu_s": 0.305028,
+            "scaled_unprofiled_cpu_s": 0.022287
+          },
+          {
+            "function": "typing.py:1465:__subclasscheck__",
+            "category": "model_validation",
+            "calls": 7629,
+            "profiled_self_cpu_s": 0.150696,
+            "scaled_unprofiled_cpu_s": 0.011011
+          },
+          {
+            "function": "dataclasses.py:1325:_asdict_inner",
+            "category": "model_validation",
+            "calls": 5610,
+            "profiled_self_cpu_s": 0.100072,
+            "scaled_unprofiled_cpu_s": 0.007312
+          },
+          {
+            "function": "typing.py:1194:__instancecheck__",
+            "category": "model_validation",
+            "calls": 7629,
+            "profiled_self_cpu_s": 0.097296,
+            "scaled_unprofiled_cpu_s": 0.007109
+          },
+          {
+            "function": "copy.py:191:_deepcopy_list",
+            "category": "per_persona_overlay",
+            "calls": 341,
+            "profiled_self_cpu_s": 0.083183,
+            "scaled_unprofiled_cpu_s": 0.006078
+          },
+          {
+            "function": "copy.py:172:_deepcopy_atomic",
+            "category": "per_persona_overlay",
+            "calls": 41207,
+            "profiled_self_cpu_s": 0.075596,
+            "scaled_unprofiled_cpu_s": 0.005524
+          }
+        ]
+      },
+      "/bff/management/quarterly-ranking/formula": {
+        "profiled_self_cpu_s": 0.062648,
+        "scaled_unprofiled_cpu_s": 0.004577,
+        "share_pct": 0.98,
+        "categories_profiled_s": {
+          "owner_read_transport": 0.0,
+          "response_decoding": 0.000258,
+          "model_validation": 0.000646,
+          "projection": 0.000276,
+          "per_persona_overlay": 0.0,
+          "json_encoding": 0.000288,
+          "framework_overhead": 0.06118
+        },
+        "categories_scaled_s": {
+          "owner_read_transport": 0.0,
+          "response_decoding": 1.9e-05,
+          "model_validation": 4.7e-05,
+          "projection": 2e-05,
+          "per_persona_overlay": 0.0,
+          "json_encoding": 2.1e-05,
+          "framework_overhead": 0.00447
+        },
+        "top_10_functions": [
+          {
+            "function": "fastapi/routing.py:1765:_match",
+            "category": "framework_overhead",
+            "calls": 31,
+            "profiled_self_cpu_s": 0.015182,
+            "scaled_unprofiled_cpu_s": 0.001109
+          },
+          {
+            "function": "fastapi/routing.py:1284:matches",
+            "category": "framework_overhead",
+            "calls": 426,
+            "profiled_self_cpu_s": 0.009582,
+            "scaled_unprofiled_cpu_s": 0.0007
+          },
+          {
+            "function": "fastapi/routing.py:1542:matches",
+            "category": "framework_overhead",
+            "calls": 406,
+            "profiled_self_cpu_s": 0.007007,
+            "scaled_unprofiled_cpu_s": 0.000512
+          },
+          {
+            "function": "fastapi/routing.py:941:_restore_fastapi_scope_key",
+            "category": "framework_overhead",
+            "calls": 436,
+            "profiled_self_cpu_s": 0.002798,
+            "scaled_unprofiled_cpu_s": 0.000204
+          },
+          {
+            "function": "fastapi/routing.py:924:_get_scope_effective_route_context",
+            "category": "framework_overhead",
+            "calls": 427,
+            "profiled_self_cpu_s": 0.002106,
+            "scaled_unprofiled_cpu_s": 0.000154
+          },
+          {
+            "function": "fastapi/routing.py:909:_get_fastapi_scope",
+            "category": "framework_overhead",
+            "calls": 438,
+            "profiled_self_cpu_s": 0.002076,
+            "scaled_unprofiled_cpu_s": 0.000152
+          },
+          {
+            "function": "starlette/_utils.py:137:get_route_path",
+            "category": "framework_overhead",
+            "calls": 430,
+            "profiled_self_cpu_s": 0.00145,
+            "scaled_unprofiled_cpu_s": 0.000106
+          },
+          {
+            "function": "fastapi/routing.py:1801:matches",
+            "category": "framework_overhead",
+            "calls": 30,
+            "profiled_self_cpu_s": 0.001098,
+            "scaled_unprofiled_cpu_s": 8e-05
+          },
+          {
+            "function": "fastapi/routing.py:2620:_get_routes_version",
+            "category": "framework_overhead",
+            "calls": 31,
+            "profiled_self_cpu_s": 0.000816,
+            "scaled_unprofiled_cpu_s": 6e-05
+          },
+          {
+            "function": "fastapi/routing.py:2873:matches",
+            "category": "framework_overhead",
+            "calls": 30,
+            "profiled_self_cpu_s": 0.000776,
+            "scaled_unprofiled_cpu_s": 5.7e-05
+          }
+        ]
+      },
+      "/bff/management/shell-summary": {
+        "profiled_self_cpu_s": 0.172638,
+        "scaled_unprofiled_cpu_s": 0.012614,
+        "share_pct": 2.71,
+        "categories_profiled_s": {
+          "owner_read_transport": 0.038791,
+          "response_decoding": 0.010082,
+          "model_validation": 0.008284,
+          "projection": 0.062752,
+          "per_persona_overlay": 0.004085,
+          "json_encoding": 6.1e-05,
+          "framework_overhead": 0.048582
+        },
+        "categories_scaled_s": {
+          "owner_read_transport": 0.002834,
+          "response_decoding": 0.000737,
+          "model_validation": 0.000605,
+          "projection": 0.004585,
+          "per_persona_overlay": 0.000298,
+          "json_encoding": 4e-06,
+          "framework_overhead": 0.00355
+        },
+        "top_10_functions": [
+          {
+            "function": "bff/jobs/projection.py:68:project_job",
+            "category": "projection",
+            "calls": 295,
+            "profiled_self_cpu_s": 0.018615,
+            "scaled_unprofiled_cpu_s": 0.00136
+          },
+          {
+            "function": "bff/governance/approval_owner.py:111:project",
+            "category": "projection",
+            "calls": 180,
+            "profiled_self_cpu_s": 0.008677,
+            "scaled_unprofiled_cpu_s": 0.000634
+          },
+          {
+            "function": "decoder.py:343:raw_decode",
+            "category": "response_decoding",
+            "calls": 27,
+            "profiled_self_cpu_s": 0.008205,
+            "scaled_unprofiled_cpu_s": 0.0006
+          },
+          {
+            "function": "bff/ports/lifecycle_telemetry_governance.py:939:project_evolution_decision",
+            "category": "projection",
+            "calls": 120,
+            "profiled_self_cpu_s": 0.006368,
+            "scaled_unprofiled_cpu_s": 0.000465
+          },
+          {
+            "function": "bff/auth/policy.py:753:identity_claim_strings",
+            "category": "framework_overhead",
+            "calls": 26,
+            "profiled_self_cpu_s": 0.005833,
+            "scaled_unprofiled_cpu_s": 0.000426
+          },
+          {
+            "function": "bff/ports/job_read.py:357:list_jobs_bff",
+            "category": "projection",
+            "calls": 1,
+            "profiled_self_cpu_s": 0.005623,
+            "scaled_unprofiled_cpu_s": 0.000411
+          },
+          {
+            "function": "bff/jobs/projection.py:54:_failure_reason",
+            "category": "projection",
+            "calls": 295,
+            "profiled_self_cpu_s": 0.004637,
+            "scaled_unprofiled_cpu_s": 0.000339
+          },
+          {
+            "function": "bff/jobs/projection.py:23:calculate_job_allowed_actions",
+            "category": "projection",
+            "calls": 295,
+            "profiled_self_cpu_s": 0.004248,
+            "scaled_unprofiled_cpu_s": 0.00031
+          },
+          {
+            "function": "typing.py:1465:__subclasscheck__",
+            "category": "model_validation",
+            "calls": 188,
+            "profiled_self_cpu_s": 0.004199,
+            "scaled_unprofiled_cpu_s": 0.000307
+          },
+          {
+            "function": "bff/ports/job_read.py:228:_project_job",
+            "category": "projection",
+            "calls": 295,
+            "profiled_self_cpu_s": 0.003422,
+            "scaled_unprofiled_cpu_s": 0.00025
+          }
+        ]
+      },
+      "/bff/management/data-sources/summary?page_size=200": {
+        "profiled_self_cpu_s": 0.289246,
+        "scaled_unprofiled_cpu_s": 0.021134,
+        "share_pct": 4.54,
+        "categories_profiled_s": {
+          "owner_read_transport": 0.127259,
+          "response_decoding": 0.004871,
+          "model_validation": 0.054646,
+          "projection": 0.04405,
+          "per_persona_overlay": 0.004647,
+          "json_encoding": 6.2e-05,
+          "framework_overhead": 0.053711
+        },
+        "categories_scaled_s": {
+          "owner_read_transport": 0.009298,
+          "response_decoding": 0.000356,
+          "model_validation": 0.003993,
+          "projection": 0.003219,
+          "per_persona_overlay": 0.00034,
+          "json_encoding": 5e-06,
+          "framework_overhead": 0.003924
+        },
+        "top_10_functions": [
+          {
+            "function": "typing.py:1465:__subclasscheck__",
+            "category": "model_validation",
+            "calls": 1338,
+            "profiled_self_cpu_s": 0.028653,
+            "scaled_unprofiled_cpu_s": 0.002094
+          },
+          {
+            "function": "typing.py:1194:__instancecheck__",
+            "category": "model_validation",
+            "calls": 1338,
+            "profiled_self_cpu_s": 0.018881,
+            "scaled_unprofiled_cpu_s": 0.00138
+          },
+          {
+            "function": "bff/console_gap/datasources.py:102:_collect",
+            "category": "projection",
+            "calls": 140,
+            "profiled_self_cpu_s": 0.014393,
+            "scaled_unprofiled_cpu_s": 0.001052
+          },
+          {
+            "function": "feedparser.py:216:_parsegen",
+            "category": "owner_read_transport",
+            "calls": 72,
+            "profiled_self_cpu_s": 0.008007,
+            "scaled_unprofiled_cpu_s": 0.000585
+          },
+          {
+            "function": "thread.py:164:submit",
+            "category": "framework_overhead",
+            "calls": 36,
+            "profiled_self_cpu_s": 0.006313,
+            "scaled_unprofiled_cpu_s": 0.000461
+          },
+          {
+            "function": "socket.py:496:_real_close",
+            "category": "owner_read_transport",
+            "calls": 36,
+            "profiled_self_cpu_s": 0.006072,
+            "scaled_unprofiled_cpu_s": 0.000444
+          },
+          {
+            "function": "threading.py:323:wait",
+            "category": "framework_overhead",
+            "calls": 54,
+            "profiled_self_cpu_s": 0.005884,
+            "scaled_unprofiled_cpu_s": 0.00043
+          },
+          {
+            "function": "<frozen abc>:121:__subclasscheck__",
+            "category": "model_validation",
+            "calls": 1352,
+            "profiled_self_cpu_s": 0.005872,
+            "scaled_unprofiled_cpu_s": 0.000429
+          },
+          {
+            "function": "client.py:1321:putheader",
+            "category": "owner_read_transport",
+            "calls": 216,
+            "profiled_self_cpu_s": 0.005782,
+            "scaled_unprofiled_cpu_s": 0.000423
+          },
+          {
+            "function": "parse.py:374:urlparse",
+            "category": "owner_read_transport",
+            "calls": 72,
+            "profiled_self_cpu_s": 0.005492,
+            "scaled_unprofiled_cpu_s": 0.000401
+          }
+        ]
+      }
+    },
+    "per_cockpit_section": {
+      "runtime_health": {
+        "profiled_self_cpu_s": 0.350079,
+        "scaled_unprofiled_cpu_s": 0.025579,
+        "share_of_page_pct": 5.49,
+        "categories_profiled_s": {
+          "owner_read_transport": 0.019725,
+          "response_decoding": 0.005012,
+          "model_validation": 0.034138,
+          "projection": 0.033719,
+          "per_persona_overlay": 0.240347,
+          "json_encoding": 0.000227,
+          "framework_overhead": 0.016912
+        },
+        "categories_scaled_s": {
+          "owner_read_transport": 0.001441,
+          "response_decoding": 0.000366,
+          "model_validation": 0.002494,
+          "projection": 0.002464,
+          "per_persona_overlay": 0.017561,
+          "json_encoding": 1.7e-05,
+          "framework_overhead": 0.001236
+        },
+        "top_10_functions": [
+          {
+            "function": "bff/core/owner_reads.py:114:_snapshot_size",
+            "category": "per_persona_overlay",
+            "calls": 3,
+            "profiled_self_cpu_s": 0.132932,
+            "scaled_unprofiled_cpu_s": 0.009713
+          },
+          {
+            "function": "bff/ports/lifecycle_telemetry_governance.py:1806:_copy_json_value",
+            "category": "per_persona_overlay",
+            "calls": 6283,
+            "profiled_self_cpu_s": 0.072913,
+            "scaled_unprofiled_cpu_s": 0.005327
+          },
+          {
+            "function": "typing.py:1465:__subclasscheck__",
+            "category": "model_validation",
+            "calls": 712,
+            "profiled_self_cpu_s": 0.017846,
+            "scaled_unprofiled_cpu_s": 0.001304
+          },
+          {
+            "function": "typing.py:1194:__instancecheck__",
+            "category": "model_validation",
+            "calls": 712,
+            "profiled_self_cpu_s": 0.012601,
+            "scaled_unprofiled_cpu_s": 0.000921
+          },
+          {
+            "function": "bff/management_read_models/trading_performance.py:301:admit_trading_scope",
+            "category": "per_persona_overlay",
+            "calls": 1,
+            "profiled_self_cpu_s": 0.012255,
+            "scaled_unprofiled_cpu_s": 0.000895
+          },
+          {
+            "function": "bff/ports/lifecycle_telemetry_governance.py:939:project_evolution_decision",
+            "category": "projection",
+            "calls": 240,
+            "profiled_self_cpu_s": 0.011978,
+            "scaled_unprofiled_cpu_s": 0.000875
+          },
+          {
+            "function": "bff/governance/approval_owner.py:111:project",
+            "category": "projection",
+            "calls": 180,
+            "profiled_self_cpu_s": 0.008596,
+            "scaled_unprofiled_cpu_s": 0.000628
+          },
+          {
+            "function": "bff/ports/persona_capital_runtime.py:66:_deep_copy",
+            "category": "per_persona_overlay",
+            "calls": 525,
+            "profiled_self_cpu_s": 0.007403,
+            "scaled_unprofiled_cpu_s": 0.000541
+          },
+          {
+            "function": "decoder.py:343:raw_decode",
+            "category": "response_decoding",
+            "calls": 12,
+            "profiled_self_cpu_s": 0.004082,
+            "scaled_unprofiled_cpu_s": 0.000298
+          },
+          {
+            "function": "bff/ports/ooda_management.py:740:list_governance_review_queue_items",
+            "category": "projection",
+            "calls": 1,
+            "profiled_self_cpu_s": 0.003904,
+            "scaled_unprofiled_cpu_s": 0.000285
+          }
+        ]
+      },
+      "operator_home": {
+        "profiled_self_cpu_s": 0.000216,
+        "scaled_unprofiled_cpu_s": 1.6e-05,
+        "share_of_page_pct": 0.0,
+        "categories_profiled_s": {
+          "owner_read_transport": 0.0,
+          "response_decoding": 0.0,
+          "model_validation": 0.0,
+          "projection": 0.000216,
+          "per_persona_overlay": 0.0,
+          "json_encoding": 0.0,
+          "framework_overhead": 0.0
+        },
+        "categories_scaled_s": {
+          "owner_read_transport": 0.0,
+          "response_decoding": 0.0,
+          "model_validation": 0.0,
+          "projection": 1.6e-05,
+          "per_persona_overlay": 0.0,
+          "json_encoding": 0.0,
+          "framework_overhead": 0.0
+        },
+        "top_10_functions": [
+          {
+            "function": "bff/management_read_models/service.py:4446:get_operator_home",
+            "category": "projection",
+            "calls": 1,
+            "profiled_self_cpu_s": 0.000116,
+            "scaled_unprofiled_cpu_s": 8e-06
+          },
+          {
+            "function": "bff/management_read_models/service.py:320:_aggregate_group_surface",
+            "category": "projection",
+            "calls": 1,
+            "profiled_self_cpu_s": 9e-05,
+            "scaled_unprofiled_cpu_s": 7e-06
+          },
+          {
+            "function": "bff/management_read_models/service.py:346:<genexpr>",
+            "category": "projection",
+            "calls": 2,
+            "profiled_self_cpu_s": 5e-06,
+            "scaled_unprofiled_cpu_s": 0.0
+          },
+          {
+            "function": "bff/management_read_models/service.py:339:<genexpr>",
+            "category": "projection",
+            "calls": 1,
+            "profiled_self_cpu_s": 4e-06,
+            "scaled_unprofiled_cpu_s": 0.0
+          }
+        ]
+      },
+      "trading_pulse": {
+        "profiled_self_cpu_s": 0.158933,
+        "scaled_unprofiled_cpu_s": 0.011613,
+        "share_of_page_pct": 2.49,
+        "categories_profiled_s": {
+          "owner_read_transport": 0.022567,
+          "response_decoding": 0.001785,
+          "model_validation": 0.029682,
+          "projection": 0.058636,
+          "per_persona_overlay": 0.028471,
+          "json_encoding": 0.00112,
+          "framework_overhead": 0.016672
+        },
+        "categories_scaled_s": {
+          "owner_read_transport": 0.001649,
+          "response_decoding": 0.00013,
+          "model_validation": 0.002169,
+          "projection": 0.004284,
+          "per_persona_overlay": 0.00208,
+          "json_encoding": 8.2e-05,
+          "framework_overhead": 0.001218
+        },
+        "top_10_functions": [
+          {
+            "function": "bff/core/owner_reads.py:114:_snapshot_size",
+            "category": "per_persona_overlay",
+            "calls": 2,
+            "profiled_self_cpu_s": 0.024855,
+            "scaled_unprofiled_cpu_s": 0.001816
+          },
+          {
+            "function": "typing.py:1465:__subclasscheck__",
+            "category": "model_validation",
+            "calls": 755,
+            "profiled_self_cpu_s": 0.015952,
+            "scaled_unprofiled_cpu_s": 0.001166
+          },
+          {
+            "function": "bff/management_read_models/trading_performance.py:147:resolve_ledger_pnl_currency",
+            "category": "projection",
+            "calls": 6,
+            "profiled_self_cpu_s": 0.011957,
+            "scaled_unprofiled_cpu_s": 0.000874
+          },
+          {
+            "function": "typing.py:1194:__instancecheck__",
+            "category": "model_validation",
+            "calls": 755,
+            "profiled_self_cpu_s": 0.01031,
+            "scaled_unprofiled_cpu_s": 0.000753
+          },
+          {
+            "function": "bff/management_read_models/trading_performance.py:483:_extract_known_ledger_observations",
+            "category": "projection",
+            "calls": 3,
+            "profiled_self_cpu_s": 0.008209,
+            "scaled_unprofiled_cpu_s": 0.0006
+          },
+          {
+            "function": "bff/auth/policy.py:753:identity_claim_strings",
+            "category": "framework_overhead",
+            "calls": 18,
+            "profiled_self_cpu_s": 0.004059,
+            "scaled_unprofiled_cpu_s": 0.000297
+          },
+          {
+            "function": "bff/management_read_models/service.py:1888:_pulse_operator_scope",
+            "category": "projection",
+            "calls": 1,
+            "profiled_self_cpu_s": 0.003125,
+            "scaled_unprofiled_cpu_s": 0.000228
+          },
+          {
+            "function": "<frozen abc>:121:__subclasscheck__",
+            "category": "model_validation",
+            "calls": 755,
+            "profiled_self_cpu_s": 0.003069,
+            "scaled_unprofiled_cpu_s": 0.000224
+          },
+          {
+            "function": "bff/management_read_models/trading_performance.py:78:normalize_iso_currency",
+            "category": "projection",
+            "calls": 274,
+            "profiled_self_cpu_s": 0.002484,
+            "scaled_unprofiled_cpu_s": 0.000181
+          },
+          {
+            "function": "bff/management_read_models/service.py:4611:get_trading_pulse",
+            "category": "projection",
+            "calls": 1,
+            "profiled_self_cpu_s": 0.001929,
+            "scaled_unprofiled_cpu_s": 0.000141
+          }
+        ]
+      },
+      "today": {
+        "profiled_self_cpu_s": 0.014135,
+        "scaled_unprofiled_cpu_s": 0.001033,
+        "share_of_page_pct": 0.22,
+        "categories_profiled_s": {
+          "owner_read_transport": 0.0,
+          "response_decoding": 0.007366,
+          "model_validation": 0.0,
+          "projection": 0.006769,
+          "per_persona_overlay": 0.0,
+          "json_encoding": 0.0,
+          "framework_overhead": 0.0
+        },
+        "categories_scaled_s": {
+          "owner_read_transport": 0.0,
+          "response_decoding": 0.000538,
+          "model_validation": 0.0,
+          "projection": 0.000495,
+          "per_persona_overlay": 0.0,
+          "json_encoding": 0.0,
+          "framework_overhead": 0.0
+        },
+        "top_10_functions": [
+          {
+            "function": "decoder.py:343:raw_decode",
+            "category": "response_decoding",
+            "calls": 2,
+            "profiled_self_cpu_s": 0.007208,
+            "scaled_unprofiled_cpu_s": 0.000527
+          },
+          {
+            "function": "pathlib.py:1024:read_text",
+            "category": "projection",
+            "calls": 2,
+            "profiled_self_cpu_s": 0.001758,
+            "scaled_unprofiled_cpu_s": 0.000128
+          },
+          {
+            "function": "<frozen codecs>:319:decode",
+            "category": "projection",
+            "calls": 2,
+            "profiled_self_cpu_s": 0.000827,
+            "scaled_unprofiled_cpu_s": 6e-05
+          },
+          {
+            "function": "pathlib.py:437:__str__",
+            "category": "projection",
+            "calls": 8,
+            "profiled_self_cpu_s": 0.00034,
+            "scaled_unprofiled_cpu_s": 2.5e-05
+          },
+          {
+            "function": "services/persona/persona_cycle_controller.py:705:read_packets",
+            "category": "projection",
+            "calls": 2,
+            "profiled_self_cpu_s": 0.000337,
+            "scaled_unprofiled_cpu_s": 2.5e-05
+          },
+          {
+            "function": "bff/management_read_models/service.py:6007:_build_cockpit_today_section",
+            "category": "projection",
+            "calls": 1,
+            "profiled_self_cpu_s": 0.000321,
+            "scaled_unprofiled_cpu_s": 2.3e-05
+          },
+          {
+            "function": "pathlib.py:837:stat",
+            "category": "projection",
+            "calls": 6,
+            "profiled_self_cpu_s": 0.000318,
+            "scaled_unprofiled_cpu_s": 2.3e-05
+          },
+          {
+            "function": "pathlib.py:1007:open",
+            "category": "projection",
+            "calls": 2,
+            "profiled_self_cpu_s": 0.000303,
+            "scaled_unprofiled_cpu_s": 2.2e-05
+          },
+          {
+            "function": "bff/ports/ooda_management.py:162:read_persona_ooda_owner_packets",
+            "category": "projection",
+            "calls": 2,
+            "profiled_self_cpu_s": 0.000253,
+            "scaled_unprofiled_cpu_s": 1.8e-05
+          },
+          {
+            "function": "pathlib.py:387:_parse_path",
+            "category": "projection",
+            "calls": 4,
+            "profiled_self_cpu_s": 0.000195,
+            "scaled_unprofiled_cpu_s": 1.4e-05
+          }
+        ]
+      },
+      "attention": {
+        "profiled_self_cpu_s": 0.072116,
+        "scaled_unprofiled_cpu_s": 0.005269,
+        "share_of_page_pct": 1.13,
+        "categories_profiled_s": {
+          "owner_read_transport": 0.0,
+          "response_decoding": 0.0,
+          "model_validation": 0.007963,
+          "projection": 0.063966,
+          "per_persona_overlay": 7e-05,
+          "json_encoding": 0.0,
+          "framework_overhead": 0.000117
+        },
+        "categories_scaled_s": {
+          "owner_read_transport": 0.0,
+          "response_decoding": 0.0,
+          "model_validation": 0.000582,
+          "projection": 0.004674,
+          "per_persona_overlay": 5e-06,
+          "json_encoding": 0.0,
+          "framework_overhead": 9e-06
+        },
+        "top_10_functions": [
+          {
+            "function": "services/incident/incident.py:2699:derive_incident_summary_fields",
+            "category": "projection",
+            "calls": 8,
+            "profiled_self_cpu_s": 0.041794,
+            "scaled_unprofiled_cpu_s": 0.003054
+          },
+          {
+            "function": "bff/management_read_models/trading_performance.py:1142:build_cockpit_attention",
+            "category": "projection",
+            "calls": 1,
+            "profiled_self_cpu_s": 0.007357,
+            "scaled_unprofiled_cpu_s": 0.000538
+          },
+          {
+            "function": "typing.py:1465:__subclasscheck__",
+            "category": "model_validation",
+            "calls": 205,
+            "profiled_self_cpu_s": 0.004445,
+            "scaled_unprofiled_cpu_s": 0.000325
+          },
+          {
+            "function": "services/incident/incident.py:2408:_snapshot_iso_from_token",
+            "category": "projection",
+            "calls": 1128,
+            "profiled_self_cpu_s": 0.003836,
+            "scaled_unprofiled_cpu_s": 0.00028
+          },
+          {
+            "function": "typing.py:1194:__instancecheck__",
+            "category": "model_validation",
+            "calls": 205,
+            "profiled_self_cpu_s": 0.002663,
+            "scaled_unprofiled_cpu_s": 0.000195
+          },
+          {
+            "function": "services/incident/incident.py:2832:<genexpr>",
+            "category": "projection",
+            "calls": 1128,
+            "profiled_self_cpu_s": 0.00215,
+            "scaled_unprofiled_cpu_s": 0.000157
+          },
+          {
+            "function": "bff/management_read_models/service.py:6136:_build_cockpit_attention_section",
+            "category": "projection",
+            "calls": 1,
+            "profiled_self_cpu_s": 0.001188,
+            "scaled_unprofiled_cpu_s": 8.7e-05
+          },
+          {
+            "function": "bff/management_read_models/trading_performance.py:998:_extract_incident_ids_and_component",
+            "category": "projection",
+            "calls": 8,
+            "profiled_self_cpu_s": 0.001006,
+            "scaled_unprofiled_cpu_s": 7.3e-05
+          },
+          {
+            "function": "bff/management_read_models/trading_performance.py:109:runtime_id_of",
+            "category": "projection",
+            "calls": 175,
+            "profiled_self_cpu_s": 0.000915,
+            "scaled_unprofiled_cpu_s": 6.7e-05
+          },
+          {
+            "function": "<frozen abc>:121:__subclasscheck__",
+            "category": "model_validation",
+            "calls": 205,
+            "profiled_self_cpu_s": 0.000812,
+            "scaled_unprofiled_cpu_s": 5.9e-05
+          }
+        ]
+      },
+      "human_inbox": {
+        "profiled_self_cpu_s": 0.069086,
+        "scaled_unprofiled_cpu_s": 0.005048,
+        "share_of_page_pct": 1.08,
+        "categories_profiled_s": {
+          "owner_read_transport": 0.024113,
+          "response_decoding": 0.001035,
+          "model_validation": 0.002924,
+          "projection": 0.023374,
+          "per_persona_overlay": 0.001273,
+          "json_encoding": 0.0,
+          "framework_overhead": 0.016366
+        },
+        "categories_scaled_s": {
+          "owner_read_transport": 0.001762,
+          "response_decoding": 7.6e-05,
+          "model_validation": 0.000214,
+          "projection": 0.001708,
+          "per_persona_overlay": 9.3e-05,
+          "json_encoding": 0.0,
+          "framework_overhead": 0.001196
+        },
+        "top_10_functions": [
+          {
+            "function": "thread.py:164:submit",
+            "category": "framework_overhead",
+            "calls": 11,
+            "profiled_self_cpu_s": 0.003685,
+            "scaled_unprofiled_cpu_s": 0.000269
+          },
+          {
+            "function": "bff/ports/ooda_management.py:740:list_governance_review_queue_items",
+            "category": "projection",
+            "calls": 1,
+            "profiled_self_cpu_s": 0.002775,
+            "scaled_unprofiled_cpu_s": 0.000203
+          },
+          {
+            "function": "bff/auth/policy.py:753:identity_claim_strings",
+            "category": "framework_overhead",
+            "calls": 8,
+            "profiled_self_cpu_s": 0.002127,
+            "scaled_unprofiled_cpu_s": 0.000155
+          },
+          {
+            "function": "<frozen abc>:121:__subclasscheck__",
+            "category": "model_validation",
+            "calls": 102,
+            "profiled_self_cpu_s": 0.001584,
+            "scaled_unprofiled_cpu_s": 0.000116
+          },
+          {
+            "function": "typing.py:1465:__subclasscheck__",
+            "category": "model_validation",
+            "calls": 65,
+            "profiled_self_cpu_s": 0.001503,
+            "scaled_unprofiled_cpu_s": 0.00011
+          },
+          {
+            "function": "feedparser.py:216:_parsegen",
+            "category": "owner_read_transport",
+            "calls": 12,
+            "profiled_self_cpu_s": 0.001457,
+            "scaled_unprofiled_cpu_s": 0.000106
+          },
+          {
+            "function": "client.py:1321:putheader",
+            "category": "owner_read_transport",
+            "calls": 43,
+            "profiled_self_cpu_s": 0.001277,
+            "scaled_unprofiled_cpu_s": 9.3e-05
+          },
+          {
+            "function": "parse.py:374:urlparse",
+            "category": "owner_read_transport",
+            "calls": 12,
+            "profiled_self_cpu_s": 0.00108,
+            "scaled_unprofiled_cpu_s": 7.9e-05
+          },
+          {
+            "function": "bff/core/owner_reads.py:521:cached_owner_call",
+            "category": "per_persona_overlay",
+            "calls": 8,
+            "profiled_self_cpu_s": 0.000986,
+            "scaled_unprofiled_cpu_s": 7.2e-05
+          },
+          {
+            "function": "message.py:494:get",
+            "category": "owner_read_transport",
+            "calls": 54,
+            "profiled_self_cpu_s": 0.000951,
+            "scaled_unprofiled_cpu_s": 6.9e-05
+          }
+        ]
+      },
+      "persona_readiness": {
+        "profiled_self_cpu_s": 0.013003,
+        "scaled_unprofiled_cpu_s": 0.00095,
+        "share_of_page_pct": 0.2,
+        "categories_profiled_s": {
+          "owner_read_transport": 0.0,
+          "response_decoding": 0.0,
+          "model_validation": 2.6e-05,
+          "projection": 0.002252,
+          "per_persona_overlay": 0.008697,
+          "json_encoding": 0.0,
+          "framework_overhead": 0.002028
+        },
+        "categories_scaled_s": {
+          "owner_read_transport": 0.0,
+          "response_decoding": 0.0,
+          "model_validation": 2e-06,
+          "projection": 0.000165,
+          "per_persona_overlay": 0.000635,
+          "json_encoding": 0.0,
+          "framework_overhead": 0.000148
+        },
+        "top_10_functions": [
+          {
+            "function": "bff/governance/human_inbox.py:1318:_build_persona_readiness_items",
+            "category": "per_persona_overlay",
+            "calls": 1,
+            "profiled_self_cpu_s": 0.004774,
+            "scaled_unprofiled_cpu_s": 0.000349
+          },
+          {
+            "function": "bff/ports/persona_capital_runtime.py:207:list_personas",
+            "category": "per_persona_overlay",
+            "calls": 1,
+            "profiled_self_cpu_s": 0.00207,
+            "scaled_unprofiled_cpu_s": 0.000151
+          },
+          {
+            "function": "bff/governance/human_inbox.py:1314:_human_inbox_actionable_recommendation",
+            "category": "projection",
+            "calls": 175,
+            "profiled_self_cpu_s": 0.000854,
+            "scaled_unprofiled_cpu_s": 6.2e-05
+          },
+          {
+            "function": "bff/ports/persona_capital_runtime.py:203:_persona_id",
+            "category": "per_persona_overlay",
+            "calls": 175,
+            "profiled_self_cpu_s": 0.000839,
+            "scaled_unprofiled_cpu_s": 6.1e-05
+          },
+          {
+            "function": "bff/personas/service.py:10855:_persona_id",
+            "category": "projection",
+            "calls": 175,
+            "profiled_self_cpu_s": 0.000832,
+            "scaled_unprofiled_cpu_s": 6.1e-05
+          },
+          {
+            "function": "bff/core/owner_reads.py:521:cached_owner_call",
+            "category": "per_persona_overlay",
+            "calls": 3,
+            "profiled_self_cpu_s": 0.000705,
+            "scaled_unprofiled_cpu_s": 5.2e-05
+          },
+          {
+            "function": "threading.py:323:wait",
+            "category": "framework_overhead",
+            "calls": 1,
+            "profiled_self_cpu_s": 0.000565,
+            "scaled_unprofiled_cpu_s": 4.1e-05
+          },
+          {
+            "function": "thread.py:164:submit",
+            "category": "framework_overhead",
+            "calls": 1,
+            "profiled_self_cpu_s": 0.000351,
+            "scaled_unprofiled_cpu_s": 2.6e-05
+          },
+          {
+            "function": "bff/management_read_models/service.py:5166:_bounded_persona_readiness_rows",
+            "category": "projection",
+            "calls": 1,
+            "profiled_self_cpu_s": 0.000226,
+            "scaled_unprofiled_cpu_s": 1.7e-05
+          },
+          {
+            "function": "_base.py:428:result",
+            "category": "framework_overhead",
+            "calls": 1,
+            "profiled_self_cpu_s": 0.000225,
+            "scaled_unprofiled_cpu_s": 1.6e-05
+          }
+        ]
+      },
+      "alerts": {
+        "profiled_self_cpu_s": 0.015874,
+        "scaled_unprofiled_cpu_s": 0.00116,
+        "share_of_page_pct": 0.25,
+        "categories_profiled_s": {
+          "owner_read_transport": 0.003775,
+          "response_decoding": 0.001455,
+          "model_validation": 0.000125,
+          "projection": 0.008607,
+          "per_persona_overlay": 0.001274,
+          "json_encoding": 0.0,
+          "framework_overhead": 0.000638
+        },
+        "categories_scaled_s": {
+          "owner_read_transport": 0.000276,
+          "response_decoding": 0.000106,
+          "model_validation": 9e-06,
+          "projection": 0.000629,
+          "per_persona_overlay": 9.3e-05,
+          "json_encoding": 0.0,
+          "framework_overhead": 4.7e-05
+        },
+        "top_10_functions": [
+          {
+            "function": "bff/ports/ooda_management.py:740:list_governance_review_queue_items",
+            "category": "projection",
+            "calls": 1,
+            "profiled_self_cpu_s": 0.004002,
+            "scaled_unprofiled_cpu_s": 0.000292
+          },
+          {
+            "function": "bff/ports/ooda_management.py:892:list_approval_queue_items",
+            "category": "projection",
+            "calls": 1,
+            "profiled_self_cpu_s": 0.002155,
+            "scaled_unprofiled_cpu_s": 0.000157
+          },
+          {
+            "function": "decoder.py:343:raw_decode",
+            "category": "response_decoding",
+            "calls": 1,
+            "profiled_self_cpu_s": 0.001388,
+            "scaled_unprofiled_cpu_s": 0.000101
+          },
+          {
+            "function": "bff/core/owner_reads.py:521:cached_owner_call",
+            "category": "per_persona_overlay",
+            "calls": 6,
+            "profiled_self_cpu_s": 0.00122,
+            "scaled_unprofiled_cpu_s": 8.9e-05
+          },
+          {
+            "function": "bff/core/owner_reads.py:458:_get_reusable_cached_entry",
+            "category": "framework_overhead",
+            "calls": 11,
+            "profiled_self_cpu_s": 0.000369,
+            "scaled_unprofiled_cpu_s": 2.7e-05
+          },
+          {
+            "function": "bff/management_read_models/service.py:297:_as_float",
+            "category": "projection",
+            "calls": 175,
+            "profiled_self_cpu_s": 0.00033,
+            "scaled_unprofiled_cpu_s": 2.4e-05
+          },
+          {
+            "function": "feedparser.py:216:_parsegen",
+            "category": "owner_read_transport",
+            "calls": 2,
+            "profiled_self_cpu_s": 0.000282,
+            "scaled_unprofiled_cpu_s": 2.1e-05
+          },
+          {
+            "function": "bff/management_read_models/service.py:194:_cockpit_shared_runtime_bindings",
+            "category": "projection",
+            "calls": 1,
+            "profiled_self_cpu_s": 0.000246,
+            "scaled_unprofiled_cpu_s": 1.8e-05
+          },
+          {
+            "function": "message.py:494:get",
+            "category": "owner_read_transport",
+            "calls": 9,
+            "profiled_self_cpu_s": 0.000179,
+            "scaled_unprofiled_cpu_s": 1.3e-05
+          },
+          {
+            "function": "feedparser.py:469:_parse_headers",
+            "category": "owner_read_transport",
+            "calls": 1,
+            "profiled_self_cpu_s": 0.000166,
+            "scaled_unprofiled_cpu_s": 1.2e-05
+          }
+        ]
+      },
+      "anomalies": {
+        "profiled_self_cpu_s": 0.007712,
+        "scaled_unprofiled_cpu_s": 0.000563,
+        "share_of_page_pct": 0.12,
+        "categories_profiled_s": {
+          "owner_read_transport": 0.0,
+          "response_decoding": 0.0,
+          "model_validation": 7.3e-05,
+          "projection": 0.006238,
+          "per_persona_overlay": 0.00101,
+          "json_encoding": 0.0,
+          "framework_overhead": 0.000391
+        },
+        "categories_scaled_s": {
+          "owner_read_transport": 0.0,
+          "response_decoding": 0.0,
+          "model_validation": 5e-06,
+          "projection": 0.000456,
+          "per_persona_overlay": 7.4e-05,
+          "json_encoding": 0.0,
+          "framework_overhead": 2.9e-05
+        },
+        "top_10_functions": [
+          {
+            "function": "bff/management_read_models/service.py:5881:get_management_anomalies",
+            "category": "projection",
+            "calls": 1,
+            "profiled_self_cpu_s": 0.003262,
+            "scaled_unprofiled_cpu_s": 0.000238
+          },
+          {
+            "function": "bff/core/owner_reads.py:521:cached_owner_call",
+            "category": "per_persona_overlay",
+            "calls": 3,
+            "profiled_self_cpu_s": 0.00101,
+            "scaled_unprofiled_cpu_s": 7.4e-05
+          },
+          {
+            "function": "bff/management_read_models/service.py:297:_as_float",
+            "category": "projection",
+            "calls": 175,
+            "profiled_self_cpu_s": 0.000307,
+            "scaled_unprofiled_cpu_s": 2.2e-05
+          },
+          {
+            "function": "bff/core/owner_reads.py:458:_get_reusable_cached_entry",
+            "category": "framework_overhead",
+            "calls": 6,
+            "profiled_self_cpu_s": 0.000247,
+            "scaled_unprofiled_cpu_s": 1.8e-05
+          },
+          {
+            "function": "inspect.py:2470:_signature_from_callable",
+            "category": "projection",
+            "calls": 2,
+            "profiled_self_cpu_s": 0.000242,
+            "scaled_unprofiled_cpu_s": 1.8e-05
+          },
+          {
+            "function": "bff/ports/lifecycle_telemetry_governance.py:482:list_incidents",
+            "category": "projection",
+            "calls": 1,
+            "profiled_self_cpu_s": 0.000232,
+            "scaled_unprofiled_cpu_s": 1.7e-05
+          },
+          {
+            "function": "inspect.py:2366:_signature_from_function",
+            "category": "projection",
+            "calls": 1,
+            "profiled_self_cpu_s": 0.000195,
+            "scaled_unprofiled_cpu_s": 1.4e-05
+          },
+          {
+            "function": "bff/management_read_models/service.py:194:_cockpit_shared_runtime_bindings",
+            "category": "projection",
+            "calls": 1,
+            "profiled_self_cpu_s": 0.000185,
+            "scaled_unprofiled_cpu_s": 1.4e-05
+          },
+          {
+            "function": "bff/governance/human_inbox.py:1269:read_open_incidents",
+            "category": "projection",
+            "calls": 1,
+            "profiled_self_cpu_s": 0.000164,
+            "scaled_unprofiled_cpu_s": 1.2e-05
+          },
+          {
+            "function": "inspect.py:2998:__init__",
+            "category": "projection",
+            "calls": 2,
+            "profiled_self_cpu_s": 0.000163,
+            "scaled_unprofiled_cpu_s": 1.2e-05
+          }
+        ]
+      },
+      "cockpit_orchestration": {
+        "profiled_self_cpu_s": 0.556573,
+        "scaled_unprofiled_cpu_s": 0.040667,
+        "share_of_page_pct": 8.73,
+        "categories_profiled_s": {
+          "owner_read_transport": 0.009349,
+          "response_decoding": 0.010543,
+          "model_validation": 0.002292,
+          "projection": 0.00582,
+          "per_persona_overlay": 0.483693,
+          "json_encoding": 0.001668,
+          "framework_overhead": 0.043207
+        },
+        "categories_scaled_s": {
+          "owner_read_transport": 0.000683,
+          "response_decoding": 0.00077,
+          "model_validation": 0.000167,
+          "projection": 0.000425,
+          "per_persona_overlay": 0.035342,
+          "json_encoding": 0.000122,
+          "framework_overhead": 0.003157
+        },
+        "top_10_functions": [
+          {
+            "function": "bff/core/owner_reads.py:114:_snapshot_size",
+            "category": "per_persona_overlay",
+            "calls": 3,
+            "profiled_self_cpu_s": 0.469508,
+            "scaled_unprofiled_cpu_s": 0.034305
+          },
+          {
+            "function": "decoder.py:343:raw_decode",
+            "category": "response_decoding",
+            "calls": 7,
+            "profiled_self_cpu_s": 0.009932,
+            "scaled_unprofiled_cpu_s": 0.000726
+          },
+          {
+            "function": "bff/ports/persona_capital_runtime.py:66:_deep_copy",
+            "category": "per_persona_overlay",
+            "calls": 350,
+            "profiled_self_cpu_s": 0.006346,
+            "scaled_unprofiled_cpu_s": 0.000464
+          },
+          {
+            "function": "fastapi/routing.py:1765:_match",
+            "category": "framework_overhead",
+            "calls": 10,
+            "profiled_self_cpu_s": 0.003443,
+            "scaled_unprofiled_cpu_s": 0.000252
+          },
+          {
+            "function": "threading.py:323:wait",
+            "category": "framework_overhead",
+            "calls": 11,
+            "profiled_self_cpu_s": 0.002758,
+            "scaled_unprofiled_cpu_s": 0.000201
+          },
+          {
+            "function": "bff/ports/persona_capital_runtime.py:324:list_capital_pools",
+            "category": "per_persona_overlay",
+            "calls": 1,
+            "profiled_self_cpu_s": 0.002658,
+            "scaled_unprofiled_cpu_s": 0.000194
+          },
+          {
+            "function": "fastapi/routing.py:1284:matches",
+            "category": "framework_overhead",
+            "calls": 58,
+            "profiled_self_cpu_s": 0.00198,
+            "scaled_unprofiled_cpu_s": 0.000145
+          },
+          {
+            "function": "_base.py:263:wait",
+            "category": "framework_overhead",
+            "calls": 8,
+            "profiled_self_cpu_s": 0.001962,
+            "scaled_unprofiled_cpu_s": 0.000143
+          },
+          {
+            "function": "fastapi/routing.py:1542:matches",
+            "category": "framework_overhead",
+            "calls": 54,
+            "profiled_self_cpu_s": 0.001492,
+            "scaled_unprofiled_cpu_s": 0.000109
+          },
+          {
+            "function": "bff/management_read_models/service.py:6227:get_management_cockpit",
+            "category": "projection",
+            "calls": 1,
+            "profiled_self_cpu_s": 0.001249,
+            "scaled_unprofiled_cpu_s": 9.1e-05
+          }
+        ]
+      },
+      "human_inbox_including_persona_readiness_rollup": {
+        "scaled_unprofiled_cpu_s": 0.005998,
+        "share_of_page_pct": 1.28,
+        "note": "Sum of human_inbox outer work plus nested _bounded_persona_readiness_rows."
+      }
+    }
+  },
+  "owner_reads": {
+    "exact_count_reconciliation": {
+      "owner_server_http_calls": 72,
+      "postgres_provisioning_calls": 1,
+      "postgres_trade_journey_calls": 3,
+      "total_recorded_owner_reads": 76,
+      "unattributed_unknown_route_reads": 0
+    },
+    "server_counts": {
+      "governance_approvals_collection": 4,
+      "source_mgmt_list_sources": 1,
+      "capital_pools_collection": 1,
+      "bindings_collection": 1,
+      "personas_collection": 1,
+      "deployment_plans_collection": 2,
+      "source_mgmt_get_source": 35,
+      "incidents_collection": 2,
+      "evolution_decisions_collection": 3,
+      "telemetry_summaries_collection": 1,
+      "runtime_bindings_collection": 1,
+      "paper_fleet_sessions_collection": 1,
+      "other:/api/research/tickets": 1,
+      "other:/api/consult/meetings": 1,
+      "other:/api/consult/meetings/proposals": 1,
+      "other:/api/consult/meetings/catalogue": 1,
+      "other:/api/research-worker-gateway/jobs": 1,
+      "other:/api/research-orchestrator/runs": 1,
+      "other:/api/training/preview-jobs": 1,
+      "other:/api/source-ingest/jobs": 1,
+      "other:/api/policy-learning/jobs": 1,
+      "other:/api/registry/strategies/strategy-2330-core/strategy-specs": 1,
+      "other:/api/registry/strategies/strategy-2317-core/strategy-specs": 1,
+      "other:/api/registry/strategies/strategy-0050-core/strategy-specs": 1,
+      "other:/api/governance/rollbacks": 1,
+      "sessions_collection": 1,
+      "strategy_specs_collection": 1,
+      "capability_snapshots_collection": 1,
+      "evidence_items_collection": 3
+    },
+    "inventory": [
+      {
+        "endpoint": "postgres://trade_journey_projection.journeys(page_journeys)",
+        "base_path": "postgres://trade_journey_projection.journeys",
+        "kind": "postgres",
+        "call_count": 3,
+        "response_bytes_per_call": 1898,
+        "total_response_bytes": 5679,
+        "routes": [
+          "/bff/management/cockpit"
+        ],
+        "sections": [
+          "trading_pulse"
+        ],
+        "transport_cpu_s": 0.000289,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": true,
+        "mechanism": "Called 3x per cold trading_pulse (once per active runtime); shared only via @read_model_snapshot on _get_trading_pulse_sources"
+      },
+      {
+        "endpoint": "/api/deployment/plans",
+        "base_path": "/api/deployment/plans",
+        "kind": "http",
+        "call_count": 2,
+        "response_bytes_per_call": 42787,
+        "total_response_bytes": 85574,
+        "routes": [
+          "/bff/management/cockpit",
+          "/bff/management/shell-summary"
+        ],
+        "sections": [
+          "runtime_health"
+        ],
+        "transport_cpu_s": 0.009524,
+        "cached_owner_call_within_request": true,
+        "read_snapshots_across_routes": true,
+        "mechanism": "cached_owner_call -> reusable_read_snapshot (cockpit_snapshots) for routes in _COCKPIT_READ_PATHS; shell-summary is NOT in _COCKPIT_READ_PATHS"
+      },
+      {
+        "endpoint": "/api/evolution/proposals",
+        "base_path": "/api/evolution/proposals",
+        "kind": "http",
+        "call_count": 2,
+        "response_bytes_per_call": 72360,
+        "total_response_bytes": 144720,
+        "routes": [
+          "/bff/management/cockpit",
+          "/bff/management/shell-summary"
+        ],
+        "sections": [
+          "runtime_health"
+        ],
+        "transport_cpu_s": 0.010115,
+        "cached_owner_call_within_request": true,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Request-scoped only or direct HTTP client without cockpit_snapshots reuse"
+      },
+      {
+        "endpoint": "/api/governance/approvals",
+        "base_path": "/api/governance/approvals",
+        "kind": "http",
+        "call_count": 2,
+        "response_bytes_per_call": 162000,
+        "total_response_bytes": 324000,
+        "routes": [
+          "/bff/management/cockpit",
+          "/bff/management/shell-summary"
+        ],
+        "sections": [
+          "runtime_health"
+        ],
+        "transport_cpu_s": 0.012839,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Not in reusable key allowlist in core/owner_reads.py; additionally filtered (?decision_state=...) and unfiltered calls use distinct keys and shell-summary is outside _COCKPIT_READ_PATHS"
+      },
+      {
+        "endpoint": "/api/governance/approvals?decision_state=proposed,under_review",
+        "base_path": "/api/governance/approvals",
+        "kind": "http",
+        "call_count": 2,
+        "response_bytes_per_call": 2,
+        "total_response_bytes": 4,
+        "routes": [
+          "/bff/management/cockpit",
+          "/bff/management/shell-summary"
+        ],
+        "sections": [
+          "human_inbox"
+        ],
+        "transport_cpu_s": 0.008892,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Not in reusable key allowlist in core/owner_reads.py; additionally filtered (?decision_state=...) and unfiltered calls use distinct keys and shell-summary is outside _COCKPIT_READ_PATHS"
+      },
+      {
+        "endpoint": "/api/incidents?open_only=true",
+        "base_path": "/api/incidents",
+        "kind": "http",
+        "call_count": 2,
+        "response_bytes_per_call": 480544,
+        "total_response_bytes": 961088,
+        "routes": [
+          "/bff/management/cockpit",
+          "/bff/management/shell-summary"
+        ],
+        "sections": [
+          "alerts"
+        ],
+        "transport_cpu_s": 0.012194,
+        "cached_owner_call_within_request": true,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Deduped within cockpit via cached_owner_call, but not in reusable allowlist and shell-summary is outside _COCKPIT_READ_PATHS"
+      },
+      {
+        "endpoint": "/api/source-ingest/evidence/items?page_size=500&page_token=0",
+        "base_path": "/api/source-ingest/evidence/items",
+        "kind": "http",
+        "call_count": 2,
+        "response_bytes_per_call": 172,
+        "total_response_bytes": 344,
+        "routes": [
+          "/bff/management/quarterly-ranking"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.005961,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Read multiple times inside quarterly-ranking with distinct query parameters (not shared via cockpit_snapshots)"
+      },
+      {
+        "endpoint": "/api/bindings",
+        "base_path": "/api/bindings",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 34649,
+        "total_response_bytes": 34649,
+        "routes": [
+          "/bff/management/cockpit"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.004438,
+        "cached_owner_call_within_request": true,
+        "read_snapshots_across_routes": true,
+        "mechanism": "cached_owner_call -> reusable_read_snapshot (cockpit_snapshots) for routes in _COCKPIT_READ_PATHS; shell-summary is NOT in _COCKPIT_READ_PATHS"
+      },
+      {
+        "endpoint": "/api/capability-snapshots",
+        "base_path": "/api/capability-snapshots",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 1080,
+        "total_response_bytes": 1080,
+        "routes": [
+          "/bff/management/quarterly-ranking"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.003602,
+        "cached_owner_call_within_request": true,
+        "read_snapshots_across_routes": true,
+        "mechanism": "cached_owner_call -> reusable_read_snapshot (cockpit_snapshots) for routes in _COCKPIT_READ_PATHS; shell-summary is NOT in _COCKPIT_READ_PATHS"
+      },
+      {
+        "endpoint": "/api/capital-pools",
+        "base_path": "/api/capital-pools",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 56700,
+        "total_response_bytes": 56700,
+        "routes": [
+          "/bff/management/portfolio-book"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.005224,
+        "cached_owner_call_within_request": true,
+        "read_snapshots_across_routes": true,
+        "mechanism": "cached_owner_call -> reusable_read_snapshot (cockpit_snapshots) for routes in _COCKPIT_READ_PATHS; shell-summary is NOT in _COCKPIT_READ_PATHS"
+      },
+      {
+        "endpoint": "/api/consult/meetings/catalogue",
+        "base_path": "/api/consult/meetings/catalogue",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 27,
+        "total_response_bytes": 27,
+        "routes": [
+          "/bff/management/cockpit"
+        ],
+        "sections": [
+          "human_inbox"
+        ],
+        "transport_cpu_s": 0.004583,
+        "cached_owner_call_within_request": true,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Request-scoped only or direct HTTP client without cockpit_snapshots reuse"
+      },
+      {
+        "endpoint": "/api/consult/meetings/proposals",
+        "base_path": "/api/consult/meetings/proposals",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 27,
+        "total_response_bytes": 27,
+        "routes": [
+          "/bff/management/cockpit"
+        ],
+        "sections": [
+          "human_inbox"
+        ],
+        "transport_cpu_s": 0.006535,
+        "cached_owner_call_within_request": true,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Request-scoped only or direct HTTP client without cockpit_snapshots reuse"
+      },
+      {
+        "endpoint": "/api/consult/meetings?limit=100",
+        "base_path": "/api/consult/meetings",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 22222,
+        "total_response_bytes": 22222,
+        "routes": [
+          "/bff/management/cockpit"
+        ],
+        "sections": [
+          "human_inbox"
+        ],
+        "transport_cpu_s": 0.004841,
+        "cached_owner_call_within_request": true,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Request-scoped only or direct HTTP client without cockpit_snapshots reuse"
+      },
+      {
+        "endpoint": "/api/evolution/proposals?decision_state=reviewed,under_review,in_review",
+        "base_path": "/api/evolution/proposals",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 2,
+        "total_response_bytes": 2,
+        "routes": [
+          "/bff/management/cockpit"
+        ],
+        "sections": [
+          "human_inbox"
+        ],
+        "transport_cpu_s": 0.004558,
+        "cached_owner_call_within_request": true,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Request-scoped only or direct HTTP client without cockpit_snapshots reuse"
+      },
+      {
+        "endpoint": "/api/fleet/state",
+        "base_path": "/api/fleet/state",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 27153,
+        "total_response_bytes": 27153,
+        "routes": [
+          "/bff/management/cockpit"
+        ],
+        "sections": [
+          "trading_pulse"
+        ],
+        "transport_cpu_s": 0.005553,
+        "cached_owner_call_within_request": true,
+        "read_snapshots_across_routes": true,
+        "mechanism": "cached_owner_call -> reusable_read_snapshot (cockpit_snapshots) for routes in _COCKPIT_READ_PATHS; shell-summary is NOT in _COCKPIT_READ_PATHS"
+      },
+      {
+        "endpoint": "/api/governance/rollbacks",
+        "base_path": "/api/governance/rollbacks",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 2,
+        "total_response_bytes": 2,
+        "routes": [
+          "/bff/management/cockpit"
+        ],
+        "sections": [
+          "trading_pulse"
+        ],
+        "transport_cpu_s": 0.005187,
+        "cached_owner_call_within_request": true,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Request-scoped only or direct HTTP client without cockpit_snapshots reuse"
+      },
+      {
+        "endpoint": "/api/personas",
+        "base_path": "/api/personas",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 793131,
+        "total_response_bytes": 793131,
+        "routes": [
+          "/bff/management/cockpit"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.005984,
+        "cached_owner_call_within_request": true,
+        "read_snapshots_across_routes": true,
+        "mechanism": "cached_owner_call -> reusable_read_snapshot (cockpit_snapshots) for routes in _COCKPIT_READ_PATHS; shell-summary is NOT in _COCKPIT_READ_PATHS"
+      },
+      {
+        "endpoint": "/api/policy-learning/jobs",
+        "base_path": "/api/policy-learning/jobs",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 7808,
+        "total_response_bytes": 7808,
+        "routes": [
+          "/bff/management/shell-summary"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.005783,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "shell-summary JobReadPort (5 s _SHELL_SUMMARY_COUNT_CACHE only; not in _COCKPIT_READ_PATHS; 4 of 5 sources are unbounded lists)"
+      },
+      {
+        "endpoint": "/api/registry/strategies/strategy-0050-core/strategy-specs",
+        "base_path": "/api/registry/strategies/strategy-0050-core/strategy-specs",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 12,
+        "total_response_bytes": 12,
+        "routes": [
+          "/bff/management/cockpit"
+        ],
+        "sections": [
+          "trading_pulse"
+        ],
+        "transport_cpu_s": 0.005401,
+        "cached_owner_call_within_request": true,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Request-scoped only or direct HTTP client without cockpit_snapshots reuse"
+      },
+      {
+        "endpoint": "/api/registry/strategies/strategy-2317-core/strategy-specs",
+        "base_path": "/api/registry/strategies/strategy-2317-core/strategy-specs",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 12,
+        "total_response_bytes": 12,
+        "routes": [
+          "/bff/management/cockpit"
+        ],
+        "sections": [
+          "trading_pulse"
+        ],
+        "transport_cpu_s": 0.005241,
+        "cached_owner_call_within_request": true,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Request-scoped only or direct HTTP client without cockpit_snapshots reuse"
+      },
+      {
+        "endpoint": "/api/registry/strategies/strategy-2330-core/strategy-specs",
+        "base_path": "/api/registry/strategies/strategy-2330-core/strategy-specs",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 12,
+        "total_response_bytes": 12,
+        "routes": [
+          "/bff/management/cockpit"
+        ],
+        "sections": [
+          "trading_pulse"
+        ],
+        "transport_cpu_s": 0.005911,
+        "cached_owner_call_within_request": true,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Request-scoped only or direct HTTP client without cockpit_snapshots reuse"
+      },
+      {
+        "endpoint": "/api/registry/strategy-specs?view=persona_binding_counts",
+        "base_path": "/api/registry/strategy-specs",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 2,
+        "total_response_bytes": 2,
+        "routes": [
+          "/bff/management/quarterly-ranking"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.003398,
+        "cached_owner_call_within_request": true,
+        "read_snapshots_across_routes": true,
+        "mechanism": "cached_owner_call -> reusable_read_snapshot (cockpit_snapshots) for routes in _COCKPIT_READ_PATHS; shell-summary is NOT in _COCKPIT_READ_PATHS"
+      },
+      {
+        "endpoint": "/api/research-orchestrator/runs",
+        "base_path": "/api/research-orchestrator/runs",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 30488,
+        "total_response_bytes": 30488,
+        "routes": [
+          "/bff/management/shell-summary"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.004359,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "shell-summary JobReadPort (5 s _SHELL_SUMMARY_COUNT_CACHE only; not in _COCKPIT_READ_PATHS; 4 of 5 sources are unbounded lists)"
+      },
+      {
+        "endpoint": "/api/research-worker-gateway/jobs",
+        "base_path": "/api/research-worker-gateway/jobs",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 20808,
+        "total_response_bytes": 20808,
+        "routes": [
+          "/bff/management/shell-summary"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.004194,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "shell-summary JobReadPort (5 s _SHELL_SUMMARY_COUNT_CACHE only; not in _COCKPIT_READ_PATHS; 4 of 5 sources are unbounded lists)"
+      },
+      {
+        "endpoint": "/api/research/tickets?human_actionable=true&page_size=100&meeting_linked=true",
+        "base_path": "/api/research/tickets",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 65,
+        "total_response_bytes": 65,
+        "routes": [
+          "/bff/management/cockpit"
+        ],
+        "sections": [
+          "human_inbox"
+        ],
+        "transport_cpu_s": 0.004929,
+        "cached_owner_call_within_request": true,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Request-scoped only or direct HTTP client without cockpit_snapshots reuse"
+      },
+      {
+        "endpoint": "/api/runtime-bindings",
+        "base_path": "/api/runtime-bindings",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 49392,
+        "total_response_bytes": 49392,
+        "routes": [
+          "/bff/management/cockpit"
+        ],
+        "sections": [
+          "runtime_health"
+        ],
+        "transport_cpu_s": 0.004943,
+        "cached_owner_call_within_request": true,
+        "read_snapshots_across_routes": true,
+        "mechanism": "cached_owner_call -> reusable_read_snapshot (cockpit_snapshots) for routes in _COCKPIT_READ_PATHS; shell-summary is NOT in _COCKPIT_READ_PATHS"
+      },
+      {
+        "endpoint": "/api/sessions",
+        "base_path": "/api/sessions",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 1149,
+        "total_response_bytes": 1149,
+        "routes": [
+          "/bff/management/quarterly-ranking"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.003464,
+        "cached_owner_call_within_request": true,
+        "read_snapshots_across_routes": true,
+        "mechanism": "cached_owner_call -> reusable_read_snapshot (cockpit_snapshots) for routes in _COCKPIT_READ_PATHS; shell-summary is NOT in _COCKPIT_READ_PATHS"
+      },
+      {
+        "endpoint": "/api/source-ingest/evidence/items?page_size=500&page_token=0&captured_from=2026-10-01T00%3A00%3A00%2B00%3A00&captured_before=2027-01-01T00%3A00%3A00%2B00%3A00&linked_entity_types=artifact%2Ccapital_pool%2Ccapital_sleeve%2Cpaper_ledger%2Cpersona%2Cpersona_binding%2Cpersona_capital_binding%2Cruntime%2Cruntime_binding%2Cstrategy%2Cstrategy_spec&include_summary=false",
+        "base_path": "/api/source-ingest/evidence/items",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 172,
+        "total_response_bytes": 172,
+        "routes": [
+          "/bff/management/quarterly-ranking"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.003355,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Read multiple times inside quarterly-ranking with distinct query parameters (not shared via cockpit_snapshots)"
+      },
+      {
+        "endpoint": "/api/source-ingest/jobs?status=in_progress%2Cqueued%2Crunning&page_size=200",
+        "base_path": "/api/source-ingest/jobs",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 6736,
+        "total_response_bytes": 6736,
+        "routes": [
+          "/bff/management/shell-summary"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.004261,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "shell-summary JobReadPort (5 s _SHELL_SUMMARY_COUNT_CACHE only; not in _COCKPIT_READ_PATHS; 4 of 5 sources are unbounded lists)"
+      },
+      {
+        "endpoint": "/api/source-ingest/management/sources",
+        "base_path": "/api/source-ingest/management/sources",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 60397,
+        "total_response_bytes": 60397,
+        "routes": [
+          "/bff/management/data-sources/summary?page_size=200"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.005475,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Separate 30 s _DATA_SOURCES_SUMMARY_CACHE single-flight in console_gap/datasources.py; cold load still issues 1 list + 35 per-source GETs"
+      },
+      {
+        "endpoint": "/api/source-ingest/management/sources/src-tw-connector-00",
+        "base_path": "/api/source-ingest/management/sources/src-tw-connector-00",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 6941,
+        "total_response_bytes": 6941,
+        "routes": [
+          "/bff/management/data-sources/summary?page_size=200"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.004754,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Separate 30 s _DATA_SOURCES_SUMMARY_CACHE single-flight in console_gap/datasources.py; cold load still issues 1 list + 35 per-source GETs"
+      },
+      {
+        "endpoint": "/api/source-ingest/management/sources/src-tw-connector-01",
+        "base_path": "/api/source-ingest/management/sources/src-tw-connector-01",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 6945,
+        "total_response_bytes": 6945,
+        "routes": [
+          "/bff/management/data-sources/summary?page_size=200"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.003839,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Separate 30 s _DATA_SOURCES_SUMMARY_CACHE single-flight in console_gap/datasources.py; cold load still issues 1 list + 35 per-source GETs"
+      },
+      {
+        "endpoint": "/api/source-ingest/management/sources/src-tw-connector-02",
+        "base_path": "/api/source-ingest/management/sources/src-tw-connector-02",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 6992,
+        "total_response_bytes": 6992,
+        "routes": [
+          "/bff/management/data-sources/summary?page_size=200"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.004439,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Separate 30 s _DATA_SOURCES_SUMMARY_CACHE single-flight in console_gap/datasources.py; cold load still issues 1 list + 35 per-source GETs"
+      },
+      {
+        "endpoint": "/api/source-ingest/management/sources/src-tw-connector-03",
+        "base_path": "/api/source-ingest/management/sources/src-tw-connector-03",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 7016,
+        "total_response_bytes": 7016,
+        "routes": [
+          "/bff/management/data-sources/summary?page_size=200"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.004043,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Separate 30 s _DATA_SOURCES_SUMMARY_CACHE single-flight in console_gap/datasources.py; cold load still issues 1 list + 35 per-source GETs"
+      },
+      {
+        "endpoint": "/api/source-ingest/management/sources/src-tw-connector-04",
+        "base_path": "/api/source-ingest/management/sources/src-tw-connector-04",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 6973,
+        "total_response_bytes": 6973,
+        "routes": [
+          "/bff/management/data-sources/summary?page_size=200"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.005284,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Separate 30 s _DATA_SOURCES_SUMMARY_CACHE single-flight in console_gap/datasources.py; cold load still issues 1 list + 35 per-source GETs"
+      },
+      {
+        "endpoint": "/api/source-ingest/management/sources/src-tw-connector-05",
+        "base_path": "/api/source-ingest/management/sources/src-tw-connector-05",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 6945,
+        "total_response_bytes": 6945,
+        "routes": [
+          "/bff/management/data-sources/summary?page_size=200"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.004916,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Separate 30 s _DATA_SOURCES_SUMMARY_CACHE single-flight in console_gap/datasources.py; cold load still issues 1 list + 35 per-source GETs"
+      },
+      {
+        "endpoint": "/api/source-ingest/management/sources/src-tw-connector-06",
+        "base_path": "/api/source-ingest/management/sources/src-tw-connector-06",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 6941,
+        "total_response_bytes": 6941,
+        "routes": [
+          "/bff/management/data-sources/summary?page_size=200"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.004835,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Separate 30 s _DATA_SOURCES_SUMMARY_CACHE single-flight in console_gap/datasources.py; cold load still issues 1 list + 35 per-source GETs"
+      },
+      {
+        "endpoint": "/api/source-ingest/management/sources/src-tw-connector-07",
+        "base_path": "/api/source-ingest/management/sources/src-tw-connector-07",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 6998,
+        "total_response_bytes": 6998,
+        "routes": [
+          "/bff/management/data-sources/summary?page_size=200"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.005301,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Separate 30 s _DATA_SOURCES_SUMMARY_CACHE single-flight in console_gap/datasources.py; cold load still issues 1 list + 35 per-source GETs"
+      },
+      {
+        "endpoint": "/api/source-ingest/management/sources/src-tw-connector-08",
+        "base_path": "/api/source-ingest/management/sources/src-tw-connector-08",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 6979,
+        "total_response_bytes": 6979,
+        "routes": [
+          "/bff/management/data-sources/summary?page_size=200"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.00346,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Separate 30 s _DATA_SOURCES_SUMMARY_CACHE single-flight in console_gap/datasources.py; cold load still issues 1 list + 35 per-source GETs"
+      },
+      {
+        "endpoint": "/api/source-ingest/management/sources/src-tw-connector-09",
+        "base_path": "/api/source-ingest/management/sources/src-tw-connector-09",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 6977,
+        "total_response_bytes": 6977,
+        "routes": [
+          "/bff/management/data-sources/summary?page_size=200"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.004307,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Separate 30 s _DATA_SOURCES_SUMMARY_CACHE single-flight in console_gap/datasources.py; cold load still issues 1 list + 35 per-source GETs"
+      },
+      {
+        "endpoint": "/api/source-ingest/management/sources/src-tw-connector-10",
+        "base_path": "/api/source-ingest/management/sources/src-tw-connector-10",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 6941,
+        "total_response_bytes": 6941,
+        "routes": [
+          "/bff/management/data-sources/summary?page_size=200"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.005617,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Separate 30 s _DATA_SOURCES_SUMMARY_CACHE single-flight in console_gap/datasources.py; cold load still issues 1 list + 35 per-source GETs"
+      },
+      {
+        "endpoint": "/api/source-ingest/management/sources/src-tw-connector-11",
+        "base_path": "/api/source-ingest/management/sources/src-tw-connector-11",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 6976,
+        "total_response_bytes": 6976,
+        "routes": [
+          "/bff/management/data-sources/summary?page_size=200"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.005663,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Separate 30 s _DATA_SOURCES_SUMMARY_CACHE single-flight in console_gap/datasources.py; cold load still issues 1 list + 35 per-source GETs"
+      },
+      {
+        "endpoint": "/api/source-ingest/management/sources/src-tw-connector-12",
+        "base_path": "/api/source-ingest/management/sources/src-tw-connector-12",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 6992,
+        "total_response_bytes": 6992,
+        "routes": [
+          "/bff/management/data-sources/summary?page_size=200"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.004987,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Separate 30 s _DATA_SOURCES_SUMMARY_CACHE single-flight in console_gap/datasources.py; cold load still issues 1 list + 35 per-source GETs"
+      },
+      {
+        "endpoint": "/api/source-ingest/management/sources/src-tw-connector-13",
+        "base_path": "/api/source-ingest/management/sources/src-tw-connector-13",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 6983,
+        "total_response_bytes": 6983,
+        "routes": [
+          "/bff/management/data-sources/summary?page_size=200"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.00484,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Separate 30 s _DATA_SOURCES_SUMMARY_CACHE single-flight in console_gap/datasources.py; cold load still issues 1 list + 35 per-source GETs"
+      },
+      {
+        "endpoint": "/api/source-ingest/management/sources/src-tw-connector-14",
+        "base_path": "/api/source-ingest/management/sources/src-tw-connector-14",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 6973,
+        "total_response_bytes": 6973,
+        "routes": [
+          "/bff/management/data-sources/summary?page_size=200"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.005098,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Separate 30 s _DATA_SOURCES_SUMMARY_CACHE single-flight in console_gap/datasources.py; cold load still issues 1 list + 35 per-source GETs"
+      },
+      {
+        "endpoint": "/api/source-ingest/management/sources/src-tw-connector-15",
+        "base_path": "/api/source-ingest/management/sources/src-tw-connector-15",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 6947,
+        "total_response_bytes": 6947,
+        "routes": [
+          "/bff/management/data-sources/summary?page_size=200"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.004537,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Separate 30 s _DATA_SOURCES_SUMMARY_CACHE single-flight in console_gap/datasources.py; cold load still issues 1 list + 35 per-source GETs"
+      },
+      {
+        "endpoint": "/api/source-ingest/management/sources/src-tw-connector-16",
+        "base_path": "/api/source-ingest/management/sources/src-tw-connector-16",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 6941,
+        "total_response_bytes": 6941,
+        "routes": [
+          "/bff/management/data-sources/summary?page_size=200"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.003937,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Separate 30 s _DATA_SOURCES_SUMMARY_CACHE single-flight in console_gap/datasources.py; cold load still issues 1 list + 35 per-source GETs"
+      },
+      {
+        "endpoint": "/api/source-ingest/management/sources/src-tw-connector-17",
+        "base_path": "/api/source-ingest/management/sources/src-tw-connector-17",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 6996,
+        "total_response_bytes": 6996,
+        "routes": [
+          "/bff/management/data-sources/summary?page_size=200"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.004251,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Separate 30 s _DATA_SOURCES_SUMMARY_CACHE single-flight in console_gap/datasources.py; cold load still issues 1 list + 35 per-source GETs"
+      },
+      {
+        "endpoint": "/api/source-ingest/management/sources/src-tw-connector-18",
+        "base_path": "/api/source-ingest/management/sources/src-tw-connector-18",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 6979,
+        "total_response_bytes": 6979,
+        "routes": [
+          "/bff/management/data-sources/summary?page_size=200"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.004581,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Separate 30 s _DATA_SOURCES_SUMMARY_CACHE single-flight in console_gap/datasources.py; cold load still issues 1 list + 35 per-source GETs"
+      },
+      {
+        "endpoint": "/api/source-ingest/management/sources/src-tw-connector-19",
+        "base_path": "/api/source-ingest/management/sources/src-tw-connector-19",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 7010,
+        "total_response_bytes": 7010,
+        "routes": [
+          "/bff/management/data-sources/summary?page_size=200"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.004416,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Separate 30 s _DATA_SOURCES_SUMMARY_CACHE single-flight in console_gap/datasources.py; cold load still issues 1 list + 35 per-source GETs"
+      },
+      {
+        "endpoint": "/api/source-ingest/management/sources/src-tw-connector-20",
+        "base_path": "/api/source-ingest/management/sources/src-tw-connector-20",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 6941,
+        "total_response_bytes": 6941,
+        "routes": [
+          "/bff/management/data-sources/summary?page_size=200"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.003886,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Separate 30 s _DATA_SOURCES_SUMMARY_CACHE single-flight in console_gap/datasources.py; cold load still issues 1 list + 35 per-source GETs"
+      },
+      {
+        "endpoint": "/api/source-ingest/management/sources/src-tw-connector-21",
+        "base_path": "/api/source-ingest/management/sources/src-tw-connector-21",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 6945,
+        "total_response_bytes": 6945,
+        "routes": [
+          "/bff/management/data-sources/summary?page_size=200"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.003975,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Separate 30 s _DATA_SOURCES_SUMMARY_CACHE single-flight in console_gap/datasources.py; cold load still issues 1 list + 35 per-source GETs"
+      },
+      {
+        "endpoint": "/api/source-ingest/management/sources/src-tw-connector-22",
+        "base_path": "/api/source-ingest/management/sources/src-tw-connector-22",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 6992,
+        "total_response_bytes": 6992,
+        "routes": [
+          "/bff/management/data-sources/summary?page_size=200"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.00424,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Separate 30 s _DATA_SOURCES_SUMMARY_CACHE single-flight in console_gap/datasources.py; cold load still issues 1 list + 35 per-source GETs"
+      },
+      {
+        "endpoint": "/api/source-ingest/management/sources/src-tw-connector-23",
+        "base_path": "/api/source-ingest/management/sources/src-tw-connector-23",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 6985,
+        "total_response_bytes": 6985,
+        "routes": [
+          "/bff/management/data-sources/summary?page_size=200"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.004311,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Separate 30 s _DATA_SOURCES_SUMMARY_CACHE single-flight in console_gap/datasources.py; cold load still issues 1 list + 35 per-source GETs"
+      },
+      {
+        "endpoint": "/api/source-ingest/management/sources/src-tw-connector-24",
+        "base_path": "/api/source-ingest/management/sources/src-tw-connector-24",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 6973,
+        "total_response_bytes": 6973,
+        "routes": [
+          "/bff/management/data-sources/summary?page_size=200"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.004244,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Separate 30 s _DATA_SOURCES_SUMMARY_CACHE single-flight in console_gap/datasources.py; cold load still issues 1 list + 35 per-source GETs"
+      },
+      {
+        "endpoint": "/api/source-ingest/management/sources/src-tw-connector-25",
+        "base_path": "/api/source-ingest/management/sources/src-tw-connector-25",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 6945,
+        "total_response_bytes": 6945,
+        "routes": [
+          "/bff/management/data-sources/summary?page_size=200"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.004969,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Separate 30 s _DATA_SOURCES_SUMMARY_CACHE single-flight in console_gap/datasources.py; cold load still issues 1 list + 35 per-source GETs"
+      },
+      {
+        "endpoint": "/api/source-ingest/management/sources/src-tw-connector-26",
+        "base_path": "/api/source-ingest/management/sources/src-tw-connector-26",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 6941,
+        "total_response_bytes": 6941,
+        "routes": [
+          "/bff/management/data-sources/summary?page_size=200"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.004542,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Separate 30 s _DATA_SOURCES_SUMMARY_CACHE single-flight in console_gap/datasources.py; cold load still issues 1 list + 35 per-source GETs"
+      },
+      {
+        "endpoint": "/api/source-ingest/management/sources/src-tw-connector-27",
+        "base_path": "/api/source-ingest/management/sources/src-tw-connector-27",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 7030,
+        "total_response_bytes": 7030,
+        "routes": [
+          "/bff/management/data-sources/summary?page_size=200"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.004182,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Separate 30 s _DATA_SOURCES_SUMMARY_CACHE single-flight in console_gap/datasources.py; cold load still issues 1 list + 35 per-source GETs"
+      },
+      {
+        "endpoint": "/api/source-ingest/management/sources/src-tw-connector-28",
+        "base_path": "/api/source-ingest/management/sources/src-tw-connector-28",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 6979,
+        "total_response_bytes": 6979,
+        "routes": [
+          "/bff/management/data-sources/summary?page_size=200"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.004758,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Separate 30 s _DATA_SOURCES_SUMMARY_CACHE single-flight in console_gap/datasources.py; cold load still issues 1 list + 35 per-source GETs"
+      },
+      {
+        "endpoint": "/api/source-ingest/management/sources/src-tw-connector-29",
+        "base_path": "/api/source-ingest/management/sources/src-tw-connector-29",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 6977,
+        "total_response_bytes": 6977,
+        "routes": [
+          "/bff/management/data-sources/summary?page_size=200"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.00712,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Separate 30 s _DATA_SOURCES_SUMMARY_CACHE single-flight in console_gap/datasources.py; cold load still issues 1 list + 35 per-source GETs"
+      },
+      {
+        "endpoint": "/api/source-ingest/management/sources/src-tw-connector-30",
+        "base_path": "/api/source-ingest/management/sources/src-tw-connector-30",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 6941,
+        "total_response_bytes": 6941,
+        "routes": [
+          "/bff/management/data-sources/summary?page_size=200"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.004442,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Separate 30 s _DATA_SOURCES_SUMMARY_CACHE single-flight in console_gap/datasources.py; cold load still issues 1 list + 35 per-source GETs"
+      },
+      {
+        "endpoint": "/api/source-ingest/management/sources/src-tw-connector-31",
+        "base_path": "/api/source-ingest/management/sources/src-tw-connector-31",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 6947,
+        "total_response_bytes": 6947,
+        "routes": [
+          "/bff/management/data-sources/summary?page_size=200"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.004472,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Separate 30 s _DATA_SOURCES_SUMMARY_CACHE single-flight in console_gap/datasources.py; cold load still issues 1 list + 35 per-source GETs"
+      },
+      {
+        "endpoint": "/api/source-ingest/management/sources/src-tw-connector-32",
+        "base_path": "/api/source-ingest/management/sources/src-tw-connector-32",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 6992,
+        "total_response_bytes": 6992,
+        "routes": [
+          "/bff/management/data-sources/summary?page_size=200"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.004165,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Separate 30 s _DATA_SOURCES_SUMMARY_CACHE single-flight in console_gap/datasources.py; cold load still issues 1 list + 35 per-source GETs"
+      },
+      {
+        "endpoint": "/api/source-ingest/management/sources/src-tw-connector-33",
+        "base_path": "/api/source-ingest/management/sources/src-tw-connector-33",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 6983,
+        "total_response_bytes": 6983,
+        "routes": [
+          "/bff/management/data-sources/summary?page_size=200"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.004704,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Separate 30 s _DATA_SOURCES_SUMMARY_CACHE single-flight in console_gap/datasources.py; cold load still issues 1 list + 35 per-source GETs"
+      },
+      {
+        "endpoint": "/api/source-ingest/management/sources/src-tw-connector-34",
+        "base_path": "/api/source-ingest/management/sources/src-tw-connector-34",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 6973,
+        "total_response_bytes": 6973,
+        "routes": [
+          "/bff/management/data-sources/summary?page_size=200"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.004778,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Separate 30 s _DATA_SOURCES_SUMMARY_CACHE single-flight in console_gap/datasources.py; cold load still issues 1 list + 35 per-source GETs"
+      },
+      {
+        "endpoint": "/api/telemetry/runtime-summaries",
+        "base_path": "/api/telemetry/runtime-summaries",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 358800,
+        "total_response_bytes": 358800,
+        "routes": [
+          "/bff/management/cockpit"
+        ],
+        "sections": [
+          "runtime_health"
+        ],
+        "transport_cpu_s": 0.00582,
+        "cached_owner_call_within_request": true,
+        "read_snapshots_across_routes": true,
+        "mechanism": "cached_owner_call -> reusable_read_snapshot (cockpit_snapshots) for routes in _COCKPIT_READ_PATHS; shell-summary is NOT in _COCKPIT_READ_PATHS"
+      },
+      {
+        "endpoint": "/api/training/preview-jobs",
+        "base_path": "/api/training/preview-jobs",
+        "kind": "http",
+        "call_count": 1,
+        "response_bytes_per_call": 10288,
+        "total_response_bytes": 10288,
+        "routes": [
+          "/bff/management/shell-summary"
+        ],
+        "sections": [],
+        "transport_cpu_s": 0.004526,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "shell-summary JobReadPort (5 s _SHELL_SUMMARY_COUNT_CACHE only; not in _COCKPIT_READ_PATHS; 4 of 5 sources are unbounded lists)"
+      },
+      {
+        "endpoint": "postgres://bff.persona_provisioning(list_for_directory)",
+        "base_path": "postgres://bff.persona_provisioning",
+        "kind": "postgres",
+        "call_count": 1,
+        "response_bytes_per_call": 10315482,
+        "total_response_bytes": 10315482,
+        "routes": [
+          "/bff/management/quarterly-ranking"
+        ],
+        "sections": [],
+        "transport_cpu_s": 2.481171,
+        "cached_owner_call_within_request": true,
+        "read_snapshots_across_routes": true,
+        "mechanism": "PostgresPersonaProvisioningStore._directory_cache (revision-stamped, deepcopy on hit) + persona_records_merged in cockpit_snapshots"
+      }
+    ],
+    "duplicates_within_one_page_load": [
+      {
+        "base_path": "/api/governance/approvals",
+        "total_calls": 4,
+        "distinct_endpoints": [
+          "/api/governance/approvals",
+          "/api/governance/approvals?decision_state=proposed,under_review"
+        ],
+        "routes": [
+          "/bff/management/cockpit",
+          "/bff/management/shell-summary"
+        ],
+        "sections": [
+          "human_inbox",
+          "runtime_health"
+        ],
+        "total_response_bytes": 324004,
+        "measured_transport_cpu_s": 0.021731,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Not in reusable key allowlist in core/owner_reads.py; additionally filtered (?decision_state=...) and unfiltered calls use distinct keys and shell-summary is outside _COCKPIT_READ_PATHS"
+      },
+      {
+        "base_path": "/api/evolution/proposals",
+        "total_calls": 3,
+        "distinct_endpoints": [
+          "/api/evolution/proposals",
+          "/api/evolution/proposals?decision_state=reviewed,under_review,in_review"
+        ],
+        "routes": [
+          "/bff/management/cockpit",
+          "/bff/management/shell-summary"
+        ],
+        "sections": [
+          "human_inbox",
+          "runtime_health"
+        ],
+        "total_response_bytes": 144722,
+        "measured_transport_cpu_s": 0.014673,
+        "cached_owner_call_within_request": true,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Request-scoped only or direct HTTP client without cockpit_snapshots reuse"
+      },
+      {
+        "base_path": "/api/source-ingest/evidence/items",
+        "total_calls": 3,
+        "distinct_endpoints": [
+          "/api/source-ingest/evidence/items?page_size=500&page_token=0",
+          "/api/source-ingest/evidence/items?page_size=500&page_token=0&captured_from=2026-10-01T00%3A00%3A00%2B00%3A00&captured_before=2027-01-01T00%3A00%3A00%2B00%3A00&linked_entity_types=artifact%2Ccapital_pool%2Ccapital_sleeve%2Cpaper_ledger%2Cpersona%2Cpersona_binding%2Cpersona_capital_binding%2Cruntime%2Cruntime_binding%2Cstrategy%2Cstrategy_spec&include_summary=false"
+        ],
+        "routes": [
+          "/bff/management/quarterly-ranking"
+        ],
+        "sections": [],
+        "total_response_bytes": 516,
+        "measured_transport_cpu_s": 0.009316,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Read multiple times inside quarterly-ranking with distinct query parameters (not shared via cockpit_snapshots)"
+      },
+      {
+        "base_path": "postgres://trade_journey_projection.journeys",
+        "total_calls": 3,
+        "distinct_endpoints": [
+          "postgres://trade_journey_projection.journeys(page_journeys)"
+        ],
+        "routes": [
+          "/bff/management/cockpit"
+        ],
+        "sections": [
+          "trading_pulse"
+        ],
+        "total_response_bytes": 5679,
+        "measured_transport_cpu_s": 0.000289,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": true,
+        "mechanism": "Called 3x per cold trading_pulse (once per active runtime); shared only via @read_model_snapshot on _get_trading_pulse_sources"
+      },
+      {
+        "base_path": "/api/deployment/plans",
+        "total_calls": 2,
+        "distinct_endpoints": [
+          "/api/deployment/plans"
+        ],
+        "routes": [
+          "/bff/management/cockpit",
+          "/bff/management/shell-summary"
+        ],
+        "sections": [
+          "runtime_health"
+        ],
+        "total_response_bytes": 85574,
+        "measured_transport_cpu_s": 0.009524,
+        "cached_owner_call_within_request": true,
+        "read_snapshots_across_routes": true,
+        "mechanism": "cached_owner_call -> reusable_read_snapshot (cockpit_snapshots) for routes in _COCKPIT_READ_PATHS; shell-summary is NOT in _COCKPIT_READ_PATHS"
+      },
+      {
+        "base_path": "/api/incidents",
+        "total_calls": 2,
+        "distinct_endpoints": [
+          "/api/incidents?open_only=true"
+        ],
+        "routes": [
+          "/bff/management/cockpit",
+          "/bff/management/shell-summary"
+        ],
+        "sections": [
+          "alerts"
+        ],
+        "total_response_bytes": 961088,
+        "measured_transport_cpu_s": 0.012194,
+        "cached_owner_call_within_request": true,
+        "read_snapshots_across_routes": false,
+        "mechanism": "Deduped within cockpit via cached_owner_call, but not in reusable allowlist and shell-summary is outside _COCKPIT_READ_PATHS"
+      },
+      {
+        "base_path": "/api/source-ingest/management/sources/{id} (N+1 fan-out)",
+        "total_calls": 35,
+        "distinct_endpoints": [
+          "35 per-source GETs after 1 collection GET /api/source-ingest/management/sources"
+        ],
+        "routes": [
+          "/bff/management/data-sources/summary?page_size=200"
+        ],
+        "sections": [],
+        "total_response_bytes": 243989,
+        "measured_transport_cpu_s": 0.161893,
+        "cached_owner_call_within_request": false,
+        "read_snapshots_across_routes": false,
+        "mechanism": "console_gap/datasources.py:1005 calls client.get_source(inst_id) once per source (35 HTTP calls) after list_sources() on every cold 30 s cache miss."
+      }
+    ]
+  },
+  "payload_bytes_and_rendered_fields": {
+    "frontend_reference": {
+      "repo": "ajoe734/execute-plans",
+      "commit": "026a5f390453147c5df348cb3c2f795c525d0715",
+      "entry_page": "src/management/pages/oversight/_core.tsx (OneRingCockpitPage, lines 198-300)",
+      "components_inspected": [
+        "src/management/components/cockpit/SystemStateStrip.tsx",
+        "src/management/components/cockpit/TradingCompetition.tsx",
+        "src/management/components/cockpit/TotalCapitalSnapshot.tsx",
+        "src/management/components/cockpit/QuarterlyRankingCountdown.tsx",
+        "src/management/components/cockpit/CockpitToday.tsx",
+        "src/management/components/cockpit/CockpitAttention.tsx",
+        "src/management/components/cockpit/DataSourceHealthSnapshot.tsx",
+        "src/platform/components/TopBar.tsx",
+        "src/lib/v5/management/cockpit.ts",
+        "src/lib/bff-v1/management.ts",
+        "src/lib/bff-v1/managementDataSources.ts",
+        "src/lib/bff-v1/shellSummary.ts"
+      ]
+    },
+    "summary_totals": {
+      "calibrated_six_routes_total_bytes": 173258,
+      "hosted_six_routes_total_bytes": 187258,
+      "estimated_rendered_bytes_calibrated": 13800,
+      "estimated_unrendered_bytes_calibrated": 159458,
+      "unrendered_share_pct_calibrated": 92.0,
+      "estimated_unrendered_bytes_hosted": 173058,
+      "unrendered_share_pct_hosted": 92.4
+    },
+    "per_route_rendered_vs_unrendered": {
+      "/bff/management/cockpit": {
+        "calibrated_bytes": 117699,
+        "hosted_bytes": 124212,
+        "rendered_fields": [
+          "data.system_health.{status,trading_runtimes_running,trading_runtimes_total,session_state} (SystemStateStrip.tsx)",
+          "data.trading_pulse.rankings[].{persona_id,persona_name,rank,ranking_eligible,return/return_on_capital,pnl,fill_count,currency,as_of,links.manageHref} (TradingCompetition.tsx)",
+          "data.today.items[].{persona_id,persona_name,daily_cycle.{status,updated_at},latest_decision.{action,quantity,status,reason,occurred_at,symbol,journey_id}} (CockpitToday.tsx)",
+          "data.attention.items[].{id/incident_id,category,severity,persona_name,component,opened_at,stale/attention_state,stale_reason,href} (CockpitAttention.tsx)",
+          "meta.surfaces (adapter degradation/freshness badges)"
+        ],
+        "adapter_shape_checks_only_not_rendered": [
+          "data.operator_home.cards (adaptCockpitSnapshot checks Array.isArray only)",
+          "data.runtime_health (adaptCockpitSnapshot checks isObject only)"
+        ],
+        "unrendered_fields_and_bytes": {
+          "data.trading_pulse.runtime_rows": 69719,
+          "data.trading_pulse.rankings_extra_fields_incl_performance_context": 8200,
+          "data.trading_pulse.summary_and_cards": 5031,
+          "data.attention.active_items_and_stale_items_duplicates": 7266,
+          "data.human_inbox": 5097,
+          "data.runtime_health": 2632,
+          "data.alerts": 2277,
+          "data.anomalies": 2124,
+          "data.operator_home": 2055,
+          "data.links_and_extra_item_fields": 2500
+        },
+        "unrendered_bytes_total": 106901,
+        "unrendered_pct": 90.8,
+        "notable_duplication": "Each active runtime_row serializes the 13,395 B position (mark_lineage 8,740 B + mark_calendar_evidence 4,126 B) TWICE: once in runtime_rows[].positions and again in runtime_rows[].telemetry_summary.positions (53.6 KB duplicated across 2 active runtimes). attention.active_items + attention.stale_items (7,266 B) duplicate attention.items (7,265 B) verbatim while CockpitAttention.tsx filters items client-side.",
+        "cpu_spent_on_unrendered_cockpit_parts": "Profiled: human_inbox 0.0050 s + persona_readiness 0.0009 s + alerts 0.0012 s + anomalies 0.0006 s + operator_home 0.0000 s = 0.0077 s on loopback fixture (hosted: solo human-inbox 0.30 s, persona_readiness read_timeout in 6/10 rounds, solo alerts 0.20 s, solo operator/home 0.28 s), plus DomainTelemetryPort._copy_json_value + _snapshot_size over 69.7 KB of unrendered runtime_rows (~0.02-0.05 s fixture)."
+      },
+      "/bff/management/quarterly-ranking": {
+        "calibrated_bytes": 34805,
+        "hosted_bytes": 39757,
+        "rendered_fields": [
+          "data.items[].{quarter,eligibility} — QuarterlyRankingCountdown.tsx counts only eligibleCount and totalCount (2 integers) plus quarter label."
+        ],
+        "unrendered_fields_and_bytes": {
+          "data.items[].metrics (incl. temporal_observation_coverage 4,405 B/item)": 18627,
+          "data.items[] remaining fields (links, components, row_reason_details, evidence_refs)": 10269,
+          "data.formula_duplicate_and_meta": 5509
+        },
+        "unrendered_bytes_total": 34405,
+        "unrendered_pct": 98.9,
+        "cpu_spent_on_unrendered_route_work": "Incremental 0.1208 s (25.9% of calibrated 6-read page load via CF2; 0.54 s solo on hosted) spent computing full quarterly metrics, 30-gap valuation coverage, and 3x /api/source-ingest/evidence/items solely to display 2 integers on the control room."
+      },
+      "/bff/management/quarterly-ranking/formula": {
+        "calibrated_bytes": 6225,
+        "hosted_bytes": 6225,
+        "rendered_fields": [
+          "data.formula_version (QuarterlyRankingCountdown.tsx — 1 string, 27 B)"
+        ],
+        "unrendered_bytes_total": 6175,
+        "unrendered_pct": 99.2,
+        "cpu_spent_on_unrendered_route_work": "0.0046 s calibrated (0.04 s solo hosted) for 1 static version string already present inside quarterly-ranking.data.formula."
+      },
+      "/bff/management/portfolio-book": {
+        "calibrated_bytes": 7448,
+        "hosted_bytes": 8112,
+        "rendered_fields": [
+          "data.{totalNav,totalCash,grossExposure,pnlToday,total_pnl,currency,as_of,unavailable_reasons} (TotalCapitalSnapshot.tsx)",
+          "data.persona_breakdown[].{persona_id,persona_name,nav} (TotalCapitalSnapshot.tsx)"
+        ],
+        "unrendered_fields_and_bytes": {
+          "data.items": 3241,
+          "data.persona_breakdown_extra_fields": 1890,
+          "data.summary_and_meta": 1817
+        },
+        "unrendered_bytes_total": 6948,
+        "unrendered_pct": 93.3,
+        "cpu_spent_on_unrendered_route_work": "0.0229 s profiled (0.003-0.026 s incremental CF6; 0.49 s solo hosted) largely repeating DomainTelemetryPort._copy_json_value (6,283 calls) and FastAPI/auth overhead for 8 capital scalars + 3 NAV numbers."
+      },
+      "/bff/management/data-sources/summary?page_size=200": {
+        "calibrated_bytes": 5803,
+        "hosted_bytes": 7572,
+        "rendered_fields": [
+          "data.summary (counts)",
+          "data.items[0..7].{id,name,status,observed_at,freshness,reason} (DataSourceHealthSnapshot.tsx renders up to 8 rows; remaining 27 collapsed)"
+        ],
+        "unrendered_bytes_total": 4403,
+        "unrendered_pct": 75.9,
+        "cpu_spent_on_unrendered_route_work": "0.0669 s incremental (14.4% via CF3; 0.11 s solo hosted) dominated by 35 per-source GETs (N+1 fan-out) instead of 1 batch summary call."
+      },
+      "/bff/management/shell-summary": {
+        "calibrated_bytes": 1278,
+        "hosted_bytes": 1380,
+        "rendered_fields": [
+          "data.counts.{pending_approvals,open_alerts,running_jobs} (TopBar.tsx)",
+          "data.session.{display_name,roles}",
+          "meta.surfaces"
+        ],
+        "unrendered_bytes_total": 580,
+        "unrendered_pct": 45.4,
+        "cpu_spent_on_unrendered_route_work": "0.0419 s incremental (9.0% via CF5; 0.50 s solo hosted) caused not by response bytes (1.3 KB) but by reading unfiltered approvals (2x), unfiltered evolution decisions, open incidents, deployment plans, and 4 unbounded job lists outside _COCKPIT_READ_PATHS."
+      },
+      "/bff/management/human-inbox (standalone reference, not in 6-read set)": {
+        "calibrated_bytes": 667661,
+        "hosted_bytes": 215038,
+        "note": "Standalone human-inbox embeds full incident details (evidence_refs 24.5 KB + duplicated top-level evidence_refs 16.8 KB + reconciliation_ids 10.8 KB + reconciliation_summary 7.5 KB + telemetry_event_ids 6.0 KB = ~68.9 KB per incident). Cockpit embed already slims this to 5.1 KB, yet cockpit does not render human_inbox at all."
+      }
+    },
+    "raw_payload_breakdowns": {
+      "/bff/management/cockpit": {
+        "raw_bytes": 117699,
+        "top_level_bytes": {
+          "data": 116130,
+          "meta": 1552
+        },
+        "data_fields_bytes": {
+          "id": 20,
+          "snapshot_at": 22,
+          "operator_home": 2055,
+          "runtime_health": 2632,
+          "system_health": 262,
+          "today": 1991,
+          "attention": 14856,
+          "incomplete_sections": 2,
+          "alerts": 2277,
+          "human_inbox": 5097,
+          "trading_pulse": 84370,
+          "anomalies": 2124,
+          "links": 239
+        },
+        "nested": {
+          "trading_pulse": {
+            "total_bytes": 84370,
+            "fields": {
+              "id": 26,
+              "summary": 3772,
+              "cards": 1259,
+              "rankings": 9513,
+              "runtime_rows": 69719,
+              "baseline_comparisons": 2
+            },
+            "runtime_rows_count": 3,
+            "runtime_rows_bytes": [
+              32168,
+              32165,
+              5382
+            ],
+            "runtime_row_max_fields": {
+              "telemetry_summary": 13950,
+              "positions": 13395,
+              "performance_context": 1307,
+              "baseline_comparison": 1109,
+              "latest_outcome": 337,
+              "row_health": 309,
+              "paper_runtime_monitoring": 249,
+              "links": 226,
+              "plan_ref": 123,
+              "last_fill": 115,
+              "rollback_summary": 73,
+              "capital_pool_id": 41,
+              "runtime_binding_id": 37,
+              "persona_id": 30,
+              "last_updated_at": 22
+            },
+            "runtime_row_max_telemetry_summary_fields": {
+              "positions": 13395,
+              "last_fill": 115,
+              "metrics": 108,
+              "runtime_binding_id": 37,
+              "binding_id": 37,
+              "collected_at": 22,
+              "pnl_currency_status": 17,
+              "pnl_currency": 5,
+              "window": 4,
+              "pnl_currency_reason": 4
+            },
+            "runtime_row_max_position_fields": {
+              "mark_lineage": 8740,
+              "mark_calendar_evidence": 4126,
+              "mark_source_ref": 37,
+              "decision_id": 26,
+              "mark_as_of": 22,
+              "mark_observed_at": 22,
+              "broker_id": 16,
+              "symbol": 11,
+              "instrument_id": 11,
+              "kind": 8
+            },
+            "rankings_count": 3,
+            "rankings_max_fields": {
+              "performance_context": 1307,
+              "latest_outcome": 337,
+              "links": 226,
+              "comparison_scope": 166,
+              "runtime_binding_id": 37,
+              "persona_id": 30,
+              "ranking_basis": 25,
+              "as_of": 22,
+              "last_updated_at": 22,
+              "strategy_id": 20,
+              "pnl_currency_status": 17,
+              "baseline_comparison_status": 14
+            }
+          },
+          "attention": {
+            "total_bytes": 14856,
+            "fields": {
+              "items": 7265,
+              "active_items": 2921,
+              "stale_items": 4345,
+              "summary": 125,
+              "meta": 140
+            },
+            "item_count": 8,
+            "active_count": 4,
+            "stale_count": 4,
+            "item_sample_fields": {
+              "id": 23,
+              "incident_id": 23,
+              "source_type": 10,
+              "category": 7,
+              "attention_state": 8,
+              "stale": 5,
+              "stale_reason": 4,
+              "stale_detail": 4,
+              "severity": 6,
+              "status": 6,
+              "opened_at": 22,
+              "updated_at": 22,
+              "persona_id": 30,
+              "persona_name": 8,
+              "runtime_id": 13,
+              "binding_id": 37,
+              "component": 4,
+              "title": 55,
+              "what_happened": 53,
+              "summary": 53,
+              "read_only": 4,
+              "href": 45
+            }
+          },
+          "human_inbox": {
+            "total_bytes": 5097,
+            "top_fields": {
+              "data": 3755,
+              "page_info": 50,
+              "meta": 1262
+            },
+            "item_count": 12,
+            "items_total_bytes": 3329,
+            "item_sample_fields": {
+              "id": 32,
+              "kind": 10,
+              "title": 55,
+              "severity": 6,
+              "status": 6,
+              "created_at": 22,
+              "href": 45,
+              "evidence_count": 3
+            }
+          },
+          "today": {
+            "total_bytes": 1991,
+            "fields": {
+              "items": 1702,
+              "summary": 117,
+              "meta": 143
+            }
+          },
+          "system_health": {
+            "total_bytes": 262,
+            "fields": {
+              "status": 4,
+              "summary": 36,
+              "trading_runtimes_running": 1,
+              "trading_runtimes_total": 1,
+              "trading_runtimes_paused": 1,
+              "session_state": 17,
+              "active_attention_count": 1,
+              "stale_attention_count": 1,
+              "kill_switch_status": 7
+            }
+          },
+          "runtime_health": {
+            "total_bytes": 2632
+          },
+          "operator_home": {
+            "total_bytes": 2055
+          },
+          "alerts": {
+            "total_bytes": 2277
+          },
+          "anomalies": {
+            "total_bytes": 2124
+          }
+        }
+      },
+      "/bff/management/portfolio-book": {
+        "raw_bytes": 7448,
+        "top_level_bytes": {
+          "data": 6774,
+          "page_info": 34,
+          "meta": 610
+        },
+        "data_fields_bytes": {
+          "totalNav": 9,
+          "totalCash": 8,
+          "grossExposure": 8,
+          "leverage": 8,
+          "unrealizedPnl": 7,
+          "pnlToday": 4,
+          "total_pnl": 7,
+          "currency": 5,
+          "as_of": 22,
+          "unavailable_reasons": 43,
+          "persona_breakdown": 2131,
+          "activeCapitalPools": 1,
+          "highestRiskPoolId": 4,
+          "summary": 1051,
+          "items": 3241
+        },
+        "nested": {
+          "items_count": 3,
+          "items_total_bytes": 3241,
+          "persona_breakdown_count": 3,
+          "persona_breakdown_bytes": 2131
+        }
+      },
+      "/bff/management/quarterly-ranking": {
+        "raw_bytes": 34805,
+        "top_level_bytes": {
+          "data": 31836,
+          "page_info": 49,
+          "meta": 2890
+        },
+        "data_fields_bytes": {
+          "id": 32,
+          "ranking_snapshot_id": 52,
+          "quarter": 9,
+          "quarter_window": 163,
+          "formula": 1796,
+          "items": 29296,
+          "evidence_refs": 2,
+          "summary": 379
+        },
+        "nested": {
+          "items_count": 3,
+          "items_total_bytes": 29296,
+          "item_max_bytes": 9764,
+          "item_max_fields": {
+            "metrics": 6209,
+            "row_reason_details": 545,
+            "links": 398,
+            "quarter_window": 163,
+            "evidence_refs": 142,
+            "components": 106,
+            "ranking_snapshot_id": 52,
+            "basis": 48,
+            "row_reason_codes": 46,
+            "session_authority": 40,
+            "binding_ids": 37,
+            "capital_scope_id": 35,
+            "paper_ledger_id": 35,
+            "evidence_ref_ids": 33,
+            "id": 30
+          },
+          "item_max_metrics_fields": {
+            "temporal_observation_coverage": 4405,
+            "fill_rate_details": 372,
+            "quarter_window": 163,
+            "telemetry_evidence_refs": 142,
+            "trading_sample_sufficiency": 88,
+            "runtime_coverage": 39,
+            "drawdown_basis": 33,
+            "drawdown_reason": 32,
+            "quarter_series_reason": 32,
+            "pnl_return_basis": 25,
+            "latest_telemetry_at": 22,
+            "valuation_failure_reason": 19
+          }
+        }
+      },
+      "/bff/management/quarterly-ranking/formula": {
+        "raw_bytes": 6225,
+        "top_level_bytes": {
+          "data": 1796,
+          "formula": 1796,
+          "version_history": 697,
+          "evidence_refs": 1079,
+          "summary": 253,
+          "meta": 529
+        },
+        "data_fields_bytes": {
+          "id": 32,
+          "formula_id": 32,
+          "version": 27,
+          "formula_version": 27,
+          "weights": 57,
+          "pnl_formula": 43,
+          "pnl_return_unit": 10,
+          "missing_pnl_policy": 63,
+          "score_field": 15,
+          "components": 193,
+          "basis": 48,
+          "policy": 31,
+          "governance_evidence_refs": 55,
+          "version_history": 697,
+          "change_control": 235
+        },
+        "nested": {}
+      },
+      "/bff/management/shell-summary": {
+        "raw_bytes": 1278,
+        "top_level_bytes": {
+          "data": 498,
+          "meta": 763
+        },
+        "data_fields_bytes": {
+          "counts": 56,
+          "session": 341,
+          "transport": 66
+        },
+        "nested": {}
+      },
+      "/bff/management/data-sources/summary?page_size=200": {
+        "raw_bytes": 5803,
+        "top_level_bytes": {
+          "data": 5494,
+          "page_info": 82,
+          "meta": 197
+        },
+        "data_fields_bytes": {
+          "id": 33,
+          "items": 5236,
+          "summary": 158,
+          "status": 4,
+          "source": 16
+        },
+        "nested": {
+          "items_count": 35,
+          "items_total_bytes": 5236,
+          "per_item_avg_bytes": 149.6,
+          "item_sample_fields": {
+            "id": 21,
+            "name": 18,
+            "status": 9,
+            "observed_at": 22,
+            "freshness": 7,
+            "reason": 4
+          }
+        }
+      },
+      "/bff/management/human-inbox": {
+        "raw_bytes": 667661,
+        "top_level_bytes": {
+          "data": 666319,
+          "page_info": 50,
+          "meta": 1262
+        },
+        "data_fields_bytes": {
+          "id": 24,
+          "items": 665893,
+          "summary": 375
+        },
+        "nested": {
+          "items_count": 12,
+          "incident_count": 8,
+          "items_total_bytes": 665893,
+          "per_incident_bytes": 68854,
+          "incident_top_fields": {
+            "details": 49985,
+            "evidence_refs": 16821,
+            "incident_context": 307,
+            "summary_params": 303,
+            "summary": 71,
+            "title": 55,
+            "target": 54,
+            "route": 45,
+            "href": 45,
+            "summary_key": 41
+          },
+          "incident_details_fields": {
+            "evidence_refs": 24481,
+            "reconciliation_ids": 10801,
+            "reconciliation_summary": 7494,
+            "telemetry_event_ids": 6021,
+            "summary_params": 303,
+            "summary": 71,
+            "title": 55,
+            "summary_key": 41,
+            "binding_id": 37,
+            "persona_id": 30
+          }
+        }
+      }
+    }
+  },
+  "counterfactuals_measured_on_calibrated_fixture": {
+    "drop_unrendered_cockpit_sections": {
+      "after_median_bff_cpu_s": 0.478032,
+      "removed_cpu_s": 0.0,
+      "removed_pct": 0.0
+    },
+    "slim_quarterly_ranking_countdown": {
+      "after_median_bff_cpu_s": 0.345141,
+      "removed_cpu_s": 0.120754,
+      "removed_pct": 25.92
+    },
+    "batch_data_sources_summary_owner_read": {
+      "after_median_bff_cpu_s": 0.39901,
+      "removed_cpu_s": 0.066885,
+      "removed_pct": 14.36
+    },
+    "eliminate_snapshot_size_and_port_deep_copies": {
+      "after_median_bff_cpu_s": 0.397705,
+      "removed_cpu_s": 0.06819,
+      "removed_pct": 14.64
+    },
+    "eliminate_provisioning_directory_deepcopy_and_sizing": {
+      "after_median_bff_cpu_s": 0.452392,
+      "removed_cpu_s": 0.013503,
+      "removed_pct": 2.9
+    },
+    "shell_summary_share_and_filter_owner_reads": {
+      "after_median_bff_cpu_s": 0.424004,
+      "removed_cpu_s": 0.041891,
+      "removed_pct": 8.99
+    },
+    "fold_portfolio_book_or_slim_capital_read": {
+      "after_median_bff_cpu_s": 0.462918,
+      "removed_cpu_s": 0.002977,
+      "removed_pct": 0.64
+    },
+    "combined_top_candidates_upper_bound": {
+      "after_median_bff_cpu_s": 0.126793,
+      "removed_cpu_s": 0.339102,
+      "removed_pct": 72.79
+    }
+  },
+  "ranked_candidate_changes": [
+    {
+      "rank": 1,
+      "id": "CAND-1-SLIM-QUARTERLY-COUNTDOWN",
+      "title": "Replace control-room full /quarterly-ranking + /formula fetches with slim countdown summary (or ?view=countdown / cockpit embed)",
+      "calibrated_fixture_cpu_removed_s": 0.120754,
+      "calibrated_fixture_cpu_removed_pct": 25.92,
+      "hosted_solo_cpu_at_stake_s": 0.58,
+      "touched_files": [
+        "services/control-plane/bff/management_read_models/router.py",
+        "services/control-plane/bff/management_read_models/service.py",
+        "services/control-plane/bff/pm12/service.py",
+        "execute-plans: src/management/pages/oversight/_core.tsx",
+        "execute-plans: src/management/components/cockpit/QuarterlyRankingCountdown.tsx"
+      ],
+      "behavior_or_contract_changes": "Control room reads 2 integers (eligibleCount, totalCount), quarter label, and formula_version without running full 30-gap temporal_observation_coverage or 3x source-ingest/evidence/items reads. Existing /bff/management/quarterly-ranking and /formula contracts stay intact for the Quarterly Ranking page.",
+      "risk": "low-medium (paired BFF + execute-plans change if using a slim query/field; zero risk to full quarterly ranking page if opt-in)"
+    },
+    {
+      "rank": 2,
+      "id": "CAND-2-ELIMINATE-SNAPSHOT-SIZE-AND-PORT-DEEPCOPY",
+      "title": "Eliminate Python recursive _snapshot_size graph walks, DomainTelemetryPort._copy_json_value, PersonaFleetPort._deep_copy, and PostgresPersonaProvisioningStore.list_for_directory per-hit deepcopy/size walks",
+      "calibrated_fixture_cpu_removed_s": 0.081693,
+      "calibrated_fixture_cpu_removed_pct": 17.54,
+      "sub_measurements": {
+        "snapshot_size_and_port_deep_copies_s": 0.06819,
+        "provisioning_directory_deepcopy_and_sizing_s": 0.013503
+      },
+      "hosted_solo_cpu_at_stake_s": 0.7,
+      "touched_files": [
+        "services/control-plane/bff/core/owner_reads.py (_snapshot_size, lines 114-147)",
+        "services/control-plane/bff/ports/lifecycle_telemetry_governance.py (_copy_json_value / list_telemetry_summaries, lines 1807-1815)",
+        "services/control-plane/bff/ports/persona_capital_runtime.py (_deep_copy, line 66)",
+        "services/control-plane/bff/persona_provisioning.py (list_for_directory, lines 575-620)",
+        "services/control-plane/bff/personas/service.py (_list_persona_records / _persona_record_for_provisioning)"
+      ],
+      "behavior_or_contract_changes": "ZERO external API or payload contract change. Charge ReadSnapshots by encoded HTTP/SQL byte length (already known at decode time) instead of recursive sys.getsizeof graph walk; freeze/share read-only telemetry and provisioning projection views instead of 46,308 copy.deepcopy + 45,225 _directory_size + 18,849 _copy_json_value calls per page load. Preserves bounded memory caps and mutation isolation via read-only wrappers or copy-on-write.",
+      "risk": "low (pure internal BFF optimization, no frontend change required; must audit callers for in-place mutation of borrowed dicts/lists)"
+    },
+    {
+      "rank": 3,
+      "id": "CAND-3-SHELL-SUMMARY-SHARE-FILTER-BOUND",
+      "title": "Add /bff/management/shell-summary to _COCKPIT_READ_PATHS, eliminate double /approvals fetch, filter approvals/evolution server-side, and bound the 4 unbounded job-owner list calls",
+      "calibrated_fixture_cpu_removed_s": 0.041891,
+      "calibrated_fixture_cpu_removed_pct": 8.99,
+      "hosted_solo_cpu_at_stake_s": 0.5,
+      "touched_files": [
+        "services/control-plane/bff/core/owner_reads.py (_COCKPIT_READ_PATHS, lines 101-107; reusable key allowlist)",
+        "services/control-plane/bff/management_read_models/service.py (build_shell_summary_counts, lines 3854-3966)",
+        "services/control-plane/bff/ports/job_read.py (_SOURCE_SPECS / list_jobs_bff, lines 105-390)",
+        "services/control-plane/bff/ports/ooda_management.py (list_approval_queue_items / dataset_source)"
+      ],
+      "behavior_or_contract_changes": "ZERO frontend or response-schema change (still returns the exact 3 counts + session + surfaces). Eliminates duplicate /api/governance/approvals (4x -> 1x), /api/evolution/proposals (3x -> 1x), /api/incidents (2x -> 1x), /api/deployment/plans (2x -> 1x), and bounds the 4 unbounded job queries (currently the single biggest unexplained hosted CPU sink: 0.50 s solo on hosted for 3 integers).",
+      "risk": "low (pure BFF/owner query scoping; high hosted impact because shell-summary is often the slowest read at 3.3 s median)"
+    },
+    {
+      "rank": 4,
+      "id": "CAND-4-BATCH-DATA-SOURCES-SUMMARY",
+      "title": "Eliminate 35-call N+1 get_source() fan-out in /bff/management/data-sources/summary by using a single batch summary endpoint on source-ingest",
+      "calibrated_fixture_cpu_removed_s": 0.066885,
+      "calibrated_fixture_cpu_removed_pct": 14.36,
+      "hosted_solo_cpu_at_stake_s": 0.11,
+      "touched_files": [
+        "services/control-plane/bff/console_gap/datasources.py (lines 990-1035)",
+        "services/control-plane/bff/source_management_client.py",
+        "services/data-plane/source_ingest/ (batch summary route if not already exposed on list_sources)"
+      ],
+      "behavior_or_contract_changes": "ZERO frontend contract change; reduces 36 owner HTTP requests per cold 30 s window to 1 request and removes 35 thread-pool worker submissions competing for the GIL during page load.",
+      "risk": "low (pure BFF + source-ingest read batching; response fields identical)"
+    },
+    {
+      "rank": 5,
+      "id": "CAND-5-SLIM-COCKPIT-SECTIONS-AND-UNRENDERED-PAYLOADS",
+      "title": "Stop computing unrendered cockpit sections (human_inbox/persona_readiness, alerts, anomalies, operator_home) and unrendered 75 KB trading_pulse.runtime_rows + duplicate attention lists for control-room overview (opt-in ?view=overview)",
+      "calibrated_fixture_cpu_removed_s": 0.0077,
+      "calibrated_fixture_cpu_removed_pct": 1.65,
+      "hosted_solo_cpu_at_stake_s": 0.78,
+      "note_on_fixture_vs_hosted": "Loopback counterfactual was within 12 ms noise (0.0077 s profiled across the 4 unrendered sections), but on hosted dev persona_readiness is the #1 timeout culprit (6/10 rounds), standalone human-inbox is 0.30 s, alerts 0.20 s, operator/home 0.28 s, and trading_pulse.runtime_rows alone is 75.3 KB (60.6% of cockpit bytes) with duplicated 13.5 KB positions.",
+      "touched_files": [
+        "services/control-plane/bff/management_read_models/router.py",
+        "services/control-plane/bff/management_read_models/service.py (get_management_cockpit, lines 6228+)",
+        "services/control-plane/bff/management_read_models/trading_performance.py (dedupe telemetry_summary.positions)",
+        "execute-plans: src/lib/v5/management/cockpit.ts (only if changing default vs opt-in ?view=overview)"
+      ],
+      "behavior_or_contract_changes": "If implemented via opt-in ?view=overview (with empty placeholder arrays for operator_home.cards / runtime_health so adaptCockpitSnapshot passes unchanged), default /bff/management/cockpit stays backward-compatible while control-room overview drops ~107 KB (91%) of unrendered payload, 4 duplicate owner HTTP reads, and the 6/10 persona_readiness timeouts.",
+      "risk": "low-medium (requires verifying no other page relies on ?view=overview; deduplicating telemetry_summary.positions inside runtime_rows is a standalone low-risk payload trim)"
+    },
+    {
+      "rank": 6,
+      "id": "CAND-6-FOLD-PORTFOLIO-BOOK-TOTALS",
+      "title": "Fold TotalCapitalSnapshot's 5 capital scalars + 3 persona NAVs into cockpit overview (or slim portfolio-book read without items[] / telemetry deep-copy)",
+      "calibrated_fixture_cpu_removed_s": 0.002977,
+      "calibrated_fixture_cpu_removed_pct": 0.64,
+      "hosted_solo_cpu_at_stake_s": 0.49,
+      "touched_files": [
+        "services/control-plane/bff/management_read_models/service.py",
+        "services/control-plane/bff/pm12/service.py (_pm12_portfolio_book_response)",
+        "execute-plans: src/management/pages/oversight/_core.tsx",
+        "execute-plans: src/management/components/cockpit/TotalCapitalSnapshot.tsx"
+      ],
+      "behavior_or_contract_changes": "Eliminates 1 of the 6 concurrent HTTP requests and its duplicate FastAPI routing/auth/telemetry copy work; requires a small execute-plans update to read capital totals from cockpit when present.",
+      "risk": "medium (paired BFF + FE change; lower priority once CAND-2 removes portfolio-book's telemetry deep-copy overhead)"
+    }
+  ],
+  "feasibility_under_1_5s_single_uvicorn_unchanged_budgets": {
+    "can_fit_under_1_5s_bff_cpu": true,
+    "condition": "YES — conditional on landing a combination of top candidates (at minimum CAND-2 + CAND-3 + CAND-1 or CAND-5) AND keeping hosted VM load out of severe saturation (separate RC3 host-CPU row).",
+    "math_on_calibrated_fixture": {
+      "baseline_calibrated_6_read_cpu_s": 0.465895,
+      "combined_top_candidates_after_cpu_s": 0.126793,
+      "combined_reduction_pct": 72.79
+    },
+    "extrapolation_to_hosted_dev": {
+      "current_hosted_median_6_read_cpu_s": 3.14,
+      "current_hosted_estimated_net_cpu_s": 2.93,
+      "projected_hosted_cpu_with_cand_1_2_3_4_5_s": "0.85 to 1.25 s (60%-73% reduction applied to 2.93 s net + ~0.20 s background idle)",
+      "projected_hosted_cpu_bff_only_no_fe_changes_cand_2_3_4_only_s": "1.65 to 2.05 s (borderline/above 1.5 s without trimming unrendered quarterly-ranking and unrendered cockpit sections)",
+      "bottom_line": "Pure BFF internal optimizations alone (CAND-2 + CAND-3 + CAND-4, zero FE changes) can likely cut hosted round CPU from ~3.14 s to ~1.65-2.05 s, which is close to but unlikely to reliably stay under 1.5 s under load 7-10. Reaching safely under 1.5 s on single-process uvicorn with unchanged 3.0 s / 1.0 s read budgets IS achievable (projected ~0.85-1.25 s) by pairing BFF copy/dedupe/shell-summary fixes (CAND-2, CAND-3) with eliminating unrendered control-room work (CAND-1 slim quarterly countdown + CAND-5 overview-only cockpit without human_inbox/persona_readiness/alerts/anomalies)."
+    }
+  },
+  "residual_findings": [
+    {
+      "id": "RES-1",
+      "register_class": "RC3 WP3.3 / WP3.4 hosted CPU budget row (separate coordinator f4c32790)",
+      "summary": "Hosted VM load average 7.3-20.0 on 12 vCPU creates a 5x-12.5x CPU/latency multiplier even on zero-owner-call routes (/quarterly-ranking/formula: 0.0032 s local uvicorn vs 0.04 s at load 6.5 and 0.09 s at load 16.8). Out of scope here; tracked in the separate RC3 hosted-CPU row."
+    },
+    {
+      "id": "RES-2",
+      "register_class": "RC3 WP3.4 BFF cockpit CPU row",
+      "summary": "build_shell_summary_counts (service.py:3870-3906) calls store.dataset_source('approval_queue_items') — triggering a live HTTP GET /api/governance/approvals?decision_state=pending,in_review — and then immediately calls st.list_approval_queue_items() which issues a second UNFILTERED GET /api/governance/approvals; plus 4 of 5 job sources in ports/job_read.py are unbounded list calls and /bff/management/shell-summary is missing from _COCKPIT_READ_PATHS (core/owner_reads.py:101-107)."
+    },
+    {
+      "id": "RES-3",
+      "register_class": "RC3 WP3.4 BFF cockpit CPU row / RC3 WP3.1",
+      "summary": "trading_pulse.runtime_rows serializes each ~13.4 KB position (mark_lineage 8.7 KB + mark_calendar_evidence 4.1 KB) twice per active runtime — once in runtime_rows[].positions and again inside runtime_rows[].telemetry_summary.positions — adding ~26.8 KB of redundant JSON per active position (53.6 KB across 2 active runtimes), and attention.active_items/stale_items duplicate attention.items verbatim (+7.3 KB)."
+    },
+    {
+      "id": "RES-4",
+      "register_class": "RC3 WP3.4 BFF cockpit CPU row",
+      "summary": "PostgresPersonaProvisioningStore.list_for_directory (persona_provisioning.py:575-620) executes deepcopy(records) (~46,308 copy calls) on every cache hit AND cache miss plus a 45,225-call recursive _directory_size walk across all 170 rows (~167 retired), while DomainTelemetryPort._copy_json_value (lifecycle_telemetry_governance.py:1807) recursively traverses all 6,283 nodes (including immutable scalars) on every route call."
+    },
+    {
+      "id": "RES-5",
+      "register_class": "RC3 WP3.4 BFF cockpit CPU row",
+      "summary": "console_gap/datasources.py:1005 performs an N+1 fan-out (1 list_sources + 35 per-source get_source HTTP calls on worker threads) on every cold 30 s cache fill of /bff/management/data-sources/summary."
+    }
+  ],
+  "test_integrity": {
+    "existing_tests_deleted": 0,
+    "existing_tests_weakened": 0,
+    "existing_assertions_changed": 0,
+    "new_wall_clock_bounds_in_required_ci": 0,
+    "opt_in_env_var": "CONTROL_ROOM_CPU_INVENTORY_OUTPUT"
+  },
+  "validation": {
+    "commands_verified": [
+      {
+        "command": "./.venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_control_room_cpu_inventory.py services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py services/control-plane/bff/tests/test_cockpit_idle_and_routes_cpu.py services/control-plane/bff/tests/test_cockpit_fanout_cpu.py",
+        "exit_code": 0,
+        "result": "33 passed, 1 skipped in 177.23s (opt-in profiler skipped when CONTROL_ROOM_CPU_INVENTORY_OUTPUT unset)"
+      },
+      {
+        "command": "./.venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_test_architecture.py",
+        "exit_code": 0,
+        "result": "39 passed in 41.11s"
+      },
+      {
+        "command": "CONTROL_ROOM_CPU_INVENTORY_OUTPUT=/tmp/control_room_inventory_raw.json ./.venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_control_room_cpu_inventory.py",
+        "exit_code": 0,
+        "result": "3 passed in 47.98s (zero read_timeout surfaces, 76/76 owner reads attributed, 0 unknown routes)"
+      }
+    ]
+  }
+}
