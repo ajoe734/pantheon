@@ -35,7 +35,18 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Mapping, Protocol
 
-import pytest
+try:
+    import pytest
+except ModuleNotFoundError:  # pragma: no cover - stdlib-only workflow scripts import shared authorities
+    class _MissingPytestMark:
+        @staticmethod
+        def skipif(*_args: Any, **_kwargs: Any) -> Callable[[Any], Any]:
+            def _decorator(fn: Any) -> Any:
+                return fn
+
+            return _decorator
+
+    pytest = SimpleNamespace(mark=_MissingPytestMark())  # type: ignore[assignment]
 
 
 TASK_ID = "PFG-L12-TRUTH-CROSSLOOP-20260820"
@@ -877,7 +888,7 @@ def _parse_iso_utc(value: Any) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
-def _parse_accepted_pair(identity: Any, *, label: str) -> dict[str, str]:
+def parse_accepted_pair(identity: Any, *, label: str) -> dict[str, str]:
     """Validate an accepted hosted FE/BFF identity mapping and return exact SHAs."""
     if not isinstance(identity, Mapping):
         raise StimulusProofError(f"{label}: accepted FE/BFF identity must be a JSON object")
@@ -909,7 +920,10 @@ def _parse_accepted_pair(identity: Any, *, label: str) -> dict[str, str]:
     }
 
 
-def _validate_normalized_loop_receipt(
+_parse_accepted_pair = parse_accepted_pair
+
+
+def validate_normalized_loop_receipt(
     item: Any, *, expected_loop_id: str | None = None
 ) -> tuple[str | None, list[str]]:
     """Validate an imported/claimed loop receipt against the _normalize_case output shape."""
@@ -941,6 +955,62 @@ def _validate_normalized_loop_receipt(
         if not isinstance(value, Mapping) or not value:
             errors.append(f"{lid}: {field_name} must be a non-empty object")
     return lid, errors
+
+
+_validate_normalized_loop_receipt = validate_normalized_loop_receipt
+
+
+def qualify_hosted_loop_receipts(
+    raw_loops: Any,
+    *,
+    require_complete: bool = False,
+    require_canonical_order: bool = False,
+    allow_none: bool = False,
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Classify hosted.loops from CANONICAL_LOOP_IDS and the _normalize_case receipt shape.
+
+    Single shared authority used by workflow predecessor admission, HostedChainRunner
+    predecessor loading, and workflow segment-result.json final classification.
+    """
+    if raw_loops is None and allow_none:
+        return {}, []
+    if not isinstance(raw_loops, list):
+        return {}, ["hosted.loops must be a list"]
+
+    seen_ids: set[str] = set()
+    qualifying: dict[str, dict[str, Any]] = {}
+    observed_order: list[str] = []
+    errors: list[str] = []
+
+    def _record_error(message: str) -> None:
+        if message not in errors:
+            errors.append(message)
+
+    for item in raw_loops:
+        lid, item_errors = validate_normalized_loop_receipt(item)
+        if lid is None:
+            for err in item_errors:
+                _record_error(err)
+            continue
+        if lid in seen_ids:
+            _record_error(f"duplicate receipt for loop_id {lid!r}")
+            continue
+        seen_ids.add(lid)
+        if item_errors:
+            for err in item_errors:
+                _record_error(err)
+            continue
+        qualifying[lid] = dict(item)
+        observed_order.append(lid)
+
+    if require_complete:
+        missing = [lid for lid in CANONICAL_LOOP_IDS if lid not in qualifying]
+        if missing:
+            _record_error(f"missing canonical loops: {missing}")
+        elif require_canonical_order and tuple(observed_order) != CANONICAL_LOOP_IDS:
+            _record_error("hosted.loops must appear in exact canonical loop order")
+
+    return qualifying, errors
 
 
 def _validate_prior_pair_identity(
@@ -1206,43 +1276,16 @@ class HostedChainRunner:
                     self._loop_receipt_errors.append(msg)
 
     def _load_prior_loops(self, raw_loops: Any) -> dict[str, dict[str, Any]]:
-        if raw_loops is None:
-            return {}
-        if not isinstance(raw_loops, list):
-            self._loop_receipt_errors.append("prior receipt hosted.loops must be a list")
-            return {}
-        seen_ids: set[str] = set()
-        loaded: dict[str, dict[str, Any]] = {}
-        for item in raw_loops:
-            if not isinstance(item, Mapping):
-                self._loop_receipt_errors.append("prior receipt hosted.loops contains a non-object entry")
-                continue
-            lid = item.get("loop_id")
-            if not isinstance(lid, str) or not lid or lid != lid.strip():
-                self._loop_receipt_errors.append(
-                    f"prior receipt hosted.loops contains invalid loop_id {lid!r}"
-                )
-                continue
-            if lid not in _CANONICAL_LOOP_SET:
-                self._loop_receipt_errors.append(
-                    f"prior receipt hosted.loops contains noncanonical loop_id {lid!r}"
-                )
-                continue
-            if lid in seen_ids:
-                self._loop_receipt_errors.append(
-                    f"prior receipt hosted.loops contains duplicate receipt for loop_id {lid!r}"
-                )
-                continue
-            seen_ids.add(lid)
-            _, shape_errors = _validate_normalized_loop_receipt(item, expected_loop_id=lid)
-            if shape_errors:
-                for err in shape_errors:
-                    msg = f"prior receipt hosted.loops invalid receipt: {err}"
-                    if msg not in self._loop_receipt_errors:
-                        self._loop_receipt_errors.append(msg)
-                continue
-            loaded[lid] = dict(item)
-        return loaded
+        qualifying, errors = qualify_hosted_loop_receipts(raw_loops, allow_none=True)
+        for err in errors:
+            msg = (
+                f"prior receipt {err}"
+                if err.startswith("hosted.loops")
+                else f"prior receipt hosted.loops invalid receipt: {err}"
+            )
+            if msg not in self._loop_receipt_errors:
+                self._loop_receipt_errors.append(msg)
+        return qualifying
 
     # -- owner truth ------------------------------------------------------
     def _read(self, spec: OwnerRecordSpec, path: str) -> tuple[int, Mapping[str, Any]]:
@@ -1686,7 +1729,7 @@ class HostedChainRunner:
                 problems.append(f"loop {key!r} receipt loop_id {item.get('loop_id')!r} does not match key")
                 continue
             if require_shape:
-                _, shape_errors = _validate_normalized_loop_receipt(item, expected_loop_id=key)
+                _, shape_errors = validate_normalized_loop_receipt(item, expected_loop_id=key)
                 if shape_errors:
                     for err in shape_errors:
                         msg = f"loop {key!r} invalid receipt: {err}"
@@ -3675,6 +3718,18 @@ def test_workflow_hosted_prior_hint_and_segment_result_enforce_exact_pair_and_lo
     assert 'cp "${EVIDENCE_DIR}/accepted-identity.json" "${WHEELS_DIR}/accepted-identity.json"' in wf_text
     assert 'cp "${EVIDENCE_DIR}/prior-accepted-identity.json" "${WHEELS_DIR}/prior-accepted-identity.json"' in wf_text
 
+    # Single shared authority invariant: neither workflow classifier may hard-code canonical loop IDs
+    # or duplicate normalized-receipt qualification; both must import this module's shared authority.
+    for snippet_name, snippet in (("fetch_prior_hint", fetch_py), ("segment_result", result_py)):
+        assert "from tests.integration.l12 import test_stimulus_cross_loop_deployed_e2e as authority" in snippet, snippet_name
+        assert "authority.qualify_hosted_loop_receipts(" in snippet, snippet_name
+        assert "authority.parse_accepted_pair(" in snippet, snippet_name
+        assert "def qualifying_loop_errors(" not in snippet, snippet_name
+        for loop_id in CANONICAL_LOOP_IDS:
+            assert f'"{loop_id}"' not in snippet and f"'{loop_id}'" not in snippet, (snippet_name, loop_id)
+    assert "authority.CANONICAL_LOOP_IDS" in result_py
+    assert "authority.HOSTED_PHASES" in result_py
+
     curr_id = _synthetic_accepted_identity(_PAIR_CURRENT_BE, _PAIR_CURRENT_FE)
     curr_id_path = tmp_path / "accepted-identity.json"
     curr_id_path.write_text(json.dumps(curr_id), encoding="utf-8")
@@ -3685,6 +3740,8 @@ def test_workflow_hosted_prior_hint_and_segment_result_enforce_exact_pair_and_lo
         phase: str,
         prior_receipt: Mapping[str, Any],
         prior_sidecar: Any = "SAME",
+        python_exe: str = sys.executable,
+        workspace: str | None = str(REPO_ROOT),
     ) -> subprocess.CompletedProcess[str]:
         dl = case_dir / "dl" / "art"
         dl.mkdir(parents=True)
@@ -3694,9 +3751,14 @@ def test_workflow_hosted_prior_hint_and_segment_result_enforce_exact_pair_and_lo
         elif prior_sidecar is not None:
             raw = prior_sidecar if isinstance(prior_sidecar, str) else json.dumps(prior_sidecar)
             (dl / "accepted-identity.json").write_text(raw, encoding="utf-8")
+        env = {**os.environ, "CHAIN_ID": _PAIR_CHAIN_ID, "CHAIN_PHASE": phase}
+        if workspace is None:
+            env.pop("GITHUB_WORKSPACE", None)
+        else:
+            env["GITHUB_WORKSPACE"] = workspace
         return subprocess.run(
             [
-                sys.executable,
+                python_exe,
                 "-c",
                 fetch_py,
                 str(case_dir / "dl"),
@@ -3704,7 +3766,8 @@ def test_workflow_hosted_prior_hint_and_segment_result_enforce_exact_pair_and_lo
                 str(curr_id_path),
                 str(case_dir / "prior-accepted-identity.json"),
             ],
-            env={**os.environ, "CHAIN_ID": _PAIR_CHAIN_ID, "CHAIN_PHASE": phase},
+            cwd=str(REPO_ROOT),
+            env=env,
             capture_output=True,
             text=True,
             check=False,
@@ -3716,6 +3779,20 @@ def test_workflow_hosted_prior_hint_and_segment_result_enforce_exact_pair_and_lo
     assert res_ok.returncode == 0, res_ok.stderr
     assert (ok_dir / "prior-receipt.json").is_file()
     assert (ok_dir / "prior-accepted-identity.json").is_file()
+
+    # Without GITHUB_WORKSPACE, cwd resolution finds the shared authority; a workspace missing it fails closed.
+    ok_cwd_dir = tmp_path / "fetch_ok_cwd"
+    res_ok_cwd = run_fetch(ok_cwd_dir, phase="B_learning", prior_receipt=_synthetic_prior_receipt(), workspace=None)
+    assert res_ok_cwd.returncode == 0, res_ok_cwd.stderr
+    missing_ws = tmp_path / "empty_workspace"
+    missing_ws.mkdir()
+    res_bad_ws = run_fetch(
+        tmp_path / "fetch_bad_ws",
+        phase="B_learning",
+        prior_receipt=_synthetic_prior_receipt(),
+        workspace=str(missing_ws),
+    )
+    assert res_bad_ws.returncode != 0 and "shared hosted all-12 qualification authority" in res_bad_ws.stderr
 
     # Progression rejects old backend, old frontend, missing/malformed sidecar (incl. array deployment_state),
     # missing historical per-phase provenance, mixed old-A phase, and unresolved loop_set_errors.
@@ -3785,6 +3862,8 @@ def test_workflow_hosted_prior_hint_and_segment_result_enforce_exact_pair_and_lo
         hosted_payload: Mapping[str, Any] | None = None,
         *,
         full_receipt: Mapping[str, Any] | None = None,
+        python_exe: str = sys.executable,
+        workspace: str | None = str(REPO_ROOT),
     ) -> dict[str, Any]:
         ev_dir = tmp_path / f"res_{case_name}"
         ev_dir.mkdir()
@@ -3796,16 +3875,22 @@ def test_workflow_hosted_prior_hint_and_segment_result_enforce_exact_pair_and_lo
             else {"expected_sha": _PAIR_CURRENT_BE, "hosted": hosted_payload}
         )
         (ev_dir / "receipt.json").write_text(json.dumps(receipt_body), encoding="utf-8")
+        env = {
+            **os.environ,
+            "ACCEPTED_BACKEND_SHA": _PAIR_CURRENT_BE,
+            "CHAIN_ID": _PAIR_CHAIN_ID,
+            "GITHUB_RUN_ID": "123",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_SHA": _PAIR_CURRENT_BE,
+        }
+        if workspace is None:
+            env.pop("GITHUB_WORKSPACE", None)
+        else:
+            env["GITHUB_WORKSPACE"] = workspace
         proc = subprocess.run(
-            [sys.executable, "-c", result_py, str(ev_dir), "0", "E_close"],
-            env={
-                **os.environ,
-                "ACCEPTED_BACKEND_SHA": _PAIR_CURRENT_BE,
-                "CHAIN_ID": _PAIR_CHAIN_ID,
-                "GITHUB_RUN_ID": "123",
-                "GITHUB_RUN_ATTEMPT": "1",
-                "GITHUB_SHA": _PAIR_CURRENT_BE,
-            },
+            [python_exe, "-c", result_py, str(ev_dir), "0", "E_close"],
+            cwd=str(REPO_ROOT),
+            env=env,
             capture_output=True,
             text=True,
             check=True,
@@ -3855,12 +3940,16 @@ def test_workflow_hosted_prior_hint_and_segment_result_enforce_exact_pair_and_lo
     )
     assert bad_loop_err["all12_claim_allowed"] is False and bad_loop_err["all12_natural"] is False
 
-    # Direct workflow segment-result.json classifier must independently reject non-qualifying loop shapes
-    # even if receipt.json forged all12_passed=True and omitted loop_set_errors.
+    # Direct workflow segment-result.json classifier must independently reject non-qualifying loop shapes,
+    # duplicates, and noncanonical order even if receipt.json forged all12_passed=True and omitted loop_set_errors.
+    swapped_loops_wf = _synthetic_canonical_loops()
+    swapped_loops_wf[0], swapped_loops_wf[1] = swapped_loops_wf[1], swapped_loops_wf[0]
     for wf_shape_name, wf_bad_loops in (
         ("wf_direct_id_only", [{"loop_id": lid} for lid in CANONICAL_LOOP_IDS]),
         ("wf_direct_missing_next", missing_next_loops_wf),
         ("wf_direct_empty_auth", empty_auth_loops_wf),
+        ("wf_direct_dup13", _synthetic_canonical_loops(list(CANONICAL_LOOP_IDS) + [CANONICAL_LOOP_IDS[0]])),
+        ("wf_direct_wrong_order", swapped_loops_wf),
     ):
         wf_shape_res = run_result(wf_shape_name, {**valid_hosted, "loops": wf_bad_loops})
         assert wf_shape_res["all12_claim_allowed"] is False and wf_shape_res["all12_natural"] is False
@@ -3939,6 +4028,33 @@ def test_workflow_hosted_prior_hint_and_segment_result_enforce_exact_pair_and_lo
     assert em_dup2["hosted"]["all12_natural"] is False
     assert any("duplicate receipt" in err for err in em_dup2["hosted"].get("loop_set_errors", []))
     assert wf_dup2["all12_claim_allowed"] is False and wf_dup2["all12_natural"] is False
+
+    # Bare stdlib-only python3 (matching ubuntu-latest GitHub Actions runner without pytest) must import
+    # the shared authority cleanly for both workflow steps and produce identical positive/negative results.
+    stdlib_python = Path("/usr/bin/python3")
+    if stdlib_python.is_file():
+        res_stdlib_ok = run_fetch(
+            tmp_path / "fetch_stdlib_ok",
+            phase="B_learning",
+            prior_receipt=_synthetic_prior_receipt(),
+            python_exe=str(stdlib_python),
+        )
+        assert res_stdlib_ok.returncode == 0, res_stdlib_ok.stderr
+        res_stdlib_bad = run_fetch(
+            tmp_path / "fetch_stdlib_id_only",
+            phase="B_learning",
+            prior_receipt=id_only_prior,
+            python_exe=str(stdlib_python),
+        )
+        assert res_stdlib_bad.returncode != 0
+        stdlib_pos = run_result("stdlib_valid", valid_hosted, python_exe=str(stdlib_python))
+        assert stdlib_pos["all12_claim_allowed"] is True and stdlib_pos["all12_natural"] is True
+        stdlib_neg = run_result(
+            "stdlib_id_only",
+            {**valid_hosted, "loops": [{"loop_id": lid} for lid in CANONICAL_LOOP_IDS]},
+            python_exe=str(stdlib_python),
+        )
+        assert stdlib_neg["all12_claim_allowed"] is False and stdlib_neg["all12_natural"] is False
 
 
 def test_run_hosted_phase_from_env_enforces_sidecar_pair_on_progression_and_e_close(

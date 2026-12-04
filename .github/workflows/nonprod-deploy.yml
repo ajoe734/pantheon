@@ -4858,70 +4858,31 @@ jobs:
           import json
           import os
           import pathlib
-          import re
           import sys
 
-          sha40 = re.compile(r"^[0-9a-f]{40}$")
-          accepted_states = {"accepted", "functional-accepted"}
-          canonical_loop_set = {
-              "source_ingestion",
-              "strategy_distillation",
-              "alpha_replication",
-              "persona_teaching",
-              "agora_interaction_evidence",
-              "human_imitation_shadow_evaluation",
-              "consultation",
-              "promotion_deployment",
-              "capital_pool_execution",
-              "telemetry_reconciliation",
-              "evolution",
-              "bff_health_monitoring",
-          }
-
-          def qualifying_loop_errors(item):
-              if not isinstance(item, dict):
-                  return None, ["loop receipt must be a JSON object"]
-              lid = item.get("loop_id")
-              if not isinstance(lid, str) or not lid or lid != lid.strip():
-                  return None, [f"invalid loop_id {lid!r}"]
-              if lid not in canonical_loop_set:
-                  return None, [f"noncanonical loop_id {lid!r}"]
-              errs = []
-              domain = item.get("domain")
-              if not isinstance(domain, str) or not domain.strip():
-                  errs.append(f"{lid}: domain must be a non-empty string")
-              for field_name in ("trigger", "terminal_output"):
-                  val = item.get(field_name)
-                  if isinstance(val, dict):
-                      if not val:
-                          errs.append(f"{lid}: {field_name} must not be empty")
-                  elif isinstance(val, str):
-                      if not val.strip():
-                          errs.append(f"{lid}: {field_name} must not be empty")
-                  else:
-                      errs.append(f"{lid}: {field_name} must be a non-empty string or object")
-              for field_name in ("authority_readback", "next_receipt", "owner_observation"):
-                  val = item.get(field_name)
-                  if not isinstance(val, dict) or not val:
-                      errs.append(f"{lid}: {field_name} must be a non-empty object")
-              return lid, errs
+          sys.dont_write_bytecode = True
+          ws = os.environ.get("GITHUB_WORKSPACE", "").strip()
+          authority_rel = pathlib.Path("tests/integration/l12/test_stimulus_cross_loop_deployed_e2e.py")
+          repo_root = (
+              pathlib.Path(ws).resolve()
+              if ws
+              else next(
+                  (p for p in (pathlib.Path.cwd().resolve(), *pathlib.Path.cwd().resolve().parents) if (p / authority_rel).is_file()),
+                  pathlib.Path.cwd().resolve(),
+              )
+          )
+          if not (repo_root / authority_rel).is_file():
+              raise SystemExit(f"shared hosted all-12 qualification authority not found at {repo_root / authority_rel}")
+          if str(repo_root) not in sys.path:
+              sys.path.insert(0, str(repo_root))
+          from tests.integration.l12 import test_stimulus_cross_loop_deployed_e2e as authority
 
           def parse_pair_obj(data, label):
-              if not isinstance(data, dict):
-                  raise SystemExit(f"{label} must be a JSON object")
-              be = data.get("accepted_backend_sha")
-              fe = data.get("accepted_frontend_sha")
-              if not (isinstance(be, str) and sha40.match(be) and isinstance(fe, str) and sha40.match(fe)):
-                  raise SystemExit(
-                      f"{label} must carry lowercase 40-char hex accepted_backend_sha and accepted_frontend_sha"
-                  )
-              reported = data.get("bff_reported_source_commit_sha")
-              if reported is not None and (not isinstance(reported, str) or reported != be):
-                  raise SystemExit(f"{label} bff_reported_source_commit_sha disagrees with accepted_backend_sha")
-              state = data.get("deployment_state")
-              if state is not None and (not isinstance(state, str) or state not in accepted_states):
-                  raise SystemExit(f"{label} deployment_state {state!r} is not an accepted state")
-              return be, fe, data
+              try:
+                  pair = authority.parse_accepted_pair(data, label=label)
+              except authority.StimulusProofError as exc:
+                  raise SystemExit(str(exc)) from exc
+              return pair["accepted_backend_sha"], pair["accepted_frontend_sha"], data
 
           def parse_pair(path, label):
               try:
@@ -4955,7 +4916,7 @@ jobs:
                   raise SystemExit("prior receipt carries unresolved loop_set_errors")
               prior_be, prior_fe, prior_id_data = parse_pair(prior_id_path, "prior accepted-identity.json")
               receipt_sha = receipt.get("expected_sha")
-              if not (isinstance(receipt_sha, str) and sha40.match(receipt_sha)) or receipt_sha != prior_be:
+              if not isinstance(receipt_sha, str) or receipt_sha != prior_be:
                   raise SystemExit(
                       "prior receipt expected_sha is missing, malformed, or disagrees with prior accepted-identity.json"
                   )
@@ -4989,22 +4950,11 @@ jobs:
                       raise SystemExit(
                           f"prior phase {phase_name} FE/BFF pair ({p_be}, {p_fe}) does not match current hosted pair ({curr_be}, {curr_fe})"
                       )
-              raw_loops = hosted.get("loops")
-              if raw_loops is not None:
-                  if not isinstance(raw_loops, list):
-                      raise SystemExit("prior receipt hosted.loops must be a list")
-                  seen_loops = set()
-                  for item in raw_loops:
-                      lid, errs = qualifying_loop_errors(item)
-                      if errs or lid is None:
-                          raise SystemExit(
-                              f"prior receipt hosted.loops contains invalid loop receipt: {'; '.join(errs)}"
-                          )
-                      if lid in seen_loops:
-                          raise SystemExit(
-                              f"prior receipt hosted.loops contains duplicate receipt for loop_id {lid!r}"
-                          )
-                      seen_loops.add(lid)
+              _, loop_errors = authority.qualify_hosted_loop_receipts(hosted.get("loops"), allow_none=True)
+              if loop_errors:
+                  raise SystemExit(
+                      f"prior receipt hosted.loops failed qualification: {'; '.join(loop_errors)}"
+                  )
               prior_id_out.write_text(json.dumps(prior_id_data, sort_keys=True), encoding="utf-8")
           elif prior_id_path.is_file():
               # Safe E_close cleanup still carries the prior sidecar so the parent runner can retire
@@ -5624,25 +5574,26 @@ jobs:
           import json
           import os
           import pathlib
-          import re
           import sys
 
-          directory, rc, phase = pathlib.Path(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
-          sha40 = re.compile(r"^[0-9a-f]{40}$")
-          canonical_loops = (
-              "source_ingestion",
-              "strategy_distillation",
-              "alpha_replication",
-              "persona_teaching",
-              "agora_interaction_evidence",
-              "human_imitation_shadow_evaluation",
-              "consultation",
-              "promotion_deployment",
-              "capital_pool_execution",
-              "telemetry_reconciliation",
-              "evolution",
-              "bff_health_monitoring",
+          sys.dont_write_bytecode = True
+          ws = os.environ.get("GITHUB_WORKSPACE", "").strip()
+          authority_rel = pathlib.Path("tests/integration/l12/test_stimulus_cross_loop_deployed_e2e.py")
+          repo_root = (
+              pathlib.Path(ws).resolve()
+              if ws
+              else next(
+                  (p for p in (pathlib.Path.cwd().resolve(), *pathlib.Path.cwd().resolve().parents) if (p / authority_rel).is_file()),
+                  pathlib.Path.cwd().resolve(),
+              )
           )
+          if not (repo_root / authority_rel).is_file():
+              raise SystemExit(f"shared hosted all-12 qualification authority not found at {repo_root / authority_rel}")
+          if str(repo_root) not in sys.path:
+              sys.path.insert(0, str(repo_root))
+          from tests.integration.l12 import test_stimulus_cross_loop_deployed_e2e as authority
+
+          directory, rc, phase = pathlib.Path(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
 
           def load(name):
               path = directory / name
@@ -5659,25 +5610,13 @@ jobs:
           hosted = raw_hosted if isinstance(raw_hosted, dict) else {}
           status = hosted.get("phase_status")
 
-          accepted_states = {"accepted", "functional-accepted"}
-          required_phases = ("A_research", "B_learning", "C_promote", "D_observe", "E_close")
+          def try_pair_obj(obj):
+              try:
+                  return authority.parse_accepted_pair(obj, label="accepted_identity")
+              except authority.StimulusProofError:
+                  return None
 
-          def parse_pair_obj(obj):
-              if not isinstance(obj, dict):
-                  return None
-              be = obj.get("accepted_backend_sha")
-              fe = obj.get("accepted_frontend_sha")
-              if not (isinstance(be, str) and sha40.match(be) and isinstance(fe, str) and sha40.match(fe)):
-                  return None
-              reported = obj.get("bff_reported_source_commit_sha")
-              if reported is not None and (not isinstance(reported, str) or reported != be):
-                  return None
-              state = obj.get("deployment_state")
-              if state is not None and (not isinstance(state, str) or state not in accepted_states):
-                  return None
-              return {"accepted_backend_sha": be, "accepted_frontend_sha": fe}
-
-          parsed_current = parse_pair_obj(accepted_identity)
+          parsed_current = try_pair_obj(accepted_identity)
           expected_pair = (
               parsed_current
               if (
@@ -5686,15 +5625,15 @@ jobs:
               )
               else None
           )
-          hosted_pair = parse_pair_obj(hosted.get("accepted_identity"))
+          hosted_pair = try_pair_obj(hosted.get("accepted_identity"))
           hosted_phases = hosted.get("phases") if isinstance(hosted.get("phases"), dict) else {}
           phases_pair_ok = bool(
               expected_pair is not None
               and all(
                   isinstance(hosted_phases.get(p), dict)
                   and hosted_phases[p].get("phase_status") == "completed"
-                  and parse_pair_obj(hosted_phases[p].get("accepted_identity")) == expected_pair
-                  for p in required_phases
+                  and try_pair_obj(hosted_phases[p].get("accepted_identity")) == expected_pair
+                  for p in authority.HOSTED_PHASES
               )
           )
           pair_ok = bool(
@@ -5706,60 +5645,19 @@ jobs:
               and phases_pair_ok
           )
           raw_loops = hosted.get("loops")
-          canonical_loop_set = set(canonical_loops)
-
-          def qualifying_loop_errors(item):
-              if not isinstance(item, dict):
-                  return None, ["loop receipt must be a JSON object"]
-              lid = item.get("loop_id")
-              if not isinstance(lid, str) or not lid or lid != lid.strip():
-                  return None, [f"invalid loop_id {lid!r}"]
-              if lid not in canonical_loop_set:
-                  return None, [f"noncanonical loop_id {lid!r}"]
-              errs = []
-              domain = item.get("domain")
-              if not isinstance(domain, str) or not domain.strip():
-                  errs.append(f"{lid}: domain must be a non-empty string")
-              for field_name in ("trigger", "terminal_output"):
-                  val = item.get(field_name)
-                  if isinstance(val, dict):
-                      if not val:
-                          errs.append(f"{lid}: {field_name} must not be empty")
-                  elif isinstance(val, str):
-                      if not val.strip():
-                          errs.append(f"{lid}: {field_name} must not be empty")
-                  else:
-                      errs.append(f"{lid}: {field_name} must be a non-empty string or object")
-              for field_name in ("authority_readback", "next_receipt", "owner_observation"):
-                  val = item.get(field_name)
-                  if not isinstance(val, dict) or not val:
-                      errs.append(f"{lid}: {field_name} must be a non-empty object")
-              return lid, errs
-
-          loop_ids = []
-          loop_shape_errors = []
-          if isinstance(raw_loops, list):
-              seen_loop_ids = set()
-              for item in raw_loops:
-                  lid, errs = qualifying_loop_errors(item)
-                  if errs or lid is None:
-                      loop_shape_errors.extend(errs)
-                      continue
-                  if lid in seen_loop_ids:
-                      loop_shape_errors.append(f"duplicate receipt for loop_id {lid!r}")
-                      continue
-                  seen_loop_ids.add(lid)
-                  loop_ids.append(lid)
-          else:
-              loop_shape_errors.append("hosted.loops must be a list")
+          qualifying_loops, loop_shape_errors = authority.qualify_hosted_loop_receipts(
+              raw_loops,
+              require_complete=True,
+              require_canonical_order=True,
+          )
           loop_set_errors = hosted.get("loop_set_errors")
           no_loop_errors = loop_set_errors is None or (isinstance(loop_set_errors, list) and len(loop_set_errors) == 0)
           loops_exact = (
               isinstance(raw_loops, list)
               and not loop_shape_errors
-              and len(raw_loops) == len(canonical_loops)
-              and len(loop_ids) == len(canonical_loops)
-              and tuple(loop_ids) == canonical_loops
+              and len(raw_loops) == len(authority.CANONICAL_LOOP_IDS)
+              and len(qualifying_loops) == len(authority.CANONICAL_LOOP_IDS)
+              and tuple(qualifying_loops) == authority.CANONICAL_LOOP_IDS
               and no_loop_errors
           )
           reported_loop_errors = loop_set_errors
