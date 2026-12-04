@@ -1682,8 +1682,15 @@ def _enrich_meeting_detail_failed_chair_reviews(
     series_subject = str(series.get("subject_ref") or "").strip() if isinstance(series, Mapping) else ""
     has_series = bool(series_type and series_subject)
 
-    own_failures = extract_meeting_failed_chair_reviews(detail)
-    detail["prior_action_review_failures"] = [entry["ref"] for _key, entry in own_failures]
+    own_failures_fn = getattr(store_obj, "get_meeting_failed_chair_reviews", None)
+    if callable(own_failures_fn):
+        detail["prior_action_review_failures"] = own_failures_fn(
+            tenant_id=tenant_id,
+            meeting_id=meeting_id,
+        )
+    else:
+        own_failures = extract_meeting_failed_chair_reviews(detail)
+        detail["prior_action_review_failures"] = [entry["ref"] for _key, entry in own_failures]
     lookup_fn = getattr(store_obj, "get_latest_failed_chair_review", None)
 
     def _apply_to_item(act: Dict[str, Any], *, is_issuing: bool) -> None:

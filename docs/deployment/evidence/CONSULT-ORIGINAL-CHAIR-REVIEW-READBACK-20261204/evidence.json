@@ -4,7 +4,7 @@
   "owner": "Antigravity",
   "reviewer": "Codex2",
   "delivery_state": "source_ready_for_independent_review",
-  "generated_at": "2026-12-04T17:40:00Z",
+  "generated_at": "2026-12-04T18:02:00Z",
   "register_linkage": {
     "primary_class": "RC6 WP6.4 (Research items / meeting tickets)",
     "linked_class": "RC2 WP2.3 (MEETING-ACTION-REVIEW-EVIDENCE-BINDING-20261201)",
@@ -80,8 +80,8 @@
     "http_read_budget": {
       "research_linked_list": "At most 1 bounded POST /api/consult/meetings/action-review-failures/lookup (<=200 keys, <=256 KiB reply cap) when visible submitted tickets exist; 0 calls on empty or ineligible pages; ~450 B reply at hosted scale (K=4 submitted, 1 match)",
       "research_single_ticket": "At most 1 lookup for a meeting-linked submitted ticket; 0 calls for non-meeting or non-submitted tickets",
-      "meeting_detail_normal_consultation": "0 extra HTTP calls (enriched in-memory on existing GET /api/consult/meetings/{id})",
-      "meeting_detail_legacy_fallback": "At most 1 bounded batch lookup only when Consultation omits chair_review_readback and eligible submitted actions exist; 0 calls otherwise"
+      "meeting_detail_normal_consultation": "1 existing GET /api/consult/meetings/{id}, 0 extra HTTP calls (both last_failed_chair_review and prior_action_review_failures enriched in-memory by Consultation's single read-only projection)",
+      "meeting_detail_legacy_consultation": "1 existing GET /api/consult/meetings/{id}, 0 secondary lookup calls, 0 BFF re-derivation from rejected_actions; preserves original ticket state and marks meta.surfaces.chair_review_readback unavailable (chair_review_readback_not_provided)"
     }
   },
   "local_validation": {
@@ -90,7 +90,12 @@
       {
         "command": "$PANTHEON_PY -m pytest -q services/consultation/tests/test_persona_meeting_routes.py services/control-plane/bff/meetings/test_client_conclusion.py services/control-plane/bff/test_rw01_research_ticket_contract.py",
         "exit_code": 0,
-        "summary": "68 passed, 0 failed"
+        "summary": "70 passed, 0 failed"
+      },
+      {
+        "command": "CHAIR_CANDIDATE=<head> CHAIR_TRACE_OUT=/tmp/repro-after.json $PANTHEON_PY -m pytest -q /home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/persona-meeting-openclaw-20261203.LFTW4k9a/test_original_chair_notice.py",
+        "exit_code": 0,
+        "summary": "1 passed, 0 failed (consultation == bff across first_failed_review, later_decision_awaiting_research_receipt, and after_research_receipt)"
       },
       {
         "command": "$PANTHEON_PY -m pytest -q services/consultation/tests/test_meeting_action_review_evidence_binding.py services/consultation/tests/test_meeting_list_conclusion.py services/control-plane/bff/meetings/test_client_execution_state.py services/control-plane/bff/tests/test_meeting_action_human_response.py services/control-plane/bff/tests/test_meetings_views.py services/control-plane/bff/tests/test_research_router.py -k 'ticket or meeting or conclusion or review'",
@@ -100,14 +105,16 @@
     ],
     "covered_scenarios": [
       "Real stored Chengchuan incident (rt-action-2062525f1f69efb40a3dee02571203bc / mtg-9857b34f04dac356 / mtg-59471efd53feb455 / criterion_changed) across all 4 consumer routes",
+      "Subsequent effective chair decision on rev 1 with Research receipt still pending (submitted rev 1): Consultation and BFF both clear active last_failed_chair_review while preserving prior_action_review_failures (1 historical attempt); verified via both unit regression and reviewer repro test_original_chair_notice.py",
+      "Single-owner derivation convergence: removed BFF extract_embedded_failed_chair_reviews and meeting-router secondary lookup; confirmed 1 get_meeting + 0 lookup calls on normal and legacy meeting detail pages and <=1 bounded batch lookup on linked Research pages",
       "JSONL replay and PostgresConsultationStore reload parity",
       "Three first-time submitted originals (including historical open rev-0 mtg-c7bc36c4e4522551), Qinghe returned, and Hengyue recovered-accepted produce no failed-review reference",
       "Index-only rejected proposal (mtg-b6daec0bc86b1651) preserves conclusion.rejected_action_count=1 with prior_action_review_failures=[]",
       "Older failure followed by new submitted revision (rev 2) or recorded decision (returned/accepted)",
       "Multiple failed attempts ordering by closed_at (immune to older meeting operator_review update) and recovery superseding prior failures",
       "Ambiguous/malformed bindings (missing series, duplicate prior_actions, conflicting rejection details, non-integer/bool revision, oversized batch >200)",
-      "Existing viewer and operator access (anonymous viewer sees safe ref without actor leaks; withheld trader prior_actions never leak; Research 404/403 makes 0 Consultation calls)",
-      "Consultation and Research owner outages keep tickets and meetings HTTP 200 usable and set meta.surfaces.chair_review_readback.status='unavailable'"
+      "Existing viewer and operator access (anonymous viewer sees safe ref without actor leaks; withheld trader prior_actions never leak even when owner payload includes them; Research 404/403 makes 0 Consultation calls)",
+      "Consultation, legacy missing-readback, and Research owner outages keep tickets and meetings HTTP 200 usable and set meta.surfaces.chair_review_readback.status='unavailable'"
     ]
   },
   "expected_hosted_readback": {

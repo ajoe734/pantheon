@@ -21,9 +21,7 @@ from .client import (
     MeetingsOwnerUnavailableError,
     MeetingsOwnerValidationError,
     MeetingsOwnerWriteOutcomeUnknownError,
-    extract_meeting_detail_submitted_action_lookup_keys,
     gate_panel_matches,
-    shape_failed_chair_review_ref,
     shape_gate_panel_detail,
     shape_gate_panel_item,
     shape_meeting_catalogue,
@@ -433,51 +431,12 @@ def create_meetings_router(
         except MeetingsOwnerValidationError as exc:
             raise err_fn(exc.status_code, ErrorCode.FORBIDDEN if exc.status_code == 403 else ErrorCode.VALIDATION_FAILED,
                          "Meeting owner rejected this read", exc.reason) from exc
-        failed_reviews_by_key: Optional[Dict[tuple[str, str, int], Dict[str, Any]]] = None
-        readback_surface: Optional[Dict[str, Any]] = None
-        if not isinstance(raw_detail.get("chair_review_readback"), dict):
-            lookup_keys = extract_meeting_detail_submitted_action_lookup_keys(raw_detail)
-            if lookup_keys and hasattr(owner_client, "lookup_failed_chair_reviews"):
-                try:
-                    lookup_resp = owner_client.lookup_failed_chair_reviews(lookup_keys)
-                    failed_reviews_by_key = {}
-                    for item in lookup_resp.get("items") or []:
-                        shaped_ref = shape_failed_chair_review_ref(item)
-                        if shaped_ref is not None:
-                            failed_reviews_by_key[
-                                (
-                                    shaped_ref["action_id"],
-                                    shaped_ref["origin_meeting_id"],
-                                    shaped_ref["submitted_revision"],
-                                )
-                            ] = shaped_ref
-                    readback_surface = {
-                        "status": "ok",
-                        "source": "consultation",
-                        "snapshot_at": snap,
-                    }
-                except MeetingsOwnerNotFoundError:
-                    readback_surface = {
-                        "status": "unavailable",
-                        "source": "consultation",
-                        "reason": "chair_review_lookup_not_supported",
-                        "snapshot_at": snap,
-                    }
-                except MeetingsOwnerUnavailableError as lookup_exc:
-                    readback_surface = {
-                        "status": "unavailable",
-                        "source": "consultation",
-                        "reason": lookup_exc.reason,
-                        "snapshot_at": snap,
-                    }
         return _annotate_meeting_envelope(shape_meeting_detail(
             raw_detail,
             is_operator=is_operator,
             caller_user_id=caller_user_id,
             snapshot_at=snap,
             tenant_id=tenant_id,
-            failed_chair_reviews=failed_reviews_by_key,
-            chair_review_readback_surface=readback_surface,
         ), is_operator=is_operator)
 
     def _gate_panel_detail(

@@ -2026,3 +2026,77 @@ def test_consultation_client_lookup_failed_chair_reviews_skips_empty(monkeypatch
     )
     assert resp == {"status": "ok", "checked_count": 1, "items": []}
     assert calls == [("POST", "/api/consult/meetings/action-review-failures/lookup")]
+
+
+def test_store_get_meeting_failed_chair_reviews_preserves_history_after_subsequent_effective_decision(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import copy
+    from services.consultation import main, meeting_outputs
+
+    _seed_chengchuan_incident_meetings(main.store, tenant=TENANT)
+    monkeypatch.setattr(
+        meeting_outputs,
+        "read_action_status",
+        lambda tenant, tid, **kw: {
+            "status": "ok",
+            "ticket": {
+                "ticket_id": tid,
+                "action_id": tid,
+                "meeting_id": _CHENGCHUAN_ORIGIN_MTG if tid == _CHENGCHUAN_TICKET else _CHENGCHUAN_REVIEW_MTG,
+                "state": "submitted",
+                "revision": 1,
+                "review_decision": None,
+            },
+        },
+    )
+
+    own_before = main.store.get_meeting_failed_chair_reviews(
+        tenant_id=TENANT,
+        meeting_id=_CHENGCHUAN_REVIEW_MTG,
+    )
+    assert len(own_before) == 1
+    assert own_before[0]["reviewing_meeting_id"] == _CHENGCHUAN_REVIEW_MTG
+    assert main.store.get_meeting_failed_chair_reviews(
+        tenant_id="other-tenant",
+        meeting_id=_CHENGCHUAN_REVIEW_MTG,
+    ) == []
+
+    later = copy.deepcopy(main.store.get_meeting(_CHENGCHUAN_REVIEW_MTG))
+    later.update(
+        meeting_id="mtg-later-effective-accept",
+        created_at="2026-12-04T10:00:00Z",
+        closed_at="2026-12-04T10:08:00Z",
+    )
+    later["synthesis"].update(
+        rejected_actions=[],
+        actions=[],
+        action_reviews=[
+            {
+                "action_id": _CHENGCHUAN_TICKET,
+                "submitted_revision": 1,
+                "decision": "accept",
+                "reason": "Meets original criterion.",
+            }
+        ],
+    )
+    later["action_review_dispatches"] = [{"action_id": _CHENGCHUAN_TICKET, "state": "dispatch_pending"}]
+    main.store.put_meeting(later)
+
+    # Current active failure is cleared across store & detail, while historical record stays on the old meeting.
+    assert main.store.get_latest_failed_chair_review(
+        tenant_id=TENANT,
+        action_id=_CHENGCHUAN_TICKET,
+        origin_meeting_id=_CHENGCHUAN_ORIGIN_MTG,
+        submitted_revision=1,
+        **_CHENGCHUAN_MT1_SERIES,
+    ) is None
+    assert main.store.get_meeting_failed_chair_reviews(
+        tenant_id=TENANT,
+        meeting_id=_CHENGCHUAN_REVIEW_MTG,
+    ) == own_before
+    detail = client.get(f"/api/consult/meetings/{_CHENGCHUAN_REVIEW_MTG}", headers=_headers()).json()
+    assert detail["prior_action_review_failures"] == own_before
+    prior_row, = [a for a in detail["prior_actions"] if a["action_id"] == _CHENGCHUAN_TICKET]
+    assert "last_failed_chair_review" not in prior_row

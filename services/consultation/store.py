@@ -854,6 +854,31 @@ class ConsultationStore:
                 return None
             return _model_copy(best["ref"])
 
+    def get_meeting_failed_chair_reviews(
+        self,
+        *,
+        tenant_id: str,
+        meeting_id: str,
+    ) -> List[Dict[str, Any]]:
+        """Return historical failed chair review attempts recorded by one stored meeting."""
+        clean_tenant = tenant_id.strip() if isinstance(tenant_id, str) else ""
+        clean_meeting = meeting_id.strip() if isinstance(meeting_id, str) else ""
+        if not clean_tenant or not clean_meeting:
+            return []
+        with self._lock:
+            keys = self._failed_chair_review_keys_by_meeting.get(clean_meeting) or []
+            out: List[Dict[str, Any]] = []
+            for key in keys:
+                if key[0] != clean_tenant:
+                    continue
+                bucket = self._failed_chair_reviews_by_key.get(key)
+                if not bucket:
+                    continue
+                entry = bucket.get(clean_meeting)
+                if entry is not None:
+                    out.append(_model_copy(entry["ref"]))
+            return out
+
     def lookup_failed_chair_reviews(
         self,
         *,
