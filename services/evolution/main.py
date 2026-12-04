@@ -1148,8 +1148,9 @@ def _validated_delivery_event(body: ProposeRequest) -> Dict[str, Any] | None:
 
 
 _binding_owner_transport: Any = None
+_UNSET_PERSONA_OVERRIDE = object()
 _INCIDENT_POSTMORTEM_PROPOSAL_SOURCES = frozenset(
-    {"incident_postmortem", "postmortem_published_bridge"}
+    {"incident_postmortem", "postmortem_published_bridge", "postmortem.published"}
 )
 
 
@@ -1195,13 +1196,16 @@ def _is_incident_postmortem_proposal(
     metadata = body.metadata if isinstance(body.metadata, Mapping) else {}
     return bool(
         has_delivery_event
-        or body.linked_incident_id
         or body.linked_postmortem_id
         or _clean_attribution_str(
             metadata.get("persona_capital_binding_id"),
             "persona_capital_binding_id",
         )
         or str(metadata.get("source") or "").strip() in _INCIDENT_POSTMORTEM_PROPOSAL_SOURCES
+        or (
+            bool(body.linked_incident_id)
+            and incident_store.get_incident(body.linked_incident_id) is not None
+        )
     )
 
 
@@ -1242,7 +1246,7 @@ def _build_proposed_decision(
     body: ProposeRequest,
     *,
     require_local_postmortem: bool,
-    persona_id_override: str | None = None,
+    persona_id_override: Any = _UNSET_PERSONA_OVERRIDE,
 ) -> EvolutionDecision:
     try:
         evidence_refs = [
@@ -1277,11 +1281,13 @@ def _build_proposed_decision(
                 status_code=422,
                 detail=f"linked_postmortem_id references unknown Postmortem: {body.linked_postmortem_id}",
             )
-    effective_persona_id = (
-        persona_id_override
-        if persona_id_override is not None
-        else _clean_attribution_str(body.persona_id, "persona_id")
-    )
+    metadata = dict(body.metadata) if isinstance(body.metadata, Mapping) else body.metadata
+    if persona_id_override is _UNSET_PERSONA_OVERRIDE:
+        effective_persona_id = _clean_attribution_str(body.persona_id, "persona_id")
+    else:
+        effective_persona_id = _clean_attribution_str(persona_id_override, "persona_id")
+        if effective_persona_id is None and isinstance(metadata, dict):
+            metadata.pop("persona_id", None)
     try:
         decision = EvolutionDecision.create_proposed(
             decision_id=body.decision_id,
@@ -1300,7 +1306,7 @@ def _build_proposed_decision(
             capital_pool_id=body.capital_pool_id,
             persona_id=effective_persona_id,
             target_stage=body.target_stage,
-            metadata=body.metadata,
+            metadata=metadata,
             tenant_id=_authorized_request_tenant(body.tenant_id),
         )
     except EvolutionDecisionError as exc:
@@ -1567,6 +1573,8 @@ def _proposal_request_from_incident(body: ProposeFromIncidentRequest) -> Propose
         claimed_persona_id=claimed_persona_id,
     )
     metadata = dict(raw_metadata)
+    if verified_persona_id is None:
+        metadata.pop("persona_id", None)
     metadata.update(
         {
             "task_id": "MGMT-EVO-002",
@@ -1698,7 +1706,7 @@ def _propose_internal(
         delivery.get("claimed_persona_id") if delivery else None,
     )
 
-    verified_persona_id: str | None = None
+    persona_id_override: Any = _UNSET_PERSONA_OVERRIDE
     if not skip_binding_verification and _is_incident_postmortem_proposal(
         body,
         has_delivery_event=(delivery is not None),
@@ -1715,7 +1723,7 @@ def _propose_internal(
             metadata.get("capital_pool_id"),
             delivery.get("capital_pool_id") if delivery else None,
         )
-        verified_persona_id = _resolve_verified_binding_persona(
+        persona_id_override = _resolve_verified_binding_persona(
             tenant_id=tenant_id,
             binding_id=binding_id,
             capital_pool_id=capital_pool_id,
@@ -1739,7 +1747,7 @@ def _propose_internal(
             candidate = _build_proposed_decision(
                 body,
                 require_local_postmortem=True,
-                persona_id_override=verified_persona_id,
+                persona_id_override=persona_id_override,
             )
             _store_proposed_decision(candidate)
         return _decision_to_response(candidate)
@@ -1747,7 +1755,7 @@ def _propose_internal(
     candidate = _build_proposed_decision(
         body,
         require_local_postmortem=False,
-        persona_id_override=verified_persona_id,
+        persona_id_override=persona_id_override,
     )
 
     event = delivery["event"]

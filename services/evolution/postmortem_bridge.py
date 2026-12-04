@@ -259,7 +259,10 @@ def build_published_postmortem_proposal_request(
     When ``binding_owner`` is supplied, Persona attribution is resolved from
     the same-tenant Capital binding owner and verified against exact binding,
     tenant, pool, active status, and non-conflicting Persona checks. Persona is
-    never inferred from an opaque ``persona_capital_binding_id`` string.
+    never inferred from an opaque ``persona_capital_binding_id`` string. When
+    ``binding_owner`` is ``None``, claimed ``persona_id`` values are still
+    checked for conflicts, but unverified Persona attribution is omitted from
+    the returned proposal payload.
     """
     pm = _payload(postmortem, "postmortem")
     inc = _payload(incident, "incident")
@@ -282,7 +285,7 @@ def build_published_postmortem_proposal_request(
         inc.get("persona_id"),
     )
 
-    resolved_persona_id = claimed_persona_id
+    resolved_persona_id: str | None = None
     if binding_owner is not None:
         try:
             verified = binding_owner.resolve_binding_persona(

@@ -1540,3 +1540,251 @@ def test_pool_owner_resolve_binding_persona_direct_checks(verified_binding_owner
     assert wrong_scope_tenant.value.reason == "binding_tenant_mismatch"
 
     assert verified_binding_owner_env["calls"] == []
+
+
+def test_absent_reader_omits_unverified_persona_claims_and_preserves_ordinary_proposals(
+    clean_evolution_postmortem_env,
+    monkeypatch,
+):
+    """When no Capital reader is configured, direct/delivery_event/builder claims never persist unverified persona_id, while ordinary non-incident proposals keep persona_id."""
+    from services.evolution.postmortem_bridge import (
+        PostmortemBridgeError,
+        build_published_postmortem_proposal_request,
+    )
+    from services.foundation import (
+        EnvironmentName,
+        EnvironmentScope,
+        EventEnvelope,
+        TraceContext,
+    )
+
+    _clean_evolution_incident_store()
+    monkeypatch.delenv("AUTO_CONSUMER_CAPITAL_URL", raising=False)
+    monkeypatch.delenv("AUTO_CONSUMER_CAPITAL_TOKEN", raising=False)
+    monkeypatch.delenv("AUTO_CONSUMER_CAPITAL_TOKEN_FILE", raising=False)
+    monkeypatch.setattr(evolution_main, "_binding_owner_transport", None)
+
+    headers = {
+        "Authorization": "Bearer pantheon-test-evo-token-2026",
+        "X-Tenant-Id": "pantheon-default",
+    }
+    try:
+        inc, pm = _seed_evolution_incident_and_postmortem(
+            incident_id="inc-absent-reader-001",
+            postmortem_id="pm-absent-reader-001",
+            binding_id="pcb-opaque-unverified-001",
+            capital_pool_id="pool-absent-reader",
+        )
+
+        # 1. Bridge builder with binding_owner=None must omit unverified persona_id claims (kwarg, pm, or inc)
+        built_kwarg = build_published_postmortem_proposal_request(
+            pm.to_dict(),
+            inc.to_dict(),
+            persona_id="unverified-spoof",
+            binding_owner=None,
+            tenant_id="pantheon-default",
+        )
+        assert "persona_id" not in built_kwarg
+
+        built_snapshot_claim = build_published_postmortem_proposal_request(
+            {**pm.to_dict(), "persona_id": "unverified-spoof"},
+            {**inc.to_dict(), "persona_id": "unverified-spoof"},
+            binding_owner=None,
+            tenant_id="pantheon-default",
+        )
+        assert "persona_id" not in built_snapshot_claim
+
+        # Conflicting claims in builder still fail closed with 409 even when binding_owner=None
+        with pytest.raises(PostmortemBridgeError) as conflict_exc:
+            build_published_postmortem_proposal_request(
+                {**pm.to_dict(), "persona_id": "persona-a"},
+                {**inc.to_dict(), "persona_id": "persona-b"},
+                binding_owner=None,
+                tenant_id="pantheon-default",
+            )
+        assert conflict_exc.value.status_code == 409
+
+        evo_client = TestClient(evolution_main.app)
+
+        # 2. Direct POST /api/evolution/proposals with opaque unverified binding and top-level persona_id
+        r_direct = evo_client.post(
+            "/api/evolution/proposals",
+            headers=headers,
+            json={
+                "decision_id": "evd-absent-direct-spoof",
+                "target_type": "candidate_artifact",
+                "target_id": "artifact-absent-direct",
+                "target_version": "1.0.0",
+                "action_type": "flag_for_review",
+                "rationale": "Incident proposal with unverified top-level claim.",
+                "created_by_id": "evolution-controller",
+                "created_by_role": "evolution_controller",
+                "target_stage": "paper",
+                "capital_pool_id": "pool-absent-reader",
+                "persona_id": "unverified-spoof",
+                "linked_incident_id": inc.incident_id,
+                "linked_postmortem_id": pm.postmortem_id,
+                "metadata": {
+                    "source": "incident_postmortem",
+                    "persona_capital_binding_id": "pcb-opaque-unverified-001",
+                    "persona_id": "unverified-spoof",
+                },
+            },
+        )
+        assert r_direct.status_code == 201, r_direct.text
+        assert r_direct.json()["persona_id"] is None
+        assert "persona_id" not in (r_direct.json().get("metadata") or {})
+        stored_direct = evolution_main.store.get("evd-absent-direct-spoof")
+        assert stored_direct is not None
+        assert stored_direct.persona_id is None
+        assert "persona_id" not in (stored_direct.metadata or {})
+
+        # 2b. Direct POST /api/evolution/proposals with opaque binding only (no linked_postmortem_id/source) and top-level persona_id
+        r_direct_binding_only = evo_client.post(
+            "/api/evolution/proposals",
+            headers=headers,
+            json={
+                "decision_id": "evd-absent-binding-only-spoof",
+                "target_type": "candidate_artifact",
+                "target_id": "artifact-absent-binding-only",
+                "target_version": "1.0.0",
+                "action_type": "flag_for_review",
+                "rationale": "Direct proposal carrying opaque binding and unverified top-level claim.",
+                "created_by_id": "evolution-controller",
+                "created_by_role": "evolution_controller",
+                "target_stage": "paper",
+                "capital_pool_id": "pool-absent-reader",
+                "persona_id": "unverified-spoof",
+                "evidence_refs": [
+                    {
+                        "ref_type": "manual_review_ticket",
+                        "ref_id": "inc-opaque-only-001",
+                    }
+                ],
+                "metadata": {
+                    "persona_capital_binding_id": "pcb-opaque-only-001",
+                },
+            },
+        )
+        assert r_direct_binding_only.status_code == 201, r_direct_binding_only.text
+        assert r_direct_binding_only.json()["persona_id"] is None
+        stored_binding_only = evolution_main.store.get("evd-absent-binding-only-spoof")
+        assert stored_binding_only is not None
+        assert stored_binding_only.persona_id is None
+
+        # 3. POST /api/evolution/proposals with postmortem.published delivery_event and top-level persona_id claim
+        delivery_proposal = {
+            "decision_id": "evd-absent-delivery-spoof",
+            "target_type": "candidate_artifact",
+            "target_id": "artifact-absent-delivery",
+            "target_version": "1.0.0",
+            "action_type": "flag_for_review",
+            "rationale": "Published postmortem delivery with unverified top-level claim.",
+            "created_by_id": "postmortem-bridge",
+            "created_by_role": "evolution_controller",
+            "target_stage": "paper",
+            "capital_pool_id": "pool-absent-reader",
+            "persona_id": "unverified-spoof",
+            "linked_incident_id": "inc-delivery-absent-001",
+            "linked_postmortem_id": "pm-delivery-absent-001",
+            "metadata": {
+                "source": "postmortem_published_bridge",
+                "persona_capital_binding_id": "pcb-opaque-unverified-delivery",
+            },
+        }
+        trace = TraceContext.new(
+            environment=EnvironmentScope(name=EnvironmentName.SANDBOX),
+            source_system="postmortem-svc",
+            idempotency_key="idem-pm-absent-reader-001",
+        )
+        envelope = EventEnvelope.new(
+            event_type="postmortem.published",
+            aggregate_type="postmortem",
+            aggregate_id="pm-delivery-absent-001",
+            sequence_no=1,
+            trace=trace,
+            producer_service="postmortem-svc",
+            idempotency_key="idem-pm-absent-reader-001",
+            payload={
+                "postmortem_id": "pm-delivery-absent-001",
+                "incident_id": "inc-delivery-absent-001",
+                "decision_id": "evd-absent-delivery-spoof",
+                "proposal": delivery_proposal,
+                "postmortem": {
+                    "postmortem_id": "pm-delivery-absent-001",
+                    "incident_id": "inc-delivery-absent-001",
+                    "status": "published",
+                    "published_at": "2026-12-04T12:00:00Z",
+                    "capital_pool_id": "pool-absent-reader",
+                    "persona_capital_binding_id": "pcb-opaque-unverified-delivery",
+                    "persona_id": "unverified-spoof",
+                },
+                "incident": {
+                    "incident_id": "inc-delivery-absent-001",
+                    "severity": "high",
+                    "capital_pool_id": "pool-absent-reader",
+                    "persona_capital_binding_id": "pcb-opaque-unverified-delivery",
+                    "persona_id": "unverified-spoof",
+                },
+            },
+        )
+        envelope_dict = envelope.to_dict()
+        envelope_dict["payload"]["postmortem"]["published_event_id"] = envelope.event_id
+        delivery_body = {
+            **delivery_proposal,
+            "delivery_event": envelope_dict,
+        }
+        r_delivery = evo_client.post(
+            "/api/evolution/proposals",
+            headers=headers,
+            json=delivery_body,
+        )
+        assert r_delivery.status_code == 201, r_delivery.text
+        assert r_delivery.json()["persona_id"] is None
+        stored_delivery = evolution_main.store.get("evd-absent-delivery-spoof")
+        assert stored_delivery is not None
+        assert stored_delivery.persona_id is None
+
+        # Replay of the same delivery_event remains idempotent with persona_id=None
+        r_delivery_replay = evo_client.post(
+            "/api/evolution/proposals",
+            headers=headers,
+            json=delivery_body,
+        )
+        assert r_delivery_replay.status_code == 200, r_delivery_replay.text
+        assert r_delivery_replay.json()["persona_id"] is None
+
+        # 4. Ordinary non-incident proposal preserves its explicit persona_id when Capital reader is absent
+        r_ordinary = evo_client.post(
+            "/api/evolution/proposals",
+            headers=headers,
+            json={
+                "decision_id": "evd-ordinary-non-incident-001",
+                "target_type": "persona",
+                "target_id": "persona-ordinary-alpha",
+                "target_version": "1.0.0",
+                "action_type": "flag_for_review",
+                "rationale": "Ordinary pool envelope publication proposal.",
+                "created_by_id": "persona-svc",
+                "created_by_role": "evolution_controller",
+                "risk_level": "low",
+                "persona_id": "persona-ordinary-alpha",
+                "evidence_refs": [
+                    {
+                        "ref_type": "telemetry_summary",
+                        "ref_id": "tel-ordinary-001",
+                    }
+                ],
+                "metadata": {
+                    "decision_kind": "pool_envelope_publication",
+                    "paper_only": True,
+                },
+            },
+        )
+        assert r_ordinary.status_code == 201, r_ordinary.text
+        assert r_ordinary.json()["persona_id"] == "persona-ordinary-alpha"
+        stored_ordinary = evolution_main.store.get("evd-ordinary-non-incident-001")
+        assert stored_ordinary is not None
+        assert stored_ordinary.persona_id == "persona-ordinary-alpha"
+    finally:
+        _clean_evolution_incident_store()
