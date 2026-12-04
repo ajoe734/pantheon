@@ -579,9 +579,9 @@ class PostgresPersonaProvisioningStore:
         a concurrent commit between the two SELECTs could associate new rows
         with an old stamp. The global generation deliberately invalidates every
         tenant on any committed ledger write. Failures propagate; never serve
-        an unvalidated cached answer. Detached copies protect coordinator reads
-        and later requests from response/projection mutation. Point reads and
-        the ordinary list methods remain uncached.
+        an unvalidated cached answer. Opted-in read-only GET projectors borrow
+        records; other callers receive detached copies. Point reads and the
+        ordinary list methods remain uncached.
         """
         from .core.owner_reads import cockpit_read_reuse
 

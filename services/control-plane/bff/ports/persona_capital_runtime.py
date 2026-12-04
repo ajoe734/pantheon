@@ -69,7 +69,11 @@ def _deep_copy(value: Any) -> Any:
     # Keep a private outer row for sorting/enrichment; commands and other callers
     # retain their detached mutable results.
     if cockpit_read_reuse.get():
-        return dict(value) if isinstance(value, dict) else list(value) if isinstance(value, (list, tuple)) else value
+        if isinstance(value, dict):
+            return dict(value)
+        if isinstance(value, (list, tuple)):
+            return list(value)
+        return value
     if isinstance(value, dict):
         return {k: _deep_copy(v) if isinstance(v, (dict, list, tuple)) else v for k, v in value.items()}
     if isinstance(value, (list, tuple)):

@@ -1,0 +1,3843 @@
+{
+  "task_id": "BFF-CONTROL-ROOM-READ-CPU-20261204",
+  "owner": "Codex2",
+  "reviewer": "Antigravity",
+  "register_class": "RC3 WP3.4 cockpit",
+  "source_status": "prepared for independent review; not merged",
+  "delivery_state": null,
+  "hosted_status": "pending chain owner acceptance after deployment with sibling task",
+  "vm_or_ssh_accessed": false,
+  "operator_keys_read": false,
+  "scope": "BFF internal CAND-2/CAND-3 only; CAND-4 belongs to BFF-DATA-SOURCES-ONE-OWNER-READ-20261204. No frontend, response schema, owner service or deployment changes.",
+  "source_baseline": "850424663fbc5b18de741a10edd443a66367d9d9",
+  "acceptance_reconciliation": "Canonical next from chain owner 52a1dacf, 2026-12-04 22:51:48Z: training count may correct the oldest-50 miss, use status with limit=200 where supported, report partial at cap. Other route data stays equal; all differences explicitly recorded in paired rounds.",
+  "borrow_contract": {
+    "scope": "Only middleware-opted-in GET projections borrow nested owner JSON or provisioning records. Non-opted-in routes, commands, background and direct callers preserve historical detached deep-copy results. No global mutable copy contract is removed.",
+    "route_allowlist": [
+      "/bff/management/cockpit",
+      "/bff/management/portfolio-book",
+      "/bff/management/persona-league",
+      "/bff/management/persona-league/rankings",
+      "/bff/management/quarterly-ranking",
+      "/bff/management/quarterly-ranking/formula",
+      "/bff/management/persona-fleet",
+      "/bff/management/trading-pulse",
+      "/bff/management/trading-pulse/rankings",
+      "/bff/management/shell-summary"
+    ],
+    "copy_points": [
+      "persona_capital_runtime._deep_copy and DomainTelemetryPort._copy_json_value return a private outer dict/list for opted-in GET enrichment/sorting; nested values are borrowed. Mutating non-opted-in callers still get recursive copies.",
+      "list_for_directory returns a private list container but borrows records for opted-in GETs; _persona_record_for_provisioning and _persona_provisioning_metadata inspect record inputs and construct new projection metadata. Existing deepcopy of openclaw_agent remains at its enrichment point (personas/service.py).",
+      "No nested mutator was observed in any enabled route; a deliberate nested telemetry position mutation is caught by the same hash audit."
+    ],
+    "caller_inventory_method": "AST scan of every non-test BFF Python module for calls (including getattr) to all 16 pcr methods using _deep_copy, list_telemetry_summaries, and provisioning directory helpers. Delegating port/protocol methods are included. Dynamic directory getter is included explicitly. Inventory is conservative: names also include callers whose concrete port does not borrow.",
+    "pcr_copy_helper_callers": [
+      {
+        "class": "PersonaFleetPort",
+        "method": "list_personas",
+        "line": 217
+      },
+      {
+        "class": "PersonaFleetPort",
+        "method": "get_persona",
+        "line": 257
+      },
+      {
+        "class": "CapitalPoolPort",
+        "method": "list_capital_pools",
+        "line": 334
+      },
+      {
+        "class": "CapitalPoolPort",
+        "method": "get_capital_pool",
+        "line": 359
+      },
+      {
+        "class": "CapitalPoolPort",
+        "method": "list_bindings",
+        "line": 368
+      },
+      {
+        "class": "CapitalPoolPort",
+        "method": "read_bindings_for_persona",
+        "line": 413
+      },
+      {
+        "class": "DeploymentPlanPort",
+        "method": "list_deployment_plans",
+        "line": 477
+      },
+      {
+        "class": "RuntimePort",
+        "method": "list_runtime_bindings",
+        "line": 554
+      },
+      {
+        "class": "RankingProjectionPort",
+        "method": "list_rankings",
+        "line": 696
+      },
+      {
+        "class": "RankingProjectionPort",
+        "method": "list_ranking_formulas",
+        "line": 712
+      },
+      {
+        "class": "RankingProjectionPort",
+        "method": "list_persona_league",
+        "line": 725
+      },
+      {
+        "class": "RankingProjectionPort",
+        "method": "list_rebalances",
+        "line": 773
+      },
+      {
+        "class": "RankingProjectionPort",
+        "method": "list_capital_allocations",
+        "line": 802
+      },
+      {
+        "class": "RankingProjectionPort",
+        "method": "list_containments",
+        "line": 825
+      },
+      {
+        "class": "EvolutionProjectionPort",
+        "method": "list_evolution_programs",
+        "line": 936
+      },
+      {
+        "class": "EvolutionProjectionPort",
+        "method": "get_evolution_qualification",
+        "line": 954
+      }
+    ],
+    "all_bff_call_sites": {
+      "persona_capital_runtime": [
+        {
+          "file": "services/control-plane/bff/agora/interaction/candidate_decisions/router.py",
+          "line": 162,
+          "caller": "is_trading_persona_sponsor",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/agora/interaction/candidate_decisions/router.py",
+          "line": 164,
+          "caller": "is_trading_persona_sponsor",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/agora/interaction/provider.py",
+          "line": 568,
+          "caller": "hydrate_persona_operating_context",
+          "method": "list_runtime_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/agora/interaction/provider.py",
+          "line": 570,
+          "caller": "hydrate_persona_operating_context",
+          "method": "list_runtime_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/agora/interaction/router.py",
+          "line": 425,
+          "caller": "create_interaction_router.eligibility",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/agora/interaction/router.py",
+          "line": 657,
+          "caller": "create_interaction_router.resolve_context.build",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/agora/interaction/router.py",
+          "line": 916,
+          "caller": "create_interaction_router.submit",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/agora/interaction/router.py",
+          "line": 1380,
+          "caller": "create_interaction_router._convene_workshop_meeting",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/agora/interaction/router.py",
+          "line": 1388,
+          "caller": "create_interaction_router._convene_workshop_meeting",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/agora/interaction/runner.py",
+          "line": 326,
+          "caller": "run_selected_persona_interaction",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/agora/performance/service.py",
+          "line": 721,
+          "caller": "pm12_performance_attribution_sources",
+          "method": "list_runtime_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/agora/performance/service.py",
+          "line": 726,
+          "caller": "pm12_performance_attribution_sources",
+          "method": "list_deployment_plans"
+        },
+        {
+          "file": "services/control-plane/bff/agora/performance/service.py",
+          "line": 731,
+          "caller": "pm12_performance_attribution_sources",
+          "method": "list_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/agora/performance/service.py",
+          "line": 736,
+          "caller": "pm12_performance_attribution_sources",
+          "method": "list_capital_pools"
+        },
+        {
+          "file": "services/control-plane/bff/agora/research/service.py",
+          "line": 106,
+          "caller": "_owner_persona_reader",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/agora/servant/router.py",
+          "line": 542,
+          "caller": "_find_servant_persona",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/agora/servant/router.py",
+          "line": 544,
+          "caller": "_find_servant_persona",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/agora/servant/router.py",
+          "line": 552,
+          "caller": "_find_servant_persona",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/agora/servant/router.py",
+          "line": 555,
+          "caller": "_find_servant_persona",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/capital/router.py",
+          "line": 400,
+          "caller": "create_capital_router.bff_list_capital_pools",
+          "method": "list_capital_pools"
+        },
+        {
+          "file": "services/control-plane/bff/capital/router.py",
+          "line": 426,
+          "caller": "create_capital_router.bff_get_capital_pool",
+          "method": "list_capital_allocations"
+        },
+        {
+          "file": "services/control-plane/bff/capital/router.py",
+          "line": 495,
+          "caller": "create_capital_router.bff_list_rebalances",
+          "method": "list_rebalances"
+        },
+        {
+          "file": "services/control-plane/bff/capital/router.py",
+          "line": 583,
+          "caller": "create_capital_router.bff_management_capital_flow",
+          "method": "list_rebalances"
+        },
+        {
+          "file": "services/control-plane/bff/capital/router.py",
+          "line": 677,
+          "caller": "create_capital_router.bff_management_board_pack",
+          "method": "list_rebalances"
+        },
+        {
+          "file": "services/control-plane/bff/command_adapters/persona_adapter.py",
+          "line": 103,
+          "caller": "PersonaCommandAdapter._retire_never_provisioned",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/command_adapters/preconditions.py",
+          "line": 1310,
+          "caller": "_resolve_current_runtime_binding",
+          "method": "list_runtime_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/command_adapters/preconditions.py",
+          "line": 1736,
+          "caller": "_enforce_ops_console_preconditions",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/core/owner_reads.py",
+          "line": 1008,
+          "caller": "create_owner_domain_ports.rankings",
+          "method": "list_rankings"
+        },
+        {
+          "file": "services/control-plane/bff/deployment/adapters.py",
+          "line": 28,
+          "caller": "DeploymentReadSurfaceAdapter.list_deployment_plans",
+          "method": "list_deployment_plans"
+        },
+        {
+          "file": "services/control-plane/bff/deployment/adapters.py",
+          "line": 46,
+          "caller": "DeploymentReadSurfaceAdapter.get_capital_pool",
+          "method": "get_capital_pool"
+        },
+        {
+          "file": "services/control-plane/bff/deployment/adapters.py",
+          "line": 55,
+          "caller": "DeploymentReadSurfaceAdapter.list_runtime_bindings",
+          "method": "list_runtime_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/deployment/router.py",
+          "line": 159,
+          "caller": "create_deployment_router.list_operator_deployment_plans",
+          "method": "list_deployment_plans"
+        },
+        {
+          "file": "services/control-plane/bff/deployment/router.py",
+          "line": 224,
+          "caller": "create_deployment_router.get_deployment_review",
+          "method": "get_capital_pool"
+        },
+        {
+          "file": "services/control-plane/bff/deployment/router.py",
+          "line": 411,
+          "caller": "create_deployment_router.bff_list_deployments",
+          "method": "list_deployment_plans"
+        },
+        {
+          "file": "services/control-plane/bff/deployment/service.py",
+          "line": 325,
+          "caller": "DeploymentService.deployment_runtime_binding",
+          "method": "list_runtime_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/deployment/service.py",
+          "line": 669,
+          "caller": "DeploymentService.deployment_plans_with_stage_truth",
+          "method": "list_runtime_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/evolution/router.py",
+          "line": 383,
+          "caller": "_register_evolution_programs_routes.list_evolution_programs",
+          "method": "list_evolution_programs"
+        },
+        {
+          "file": "services/control-plane/bff/evolution/router.py",
+          "line": 729,
+          "caller": "_read_paper_owner_pools",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/evolution/router.py",
+          "line": 1190,
+          "caller": "create_evolution_router.bff_management_evolution_qualification",
+          "method": "get_evolution_qualification"
+        },
+        {
+          "file": "services/control-plane/bff/evolution/router.py",
+          "line": 1284,
+          "caller": "create_evolution_router.bff_management_evolution_journal",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/evolution/router.py",
+          "line": 1536,
+          "caller": "create_evolution_router.bff_management_evolution_journal",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/evolution/router.py",
+          "line": 1553,
+          "caller": "create_evolution_router.bff_management_evolution_journal",
+          "method": "list_runtime_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/evolution/router.py",
+          "line": 1554,
+          "caller": "create_evolution_router.bff_management_evolution_journal",
+          "method": "list_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/governance/human_inbox.py",
+          "line": 1343,
+          "caller": "_build_persona_readiness_items",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/governance/human_inbox.py",
+          "line": 1394,
+          "caller": "_build_persona_readiness_items",
+          "method": "list_persona_league"
+        },
+        {
+          "file": "services/control-plane/bff/governance/router.py",
+          "line": 767,
+          "caller": "create_governance_router.list_consultations",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/governance/router.py",
+          "line": 913,
+          "caller": "create_governance_router.get_consult_policy",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/incidents/service.py",
+          "line": 866,
+          "caller": "IncidentService.build_runtime_alerts",
+          "method": "list_runtime_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/main.py",
+          "line": 1945,
+          "caller": "_build_runtime_alerts",
+          "method": "list_runtime_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/main.py",
+          "line": 2536,
+          "caller": "_build_management_capital_binding_live_readiness_payload",
+          "method": "list_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/main.py",
+          "line": 2537,
+          "caller": "_build_management_capital_binding_live_readiness_payload",
+          "method": "list_runtime_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/main.py",
+          "line": 3395,
+          "caller": "_ops_read_model_entry_for_persona",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/main.py",
+          "line": 4146,
+          "caller": "_sem_final_generic_list_for_path",
+          "method": "list_ranking_formulas"
+        },
+        {
+          "file": "services/control-plane/bff/management_read_models/ranking_router.py",
+          "line": 148,
+          "caller": "create_ranking_formulas_router.bff_list_ranking_formulas",
+          "method": "list_ranking_formulas"
+        },
+        {
+          "file": "services/control-plane/bff/management_read_models/ranking_router.py",
+          "line": 313,
+          "caller": "create_rankings_long_tail_router.bff_list_rankings",
+          "method": "list_rankings"
+        },
+        {
+          "file": "services/control-plane/bff/management_read_models/router.py",
+          "line": 811,
+          "caller": "get_paper_telemetry_read_model",
+          "method": "list_runtime_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/management_read_models/service.py",
+          "line": 204,
+          "caller": "_cockpit_shared_runtime_bindings",
+          "method": "list_runtime_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/management_read_models/service.py",
+          "line": 1911,
+          "caller": "_pulse_operator_scope",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/management_read_models/service.py",
+          "line": 2215,
+          "caller": "read_strategy_runtime_truth_inputs",
+          "method": "list_runtime_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/management_read_models/service.py",
+          "line": 3510,
+          "caller": "ManagementService.get_context_persona_allowed_actions",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/management_read_models/service.py",
+          "line": 4158,
+          "caller": "ManagementService.get_operator_health_status",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/management_read_models/service.py",
+          "line": 6165,
+          "caller": "ManagementService._build_cockpit_attention_section",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/management_read_models/service.py",
+          "line": 6711,
+          "caller": "ManagementService.get_risk_radar",
+          "method": "list_runtime_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/management_read_models/service.py",
+          "line": 6719,
+          "caller": "ManagementService.get_risk_radar",
+          "method": "list_deployment_plans"
+        },
+        {
+          "file": "services/control-plane/bff/management_read_models/service.py",
+          "line": 6727,
+          "caller": "ManagementService.get_risk_radar",
+          "method": "list_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/management_read_models/service.py",
+          "line": 6735,
+          "caller": "ManagementService.get_risk_radar",
+          "method": "list_capital_pools"
+        },
+        {
+          "file": "services/control-plane/bff/management_read_models/service.py",
+          "line": 6741,
+          "caller": "ManagementService.get_risk_radar",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/management_read_models/service.py",
+          "line": 7919,
+          "caller": "ManagementService.get_operations_read_model",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/management_read_models/service.py",
+          "line": 7924,
+          "caller": "ManagementService.get_operations_read_model",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/management_read_models/service.py",
+          "line": 7982,
+          "caller": "ManagementService.get_operations_read_model",
+          "method": "list_runtime_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/management_read_models/service.py",
+          "line": 7985,
+          "caller": "ManagementService.get_operations_read_model",
+          "method": "list_runtime_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/management_read_models/service.py",
+          "line": 7994,
+          "caller": "ManagementService.get_operations_read_model",
+          "method": "list_deployment_plans"
+        },
+        {
+          "file": "services/control-plane/bff/management_read_models/service.py",
+          "line": 8001,
+          "caller": "ManagementService.get_operations_read_model",
+          "method": "list_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/management_read_models/service.py",
+          "line": 8004,
+          "caller": "ManagementService.get_operations_read_model",
+          "method": "list_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/management_read_models/service.py",
+          "line": 8013,
+          "caller": "ManagementService.get_operations_read_model",
+          "method": "list_capital_pools"
+        },
+        {
+          "file": "services/control-plane/bff/management_read_models/service.py",
+          "line": 8016,
+          "caller": "ManagementService.get_operations_read_model",
+          "method": "list_capital_pools"
+        },
+        {
+          "file": "services/control-plane/bff/migrations/overlay_retirement.py",
+          "line": 1414,
+          "caller": "RankingCanonicalAdapter.list_records",
+          "method": "list_rankings"
+        },
+        {
+          "file": "services/control-plane/bff/persona_paper_enrollment.py",
+          "line": 444,
+          "caller": "PersonaPaperEnrollment._eligible_persona",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/persona_paper_enrollment.py",
+          "line": 604,
+          "caller": "PersonaPaperEnrollment._ensure_harness",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/persona_paper_enrollment.py",
+          "line": 637,
+          "caller": "PersonaPaperEnrollment._advance_lifecycle",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/persona_paper_enrollment.py",
+          "line": 643,
+          "caller": "PersonaPaperEnrollment._advance_lifecycle",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/persona_provisioning_coordinator.py",
+          "line": 132,
+          "caller": "default_agent_provisioner",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/persona_provisioning_coordinator.py",
+          "line": 811,
+          "caller": "PersonaProvisioningCoordinator._is_non_trading_paper_enrollment_record",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/persona_provisioning_coordinator.py",
+          "line": 2219,
+          "caller": "PersonaProvisioningCoordinator._draft_inputs",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/persona_provisioning_coordinator.py",
+          "line": 3255,
+          "caller": "PersonaProvisioningCoordinator._record_risk_profile_context",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/personas/routes/collection.py",
+          "line": 98,
+          "caller": "build_collection_router.list_personas",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/personas/routes/detail.py",
+          "line": 84,
+          "caller": "build_detail_router.get_persona_detail",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/personas/routes/detail.py",
+          "line": 119,
+          "caller": "build_detail_router.get_persona_capabilities",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/personas/routes/detail.py",
+          "line": 204,
+          "caller": "build_detail_router.get_persona_management",
+          "method": "get_capital_pool"
+        },
+        {
+          "file": "services/control-plane/bff/personas/routes/detail.py",
+          "line": 207,
+          "caller": "build_detail_router.get_persona_management",
+          "method": "get_capital_pool"
+        },
+        {
+          "file": "services/control-plane/bff/personas/routes/detail.py",
+          "line": 262,
+          "caller": "build_detail_router.get_persona_management",
+          "method": "list_deployment_plans"
+        },
+        {
+          "file": "services/control-plane/bff/personas/routes/detail.py",
+          "line": 284,
+          "caller": "build_detail_router.get_persona_management",
+          "method": "list_runtime_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/personas/routes/detail.py",
+          "line": 727,
+          "caller": "build_detail_router.bff_get_persona_runtime_profile",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/personas/routes/lifecycle.py",
+          "line": 181,
+          "caller": "build_lifecycle_router.list_persona_sessions",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/personas/routes/lifecycle.py",
+          "line": 252,
+          "caller": "build_lifecycle_router.list_persona_teaching_sessions",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/personas/routes/provisioning.py",
+          "line": 138,
+          "caller": "build_provisioning_router.bff_reconcile_persona_provisioning",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/personas/routes/provisioning.py",
+          "line": 198,
+          "caller": "build_provisioning_router.bff_ensure_persona_paper_advisory_admission",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/personas/routes/provisioning.py",
+          "line": 222,
+          "caller": "build_provisioning_router._chain_capital_persona_record",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 529,
+          "caller": "_ppl_alloc_009_paper_eligibility_context",
+          "method": "list_runtime_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 1395,
+          "caller": "_archive_persona_required",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 2626,
+          "caller": "_fleet_persona_directory",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 2642,
+          "caller": "_fleet_capital_bindings",
+          "method": "list_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 2644,
+          "caller": "_fleet_capital_bindings",
+          "method": "list_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 2664,
+          "caller": "_fleet_runtime_bindings",
+          "method": "list_runtime_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 2666,
+          "caller": "_fleet_runtime_bindings",
+          "method": "list_runtime_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 2691,
+          "caller": "_fleet_persona_league_with_defaults",
+          "method": "list_persona_league"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 2702,
+          "caller": "_fleet_capital_pools_with_defaults",
+          "method": "list_capital_pools"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 2846,
+          "caller": "_list_persona_records",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 2848,
+          "caller": "_list_persona_records",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 2942,
+          "caller": "_get_persona_record_for_detail",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 2946,
+          "caller": "_get_persona_record_for_detail",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 3037,
+          "caller": "_get_persona_directory_snapshot",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 3162,
+          "caller": "_persona_strategy_discovery_payload",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 3881,
+          "caller": "_project_persona_fleet_item",
+          "method": "get_capital_pool"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 3887,
+          "caller": "_project_persona_fleet_item",
+          "method": "get_capital_pool"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 4060,
+          "caller": "_project_persona_management_operational_surface",
+          "method": "get_capital_pool"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 4289,
+          "caller": "_persona_intent_persona_label",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 4294,
+          "caller": "_persona_intent_persona_label",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 6058,
+          "caller": "_persona_owner_supports_paper_enrollment",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 6109,
+          "caller": "_is_non_trading_paper_enrollment_record",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 6416,
+          "caller": "_has_actionable_persona_provisioning_store_records",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 6424,
+          "caller": "_has_actionable_persona_provisioning_store_records",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 6945,
+          "caller": "_persona_record_for_provisioning",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 7616,
+          "caller": "_pm12_persona_binding_summary",
+          "method": "list_runtime_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 7624,
+          "caller": "_pm12_persona_binding_summary",
+          "method": "get_capital_pool"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 8678,
+          "caller": "_enrich_persona_item_with_bindings",
+          "method": "list_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 8683,
+          "caller": "_enrich_persona_item_with_bindings",
+          "method": "list_runtime_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 8688,
+          "caller": "_enrich_persona_item_with_bindings",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 9640,
+          "caller": "_pm12_persona_league_rows_impl",
+          "method": "list_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 9652,
+          "caller": "_pm12_persona_league_rows_impl",
+          "method": "list_runtime_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 9659,
+          "caller": "_pm12_persona_league_rows_impl",
+          "method": "list_persona_league"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 9758,
+          "caller": "_pm12_persona_league_rows_impl",
+          "method": "list_deployment_plans"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 10949,
+          "caller": "_persona_fleet_context_defaults_by_market",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 12982,
+          "caller": "_persona_league_payload",
+          "method": "list_persona_league"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 14679,
+          "caller": "_ppl_alloc_009_paper_capital_context",
+          "method": "list_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 14708,
+          "caller": "_ppl_alloc_009_paper_capital_context",
+          "method": "get_capital_pool"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 14732,
+          "caller": "_ppl_alloc_009_paper_capital_context",
+          "method": "list_capital_allocations"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 15910,
+          "caller": "_pm12_persona_session_summary",
+          "method": "list_runtime_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 17951,
+          "caller": "_first_binding_for_persona",
+          "method": "list_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 17975,
+          "caller": "_runtime_for_pool",
+          "method": "list_runtime_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 18001,
+          "caller": "_build_persona_health_items_impl",
+          "method": "list_persona_league"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 18010,
+          "caller": "_build_persona_health_items_impl",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 18024,
+          "caller": "_build_persona_health_items_impl",
+          "method": "list_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 18029,
+          "caller": "_build_persona_health_items_impl",
+          "method": "list_runtime_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 18634,
+          "caller": "PersonaService.read_persona_cycle",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 18953,
+          "caller": "PersonaService.list_personas",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 18961,
+          "caller": "PersonaService.get_persona",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 18983,
+          "caller": "PersonaService.get_capital_pool",
+          "method": "get_capital_pool"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 18999,
+          "caller": "PersonaService.list_runtime_bindings",
+          "method": "list_runtime_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 19011,
+          "caller": "PersonaService.list_deployment_plans",
+          "method": "list_deployment_plans"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 19102,
+          "caller": "PersonaService.patch_persona",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 20181,
+          "caller": "PersonaService.get_quarterly_ranking_drilldown",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/personas/trader_paper_book.py",
+          "line": 2426,
+          "caller": "_persist_paper_book_metadata_on_persona",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/pm12/service.py",
+          "line": 1932,
+          "caller": "_management_portfolio_book_pool_sources",
+          "method": "list_capital_pools"
+        },
+        {
+          "file": "services/control-plane/bff/pm12/service.py",
+          "line": 1933,
+          "caller": "_management_portfolio_book_pool_sources",
+          "method": "list_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/pm12/service.py",
+          "line": 1934,
+          "caller": "_management_portfolio_book_pool_sources",
+          "method": "list_deployment_plans"
+        },
+        {
+          "file": "services/control-plane/bff/pm12/service.py",
+          "line": 1935,
+          "caller": "_management_portfolio_book_pool_sources",
+          "method": "list_runtime_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/pm12/service.py",
+          "line": 2005,
+          "caller": "_pm12_portfolio_book_response",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/ports/persona_capital_runtime.py",
+          "line": 271,
+          "caller": "PersonaFleetPort.get_persona",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/ports/persona_capital_runtime.py",
+          "line": 282,
+          "caller": "PersonaFleetPort.list_operational_personas",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/ports/persona_capital_runtime.py",
+          "line": 398,
+          "caller": "CapitalPoolPort.get_binding",
+          "method": "list_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/ports/persona_capital_runtime.py",
+          "line": 406,
+          "caller": "CapitalPoolPort.get_bindings_for_pool",
+          "method": "list_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/ports/persona_capital_runtime.py",
+          "line": 411,
+          "caller": "CapitalPoolPort.get_bindings_for_persona",
+          "method": "list_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/ports/persona_capital_runtime.py",
+          "line": 505,
+          "caller": "DeploymentPlanPort.get_deployment_plan",
+          "method": "list_deployment_plans"
+        },
+        {
+          "file": "services/control-plane/bff/ports/persona_capital_runtime.py",
+          "line": 587,
+          "caller": "RuntimePort.get_runtime_binding",
+          "method": "list_runtime_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/ports/persona_capital_runtime.py",
+          "line": 601,
+          "caller": "RuntimePort.get_runtime_binding_by_runtime_id",
+          "method": "list_runtime_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/ports/persona_capital_runtime.py",
+          "line": 707,
+          "caller": "RankingProjectionPort.get_ranking",
+          "method": "list_rankings"
+        },
+        {
+          "file": "services/control-plane/bff/ports/persona_capital_runtime.py",
+          "line": 762,
+          "caller": "RankingProjectionPort.get_persona_league_entry",
+          "method": "list_persona_league"
+        },
+        {
+          "file": "services/control-plane/bff/ports/persona_capital_runtime.py",
+          "line": 795,
+          "caller": "RankingProjectionPort.get_rebalance",
+          "method": "list_rebalances"
+        },
+        {
+          "file": "services/control-plane/bff/ports/persona_capital_runtime.py",
+          "line": 845,
+          "caller": "RankingProjectionPort.get_persona_containment",
+          "method": "list_containments"
+        },
+        {
+          "file": "services/control-plane/bff/ports/persona_capital_runtime.py",
+          "line": 858,
+          "caller": "RankingProjectionPort.build_persona_capital_ranking_view",
+          "method": "list_capital_allocations"
+        },
+        {
+          "file": "services/control-plane/bff/ports/persona_capital_runtime.py",
+          "line": 977,
+          "caller": "EvolutionProjectionPort.get_evolution_program",
+          "method": "list_evolution_programs"
+        },
+        {
+          "file": "services/control-plane/bff/ports/persona_capital_runtime.py",
+          "line": 1097,
+          "caller": "PersonaCapitalRuntimeDomainPort.list_personas",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/ports/persona_capital_runtime.py",
+          "line": 1100,
+          "caller": "PersonaCapitalRuntimeDomainPort.get_persona",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/ports/persona_capital_runtime.py",
+          "line": 1107,
+          "caller": "PersonaCapitalRuntimeDomainPort.list_capital_pools",
+          "method": "list_capital_pools"
+        },
+        {
+          "file": "services/control-plane/bff/ports/persona_capital_runtime.py",
+          "line": 1110,
+          "caller": "PersonaCapitalRuntimeDomainPort.get_capital_pool",
+          "method": "get_capital_pool"
+        },
+        {
+          "file": "services/control-plane/bff/ports/persona_capital_runtime.py",
+          "line": 1113,
+          "caller": "PersonaCapitalRuntimeDomainPort.list_bindings",
+          "method": "list_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/ports/persona_capital_runtime.py",
+          "line": 1125,
+          "caller": "PersonaCapitalRuntimeDomainPort.read_bindings_for_persona",
+          "method": "read_bindings_for_persona"
+        },
+        {
+          "file": "services/control-plane/bff/ports/persona_capital_runtime.py",
+          "line": 1129,
+          "caller": "PersonaCapitalRuntimeDomainPort.list_deployment_plans",
+          "method": "list_deployment_plans"
+        },
+        {
+          "file": "services/control-plane/bff/ports/persona_capital_runtime.py",
+          "line": 1136,
+          "caller": "PersonaCapitalRuntimeDomainPort.list_runtime_bindings",
+          "method": "list_runtime_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/ports/persona_capital_runtime.py",
+          "line": 1146,
+          "caller": "PersonaCapitalRuntimeDomainPort.get_evolution_qualification",
+          "method": "get_evolution_qualification"
+        },
+        {
+          "file": "services/control-plane/bff/ports/persona_capital_runtime.py",
+          "line": 1150,
+          "caller": "PersonaCapitalRuntimeDomainPort.list_rankings",
+          "method": "list_rankings"
+        },
+        {
+          "file": "services/control-plane/bff/ports/persona_capital_runtime.py",
+          "line": 1156,
+          "caller": "PersonaCapitalRuntimeDomainPort.list_ranking_formulas",
+          "method": "list_ranking_formulas"
+        },
+        {
+          "file": "services/control-plane/bff/ports/persona_capital_runtime.py",
+          "line": 1159,
+          "caller": "PersonaCapitalRuntimeDomainPort.list_persona_league",
+          "method": "list_persona_league"
+        },
+        {
+          "file": "services/control-plane/bff/ports/persona_capital_runtime.py",
+          "line": 1165,
+          "caller": "PersonaCapitalRuntimeDomainPort.list_rebalances",
+          "method": "list_rebalances"
+        },
+        {
+          "file": "services/control-plane/bff/ports/persona_capital_runtime.py",
+          "line": 1171,
+          "caller": "PersonaCapitalRuntimeDomainPort.list_capital_allocations",
+          "method": "list_capital_allocations"
+        },
+        {
+          "file": "services/control-plane/bff/ports/persona_capital_runtime.py",
+          "line": 1174,
+          "caller": "PersonaCapitalRuntimeDomainPort.list_containments",
+          "method": "list_containments"
+        },
+        {
+          "file": "services/control-plane/bff/ports/persona_capital_runtime.py",
+          "line": 1184,
+          "caller": "PersonaCapitalRuntimeDomainPort.list_evolution_programs",
+          "method": "list_evolution_programs"
+        },
+        {
+          "file": "services/control-plane/bff/ports/persona_training.py",
+          "line": 84,
+          "caller": "PersonaRegistryReadsPort.list_personas",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/ports/persona_training.py",
+          "line": 94,
+          "caller": "PersonaRegistryReadsPort.get_persona",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/ports/persona_training.py",
+          "line": 294,
+          "caller": "PersonaTrainingDomainPort.list_personas",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/ports/persona_training.py",
+          "line": 297,
+          "caller": "PersonaTrainingDomainPort.get_persona",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/ports/persona_write_owner.py",
+          "line": 288,
+          "caller": "PersonaRegistryHttpWritePort.create_persona",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/ports/persona_write_owner.py",
+          "line": 540,
+          "caller": "PersonaRegistryHttpWritePort.update_persona",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/ports/persona_write_owner.py",
+          "line": 590,
+          "caller": "PersonaRegistryHttpWritePort.update_persona",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/ports/read_surface_ports.py",
+          "line": 353,
+          "caller": "ReadSurfacePorts.list_personas",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/ports/read_surface_ports.py",
+          "line": 356,
+          "caller": "ReadSurfacePorts.get_persona",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/ports/read_surface_ports.py",
+          "line": 363,
+          "caller": "ReadSurfacePorts.list_capital_pools",
+          "method": "list_capital_pools"
+        },
+        {
+          "file": "services/control-plane/bff/ports/read_surface_ports.py",
+          "line": 366,
+          "caller": "ReadSurfacePorts.get_capital_pool",
+          "method": "get_capital_pool"
+        },
+        {
+          "file": "services/control-plane/bff/ports/read_surface_ports.py",
+          "line": 369,
+          "caller": "ReadSurfacePorts.list_bindings",
+          "method": "list_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/ports/read_surface_ports.py",
+          "line": 381,
+          "caller": "ReadSurfacePorts.read_bindings_for_persona",
+          "method": "read_bindings_for_persona"
+        },
+        {
+          "file": "services/control-plane/bff/ports/read_surface_ports.py",
+          "line": 384,
+          "caller": "ReadSurfacePorts.list_deployment_plans",
+          "method": "list_deployment_plans"
+        },
+        {
+          "file": "services/control-plane/bff/ports/read_surface_ports.py",
+          "line": 390,
+          "caller": "ReadSurfacePorts.list_runtime_bindings",
+          "method": "list_runtime_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/ports/read_surface_ports.py",
+          "line": 399,
+          "caller": "ReadSurfacePorts.list_rankings",
+          "method": "list_rankings"
+        },
+        {
+          "file": "services/control-plane/bff/ports/read_surface_ports.py",
+          "line": 414,
+          "caller": "ReadSurfacePorts.list_ranking_formulas",
+          "method": "list_ranking_formulas"
+        },
+        {
+          "file": "services/control-plane/bff/ports/read_surface_ports.py",
+          "line": 417,
+          "caller": "ReadSurfacePorts.list_persona_league",
+          "method": "list_persona_league"
+        },
+        {
+          "file": "services/control-plane/bff/ports/read_surface_ports.py",
+          "line": 423,
+          "caller": "ReadSurfacePorts.list_rebalances",
+          "method": "list_rebalances"
+        },
+        {
+          "file": "services/control-plane/bff/ports/read_surface_ports.py",
+          "line": 429,
+          "caller": "ReadSurfacePorts.list_capital_allocations",
+          "method": "list_capital_allocations"
+        },
+        {
+          "file": "services/control-plane/bff/ports/read_surface_ports.py",
+          "line": 432,
+          "caller": "ReadSurfacePorts.list_containments",
+          "method": "list_containments"
+        },
+        {
+          "file": "services/control-plane/bff/ports/read_surface_ports.py",
+          "line": 441,
+          "caller": "ReadSurfacePorts.list_evolution_programs",
+          "method": "list_evolution_programs"
+        },
+        {
+          "file": "services/control-plane/bff/ports/read_surface_ports.py",
+          "line": 450,
+          "caller": "ReadSurfacePorts.get_evolution_qualification",
+          "method": "get_evolution_qualification"
+        },
+        {
+          "file": "services/control-plane/bff/ports/read_surface_ports.py",
+          "line": 1175,
+          "caller": "ReadSurfacePorts.get_ranking_formula",
+          "method": "list_ranking_formulas"
+        },
+        {
+          "file": "services/control-plane/bff/ports/read_surface_ports.py",
+          "line": 1188,
+          "caller": "ReadSurfacePorts.get_allocation_evaluation",
+          "method": "list_capital_allocations"
+        },
+        {
+          "file": "services/control-plane/bff/ports/read_surface_ports.py",
+          "line": 1355,
+          "caller": "ReadSurfacePorts.get_persona_allowed_actions",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/research/routes/artifacts.py",
+          "line": 190,
+          "caller": "_resolve_artifact_list_scope_inputs",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/research/routes/artifacts.py",
+          "line": 216,
+          "caller": "_resolve_artifact_list_scope_inputs",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/research/service.py",
+          "line": 1148,
+          "caller": "ResearchPortWiring.list_personas",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/research/service.py",
+          "line": 1153,
+          "caller": "ResearchPortWiring.list_capital_pools",
+          "method": "list_capital_pools"
+        },
+        {
+          "file": "services/control-plane/bff/research/service.py",
+          "line": 1158,
+          "caller": "ResearchPortWiring.get_persona",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/research/service.py",
+          "line": 1274,
+          "caller": "ResearchRouterService._get_persona",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/research/service.py",
+          "line": 1284,
+          "caller": "ResearchRouterService._get_persona",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/research/service.py",
+          "line": 1293,
+          "caller": "ResearchRouterService._get_persona",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/research/service.py",
+          "line": 3557,
+          "caller": "ResearchRouterService.search_knowledge",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/research/service.py",
+          "line": 3584,
+          "caller": "ResearchRouterService.search_knowledge",
+          "method": "list_capital_pools"
+        },
+        {
+          "file": "services/control-plane/bff/runtime/router.py",
+          "line": 484,
+          "caller": "create_runtime_router.list_bindings",
+          "method": "list_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/runtime/router.py",
+          "line": 584,
+          "caller": "create_runtime_router.list_runtime_bindings",
+          "method": "list_runtime_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/runtime/router.py",
+          "line": 646,
+          "caller": "create_runtime_router.get_binding",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/runtime/router.py",
+          "line": 749,
+          "caller": "create_runtime_router.list_operator_runtime_state",
+          "method": "list_runtime_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/runtime/router.py",
+          "line": 971,
+          "caller": "create_runtime_router._existing_runtime_binding",
+          "method": "list_runtime_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/runtime/router.py",
+          "line": 1126,
+          "caller": "create_runtime_router.bff_list_runtimes",
+          "method": "list_runtime_bindings"
+        },
+        {
+          "file": "services/control-plane/bff/runtime/router.py",
+          "line": 1226,
+          "caller": "create_runtime_router.bff_v5_execution_persona_health",
+          "method": "list_persona_league"
+        },
+        {
+          "file": "services/control-plane/bff/trade_journeys.py",
+          "line": 891,
+          "caller": "_read_persona_directory",
+          "method": "list_personas"
+        },
+        {
+          "file": "services/control-plane/bff/training/router.py",
+          "line": 55,
+          "caller": "create_training_router.create_trainer_session",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/training/router.py",
+          "line": 114,
+          "caller": "create_training_router.list_trainer_sessions",
+          "method": "get_persona"
+        },
+        {
+          "file": "services/control-plane/bff/training/router.py",
+          "line": 422,
+          "caller": "create_training_router.list_trainer_replays",
+          "method": "get_persona"
+        }
+      ],
+      "telemetry": [
+        {
+          "file": "services/control-plane/bff/agora/performance/service.py",
+          "line": 790,
+          "caller": "pm12_performance_attribution_sources",
+          "method": "list_telemetry_summaries"
+        },
+        {
+          "file": "services/control-plane/bff/deployment/adapters.py",
+          "line": 86,
+          "caller": "DeploymentReadSurfaceAdapter.list_telemetry_summaries",
+          "method": "list_telemetry_summaries"
+        },
+        {
+          "file": "services/control-plane/bff/deployment/service.py",
+          "line": 680,
+          "caller": "DeploymentService.deployment_plans_with_stage_truth",
+          "method": "list_telemetry_summaries"
+        },
+        {
+          "file": "services/control-plane/bff/management_read_models/service.py",
+          "line": 221,
+          "caller": "_cockpit_shared_telemetry_summaries",
+          "method": "list_telemetry_summaries"
+        },
+        {
+          "file": "services/control-plane/bff/management_read_models/service.py",
+          "line": 2221,
+          "caller": "read_strategy_runtime_truth_inputs",
+          "method": "list_telemetry_summaries"
+        },
+        {
+          "file": "services/control-plane/bff/management_read_models/service.py",
+          "line": 3278,
+          "caller": "ManagementService.get_context_telemetry_summaries_for_runtimes",
+          "method": "list_telemetry_summaries"
+        },
+        {
+          "file": "services/control-plane/bff/management_read_models/service.py",
+          "line": 6749,
+          "caller": "ManagementService.get_risk_radar",
+          "method": "list_telemetry_summaries"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 2680,
+          "caller": "_fleet_telemetry_summaries",
+          "method": "list_telemetry_summaries"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 18022,
+          "caller": "_build_persona_health_items_impl",
+          "method": "list_telemetry_summaries"
+        },
+        {
+          "file": "services/control-plane/bff/pm12/service.py",
+          "line": 1886,
+          "caller": "_management_portfolio_telemetry_snapshot_with_raw",
+          "method": "list_telemetry_summaries"
+        },
+        {
+          "file": "services/control-plane/bff/ports/lifecycle_telemetry_governance.py",
+          "line": 1709,
+          "caller": "DomainTelemetryPort._telemetry_summary_projection_events",
+          "method": "list_telemetry_summaries"
+        },
+        {
+          "file": "services/control-plane/bff/ports/lifecycle_telemetry_governance.py",
+          "line": 2223,
+          "caller": "CompositeLifecycleTelemetryGovernancePort.list_telemetry_summaries",
+          "method": "list_telemetry_summaries"
+        },
+        {
+          "file": "services/control-plane/bff/ports/read_surface_ports.py",
+          "line": 564,
+          "caller": "ReadSurfacePorts.dataset_source",
+          "method": "list_telemetry_summaries"
+        },
+        {
+          "file": "services/control-plane/bff/ports/read_surface_ports.py",
+          "line": 1045,
+          "caller": "ReadSurfacePorts.list_telemetry_summaries",
+          "method": "list_telemetry_summaries"
+        }
+      ],
+      "provisioning": [
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 2793,
+          "caller": "_persona_provisioning_records_shared",
+          "method": "_persona_provisioning_records_directory"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 2798,
+          "caller": "_persona_provisioning_records_directory",
+          "method": "list_for_directory"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 2862,
+          "caller": "_list_persona_records",
+          "method": "_persona_provisioning_records_shared"
+        },
+        {
+          "file": "services/control-plane/bff/personas/service.py",
+          "line": 2864,
+          "caller": "_list_persona_records",
+          "method": "_persona_provisioning_records_directory"
+        }
+      ]
+    },
+    "proof": "test_borrowed_sources_unchanged_after_six_reads_and_other_consumers: five cold six-read rounds, then every borrowing route plus standalone owner-health/home/human-inbox/alerts routes on the calibrated fixture. SHA-256 over each raw pcr/telemetry value and provisioning record unchanged after each round and route. >170 shared roots checked; nested deliberate mutation fails and undo passes. Other routes retain detached copies and cannot mutate these borrowed roots.",
+    "isolation_proof": "test_shared_collections_partition_caller_tenant_scope_and_never_retain_failures checks caller, tenant and source scope partition and two fresh failures, with no healthy empty fallback retained."
+  },
+  "snapshot_accounting": {
+    "implementation": "Existing conservative _snapshot_size retained-subtree accounting and provisioning per-scope/revision sizing are preserved, including oversized negative slots. No replacement with arbitrary charges, no graph walk on cache hits and no new sizing index.",
+    "tests": [
+      "test_snapshot_size_once_on_hits_and_real_caps: one size computation for six pool reads; real hosted telemetry rejected at a 4096-byte test cap; provisioning sized once on repeated revision and oversized negative scope sized once.",
+      "Existing test_persona_directory_ledger_reuse.py, test_cockpit_shared_read_deadline.py and test_cockpit_idle_and_routes_cpu.py retain oversized refusal, TTL/LRU, deadline, scalar copy isolation and full retained-subtree byte charging checks."
+    ]
+  },
+  "owner_reads": {
+    "page_load": "On each of five calibrated and five 5000-history rounds approvals 4->1, evolution 3->1, incidents 2->1, deployment plans 2->1.",
+    "sharing": "Existing ReadSnapshots outer key is sha256(authorization), selected tenant, and original source key including path/query/owner/store scope. shell-summary joins the allowlist; only approval_records/evo_records/incidents_list join reusable source keys. Deployment plans already shared by pcr_plans.",
+    "approval_filter": "For borrowed GETs, pending owner query is applied over the shared unfiltered approval records using OWNER_PENDING_DECISION_STATES (proposed, under_review), not a loose alias set. Table covers all five governance DecisionState enum values plus aliases/terminal/missing states. approvals dataset_source reads the same unfiltered request-cached source its list reader uses; direct summary calls also get a request_read_scope.",
+    "evolution_filter": "Only the existing DECIDABLE_EVOLUTION_QUERY_PATH is filtered over the shared unfiltered proposals; exact decision_state in reviewed, under_review, in_review. Other query paths and output projection logic unchanged.",
+    "jobs": "Worker/orchestrator/training/policy accept a single exact status: query running, in_progress and queued separately. Orchestrator and training receive limit=200. Exactly 200 returned rows in any one query marks that source partial (degraded jobs surface); 200 and 201 rows are both tested. Existing ingest bounded active query is unchanged.",
+    "job_history_proof": "Actual worker/orchestrator/policy row constructors from test_bff_jobs_newest_first; training admission row fields from training-session/main.py::queue_preview_job. HTTP servers implement exact status queries, training ascending requested_at and default/max limits. 5000 terminal + 3 active rows per source: old per-owner counts 3/3/0/3; new 3/3/3/3; exactly 12 active rows decoded, zero terminal rows. With the calibrated ingest row, full six-route paired shell counts are 10->13.",
+    "normalization": "Only snapshot_at, observed_time, last_known_at, last_confirmed_at, checked_at and computed_at timestamp strings are normalized. No status, surface, count or list fields are dropped. The only allowed count correction is recorded before comparison in each history pair."
+  },
+  "paired_measurement": {
+    "calibrated": {
+      "base": "850424663",
+      "terminal_rows_per_source": "calibrated original",
+      "rounds": [
+        {
+          "before": {
+            "cpu": 0.4253835949999985,
+            "snapshot_charges": {
+              "pcr_pools": {
+                "entries": 1,
+                "charged_bytes": 183224
+              },
+              "pcr_bindings": {
+                "entries": 1,
+                "charged_bytes": 110661
+              },
+              "pcr_plans": {
+                "entries": 1,
+                "charged_bytes": 121554
+              },
+              "pcr_personas": {
+                "entries": 1,
+                "charged_bytes": 2320994
+              },
+              "incidents_list": {
+                "entries": 1,
+                "charged_bytes": 872189
+              },
+              "pcr_runtime_bindings": {
+                "entries": 1,
+                "charged_bytes": 129044
+              },
+              "read_model": {
+                "entries": 4,
+                "charged_bytes": 410247
+              },
+              "persona_records_merged": {
+                "entries": 1,
+                "charged_bytes": 3198446
+              },
+              "rsp_sessions": {
+                "entries": 1,
+                "charged_bytes": 4283
+              },
+              "rsp_strategy_persona_binding_counts": {
+                "entries": 1,
+                "charged_bytes": 437
+              },
+              "rsp_cap_snaps": {
+                "entries": 1,
+                "charged_bytes": 4250
+              },
+              "rsp_paper_monitoring": {
+                "entries": 1,
+                "charged_bytes": 35439
+              },
+              "http_records": {
+                "entries": 1,
+                "charged_bytes": 483509
+              },
+              "pm12_quarterly_items": {
+                "entries": 1,
+                "charged_bytes": 97210
+              },
+              "persona_dataset_source": {
+                "entries": 7,
+                "charged_bytes": 3253
+              }
+            },
+            "directory_retained_bytes": 2112038,
+            "owner_calls": {
+              "personas_collection": 1,
+              "bindings_collection": 1,
+              "capital_pools_collection": 1,
+              "governance_approvals_collection": 4,
+              "deployment_plans_collection": 2,
+              "evolution_decisions_collection": 3,
+              "source_mgmt_list_sources": 1,
+              "incidents_collection": 2,
+              "runtime_bindings_collection": 1,
+              "telemetry_summaries_collection": 1,
+              "paper_fleet_sessions_collection": 1,
+              "other:/api/research/tickets": 1,
+              "other:/api/consult/meetings": 1,
+              "other:/api/consult/meetings/catalogue": 1,
+              "other:/api/consult/meetings/proposals": 1,
+              "source_mgmt_get_source": 35,
+              "other:/api/registry/strategies/strategy-2317-core/strategy-specs": 1,
+              "other:/api/registry/strategies/strategy-0050-core/strategy-specs": 1,
+              "sessions_collection": 1,
+              "other:/api/registry/strategies/strategy-2330-core/strategy-specs": 1,
+              "other:/api/governance/rollbacks": 1,
+              "strategy_specs_collection": 1,
+              "capability_snapshots_collection": 1,
+              "evidence_items_collection": 3,
+              "other:/api/research-worker-gateway/jobs": 1,
+              "other:/api/research-orchestrator/runs": 1,
+              "other:/api/source-ingest/jobs": 1,
+              "other:/api/training/preview-jobs": 1,
+              "other:/api/policy-learning/jobs": 1
+            }
+          },
+          "after": {
+            "cpu": 0.386614905,
+            "snapshot_charges": {
+              "pcr_bindings": {
+                "entries": 1,
+                "charged_bytes": 110661
+              },
+              "pcr_pools": {
+                "entries": 1,
+                "charged_bytes": 183224
+              },
+              "pcr_personas": {
+                "entries": 1,
+                "charged_bytes": 2320994
+              },
+              "pcr_plans": {
+                "entries": 1,
+                "charged_bytes": 121554
+              },
+              "persona_records_merged": {
+                "entries": 1,
+                "charged_bytes": 3198446
+              },
+              "pcr_runtime_bindings": {
+                "entries": 1,
+                "charged_bytes": 129044
+              },
+              "read_model": {
+                "entries": 4,
+                "charged_bytes": 410247
+              },
+              "approval_records": {
+                "entries": 1,
+                "charged_bytes": 500941
+              },
+              "evo_records": {
+                "entries": 1,
+                "charged_bytes": 171213
+              },
+              "incidents_list": {
+                "entries": 1,
+                "charged_bytes": 872189
+              },
+              "rsp_sessions": {
+                "entries": 1,
+                "charged_bytes": 4283
+              },
+              "rsp_strategy_persona_binding_counts": {
+                "entries": 1,
+                "charged_bytes": 437
+              },
+              "rsp_cap_snaps": {
+                "entries": 1,
+                "charged_bytes": 4250
+              },
+              "rsp_paper_monitoring": {
+                "entries": 1,
+                "charged_bytes": 35439
+              },
+              "http_records": {
+                "entries": 1,
+                "charged_bytes": 483509
+              },
+              "pm12_quarterly_items": {
+                "entries": 1,
+                "charged_bytes": 97210
+              },
+              "persona_dataset_source": {
+                "entries": 7,
+                "charged_bytes": 3253
+              }
+            },
+            "directory_retained_bytes": 2112038,
+            "owner_calls": {
+              "personas_collection": 1,
+              "capital_pools_collection": 1,
+              "bindings_collection": 1,
+              "deployment_plans_collection": 1,
+              "evolution_decisions_collection": 1,
+              "telemetry_summaries_collection": 1,
+              "runtime_bindings_collection": 1,
+              "incidents_collection": 1,
+              "governance_approvals_collection": 1,
+              "source_mgmt_list_sources": 1,
+              "other:/api/consult/meetings": 1,
+              "paper_fleet_sessions_collection": 1,
+              "other:/api/research/tickets": 1,
+              "other:/api/consult/meetings/proposals": 1,
+              "other:/api/consult/meetings/catalogue": 1,
+              "sessions_collection": 1,
+              "source_mgmt_get_source": 35,
+              "other:/api/registry/strategies/strategy-0050-core/strategy-specs": 1,
+              "other:/api/research-worker-gateway/jobs": 3,
+              "strategy_specs_collection": 1,
+              "other:/api/registry/strategies/strategy-2317-core/strategy-specs": 1,
+              "other:/api/training/preview-jobs": 3,
+              "other:/api/source-ingest/jobs": 1,
+              "other:/api/research-orchestrator/runs": 3,
+              "other:/api/registry/strategies/strategy-2330-core/strategy-specs": 1,
+              "other:/api/governance/rollbacks": 1,
+              "other:/api/policy-learning/jobs": 3,
+              "capability_snapshots_collection": 1,
+              "evidence_items_collection": 3
+            }
+          },
+          "semantic_differences": []
+        },
+        {
+          "before": {
+            "cpu": 0.43646509900000163,
+            "snapshot_charges": {
+              "pcr_pools": {
+                "entries": 1,
+                "charged_bytes": 183224
+              },
+              "pcr_bindings": {
+                "entries": 1,
+                "charged_bytes": 110661
+              },
+              "pcr_plans": {
+                "entries": 1,
+                "charged_bytes": 121554
+              },
+              "incidents_list": {
+                "entries": 1,
+                "charged_bytes": 872189
+              },
+              "pcr_personas": {
+                "entries": 1,
+                "charged_bytes": 2320994
+              },
+              "pcr_runtime_bindings": {
+                "entries": 1,
+                "charged_bytes": 129044
+              },
+              "read_model": {
+                "entries": 4,
+                "charged_bytes": 410247
+              },
+              "persona_records_merged": {
+                "entries": 1,
+                "charged_bytes": 3198446
+              },
+              "rsp_sessions": {
+                "entries": 1,
+                "charged_bytes": 4283
+              },
+              "rsp_strategy_persona_binding_counts": {
+                "entries": 1,
+                "charged_bytes": 437
+              },
+              "rsp_cap_snaps": {
+                "entries": 1,
+                "charged_bytes": 4250
+              },
+              "rsp_paper_monitoring": {
+                "entries": 1,
+                "charged_bytes": 35439
+              },
+              "http_records": {
+                "entries": 1,
+                "charged_bytes": 483509
+              },
+              "pm12_quarterly_items": {
+                "entries": 1,
+                "charged_bytes": 97210
+              },
+              "persona_dataset_source": {
+                "entries": 7,
+                "charged_bytes": 3253
+              }
+            },
+            "directory_retained_bytes": 2112038,
+            "owner_calls": {
+              "capital_pools_collection": 1,
+              "personas_collection": 1,
+              "source_mgmt_list_sources": 1,
+              "governance_approvals_collection": 4,
+              "bindings_collection": 1,
+              "deployment_plans_collection": 2,
+              "incidents_collection": 2,
+              "evolution_decisions_collection": 3,
+              "telemetry_summaries_collection": 1,
+              "runtime_bindings_collection": 1,
+              "other:/api/consult/meetings": 1,
+              "other:/api/consult/meetings/proposals": 1,
+              "other:/api/research/tickets": 1,
+              "paper_fleet_sessions_collection": 1,
+              "source_mgmt_get_source": 35,
+              "other:/api/consult/meetings/catalogue": 1,
+              "other:/api/registry/strategies/strategy-0050-core/strategy-specs": 1,
+              "sessions_collection": 1,
+              "other:/api/registry/strategies/strategy-2317-core/strategy-specs": 1,
+              "other:/api/registry/strategies/strategy-2330-core/strategy-specs": 1,
+              "other:/api/governance/rollbacks": 1,
+              "strategy_specs_collection": 1,
+              "capability_snapshots_collection": 1,
+              "evidence_items_collection": 3,
+              "other:/api/research-worker-gateway/jobs": 1,
+              "other:/api/research-orchestrator/runs": 1,
+              "other:/api/training/preview-jobs": 1,
+              "other:/api/policy-learning/jobs": 1,
+              "other:/api/source-ingest/jobs": 1
+            }
+          },
+          "after": {
+            "cpu": 0.43049568299999985,
+            "snapshot_charges": {
+              "pcr_bindings": {
+                "entries": 1,
+                "charged_bytes": 110661
+              },
+              "pcr_plans": {
+                "entries": 1,
+                "charged_bytes": 121554
+              },
+              "pcr_pools": {
+                "entries": 1,
+                "charged_bytes": 183224
+              },
+              "pcr_runtime_bindings": {
+                "entries": 1,
+                "charged_bytes": 129044
+              },
+              "approval_records": {
+                "entries": 1,
+                "charged_bytes": 500941
+              },
+              "pcr_personas": {
+                "entries": 1,
+                "charged_bytes": 2320994
+              },
+              "evo_records": {
+                "entries": 1,
+                "charged_bytes": 171213
+              },
+              "read_model": {
+                "entries": 4,
+                "charged_bytes": 410247
+              },
+              "incidents_list": {
+                "entries": 1,
+                "charged_bytes": 872189
+              },
+              "persona_records_merged": {
+                "entries": 1,
+                "charged_bytes": 3198446
+              },
+              "rsp_sessions": {
+                "entries": 1,
+                "charged_bytes": 4283
+              },
+              "rsp_strategy_persona_binding_counts": {
+                "entries": 1,
+                "charged_bytes": 437
+              },
+              "rsp_cap_snaps": {
+                "entries": 1,
+                "charged_bytes": 4250
+              },
+              "rsp_paper_monitoring": {
+                "entries": 1,
+                "charged_bytes": 35439
+              },
+              "http_records": {
+                "entries": 1,
+                "charged_bytes": 483509
+              },
+              "pm12_quarterly_items": {
+                "entries": 1,
+                "charged_bytes": 97210
+              },
+              "persona_dataset_source": {
+                "entries": 7,
+                "charged_bytes": 3253
+              }
+            },
+            "directory_retained_bytes": 2112038,
+            "owner_calls": {
+              "personas_collection": 1,
+              "deployment_plans_collection": 1,
+              "bindings_collection": 1,
+              "evolution_decisions_collection": 1,
+              "capital_pools_collection": 1,
+              "runtime_bindings_collection": 1,
+              "telemetry_summaries_collection": 1,
+              "governance_approvals_collection": 1,
+              "incidents_collection": 1,
+              "source_mgmt_list_sources": 1,
+              "paper_fleet_sessions_collection": 1,
+              "other:/api/research/tickets": 1,
+              "other:/api/consult/meetings": 1,
+              "other:/api/consult/meetings/proposals": 1,
+              "other:/api/consult/meetings/catalogue": 1,
+              "other:/api/registry/strategies/strategy-2317-core/strategy-specs": 1,
+              "other:/api/registry/strategies/strategy-0050-core/strategy-specs": 1,
+              "other:/api/governance/rollbacks": 1,
+              "source_mgmt_get_source": 35,
+              "other:/api/registry/strategies/strategy-2330-core/strategy-specs": 1,
+              "sessions_collection": 1,
+              "other:/api/research-worker-gateway/jobs": 3,
+              "other:/api/research-orchestrator/runs": 3,
+              "other:/api/training/preview-jobs": 3,
+              "other:/api/source-ingest/jobs": 1,
+              "other:/api/policy-learning/jobs": 3,
+              "strategy_specs_collection": 1,
+              "capability_snapshots_collection": 1,
+              "evidence_items_collection": 3
+            }
+          },
+          "semantic_differences": []
+        },
+        {
+          "before": {
+            "cpu": 0.4403019759999989,
+            "snapshot_charges": {
+              "pcr_pools": {
+                "entries": 1,
+                "charged_bytes": 183224
+              },
+              "pcr_bindings": {
+                "entries": 1,
+                "charged_bytes": 110661
+              },
+              "pcr_personas": {
+                "entries": 1,
+                "charged_bytes": 2320994
+              },
+              "incidents_list": {
+                "entries": 1,
+                "charged_bytes": 872189
+              },
+              "pcr_plans": {
+                "entries": 1,
+                "charged_bytes": 121554
+              },
+              "persona_records_merged": {
+                "entries": 1,
+                "charged_bytes": 3198446
+              },
+              "pcr_runtime_bindings": {
+                "entries": 1,
+                "charged_bytes": 129044
+              },
+              "read_model": {
+                "entries": 4,
+                "charged_bytes": 410247
+              },
+              "rsp_sessions": {
+                "entries": 1,
+                "charged_bytes": 4283
+              },
+              "rsp_strategy_persona_binding_counts": {
+                "entries": 1,
+                "charged_bytes": 437
+              },
+              "rsp_cap_snaps": {
+                "entries": 1,
+                "charged_bytes": 4250
+              },
+              "rsp_paper_monitoring": {
+                "entries": 1,
+                "charged_bytes": 35439
+              },
+              "http_records": {
+                "entries": 1,
+                "charged_bytes": 483509
+              },
+              "pm12_quarterly_items": {
+                "entries": 1,
+                "charged_bytes": 97210
+              },
+              "persona_dataset_source": {
+                "entries": 7,
+                "charged_bytes": 3253
+              }
+            },
+            "directory_retained_bytes": 2112038,
+            "owner_calls": {
+              "capital_pools_collection": 1,
+              "bindings_collection": 1,
+              "personas_collection": 1,
+              "incidents_collection": 2,
+              "evolution_decisions_collection": 3,
+              "deployment_plans_collection": 2,
+              "governance_approvals_collection": 4,
+              "telemetry_summaries_collection": 1,
+              "other:/api/consult/meetings": 1,
+              "other:/api/consult/meetings/proposals": 1,
+              "other:/api/research/tickets": 1,
+              "source_mgmt_list_sources": 1,
+              "runtime_bindings_collection": 1,
+              "other:/api/consult/meetings/catalogue": 1,
+              "paper_fleet_sessions_collection": 1,
+              "source_mgmt_get_source": 35,
+              "sessions_collection": 1,
+              "other:/api/registry/strategies/strategy-0050-core/strategy-specs": 1,
+              "other:/api/registry/strategies/strategy-2317-core/strategy-specs": 1,
+              "other:/api/registry/strategies/strategy-2330-core/strategy-specs": 1,
+              "other:/api/governance/rollbacks": 1,
+              "strategy_specs_collection": 1,
+              "capability_snapshots_collection": 1,
+              "evidence_items_collection": 3,
+              "other:/api/training/preview-jobs": 1,
+              "other:/api/research-worker-gateway/jobs": 1,
+              "other:/api/research-orchestrator/runs": 1,
+              "other:/api/policy-learning/jobs": 1,
+              "other:/api/source-ingest/jobs": 1
+            }
+          },
+          "after": {
+            "cpu": 0.4018234140000013,
+            "snapshot_charges": {
+              "approval_records": {
+                "entries": 1,
+                "charged_bytes": 500941
+              },
+              "pcr_personas": {
+                "entries": 1,
+                "charged_bytes": 2320994
+              },
+              "pcr_plans": {
+                "entries": 1,
+                "charged_bytes": 121554
+              },
+              "pcr_bindings": {
+                "entries": 1,
+                "charged_bytes": 110661
+              },
+              "evo_records": {
+                "entries": 1,
+                "charged_bytes": 171213
+              },
+              "pcr_pools": {
+                "entries": 1,
+                "charged_bytes": 183224
+              },
+              "persona_records_merged": {
+                "entries": 1,
+                "charged_bytes": 3198446
+              },
+              "pcr_runtime_bindings": {
+                "entries": 1,
+                "charged_bytes": 129044
+              },
+              "read_model": {
+                "entries": 4,
+                "charged_bytes": 410247
+              },
+              "incidents_list": {
+                "entries": 1,
+                "charged_bytes": 872189
+              },
+              "rsp_sessions": {
+                "entries": 1,
+                "charged_bytes": 4283
+              },
+              "rsp_strategy_persona_binding_counts": {
+                "entries": 1,
+                "charged_bytes": 437
+              },
+              "rsp_cap_snaps": {
+                "entries": 1,
+                "charged_bytes": 4250
+              },
+              "rsp_paper_monitoring": {
+                "entries": 1,
+                "charged_bytes": 35439
+              },
+              "http_records": {
+                "entries": 1,
+                "charged_bytes": 483509
+              },
+              "pm12_quarterly_items": {
+                "entries": 1,
+                "charged_bytes": 97210
+              },
+              "persona_dataset_source": {
+                "entries": 7,
+                "charged_bytes": 3253
+              }
+            },
+            "directory_retained_bytes": 2112038,
+            "owner_calls": {
+              "governance_approvals_collection": 1,
+              "source_mgmt_list_sources": 1,
+              "personas_collection": 1,
+              "evolution_decisions_collection": 1,
+              "bindings_collection": 1,
+              "deployment_plans_collection": 1,
+              "capital_pools_collection": 1,
+              "telemetry_summaries_collection": 1,
+              "runtime_bindings_collection": 1,
+              "incidents_collection": 1,
+              "source_mgmt_get_source": 35,
+              "paper_fleet_sessions_collection": 1,
+              "other:/api/research/tickets": 1,
+              "other:/api/consult/meetings": 1,
+              "other:/api/consult/meetings/proposals": 1,
+              "other:/api/consult/meetings/catalogue": 1,
+              "sessions_collection": 1,
+              "other:/api/research-worker-gateway/jobs": 3,
+              "other:/api/research-orchestrator/runs": 3,
+              "other:/api/training/preview-jobs": 3,
+              "other:/api/source-ingest/jobs": 1,
+              "other:/api/policy-learning/jobs": 3,
+              "other:/api/registry/strategies/strategy-2317-core/strategy-specs": 1,
+              "other:/api/registry/strategies/strategy-2330-core/strategy-specs": 1,
+              "other:/api/governance/rollbacks": 1,
+              "other:/api/registry/strategies/strategy-0050-core/strategy-specs": 1,
+              "strategy_specs_collection": 1,
+              "capability_snapshots_collection": 1,
+              "evidence_items_collection": 3
+            }
+          },
+          "semantic_differences": []
+        },
+        {
+          "before": {
+            "cpu": 0.7810391270000004,
+            "snapshot_charges": {
+              "pcr_bindings": {
+                "entries": 1,
+                "charged_bytes": 110661
+              },
+              "pcr_pools": {
+                "entries": 1,
+                "charged_bytes": 183224
+              },
+              "pcr_plans": {
+                "entries": 1,
+                "charged_bytes": 121554
+              },
+              "pcr_runtime_bindings": {
+                "entries": 1,
+                "charged_bytes": 129044
+              },
+              "pcr_personas": {
+                "entries": 1,
+                "charged_bytes": 2320994
+              },
+              "incidents_list": {
+                "entries": 1,
+                "charged_bytes": 872189
+              },
+              "read_model": {
+                "entries": 4,
+                "charged_bytes": 410247
+              },
+              "persona_records_merged": {
+                "entries": 1,
+                "charged_bytes": 3198446
+              },
+              "rsp_sessions": {
+                "entries": 1,
+                "charged_bytes": 4283
+              },
+              "rsp_strategy_persona_binding_counts": {
+                "entries": 1,
+                "charged_bytes": 437
+              },
+              "rsp_cap_snaps": {
+                "entries": 1,
+                "charged_bytes": 4250
+              },
+              "rsp_paper_monitoring": {
+                "entries": 1,
+                "charged_bytes": 35439
+              },
+              "http_records": {
+                "entries": 1,
+                "charged_bytes": 483509
+              },
+              "pm12_quarterly_items": {
+                "entries": 1,
+                "charged_bytes": 97210
+              },
+              "persona_dataset_source": {
+                "entries": 7,
+                "charged_bytes": 3253
+              }
+            },
+            "directory_retained_bytes": 2112038,
+            "owner_calls": {
+              "bindings_collection": 1,
+              "personas_collection": 1,
+              "capital_pools_collection": 1,
+              "deployment_plans_collection": 2,
+              "evolution_decisions_collection": 3,
+              "runtime_bindings_collection": 1,
+              "incidents_collection": 2,
+              "governance_approvals_collection": 4,
+              "telemetry_summaries_collection": 1,
+              "paper_fleet_sessions_collection": 1,
+              "other:/api/consult/meetings": 1,
+              "other:/api/consult/meetings/proposals": 1,
+              "other:/api/consult/meetings/catalogue": 1,
+              "source_mgmt_list_sources": 1,
+              "other:/api/research/tickets": 1,
+              "other:/api/registry/strategies/strategy-0050-core/strategy-specs": 1,
+              "other:/api/registry/strategies/strategy-2317-core/strategy-specs": 1,
+              "other:/api/registry/strategies/strategy-2330-core/strategy-specs": 1,
+              "other:/api/governance/rollbacks": 1,
+              "source_mgmt_get_source": 35,
+              "sessions_collection": 1,
+              "strategy_specs_collection": 1,
+              "capability_snapshots_collection": 1,
+              "evidence_items_collection": 3,
+              "other:/api/research-orchestrator/runs": 1,
+              "other:/api/research-worker-gateway/jobs": 1,
+              "other:/api/training/preview-jobs": 1,
+              "other:/api/source-ingest/jobs": 1,
+              "other:/api/policy-learning/jobs": 1
+            }
+          },
+          "after": {
+            "cpu": 0.4231938979999992,
+            "snapshot_charges": {
+              "pcr_pools": {
+                "entries": 1,
+                "charged_bytes": 183224
+              },
+              "pcr_plans": {
+                "entries": 1,
+                "charged_bytes": 121554
+              },
+              "pcr_personas": {
+                "entries": 1,
+                "charged_bytes": 2320994
+              },
+              "pcr_runtime_bindings": {
+                "entries": 1,
+                "charged_bytes": 129044
+              },
+              "pcr_bindings": {
+                "entries": 1,
+                "charged_bytes": 110661
+              },
+              "read_model": {
+                "entries": 4,
+                "charged_bytes": 410247
+              },
+              "persona_records_merged": {
+                "entries": 1,
+                "charged_bytes": 3198446
+              },
+              "approval_records": {
+                "entries": 1,
+                "charged_bytes": 500941
+              },
+              "evo_records": {
+                "entries": 1,
+                "charged_bytes": 171213
+              },
+              "incidents_list": {
+                "entries": 1,
+                "charged_bytes": 872189
+              },
+              "rsp_sessions": {
+                "entries": 1,
+                "charged_bytes": 4283
+              },
+              "rsp_strategy_persona_binding_counts": {
+                "entries": 1,
+                "charged_bytes": 437
+              },
+              "rsp_cap_snaps": {
+                "entries": 1,
+                "charged_bytes": 4250
+              },
+              "rsp_paper_monitoring": {
+                "entries": 1,
+                "charged_bytes": 35439
+              },
+              "http_records": {
+                "entries": 1,
+                "charged_bytes": 483509
+              },
+              "pm12_quarterly_items": {
+                "entries": 1,
+                "charged_bytes": 97210
+              },
+              "persona_dataset_source": {
+                "entries": 7,
+                "charged_bytes": 3253
+              }
+            },
+            "directory_retained_bytes": 2112038,
+            "owner_calls": {
+              "capital_pools_collection": 1,
+              "source_mgmt_list_sources": 1,
+              "personas_collection": 1,
+              "deployment_plans_collection": 1,
+              "incidents_collection": 1,
+              "telemetry_summaries_collection": 1,
+              "bindings_collection": 1,
+              "runtime_bindings_collection": 1,
+              "evolution_decisions_collection": 1,
+              "source_mgmt_get_source": 35,
+              "governance_approvals_collection": 1,
+              "paper_fleet_sessions_collection": 1,
+              "other:/api/research/tickets": 1,
+              "other:/api/consult/meetings": 1,
+              "other:/api/consult/meetings/proposals": 1,
+              "sessions_collection": 1,
+              "other:/api/consult/meetings/catalogue": 1,
+              "other:/api/registry/strategies/strategy-0050-core/strategy-specs": 1,
+              "other:/api/registry/strategies/strategy-2317-core/strategy-specs": 1,
+              "other:/api/research-worker-gateway/jobs": 3,
+              "other:/api/governance/rollbacks": 1,
+              "other:/api/registry/strategies/strategy-2330-core/strategy-specs": 1,
+              "other:/api/research-orchestrator/runs": 3,
+              "other:/api/source-ingest/jobs": 1,
+              "other:/api/training/preview-jobs": 3,
+              "other:/api/policy-learning/jobs": 3,
+              "strategy_specs_collection": 1,
+              "capability_snapshots_collection": 1,
+              "evidence_items_collection": 3
+            }
+          },
+          "semantic_differences": []
+        },
+        {
+          "before": {
+            "cpu": 0.4214236399999981,
+            "snapshot_charges": {
+              "pcr_bindings": {
+                "entries": 1,
+                "charged_bytes": 110661
+              },
+              "pcr_pools": {
+                "entries": 1,
+                "charged_bytes": 183224
+              },
+              "pcr_personas": {
+                "entries": 1,
+                "charged_bytes": 2320994
+              },
+              "pcr_plans": {
+                "entries": 1,
+                "charged_bytes": 121554
+              },
+              "incidents_list": {
+                "entries": 1,
+                "charged_bytes": 872189
+              },
+              "pcr_runtime_bindings": {
+                "entries": 1,
+                "charged_bytes": 129044
+              },
+              "persona_records_merged": {
+                "entries": 1,
+                "charged_bytes": 3198446
+              },
+              "read_model": {
+                "entries": 4,
+                "charged_bytes": 410247
+              },
+              "rsp_sessions": {
+                "entries": 1,
+                "charged_bytes": 4283
+              },
+              "rsp_strategy_persona_binding_counts": {
+                "entries": 1,
+                "charged_bytes": 437
+              },
+              "rsp_cap_snaps": {
+                "entries": 1,
+                "charged_bytes": 4250
+              },
+              "rsp_paper_monitoring": {
+                "entries": 1,
+                "charged_bytes": 35439
+              },
+              "http_records": {
+                "entries": 1,
+                "charged_bytes": 483509
+              },
+              "pm12_quarterly_items": {
+                "entries": 1,
+                "charged_bytes": 97210
+              },
+              "persona_dataset_source": {
+                "entries": 7,
+                "charged_bytes": 3253
+              }
+            },
+            "directory_retained_bytes": 2112038,
+            "owner_calls": {
+              "personas_collection": 1,
+              "governance_approvals_collection": 4,
+              "bindings_collection": 1,
+              "capital_pools_collection": 1,
+              "source_mgmt_list_sources": 1,
+              "evolution_decisions_collection": 3,
+              "deployment_plans_collection": 2,
+              "incidents_collection": 2,
+              "other:/api/research/tickets": 1,
+              "other:/api/consult/meetings": 1,
+              "runtime_bindings_collection": 1,
+              "telemetry_summaries_collection": 1,
+              "other:/api/consult/meetings/proposals": 1,
+              "paper_fleet_sessions_collection": 1,
+              "other:/api/consult/meetings/catalogue": 1,
+              "source_mgmt_get_source": 35,
+              "sessions_collection": 1,
+              "other:/api/registry/strategies/strategy-0050-core/strategy-specs": 1,
+              "other:/api/registry/strategies/strategy-2317-core/strategy-specs": 1,
+              "other:/api/governance/rollbacks": 1,
+              "other:/api/registry/strategies/strategy-2330-core/strategy-specs": 1,
+              "strategy_specs_collection": 1,
+              "capability_snapshots_collection": 1,
+              "evidence_items_collection": 3,
+              "other:/api/research-orchestrator/runs": 1,
+              "other:/api/research-worker-gateway/jobs": 1,
+              "other:/api/source-ingest/jobs": 1,
+              "other:/api/training/preview-jobs": 1,
+              "other:/api/policy-learning/jobs": 1
+            }
+          },
+          "after": {
+            "cpu": 0.3963415470000007,
+            "snapshot_charges": {
+              "pcr_bindings": {
+                "entries": 1,
+                "charged_bytes": 110661
+              },
+              "pcr_runtime_bindings": {
+                "entries": 1,
+                "charged_bytes": 129044
+              },
+              "pcr_personas": {
+                "entries": 1,
+                "charged_bytes": 2320994
+              },
+              "pcr_pools": {
+                "entries": 1,
+                "charged_bytes": 183224
+              },
+              "pcr_plans": {
+                "entries": 1,
+                "charged_bytes": 121554
+              },
+              "approval_records": {
+                "entries": 1,
+                "charged_bytes": 500941
+              },
+              "read_model": {
+                "entries": 4,
+                "charged_bytes": 410247
+              },
+              "evo_records": {
+                "entries": 1,
+                "charged_bytes": 171213
+              },
+              "incidents_list": {
+                "entries": 1,
+                "charged_bytes": 872189
+              },
+              "persona_records_merged": {
+                "entries": 1,
+                "charged_bytes": 3198446
+              },
+              "rsp_sessions": {
+                "entries": 1,
+                "charged_bytes": 4283
+              },
+              "rsp_strategy_persona_binding_counts": {
+                "entries": 1,
+                "charged_bytes": 437
+              },
+              "rsp_cap_snaps": {
+                "entries": 1,
+                "charged_bytes": 4250
+              },
+              "rsp_paper_monitoring": {
+                "entries": 1,
+                "charged_bytes": 35439
+              },
+              "http_records": {
+                "entries": 1,
+                "charged_bytes": 483509
+              },
+              "pm12_quarterly_items": {
+                "entries": 1,
+                "charged_bytes": 97210
+              },
+              "persona_dataset_source": {
+                "entries": 7,
+                "charged_bytes": 3253
+              }
+            },
+            "directory_retained_bytes": 2112038,
+            "owner_calls": {
+              "bindings_collection": 1,
+              "personas_collection": 1,
+              "incidents_collection": 1,
+              "capital_pools_collection": 1,
+              "runtime_bindings_collection": 1,
+              "source_mgmt_list_sources": 1,
+              "deployment_plans_collection": 1,
+              "evolution_decisions_collection": 1,
+              "telemetry_summaries_collection": 1,
+              "governance_approvals_collection": 1,
+              "paper_fleet_sessions_collection": 1,
+              "other:/api/research/tickets": 1,
+              "other:/api/consult/meetings/proposals": 1,
+              "other:/api/consult/meetings": 1,
+              "other:/api/consult/meetings/catalogue": 1,
+              "source_mgmt_get_source": 35,
+              "other:/api/registry/strategies/strategy-0050-core/strategy-specs": 1,
+              "other:/api/research-worker-gateway/jobs": 3,
+              "other:/api/registry/strategies/strategy-2317-core/strategy-specs": 1,
+              "other:/api/research-orchestrator/runs": 3,
+              "other:/api/registry/strategies/strategy-2330-core/strategy-specs": 1,
+              "other:/api/training/preview-jobs": 3,
+              "other:/api/source-ingest/jobs": 1,
+              "other:/api/governance/rollbacks": 1,
+              "other:/api/policy-learning/jobs": 3,
+              "sessions_collection": 1,
+              "strategy_specs_collection": 1,
+              "capability_snapshots_collection": 1,
+              "evidence_items_collection": 3
+            }
+          },
+          "semantic_differences": []
+        }
+      ],
+      "medians": {
+        "before": 0.43646509900000163,
+        "after": 0.4018234140000013
+      },
+      "semantics": "six routes equal in every paired round except the listed training count correction; only six documented timestamp keys normalized",
+      "change_percent": -7.93687400879679
+    },
+    "terminal_history_5000_per_source": {
+      "base": "850424663",
+      "terminal_rows_per_source": 5000,
+      "rounds": [
+        {
+          "before": {
+            "cpu": 1.0300882879999993,
+            "snapshot_charges": {
+              "pcr_pools": {
+                "entries": 1,
+                "charged_bytes": 183224
+              },
+              "pcr_personas": {
+                "entries": 1,
+                "charged_bytes": 2320994
+              },
+              "pcr_bindings": {
+                "entries": 1,
+                "charged_bytes": 110661
+              },
+              "pcr_plans": {
+                "entries": 1,
+                "charged_bytes": 121554
+              },
+              "incidents_list": {
+                "entries": 1,
+                "charged_bytes": 872189
+              },
+              "persona_records_merged": {
+                "entries": 1,
+                "charged_bytes": 3198446
+              },
+              "pcr_runtime_bindings": {
+                "entries": 1,
+                "charged_bytes": 129044
+              },
+              "read_model": {
+                "entries": 4,
+                "charged_bytes": 410247
+              },
+              "rsp_sessions": {
+                "entries": 1,
+                "charged_bytes": 4283
+              },
+              "rsp_strategy_persona_binding_counts": {
+                "entries": 1,
+                "charged_bytes": 437
+              },
+              "rsp_cap_snaps": {
+                "entries": 1,
+                "charged_bytes": 4250
+              },
+              "rsp_paper_monitoring": {
+                "entries": 1,
+                "charged_bytes": 35439
+              },
+              "http_records": {
+                "entries": 1,
+                "charged_bytes": 483509
+              },
+              "pm12_quarterly_items": {
+                "entries": 1,
+                "charged_bytes": 97210
+              },
+              "persona_dataset_source": {
+                "entries": 7,
+                "charged_bytes": 3253
+              }
+            },
+            "directory_retained_bytes": 2112038,
+            "owner_calls": {
+              "personas_collection": 1,
+              "capital_pools_collection": 1,
+              "bindings_collection": 1,
+              "incidents_collection": 2,
+              "deployment_plans_collection": 2,
+              "evolution_decisions_collection": 3,
+              "source_mgmt_list_sources": 1,
+              "runtime_bindings_collection": 1,
+              "telemetry_summaries_collection": 1,
+              "governance_approvals_collection": 4,
+              "paper_fleet_sessions_collection": 1,
+              "other:/api/consult/meetings/proposals": 1,
+              "other:/api/research/tickets": 1,
+              "other:/api/consult/meetings": 1,
+              "other:/api/consult/meetings/catalogue": 1,
+              "source_mgmt_get_source": 35,
+              "sessions_collection": 1,
+              "other:/api/registry/strategies/strategy-0050-core/strategy-specs": 1,
+              "other:/api/registry/strategies/strategy-2330-core/strategy-specs": 1,
+              "other:/api/registry/strategies/strategy-2317-core/strategy-specs": 1,
+              "other:/api/governance/rollbacks": 1,
+              "strategy_specs_collection": 1,
+              "capability_snapshots_collection": 1,
+              "evidence_items_collection": 3,
+              "other:/api/research-worker-gateway/jobs": 1,
+              "other:/api/research-orchestrator/runs": 1,
+              "other:/api/training/preview-jobs": 1,
+              "other:/api/source-ingest/jobs": 1,
+              "other:/api/policy-learning/jobs": 1
+            }
+          },
+          "after": {
+            "cpu": 0.4207629970000004,
+            "snapshot_charges": {
+              "pcr_bindings": {
+                "entries": 1,
+                "charged_bytes": 110661
+              },
+              "pcr_pools": {
+                "entries": 1,
+                "charged_bytes": 183224
+              },
+              "pcr_personas": {
+                "entries": 1,
+                "charged_bytes": 2320994
+              },
+              "approval_records": {
+                "entries": 1,
+                "charged_bytes": 500941
+              },
+              "pcr_plans": {
+                "entries": 1,
+                "charged_bytes": 121554
+              },
+              "evo_records": {
+                "entries": 1,
+                "charged_bytes": 171213
+              },
+              "incidents_list": {
+                "entries": 1,
+                "charged_bytes": 872189
+              },
+              "persona_records_merged": {
+                "entries": 1,
+                "charged_bytes": 3198446
+              },
+              "pcr_runtime_bindings": {
+                "entries": 1,
+                "charged_bytes": 129044
+              },
+              "read_model": {
+                "entries": 4,
+                "charged_bytes": 410247
+              },
+              "rsp_sessions": {
+                "entries": 1,
+                "charged_bytes": 4283
+              },
+              "rsp_strategy_persona_binding_counts": {
+                "entries": 1,
+                "charged_bytes": 437
+              },
+              "rsp_cap_snaps": {
+                "entries": 1,
+                "charged_bytes": 4250
+              },
+              "rsp_paper_monitoring": {
+                "entries": 1,
+                "charged_bytes": 35439
+              },
+              "http_records": {
+                "entries": 1,
+                "charged_bytes": 483509
+              },
+              "pm12_quarterly_items": {
+                "entries": 1,
+                "charged_bytes": 97210
+              },
+              "persona_dataset_source": {
+                "entries": 7,
+                "charged_bytes": 3253
+              }
+            },
+            "directory_retained_bytes": 2112038,
+            "owner_calls": {
+              "personas_collection": 1,
+              "governance_approvals_collection": 1,
+              "capital_pools_collection": 1,
+              "bindings_collection": 1,
+              "incidents_collection": 1,
+              "deployment_plans_collection": 1,
+              "evolution_decisions_collection": 1,
+              "other:/api/research/tickets": 1,
+              "source_mgmt_list_sources": 1,
+              "runtime_bindings_collection": 1,
+              "telemetry_summaries_collection": 1,
+              "other:/api/consult/meetings": 1,
+              "other:/api/consult/meetings/catalogue": 1,
+              "other:/api/consult/meetings/proposals": 1,
+              "paper_fleet_sessions_collection": 1,
+              "other:/api/research-orchestrator/runs": 3,
+              "other:/api/research-worker-gateway/jobs": 3,
+              "other:/api/training/preview-jobs": 3,
+              "other:/api/policy-learning/jobs": 3,
+              "other:/api/source-ingest/jobs": 1,
+              "source_mgmt_get_source": 35,
+              "sessions_collection": 1,
+              "other:/api/registry/strategies/strategy-0050-core/strategy-specs": 1,
+              "other:/api/registry/strategies/strategy-2330-core/strategy-specs": 1,
+              "other:/api/registry/strategies/strategy-2317-core/strategy-specs": 1,
+              "other:/api/governance/rollbacks": 1,
+              "strategy_specs_collection": 1,
+              "capability_snapshots_collection": 1,
+              "evidence_items_collection": 3
+            }
+          },
+          "semantic_differences": [
+            {
+              "route": "/bff/management/shell-summary",
+              "path": "data.counts.running_jobs",
+              "before": 10,
+              "after": 13,
+              "cause": "training owner oldest-50 default hid three active jobs"
+            }
+          ]
+        },
+        {
+          "before": {
+            "cpu": 0.6282269049999996,
+            "snapshot_charges": {
+              "pcr_bindings": {
+                "entries": 1,
+                "charged_bytes": 110661
+              },
+              "pcr_pools": {
+                "entries": 1,
+                "charged_bytes": 183224
+              },
+              "pcr_plans": {
+                "entries": 1,
+                "charged_bytes": 121554
+              },
+              "pcr_personas": {
+                "entries": 1,
+                "charged_bytes": 2320994
+              },
+              "incidents_list": {
+                "entries": 1,
+                "charged_bytes": 872189
+              },
+              "pcr_runtime_bindings": {
+                "entries": 1,
+                "charged_bytes": 129044
+              },
+              "read_model": {
+                "entries": 4,
+                "charged_bytes": 410247
+              },
+              "persona_records_merged": {
+                "entries": 1,
+                "charged_bytes": 3198446
+              },
+              "rsp_sessions": {
+                "entries": 1,
+                "charged_bytes": 4283
+              },
+              "rsp_strategy_persona_binding_counts": {
+                "entries": 1,
+                "charged_bytes": 437
+              },
+              "rsp_cap_snaps": {
+                "entries": 1,
+                "charged_bytes": 4250
+              },
+              "rsp_paper_monitoring": {
+                "entries": 1,
+                "charged_bytes": 35439
+              },
+              "http_records": {
+                "entries": 1,
+                "charged_bytes": 483509
+              },
+              "pm12_quarterly_items": {
+                "entries": 1,
+                "charged_bytes": 97210
+              },
+              "persona_dataset_source": {
+                "entries": 7,
+                "charged_bytes": 3253
+              }
+            },
+            "directory_retained_bytes": 2112038,
+            "owner_calls": {
+              "personas_collection": 1,
+              "bindings_collection": 1,
+              "capital_pools_collection": 1,
+              "deployment_plans_collection": 2,
+              "telemetry_summaries_collection": 1,
+              "evolution_decisions_collection": 3,
+              "governance_approvals_collection": 4,
+              "incidents_collection": 2,
+              "runtime_bindings_collection": 1,
+              "paper_fleet_sessions_collection": 1,
+              "other:/api/consult/meetings": 1,
+              "other:/api/research/tickets": 1,
+              "other:/api/consult/meetings/proposals": 1,
+              "other:/api/consult/meetings/catalogue": 1,
+              "source_mgmt_list_sources": 1,
+              "other:/api/registry/strategies/strategy-0050-core/strategy-specs": 1,
+              "other:/api/registry/strategies/strategy-2317-core/strategy-specs": 1,
+              "other:/api/registry/strategies/strategy-2330-core/strategy-specs": 1,
+              "sessions_collection": 1,
+              "other:/api/governance/rollbacks": 1,
+              "source_mgmt_get_source": 35,
+              "strategy_specs_collection": 1,
+              "capability_snapshots_collection": 1,
+              "evidence_items_collection": 3,
+              "other:/api/research-worker-gateway/jobs": 1,
+              "other:/api/research-orchestrator/runs": 1,
+              "other:/api/source-ingest/jobs": 1,
+              "other:/api/training/preview-jobs": 1,
+              "other:/api/policy-learning/jobs": 1
+            }
+          },
+          "after": {
+            "cpu": 0.42611374999999824,
+            "snapshot_charges": {
+              "pcr_pools": {
+                "entries": 1,
+                "charged_bytes": 183224
+              },
+              "pcr_personas": {
+                "entries": 1,
+                "charged_bytes": 2320994
+              },
+              "pcr_bindings": {
+                "entries": 1,
+                "charged_bytes": 110661
+              },
+              "approval_records": {
+                "entries": 1,
+                "charged_bytes": 500941
+              },
+              "pcr_plans": {
+                "entries": 1,
+                "charged_bytes": 121554
+              },
+              "persona_records_merged": {
+                "entries": 1,
+                "charged_bytes": 3198446
+              },
+              "evo_records": {
+                "entries": 1,
+                "charged_bytes": 171213
+              },
+              "incidents_list": {
+                "entries": 1,
+                "charged_bytes": 872189
+              },
+              "pcr_runtime_bindings": {
+                "entries": 1,
+                "charged_bytes": 129044
+              },
+              "read_model": {
+                "entries": 4,
+                "charged_bytes": 410247
+              },
+              "rsp_sessions": {
+                "entries": 1,
+                "charged_bytes": 4283
+              },
+              "rsp_strategy_persona_binding_counts": {
+                "entries": 1,
+                "charged_bytes": 437
+              },
+              "rsp_cap_snaps": {
+                "entries": 1,
+                "charged_bytes": 4250
+              },
+              "rsp_paper_monitoring": {
+                "entries": 1,
+                "charged_bytes": 35439
+              },
+              "http_records": {
+                "entries": 1,
+                "charged_bytes": 483509
+              },
+              "pm12_quarterly_items": {
+                "entries": 1,
+                "charged_bytes": 97210
+              },
+              "persona_dataset_source": {
+                "entries": 7,
+                "charged_bytes": 3253
+              }
+            },
+            "directory_retained_bytes": 2112038,
+            "owner_calls": {
+              "personas_collection": 1,
+              "capital_pools_collection": 1,
+              "source_mgmt_list_sources": 1,
+              "bindings_collection": 1,
+              "governance_approvals_collection": 1,
+              "incidents_collection": 1,
+              "telemetry_summaries_collection": 1,
+              "deployment_plans_collection": 1,
+              "source_mgmt_get_source": 35,
+              "evolution_decisions_collection": 1,
+              "runtime_bindings_collection": 1,
+              "other:/api/research/tickets": 1,
+              "other:/api/consult/meetings": 1,
+              "other:/api/consult/meetings/proposals": 1,
+              "other:/api/consult/meetings/catalogue": 1,
+              "paper_fleet_sessions_collection": 1,
+              "other:/api/research-worker-gateway/jobs": 3,
+              "other:/api/research-orchestrator/runs": 3,
+              "other:/api/training/preview-jobs": 3,
+              "other:/api/source-ingest/jobs": 1,
+              "other:/api/policy-learning/jobs": 3,
+              "sessions_collection": 1,
+              "other:/api/registry/strategies/strategy-0050-core/strategy-specs": 1,
+              "other:/api/registry/strategies/strategy-2317-core/strategy-specs": 1,
+              "other:/api/registry/strategies/strategy-2330-core/strategy-specs": 1,
+              "other:/api/governance/rollbacks": 1,
+              "strategy_specs_collection": 1,
+              "capability_snapshots_collection": 1,
+              "evidence_items_collection": 3
+            }
+          },
+          "semantic_differences": [
+            {
+              "route": "/bff/management/shell-summary",
+              "path": "data.counts.running_jobs",
+              "before": 10,
+              "after": 13,
+              "cause": "training owner oldest-50 default hid three active jobs"
+            }
+          ]
+        },
+        {
+          "before": {
+            "cpu": 1.0858800379999993,
+            "snapshot_charges": {
+              "pcr_pools": {
+                "entries": 1,
+                "charged_bytes": 183224
+              },
+              "pcr_bindings": {
+                "entries": 1,
+                "charged_bytes": 110661
+              },
+              "pcr_plans": {
+                "entries": 1,
+                "charged_bytes": 121554
+              },
+              "incidents_list": {
+                "entries": 1,
+                "charged_bytes": 872189
+              },
+              "pcr_personas": {
+                "entries": 1,
+                "charged_bytes": 2320994
+              },
+              "pcr_runtime_bindings": {
+                "entries": 1,
+                "charged_bytes": 129044
+              },
+              "read_model": {
+                "entries": 4,
+                "charged_bytes": 410247
+              },
+              "persona_records_merged": {
+                "entries": 1,
+                "charged_bytes": 3198446
+              },
+              "rsp_sessions": {
+                "entries": 1,
+                "charged_bytes": 4283
+              },
+              "rsp_strategy_persona_binding_counts": {
+                "entries": 1,
+                "charged_bytes": 437
+              },
+              "rsp_cap_snaps": {
+                "entries": 1,
+                "charged_bytes": 4250
+              },
+              "rsp_paper_monitoring": {
+                "entries": 1,
+                "charged_bytes": 35439
+              },
+              "http_records": {
+                "entries": 1,
+                "charged_bytes": 483509
+              },
+              "pm12_quarterly_items": {
+                "entries": 1,
+                "charged_bytes": 97210
+              },
+              "persona_dataset_source": {
+                "entries": 7,
+                "charged_bytes": 3253
+              }
+            },
+            "directory_retained_bytes": 2112038,
+            "owner_calls": {
+              "capital_pools_collection": 1,
+              "personas_collection": 1,
+              "bindings_collection": 1,
+              "incidents_collection": 2,
+              "deployment_plans_collection": 2,
+              "governance_approvals_collection": 4,
+              "evolution_decisions_collection": 3,
+              "telemetry_summaries_collection": 1,
+              "runtime_bindings_collection": 1,
+              "other:/api/consult/meetings": 1,
+              "other:/api/research/tickets": 1,
+              "paper_fleet_sessions_collection": 1,
+              "source_mgmt_list_sources": 1,
+              "other:/api/consult/meetings/proposals": 1,
+              "other:/api/consult/meetings/catalogue": 1,
+              "sessions_collection": 1,
+              "other:/api/registry/strategies/strategy-0050-core/strategy-specs": 1,
+              "source_mgmt_get_source": 35,
+              "other:/api/governance/rollbacks": 1,
+              "other:/api/registry/strategies/strategy-2317-core/strategy-specs": 1,
+              "other:/api/registry/strategies/strategy-2330-core/strategy-specs": 1,
+              "strategy_specs_collection": 1,
+              "capability_snapshots_collection": 1,
+              "evidence_items_collection": 3,
+              "other:/api/research-worker-gateway/jobs": 1,
+              "other:/api/research-orchestrator/runs": 1,
+              "other:/api/training/preview-jobs": 1,
+              "other:/api/source-ingest/jobs": 1,
+              "other:/api/policy-learning/jobs": 1
+            }
+          },
+          "after": {
+            "cpu": 0.4179043879999984,
+            "snapshot_charges": {
+              "pcr_pools": {
+                "entries": 1,
+                "charged_bytes": 183224
+              },
+              "pcr_bindings": {
+                "entries": 1,
+                "charged_bytes": 110661
+              },
+              "pcr_plans": {
+                "entries": 1,
+                "charged_bytes": 121554
+              },
+              "pcr_personas": {
+                "entries": 1,
+                "charged_bytes": 2320994
+              },
+              "approval_records": {
+                "entries": 1,
+                "charged_bytes": 500941
+              },
+              "evo_records": {
+                "entries": 1,
+                "charged_bytes": 171213
+              },
+              "pcr_runtime_bindings": {
+                "entries": 1,
+                "charged_bytes": 129044
+              },
+              "read_model": {
+                "entries": 4,
+                "charged_bytes": 410247
+              },
+              "persona_records_merged": {
+                "entries": 1,
+                "charged_bytes": 3198446
+              },
+              "incidents_list": {
+                "entries": 1,
+                "charged_bytes": 872189
+              },
+              "rsp_sessions": {
+                "entries": 1,
+                "charged_bytes": 4283
+              },
+              "rsp_strategy_persona_binding_counts": {
+                "entries": 1,
+                "charged_bytes": 437
+              },
+              "rsp_cap_snaps": {
+                "entries": 1,
+                "charged_bytes": 4250
+              },
+              "rsp_paper_monitoring": {
+                "entries": 1,
+                "charged_bytes": 35439
+              },
+              "http_records": {
+                "entries": 1,
+                "charged_bytes": 483509
+              },
+              "pm12_quarterly_items": {
+                "entries": 1,
+                "charged_bytes": 97210
+              },
+              "persona_dataset_source": {
+                "entries": 7,
+                "charged_bytes": 3253
+              }
+            },
+            "directory_retained_bytes": 2112038,
+            "owner_calls": {
+              "capital_pools_collection": 1,
+              "bindings_collection": 1,
+              "personas_collection": 1,
+              "governance_approvals_collection": 1,
+              "deployment_plans_collection": 1,
+              "evolution_decisions_collection": 1,
+              "telemetry_summaries_collection": 1,
+              "incidents_collection": 1,
+              "runtime_bindings_collection": 1,
+              "other:/api/consult/meetings": 1,
+              "other:/api/research/tickets": 1,
+              "other:/api/consult/meetings/proposals": 1,
+              "paper_fleet_sessions_collection": 1,
+              "other:/api/consult/meetings/catalogue": 1,
+              "source_mgmt_list_sources": 1,
+              "sessions_collection": 1,
+              "other:/api/research-worker-gateway/jobs": 3,
+              "other:/api/research-orchestrator/runs": 3,
+              "other:/api/training/preview-jobs": 3,
+              "source_mgmt_get_source": 35,
+              "other:/api/policy-learning/jobs": 3,
+              "other:/api/registry/strategies/strategy-0050-core/strategy-specs": 1,
+              "other:/api/source-ingest/jobs": 1,
+              "strategy_specs_collection": 1,
+              "other:/api/registry/strategies/strategy-2317-core/strategy-specs": 1,
+              "other:/api/registry/strategies/strategy-2330-core/strategy-specs": 1,
+              "other:/api/governance/rollbacks": 1,
+              "capability_snapshots_collection": 1,
+              "evidence_items_collection": 3
+            }
+          },
+          "semantic_differences": [
+            {
+              "route": "/bff/management/shell-summary",
+              "path": "data.counts.running_jobs",
+              "before": 10,
+              "after": 13,
+              "cause": "training owner oldest-50 default hid three active jobs"
+            }
+          ]
+        },
+        {
+          "before": {
+            "cpu": 1.0292927670000032,
+            "snapshot_charges": {
+              "pcr_bindings": {
+                "entries": 1,
+                "charged_bytes": 110661
+              },
+              "pcr_plans": {
+                "entries": 1,
+                "charged_bytes": 121554
+              },
+              "pcr_personas": {
+                "entries": 1,
+                "charged_bytes": 2320994
+              },
+              "pcr_runtime_bindings": {
+                "entries": 1,
+                "charged_bytes": 129044
+              },
+              "pcr_pools": {
+                "entries": 1,
+                "charged_bytes": 183224
+              },
+              "read_model": {
+                "entries": 4,
+                "charged_bytes": 410247
+              },
+              "incidents_list": {
+                "entries": 1,
+                "charged_bytes": 872189
+              },
+              "persona_records_merged": {
+                "entries": 1,
+                "charged_bytes": 3198446
+              },
+              "rsp_sessions": {
+                "entries": 1,
+                "charged_bytes": 4283
+              },
+              "rsp_strategy_persona_binding_counts": {
+                "entries": 1,
+                "charged_bytes": 437
+              },
+              "rsp_cap_snaps": {
+                "entries": 1,
+                "charged_bytes": 4250
+              },
+              "rsp_paper_monitoring": {
+                "entries": 1,
+                "charged_bytes": 35439
+              },
+              "http_records": {
+                "entries": 1,
+                "charged_bytes": 483509
+              },
+              "pm12_quarterly_items": {
+                "entries": 1,
+                "charged_bytes": 97210
+              },
+              "persona_dataset_source": {
+                "entries": 7,
+                "charged_bytes": 3253
+              }
+            },
+            "directory_retained_bytes": 2112038,
+            "owner_calls": {
+              "personas_collection": 1,
+              "bindings_collection": 1,
+              "deployment_plans_collection": 2,
+              "evolution_decisions_collection": 3,
+              "runtime_bindings_collection": 1,
+              "telemetry_summaries_collection": 1,
+              "capital_pools_collection": 1,
+              "incidents_collection": 2,
+              "governance_approvals_collection": 4,
+              "paper_fleet_sessions_collection": 1,
+              "source_mgmt_list_sources": 1,
+              "other:/api/research/tickets": 1,
+              "other:/api/consult/meetings/proposals": 1,
+              "other:/api/consult/meetings/catalogue": 1,
+              "other:/api/consult/meetings": 1,
+              "other:/api/registry/strategies/strategy-0050-core/strategy-specs": 1,
+              "other:/api/registry/strategies/strategy-2317-core/strategy-specs": 1,
+              "other:/api/registry/strategies/strategy-2330-core/strategy-specs": 1,
+              "other:/api/governance/rollbacks": 1,
+              "sessions_collection": 1,
+              "source_mgmt_get_source": 35,
+              "strategy_specs_collection": 1,
+              "capability_snapshots_collection": 1,
+              "evidence_items_collection": 3,
+              "other:/api/research-orchestrator/runs": 1,
+              "other:/api/training/preview-jobs": 1,
+              "other:/api/source-ingest/jobs": 1,
+              "other:/api/research-worker-gateway/jobs": 1,
+              "other:/api/policy-learning/jobs": 1
+            }
+          },
+          "after": {
+            "cpu": 0.39885583700000093,
+            "snapshot_charges": {
+              "pcr_plans": {
+                "entries": 1,
+                "charged_bytes": 121554
+              },
+              "pcr_personas": {
+                "entries": 1,
+                "charged_bytes": 2320994
+              },
+              "pcr_bindings": {
+                "entries": 1,
+                "charged_bytes": 110661
+              },
+              "pcr_pools": {
+                "entries": 1,
+                "charged_bytes": 183224
+              },
+              "pcr_runtime_bindings": {
+                "entries": 1,
+                "charged_bytes": 129044
+              },
+              "persona_records_merged": {
+                "entries": 1,
+                "charged_bytes": 3198446
+              },
+              "read_model": {
+                "entries": 4,
+                "charged_bytes": 410247
+              },
+              "approval_records": {
+                "entries": 1,
+                "charged_bytes": 500941
+              },
+              "evo_records": {
+                "entries": 1,
+                "charged_bytes": 171213
+              },
+              "incidents_list": {
+                "entries": 1,
+                "charged_bytes": 872189
+              },
+              "rsp_sessions": {
+                "entries": 1,
+                "charged_bytes": 4283
+              },
+              "rsp_strategy_persona_binding_counts": {
+                "entries": 1,
+                "charged_bytes": 437
+              },
+              "rsp_cap_snaps": {
+                "entries": 1,
+                "charged_bytes": 4250
+              },
+              "rsp_paper_monitoring": {
+                "entries": 1,
+                "charged_bytes": 35439
+              },
+              "http_records": {
+                "entries": 1,
+                "charged_bytes": 483509
+              },
+              "pm12_quarterly_items": {
+                "entries": 1,
+                "charged_bytes": 97210
+              },
+              "persona_dataset_source": {
+                "entries": 7,
+                "charged_bytes": 3253
+              }
+            },
+            "directory_retained_bytes": 2112038,
+            "owner_calls": {
+              "personas_collection": 1,
+              "deployment_plans_collection": 1,
+              "telemetry_summaries_collection": 1,
+              "bindings_collection": 1,
+              "incidents_collection": 1,
+              "capital_pools_collection": 1,
+              "evolution_decisions_collection": 1,
+              "source_mgmt_list_sources": 1,
+              "governance_approvals_collection": 1,
+              "runtime_bindings_collection": 1,
+              "paper_fleet_sessions_collection": 1,
+              "other:/api/research/tickets": 1,
+              "other:/api/consult/meetings/proposals": 1,
+              "other:/api/consult/meetings": 1,
+              "other:/api/consult/meetings/catalogue": 1,
+              "source_mgmt_get_source": 35,
+              "sessions_collection": 1,
+              "other:/api/research-worker-gateway/jobs": 3,
+              "other:/api/research-orchestrator/runs": 3,
+              "other:/api/training/preview-jobs": 3,
+              "other:/api/source-ingest/jobs": 1,
+              "other:/api/policy-learning/jobs": 3,
+              "other:/api/registry/strategies/strategy-2317-core/strategy-specs": 1,
+              "other:/api/registry/strategies/strategy-2330-core/strategy-specs": 1,
+              "other:/api/registry/strategies/strategy-0050-core/strategy-specs": 1,
+              "other:/api/governance/rollbacks": 1,
+              "strategy_specs_collection": 1,
+              "capability_snapshots_collection": 1,
+              "evidence_items_collection": 3
+            }
+          },
+          "semantic_differences": [
+            {
+              "route": "/bff/management/shell-summary",
+              "path": "data.counts.running_jobs",
+              "before": 10,
+              "after": 13,
+              "cause": "training owner oldest-50 default hid three active jobs"
+            }
+          ]
+        },
+        {
+          "before": {
+            "cpu": 0.6444894369999996,
+            "snapshot_charges": {
+              "pcr_bindings": {
+                "entries": 1,
+                "charged_bytes": 110661
+              },
+              "pcr_plans": {
+                "entries": 1,
+                "charged_bytes": 121554
+              },
+              "pcr_personas": {
+                "entries": 1,
+                "charged_bytes": 2320994
+              },
+              "pcr_pools": {
+                "entries": 1,
+                "charged_bytes": 183224
+              },
+              "pcr_runtime_bindings": {
+                "entries": 1,
+                "charged_bytes": 129044
+              },
+              "incidents_list": {
+                "entries": 1,
+                "charged_bytes": 872189
+              },
+              "read_model": {
+                "entries": 4,
+                "charged_bytes": 410247
+              },
+              "persona_records_merged": {
+                "entries": 1,
+                "charged_bytes": 3198446
+              },
+              "rsp_sessions": {
+                "entries": 1,
+                "charged_bytes": 4283
+              },
+              "rsp_strategy_persona_binding_counts": {
+                "entries": 1,
+                "charged_bytes": 437
+              },
+              "rsp_cap_snaps": {
+                "entries": 1,
+                "charged_bytes": 4250
+              },
+              "rsp_paper_monitoring": {
+                "entries": 1,
+                "charged_bytes": 35439
+              },
+              "http_records": {
+                "entries": 1,
+                "charged_bytes": 483509
+              },
+              "pm12_quarterly_items": {
+                "entries": 1,
+                "charged_bytes": 97210
+              },
+              "persona_dataset_source": {
+                "entries": 7,
+                "charged_bytes": 3253
+              }
+            },
+            "directory_retained_bytes": 2112038,
+            "owner_calls": {
+              "personas_collection": 1,
+              "source_mgmt_list_sources": 1,
+              "bindings_collection": 1,
+              "deployment_plans_collection": 2,
+              "capital_pools_collection": 1,
+              "evolution_decisions_collection": 3,
+              "runtime_bindings_collection": 1,
+              "telemetry_summaries_collection": 1,
+              "incidents_collection": 2,
+              "governance_approvals_collection": 4,
+              "source_mgmt_get_source": 35,
+              "paper_fleet_sessions_collection": 1,
+              "other:/api/consult/meetings/proposals": 1,
+              "other:/api/research/tickets": 1,
+              "other:/api/consult/meetings/catalogue": 1,
+              "other:/api/consult/meetings": 1,
+              "sessions_collection": 1,
+              "other:/api/registry/strategies/strategy-2317-core/strategy-specs": 1,
+              "other:/api/registry/strategies/strategy-0050-core/strategy-specs": 1,
+              "other:/api/registry/strategies/strategy-2330-core/strategy-specs": 1,
+              "other:/api/governance/rollbacks": 1,
+              "strategy_specs_collection": 1,
+              "capability_snapshots_collection": 1,
+              "evidence_items_collection": 3,
+              "other:/api/research-worker-gateway/jobs": 1,
+              "other:/api/research-orchestrator/runs": 1,
+              "other:/api/training/preview-jobs": 1,
+              "other:/api/source-ingest/jobs": 1,
+              "other:/api/policy-learning/jobs": 1
+            }
+          },
+          "after": {
+            "cpu": 0.401452062999999,
+            "snapshot_charges": {
+              "pcr_pools": {
+                "entries": 1,
+                "charged_bytes": 183224
+              },
+              "pcr_bindings": {
+                "entries": 1,
+                "charged_bytes": 110661
+              },
+              "pcr_personas": {
+                "entries": 1,
+                "charged_bytes": 2320994
+              },
+              "pcr_plans": {
+                "entries": 1,
+                "charged_bytes": 121554
+              },
+              "pcr_runtime_bindings": {
+                "entries": 1,
+                "charged_bytes": 129044
+              },
+              "approval_records": {
+                "entries": 1,
+                "charged_bytes": 500941
+              },
+              "evo_records": {
+                "entries": 1,
+                "charged_bytes": 171213
+              },
+              "incidents_list": {
+                "entries": 1,
+                "charged_bytes": 872189
+              },
+              "persona_records_merged": {
+                "entries": 1,
+                "charged_bytes": 3198446
+              },
+              "read_model": {
+                "entries": 4,
+                "charged_bytes": 410247
+              },
+              "rsp_sessions": {
+                "entries": 1,
+                "charged_bytes": 4283
+              },
+              "rsp_strategy_persona_binding_counts": {
+                "entries": 1,
+                "charged_bytes": 437
+              },
+              "rsp_cap_snaps": {
+                "entries": 1,
+                "charged_bytes": 4250
+              },
+              "rsp_paper_monitoring": {
+                "entries": 1,
+                "charged_bytes": 35439
+              },
+              "http_records": {
+                "entries": 1,
+                "charged_bytes": 483509
+              },
+              "pm12_quarterly_items": {
+                "entries": 1,
+                "charged_bytes": 97210
+              },
+              "persona_dataset_source": {
+                "entries": 7,
+                "charged_bytes": 3253
+              }
+            },
+            "directory_retained_bytes": 2112038,
+            "owner_calls": {
+              "personas_collection": 1,
+              "capital_pools_collection": 1,
+              "bindings_collection": 1,
+              "deployment_plans_collection": 1,
+              "runtime_bindings_collection": 1,
+              "evolution_decisions_collection": 1,
+              "incidents_collection": 1,
+              "governance_approvals_collection": 1,
+              "telemetry_summaries_collection": 1,
+              "source_mgmt_list_sources": 1,
+              "paper_fleet_sessions_collection": 1,
+              "other:/api/consult/meetings": 1,
+              "other:/api/consult/meetings/proposals": 1,
+              "other:/api/research/tickets": 1,
+              "other:/api/consult/meetings/catalogue": 1,
+              "source_mgmt_get_source": 35,
+              "sessions_collection": 1,
+              "other:/api/research-worker-gateway/jobs": 3,
+              "other:/api/research-orchestrator/runs": 3,
+              "other:/api/training/preview-jobs": 3,
+              "other:/api/policy-learning/jobs": 3,
+              "other:/api/source-ingest/jobs": 1,
+              "other:/api/registry/strategies/strategy-0050-core/strategy-specs": 1,
+              "other:/api/registry/strategies/strategy-2330-core/strategy-specs": 1,
+              "other:/api/governance/rollbacks": 1,
+              "other:/api/registry/strategies/strategy-2317-core/strategy-specs": 1,
+              "strategy_specs_collection": 1,
+              "capability_snapshots_collection": 1,
+              "evidence_items_collection": 3
+            }
+          },
+          "semantic_differences": [
+            {
+              "route": "/bff/management/shell-summary",
+              "path": "data.counts.running_jobs",
+              "before": 10,
+              "after": 13,
+              "cause": "training owner oldest-50 default hid three active jobs"
+            }
+          ]
+        }
+      ],
+      "medians": {
+        "before": 1.0292927670000032,
+        "after": 0.4179043879999984
+      },
+      "semantics": "six routes equal in every paired round except the listed training count correction; only six documented timestamp keys normalized",
+      "change_percent": -59.398880338192726
+    }
+  },
+  "measurement_limits": "Opt-in process CPU minus loopback owner-server thread CPU; each comparison restores exact pre-task function ASTs from git baseline, including the composed singleton pending reader captured at composition. Both sides use identical real-status/limit fixture owners and production budgets. Five interleaved pairs per scenario. No CPU/wall-clock threshold is added. Calibrated fixture is not a hosted performance claim and CAND-4 is not applied.",
+  "runtime_budget": {
+    "new_jobs": 0,
+    "new_emitters": 0,
+    "new_persistent_writers": 0,
+    "new_cache_pools": 0,
+    "cadence": "On-demand GET only; same six reads per page load, no timer. Jobs use 3 exact active status HTTP reads per each of four existing owner sources instead of one history read; no retained jobs snapshot added.",
+    "cockpit_pool": {
+      "key_cardinality": "Caller digest x tenant x existing source/query/store scope; 3 newly eligible source tags approvals/evolution/incidents and shell-summary access to existing plans. Original 128-entry and 128-inflight caps bound all combinations.",
+      "byte_cap": 67108864,
+      "ttl_seconds": 10,
+      "ttl_hard_ceiling_seconds": 30,
+      "growth_per_day": "0 persistent bytes; turnover only, resident memory <=64 MiB value+key charge plus bounded map/event metadata.",
+      "cleanup": "TTL from compute start, immediate expiry eligibility and prune on access, LRU byte/entry eviction, process exit. Failed/oversized reads not retained."
+    },
+    "directory_pool": {
+      "key_cardinality": "Tenant or all-tenant scope, generation stamp; maximum 8 slots.",
+      "entry_byte_cap": 33554432,
+      "total_byte_cap": 67108864,
+      "ttl": "No TTL; every call checks revision in REPEATABLE READ.",
+      "growth_per_day": "0 persistent bytes; at most 8 slots/64 MiB retained rows replaced by revision.",
+      "cleanup": "Revision replacement/LRU/process teardown; oversized slot stores stamp/None/size only, charged rows 0."
+    },
+    "measured_fixture": "snapshot_charges and directory_retained_bytes are recorded in every paired sample; they are conservative object-graph charges rather than RSS.",
+    "storage_manifest": "Already registered under BFF cockpit read snapshots (process memory) and PostgresPersonaProvisioningStore._directory_cache in docs/operations/storage-manifest.json. Existing pool identities, caps, TTL and eviction unchanged; no writer requiring a new manifest entry."
+  },
+  "validation": [
+    {
+      "command": "timeout 240s /tmp/bff-ledger-reuse-venv/bin/python -m pytest -q services/control-plane/bff/tests/{test_shell_summary_jobs_read.py,test_persona_directory_ledger_reuse.py,test_cockpit_shared_read_deadline.py,test_cockpit_idle_and_routes_cpu.py,test_bff_test_architecture.py} --disable-warnings --maxfail=3",
+      "result": "79 passed, 4 skipped, exit 0 in 119.95s; skips are opt-in profiles."
+    },
+    {
+      "command": "timeout 180s /tmp/bff-ledger-reuse-venv/bin/python -m pytest -q services/control-plane/bff/tests/{test_control_room_borrowed_reads.py,test_shell_summary_jobs_read.py,test_control_room_cpu_inventory.py,test_management_read_models_router.py,test_management_incident_owner_semantics.py,test_bff_jobs_newest_first.py} --disable-warnings --maxfail=2",
+      "result": "82 passed, 3 skipped, exit 0 in 75.08s; final expanded borrowed/real-training-history tests separately rerun below."
+    },
+    {
+      "command": "timeout 180s env CONTROL_ROOM_READ_CPU_OUTPUT=/tmp/BFF-CONTROL-ROOM-READ-CPU-20261204-paired.json /tmp/bff-ledger-reuse-venv/bin/python -m pytest -q services/control-plane/bff/tests/test_control_room_borrowed_reads.py services/control-plane/bff/tests/test_shell_summary_jobs_read.py --disable-warnings --maxfail=1",
+      "result": "32 passed, exit 0 in 61.35s. Includes both five-round actual baseline/after comparisons, full training row history, all governance state cases, mutation audit, isolation and limits."
+    }
+  ],
+  "changed_assertions": [
+    "test_control_room_cpu_inventory.py duplicate counts strengthened from 4/3/2/2 to 1/1/1/1 to reflect the implemented sharing; persona/source N+1 and all shape assertions retained. No test deleted.",
+    "Loopback job handlers now implement real exact status and training limit/sort behavior, instead of ignoring the query and always returning history. Existing shell job helper applies filters for static rows too; all original count/failure/timeout assertions retained.",
+    "Inventory adds one decoupled router suite and adjusts descriptive counts; importer ceiling stays zero."
+  ],
+  "residual_findings": [
+    {
+      "id": "training-preview-oldest-window",
+      "owner": "register coordinator f4c32790 / existing RC6 WP6.3 Jobs row",
+      "finding": "training-session list_preview_jobs sorts requested_at ascending, default limit 50/max200, no pagination. This task fixes shell-summary with active filters and marks capped results partial. Other callers, including the ordinary BFF jobs list, still miss newer rows. No owner service changed.",
+      "reproduction": "5000 terminal rows + 3 newer active rows: unfiltered default active count 0, filtered count 3."
+    },
+    {
+      "id": "legacy-orchestrator-unscoped-list",
+      "owner": "register coordinator f4c32790 / research-jobs domain",
+      "finding": "Code-reading residual: research/main.py::list_runs returns list(matches) without tenant filtering when no limit/cursor is sent; the existing bounded limit form explicitly filters authenticated tenant. Shell active reads now use that bounded form as instructed. Ordinary BFF jobs-list unfiltered calls remain outside this task. No cross-tenant hosted observation or owner change is claimed.",
+      "source": "services/research/main.py:4097-4130"
+    }
+  ],
+  "hosted_acceptance": {
+    "owner": "chain owner 52a1dacf after this and BFF-DATA-SOURCES-ONE-OWNER-READ-20261204 deploy",
+    "pending": true,
+    "reference_cpu_seconds": 3.14,
+    "requirements": "Ten concurrent six-GET rounds with host load recorded; all 200, no failed owner surface ok/zero, median summed BFF CPU beside 3.14s baseline, >=9/10 cockpit rounds without read_timeout when one-minute load <=10.",
+    "read_only_probe": "Existing executable services/control-plane/bff/tests/test_cockpit_idle_and_routes_cpu.py hosted_acceptance, selecting CONTROL_ROOM_SIX_HOSTED_ROUTES; no hosted access attempted by this worker."
+  }
+}

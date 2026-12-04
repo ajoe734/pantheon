@@ -516,7 +516,7 @@ class DomainIncidentPort:
             p = dict(q)
             try:
                 path = f"/api/incidents{('?' + urllib.parse.urlencode(p)) if p else ''}"
-                # Request-scoped only: a Cockpit pass lists incidents several times.
+                # Request single-flight; opted-in cockpit/shell GETs also reuse by scope.
                 fetched = cached_owner_call(
                     ("incidents_list", id(self), self._incidents_api_url, path, selected_tenant.get()),
                     lambda: self._http_json(path),
@@ -1807,7 +1807,11 @@ class DomainTelemetryPort:
     def _copy_json_value(value: Any) -> Any:
         # Projection callers own the row, and borrow its nested read-only facts.
         if cockpit_read_reuse.get():
-            return dict(value) if isinstance(value, dict) else list(value) if isinstance(value, list) else value
+            if isinstance(value, dict):
+                return dict(value)
+            if isinstance(value, list):
+                return list(value)
+            return value
         if isinstance(value, dict):
             return {k: DomainTelemetryPort._copy_json_value(v) for k, v in value.items()}
         if isinstance(value, list):
