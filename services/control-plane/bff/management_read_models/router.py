@@ -36,7 +36,7 @@ import logging
 import os
 import time
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Literal, Any, Callable, Dict, List, Optional, Tuple, Union
 from fastapi import APIRouter, Body, Cookie, Header, HTTPException, Query, Response
 from starlette.responses import JSONResponse, StreamingResponse
 
@@ -179,6 +179,7 @@ def _get_management_cockpit_degraded_payload(
     snapshot_at: Optional[str] = None,
     reason: str = "read_timeout",
     completed_sections: Optional[Dict[str, Any]] = None,
+    view: Optional[str] = None,
 ) -> Dict[str, Any]:
     snap = snapshot_at or _utc_now_rfc3339()
     source, message = _COCKPIT_DEGRADED_REASONS.get(reason, _COCKPIT_DEGRADED_REASONS["read_error"])
@@ -189,9 +190,9 @@ def _get_management_cockpit_degraded_payload(
         "message": message,
         "snapshot_at": snap,
     }
-    if completed_sections:
+    if completed_sections or view == "overview":
         payload = self.compose_management_cockpit_sections(
-            completed_sections, snapshot_at=snap, incomplete_reason=cockpit_surface["reason"],
+            completed_sections or {}, snapshot_at=snap, incomplete_reason=cockpit_surface["reason"], view=view,
         )
         cockpit_surface.update(source="partial_composition", message="Cockpit read did not complete; completed owner sections are returned.")
         payload["meta"].update(partial=True)
@@ -1693,6 +1694,7 @@ def create_management_router(
     @router.get("/bff/management/cockpit")
     @json_read_response
     async def bff_management_cockpit(
+        view: Optional[Literal["overview"]] = Query(default=None),
         authorization: Optional[str] = Header(default=None),
     ) -> Dict[str, Any]:
         """BFF-B3-001: Pantheon Management cockpit aggregate."""
@@ -1721,6 +1723,8 @@ def create_management_router(
         cockpit_composer = _resolve_cockpit_composer()
         completed_sections: Dict[str, Any] = {}
         composer_kwargs: Dict[str, Any] = {"snapshot_at": snap}
+        if view == "overview":
+            composer_kwargs["view"] = view
         # Keep injected legacy composers compatible; production forwards kwargs
         # to ManagementService, which records per-request completed sections.
         params = inspect.signature(cockpit_composer).parameters
@@ -1744,7 +1748,7 @@ def create_management_router(
                     reason = "read_error"
                     logging.getLogger(__name__).warning("bff.management_cockpit composer failed: %s", type(exc).__name__)
                 return svc.get_management_cockpit_degraded_payload(
-                    snapshot_at=snap, reason=reason, completed_sections=dict(completed_sections),
+                    snapshot_at=snap, reason=reason, completed_sections=dict(completed_sections), view=view,
                 )
         return await asyncio.to_thread(cockpit_composer, **composer_kwargs)
 

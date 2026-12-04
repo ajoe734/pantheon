@@ -6231,6 +6231,7 @@ class ManagementService:
         snapshot_at: Optional[str] = None,
         human_inbox: Optional[Dict[str, Any]] = None,
         completed_sections: Optional[Dict[str, Any]] = None,
+        view: Optional[str] = None,
     ) -> Dict[str, Any]:
         snap = snapshot_at or self._utc_now()
         sections = completed_sections if completed_sections is not None else {}
@@ -6262,7 +6263,8 @@ class ManagementService:
             cockpit_warm_futures: List[Any] = []
             store = self._resolve_store()
             if (
-                human_inbox is None
+                view != "overview"
+                and human_inbox is None
                 and store is not None
                 and _is_unpatched_port_method(store, "list_personas")
                 and _is_unpatched_port_method(store, "list_persona_league")
@@ -6296,12 +6298,16 @@ class ManagementService:
                 # sections reuse their upstream payloads as soon as ready.
                 submit("runtime_health", "health_status", lambda: self.get_operator_health_status(snapshot_at=snap))
                 submit("trading_pulse", "management_trading_pulse", lambda: self.get_trading_pulse(snapshot_at=snap, include_outcomes=True))
-                if human_inbox is None:
+                if view == "overview":
+                    from ..pm12.service import _control_room_capital_snapshot
+                    submit("capital_snapshot", "capital_snapshot", lambda: _control_room_capital_snapshot(store, snapshot_at=snap))
+                elif human_inbox is None:
                     submit("human_inbox", "human_inbox", read_inbox)
                 else:
                     sections["human_inbox"] = human_inbox
-                submit("alerts", "alerts", lambda: self.get_operator_alerts(snapshot_at=snap))
-                submit("anomalies", "management_anomalies", lambda: self.get_management_anomalies(snapshot_at=snap))
+                if view != "overview":
+                    submit("alerts", "alerts", lambda: self.get_operator_alerts(snapshot_at=snap))
+                    submit("anomalies", "management_anomalies", lambda: self.get_management_anomalies(snapshot_at=snap))
                 attention_submitted = False
                 while pending:
                     done, _ = _futures_wait(
@@ -6313,7 +6319,7 @@ class ManagementService:
                     for future in done:
                         name = pending.pop(future)
                         results[name] = future.result()
-                        if name == "runtime_health":
+                        if name == "runtime_health" and view != "overview":
                             health = results[name]
                             submit(
                                 "operator_home", "operator_home",
@@ -6330,12 +6336,12 @@ class ManagementService:
                             runtime_health=results["runtime_health"],
                             trading_pulse=results["trading_pulse"], snapshot_at=snap,
                         ))
-                if len(sections) < 8:
+                if len(sections) < (5 if view == "overview" else 8):
                     # A queued section may have noticed expiry before the
                     # coordinator's wait did. Preserve the same partial timeout
                     # response rather than labelling it a completed cockpit.
                     raise TimeoutError("cockpit sections did not complete within the read budget")
-                return self.compose_management_cockpit_sections(dict(sections), snapshot_at=snap)
+                return self.compose_management_cockpit_sections(dict(sections), snapshot_at=snap, view=view)
             finally:
                 for future in pending:
                     future.cancel()
@@ -6346,12 +6352,17 @@ class ManagementService:
     def compose_management_cockpit_sections(
         self, sections: Dict[str, Any], *, snapshot_at: str,
         incomplete_reason: Optional[str] = None,
+        view: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Format completed reads; missing sections remain explicitly unavailable."""
         snap = snapshot_at
         incomplete_sections: List[str] = []
 
+        omitted = {"operator_home", "human_inbox", "alerts", "anomalies"} if view == "overview" else set()
+
         def section(name: str, surface_key: str) -> Dict[str, Any]:
+            if name in omitted:
+                return {"meta": {"surfaces": {surface_key: {"status": "not_requested", "source": "view_selection"}}}}
             if name in sections:
                 val = sections[name]
                 surf = ((val.get("meta") or {}).get("surfaces") or {}).get(surface_key)
@@ -6471,18 +6482,21 @@ class ManagementService:
         today_surface = today_section.get("meta", {}).get("surfaces", {}).get("today", {"status": "ok", "source": "persona_cycle_owner"})
         attention_surface = attention_section.get("meta", {}).get("surfaces", {}).get("attention", {"status": "ok", "source": "bff_composed"})
 
-        cockpit_surface = _aggregate_group_surface("management_cockpit", [
+        cockpit_contributors = [
             operator_home.get("meta", {}).get("surfaces", {}).get("operator_home", {"status": "ok"}),
             runtime_health.get("meta", {}).get("surfaces", {}).get("health_status", {"status": "ok"}),
             alerts_payload.get("meta", {}).get("surfaces", {}).get("alerts", {"status": "ok"}),
             human_inbox.get("meta", {}).get("surfaces", {}).get("human_inbox", {"status": "ok"}),
             tp_surface,
             anomalies_payload.get("meta", {}).get("surfaces", {}).get("management_anomalies", {"status": "ok"}),
+        ]
+        cockpit_surface = _aggregate_group_surface("management_cockpit", [
+            surface for surface in cockpit_contributors if surface.get("status") != "not_requested"
         ], snapshot_at=snap)
 
         tp_data = trading_pulse.get("data") if isinstance(trading_pulse.get("data"), dict) else trading_pulse
 
-        return {
+        payload = {
             "data": {
                 "id": "management-cockpit",
                 "snapshot_at": snap,
@@ -6523,6 +6537,27 @@ class ManagementService:
                 },
             },
         }
+
+        if view == "overview":
+            payload["meta"]["view"] = payload["data"]["view"] = "overview"
+            payload["meta"]["not_requested_sections"] = sorted(omitted)
+            for name in omitted:
+                payload["data"].pop(name, None)
+            # Preserve runtime_health for the existing adapter's object check.
+            payload["data"]["trading_pulse"] = {
+                key: value for key, value in tp_data.items() if key not in {"runtime_rows", "cards"}
+            }
+            payload["data"]["attention"] = {
+                key: value for key, value in attention_section.items() if key not in {"active_items", "stale_items"}
+            }
+            capital = section("capital_snapshot", "capital_snapshot")
+            surface = capital["meta"]["surfaces"]["capital_snapshot"]
+            payload["meta"]["surfaces"]["capital_snapshot"] = surface
+            payload["data"]["portfolio_book_summary"] = capital.get("data") or {
+                **{key: None for key in ("totalNav", "totalCash", "grossExposure", "pnlToday", "total_pnl", "currency", "as_of")},
+                "persona_breakdown": [], "unavailable_reasons": {"capital_snapshot": surface.get("reason", "capital_unavailable")},
+            }
+        return payload
 
     # -----------------------------------------------------------------------
     # 8. Loop Throughput
