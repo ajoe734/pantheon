@@ -928,6 +928,119 @@ class PaperAccountDurableHistoryReadFailureDiagnosticTest(unittest.TestCase):
         self.assertEqual(len(logged_message), 300)
         self.assertTrue(logged_message.endswith("..."))
 
+    def test_durable_read_failure_redacts_escaped_brace_headers_and_unclosed_quoted_values(self):
+        import json as _json
+        import logging
+        from unittest.mock import patch
+
+        cases = [
+            (
+                "double_json_escaped_headers_with_brace_in_value",
+                _json.dumps(
+                    _json.dumps(
+                        {
+                            "headers": {
+                                "Ocp-Apim-Subscription-Key": "prefix}SYNTHETIC_CREDENTIAL_987",
+                            },
+                            "detail": "503",
+                        }
+                    )
+                ),
+                ["SYNTHETIC_CREDENTIAL_987", "Ocp-Apim-Subscription-Key"],
+                "503",
+            ),
+            (
+                "unclosed_double_quoted_password",
+                'connection error password="SYNTHETIC_LEAK_C',
+                ["SYNTHETIC_LEAK_C"],
+                "connection error password=[redacted]",
+            ),
+            (
+                "unclosed_double_quoted_headers_string",
+                'request failed headers="Custom: SYNTHETIC_LEAK_D',
+                ["SYNTHETIC_LEAK_D", "Custom:"],
+                "request failed headers=[redacted]",
+            ),
+            (
+                "triple_json_and_repr_escaped_headers_with_inner_quotes_and_braces",
+                _json.dumps(
+                    _json.dumps(
+                        _json.dumps(
+                            {
+                                "headers": {
+                                    "Ocp-Apim-Subscription-Key": 'a"}b}SYNTHETIC_TRIPLE_1',
+                                },
+                                "detail": "502",
+                            }
+                        )
+                    )
+                )
+                + " "
+                + repr(_json.dumps({"headers": {"X-Auth": 'v"x}SYNTHETIC_REPR_2'}, "status": 504})),
+                ["SYNTHETIC_TRIPLE_1", "SYNTHETIC_REPR_2", "Ocp-Apim-Subscription-Key", "X-Auth"],
+                "504",
+            ),
+            (
+                "escaped_and_unclosed_secret_kv_headers_and_tuples",
+                _json.dumps(_json.dumps({"password": 'prefix"SYNTHETIC_ESC_PW_1', "detail": "503"}))
+                + " "
+                + _json.dumps('connection error password="SYNTHETIC_ESC_UNCLOSED_2'),
+                ["SYNTHETIC_ESC_PW_1", "SYNTHETIC_ESC_UNCLOSED_2"],
+                "503",
+            ),
+            (
+                "unclosed_single_quoted_headers_and_standalone_header_comma_and_tuple",
+                "X-Custom: \"prefix, SYNTHETIC_COMMA_3\" "
+                "('X-Service-Cred', 'prefix)SYNTHETIC_TUPLE_4') "
+                "headers='Custom: SYNTHETIC_SINGLE_HDR_5",
+                ["SYNTHETIC_COMMA_3", "SYNTHETIC_TUPLE_4", "SYNTHETIC_SINGLE_HDR_5"],
+                "headers=[redacted]",
+            ),
+            (
+                "unclosed_standalone_header_with_comma",
+                'X-Custom: "prefix, SYNTHETIC_UNCLOSED_COMMA',
+                ["SYNTHETIC_UNCLOSED_COMMA"],
+                "X-Custom: [redacted]",
+            ),
+            (
+                "unclosed_header_tuple_with_paren",
+                "('X-Service-Cred', 'prefix)SYNTHETIC_UNCLOSED_TUPLE",
+                ["SYNTHETIC_UNCLOSED_TUPLE"],
+                "(X-Service-Cred: [redacted])",
+            ),
+        ]
+
+        for label, payload, forbidden, expected_fragment in cases:
+            with self.subTest(case=label):
+                def _failing_snapshot(_ids, _tenant, _msg=payload):
+                    raise OSError(_msg)
+
+                reader = self._make_reader(_failing_snapshot)
+                clock = [2000.0]
+                with patch("services.telemetry.ingest_svc.time.monotonic", side_effect=lambda: clock[0]):
+                    with self.assertLogs("services.telemetry.ingest_svc", level=logging.WARNING) as cm:
+                        first = reader.complete_paper_account_history(self.bindings[-1], self.bindings)
+                        clock[0] = 2100.0
+                        second = reader.complete_paper_account_history(self.bindings[-1], self.bindings)
+                        clock[0] = 2300.0
+                        third = reader.complete_paper_account_history(self.bindings[-1], self.bindings)
+
+                expected = {
+                    "complete": False,
+                    "reason": "paper_account_durable_history_read_failed",
+                    "error_class": "OSError",
+                }
+                for result in (first, second, third):
+                    self.assertEqual(result, expected)
+                # Rate limit retained: 1 log inside 300s window, 2nd after window elapses.
+                self.assertEqual(len(cm.output), 2, cm.output)
+                for line in cm.output:
+                    for secret in forbidden:
+                        self.assertNotIn(secret, line, f"secret {secret!r} leaked in {line!r}")
+                    self.assertIn(expected_fragment, line)
+                    logged_message = line.split("message=", 1)[1]
+                    self.assertLessEqual(len(logged_message), 300)
+
 
 if __name__ == "__main__":
     unittest.main()
