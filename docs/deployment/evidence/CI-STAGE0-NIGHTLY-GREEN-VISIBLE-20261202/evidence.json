@@ -1,10 +1,12 @@
 {
   "schema_version": "pantheon.ci-stage0-nightly-green-visible.evidence.v1",
   "task_id": "CI-STAGE0-NIGHTLY-GREEN-VISIBLE-20261202",
-  "recorded_at_utc": "2026-12-04T00:42:00Z",
-  "delivery_state": "locally_validated_pending_ac7_operator_decision_and_ci_proof",
-  "base_commit": "b18db15c8e7f383ccba8bf31bc0ba660f158f084",
+  "recorded_at_utc": "2026-12-04T02:31:00Z",
+  "delivery_state": "ready_for_review_pending_merge_and_two_scheduled_nights",
+  "base_commit": "52e366f8fb496f8b0e66bc039eba150a42971eee",
   "anchor_commit": "1e8d7f327dbb1819d951ef2aade55566884a3937",
+  "prior_validated_commit": "fe4a3035a1ab5b65a1374fd16352b8384fade271",
+  "tested_workflow_dispatch_commit": "2dfa731dc4807a7b4ca7bdc6d0260eec10527245",
   "superseded_uncondensed_evidence_sha256": "1078aa661159b3dc21a675fc8565f13320066c41b6b98e371050654b0d1603e2",
   "baseline_failing_run": {
     "database_id": 46747642442,
@@ -22,7 +24,12 @@
   },
   "verify_targets": {
     "persona": {
-      "locks": ["dependencies/locks/services-control-plane-persona.txt", "dependencies/locks/root-tests.txt"],
+      "locks": [
+        "dependencies/locks/services-control-plane-persona.txt",
+        "dependencies/locks/root-tests.txt",
+        "dependencies/locks/services-research-vectorbt.txt"
+      ],
+      "lock_justification": "test_persona_strategy_discovery.py exercises ReplicationGate / VectorbtBackend without injection; services-research-vectorbt.txt is installed in a separate --require-hashes pip step (64/64 hashes present, 0 version conflicts across 100 unique packages).",
       "before": {"runner": "unittest discover", "collected": 131, "passed": 127, "errors": 4, "status": "failed"},
       "after": {
         "runner": "python3 -m pytest -q services/control-plane/persona",
@@ -133,7 +140,12 @@
     "workflow_active_on_default_dev": true,
     "run_url_prefix": "https://github.com/ajoe734/pantheon/actions/runs/",
     "raw_14_runs_snapshot_sha256": "06d1b086a3479b576dce84b8cb061d2cc6056998cd43598fefbbaab7711d5d0d",
-    "summary": "All 14 latest scheduled runs (47020296518 newest on 2026-12-03T02:30:47Z through 44517945334 on 2026-11-19T11:47:28Z) concluded failure with created_at == run_started_at. Configured 03:17Z cron is unchanged; no fallback scheduler or timer was added.",
+    "summary": "All 14 latest scheduled runs (47020296518 newest on 2026-12-03T02:30:47Z through 44517945334 on 2026-11-19T11:47:28Z) concluded failure with created_at == run_started_at. Configured 03:17Z cron is unchanged; no external trigger, timer, or fallback scheduler was added.",
+    "operator_decision": {
+      "directive": "DEC04_STAGE0_KEEP_NATIVE_SCHEDULE_AND_PROVE_SOURCE",
+      "selected_option": "B_accept_github_best_effort_schedule",
+      "summary": "Retain GitHub's active 17 3 * * * (03:17Z) native schedule on dev with zero new recurring jobs, timers, credentials, or writers; keep historical run timestamps and GitHub documentation limits recorded."
+    },
     "last_14_scheduled_runs": [
       {"id": 47020296518, "created_at": "2026-12-03T02:30:47Z", "run_started_at": "2026-12-03T02:30:47Z", "conclusion": "failure", "head_sha": "9fb826f8d36d7053ecb231cfc105302968d70823"},
       {"id": 46747642442, "created_at": "2026-12-01T21:19:57Z", "run_started_at": "2026-12-01T21:19:57Z", "conclusion": "failure", "head_sha": "e5cdd342124bcc2928c28eba8b0b8d94007c5204"},
@@ -162,16 +174,47 @@
       ],
       "documented_behavior": "GitHub documents that scheduled workflows can be delayed or have queued jobs dropped during high GitHub Actions load, with no delivery SLA. GitHub run records show created_at == run_started_at well past 03:17Z, but do not identify each intended scheduled-day slot or prove the individual provider-side cause."
     },
-    "recurring_job_or_timer_added": false,
-    "proposed_start_mechanisms_for_operator": [
-      {"option": "A_recommended_gcp_cloud_scheduler", "summary": "Single GCP Cloud Scheduler job at 03:17Z daily posting workflow_dispatch (ref=dev, mode=stage0) with narrow actions:write token; keep schedule fallback or gate dispatch flag for nightly-status.", "runtime_budget": "1 Cloud Scheduler job, 1 POST/day (~200 B), 0 local files/tables."},
-      {"option": "B_accept_github_best_effort_schedule", "summary": "Keep native 17 3 * * * GitHub Actions schedule with no external trigger and accept multi-hour variance or occasional dropped nights.", "runtime_budget": "Zero new jobs, timers, credentials, or writers."},
-      {"option": "C_ops_host_systemd_timer", "summary": "Single systemd timer on an operator-designated always-on ops host at 03:17Z invoking gh workflow run stage-0-ci.yml --ref dev -f mode=stage0.", "runtime_budget": "1 systemd timer, 1 dispatch/day, journald-capped log."}
-    ]
+    "recurring_job_or_timer_added": false
   },
   "workflow_dispatch_proof": {
-    "status": "held_by_ac7_operator_decision_hold",
-    "reason": "All 3 admitted smoke fixtures are now fixed and locally verified (with and without editable install), and evidence.json is within the 400-line diff budget. Per DEC04_STAGE0_RESUME_EXISTING_SOURCE_PROOF, CI workflow_dispatch, issue mutation, and PR handoff remain governed by the original Human/Ops hold pending AC7 start-mechanism choice (A/B/C) and final scheduled proof."
+    "status": "passed",
+    "counts_toward_ac9_scheduled_nights": false,
+    "prior_attempt_run": {
+      "database_id": 47239330902,
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/47239330902",
+      "head_sha": "897b033ecf61a9eceefe239ba51ebeab0503eac2",
+      "conclusion": "failure",
+      "summary": "70 succeeded, 5 skipped (including Report nightly stage-0 status), 1 failed: Verify changed services (persona) job 144736868370 failed 1/225 tests (vectorbt backend unavailable). Fixed in 2dfa731dc4807a7b4ca7bdc6d0260eec10527245 by adding services-research-vectorbt.txt (--require-hashes)."
+    },
+    "passing_run": {
+      "database_id": 47245876029,
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/47245876029",
+      "ref": "task/CI-STAGE0-NIGHTLY-GREEN-VISIBLE-20261202",
+      "mode": "stage0",
+      "head_sha": "2dfa731dc4807a7b4ca7bdc6d0260eec10527245",
+      "created_at": "2026-12-04T01:43:27Z",
+      "run_started_at": "2026-12-04T01:43:27Z",
+      "updated_at": "2026-12-04T02:28:46Z",
+      "conclusion": "success",
+      "job_counts": {"succeeded": 71, "skipped": 5, "failed": 0, "total": 76},
+      "nightly_status_job": {"check_run_id": 144769409484, "name": "Report nightly stage-0 status", "conclusion": "skipped"},
+      "ci_nightly_stage0_issues_count_after_run": 0,
+      "key_check_runs": {
+        "discover_targets": {"check_run_id": 144748911322, "conclusion": "success"},
+        "plan_in_image_import_smoke": {"check_run_id": 144748911002, "conclusion": "success"},
+        "baseline_stage0_gate": {"check_run_id": 144750195946, "conclusion": "success"},
+        "verify_persona": {"check_run_id": 144768187451, "conclusion": "success"},
+        "verify_bff": {"check_run_id": 144768187505, "conclusion": "success"},
+        "verify_cron": {"check_run_id": 144768187550, "conclusion": "success"},
+        "verify_governance_api": {"check_run_id": 144768187673, "conclusion": "success"},
+        "docker_build_research_base": {"check_run_id": 144768187442, "conclusion": "success"},
+        "docker_build_persona": {"check_run_id": 144768187429, "conclusion": "success"}
+      }
+    }
+  },
+  "acceptance_9_scheduled_nights": {
+    "status": "pending_merge_and_two_green_scheduled_nights",
+    "summary": "Manual workflow_dispatch proof satisfies AC3 only and does not count toward AC9. After merge to dev, the chain remains reported as merged until the first two scheduled nightly runs on refs/heads/dev pass every job."
   },
   "local_validation": {
     "commands": [
@@ -180,20 +223,15 @@
       "/usr/bin/python3 -m unittest scripts/test_ci_stage0.py -> 37 tests OK",
       ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py check -> test inventory ok",
       ".venv-pantheon/bin/python3 -m unittest scripts.test_branch_ci_gate_selection -> 28 tests OK",
-      ".venv-pantheon/bin/python3 -m pytest -q scripts/test_ci_docs_only_change.py scripts/test_dev_direct_ssh_workflow_contract.py scripts/test_dev_deploy_worktree_isolation_contract.py scripts/test_verify_hosted_scenarios.py scripts/test_check_service_lock_shared_deps.py -> 75 passed",
+      ".venv-pantheon/bin/python3 -m pytest -q scripts/test_ci_docs_only_change.py scripts/test_dev_direct_ssh_workflow_contract.py scripts/test_dev_deploy_worktree_isolation_contract.py scripts/test_verify_hosted_scenarios.py scripts/test_check_service_lock_shared_deps.py -> 76 passed",
       "env -u PYTHONPATH $PANTHEON_DEPENDENCY_PYTHON persona pytest + smoke -> 225 passed (3 subtests), 60/60 smoke passed",
       "env -u PYTHONPATH $PANTHEON_DEPENDENCY_PYTHON bff py_compile + audit + pytest + -m smoke_test + -m smoke_test_incident -> 66 passed (7+25+34), 26/26 & 21/21 smoke passed",
       "env -u PYTHONPATH $PANTHEON_DEPENDENCY_PYTHON cron pytest + smoke_test.py -> 102 passed (20 subtests), 4/4 smoke passed",
       "env -u PYTHONPATH $PANTHEON_DEPENDENCY_PYTHON governance-api pytest (7 modules) + all 6 smoke scripts -> 222 passed (3 subtests), approval 29/29, evolution 16/16, 4/4 other smoke passed",
-      "python3 scripts/git/diff_budget.py --base b18db15c8e7f383ccba8bf31bc0ba660f158f084 --head HEAD -> exit 0 (evidence.json <= 400 lines)"
+      "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD -> exit 0 (docs/evidence <= 400 lines)",
+      "$PANTHEON_DEPENDENCY_PYTHON scripts/git/check_commit_trailers.py --range origin/dev..HEAD --skip-merge --delivery-class auto -> exit 0",
+      "git diff --name-status origin/dev HEAD | python3 scripts/check_staged_generated_files.py --diff-name-status -> exit 0"
     ],
     "existing_tests_weakened_or_deleted": false
-  },
-  "blockers_for_operator": [
-    {
-      "id": "ACCEPTANCE_7_GITHUB_SCHEDULER_START_MECHANISM",
-      "acceptance_criterion": 7,
-      "summary": "All 14 latest scheduled Stage 0 runs (newest 47020296518 on 2026-12-03T02:30:47Z) failed and show created_at == run_started_at well away from 03:17Z, while GitHub documents load delays/drops without identifying intended slots or individual causes. Preserving original Human/Ops hold for operator choice among Option A (GCP Cloud Scheduler), Option B (keep native GitHub schedule), or Option C (ops-host systemd timer), and authorization to run workflow_dispatch proof / PR handoff."
-    }
-  ]
+  }
 }
