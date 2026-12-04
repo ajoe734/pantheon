@@ -9,7 +9,12 @@
     "PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112"
   ],
   "merge_target": "dev",
-  "base_sha": "9a93a991e35404be1baeb18b7304736506ed10e5",
+  "base_sha": "3e3795c610c0f691399ecfef6e462b2076b4b4ae",
+  "base_sync": {
+    "previous_approved_head": "0f4d09dd86f541eedd9fab681771503fbe61b10a",
+    "reason": "Branch CI run 47359254624 on 0f4d09dd86f541eedd9fab681771503fbe61b10a failed shard 0 solely in unrelated test_agora_servant_revisions_and_report.py. Merged current origin/dev (3e3795c610c0f691399ecfef6e462b2076b4b4ae, PR #8444 Agora fixture clock fix) into PR #8447 without rewriting history or touching Agora files in PR scope; Persona implementation and tests remain byte-identical to 0f4d09dd86f541eedd9fab681771503fbe61b10a.",
+    "controller_sha256": "663674c4f376e974c4a8970041e04db63b72d9a233af44a0995d61ac3408a07a"
+  },
   "delivery_state": "source_ready_for_independent_review",
   "independent_review": "Pending assigned reviewer (Codex) exact-head decision in canonical TaskStore; no approval manufactured.",
   "hosted_acceptance": "Not claimed; PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112 retains Dev release, verified actual root, and next natural daily/inbox observation.",
@@ -91,31 +96,31 @@
       "batch": "meeting-action-execution-full",
       "command": "timeout 300s .venv-pantheon/bin/python3 -m pytest services/persona/test_meeting_action_execution.py -q --tb=short",
       "exit_status": 0,
-      "result": "131 passed, 1 skipped (PG-only without RESEARCH_MEETING_TEST_DSN), 143.97s; plus focused 3 passed (7.71s) after trimming trailing blank line at EOF."
+      "result": "131 passed, 1 skipped (PG-only without RESEARCH_MEETING_TEST_DSN), 129.73s on merged origin/dev (3e3795c610c0f691399ecfef6e462b2076b4b4ae)."
     },
     {
       "batch": "persona-cycle-controller-full",
       "command": "timeout 300s .venv-pantheon/bin/python3 -m pytest services/persona/test_persona_cycle_controller.py -q --tb=short",
       "exit_status": 0,
-      "result": "138 passed, 159.33s; covers both observed live shapes, gross-vs-net book variants, differing versions/scopes, bool/int/float distinction, escaped/unicode content, fit-path, revision turns, and hard oversize refusal."
+      "result": "138 passed, 143.53s on merged origin/dev; covers both observed live shapes, gross-vs-net book variants, differing versions/scopes, bool/int/float distinction, escaped/unicode content, fit-path, revision turns, and hard oversize refusal."
     },
     {
-      "batch": "persona-ooda-runtime",
-      "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest integrations/openclaw/test_persona_ooda_runtime.py -q --tb=short",
+      "batch": "persona-ooda-runtime-and-meeting-triggers",
+      "command": "timeout 180s .venv-pantheon/bin/python3 -m pytest integrations/openclaw/test_persona_ooda_runtime.py services/persona/test_meeting_triggers.py -q --tb=short",
       "exit_status": 0,
-      "result": "45 passed, 8.94s."
+      "result": "119 passed (45 OODA runtime + 74 meeting triggers), 16.27s on merged origin/dev."
     },
     {
       "batch": "consultation-loop-and-followthrough-acceptance",
-      "command": "timeout 180s .venv-pantheon/bin/python3 -m pytest services/consultation/tests/test_persona_meeting_action_loop.py acceptance/test_meeting_action_followthrough.py -q --tb=short",
+      "command": "timeout 240s .venv-pantheon/bin/python3 -m pytest services/consultation/tests/test_persona_meeting_action_loop.py acceptance/test_meeting_action_followthrough.py -q --tb=short",
       "exit_status": 0,
-      "result": "221 passed, 18 skipped (PG-only without DSN), 60.64s."
+      "result": "221 passed, 18 skipped (PG-only without DSN), 34.20s on merged origin/dev."
     },
     {
-      "batch": "meeting-triggers",
-      "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest services/persona/test_meeting_triggers.py -q --tb=short",
+      "batch": "agora-clock-fixture-regression-check",
+      "command": "timeout 180s .venv-pantheon/bin/python3 -m pytest services/control-plane/bff/tests/test_agora_servant_revisions_and_report.py -q --tb=short",
       "exit_status": 0,
-      "result": "74 passed, 15.83s."
+      "result": "13 passed, 14.63s; confirms merged PR #8444 Agora clock fix passes cleanly with no Agora files touched in PR #8447 diff."
     },
     {
       "batch": "syntax-and-diff-check",
@@ -125,9 +130,9 @@
     },
     {
       "batch": "read-only-owner-saved-repros",
-      "command": "read-only in-memory exec of final services/persona/persona_cycle_controller.py inside pantheon-persona-1 against both 2026-12-04 saved packets",
+      "command": "read-only in-memory exec of merged services/persona/persona_cycle_controller.py (sha256 663674c4f376e974c4a8970041e04db63b72d9a233af44a0995d61ac3408a07a) inside pantheon-persona-1 against both 2026-12-04 saved packets with SET TRANSACTION READ ONLY",
       "exit_status": 0,
-      "result": "both exact owner-saved repros fit <= 65,536 bytes on initial (63,069 B and 64,115 B, zero excerpts truncated) and revision turns (65,536 B), with all citations, evidence links, valuations, positions, lossless reconstruction, and oversize refusal verified."
+      "result": "both exact owner-saved repros fit <= 65,536 bytes on initial (63,069 B and 64,115 B) and revision turns (65,534 B and 65,535 B), with all citations (11 and 9), unchanged inputs, and hard oversize refusal (103,069 B and 104,115 B) verified."
     }
   ],
   "residual_findings": []
