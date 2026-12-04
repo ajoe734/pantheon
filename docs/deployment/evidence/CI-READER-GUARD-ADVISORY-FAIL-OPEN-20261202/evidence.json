@@ -1,0 +1,211 @@
+{
+  "task_id": "CI-READER-GUARD-ADVISORY-FAIL-OPEN-20261202",
+  "status": "implemented_source_verified_hosted_acceptance_pending",
+  "delivery_state": "source change ready for independent review; chain not yet merged and not accepted",
+  "owner": "Antigravity",
+  "reviewer": "Claude2",
+  "origin_dev_sha_at_start": "a73f32fa57c269adc572fd3f39a51dc668d8a663",
+  "origin_dev_sha_rebased": "8c67c4bb8d588058f6ea42de88c1e2cbcd86f166",
+  "constraints_kept": [
+    "no VM or SSH access of any kind; no operator keys read",
+    "build-input-inventory.json and reader site fingerprinting are unchanged (owned by CI-READER-AUDIT-SITE-FINGERPRINT-20261202)",
+    "docs/operations/problem-register.md is unchanged",
+    "deploy workflows (.github/workflows/nightly-publish-cut.yml, .github/workflows/nonprod-deploy.yml), quiet window logic, RETAINED_BUILD_INPUTS, and is_non_build_input are unchanged",
+    "no new required check, no new gate, no new job, no new recurring job or persistent writer"
+  ],
+  "empirical_github_api_proof": {
+    "why_jobs_step_conclusion_is_insufficient": "GitHub Actions REST API (/repos/{owner}/{repo}/actions/runs/{run_id}/jobs) reports status='completed' and conclusion='success' for a step with continue-on-error: true even when the step exits non-zero. The real outcome is carried by GET /repos/{owner}/{repo}/check-runs/{job_id}/annotations (annotation_level == 'failure').",
+    "real_20261201_and_20261202_runs_inspected": [
+      {
+        "commit_sha": "2b8a2d249f10ccd176b664873ee0696d4c558986",
+        "pr": "#8199 (CI-READER-GUARD-ON-SCANNED-CHANGES-20261201 merge with stale inventory)",
+        "workflow_run_id": 46700524089,
+        "attempt_1_run_conclusion": "failure (Test sweep shard 11 failed; Smoke acceptance passed)",
+        "attempt_2_run_conclusion": "cancelled",
+        "smoke_job_id": 142877870852,
+        "smoke_job_head_sha": "2b8a2d249f10ccd176b664873ee0696d4c558986",
+        "smoke_job_conclusion": "success",
+        "guard_step_name": "Build-input reader inventory guard",
+        "guard_step_status": "completed",
+        "guard_step_conclusion": "success",
+        "check_run_annotations_count": 2,
+        "check_run_annotations": [
+          {
+            "annotation_level": "failure",
+            "title": "",
+            "message": "Process completed with exit code 1."
+          },
+          {
+            "annotation_level": "failure",
+            "title": "Build-input reader inventory guard",
+            "message": "Build-input reader inventory guard failed on push; refresh docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json"
+          }
+        ]
+      },
+      {
+        "commit_sha": "3c769d958718d5a1fdd1bed1535aa5d251840a2a",
+        "note": "Dev push at 2026-12-01T18:50:24Z while inventory was still stale prior to #8197",
+        "workflow_run_id": 46719397382,
+        "workflow_run_conclusion": "success",
+        "smoke_job_id": 142953611796,
+        "smoke_job_head_sha": "3c769d958718d5a1fdd1bed1535aa5d251840a2a",
+        "smoke_job_conclusion": "success",
+        "guard_step_status": "completed",
+        "guard_step_conclusion": "success",
+        "check_run_annotations_count": 2,
+        "check_run_annotations": [
+          {
+            "annotation_level": "failure",
+            "title": "",
+            "message": "Process completed with exit code 1."
+          },
+          {
+            "annotation_level": "failure",
+            "title": "Build-input reader inventory guard",
+            "message": "Build-input reader inventory guard failed on push; refresh docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json"
+          }
+        ]
+      },
+      {
+        "commit_sha": "e5cdd342124bcc2928c28eba8b0b8d94007c5204",
+        "pr": "#8197 (refreshed inventory)",
+        "workflow_run_id": 46731994933,
+        "workflow_run_conclusion": "success",
+        "smoke_job_id": 143004025547,
+        "smoke_job_head_sha": "e5cdd342124bcc2928c28eba8b0b8d94007c5204",
+        "smoke_job_conclusion": "success",
+        "guard_step_status": "completed",
+        "guard_step_conclusion": "success",
+        "check_run_annotations_count": 0,
+        "check_run_annotations": []
+      },
+      {
+        "commit_sha": "ead5e9ca3e71ea4c39a6c278b035789bd7cd3092",
+        "note": "Dev push at 2026-12-02T01:50:22Z showing benign non-failure annotations from apt mirror fallback",
+        "workflow_run_id": 46790382883,
+        "workflow_run_conclusion": "success",
+        "smoke_job_id": 143154990236,
+        "smoke_job_conclusion": "success",
+        "check_run_annotations_count": 2,
+        "check_run_annotations": [
+          {
+            "annotation_level": "notice",
+            "title": "",
+            "message": "falling back to registered Ubuntu mirror mirrors.mit.edu (noble), signed-by /usr/share/keyrings/ubuntu-archive-keyring.gpg"
+          },
+          {
+            "annotation_level": "warning",
+            "title": "",
+            "message": "primary apt update failed (exit 124)"
+          }
+        ]
+      }
+    ]
+  },
+  "acceptance": {
+    "1_advisory_guard_on_every_event": {
+      "file": ".github/workflows/branch-ci.yml",
+      "step": "Build-input reader inventory guard (in Smoke acceptance)",
+      "change": "continue-on-error changed from '${{ github.event_name == \"push\" }}' to true",
+      "preserved": [
+        "No step `if` condition and no job `if` condition on Smoke acceptance or its needed jobs (trailers, generated-files)",
+        "Runs on every pull request to dev (including docs-only PRs under #8197/#8213) and every dev push",
+        "Still emits ::error title=Build-input reader inventory guard::... annotation, appends ### ... to $GITHUB_STEP_SUMMARY, and exits with $status so GitHub records the failure annotations on the Smoke acceptance check-run",
+        "Never changes the Smoke acceptance job or Branch CI run conclusion on pull_request or push"
+      ]
+    },
+    "2_placement_errors_and_tests": {
+      "file": "scripts/test_auto_deploy_dev_pair.py",
+      "changes": [
+        "READER_GUARD_CONTINUE_ON_ERROR changed from '${{ github.event_name == \"push\" }}' to True",
+        "_reader_guard_placement_errors now requires step.get('continue-on-error') is True (advisory on every event) and additionally checks on.push includes 'dev' with no narrowing keys (paths/paths-ignore), alongside the existing on.pull_request checks",
+        "test_reader_guard_runs_unconditionally_on_every_pull_request additionally asserts continue-on-error is True, the ::error annotation line, $GITHUB_STEP_SUMMARY write, and exit \"$status\" remain in the step run script",
+        "test_reader_guard_placement_check_rejects_narrowed_trigger replaced the old 'never_blocks' mutation (continue-on-error: True, which is now required) with 'blocks_pull_requests' (continue-on-error: '${{ github.event_name == \"push\" }}'), renamed 'blocks_dev_push' to 'blocks_all_events' (still popping continue-on-error), and added 'explicit_false', 'push_paths', 'push_paths_ignore', and 'push_not_dev' mutations (total 20 mutation cases, up from 16)"
+      ]
+    },
+    "3_selector_fail_open_design": {
+      "file": "scripts/auto_deploy_dev_pair.py",
+      "function": "candidate_reader_audit(backend, sha)",
+      "how_selector_learns_result": [
+        "Invoked in inspect_pair only when coherent_served, served_frontend == candidate_frontend, and non_runtime_change_count(backend, served_backend, candidate_backend) is not None.",
+        "Step 1: GET /repos/ajoe734/pantheon/actions/workflows/branch-ci.yml/runs?branch=dev&per_page=100&event=push&head_sha=<candidate_backend>. Picks the highest-id run matching head_branch=='dev', event=='push', head_sha==candidate_backend and verifies _green(latest, candidate_backend).",
+        "Step 2: GET /repos/ajoe734/pantheon/actions/runs/{run_id}/jobs?per_page=100. Rejects truncated job lists (total_count > len(jobs) or len(jobs) >= 100), finds the unique 'Smoke acceptance' job, verifies job.id is int, job.head_sha == candidate_backend, job.run_id == run_id, job.head_branch in (None, 'dev'), job.status == 'completed', job.conclusion == 'success', and finds the unique 'Build-input reader inventory guard' step with status == 'completed' and conclusion == 'success'.",
+        "Step 3: GET /repos/ajoe734/pantheon/check-runs/{job_id}/annotations?per_page=100. Rejects non-list/malformed payloads or len(annotations) >= 50 (GitHub's 50-annotation cap per job, where truncation could hide a guard failure). Rejects any annotation with annotation_level == 'failure' (specifically classifying title=='Build-input reader inventory guard' or matching message as reason='guard_failed', and any other failure annotation as reason='smoke_job_failure_annotation'). Only if none is found does it return matched=True.",
+        "Not a different commit's checkout: the selector never reads its local git working tree (which is dev tip, not necessarily candidate_backend); it binds both the dev push workflow run (push events check out the exact head_sha rather than a PR merge ref) and the Smoke acceptance job's own head_sha to candidate_backend.",
+        "Fail-open behaviour and logging: when audit['matched'] is True, inspect_pair returns state='report_only_no_deploy' with result['reader_audit'] and summary_lines logs 'reader audit matched (Branch CI run <id> job <id>)'. When audit['matched'] is False for any reason (guard failed, run/job/step missing or not success, commit mismatch, truncation, or API exception), inspect_pair records result['reader_audit'] and result['non_build_input_changed_file_count'] and falls through to normal dispatch; summary_lines logs 'reader audit did not match for backend <sha> (<reason>...); non-build-input skip disabled (fail open...)'."
+      ]
+    },
+    "4_real_20261201_replays": {
+      "tests_added_in_scripts_test_auto_deploy_dev_pair_py": [
+        "test_real_20261201_e5cdd3421_matched_audit_skips_non_build_input_only_change",
+        "test_real_20261201_2b8a2d249_failed_audit_never_skips_even_when_run_and_step_report_success",
+        "test_real_20261201_2b8a2d249_cancelled_attempt_fails_open_in_candidate_reader_audit",
+        "test_real_20261201_3c769d958_green_run_with_failed_guard_annotation_dispatches",
+        "test_real_20261202_benign_notice_and_warning_annotations_still_skip",
+        "test_build_input_change_never_skips_and_makes_zero_reader_audit_reads",
+        "test_reader_audit_checks_exact_selected_ancestor_not_dev_tip",
+        "test_reader_audit_rejects_smoke_job_bound_to_different_commit",
+        "test_missing_failed_unknown_or_unreadable_reader_audit_never_skips (12 parametrized failure modes: runs/jobs/annotations API errors, missing smoke job, missing guard step, skipped/failed guard step, untitled failure annotation, 50-annotation truncation cap, jobs list truncation, malformed annotations, newer non-green run)",
+        "test_reader_audit_adds_at_most_three_reads_on_non_build_input_only_candidate"
+      ]
+    },
+    "5_unchanged_boundaries": {
+      "deploy_workflows_changed": false,
+      "quiet_window_logic_changed": false,
+      "retained_build_inputs_changed": false,
+      "is_non_build_input_changed": false,
+      "new_required_check_or_gate_or_job": false
+    },
+    "6_runtime_budget": {
+      "new_recurring_job": false,
+      "new_persistent_writer_or_file": false,
+      "added_api_calls_when_build_input_or_frontend_changed_or_noop": 0,
+      "added_seconds_when_build_input_or_frontend_changed_or_noop": 0,
+      "added_api_calls_when_non_build_input_only_candidate": "at most 3 read-only GitHub GET requests (branch-ci.yml runs for head_sha, run jobs, Smoke acceptance check-run annotations)",
+      "measured_seconds_when_non_build_input_only_candidate": {
+        "commit_sha": "e5cdd342124bcc2928c28eba8b0b8d94007c5204",
+        "run_id": 46731994933,
+        "job_id": 143004025547,
+        "runs_s": 0.603,
+        "jobs_s": 1.572,
+        "annotations_s": 0.513,
+        "total_s": 2.688,
+        "note": "Measured sequentially via three gh api CLI calls (includes CLI startup overhead; urllib in auto_deploy_dev_pair.py is bounded within the existing 5-minute dev-pair job timeout)"
+      }
+    },
+    "7_hosted_acceptance": "pending: accepted only after merge when the first dev pair selector run that sees a non-build-input-only candidate logs whether the audit matched and skips or dispatches accordingly, and one pull request with a stale audit shows the Build-input reader inventory guard error annotation while its Smoke acceptance passes. Until then the chain is reported as merged only after merge.",
+    "8_no_test_weakened_or_deleted": {
+      "deleted_tests": 0,
+      "changed_assertions": [
+        "scripts/test_auto_deploy_dev_pair.py: _reader_guard_placement_errors and test_reader_guard_placement_check_rejects_narrowed_trigger updated per Acceptance 2 from requiring PR-blocking continue-on-error ('${{ github.event_name == \"push\" }}') to requiring always-advisory continue-on-error (True) plus unconditional dev push trigger; 'never_blocks' mutation replaced with 'blocks_pull_requests' and 4 new mutations added.",
+        "scripts/test_auto_deploy_dev_pair.py: test fixture Client extended with ci_jobs and annotations dicts and /check-runs/{job_id}/annotations handling, defaulting unspecified Branch CI run ids to a matched Smoke acceptance job with empty annotations (same pattern as setup_pair defaulting frontend.gate to green) so existing unrelated selector tests keep testing their own assertions without modification."
+      ]
+    }
+  },
+  "validation": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_auto_deploy_dev_pair.py --deselect scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory --deselect scripts/test_auto_deploy_dev_pair.py::test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201 scripts/test_dev_green_commit_deploy_trigger.py scripts/test_ci_docs_only_change.py",
+      "exit_status": 0,
+      "result": "276 passed, 2 deselected in 11.96s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_auto_deploy_dev_pair.py -k 'reader_guard_placement or reader_guard_runs or reader_audit or real_20261201 or real_20261202 or build_input_change_never_skips'",
+      "exit_status": 0,
+      "result": "43 passed, 188 deselected in 3.01s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m unittest scripts.test_branch_ci_gate_selection scripts.test_ci_worker_sandbox_provision",
+      "exit_status": 0,
+      "result": "Ran 39 tests in 9.640s - OK"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_agora_workshop_restart_persistence_smoke.py -k branch_ci",
+      "exit_status": 0,
+      "result": "2 passed, 41 deselected in 0.51s"
+    }
+  ],
+  "residual_findings": [
+    "Because .github/workflows/branch-ci.yml is scanned by _reader_sites with file-level scope_sha256 and build-input-inventory.json is deliberately untouched here (owned by CI-READER-AUDIT-SITE-FINGERPRINT-20261202), the advisory Build-input reader inventory guard step will report a stale non_reader_audit annotation on this PR and on dev push until CI-READER-AUDIT-SITE-FINGERPRINT-20261202 lands or refreshes the inventory; under this change Smoke acceptance stays green on the PR and the dev pair selector fails open (does not skip) until the audit matches again.",
+    "Hosted acceptance (first live dev-pair selector run on a non-build-input-only candidate and live PR annotation with green Smoke acceptance) is pending the operator acceptance task after merge."
+  ]
+}

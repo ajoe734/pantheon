@@ -32,7 +32,7 @@ if str(_ADAPTER_DIR) not in sys.path:
 from consultation_provider import consult_agent_id, create_app as create_adapter_app  # noqa: E402
 from services.consultation import main as consultation_main  # noqa: E402
 from services.consultation import meetings as meetings_mod  # noqa: E402
-from services.consultation.client import ConsultationServiceClient, open_persona_meeting  # noqa: E402
+from services.consultation.client import ConsultationClientError, ConsultationServiceClient, open_persona_meeting  # noqa: E402
 from services.consultation.meeting_outputs import (  # noqa: E402
     configure_output_routing,
     output_routing_context,
@@ -2874,7 +2874,8 @@ def test_action_http_fault_then_genuine_receipt_and_tenant_isolation(tmp_path, m
 
 
 @pytest.mark.parametrize('decision', ['accept', 'return'])
-def test_two_meetings_adoption_actual_round_inputs_review_same_ticket(tmp_path, monkeypatch, decision):
+@pytest.mark.parametrize('followup', ['none', 'collision', 'collision_and_independent', 'legacy_frozen'])
+def test_two_meetings_adoption_actual_round_inputs_review_same_ticket(tmp_path, monkeypatch, decision, followup):
     import jsonschema
     from consultation_provider import _meeting_event_content_schema
     from services.consultation.meeting_outputs import read_meeting_actions
@@ -2906,6 +2907,10 @@ def test_two_meetings_adoption_actual_round_inputs_review_same_ticket(tmp_path, 
                                  'reason': 'Compared the stated criterion to the measured result: ' + decision,
                                  'acceptance_criterion': submitted['acceptance_criterion'],
                                  'evidence_refs': submitted['evidence_refs']}]}
+                if ctx['prior_actions'] and followup != 'none':
+                    synth['actions'] = [_adopted_action(cid, submitted['action_id'])]
+                    if followup in {'collision_and_independent', 'legacy_frozen'}:
+                        synth['actions'].append(_adopted_action(cid, 'independent-work'))
                 event = {'claims': [{'claim': 'Review the available evidence', 'evidence_refs': [cid]}], 'summary_evidence_refs': [cid], 'synthesis': synth}
                 jsonschema.validate(event, _meeting_event_content_schema(ctx))
                 return SimpleNamespace(event_content=event, summary=synth['summary'], evidence=[])
@@ -2949,11 +2954,49 @@ def test_two_meetings_adoption_actual_round_inputs_review_same_ticket(tmp_path, 
                                 'title': 'Actual result', 'source_refs': ['registered-input']}
         owner.more = 'remaining-keyset-token'
         second = convene('2026-W48')
+        if followup == 'legacy_frozen':
+            close = meetings_mod._close_persona_meeting
+            def crash(**kwargs):
+                raise RuntimeError('interrupted before dispatch')
+            monkeypatch.setattr(meetings_mod, '_close_persona_meeting', crash)
+            with pytest.raises(RuntimeError, match='interrupted before dispatch'):
+                meetings_mod.execute_persona_meeting(store=store, meeting_id=second['meeting_id'],
+                                                    tenant_id=TENANT, provider=Provider())
+            frozen = store.get_meeting(second['meeting_id'])
+            assert frozen['action_decision_frozen']
+            # Restore the exact older writer shape: collision still adopted,
+            # independent work plus valid review frozen before any dispatch.
+            cid = frozen['synthesis']['actions'][0]['source_refs'][0]
+            frozen['synthesis']['actions'].insert(0, _adopted_action(cid, t1['ticket_id']))
+            store.put_meeting(frozen)
+            monkeypatch.setattr(meetings_mod, '_close_persona_meeting', close)
+        if followup == 'collision_and_independent':
+            owner.malformed_once = True
+            with pytest.raises(MeetingOutputRoutingError, match='frozen decision retained'):
+                meetings_mod.execute_persona_meeting(store=store, meeting_id=second['meeting_id'],
+                                                    tenant_id=TENANT, provider=Provider())
+            frozen = store.get_meeting(second['meeting_id'])
+            assert frozen['action_decision_frozen'] and frozen['status'] != 'closed'
+            assert frozen['action_review_dispatches'][0]['status'] == 'recorded'
         m2 = meetings_mod.execute_persona_meeting(store=store, meeting_id=second['meeting_id'],
                                                tenant_id=TENANT, provider=Provider())
         assert m2['meeting_id'] != m1['meeting_id']
         assert m2['agenda'][0].startswith('Review previous work')
-        assert len(m2['prior_actions']) == 2 and m2['actions'] == []
+        assert len(m2['prior_actions']) == 2
+        assert len(m2['actions']) == (2 if followup == 'legacy_frozen' else
+                                      1 if followup == 'collision_and_independent' else 0)
+        if followup == 'legacy_frozen':
+            assert m2['actions'][0]['state'] == 'rejected'
+            assert m2['actions'][0]['rejection_reason'] == 'source_action_id_is_prior_ticket_use_action_reviews'
+            detail = meetings_mod.get_meeting_detail_view(store, tenant_id=TENANT, meeting_id=m2['meeting_id'])
+            assert detail['actions'][0]['state'] == 'rejected'
+            assert detail['actions'][0]['rejection_reason'] == m2['actions'][0]['rejection_reason']
+        if followup != 'none':
+            assert m2['synthesis']['rejected_actions'] == [{'index': 0,
+                'reason': 'source_action_id_is_prior_ticket_use_action_reviews'}]
+        assert len(owner.tickets) == (3 if followup in {'collision_and_independent', 'legacy_frozen'} else 2)
+        assert not any(r['meeting_action']['source_action_id'] == t1['ticket_id']
+                       for r in owner.tickets.values())
         assert all(p['has_more'] for p in m2['prior_actions_source']['pages'].values())
         for request in [c for c in calls if c['request_id'] == m2['meeting_id']]:
             ctx = request['meeting']
@@ -3069,6 +3112,110 @@ def test_action_review_cannot_accept_criterion_mismatch_or_unread_evidence():
         assert not reviews and rejected
     submitted['evidence_available'] = False
     assert not meetings_mod._validate_adopted_actions({'action_reviews': [review]}, meeting, set())[1]
+
+
+@pytest.mark.parametrize('source', ['owner-id', ' owner-id ', 'meeting_action:owner-id', ['owner-id']])
+def test_original_identity_refusal_never_manufactures_or_suppresses_review(source):
+    evidence = {'kind': 'research_note', 'artifact_id': 'result', 'checksum': 'digest', 'tenant_id': TENANT}
+    snapshot = {'action_id': 'owner-id', 'ticket_id': 'owner-id', 'state': 'submitted', 'revision': 1,
+                'acceptance_criterion': 'Compare costs', 'evidence_available': True, 'evidence_refs': [evidence]}
+    review = {'action_id': 'owner-id', 'decision': 'return', 'submitted_revision': 1,
+              'acceptance_criterion': 'Compare costs', 'reason': 'Supply the missing cost baseline',
+              'evidence_refs': [evidence]}
+    meeting = {'tenant_id': TENANT, 'prior_actions': [snapshot], 'prior_action_evidence': [
+        {'action_id': 'owner-id', 'artifact_id': 'result', 'status': 'ok', 'checksum': 'digest'}]}
+    for raw in ([_adopted_action(source=source)], 'malformed', [_adopted_action(source=source)] * 9):
+        actions, reviews, rejected = meetings_mod._validate_adopted_actions(
+            {'actions': raw, 'action_reviews': [review]}, meeting, {'facts:source'})
+        assert not actions and reviews == [review] and rejected
+    snapshot['evidence_available'] = False
+    actions, reviews, rejected = meetings_mod._validate_adopted_actions(
+        {'actions': [_adopted_action(source=source)], 'action_reviews': [review]}, meeting, {'facts:source'})
+    assert not actions and not reviews and rejected  # collision never invents a return
+
+
+@pytest.mark.parametrize('typed', [False, True])
+@pytest.mark.parametrize('prior_status', ['ok', 'unavailable', 'denied'])
+def test_paged_research_ticket_source_is_unresolved_without_owner_lookup(
+        tmp_path, monkeypatch, typed, prior_status):
+    import jsonschema
+    from consultation_provider import _meeting_event_content_schema
+    from services.consultation import meeting_outputs as mo
+
+    monkeypatch.setenv('PANTHEON_RESEARCH_JWT_SECRET', 'test-action-secret-with-enough-length')
+    tid = 'rt-action-978778a2e816de5292558b64c31fb79e'
+    source = ('meeting_action:' if typed else '') + tid
+    owner = _ActionResearchBoundary()
+    meeting = {'tenant_id': TENANT, 'meeting_id': 'paged-source',
+               'meeting_series': {'meeting_type': 'MT-1', 'subject_ref': 'pool:persona-alpha'},
+               'prior_actions': [], 'prior_actions_source': {'status': prior_status,
+                   'pages': {'submitted': {'status': prior_status, 'has_more': True}}},
+               'participant_action_capabilities': [{'persona_id': 'persona-alpha', 'status': 'allowed',
+                   'can_receive_persona_action': True, 'allowed_deliverables': ['research_note']}]}
+    collision = _adopted_action(source=source)
+    # A citation of previous work remains valid support for an independent source.
+    citation = 'meeting_action:' + tid
+    independent = _adopted_action(citation, source='independent-work')
+    event = {'claims': [{'claim': 'Distinct work', 'evidence_refs': [citation]}],
+             'summary_evidence_refs': [citation], 'synthesis': {'summary': 'Review pending evidence',
+                 'outcome': 'actions_adopted', 'proposals': [],
+                 'actions': [collision, independent], 'action_reviews': []}}
+    jsonschema.validate(event, _meeting_event_content_schema({'round': 'synthesis'}))
+    actions, reviews, rejected = meetings_mod._validate_adopted_actions(
+        event['synthesis'], meeting, {'facts:source', citation})
+    reason = 'source_action_id_is_unresolved_research_ticket_reference'
+    assert actions == [{**independent, 'state': 'dispatch_pending'}] and reviews == []
+    assert rejected == [{'index': 0, 'reason': reason}]
+    assert owner.requests == []  # No existence oracle or continuation scan.
+    # An older frozen response reaches the same guard, then closes/retries using
+    # the independent action's ordinary receipt rather than another chair turn.
+    meeting.update(action_decision_frozen=True, synthesis=copy.deepcopy(event['synthesis']))
+    ledger = tmp_path / 'dispatch.json'
+    refused, issued = mo.dispatch_meeting_actions(meeting, transport=owner, store_path=ledger)
+    assert refused['state'] == 'rejected' and refused['rejection_reason'] == reason
+    assert not refused.get('ticket_id') and not refused.get('dispatch_error')
+    assert issued['ticket_id'] and len(owner.tickets) == 1
+    assert len(owner.requests) == 1 and owner.requests[0][0] == 'POST'
+    assert len(json.loads(ledger.read_text())['proposals']) == 1
+    before = len(owner.requests)
+    restored = json.loads(json.dumps(meeting))
+    assert mo.dispatch_meeting_actions(restored, transport=owner, store_path=ledger) == [refused, issued]
+    assert len(owner.requests) == before
+
+
+@pytest.mark.parametrize('source', [
+    'rt-action-' + 'a' * 31, 'rt-action-' + 'a' * 33, 'rt-action-' + 'A' * 32,
+    'rt-action-' + 'g' * 32, 'independent:rt-action-' + 'a' * 32,
+    'rt-action-' + 'a' * 32 + ':new-work', 'meeting_action:independent-source',
+])
+def test_only_exact_research_ticket_namespace_is_reserved(source):
+    from services.consultation.meeting_outputs import action_source_identity_error
+    assert action_source_identity_error(source, {'prior_actions': []}) is None
+
+
+@pytest.mark.parametrize('source', ['original-ticket', 'rt-action-' + 'a' * 32,
+                                    'meeting_action:rt-action-' + 'b' * 32])
+@pytest.mark.parametrize('keep_ledger', [True, False])
+def test_historical_duplicate_receipt_and_origin_are_retained(tmp_path, monkeypatch, keep_ledger, source):
+    from services.consultation.meeting_outputs import dispatch_meeting_actions
+    monkeypatch.setenv('PANTHEON_RESEARCH_JWT_SECRET', 'test-action-secret-with-enough-length')
+    owner = _ActionResearchBoundary()
+    meeting = {'tenant_id': TENANT, 'meeting_id': 'historical-duplicate',
+               'meeting_series': {'meeting_type': 'MT-1', 'subject_ref': 'pool:persona-alpha'},
+               'synthesis': {'actions': [_adopted_action(source=source)]}}
+    ledger = tmp_path / 'dispatch.json'
+    # Produce a historical receipt under the old writer, then restore the guard.
+    with monkeypatch.context() as old_writer:
+        old_writer.setattr('services.consultation.meeting_outputs.action_source_identity_error', lambda *_: None)
+        delivered = dispatch_meeting_actions(meeting, transport=owner, store_path=ledger)
+    meeting.update(prior_actions=[{'action_id': source}], actions=copy.deepcopy(delivered))
+    historical = copy.deepcopy(meeting)
+    if not keep_ledger:
+        ledger = tmp_path / 'fresh-ledger.json'
+    def no_call(*args):
+        pytest.fail('historical receipt must not issue a new owner call')
+    assert dispatch_meeting_actions(meeting, transport=no_call, store_path=ledger) == delivered
+    assert meeting == historical and len(owner.tickets) == 1
 
 
 def test_new_review_dispositions_use_schedule_watermark_without_archival_scan(tmp_path, monkeypatch):
@@ -3650,6 +3797,45 @@ def test_frozen_invented_human_target_is_unresolved_without_dispatch(tmp_path):
     assert pending['dispatch_error'] == 'human_assignee_unresolvable_use_operator_inbox'
 
 
+@pytest.mark.parametrize('assignee,requirement,error', [
+    ('obsolete-recipient', 'Retrieve the signed statement',
+     'human_assignee_unresolvable_use_operator_inbox'),
+    *[('operator', requirement, 'human_requirement_required_or_unbounded')
+      for requirement in (None, '', '   ', ['invented text'], 23, 'x' * 2001)],
+    ('operator', 'Retrieve the signed statement', None),
+])
+@pytest.mark.parametrize('historical_collision', [False, True])
+def test_cached_human_receipt_preserves_validation_and_historical_collision(
+        tmp_path, assignee, requirement, error, historical_collision):
+    from services.consultation.meeting_outputs import _DispatchLedger, dispatch_meeting_actions
+
+    source = 'rt-action-' + '1' * 32 if historical_collision else 'request-external-statement'
+    tid = 'rt-action-' + '2' * 32
+    receipt = {'action_id': tid, 'ticket_id': tid, 'state': 'open',
+               'downstream': {'target': 'research_tickets', 'id': tid}, 'dispatch_error': None}
+    raw = {**_adopted_action(source=source), 'assignee_kind': 'human',
+           'assignee': assignee, 'human_requirement': requirement}
+    meeting = {'tenant_id': TENANT, 'meeting_id': 'cached-human', 'prior_actions': [],
+               'action_decision_frozen': True, 'synthesis': {'actions': [raw]}}
+    path = tmp_path / 'ledger.json'
+    _DispatchLedger(path).put(f'meeting-action:{TENANT}:cached-human:{source}', {'receipt': receipt})
+    original_ledger = path.read_bytes()
+
+    def no_owner_call(*args, **kwargs):
+        pytest.fail('Cached human receipt must not cause an owner call')
+
+    for _ in range(2):
+        # Restart with the original frozen action, without receipt fields.
+        restored = json.loads(json.dumps(meeting))
+        result, = dispatch_meeting_actions(restored, transport=no_owner_call, store_path=path)
+        if error and not historical_collision:
+            assert result['state'] == 'dispatch_pending' and result['dispatch_error'] == error
+            assert 'ticket_id' not in result
+        else:
+            assert result == {**raw, **receipt}
+        assert path.read_bytes() == original_ledger  # Preserve history even when not replayed.
+
+
 def test_human_reason_frozen_across_lost_receipt_real_owner_create(
         tmp_path, monkeypatch, action_owner_contract):
     from services.consultation.meeting_outputs import dispatch_meeting_actions
@@ -4007,3 +4193,490 @@ def test_qualified_public_chair_summary_normal_http_close_keeps_original_open(
     assert consultation_main.store.get_meeting_schedule(TENANT, 'persona-alpha', 'MT-2')['next_due_at']
     assert ConsultationServiceClient(base_url=stack['api_url'], token=SERVICE_TOKEN,
         tenant_id='tenant-other', service_actor=ACTOR).get_meeting(created['meeting_id']) is None
+
+
+# --- CONSULT-MTG-DEAD-LETTER-ANY-ROUND-20261202: recorded hosted shape (mtg-4aa14e1dff8715bf) ---
+
+def _later_round_fixture(rounds_status):
+    meetings = []
+    wf = []
+    for mid, rnd, status, wf_status in rounds_status:
+        meetings.append({
+            "meeting_id": mid, "meeting_type": "MT-2", "topic": "W49 optimisation review",
+            "status": status, "round": rnd, "outcome": None, "tenant_id": "t1",
+            "created_at": "2026-11-30T10:00:00Z", "participants": [],
+        })
+        if wf_status:
+            wf.append({
+                "tenant_id": "t1", "request_id": mid, "status": wf_status, "attempt_count": 3,
+                "blocked_count": 3, "last_error": "persona agent answer is not valid JSON",
+                "updated_at": 1764497829.0,
+            })
+    return _FakeMeetingStore(meetings), _FakeWorkflowState(wf)
+
+
+def test_dead_letter_at_round_1_and_2_is_execution_failed():
+    st, wf = _later_round_fixture([
+        ("mtg-4aa14e1dff8715bf", 1, "in_round", "dead_letter"),
+        ("mtg-r2", 2, "in_round", "dead_letter"),
+        ("mtg-7087ea03a30a391a", 0, "convened", "dead_letter"),
+    ])
+    up = meetings_mod.list_meetings_view(st, tenant_id="t1", status="upcoming", workflow_state=wf)
+    assert up["items"] == []
+    assert up["summary"]["dead_letter_count"] == 3
+    inc = meetings_mod.list_meetings_view(
+        st, tenant_id="t1", status="upcoming", workflow_state=wf, include_failed=True
+    )
+    by_id = {i["meeting_id"]: i for i in inc["items"]}
+    row = by_id["mtg-4aa14e1dff8715bf"]
+    assert row["effective_status"] == "execution_failed"
+    assert row["status"] == "in_round" and row["round"] == 1
+    es = row["execution_state"]
+    assert es["status"] == "dead_letter" and es["attempt_count"] == 3 and es["max_attempts"] == 3
+    assert by_id["mtg-r2"]["effective_status"] == "execution_failed"
+    assert st.get_meeting("mtg-4aa14e1dff8715bf")["status"] == "in_round"  # never rewritten
+
+
+def test_redriven_or_closed_round_1_meeting_keeps_stored_status():
+    st, wf = _later_round_fixture([
+        ("m-pending", 1, "in_round", "pending"),
+        ("m-leased", 1, "in_round", "leased"),
+        ("m-done", 1, "in_round", "completed"),
+        ("m-closed", 1, "closed", "dead_letter"),
+        ("m-refused", 1, "refused", "dead_letter"),
+    ])
+    d = lambda mid: meetings_mod.get_meeting_detail_view(st, tenant_id="t1", meeting_id=mid, workflow_state=wf)
+    for mid in ("m-pending", "m-leased", "m-done"):
+        assert d(mid)["effective_status"] == "in_round"
+    assert d("m-closed")["effective_status"] == "closed"
+    assert d("m-refused")["effective_status"] == "refused"
+
+
+def test_compose_meeting_case_file_recognises_case_file_item_ids_pool_shift_and_refuse_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from services.knowledge import case_file as cf
+
+    pid = "persona-2448c7053e33ea48da47"
+    pool_member = "artifact-persona-paper-06d4775a9b6a8f63b311"
+    other_member = "artifact-persona-paper-039ad01f8bcd2b4aa466"
+    reg_reads: list[str] = []
+
+    def _owner_double(endpoint: Any, path: str, **kwargs: Any) -> Any:
+        if path.startswith("/api/registry/entries/"):
+            aid = path.rsplit("/", 1)[-1]
+            reg_reads.append(aid)
+            if aid in {pool_member, other_member}:
+                return {
+                    "registry_id": aid,
+                    "artifact_type": "execution_bundle",
+                    "strategy_id": f"strategy-{aid}",
+                    "version": "1.0.0",
+                    "artifact_state": "approved",
+                    "approved_scope": "paper",
+                }
+            raise cf.OwnerUnavailable(f"http_404:Registry entry not found: {aid}")
+        if path == f"/api/personas/{pid}/strategy-pool":
+            return {
+                "pool_version": 12,
+                "members": [{"artifact_ref": pool_member, "stage": "active", "risk_weight": 1.0}],
+            }
+        if path == f"/api/personas/{pid}/strategy-pool/versions":
+            return {"versions": [], "refusals": []}
+        return {}
+
+    monkeypatch.setattr(cf, "http_json", _owner_double)
+    owners = cf.Owners(
+        registry=cf.OwnerEndpoint("http://registry"),
+        pool=cf.OwnerEndpoint("http://persona"),
+    )
+
+    cited_refs = [
+        f"facts:strategy_pool:{pid}@11",  # older pool version while current is @12
+        f"facts:registry_entry:{pool_member}",
+        f"facts:registry_entry:{other_member}",  # non-pool approved entry resolved via bounded owner read
+        "meeting_action:rt-action-ac71eba28b4007b1941a4c4adceab910",
+        "mem-886f4bff7c8ea0257c1c",
+        "pmem-4ff56598-64ee-5ef4-91af-356b70f5d189",
+        "harness-patch:hp-42",
+    ]
+    case_file, items, _ = meetings_mod.compose_meeting_case_file(
+        meeting_id="mtg-case-id-resolve",
+        meeting_code="MT-2",
+        topic=f"Optimisation review for {pid}: lessons:4",
+        subject_ref=f"persona:{pid}",
+        evidence_refs=cited_refs,
+        attribution_record_id=None,
+        attribution_record=None,
+        supplied_case_file=None,
+        tenant_id=TENANT,
+        owners=owners,
+        refuse_unresolved_refs=True,
+    )
+    by_id = {it["item_id"]: it for it in items}
+    assert f"facts:strategy_pool:{pid}@12" in by_id
+    assert f"facts:strategy_pool:{pid}@11" in by_id[f"facts:strategy_pool:{pid}@12"]["cited_refs"]
+    assert f"facts:registry_entry:{pool_member}" in by_id
+    assert f"facts:registry_entry:{other_member}" in by_id
+    assert by_id[f"facts:registry_entry:{other_member}"].get("status") != "unavailable"
+    assert reg_reads == [pool_member, other_member]
+    assert all(not (it.get("kind") == "registry_entry" and it.get("status") == "unavailable") for it in items)
+
+    collected = meetings_mod._collect_meeting_evidence_refs({"case_file_items": items, "case_file": case_file})
+    for ref in cited_refs:
+        assert ref in collected
+
+    # With refuse_unresolved_refs=True, an unknown bare ref raises 422 naming each ref
+    with pytest.raises(meetings_mod.MeetingRefusedError) as exc_info:
+        meetings_mod.compose_meeting_case_file(
+            meeting_id="mtg-case-id-refuse",
+            meeting_code="MT-2",
+            topic=f"Optimisation review for {pid}: lessons:4",
+            subject_ref=f"persona:{pid}",
+            evidence_refs=["not-a-registry-id", f"facts:registry_entry:facts:strategy_pool:{pid}@11"],
+            attribution_record_id=None,
+            attribution_record=None,
+            supplied_case_file=None,
+            tenant_id=TENANT,
+            owners=owners,
+            refuse_unresolved_refs=True,
+        )
+    assert exc_info.value.status_code == 422
+    assert "not-a-registry-id" in exc_info.value.reason
+    assert f"facts:registry_entry:facts:strategy_pool:{pid}@11" in exc_info.value.reason
+
+
+# --- WP2.3 chair evidence delivered while rounds run (CONSULT-CHAIR-EVIDENCE-DURING-ROUNDS-20261203) ---
+
+_CHAIR_LATE_ITEM = {"item_id": "facts:research:during-round-two", "excerpt": "New research supplied by the chair."}
+
+
+def _open_chair_timing_meeting(stack: dict[str, Any], *, new_evidence: list[dict[str, Any]]) -> str:
+    created = stack["client"].open_persona_meeting(
+        meeting_type="MT-1",
+        topic="Compare the timing of chair research delivery",
+        convened_by={"kind": "persona", "id": "persona-alpha"},
+        participants=[
+            {"persona_id": "persona-alpha", "role": "chair"},
+            {"persona_id": "persona-beta", "role": "trading_peer"},
+            {"persona_id": "persona-risk-officer", "role": "risk_reviewer"},
+        ],
+        evidence_refs=["facts:mt1:base"],
+        new_evidence=new_evidence,
+        iso_week="2026-W48",
+    )
+    return created["meeting_id"]
+
+
+def _post_chair_evidence(stack: dict[str, Any], mid: str, items: list[dict[str, Any]]) -> Any:
+    return stack["client"]._request_json(
+        "POST", f"/api/consult/meetings/{mid}/evidence",
+        {"chair_persona_id": "persona-alpha", "evidence_items": items})
+
+
+def test_chair_evidence_during_round_two_reaches_round_three(stack, monkeypatch):
+    mid = _open_chair_timing_meeting(stack, new_evidence=[])
+    double = stack["double"]
+    invoke = double.invoke
+    posted: list[bool] = []
+    round3_prompts: list[str] = []
+
+    def observe(prompt, **kwargs):
+        request = json.loads(prompt.split("Consultation envelope JSON: ", 1)[1].splitlines()[0])["request"]
+        ctx = request.get("meeting") or (request.get("metadata") or {}).get("meeting") or {}
+        if ctx.get("round") == 2 and not posted:
+            _post_chair_evidence(stack, mid, [_CHAIR_LATE_ITEM])
+            # replay of the same identity must not duplicate
+            _post_chair_evidence(stack, mid, [_CHAIR_LATE_ITEM])
+            posted.append(True)
+        if ctx.get("round") == 3:
+            round3_prompts.append(prompt)
+        return invoke(prompt, **kwargs)
+
+    monkeypatch.setattr(double, "invoke", observe)
+    _tick(stack)
+    record = consultation_main.store.get_meeting(mid)
+    assert posted == [True]
+    assert record["status"] == "closed"
+    assert [r["round"] for r in record["rounds"]] == [1, 2, 3]
+    assert [i["item_id"] for i in record["new_evidence"]] == [_CHAIR_LATE_ITEM["item_id"]]
+    assert sum(1 for i in record["case_file_items"] if i["item_id"] == _CHAIR_LATE_ITEM["item_id"]) == 1
+    assert record["new_evidence"][0]["recorded_by"] == "persona-alpha"
+    assert record["new_evidence"][0]["received_after_round"] == 1
+    assert round3_prompts and all(_CHAIR_LATE_ITEM["item_id"] in p for p in round3_prompts)
+
+
+def test_chair_evidence_after_close_is_refused_and_record_preserved(stack):
+    mid = _open_chair_timing_meeting(stack, new_evidence=[])
+    _tick(stack)
+    before = consultation_main.store.get_meeting(mid)
+    assert before["status"] == "closed" and [r["round"] for r in before["rounds"]] == [1, 2]
+    with pytest.raises(ConsultationClientError) as exc:
+        _post_chair_evidence(stack, mid, [_CHAIR_LATE_ITEM])
+    assert exc.value.status_code == 409
+    assert str(exc.value) == "meeting_closed_evidence_not_usable"
+    assert consultation_main.store.get_meeting(mid) == before
+
+
+def test_chair_evidence_identity_conflict_and_non_chair(stack):
+    mid = _open_chair_timing_meeting(stack, new_evidence=[_CHAIR_LATE_ITEM])
+    _post_chair_evidence(stack, mid, [_CHAIR_LATE_ITEM])  # replay: no-op
+    assert len(consultation_main.store.get_meeting(mid)["new_evidence"]) == 1
+    with pytest.raises(ConsultationClientError) as exc:
+        _post_chair_evidence(stack, mid, [{**_CHAIR_LATE_ITEM, "excerpt": "changed body"}])
+    assert exc.value.status_code == 409
+    with pytest.raises(ConsultationClientError) as exc:
+        stack["client"]._request_json(
+            "POST", f"/api/consult/meetings/{mid}/evidence",
+            {"chair_persona_id": "persona-beta", "evidence_items": [_CHAIR_LATE_ITEM]})
+    assert exc.value.status_code == 403
+    assert consultation_main.store.get_meeting(mid)["new_evidence"][0]["excerpt"] == _CHAIR_LATE_ITEM["excerpt"]
+
+
+def test_owner_sync_never_overwrites_acknowledged_chair_evidence():
+    stored = {"new_evidence": [{"item_id": "e1", "excerpt": "owner"}], "case_file_items": [{"item_id": "c0"}]}
+    stale = {"new_evidence": [{"item_id": "e1", "excerpt": "stale"}], "case_file_items": [{"item_id": "c0"}], "round": 2}
+    merged = meetings_mod.merge_owner_chair_evidence(stored, stale)
+    assert merged["new_evidence"] == [{"item_id": "e1", "excerpt": "owner"}]
+    assert [i["item_id"] for i in merged["case_file_items"]] == ["c0", "e1"]
+    assert meetings_mod.merge_owner_chair_evidence(None, {"x": 1}) == {"x": 1}
+
+
+def test_chair_evidence_during_synthesis_is_refused_not_silently_acknowledged(stack, monkeypatch):
+    mid = _open_chair_timing_meeting(stack, new_evidence=[])
+    double = stack["double"]
+    invoke = double.invoke
+    calls: list[int] = []
+    outcomes: list[Any] = []
+
+    def observe(prompt, **kwargs):
+        calls.append(1)
+        if len(calls) == 7:  # 3 personas x rounds 1-2, then chair synthesis (round 3 was skipped)
+            try:
+                outcomes.append(_post_chair_evidence(stack, mid, [_CHAIR_LATE_ITEM]))
+            except ConsultationClientError as exc:
+                outcomes.append(exc)
+        return invoke(prompt, **kwargs)
+
+    monkeypatch.setattr(double, "invoke", observe)
+    _tick(stack)
+    record = consultation_main.store.get_meeting(mid)
+    assert len(outcomes) == 1 and isinstance(outcomes[0], ConsultationClientError)
+    assert outcomes[0].status_code == 409 and str(outcomes[0]) == "evidence_cutoff_passed"
+    assert record["status"] == "closed" and [r["round"] for r in record["rounds"]] == [1, 2]
+    assert not record.get("new_evidence")
+    assert record["evidence_cutoff"]["item_ids"] == []
+
+
+class _MemStore:
+    def __init__(self, meeting):
+        self.meeting = meeting
+
+    def get_meeting(self, _mid):
+        return self.meeting
+
+    def put_meeting(self, meeting):
+        self.meeting = meeting
+
+
+def _evidence_meeting(**over):
+    base = {"meeting_id": "m", "tenant_id": "t", "chair_persona_id": "chair", "round": 1, "rounds": [],
+            "new_evidence": [], "case_file_items": [{"item_id": "orig", "excerpt": "original body", "source_owner": "research"}],
+            "case_file": {"groups": {"evidence": {"status": "ok", "truncated": False, "unavailable": [],
+                                                  "items": [{"item_id": "orig", "excerpt": "original body"}]}}}}
+    base.update(over)
+    return base
+
+
+def _record(store, items):
+    return meetings_mod.record_chair_new_evidence(
+        store=store, tenant_id="t", meeting_id="m", chair_persona_id="chair", evidence_items=items)
+
+
+def test_original_evidence_group_survives_chair_return_and_stale_sync():
+    store = _MemStore(_evidence_meeting())
+    _record(store, [{"item_id": "late", "excerpt": "late body"}])
+    ids = [i["item_id"] for i in store.meeting["case_file"]["groups"]["evidence"]["items"]]
+    assert ids == ["orig", "late"]
+    stale = _evidence_meeting(round=2)
+    merged = meetings_mod.merge_owner_chair_evidence(store.meeting, stale)
+    assert [i["item_id"] for i in merged["case_file"]["groups"]["evidence"]["items"]] == ["orig", "late"]
+    assert merged["case_file"]["groups"]["evidence"]["truncated"] is False
+    assert [i["item_id"] for i in merged["case_file_items"]] == ["orig", "late"]
+
+
+def test_chair_return_cannot_reuse_original_case_item_id_or_conflict_in_batch():
+    store = _MemStore(_evidence_meeting())
+    before = copy.deepcopy(store.meeting)
+    with pytest.raises(meetings_mod.MeetingRefusedError) as exc:
+        _record(store, [{"item_id": "orig", "excerpt": "replacement"}])
+    assert exc.value.status_code == 409
+    with pytest.raises(meetings_mod.MeetingRefusedError) as exc:
+        _record(store, [{"item_id": "x", "excerpt": "a"}, {"item_id": "x", "excerpt": "b"}])
+    assert exc.value.status_code == 409
+    assert store.meeting == before
+
+
+def test_stale_sync_cannot_drop_or_replace_stored_cutoff():
+    stored = {"new_evidence": [], "evidence_cutoff": {"item_ids": ["a"], "frozen_at": "t0"}}
+    merged = meetings_mod.merge_owner_chair_evidence(
+        stored, {"evidence_cutoff": {"item_ids": [], "frozen_at": "t1"}})
+    assert merged["evidence_cutoff"] == stored["evidence_cutoff"]
+
+
+# --- Independent-review regressions: provenance, privacy, owner body, shared case, budget ---
+import copy as _copy
+import json as _json
+from services.consultation.meetings import merge_owner_chair_evidence as _merge_owner_for_review
+
+def test_review_return_preserves_source_context():
+    store = _MemStore(_evidence_meeting())
+    item = {'item_id': 'research:result:x', 'excerpt': 'authorized result',
+            'source_owner': 'research', 'source_id': 'result-x',
+            'ticket_id': 'ticket-x', 'origin_meeting_id': 'origin-m',
+            'tenant_id': 't', 'relevance_scope': 'persona_and_committee'}
+    _record(store, [item])
+    recorded = store.meeting['new_evidence'][0]
+    assert all(recorded.get(k) == v for k, v in item.items()), recorded
+
+def test_review_return_rejects_explicit_private_visibility():
+    store = _MemStore(_evidence_meeting())
+    before = _copy.deepcopy(store.meeting)
+    try:
+        _record(store, [{'item_id': 'private-x', 'excerpt': 'private body',
+                             'visibility_scope': 'persona_private'}])
+    except meetings_mod.MeetingRefusedError:
+        pass
+    assert store.meeting == before, store.meeting['new_evidence']
+
+def test_review_owner_body_wins_in_every_projection():
+    item = {'item_id': 'e', 'excerpt': 'owner body'}
+    stale = {'item_id': 'e', 'excerpt': 'stale body'}
+    stored = {'new_evidence': [item], 'case_file_items': [item],
+              'case_file': {'groups': {'evidence': {'items': [item]}}}}
+    incoming = {'new_evidence': [stale], 'case_file_items': [stale],
+                'case_file': {'groups': {'evidence': {'items': [stale]}}}}
+    merged = _merge_owner_for_review(stored, incoming)
+    assert merged['new_evidence'][0]['excerpt'] == 'owner body'
+    assert merged['case_file_items'][0]['excerpt'] == 'owner body'
+    assert merged['case_file']['groups']['evidence']['items'][0]['excerpt'] == 'owner body'
+
+def test_review_in_round_return_reaches_shared_case_file(stack, monkeypatch):
+    mid = _open_chair_timing_meeting(stack, new_evidence=[])
+    invoke = stack['double'].invoke
+    posted = []
+    round3 = []
+    def observe(prompt, **kwargs):
+        req = _json.loads(prompt.split('Consultation envelope JSON: ', 1)[1].splitlines()[0])['request']
+        ctx = req.get('meeting') or (req.get('metadata') or {}).get('meeting') or {}
+        if ctx.get('round') == 2 and not posted:
+            _post_chair_evidence(stack, mid, [_CHAIR_LATE_ITEM])
+            posted.append(True)
+        if ctx.get('round') == 3:
+            round3.append(req['case_file'])
+        return invoke(prompt, **kwargs)
+    monkeypatch.setattr(stack['double'], 'invoke', observe)
+    _tick(stack)
+    assert round3
+    assert all(_CHAIR_LATE_ITEM['item_id'] in _json.dumps(cf) for cf in round3), round3
+
+def test_review_before_execution_return_honors_original_call_budget(stack):
+    created = stack['client'].open_persona_meeting(
+        meeting_type='MT-1', topic='Budget-preserving chair return',
+        convened_by={'kind': 'persona', 'id': 'persona-alpha'},
+        participants=[{'persona_id': 'persona-alpha', 'role': 'chair'},
+                      {'persona_id': 'persona-beta', 'role': 'trading_peer'},
+                      {'persona_id': 'persona-risk-officer', 'role': 'risk_reviewer'}],
+        evidence_refs=['facts:mt1:base'], new_evidence=[], iso_week='2026-W48',
+        metadata={'budget': {'max_calls_per_meeting': 7}})
+    mid = created['meeting_id']
+    _post_chair_evidence(stack, mid, [_CHAIR_LATE_ITEM])
+    _tick(stack)
+    record = consultation_main.store.get_meeting(mid)
+    assert record['status'] == 'closed', record
+    assert [r['round'] for r in record['rounds']] == [1, 2]
+    assert record['evidence_outcome']['status'] == 'not_used'
+
+
+def test_chair_evidence_round_three_execution_retry_replays_frozen_inputs(stack, monkeypatch):
+    """A blocked round-3 call retries with immutable round 1-2 inputs and the frozen round-3 evidence."""
+    from services.consultation.provider import ContributionBlocked
+
+    mid = _open_chair_timing_meeting(stack, new_evidence=[])
+    double = stack["double"]
+    invoke = double.invoke
+    state = {"posted": False, "blocked": False}
+
+    def observe(prompt, **kwargs):
+        request = json.loads(prompt.split("Consultation envelope JSON: ", 1)[1].splitlines()[0])["request"]
+        ctx = request.get("meeting") or (request.get("metadata") or {}).get("meeting") or {}
+        if ctx.get("round") == 2 and not state["posted"]:
+            _post_chair_evidence(stack, mid, [_CHAIR_LATE_ITEM])
+            state["posted"] = True
+        if ctx.get("round") == 3 and not state["blocked"]:
+            state["blocked"] = True
+            raise ContributionBlocked("injected one-time block before first round3 obtain")
+        return invoke(prompt, **kwargs)
+
+    monkeypatch.setattr(double, "invoke", observe)
+    for _ in range(4):
+        _tick(stack)
+        if consultation_main.store.get_meeting(mid)["status"] == "closed":
+            break
+    record = consultation_main.store.get_meeting(mid)
+    assert state["blocked"] is True
+    assert record["status"] == "closed"
+    assert [r["round"] for r in record["rounds"]] == [1, 2, 3]
+    assert [i["item_id"] for i in record["new_evidence"]] == [_CHAIR_LATE_ITEM["item_id"]]
+    assert sum(1 for i in record["case_file_items"] if i["item_id"] == _CHAIR_LATE_ITEM["item_id"]) == 1
+
+
+@pytest.mark.parametrize("marker", [
+    {"visibility_scope": "private_user"},
+    {"is_private": True},
+    {"kind": "persona_private_memory"},
+    {"memory_layer": "persona_private"},
+])
+def test_chair_evidence_rejects_private_items_without_writing(stack, marker):
+    mid = _open_chair_timing_meeting(stack, new_evidence=[])
+    before = consultation_main.store.get_meeting(mid)
+    with pytest.raises(ConsultationClientError) as exc:
+        _post_chair_evidence(stack, mid, [{**_CHAIR_LATE_ITEM, **marker}])
+    assert str(exc.value) == "private_memory_forbidden"
+    assert consultation_main.store.get_meeting(mid) == before
+
+
+@pytest.mark.parametrize("mode", ["matched", "empty", "unavailable"])
+def test_meeting_case_file_and_operator_readback_keep_the_actual_search_query(monkeypatch, mode) -> None:
+    from services.knowledge import case_file as cf
+
+    sent: list[dict] = []
+
+    def _read(endpoint: Any, path: str, **kwargs: Any) -> Any:
+        if path == "/api/search/v2/query":
+            sent.append(kwargs["body"])
+            if mode == "unavailable":
+                raise cf.OwnerUnavailable("controlled_owner_unavailable")
+            return {"retrieval_mode": "hybrid", "results": [] if mode == "empty" else [
+                {"result_id": "r1", "relevance_score": 0.8, "citations": ["source:s"],
+                 "matched_items": [{"object_id": "r1", "excerpt": "Illustrative reading."}]}]}
+        if path.endswith("/strategy-pool"):
+            return {"pool_version": 4, "members": []}
+        return {}
+
+    monkeypatch.setattr(cf, "http_json", _read)
+    question = "Which trading session should the baseline backtest align to?"
+    case_file, items, _ = meetings_mod.compose_meeting_case_file(
+        meeting_id="mtg-query-1", meeting_code="MT-2", topic=question, subject_ref="persona:persona-q",
+        evidence_refs=[], attribution_record_id=None, attribution_record=None, supplied_case_file=None,
+        tenant_id=TENANT, owners=cf.Owners(search=cf.OwnerEndpoint("http://search")))
+    assert len(sent) == 1 and sent[0]["query"].startswith(question)
+    group = case_file["groups"]["evidence"]
+    assert group["status"] == {"matched": "ok"}.get(mode, mode)
+    assert group["search_query"] == sent[0]["query"] and group["search_request_id"] == sent[0]["request_id"]
+    assert case_file["lesson_query"]["query"] != group["search_query"]
+    # the operator's meeting-detail readback returns the same stored request
+    row = {"meeting_id": "mtg-query-1", "tenant_id": TENANT, "status": "convened", "case_file": case_file,
+           "case_file_items": items}
+    detail = meetings_mod.get_meeting_detail_view(_FakeMeetingStore([row]), tenant_id=TENANT, meeting_id="mtg-query-1")
+    assert detail["case_file"]["groups"]["evidence"]["search_query"] == sent[0]["query"]

@@ -1366,3 +1366,366 @@ def test_meta_flag_reported_on_legacy_fallback_list(fake_client: FakeSourceManag
     response = client.get("/bff/management/data-sources", headers=OPERATOR_HEADERS)
     assert response.status_code == 200, response.text
     assert response.json()["meta"]["source_commands_enabled"] is False
+
+
+# ==============================================================================
+# SOURCE OBSERVATION AUTHORITY & SHARED HEALTH PROJECTION
+# (BFF-DATA-SOURCE-OBSERVATION-AUTHORITY-20261203)
+# ==============================================================================
+
+
+def test_three_view_owner_detail_503_shows_unavailable_never_healthy_and_preserves_sibling(
+    bff_client: TestClient,
+    fake_client: FakeSourceManagementClient,
+) -> None:
+    """Reproduces DEC03_ROOT56_W1_SHARED_SOURCE_AUTHORITY across list, summary, and detail.
+
+    With one stale Source and one healthy sibling:
+    - Control reads match across full list, compact summary, and detail.
+    - When the stale Source's get_source returns 503 (with or without inst['status']):
+      - Full list preserves both rows, marks the affected row unavailable (never healthy)
+        with blocked actions, degrades the surface, and keeps the healthy sibling unchanged.
+      - Control Room compact summary preserves both rows, marks the affected row unavailable
+        (never healthy or a healthy zero-count summary), degrades the surface, and does not
+        cache the failed summary.
+      - Direct detail read preserves its typed 503 DEPENDENCY_UNAVAILABLE outcome.
+    - When an instance carries genuinely authoritative embedded observed state, it is preserved.
+    """
+    from services.control_plane.bff.console_gap import datasources as ds_mod
+
+    ds_mod.clear_data_sources_summary_cache()
+
+    fake_client.seed_source(
+        "one-stale-source",
+        definition_id="srcdef-twse-stock-day-all",
+        lifecycle_state="enabled",
+        revision=2,
+        validation_state="passed",
+        canary_state="passed",
+        health_state="stale",
+    )
+    fake_client.observed["one-stale-source"]["freshness"] = {"status": "stale", "stale": True}
+    fake_client.observed["one-stale-source"]["reasons"] = ["stale_feed"]
+
+    fake_client.seed_source(
+        "healthy-sibling",
+        definition_id="srcdef-yahoo-news",
+        lifecycle_state="enabled",
+        revision=2,
+        validation_state="passed",
+        canary_state="passed",
+        health_state="healthy",
+    )
+    fake_client.observed["healthy-sibling"]["freshness"] = {"status": "fresh", "stale": False}
+    fake_client.observed["healthy-sibling"]["reasons"] = []
+
+    # 1. Control baseline across all three views
+    ctrl_full = bff_client.get("/bff/management/data-sources", headers=OPERATOR_HEADERS)
+    assert ctrl_full.status_code == 200, ctrl_full.text
+    ctrl_full_body = ctrl_full.json()
+    assert ctrl_full_body["meta"]["status"] == "ok"
+    ctrl_full_by_id = {r["source_instance_id"]: r for r in ctrl_full_body["data"]["items"]}
+    assert ctrl_full_by_id["one-stale-source"]["observed"]["health_state"] == "stale"
+    assert ctrl_full_by_id["one-stale-source"]["lineage_summary"]["health"]["health_state"] == "stale"
+    assert ctrl_full_by_id["healthy-sibling"]["observed"]["health_state"] == "healthy"
+
+    ctrl_detail = bff_client.get("/bff/management/data-sources/one-stale-source", headers=OPERATOR_HEADERS)
+    assert ctrl_detail.status_code == 200, ctrl_detail.text
+    assert ctrl_detail.json()["data"]["lineage_summary"]["health"] == ctrl_full_by_id["one-stale-source"]["lineage_summary"]["health"]
+
+    ctrl_summary = bff_client.get("/bff/management/data-sources/summary", headers=OPERATOR_HEADERS)
+    assert ctrl_summary.status_code == 200, ctrl_summary.text
+    ctrl_sum_body = ctrl_summary.json()
+    assert ctrl_sum_body["meta"]["status"] == "ok"
+    assert ctrl_sum_body["data"]["summary"]["degraded_items"] == 1
+    ctrl_sum_by_id = {r["id"]: r for r in ctrl_sum_body["data"]["items"]}
+    assert ctrl_sum_by_id["one-stale-source"]["status"] == "stale"
+    assert ctrl_sum_by_id["one-stale-source"]["freshness"] == "stale"
+    assert ctrl_sum_by_id["one-stale-source"]["reason"] == "stale_feed"
+    assert ctrl_sum_by_id["healthy-sibling"]["status"] == "healthy"
+    assert ctrl_sum_by_id["healthy-sibling"]["freshness"] == "fresh"
+    assert ctrl_sum_by_id["healthy-sibling"]["reason"] is None
+
+    # 2. Fault: ONLY one-stale-source detail read fails with 503
+    orig_get_source = fake_client.get_source
+
+    def _faulty_get_source(source_instance_id: str) -> Dict[str, Any]:
+        if source_instance_id == "one-stale-source":
+            raise SourceManagementClientError(
+                "source-ingest detail unavailable",
+                status_code=503,
+                error_code="DEPENDENCY_UNAVAILABLE",
+            )
+        return orig_get_source(source_instance_id)
+
+    fake_client.get_source = _faulty_get_source  # type: ignore[method-assign]
+
+    # Verify with no inst["status"], with inst["status"]="stale", and with inst["status"]="healthy"
+    for list_status in (None, "stale", "healthy"):
+        ds_mod.clear_data_sources_summary_cache()
+        if list_status is None:
+            fake_client.sources["one-stale-source"].pop("status", None)
+        else:
+            fake_client.sources["one-stale-source"]["status"] = list_status
+
+        full_resp = bff_client.get("/bff/management/data-sources", headers=OPERATOR_HEADERS)
+        assert full_resp.status_code == 200, full_resp.text
+        full_body = full_resp.json()
+        assert full_body["meta"]["status"] == "degraded"
+        assert full_body["meta"]["surfaces"]["data_sources"]["status"] == "degraded"
+        assert full_body["data"]["status"] == "degraded"
+        assert full_body["data"]["summary"]["status"] == "degraded"
+        assert full_body["data"]["summary"]["total_items"] == 2
+        full_by_id = {r["source_instance_id"]: r for r in full_body["data"]["items"]}
+
+        stale_row = full_by_id["one-stale-source"]
+        assert stale_row["observed"]["health_state"] == "unavailable"
+        assert stale_row["observed"]["effective_lifecycle"] is None
+        assert stale_row["observed"]["reasons"] == ["source_observation_unavailable"]
+        assert stale_row["lineage_summary"]["health"]["health_state"] == "unavailable"
+        assert stale_row["lineage_summary"]["health"]["desired_lifecycle"] == "enabled"
+        assert stale_row["lineage_summary"]["health"]["effective_lifecycle"] is None
+        assert stale_row["lineage_summary"]["health"]["paused"] is False
+        assert stale_row["lineage_summary"]["health"]["pause_reasons"] is None
+        assert not any(v is True for k, v in stale_row["allowed_actions"].items() if k.startswith("can"))
+        assert "source_observation_unavailable" in stale_row["allowed_actions"]["blockedReasons"]
+
+        sibling_row = full_by_id["healthy-sibling"]
+        assert sibling_row["observed"]["health_state"] == "healthy"
+        assert sibling_row["lineage_summary"]["health"]["health_state"] == "healthy"
+        assert sibling_row["allowed_actions"]["canDisable"] is True
+
+        for summary_path in ("/bff/management/data-sources/summary", "/bff/management/data-sources?view=summary"):
+            sum_resp = bff_client.get(summary_path, headers=OPERATOR_HEADERS)
+            assert sum_resp.status_code == 200, sum_resp.text
+            sum_body = sum_resp.json()
+            assert sum_body["meta"]["status"] == "degraded"
+            assert sum_body["meta"]["surfaces"]["data_sources"]["status"] == "degraded"
+            assert sum_body["data"]["status"] == "degraded"
+            assert sum_body["data"]["summary"]["status"] == "degraded"
+            assert sum_body["data"]["summary"]["total_items"] == 2
+            assert sum_body["data"]["summary"]["degraded_items"] == 1
+            sum_by_id = {r["id"]: r for r in sum_body["data"]["items"]}
+            assert set(sum_by_id["one-stale-source"].keys()) == {
+                "id",
+                "name",
+                "status",
+                "observed_at",
+                "freshness",
+                "reason",
+            }
+            assert sum_by_id["one-stale-source"]["status"] == "unavailable"
+            assert sum_by_id["one-stale-source"]["observed_at"] is None
+            assert sum_by_id["one-stale-source"]["freshness"] is None
+            assert sum_by_id["one-stale-source"]["reason"] == "source_observation_unavailable"
+            assert sum_by_id["healthy-sibling"]["status"] == "healthy"
+            assert sum_by_id["healthy-sibling"]["freshness"] == "fresh"
+            assert sum_by_id["healthy-sibling"]["reason"] is None
+            assert len(ds_mod._DATA_SOURCES_SUMMARY_CACHE.entries) == 0
+
+    # 3. Direct detail failure keeps its existing typed 503 outcome; healthy sibling stays 200
+    detail_503 = bff_client.get("/bff/management/data-sources/one-stale-source", headers=OPERATOR_HEADERS)
+    assert detail_503.status_code == 503
+    assert detail_503.json()["error"]["code"] == "DEPENDENCY_UNAVAILABLE"
+
+    detail_ok = bff_client.get("/bff/management/data-sources/healthy-sibling", headers=OPERATOR_HEADERS)
+    assert detail_ok.status_code == 200
+    assert detail_ok.json()["data"]["observed"]["health_state"] == "healthy"
+    assert detail_ok.json()["data"]["lineage_summary"]["health"]["health_state"] == "healthy"
+
+    # 4. If an instance already carries genuinely authoritative embedded observed state, keep it
+    ds_mod.clear_data_sources_summary_cache()
+    fake_client.sources["one-stale-source"]["observed"] = dict(fake_client.observed["one-stale-source"])
+    embedded_full = bff_client.get("/bff/management/data-sources", headers=OPERATOR_HEADERS).json()
+    embedded_full_by_id = {r["source_instance_id"]: r for r in embedded_full["data"]["items"]}
+    assert embedded_full["meta"]["status"] == "ok"
+    assert embedded_full_by_id["one-stale-source"]["observed"]["health_state"] == "stale"
+
+    embedded_sum = bff_client.get("/bff/management/data-sources/summary", headers=OPERATOR_HEADERS).json()
+    embedded_sum_by_id = {r["id"]: r for r in embedded_sum["data"]["items"]}
+    assert embedded_sum["meta"]["status"] == "ok"
+    assert embedded_sum["data"]["summary"]["degraded_items"] == 1
+    assert embedded_sum_by_id["one-stale-source"]["status"] == "stale"
+    assert embedded_sum_by_id["one-stale-source"]["freshness"] == "stale"
+    assert embedded_sum_by_id["one-stale-source"]["reason"] == "stale_feed"
+
+    # 5. Missing observed payload from a 200 get_source also never fabricates healthy
+    fake_client.sources["one-stale-source"].pop("observed", None)
+    fake_client.get_source = orig_get_source  # type: ignore[method-assign]
+    fake_client.observed["one-stale-source"] = {}  # owner returned empty observed
+    ds_mod.clear_data_sources_summary_cache()
+
+    empty_obs_detail = bff_client.get("/bff/management/data-sources/one-stale-source", headers=OPERATOR_HEADERS)
+    assert empty_obs_detail.status_code == 200
+    assert empty_obs_detail.json()["data"]["status"] == "degraded"
+    assert empty_obs_detail.json()["data"]["observed"]["health_state"] == "unavailable"
+    assert empty_obs_detail.json()["data"]["lineage_summary"]["health"]["health_state"] == "unavailable"
+
+    empty_obs_summary = bff_client.get("/bff/management/data-sources/summary", headers=OPERATOR_HEADERS).json()
+    assert empty_obs_summary["meta"]["status"] == "degraded"
+    assert empty_obs_summary["data"]["summary"]["degraded_items"] == 1
+    assert {r["id"]: r for r in empty_obs_summary["data"]["items"]}["one-stale-source"]["status"] == "unavailable"
+    assert len(ds_mod._DATA_SOURCES_SUMMARY_CACHE.entries) == 0
+
+
+def test_shared_health_projection_surfaces_collector_pause_reason_distinct_from_desired_lifecycle(
+    bff_client: TestClient,
+    fake_client: FakeSourceManagementClient,
+) -> None:
+    """AC2: Reuse shared status/freshness/reason projection across full list, compact summary,
+    and successful detail. Surface owner-supplied Collector pause reasons distinctly from
+    operator desired_lifecycle, preserve redaction and read authority, and keep healthy and
+    legitimately degraded non-paused siblings unchanged.
+    """
+    from services.control_plane.bff.console_gap import datasources as ds_mod
+
+    ds_mod.clear_data_sources_summary_cache()
+
+    # 1. Collector arXiv: operator desired enabled, upstream Collector paused after HTTP 403 blocks
+    fake_client.seed_source(
+        "src-collector-paper-arxiv",
+        definition_id="srcdef-twse-stock-day-all",
+        lifecycle_state="enabled",
+        revision=1,
+        validation_state="passed",
+        canary_state="passed",
+        health_state="degraded",
+    )
+    fake_client.desired["src-collector-paper-arxiv"]["connector_config"]["public"]["api_key"] = "raw-inline-secret"
+    fake_client.observed["src-collector-paper-arxiv"]["freshness"] = {"status": "stale", "stale": True}
+    fake_client.observed["src-collector-paper-arxiv"]["reasons"] = [
+        "source:run_derived",
+        "collector_source_paused:auto_paused_after_2_consecutive_blocks:http_403",
+        "cursor_lag_over_7_days",
+    ]
+    fake_client.observed["src-collector-paper-arxiv"]["last_run"] = {
+        "collector_status": "paused",
+        "paused_reason": "auto_paused_after_2_consecutive_blocks:http_403",
+    }
+
+    # 2. Collector source whose pause reason is supplied via observed.last_run only
+    fake_client.seed_source(
+        "src-collector-last-run-pause",
+        definition_id="srcdef-twse-stock-day-all",
+        lifecycle_state="enabled",
+        revision=1,
+        validation_state="passed",
+        canary_state="passed",
+        health_state="degraded",
+    )
+    fake_client.observed["src-collector-last-run-pause"]["freshness"] = {"stale": True}
+    fake_client.observed["src-collector-last-run-pause"]["reasons"] = ["source:legacy_projection"]
+    fake_client.observed["src-collector-last-run-pause"]["last_run"] = {
+        "collector_status": "paused",
+        "paused_reason": "http_429_rate_limit",
+    }
+
+    # 3. Legitimately stale/degraded non-paused sibling (GDELT control)
+    fake_client.seed_source(
+        "src-collector-gdelt",
+        definition_id="srcdef-twse-stock-day-all",
+        lifecycle_state="enabled",
+        revision=1,
+        validation_state="passed",
+        canary_state="passed",
+        health_state="stale",
+    )
+    fake_client.observed["src-collector-gdelt"]["freshness"] = {"status": "stale", "stale": True}
+    fake_client.observed["src-collector-gdelt"]["reasons"] = [
+        "source:run_derived",
+        "freshness:stale",
+        "freshness_stale",
+    ]
+    fake_client.observed["src-collector-gdelt"]["last_run"] = {
+        "collector_status": "complete",
+        "paused_reason": None,
+    }
+
+    # 4. Healthy sibling control
+    fake_client.seed_source(
+        "src-twse-healthy",
+        definition_id="srcdef-yahoo-news",
+        lifecycle_state="enabled",
+        revision=1,
+        validation_state="passed",
+        canary_state="passed",
+        health_state="healthy",
+    )
+    fake_client.observed["src-twse-healthy"]["freshness"] = {"status": "fresh", "stale": False}
+    fake_client.observed["src-twse-healthy"]["reasons"] = []
+
+    full_resp = bff_client.get("/bff/management/data-sources", headers=OPERATOR_HEADERS)
+    assert full_resp.status_code == 200, full_resp.text
+    full_by_id = {r["source_instance_id"]: r for r in full_resp.json()["data"]["items"]}
+
+    summary_resp = bff_client.get("/bff/management/data-sources/summary", headers=OPERATOR_HEADERS)
+    assert summary_resp.status_code == 200, summary_resp.text
+    summary_body = summary_resp.json()
+    summary_by_id = {r["id"]: r for r in summary_body["data"]["items"]}
+    assert summary_body["data"]["summary"]["total_items"] == 4
+    assert summary_body["data"]["summary"]["degraded_items"] == 3
+
+    # Verify arXiv across full list, detail, and compact summary
+    arxiv_full = full_by_id["src-collector-paper-arxiv"]
+    arxiv_detail = bff_client.get("/bff/management/data-sources/src-collector-paper-arxiv", headers=OPERATOR_HEADERS)
+    assert arxiv_detail.status_code == 200, arxiv_detail.text
+    arxiv_detail_data = arxiv_detail.json()["data"]
+
+    for view_obj in (arxiv_full, arxiv_detail_data):
+        assert view_obj["desired"]["desired_lifecycle"] == "enabled"
+        assert view_obj["desired"]["connector_config"]["public"]["api_key"] == "[REDACTED]"
+        health = view_obj["lineage_summary"]["health"]
+        assert health["health_state"] == "degraded"
+        assert health["desired_lifecycle"] == "enabled"
+        assert health["effective_lifecycle"] == "enabled"
+        assert health["paused"] is True
+        assert health["pause_reasons"] == [
+            "collector_source_paused:auto_paused_after_2_consecutive_blocks:http_403"
+        ]
+    assert arxiv_full["lineage_summary"]["health"] == arxiv_detail_data["lineage_summary"]["health"]
+
+    arxiv_sum = summary_by_id["src-collector-paper-arxiv"]
+    assert set(arxiv_sum.keys()) == {"id", "name", "status", "observed_at", "freshness", "reason"}
+    assert arxiv_sum["status"] == "degraded"
+    assert arxiv_sum["freshness"] == "stale"
+    assert arxiv_sum["reason"] == "collector_source_paused:auto_paused_after_2_consecutive_blocks:http_403"
+    assert "raw-inline-secret" not in str(arxiv_sum)
+
+    # Verify pause reason supplied via last_run
+    lr_full = full_by_id["src-collector-last-run-pause"]
+    lr_detail = bff_client.get("/bff/management/data-sources/src-collector-last-run-pause", headers=OPERATOR_HEADERS).json()["data"]
+    assert lr_full["lineage_summary"]["health"] == lr_detail["lineage_summary"]["health"]
+    assert lr_detail["lineage_summary"]["health"]["desired_lifecycle"] == "enabled"
+    assert lr_detail["lineage_summary"]["health"]["paused"] is True
+    assert lr_detail["lineage_summary"]["health"]["pause_reasons"] == ["collector_source_paused:http_429_rate_limit"]
+    assert summary_by_id["src-collector-last-run-pause"]["freshness"] == "stale"
+    assert summary_by_id["src-collector-last-run-pause"]["reason"] == "collector_source_paused:http_429_rate_limit"
+
+    # Verify legitimately stale non-paused sibling (GDELT): paused remains False, pause_reasons None
+    gdelt_detail = bff_client.get("/bff/management/data-sources/src-collector-gdelt", headers=OPERATOR_HEADERS).json()["data"]
+    assert full_by_id["src-collector-gdelt"]["lineage_summary"]["health"] == gdelt_detail["lineage_summary"]["health"]
+    assert gdelt_detail["lineage_summary"]["health"]["health_state"] == "stale"
+    assert gdelt_detail["lineage_summary"]["health"]["desired_lifecycle"] == "enabled"
+    assert gdelt_detail["lineage_summary"]["health"]["paused"] is False
+    assert gdelt_detail["lineage_summary"]["health"]["pause_reasons"] is None
+    assert summary_by_id["src-collector-gdelt"]["status"] == "stale"
+    assert summary_by_id["src-collector-gdelt"]["freshness"] == "stale"
+
+    # Verify healthy sibling control remains unchanged across all three views
+    healthy_detail = bff_client.get("/bff/management/data-sources/src-twse-healthy", headers=OPERATOR_HEADERS).json()["data"]
+    assert full_by_id["src-twse-healthy"]["lineage_summary"]["health"] == healthy_detail["lineage_summary"]["health"]
+    assert healthy_detail["lineage_summary"]["health"]["health_state"] == "healthy"
+    assert healthy_detail["lineage_summary"]["health"]["paused"] is False
+    assert healthy_detail["lineage_summary"]["health"]["pause_reasons"] is None
+    assert summary_by_id["src-twse-healthy"]["status"] == "healthy"
+    assert summary_by_id["src-twse-healthy"]["freshness"] == "fresh"
+    assert summary_by_id["src-twse-healthy"]["reason"] is None
+
+    # Verify read authority is retained across all three views
+    for path in (
+        "/bff/management/data-sources",
+        "/bff/management/data-sources/summary",
+        "/bff/management/data-sources/src-collector-paper-arxiv",
+    ):
+        assert bff_client.get(path).status_code == 401
+        assert bff_client.get(path, headers=VIEWER_HEADERS).status_code == 200

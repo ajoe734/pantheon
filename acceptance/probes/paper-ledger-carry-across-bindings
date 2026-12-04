@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+# acceptance-owner: PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202
+# acceptance-compose-service: paper-fleet-reconciler
+"""Read-only ledger audit against a complete telemetry-owner history export.
+
+Run inside the hosted reconciler (or against read-only copies):
+  paper-ledger-carry-across-bindings --snapshot owner-export.json \
+    --state-root /data/runtime/paper-performance
+
+The export has bindings (the complete runtime-manager catalog), histories
+(runtime_id -> {complete, initial_cash, events, pnl_snapshots?}) and must come from owner reads.
+This checks account ledger invariants only. Next-replacement continuity and
+BFF trading-pulse/portfolio-book acceptance still require their hosted reads.
+No ledger is instantiated with a state_path: even temp-file sweeping is avoided.
+Exit 77 means the release-stage process has no read-only account inputs mounted;
+that is pending acceptance, never a passing account witness.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import sys
+import urllib.request
+from urllib.parse import quote, urlencode
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+DEFAULT_RUNTIMES = ("rt-3b65a843", "rt-3252fa75", "rt-ad81501b")
+MAX_INPUT_BYTES = 32 * 1024 * 1024
+
+
+def owner_json(url, token, tenant):
+    request = urllib.request.Request(url, method='GET', headers={
+        'Accept': 'application/json', 'Authorization': 'Bearer ' + token, 'X-Tenant-Id': tenant})
+    with urllib.request.urlopen(request, timeout=35) as response:
+        raw = response.read(MAX_INPUT_BYTES + 1)
+    if len(raw) > MAX_INPUT_BYTES:
+        raise ValueError('paper_account_probe_input_limit')
+    return json.loads(raw)
+
+
+def owner_snapshot(runtime_manager_url, telemetry_url, runtime_ids):
+    """Only existing owner GETs; credentials never enter output/evidence."""
+    tenant = os.getenv('PANTHEON_TENANT_ID', 'default')
+    catalog = owner_json(runtime_manager_url.rstrip('/') + '/api/runtime-bindings',
+                         os.getenv('PANTHEON_RUNTIME_MANAGER_TOKEN', ''), tenant)['bindings']
+    histories = {}
+    for runtime_id in runtime_ids:
+        live = [b for b in catalog if b.get('runtime_id') == runtime_id
+                and b.get('status') == 'active' and b.get('deployment_mode') == 'paper']
+        if len(live) != 1:
+            raise ValueError('paper_account_probe_active_binding_ambiguous')
+        histories[runtime_id] = owner_json(
+            telemetry_url.rstrip('/') + '/api/telemetry/paper-accounts/' + quote(runtime_id, safe='')
+            + '/history?' + urlencode({'binding_id': live[0]['binding_id']}),
+            os.getenv('PANTHEON_TELEMETRY_SERVICE_TOKEN', ''), tenant)
+    return {'bindings': catalog, 'histories': histories}
+
+
+def read_json(path):
+    with Path(path).open("rb") as source:
+        raw = source.read(MAX_INPUT_BYTES + 1)
+    if len(raw) > MAX_INPUT_BYTES:
+        raise ValueError("paper_account_probe_input_limit")
+    return json.loads(raw)
+
+
+def audit(snapshot, state_root, runtime_ids):
+    from services.execution.lean_runtime.paper_runtime import (
+        PaperExecutionAlgorithm, paper_account_identity, paper_account_state_filename,
+        verified_paper_account_lineage,
+    )
+    results = []
+    catalog = snapshot["bindings"]
+    for runtime_id in runtime_ids:
+        active = [binding for binding in catalog if binding.get("runtime_id") == runtime_id
+                  and binding.get("status") == "active" and binding.get("deployment_mode") == "paper"]
+        if len(active) != 1:
+            raise ValueError("paper_account_probe_active_binding_ambiguous")
+        binding = active[0]
+        identity = paper_account_identity(binding)
+        lineage = verified_paper_account_lineage(binding, catalog)
+        ids = [item["binding_id"] for item in lineage]
+        ledger = read_json(Path(state_root) / paper_account_state_filename(binding))
+        if (ledger.get("schema_version") != "paper_performance_ledger.v1"
+                or ledger.get("paper_account") != identity or ledger.get("binding_lineage") != ids
+                or ledger.get("binding_id") != ids[-1]):
+            raise ValueError("paper_account_probe_ledger_identity_mismatch")
+        history = snapshot["histories"][runtime_id]
+        if history.get("complete") is not True or not isinstance(history.get("events"), list):
+            raise ValueError("paper_account_probe_history_incomplete")
+        replay = PaperExecutionAlgorithm._replay_account_fills(
+            identity, ids, history["events"], history["initial_cash"],
+            pnl_snapshots=history.get("pnl_snapshots"),
+        )
+        expected = replay.performance_ledger()
+        for field in ("cash", "initial_cash", "realized_pnl", "total_costs"):
+            actual = ledger.get(field)
+            if isinstance(actual, bool) or not isinstance(actual, (int, float)) or not math.isclose(
+                actual, expected[field], rel_tol=1e-12, abs_tol=1e-8,
+            ):
+                raise ValueError(f"paper_account_probe_{field}_mismatch")
+        recorded_costs = 0.0
+        for event in history["events"]:
+            meta = event.get("metadata")
+            if not isinstance(meta, dict):
+                raise ValueError("paper_account_probe_total_costs_mismatch")
+            for key in ("fee", "tax"):
+                if key in meta:
+                    raw = meta[key]
+                    if raw is None or isinstance(raw, bool):
+                        raise ValueError("paper_account_probe_total_costs_mismatch")
+                    val = float(raw)
+                    if not math.isfinite(val) or val < 0:
+                        raise ValueError("paper_account_probe_total_costs_mismatch")
+                    recorded_costs += val
+        if not math.isclose(ledger["total_costs"], recorded_costs, rel_tol=1e-12, abs_tol=1e-8):
+            raise ValueError("paper_account_probe_total_costs_mismatch")
+        if ledger.get("fill_count") != expected["fill_count"] or ledger.get("fill_count") != len(history["events"]):
+            raise ValueError("paper_account_probe_fill_count_mismatch")
+        positions = {item["symbol"]: item["quantity"] for item in expected["positions"]}
+        if ledger.get("holdings") != positions:
+            raise ValueError("paper_account_probe_holdings_mismatch")
+        results.append({"runtime_id": runtime_id, "binding_id": ids[-1],
+                        "fill_count": ledger["fill_count"], "status": "passed"})
+    return results
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--snapshot", help='Previously captured complete owner export; no owner network reads')
+    parser.add_argument('--runtime-manager-url', default=os.getenv('PANTHEON_RUNTIME_MANAGER_URL'),
+                        help='Read current catalog with GET only')
+    parser.add_argument('--telemetry-url', default=os.getenv('PANTHEON_TELEMETRY_URL'),
+                        help='Read complete durable histories with GET only')
+    parser.add_argument("--state-root", default=os.getenv('PANTHEON_PERFORMANCE_STATE_ROOT'))
+    parser.add_argument("--runtime-id", action="append")
+    args = parser.parse_args()
+    if len(sys.argv) == 1 and (not args.state_root or not (args.runtime_manager_url and args.telemetry_url)):
+        print(json.dumps({"status": "unverifiable", "code": "paper_account_read_only_inputs_unavailable"}))
+        return 77
+    if not args.state_root:
+        parser.error('--state-root or PANTHEON_PERFORMANCE_STATE_ROOT is required')
+    if not args.snapshot and not (args.runtime_manager_url and args.telemetry_url):
+        parser.error('--snapshot or both --runtime-manager-url and --telemetry-url are required')
+    if args.snapshot and ('--runtime-manager-url' in sys.argv or '--telemetry-url' in sys.argv):
+        parser.error('choose one owner input mode')
+    try:
+        runtime_ids = args.runtime_id or DEFAULT_RUNTIMES
+        snapshot = (read_json(args.snapshot) if args.snapshot else owner_snapshot(
+            args.runtime_manager_url, args.telemetry_url, runtime_ids))
+        accounts = audit(snapshot, args.state_root, runtime_ids)
+    except (ValueError, KeyError, TypeError, OSError):
+        # Do not print owner payloads, file paths, credentials or exception text.
+        print(json.dumps({"status": "failed", "code": "paper_account_ledger_audit_failed"}))
+        return 1
+    print(json.dumps({"status": "passed", "scope": "ledger_invariants", "accounts": accounts}))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

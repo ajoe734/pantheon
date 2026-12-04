@@ -278,3 +278,79 @@ def test_suspension_cap_exceeded_is_loud_not_silently_truncated(official_files, 
     assert result.observed["continuation_pending"] is True
     assert result.observed["health_state"] == "degraded"
     assert "items=2000" in result.next_cursor
+
+
+# --- SOURCE-TW-SUSPENSION-SAME-DAY-COVERAGE-BEFORE-SEARCH-20261203 -------------------------------------
+# Session D = 2026-11-10 (Tue).  The generic 00:15Z run asks TWTAWU through D-1; only the collector's
+# post-close capture at 15:00 Taipei (07:00Z) asks through D.  The attestation for a window ending at D
+# passes with that bundle and fails without it; nothing else changes.
+
+def _same_day_files(tmp_path: Path, *, post_close: bool) -> dict[str, bytes]:
+    from datetime import datetime, timezone
+
+    spiders, policy, load_config, Transport, Hasher, Runner = _collector()
+    sys.path.insert(0, str(REPO / "deploy/collector"))
+    try:
+        from collector_stack.config import validate_collector_config
+        from collector_stack.runner import capture_post_close_suspension
+    finally:
+        sys.path.remove(str(REPO / "deploy/collector"))
+    transport = Transport()
+    for end in ("20261109", "20261110"):
+        transport.register(spiders.TwTradingSuspensionSpider.build_twse_url(start_yyyymmdd="20240101", end_yyyymmdd=end),
+                           (OFFICIAL / "twse_twtawu_2024_2026.json").read_bytes())
+    for year in (2024, 2025, 2026):
+        transport.register(spiders.TwTradingSuspensionSpider.build_tpex_url(year),
+                           (OFFICIAL / f"tpex_sprc_his_{year}.json").read_bytes())
+    transport.register(TWSE_PAGE, (FIXTURES / "twse_mi_index_full_20261110.json").read_bytes())
+    raw = json.loads(Path(policy).read_text(encoding="utf-8"))
+    raw["sources"][SUSPENSION]["enabled"] = True
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    salt = tmp_path / "salt"
+    salt.write_bytes(b"same-day-suspension-test-salt-0123456789abcdef-0123")
+    root = tmp_path / "collector_root"
+    runner = Runner(validate_collector_config(raw, env={}), root_dir=root, hasher=Hasher.from_file(salt),
+                    transport=transport, warrants_mode="off")
+    real_sleep, time.sleep = time.sleep, lambda _s: None
+    try:
+        # generic 6-hourly run at 00:15Z on D: the publish rule names D-1
+        morning = runner.run_source(SUSPENSION, run_id="run-20261110T001513Z",
+                                    started_at="2026-11-10T00:15:13Z", finished_at="2026-11-10T00:15:40Z")
+        assert morning.status == "complete"
+        assert runner.run_source(TWSE_PRICE, run_id="close-2026-11-10-1440", started_at="2026-11-10T06:40:00Z",
+                                 finished_at="2026-11-10T06:40:05Z",
+                                 collect_kwargs={"dates": ["2026-11-10"]}).status == "complete"
+        if post_close:
+            result = capture_post_close_suspension(
+                runner, now=datetime(2026, 11, 10, 7, 0, 5, tzinfo=timezone.utc), sleep_fn=lambda _s: None)
+            assert set(result.sources.values()) == {"captured"}, result.sources
+    finally:
+        time.sleep = real_sleep
+    endpoints = {c["url"] for c in transport.calls if "TWTAWU" in c["url"]}
+    assert ("endDate=20261110" in " ".join(endpoints)) is post_close
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+@pytest.mark.parametrize("post_close", [True, False])
+def test_window_ending_at_d_attests_suspension_only_with_the_post_close_capture(tmp_path, monkeypatch, post_close):
+    from services.source_ingestion.survivorship_attestation import attest_survivorship
+
+    files = _same_day_files(tmp_path / "files", post_close=post_close)
+    root = tmp_path / "store"
+    store_all(files, root, tmp_path, monkeypatch, sources=(SUSPENSION, TWSE_PRICE))
+    _, _, captures = feed._read_bars(feed._partitions(root, "tw_price_daily"))
+    session = "2026-11-10"
+    assert (session, "TWSE") in captures
+    # TPEx all-market page for D is outside this fixture set: stand in an equivalent stored capture so the
+    # attestation isolates the TWSE suspension list (TPEx sprcHis date=2026 covers D in both cases).
+    captures = {**captures, (session, "TPEx"): {"ref": "bundle://collector-tw-tpex-price-history/test", "non_traded": set()}}
+    known, unknown = feed._suspension_captures(feed._partitions(root, "tw_trading_suspension"), [session], captures)
+    attestation = attest_survivorship([session], captures, known, closed_days={}, suspension_unknown=unknown)
+    assert attestation["includes_delisted"] is True
+    if post_close:
+        assert attestation["includes_suspended"] is True
+        assert "2314.TWSE" in known[(session, "TWSE")]["suspended_symbols"]
+        assert "endDate=20261110" in known[(session, "TWSE")]["ref"]
+    else:
+        assert attestation["includes_suspended"] is False
+        assert "covering 2026-11-10" in unknown[(session, "TWSE")]

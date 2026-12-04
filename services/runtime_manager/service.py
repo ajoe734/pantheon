@@ -1202,6 +1202,10 @@ class RuntimeManagerService:
         )
         metadata["replacement_parent_binding_id"] = current_binding_id
         metadata["replacement_kind"] = "forward"
+        # Market admission has its own clocks. Preserve the independent operator
+        # window even if it already ended before this publication was processed.
+        if old_binding.deployment_mode == "paper" and old_binding.metadata.get("operator_pause_window"):
+            metadata["operator_pause_window"] = deepcopy(old_binding.metadata["operator_pause_window"])
         deploy_request["metadata"] = metadata
         # Forward replacement lineage belongs in metadata, never rollback fields.
         deploy_request.pop("rollback_parent", None)
