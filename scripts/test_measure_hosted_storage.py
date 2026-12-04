@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -75,6 +78,16 @@ class AuditReplay(unittest.TestCase):
     def test_line_counts(self):
         m = self.report["measurements"]["compose_path:/data/source-ingest/latest_market_snapshots.jsonl"]
         self.assertEqual(m["lines"], 1200)
+
+    def test_telemetry_events_physical_relation_counted_once_in_audit_replay(self):
+        sized = [f for f in self.report["findings"] if f["finding"] == "exceeded_size"]
+        te = [f for f in sized if f.get("physical_relation") == "public.telemetry_events"]
+        self.assertEqual(len(te), 1)
+        self.assertEqual(te[0]["entry_id"], "schema_table:public.telemetry_events")
+        self.assertEqual(te[0]["alias_entry_ids"], ["table:telemetry_events"])
+        self.assertNotIn("table:telemetry_events", self.report["measurements"])
+        self.assertIn("schema_table:reconciliation_drift.work_claims", {f["entry_id"] for f in sized})
+        self.assertIn("table:trade_journey_projection.event_receipts", {f["entry_id"] for f in sized})
 
 
 class GrowthAndGreen(unittest.TestCase):
@@ -188,6 +201,463 @@ class MemoryBudget(unittest.TestCase):
         self.assertIn("memory.peak", mhs.REMOTE_SCRIPT)
         for bad in (" > ", " rm ", "docker restart", "docker exec -u root"):
             self.assertNotIn(bad, mhs.REMOTE_SCRIPT.split("@@memory")[1].split("@@files")[0])
+
+
+def _write_fake_docker(bin_dir: Path, config_path: Path) -> None:
+    """Create a read-only mock `docker` CLI that maps container /data mounts to temp dirs."""
+    script = f"""#!{sys.executable}
+import json, os, subprocess, sys
+
+cfg = json.loads(open({str(config_path)!r}).read())
+args = sys.argv[1:]
+if not args:
+    sys.exit(0)
+cmd = args[0]
+if cmd == "ps":
+    if "--filter" in args:
+        sys.exit(0)
+    for c in cfg["containers"]:
+        print(c["id"])
+    sys.exit(0)
+if cmd == "inspect":
+    fmt = args[2]
+    cid = args[3]
+    c = next((x for x in cfg["containers"] if x["id"] == cid or x["name"] == cid), None)
+    if c is None:
+        sys.exit(1)
+    if ".Mounts" in fmt:
+        for m in c.get("mounts", []):
+            print(f"/{{c['name']}}|{{c['service']}}|{{m['type']}}|{{m.get('name', '')}}|{{m.get('source', '')}}|{{m['destination']}}|{{'true' if m.get('rw') else 'false'}}")
+    elif ".RestartCount" in fmt:
+        print(f"/{{c['name']}}|{{c['service']}}|0")
+    elif ".Created" in fmt:
+        print("2026-12-04T00:00:00Z")
+    sys.exit(0)
+if cmd == "exec":
+    cname = args[1]
+    c = next((x for x in cfg["containers"] if x["name"] == cname), None)
+    if c is None:
+        sys.exit(1)
+    # args: ["exec", cname, "sh", "-c", body, "sh", dst, ...]
+    body = args[4]
+    dst = args[6]
+    extra = args[7:]
+    m = next((x for x in c.get("mounts", []) if x["destination"].rstrip("/") == dst.rstrip("/")), None)
+    if m is None:
+        sys.exit(2)
+    if m.get("fail_exit") is not None:
+        sys.exit(int(m["fail_exit"]))
+    real_dir = m["host_dir"]
+    env = dict(os.environ)
+    if c.get("busybox_find"):
+        env["PATH"] = c["busybox_bin"] + ":" + env.get("PATH", "")
+    # Run the real shell body against real_dir, then rewrite real_dir prefix back to container dst.
+    proc = subprocess.run(["sh", "-c", body, "sh", real_dir, *extra], capture_output=True, text=True, env=env)
+    out = proc.stdout.replace(real_dir, dst)
+    sys.stdout.write(out)
+    sys.exit(proc.returncode)
+sys.exit(0)
+"""
+    docker_bin = bin_dir / "docker"
+    docker_bin.write_text(script, encoding="utf-8")
+    docker_bin.chmod(0o755)
+
+
+class MountCoverageAndDeduplication(unittest.TestCase):
+    def test_remote_script_discovers_child_mounts_deduplicates_overlaps_and_isolates_unrelated(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            busybox_bin = root / "busybox-bin"
+            busybox_bin.mkdir()
+            # Wrapper for `find` that rejects `-printf` to exercise the Alpine/BusyBox `-exec stat` fallback.
+            fake_find = busybox_bin / "find"
+            fake_find.write_text(
+                "#!/bin/sh\n"
+                'for a in "$@"; do\n'
+                '  if [ "$a" = "-printf" ] || [ "$a" = "-ignore_readdir_race" ]; then exit 1; fi\n'
+                "done\n"
+                'exec /usr/bin/find "$@"\n',
+                encoding="utf-8",
+            )
+            fake_find.chmod(0o755)
+
+            # Real files in mounted Dev data volumes:
+            vol_ingest = root / "vol_source_ingest"
+            vol_ingest.mkdir()
+            ctrl = vol_ingest / "controller_state.json"
+            ctrl.write_text('{"ok": true}\n', encoding="utf-8")
+            snap = vol_ingest / "latest_market_snapshots.jsonl"
+            snap.write_text('{"a":1}\n{"a":2}\n{"a":3}\n', encoding="utf-8")
+            sub = vol_ingest / "nested"
+            sub.mkdir()
+            nested_file = sub / "partition.json"
+            nested_file.write_text('{"p":1}\n', encoding="utf-8")
+
+            vol_nats = root / "vol_nats"
+            vol_nats.mkdir()
+            nats_blk = vol_nats / "stream.blk"
+            nats_blk.write_bytes(b"0" * 128)
+
+            # Writable-layer file (NOT in any mount) and unrelated secret mount (outside /data):
+            writable_layer = root / "writable_data"
+            writable_layer.mkdir()
+            (writable_layer / "writable-layer-only.json").write_text("SECRET_WRITABLE", encoding="utf-8")
+            secrets_dir = root / "secrets"
+            secrets_dir.mkdir()
+            (secrets_dir / "api_token").write_text("SUPER_SECRET_TOKEN", encoding="utf-8")
+
+            cfg = {
+                "containers": [
+                    {
+                        "id": "cid-sched",
+                        "name": "pantheon-source-ingest-scheduler-1",
+                        "service": "source-ingest-scheduler",
+                        "mounts": [
+                            {
+                                "type": "volume",
+                                "name": "pantheon_source-ingest-data",
+                                "source": "/var/lib/docker/volumes/pantheon_source-ingest-data/_data",
+                                "destination": "/data/source-ingest",
+                                "rw": True,
+                                "host_dir": str(vol_ingest),
+                            },
+                            {
+                                "type": "bind",
+                                "source": str(secrets_dir),
+                                "destination": "/run/secrets",
+                                "rw": False,
+                                "host_dir": str(secrets_dir),
+                            },
+                        ],
+                    },
+                    {
+                        "id": "cid-search",
+                        "name": "pantheon-search-svc-1",
+                        "service": "search-svc",
+                        "mounts": [
+                            {
+                                "type": "volume",
+                                "name": "pantheon_source-ingest-data",
+                                "source": "/var/lib/docker/volumes/pantheon_source-ingest-data/_data",
+                                "destination": "/data/source-ingest",
+                                "rw": False,
+                                "host_dir": str(vol_ingest),
+                            },
+                        ],
+                    },
+                    {
+                        "id": "cid-overlap-bind",
+                        "name": "pantheon-overlap-reader-1",
+                        "service": "overlap-reader",
+                        "mounts": [
+                            {
+                                # Different Source path pointing at nested subdirectory of vol_ingest:
+                                # forces a second scan whose files share identical (dev, ino) and must be deduped.
+                                "type": "bind",
+                                "source": str(sub),
+                                "destination": "/data/overlap-nested",
+                                "rw": False,
+                                "host_dir": str(sub),
+                            },
+                        ],
+                    },
+                    {
+                        "id": "cid-nats",
+                        "name": "pantheon-nats-1",
+                        "service": "nats",
+                        "busybox_find": True,
+                        "busybox_bin": str(busybox_bin),
+                        "mounts": [
+                            {
+                                "type": "volume",
+                                "name": "pantheon_nats-data",
+                                "source": "/var/lib/docker/volumes/pantheon_nats-data/_data",
+                                "destination": "/data/jetstream",
+                                "rw": True,
+                                "host_dir": str(vol_nats),
+                            },
+                        ],
+                    },
+                ]
+            }
+            cfg_path = root / "docker_cfg.json"
+            cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+            _write_fake_docker(bin_dir, cfg_path)
+
+            env = dict(os.environ)
+            env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+            proc = subprocess.run(["bash", "-s"], input=mhs.REMOTE_SCRIPT, text=True, capture_output=True, env=env)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            raw = proc.stdout
+
+            # Never leaks secret paths, secret contents, writable layer files, or raw host mount sources.
+            for forbidden in ("/run/secrets", "api_token", "SUPER_SECRET_TOKEN", "writable-layer-only.json",
+                              "SECRET_WRITABLE", "/var/lib/docker/volumes", str(sub)):
+                self.assertNotIn(forbidden, raw)
+
+            parsed = mhs.parse_collection(raw)
+            paths = sorted(f["path"] for f in parsed["files"])
+            self.assertEqual(paths, [
+                "/data/jetstream/stream.blk",
+                "/data/source-ingest/controller_state.json",
+                "/data/source-ingest/latest_market_snapshots.jsonl",
+                "/data/source-ingest/nested/partition.json",
+            ])
+            # Exact line count from /data/source-ingest/*.jsonl
+            self.assertEqual(parsed["line_counts"]["/data/source-ingest/latest_market_snapshots.jsonl"], 3)
+
+            manifest = json.loads(mhs.MANIFEST_PATH.read_text(encoding="utf-8"))
+            report = mhs.build_report(raw, manifest)
+            self.assertEqual(report["status"], "green")
+            self.assertEqual(report["coverage"]["files_seen"], 4)
+            self.assertEqual(report["coverage"]["mounts_discovered"], 3)
+            self.assertEqual(report["coverage"]["mounts_scanned"], 3)
+            self.assertEqual(report["coverage"]["mounts_unreadable"], 0)
+            self.assertEqual(report["coverage"]["mount_views_discovered"], 4)
+            self.assertEqual(report["coverage"]["mount_views_deduplicated"], 1)
+            self.assertIn("/data/source-ingest", report["coverage"]["scanned_destinations"])
+            self.assertIn("/data/jetstream", report["coverage"]["scanned_destinations"])
+            snap_m = report["measurements"]["compose_path:/data/source-ingest/latest_market_snapshots.jsonl"]
+            self.assertEqual(snap_m["files"], 1)
+            self.assertEqual(snap_m["bytes"], snap.stat().st_size)
+            self.assertEqual(snap_m["lines"], 3)
+
+    def test_unreadable_declared_mount_is_explicit_red_coverage_failure(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            vol_ok = root / "vol_ok"
+            vol_ok.mkdir()
+            (vol_ok / "controller_state.json").write_text("{}", encoding="utf-8")
+            vol_bad = root / "vol_bad"
+            vol_bad.mkdir()
+            vol_bad_subdir = root / "vol_bad_subdir"
+            vol_bad_subdir.mkdir()
+            (vol_bad_subdir / "ok.json").write_text("{}", encoding="utf-8")
+            locked_sub = vol_bad_subdir / "locked"
+            locked_sub.mkdir()
+            (locked_sub / "hidden.json").write_text("{}", encoding="utf-8")
+
+            use_real_chmod = os.geteuid() != 0
+            if use_real_chmod:
+                vol_bad.chmod(0o000)
+                locked_sub.chmod(0o000)
+            try:
+                cfg = {
+                    "containers": [
+                        {
+                            "id": "cid-ok",
+                            "name": "pantheon-source-ingest-1",
+                            "service": "source-ingest",
+                            "mounts": [{
+                                "type": "volume",
+                                "name": "pantheon_source-ingest-data",
+                                "source": "/var/lib/docker/volumes/pantheon_source-ingest-data/_data",
+                                "destination": "/data/source-ingest",
+                                "rw": True,
+                                "host_dir": str(vol_ok),
+                            }],
+                        },
+                        {
+                            "id": "cid-bad",
+                            "name": "pantheon-runtime-1",
+                            "service": "runtime-manager",
+                            "mounts": [{
+                                "type": "volume",
+                                "name": "pantheon_runtime-data",
+                                "source": "/var/lib/docker/volumes/pantheon_runtime-data/_data",
+                                "destination": "/data/runtime",
+                                "rw": True,
+                                "host_dir": str(vol_bad),
+                                **({} if use_real_chmod else {"fail_exit": 13}),
+                            }],
+                        },
+                        {
+                            "id": "cid-bad-sub",
+                            "name": "pantheon-bff-1",
+                            "service": "operator-bff",
+                            "mounts": [{
+                                "type": "volume",
+                                "name": "pantheon_bff-data",
+                                "source": "/var/lib/docker/volumes/pantheon_bff-data/_data",
+                                "destination": "/data/bff",
+                                "rw": True,
+                                "host_dir": str(vol_bad_subdir),
+                                **({} if use_real_chmod else {"fail_exit": 1}),
+                            }],
+                        },
+                    ]
+                }
+                cfg_path = root / "docker_cfg.json"
+                cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+                _write_fake_docker(bin_dir, cfg_path)
+
+                env = dict(os.environ)
+                env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+                proc = subprocess.run(["bash", "-s"], input=mhs.REMOTE_SCRIPT, text=True, capture_output=True, env=env)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+            finally:
+                if use_real_chmod:
+                    vol_bad.chmod(0o700)
+                    locked_sub.chmod(0o700)
+
+            report = mhs.build_report(proc.stdout, {"entries": []})
+            self.assertEqual(report["status"], "red")
+            self.assertEqual(report["red_count"], 2)
+            self.assertEqual(report["coverage"]["mounts_discovered"], 3)
+            self.assertEqual(report["coverage"]["mounts_scanned"], 1)
+            self.assertEqual(report["coverage"]["mounts_unreadable"], 2)
+            self.assertEqual(report["coverage"]["unreadable_destinations"], ["/data/bff", "/data/runtime"])
+            by_key = {f["mount_key"]: f for f in report["findings"] if f["finding"] == "unreadable_data_mount"}
+            self.assertEqual(sorted(by_key), ["volume:pantheon_bff-data", "volume:pantheon_runtime-data"])
+            self.assertEqual(by_key["volume:pantheon_runtime-data"]["exit_codes"], [13])
+            self.assertEqual(by_key["volume:pantheon_bff-data"]["exit_codes"], [1])
+            self.assertEqual(by_key["volume:pantheon_runtime-data"]["severity"], "red")
+            self.assertEqual(by_key["volume:pantheon_runtime-data"]["register_class"], "RC3")
+
+    def test_overlapping_inode_views_deduplicated_and_distinct_inodes_preserved(self):
+        manifest = {"entries": [{"kind": "sqlite", "name": "state.sqlite3", "owner": "o", "bound_status": "bounded"}]}
+        raw = "\n".join([
+            "@@time", str(NOW),
+            "@@files",
+            # Same physical file (dev=2049, ino=777) mounted at two different paths across two containers -> counted once
+            f"c1\t400\t{NOW}.0\t/data/source-ingest/state.sqlite3\t2049\t777",
+            f"c2\t400\t{NOW}.0\t/data/ro-view/state.sqlite3\t2049\t777",
+            # Different physical file (dev=2049, ino=888) even at the same path -> counted separately
+            f"c3\t250\t{NOW}.0\t/data/source-ingest/state.sqlite3\t2049\t888",
+            # Unrelated / traversal paths outside /data -> rejected defensively
+            f"c4\t9999\t{NOW}.0\t/run/secrets/state.sqlite3\t2049\t999",
+            f"c4\t9999\t{NOW}.0\t/data/../etc/state.sqlite3\t2049\t1000",
+            "@@end",
+        ])
+        report = mhs.build_report(raw, manifest)
+        self.assertEqual(report["coverage"]["files_seen"], 2)
+        m = report["measurements"]["sqlite:state.sqlite3"]
+        self.assertEqual((m["files"], m["bytes"]), (2, 650))
+
+    def test_unreadable_view_with_healthy_fallback_is_warning_only(self):
+        raw = "\n".join([
+            "@@time", str(NOW),
+            "@@mounts",
+            "c1|svc1|volume|volume:shared|/data/shared|true|unreadable|13",
+            "c2|svc2|volume|volume:shared|/data/shared|false|scanned|0",
+            "@@end",
+        ])
+        report = mhs.build_report(raw, {"entries": []})
+        self.assertEqual(report["status"], "green")
+        self.assertEqual(report["coverage"]["mounts_scanned"], 1)
+        self.assertEqual(report["coverage"]["mounts_unreadable"], 0)
+        self.assertEqual(report["findings"][0]["finding"], "data_mount_view_unreadable")
+        self.assertEqual(report["findings"][0]["severity"], "warning")
+
+    def test_remote_script_syntax_and_no_bare_data_xdev(self):
+        proc = subprocess.run(["bash", "-n"], input=mhs.REMOTE_SCRIPT, text=True, capture_output=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("find /data -xdev", mhs.REMOTE_SCRIPT)
+        self.assertIn("{{range .Mounts}}", mhs.REMOTE_SCRIPT)
+
+
+class PostgresRelationDeduplication(unittest.TestCase):
+    def test_dec_03_04_official_replay_counts_telemetry_events_once_and_preserves_history(self):
+        manifest = json.loads(mhs.MANIFEST_PATH.read_text(encoding="utf-8"))
+        # Previous report mirrors the exact Dec 3/4 official artifact shape (including the legacy duplicate key).
+        previous = {
+            "schema_version": mhs.SCHEMA_VERSION,
+            "collected_at": NOW - 86400,
+            "measurements": {
+                "schema_table:public.telemetry_events": {"bytes": 5_839_953_920, "files": 0, "lines": 0, "rows": 425_470},
+                "table:telemetry_events": {"bytes": 5_839_953_920, "files": 0, "lines": 0, "rows": 425_470},
+                "schema_table:reconciliation_drift.work_claims": {"bytes": 68_591_616, "files": 0, "lines": 0, "rows": 34_935},
+            },
+        }
+        raw = "\n".join([
+            "@@time", str(NOW),
+            "@@tables",
+            f"public.telemetry_events|{5_839_953_920 + 110 * MB}|430000",
+            "reconciliation_drift.work_claims|68591616|34583",
+            "public.telemetry_heartbeat_hourly_summaries|204800|500",
+            "@@end",
+        ])
+        report = mhs.build_report(raw, manifest, previous)
+        self.assertEqual(report["status"], "red")
+
+        exceeded_size = [f for f in report["findings"] if f["finding"] == "exceeded_size"]
+        exceeded_growth = [f for f in report["findings"] if f["finding"] == "exceeded_growth"]
+        self.assertEqual([f["entry_id"] for f in exceeded_size], [
+            "schema_table:public.telemetry_events",
+            "schema_table:reconciliation_drift.work_claims",
+        ])
+        self.assertEqual([f["entry_id"] for f in exceeded_growth], ["schema_table:public.telemetry_events"])
+        self.assertEqual(report["red_count"], 3)  # 2 exceeded_size + 1 exceeded_growth (no duplicate telemetry_events)
+        self.assertNotIn("table:telemetry_events", report["measurements"])
+        self.assertNotIn("table:telemetry_heartbeat_hourly_summaries", report["measurements"])
+
+        te_m = report["measurements"]["schema_table:public.telemetry_events"]
+        self.assertEqual(te_m["physical_relation"], "public.telemetry_events")
+        self.assertEqual(te_m["alias_entry_ids"], ["table:telemetry_events"])
+        self.assertAlmostEqual(te_m["growth_per_day"], 110 * MB, delta=1000)
+
+    def test_same_basename_in_different_schemas_are_not_merged(self):
+        manifest = {
+            "entries": [
+                {"kind": "schema_table", "name": "capital.audit_events", "owner": "schema:capital",
+                 "bound_status": "unbounded", "register_class": "RC3"},
+                {"kind": "schema_table", "name": "governance.audit_events", "owner": "schema:governance",
+                 "bound_status": "unbounded", "register_class": "RC3"},
+                # Ambiguous legacy unqualified row must not merge or falsely attach when 2 schemas share the basename.
+                {"kind": "table", "name": "audit_events", "owner": "legacy", "bound_status": "unbounded",
+                 "register_class": "RC3"},
+            ]
+        }
+        raw = "\n".join([
+            "@@time", str(NOW),
+            "@@tables",
+            f"capital.audit_events|{12 * MB}|1000",
+            f"governance.audit_events|{34 * MB}|2500",
+            "@@end",
+        ])
+        report = mhs.build_report(raw, manifest)
+        self.assertEqual(sorted(report["measurements"]), [
+            "schema_table:capital.audit_events",
+            "schema_table:governance.audit_events",
+        ])
+        self.assertEqual(report["measurements"]["schema_table:capital.audit_events"]["bytes"], 12 * MB)
+        self.assertEqual(report["measurements"]["schema_table:governance.audit_events"]["bytes"], 34 * MB)
+        unbounded = [f for f in report["findings"] if f["finding"] == "unbounded"]
+        self.assertEqual([f["entry_id"] for f in unbounded], [
+            "schema_table:capital.audit_events",
+            "schema_table:governance.audit_events",
+        ])
+
+    def test_legacy_unqualified_table_retained_and_history_fallback_preserved(self):
+        # 1) Legacy unqualified manifest entry alone still matches and triggers BUDGETS red cap.
+        legacy_only = {
+            "entries": [{"kind": "table", "name": "telemetry_events", "owner": "telemetry",
+                         "bound_status": "bounded", "register_class": "RC3"}]
+        }
+        raw = f"@@time\n{NOW}\n@@tables\npublic.telemetry_events|{6 * GB}|100\n@@end"
+        r1 = mhs.build_report(raw, legacy_only)
+        self.assertEqual(r1["status"], "red")
+        self.assertEqual([f["entry_id"] for f in r1["findings"]], ["table:telemetry_events"])
+
+        # 2) Transitioning from legacy-only previous report to both qualified + legacy preserves growth_per_day.
+        both = {
+            "entries": [
+                {"kind": "table", "name": "telemetry_events", "owner": "telemetry",
+                 "bound_status": "bounded", "register_class": "RC3"},
+                {"kind": "schema_table", "name": "public.telemetry_events", "owner": "schema:public",
+                 "bound_status": "bounded", "register_class": "RC3"},
+            ]
+        }
+        raw2 = f"@@time\n{NOW + 86400}\n@@tables\npublic.telemetry_events|{6 * GB + 200 * MB}|200\n@@end"
+        r2 = mhs.build_report(raw2, both, r1)
+        m = r2["measurements"]["schema_table:public.telemetry_events"]
+        self.assertAlmostEqual(m["growth_per_day"], 200 * MB, delta=1000)
+        self.assertEqual(sorted(f["finding"] for f in r2["findings"]), ["exceeded_growth", "exceeded_size"])
+        self.assertEqual(r2["red_count"], 2)
 
 
 if __name__ == "__main__":
