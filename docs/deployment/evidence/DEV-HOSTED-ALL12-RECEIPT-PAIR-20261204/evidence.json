@@ -1,0 +1,99 @@
+{
+  "task_id": "DEV-HOSTED-ALL12-RECEIPT-PAIR-20261204",
+  "title": "Bind original hosted all-12 receipts to exact pair and loop set",
+  "register_class": "RC1",
+  "work_package": "WP1.2",
+  "owner": "Antigravity",
+  "reviewer": "Codex2",
+  "delivery_state": "source_ready_for_review",
+  "hosted_acceptance_note": "Source fix and synthetic regressions only. Real exact-pair 12-loop hosted chain execution remains with the deployment coordinator; this worker executed zero hosted phases, VM/SSH actions, provider calls, credentials, approvals, releases, cleanups, or capital actions.",
+  "follow_up_of": [
+    "HOSTED-ALL12-STIMULUS-PHASES-20261023 (#6743)",
+    "HOSTED-ALL12-WORKFLOW-INTEGRATION-20261023 (#6748)",
+    "DEV-DEPLOY-ACCEPTANCE-STAGE-20261117 (#7531)"
+  ],
+  "source_baseline": {
+    "target_branch": "origin/dev",
+    "base_commit_sha": "7c845cfea47ca094e447eb54e378443f94f2d47a",
+    "prior_harness_blob": "bb25fa2b11a4f8e73a289eae70dc32a4766f5c1a",
+    "updated_harness_blob": "b14a9c936c234ab1f55b71aef6d32c4d6c7f0620",
+    "updated_workflow_blob": "099acf783a775bb2ac993ad134cc3206a36e49d4"
+  },
+  "review": {
+    "status": "pending",
+    "manifest_role": "owner evidence for independent exact-head review by Codex2"
+  },
+  "defects_repaired": {
+    "cross_pair_same_chain_replay": {
+      "root_cause": "HostedChainRunner.__init__ checked only hosted.chain_id when loading prior_receipt and never checked accepted_backend_sha or accepted_frontend_sha against the current hosted accepted-identity.json sidecar; Fetch prior segment receipt hint in nonprod-deploy.yml likewise checked only chain_id and did not transport accepted-identity.json or prior-accepted-identity.json to run_phase.py.",
+      "repair": "Added strict 40-char lowercase hex FE/BFF pair parsing and cross-consistency verification (_parse_accepted_pair, _validate_prior_pair_identity) in HostedChainRunner and run_hosted_phase_from_env, plus sidecar validation and transport in nonprod-deploy.yml hosted-all12-chain-phase. Progression phases (A_research, B_learning, C_promote, D_observe) fail closed before admitting a prior receipt whose backend SHA, frontend SHA, per-phase accepted_identity, or sidecar is missing, malformed, or mismatched. E_close preserves safe owner-verified cleanup of earlier chain resources while refusing to admit cross-pair, missing-identity, or malformed-identity phases/loops toward all12_passed/all12_natural/all12_claim_allowed. Legitimate same-version pause/resumption and owner rereads are preserved."
+    },
+    "noncanonical_or_duplicate_loop_count": {
+      "root_cause": "HostedChainRunner.__init__ folded hosted.loops via a dict comprehension (silently deduplicating duplicate loop receipts and admitting arbitrary noncanonical keys), and HostedChainRunner._receipt checked only len(self.loops) == len(CANONICAL_LOOP_IDS), allowing 11 canonical loop IDs plus one unknown ID (or duplicate receipts) to set all12_passed=true and all12_natural=true while emitting only 11 canonical items.",
+      "repair": "Added _load_prior_loops, _loop_set_problems, and _phase_pair_problems in HostedChainRunner so E_close classification requires the exact 12 canonical loop IDs with at most one qualifying receipt per loop, zero noncanonical substitutions, verified E_close baseline_fleet_check == 'verified', and verified exact FE/BFF pair across every contributing phase. Hardened segment-result.json generation in nonprod-deploy.yml with the same exact-pair, canonical 12-loop set, and verified baseline checks. Labelled operator_test_stimulus passes continue to set all12_natural=false."
+    }
+  },
+  "scoped_artifacts": [
+    "tests/integration/l12/test_stimulus_cross_loop_deployed_e2e.py",
+    ".github/workflows/nonprod-deploy.yml",
+    "docs/operations/problem-register.md",
+    "docs/deployment/evidence/DEV-HOSTED-ALL12-RECEIPT-PAIR-20261204/evidence.json"
+  ],
+  "boundaries_and_runtime_budget": {
+    "regular_dev_staging_prod_paths_preserved": true,
+    "pinned_lease_controller_unchanged": "a4b0cdca261b714c386341534b07fc43badd1a7e",
+    "workflow_dispatch_input_count": 25,
+    "new_service_added": false,
+    "new_workflow_added": false,
+    "new_credential_or_role_added": false,
+    "new_recurring_job_or_persistent_writer_added": false,
+    "worker_hosted_actions_executed": false
+  },
+  "validation": {
+    "interpreter": ".venv-pantheon/bin/python3 (provisioned from supervisor PANTHEON_DEPENDENCY_PYTHON)",
+    "runs": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -v tests/integration/l12/test_stimulus_cross_loop_deployed_e2e.py",
+        "exit_code": 0,
+        "result": "9 passed, 2 skipped in 0.85s (the 2 skipped tests are the opt-in live-hosted gates; all 5 new regression tests covering cross-pair backend/frontend/missing/malformed/mixed-phase, same-pair pause/resume, self-alias isolation, E_close exact canonical 12-loop / 11+unknown / duplicate-12 / duplicate-13 / missing-baseline / operator-stimulus / safe-cleanup, workflow fetch+run_phase+segment-result, and run_hosted_phase_from_env passed)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q tests/integration/l12/test_stimulus_cross_loop_deployed_e2e.py tests/unit/l12/test_hosted_stimulus_contract.py tests/unit/l12/test_hosted_domain_contract.py scripts/test_acceptance_workflows_truthful.py scripts/test_nonprod_restore_accepted_baseline.py scripts/test_ci_docs_only_change.py",
+        "exit_code": 0,
+        "result": "241 passed, 2 skipped in 23.75s (post-rebase on origin/dev 7c845cfea)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_environment_lease_deploy_contract.py -k 'compensation_drill or qualification or lease'",
+        "exit_code": 0,
+        "result": "274 passed in 59.36s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_isolated_l12_provider_workflow.py -k 'not (test_tempgit_multipayload_fetch_and_mismatch_guard or test_hosted_mode_is_explicit_and_mutually_exclusive or test_hosted_validation_guard_script)'",
+        "exit_code": 0,
+        "result": "22 passed, 3 deselected in 1.25s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m unittest scripts.test_check_storage_manifest && .venv-pantheon/bin/python3 scripts/check_storage_manifest.py --output /tmp/storage-manifest-report-all12-rebased.json",
+        "exit_code": 0,
+        "result": "11 tests OK; storage manifest check passed (389 entries, 0 failures)"
+      },
+      {
+        "command": "YAML parse + workflow_dispatch input limit (<=25) + reader-site fingerprint comparison on .github/workflows/nonprod-deploy.yml and tests/integration/l12/test_stimulus_cross_loop_deployed_e2e.py",
+        "exit_code": 0,
+        "result": "YAML OK, workflow_dispatch input count = 25, reader-site fingerprints identical to HEAD (4/4 in nonprod-deploy.yml, 1/1 in test_stimulus_cross_loop_deployed_e2e.py)"
+      }
+    ]
+  },
+  "residual_findings": [
+    {
+      "surface": "scripts/test_isolated_l12_provider_workflow.py",
+      "register_class": "RC1",
+      "description": "3 pre-existing failures on origin/dev (test_tempgit_multipayload_fetch_and_mismatch_guard, test_hosted_mode_is_explicit_and_mutually_exclusive, test_hosted_validation_guard_script) because nonprod-deploy.yml already references COMPENSATION_DRILL / inputs.compensation_drill while that test file has not been updated to supply COMPENSATION_DRILL or exempt the rejection check from the forbidden 'compensation' substring scan. Out of declared scope for DEV-HOSTED-ALL12-RECEIPT-PAIR-20261204; unchanged by this PR."
+    },
+    {
+      "surface": "scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory",
+      "register_class": "RC1",
+      "description": "3 pre-existing unaudited reader-inventory errors on origin/dev in unrelated files (deploy/collector/collector_stack/backfill.py:85, scripts/dev_acceptance_stage.py:356, services/source_ingestion/survivorship_attestation.py:371). Our modified files (.github/workflows/nonprod-deploy.yml and tests/integration/l12/test_stimulus_cross_loop_deployed_e2e.py) have zero reader-site fingerprint drift."
+    }
+  ]
+}
