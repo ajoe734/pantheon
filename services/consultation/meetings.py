@@ -5953,6 +5953,27 @@ def list_meetings_view(
         for m in store.list_meetings()
         if str(m.get("tenant_id") or "default") == tenant_id
     ]
+    if meeting_type:
+        rows = [
+            m
+            for m in rows
+            if meeting_type_matches(
+                str(m.get("meeting_type") or ""),
+                str(m.get("meeting_code") or ""),
+                str(m.get("meeting_slug") or ""),
+                meeting_type,
+                cat,
+            )
+        ]
+    if persona_id:
+        pid = persona_id.strip()
+        rows = [
+            m
+            for m in rows
+            if str(m.get("chair_persona_id") or "") == pid
+            or str((m.get("convened_by") or {}).get("id") or "") == pid
+            or any(str(p.get("persona_id") or "") == pid for p in (m.get("participants") or []))
+        ]
     if status:
         st = status.strip().lower()
         if st in {"open", "upcoming"}:
@@ -5981,27 +6002,6 @@ def list_meetings_view(
                 if str(m.get("status") or "").lower() == st
                 or str(m.get("outcome") or "").lower() == st
             ]
-    if meeting_type:
-        rows = [
-            m
-            for m in rows
-            if meeting_type_matches(
-                str(m.get("meeting_type") or ""),
-                str(m.get("meeting_code") or ""),
-                str(m.get("meeting_slug") or ""),
-                meeting_type,
-                cat,
-            )
-        ]
-    if persona_id:
-        pid = persona_id.strip()
-        rows = [
-            m
-            for m in rows
-            if str(m.get("chair_persona_id") or "") == pid
-            or str((m.get("convened_by") or {}).get("id") or "") == pid
-            or any(str(p.get("persona_id") or "") == pid for p in (m.get("participants") or []))
-        ]
 
     rows.sort(key=lambda m: (str(m.get("created_at") or ""), str(m.get("meeting_id") or "")))
     start_idx = 0
