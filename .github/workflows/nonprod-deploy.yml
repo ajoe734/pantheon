@@ -3440,6 +3440,7 @@ jobs:
           DEV_OPENCLAW_OPENAI_API_KEY_2: ${{ secrets.DEV_OPENCLAW_OPENAI_API_KEY_2 }}
           DEV_OPENCLAW_ANTHROPIC_WORKSPACE_ID: ${{ vars.DEV_OPENCLAW_ANTHROPIC_WORKSPACE_ID }}
           PANTHEON_DEV_PAPER_EXPRESSION_LAYER: ${{ vars.DEV_PAPER_EXPRESSION_LAYER || 'off' }}
+          ROUNDTRIP_REQUESTED: ${{ inputs.run_exact_artifact_roundtrip }}
         shell: /bin/bash --noprofile --norc -euo pipefail {0}
         run: |
           credentials_dir="${RUNNER_TEMP}/pantheon-dev-ssh-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
@@ -3454,6 +3455,23 @@ jobs:
           [[ "$(stat -c '%a' "${known_hosts_file}")" == "600" ]]
 
           bash .target/scripts/compensate_cross_repo_release.sh
+
+          if [[ "${ROUNDTRIP_REQUESTED}" == "true" ]]; then
+            export DEV_DEPLOY_SSH_KEY_FILE="${key_file}" DEV_DEPLOY_SSH_KNOWN_HOSTS_FILE="${known_hosts_file}"
+            stack_format="$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import dev_release_artifacts as a; print(a.STACK_FORMAT)' "${GITHUB_WORKSPACE}/.target/scripts")"
+            raw_rows="${RUNNER_TEMP}/roundtrip-candidate-steady-rows-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.jsonl"
+            timeout --kill-after=5 30 "${transport}" exec \
+              "docker ps -a -q --filter label=com.docker.compose.project=pantheon | xargs -r docker inspect --format '${stack_format}'" \
+              > "${raw_rows}"
+            chmod 0600 "${raw_rows}"
+            python3 "${GITHUB_WORKSPACE}/.target/scripts/fetch_dev_artifact_evidence.py" \
+              --mode verify-roundtrip-steady-state \
+              --roundtrip-leg candidate \
+              --baseline-file "${RELEASE_EVIDENCE_DIR}/baseline/artifact-baseline.json" \
+              --candidate-receipt-file "${RELEASE_EVIDENCE_DIR}/candidate/candidate-receipt.json" \
+              --steady-state-file "${raw_rows}" \
+              --output-readback "${RELEASE_EVIDENCE_DIR}/roundtrip-candidate-steady-state.json" >/dev/null
+          fi
 
       - name: Retire this run's dev paper release case before roundtrip baseline restore
         id: roundtrip_retire_release_case
@@ -3616,6 +3634,22 @@ jobs:
 
           bash .target/scripts/compensate_cross_repo_release.sh
 
+          export DEV_DEPLOY_SSH_KEY_FILE="${key_file}" DEV_DEPLOY_SSH_KNOWN_HOSTS_FILE="${known_hosts_file}"
+          stack_format="$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import dev_release_artifacts as a; print(a.STACK_FORMAT)' "${GITHUB_WORKSPACE}/.target/scripts")"
+          raw_rows="${RUNNER_TEMP}/roundtrip-baseline-steady-rows-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.jsonl"
+          timeout --kill-after=5 30 "${transport}" exec \
+            "docker ps -a -q --filter label=com.docker.compose.project=pantheon | xargs -r docker inspect --format '${stack_format}'" \
+            > "${raw_rows}"
+          chmod 0600 "${raw_rows}"
+          python3 "${GITHUB_WORKSPACE}/.target/scripts/fetch_dev_artifact_evidence.py" \
+            --mode verify-roundtrip-steady-state \
+            --roundtrip-leg baseline \
+            --baseline-file "${RELEASE_EVIDENCE_DIR}/baseline/artifact-baseline.json" \
+            --candidate-receipt-file "${RELEASE_EVIDENCE_DIR}/candidate/candidate-receipt.json" \
+            --candidate-steady-state-file "${RELEASE_EVIDENCE_DIR}/roundtrip-candidate-steady-state.json" \
+            --steady-state-file "${raw_rows}" \
+            --output-readback "${RELEASE_EVIDENCE_DIR}/roundtrip-baseline-steady-readback.json" >/dev/null
+
       - name: Roundtrip same-final return under shared dev lease
         id: roundtrip_final_return
         if: ${{ steps.frontend_release.outcome == 'success' && steps.final_artifact_verify.outcome == 'success' && steps.roundtrip_baseline_restore.outcome == 'success' && inputs.run_exact_artifact_roundtrip }}
@@ -3733,6 +3767,22 @@ jobs:
           [[ "$(stat -c '%a' "${known_hosts_file}")" == "600" ]]
 
           bash .target/scripts/compensate_cross_repo_release.sh
+
+          export DEV_DEPLOY_SSH_KEY_FILE="${key_file}" DEV_DEPLOY_SSH_KNOWN_HOSTS_FILE="${known_hosts_file}"
+          stack_format="$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import dev_release_artifacts as a; print(a.STACK_FORMAT)' "${GITHUB_WORKSPACE}/.target/scripts")"
+          raw_rows="${RUNNER_TEMP}/roundtrip-final-steady-rows-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.jsonl"
+          timeout --kill-after=5 30 "${transport}" exec \
+            "docker ps -a -q --filter label=com.docker.compose.project=pantheon | xargs -r docker inspect --format '${stack_format}'" \
+            > "${raw_rows}"
+          chmod 0600 "${raw_rows}"
+          python3 "${GITHUB_WORKSPACE}/.target/scripts/fetch_dev_artifact_evidence.py" \
+            --mode verify-roundtrip-steady-state \
+            --roundtrip-leg final \
+            --baseline-file "${RELEASE_EVIDENCE_DIR}/baseline/artifact-baseline.json" \
+            --candidate-receipt-file "${RELEASE_EVIDENCE_DIR}/candidate/candidate-receipt.json" \
+            --candidate-steady-state-file "${RELEASE_EVIDENCE_DIR}/roundtrip-candidate-steady-state.json" \
+            --steady-state-file "${raw_rows}" \
+            --output-readback "${RELEASE_EVIDENCE_DIR}/roundtrip-final-steady-readback.json" >/dev/null
 
       - name: Authenticate rollback to Google Cloud
         if: ${{ always() && (steps.frontend_release.outcome != 'success' || (steps.final_artifact_verify.conclusion != 'skipped' && steps.final_artifact_verify.outcome != 'success') || (steps.roundtrip_baseline_restore.conclusion != 'skipped' && steps.roundtrip_baseline_restore.outcome != 'success') || (steps.roundtrip_final_return.conclusion != 'skipped' && steps.roundtrip_final_return.outcome != 'success')) }}
@@ -4026,7 +4076,10 @@ jobs:
         run: |
           roundtrip_ok=true
           if [[ "${{ inputs.run_exact_artifact_roundtrip }}" == "true" ]]; then
-            if [[ "${{ steps.roundtrip_baseline_restore.outcome }}" != "success" || "${{ steps.roundtrip_final_return.outcome }}" != "success" ]]; then
+            if [[ "${{ steps.roundtrip_baseline_restore.outcome }}" != "success" || \
+                  "${{ steps.roundtrip_final_return.outcome }}" != "success" || \
+                  ! -s "${RELEASE_EVIDENCE_DIR}/roundtrip-baseline-steady-readback.json" || \
+                  ! -s "${RELEASE_EVIDENCE_DIR}/roundtrip-final-steady-readback.json" ]]; then
               roundtrip_ok=false
             fi
           fi

@@ -52,7 +52,15 @@ try:
         validate_readback,
     )
     from .dev_candidate_receipt import private_directory, validate_receipt
-    from .dev_release_artifacts import failure_record, remote_failure_record
+    from .dev_release_artifacts import (
+        SERVICES as SEALED_SERVICES,
+        SERVICE_NAME,
+        STACK_FORMAT,
+        _has_healthcheck,
+        _stack_problems,
+        failure_record,
+        remote_failure_record,
+    )
 except ImportError:
     from capture_dev_artifact_baseline import (
         ARTIFACT_ROOT,
@@ -76,13 +84,22 @@ except ImportError:
         validate_readback,
     )
     from dev_candidate_receipt import private_directory, validate_receipt
-    from dev_release_artifacts import failure_record, remote_failure_record
+    from dev_release_artifacts import (
+        SERVICES as SEALED_SERVICES,
+        SERVICE_NAME,
+        STACK_FORMAT,
+        _has_healthcheck,
+        _stack_problems,
+        failure_record,
+        remote_failure_record,
+    )
 
 
 REPOSITORY = "ajoe734/pantheon"
 MAX_ARCHIVE = 2 * 1024 * 1024
 FILES = {"baseline": {"artifact-baseline.json", "SHA256SUMS"},
          "candidate": {"candidate-receipt.json"}}
+ROUNDTRIP_STEADY_SCHEMA = "pantheon.dev-roundtrip-steady-readback.v1"
 
 
 class RestoreExecutionError(CaptureError):
@@ -441,6 +458,209 @@ def steady_service_restart_loop(first, second) -> dict[str, str]:
         elif ra is not None and rb is not None and rb["restart_count"] > ra["restart_count"]:
             loops[service] = f"restart-count-grew-{ra['restart_count']}-to-{rb['restart_count']}"
     return loops
+
+
+def parse_stack_rows(raw: bytes) -> dict[str, list[dict]]:
+    """Parse Compose container rows emitted by ``STACK_FORMAT`` (NDJSON or JSON list).
+
+    One-off containers (``oneoff == "True"``) are dropped. Each remaining row is
+    normalized to the exact structure consumed by ``dev_release_artifacts._stack_problems``.
+    """
+    if not isinstance(raw, bytes) or not raw.strip() or len(raw) > 1024 * 1024:
+        raise CaptureError("roundtrip steady rows must be bounded non-empty JSON")
+    stripped = raw.lstrip()
+    if stripped.startswith(b"["):
+        parsed = json.loads(raw, object_pairs_hook=unique_object)
+        if not isinstance(parsed, list):
+            raise CaptureError("roundtrip steady rows JSON must be a list")
+        items = parsed
+    else:
+        items = []
+        for line in raw.splitlines():
+            if not line.strip():
+                continue
+            items.append(json.loads(line, object_pairs_hook=unique_object))
+    if not items:
+        raise CaptureError("roundtrip steady rows list is empty")
+    rows: dict[str, list[dict]] = {}
+    for item in items:
+        if not isinstance(item, dict):
+            raise CaptureError("roundtrip steady row must be a JSON object")
+        if item.get("oneoff") == "True":
+            continue
+        service = item.get("service")
+        if not isinstance(service, str) or not SERVICE_NAME.fullmatch(service):
+            raise CaptureError("roundtrip steady row has invalid service name")
+        image_id = item.get("image_id")
+        if not isinstance(image_id, str):
+            raise CaptureError("roundtrip steady row lacks image_id")
+        matches(image_id, r"sha256:[0-9a-f]{64}")
+        status = item.get("status") if "status" in item else item.get("state")
+        if not isinstance(status, str) or not status:
+            raise CaptureError(f"roundtrip steady row for {service} lacks status")
+        exit_code = item.get("exit_code", 0)
+        if type(exit_code) is not int:
+            raise CaptureError(f"roundtrip steady row for {service} has invalid exit_code")
+        if "health_test" in item:
+            health_test = item["health_test"]
+        elif "has_healthcheck" in item:
+            if type(item["has_healthcheck"]) is not bool:
+                raise CaptureError(f"roundtrip steady row for {service} has invalid has_healthcheck")
+            health_test = ["CMD", "true"] if item["has_healthcheck"] else None
+        else:
+            health_test = None
+        health = item.get("health")
+        if health is not None and not isinstance(health, str):
+            raise CaptureError(f"roundtrip steady row for {service} has invalid health")
+        rows.setdefault(service, []).append({
+            "service": service,
+            "oneoff": "False",
+            "image_id": image_id,
+            "status": status,
+            "exit_code": exit_code,
+            "health_test": health_test,
+            "health": health,
+        })
+    return rows
+
+
+def verify_roundtrip_steady_state(
+    *,
+    leg: str,
+    baseline_manifest: dict,
+    candidate_receipt: dict,
+    observed_rows: dict[str, list[dict]],
+    candidate_expectation: dict | None = None,
+) -> dict:
+    """Verify every expected steady service for a component-only roundtrip leg.
+
+    Reuses ``dev_release_artifacts._stack_problems``. The three sealed services
+    must match the exact leg (baseline for ``baseline``, candidate for
+    ``candidate``/``final``); every other expected steady service must match the
+    already-verified candidate expectation.
+    """
+    if leg not in ("candidate", "baseline", "final"):
+        raise CaptureError("roundtrip leg must be candidate, baseline, or final")
+    if not isinstance(observed_rows, dict):
+        raise CaptureError("observed steady rows must be indexed by service")
+    bundle_services = (baseline_manifest.get("image_bundle") or {}).get("services")
+    if not isinstance(bundle_services, dict) or not set(SEALED_SERVICES).issubset(bundle_services):
+        raise CaptureError("baseline manifest lacks sealed image bundle services")
+    baseline_sealed = {
+        s: matches(str((bundle_services[s] or {}).get("image_id") or ""), r"sha256:[0-9a-f]{64}")
+        for s in SEALED_SERVICES
+    }
+    inner_candidate = candidate_receipt.get("candidate_image_manifest")
+    cand_services = (inner_candidate if isinstance(inner_candidate, dict) else candidate_receipt).get("services")
+    if not isinstance(cand_services, dict) or not set(SEALED_SERVICES).issubset(cand_services):
+        raise CaptureError("candidate receipt lacks sealed candidate services")
+    candidate_sealed = {
+        s: matches(str((cand_services[s] or {}).get("image_id") or ""), r"sha256:[0-9a-f]{64}")
+        for s in SEALED_SERVICES
+    }
+    stack = baseline_manifest.get("stack_baseline")
+    if isinstance(stack, dict) and isinstance(stack.get("services"), dict):
+        baseline_running = {
+            name: row for name, row in stack["services"].items()
+            if isinstance(row, dict) and row.get("state") == "running" and isinstance(row.get("image_id"), str)
+        }
+    else:
+        baseline_running = {
+            s: {"image_id": baseline_sealed[s], "state": "running", "has_healthcheck": True, "healthy_at_capture": True}
+            for s in SEALED_SERVICES
+        }
+
+    expected_services: dict[str, dict] = {}
+    if leg == "candidate":
+        expected_names = (
+            set(baseline_running)
+            | {s for s, rows in observed_rows.items() if any(c["status"] in ("running", "restarting", "paused") for c in rows)}
+            | set(SEALED_SERVICES)
+        )
+        for service in sorted(expected_names):
+            if service in SEALED_SERVICES:
+                expected_services[service] = {
+                    "image_id": candidate_sealed[service],
+                    "state": "running",
+                    "has_healthcheck": True,
+                    "healthy_at_capture": True,
+                }
+                continue
+            containers = observed_rows.get(service, [])
+            base_row = baseline_running.get(service)
+            if len(containers) == 1:
+                has_hc = _has_healthcheck(containers[0])
+                expected_services[service] = {
+                    "image_id": containers[0]["image_id"],
+                    "state": "running",
+                    "has_healthcheck": has_hc,
+                    "healthy_at_capture": has_hc,
+                }
+            else:
+                has_hc = bool(base_row.get("has_healthcheck")) if base_row else False
+                image_id = base_row["image_id"] if base_row else containers[0]["image_id"]
+                expected_services[service] = {
+                    "image_id": image_id,
+                    "state": "running",
+                    "has_healthcheck": has_hc,
+                    "healthy_at_capture": has_hc,
+                }
+    else:
+        if (not isinstance(candidate_expectation, dict) or
+                candidate_expectation.get("schema_version") != ROUNDTRIP_STEADY_SCHEMA or
+                candidate_expectation.get("leg") != "candidate" or
+                candidate_expectation.get("passed") is not True or
+                not isinstance(candidate_expectation.get("services"), dict)):
+            raise CaptureError("roundtrip leg requires a passing candidate steady-state expectation")
+        cand_map = candidate_expectation["services"]
+        if not (set(baseline_running) | set(SEALED_SERVICES)).issubset(cand_map):
+            raise CaptureError("candidate steady-state expectation omits baseline steady services")
+        for service, row in sorted(cand_map.items()):
+            if not isinstance(service, str) or not SERVICE_NAME.fullmatch(service) or not isinstance(row, dict):
+                raise CaptureError("candidate steady-state expectation service row is invalid")
+            if service in SEALED_SERVICES:
+                continue
+            image_id = matches(str(row.get("expected_image_id") or ""), r"sha256:[0-9a-f]{64}")
+            has_hc = row.get("has_healthcheck")
+            if type(has_hc) is not bool:
+                raise CaptureError(f"candidate steady-state expectation for {service} lacks boolean has_healthcheck")
+            expected_services[service] = {
+                "image_id": image_id,
+                "state": "running",
+                "has_healthcheck": has_hc,
+                "healthy_at_capture": has_hc,
+            }
+        leg_sealed = baseline_sealed if leg == "baseline" else candidate_sealed
+        for service in SEALED_SERVICES:
+            expected_services[service] = {
+                "image_id": leg_sealed[service],
+                "state": "running",
+                "has_healthcheck": True,
+                "healthy_at_capture": True,
+            }
+
+    hard, soft = _stack_problems({"services": expected_services}, observed_rows)
+    faults = dict(sorted({**soft, **hard}.items()))
+    services_report = {}
+    for service, exp in sorted(expected_services.items()):
+        containers = observed_rows.get(service, [])
+        single = containers[0] if len(containers) == 1 else None
+        services_report[service] = {
+            "expected_image_id": exp["image_id"],
+            "observed_image_id": single["image_id"] if single is not None else None,
+            "state": single["status"] if single is not None else None,
+            "has_healthcheck": exp["has_healthcheck"],
+            "health": single["health"] if single is not None else None,
+        }
+    return {
+        "schema_version": ROUNDTRIP_STEADY_SCHEMA,
+        "leg": leg,
+        "passed": not faults,
+        "faults": faults,
+        "expected_service_count": len(expected_services),
+        "verified_service_count": sum(1 for svc in expected_services if svc not in faults),
+        "services": services_report,
+    }
 
 
 def verify_restore_accepted_baseline_preconditions(
@@ -928,7 +1148,7 @@ def execute_restore_accepted_baseline(
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=("fetch", "verify-preconditions", "verify-steady-state", "verify-restart-loop", "restore-accepted-baseline"), default="fetch")
+    parser.add_argument("--mode", choices=("fetch", "verify-preconditions", "verify-steady-state", "verify-roundtrip-steady-state", "verify-restart-loop", "restore-accepted-baseline"), default="fetch")
     parser.add_argument("--kind", choices=tuple(FILES))
     parser.add_argument("--artifact-id")
     parser.add_argument("--artifact-sha256")
@@ -938,6 +1158,8 @@ def main(argv=None) -> int:
     parser.add_argument("--baseline-file", type=Path)
     parser.add_argument("--expected-baseline-sha256")
     parser.add_argument("--candidate-receipt-file", type=Path)
+    parser.add_argument("--candidate-steady-state-file", type=Path)
+    parser.add_argument("--roundtrip-leg", choices=("candidate", "baseline", "final"))
     parser.add_argument("--deployment-json-file", type=Path)
     parser.add_argument("--bff-version-file", type=Path)
     parser.add_argument("--steady-state-file", type=Path)
@@ -967,6 +1189,38 @@ def main(argv=None) -> int:
             if loops:
                 print("[dev-artifact] ERROR: steady_service_restart_loop: " + ", ".join(sorted(loops)), file=sys.stderr)
                 return 76
+            return 0
+        if args.mode == "verify-roundtrip-steady-state":
+            if (not args.roundtrip_leg or args.baseline_file is None or
+                    args.candidate_receipt_file is None or args.steady_state_file is None):
+                raise CaptureError(
+                    "verify-roundtrip-steady-state requires --roundtrip-leg, --baseline-file, "
+                    "--candidate-receipt-file, and --steady-state-file"
+                )
+            if args.roundtrip_leg != "candidate" and args.candidate_steady_state_file is None:
+                raise CaptureError("baseline and final roundtrip legs require --candidate-steady-state-file")
+            baseline_manifest = json.loads(_read_regular_file(args.baseline_file, 1024 * 1024), object_pairs_hook=unique_object)
+            candidate_receipt = json.loads(_read_regular_file(args.candidate_receipt_file, 65536), object_pairs_hook=unique_object)
+            observed_rows = parse_stack_rows(_read_regular_file(args.steady_state_file, 1024 * 1024))
+            candidate_expectation = (
+                json.loads(_read_regular_file(args.candidate_steady_state_file, 1024 * 1024), object_pairs_hook=unique_object)
+                if args.candidate_steady_state_file is not None else None
+            )
+            result = verify_roundtrip_steady_state(
+                leg=args.roundtrip_leg,
+                baseline_manifest=baseline_manifest,
+                candidate_receipt=candidate_receipt,
+                observed_rows=observed_rows,
+                candidate_expectation=candidate_expectation,
+            )
+            if args.output_readback is not None:
+                args.output_readback.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                private_write(args.output_readback, encoded(result))
+            print(json.dumps(result, sort_keys=True))
+            if not result["passed"]:
+                detail = ", ".join(f"{s} ({r})" for s, r in sorted(result["faults"].items()))
+                print(f"[dev-artifact-roundtrip] ERROR: steady_service_incomplete ({args.roundtrip_leg}): {detail}", file=sys.stderr)
+                return 75
             return 0
         if args.mode == "verify-steady-state":
             # Completeness check run after a restore: every steady baseline
