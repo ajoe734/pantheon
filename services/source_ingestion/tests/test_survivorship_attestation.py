@@ -698,25 +698,24 @@ def _build_hosted_shaped_store(tmp_path: Path) -> tuple[Path, list[str]]:
     ]
     writer.write_run(result=SimpleNamespace(records=batch1, run=SimpleNamespace(ingest_run_id="run-s1")), connector=conn)
     writer.write_run(result=SimpleNamespace(records=batch2, run=SimpleNamespace(ingest_run_id="run-s2")), connector=conn)
-    # Also summarize status_capture partitions created directly by _status_observation
-    from services.source_ingestion.candidate_pool_market_feed import (
-        STATUS_CAPTURE_DATASET, auxiliary_partition_dates, update_auxiliary_survivorship_summary,
-    )
-    for d in auxiliary_partition_dates(tmp_path, STATUS_CAPTURE_DATASET):
-        update_auxiliary_survivorship_summary(tmp_path, STATUS_CAPTURE_DATASET, d)
     return tmp_path, sessions
 
 
 @pytest.mark.parametrize("symbols", [None, ["2317.TW", "2454.TW", "1788.TWO"]])
-def test_hosted_shaped_summary_read_equals_full_computation_and_never_scans_run_files(tmp_path, monkeypatch, symbols):
-    """Acceptance 3 & 4: legacy + recollection lineage, both venues, holidays + status captures,
+def test_hosted_shaped_summary_read_equals_full_computation_without_lineage_or_parquet_reads(tmp_path, monkeypatch, symbols):
+    """Acceptance 3, 4 & 7: legacy + recollection lineage, both venues, holidays + status captures,
     spanning suspension intervals, known halts, full-market and projected — exact match to full path,
-    with zero lineage JSON, status Parquet, or auxiliary JSONL run-file reads."""
+    with zero lineage JSON or status Parquet opens, single-pass status_capture read, and zero new
+    file families created under normalized/."""
     from services.source_ingestion import candidate_pool_market_feed as feed
     from services.source_ingestion.daily_bars_reader import DailyBarsReader
     import pyarrow.parquet as pq
 
     root, sessions = _build_hosted_shaped_store(tmp_path)
+    # Existing file layout preserved: no _survivorship_summary.json or .summary.lock under normalized/.
+    extra_aux = [p for p in (root / "normalized").rglob("*") if p.is_file() and not p.name.endswith(".jsonl")]
+    assert extra_aux == []
+
     att._WINDOW_CACHE.clear()
     expected = att.attest_daily_bars_window_full(root, sessions, symbols=symbols)
     assert expected["includes_delisted"] is True and expected["includes_suspended"] is True
@@ -736,23 +735,30 @@ def test_hosted_shaped_summary_read_equals_full_computation_and_never_scans_run_
     def forbid_parquet(*args, **kwargs):
         raise AssertionError("summary read must not open Parquet")
 
-    def forbid_jsonl(path):
-        raise AssertionError(f"summary read must not scan normalized run file {path}")
+    status_reads: list[str] = []
+    orig_iter = feed._iter_normalized_rows
+
+    def spy_iter(path):
+        if att.STATUS_CAPTURE_DATASET in Path(path).parts:
+            status_reads.append(str(path))
+        return orig_iter(path)
 
     with monkeypatch.context() as mp:
         mp.setattr(DailyBarsReader, "read_lineage", forbid_lineage)
         mp.setattr(DailyBarsReader, "read_not_traded", forbid_parquet)
         mp.setattr(pq, "ParquetFile", forbid_parquet)
-        mp.setattr(feed, "_iter_normalized_rows", forbid_jsonl)
+        mp.setattr(feed, "_iter_normalized_rows", spy_iter)
         actual = att.attest_daily_bars_window(root, sessions, symbols=symbols)
 
     assert actual == expected
+    # Each status_capture file is read at most once (shared between captures and closed_days).
+    assert len(status_reads) == len(set(status_reads))
 
 
 def test_omitted_stored_session_and_stale_summaries_match_full_and_fallback_per_day_only(tmp_path, monkeypatch):
     """Acceptance 3 & 4: omitted stored session gap, stale manifest summary after rewrite, and
-    stale single suspension date fall back for ONLY that one day/date (never per window)."""
-    from services.source_ingestion import candidate_pool_market_feed as feed
+    modified legacy lineage fall back for ONLY that one day (never per window), and evidence_digest
+    changes whenever any underlying content (including auxiliary run files) changes."""
     from services.source_ingestion.daily_bars_reader import DailyBarsReader
 
     root, sessions = _build_hosted_shaped_store(tmp_path)
@@ -765,7 +771,7 @@ def test_omitted_stored_session_and_stale_summaries_match_full_and_fallback_per_
     assert not res_omitted["includes_delisted"] and not res_omitted["includes_suspended"]
     assert {"session": "2026-10-14", "reason": "stored session omitted from requested window"} in res_omitted["delisted"]["gaps"]
 
-    # Shape 6a: stale day manifest after rewrite (content_digest changed without updating summary)
+    # Shape 6a: stale modern day manifest after rewrite (content_digest changed without updating summary)
     # falls back for ONLY that one day; digest changes and result equals full computation.
     before = att.attest_daily_bars_window(root, sessions)
     mp = root / "daily_bars" / "_manifest" / "date=2026-10-16.json"
@@ -789,7 +795,28 @@ def test_omitted_stored_session_and_stale_summaries_match_full_and_fallback_per_
     assert after_stale_day == expected_stale_day
     assert after_stale_day["evidence_digest"] != before["evidence_digest"]
 
-    # Shape 6b: stale single suspension date (new run file added outside writer) falls back ONLY for that date.
+    # Shape 6b: modified legacy lineage file invalidates ONLY that legacy day's binding_digest.
+    lp = root / "lineage" / "date=2026-10-12.json"
+    ldoc = json.loads(lp.read_text(encoding="utf-8"))
+    ldoc["calendar_evidence"]["touched"] = {"note": "changed"}
+    lp.write_text(json.dumps(ldoc), encoding="utf-8")
+
+    fallback_lineage: list[str] = []
+    orig_lin = DailyBarsReader.read_lineage
+
+    def spy_lin(self, day):
+        fallback_lineage.append(day)
+        return orig_lin(self, day)
+
+    att._WINDOW_CACHE.clear()
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(DailyBarsReader, "read_lineage", spy_lin)
+        after_stale_lineage = att.attest_daily_bars_window(root, sessions)
+    assert fallback_lineage == ["2026-10-12"]  # 2026-10-14 stayed on its manifest summary
+    assert after_stale_lineage == att.attest_daily_bars_window_full(root, sessions)
+    assert after_stale_lineage["evidence_digest"] != after_stale_day["evidence_digest"]
+
+    # Shape 6c: new suspension run file changes evidence_digest and shows up in both summary and full paths.
     susp_extra = root / "normalized" / att.SUSPENSION_DATASET / "date=2026-10-14" / "run-s3-unindexed.jsonl"
     susp_extra.write_text(json.dumps({"metadata": {"normalized_row": {
         "dataset": att.SUSPENSION_DATASET, "venue": "TWSE",
@@ -797,22 +824,12 @@ def test_omitted_stored_session_and_stale_summaries_match_full_and_fallback_per_
         "symbol": "2330", "suspended_date": "2026-10-19", "resumed_date": None,
     }}}) + "\n", encoding="utf-8")
 
-    scanned_jsonl: list[str] = []
-    orig_iter = feed._iter_normalized_rows
-
-    def spy_iter(path):
-        scanned_jsonl.append(Path(path).parent.name)
-        return orig_iter(path)
-
     att._WINDOW_CACHE.clear()
-    with monkeypatch.context() as mp_ctx:
-        mp_ctx.setattr(feed, "_iter_normalized_rows", spy_iter)
-        after_stale_susp = att.attest_daily_bars_window(root, sessions)
-    expected_stale_susp = att.attest_daily_bars_window_full(root, sessions)
-    assert set(scanned_jsonl) == {"date=2026-10-14"}  # date=2026-10-12 stayed on summary
-    assert after_stale_susp == expected_stale_susp
-    assert after_stale_susp["evidence_digest"] != after_stale_day["evidence_digest"]
-    assert "2330.TWSE" in after_stale_susp["suspended"]["non_traded"]["sessions"]["2026-10-19"]["TWSE"]["suspension_record"]
+    after_extra_susp = att.attest_daily_bars_window(root, sessions)
+    expected_extra_susp = att.attest_daily_bars_window_full(root, sessions)
+    assert after_extra_susp == expected_extra_susp
+    assert after_extra_susp["evidence_digest"] != after_stale_lineage["evidence_digest"]
+    assert "2330.TWSE" in after_extra_susp["suspended"]["non_traded"]["sessions"]["2026-10-19"]["TWSE"]["suspension_record"]
 
 
 def test_executable_probe_compare_full_and_budgets_without_writes(tmp_path):

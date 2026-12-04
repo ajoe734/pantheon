@@ -93,7 +93,6 @@ def _window_evidence(
     *,
     manifest_contents: bool = True,
     parsed_manifests: dict[str, dict[str, Any]] | None = None,
-    file_signatures: dict[Path, tuple[int, int, int] | None] | None = None,
 ):
     """Small manifests plus exact auxiliary file signatures; never opens Parquet.
 
@@ -132,17 +131,8 @@ def _window_evidence(
     # _partitions constructs paths beneath root. Avoid Path.relative_to's
     # repeated parent walks over the ~8,000 auxiliary partitions on hosted.
     prefix = str(root).rstrip("/") + "/"
-    datasets_sig: dict[str, list[tuple[str, tuple[int, int, int] | None]]] = {}
-    for d, ps in paths.items():
-        entries: list[tuple[str, tuple[int, int, int] | None]] = []
-        for p in ps:
-            sig = _file_signature(p)
-            if file_signatures is not None:
-                file_signatures[p] = sig
-            entries.append((str(p).removeprefix(prefix), sig))
-        datasets_sig[d] = entries
     signature = {"today": date.today().isoformat(), "sessions": list(window), "day_manifests": manifests,
-                 "datasets": datasets_sig}
+                 "datasets": {d: [(str(p).removeprefix(prefix), _file_signature(p)) for p in ps] for d, ps in paths.items()}}
     digest = hashlib.sha256(json.dumps(signature, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     return digest, stored, paths
 
@@ -210,18 +200,13 @@ def attest_daily_bars_window(root: str | Path, sessions: Sequence[str], *,
             if cached is not None:
                 return deepcopy(cached[1])
         parsed_manifests: dict[str, dict[str, Any]] = {}
-        file_signatures: dict[Path, tuple[int, int, int] | None] = {}
-        digest, stored, paths = _window_evidence(
-            root, window, parsed_manifests=parsed_manifests, file_signatures=file_signatures,
-        )
+        digest, stored, paths = _window_evidence(root, window, parsed_manifests=parsed_manifests)
         if selected is not None:
             digest = hashlib.sha256(json.dumps([digest, projection], separators=(",", ":")).encode()).hexdigest()
         from .candidate_pool_market_feed import (
-            _read_captures_from_daily_bars, _read_closed_days, _read_status_captures, _suspension_captures)
+            _read_captures_from_daily_bars, _read_closed_days, _status_captures, _suspension_captures)
 
-        status_observations = _read_status_captures(
-            paths[STATUS_CAPTURE_DATASET], file_signatures=file_signatures,
-        )
+        status_observations = list(_status_captures(paths[STATUS_CAPTURE_DATASET]))
         # The non-traded symbols are exposed per session and venue (additive ``suspended.non_traded``), so the
         # capture read keeps them; the memo holds only the result and is bounded by _WINDOW_CACHE_BYTE_LIMIT.
         captures = _read_captures_from_daily_bars(
@@ -230,15 +215,14 @@ def attest_daily_bars_window(root: str | Path, sessions: Sequence[str], *,
             parsed_manifests=parsed_manifests,
             status_paths=paths[STATUS_CAPTURE_DATASET],
             status_observations=status_observations,
-            file_signatures=file_signatures,
         )
         known, unknown = _suspension_captures(
-            paths[SUSPENSION_DATASET], window, captures, symbols=selected, file_signatures=file_signatures,
+            paths[SUSPENSION_DATASET], window, captures, symbols=selected,
         )
         if getattr(_read_closed_days, "__name__", "") == "_read_closed_days":
             closed_days = _read_closed_days(
                 paths[HOLIDAY_DATASET], paths[STATUS_CAPTURE_DATASET],
-                status_observations=status_observations, file_signatures=file_signatures,
+                status_observations=status_observations,
             )
         else:
             closed_days = _read_closed_days(paths[HOLIDAY_DATASET], paths[STATUS_CAPTURE_DATASET])
@@ -421,10 +405,10 @@ def attest_daily_bars_window_full(
             include_symbols=True, symbols=selected, use_summaries=False,
         )
         known, unknown = _suspension_captures(
-            paths[SUSPENSION_DATASET], window, captures, symbols=selected, use_summaries=False,
+            paths[SUSPENSION_DATASET], window, captures, symbols=selected,
         )
         closed_days = _read_closed_days(
-            paths[HOLIDAY_DATASET], paths[STATUS_CAPTURE_DATASET], use_summaries=False,
+            paths[HOLIDAY_DATASET], paths[STATUS_CAPTURE_DATASET],
         )
         result = attest_survivorship(window, captures, known, closed_days, suspension_unknown=unknown)
         omitted = sorted(stored - set(window))

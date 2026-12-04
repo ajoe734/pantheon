@@ -1115,16 +1115,12 @@ def test_positive_max_days_bounds_reexamination_across_legacy_final_statuses_new
 
 # -- SOURCE-SURVIVORSHIP-EVIDENCE-AT-WRITE-20261204 --------------------------------------------------------
 
-def test_bounded_completion_fills_existing_daily_bars_and_auxiliary_survivorship_summaries(tmp_path):
-    """Acceptance 5: existing stored days and suspension/holiday/status dates receive their survivorship
-    summaries through DailyBarsCompleter's existing per-call bounds without rewriting Parquet or changing
-    manifest generation/content_digest."""
-    from services.source_ingestion.candidate_pool_market_feed import (
-        AUXILIARY_SUMMARY_FILENAME,
-        HOLIDAY_DATASET,
-        STATUS_CAPTURE_DATASET,
-        SUSPENSION_DATASET,
-    )
+def test_bounded_completion_fills_existing_daily_bars_survivorship_summaries_in_place(tmp_path):
+    """Acceptance 5 & 7: existing stored daily_bars days receive their survivorship_evidence summaries
+    in place inside existing daily_bars/_manifest/date=YYYY-MM-DD.json through DailyBarsCompleter's
+    existing per-call bounds without rewriting Parquet, without changing manifest generation or
+    content_digest, and without creating any new file family under normalized/."""
+    from services.source_ingestion.candidate_pool_market_feed import HOLIDAY_DATASET, SUSPENSION_DATASET
 
     store = DailyBarsStore(tmp_path)
     dates = ["2026-11-18", "2026-11-19", "2026-11-20"]
@@ -1142,15 +1138,11 @@ def test_bounded_completion_fills_existing_daily_bars_and_auxiliary_survivorship
         m.pop("survivorship_evidence", None)
         mp.write_text(json.dumps(m), encoding="utf-8")
 
-    # Seed pre-existing suspension & holiday run files without summaries
+    # Seed pre-existing auxiliary run files to prove completer never creates any new file family there.
     for ds, part_date, nrow in (
         (SUSPENSION_DATASET, "2026-11-18", {
             "dataset": SUSPENSION_DATASET, "venue": "TWSE", "symbol": "2314", "suspended_date": "2026-11-18",
             "api_endpoint": "https://www.twse.com.tw/rwd/zh/afterTrading/TWTAWU?startDate=20260101&endDate=20261120&response=json",
-        }),
-        (SUSPENSION_DATASET, "2026-11-20", {
-            "dataset": SUSPENSION_DATASET, "venue": "TPEx", "symbol": "1788", "suspended_date": "2026-11-20",
-            "api_endpoint": "https://www.tpex.org.tw/www/zh-tw/bulletin/sprcHis?date=2026&response=json",
         }),
         (HOLIDAY_DATASET, "2026-11-19", {
             "dataset": HOLIDAY_DATASET, "venue": "TWSE", "date": "2026-11-19", "closed": True,
@@ -1160,6 +1152,7 @@ def test_bounded_completion_fills_existing_daily_bars_and_auxiliary_survivorship
         p = tmp_path / "normalized" / ds / f"date={part_date}" / "legacy-run.jsonl"
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(json.dumps({"metadata": {"normalized_row": nrow}}) + "\n", encoding="utf-8")
+    norm_before = sorted(p.relative_to(tmp_path).as_posix() for p in (tmp_path / "normalized").rglob("*") if p.is_file())
 
     # Mark daily_bars value/available_time completion already complete so only survivorship fill is pending.
     (tmp_path / "daily_bars_completion_state.json").write_text(json.dumps({
@@ -1173,37 +1166,26 @@ def test_bounded_completion_fills_existing_daily_bars_and_auxiliary_survivorship
     }), encoding="utf-8")
 
     completer = DailyBarsCompleter(store)
-    # Bounded to 2 items per call: 3 daily_bars + 2 suspension + 1 holiday = 6 items -> 3 calls.
+    # Bounded to 2 days per call: 3 stored daily_bars days -> 2 calls.
     r1 = completer.run(max_survivorship_days=2, capture_repair=False)
     assert r1["stopped"] == "days"
     assert r1["survivorship_daily_bars_summarized"] == ["2026-11-20", "2026-11-19"]
     assert r1["survivorship_daily_bars_pending"] == 1
-    assert r1["survivorship_pending_total"] == 4
+    assert r1["survivorship_pending_total"] == 1
 
     r2 = completer.run(max_survivorship_days=2, capture_repair=False)
-    assert r2["stopped"] == "days"
+    assert r2["stopped"] is None
     assert r2["survivorship_daily_bars_summarized"] == ["2026-11-18"]
-    assert r2["survivorship_auxiliary_summarized"][SUSPENSION_DATASET] == ["2026-11-20"]
     assert r2["survivorship_daily_bars_pending"] == 0
-    assert r2["survivorship_pending_total"] == 2
+    assert r2["survivorship_pending_total"] == 0
 
-    r3 = completer.run(max_survivorship_days=2, capture_repair=False)
-    assert r3["stopped"] is None
-    assert r3["survivorship_auxiliary_summarized"][SUSPENSION_DATASET] == ["2026-11-18"]
-    assert r3["survivorship_auxiliary_summarized"][HOLIDAY_DATASET] == ["2026-11-19"]
-    assert r3["survivorship_daily_bars_pending"] == 0
-    assert r3["survivorship_auxiliary_pending"] == {
-        SUSPENSION_DATASET: 0, HOLIDAY_DATASET: 0, STATUS_CAPTURE_DATASET: 0,
-    }
-    assert r3["survivorship_pending_total"] == 0
-
-    # Verify generation and content_digest stayed identical and summaries exist on disk.
+    # Verify generation and content_digest stayed identical and existing file layout under normalized/ is untouched.
     for d in dates:
         m = store.read_manifest(d)
         assert m["generation"] == gens[d] and m["content_digest"] == digests[d]
         assert store.has_fresh_survivorship_evidence(d) is True
-    assert (tmp_path / "normalized" / SUSPENSION_DATASET / "date=2026-11-18" / AUXILIARY_SUMMARY_FILENAME).is_file()
-    assert (tmp_path / "normalized" / HOLIDAY_DATASET / "date=2026-11-19" / AUXILIARY_SUMMARY_FILENAME).is_file()
+    norm_after = sorted(p.relative_to(tmp_path).as_posix() for p in (tmp_path / "normalized").rglob("*") if p.is_file())
+    assert norm_after == norm_before
 
     # Persisted in completion state last_run for read-only coordinator inspection.
     last_run = completer.load_state()["last_run"]
@@ -1211,5 +1193,5 @@ def test_bounded_completion_fills_existing_daily_bars_and_auxiliary_survivorship
     assert last_run["survivorship_pending_total"] == 0
 
     # Second pass is a complete no-op.
-    r4 = completer.run(max_survivorship_days=2, capture_repair=False)
-    assert r4["stopped"] is None and r4["progress"] == 0 and r4["survivorship_pending_total"] == 0
+    r3 = completer.run(max_survivorship_days=2, capture_repair=False)
+    assert r3["stopped"] is None and r3["progress"] == 0 and r3["survivorship_pending_total"] == 0

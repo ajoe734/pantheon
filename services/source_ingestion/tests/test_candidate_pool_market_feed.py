@@ -430,11 +430,11 @@ def test_daily_bars_pool_market_applies_split_adjustment_refreshes_cache_and_fai
     _market(refreshed)
 
 
-# --- SOURCE-SURVIVORSHIP-EVIDENCE-AT-WRITE-20261204: auxiliary write-time summaries ---
+# --- SOURCE-SURVIVORSHIP-EVIDENCE-AT-WRITE-20261204: existing layout preserved ---
 
-def test_suspension_and_holiday_writers_maintain_incremental_summaries_and_read_without_scanning_run_files(
-    tmp_path, monkeypatch
-):
+def test_auxiliary_writers_keep_existing_file_layout_without_new_file_family(tmp_path):
+    """AC2/AC7: MarketDataStorageWriter keeps the existing normalized run-file layout for unkeyed
+    auxiliary survivorship datasets (no new persistent summary/lock file family under normalized/)."""
     from services.source_ingestion.connectors import SourceConnector, SourceRecord
     from services.source_ingestion.market_data_storage import MarketDataStorageWriter
 
@@ -460,17 +460,7 @@ def test_suspension_and_holiday_writers_maintain_incremental_summaries_and_read_
         }},
     )
     writer.write_run(result=SimpleNamespace(records=[r1], run=SimpleNamespace(ingest_run_id="run-001")), connector=s_conn)
-    summary_path = tmp_path / "normalized" / "tw_trading_suspension" / "date=2026-11-10" / feed.AUXILIARY_SUMMARY_FILENAME
-    assert summary_path.is_file()
-
-    # Second append uses incremental merge without re-reading run-001.jsonl!
-    with monkeypatch.context() as mp:
-        mp.setattr(feed, "_iter_normalized_rows", lambda p: (_ for _ in ()).throw(AssertionError(f"re-read {p}")))
-        writer.write_run(
-            result=SimpleNamespace(records=[r2], run=SimpleNamespace(ingest_run_id="run-002")), connector=s_conn,
-        )
-    assert writer.daily_bars_store.counters["dual_write_errors"] == 0
-
+    writer.write_run(result=SimpleNamespace(records=[r2], run=SimpleNamespace(ingest_run_id="run-002")), connector=s_conn)
     h_recs = [
         SourceRecord(source_id="h1", connector_id="c", source_type="market", title="t", content_ref="r",
                      metadata={"dataset": "tw_trading_holidays", "date": "2026-11-11", "normalized_row": {
@@ -483,11 +473,16 @@ def test_suspension_and_holiday_writers_maintain_incremental_summaries_and_read_
     ]
     writer.write_run(result=SimpleNamespace(records=h_recs, run=SimpleNamespace(ingest_run_id="run-h1")), connector=h_conn)
 
-    susp_paths = feed._partitions(tmp_path, "tw_trading_suspension")
-    hol_paths = feed._partitions(tmp_path, "tw_trading_holidays")
-    expected_susp = feed._suspension_windows(susp_paths, use_summaries=False)
-    expected_hol = feed._read_closed_days(hol_paths, use_summaries=False)
-    with monkeypatch.context() as mp:
-        mp.setattr(feed, "_iter_normalized_rows", lambda p: (_ for _ in ()).throw(AssertionError(f"scanned {p}")))
-        assert feed._suspension_windows(susp_paths, use_summaries=True) == expected_susp
-        assert feed._read_closed_days(hol_paths, use_summaries=True) == expected_hol
+    # Existing file layout preserved: ONLY normalized run JSONL files exist (zero sidecar/lock files).
+    norm_files = sorted(p.relative_to(tmp_path / "normalized").as_posix()
+                        for p in (tmp_path / "normalized").rglob("*") if p.is_file())
+    assert norm_files == [
+        "tw_trading_holidays/date=2026-11-11/run-h1.jsonl",
+        "tw_trading_suspension/date=2026-11-10/run-001.jsonl",
+        "tw_trading_suspension/date=2026-11-10/run-002.jsonl",
+    ]
+    windows, events = feed._suspension_windows(feed._partitions(tmp_path, "tw_trading_suspension"))
+    assert len(windows["TWSE"]) == 2
+    assert {("2314.TWSE", "2026-11-10", "2026-11-12"), ("2454.TWSE", "2026-11-10", None)} == events["TWSE"]
+    closed = feed._read_closed_days(feed._partitions(tmp_path, "tw_trading_holidays"))
+    assert "2026-11-11" in closed

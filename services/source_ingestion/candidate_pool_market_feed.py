@@ -17,7 +17,6 @@ nothing until a new partition lands.
 """
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import os
@@ -264,7 +263,6 @@ def _read_captures_from_daily_bars(
     parsed_manifests: Mapping[str, Mapping[str, Any]] | None = None,
     status_paths: Sequence[Path] | None = None,
     status_observations: Sequence[tuple[tuple[str, str], Mapping[str, Any]]] | None = None,
-    file_signatures: Mapping[Path, tuple[int, int, int] | None] | None = None,
 ) -> dict[tuple[str, str], dict[str, Any]]:
     """The all-market captures of the sessions from daily bars, in the shape ``_read_bars`` returns them.
 
@@ -386,8 +384,6 @@ def _read_captures_from_daily_bars(
             status_paths if status_paths is not None else _partitions(root, STATUS_CAPTURE_DATASET),
             include_symbols=include_symbols,
             symbols=symbols,
-            use_summaries=use_summaries,
-            file_signatures=file_signatures,
         )
     return captures
 
@@ -398,346 +394,6 @@ _SUSPENSION_ENDPOINT = {"TWSE": "https://www.twse.com.tw/rwd/zh/afterTrading/TWT
                         "TPEx": "https://www.tpex.org.tw/www/zh-tw/bulletin/sprcHis?"}
 
 STATUS_CAPTURE_DATASET = "tw_market_status_capture"
-AUXILIARY_SUMMARY_FILENAME = "_survivorship_summary.json"
-AUXILIARY_SUMMARY_SCHEMA_VERSION = "auxiliary_survivorship_summary.v1"
-AUXILIARY_SUMMARY_DATASETS = frozenset({SUSPENSION_DATASET, HOLIDAY_DATASET, STATUS_CAPTURE_DATASET})
-_AUXILIARY_SUMMARY_LOCK = threading.Lock()
-
-
-def _partition_file_signatures(
-    files: Sequence[Path],
-    *,
-    file_signatures: Mapping[Path, tuple[int, int, int] | None] | None = None,
-) -> dict[str, list[int]]:
-    sigs: dict[str, list[int]] = {}
-    for p in sorted(files, key=lambda x: x.name):
-        cached = file_signatures.get(p) if file_signatures is not None else None
-        if cached is not None:
-            sigs[p.name] = [int(cached[0]), int(cached[1]), int(cached[2])]
-        else:
-            st = p.stat()
-            sigs[p.name] = [st.st_size, st.st_mtime_ns, st.st_ctime_ns]
-    return sigs
-
-
-def _partition_files_digest(file_sigs: Mapping[str, Sequence[int]]) -> str:
-    payload = [[name, int(sig[0]), int(sig[1]), int(sig[2])] for name, sig in sorted(file_sigs.items())]
-    return hashlib.sha256(
-        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-
-
-def _group_paths_by_dir(paths: Sequence[Path]) -> list[tuple[Path, list[Path]]]:
-    grouped: dict[Path, list[Path]] = {}
-    for p in paths:
-        grouped.setdefault(p.parent, []).append(p)
-    return [(d, sorted(ps, key=lambda x: x.name)) for d, ps in sorted(grouped.items(), key=lambda kv: str(kv[0]))]
-
-
-def _parse_suspension_endpoint_range(venue: str, endpoint: str) -> tuple[str, str] | None:
-    if venue not in _SUSPENSION_ENDPOINT or not endpoint.startswith(_SUSPENSION_ENDPOINT[venue]):
-        return None
-    if venue == "TWSE":
-        start, end = re.search(r"startDate=(\d{8})", endpoint), re.search(r"endDate=(\d{8})", endpoint)
-        if not (start and end):
-            return None
-        return (
-            f"{start.group(1)[:4]}-{start.group(1)[4:6]}-{start.group(1)[6:]}",
-            f"{end.group(1)[:4]}-{end.group(1)[4:6]}-{end.group(1)[6:]}",
-        )
-    year = re.search(r"date=(\d{4})(?:&|$)", endpoint)
-    if not year:
-        return None
-    return f"{year.group(1)}-01-01", f"{year.group(1)}-12-31"
-
-
-def _extract_suspension_from_rows(
-    rows: Iterable[Mapping[str, Any]],
-    windows: dict[str, set[tuple[str, str, str]]],
-    events: dict[str, set[tuple[str, str, str | None]]],
-) -> None:
-    for row in rows:
-        meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
-        nrow = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else {}
-        venue = str(nrow.get("venue") or "")
-        endpoint = str(nrow.get("api_endpoint") or meta.get("api_endpoint") or "")
-        if nrow.get("dataset") != SUSPENSION_DATASET or venue not in _SUSPENSION_ENDPOINT:
-            continue
-        parsed = _parse_suspension_endpoint_range(venue, endpoint)
-        if parsed is None:
-            continue
-        first, last = parsed
-        windows.setdefault(venue, set()).add((first, last, endpoint))
-        symbol, suspended = str(nrow.get("symbol") or ""), nrow.get("suspended_date")
-        if symbol and suspended:
-            qualified = f"{symbol}.{venue}"
-            resumed = str(nrow["resumed_date"]) if nrow.get("resumed_date") else None
-            events.setdefault(venue, set()).add((qualified, str(suspended), resumed))
-
-
-def _extract_holidays_from_rows(
-    rows: Iterable[Mapping[str, Any]],
-    per_day: dict[str, dict[str, str]],
-) -> None:
-    for row in rows:
-        meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
-        nrow = meta.get("normalized_row") if isinstance(meta.get("normalized_row"), Mapping) else {}
-        venue = str(nrow.get("venue") or "")
-        endpoint = str(nrow.get("api_endpoint") or meta.get("api_endpoint") or "")
-        if nrow.get("dataset") == HOLIDAY_DATASET and venue in _HOLIDAY_ENDPOINT and endpoint.startswith(_HOLIDAY_ENDPOINT[venue]):
-            day = str(nrow.get("date") or "")[:10]
-            if nrow.get("closed") is True and len(day) == 10:
-                per_day.setdefault(day, {}).setdefault(venue, f"{endpoint}#{HOLIDAY_DATASET}/{day}")
-
-
-def _extract_status_capture_from_rows(
-    rows: Iterable[Mapping[str, Any]],
-    entries: list[dict[str, Any]],
-) -> None:
-    for row in rows:
-        meta = row.get("metadata") or {}
-        nrow = meta.get("normalized_row") or {}
-        cap = _capture(meta, nrow, dataset=STATUS_CAPTURE_DATASET)
-        sha = str(nrow.get("response_sha256") or "")
-        if (cap and nrow.get("schema_version") == "tw_market_status_capture.v1"
-                and nrow.get("dataset") == STATUS_CAPTURE_DATASET
-                and len(sha) == 64 and all(c in "0123456789abcdef" for c in sha)
-                and meta.get("content_hash") == f"sha256:{sha}"
-                and (meta.get("collector") or {}).get("bundle_status") == "complete"):
-            non_traded = nrow.get("non_traded")
-            entries.append({
-                "day": cap[0][0],
-                "venue": cap[0][1],
-                "ref": f"{cap[1]['ref']} response-sha256:{sha}",
-                "fetched_at": meta.get("available_time"),
-                "status_known": nrow.get("status_known"),
-                "no_data": nrow.get("no_data"),
-                "row_count": nrow.get("row_count"),
-                "non_traded": list(non_traded) if isinstance(non_traded, list) else None,
-            })
-
-
-def _valid_auxiliary_summary(
-    doc: Any, dataset: str, expected_digest: str,
-) -> Mapping[str, Any] | None:
-    if not isinstance(doc, Mapping):
-        return None
-    if doc.get("schema_version") != AUXILIARY_SUMMARY_SCHEMA_VERSION or doc.get("dataset") != dataset:
-        return None
-    if doc.get("files_digest") != expected_digest:
-        return None
-    files = doc.get("files")
-    if not isinstance(files, Mapping):
-        return None
-    if dataset == SUSPENSION_DATASET:
-        wins, evs = doc.get("windows"), doc.get("events")
-        if not isinstance(wins, Mapping) or not isinstance(evs, Mapping):
-            return None
-        for venue, items in wins.items():
-            if venue not in _SUSPENSION_ENDPOINT or not isinstance(items, list):
-                return None
-            for item in items:
-                if (not isinstance(item, list) or len(item) != 3
-                        or not all(isinstance(x, str) for x in item)
-                        or _parse_suspension_endpoint_range(venue, item[2]) != (item[0], item[1])):
-                    return None
-        for venue, items in evs.items():
-            if venue not in _SUSPENSION_ENDPOINT or not isinstance(items, list):
-                return None
-            for item in items:
-                if (not isinstance(item, list) or len(item) != 3
-                        or not isinstance(item[0], str) or not isinstance(item[1], str)
-                        or (item[2] is not None and not isinstance(item[2], str))):
-                    return None
-        return doc
-    if dataset == HOLIDAY_DATASET:
-        closed = doc.get("closed")
-        if not isinstance(closed, Mapping):
-            return None
-        for day, venues in closed.items():
-            if not isinstance(day, str) or len(day) != 10 or not isinstance(venues, Mapping):
-                return None
-            for venue, ref in venues.items():
-                if venue not in _HOLIDAY_ENDPOINT or not isinstance(ref, str):
-                    return None
-        return doc
-    if dataset == STATUS_CAPTURE_DATASET:
-        entries = doc.get("entries")
-        if not isinstance(entries, list):
-            return None
-        for item in entries:
-            if not isinstance(item, Mapping):
-                return None
-            day, venue = item.get("day"), item.get("venue")
-            if (not isinstance(day, str) or len(day) != 10 or venue not in _ALL_MARKET_UPSTREAM
-                    or not isinstance(item.get("ref"), str)):
-                return None
-            nt = item.get("non_traded")
-            if nt is not None and (not isinstance(nt, list) or not all(isinstance(s, str) for s in nt)):
-                return None
-        return doc
-    return None
-
-
-def _load_auxiliary_summary(
-    date_dir: Path,
-    dataset: str,
-    files: Sequence[Path],
-    *,
-    file_signatures: Mapping[Path, tuple[int, int, int] | None] | None = None,
-) -> Mapping[str, Any] | None:
-    summary_path = date_dir / AUXILIARY_SUMMARY_FILENAME
-    try:
-        raw = summary_path.read_text(encoding="utf-8")
-    except OSError:
-        return None
-    try:
-        doc = json.loads(raw)
-    except ValueError:
-        return None
-    expected_digest = _partition_files_digest(_partition_file_signatures(files, file_signatures=file_signatures))
-    return _valid_auxiliary_summary(doc, dataset, expected_digest)
-
-
-def has_fresh_auxiliary_summary(root: Path, dataset: str, date_str: str) -> bool:
-    """Read-only: True when ``normalized/<dataset>/date=<date_str>`` has no run files or a fresh summary."""
-    date_dir = Path(root) / "normalized" / dataset / f"date={date_str}"
-    if not date_dir.is_dir():
-        return True
-    files = sorted(p for p in date_dir.glob("*.jsonl*") if p.is_file())
-    if not files:
-        return True
-    return _load_auxiliary_summary(date_dir, dataset, files) is not None
-
-
-def auxiliary_partition_dates(root: Path, dataset: str) -> list[str]:
-    """Sorted date strings with at least one normalized run file under ``normalized/<dataset>/date=*``."""
-    base = Path(root) / "normalized" / dataset
-    if not base.is_dir():
-        return []
-    out: list[str] = []
-    for p in base.glob("date=*"):
-        if p.is_dir() and any(f.is_file() for f in p.glob("*.jsonl*")):
-            out.append(p.name[5:])
-    return sorted(out)
-
-
-def update_auxiliary_survivorship_summary(
-    root: str | Path,
-    dataset: str,
-    run_date: str,
-    *,
-    new_path: Path | None = None,
-    new_rows: Sequence[Mapping[str, Any]] | None = None,
-) -> dict[str, Any]:
-    """Compute and atomically write ``_survivorship_summary.json`` for one auxiliary normalized date partition.
-
-    Uses an O(new_rows) incremental merge when the existing summary covers all prior run files unchanged and
-    only ``new_path`` was added; otherwise recomputes that single date directory from its ``*.jsonl*`` files.
-    """
-    from .daily_bars_store import _atomic_write_bytes
-
-    if dataset not in AUXILIARY_SUMMARY_DATASETS:
-        raise ValueError(f"unsupported auxiliary survivorship dataset {dataset!r}")
-    base = Path(root) / "normalized" / dataset
-    date_dir = base / f"date={run_date}"
-    if not date_dir.is_dir():
-        return {"dataset": dataset, "date": run_date, "written": False, "reason": "no_partition", "summary_bytes": 0}
-    base.mkdir(parents=True, exist_ok=True)
-    lock_path = base / ".summary.lock"
-    with _AUXILIARY_SUMMARY_LOCK, open(lock_path, "a+") as lock_handle:
-        fcntl.flock(lock_handle, fcntl.LOCK_EX)
-        try:
-            files = sorted(p for p in date_dir.glob("*.jsonl*") if p.is_file())
-            summary_path = date_dir / AUXILIARY_SUMMARY_FILENAME
-            if not files:
-                summary_path.unlink(missing_ok=True)
-                return {"dataset": dataset, "date": run_date, "written": False, "reason": "no_files", "summary_bytes": 0}
-            current_sigs = _partition_file_signatures(files)
-            current_digest = _partition_files_digest(current_sigs)
-            existing: Mapping[str, Any] | None = None
-            try:
-                raw_existing = json.loads(summary_path.read_text(encoding="utf-8"))
-                if (isinstance(raw_existing, Mapping)
-                        and raw_existing.get("schema_version") == AUXILIARY_SUMMARY_SCHEMA_VERSION
-                        and raw_existing.get("dataset") == dataset
-                        and isinstance(raw_existing.get("files"), Mapping)):
-                    existing_sigs = {str(k): v for k, v in raw_existing["files"].items()
-                                     if isinstance(v, list) and len(v) == 3}
-                    if len(existing_sigs) == len(raw_existing["files"]):
-                        existing_digest = _partition_files_digest(existing_sigs)
-                        existing = _valid_auxiliary_summary(raw_existing, dataset, existing_digest)
-            except (OSError, ValueError):
-                existing = None
-            if existing is not None and existing.get("files_digest") == current_digest:
-                return {"dataset": dataset, "date": run_date, "written": False, "reason": "already_fresh", "summary_bytes": 0}
-
-            can_incremental = (
-                existing is not None
-                and new_path is not None
-                and new_rows is not None
-                and new_path.parent.resolve() == date_dir.resolve()
-                and new_path.name in current_sigs
-                and new_path.name not in existing["files"]
-                and set(current_sigs) == set(existing["files"]) | {new_path.name}
-                and all(current_sigs[name] == sig for name, sig in existing["files"].items())
-                and (dataset == SUSPENSION_DATASET or new_path.name > max(existing["files"], default=""))
-            )
-
-            doc: dict[str, Any] = {
-                "schema_version": AUXILIARY_SUMMARY_SCHEMA_VERSION,
-                "dataset": dataset,
-                "date": run_date,
-                "files": current_sigs,
-                "files_digest": current_digest,
-            }
-            if dataset == SUSPENSION_DATASET:
-                windows: dict[str, set[tuple[str, str, str]]] = {}
-                events: dict[str, set[tuple[str, str, str | None]]] = {}
-                if can_incremental and existing is not None:
-                    for v, items in existing["windows"].items():
-                        windows[v] = {(a, b, c) for a, b, c in items}
-                    for v, items in existing["events"].items():
-                        events[v] = {(a, b, c) for a, b, c in items}
-                    _extract_suspension_from_rows(new_rows or (), windows, events)
-                else:
-                    for p in files:
-                        _extract_suspension_from_rows(_iter_normalized_rows(p), windows, events)
-                doc["windows"] = {v: [list(x) for x in sorted(w)] for v, w in sorted(windows.items())}
-                doc["events"] = {v: [list(x) for x in sorted(e, key=lambda t: (t[0], t[1], "" if t[2] is None else t[2]))]
-                                 for v, e in sorted(events.items())}
-            elif dataset == HOLIDAY_DATASET:
-                per_day: dict[str, dict[str, str]] = {}
-                if can_incremental and existing is not None:
-                    for day, venues in existing["closed"].items():
-                        per_day[day] = dict(venues)
-                    _extract_holidays_from_rows(new_rows or (), per_day)
-                else:
-                    for p in files:
-                        _extract_holidays_from_rows(_iter_normalized_rows(p), per_day)
-                doc["closed"] = {day: dict(sorted(venues.items())) for day, venues in sorted(per_day.items())}
-            elif dataset == STATUS_CAPTURE_DATASET:
-                entries: list[dict[str, Any]] = []
-                if can_incremental and existing is not None:
-                    entries = [dict(item) for item in existing["entries"]]
-                    _extract_status_capture_from_rows(new_rows or (), entries)
-                else:
-                    for p in files:
-                        _extract_status_capture_from_rows(_iter_normalized_rows(p), entries)
-                doc["entries"] = entries
-
-            encoded = json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-            _atomic_write_bytes(summary_path, encoded)
-            return {
-                "dataset": dataset,
-                "date": run_date,
-                "written": True,
-                "incremental": can_incremental,
-                "summary_bytes": len(encoded),
-                "files": len(files),
-            }
-        finally:
-            fcntl.flock(lock_handle, fcntl.LOCK_UN)
 
 
 def _status_captures(paths: Sequence[Path]):
@@ -755,30 +411,6 @@ def _status_captures(paths: Sequence[Path]):
                     and (meta.get("collector") or {}).get("bundle_status") == "complete"):
                 yield cap[0], {**nrow, "ref": f"{cap[1]['ref']} response-sha256:{sha}",
                                "fetched_at": meta.get("available_time")}
-
-
-def _read_status_captures(
-    paths: Sequence[Path],
-    *,
-    use_summaries: bool = True,
-    file_signatures: Mapping[Path, tuple[int, int, int] | None] | None = None,
-) -> list[tuple[tuple[str, str], dict[str, Any]]]:
-    """Read status capture observations, using per-date summaries when valid and fresh."""
-    out: list[tuple[tuple[str, str], dict[str, Any]]] = []
-    if not paths:
-        return out
-    for date_dir, dir_files in _group_paths_by_dir(paths):
-        summary = (
-            _load_auxiliary_summary(date_dir, STATUS_CAPTURE_DATASET, dir_files, file_signatures=file_signatures)
-            if use_summaries
-            else None
-        )
-        if summary is not None:
-            for item in summary["entries"]:
-                out.append(((item["day"], item["venue"]), dict(item)))
-        else:
-            out.extend(_status_captures(dir_files))
-    return out
 
 
 def _apply_status_observations(
@@ -807,11 +439,8 @@ def _apply_status_captures(
     *,
     include_symbols: bool = True,
     symbols: frozenset[str] | None = None,
-    use_summaries: bool = True,
-    file_signatures: Mapping[Path, tuple[int, int, int] | None] | None = None,
 ):
-    observations = _read_status_captures(paths, use_summaries=use_summaries, file_signatures=file_signatures)
-    _apply_status_observations(captures, observations, include_symbols=include_symbols, symbols=symbols)
+    _apply_status_observations(captures, _status_captures(paths), include_symbols=include_symbols, symbols=symbols)
 
 
 def _official_rows(paths: Sequence[Path], dataset: str, endpoints: Mapping[str, str]):
@@ -831,31 +460,17 @@ def _read_closed_days(
     status_paths: Sequence[Path] = (),
     *,
     today: str | None = None,
-    use_summaries: bool = True,
     status_observations: Sequence[tuple[tuple[str, str], Mapping[str, Any]]] | None = None,
-    file_signatures: Mapping[Path, tuple[int, int, int] | None] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Both-venue schedule closures or both official dated no-data responses.
 
     A day closed for one venue only is not accounted for: the other venue may have held a session.
     """
     per_day: dict[str, dict[str, str]] = {}
-    for date_dir, dir_files in _group_paths_by_dir(paths):
-        summary = (
-            _load_auxiliary_summary(date_dir, HOLIDAY_DATASET, dir_files, file_signatures=file_signatures)
-            if use_summaries
-            else None
-        )
-        if summary is not None:
-            for day, venues in summary["closed"].items():
-                target = per_day.setdefault(day, {})
-                for venue, ref in venues.items():
-                    target.setdefault(venue, ref)
-        else:
-            for venue, endpoint, nrow in _official_rows(dir_files, HOLIDAY_DATASET, _HOLIDAY_ENDPOINT):
-                day = str(nrow.get("date") or "")[:10]
-                if nrow.get("closed") is True and len(day) == 10:
-                    per_day.setdefault(day, {}).setdefault(venue, f"{endpoint}#{HOLIDAY_DATASET}/{day}")
+    for venue, endpoint, nrow in _official_rows(paths, HOLIDAY_DATASET, _HOLIDAY_ENDPOINT):
+        day = str(nrow.get("date") or "")[:10]
+        if nrow.get("closed") is True and len(day) == 10:
+            per_day.setdefault(day, {}).setdefault(venue, f"{endpoint}#{HOLIDAY_DATASET}/{day}")
     # Do not combine a one-venue schedule with a one-venue empty page. The
     # operator's no-session rule requires TWO independent official responses.
     from datetime import datetime, timezone, timedelta
@@ -863,11 +478,7 @@ def _read_closed_days(
     today = today or datetime.now(timezone(timedelta(hours=8))).date().isoformat()
     empty: dict[str, dict[str, str]] = {}
     nonempty: set[str] = set()
-    observations = (
-        status_observations
-        if status_observations is not None
-        else _read_status_captures(status_paths, use_summaries=use_summaries, file_signatures=file_signatures)
-    )
+    observations = status_observations if status_observations is not None else _status_captures(status_paths)
     for (day, venue), summary in observations:
         d = date.fromisoformat(day)
         if summary.get("status_known") is True:
@@ -893,53 +504,39 @@ def _suspension_windows(
     paths: Sequence[Path],
     *,
     symbols: frozenset[str] | None = None,
-    use_summaries: bool = True,
-    file_signatures: Mapping[Path, tuple[int, int, int] | None] | None = None,
 ) -> tuple[dict[str, list[tuple[str, str, str]]], dict[str, set[tuple[str, str, str | None]]]]:
     """Per venue: the date ranges an official suspension list was fetched for, and its records.
 
     The range is the one the request named (TWSE ``startDate``..``endDate``; TPEx ``date=<year>``), so a
-    session is only covered by a list that was actually requested for it. Uses per-date write-time summaries
-    when valid and bound to the exact run-file signatures; missing or stale dates fall back per date only.
+    session is only covered by a list that was actually requested for it.
     """
     windows: dict[str, set[tuple[str, str, str]]] = {}
     events: dict[str, set[tuple[str, str, str | None]]] = {}
-    for date_dir, dir_files in _group_paths_by_dir(paths):
-        summary = (
-            _load_auxiliary_summary(date_dir, SUSPENSION_DATASET, dir_files, file_signatures=file_signatures)
-            if use_summaries
-            else None
-        )
-        if summary is not None:
-            for venue, items in summary["windows"].items():
-                target = windows.setdefault(venue, set())
-                for first, last, endpoint in items:
-                    target.add((first, last, endpoint))
-            for venue, items in summary["events"].items():
-                for qualified, suspended, resumed in items:
-                    if symbols is None or qualified in symbols:
-                        events.setdefault(venue, set()).add((qualified, suspended, resumed))
-            continue
-        for venue, endpoint, nrow in _official_rows(dir_files, SUSPENSION_DATASET, _SUSPENSION_ENDPOINT):
-            parsed = _parse_suspension_endpoint_range(venue, endpoint)
-            if parsed is None:
+    for venue, endpoint, nrow in _official_rows(paths, SUSPENSION_DATASET, _SUSPENSION_ENDPOINT):
+        if venue == "TWSE":
+            start, end = re.search(r"startDate=(\d{8})", endpoint), re.search(r"endDate=(\d{8})", endpoint)
+            if not (start and end):
                 continue
-            first, last = parsed
-            windows.setdefault(venue, set()).add((first, last, endpoint))
-            symbol, suspended = str(nrow.get("symbol") or ""), nrow.get("suspended_date")
-            # Recollections repeat the same records. Retain each relevant interval
-            # once before the session loop; never project the official range proof.
-            qualified = f"{symbol}.{venue}"
-            if symbol and suspended and (symbols is None or qualified in symbols):
-                events.setdefault(venue, set()).add((qualified, str(suspended), str(nrow["resumed_date"]) if nrow.get("resumed_date") else None))
+            first = f"{start.group(1)[:4]}-{start.group(1)[4:6]}-{start.group(1)[6:]}"
+            last = f"{end.group(1)[:4]}-{end.group(1)[4:6]}-{end.group(1)[6:]}"
+        else:
+            year = re.search(r"date=(\d{4})(?:&|$)", endpoint)
+            if not year:
+                continue
+            first, last = f"{year.group(1)}-01-01", f"{year.group(1)}-12-31"
+        windows.setdefault(venue, set()).add((first, last, endpoint))
+        symbol, suspended = str(nrow.get("symbol") or ""), nrow.get("suspended_date")
+        # Recollections repeat the same records. Retain each relevant interval
+        # once before the session loop; never project the official range proof.
+        qualified = f"{symbol}.{venue}"
+        if symbol and suspended and (symbols is None or qualified in symbols):
+            events.setdefault(venue, set()).add((qualified, str(suspended), str(nrow["resumed_date"]) if nrow.get("resumed_date") else None))
     return {v: sorted(w) for v, w in windows.items()}, events
 
 
 def _suspension_captures(
     paths: Sequence[Path], window: Sequence[str], price_captures: Mapping[tuple[str, str], Mapping[str, Any]],
     *, symbols: frozenset[str] | None = None,
-    use_summaries: bool = True,
-    file_signatures: Mapping[Path, tuple[int, int, int] | None] | None = None,
 ) -> tuple[dict[tuple[str, str], dict[str, Any]], dict[tuple[str, str], str]]:
     """Sessions whose suspended / non-traded securities are known, per venue, with the unknown ones' cause.
 
@@ -947,9 +544,7 @@ def _suspension_captures(
     (``non_traded`` is not None) and (2) the official suspension list was fetched for a range that
     contains the session.  The list is the page's non-traded rows plus the listed suspension records in force.
     """
-    windows, events = _suspension_windows(
-        paths, symbols=symbols, use_summaries=use_summaries, file_signatures=file_signatures,
-    )
+    windows, events = _suspension_windows(paths, symbols=symbols)
     known: dict[tuple[str, str], dict[str, Any]] = {}
     unknown: dict[tuple[str, str], str] = {}
     for session in window:
