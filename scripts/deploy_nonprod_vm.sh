@@ -6492,12 +6492,56 @@ REMOTE_DB
   docker_storage_diagnostics "after dev Postgres telemetry prune"
 }
 
+dump_named_component_failure_diagnostics() {
+  # Populated in memory by this invocation of the exact component check. Do
+  # not read an older receipt: a pre-check failure must not name stale services.
+  local service container_id count=0
+  for service in "${DEV_FAILED_COMPONENTS[@]}"; do
+    if (( count >= 8 )); then
+      info "component failure diagnostics limit reached; name only: ${service}" || true
+      continue
+    fi
+    count=$((count + 1))
+    # Its fixed-list path below deliberately exports structure only. Neither
+    # raw tick logs nor health output may bypass that business-payload filter.
+    [[ "$service" != search-index-scheduler ]] || continue
+    container_id="$(docker compose -p pantheon -f docker-compose.yml ps -a -q "$service" 2>/dev/null | head -n1 || true)"
+    if [[ -z "$container_id" ]]; then
+      info "named component ${service}: no container" || true
+      continue
+    fi
+    info "named component ${service}: container state after failure (redacted)" || true
+    docker inspect --format \
+      'status={{.State.Status}} restart_count={{.RestartCount}} health={{if .State.Health}}{{.State.Health.Status}}{{else}}not_configured{{end}} exit_code={{.State.ExitCode}} oom_killed={{.State.OOMKilled}} started_at={{.State.StartedAt}} finished_at={{.State.FinishedAt}}' \
+      "$container_id" 2>/dev/null | redact_bounded_refresh_log || true
+    info "named component ${service}: last five health results (redacted; output max 300 characters)" || true
+    # Select only Health.Log, never State, Config or Env. Redact before cutting
+    # output so truncation cannot expose a partial bearer value or JWT.
+    docker inspect --format '{{if .State.Health}}{{json .State.Health.Log}}{{else}}[]{{end}}' \
+      "$container_id" 2>/dev/null | redact_bounded_refresh_log | python3 -c '
+import json
+import sys
+
+for result in (json.load(sys.stdin) or [])[-5:]:
+    print(json.dumps({
+        "start": result.get("Start"), "end": result.get("End"),
+        "exit_code": result.get("ExitCode"),
+        "output": str(result.get("Output", ""))[:300],
+    }, sort_keys=True))
+' 2>/dev/null || true
+    info "named component ${service}: last 200 log lines (redacted)" || true
+    { docker logs --tail 200 "$container_id" 2>&1 || true; } | redact_bounded_refresh_log || true
+  done
+  return 0
+}
+
 dump_dev_root_failure_diagnostics() {
   local source_ingest_container_id=""
   local search_container_id=""
   local search_scheduler_container_id=""
   local paper_signal_producer_container_id=""
 
+  dump_named_component_failure_diagnostics || true
   info "dev root compose ps after failure"
   docker compose -p pantheon -f docker-compose.yml ps || true
   info "source-ingest service logs after failure"
@@ -6810,6 +6854,7 @@ for name in sorted(services):
 }
 
 verify_exact_component_deployment() {
+  DEV_FAILED_COMPONENTS=()
   local target_services=("$@")
   local expected_sha="${GIT_SHA:-${PANTHEON_DEPLOY_SHA:-${DEPLOY_SHA:-}}}"
   local expected_frontend_sha="${PANTHEON_DEV_FRONTEND_SHA:-${PANTHEON_FE_SHA:-}}"
@@ -6825,6 +6870,7 @@ verify_exact_component_deployment() {
     return 1
   fi
   local missing=() restarting=() unhealthy=() wrong_sha=() duplicates=() identity_errors=()
+  local still_starting=()
   local now deploy_checkout_sha
   now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
@@ -6892,6 +6938,7 @@ verify_exact_component_deployment() {
     wrong_sha=()
     identity_errors=()
     receipt_entries=()
+    still_starting=()
     local has_starting=false
 
     for service in "${target_services[@]}"; do
@@ -6966,6 +7013,7 @@ verify_exact_component_deployment() {
       fi
       if [[ "$health" == "starting" ]]; then
         has_starting=true
+        still_starting+=("$service")
       elif [[ "$health" != "healthy" && "$health" != "not_configured" ]]; then
         service_bad_health["$service"]=1
         stability_errors+=("${service}: health is ${health:-unknown}")
@@ -7090,6 +7138,20 @@ print(json.dumps({
   if (( ${#missing[@]} > 0 || ${#duplicates[@]} > 0 || ${#restarting[@]} > 0 || ${#unhealthy[@]} > 0 || ${#wrong_sha[@]} > 0 || ${#identity_errors[@]} > 0 )); then
     verification_status="failed"
   fi
+
+  # Preserve just the service names from this check before receipt I/O can
+  # fail or compensation can replace containers. Iterate the requested set to
+  # deduplicate names across failure categories and keep deterministic order.
+  local failure
+  for service in "${target_services[@]}"; do
+    for failure in "${missing[@]}" "${duplicates[@]}" "${restarting[@]}" \
+      "${unhealthy[@]}" "${wrong_sha[@]}" "${identity_errors[@]}" "${still_starting[@]}"; do
+      if [[ "$failure" == "$service" || "$failure" == "$service:"* || "$failure" == "$service ("* ]]; then
+        DEV_FAILED_COMPONENTS+=("$service")
+        break
+      fi
+    done
+  done
 
   local required_services_json receipt_entries_json failures_json
   required_services_json="$(printf '%s\n' "${target_services[@]}" | python3 -c 'import json,sys; print(json.dumps([line.rstrip("\n") for line in sys.stdin if line.rstrip("\n")]))')" \
