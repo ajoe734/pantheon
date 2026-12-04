@@ -3,12 +3,15 @@
   "task_id": "PERSONA-TOOL-P0-B-20261201",
   "title": "Read the session-bound Persona capability snapshot",
   "generation": 6,
-  "task_generation": 12,
+  "task_generation": 18,
   "owner": "Antigravity2",
   "reviewer": "Codex",
   "design_pr": "https://github.com/ajoe734/pantheon/pull/8196",
   "design_v2_pr": "https://github.com/ajoe734/pantheon/pull/8268",
-  "base_dev_sha": "e3420aad00e6702a5ab8e24559d448e37d2223be",
+  "base_dev_sha": "316d5135913de32c0bdb2f4cc2b990ef34741f49",
+  "shared_ci_prereq_merged_pr": "https://github.com/ajoe734/pantheon/pull/8459",
+  "shared_ci_prereq_merge_commit": "316d5135913de32c0bdb2f4cc2b990ef34741f49",
+  "shared_ci_prereq_ci_run": "https://github.com/ajoe734/pantheon/actions/runs/47391172960",
   "gen2_merged_pr": "https://github.com/ajoe734/pantheon/pull/8242",
   "gen2_merge_commit": "fd75a83a2ba2789263b3c961af24bb10b8987762",
   "schema_prereq_merged_pr": "https://github.com/ajoe734/pantheon/pull/8300",
@@ -47,7 +50,9 @@
     "a9bff8e9823dd8a5770c06ef344e2887b8ac4850",
     "3c0ceafbca268bd799fdfd76ad2d03f796188bf0",
     "6ec934baf75f59599f10d2e55e5ae46dcba58d68",
-    "f6a5536c96d447064281fd760046f243f009da8d"
+    "f6a5536c96d447064281fd760046f243f009da8d",
+    "ff73973d6d29da086624d83af1d834a4f26a30e2",
+    "938f29600204de12cba73f922e8d1b811434d75d"
   ],
   "delivery_states": {
     "merged": false,
@@ -59,7 +64,34 @@
     "gen5_source_merged": true,
     "prior_deployed_root": "47297470715 (BFF b2fec3c7f55cce1a735fbc0f11c4f173a8ea77a8 + FE 244849e91cf381db8d9d930030eaebac60b2ea48; prior 47274656383 carried #8242/#8300/#8336/#8407)",
     "hosted_two_tenant_accepted": false,
-    "note": "Delivery states merged, deployed, and accepted are tracked separately. Generation 6 (DEC04_P0B_EFFECTIVE_ACCESS_CURRENT_OWNER) aligns existing P0-B owner, adapter, broker, and plugin enforcement with 04_CAPABILITY_AND_TOOL_CONTRACTS §4 and 05_SECURITY_AND_GOVERNANCE §3 after the 2026-12-04T15:33Z two-tenant component readback (SHA-256 87ddac40252b0b9f57461a556f573c928d424715589e95e67217d0ecb4e7510a) showed explicit historical snapshot_id queries returning allowed/executable=true for a revoked pilot. Closes Codex independent review REJECT findings on head a5c439e49b1385116511a3fe1f3e9aa433f014a3 (broker tool_pins[tool].pin_conflict enforcement and plugin /authorize denial TTL persistence), head 1e1e63989f9360b195c7b36001391b5be710d2c4 (plugin execute /call session-wide denial propagation across matching host registrations), head ceff150b35ce2705e50b507fe7849b2e36d6c795 (known Persona direct native read live broker/owner authority enforcement through existing POST /internal/persona-tools/v1/authorize without trusting stale allowNativeRead=true), AND head 3c0ceafbca268bd799fdfd76ad2d03f796188bf0 (decoupling cold llm_input-observed Persona session classification from PLUGIN_RUNTIME_TTL_MS schema freshness and run_id lookup so missing host identity always fails closed and stale observations still enforce live native-read authority). Preserves #8436 first-page cursor and WS RPC latency fixes, bound historical ceiling, immutable historical snapshots, normal trading Persona settings, non-Persona agent behavior, and separate hosted acceptance milestones. This PR head is not yet merged, deployed, or accepted."
+    "note": "Delivery states merged, deployed, and accepted are tracked separately. Generation 6 (DEC04_P0B_EFFECTIVE_ACCESS_CURRENT_OWNER) aligns existing P0-B owner, adapter, broker, and plugin enforcement with 04_CAPABILITY_AND_TOOL_CONTRACTS §4 and 05_SECURITY_AND_GOVERNANCE §3 after the 2026-12-04T15:33Z two-tenant component readback (SHA-256 87ddac40252b0b9f57461a556f573c928d424715589e95e67217d0ecb4e7510a) showed explicit historical snapshot_id queries returning allowed/executable=true for a revoked pilot. Closes Codex independent review REJECT findings on head a5c439e49b1385116511a3fe1f3e9aa433f014a3 (broker tool_pins[tool].pin_conflict enforcement and plugin /authorize denial TTL persistence), head 1e1e63989f9360b195c7b36001391b5be710d2c4 (plugin execute /call session-wide denial propagation across matching host registrations), head ceff150b35ce2705e50b507fe7849b2e36d6c795 (known Persona direct native read live broker/owner authority enforcement through existing POST /internal/persona-tools/v1/authorize without trusting stale allowNativeRead=true), AND head 3c0ceafbca268bd799fdfd76ad2d03f796188bf0 (decoupling cold llm_input-observed Persona session classification from PLUGIN_RUNTIME_TTL_MS schema freshness and run_id lookup so missing host identity always fails closed and stale observations still enforce live native-read authority). Following Codex source approval on ff73973d6d29da086624d83af1d834a4f26a30e2 and merge of shared CI fix PR #8459 (CI-PYTHON-OPENTELEMETRY-COMPAT-20261204, origin/dev 316d5135913de32c0bdb2f4cc2b990ef34741f49, CI run 47391172960), task/PERSONA-TOOL-P0-B-20261201 forward-merged origin/dev cleanly as 938f29600204de12cba73f922e8d1b811434d75d with zero source code changes, re-ran all bounded verification suites on the merged base, and refreshed this frozen-head evidence manifest for required CI and exact-head independent review. Preserves #8436 first-page cursor and WS RPC latency fixes, bound historical ceiling, immutable historical snapshots, normal trading Persona settings, non-Persona agent behavior, and separate hosted acceptance milestones. This PR head is not yet merged, deployed, or accepted."
+  },
+  "shared_ci_fix_forward_merge_refresh": {
+    "reason_code": "DEC04_SHARED_CI_FIX_MERGED",
+    "prior_codex_approved_head": "ff73973d6d29da086624d83af1d834a4f26a30e2",
+    "prior_codex_approved_base": "e3420aad00e6702a5ab8e24559d448e37d2223be",
+    "prior_codex_review_gate_run": "https://github.com/ajoe734/pantheon/actions/runs/47391615424",
+    "shared_ci_fix_task": "CI-PYTHON-OPENTELEMETRY-COMPAT-20261204",
+    "shared_ci_fix_pr": "https://github.com/ajoe734/pantheon/pull/8459",
+    "shared_ci_fix_merge_commit": "316d5135913de32c0bdb2f4cc2b990ef34741f49",
+    "shared_ci_fix_ci_run": "https://github.com/ajoe734/pantheon/actions/runs/47391172960",
+    "forward_merge_commit": "938f29600204de12cba73f922e8d1b811434d75d",
+    "source_files_changed_after_ff73973d6": [],
+    "evidence_files_refreshed": [
+      "docs/deployment/evidence/PERSONA-TOOL-P0-B-20261201/evidence.json"
+    ],
+    "summary": "Clean conflict-free forward merge of corrected origin/dev (316d5135913de32c0bdb2f4cc2b990ef34741f49, capping opentelemetry-api<1.46.0 in root requirements.txt) onto Codex-approved head ff73973d6d29da086624d83af1d834a4f26a30e2. Zero P0-B production or test source files changed; all prior P0-B scope, diff budget (+927/-106 production, +2012/-85 test), review closures, and residual findings remain preserved intact.",
+    "verification_commands": [
+      {"command": "cd integrations/openclaw/plugins/pantheon-persona-tools && npm run typecheck && npm test", "exit_code": 0, "result": "30 passed, 0 failed; tsc --noEmit clean; built dist/src/index.js cold Persona repro confirmed caseA missing_host_identity:run_id (block=true, brokerRequests=0) and caseB +300001ms capability_access_revoked (block=true, brokerRequests=1)"},
+      {"command": ".venv-pantheon/bin/python3 -m unittest services/control-plane/persona/test_persona_policy_resolver.py", "exit_code": 0, "result": "Ran 33 tests in 0.002s (OK; stdlib-only standalone module loading verified)"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py services/openclaw-gateway-adapter/test_persona_memory_materialize_query.py integrations/openclaw/test_persona_agent_sync.py integrations/openclaw/test_trading_persona_agent_adapter.py integrations/openclaw/test_persona_ooda_runtime.py services/openclaw-gateway-adapter/tests/test_persona_tool_runtime_schema_probe.py", "exit_code": 0, "result": "158 passed, 4 skipped in 39.54s"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py services/persona/test_persona_owner_read_roles.py services/persona/test_owner_port_health.py services/openclaw-gateway-adapter/test_main.py services/openclaw-gateway-adapter/test_consult_agent_provisioning.py", "exit_code": 0, "result": "318 passed, 35 subtests passed in 166.06s"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/persona/test_main.py services/control-plane/persona/test_panel_persona_bootstrap.py services/openclaw-gateway-adapter/test_tool_workflow_bridge.py services/openclaw-gateway-adapter/test_compose_activation.py services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py services/openclaw-gateway-adapter/tests/test_persona_tool_broker_memory_credential.py services/openclaw-gateway-adapter/tests/test_structured_data_tool_contract.py", "exit_code": 0, "result": "240 passed, 3 subtests passed in 34.20s"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_risk_runtime_capability.py services/control-plane/bff/tests/test_bff_consol_skills_mcp_registry_contract.py services/control-plane/bff/tests/test_tools_integrations_router.py scripts/test_openclaw_gateway_plugin_rollback_contract.py", "exit_code": 0, "result": "63 passed, 4 skipped in 31.10s"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_meeting_action_execution.py", "exit_code": 0, "result": "131 passed, 1 skipped in 121.44s"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_test_architecture.py", "exit_code": 0, "result": "39 passed in 43.27s"},
+      {"command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 -m unittest scripts.test_check_storage_manifest && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && git diff --check origin/dev...HEAD && python3 scripts/git/diff_budget.py --base origin/dev && python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --task-id PERSONA-TOOL-P0-B-20261201", "exit_code": 0, "result": "storage_manifest passed (389 entries, 0 failures), 11 unittest ok, test inventory ok, git diff --check exit 0, diff_budget exit 0, commit trailers passed"}
+    ]
   },
   "codex_reject_3c0ceafbc_closure": {
     "rejected_head": "3c0ceafbca268bd799fdfd76ad2d03f796188bf0",
