@@ -522,5 +522,163 @@ class CanonicalCostRecoveryPagingTest(unittest.TestCase):
         self.assertIn("ORDER BY created_at DESC, ingested_seq DESC LIMIT $3 OFFSET $4", sql)
 
 
+class PaperAccountDurableHistoryReadFailureDiagnosticTest(unittest.TestCase):
+    def setUp(self):
+        from services.execution.lean_runtime.test_paper_runtime import PaperAccountCarryTest
+        self.fixture = PaperAccountCarryTest
+        self.bindings = self.fixture.bindings()
+
+    def _make_reader(self, side_effect):
+        def binding_events(*args, **kwargs):
+            raise AssertionError("legacy partial reader must never be used")
+
+        binding_events.paper_account_snapshot = side_effect
+        return CanonicalFillHistoryReader(_Empty(), binding_events)
+
+    def test_durable_read_failure_returns_error_class_and_rate_limits_redacted_warning(self):
+        import logging
+        from unittest.mock import patch
+
+        class OperationalError(Exception):
+            pass
+
+        for exc_cls in (OSError, OperationalError):
+            with self.subTest(exc_cls=exc_cls.__name__):
+                def _failing_snapshot(_ids, _tenant, _cls=exc_cls):
+                    raise _cls(
+                        "connect failed https://dbuser:supersecret@pg.internal:5432/telemetry"
+                        "?sslmode=require&token=tok_leak_123 "
+                        "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload123.sig456\n"
+                        "X-Api-Key: key_leak_789 headers={'Cookie': 'sid=cookie_leak'} "
+                        "password=pw_leak_000 " + ("z" * 400)
+                    )
+
+                reader = self._make_reader(_failing_snapshot)
+                clock = [1000.0]
+                with patch("services.telemetry.ingest_svc.time.monotonic", side_effect=lambda: clock[0]):
+                    with self.assertLogs("services.telemetry.ingest_svc", level=logging.WARNING) as cm:
+                        first = reader.complete_paper_account_history(self.bindings[-1], self.bindings)
+                        clock[0] = 1150.0
+                        second = reader.complete_paper_account_history(self.bindings[-1], self.bindings)
+                        clock[0] = 1299.9
+                        third = reader.complete_paper_account_history(self.bindings[-1], self.bindings)
+                        clock[0] = 1300.0
+                        fourth = reader.complete_paper_account_history(self.bindings[-1], self.bindings)
+
+                expected = {
+                    "complete": False,
+                    "reason": "paper_account_durable_history_read_failed",
+                    "error_class": exc_cls.__name__,
+                }
+                for result in (first, second, third, fourth):
+                    self.assertEqual(result, expected)
+
+                # Exactly 1 log inside the 300s rate window and a 2nd after it.
+                self.assertEqual(len(cm.output), 2, cm.output)
+                line = cm.output[0]
+                self.assertNotIn("\n", line)
+                self.assertIn("tenant=tenant-a", line)
+                self.assertIn("binding_id=new", line)
+                self.assertIn("lineage_length=2", line)
+                self.assertIn(f"error_class={exc_cls.__name__}", line)
+                self.assertIn("message=", line)
+                logged_message = line.split("message=", 1)[1]
+                self.assertLessEqual(len(logged_message), 300)
+                for secret in (
+                    "supersecret",
+                    "sslmode=require",
+                    "tok_leak_123",
+                    "eyJhbGciOiJIUzI1NiJ9",
+                    "key_leak_789",
+                    "cookie_leak",
+                    "pw_leak_000",
+                    "?",
+                ):
+                    self.assertNotIn(secret, line)
+
+    def test_rate_limit_keys_independently_by_binding_and_error_class(self):
+        import logging
+        from unittest.mock import patch
+
+        class OperationalError(Exception):
+            pass
+
+        err = [OSError("connection refused")]
+
+        def _failing_snapshot(_ids, _tenant):
+            raise err[0]
+
+        reader = self._make_reader(_failing_snapshot)
+        clock = [500.0]
+        with patch("services.telemetry.ingest_svc.time.monotonic", side_effect=lambda: clock[0]):
+            with self.assertLogs("services.telemetry.ingest_svc", level=logging.WARNING) as cm:
+                reader.complete_paper_account_history(self.bindings[-1], self.bindings)
+                # Same (binding_id, error_class) suppressed inside window
+                reader.complete_paper_account_history(self.bindings[-1], self.bindings)
+                # Different error_class on same binding logs immediately
+                err[0] = OperationalError("too many clients")
+                reader.complete_paper_account_history(self.bindings[-1], self.bindings)
+                # Different binding_id with same error_class logs immediately
+                other_bindings = [dict(self.bindings[0], binding_id="other-root")]
+                reader.complete_paper_account_history(other_bindings[0], other_bindings)
+
+        self.assertEqual(len(cm.output), 3, cm.output)
+        self.assertIn("binding_id=new", cm.output[0])
+        self.assertIn("error_class=OSError", cm.output[0])
+        self.assertIn("binding_id=new", cm.output[1])
+        self.assertIn("error_class=OperationalError", cm.output[1])
+        self.assertIn("binding_id=other-root", cm.output[2])
+        self.assertIn("lineage_length=1", cm.output[2])
+
+    def test_timeout_value_error_and_complete_paths_keep_existing_behavior_without_warning(self):
+        import logging
+
+        logger = logging.getLogger("services.telemetry.ingest_svc")
+        records = []
+
+        class _Capture(logging.Handler):
+            def emit(self, record):
+                if record.levelno >= logging.WARNING:
+                    records.append(record)
+
+        handler = _Capture()
+        logger.addHandler(handler)
+        try:
+            # TimeoutError branch keeps paper_account_history_deadline and no error_class
+            timeout_reader = self._make_reader(lambda *_: (_ for _ in ()).throw(TimeoutError("deadline")))
+            self.assertEqual(
+                timeout_reader.complete_paper_account_history(self.bindings[-1], self.bindings),
+                {"complete": False, "reason": "paper_account_history_deadline"},
+            )
+
+            # ValueError branch keeps paper_account_history_unreadable (or paper_account_* reason) and no error_class
+            value_reader = self._make_reader(lambda *_: (_ for _ in ()).throw(ValueError("bad payload")))
+            self.assertEqual(
+                value_reader.complete_paper_account_history(self.bindings[-1], self.bindings),
+                {"complete": False, "reason": "paper_account_history_unreadable"},
+            )
+            prefixed_reader = self._make_reader(
+                lambda *_: (_ for _ in ()).throw(ValueError("paper_account_custom_reason"))
+            )
+            self.assertEqual(
+                prefixed_reader.complete_paper_account_history(self.bindings[-1], self.bindings),
+                {"complete": False, "reason": "paper_account_custom_reason"},
+            )
+
+            # Complete path is unchanged and emits no warnings
+            old = self.fixture.fill("old:1", "old", 1, 6, 100, 1)
+            new = self.fixture.fill("new:1", "new", 1, -6, 110, 2)
+            old["metadata"]["ledger_initial_cash"] = 100000
+            ok_reader = self._make_reader(lambda *_: {"complete": True, "events": [new, old]})
+            history = ok_reader.complete_paper_account_history(self.bindings[-1], self.bindings)
+            self.assertTrue(history["complete"], history)
+            self.assertEqual([e["event_id"] for e in history["events"]], ["old:1", "new:1"])
+            self.assertEqual(history["initial_cash"], 100000)
+            self.assertNotIn("error_class", history)
+            self.assertEqual(records, [])
+        finally:
+            logger.removeHandler(handler)
+
+
 if __name__ == "__main__":
     unittest.main()

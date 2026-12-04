@@ -54,6 +54,7 @@ import json
 import logging
 import math
 import os
+import re
 import threading
 import time
 import uuid
@@ -1195,6 +1196,52 @@ def build_postgres_event_reader(
     return _fetch_event, _fetch_binding_events
 
 
+_READ_FAILURE_URL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s'\"<>)\]}]+)")
+_READ_FAILURE_QUERY_RE = re.compile(r"\?[^\s'\"<>)\]}]+")
+_READ_FAILURE_HEADERS_MAP_RE = re.compile(r"(?i)\bheaders\s*[:=]\s*\{[^}]*\}")
+_READ_FAILURE_HEADER_RE = re.compile(
+    r"(?i)\b(authorization|proxy-authorization|set-cookie|cookie|x-[a-z0-9-]+)\s*[:=]\s*[^\r\n,;'\"]+"
+)
+_READ_FAILURE_AUTH_SCHEME_RE = re.compile(r"(?i)\b(bearer|basic|token)\s+[A-Za-z0-9._~+/=-]{4,}")
+_READ_FAILURE_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)?")
+_READ_FAILURE_PROVIDER_SECRET_RE = re.compile(
+    r"\b(?:sk|pk|ghp|gho|ghs|ghu|github_pat|xox[baprs]|AKIA)[A-Za-z0-9_-]{8,}\b"
+)
+_READ_FAILURE_SECRET_KV_RE = re.compile(
+    r"(?i)(['\"]?(?:password|passwd|pwd|secret|token|access_token|refresh_token|id_token|"
+    r"api_key|apikey|api-key|auth|authorization|credential|credentials|private_key|"
+    r"client_secret|session_id|session|cookie|dsn|connection_string)['\"]?\s*[:=]\s*)"
+    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;'\")\]}]+)"
+)
+
+
+def _strip_url_credentials_and_query(match: re.Match[str]) -> str:
+    scheme, rest = match.group(1), match.group(2)
+    rest = rest.split("?", 1)[0].split("#", 1)[0]
+    slash_idx = rest.find("/")
+    authority = rest if slash_idx == -1 else rest[:slash_idx]
+    path = "" if slash_idx == -1 else rest[slash_idx:]
+    if "@" in authority:
+        authority = "[redacted]@" + authority.rsplit("@", 1)[1]
+    return f"{scheme}{authority}{path}"
+
+
+def _sanitize_read_failure_message(raw: Any, *, max_len: int = 300) -> str:
+    text = str(raw or "")
+    text = _READ_FAILURE_URL_RE.sub(_strip_url_credentials_and_query, text)
+    text = _READ_FAILURE_QUERY_RE.sub("", text)
+    text = _READ_FAILURE_HEADERS_MAP_RE.sub("headers=[redacted]", text)
+    text = _READ_FAILURE_HEADER_RE.sub(lambda m: f"{m.group(1)}: [redacted]", text)
+    text = _READ_FAILURE_AUTH_SCHEME_RE.sub(lambda m: f"{m.group(1)} [redacted]", text)
+    text = _READ_FAILURE_JWT_RE.sub("[redacted]", text)
+    text = _READ_FAILURE_PROVIDER_SECRET_RE.sub("[redacted]", text)
+    text = _READ_FAILURE_SECRET_KV_RE.sub(r"\1[redacted]", text)
+    cleaned = re.sub(r"\s+", " ", text).strip()
+    if len(cleaned) > max_len:
+        cleaned = cleaned[: max_len - 3] + "..."
+    return cleaned
+
+
 class CanonicalFillHistoryReader:
     """Read-only fill-history source for startup position-cost backfill.
 
@@ -1209,10 +1256,52 @@ class CanonicalFillHistoryReader:
 
     _FILL_PAGE_SIZE = 100
     _MAX_FILL_PAGES = 50
+    _READ_FAILURE_LOG_INTERVAL_SECONDS = 300.0
+    _READ_FAILURE_MESSAGE_MAX_CHARS = 300
+    _READ_FAILURE_LOG_MAX_KEYS = 256
 
     def __init__(self, retained_store: Any, binding_events: Optional[Callable[..., Any]]) -> None:
         self._retained_store = retained_store
         self._binding_events = binding_events
+        self._read_failure_log_lock = threading.Lock()
+        self._read_failure_log_last_at: dict[tuple[str, str], float] = {}
+
+    def _log_durable_history_read_failure(
+        self,
+        *,
+        tenant_id: str,
+        binding_id: str,
+        lineage_length: int,
+        error_class: str,
+        exc: Exception,
+    ) -> None:
+        now = time.monotonic()
+        key = (binding_id, error_class)
+        interval = self._READ_FAILURE_LOG_INTERVAL_SECONDS
+        with self._read_failure_log_lock:
+            last = self._read_failure_log_last_at.get(key)
+            if last is not None and (now - last) < interval:
+                return
+            expired = [k for k, ts in self._read_failure_log_last_at.items() if (now - ts) >= interval]
+            for k in expired:
+                del self._read_failure_log_last_at[k]
+            if len(self._read_failure_log_last_at) >= self._READ_FAILURE_LOG_MAX_KEYS:
+                oldest = min(self._read_failure_log_last_at, key=self._read_failure_log_last_at.__getitem__)
+                del self._read_failure_log_last_at[oldest]
+            self._read_failure_log_last_at[key] = now
+        try:
+            raw_msg = str(exc)
+        except Exception:
+            raw_msg = ""
+        sanitized = _sanitize_read_failure_message(raw_msg, max_len=self._READ_FAILURE_MESSAGE_MAX_CHARS)
+        log.warning(
+            "paper_account_durable_history_read_failed tenant=%s binding_id=%s lineage_length=%d error_class=%s message=%s",
+            tenant_id,
+            binding_id,
+            lineage_length,
+            error_class,
+            sanitized,
+        )
 
     def complete_paper_account_history(self, binding: dict[str, Any], bindings: list[dict[str, Any]]) -> dict[str, Any]:
         """Strict recovery read; retained-only data never asserts completeness.
@@ -1225,12 +1314,23 @@ class CanonicalFillHistoryReader:
         )
         def incomplete(reason: str) -> dict[str, Any]:
             return {'complete': False, 'reason': reason}
+        tenant_id = ""
+        current_binding_id = ""
+        lineage_length = 0
+        if isinstance(binding, dict):
+            current_binding_id = str(binding.get('binding_id') or '').strip()
+            meta = binding.get('metadata') if isinstance(binding.get('metadata'), dict) else {}
+            tenant_id = str(binding.get('tenant_id') or meta.get('tenant_id') or '').strip()
         try:
             identity = paper_account_identity(binding)
+            tenant_id = str(identity.get('tenant_id') or tenant_id)
             if identity['tenant_id'] == 'tenant-capacity':
                 return incomplete('paper_account_history_retention_not_guaranteed')
             lineage = verified_paper_account_lineage(binding, bindings)
             ids = [item['binding_id'] for item in lineage]
+            lineage_length = len(ids)
+            if ids:
+                current_binding_id = str(ids[-1])
             source = getattr(self._binding_events, 'paper_account_snapshot', None)
             if not callable(source):
                 return incomplete('paper_account_durable_history_unavailable')
@@ -1328,8 +1428,20 @@ class CanonicalFillHistoryReader:
             return incomplete(reason)
         except TimeoutError:
             return incomplete('paper_account_history_deadline')
-        except Exception:  # durable source failure must not fall back to retained rows
-            return incomplete('paper_account_durable_history_read_failed')
+        except Exception as exc:  # durable source failure must not fall back to retained rows
+            error_class = type(exc).__name__
+            self._log_durable_history_read_failure(
+                tenant_id=tenant_id or 'unknown',
+                binding_id=current_binding_id or 'unknown',
+                lineage_length=lineage_length,
+                error_class=error_class,
+                exc=exc,
+            )
+            return {
+                'complete': False,
+                'reason': 'paper_account_durable_history_read_failed',
+                'error_class': error_class,
+            }
 
     def retained_paper_fill_events(
         self,

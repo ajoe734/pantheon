@@ -390,7 +390,60 @@ class TestPaperAccountSummaryCarry(unittest.TestCase):
         })
         self.assertEqual(summary["positions_status"], "unavailable")
         self.assertEqual(summary["positions_unavailable_reason"], "paper_account_closed_segment_snapshot_missing")
+        self.assertNotIn("positions_unavailable_error_class", summary)
         self.assertEqual(summary["positions"], [])
+
+    def test_durable_read_failure_exposes_error_class_alongside_unchanged_reason(self):
+        class OperationalError(Exception):
+            pass
+
+        for exc in (OSError("connection reset by peer"), OperationalError("server closed the connection")):
+            with self.subTest(exc=type(exc).__name__):
+                self.source.paper_account_snapshot.side_effect = exc
+                store = self.connect(RuntimeSummaryProjectionStore())
+                for _ in range(2):
+                    summary = store.project_event(self.heartbeat())
+                    self.assertEqual(summary["positions_status"], "unavailable")
+                    self.assertEqual(
+                        summary["positions_unavailable_reason"],
+                        "paper_account_durable_history_read_failed",
+                    )
+                    self.assertEqual(summary["positions_unavailable_error_class"], type(exc).__name__)
+                    self.assertEqual(summary["positions"], [])
+                    self.assertIsNone(summary["position_count"])
+                fetched = store.get(summary["runtime_id"], tenant_id=summary["tenant_id"])
+                self.assertIsNotNone(fetched)
+                self.assertEqual(
+                    fetched["positions_unavailable_reason"],
+                    "paper_account_durable_history_read_failed",
+                )
+                self.assertEqual(fetched["positions_unavailable_error_class"], type(exc).__name__)
+
+    def test_other_incomplete_reasons_and_complete_recovery_omit_error_class(self):
+        for side_effect, expected_reason in (
+            (TimeoutError("deadline"), "paper_account_history_deadline"),
+            (ValueError("bad row"), "paper_account_history_unreadable"),
+            (lambda *_: {"complete": False, "reason": "paper_account_history_page_limit"},
+             "paper_account_history_page_limit"),
+        ):
+            with self.subTest(expected_reason=expected_reason):
+                self.source.paper_account_snapshot.side_effect = side_effect
+                store = self.connect(RuntimeSummaryProjectionStore())
+                summary = store.project_event(self.heartbeat())
+                self.assertEqual(summary["positions_status"], "unavailable")
+                self.assertEqual(summary["positions_unavailable_reason"], expected_reason)
+                self.assertNotIn("positions_unavailable_error_class", summary)
+
+        # Complete recovery has no unavailable fields and matches exact rebuilt book.
+        self.source.paper_account_snapshot.side_effect = lambda *_: {"complete": True, "events": list(self.rows)}
+        store = self.connect(RuntimeSummaryProjectionStore())
+        summary = store.project_event(self.heartbeat())
+        self.assertNotIn("positions_status", summary)
+        self.assertNotIn("positions_unavailable_reason", summary)
+        self.assertNotIn("positions_unavailable_error_class", summary)
+        self.assertEqual(summary["executed_trade_count"], 1)
+        self.assertEqual(summary["positions"][0]["quantity"], 6)
+        self.assertEqual(summary["ledger_cash"], 99399)
 
 
 def _quarter_valuation_event(at, equity, *, runtime_id="return-runtime-0", started_at="2026-10-01T00:00:00Z", fills=1):

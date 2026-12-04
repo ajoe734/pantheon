@@ -1,0 +1,68 @@
+{
+  "task_id": "TELEMETRY-PAPER-ACCOUNT-HISTORY-READ-FAILURE-DIAGNOSABLE-20261204",
+  "owner": "Antigravity2",
+  "reviewer": "Codex",
+  "recorded_utc": "2026-12-04T01:02:40Z",
+  "register_class": "RC2 binding-replacement / paper account zero-reset row (owner 77b586b6; registered in PR #8403)",
+  "chain": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
+  "merge_target": "dev",
+  "base_sha": "1ef7e957ac5489737a103ef44dc6312b6d23bec4",
+  "delivery_states": {
+    "source": "implemented_and_locally_verified",
+    "merged": "not_yet_merged",
+    "deployed": "not_yet_deployed",
+    "accepted": "pending_post_deploy_hosted_check"
+  },
+  "independent_review": "Pending assigned independent reviewer Codex exact-head decision in canonical TaskStore.",
+  "scope_summary": {
+    "ingest_svc": "services/telemetry/ingest_svc.py: in CanonicalFillHistoryReader.complete_paper_account_history final except Exception branch, preserve reason='paper_account_durable_history_read_failed', include error_class=type(exc).__name__ in the returned dict, and emit one rate-limited WARNING log naming tenant, current binding_id, lineage_length, error_class, and a sanitized message truncated to <=300 characters (stripping URL userinfo, URL query strings, HTTP headers, auth tokens, JWTs, and secret key-value pairs). Rate-limited per (current binding_id, error_class) to at most 1 line per 300s via time.monotonic() with bounded expiry pruning. TimeoutError, ValueError/TypeError/KeyError/AttributeError, all other incomplete reasons, and the complete path are unchanged.",
+    "runtime_summary": "services/telemetry/runtime_summary.py: propagate error_class from incomplete complete_paper_account_history results through _paper_account_recovery_error_class into one additional diagnostic field positions_unavailable_error_class next to unchanged positions_status='unavailable' and positions_unavailable_reason. Cleared on binding rollover, complete recovery, and non-error_class unavailability. Every other incomplete reason, the complete path, ledger replay, lineage verification, and rebuilt book values remain unchanged.",
+    "concurrent_pr_8401_coordination": "Checked live PR #8401 (task/PAPER-QUANTITY-CORPORATE-ACTION-ADJUST-20261202) diff before editing; kept changes strictly isolated to the final durable history-read failure path, unavailable-book diagnostic projection, and dedicated test methods so both tasks compose cleanly."
+  },
+  "runtime_budget": {
+    "new_writers": [
+      {
+        "writer": "CanonicalFillHistoryReader._log_durable_history_read_failure (log.warning to container stdout/stderr)",
+        "cadence": "At most 1 WARNING line per (current binding_id, error_class) per 300 seconds (<= 12 lines/hour per binding and error class); 0 lines while reads succeed",
+        "hosted_scale_count": "At 4 hosted paper bindings, at most 48 lines/hour worst case for a single persistent error class (0 lines under normal healthy reads)",
+        "size_per_record_bytes": "~400 bytes per line (fixed key-value fields plus sanitized message truncated to <= 300 characters)",
+        "growth_per_day": "0 bytes/day while reads succeed; <= ~460 KB/day across 4 bindings in a continuous 24h persistent single-error outage",
+        "cap_and_cleanup": "Capped and rotated by existing Docker json-file log rotation; in-memory rate-limit timestamps are expired on write and capped at 256 keys",
+        "new_files_tables_queues_caches": "none"
+      }
+    ]
+  },
+  "acceptance_probe": {
+    "read_only_limitation": "A read-only hosted check cannot force a durable paper_account_snapshot read failure.",
+    "deployed_criterion": "Hosted telemetry container image contains this merged commit.",
+    "accepted_criterion": "After deploy, hosted runtime summaries for rt-ad81501b, rt-3252fa75, and rt-3b65a843 continue returning their rebuilt books with positions and ledger_cash unchanged, and telemetry container logs show no new paper_account_durable_history_read_failed WARNING lines while reads succeed."
+  },
+  "local_verification": [
+    {
+      "batch": "focused-telemetry-ledger-and-runtime-summary",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_ingest_svc_canonical_cost_recovery.py services/telemetry/test_runtime_summary_projection.py",
+      "exit_status": 0,
+      "result": "175 passed, 67 subtests passed in 10.49s"
+    },
+    {
+      "batch": "related-paper-account-carry-and-bff-positions-unavailable",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_main_routes.py services/telemetry/test_paper_runtime_ingest_contract.py services/control-plane/bff/test_bff_pm12_positions_unavailable.py services/execution/lean_runtime/test_paper_runtime.py -k 'paper_account or PaperAccount or positions_unavailable or complete_paper'",
+      "exit_status": 0,
+      "result": "31 passed, 231 deselected, 3 warnings, 47 subtests passed in 16.46s"
+    },
+    {
+      "batch": "telemetry-persist-contract-and-main-routes",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_runtime_summary_persist_cost.py services/telemetry/test_paper_runtime_ingest_contract.py services/telemetry/test_main_routes.py",
+      "exit_status": 0,
+      "result": "80 passed, 1 skipped (requires local Postgres), 15 subtests passed in 49.62s"
+    }
+  ],
+  "artifacts": [
+    "services/telemetry/ingest_svc.py",
+    "services/telemetry/runtime_summary.py",
+    "services/telemetry/test_ingest_svc_canonical_cost_recovery.py",
+    "services/telemetry/test_runtime_summary_projection.py",
+    "docs/deployment/evidence/TELEMETRY-PAPER-ACCOUNT-HISTORY-READ-FAILURE-DIAGNOSABLE-20261204/evidence.json"
+  ],
+  "residual_findings": []
+}
