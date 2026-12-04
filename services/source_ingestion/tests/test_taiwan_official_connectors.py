@@ -1617,6 +1617,30 @@ def test_bounded_cash_no_priorities_still_preserves_two_venues(monkeypatch):
             _execute_cash_request(_two_venue_cash_request(venues, max_records=1))
 
 
+@pytest.mark.parametrize("venues", [("TWSE", "TPEx"), ("TPEx", "TWSE")])
+def test_bounded_cash_under_cap_keeps_existing_history_and_daily_order(cash_priorities, venues):
+    request = _two_venue_cash_request(venues, max_records=500)
+    records = _execute_cash_request(request)
+    # Existing adapter limit: 100 daily rows per venue, including three priorities;
+    # 40 closes per priority replace those three daily rows without any truncation.
+    assert len(records) == 218
+    for index, symbol in enumerate(("2330.TWSE", "2317.TWSE", "0050.TWSE")):
+        history = records[index * 40:(index + 1) * 40]
+        assert {r.metadata["symbol_canonical"] for r in history} == {symbol}
+        times = [r.metadata["event_time"] for r in history]
+        assert times == sorted(set(times)) and times[-1] == "2026-06-23"
+    residual = records[120:]
+    assert residual[0].metadata["venue"] == venues[0]
+    assert residual[-1].metadata["venue"] == venues[-1]
+
+
+def test_bounded_cash_missing_active_symbol_stays_explicit(cash_priorities):
+    request = _two_venue_cash_request(("TWSE", "TPEx"))
+    request["payloads"]["TWSE"] = request["payloads"]["TWSE"][1:]
+    with pytest.raises(SourceEvidenceError, match="active Taiwan paper symbols: 2330.TWSE"):
+        _execute_cash_request(request)
+
+
 def test_taiwan_official_adapter_binds_emergency_closure_v2_for_oct22_price() -> None:
     adapter = TaiwanOfficialMarketDatasetAdapter(max_records=10)
     records = adapter.records_from_payload(

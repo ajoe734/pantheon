@@ -643,13 +643,20 @@ def _taiwan_official_records(
         )
     # Daily coverage preferences use the existing symbol request contract without
     # turning those rows into additional monthly-history fetches.
-    desired_symbols = tuple(dict.fromkeys(
-        canonical_taiwan_equity_symbol(symbol)
-        for symbol in (*_string_list(request.get("symbols")), *_string_list(request.get("symbol")))
-    )) if dataset == "tw_price_daily" else ()
+    desired_symbols = (
+        tuple(dict.fromkeys(
+            canonical_taiwan_equity_symbol(symbol)
+            for symbol in (*_string_list(request.get("symbols")), *_string_list(request.get("symbol")))
+        ))
+        if dataset == "tw_price_daily" else ()
+    )
     records: list[SourceRecord] = []
     for venue in venues:
-        payload = payloads.get(venue, payloads.get(str(venue).upper(), single_payload))
+        payload = (
+            payloads.get(venue, payloads.get(str(venue).upper(), single_payload))
+            if dataset == "tw_price_daily"
+            else payloads.get(venue) or payloads.get(str(venue).upper()) or single_payload
+        )
         if payload in (None, ""):
             payload = adapter.fetch_payload(dataset, venue, timeout_seconds=timeout_seconds)
         records.extend(
