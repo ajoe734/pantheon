@@ -3167,28 +3167,57 @@ def _latest_closed_session(is_day_fn):
     return cursor
 
 
+def _governed_fallback_session(extra_holidays=None):
+    from services.source_ingestion.connectors.taiwan_official import governed_taiwan_calendar_evidence
+
+    known_holidays = dict(extra_holidays or {})
+
+    def _is_governed_day(day):
+        if day.weekday() >= 5:
+            return False
+        iso = day.isoformat()
+        if iso in known_holidays:
+            return False
+        ev = governed_taiwan_calendar_evidence(venue="TWSE", trade_date=iso)
+        return not (isinstance(ev, dict) and iso in (ev.get("holidays") or {}))
+
+    return _latest_closed_session(_is_governed_day)
+
+
+def _official_cash_recovery_fields(extra_holidays=None):
+    if not is_official_cash:
+        return {}
+    fallback_session = _governed_fallback_session(extra_holidays)
+    return {
+        "session_date": str(fallback_session),
+        **_pending_official_extras(fallback_session),
+    }
+
+
+def _validated_snapshot_holidays():
+    valid_holidays = {}
+    for _, snap in snaps:
+        if not isinstance(snap, dict):
+            continue
+        cal = snap.get("calendar_evidence") or (snap.get("lineage") or {}).get("calendar_evidence")
+        if not cal:
+            continue
+        c_ok, _, c_norm = validate_taiwan_calendar_evidence(cal, now_dt=now_u)
+        if c_ok and isinstance(c_norm, dict):
+            valid_holidays.update(c_norm.get("holidays") or {})
+    return valid_holidays
+
+
 if connector_id not in CHIP_CONNECTORS and any(snap is None for _, snap in snaps):
-    fallback_extras = {}
-    fallback_session = None
-    if is_official_cash:
-        from services.source_ingestion.connectors.taiwan_official import governed_taiwan_calendar_evidence
-        fb_cal = governed_taiwan_calendar_evidence(venue="TWSE", trade_date=d_str)
-        fb_holidays = (fb_cal.get("holidays") or {}) if isinstance(fb_cal, dict) else {}
-        fallback_session = _latest_closed_session(lambda day: day.weekday() < 5 and day.isoformat() not in fb_holidays)
-        fallback_extras = _pending_official_extras(fallback_session)
+    recovery_fields = _official_cash_recovery_fields(_validated_snapshot_holidays())
     if force:
-        if fallback_extras and fallback_session is not None:
-            emit("proceed", session_date=str(fallback_session), **fallback_extras)
-        emit("proceed")
-    if fallback_extras and fallback_session is not None:
-        emit(
-            "proceed",
-            reason="snapshot_missing",
-            session_date=str(fallback_session),
-            symbols=[sym for sym, snap in snaps if snap is None],
-            **fallback_extras,
-        )
-    emit("proceed", reason="snapshot_missing", symbols=[sym for sym, snap in snaps if snap is None])
+        emit("proceed", **recovery_fields)
+    emit(
+        "proceed",
+        reason="snapshot_missing",
+        symbols=[sym for sym, snap in snaps if snap is None],
+        **recovery_fields,
+    )
 
 holidays = {}
 calendars = {}
@@ -3200,16 +3229,22 @@ if connector_id in CHIP_CONNECTORS and all(snap is None for _, snap in snaps):
         emit("proceed", reason="calendar_evidence_refresh_needed", detail=str(c_err), connector_id=connector_id, dataset=bounded_dataset)
     holidays.update(c_norm.get("holidays") or {})
 else:
+    first_calendar_err = None
     for symbol, snap in snaps:
         if snap is None:
             continue
         cal = snap.get("calendar_evidence") or (snap.get("lineage") or {}).get("calendar_evidence")
         c_ok, c_err, c_norm = validate_taiwan_calendar_evidence(cal, now_dt=now_u) if cal else (False, "snapshot missing calendar evidence", None)
         if not c_ok:
-            print(f"refresh needed: existing snapshot calendar evidence unusable: {c_err}", file=sys.stderr)
-            emit("proceed", reason="calendar_evidence_refresh_needed", detail=str(c_err))
+            if first_calendar_err is None:
+                first_calendar_err = str(c_err)
+            continue
         calendars[symbol] = cal
         holidays.update(c_norm.get("holidays") or {})
+    if first_calendar_err is not None:
+        print(f"refresh needed: existing snapshot calendar evidence unusable: {first_calendar_err}", file=sys.stderr)
+        recovery_fields = _official_cash_recovery_fields(holidays)
+        emit("proceed", reason="calendar_evidence_refresh_needed", detail=first_calendar_err, **recovery_fields)
 
 def is_session_day(day):
     return day.weekday() < 5 and day.isoformat() not in holidays
@@ -3222,9 +3257,8 @@ session_close = datetime(session_date.year, session_date.month, session_date.day
 if force:
     if d_str in holidays:
         emit("skipped", reason="holiday", checked_at=now_u.isoformat())
-    force_extras = _pending_official_extras(session_date)
-    if force_extras:
-        emit("proceed", session_date=str(session_date), **force_extras)
+    if is_official_cash:
+        emit("proceed", session_date=str(session_date), **_pending_official_extras(session_date))
     emit("proceed")
 from services.source_ingestion.chip_publication_schedule import (
     CHIP_PUBLICATION_SCHEDULES,

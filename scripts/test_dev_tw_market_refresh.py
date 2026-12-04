@@ -154,9 +154,9 @@ class _MockSourceIngestHandler(BaseHTTPRequestHandler):
         elif self.path.startswith("/api/source-ingest/snapshots/latest"):
             import urllib.parse
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-            sym = (qs.get("symbol") or [""])[0]
-            snapshots = state.get("snapshots") or {}
-            snap = snapshots.get(sym)
+            sym = (qs.get("symbol") or [""])[0].strip()
+            snapshots = state.get("snapshots") or state.get("latest_snapshots") or {}
+            snap = snapshots.get(sym) if sym in snapshots else snapshots.get(sym.upper())
             if snap is not None:
                 body = json.dumps(snap).encode("utf-8")
                 self.send_response(200)
@@ -232,25 +232,6 @@ class _MockSourceIngestHandler(BaseHTTPRequestHandler):
                 "unresolved_count": unresolved,
                 "status_counts": status_counts,
             }).encode("utf-8"))
-        elif self.path.startswith("/api/source-ingest/snapshots/latest"):
-            from urllib.parse import parse_qs, urlparse
-
-            qs = parse_qs(urlparse(self.path).query)
-            sym = (qs.get("symbol") or [""])[0].strip().upper()
-            state_file = getattr(self.server, "state_file", None)
-            snap = None
-            if state_file and state_file.exists():
-                state = json.loads(state_file.read_text(encoding="utf-8"))
-                snaps = state.get("latest_snapshots") or {}
-                snap = snaps.get(sym)
-            if snap is None:
-                self.send_response(404)
-                self.end_headers()
-            else:
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(json.dumps(snap).encode("utf-8"))
         elif self.path.startswith("/api/source-ingest/frontier"):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -4578,6 +4559,23 @@ def test_ordinary_official_cash_refresh_binds_monitored_pending_symbols_unbound_
     # 2026-06-24 07:30 Taipei: past official 07:00 publication cutoff for 2026-06-23.
     test_env["PANTHEON_REFRESH_PREFLIGHT_NOW"] = "2026-06-23T23:30:00Z"
 
+    preflight_out = tmp_path / "preflight_only_valid.json"
+    pre_proc = subprocess.run(
+        ["bash", str(patched_script), "--refresh-only", "--preflight-only", "--output", str(preflight_out)],
+        env=test_env,
+        capture_output=True,
+        text=True,
+        cwd=str(ROOT),
+    )
+    assert pre_proc.returncode == 0, f"stderr:\n{pre_proc.stderr}\nstdout:\n{pre_proc.stdout}"
+    pre_json = json.loads(preflight_out.read_text(encoding="utf-8"))
+    assert (pre_json["status"], pre_json["reason"], pre_json["session_date"]) == (
+        "proceed",
+        "official_rows_missing_collector_only",
+        session,
+    )
+    assert pre_json["pending_session_symbols"] == list(monitored_tpex)
+
     proc = subprocess.run(
         ["bash", str(patched_script), "--refresh-only", "--output", str(output_file)],
         env=test_env,
@@ -4592,7 +4590,7 @@ def test_ordinary_official_cash_refresh_binds_monitored_pending_symbols_unbound_
     assert universe_path.stat().st_mtime_ns == universe_mtime_before
 
     state = json.loads(state_file.read_text(encoding="utf-8"))
-    assert state.get("monitored_close_exec_count") == 1
+    assert state.get("monitored_close_exec_count") == 2
     schedules = state.get("active_universe_schedules") or []
     assert len(schedules) == 1
     captured_schedule = schedules[0]
@@ -4763,3 +4761,233 @@ def test_non_cash_profile_does_not_read_monitored_cash_snapshots_or_bind_cash_sy
     assert len(schedules) == 1
     assert schedules[0]["rules"][0]["connector_id"] == "tw-taifex-futures-options-chip"
     assert schedules[0]["rules"][0]["dataset"] == "taifex_ssf_contracts"
+
+
+@pytest.mark.parametrize("calendar_mode", ["missing", "corrupt_checksum"])
+def test_ordinary_official_refresh_caller_binds_pending_symbols_on_unusable_calendar_evidence(
+    tmp_path: Path, monkeypatch, calendar_mode: str
+):
+    """Real ordinary caller preserves governed session + pending TPEx binding during calendar recovery."""
+    from services.source_ingestion.active_universe import build_active_universe_job_fanout
+    from services.source_ingestion.connectors.taiwan_official import (
+        TaiwanOfficialMarketDatasetAdapter,
+        governed_taiwan_calendar_evidence,
+    )
+    from services.source_ingestion.provider_adapters import execute_provider_owned_adapter
+    from services.source_ingestion.requirement_state import LatestMarketSnapshotStore
+    from services.source_ingestion.snapshot_universe import STATE_SCHEMA_VERSION
+    from services.source_ingestion.tests.test_taiwan_official_connectors import _two_venue_cash_request
+    from services.source_ingestion.tests.test_tw_close_reconcile import DAILY_QUOTES_URL, _collector_records, _row
+
+    session = "2026-06-23"
+    active_paper = ("2330.TWSE", "2317.TWSE", "0050.TWSE")
+    monitored_tpex = ("4563.TPEX", "6488.TPEX", "8069.TPEX")
+    older_monitored = "8299.TPEX"
+
+    snap_path = tmp_path / "latest_market_snapshots.jsonl"
+    store = LatestMarketSnapshotStore(snap_path)
+    monkeypatch.setenv("SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS", ",".join(active_paper))
+    monkeypatch.delenv("SOURCE_INGEST_TW_HISTORY_SYMBOLS", raising=False)
+
+    def forbidden_fetch(*args, **kwargs):
+        raise AssertionError("live provider fetch must never be called in offline calendar-recovery control")
+
+    monkeypatch.setattr(TaiwanOfficialMarketDatasetAdapter, "fetch_payload", forbidden_fetch)
+    monkeypatch.setattr(TaiwanOfficialMarketDatasetAdapter, "fetch_price_history_records", forbidden_fetch)
+
+    initial_official = execute_provider_owned_adapter(
+        connector=TaiwanOfficialMarketDatasetAdapter(max_records=100).connector(),
+        fetch={
+            "adapter": "TaiwanOfficialMarketDatasetAdapter",
+            "adapter_config": {"max_records": 100},
+            "request": _two_venue_cash_request(("TWSE", "TPEx"), tpex_codes=("3105",), max_records=100),
+            "max_records": 100,
+        },
+        trace_id=f"seed-active-{calendar_mode}",
+    )
+    store.append_normalized_records(initial_official, ingest_run_id="official-active", observed_at="2026-06-23T11:00:00Z")
+    for sym in monitored_tpex:
+        code = sym.rsplit(".", 1)[0]
+        store.append_normalized_records(
+            _collector_records(
+                tmp_path,
+                [{**_row(session, 999.0, url=DAILY_QUOTES_URL), "symbol": code, "exchange": "TPEX"}],
+                source_id="collector-tw-tpex-price-history",
+            ),
+            ingest_run_id=f"collector-{code}",
+            observed_at="2026-06-23T07:00:00Z",
+        )
+    store.append_normalized_records(
+        _collector_records(
+            tmp_path,
+            [{**_row("2026-06-21", 888.0, url=DAILY_QUOTES_URL), "symbol": "8299", "exchange": "TPEX"}],
+            source_id="collector-tw-tpex-price-history",
+        ),
+        ingest_run_id="collector-8299",
+        observed_at="2026-06-21T07:00:00Z",
+    )
+
+    universe_path = snap_path.with_name(snap_path.name + ".universe.json")
+    universe_payload = {
+        "schema_version": STATE_SCHEMA_VERSION,
+        "updated_at": "2026-06-23T07:05:00Z",
+        "members": {
+            "2330": {"symbol": "2330.TWSE", "last_requested_date": session, "origin": "static"},
+            "2317": {"symbol": "2317.TWSE", "last_requested_date": session, "origin": "static"},
+            "0050": {"symbol": "0050.TWSE", "last_requested_date": session, "origin": "static"},
+            "4563": {"symbol": "4563.TPEX", "last_requested_date": session, "origin": "request"},
+            "6488": {"symbol": "6488.TPEX", "last_requested_date": session, "origin": "request"},
+            "8069": {"symbol": "8069.TPEX", "last_requested_date": session, "origin": "request"},
+            "8299": {"symbol": older_monitored, "last_requested_date": "2026-06-21", "origin": "request"},
+        },
+        "transitions": [],
+        "transitions_total": 0,
+    }
+    universe_bytes = json.dumps(universe_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    universe_path.write_bytes(universe_bytes)
+    universe_mtime_before = universe_path.stat().st_mtime_ns
+
+    valid_cal = {
+        **governed_taiwan_calendar_evidence(venue="TWSE", trade_date=session),
+        "fetched_at": "2026-06-01T00:00:00Z",
+    }
+    latest_snapshots = {}
+    for sym in active_paper:
+        pub = store.get(sym).to_public_dict()
+        if sym == active_paper[0]:
+            if calendar_mode == "missing":
+                pub.pop("calendar_evidence", None)
+                if isinstance(pub.get("lineage"), dict):
+                    pub["lineage"].pop("calendar_evidence", None)
+            else:
+                pub["calendar_evidence"] = {**valid_cal, "checksum": "0" * 64}
+        else:
+            pub["calendar_evidence"] = valid_cal
+        latest_snapshots[sym] = pub
+
+    image_id = "sha256:" + "d" * 64
+    initial_state = {
+        "image_id": image_id,
+        "compose_image_id": image_id,
+        "container_env": [
+            "PANTHEON_EXTERNAL_EGRESS=deny",
+            "PANTHEON_EXTERNAL_EGRESS_ALLOWED_HOSTS=",
+            "SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS=" + ",".join(active_paper),
+        ],
+        "latest_snapshots": latest_snapshots,
+        "monitored_snapshot_path": str(snap_path),
+        "runtime_manager_output": ",".join(active_paper),
+    }
+    bin_dir, state_file, events_file, output_file, port = _setup_refresh_stub_docker(tmp_path, initial_state)
+    patched_script = _deploy_script_real_preflight_without_readback(tmp_path)
+
+    test_env = dict(os.environ)
+    test_env["PATH"] = f"{bin_dir}:{os.environ['PATH']}"
+    test_env["SOURCE_INGEST_API_URL"] = f"http://127.0.0.1:{port}"
+    test_env["SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS"] = "30"
+    test_env["SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS"] = ",".join(active_paper)
+    test_env["PANTHEON_REMOTE_DIR"] = str(ROOT)
+    test_env["PYTHONPATH"] = str(ROOT)
+    test_env["PANTHEON_REFRESH_PREFLIGHT_NOW"] = "2026-06-23T23:30:00Z"
+
+    preflight_out = tmp_path / f"preflight_only_{calendar_mode}.json"
+    pre_proc = subprocess.run(
+        ["bash", str(patched_script), "--refresh-only", "--preflight-only", "--output", str(preflight_out)],
+        env=test_env,
+        capture_output=True,
+        text=True,
+        cwd=str(ROOT),
+    )
+    assert pre_proc.returncode == 0, f"stderr:\n{pre_proc.stderr}\nstdout:\n{pre_proc.stdout}"
+    pre_json = json.loads(preflight_out.read_text(encoding="utf-8"))
+    assert (pre_json["status"], pre_json["reason"], pre_json["session_date"]) == (
+        "proceed",
+        "calendar_evidence_refresh_needed",
+        session,
+    )
+    assert pre_json["pending_session_symbols"] == list(monitored_tpex)
+
+    proc = subprocess.run(
+        ["bash", str(patched_script), "--refresh-only", "--output", str(output_file)],
+        env=test_env,
+        capture_output=True,
+        text=True,
+        cwd=str(ROOT),
+    )
+    assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+    # Calendar validation still ran and triggered calendar-evidence recovery.
+    assert "refresh needed: existing snapshot calendar evidence unusable" in proc.stderr
+
+    # Read-only SnapshotUniverse inspection preserved.
+    assert universe_path.read_bytes() == universe_bytes
+    assert universe_path.stat().st_mtime_ns == universe_mtime_before
+
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    assert state.get("monitored_close_exec_count") == 2
+    schedules = state.get("active_universe_schedules") or []
+    assert len(schedules) == 1
+    captured_schedule = schedules[0]
+    assert captured_schedule["run_date"] == session
+    assert captured_schedule["enqueue"] is True
+    assert captured_schedule["default_max_symbols_per_job"] == 100
+    assert [m["symbol"] for m in captured_schedule["members"]] == list(monitored_tpex)
+    assert older_monitored not in [m["symbol"] for m in captured_schedule["members"]]
+    assert captured_schedule["rules"][0]["connector_id"] == "tw-twse-tpex-official-market"
+    assert captured_schedule["rules"][0]["dataset"] == "tw_price_daily"
+    assert not state.get("configured_connectors")
+    assert "written_desired_state" not in state
+
+    # Active Paper priority set stays strictly unwidened.
+    events = [json.loads(line) for line in events_file.read_text(encoding="utf-8").splitlines() if line]
+    bounded_up = next(
+        e
+        for e in events
+        if e.get("event") == "compose_up"
+        and "source-ingest" in e.get("services", [])
+        and e["env"].get("PANTHEON_EXTERNAL_EGRESS") == "allowlist"
+    )
+    assert bounded_up["env"]["SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS"] == ",".join(active_paper)
+
+    # Real captured schedule binds all 3 monitored pending TPEx rows across both venue orders within cap 100.
+    fanout = build_active_universe_job_fanout(
+        members=captured_schedule["members"],
+        rules=captured_schedule["rules"],
+        run_date=captured_schedule["run_date"],
+        default_max_symbols_per_job=captured_schedule["default_max_symbols_per_job"],
+    )
+    assert len(fanout["jobs"]) == 1
+    captured_job_parameters = fanout["jobs"][0]
+    assert captured_job_parameters["symbols"] == list(monitored_tpex)
+    assert captured_job_parameters["run_date"] == session
+
+    for venues in (("TWSE", "TPEx"), ("TPEx", "TWSE")):
+        fetch_cfg = {
+            "adapter": "TaiwanOfficialMarketDatasetAdapter",
+            "adapter_config": {"max_records": 100},
+            "request": _two_venue_cash_request(
+                venues,
+                tpex_codes=(*map(str, range(4001, 4105)), "4563", "6488", "8069"),
+                max_records=100,
+            ),
+            "max_records": 100,
+        }
+        unbound = execute_provider_owned_adapter(
+            connector=TaiwanOfficialMarketDatasetAdapter(max_records=100).connector(),
+            fetch=fetch_cfg,
+            job_parameters=None,
+            trace_id=f"cal-recovery-unbound-{calendar_mode}-{'-'.join(venues)}",
+        )
+        assert len(unbound) == 100
+        assert set(monitored_tpex).isdisjoint({r.metadata["symbol_canonical"] for r in unbound})
+
+        bound = execute_provider_owned_adapter(
+            connector=TaiwanOfficialMarketDatasetAdapter(max_records=100).connector(),
+            fetch=fetch_cfg,
+            job_parameters=captured_job_parameters,
+            trace_id=f"cal-recovery-bound-{calendar_mode}-{'-'.join(venues)}",
+        )
+        assert len(bound) == 100
+        assert set(monitored_tpex) <= {r.metadata["symbol_canonical"] for r in bound}
+        for sym in active_paper:
+            dates = [r.metadata["normalized_row"]["date"] for r in bound if r.metadata["symbol_canonical"] == sym]
+            assert len(dates) == 32 and dates[-1] == session
