@@ -2,18 +2,18 @@
   "task_id": "TELEMETRY-PAPER-ACCOUNT-HISTORY-READ-FAILURE-DIAGNOSABLE-20261204",
   "owner": "Antigravity2",
   "reviewer": "Codex",
-  "recorded_utc": "2026-12-04T05:36:00Z",
+  "recorded_utc": "2026-12-04T07:10:00Z",
   "register_class": "RC2 binding-replacement / paper account zero-reset row (owner 77b586b6; registered in PR #8403)",
   "chain": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
   "merge_target": "dev",
-  "base_sha": "9ff0e0d0664549f6f4098bbfcf06da77c72385e9",
+  "base_sha": "a5df7cc136bdc0180a6113a5b60b0b5f90caa169",
   "delivery_states": {
     "source": "implemented_and_locally_verified",
     "merged": "not_yet_merged",
     "deployed": "not_yet_deployed",
     "accepted": "pending_post_deploy_hosted_check"
   },
-  "independent_review": "Addressed Codex P2 AC2 rate-limit saturation finding on PR #8410 exact head 230ebb8c9a6cd9035494940f0451cf192d682a1c (base 9ff0e0d0664549f6f4098bbfcf06da77c72385e9). Replaced oldest-key eviction in CanonicalFillHistoryReader._log_durable_history_read_failure (services/telemetry/ingest_svc.py) with a fail-closed saturation policy: expired entries ((now - ts) >= 300.0) are pruned first, and if active tracked keys remain at _READ_FAILURE_LOG_MAX_KEYS (256), untracked keys are suppressed without evicting any unexpired suppression entry until slots expire. Keys are also normalized through _sanitize_log_token (<=128 chars) so the dict RAM ceiling is strictly bounded (<=116,312 B / ~113.6 KiB worst-case at 256 max-length key pairs). Added >256-key regression test (test_rate_limit_saturation_preserves_active_suppression_and_resumes_after_expiry) covering both Codex's 257-key + revisit-0 repro at t=1000.0 (proving active_keys=256, total_warnings=256, <=1 warning per key inside 300s, and emission resumption at t=1300.0) and staggered partial expiry. Updated docs/operations/storage-manifest.json and docs/operations/storage-manifest.md to match. Reason codes, ledger replay, and runtime summary behavior are unchanged. Preserved RC3 residual finding (existing telemetry Docker log sink lacks a verified numeric rotation cap). Re-ran all focused telemetry, related paper/BFF, persist-cost/ingest, storage-manifest check/unit tests, and exact >256-key repro.",
+  "independent_review": "Merged corrected origin/dev a5df7cc136bdc0180a6113a5b60b0b5f90caa169 (including PR #8427 PERSONA-MEETING-ACTION-PROMPT-BUDGET-FOLLOWTHROUGH-20261204 fixing the Service suites (misc) prompt-budget regression) into PR #8410 and resolved the in-scope Test sweep (shard 0) CI failure in scripts/test_ci_docs_only_change.py::test_no_file_in_this_repository_counts_as_a_reader_of_the_problem_register by removing the literal problem-register.md path string from docs/operations/storage-manifest.json (line 7323) so non-markdown manifest prose does not trigger docs-only PR full-suite classification; exact citation remains in docs/operations/storage-manifest.md and this evidence.json. All Codex-approved Telemetry diagnostic code, fail-closed allowlist formatter, 256-key fail-closed rate-limit saturation cap, runtime_summary positions_unavailable_error_class propagation, reason codes, ledger replay, storage-manifest runtime budget, and hosted acceptance criteria remain unchanged. Preserved RC3 residual finding (existing telemetry Docker log sink lacks a verified numeric rotation cap). Re-ran all focused telemetry, related paper/BFF, persist-cost/ingest, storage-manifest check/unit tests, ci_docs_only_change, and persona meeting-action/cycle-controller suites on the merged head.",
   "scope_summary": {
     "ingest_svc": "services/telemetry/ingest_svc.py: in CanonicalFillHistoryReader.complete_paper_account_history final except Exception branch, preserve reason='paper_account_durable_history_read_failed', include error_class=type(exc).__name__ in the returned dict, and emit one rate-limited WARNING log naming tenant, current binding_id, lineage_length, error_class, and a bounded fail-closed diagnostic message (<=300 characters) built strictly from allowlisted structured exception attributes only (PostgreSQL 5-char SQLSTATE validated against standard PG classes, non-localized PG severity from closed set, POSIX errno mapped via stdlib errno.errorcode, HTTP status 100..599, and chained cause_class matching strict ASCII identifier). Raw exception text (str(exc), repr(exc), exc.args, filenames, driver message payloads) is never serialized, guaranteeing zero URL query string, header, conninfo credential, token, or unlabelled opaque secret leakage. Control characters in logged scope tokens are normalized to keep single-line log output. Rate-limited per sanitized (current binding_id, error_class) to at most 1 line per 300s via time.monotonic() with bounded expiry pruning (max 256 active keys) and fail-closed saturation (never evicting unexpired suppression entries; untracked keys suppressed until expired slots free up). TimeoutError, ValueError/TypeError/KeyError/AttributeError, all other incomplete reasons, and the complete path are unchanged.",
     "runtime_summary": "services/telemetry/runtime_summary.py: propagate error_class from incomplete complete_paper_account_history results through _paper_account_recovery_error_class into one additional diagnostic field positions_unavailable_error_class next to unchanged positions_status='unavailable' and positions_unavailable_reason. Cleared on binding rollover, complete recovery, and non-error_class unavailability (including _corporate_action_order_error). Every other incomplete reason, the complete path, ledger replay, lineage verification, and rebuilt book values remain unchanged.",
@@ -58,40 +58,52 @@
   },
   "local_verification": [
     {
+      "batch": "ci-docs-only-change-and-persona-meeting-action-execution",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_ci_docs_only_change.py services/persona/test_meeting_action_execution.py",
+      "exit_status": 0,
+      "result": "171 passed, 1 skipped, 1 warning in 127.12s (confirms both PR #8427 prompt-budget fix and zero problem-register.md readers from docs/operations/storage-manifest.json)"
+    },
+    {
+      "batch": "ci-docs-only-change-standalone",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_ci_docs_only_change.py",
+      "exit_status": 0,
+      "result": "41 passed in 5.75s; ci_docs_only_change.readers('docs/operations/problem-register.md') == []"
+    },
+    {
       "batch": "storage-manifest-check",
-      "command": "python3 scripts/check_storage_manifest.py",
+      "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py",
       "exit_status": 0,
       "result": "passed=true, entries=389, waivers=4, failures=[]"
     },
     {
       "batch": "storage-manifest-and-budget-unit-tests",
-      "command": "python3 -m unittest scripts.test_check_storage_manifest scripts.test_measure_hosted_storage scripts.test_dev_storage_budget_workflow",
+      "command": ".venv-pantheon/bin/python3 -m unittest scripts.test_check_storage_manifest scripts.test_measure_hosted_storage scripts.test_dev_storage_budget_workflow",
       "exit_status": 0,
-      "result": "Ran 35 tests in 3.481s OK"
+      "result": "Ran 35 tests in 3.401s OK (plus pytest scripts/test_check_storage_manifest.py: 11 passed in 8.34s)"
     },
     {
       "batch": "focused-telemetry-ledger-and-runtime-summary",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_ingest_svc_canonical_cost_recovery.py services/telemetry/test_runtime_summary_projection.py",
       "exit_status": 0,
-      "result": "184 passed, 105 subtests passed in 10.77s"
+      "result": "184 passed, 105 subtests passed in 11.03s (includes PaperAccountDurableHistoryReadFailureDiagnosticTest 6 passed / 30 subtests including >256-key fail-closed saturation)"
     },
     {
       "batch": "related-paper-account-carry-and-bff-positions-unavailable",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_main_routes.py services/telemetry/test_paper_runtime_ingest_contract.py services/control-plane/bff/test_bff_pm12_positions_unavailable.py services/execution/lean_runtime/test_paper_runtime.py -k 'paper_account or PaperAccount or positions_unavailable or complete_paper'",
       "exit_status": 0,
-      "result": "31 passed, 246 deselected, 3 warnings, 47 subtests passed in 13.28s"
+      "result": "31 passed, 246 deselected, 3 warnings, 47 subtests passed in 14.45s"
     },
     {
       "batch": "telemetry-persist-cost-and-ingest-contract",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_runtime_summary_persist_cost.py services/telemetry/test_paper_runtime_ingest_contract.py",
       "exit_status": 0,
-      "result": "27 passed, 1 skipped (requires local Postgres) in 25.04s"
+      "result": "27 passed, 1 skipped (requires local Postgres) in 25.63s"
     },
     {
-      "batch": "codex-saturation-repro-and-ram-bound-check",
-      "command": ".venv-pantheon/bin/python3 end-to-end 257-key review-binding-0..256 + revisit-0 saturation check and 256-key RAM measurement",
+      "batch": "syntax-json-and-whitespace-check",
+      "command": "git diff --check origin/dev && .venv-pantheon/bin/python3 -m py_compile services/telemetry/ingest_svc.py services/telemetry/runtime_summary.py services/telemetry/test_ingest_svc_canonical_cost_recovery.py services/telemetry/test_runtime_summary_projection.py && json.load(docs/operations/storage-manifest.json)",
       "exit_status": 0,
-      "result": "active_keys=256, total_warnings=256, warnings_binding_0=1, max_per_key=1 (CODEX_REPRO_PASS); dict RAM ~64,088 B typical / <= 116,312 B hard ceiling at 256 max-length sanitized key pairs"
+      "result": "clean diff, valid Python syntax, valid storage-manifest.json"
     }
   ],
   "artifacts": [
