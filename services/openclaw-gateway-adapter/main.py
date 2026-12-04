@@ -131,6 +131,7 @@ from assistant_provider_runtime import (
 from integrations.openclaw.adapter.agora_servant import ensure_agora_servant_agent
 from integrations.openclaw.persona_agent_sync import (
     agent_registry_lock,
+    assert_persona_agent_tool_profile,
     assert_persona_research_readonly_tool_profile,
     desired_agent_spec,
     persona_agent_runtime_policy,
@@ -4142,6 +4143,34 @@ class OpenClawPersonaMemoryRefreshRequest(BaseModel):
     tags: List[str] = Field(default_factory=list, max_length=40)
 
 
+def _assert_ordinary_persona_memory_authority(persona_id: str) -> None:
+    """Positively establish ordinary persona memory authority from the Gateway registry.
+
+    Fail closed on lookup outage (RuntimeError -> 503) and on unregistered,
+    mismatched, research_readonly, or malformed/denied tool profiles (ValueError -> 400).
+    """
+    try:
+        agent_entry = _persona_agent_registry_lookup(persona_id)
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"persona_agent_registry_unavailable:{type(exc).__name__}") from exc
+    if not isinstance(agent_entry, dict) or str(agent_entry.get("id") or "") != persona_id:
+        raise ValueError("memory materialization requires a registered ordinary persona agent")
+    tools = agent_entry.get("tools")
+    if not isinstance(tools, dict):
+        raise ValueError("memory materialization requires a valid ordinary persona tool profile")
+    try:
+        assert_persona_research_readonly_tool_profile(tools)
+    except ValueError:
+        pass
+    else:
+        raise ValueError("memory materialization is denied for research_readonly persona agents")
+    assert_persona_agent_tool_profile(tools, allow_legacy=True)
+    allow_set = {str(item) for item in tools.get("allow") or []}
+    deny_set = {str(item) for item in tools.get("deny") or []}
+    if "*" in deny_set or (allow_set & deny_set):
+        raise ValueError("memory materialization is denied by persona tool profile")
+
+
 @app.post("/api/openclaw-adapter/agents/persona/memory/materialize")
 def materialize_trading_persona_memory(req: OpenClawPersonaMemoryRefreshRequest) -> JSONResponse:
     """Refresh one persona's workspace memory cache before a cycle turn."""
@@ -4151,19 +4180,7 @@ def materialize_trading_persona_memory(req: OpenClawPersonaMemoryRefreshRequest)
         OpenClawTradingPersonaEnsureRequest(
             persona={"persona_id": req.persona_id}, workspace_ref=req.workspace_ref
         )
-        try:
-            agent_entry = _persona_agent_registry_lookup(req.persona_id)
-        except Exception:  # noqa: BLE001 - best-effort check when Gateway registry is unconfigured
-            agent_entry = None
-        if isinstance(agent_entry, dict) and isinstance(agent_entry.get("tools"), dict):
-            is_readonly = False
-            try:
-                assert_persona_research_readonly_tool_profile(agent_entry["tools"])
-                is_readonly = True
-            except ValueError:
-                is_readonly = False
-            if is_readonly:
-                raise ValueError("memory materialization is denied for research_readonly persona agents")
+        _assert_ordinary_persona_memory_authority(req.persona_id)
         result = _refresh_trading_persona_memory(req.persona_id, req.workspace_ref, req.query, req.tags)
     except ValueError as exc:
         return JSONResponse(
