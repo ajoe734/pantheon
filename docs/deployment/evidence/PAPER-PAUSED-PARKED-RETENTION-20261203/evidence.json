@@ -1,0 +1,107 @@
+{
+  "task_id": "PAPER-PAUSED-PARKED-RETENTION-20261203",
+  "owner": "Codex",
+  "reviewer": "Claude2",
+  "register_class": "RC2 Persona detail page actions / paper pause lifecycle; RC3 decision retention; R2 #8288 residual registered by #8305; persona-loop owner 77b586b6",
+  "review": {
+    "status": "pending independent exact-head review",
+    "manifest_frozen_by": "canonical handoff"
+  },
+  "delivery": {
+    "source_base": "8090f759484aee1559fc1ffd09168edc09dbe10d",
+    "integrated_base": "ad5e76a3053783ca0cf081de3ef4dcb193d18420",
+    "base_integration_commit": "ddd771f6147232bb3b06383e98627e417af5d408",
+    "pr": "https://github.com/ajoe734/pantheon/pull/8371",
+    "anchor_commits": ["de89177a9a1f2920a64b2135b53d50772d8a2167"],
+    "merge_commit": null,
+    "hosted_acceptance": "pending separate operator acceptance task after release; no hosted access performed"
+  },
+  "behavior": [
+    "Production discovery adds unreplaced operator-paused paper bindings with an open durable operator_pause_window; each added binding uses one authoritative detail GET per tick, revalidates the window, and joins the health discovery snapshot. Existing servant-book exclusions remain. Reachable retired-lineage successors use the unchanged R2 discovery/error-isolation path and are not read again as standalone holds.",
+    "Before the deadline, standalone paused decisions only contribute operator_paused_hold settlement_waits. No strategy, price lookup, settlement, journey, enqueue, or grade writes occur; ordinary holds keep health and functional_status ok.",
+    "The deadline is the earliest of frozen decision_time + 29 days and decision_day + 44 Taipei calendar days. Retired sources additionally keep the unchanged retired_at + 44 days bound and held_past_discovery_window outcome.",
+    "At the standalone deadline, a target open already inside the operator window closes expired_no_price/operator_paused. A pre-pause target (or a future target that cannot yet be executed) closes expired_no_price/held_past_retention. Both preserve target_day, a frozen operator window, and hold_reason=operator_paused_hold; neither creates a fill, queue entry, grade or enqueued marker.",
+    "Both outcomes use existing immutable settlement/journey keys and deterministic lifecycle events. While paused, unsent terminal events of these closes retry without changing the settlement. Successful sends retain their existing receipts and are not duplicated.",
+    "Early resume retains R2's operator-window expiry versus official-open settlement and release clocks. Late resume leaves a closed decision immutable. Existing generic expired-carrier handling releases counterfactual grading marks for both named outcomes.",
+    "Market admission reasons, resumed windows, non-paper bindings and replaced sources cannot trigger standalone deadline closure. A stale unresumed operator window does not override a market_input_* admission reason.",
+    "The existing read-only probe retains all R2 branches and now validates deadline, frozen operator window, reason, target day, no fill or enqueue, journey and accepted terminal receipt for standalone closes both before and after resume. It never ticks, drains queues or writes state. Its acceptance-owner is this task. No dev deployment gate was changed."
+  ],
+  "acceptance_mapping": {
+    "1": "test_discovery_carries_only_unreplaced_operator_pauses_as_hold_only; test_standalone_hold_discovery_requires_authoritative_read; test_standalone_discovery_revalidates_operator_window_after_detail_read; unchanged R2 successor discovery/error-isolation tests",
+    "2,3,5": "test_standalone_operator_hold_closes_at_deadline_and_resume_is_immutable (00:30Z operator pause and recorded hosted 03:06:23.284798Z pause); test_operator_hold_discovery_window_and_replacement_guards; test_operator_hold_retries_terminal_journey_delivery_while_paused",
+    "4,7": "Existing test_operator_pause_replays_hosted_open_before_and_inside_pause covers early resume with/without replacement. test_standalone_market_pause_never_closes_at_operator_deadline covers stale/missing/invalid market reasons and stale operator windows. Existing held_past_discovery_window R2 test remains unchanged.",
+    "6": "test_probe_accepts_deadline_close_and_rejects_corruption_before_and_after_resume rejects missed deadline, wrong reason/day/clock, fill and enqueue; missing terminal receipt yields exit 77. Existing R2 read-only probe tests remain.",
+    "8": "runtime_budget, measured_record_bytes, existing storage manifest registration and passing inventory check below",
+    "9": "Pending hosted operator acceptance after a release serves this head. No hosted proof, deployment or acceptance is claimed. Exit 77 is never acceptance.",
+    "10": "No tests removed. One existing assertion changes as justified below; all other existing assertions retained."
+  },
+  "fixture_provenance": {
+    "source": "world() -> retirement_r2_case() -> recorded_parked_decision() in existing producer tests",
+    "shape": "Full recorded hosted 2317.TW portfolio envelope, expression, portfolio_member_views, correlation, sizing and metadata retained. Replay shifts plan to decision 2026-12-01 07:00Z, target 2026-12-02 01:00Z, operator pause at 00:30Z or actual hosted 03:06:23.284798Z, and standalone deadline 2026-12-30 07:00Z. No toy decision rows replace the recorded decision.",
+    "late_resume": "2026-12-31 02:00Z; snapshot equality verifies settlement, journey, accepted markers and event list unchanged"
+  },
+  "changed_assertions": [
+    "test_operator_pause_replays_hosted_open_before_and_inside_pause now expects operator_paused_hold for its standalone operator-pause case and still successor_paused for its retired/replacement case. This implements AC5's required diagnostic reason; immutable-record, no-strategy, health, official-open, no-enqueue, lifecycle and idempotence assertions all remain."
+  ],
+  "runtime_budget": {
+    "cadence": "Existing PAPER_PRODUCER_INTERVAL_SECONDS=60 after each tick; no new recurring job, emitter, file, table, queue, cache or Redis key family.",
+    "reads_at_hosted_scale": "Brief reports zero unreplaced operator-paused paper bindings at dispatch. Each such binding adds one authoritative runtime-manager detail GET per existing tick (<=1440/day at 60 s), plus existing 45-day decision-index reads. At three trading personas simultaneously paused, <=3 GETs/tick and <=4320 GETs/day. Detail cache and lineage tracking avoid duplicate R2 successor reads. No new fleet population cap is claimed.",
+    "count_at_hosted_scale": "At three personas with one daily decision each: up to 3 terminal closes/day averaged over historical daily decisions; an initial backlog can close up to 90 held decisions in one tick at that scale. A close writes one existing settlement, one existing journey if missing, and two existing successful lifecycle receipts if missing; sends at most two distinct events. SET NX and deterministic identities prevent repeated terminal records/events on later ticks.",
+    "growth_per_day": "At three closes/day: <=53,139 B settlements +17,658 B journeys +510 B receipt payloads, or 71,307 B/day Redis payload (excludes Redis key/allocator overhead). Both lifecycle events together <=20,859 B/day telemetry payload at measured shape. Incremental terminal context in the existing settlement <=1011 B/day. No new pending records or queue entries are introduced by holding/closing. Today's added write load is zero until a natural operator hold reaches a deadline.",
+    "cap": "One immutable record per existing decision/suffix; each new record expires 30 days after its own first write. At three closes/day, <=90 settlements, 90 journeys and 180 receipts retained from that stream: about 2,139,210 B measured payload, excluding existing pending/index keys and allocator overhead. Measurements follow recorded shape, not a hard byte limit. No new aggregate Redis byte/count cap is claimed. The probe reads at most 45 date indexes and 2000 indexed decisions per binding and fails on excess.",
+    "cleanup": "Existing Redis put_decision_record SET NX EX=30 days; reads/retries never refresh TTL. Pending/index expiry remains measured from their original write, terminal record expiry from its later first write. Existing telemetry/lifecycle outbox retention and 35-day chain cleanup unchanged. Closure requires the ordinary producer tick to run within the one-day safety margin; prolonged producer outage can still outlive pending retention.",
+    "storage_manifest_registration": [
+      "docs/operations/storage-manifest.json task=PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130: existing binding-scoped settlement and lifecycle writers",
+      "docs/operations/storage-manifest.json task=TRADE-JOURNEY-DECISION-PARK-EXPIRE-EVENTS-20261127: existing #journey and #lifecycle-sent keys, telemetry ingest and lifecycle outbox"
+    ],
+    "writer_registration_change": "No new writer; no manifest edit required. This task only selects more held decisions for the already registered settlement/journey writers. runtime_bindings.json is not written or changed by this task."
+  },
+  "measured_record_bytes": {
+    "method": "json.dumps(record, sort_keys=True).encode() after world(paused_at, replacement=False), producer.tick([binding], DEADLINE); terminal_event is the last RecordedDecisionTelemetry event. New settlement context is the settled mapping excluding keys in pending. Existing recorded hosted fixture, retimed only as documented above.",
+    "operator_paused": {"pending_unchanged": 17378, "settlement": 17702, "journey": 5886, "park_event_receipt": 52, "expiry_event_receipt": 114, "new_settlement_context": 326, "park_event": 3452, "terminal_event": 3497},
+    "held_past_retention": {"pending_unchanged": 17378, "settlement": 17713, "journey": 5886, "park_event_receipt": 52, "expiry_event_receipt": 118, "new_settlement_context": 337, "park_event": 3452, "terminal_event": 3501}
+  },
+  "validation": [
+    {
+      "command": "timeout 240s /tmp/paper-pause-r2-venv/bin/python -m pytest -q services/execution/lean_runtime/test_paper_signal_producer.py services/execution/lean_runtime/test_intraday_settlement.py services/execution/lean_runtime/test_paper_parked_operator_pause.py services/execution/lean_runtime/test_intraday_paper_grading.py services/execution/lean_runtime/test_daily_settlement_integration.py scripts/test_dev_acceptance_stage.py",
+      "exit_code": 0,
+      "passed": 335,
+      "subtests_passed": 15,
+      "duration_seconds": 39.66,
+      "after_base_integration": {"exit_code": 0, "passed": 335, "subtests_passed": 15, "duration_seconds": 39.83},
+      "warnings": "3 existing dependency deprecation warnings (httpx/Starlette and jsonschema.RefResolver)"
+    },
+    {
+      "command": "timeout 60s python3 scripts/check_storage_manifest.py --output /tmp/paper-paused-retention-storage-check.json",
+      "exit_code": 0,
+      "passed": true,
+      "entries": 389,
+      "failures": []
+    },
+    {
+      "command": "env -u SIGNAL_STORE_URL -u PANTHEON_RUNTIME_MANAGER_URL /tmp/paper-pause-r2-venv/bin/python acceptance/probes/paper-parked-operator-pause",
+      "exit_code": 77,
+      "meaning": "Expected configuration-missing skip; not hosted acceptance"
+    },
+    {"command": "git diff --check", "exit_code": 0}
+  ],
+  "validation_setup": {
+    "interpreter": "Existing /tmp/paper-pause-r2-venv reused without package or environment changes; system python3 has no pytest.",
+    "earlier_nonpassing_attempts": [
+      "System python3 -m pytest exited 1 (pytest unavailable). Switched to the existing R2 test venv.",
+      "First focused test run: 26 passed, 1 failed because the new standalone loop retried an unreadable R2 successor. Fixed by tracking attempted lineage IDs; existing test not weakened.",
+      "An expanded pytest invocation exited 4 before collection because the optional guessed path test_pending_signal_store.py does not exist. Removed that nonexistent optional path; no task-contract artifact was missing. The recorded 335-test batch above completed with terminal exit 0."
+    ]
+  },
+  "hosted_acceptance": {
+    "status": "pending separate operator acceptance task",
+    "command": "In the producer container after release, run acceptance/probes/paper-parked-operator-pause read-only with its existing runtime-manager and Redis read configuration.",
+    "pass_requirement": "Exit 0 with a natural operator-window/paused-successor parked sample; standalone deadline samples must also satisfy the new close checks. Exit 77 or empty decisions do not establish acceptance.",
+    "restrictions": "No VM/SSH or operator-key reads performed. No hosted file changes, pause/resume, live order or deliberate trading-persona test performed. Deliberate pause of 青禾/衡岳/澄川 requires operator approval in the conversation."
+  },
+  "residual_findings": [],
+  "existing_out_of_scope_instances": [
+    "R2 runtime_bindings.json writer retention is already registered under RC3 WP3.1 (PR #8305), not modified here.",
+    "Release acceptance stage lacks SIGNAL_STORE_URL/runtime-manager probe execution configuration (separate register instance #8353 per brief). This task changes neither deployment gates nor hosted probe configuration."
+  ]
+}

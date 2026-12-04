@@ -5,7 +5,10 @@ import copy
 import importlib.util
 import math
 import os
+import json
 import sys
+
+import pytest
 import unittest
 from unittest import mock
 from datetime import date, timedelta
@@ -1253,3 +1256,210 @@ class TestReplicationGateRealBacktestProtocol(unittest.TestCase):
         self.assertLess(evaluation["pit_history_days"], 730)
 
 
+
+
+# --- SCREEN-BACKTEST-NON-TRADED-NO-FILL-20261202: a governed non-traded session is an unfilled decision --------
+
+NT_SYMBOL, NT_SESSION = "2330.TW", "2026-09-17"  # recorded BUY decision; the bar is removed below
+
+
+def _nt_case(status=None, halts=None, *, drop_bar=True):
+    from services.research.tests.test_candidate_pool_parity import recorded_dataset
+    from services.registry.test_candidate_pool import screen_artifact
+
+    artifact = screen_artifact()
+    artifact["parameters"]["symbols"] = ["2330.TW"]
+    dataset = recorded_dataset()
+    market = dataset["candidate_pool_market"]
+    if status is not None:
+        market["non_traded_sessions"] = status
+    if halts is not None:
+        market["corporate_action_halts"] = halts
+    if drop_bar:
+        dataset["records"] = [r for r in dataset["records"]
+                              if (r["instrument"], r["date"]) != (NT_SYMBOL, NT_SESSION)]
+    return dataset, artifact
+
+
+def _nt_replay(dataset, artifact):
+    from services.research.vectorbt.adapter.vectorbt_adapter import (
+        GovernedVectorbtInputAdapter, _screened_artifact_replay)
+
+    return _screened_artifact_replay(GovernedVectorbtInputAdapter().prepare(dataset), artifact)
+
+
+def _listed(*inputs):
+    return {"schema_version": "non_traded_sessions.v1", "status": "known", "status_unknown": {},
+            "sessions": {NT_SESSION: {NT_SYMBOL: {"inputs": list(inputs), "ref": "page#ref + TWTAWU?x"}}}}
+
+
+def test_unexplained_missing_execution_bar_still_refuses():
+    from services.research.vectorbt.adapter.vectorbt_adapter import VectorbtWorkflowError
+
+    with pytest.raises(VectorbtWorkflowError, match=r"lacks an execution bar on 2026-09-17"):
+        _nt_replay(*_nt_case())
+
+
+def test_status_unknown_for_the_venue_refuses():
+    from services.research.vectorbt.adapter.vectorbt_adapter import VectorbtWorkflowError
+
+    unknown = {"schema_version": "non_traded_sessions.v1", "status": "known", "sessions": {},
+               "status_unknown": {"TW": [NT_SESSION]}}
+    with pytest.raises(VectorbtWorkflowError, match=r"lacks an execution bar.*status is unknown for TW"):
+        _nt_replay(*_nt_case(unknown))
+    failed = {"schema_version": "corporate_action_halts.v1", "status": "unknown", "windows": [],
+              "reason": "corporate_action_read_timeout"}
+    with pytest.raises(VectorbtWorkflowError, match="lacks an execution bar"):
+        _nt_replay(*_nt_case(halts=failed))
+
+
+@pytest.mark.parametrize("inputs", [("no_close_row",), ("suspension_record",), ("no_close_row", "suspension_record")])
+def test_listed_non_traded_session_leaves_the_decision_unfilled_and_position_unchanged(inputs):
+    sequences, unfilled = _nt_replay(*_nt_case(_listed(*inputs)))
+    baseline, _ = _nt_replay(*_nt_case(drop_bar=False))
+    assert len(unfilled) == 1
+    item = unfilled[0]
+    assert (item["symbol"], item["session"], item["action"]) == (NT_SYMBOL, NT_SESSION, "BUY")
+    assert item["position_unchanged"] == {"current_direction": "FLAT", "holding_bars": 0}
+    assert [e["input"] for e in item["explained_by"]] == list(inputs)
+    assert all(e["ref"] == "page#ref + TWTAWU?x" for e in item["explained_by"])
+    # no view for the missing bar; the later days replay from the unchanged (flat) position, so the exit
+    # that followed the filled buy in the baseline has nothing to sell.
+    assert len(sequences[NT_SYMBOL]) == len(baseline[NT_SYMBOL]) - 1
+    assert [v["action"] for v in baseline[NT_SYMBOL]].count("SELL") > [v["action"] for v in sequences[NT_SYMBOL]].count("SELL")
+    assert sequences["2317.TW"] == baseline["2317.TW"]  # other instruments are untouched
+
+
+def test_halt_window_is_half_open_and_matches_only_its_symbol():
+    from services.research.vectorbt.adapter.vectorbt_adapter import VectorbtWorkflowError
+
+    def halts(symbol, start, resume):
+        return {"schema_version": "corporate_action_halts.v1", "status": "known", "windows": [
+            {"symbol": symbol, "halt_start": start, "resume_date": resume, "action_id": "TWSE:2330:split:x",
+             "ref": "tw_corporate_action/TWSE:2330:split:x#rev1"}]}
+
+    _, unfilled = _nt_replay(*_nt_case(halts=halts(NT_SYMBOL, "2026-09-16", "2026-09-18")))
+    assert [e["input"] for e in unfilled[0]["explained_by"]] == ["corporate_action_halt_window"]
+    assert unfilled[0]["explained_by"][0]["resume_date"] == "2026-09-18"
+    for symbol, start, resume in ((NT_SYMBOL, "2026-09-10", NT_SESSION),   # resumes on the session: it traded
+                                  (NT_SYMBOL, "2026-09-18", "2026-09-22"),  # starts after
+                                  ("2317.TW", "2026-09-16", "2026-09-18")):  # another symbol
+        with pytest.raises(VectorbtWorkflowError, match="lacks an execution bar"):
+            _nt_replay(*_nt_case(halts=halts(symbol, start, resume)))
+
+
+def test_listed_symbol_with_a_bar_keeps_its_bar_and_screen_never_reads_the_status():
+    baseline, none = _nt_replay(*_nt_case(drop_bar=False))
+    with_status, unfilled = _nt_replay(*_nt_case(_listed("no_close_row"), drop_bar=False))
+    assert unfilled == none == [] and with_status == baseline  # eligibility, factors and picks unchanged
+
+
+def test_bundle_lists_every_unfilled_decision(monkeypatch):
+    from services.research.vectorbt.adapter.vectorbt_adapter import (
+        BacktestConfig, VectorbtBackend, run_vectorbt_workflow)
+
+    monkeypatch.setenv("PANTHEON_VECTORBT_BACKEND", "real")
+    dataset, artifact = _nt_case(_listed("suspension_record"))
+    result = run_vectorbt_workflow(dataset, backend=VectorbtBackend(), config=BacktestConfig(strategy_artifact=artifact))
+    listed = result.artifact_bundle["unfilled_decisions"]
+    assert [(u["symbol"], u["session"], u["action"]) for u in listed] == [(NT_SYMBOL, NT_SESSION, "BUY")]
+
+
+def test_paper_parity_same_decision_expires_unfilled_in_paper():
+    from services.execution.lean_runtime.intraday_settlement import (
+        pending_record, plan_daily_next_open_decision, settle)
+
+    _, unfilled = _nt_replay(*_nt_case(_listed("no_close_row")))
+    assert unfilled[0]["action"] == "BUY" and unfilled[0]["session"] == NT_SESSION  # Thursday
+    plan = plan_daily_next_open_decision(event_time="2026-09-16", bar_availability_ts="2026-09-16T18:30:00+08:00",
+                                         decision_time="2026-09-16T19:00:00+08:00")
+    assert plan.target_day == NT_SESSION
+    record = pending_record(plan, decision_id="d1", symbol=NT_SYMBOL, direction="LONG")
+    assert settle(record, [], now="2026-09-17T12:00:00+08:00")["status"] == "pending_settlement"
+    expired = settle(record, [], now="2026-09-18T09:00:00+08:00")
+    assert expired["status"] == "expired_no_price" and expired["fill"] is None
+
+
+def test_screened_windows_cut_at_governed_sessions_and_keep_every_actual_bar(monkeypatch):
+    """A present bar is never lost by an index slice over instruments of unequal bar counts (real Nov 24 shape)."""
+    from services.research.vectorbt.adapter.vectorbt_adapter import (
+        BacktestConfig, VectorbtBackend, run_replication_backtest_protocol)
+
+    monkeypatch.setenv("PANTHEON_VECTORBT_BACKEND", "real")
+    dataset, artifact = _nt_case(_listed("no_close_row"))  # 2330 has one bar fewer than 2317 (the removed session)
+    dataset["candidate_pool_market"].update(includes_delisted=True, includes_suspended=True)
+    seen = {}
+
+    class Recording(VectorbtBackend):
+        def run(self, prepared, config):
+            seen[prepared.dataset_id.rsplit(":", 1)[-1]] = {i: tuple(prepared.dates_by_instrument[i])
+                                                            for i in prepared.instruments}
+            return super().run(prepared, config)
+
+    result = run_replication_backtest_protocol(
+        dataset, artifact, backend=Recording(), min_pit_history_days=1, min_pit_history_bars=1,
+        config=BacktestConfig(strategy_artifact=artifact))
+    assert result["status"] == "completed"
+    sessions = dataset["candidate_pool_market"]["trading_sessions"]
+    cut = sessions[int(len(sessions) * 0.70)]
+    for name, lower, upper in (("in_sample", sessions[0], cut), ("out_of_sample", cut, "9999")):
+        for inst, days in seen[name].items():
+            assert days == tuple(d for d in sessions if lower <= d < upper and (inst, d) != (NT_SYMBOL, NT_SESSION)), (name, inst)
+    assert seen["out_of_sample"]["2317.TW"][-1] == sessions[-1] == seen["out_of_sample"]["2330.TW"][-1]
+    assert [u["session"] for u in result["unfilled_decisions"]] == [NT_SESSION]
+    folds = [seen[f"wf_fold_{k}"] for k in (1, 2, 3)]
+    assert sorted({d for f in folds for days in f.values() for d in days}) == [d for d in sessions if d < cut]
+
+
+NT_CASES = Path(__file__).resolve().parents[1] / "tests/fixtures/non_traded_sessions/cases.json"
+
+
+def _recorded_case(symbol, tmp_path, *, with_status=True):
+    """Real recorded rows around the official gaps; status through the same functions the discovery path uses."""
+    from services.registry.test_candidate_pool import screen_artifact
+    import services.research.template_demand_search as search
+    from services.source_ingestion.tests.test_tw_corporate_action_intake import official_items, write_and_pull
+
+    case = json.loads(NT_CASES.read_text())["cases"][symbol]
+    rows = [{"instrument": f"{r['symbol']}.TW", "date": r["date"], "open": r["open"], "high": r["high"],
+             "low": r["low"], "close": r["close"], "volume": r["volume_shares"], "traded_value": r["turnover_twd"],
+             "available_time": f"{r['date']}T08:00:00Z"} for r in case["rows"]]
+    dataset = {"dataset_id": f"recorded-{symbol}", "strategy_id": "screen-replay", "data_frequency": "daily",
+               "source_dataset_refs": ["recorded"], "records": rows}
+    market = {"schema_version": "candidate_pool_market.v1", "scope": "all_governed_tw", "source_refs": ["recorded"],
+              "trading_sessions": case["sessions"], "calendar_coverage_through": case["sessions"][-1],
+              "includes_delisted": True, "includes_suspended": True, "symbols": {}}
+    for r in rows:
+        bar = {"event_time": f"{r['date']}T13:30:00+08:00", "available_time": r["available_time"],
+               **{k: r[k] for k in ("open", "high", "low", "close", "volume", "traded_value")}, "suspended": False}
+        market["symbols"].setdefault(r["instrument"], {"dataset": "tw_price_daily", "bars": []})["bars"].append(bar)
+    if with_status and symbol in ("2317", "3665"):  # official TWTAWU record: what the attestation exposes
+        owner = {"suspended": {"non_traded": {"sessions": {case["missing"][0]: {"TWSE": {
+            "ref": "TWTAWU record", "no_close_row": [], "suspension_record": [f"{symbol}.TWSE"]}}}, "status_unknown": {}}}}
+        market["non_traded_sessions"] = search._non_traded_sessions(owner)
+    if with_status and symbol in ("0050", "00631L"):  # official halt window from the real corporate-action reader
+        root, _ = write_and_pull(tmp_path, official_items())
+        market["corporate_action_halts"] = search._corporate_action_halts(root, sorted(market["symbols"]), case["sessions"])
+        assert market["corporate_action_halts"]["status"] == "known"
+    dataset["candidate_pool_market"] = market
+    artifact = screen_artifact()
+    artifact["parameters"].update(entry_z=0.2, pool_count=4, pool_min=1)
+    for control in artifact["mutation_surface"]["controls"]:
+        control["current_value"] = artifact["parameters"][control["parameter_key"]]
+    artifact["parameters"]["symbols"] = [f"{symbol}.TW"]
+    return dataset, artifact, case
+
+
+@pytest.mark.parametrize("symbol", ["2317", "3665", "0050", "00631L"])
+def test_recorded_official_gaps_are_unfilled_with_status_and_refuse_without(symbol, tmp_path):
+    from services.research.vectorbt.adapter.vectorbt_adapter import VectorbtWorkflowError
+
+    dataset, artifact, case = _recorded_case(symbol, tmp_path)
+    _, unfilled = _nt_replay(dataset, artifact)
+    mine = [u for u in unfilled if u["symbol"] == f"{symbol}.TW"]
+    assert [u["session"] for u in mine] == case["missing"] and all(u["action"] in ("BUY", "SELL") for u in mine)
+    assert all(u["explained_by"] and u["explained_by"][0]["ref"] for u in mine)
+    assert len(unfilled) == len(mine)  # nobody else is unfilled
+    control, artifact, _ = _recorded_case(symbol, tmp_path / "control", with_status=False)
+    with pytest.raises(VectorbtWorkflowError, match=rf"{symbol}\.TW lacks an execution bar on {case['missing'][0]}"):
+        _nt_replay(control, artifact)

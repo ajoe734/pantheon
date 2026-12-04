@@ -1,0 +1,146 @@
+{
+  "task_id": "DEV-STORAGE-BUDGET-MOUNT-COVERAGE-20261204",
+  "register_class": "RC3",
+  "work_package": "WP3.3",
+  "parent_delivery": {
+    "task_id": "DEV-STORAGE-BUDGET-DAILY-MEASUREMENT-20261117",
+    "pr": 7499,
+    "entry_point": "scripts/measure_hosted_storage.py",
+    "workflow": ".github/workflows/dev-storage-budget.yml"
+  },
+  "owner": "Antigravity2",
+  "reviewer": "Codex2",
+  "delivery_state": "source_review_pending",
+  "baseline_incident_evidence": {
+    "official_runs": [
+      {
+        "run_id": 47018079711,
+        "artifact_id": 15676468419,
+        "collected_at_iso": "2026-12-03T02:14:59+00:00",
+        "status": "red",
+        "coverage": {
+          "files_seen": 0,
+          "manifest_entries": 386,
+          "measured": 51,
+          "tables_seen": 110
+        },
+        "over_budget_entries_reported": [
+          "schema_table:public.telemetry_events (5839953920 B)",
+          "table:telemetry_events (5839953920 B, duplicate of public.telemetry_events)",
+          "schema_table:reconciliation_drift.work_claims (68591616 B)"
+        ]
+      },
+      {
+        "run_id": 47265211034,
+        "artifact_id": 15808232701,
+        "collected_at_iso": "2026-12-04T04:19:45+00:00",
+        "status": "red",
+        "coverage": {
+          "files_seen": 0,
+          "manifest_entries": 389,
+          "measured": 51,
+          "tables_seen": 110
+        },
+        "over_budget_entries_reported": [
+          "schema_table:public.telemetry_events (5839953920 B)",
+          "table:telemetry_events (5839953920 B, duplicate of public.telemetry_events)",
+          "schema_table:reconciliation_drift.work_claims (68591616 B)"
+        ]
+      }
+    ],
+    "same_container_xdev_control": {
+      "data_device_id": 1048757,
+      "source_ingest_device_id": 2049,
+      "missed_by_data_xdev": "/data/source-ingest/controller_state.json",
+      "seen_from_mount_root": "/data/source-ingest/controller_state.json"
+    }
+  },
+  "changes": {
+    "scripts/measure_hosted_storage.py": [
+      "REMOTE_SCRIPT discovers declared mounts at /data and /data/* across running containers via read-only docker inspect, starting find -xdev at each mount destination so child data volumes (including /data/source-ingest) are scanned while container writable layers and unrelated mounts outside /data are never touched.",
+      "Deduplicates overlapping container scans of the same backing volume by host-path-free mount_key (volume:<name> or <type>:<sha256[:16]>, RW preferred over RO) before docker exec while recording all mount destination views in @@mounts; parse_collection expands every scanned file to all /data destination aliases sharing its backing mount and merges alias paths across overlapping (dev, ino) views so each physical file is counted once while retaining canonical compose_path/named manifest attribution, BUDGETS caps, and continuous growth_per_day history.",
+      "Removes the wc -l file-body scan loop from REMOTE_SCRIPT so no file contents are ever opened or read (strictly size/mtime/dev/ino metadata via GNU find -printf or Alpine/BusyBox stat -c fallback); preserves the 4-key measurement shape with lines=null and coverage.line_counts_status='unavailable_metadata_only' on metadata-only captures while keeping backward-compatible parsing for legacy raw inputs containing @@lines.",
+      "Adds bounded single retry for docker ps and docker inspect during mount discovery and emits any persistent non-zero exit under @@mount_errors so build_report fails closed with red mount_discovery_failed (register_class=RC3, coverage.mount_discovery_errors) instead of certifying green coverage when mount discovery fails.",
+      "Emits explicit red finding unreadable_data_mount (register_class=RC3) when any declared backing /data mount cannot be read, and warning data_mount_view_unreadable if one container view failed while another container successfully scanned the same backing mount.",
+      "Deduplicates PostgreSQL table/schema_table measurements and findings by resolved physical relation (schema.relname), selecting the qualified entry (e.g. schema_table:public.telemetry_events) as canonical, recording alias_entry_ids (e.g. [table:telemetry_events]), applying the strictest numeric budget across canonical and aliases, and never merging distinct physical tables sharing a basename in different schemas (e.g. capital.audit_events vs governance.audit_events)."
+    ],
+    "scripts/test_measure_hosted_storage.py": [
+      "Adds real-bash mock-docker regression proving discovery of mounted Dev data under /data including /data/source-ingest/controller_state.json and latest_market_snapshots.jsonl, deduplication of overlapping volume and nested bind views, Alpine/BusyBox fallback, and isolation from container writable layers, unrelated secret mounts, and host source paths.",
+      "Adds real-bash mock-docker mount-alias cap regression proving a 101,000,000-byte distill_job_queue.jsonl mounted RW at both /data (sorts first) and /data/source-ingest (deduplicated) is counted once (files_seen=1) yet still attributed to compose_path:/data/source-ingest/distill_job_queue.jsonl, fires red exceeded_size against the 100,000,000-byte cap, preserves growth_per_day history across runs, and handles cross-mount_key (dev, ino) overlaps identically.",
+      "Adds content-reader tripwire (wc/cat/head/tail/awk/sed/grep in container PATH) plus 0o000-mode JSONL file regression proving REMOTE_SCRIPT never opens file bodies, emits lines=null with coverage.line_counts_status='unavailable_metadata_only', and preserves legacy @@lines replay in AuditReplay.",
+      "Adds real-bash mock-docker discovery-error regression mirroring the container replacement race: persistent docker inspect exit 1 alongside valid PostgreSQL stats fails closed red (mount_discovery_failed, stage=docker_inspect, mount_discovery_errors=1), single transient inspect failure recovers via bounded retry, and persistent docker ps exit 1 fails closed red (stage=docker_ps).",
+      "Adds real-permission (chmod 000) and mock-docker regression proving unreadable mount roots and unreadable subdirectories emit explicit red unreadable_data_mount coverage failure.",
+      "Adds exact Dec 3/4 official two-run replay proving public.telemetry_events is counted once in findings/measurements with continuous growth_per_day comparison against legacy historical reports while reconciliation_drift.work_claims remains a separate red breach, plus regressions for same-basename tables in distinct schemas and legacy-only table entries."
+    ],
+    "docs/operations/problem-register.md": [
+      "Attaches this instance, Dec 3/4 evidence, and DEV-STORAGE-BUDGET-MOUNT-COVERAGE-20261204 to the existing RC3 WP3.3 daily hosted measurement row without modifying any other register entry or workflow."
+    ]
+  },
+  "review_rework_addressed": {
+    "reopened_head": "6d0fded37819ca6ea8f6444fb47ca15efb00fa92",
+    "findings_resolved": [
+      "P1 mount_key alias loss (scripts/measure_hosted_storage.py:125-130): preserved all backing-mount destination aliases and cross-mount (dev, ino) aliases before attribution so /data + /data/source-ingest overlaps count once while enforcing canonical compose_path caps (e.g. 101 MB distill_job_queue.jsonl -> red exceeded_size against 100 MB) and preserving growth_per_day history.",
+      "P1 wc -l content reads (scripts/measure_hosted_storage.py:160-175): removed all file-body reads from REMOTE_SCRIPT, recorded explicit unavailable line metadata (lines=null, coverage.line_counts_status='unavailable_metadata_only'), and added tripwire + 0o000-file regressions proving zero body opens.",
+      "Scoped readback fail-open on mount discovery errors (storage-discovery-read-error-exact.json): replaced silent docker inspect continue with bounded single retry and explicit @@mount_errors -> red mount_discovery_failed findings for both docker_ps and docker_inspect failures."
+    ]
+  },
+  "dev_base_refresh": {
+    "prior_approved_head": "d6c30c801c404a72b066b108b09d736390745470",
+    "prior_base_sha": "9ff0e0d0664549f6f4098bbfcf06da77c72385e9",
+    "refreshed_base_sha": "a5df7cc136bdc0180a6113a5b60b0b5f90caa169",
+    "merge_commit": "77bfb831c275e7c61f5a04580a1f35290382dfa7",
+    "unblocking_dependency": {
+      "task_id": "PERSONA-MEETING-ACTION-PROMPT-BUDGET-FOLLOWTHROUGH-20261204",
+      "pr": 8427,
+      "merge_commit": "a5df7cc136bdc0180a6113a5b60b0b5f90caa169"
+    },
+    "code_and_register_delta_vs_prior_approved_head": "zero (scripts/measure_hosted_storage.py, scripts/test_measure_hosted_storage.py, and RC3 WP3.3 row in docs/operations/problem-register.md merged cleanly with no conflicts onto a5df7cc13)"
+  },
+  "runtime_budget": {
+    "new_jobs_or_workflows": 0,
+    "new_persistent_writers": 0,
+    "cadence": "unchanged (daily 03:17Z cron + existing workflow_dispatch in .github/workflows/dev-storage-budget.yml)",
+    "artifact_retention": "unchanged (one hosted-storage-report JSON artifact per day, 30 days retention; raw output deleted before upload)",
+    "per_run_bound": "unchanged 20 minute workflow timeout and 600 s SSH collect timeout; fewer docker exec calls than before because each unique backing /data volume is scanned once and wc -l JSONL scans are removed",
+    "report_size_impact": "additive mounts summary (~20 unique /data volumes on hosted Dev, ~3 KB JSON) and 9 scalar/list keys inside coverage; total report remains tens of KB",
+    "cleanup": "unchanged (GitHub Actions artifact 30-day TTL; nothing written on hosted VM)"
+  },
+  "historical_comparison_compatibility": {
+    "schema_version": "hosted_storage_report.v1 (unchanged)",
+    "migration_summary": "Backward-compatible in place. Canonical measurement key schema_table:public.telemetry_events is unchanged so growth_per_day compares directly against Dec 3/4 reports; legacy duplicate key table:telemetry_events is collapsed into schema_table:public.telemetry_events with alias_entry_ids recorded and alias-key fallback lookup when an older report only recorded the unqualified key. File measurements retain the exact 4-key shape (bytes, files, lines, rows) with lines=null and coverage.line_counts_status='unavailable_metadata_only' on metadata-only captures (legacy @@lines raw captures remain parseable); growth_per_day compares bytes only. Newly visible /data/* file measurements have no prior key in Dec 3/4 reports (files_seen=0), so growth_per_day is omitted on the first fixed run (avoiding false growth spikes) while max_bytes caps enforce immediately, and growth_per_day resumes on the second fixed run."
+  },
+  "validation": {
+    "commands": [
+      {
+        "command": "python3 -c 'import scripts.measure_hosted_storage as m, subprocess; subprocess.run([\"bash\", \"-n\"], input=m.REMOTE_SCRIPT, text=True, check=True)'",
+        "exit_code": 0,
+        "result": "bash -n OK"
+      },
+      {
+        "command": "python3 -m unittest -v scripts.test_measure_hosted_storage scripts.test_dev_storage_budget_workflow scripts.test_check_storage_manifest",
+        "exit_code": 0,
+        "result": "Ran 47 tests, OK"
+      },
+      {
+        "command": "python3 scripts/check_storage_manifest.py",
+        "exit_code": 0,
+        "result": "passed=true, entries=389, failures=[]"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_measure_hosted_storage.py scripts/test_dev_storage_budget_workflow.py scripts/test_check_storage_manifest.py",
+        "exit_code": 0,
+        "result": "47 passed"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_meeting_action_execution.py -k test_return_source_full_page_preserves_existing_byte_and_owner_read_budgets",
+        "exit_code": 0,
+        "result": "1 passed (confirms prior base-dev CI failure resolved by #8427)"
+      }
+    ]
+  },
+  "not_verified": "No live hosted Dev VM SSH or GitHub workflow execution was performed by this worker (forbidden by AC5). Post-merge acceptance remains pending one original scheduled (17 3 * * *) or existing read-only dev-storage-budget.yml invocation on the merged dev commit serving this fix, to report real mounted file coverage and remaining actual over-budget entries (including public.telemetry_events counted once, reconciliation_drift.work_claims, and any newly visible over-budget /data/* files).",
+  "residual_findings": [
+    "Existing hosted over-budget tables (public.telemetry_events at 5.84 GB vs 5 GB cap, reconciliation_drift.work_claims at 68.59 MB vs 50 MB cap) remain open under their owning RC3 retention/reclaim work packages; this fix removes duplicate counting of public.telemetry_events without altering thresholds or data.",
+    "Once mounted /data/* files become visible on the first post-merge hosted run, existing genuinely over-budget or orphan temp files (e.g. /data/source-ingest/latest_market_snapshots.jsonl, /data/bff/downstream_health.sqlite3, legacy runtime temp files) may surface as red findings belonging to their owning RC3 WP3.1 work packages."
+  ]
+}

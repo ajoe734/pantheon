@@ -601,7 +601,11 @@ def test_soul_stages_memory_candidates_and_never_tells_agent_to_edit_memory_md()
 def test_tool_profile_is_read_only_plus_proposal_and_validator_fails_closed():
     policy = sync.persona_agent_runtime_policy()["tools"]
     assert policy["allow"] == [
-        "read", sync.PERSONA_PROPOSAL_TOOL, sync.PERSONA_MEMORY_RECALL_TOOL, sync.PERSONA_MENTAL_MODEL_READ_TOOL,
+        "read",
+        sync.PERSONA_PROPOSAL_TOOL,
+        sync.PERSONA_MEMORY_RECALL_TOOL,
+        sync.PERSONA_MENTAL_MODEL_READ_TOOL,
+        sync.PERSONA_CAPABILITY_SNAPSHOT_TOOL,
     ]
     assert "reflect" not in " ".join(policy["allow"])
     for forbidden in ("broker_place_order", "capital_allocate", "lifecycle_promote", "exec"):
@@ -634,6 +638,34 @@ def test_tool_profile_requires_each_brokered_tool_and_every_current_deny():
         sync.assert_persona_agent_tool_profile({**policy, "allow": [*policy["allow"], "persona_reflect"]})
     with pytest.raises(ValueError, match="duplicate"):
         sync.assert_persona_agent_tool_profile({**policy, "allow": [*policy["allow"], "read"]})
+
+
+def test_tool_profile_legacy_compatibility_and_deterministic_revision():
+    import pytest
+
+    current = sync.persona_agent_runtime_policy()["tools"]
+    legacy = {
+        **current,
+        "allow": [t for t in current["allow"] if t != sync.PERSONA_CAPABILITY_SNAPSHOT_TOOL],
+    }
+    with pytest.raises(ValueError, match="missing_tool:persona_capability_snapshot"):
+        sync.assert_persona_agent_tool_profile(legacy)
+    sync.assert_persona_agent_tool_profile(legacy, allow_legacy=True)
+    # Legacy mode still rejects forbidden tools, missing denies, and unlocked exec.
+    with pytest.raises(ValueError, match="forbidden_tool:broker_place_order"):
+        sync.assert_persona_agent_tool_profile(
+            {**legacy, "allow": [*legacy["allow"], "broker_place_order"]}, allow_legacy=True
+        )
+    with pytest.raises(ValueError, match="missing_deny:exec"):
+        sync.assert_persona_agent_tool_profile(
+            {**legacy, "deny": [d for d in legacy["deny"] if d != "exec"]}, allow_legacy=True
+        )
+    rev_current = sync.persona_tool_profile_revision(current)
+    rev_legacy = sync.persona_tool_profile_revision(legacy)
+    assert rev_current.startswith(sync.PERSONA_TOOL_PROFILE_REVISION + ":")
+    assert rev_legacy.startswith(sync.LEGACY_PERSONA_TOOL_PROFILE_REVISION + ":")
+    assert rev_current != rev_legacy
+    assert sync.PERSONA_CAPABILITY_SNAPSHOT_TOOL in sync.build_persona_soul(PERSONA_CRYPTO)
 
 
 def test_invalid_harness_digest_is_reported_not_rendered():
@@ -795,3 +827,74 @@ def test_sync_follows_gateway_default_chain_and_registry_at_sync_time():
     persona = next(a for a in written if a["id"] == "persona-crypto")
     # CLI-runtime ref never lands in a persona fallback list.
     assert persona["model"] == {"primary": "gw-a/one", "fallbacks": ["gw-b/two"]}
+
+
+def test_research_readonly_tool_profile_validator_revision_and_soul():
+    """Bounded research_readonly profile allows only capability_snapshot and denies native read plus all writes/proposals/memory."""
+    import pytest
+
+    policy = sync.persona_research_readonly_runtime_policy()
+    tools = policy["tools"]
+    assert tools["allow"] == [sync.PERSONA_CAPABILITY_SNAPSHOT_TOOL]
+    assert {
+        "read",
+        sync.PERSONA_PROPOSAL_TOOL,
+        sync.PERSONA_MEMORY_RECALL_TOOL,
+        sync.PERSONA_MENTAL_MODEL_READ_TOOL,
+        "exec",
+        "process",
+        "write",
+        "edit",
+        "apply_patch",
+        "browser",
+        "web_fetch",
+        "web_search",
+    } <= set(tools["deny"])
+    assert tools["exec"]["security"] == "deny"
+
+    rev = sync.persona_tool_profile_revision(tools)
+    assert rev.startswith(f"{sync.PERSONA_RESEARCH_READONLY_PROFILE_REVISION}:")
+    assert sync.persona_tool_profile_revision(sync.PERSONA_AGENT_TOOL_PROFILE).startswith(
+        f"{sync.PERSONA_TOOL_PROFILE_REVISION}:"
+    )
+
+    # Ordinary validator still rejects research_readonly profile (separation preserved).
+    with pytest.raises(ValueError, match="persona_agent_tool_profile_missing_tool"):
+        sync.assert_persona_agent_tool_profile(tools)
+    # Research-readonly validator rejects ordinary profile, native read, missing denies, forbidden tools, or missing exec deny.
+    with pytest.raises(ValueError, match="persona_research_readonly_tool_profile_forbidden_tool"):
+        sync.assert_persona_research_readonly_tool_profile(sync.PERSONA_AGENT_TOOL_PROFILE)
+    with pytest.raises(ValueError, match="persona_research_readonly_tool_profile_forbidden_tool:read"):
+        sync.assert_persona_research_readonly_tool_profile(
+            {**tools, "allow": ["read", sync.PERSONA_CAPABILITY_SNAPSHOT_TOOL]}
+        )
+    with pytest.raises(ValueError, match="persona_research_readonly_tool_profile_missing_deny:read"):
+        sync.assert_persona_research_readonly_tool_profile(
+            {**tools, "deny": [d for d in tools["deny"] if d != "read"]}
+        )
+    for bad in (
+        {**tools, "allow": []},
+        {**tools, "allow": [sync.PERSONA_CAPABILITY_SNAPSHOT_TOOL, sync.PERSONA_MEMORY_RECALL_TOOL]},
+        {**tools, "deny": [d for d in tools["deny"] if d != sync.PERSONA_PROPOSAL_TOOL]},
+        {**tools, "deny": [d for d in tools["deny"] if d != sync.PERSONA_MEMORY_RECALL_TOOL]},
+        {**tools, "exec": {"security": "allow"}},
+    ):
+        with pytest.raises(ValueError):
+            sync.assert_persona_research_readonly_tool_profile(bad)
+
+    spec = sync.desired_agent_spec(
+        {
+            "persona_id": "persona-pilot-ro",
+            "name": "Pilot RO",
+            "mandate": "Bounded read-only capability acceptance",
+            "lifecycle_state": "research_only",
+            "tenant_id": "pantheon-dev",
+            "metadata": {"research_readonly_enabled": True, "execution_authority": "none"},
+        },
+        profile_scope="research_readonly",
+    )
+    assert "research_readonly" in spec.soul
+    assert sync.PERSONA_CAPABILITY_SNAPSHOT_TOOL in spec.soul
+    assert "MEMORY.md" not in spec.soul
+    assert "NO native filesystem `read`" in spec.soul
+    assert "NO proposal submission" in spec.soul

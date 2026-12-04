@@ -839,6 +839,9 @@ class CaseFileQueryAttributionTests(unittest.TestCase):
         def call(endpoint, path, **kw):
             if path == "/api/search/v2/query":
                 bodies.append(kw.get("body"))
+                if kw.get("body", {}).get("source_event_id") is None and (sub is not None):
+                    return {"retrieval_mode": "hybrid", "results": [{"result_id": "r1", "relevance_score": 0.5,
+                            "matched_items": [{"object_id": "s1", "excerpt": "an excerpt"}], "citations": []}]}
             return base(endpoint, path, **kw)
 
         with mock.patch.object(cf, "http_json", call):
@@ -870,7 +873,570 @@ class CaseFileQueryAttributionTests(unittest.TestCase):
         self.assertEqual(out_plain["digest"], out_attr["digest"])
         self.assertNotIn("evt-1", json.dumps(out_attr))
 
+    def test_empty_and_unavailable_search_keep_the_query_actually_sent(self):
+        from dataclasses import replace
+        import jsonschema
+        from pathlib import Path
+        schema = json.loads(Path(cf.__file__).with_name("case_file.schema.json").read_text())
+        for mode in ("empty", "unavailable"):
+            sent = []
+            base = fake()
+
+            def call(endpoint, path, **kw):
+                if path == "/api/search/v2/query":
+                    sent.append(kw["body"])
+                    if mode == "unavailable":
+                        raise cf.OwnerUnavailable("controlled_owner_unavailable")
+                    return {"retrieval_mode": "hybrid", "results": []}
+                return base(endpoint, path, **kw)
+
+            with mock.patch.object(cf, "http_json", call):
+                out = cf.compose_case_file(replace(subject(), question="Why did exits lag in March?"), OP, OWNERS,
+                                           record_search_request=True)
+            group = out["groups"]["evidence"]
+            self.assertEqual(group["status"], mode)
+            self.assertEqual(group["search_query"], sent[0]["query"])
+            self.assertEqual(group["search_request_id"], sent[0]["request_id"])
+            self.assertNotEqual(group["search_query"], out["lesson_query"]["query"])  # not the Memory lesson query
+            self.assertFalse(group["items"])  # no fabricated hit
+            with mock.patch.object(cf, "http_json", call):
+                default = cf.compose_case_file(replace(subject(), question="Why did exits lag in March?"), OP, OWNERS)
+            self.assertNotIn("search_query", default["groups"]["evidence"])
+            jsonschema.validate(default, schema)  # the schema-conformant default is unchanged
+            with mock.patch.object(cf, "http_json", call):
+                plain = cf.compose_case_file(subject(), OP, OWNERS)
+            self.assertNotIn("search_query", plain["groups"]["evidence"])
+
+    def test_same_strategy_two_questions_issue_distinct_search_queries(self):
+        from dataclasses import replace
+        q1, out1 = self._search_body(OP, replace(subject(), question="Why did exits lag in March?"))
+        q2, out2 = self._search_body(OP, replace(subject(), question="Should the concentration cap be lowered?"))
+        plain, out_plain = self._search_body(OP, subject())
+        self.assertNotEqual(q1["query"], q2["query"])
+        self.assertTrue(q1["query"].startswith("Why did exits lag in March?"))
+        self.assertIn(subject().strategy_family, q1["query"])
+        for body, out in ((q1, out1), (q2, out2)):
+            items = out["groups"]["evidence"]["items"]
+            self.assertTrue(items)
+            self.assertTrue(all(i["subject_fields"]["search_query"] == body["query"] for i in items))
+        # existing consumers: no question -> identical query and no query field on items
+        self.assertEqual(plain["query"], cf.lesson_query(subject())[0])
+        self.assertTrue(all("search_query" not in i["subject_fields"] for i in out_plain["groups"]["evidence"]["items"]))
+        import jsonschema
+        from pathlib import Path
+        schema = json.loads(Path(cf.__file__).with_name("case_file.schema.json").read_text())
+        for out in (out1, out_plain):
+            jsonschema.validate(out, schema)
+
     def test_source_event_ref_bounds(self):
         self.assertEqual(cf.source_event_ref("  rd-abc  "), "rd-abc")
         self.assertEqual(cf.source_event_ref("x" * 256), "x" * 256)
         self.assertIsNone(cf.source_event_ref("x" * 257))
+
+
+class CaseFileSearchSourceTypesTests(unittest.TestCase):
+    """KNOWLEDGE-CASE-FILE-SEARCH-SOURCE-TYPES-20261203: composer requests only valid narrative SourceTypes."""
+
+    def _captured_search_body(self, sub=None, caller=OP):
+        bodies = []
+        base = fake()
+
+        def call(endpoint, path, **kw):
+            if path == "/api/search/v2/query":
+                bodies.append(kw.get("body"))
+            return base(endpoint, path, **kw)
+
+        from datetime import datetime, timezone
+        fixed = lambda: datetime(2026, 12, 3, tzinfo=timezone.utc)
+        with mock.patch.object(cf, "http_json", call):
+            out = cf.compose_case_file(sub or subject(), caller, OWNERS, now=fixed)
+        self.assertEqual(len(bodies), 1)
+        return bodies[0], out
+
+    def test_every_composer_source_type_is_a_valid_search_source_type(self):
+        from services.source_ingestion.connectors.base import SourceType
+
+        body, _ = self._captured_search_body()
+        sent = body["source_types"]
+        valid = {st.value for st in SourceType}
+        self.assertTrue(sent)
+        self.assertEqual(len(sent), len(set(sent)), f"duplicate source_types: {sent}")
+        invalid = set(sent) - valid
+        self.assertEqual(
+            invalid,
+            set(),
+            f"case_file composer sent source_types unknown to Search SourceType: {sorted(invalid)}",
+        )
+
+    def test_composer_requests_exact_narrative_evidence_source_types(self):
+        body, out = self._captured_search_body()
+        sent = body["source_types"]
+        expected = {"news", "social", "paper", "filing", "macro", "internal_note"}
+        self.assertEqual(len(sent), len(set(sent)))
+        self.assertEqual(set(sent), expected)
+        for removed in ("research_finding", "source_document"):
+            self.assertNotIn(removed, sent)
+        for owner_fact_type in ("market", "telemetry", "alpha_db", "repo"):
+            self.assertNotIn(owner_fact_type, sent)
+        # Other evidence request fields and questionless digest remain unchanged.
+        self.assertEqual(body["query"], cf.lesson_query(subject())[0])
+        self.assertEqual(body["top_k"], cf.Budgets().max_items_per_group)
+        self.assertIs(body["require_citations"], True)
+        self.assertEqual(body["caller_decision_type"], subject().decision_type)
+        self.assertIsNone(body["source_event_id"])
+        self.assertNotIn("search_query", out["groups"]["evidence"])
+        self.assertEqual(
+            out["digest"],
+            "3077faeb867f242f9fcadd907091fbd7d9e9cc6b794c39c412dc2ae15c5e98f4",
+        )
+
+    def test_case_file_production_module_does_not_import_source_ingestion(self):
+        import ast
+
+        tree = ast.parse(Path(cf.__file__).read_text(encoding="utf-8"))
+        ingestion_imports = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if "source_ingestion" in alias.name:
+                        ingestion_imports.append(alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if "source_ingestion" in mod or any("source_ingestion" in a.name for a in node.names):
+                    ingestion_imports.append(mod or ",".join(a.name for a in node.names))
+        self.assertEqual(ingestion_imports, [])
+
+
+class CaseFileSearchCitationResolutionTests(unittest.TestCase):
+    """CONSULT-MEETING-SEARCH-SOURCE-READBACK-20261203: common CaseFile exact Search citation client."""
+
+    def test_search_owner_from_env_uses_existing_chair_and_persona_credentials(self):
+        import os
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            chair_file = Path(td) / "chair_search_token"
+            persona_file = Path(td) / "persona_search_token"
+            chair_file.write_text("chair-jwt-token\n", encoding="utf-8")
+            persona_file.write_text("persona-jwt-token\n", encoding="utf-8")
+            os.chmod(chair_file, 0o600)
+            os.chmod(persona_file, 0o600)
+            env = {
+                "PANTHEON_SEARCH_API_URL": "http://search-svc:8098/",
+                "PANTHEON_SEARCH_SERVICE_TOKEN_FILE": str(chair_file),
+                "PERSONA_SEARCH_SERVICE_TOKEN_FILE": str(persona_file),
+            }
+            chair_ep = cf.search_owner_from_env(env, persona_reader=False)
+            persona_ep = cf.search_owner_from_env(env, persona_reader=True)
+            self.assertEqual(chair_ep, cf.OwnerEndpoint("http://search-svc:8098", "chair-jwt-token"))
+            self.assertEqual(persona_ep, cf.OwnerEndpoint("http://search-svc:8098", "persona-jwt-token"))
+            # Persona falls back to shared PANTHEON_SEARCH_SERVICE_TOKEN when PERSONA_SEARCH_SERVICE_TOKEN is absent.
+            shared_only = {
+                "PANTHEON_SEARCH_API_URL": "http://search-svc:8098",
+                "PANTHEON_SEARCH_SERVICE_TOKEN": "shared-search-token",
+            }
+            self.assertEqual(
+                cf.search_owner_from_env(shared_only, persona_reader=True),
+                cf.OwnerEndpoint("http://search-svc:8098", "shared-search-token"),
+            )
+            # Unreadable configured token file fails closed rather than falling back.
+            broken = {**shared_only, "PERSONA_SEARCH_SERVICE_TOKEN_FILE": str(Path(td) / "missing")}
+            self.assertEqual(
+                cf.search_owner_from_env(broken, persona_reader=True),
+                cf.OwnerEndpoint("http://search-svc:8098", ""),
+            )
+
+    def test_resolve_search_citation_against_installed_search_app_and_fault_bounds(self):
+        import io
+        import os
+        import tempfile
+        import time
+        from urllib.error import HTTPError
+        from fastapi.testclient import TestClient
+        from services.knowledge.evidence import EvidenceBundle, EvidenceItem, InMemoryEvidenceRepository, KnowledgeObject
+        from services.runtime_auth_inbound import encode_jwt_hs256
+        from services.search.main import create_app
+        from services.search.retriever import MockVectorEmbeddingBackend
+        from services.source_ingestion.connectors import SourceRecord
+
+        secret = "case-file-citation-test-secret-0123456789"
+        repo = InMemoryEvidenceRepository()
+        src = SourceRecord(
+            source_id="src-news-1", connector_id="collector-news-rss", source_type="news",
+            title="Real market news", content_ref="https://news.example/secret-url",
+            status="normalized", metadata={"tenant_id": "tenant-a", "license_scope": "internal", "access_scope": ["research"]},
+        )
+        item = EvidenceItem(
+            evidence_item_id="evi-news-1", source_id=src.source_id, item_type="text_chunk",
+            content_ref="https://news.example/secret-url", citation_label="news#1",
+            body="Private raw body text that must not appear in citation receipt.",
+            access_scope=["research"], metadata={"tenant_id": "tenant-a"},
+        )
+        bundle = EvidenceBundle(
+            evidence_bundle_id="evbundle-news-1", source_ids=[src.source_id], evidence_item_ids=[item.evidence_item_id],
+            summary="s", citation_refs=[item.citation_label], confidence=0.9, license_scope="internal",
+            access_scope=["research"], created_by="source-ingest", metadata={"tenant_id": "tenant-a"},
+        )
+        ko = KnowledgeObject(
+            knowledge_object_id="ko-news-1", source_id=src.source_id, evidence_item_id=item.evidence_item_id,
+            evidence_bundle_id=bundle.evidence_bundle_id, title=src.title, text=item.body, source_type="news",
+            license_scope="internal", access_scope=["research"], metadata={"tenant_id": "tenant-a"},
+        )
+        repo.add_source_record(src)
+        repo.add_evidence_item(item)
+        repo.add_bundle(bundle)
+        repo.add_knowledge_object(ko)
+
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {
+                "PANTHEON_SEARCH_AUTH_MODE": "strict",
+                "PANTHEON_SEARCH_JWT_SECRET": secret,
+                "PANTHEON_SEARCH_BACKEND": "jsonl",
+            }):
+                app = create_app(
+                    index_store_path=Path(td) / "idx.jsonl",
+                    evidence_store_path=Path(td) / "ev.jsonl",
+                    materialize_store_path=Path(td) / "mat.jsonl",
+                    pipeline_store_path=Path(td) / "pipe.jsonl",
+                    vector_embedding_backend=MockVectorEmbeddingBackend(),
+                    evidence_repository=repo,
+                )
+                client = TestClient(app)
+                token = encode_jwt_hs256({
+                    "sub": "persona_cycle_controller", "service": "persona_cycle_controller",
+                    "tenant_id": "tenant-a", "allowed_tenants": ["tenant-a"],
+                    "roles": ["researcher", "persona_session"],
+                    "access_scopes": ["operator", "research", "public"],
+                    "exp": int(time.time()) + 600,
+                }, secret=secret)
+                ep = cf.OwnerEndpoint("http://search.invalid", token)
+                captured = []
+
+                def fake_urlopen(req, timeout=None):
+                    captured.append((req.method, req.full_url, json.loads(req.data.decode("utf-8")), timeout))
+                    resp = client.post(
+                        "/api/search/v2/citations/resolve",
+                        content=req.data,
+                        headers=dict(req.header_items()),
+                    )
+                    if resp.status_code >= 400:
+                        raise HTTPError(req.full_url, resp.status_code, "secret-upstream-detail", None, io.BytesIO(resp.content))
+                    return io.BytesIO(resp.content)
+
+                with mock.patch.object(cf.urllib.request, "urlopen", fake_urlopen):
+                    receipt = cf.resolve_search_citation(
+                        ep, knowledge_object_id="ko-news-1", evidence_bundle_id="evbundle-news-1",
+                        tenant_id="tenant-a", persona_id="persona-1",
+                    )
+                    self.assertEqual(receipt, {
+                        "eligible": True, "knowledge_object_id": "ko-news-1",
+                        "evidence_bundle_id": "evbundle-news-1", "source_type": "news",
+                    })
+                    sent_body = captured[0][2]
+                    self.assertEqual(sent_body["purpose"], "decision_case_file")
+                    self.assertEqual(sent_body["source_types"], list(cf.CASE_FILE_SEARCH_SOURCE_TYPES))
+                    self.assertTrue(sent_body["shared_visibility_only"])
+                    self.assertEqual(sent_body["actor_ref"], "persona_cycle_controller")
+                    self.assertEqual(sent_body["role_refs"], ["researcher", "persona_session"])
+                    self.assertEqual(sent_body["access_context"]["tenant_id"], "tenant-a")
+
+                    mismatch = cf.resolve_search_citation(
+                        ep, knowledge_object_id="ko-news-1", evidence_bundle_id="evbundle-old",
+                        tenant_id="tenant-a", persona_id="persona-1",
+                    )
+                    self.assertEqual(mismatch["eligible"], False)
+                    self.assertEqual(mismatch["reason"], "search_source_bundle_mismatch")
+
+                    with self.assertRaisesRegex(ValueError, "search_source_owner_http_403"):
+                        cf.resolve_search_citation(
+                            ep, knowledge_object_id="ko-news-1", evidence_bundle_id="evbundle-news-1",
+                            tenant_id="tenant-b", persona_id="persona-1",
+                        )
+
+                # Unconfigured, timeout, oversized reply, and non-JSON errors stay fixed and leak-free.
+                with self.assertRaisesRegex(ValueError, "search_source_owner_unconfigured"):
+                    cf.resolve_search_citation(None, knowledge_object_id="k", evidence_bundle_id="b", tenant_id="t")
+                with mock.patch.object(cf.urllib.request, "urlopen", side_effect=TimeoutError("secret-timeout")):
+                    with self.assertRaisesRegex(ValueError, "^search_source_read_budget_exceeded$"):
+                        cf.resolve_search_citation(ep, knowledge_object_id="k", evidence_bundle_id="b", tenant_id="tenant-a")
+                with mock.patch.object(cf.urllib.request, "urlopen", return_value=io.BytesIO(b"x" * (cf.CITATION_RESOLVE_MAX_REPLY_BYTES + 1))):
+                    with self.assertRaisesRegex(ValueError, "^search_source_response_budget_exceeded$"):
+                        cf.resolve_search_citation(ep, knowledge_object_id="k", evidence_bundle_id="b", tenant_id="tenant-a")
+                with mock.patch.object(cf.urllib.request, "urlopen", side_effect=OSError("secret-url-and-token")):
+                    with self.assertRaisesRegex(ValueError, "^search_source_owner_unavailable$"):
+                        cf.resolve_search_citation(ep, knowledge_object_id="k", evidence_bundle_id="b", tenant_id="tenant-a")
+
+    def test_case_file_ranked_and_exact_align_for_verified_collector_grants_and_preserve_legacy(self):
+        import io
+        import os
+        import tempfile
+        import time
+        from datetime import datetime, timedelta, timezone
+        from urllib.error import HTTPError
+        from fastapi.testclient import TestClient
+        from services.knowledge.evidence import EvidenceBundleBuilder, EvidenceItem, InMemoryEvidenceRepository
+        from services.runtime_auth_inbound import encode_jwt_hs256
+        from services.search.main import create_app
+        from services.search.retriever import MockVectorEmbeddingBackend
+        from services.source_ingestion.connectors import SourceRecord
+        from services.source_ingestion.connectors.collector_bundle import CollectorBundleAdapter
+
+        secret = "case-file-collector-scope-secret-0123456789"
+        repo = InMemoryEvidenceRepository()
+        builder = EvidenceBundleBuilder(repo)
+        connector = CollectorBundleAdapter(
+            connector_id="isolated-collector",
+            source_id="isolated-paper",
+            source_type="paper",
+            attribution_required=True,
+        ).connector()
+        now = datetime.now(timezone.utc)
+        tenant = "tenant-collector"
+        meta = {
+            **connector.metadata,
+            "license_scope": connector.license_policy.license_scope,
+            "tenant_id": tenant,
+            "license_policy": connector.license_policy.to_dict(),
+            "attribution": "Isolated local paper fixture",
+        }
+        src = SourceRecord(
+            source_id="src-2330",
+            connector_id=connector.connector_id,
+            source_type="paper",
+            title="2330 momentum strategy baseline",
+            content_ref="note://isolated/2330",
+            metadata=meta,
+            trace_id="trace-2330",
+        )
+        item = EvidenceItem(
+            evidence_item_id="ei-2330",
+            source_id=src.source_id,
+            item_type="text_chunk",
+            content_ref=src.content_ref,
+            citation_label="2330 momentum baseline",
+            body="2330 Taiwan daily momentum evaluation research note.",
+            event_time=now - timedelta(days=2),
+            available_time=now - timedelta(days=1),
+            access_scope=["research"],
+            metadata={"tenant_id": tenant},
+        )
+        bundle = builder.build_bundle(
+            source_records=[src], evidence_items=[item], summary="2330 paper",
+            created_by="isolated-owner", evidence_bundle_id="b-2330", metadata=meta,
+        )
+        builder.build_knowledge_object(
+            knowledge_object_id="paper-2330", source_record=src, evidence_item=item,
+            evidence_bundle=bundle, title=src.title, text=item.body, metadata=meta,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {
+                "PANTHEON_SEARCH_AUTH_MODE": "strict",
+                "PANTHEON_SEARCH_JWT_SECRET": secret,
+                "PANTHEON_SEARCH_BACKEND": "jsonl",
+            }):
+                app = create_app(
+                    index_store_path=Path(td) / "idx.jsonl",
+                    evidence_store_path=Path(td) / "ev.jsonl",
+                    materialize_store_path=Path(td) / "mat.jsonl",
+                    pipeline_store_path=Path(td) / "pipe.jsonl",
+                    vector_embedding_backend=MockVectorEmbeddingBackend(),
+                    evidence_repository=repo,
+                )
+                client = TestClient(app)
+
+                def _bridge_http(endpoint, path, *, tenant_id, method="GET", body=None, params=None, timeout=15.0):
+                    if path == "/api/search/v2/query":
+                        headers = {"X-Tenant-Id": tenant_id}
+                        if endpoint and endpoint.token:
+                            headers["Authorization"] = f"Bearer {endpoint.token}"
+                        resp = client.post(path, json=body, headers=headers)
+                        if resp.status_code >= 400:
+                            raise cf.OwnerUnavailable(f"http_{resp.status_code}")
+                        return resp.json()
+                    return {} if path != "/api/memory/retrieve" else {"hits": []}
+
+                def _bridge_urlopen(req, timeout=None):
+                    resp = client.post(
+                        "/api/search/v2/citations/resolve",
+                        content=req.data,
+                        headers=dict(req.header_items()),
+                    )
+                    if resp.status_code >= 400:
+                        raise HTTPError(req.full_url, resp.status_code, "err", None, io.BytesIO(resp.content))
+                    return io.BytesIO(resp.content)
+
+                # 1. Legacy token without collector_public_web / paper-research returns empty & exact rejects.
+                legacy_jwt = encode_jwt_hs256({
+                    "sub": "legacy-reader", "roles": ["researcher"], "tenant_id": tenant,
+                    "allowed_personas": ["p-2330"], "allowed_workspaces": [tenant],
+                    "exp": int(time.time()) + 600,
+                }, secret=secret)
+                legacy_ep = cf.OwnerEndpoint("http://search.invalid", legacy_jwt)
+                sub = cf.Subject("consult", "p-2330", tenant, "momentum", ("2330",), question="2330 momentum")
+                caller = cf.Caller("legacy-reader", ("researcher",), "sess-legacy")
+                with mock.patch.object(cf, "http_json", _bridge_http):
+                    legacy_cf = cf.compose_case_file(sub, caller, cf.Owners(search=legacy_ep), record_search_request=True)
+                self.assertEqual(legacy_cf["groups"]["evidence"]["status"], "empty")
+                self.assertEqual(legacy_cf["groups"]["evidence"]["items"], [])
+                with mock.patch.object(cf.urllib.request, "urlopen", _bridge_urlopen):
+                    legacy_exact = cf.resolve_search_citation(
+                        legacy_ep, knowledge_object_id="paper-2330", evidence_bundle_id="b-2330",
+                        tenant_id=tenant, persona_id="p-2330",
+                    )
+                self.assertEqual(legacy_exact["eligible"], False)
+                self.assertEqual(legacy_exact["reason"], "search_source_not_accessible")
+
+                # 2. Explicitly granted principal gets paper-2330 in BOTH ranked compose_case_file and exact citation resolve.
+                granted_jwt = encode_jwt_hs256({
+                    "sub": "granted-reader", "roles": ["researcher"], "tenant_id": tenant,
+                    "allowed_personas": ["p-2330"], "allowed_workspaces": [tenant],
+                    "access_scopes": ["operator", "research", "public"],
+                    "license_scopes": ["internal", "open", "collector_public_web"],
+                    "entitlements": ["paper-research"],
+                    "exp": int(time.time()) + 600,
+                }, secret=secret)
+                granted_ep = cf.OwnerEndpoint("http://search.invalid", granted_jwt)
+                with mock.patch.object(cf, "http_json", _bridge_http):
+                    granted_cf = cf.compose_case_file(
+                        sub, cf.Caller("granted-reader", ("researcher",), "sess-granted"),
+                        cf.Owners(search=granted_ep), record_search_request=True,
+                    )
+                self.assertEqual(granted_cf["groups"]["evidence"]["status"], "ok")
+                self.assertEqual([i["source_id"] for i in granted_cf["groups"]["evidence"]["items"]], ["paper-2330"])
+                with mock.patch.object(cf.urllib.request, "urlopen", _bridge_urlopen):
+                    granted_exact = cf.resolve_search_citation(
+                        granted_ep, knowledge_object_id="paper-2330", evidence_bundle_id="b-2330",
+                        tenant_id=tenant, persona_id="p-2330",
+                    )
+                self.assertEqual(granted_exact, {
+                    "eligible": True,
+                    "knowledge_object_id": "paper-2330",
+                    "evidence_bundle_id": "b-2330",
+                    "source_type": "paper",
+                })
+
+                # 3. License without entitlement still fails closed on both ranked and exact.
+                lic_only_jwt = encode_jwt_hs256({
+                    "sub": "lic-only-reader", "roles": ["researcher"], "tenant_id": tenant,
+                    "allowed_personas": ["p-2330"], "allowed_workspaces": [tenant],
+                    "access_scopes": ["operator", "research", "public"],
+                    "license_scopes": ["internal", "open", "collector_public_web"],
+                    "entitlements": [],
+                    "exp": int(time.time()) + 600,
+                }, secret=secret)
+                lic_only_ep = cf.OwnerEndpoint("http://search.invalid", lic_only_jwt)
+                with mock.patch.object(cf, "http_json", _bridge_http):
+                    lic_only_cf = cf.compose_case_file(
+                        sub, cf.Caller("lic-only-reader", ("researcher",), "sess-lic-only"),
+                        cf.Owners(search=lic_only_ep), record_search_request=True,
+                    )
+                self.assertEqual(lic_only_cf["groups"]["evidence"]["status"], "empty")
+                with mock.patch.object(cf.urllib.request, "urlopen", _bridge_urlopen):
+                    lic_only_exact = cf.resolve_search_citation(
+                        lic_only_ep, knowledge_object_id="paper-2330", evidence_bundle_id="b-2330",
+                        tenant_id=tenant, persona_id="p-2330",
+                    )
+                self.assertEqual(lic_only_exact["eligible"], False)
+                self.assertEqual(lic_only_exact["reason"], "search_source_not_accessible")
+
+    def test_incomplete_search_refill_maps_to_unavailable_or_partial_and_preserves_true_empty(self):
+        """Bounded unfinished Search refill never renders as a complete empty evidence group."""
+        sub = cf.Subject("consult", "p-2330", "tenant-a", "momentum", ("2330",), question="2330 momentum")
+        caller = cf.Caller("reader-1", ("researcher",), "sess-incomplete")
+        ep = cf.OwnerEndpoint("http://search.invalid", "tok")
+
+        def _search_only(payload: dict):
+            def _call(endpoint, path, **kwargs):
+                if endpoint is None:
+                    raise cf.OwnerUnavailable("owner_unconfigured")
+                return payload
+            return _call
+
+        # 1. Incomplete with 0 results -> status=unavailable, truncated=True, schema-valid
+        with mock.patch.object(
+            cf,
+            "http_json",
+            side_effect=_search_only({
+                "retrieval_mode": "hybrid",
+                "results": [],
+                "results_incomplete": True,
+                "incomplete_reason": "refill_time_budget_exceeded",
+            }),
+        ):
+            view = cf.compose_case_file(sub, caller, cf.Owners(search=ep), record_search_request=False)
+        jsonschema.validate(view, SCHEMA)
+        ev = view["groups"]["evidence"]
+        self.assertEqual(ev["status"], "unavailable")
+        self.assertTrue(ev["truncated"])
+        self.assertEqual(
+            ev["unavailable"],
+            [{"owner": "search_gateway", "reason": "search_incomplete:refill_time_budget_exceeded"}],
+        )
+        self.assertIn("search_incomplete:refill_time_budget_exceeded", ev["reason"])
+
+        # 2. Incomplete with admissible partial result -> status=partial, truncated=True, item preserved
+        with mock.patch.object(
+            cf,
+            "http_json",
+            side_effect=_search_only({
+                "retrieval_mode": "hybrid",
+                "results": [
+                    {
+                        "result_id": "paper-2330",
+                        "evidence_bundle_id": "b-2330",
+                        "relevance_score": 0.9,
+                        "answer_context": "2330 momentum note",
+                        "citations": ["cite:paper-2330"],
+                        "matched_items": [{"object_id": "paper-2330", "excerpt": "2330 momentum note"}],
+                    }
+                ],
+                "results_incomplete": True,
+                "incomplete_reason": "refill_round_limit_reached",
+            }),
+        ):
+            partial_view = cf.compose_case_file(sub, caller, cf.Owners(search=ep), record_search_request=False)
+        jsonschema.validate(partial_view, SCHEMA)
+        pev = partial_view["groups"]["evidence"]
+        self.assertEqual(pev["status"], "partial")
+        self.assertTrue(pev["truncated"])
+        self.assertEqual([i["source_id"] for i in pev["items"]], ["paper-2330"])
+        self.assertEqual(
+            pev["unavailable"],
+            [{"owner": "search_gateway", "reason": "search_incomplete:refill_round_limit_reached"}],
+        )
+
+        # 3. Unknown upstream reason collapses to closed fallback code (no raw leak)
+        with mock.patch.object(
+            cf,
+            "http_json",
+            side_effect=_search_only({
+                "retrieval_mode": "hybrid",
+                "results": [],
+                "results_incomplete": True,
+                "incomplete_reason": "SECRET_RAW_LEAK_42",
+            }),
+        ):
+            sanitized = cf.compose_case_file(sub, caller, cf.Owners(search=ep), record_search_request=False)
+        jsonschema.validate(sanitized, SCHEMA)
+        self.assertEqual(
+            sanitized["groups"]["evidence"]["unavailable"],
+            [{"owner": "search_gateway", "reason": "search_incomplete:search_refill_incomplete"}],
+        )
+
+        # 4. True exhausted empty -> status=empty, truncated=False, unavailable=[]
+        with mock.patch.object(
+            cf,
+            "http_json",
+            side_effect=_search_only({
+                "retrieval_mode": "hybrid",
+                "results": [],
+                "results_incomplete": False,
+                "incomplete_reason": None,
+            }),
+        ):
+            empty_view = cf.compose_case_file(sub, caller, cf.Owners(search=ep), record_search_request=False)
+        jsonschema.validate(empty_view, SCHEMA)
+        eev = empty_view["groups"]["evidence"]
+        self.assertEqual(eev["status"], "empty")
+        self.assertFalse(eev["truncated"])
+        self.assertEqual(eev["unavailable"], [])
