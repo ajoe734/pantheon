@@ -24281,5 +24281,444 @@ class TaskBriefDispatchPersistenceTests(unittest.TestCase):
             self.assertEqual(self._git(workspace, "status", "--porcelain"), "")
 
 
+class StructuredPrResultPrecedenceTests(unittest.TestCase):
+    """RC4 WP4.3 regressions for structured PR result precedence over log_scrape hints."""
+
+    @staticmethod
+    def _setup_env(tmp_dir: str, initial_status: dict[str, Any]) -> dict[str, Any]:
+        temp_root = Path(tmp_dir)
+        status_root = temp_root / "status"
+        (status_root / ".orchestrator").mkdir(parents=True)
+        (temp_root / "runtime").mkdir(parents=True)
+        config = config_fixture(status_root)
+        config["agents"]["antigravity"] = {
+            "id": "antigravity",
+            "display_name": "Antigravity",
+            "provider": "antigravity",
+            "adapter": "antigravity",
+            "max_parallel": 2,
+        }
+        config["agents"]["antigravity2"] = {
+            "id": "antigravity2",
+            "display_name": "Antigravity2",
+            "provider": "antigravity2",
+            "adapter": "antigravity",
+            "max_parallel": 2,
+        }
+        event_log = temp_root / "runtime" / "tasks.jsonl"
+        config["task_state_store"] = {
+            "mode": "authoritative",
+            "event_log": str(event_log),
+        }
+        supervisor.rewrite_task_state_store.append_state_commit(
+            event_log, initial_status, source="test-seed"
+        )
+        Path(config["paths"]["status_file"]).write_text(
+            json.dumps(initial_status), encoding="utf-8"
+        )
+        return config
+
+    @staticmethod
+    def _w2_scraped_citation_line() -> str:
+        return json.dumps(
+            {
+                "event": "step_update",
+                "step_update": {
+                    "type": "agent_response",
+                    "text_delta": (
+                        "Rebased onto merged prerequisite "
+                        "https://github.com/ajoe734/pantheon/pull/8444.\n\n"
+                        "Prior base commits verified."
+                    ),
+                },
+            }
+        )
+
+    def test_two_pass_w2_scraped_pr_hint_is_superseded_by_valid_structured_result(self) -> None:
+        now = datetime(2026, 12, 4, 15, 59, tzinfo=timezone.utc)
+        actual_pr = "https://github.com/ajoe734/pantheon/pull/8437"
+        expected_scraped = "https://github.com/ajoe734/pantheon/pull/8444.\\n\\nPrior"
+        result_envelopes = {
+            "agy_stream_json": {
+                "event": "result",
+                "result": {"status": "success", "pr_url": actual_pr},
+            },
+            "claude_stream_json": {
+                "type": "result",
+                "subtype": "success",
+                "pr_url": actual_pr,
+            },
+        }
+        for label, result_event in result_envelopes.items():
+            for reason in (supervisor.REASON_OWNED_IN_PROGRESS, supervisor.REASON_OWNED_READY):
+                with self.subTest(envelope=label, reason=reason), tempfile.TemporaryDirectory() as tmp_dir:
+                    log_path = Path(tmp_dir) / "worker.log"
+                    citation_line = self._w2_scraped_citation_line()
+                    result_line = json.dumps(result_event)
+
+                    # Control: structured result only records authoritative PR immediately.
+                    ctrl_log = Path(tmp_dir) / "control.log"
+                    ctrl_log.write_text(result_line + "\n", encoding="utf-8")
+                    ctrl_worker = {
+                        "log_path": str(ctrl_log),
+                        "request_snapshot": {"reason": reason},
+                    }
+                    supervisor.update_from_log({}, ctrl_worker, now=now)
+                    self.assertEqual(ctrl_worker["pr_url"], actual_pr)
+                    self.assertEqual(ctrl_worker["pr_url_source"], "result_payload")
+                    self.assertTrue(ctrl_worker["prepared_review_head"])
+                    self.assertTrue(supervisor.worker_prepared_review_head(ctrl_worker))
+
+                    # Pass 1: quoted prerequisite PR #8444 with JSON escapes is scraped as a hint.
+                    log_path.write_text(citation_line + "\n", encoding="utf-8")
+                    worker = {
+                        "log_path": str(log_path),
+                        "request_snapshot": {"reason": reason},
+                    }
+                    supervisor.update_from_log({}, worker, now=now)
+                    self.assertEqual(worker["pr_url"], expected_scraped)
+                    self.assertEqual(worker["pr_url_source"], "log_scrape")
+                    self.assertNotIn("prepared_review_head", worker)
+                    self.assertFalse(supervisor.worker_prepared_review_head(worker))
+
+                    # Pass 2: valid structured result supersedes the scraped #8444 hint.
+                    log_path.write_text(citation_line + "\n" + result_line + "\n", encoding="utf-8")
+                    self.assertTrue(supervisor.update_from_log({}, worker, now=now))
+                    self.assertEqual(worker["pr_url"], actual_pr)
+                    self.assertEqual(worker["pr_url_source"], "result_payload")
+                    self.assertTrue(worker["prepared_review_head"])
+                    self.assertTrue(supervisor.worker_prepared_review_head(worker))
+
+                    # Pass 3 (reread + later prose mentioning other PRs): authoritative evidence stays intact.
+                    trailing_prose = (
+                        json.dumps(
+                            {
+                                "event": "step_update",
+                                "step_update": {
+                                    "type": "agent_response",
+                                    "text_delta": "Follow-up prose citing https://github.com/ajoe734/pantheon/pull/8445",
+                                },
+                            }
+                        )
+                        + "\nPlain trailing line https://github.com/ajoe734/pantheon/pull/8446\n"
+                    )
+                    log_path.write_text(
+                        citation_line + "\n" + result_line + "\n" + trailing_prose,
+                        encoding="utf-8",
+                    )
+                    self.assertFalse(supervisor.update_from_log({}, worker, now=now))
+                    self.assertEqual(worker["pr_url"], actual_pr)
+                    self.assertEqual(worker["pr_url_source"], "result_payload")
+                    self.assertTrue(worker["prepared_review_head"])
+                    self.assertTrue(supervisor.worker_prepared_review_head(worker))
+
+    def test_mention_only_log_stays_untrusted_and_does_not_mutate_canonical_status(self) -> None:
+        now = datetime(2026, 12, 4, 15, 59, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            task = task_fixture(
+                task_id="TASK-MENTION-ONLY-1",
+                status="in_progress",
+                owner="Antigravity",
+                reviewer="Codex",
+            )
+            config = self._setup_env(tmp_dir, {"tasks": [task], "blockers": []})
+            log_path = Path(tmp_dir) / "mention.log"
+            citation_line = self._w2_scraped_citation_line()
+            result_without_pr = json.dumps(
+                {"event": "result", "result": {"status": "success"}}
+            )
+            log_path.write_text(citation_line + "\n" + result_without_pr + "\n", encoding="utf-8")
+            worker = {
+                "run_id": "run-mention-only-1",
+                "task_id": "TASK-MENTION-ONLY-1",
+                "provider": "antigravity",
+                "agent_id": "antigravity",
+                "status": "running",
+                "task_generation": 1,
+                "log_path": str(log_path),
+                "request_snapshot": {
+                    "reason": supervisor.REASON_OWNED_IN_PROGRESS,
+                    "task_generation": 1,
+                },
+            }
+            supervisor.update_from_log(config, worker, now=now)
+            self.assertEqual(worker["pr_url_source"], "log_scrape")
+            self.assertNotIn("prepared_review_head", worker)
+            self.assertFalse(supervisor.worker_prepared_review_head(worker))
+
+            # Defense-in-depth: even a stale prepared_review_head flag cannot elevate log_scrape.
+            self.assertFalse(
+                supervisor.worker_prepared_review_head(
+                    {**worker, "prepared_review_head": True}
+                )
+            )
+
+            state = runtime_state.default_state()
+            with (
+                mock.patch.object(supervisor, "write_activity_log"),
+                mock.patch.object(supervisor, "write_failure_evidence", return_value=None),
+                mock.patch.object(supervisor, "finalize_queue_event_record"),
+            ):
+                outcome = supervisor.poll_worker_completion_stage(
+                    config,
+                    state,
+                    worker,
+                    task_map={"TASK-MENTION-ONLY-1": task},
+                    redispatch_statuses={"in_progress"},
+                )
+
+            self.assertEqual(outcome, {"changed": True, "stop": True})
+            self.assertEqual(worker["last_error"], supervisor.GENERIC_WORKER_EXIT_REASON)
+            persisted = supervisor.load_status(config)
+            self.assertEqual(persisted["tasks"][0]["status"], "in_progress")
+            self.assertEqual(persisted.get("blockers") or [], [])
+
+    def test_rejected_structured_pr_url_leaves_handoff_flag_and_canonical_state_untouched(self) -> None:
+        now = datetime(2026, 12, 4, 15, 59, tzinfo=timezone.utc)
+        rejected_values: list[tuple[str, Any]] = [
+            ("foreign_repo_url", "https://github.com/other/repo/pull/999"),
+            ("whitespace_only", "   "),
+            ("non_string", 12345),
+        ]
+        for label, bad_url in rejected_values:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp_dir:
+                task = task_fixture(
+                    task_id="TASK-REJECTED-PR-1",
+                    status="in_progress",
+                    owner="Antigravity",
+                    reviewer="Codex",
+                )
+                config = self._setup_env(tmp_dir, {"tasks": [task], "blockers": []})
+                bad_result = json.dumps(
+                    {"event": "result", "result": {"status": "success", "pr_url": bad_url}}
+                )
+
+                # Subcase 1: rejected structured URL alone leaves pr_url and handoff flags empty.
+                alone_log = Path(tmp_dir) / "alone.log"
+                alone_log.write_text(bad_result + "\n", encoding="utf-8")
+                alone_worker = {
+                    "log_path": str(alone_log),
+                    "request_snapshot": {"reason": supervisor.REASON_OWNED_IN_PROGRESS},
+                }
+                supervisor.update_from_log(config, alone_worker, now=now)
+                self.assertIsNone(alone_worker["pr_url"])
+                self.assertNotIn("pr_url_source", alone_worker)
+                self.assertNotIn("prepared_review_head", alone_worker)
+                self.assertFalse(supervisor.worker_prepared_review_head(alone_worker))
+
+                # Subcase 2: rejected structured URL + prose mention must not poison prepared_review_head.
+                combo_log = Path(tmp_dir) / "combo.log"
+                combo_log.write_text(
+                    self._w2_scraped_citation_line() + "\n" + bad_result + "\n",
+                    encoding="utf-8",
+                )
+                combo_worker = {
+                    "log_path": str(combo_log),
+                    "request_snapshot": {"reason": supervisor.REASON_OWNED_IN_PROGRESS},
+                }
+                supervisor.update_from_log(config, combo_worker, now=now)
+                self.assertEqual(combo_worker["pr_url_source"], "log_scrape")
+                self.assertNotIn("prepared_review_head", combo_worker)
+                self.assertFalse(supervisor.worker_prepared_review_head(combo_worker))
+
+                # Subcase 3: two-pass scraped hint followed by rejected structured URL leaves state untouched.
+                two_pass_log = Path(tmp_dir) / "two_pass.log"
+                two_pass_log.write_text(self._w2_scraped_citation_line() + "\n", encoding="utf-8")
+                worker = {
+                    "run_id": "run-rejected-1",
+                    "task_id": "TASK-REJECTED-PR-1",
+                    "provider": "antigravity",
+                    "agent_id": "antigravity",
+                    "status": "running",
+                    "task_generation": 1,
+                    "log_path": str(two_pass_log),
+                    "request_snapshot": {
+                        "reason": supervisor.REASON_OWNED_IN_PROGRESS,
+                        "task_generation": 1,
+                    },
+                }
+                supervisor.update_from_log(config, worker, now=now)
+                hint_before = worker["pr_url"]
+                two_pass_log.write_text(
+                    self._w2_scraped_citation_line() + "\n" + bad_result + "\n",
+                    encoding="utf-8",
+                )
+                supervisor.update_from_log(config, worker, now=now)
+                self.assertEqual(worker["pr_url"], hint_before)
+                self.assertEqual(worker["pr_url_source"], "log_scrape")
+                self.assertNotIn("prepared_review_head", worker)
+                self.assertFalse(supervisor.worker_prepared_review_head(worker))
+
+                state = runtime_state.default_state()
+                with (
+                    mock.patch.object(supervisor, "write_activity_log"),
+                    mock.patch.object(supervisor, "write_failure_evidence", return_value=None),
+                    mock.patch.object(supervisor, "finalize_queue_event_record"),
+                ):
+                    outcome = supervisor.poll_worker_completion_stage(
+                        config,
+                        state,
+                        worker,
+                        task_map={"TASK-REJECTED-PR-1": task},
+                        redispatch_statuses={"in_progress"},
+                    )
+                self.assertEqual(outcome, {"changed": True, "stop": True})
+                self.assertEqual(worker["last_error"], supervisor.GENERIC_WORKER_EXIT_REASON)
+                persisted = supervisor.load_status(config)
+                self.assertEqual(persisted["tasks"][0]["status"], "in_progress")
+                self.assertEqual(persisted.get("blockers") or [], [])
+
+    def test_two_pass_supersede_records_fenced_missing_handoff_for_actual_pr_without_review_mutation(self) -> None:
+        now = datetime(2026, 12, 4, 15, 59, tzinfo=timezone.utc)
+        actual_pr = "https://github.com/ajoe734/pantheon/pull/8437"
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            task = task_fixture(
+                task_id="TASK-W2-SUPERSEDE-1",
+                status="in_progress",
+                owner="Antigravity",
+                reviewer="Codex",
+            )
+            config = self._setup_env(tmp_dir, {"tasks": [task], "blockers": []})
+            log_path = Path(tmp_dir) / "w2.log"
+            citation_line = self._w2_scraped_citation_line()
+            result_line = json.dumps(
+                {
+                    "event": "result",
+                    "result": {"status": "success", "pr_url": actual_pr},
+                }
+            )
+            worker = {
+                "run_id": "antigravity2-20261204T154926Z-72d2ca73",
+                "task_id": "TASK-W2-SUPERSEDE-1",
+                "provider": "antigravity",
+                "agent_id": "antigravity",
+                "status": "running",
+                "task_generation": 1,
+                "log_path": str(log_path),
+                "request_snapshot": {
+                    "reason": supervisor.REASON_OWNED_IN_PROGRESS,
+                    "task_generation": 1,
+                },
+            }
+
+            # Pass 1: scraped prerequisite PR #8444 hint does not arm prepared-head.
+            log_path.write_text(citation_line + "\n", encoding="utf-8")
+            supervisor.update_from_log(config, worker, now=now)
+            self.assertFalse(supervisor.worker_prepared_review_head(worker))
+
+            # Pass 2: structured #8437 result supersedes the hint and arms missing-handoff guard.
+            log_path.write_text(citation_line + "\n" + result_line + "\n", encoding="utf-8")
+            supervisor.update_from_log(config, worker, now=now)
+            self.assertEqual(worker["pr_url"], actual_pr)
+            self.assertEqual(worker["pr_url_source"], "result_payload")
+            self.assertTrue(supervisor.worker_prepared_review_head(worker))
+
+            state = runtime_state.default_state()
+            with (
+                mock.patch.object(supervisor, "sync_status_pipeline", return_value=True),
+                mock.patch.object(supervisor, "write_activity_log"),
+                mock.patch.object(supervisor, "finalize_queue_event_record"),
+            ):
+                outcome = supervisor.poll_worker_completion_stage(
+                    config,
+                    state,
+                    worker,
+                    task_map={"TASK-W2-SUPERSEDE-1": task},
+                    redispatch_statuses={"in_progress"},
+                )
+
+            self.assertEqual(outcome, {"changed": True, "stop": True})
+            self.assertEqual(worker["last_error"], supervisor.MISSING_HANDOFF_EXIT_REASON)
+            persisted = supervisor.load_status(config)
+            persisted_task = persisted["tasks"][0]
+            # Records fenced missing_handoff hold only — never auto-moves to review/approved/done.
+            self.assertEqual(persisted_task["status"], "blocked")
+            self.assertEqual(persisted_task["waiting_for"], "Codex")
+            self.assertNotIn("delivery_binding", persisted_task)
+            self.assertNotIn("review_binding", persisted_task)
+            self.assertEqual(len(persisted["blockers"]), 1)
+            blocker = persisted["blockers"][0]
+            self.assertEqual(blocker["blocker_kind"], "missing_handoff")
+            self.assertEqual(blocker["pr_url"], actual_pr)
+            self.assertIn(actual_pr, blocker["message"])
+            self.assertNotIn("8444", blocker["message"])
+
+    def test_finalize_and_reviewer_dispatches_stay_excluded_after_two_pass_supersede(self) -> None:
+        now = datetime(2026, 12, 4, 15, 59, tzinfo=timezone.utc)
+        actual_pr = "https://github.com/ajoe734/pantheon/pull/8437"
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            task = task_fixture(
+                task_id="TASK-FINALIZE-EXCL-1",
+                status="review_approved",
+                owner="Antigravity",
+                reviewer="Codex",
+            )
+            config = self._setup_env(tmp_dir, {"tasks": [task], "blockers": []})
+            log_path = Path(tmp_dir) / "finalize.log"
+            citation_line = self._w2_scraped_citation_line()
+            result_line = json.dumps(
+                {"event": "result", "result": {"status": "success", "pr_url": actual_pr}}
+            )
+
+            for excluded_reason in (supervisor.REASON_OWNED_FINALIZE, "review_ready_dispatch"):
+                with self.subTest(reason=excluded_reason):
+                    worker = {
+                        "run_id": f"run-{excluded_reason}",
+                        "task_id": "TASK-FINALIZE-EXCL-1",
+                        "provider": "antigravity",
+                        "agent_id": "antigravity",
+                        "status": "running",
+                        "task_generation": 1,
+                        "log_path": str(log_path),
+                        "request_snapshot": {
+                            "reason": excluded_reason,
+                            "task_generation": 1,
+                        },
+                    }
+                    log_path.write_text(citation_line + "\n", encoding="utf-8")
+                    supervisor.update_from_log(config, worker, now=now)
+                    log_path.write_text(citation_line + "\n" + result_line + "\n", encoding="utf-8")
+                    supervisor.update_from_log(config, worker, now=now)
+                    self.assertEqual(worker["pr_url"], actual_pr)
+                    self.assertEqual(worker["pr_url_source"], "result_payload")
+                    self.assertFalse(supervisor.worker_prepared_review_head(worker))
+
+            # Owner finalize exit on review_approved must not record a missing-handoff blocker.
+            finalize_worker = {
+                "run_id": "run-finalize-boundary",
+                "task_id": "TASK-FINALIZE-EXCL-1",
+                "provider": "antigravity",
+                "agent_id": "antigravity",
+                "status": "running",
+                "task_generation": 1,
+                "log_path": str(log_path),
+                "request_snapshot": {
+                    "reason": supervisor.REASON_OWNED_FINALIZE,
+                    "task_generation": 1,
+                },
+            }
+            supervisor.update_from_log(config, finalize_worker, now=now)
+            state = runtime_state.default_state()
+            with (
+                mock.patch.object(supervisor, "write_activity_log"),
+                mock.patch.object(supervisor, "write_failure_evidence", return_value=None),
+                mock.patch.object(supervisor, "finalize_queue_event_record"),
+            ):
+                outcome = supervisor.poll_worker_completion_stage(
+                    config,
+                    state,
+                    finalize_worker,
+                    task_map={"TASK-FINALIZE-EXCL-1": task},
+                    redispatch_statuses={"review_approved"},
+                )
+            self.assertEqual(outcome, {"changed": True, "stop": True})
+            self.assertNotEqual(
+                finalize_worker.get("last_error"), supervisor.MISSING_HANDOFF_EXIT_REASON
+            )
+            persisted = supervisor.load_status(config)
+            self.assertEqual(persisted["tasks"][0]["status"], "review_approved")
+            self.assertEqual(persisted.get("blockers") or [], [])
+
+
 if __name__ == "__main__":
     unittest.main()
