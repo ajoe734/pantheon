@@ -32,7 +32,7 @@
   },
   "implementation": {
     "summary": [
-      "services/control-plane/bff/core/owner_reads.py: track per-key caller deadlines on _RequestReadCache (and plain-dict request caches without altering the 2-tuple (ok, val) entry shape) and on ReadSnapshots entries/in-flight flights; never reuse a failed, unavailable, or bare empty result produced under a strictly shorter deadline for a caller with a longer deadline, while keeping complete reads (including authoritative empty port tuples ('service', [], None) / ('store', [], None)) single-flighted once per request; add note_narrow_port_unavailable / capture_narrow_port_unavailable so an unavailable narrow port fallback (such as []) is never cached in enclosing shared wrappers or retained in cockpit_snapshots; prevent partial/unavailable cockpit or trading-pulse DTOs from being retained in cockpit_snapshots.",
+      "services/control-plane/bff/core/owner_reads.py: track per-key caller deadlines on _RequestReadCache (and plain-dict request caches without altering the 2-tuple (ok, val) entry shape) and on ReadSnapshots entries/in-flight flights; never reuse a failed, unavailable, or bare empty result produced under a strictly shorter deadline for a caller with a longer deadline, while keeping complete reads (including authoritative empty port tuples ('service', [], None) / ('store', [], None)) single-flighted once per request; in ReadSnapshots.read atomically prune expired entries and pop/subtract any existing key entry and its deadline metadata under self.lock before evaluating LRU/bytes-limit caps and inserting the replacement so shorter-deadline empty replacements never leak self.bytes or stall LRU promotion; add note_narrow_port_unavailable / capture_narrow_port_unavailable so an unavailable narrow port fallback (such as []) is never cached in enclosing shared wrappers or retained in cockpit_snapshots; prevent partial/unavailable cockpit or trading-pulse DTOs from being retained in cockpit_snapshots.",
       "services/control-plane/bff/ports/persona_capital_runtime.py: signal note_narrow_port_unavailable whenever _cached_port_records_with_error, _cached_port_records, RankingProjectionPort._read, or EvolutionProjectionPort._read observes source == 'unavailable' (including cached same-deadline unavailable hits and caught TimeoutErrors).",
       "services/control-plane/bff/management_read_models/service.py: _cockpit_shared_runtime_bindings detects unavailable RuntimePort reads via capture_narrow_port_unavailable and raises the underlying error instead of returning an empty binding list (so trading_pulse never reports operator_scope verified with 0 runtimes and runtime_health/today never report ok with 0); _pulse_operator_scope also checks capture_narrow_port_unavailable around shared_persona_directory_list while preserving all #8355 labelling; restore round-4 parallel cockpit section scheduling on bounded _COCKPIT_SECTION_EXECUTOR (max_workers=40) starting runtime_health, trading_pulse, human_inbox, alerts, and anomalies together, operator_home after runtime_health reusing its payload, today after trading_pulse, attention after runtime_health and trading_pulse, with deadline-bounded _pulse_read_batch, telemetry_future, and human_inbox wait_budget.",
       "services/control-plane/bff/management_read_models/router.py: classify TimeoutError raised by get_management_cockpit as reason='read_timeout' while preserving completed_sections partial composition."
@@ -92,7 +92,7 @@
     "changes": [
       {
         "file": "services/control-plane/bff/tests/test_cockpit_shared_read_deadline.py",
-        "reason": "New deterministic pre-change reproduction, shared read deadline isolation unit tests, 8-request concurrent roster isolation + executor self-wait guard tests, and runtime budget default tests."
+        "reason": "New deterministic pre-change reproduction, shared read deadline isolation unit tests, ReadSnapshots replacement/expiry/discard/LRU-cap/repeated-retry accounting regression tests, 8-request concurrent roster isolation + executor self-wait guard tests, and runtime budget default tests."
       },
       {
         "file": "services/control-plane/bff/tests/test_cockpit_section_start_order.py",
@@ -116,66 +116,56 @@
       }
     ]
   },
+  "review_remediation": {
+    "reopened_head": "af0bdc35c311673b478b64f8b5f6bd12ceaf98c4",
+    "finding": "[P2] ReadSnapshots.read bypassed a retained shorter-deadline empty entry and replaced self.entries[key] without subtracting the old entry's byte charge or clearing its deadline metadata, leaking self.bytes across TTL expiry and retries.",
+    "fix": "In services/control-plane/bff/core/owner_reads.py ReadSnapshots.read, atomically prune expired entries with a single now_after timestamp and pop any existing self.entries[key] / self._entry_deadlines[key] while subtracting old[2] from self.bytes under self.lock before checking LRU/bytes_limit caps and inserting the replacement at the MRU end. Added deterministic logical-clock regression coverage in test_read_snapshots_replacement_accounting_expiry_discard_lru_and_retries covering exact replacement accounting, TTL expiry, explicit discard, unretainable replacement cleanup, LRU promotion and entry/bytes cap eviction, and 20 cycles of repeated escalating deadline retries under a tight bytes_limit."
+  },
   "validation": [
     {
       "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_cockpit_shared_read_deadline.py services/control-plane/bff/tests/test_cockpit_section_start_order.py services/control-plane/bff/tests/test_cockpit_directory_timeout_roster.py services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_management_read_budget.py",
       "exit_code": 0,
-      "result": "58 passed, 12 warnings in 30.14s"
+      "result": "59 passed, 12 warnings in 45.06s"
     },
     {
-      "command": "for i in 1 2 3 4 5; do timeout 30 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_cockpit_shared_read_deadline.py || exit 1; done",
+      "command": "for i in 1 2 3 4 5; do timeout 30 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_cockpit_shared_read_deadline.py || exit 1; done && python3 scripts/ci_test_inventory.py check && git diff --check",
       "exit_code": 0,
-      "result": "5/5 consecutive flake-free runs passed (10 passed each in 1.87s-2.07s)"
+      "result": "5/5 consecutive flake-free runs passed (11 passed each in 2.07s-3.32s); test inventory ok; whitespace check passed"
+    },
+    {
+      "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_cockpit_fanout_cpu.py services/control-plane/bff/tests/test_cockpit_idle_and_routes_cpu.py services/control-plane/bff/tests/test_owner_read_context_lifespan.py acceptance/test_cockpit_roster_under_concurrent_reads.py",
+      "exit_code": 0,
+      "result": "44 passed, 3 warnings in 105.02s"
     },
     {
       "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py",
       "exit_code": 0,
-      "result": "9 passed, 3 warnings in 67.67s (includes 10-round 6-GET hosted-shape roster identity check)"
+      "result": "9 passed, 3 warnings in 66.63s (includes 10-round 6-GET hosted-shape roster identity check)"
     },
     {
-      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_cockpit_fanout_cpu.py",
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_meetings_human_inbox.py services/control-plane/bff/tests/test_persona_capital_runtime_ports.py services/control-plane/bff/tests/test_ranking_evolution_projection_ports.py services/control-plane/bff/tests/test_cockpit_data_sources_exclude_test_connectors.py",
       "exit_code": 0,
-      "result": "10 passed, 3 warnings in 55.45s"
-    },
-    {
-      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_cockpit_idle_and_routes_cpu.py",
-      "exit_code": 0,
-      "result": "12 passed, 3 warnings in 52.31s"
+      "result": "110 passed, 3 warnings in 21.55s"
     },
     {
       "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_bff_b3_trading_pulse.py",
       "exit_code": 0,
-      "result": "85 passed, 3 warnings in 7.55s"
-    },
-    {
-      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_trading_pulse_snapshot_freshness.py",
-      "exit_code": 0,
-      "result": "10 passed, 3 warnings in 99.09s"
+      "result": "85 passed, 3 warnings in 8.11s"
     },
     {
       "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_event_loop_owner_reads_guard.py",
       "exit_code": 0,
-      "result": "5 passed, 123 warnings in 24.16s"
+      "result": "5 passed, 123 warnings in 25.05s"
     },
     {
-      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_bff_test_architecture.py",
+      "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_cockpit_trading_overview.py services/control-plane/bff/tests/test_bff_b3_human_inbox.py",
       "exit_code": 0,
-      "result": "39 passed, 3 warnings in 44.86s"
+      "result": "12 passed, 3 warnings in 5.18s"
     },
     {
-      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_bff_b3_human_inbox.py services/control-plane/bff/tests/test_human_inbox_truth.py services/control-plane/bff/tests/test_human_inbox_governance_latency.py services/control-plane/bff/tests/test_human_inbox_owner_filtered_reads.py services/control-plane/bff/tests/test_meetings_human_inbox.py",
+      "command": ".venv-pantheon/bin/python3 -c '<exact Codex2 ReadSnapshots replacement & TTL expiry repro>'",
       "exit_code": 0,
-      "result": "96 passed, 3 warnings in 44.71s"
-    },
-    {
-      "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_persona_capital_runtime_ports.py services/control-plane/bff/tests/test_ranking_evolution_projection_ports.py services/control-plane/bff/tests/test_owner_read_context_lifespan.py services/control-plane/bff/tests/test_cockpit_trading_overview.py acceptance/test_cockpit_roster_under_concurrent_reads.py",
-      "exit_code": 0,
-      "result": "78 passed (49 + 9 + 20 across two runs)"
-    },
-    {
-      "command": "python3 scripts/ci_test_inventory.py check && git diff --check",
-      "exit_code": 0,
-      "result": "test inventory ok; whitespace check passed"
+      "result": "after_replace: bytes=211 sum=211 entries=1 deadlines={'k': 3.0}; after_expiry: bytes=0 entries=0 deadlines={}; EXACT_REPRO_FIXED_OK"
     }
   ],
   "residual_findings": [

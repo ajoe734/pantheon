@@ -280,7 +280,13 @@ class ReadSnapshots:
                 except TypeError:
                     size = self.bytes_limit + 1
                 with self.lock:
-                    if size <= self.bytes_limit and self.clock() < now + self.ttl:
+                    now_after = self.clock()
+                    self._prune(now_after)
+                    old = self.entries.pop(key, None)
+                    self._entry_deadlines.pop(key, None)
+                    if old is not None:
+                        self.bytes -= old[2]
+                    if size <= self.bytes_limit and now_after < now + self.ttl:
                         while self.entries and (len(self.entries) >= self.limit or self.bytes + size > self.bytes_limit):
                             old_key, (_, _, old_size) = self.entries.popitem(last=False)
                             self._entry_deadlines.pop(old_key, None)

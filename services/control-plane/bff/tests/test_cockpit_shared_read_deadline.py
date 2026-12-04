@@ -772,6 +772,153 @@ def test_eight_concurrent_cockpit_requests_roster_isolation_and_no_self_wait(
             assert data["system_health"]["status"] != "ok"
 
 
+def test_read_snapshots_replacement_accounting_expiry_discard_lru_and_retries(monkeypatch) -> None:
+    """Regression proofs for ReadSnapshots.read replacing shorter-deadline empty entries.
+
+    Verifies exact byte accounting, deadline metadata cleanup, LRU/cap behavior,
+    TTL expiry, explicit discard, unretainable replacement, and repeated retries
+    using a deterministic logical clock with no wall-clock sleeps.
+    """
+    clock = [0.0]
+    monkeypatch.setattr(reads, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    def _assert_invariants(pool: reads.ReadSnapshots) -> None:
+        expected_bytes = sum(charge for _, _, charge in pool.entries.values())
+        assert pool.bytes == expected_bytes, (pool.bytes, expected_bytes, pool.entries)
+        assert pool.bytes >= 0
+        assert pool.bytes <= pool.bytes_limit
+        assert len(pool.entries) <= pool.limit
+        assert set(pool._entry_deadlines.keys()) == set(pool.entries.keys())
+
+    def _read_at(pool: reads.ReadSnapshots, key: Any, dl: Any, value: Any) -> Any:
+        tok = reads.management_read_deadline.set(dl)
+        try:
+            return pool.read(key, lambda: value)
+        finally:
+            reads.management_read_deadline.reset(tok)
+
+    # 1. Exact reproduction: read k at deadline 1.0 -> [], reread at 3.0 -> ["complete"],
+    #    then advance clock past TTL and lookup(k).
+    pool = reads.ReadSnapshots(entries=4, bytes_limit=4096, ttl=10.0, clock=lambda: clock[0])
+    assert _read_at(pool, "k", 1.0, []) == []
+    _assert_invariants(pool)
+    assert pool._entry_deadlines["k"] == 1.0
+    assert pool.bytes > 0
+
+    assert _read_at(pool, "k", 3.0, ["complete"]) == ["complete"]
+    _assert_invariants(pool)
+    assert pool._entry_deadlines["k"] == 3.0
+    assert pool.entries["k"][1] == ["complete"]
+
+    clock[0] = 20.0
+    assert pool.lookup("k") is None
+    _assert_invariants(pool)
+    assert len(pool.entries) == 0
+    assert pool.bytes == 0
+
+    # 2. Replacement followed by explicit discard() zeroes bytes and clears metadata.
+    clock[0] = 25.0
+    assert _read_at(pool, "k_discard", 26.0, []) == []
+    _assert_invariants(pool)
+    assert _read_at(pool, "k_discard", 28.0, ["complete"]) == ["complete"]
+    _assert_invariants(pool)
+    pool.discard("k_discard")
+    _assert_invariants(pool)
+    assert len(pool.entries) == 0
+    assert pool.bytes == 0
+
+    # 3. Replacing a shorter-deadline empty entry with an unretainable or oversized
+    #    result removes the stale entry and subtracts its charge cleanly.
+    clock[0] = 30.0
+    assert _read_at(pool, "k_unret", 31.0, []) == []
+    _assert_invariants(pool)
+    assert _read_at(pool, "k_unret", 33.0, ("unavailable", [], TimeoutError("down")))[0] == "unavailable"
+    _assert_invariants(pool)
+    assert "k_unret" not in pool.entries
+    assert pool.bytes == 0
+
+    # 4. LRU order and entry cap: replacing the LRU entry at entries==limit must NOT
+    #    spuriously evict the other valid entry and must promote the replaced key to MRU.
+    clock[0] = 40.0
+    lru_pool = reads.ReadSnapshots(entries=2, bytes_limit=4096, ttl=10.0, clock=lambda: clock[0])
+    assert _read_at(lru_pool, "k1", 41.0, []) == []
+    assert _read_at(lru_pool, "k2", 43.0, ["keep"]) == ["keep"]
+    _assert_invariants(lru_pool)
+    assert list(lru_pool.entries.keys()) == ["k1", "k2"]
+
+    assert _read_at(lru_pool, "k1", 43.0, ["complete"]) == ["complete"]
+    _assert_invariants(lru_pool)
+    assert list(lru_pool.entries.keys()) == ["k2", "k1"]
+    assert lru_pool._entry_deadlines == {"k2": 43.0, "k1": 43.0}
+
+    assert _read_at(lru_pool, "k3", 43.0, ["third"]) == ["third"]
+    _assert_invariants(lru_pool)
+    assert list(lru_pool.entries.keys()) == ["k1", "k3"]
+    assert "k2" not in lru_pool._entry_deadlines
+
+    # 5. Tight bytes_limit eviction on replacement: replacing k1 with a larger value
+    #    that fits alone but not alongside k2 evicts k2 and maintains exact bytes.
+    clock[0] = 60.0
+    empty_size = reads._snapshot_size(("k1", []))
+    small_other_size = reads._snapshot_size(("k2", ["x"]))
+    big_val = ["payload-" + ("a" * 200)]
+    big_size = reads._snapshot_size(("k1", big_val))
+    tight_limit = max(empty_size + small_other_size, big_size)
+    assert big_size + small_other_size > tight_limit
+    cap_pool = reads.ReadSnapshots(entries=4, bytes_limit=tight_limit, ttl=10.0, clock=lambda: clock[0])
+    assert _read_at(cap_pool, "k1", 61.0, []) == []
+    assert _read_at(cap_pool, "k2", 63.0, ["x"]) == ["x"]
+    _assert_invariants(cap_pool)
+    assert set(cap_pool.entries.keys()) == {"k1", "k2"}
+
+    assert _read_at(cap_pool, "k1", 63.0, big_val) == big_val
+    _assert_invariants(cap_pool)
+    assert list(cap_pool.entries.keys()) == ["k1"]
+    assert cap_pool.bytes == big_size
+    clock[0] = 80.0
+    assert cap_pool.lookup("k1") is None
+    _assert_invariants(cap_pool)
+    assert cap_pool.bytes == 0
+
+    # 6. Repeated escalating deadline retries over many cycles with a tight bytes_limit
+    #    never leak byte accounting or disable future retention.
+    complete_size = reads._snapshot_size(("k_retry", ["ok"]))
+    retry_pool = reads.ReadSnapshots(
+        entries=2,
+        bytes_limit=complete_size * 2,
+        ttl=10.0,
+        clock=lambda: clock[0],
+    )
+    for cycle in range(20):
+        base_t = 100.0 + cycle * 20.0
+        clock[0] = base_t
+        for offset in (1.0, 2.0, 3.0, 4.0):
+            assert _read_at(retry_pool, "k_retry", base_t + offset, []) == []
+            _assert_invariants(retry_pool)
+            assert retry_pool._entry_deadlines["k_retry"] == base_t + offset
+        assert _read_at(retry_pool, "k_retry", None, ["ok"]) == ["ok"]
+        _assert_invariants(retry_pool)
+        assert retry_pool._entry_deadlines["k_retry"] is None
+        # Subsequent hit reuses retained entry without recomputing.
+        calls = 0
+
+        def _should_not_run() -> Any:
+            nonlocal calls
+            calls += 1
+            return ["unexpected"]
+
+        tok = reads.management_read_deadline.set(base_t + 5.0)
+        try:
+            assert retry_pool.read("k_retry", _should_not_run) == ["ok"]
+        finally:
+            reads.management_read_deadline.reset(tok)
+        assert calls == 0
+        clock[0] = base_t + 15.0
+        assert retry_pool.lookup("k_retry") is None
+        _assert_invariants(retry_pool)
+        assert retry_pool.bytes == 0
+
+
 def test_runtime_budget_defaults_and_bounded_executors(monkeypatch) -> None:
     """AC 5: Verify read budgets remain at canonical defaults and executors are bounded."""
     monkeypatch.delenv("PANTHEON_BFF_COCKPIT_READ_TIMEOUT_SECONDS", raising=False)
