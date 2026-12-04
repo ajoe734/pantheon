@@ -3,11 +3,12 @@
   "task_id": "PERSONA-TOOL-P0-B-20261201",
   "title": "Read the session-bound Persona capability snapshot",
   "generation": 4,
-  "owner": "Antigravity",
+  "task_generation": 7,
+  "owner": "Antigravity2",
   "reviewer": "Codex",
   "design_pr": "https://github.com/ajoe734/pantheon/pull/8196",
   "design_v2_pr": "https://github.com/ajoe734/pantheon/pull/8268",
-  "base_dev_sha": "0dc89ced56efbfa181fadb35c9ac14637001cade",
+  "base_dev_sha": "1ef7e957ac5489737a103ef44dc6312b6d23bec4",
   "gen2_merged_pr": "https://github.com/ajoe734/pantheon/pull/8242",
   "gen2_merge_commit": "fd75a83a2ba2789263b3c961af24bb10b8987762",
   "schema_prereq_merged_pr": "https://github.com/ajoe734/pantheon/pull/8300",
@@ -24,7 +25,10 @@
     "f69a7be22fbd74b3845aa41a035b3ec30bdb3731",
     "7fb039aafe753549e107fe63bb99d745bf9e2650",
     "79d5f2553feb4b3c6d9db2aed20924acd680e0ec",
-    "27814ff85abd4ccb79fdc26ca2a93d735aa8e055"
+    "27814ff85abd4ccb79fdc26ca2a93d735aa8e055",
+    "5b374d05dd6a2a86336eea5d54fe767a312e96e2",
+    "bfdaa6bdd0af9806dc250ff339bb30a039c1e3ac",
+    "f9237d5a2bacf45ecc9581561107d8f2aa76e9a2"
   ],
   "delivery_states": {
     "merged": false,
@@ -34,13 +38,59 @@
     "gen3_source_merged": true,
     "prior_deployed_root": "47182018543 (FE c3e036c5a1b462a501679b81a518a51c3c15dd82 accepted 2026-12-03T21:00:33Z; BFF 8090f759484aee1559fc1ffd09168edc09dbe10d carrying #8242/#8300/#8336)",
     "hosted_two_tenant_accepted": false,
-    "note": "Delivery states merged, deployed, and accepted are tracked separately. Generation 4 (P0B_REPAIR_EXISTING_OWNER_READONLY_SESSION_TO_FINISH_ORIGINAL_AC) adds the default-closed, owner-verified bounded research_readonly path across the existing Persona owner, Gateway agent sync, adapter provisioning, broker, and plugin wording so one explicitly authorized separate-tenant pilot can prove P0-B two-tenant capability snapshot and real runtime schema readback without trading cohorts, schedules, proposals, consultation, or shared/foreign Memory. This Gen 4 PR head is not yet merged, deployed, or accepted; completion_tracks.hosted remains external_wait until deployed on its paired dev release and verified live."
+    "note": "Delivery states merged, deployed, and accepted are tracked separately. Generation 4 on PR #8407 (P0B_REPAIR_EXISTING_OWNER_READONLY_SESSION_TO_FINISH_ORIGINAL_AC + DEC04_P0B_EXISTING_RESOLVER_SCOPE_ADMITTED; supersedes rejected head 4d1127137b58b4c173dbccc26cd524dd886deda2) adds the default-closed, owner-verified snapshot-only research_readonly pilot across the existing shared Persona policy resolver, Persona owner, Gateway agent sync, adapter provisioning, broker, and plugin without trading cohorts, schedules, proposals, consultation, native filesystem read, or shared/foreign Memory. This PR head is not yet merged, deployed, or accepted; completion_tracks.hosted remains external_wait until deployed on its paired dev release and verified live."
+  },
+  "codex_reject_4d1127137_closure": {
+    "rejected_head": "4d1127137b58b4c173dbccc26cd524dd886deda2",
+    "prior_evidence_status": "superseded_by_this_head",
+    "reason_codes": [
+      "P0B_PR8407_WORKSPACE_REVIEW_FINDING",
+      "DEC04_P0B_EXISTING_RESOLVER_SCOPE_ADMITTED"
+    ],
+    "findings_closed": [
+      {
+        "id": "P1-research-readonly-native-read-workspace-boundary",
+        "finding": "PR #8407 head 4d1127137 granted native read to research_readonly without proved Gateway filesystem confinement, and plugins/pantheon-persona-tools/src/index.ts exempted native read from session narrowing on research_readonly sessions.",
+        "fix": "Removed native read from PERSONA_RESEARCH_READONLY_TOOL_PROFILE (allow=['persona_capability_snapshot'], explicit 'read' in deny), assert_persona_research_readonly_tool_profile, build_research_readonly_persona_soul, Persona owner snapshot write ceiling (_RESEARCH_READONLY_ALLOWED_TOOLS = {'persona_capability_snapshot'}), broker RESEARCH_READONLY_PURPOSE_ALLOWED, and plugin before_tool_call defense-in-depth (session cache now records purpose and blocks native read when purpose === 'research_readonly', while preserving ordinary daily_cycle behavior).",
+        "anchor_commit": "5b374d05dd6a2a86336eea5d54fe767a312e96e2",
+        "proof_tests": [
+          "integrations/openclaw/test_persona_agent_sync.py::test_research_readonly_tool_profile_validator_revision_and_soul",
+          "integrations/openclaw/plugins/pantheon-persona-tools/test/index.test.ts::research_readonly session allows capability_snapshot with observed schema and blocks proposal, memory, native read, and host tools",
+          "services/persona/test_persona_cycle_controller.py::test_research_readonly_pilot_stays_outside_daily_cycle_cohort_and_fails_closed_on_escalation",
+          "services/openclaw-gateway-adapter/test_persona_tool_broker.py::test_p0b_research_readonly_second_tenant_end_to_end_owner_adapter_broker_and_direct_refusals",
+          "services/openclaw-gateway-adapter/test_persona_tool_broker.py::test_p0b_research_readonly_real_compiled_plugin_http_roundtrip"
+        ],
+        "verified_outcome": "Compiled plugin (dist/src/index.js) probe with warmed research_readonly session (allowed_tools=['persona_capability_snapshot'], purpose='research_readonly') blocked native read path='/tmp/outside-workspace-review-sentinel' with {block: true, blockReason: 'tool read is outside the persona tool profile'} and 0 additional broker calls, while ordinary daily_cycle session preserved native read (hook result=null)."
+      },
+      {
+        "id": "P2-single-shared-capability-evaluator-consolidation",
+        "finding": "services/persona/write_owner.py duplicated action-capability evaluation logic in _evaluate_research_readonly_action_capability instead of consolidating into the single existing authority services/control-plane/persona/persona_policy_resolver.py::evaluate_participant_action_capability.",
+        "fix": "After Human/Ops admitted services/control-plane/persona/persona_policy_resolver.py via artifact-contract add (DEC04_P0B_EXISTING_RESOLVER_SCOPE_ADMITTED), consolidated research_readonly evaluation into evaluate_participant_action_capability (sharing envelope, owner availability, active/lifecycle, receipt authority, expiry/revocation, referenced PersonaPolicyResolver policy, and governed data health / failed_policy_gates, deriving readonly ceiling from PERSONA_RESEARCH_READONLY_TOOL_PROFILE['allow'] via local import so top-level persona_policy_resolver remains stdlib-only), removed _evaluate_research_readonly_action_capability from services/persona/write_owner.py, and routed all /api/personas/{id}/action-capability paths (including owner_available=False) through evaluate_participant_action_capability while keeping snapshot persistence/binding in write_owner.py.",
+        "commit": "bfdaa6bdd0af9806dc250ff339bb30a039c1e3ac",
+        "proof_tests": [
+          "services/persona/test_persona_cycle_controller.py::test_evaluate_participant_action_capability_consolidates_research_readonly_and_preserves_daily_boundaries",
+          "services/control-plane/persona/test_persona_policy_resolver.py (standalone stdlib python3 unittest: 33 OK)",
+          "services/persona/test_meeting_action_execution.py (all daily/consultation/gated-data tests passing)"
+        ],
+        "verified_outcome": "Duplicate evaluator removed (not hasattr(write_owner, '_evaluate_research_readonly_action_capability')); single shared resolver enforces snapshot-only ceiling, tenant/scope binding, receipt authority, expiry/revocation, referenced policy resolution, and governed data health/failed_policy_gates for research_readonly while keeping ordinary daily/consultation behavior and all existing consumers passing."
+      }
+    ]
   },
   "generation_4_bounded_research_readonly_path": {
     "reason_code": "P0B_REPAIR_EXISTING_OWNER_READONLY_SESSION_TO_FINISH_ORIGINAL_AC",
     "preflight_evidence_ref": "/home/chloe_ong_dev_cctech_support_com/.gemini/antigravity-cli/brain/1e6606d9-9507-43b7-8808-dfc9dc1af9db/scratch/dec3_p0b_second_tenant_preflight_47182018543.json (SHA-256 2b329672f0690e22c261670acaaacab41928076810a7e461042bd12d060148be)",
-    "summary": "Repaired the missing bounded research_readonly acceptance path across already-declared owner files without new credentials, services, storage writers, recurring jobs, or broad toggles. Default closed: ordinary personas, non-opted-in research_only personas, consult_panel/agora_servant identities, and consultation remain completely unchanged and denied for research_readonly. Opt-in requires trusted Persona-owner metadata (research_readonly_enabled=true, execution_authority='none', explicit tenant_id, lifecycle_state='research_only', never advancing into consultable/paper/live trading states) plus an explicit owner-issued scope='research_readonly' capability snapshot bounded to {read, persona_capability_snapshot}. Gateway ensure verifies live Persona owner authorization before stamping PERSONA_RESEARCH_READONLY_TOOL_PROFILE (allow=[read, persona_capability_snapshot], deny=[exec, process, write, edit, apply_patch, browser, web_fetch, web_search, persona_proposal_submit, persona_memory_recall, persona_mental_model_read], exec.security='deny') with zero memory materialization, and /agents/persona/memory/materialize refuses research_readonly agents. PersonaToolBroker enforces bidirectional profile/purpose isolation (research_readonly profile <-> research_readonly purpose only), verifies live Persona owner authority at register_run and call time, and refuses proposal submission, memory recall (facts and own), mental-model read, consultation, and forbidden tools even on direct broker calls.",
+    "summary": "Repaired the missing bounded snapshot-only research_readonly acceptance path across already-declared owner files without new credentials, services, storage writers, recurring jobs, duplicate evaluators, or broad toggles. Default closed: ordinary personas, non-opted-in research_only personas, consult_panel/agora_servant identities, and consultation remain completely unchanged and denied for research_readonly. Opt-in requires trusted Persona-owner metadata (research_readonly_enabled=true, execution_authority='none', explicit tenant_id, lifecycle_state='research_only', never advancing into consultable/paper/live trading states) plus an explicit owner-issued scope='research_readonly' capability snapshot bounded strictly to {'persona_capability_snapshot'} (native 'read' excluded and denied). Both ordinary daily/consultation and research_readonly evaluations run through the single shared authority services/control-plane/persona/persona_policy_resolver.py::evaluate_participant_action_capability (sharing envelope, owner health, active/lifecycle, receipt authority, expiry/revocation, referenced policy resolution, and governed data health/failed_policy_gates). Gateway ensure verifies live Persona owner authorization before stamping PERSONA_RESEARCH_READONLY_TOOL_PROFILE (allow=['persona_capability_snapshot'], deny=['read', 'exec', 'process', 'write', 'edit', 'apply_patch', 'browser', 'web_fetch', 'web_search', 'persona_proposal_submit', 'persona_memory_recall', 'persona_mental_model_read'], exec.security='deny') with zero memory materialization, and /agents/persona/memory/materialize refuses research_readonly agents. PersonaToolBroker enforces bidirectional profile/purpose isolation (research_readonly profile <-> research_readonly purpose only), verifies live Persona owner authority at register_run and call time, and refuses native read, proposal submission, memory recall (facts and own), mental-model read, consultation, and forbidden tools even on direct broker calls; plugin before_tool_call also blocks native read on research_readonly sessions.",
     "changed_files": [
+      {
+        "path": "services/control-plane/persona/persona_policy_resolver.py",
+        "symbols": [
+          "_RESEARCH_READONLY_PURPOSE",
+          "_RESEARCH_READONLY_BLOCKING_RESTRICTIONS",
+          "_NON_LIVE_CAPITAL_PURPOSES",
+          "evaluate_participant_action_capability"
+        ],
+        "role": "Single shared policy/capability evaluator for ordinary daily/consultation and opted-in snapshot-only research_readonly runs (envelope, owner health, lifecycle, receipt authority, expiry/revocation, referenced policy, and governed data health/failed_policy_gates); top-level module remains stdlib-only."
+      },
       {
         "path": "integrations/openclaw/persona_agent_sync.py",
         "symbols": [
@@ -54,21 +104,20 @@
           "desired_agent_spec",
           "sync_persona_agents"
         ],
-        "role": "Least-privilege research_readonly tool profile, validator, deterministic revision, and read-only SOUL renderer; ordinary trading profile/validator untouched."
+        "role": "Least-privilege snapshot-only research_readonly tool profile (allow=['persona_capability_snapshot'], explicit 'read' in deny), validator, deterministic revision, and read-only SOUL renderer; ordinary trading profile/validator untouched."
       },
       {
         "path": "services/persona/write_owner.py",
         "symbols": [
           "_validate_research_readonly_persona",
           "_validate_research_readonly_snapshot_write",
-          "_evaluate_research_readonly_action_capability",
           "PersistentPersonaOwner.create",
           "PersistentPersonaOwner._patched_record",
           "PersistentCapabilitySnapshotOwner.get_for_persona",
           "action_capability",
           "upsert_capability_snapshot"
         ],
-        "role": "Fail-closed owner opt-in enforcement, lifecycle escalation lock, snapshot write ceiling, scope-separated get_for_persona, and bounded run_purpose='research_readonly' evaluation on GET /api/personas/{id}/action-capability."
+        "role": "Fail-closed owner opt-in enforcement, lifecycle escalation lock, snapshot-only write ceiling, scope-separated get_for_persona, and snapshot binding/persistence on GET /api/personas/{id}/action-capability delegating all evaluation to evaluate_participant_action_capability (duplicate evaluator removed)."
       },
       {
         "path": "services/openclaw-gateway-adapter/persona_tool_broker.py",
@@ -85,7 +134,7 @@
           "PersonaToolBroker._mental_model",
           "PersonaToolBroker._proposal"
         ],
-        "role": "Bidirectional profile/purpose separation, mandatory live owner verification at registration and readback, and defense-in-depth refusals for proposals, shared/private memory, mental model, and consultation even on direct broker calls."
+        "role": "Bidirectional profile/purpose separation, snapshot-only purpose ceiling, mandatory live owner verification at registration and readback, and defense-in-depth refusals for native read, proposals, shared/private memory, mental model, and consultation even on direct broker calls."
       },
       {
         "path": "services/openclaw-gateway-adapter/main.py",
@@ -99,28 +148,31 @@
       },
       {
         "path": "integrations/openclaw/plugins/pantheon-persona-tools/src/index.ts",
-        "symbols": ["TOOL_SPECS"],
-        "role": "Updated persona_capability_snapshot tool description for authorized daily-cycle or research-readonly runs; hook/schema provenance unchanged."
+        "symbols": ["TOOL_SPECS", "rememberSessionTools", "before_tool_call"],
+        "role": "Updated persona_capability_snapshot description and added purpose-aware session cache defense-in-depth blocking native read on research_readonly sessions while preserving ordinary daily_cycle behavior."
       },
       {
         "path": "integrations/openclaw/test_persona_agent_sync.py",
         "symbols": ["test_research_readonly_tool_profile_validator_revision_and_soul"],
-        "role": "Profile validator, revision, ordinary/readonly separation, and SOUL regression."
+        "role": "Snapshot-only profile validator (rejecting native read), revision, ordinary/readonly separation, and SOUL regression."
       },
       {
         "path": "integrations/openclaw/test_trading_persona_agent_adapter.py",
         "symbols": ["test_research_readonly_ensure_requires_owner_verification_and_denies_memory_materialization"],
-        "role": "Adapter ensure owner verification, zero memory materialization, and materialize denial regression."
+        "role": "Adapter ensure owner verification, snapshot-only profile assertion, zero memory materialization, and materialize denial regression."
       },
       {
         "path": "integrations/openclaw/plugins/pantheon-persona-tools/test/index.test.ts",
-        "symbols": ["research_readonly session allows capability_snapshot with observed schema and blocks proposal, memory, and non-read tools"],
-        "role": "Plugin llm_input/before_tool_call/execute regression for research_readonly sessions."
+        "symbols": ["research_readonly session allows capability_snapshot with observed schema and blocks proposal, memory, native read, and host tools"],
+        "role": "Plugin llm_input/before_tool_call/execute regression proving outside-workspace native read denial on research_readonly sessions."
       },
       {
         "path": "services/persona/test_persona_cycle_controller.py",
-        "symbols": ["test_research_readonly_pilot_stays_outside_daily_cycle_cohort_and_fails_closed_on_escalation"],
-        "role": "Proves is_daily_cycle_persona=False, daily_cycle action-capability fail-closed, lifecycle escalation refusal, snapshot tool ceiling, cross-tenant 404, and immediate opt-out/suspension revocation."
+        "symbols": [
+          "test_research_readonly_pilot_stays_outside_daily_cycle_cohort_and_fails_closed_on_escalation",
+          "test_evaluate_participant_action_capability_consolidates_research_readonly_and_preserves_daily_boundaries"
+        ],
+        "role": "Proves is_daily_cycle_persona=False, daily_cycle action-capability fail-closed, lifecycle escalation refusal, snapshot-only write ceiling (rejecting native read and proposal_submit), cross-tenant 404, immediate opt-out/suspension revocation, duplicate evaluator removal, shared resolver policy/data-health/gate enforcement, and strict daily vs research_readonly boundaries."
       },
       {
         "path": "services/openclaw-gateway-adapter/test_persona_tool_broker.py",
@@ -128,11 +180,13 @@
           "test_p0b_research_readonly_second_tenant_end_to_end_owner_adapter_broker_and_direct_refusals",
           "test_p0b_research_readonly_real_compiled_plugin_http_roundtrip"
         ],
-        "role": "Full two-tenant HTTP owner+adapter+broker proof (v1/v2 revision isolation, cross-tenant 404, direct broker call refusals, outage/revocation) PLUS real compiled Node.js plugin -> real uvicorn Adapter HTTP -> real uvicorn Persona owner HTTP round-trip."
+        "role": "Full two-tenant HTTP owner+adapter+broker proof (v1/v2 revision isolation, cross-tenant 404, snapshot-only direct broker call refusals, outage/revocation) PLUS real compiled Node.js plugin -> real uvicorn Adapter HTTP -> real uvicorn Persona owner HTTP round-trip including outside-workspace native read denial."
       }
     ],
     "guardrails_verified": {
       "default_closed_for_non_opted_in_personas": true,
+      "snapshot_only_no_native_filesystem_read": true,
+      "single_shared_policy_evaluator_no_duplicate": true,
       "outside_trading_cohorts_and_schedules": true,
       "trusted_owner_verified_at_ensure_register_and_call": true,
       "refuses_proposal_consultation_memory_writes_trading_capital_direct_broker_calls": true,
@@ -141,40 +195,55 @@
       "strictly_within_declared_artifact_contract": true
     },
     "diff_budget_vs_origin_dev": {
-      "base_sha": "0dc89ced56efbfa181fadb35c9ac14637001cade",
-      "production": "+598 / -37 (net +561)",
-      "test": "+1094 / -0 (net +1094)"
+      "base_sha": "1ef7e957ac5489737a103ef44dc6312b6d23bec4",
+      "production": "+597 / -78 (net +519)",
+      "test": "+1379 / -0 (net +1379)"
     },
     "verification_commands": [
       {
+        "command": "python3 -m unittest discover -s services/control-plane/persona -p 'test_persona_policy_resolver.py'",
+        "exit_code": 0,
+        "result": "Ran 33 tests in 0.002s (OK; verifies stdlib-only standalone module loading)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/persona/test_panel_persona_bootstrap.py services/control-plane/persona/test_main.py services/control-plane/persona/test_persona_policy_resolver.py",
+        "exit_code": 0,
+        "result": "44 passed, 3 subtests passed in 7.85s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_persona_meetings.py -k capability && .venv-pantheon/bin/python3 -m pytest -q services/consultation/tests/test_panel_deployed_config.py services/consultation/tests/test_persona_panel_integration.py",
+        "exit_code": 0,
+        "result": "9 passed in 3.10s + 16 passed in 24.31s"
+      },
+      {
         "command": ".venv-pantheon/bin/python3 -m pytest -q integrations/openclaw/test_persona_agent_sync.py integrations/openclaw/test_trading_persona_agent_adapter.py integrations/openclaw/test_persona_ooda_runtime.py services/openclaw-gateway-adapter/test_persona_tool_broker.py services/openclaw-gateway-adapter/test_persona_memory_materialize_query.py services/openclaw-gateway-adapter/tests/test_persona_tool_runtime_schema_probe.py services/openclaw-gateway-adapter/test_main.py services/control-plane/bff/tests/test_risk_runtime_capability.py services/control-plane/bff/tests/test_bff_consol_skills_mcp_registry_contract.py services/control-plane/bff/tests/test_tools_integrations_router.py services/persona/test_persona_owner_read_roles.py services/persona/test_owner_port_health.py",
         "exit_code": 0,
-        "result": "377 passed, 4 skipped, 35 subtests passed in 120.06s"
+        "result": "378 passed, 4 skipped, 35 subtests passed in 102.42s"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py -k research_readonly",
         "exit_code": 0,
-        "result": "2 passed in 5.78s (includes real compiled Node.js dist/src/index.js plugin -> real uvicorn Adapter HTTP -> real uvicorn Persona write_owner HTTP round-trip)"
+        "result": "2 passed in 6.10s (includes real compiled Node.js dist/src/index.js plugin -> real uvicorn Adapter HTTP -> real uvicorn Persona write_owner HTTP round-trip)"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py",
         "exit_code": 0,
-        "result": "133 passed in 129.57s"
+        "result": "134 passed in 125.84s"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_meeting_action_execution.py services/openclaw-gateway-adapter/test_consult_agent_provisioning.py services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py services/openclaw-gateway-adapter/tests/test_persona_tool_broker_memory_credential.py services/control-plane/bff/personas/test_fleet_classification.py",
         "exit_code": 0,
-        "result": "238 passed, 1 skipped in 144.44s"
+        "result": "238 passed, 1 skipped in 140.25s"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_tool_workflow_bridge.py services/openclaw-gateway-adapter/test_compose_activation.py scripts/test_openclaw_gateway_plugin_rollback_contract.py",
         "exit_code": 0,
-        "result": "74 passed + 5 passed/4 skipped"
+        "result": "79 passed, 4 skipped in 5.24s"
       },
       {
         "command": "cd integrations/openclaw/plugins/pantheon-persona-tools && npm run typecheck && npm test",
         "exit_code": 0,
-        "result": "25 passed, 0 failed; tsc --noEmit clean"
+        "result": "25 passed, 0 failed; tsc --noEmit clean; compiled-plugin probe confirmed research_readonly blocks native read (/tmp/outside-workspace-review-sentinel) with 0 extra broker calls while ordinary daily_cycle preserves native read"
       },
       {
         "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && git diff --check",
