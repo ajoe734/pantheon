@@ -1199,11 +1199,11 @@ def build_postgres_event_reader(
 _READ_FAILURE_URL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s'\"\\<>)\]}]+)")
 _READ_FAILURE_QUERY_RE = re.compile(r"\?[^\s'\"\\<>)\]}]+")
 _READ_FAILURE_HEADERS_START_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_-])(?:\\{0,7}['\"])?(?:[A-Za-z0-9]+[_-])?headers(?:\\{0,7}['\"])?"
+    r"(?i)(?:(?<![A-Za-z0-9_\\-])|(?<=\\[nrt]))(?:\\*['\"])?(?:[A-Za-z0-9]+[_-])*headers?(?:\\*['\"])?"
     r"(?:\s*[:=]\s*(?:[{\[(]|[A-Za-z_][A-Za-z0-9_.]*\()|\()"
 )
 _READ_FAILURE_HEADERS_PREFIX_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9_-])(?:\\{0,7}['\"])?(?:[A-Za-z0-9]+[_-])?headers(?:\\{0,7}['\"])?[ \t]*(?P<sep>[:=])[ \t]*"
+    r"(?i)(?:(?<![A-Za-z0-9_\\-])|(?<=\\[nrt]))(?:\\*['\"])?(?:[A-Za-z0-9]+[_-])*headers?(?:\\*['\"])?[ \t]*(?P<sep>[:=])[ \t]*"
 )
 _READ_FAILURE_HEADER_NAMES = (
     r"authorization|proxy-authorization|www-authenticate|proxy-authenticate|"
@@ -1211,27 +1211,31 @@ _READ_FAILURE_HEADER_NAMES = (
     r"[a-z0-9]+(?:-[a-z0-9]+)*-(?:key|token|secret|auth|cred|credential|credentials|password|passwd|signature|session)"
 )
 _READ_FAILURE_HEADER_TUPLE_PREFIX_RE = re.compile(
-    rf"(?i)\(\s*(?:\\{{0,7}}['\"])(?P<name>{_READ_FAILURE_HEADER_NAMES})(?:\\{{0,7}}['\"])\s*,\s*"
+    rf"(?i)(?P<open>[\(\[])\s*(?:\\*['\"])(?P<name>{_READ_FAILURE_HEADER_NAMES})(?:\\*['\"])\s*,\s*"
 )
 _READ_FAILURE_HEADER_PREFIX_RE = re.compile(
-    rf"(?i)(?<![A-Za-z0-9_-])(?:\\{{0,7}}['\"])?(?P<name>{_READ_FAILURE_HEADER_NAMES})(?:\\{{0,7}}['\"])?[ \t]*[:=][ \t]*"
+    rf"(?i)(?:(?<![A-Za-z0-9_\\-])|(?<=\\[nrt]))(?:\\*['\"])?(?P<name>{_READ_FAILURE_HEADER_NAMES})(?:\\*['\"])?[ \t]*[:=][ \t]*"
 )
-_READ_FAILURE_AUTH_SCHEME_RE = re.compile(r"(?i)\b(bearer|basic|token|apikey)\s+[A-Za-z0-9._~+/=-]{4,}")
-_READ_FAILURE_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)?")
+_READ_FAILURE_AUTH_SCHEME_RE = re.compile(
+    r"(?i)(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))(bearer|basic|token|apikey)\s+[A-Za-z0-9._~+/=-]{4,}"
+)
+_READ_FAILURE_JWT_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)?"
+)
 _READ_FAILURE_PROVIDER_SECRET_RE = re.compile(
-    r"\b(?:sk|pk|ghp|gho|ghs|ghu|github_pat|xox[baprs]|AKIA)[A-Za-z0-9_-]{8,}\b"
+    r"(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))(?:sk|pk|ghp|gho|ghs|ghu|github_pat|xox[baprs]|AKIA)[A-Za-z0-9_-]{8,}\b"
 )
 _READ_FAILURE_SECRET_KV_PREFIX_RE = re.compile(
-    r"(?i)(?<![A-Za-z0-9])(?:\\{0,7}['\"])?(?:"
+    r"(?i)(?:(?<![A-Za-z0-9\\])|(?<=\\[nrt]))(?:\\*['\"])?(?:"
     r"password|passwd|pwd|secret|token|access[_-]?token|refresh[_-]?token|id[_-]?token|"
     r"api[_-]?key|apikey|subscription[_-]?key|access[_-]?key|secret[_-]?key|signing[_-]?key|"
     r"oauth|auth|authorization|cred|credential|credentials|private[_-]?key|"
     r"client[_-]?secret|session[_-]?id|session|cookie|dsn|connection[_-]?string"
-    r")(?:\\{0,7}['\"])?[ \t]*[:=][ \t]*"
+    r")(?:\\*['\"])?[ \t]*[:=][ \t]*"
 )
 _READ_FAILURE_UNQUOTED_SECRET_RE = re.compile(r"(?:\[redacted\]|[^\s,;'\")\]}])+")
-_READ_FAILURE_UNQUOTED_HEADER_RE = re.compile(r"[^\r\n,}\]]+")
-_READ_FAILURE_UNQUOTED_HEADERS_EQ_RE = re.compile(r"[^\r\n,}\])]+")
+_READ_FAILURE_UNQUOTED_HEADER_RE = re.compile(r"[^\r\n]+")
+_READ_FAILURE_NULL_VALUE_RE = re.compile(r"(?i)(?:none|null)(?=$|[\s,;)\]}])")
 
 
 def _strip_url_credentials_and_query(match: re.Match[str]) -> str:
@@ -1242,6 +1246,10 @@ def _strip_url_credentials_and_query(match: re.Match[str]) -> str:
     path = "" if slash_idx == -1 else rest[slash_idx:]
     if "@" in authority:
         authority = "[redacted]@" + authority.rsplit("@", 1)[1]
+    elif ":" in authority and not authority.startswith("["):
+        _, after_colon = authority.split(":", 1)
+        if not (after_colon.isdigit() and 1 <= len(after_colon) <= 5 and int(after_colon) <= 65535):
+            authority = "[redacted]"
     return f"{scheme}{authority}{path}"
 
 
@@ -1253,9 +1261,14 @@ def _count_leading_backslashes(text: str, idx: int) -> int:
     return end - idx
 
 
-def _scan_quoted_string(text: str, idx: int, *, in_container: bool = False) -> Optional[int]:
+def _scan_quoted_string(text: str, idx: int) -> Optional[int]:
     """Scan an unescaped or backslash-escaped quoted string starting at idx.
 
+    Supports arbitrary JSON/repr escaping depths (0, odd, or positive even
+    leading backslash runs). Conservatively closes only on a matching quote
+    preceded by the exact opening backslash depth so inner escaped quotes
+    (which carry strictly more backslashes, including repr-doubled escapes
+    such as ``\\"`` inside ``"..."``) never terminate scanning early.
     Returns the index immediately after its matching closing quote, len(text)
     if unclosed/truncated (conservative redaction), or None if idx does not
     start a quoted string.
@@ -1267,10 +1280,7 @@ def _scan_quoted_string(text: str, idx: int, *, in_container: bool = False) -> O
     q_pos = idx + bs_open
     if q_pos >= length or text[q_pos] not in ('"', "'"):
         return None
-    if bs_open > 0 and bs_open % 2 == 0:
-        return None
     q_open = text[q_pos]
-    step = 2 * (bs_open + 1)
     pos = q_pos + 1
     while pos < length:
         ch = text[pos]
@@ -1278,14 +1288,7 @@ def _scan_quoted_string(text: str, idx: int, *, in_container: bool = False) -> O
             run_bs = _count_leading_backslashes(text, pos)
             after = pos + run_bs
             if after < length and text[after] == q_open:
-                if run_bs >= bs_open and (run_bs - bs_open) % step == 0:
-                    if in_container and bs_open == 0 and run_bs > 0:
-                        probe = after + 1
-                        while probe < length and text[probe].isspace():
-                            probe += 1
-                        if probe < length and text[probe] not in (",", ":", "}", "]", ")"):
-                            pos = after + 1
-                            continue
+                if run_bs == bs_open:
                     return after + 1
                 pos = after + 1
             else:
@@ -1306,13 +1309,13 @@ def _scan_container(text: str, idx: int) -> int:
     close_ch = {"{": "}", "[": "]", "(": ")"}[open_ch]
     depth = 0
     while idx < length:
-        q_end = _scan_quoted_string(text, idx, in_container=True)
+        q_end = _scan_quoted_string(text, idx)
         if q_end is not None:
             idx = q_end
             continue
         ch = text[idx]
         if ch == "\\":
-            idx += 2
+            idx += _count_leading_backslashes(text, idx)
             continue
         if ch == open_ch:
             depth += 1
@@ -1351,22 +1354,26 @@ def _redact_headers_string_values(text: str) -> str:
         val_start = match.end()
         if text.startswith("[redacted]", val_start):
             end = val_start + len("[redacted]")
-            out.append(text[pos:end])
-            pos = end
-            continue
+            if end == length or text[end] in " \t\r\n,;'\")]}":
+                out.append(text[pos:end])
+                pos = end
+                continue
         q_end = _scan_quoted_string(text, val_start)
         if q_end is not None:
             out.append(text[pos:match.start()])
             out.append("headers=[redacted]")
             pos = q_end
             continue
-        if match.group("sep") == "=":
-            tok = _READ_FAILURE_UNQUOTED_HEADERS_EQ_RE.match(text, val_start)
-            if tok is not None and tok.group(0).strip().lower() not in ("none", "null", ""):
-                out.append(text[pos:match.start()])
-                out.append("headers=[redacted]")
-                pos = tok.end()
-                continue
+        null_match = _READ_FAILURE_NULL_VALUE_RE.match(text, val_start)
+        if null_match is not None:
+            out.append(text[pos:null_match.end()])
+            pos = null_match.end()
+            continue
+        if text[val_start:].strip():
+            out.append(text[pos:match.start()])
+            out.append("headers=[redacted]")
+            pos = length
+            break
         out.append(text[pos:val_start])
         pos = val_start
     return "".join(out)
@@ -1381,22 +1388,24 @@ def _redact_header_tuples(text: str) -> str:
         if match is None:
             out.append(text[pos:])
             break
+        open_ch = match.group("open")
+        close_ch = ")" if open_ch == "(" else "]"
         val_start = match.end()
         q_end = _scan_quoted_string(text, val_start)
         if q_end is not None:
             end = q_end
             while end < length and text[end].isspace():
                 end += 1
-            if end < length and text[end] == ")":
+            if end < length and text[end] == close_ch:
                 end += 1
         else:
             end = val_start
-            while end < length and text[end] not in (")", "\r", "\n"):
+            while end < length and text[end] not in (close_ch, "\r", "\n"):
                 end += 1
-            if end < length and text[end] == ")":
+            if end < length and text[end] == close_ch:
                 end += 1
         out.append(text[pos:match.start()])
-        out.append(f"({match.group('name')}: [redacted])")
+        out.append(f"{open_ch}{match.group('name')}: [redacted]{close_ch}")
         pos = end
     return "".join(out)
 
@@ -1419,9 +1428,10 @@ def _redact_keyed_values(
         val_start = match.end()
         if text.startswith("[redacted]", val_start):
             end = val_start + len("[redacted]")
-            out.append(text[pos:end])
-            pos = end
-            continue
+            if end == length or text[end] in " \t\r\n,;'\")]}":
+                out.append(text[pos:end])
+                pos = end
+                continue
         q_end = _scan_quoted_string(text, val_start)
         if q_end is not None:
             end = q_end

@@ -1008,6 +1008,74 @@ class PaperAccountDurableHistoryReadFailureDiagnosticTest(unittest.TestCase):
                 ["SYNTHETIC_UNCLOSED_TUPLE"],
                 "(X-Service-Cred: [redacted])",
             ),
+            (
+                "repr_double_json_password_even_escapes",
+                repr(_json.dumps(_json.dumps({"password": "SYNTHETIC_SECRET_987", "detail": "503"}))),
+                ["SYNTHETIC_SECRET_987"],
+                "503",
+            ),
+            (
+                "repr_double_json_headers_string_even_escapes",
+                repr(
+                    _json.dumps(
+                        _json.dumps(
+                            {"headers": "Custom: prefix, SYNTHETIC_SECRET_987", "detail": "503"}
+                        )
+                    )
+                ),
+                ["SYNTHETIC_SECRET_987", "Custom:"],
+                "503",
+            ),
+            (
+                "unquoted_colon_delimited_headers_string",
+                "request failed headers: Custom: SYNTHETIC_SECRET_987",
+                ["SYNTHETIC_SECRET_987", "Custom:"],
+                "request failed headers=[redacted]",
+            ),
+            (
+                "unquoted_colon_delimited_headers_with_comma_and_multiline",
+                "request failed headers: Custom: prefix, SYNTHETIC_SECRET_987\nOther: SYNTHETIC_SECRET_988",
+                ["SYNTHETIC_SECRET_987", "SYNTHETIC_SECRET_988", "Custom:"],
+                "request failed headers=[redacted]",
+            ),
+            (
+                "truncated_even_escape_password_and_headers_strings",
+                repr(_json.dumps(_json.dumps({"password": "SYNTHETIC_SECRET_987", "detail": "503"})))[:-20],
+                ["SYNTHETIC_SECRET_987"],
+                "password",
+            ),
+            (
+                "truncated_even_escape_headers_string",
+                repr(
+                    _json.dumps(
+                        _json.dumps(
+                            {"headers": "Custom: prefix, SYNTHETIC_SECRET_987", "detail": "503"}
+                        )
+                    )
+                )[:-20],
+                ["SYNTHETIC_SECRET_987", "Custom:"],
+                "headers=[redacted]",
+            ),
+            (
+                "repr_single_json_inner_quote_password_and_headers_mapping",
+                repr(_json.dumps({"password": 'a"bSYNTHETIC_SECRET_987', "detail": "503"}))
+                + " "
+                + repr(
+                    _json.dumps(
+                        {"headers": {"X-Auth": 'a"}bSYNTHETIC_SECRET_988'}, "status": 504}
+                    )
+                ),
+                ["SYNTHETIC_SECRET_987", "SYNTHETIC_SECRET_988", "X-Auth"],
+                "504",
+            ),
+            (
+                "repr_escaped_newline_secret_and_truncated_url_credentials",
+                repr("err\npassword=SYNTHETIC_SECRET_987")
+                + " "
+                + 'connect failed https://dbuser:SYNTHETIC_SECRET_988',
+                ["SYNTHETIC_SECRET_987", "SYNTHETIC_SECRET_988"],
+                "https://[redacted]",
+            ),
         ]
 
         for label, payload, forbidden, expected_fragment in cases:
