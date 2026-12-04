@@ -3014,3 +3014,314 @@ def test_collector_weekly_community_theme_fabricated_citation_and_prohibited_lic
     assert s_lic.list_all() == []
     assert [e["outcome"] for e in l_lic.events(prohibited_theme.source_id)] == ["admission_denied"]
     assert "LICENSE_SCOPE_PROHIBITED" in l_lic.events(prohibited_theme.source_id)[0]["detail"]
+
+
+# --- DISTILLATION-SHARED-BUDGET-COMPILE-HANDOFF-20261204 ---------------------
+
+
+def test_compile_reserve_preserves_sixth_lifetime_call_and_honest_accounting(tmp_path, monkeypatch):
+    """With compile reserve enabled, extraction caps at 5 lifetime calls across versions
+    so the 6th lifetime call stays available for compile, while hard limits (400/day,
+    3/day/source, 6/source) and atomic concurrent reservation hold."""
+    import threading
+    from datetime import datetime, timedelta, timezone
+
+    day1 = "2026-12-03"
+    day2 = "2026-12-04"
+    day3 = "2026-12-05"
+    current_day = [day1]
+    monkeypatch.setattr(hypothesis_card, "_today", lambda: current_day[0])
+
+    ledger = ExtractionLedger(tmp_path / "reserve.sqlite", daily_cap=400, reserve_compile_slot=True)
+    assert ledger.daily_cap == 400
+    assert ledger.reserve_compile_slot is True
+
+    # Day 1: 3 extraction calls across versions hit the 3/day/source limit.
+    assert [ledger.reserve_attempt("src-1", f"v{i}") for i in range(3)] == [hypothesis_card.RESERVED] * 3
+    assert ledger.reserve_attempt("src-1", "v3") == hypothesis_card.RECORD_DAILY_LIMIT
+    assert ledger.reserve_attempt("src-1", "v3", step="compile") == hypothesis_card.RECORD_DAILY_LIMIT
+    assert ledger.can_attempt("src-1", "v3", step="extraction") == hypothesis_card.RECORD_DAILY_LIMIT
+    assert ledger.can_attempt("src-1", "v3", step="compile") == hypothesis_card.RECORD_DAILY_LIMIT
+
+    # Day 2: 4th call succeeds; two concurrent threads racing on the 5th extraction call
+    # must serialize atomically so exactly one reserves call #5 and the other gets RECORD_TOTAL_LIMIT.
+    current_day[0] = day2
+    assert ledger.reserve_attempt("src-1", "v4") == hypothesis_card.RESERVED
+    barrier = threading.Barrier(2)
+    race_results: list[str] = []
+
+    def racer(digest: str) -> None:
+        barrier.wait()
+        race_results.append(ledger.reserve_attempt("src-1", digest, step="extraction"))
+
+    t1 = threading.Thread(target=racer, args=("v5a",))
+    t2 = threading.Thread(target=racer, args=("v5b",))
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+    assert sorted(race_results) == [hypothesis_card.RECORD_TOTAL_LIMIT, hypothesis_card.RESERVED]
+    assert ledger.record_attempts("src-1") == {"total": 5, "today": 2, "last_reason": ""}
+    assert ledger.can_attempt("src-1", "v5c", step="extraction") == hypothesis_card.RECORD_TOTAL_LIMIT
+    assert ledger.can_attempt("src-1", "v5c", step="compile") == hypothesis_card.RESERVED
+
+    # Compile consumes the preserved 6th lifetime call; honest step accounting holds.
+    assert ledger.reserve_attempt("src-1", "v5c", step="compile") == hypothesis_card.RESERVED
+    summary = ledger.summary()
+    assert (summary["calls"], summary["extraction_calls"], summary["compile_calls"],
+            summary["distinct_sources"], summary["daily_cap"]) == (3, 2, 1, 1, 400)
+    assert ledger.record_attempts("src-1")["total"] == MAX_RECORD_ATTEMPTS_TOTAL == 6
+
+    # True hard limit of 6/source holds on Day 2 and Day 3 for both steps.
+    assert ledger.reserve_attempt("src-1", "v6", step="compile") == hypothesis_card.RECORD_TOTAL_LIMIT
+    current_day[0] = day3
+    assert ledger.reserve_attempt("src-1", "v7", step="extraction") == hypothesis_card.RECORD_TOTAL_LIMIT
+    assert ledger.reserve_attempt("src-1", "v7", step="compile") == hypothesis_card.RECORD_TOTAL_LIMIT
+    assert ledger.calls_today() == 0
+
+    # Global 400/day cap still bounds total calls across sources.
+    capped = ExtractionLedger(tmp_path / "cap.sqlite", daily_cap=2, reserve_compile_slot=True)
+    assert capped.reserve_attempt("s-a", step="extraction") == hypothesis_card.RESERVED
+    assert capped.reserve_attempt("s-a", step="compile") == hypothesis_card.RESERVED
+    assert capped.reserve_attempt("s-b", step="extraction") == hypothesis_card.DAILY_CAP_REACHED
+    assert capped.reserve_attempt("s-b", step="compile") == hypothesis_card.DAILY_CAP_REACHED
+    assert capped.calls_today() == 2
+
+
+def test_extraction_retries_acquire_card_on_fifth_call_and_compile_succeeds(tmp_path, monkeypatch):
+    """A card acquired after 4 extraction timeouts (on call #5) keeps its 6th lifetime call
+    for compilation, compiles into the confirmed seed output, and repeats spend 0 extraction calls."""
+    from services.source_ingestion.tests.test_hypothesis_compiler import _proposal
+
+    clock = [START]
+    monkeypatch.setattr(
+        hypothesis_card, "_today", lambda: time.strftime("%Y-%m-%d", time.gmtime(clock[0]))
+    )
+    counts = {"extract": 0, "propose": 0}
+
+    def transport(payload: dict[str, Any]) -> dict[str, Any]:
+        if payload["prompt"].startswith("Propose a factor_rule_v1"):
+            counts["propose"] += 1
+            return {
+                "output": {
+                    "structured_data": _proposal(),
+                    "usage": {"input_tokens": 2200, "output_tokens": 896},
+                }
+            }
+        counts["extract"] += 1
+        if counts["extract"] <= 4:
+            raise TimeoutError("HTTP request timed out")
+        return {
+            "output": {
+                "structured_data": {
+                    "is_abstained": False,
+                    "abstention_reason": None,
+                    "hypothesis_card": _card(sid="src-1", testability="testable"),
+                },
+                "usage": {"input_tokens": 1400, "output_tokens": 1650},
+            }
+        }
+
+    worker, queue, store, ledger, compiler, _ = _compiler_queue_worker(
+        tmp_path, transport, cap=400, clock=clock
+    )
+    assert ledger.reserve_compile_slot is True
+    worker.enqueue_from_source_record(_source("src-1"))
+
+    for _ in range(30):
+        worker.run_pending()
+        job = queue.get("src-1")
+        if job.status not in ("retry_wait", "pending"):
+            break
+        due = _epoch(job.next_attempt_at) if job.next_attempt_at else clock[0]
+        clock[0] = max(clock[0] + 1, due)
+
+    job = queue.get("src-1")
+    assert job.status == "done"
+    assert counts == {"extract": 5, "propose": 1}
+    assert ledger.record_attempts("src-1")["total"] == 6
+    summary = ledger.summary()
+    # Day 2 spent 2 extraction calls (calls #4 and #5) + 1 compile call (#6).
+    assert (summary["calls"], summary["extraction_calls"], summary["compile_calls"]) == (3, 2, 1)
+    seeds = list(store.list_all())
+    assert len(seeds) == 1
+    assert seeds[0].metadata["hypothesis_card"]["factor_rule_v1"]["rule_fingerprint"]
+    assert len(compiler.store.drafts()) == 1
+
+    # Refetching an unchanged article reuses the cached answer with 0 extraction and 0 compile calls.
+    clock[0] += 86400
+    worker.enqueue_from_source_record(_refetch(2, sid="src-1"))
+    repeat = worker.run_pending()
+    assert repeat.skipped == 1 and repeat.created == 0
+    assert counts == {"extract": 5, "propose": 1}
+    assert ledger.calls_today() == 0
+
+
+def test_fifth_call_card_at_daily_limit_defers_durably_and_compiles_next_day_without_reextract(
+    tmp_path, monkeypatch
+):
+    """When extraction acquires a valid card on call #5 which is also the 3rd call of Day 2,
+    compilation defers durably (attempts_deferred) to Day 3, reuses the cached card with 0
+    extraction calls, and compiles on call #6."""
+    from services.source_ingestion.tests.test_hypothesis_compiler import _proposal
+
+    clock = [START]
+    monkeypatch.setattr(
+        hypothesis_card, "_today", lambda: time.strftime("%Y-%m-%d", time.gmtime(clock[0]))
+    )
+    counts = {"extract": 0, "propose": 0}
+
+    def transport(payload: dict[str, Any]) -> dict[str, Any]:
+        if payload["prompt"].startswith("Propose a factor_rule_v1"):
+            counts["propose"] += 1
+            return {
+                "output": {
+                    "structured_data": _proposal(),
+                    "usage": {"input_tokens": 2100, "output_tokens": 896},
+                }
+            }
+        counts["extract"] += 1
+        if counts["extract"] <= 4:
+            raise TimeoutError("HTTP request timed out")
+        return {
+            "output": {
+                "structured_data": {
+                    "is_abstained": False,
+                    "abstention_reason": None,
+                    "hypothesis_card": _card(sid="src-1", testability="testable"),
+                },
+                "usage": {"input_tokens": 1400, "output_tokens": 1650},
+            }
+        }
+
+    worker, queue, store, ledger, compiler, _ = _compiler_queue_worker(
+        tmp_path, transport, cap=400, clock=clock
+    )
+    worker.enqueue_from_source_record(_source("src-1"))
+
+    # Day 1: 2 extraction timeouts -> total=2, today=2.
+    for _ in range(2):
+        worker.run_pending()
+        job = queue.get("src-1")
+        clock[0] = max(clock[0] + 1, _epoch(job.next_attempt_at))
+    assert counts == {"extract": 2, "propose": 0}
+    assert ledger.record_attempts("src-1")["total"] == 2
+
+    # Advance to Day 2: 2 extraction timeouts + 1 extraction success on call #5 (today=3).
+    clock[0] = START + 86400 + 60
+    for _ in range(3):
+        worker.run_pending()
+        job = queue.get("src-1")
+        if job.error == "attempts_deferred":
+            break
+        clock[0] = max(clock[0] + 1, _epoch(job.next_attempt_at))
+
+    job = queue.get("src-1")
+    assert counts == {"extract": 5, "propose": 0}
+    assert ledger.record_attempts("src-1") == {"total": 5, "today": 3, "last_reason": "timeout: HTTP request timed out"}
+    assert job.status == "retry_wait" and job.error == "attempts_deferred"
+    assert job.next_attempt_at.endswith("T00:00:00Z")
+    assert ledger.get_card("src-1", job.source_digest) is not None
+    assert list(store.list_all()) == []
+
+    # Day 3: cached card replayed (0 extraction calls), compiler consumes call #6 and compiles.
+    clock[0] = _epoch(job.next_attempt_at) + 1
+    day3 = worker.run_pending()
+    assert (day3.created, day3.deferred, day3.skipped, day3.failed) == (1, 0, 0, 0)
+    assert counts == {"extract": 5, "propose": 1}
+    assert ledger.record_attempts("src-1")["total"] == 6
+    summary = ledger.summary()
+    assert (summary["calls"], summary["extraction_calls"], summary["compile_calls"]) == (1, 0, 1)
+    assert queue.get("src-1").status == "done"
+    assert len(list(store.list_all())) == 1
+    assert len(compiler.store.drafts()) == 1
+
+
+def test_exhausted_extraction_closes_at_five_and_hard_limit_and_terminal_compile_failure(
+    tmp_path, monkeypatch
+):
+    """Covers three terminal boundaries under shared compile reserve:
+    1. Genuinely exhausted extraction closes at 5 calls without spending the compile reserve.
+    2. True hard limit (6 calls) closes when the 6th call (compile) times out.
+    3. Terminal compiler refusal (not_expressible) on the 6th call closes cleanly and caches."""
+    clock = [START]
+    monkeypatch.setattr(
+        hypothesis_card, "_today", lambda: time.strftime("%Y-%m-%d", time.gmtime(clock[0]))
+    )
+    mode = {"kind": "always_timeout", "extract": 0, "propose": 0, "sid": "src-exhausted"}
+
+    def transport(payload: dict[str, Any]) -> dict[str, Any]:
+        if payload["prompt"].startswith("Propose a factor_rule_v1"):
+            mode["propose"] += 1
+            if mode["kind"] == "compile_timeout":
+                raise TimeoutError("proposer timed out")
+            return {
+                "output": {
+                    "structured_data": {
+                        "outcome": "not_expressible",
+                        "reason": "requires_discretionary_judgment",
+                    },
+                    "usage": {"input_tokens": 1800, "output_tokens": 120},
+                }
+            }
+        mode["extract"] += 1
+        if mode["kind"] == "always_timeout" or mode["extract"] <= 4:
+            raise TimeoutError("extractor timed out")
+        return {
+            "output": {
+                "structured_data": {
+                    "is_abstained": False,
+                    "abstention_reason": None,
+                    "hypothesis_card": _card(sid=mode["sid"], testability="testable"),
+                },
+                "usage": {"input_tokens": 1400, "output_tokens": 1650},
+            }
+        }
+
+    worker, queue, store, ledger, compiler, _ = _compiler_queue_worker(
+        tmp_path, transport, cap=400, clock=clock
+    )
+
+    def drain(sid: str) -> Any:
+        for _ in range(30):
+            worker.run_pending()
+            j = queue.get(sid)
+            if j.status not in ("retry_wait", "pending"):
+                return j
+            due = _epoch(j.next_attempt_at) if j.next_attempt_at else clock[0]
+            clock[0] = max(clock[0] + 1, due)
+        return queue.get(sid)
+
+    # 1. Genuinely exhausted extraction stops at 5 calls (1 reserved for compile) and closes.
+    worker.enqueue_from_source_record(_source("src-exhausted"))
+    j1 = drain("src-exhausted")
+    assert j1.status == "skipped"
+    assert j1.skip_reason.startswith("l2_extraction_attempts_exhausted: 5 calls (1 reserved for compile); last:")
+    assert (mode["extract"], mode["propose"]) == (5, 0)
+    assert ledger.record_attempts("src-exhausted")["total"] == 5
+
+    # 2. Card acquired on call #5 + compile timeout on call #6 -> hard limit 6 closes cleanly.
+    mode.update({"kind": "compile_timeout", "extract": 0, "propose": 0, "sid": "src-hard-limit"})
+    worker.enqueue_from_source_record(_source("src-hard-limit"))
+    j2 = drain("src-hard-limit")
+    assert j2.status == "skipped"
+    assert j2.skip_reason.startswith("l2_extraction_attempts_exhausted: 6 calls; last:")
+    assert (mode["extract"], mode["propose"]) == (5, 1)
+    assert ledger.record_attempts("src-hard-limit")["total"] == 6
+    assert ledger.get_card("src-hard-limit", j2.source_digest) is not None
+
+    # 3. Card acquired on call #5 + terminal NOT_EXPRESSIBLE on call #6 -> closed, cached, 0 seeds.
+    mode.update({"kind": "terminal_refusal", "extract": 0, "propose": 0, "sid": "src-refused"})
+    worker.enqueue_from_source_record(_source("src-refused"))
+    j3 = drain("src-refused")
+    assert j3.status == "skipped"
+    assert j3.skip_reason.startswith("hypothesis_not_expressible:")
+    assert (mode["extract"], mode["propose"]) == (5, 1)
+    assert ledger.record_attempts("src-refused")["total"] == 6
+    assert list(store.list_all()) == []
+    # Repeat with cached card spends 0 extraction and 0 compile calls.
+    cached_card = ledger.get_card("src-refused", j3.source_digest)
+    assert cached_card is not None
+    replay = compiler.compile(cached_card, source_id="src-refused", digest=j3.source_digest)
+    assert replay.status == "not_expressible" and replay.extra.get("cached") is True
+    assert (mode["extract"], mode["propose"]) == (5, 1)
