@@ -149,6 +149,8 @@ def stored_command_params(
             "actor_role": actor_role,
         }
     )
+    if cmd.command == CommandType.JOB_ACTION:
+        params["on_behalf_of"] = identity.operator_id
     return params
 
 
@@ -1900,8 +1902,14 @@ def _resolve_execution_params_for_record(
         elif command_type == CommandType.JOB_ACTION:
             audit = record.get("audit") or {}
             audit_tenant = str(audit.get("tenant_id") or "").strip()
-            if audit_tenant and not str(params.get("tenant_id") or "").strip():
+            if audit_tenant:
                 params["tenant_id"] = audit_tenant
+            audit_operator = str(audit.get("operator_id") or "").strip()
+            if audit_operator:
+                params["actor_id"] = audit_operator
+                params["on_behalf_of"] = audit_operator
+            else:
+                params.pop("on_behalf_of", None)
             if not str(params.get("reason") or "").strip():
                 audit_reason = str(audit.get("reason") or "").strip()
                 if audit_reason and audit_reason != command_type.value:

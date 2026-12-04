@@ -49,7 +49,7 @@
       "summary": [
         "ResearchCommandsPort.retry_run requires a non-empty reason (422 before HTTP), resolves the existing caller bearer token (explicit auth_token or owner_reads.authorization) and verified bound_tenant (401/403 before HTTP if missing or mismatched), sends Authorization + X-Tenant-Id headers plus reason and on_behalf_of in the JSON body, and raises ResearchCommandAuthError on 401/403 from Research.",
         "JobCommandAdapter._execute_orchestrator_retry forwards auth_token, tenant_id, reason, and on_behalf_of to ResearchCommandsPort.retry_run and maps 401/403 to non-retryable ActionUnavailableError with exact downstream_status (401/403), surfacing as command status=failed and never success.",
-        "POST /bff/jobs/{job_id}/actions/retry fails closed with 422 before admission when retrying a job-orchestrator-* run without a non-empty reason, and CommandAdapterService._resolve_execution_params_for_record propagates audited tenant_id and non-synthetic reason into JOB_ACTION execution params."
+        "POST /bff/jobs/{job_id}/actions/retry fails closed with 422 before admission when retrying a job-orchestrator-* run without a non-empty reason; CommandAdapterService enforces signed-in caller attribution (identity.operator_id / audit.operator_id for actor_id and on_behalf_of) and verified tenant_id (rejecting cross-tenant body tenant_id with 403 TENANT_MISMATCH and overwriting execution params from audit.tenant_id), plus propagates non-synthetic reason into JOB_ACTION execution params."
       ]
     }
   },
@@ -74,47 +74,47 @@
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_research_tasks_reason.py services/control-plane/bff/tests/test_research_commands_retry_identity.py services/control-plane/bff/tests/test_research_tasks_read.py services/control-plane/bff/tests/test_bff_alpha_factory_contract.py services/control-plane/bff/tests/test_research_jobs_action_receipts.py services/control-plane/bff/tests/test_receipt_research_routes.py",
       "exit_code": 0,
-      "result": "104 passed in 22.43s"
+      "result": "104 passed in 17.93s (re-run after JOB_ACTION caller-attribution hardening)"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_research_orchestrator_http_service.py",
       "exit_code": 0,
-      "result": "43 passed in 24.69s"
+      "result": "43 passed in 21.08s"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_research_single_owner_routes.py services/research/tests/test_template_demand_search.py",
       "exit_code": 0,
-      "result": "140 passed in 313.63s"
+      "result": "140 passed in 313.63s (unchanged since commit 7202d1ddc)"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_retrain_executor_real_auth.py -k retry",
       "exit_code": 0,
-      "result": "1 passed, 21 deselected in 25.24s"
+      "result": "1 passed, 21 deselected in 9.96s"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_test_architecture.py",
       "exit_code": 0,
-      "result": "39 passed in 89.00s"
+      "result": "39 passed in 89.00s (unchanged since commit 7202d1ddc)"
     },
     {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_test_architecture.py services/control-plane/bff/tests/test_tenant_fallback_audit.py services/control-plane/bff/tests/test_jobs_source_owner_contract.py services/control-plane/bff/tests/test_command_target_binding_entry_points.py",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_jobs_source_owner_contract.py services/control-plane/bff/tests/test_command_target_binding_entry_points.py services/control-plane/bff/tests/test_tenant_fallback_audit.py",
       "exit_code": 0,
-      "result": "227 passed, 1 skipped in 122.71s"
+      "result": "188 passed, 1 skipped in 66.59s (re-run after JOB_ACTION caller-attribution hardening)"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_discovery_pipeline_day.py",
       "exit_code": 0,
-      "result": "83 passed in 29.21s"
+      "result": "83 passed in 29.21s (unchanged since commit 7202d1ddc)"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_main_composition.py -k 'mutation or retry or job'",
       "exit_code": 0,
-      "result": "2 passed, 55 deselected in 13.81s"
+      "result": "2 passed, 55 deselected in 6.93s"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/research/test_router.py services/research/tests/test_research_postgres_event_store.py services/research/alpha_replication/test_replication_entries_read.py",
       "exit_code": 0,
-      "result": "9 passed (4.99s) + 2 passed (0.32s) + 3 passed (11.30s)"
+      "result": "9 passed (4.99s) + 2 passed (0.32s) + 3 passed (11.30s) (unchanged since commit 7202d1ddc)"
     },
     {
       "command": "python3 scripts/check_storage_manifest.py && git diff --check",

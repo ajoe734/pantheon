@@ -302,10 +302,29 @@ def test_bff_jobs_retry_route_end_to_end_with_real_strict_research_service(
     assert no_reason.status_code == 422
     assert forwarded_calls == []
 
+    # 1b. Claimed cross-tenant tenant_id in body -> 403 TENANT_MISMATCH before admission.
+    wrong_tenant = bff_client.post(
+        path,
+        json={"reason": "Retry with spoofed tenant", "tenant_id": "tenant-spoofed"},
+        headers={
+            "Authorization": f"Bearer {operator_jwt}",
+            "X-Tenant-Id": "tenant-dev",
+            "Idempotency-Key": "retry-wrong-tenant",
+        },
+    )
+    assert wrong_tenant.status_code == 403, wrong_tenant.text
+    assert forwarded_calls == []
+
     # 2. Valid signed-in operator credential + reason -> 202 and executed in strict Research.
+    #    Caller-supplied actor_id and on_behalf_of in the request body must not override
+    #    the signed-in operator identity.
     ok_resp = bff_client.post(
         path,
-        json={"reason": "Operator approved retry after OOM fix"},
+        json={
+            "reason": "Operator approved retry after OOM fix",
+            "actor_id": "spoofed-actor",
+            "on_behalf_of": "spoofed-operator",
+        },
         headers={
             "Authorization": f"Bearer {operator_jwt}",
             "X-Tenant-Id": "tenant-dev",
@@ -316,6 +335,8 @@ def test_bff_jobs_retry_route_end_to_end_with_real_strict_research_service(
     cmd_record = cmd_store.get_command_by_idempotency_key("retry-ok-1", operator_id="pantheon-dev-operator")
     assert cmd_record is not None
     assert cmd_record["status"] == "executed", cmd_record
+    assert cmd_record["params"]["on_behalf_of"] == "pantheon-dev-operator"
+    assert cmd_record["params"]["tenant_id"] == "tenant-dev"
     assert len(forwarded_calls) == 1
     _, sent_payload, sent_headers = forwarded_calls[0]
     assert sent_headers == {
