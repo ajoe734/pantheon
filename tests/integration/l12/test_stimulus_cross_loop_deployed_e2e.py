@@ -892,12 +892,12 @@ def _parse_accepted_pair(identity: Any, *, label: str) -> dict[str, str]:
             f"{label}: accepted_frontend_sha must be a lowercase 40-character SHA"
         )
     reported = identity.get("bff_reported_source_commit_sha")
-    if reported is not None and reported != backend:
+    if reported is not None and (not isinstance(reported, str) or reported != backend):
         raise StimulusProofError(
             f"{label}: bff_reported_source_commit_sha {reported!r} != accepted_backend_sha {backend!r}"
         )
     state = identity.get("deployment_state")
-    if state is not None and state not in _ACCEPTED_DEPLOYMENT_STATES:
+    if state is not None and (not isinstance(state, str) or state not in _ACCEPTED_DEPLOYMENT_STATES):
         raise StimulusProofError(
             f"{label}: deployment_state {state!r} is not an accepted hosted state"
         )
@@ -921,6 +921,16 @@ def _validate_prior_pair_identity(
         return False, "prior receipt hosted payload must be a JSON object"
     hosted_map: Mapping[str, Any] = hosted if isinstance(hosted, Mapping) else {}
 
+    prior_verified = hosted_map.get("pair_identity_verified")
+    prior_mismatch = hosted_map.get("pair_identity_mismatch")
+    if prior_verified is not None and not isinstance(prior_verified, bool):
+        return False, "prior receipt pair_identity_verified must be a boolean"
+    if prior_mismatch is not None and (not isinstance(prior_mismatch, str) or prior_mismatch.strip()):
+        detail = prior_mismatch.strip() if isinstance(prior_mismatch, str) else f"malformed pair_identity_mismatch {prior_mismatch!r}"
+        return False, detail
+    if prior_verified is False:
+        return False, "prior receipt pair_identity_verified is false"
+
     prior_expected_sha = prior_receipt.get("expected_sha")
     if prior_expected_sha is not None:
         if not (isinstance(prior_expected_sha, str) and _HEX_SHA40_PATTERN.match(prior_expected_sha)):
@@ -933,6 +943,8 @@ def _validate_prior_pair_identity(
 
     embedded_identity = hosted_map.get("accepted_identity")
     raw_phases = hosted_map.get("phases")
+    if raw_phases is not None and not isinstance(raw_phases, Mapping):
+        return False, "prior receipt hosted.phases must be a JSON object"
     phases: Mapping[str, Any] = raw_phases if isinstance(raw_phases, Mapping) else {}
     phase_identities_present = any(
         isinstance(val, Mapping) and "accepted_identity" in val for val in phases.values()
@@ -990,12 +1002,19 @@ def _validate_prior_pair_identity(
             f"prior receipt frontend SHA {prior_pair['accepted_frontend_sha']!r} does not match current accepted frontend SHA {current_identity['accepted_frontend_sha']!r}",
         )
 
-    for phase_name, phase_record in sorted(phases.items()):
-        if not isinstance(phase_record, Mapping) or "accepted_identity" not in phase_record:
-            continue
+    raw_loops = hosted_map.get("loops")
+    if isinstance(raw_loops, list) and raw_loops and not phases:
+        return False, "prior receipt carries loop evidence without phase provenance"
+
+    for phase_name, phase_record in sorted(phases.items(), key=lambda kv: str(kv[0])):
+        if not isinstance(phase_record, Mapping):
+            return False, f"prior phase {phase_name} record must be a JSON object"
+        raw_phase_id = phase_record.get("accepted_identity")
+        if raw_phase_id is None:
+            return False, f"prior phase {phase_name} lacks accepted_identity"
         try:
             phase_pair = _parse_accepted_pair(
-                phase_record.get("accepted_identity"),
+                raw_phase_id,
                 label=f"prior phase {phase_name} accepted_identity",
             )
         except StimulusProofError as exc:
@@ -1091,35 +1110,64 @@ class HostedChainRunner:
             self.pair_identity_verified is not False and self.pair_identity_mismatch is None
         )
         if admit_prior_progress:
-            raw_phases = hosted.get("phases") or {}
+            raw_phases = hosted.get("phases")
+            if raw_phases is None:
+                raw_phases = {}
             if not isinstance(raw_phases, Mapping):
-                raise StimulusProofError("prior receipt hosted.phases must be an object")
-            self.phases: dict[str, dict[str, Any]] = {}
-            for name, value in raw_phases.items():
-                if not isinstance(value, Mapping):
-                    continue
-                phase_entry = dict(value)
-                if self.accepted_identity is not None and "accepted_identity" not in phase_entry:
-                    phase_entry["accepted_identity"] = dict(self.accepted_identity)
-                self.phases[str(name)] = phase_entry
-            self.loops: dict[str, dict[str, Any]] = self._load_prior_loops(hosted.get("loops"))
-            if self._loop_receipt_errors and self.phase != "E_close":
-                raise StimulusProofError("; ".join(self._loop_receipt_errors))
+                if self.phase != "E_close":
+                    raise StimulusProofError("prior receipt hosted.phases must be an object")
+                self.pair_identity_verified = False
+                self.pair_identity_mismatch = "prior receipt hosted.phases must be an object"
+                self.phases = {}
+                self.loops = {}
+                admit_prior_progress = False
+            else:
+                self.phases = {}
+                for name, value in raw_phases.items():
+                    if not isinstance(value, Mapping):
+                        continue
+                    self.phases[str(name)] = dict(value)
+                self._load_prior_loop_errors(hosted.get("loop_set_errors"))
+                self.loops = self._load_prior_loops(hosted.get("loops"))
+                if self._loop_receipt_errors and self.phase != "E_close":
+                    raise StimulusProofError("; ".join(self._loop_receipt_errors))
         else:
             # Safe cleanup on E_close retains resource_ids/decisions/baseline_fleet only;
             # mismatched/missing/malformed prior phases and loops never count toward the new pair.
             self.phases = {}
             self.loops = {}
+        raw_resource_ids = hosted.get("resource_ids")
+        prior_resource_ids = dict(raw_resource_ids) if isinstance(raw_resource_ids, Mapping) else {}
         self.resource_ids: dict[str, str] = {
-            **dict(hosted.get("resource_ids") or {}),
+            **prior_resource_ids,
             **{str(k): _typed_id(str(k), v) for k, v in (predecessors or {}).items() if str(v or "").strip()},
         }
-        self.decisions: dict[str, Any] = {**dict(hosted.get("decisions") or {}), **dict(decision_refs or {})}
-        self.baseline_fleet: dict[str, Any] | None = hosted.get("baseline_fleet") or None
+        raw_decisions = hosted.get("decisions")
+        prior_decisions = dict(raw_decisions) if isinstance(raw_decisions, Mapping) else {}
+        self.decisions: dict[str, Any] = {**prior_decisions, **dict(decision_refs or {})}
+        raw_baseline = hosted.get("baseline_fleet")
+        self.baseline_fleet: dict[str, Any] | None = dict(raw_baseline) if isinstance(raw_baseline, Mapping) and raw_baseline else None
         self.operator_test_stimuli: dict[str, Any] = dict(operator_test_stimuli or {})
         self.l10_trigger: str | None = (hosted.get("l10_trigger") or None) if admit_prior_progress else None
         self.gate = StimulusDrivenClosureGate(settings, run_id=chain_id)
         self.gate.evidence.hosted = {}
+
+    def _load_prior_loop_errors(self, raw_errors: Any) -> None:
+        if raw_errors is None:
+            return
+        if not isinstance(raw_errors, list):
+            msg = "prior receipt hosted.loop_set_errors must be a list"
+            if msg not in self._loop_receipt_errors:
+                self._loop_receipt_errors.append(msg)
+            return
+        for entry in raw_errors:
+            if isinstance(entry, str) and entry.strip():
+                if entry not in self._loop_receipt_errors:
+                    self._loop_receipt_errors.append(entry)
+            else:
+                msg = "prior receipt hosted.loop_set_errors contains malformed entry"
+                if msg not in self._loop_receipt_errors:
+                    self._loop_receipt_errors.append(msg)
 
     def _load_prior_loops(self, raw_loops: Any) -> dict[str, dict[str, Any]]:
         if raw_loops is None:
@@ -1664,8 +1712,9 @@ class HostedChainRunner:
             payload["pair_identity_verified"] = self.pair_identity_verified
         if self.pair_identity_mismatch is not None:
             payload["pair_identity_mismatch"] = self.pair_identity_mismatch
-        if loop_problems and self.phase == "E_close":
-            payload["loop_set_errors"] = loop_problems
+        emitted_loop_errors = loop_problems if self.phase == "E_close" else list(self._loop_receipt_errors)
+        if emitted_loop_errors:
+            payload["loop_set_errors"] = emitted_loop_errors
         return payload
 
     def _capture_baseline(self) -> str | None:
@@ -2853,7 +2902,8 @@ def test_hosted_pair_predecessor_load_and_order_reject_cross_pair_missing_and_ma
         "accepted_frontend_sha": _PAIR_CURRENT_FE,
     }
 
-    # Pre-fix same-pair receipt (no embedded hosted.accepted_identity) with exact matching sidecar also passes.
+    # Missing per-phase provenance (even with matching current top-level identity and sidecar)
+    # must NOT be restamped or admitted for progression.
     legacy_same_prior = _synthetic_prior_receipt(
         backend_sha=_PAIR_CURRENT_BE,
         frontend_sha=None,
@@ -2861,19 +2911,57 @@ def test_hosted_pair_predecessor_load_and_order_reject_cross_pair_missing_and_ma
         loops=_synthetic_canonical_loops(CANONICAL_LOOP_IDS[:4]),
         include_embedded_identity=False,
     )
-    runner_sidecar = HostedChainRunner(
-        settings,
-        chain_id=_PAIR_CHAIN_ID,
-        phase="B_learning",
-        tenant_id=_PAIR_TENANT_ID,
-        owner=owner,
-        prior_receipt=legacy_same_prior,
-        accepted_identity=current_id,
-        prior_accepted_identity=_synthetic_accepted_identity(_PAIR_CURRENT_BE, _PAIR_CURRENT_FE),
-        require_accepted_identity=True,
+    with pytest.raises(StimulusProofError, match="prior phase A_research lacks accepted_identity"):
+        HostedChainRunner(
+            settings,
+            chain_id=_PAIR_CHAIN_ID,
+            phase="B_learning",
+            tenant_id=_PAIR_TENANT_ID,
+            owner=owner,
+            prior_receipt=legacy_same_prior,
+            accepted_identity=current_id,
+            prior_accepted_identity=_synthetic_accepted_identity(_PAIR_CURRENT_BE, _PAIR_CURRENT_FE),
+            require_accepted_identity=True,
+        )
+
+    missing_all_phase_ids = _synthetic_prior_receipt(
+        backend_sha=_PAIR_CURRENT_BE,
+        frontend_sha=_PAIR_CURRENT_FE,
+        completed_phases=("A_research", "B_learning", "C_promote"),
+        loops=_synthetic_canonical_loops(CANONICAL_LOOP_IDS[:9]),
     )
-    runner_sidecar._check_order()
-    assert runner_sidecar.pair_identity_verified is True
+    for rec in missing_all_phase_ids["hosted"]["phases"].values():
+        rec.pop("accepted_identity", None)
+    with pytest.raises(StimulusProofError, match="prior phase A_research lacks accepted_identity"):
+        HostedChainRunner(
+            settings,
+            chain_id=_PAIR_CHAIN_ID,
+            phase="D_observe",
+            tenant_id=_PAIR_TENANT_ID,
+            owner=owner,
+            prior_receipt=missing_all_phase_ids,
+            accepted_identity=current_id,
+            prior_accepted_identity=_synthetic_accepted_identity(_PAIR_CURRENT_BE, _PAIR_CURRENT_FE),
+            require_accepted_identity=True,
+        )
+
+    only_c_identified = copy.deepcopy(missing_all_phase_ids)
+    only_c_identified["hosted"]["phases"]["C_promote"]["accepted_identity"] = {
+        "accepted_backend_sha": _PAIR_CURRENT_BE,
+        "accepted_frontend_sha": _PAIR_CURRENT_FE,
+    }
+    with pytest.raises(StimulusProofError, match="prior phase A_research lacks accepted_identity"):
+        HostedChainRunner(
+            settings,
+            chain_id=_PAIR_CHAIN_ID,
+            phase="D_observe",
+            tenant_id=_PAIR_TENANT_ID,
+            owner=owner,
+            prior_receipt=only_c_identified,
+            accepted_identity=current_id,
+            prior_accepted_identity=_synthetic_accepted_identity(_PAIR_CURRENT_BE, _PAIR_CURRENT_FE),
+            require_accepted_identity=True,
+        )
 
     # Old backend with the same chain (both with and without sidecar) is rejected before progression.
     old_be_prior = _synthetic_prior_receipt(
@@ -2958,16 +3046,26 @@ def test_hosted_pair_predecessor_load_and_order_reject_cross_pair_missing_and_ma
             require_accepted_identity=True,
         )
 
-    # Malformed prior identities are rejected.
+    # Malformed prior identities (including unhashable list/dict values) are rejected cleanly.
     for bad_sidecar in (
         {},
+        ["not-a-dict"],
         {"accepted_backend_sha": "short", "accepted_frontend_sha": _PAIR_CURRENT_FE},
         {"accepted_backend_sha": _PAIR_CURRENT_BE, "accepted_frontend_sha": "Z" * 40},
         _synthetic_accepted_identity(
             _PAIR_CURRENT_BE, _PAIR_CURRENT_FE, bff_reported_source_commit_sha=_PAIR_OLD_BE
         ),
         _synthetic_accepted_identity(
+            _PAIR_CURRENT_BE, _PAIR_CURRENT_FE, bff_reported_source_commit_sha=[_PAIR_CURRENT_BE]
+        ),
+        _synthetic_accepted_identity(
             _PAIR_CURRENT_BE, _PAIR_CURRENT_FE, deployment_state="deployed_not_accepted"
+        ),
+        _synthetic_accepted_identity(
+            _PAIR_CURRENT_BE, _PAIR_CURRENT_FE, deployment_state=["accepted"]
+        ),
+        _synthetic_accepted_identity(
+            _PAIR_CURRENT_BE, _PAIR_CURRENT_FE, deployment_state={"state": "accepted"}
         ),
     ):
         with pytest.raises(StimulusProofError):
@@ -2982,6 +3080,40 @@ def test_hosted_pair_predecessor_load_and_order_reject_cross_pair_missing_and_ma
                 prior_accepted_identity=bad_sidecar,
                 require_accepted_identity=True,
             )
+
+    # Prior receipt carrying unresolved loop_set_errors or pair_identity_verified=False is rejected.
+    tainted_loops_prior = copy.deepcopy(same_prior)
+    tainted_loops_prior["hosted"]["loop_set_errors"] = [
+        "prior receipt hosted.loops contains duplicate receipt for loop_id 'source_ingestion'"
+    ]
+    with pytest.raises(StimulusProofError, match="duplicate receipt"):
+        HostedChainRunner(
+            settings,
+            chain_id=_PAIR_CHAIN_ID,
+            phase="B_learning",
+            tenant_id=_PAIR_TENANT_ID,
+            owner=owner,
+            prior_receipt=tainted_loops_prior,
+            accepted_identity=current_id,
+            prior_accepted_identity=current_id,
+            require_accepted_identity=True,
+        )
+
+    tainted_pair_prior = copy.deepcopy(same_prior)
+    tainted_pair_prior["hosted"]["pair_identity_verified"] = False
+    tainted_pair_prior["hosted"]["pair_identity_mismatch"] = "prior pair mismatch"
+    with pytest.raises(StimulusProofError, match="prior pair mismatch"):
+        HostedChainRunner(
+            settings,
+            chain_id=_PAIR_CHAIN_ID,
+            phase="B_learning",
+            tenant_id=_PAIR_TENANT_ID,
+            owner=owner,
+            prior_receipt=tainted_pair_prior,
+            accepted_identity=current_id,
+            prior_accepted_identity=current_id,
+            require_accepted_identity=True,
+        )
 
     # Mixed per-phase identity in prior receipt is rejected even when top-level identity matches.
     mixed_phase_prior = _synthetic_prior_receipt(
@@ -3220,6 +3352,59 @@ def test_e_close_classification_requires_exact_canonical_12_and_exact_pair(tmp_p
     assert dup13_hosted["all12_natural"] is False
     assert any("duplicate receipt" in err for err in dup13_hosted.get("loop_set_errors", []))
 
+    # Feeding the actual normalized emitted receipt from dup_13_entries into a second E_close
+    # MUST preserve loop_set_errors and keep denying all12_passed/all12_natural.
+    dup13_emitted_receipt = json.loads((tmp_path / "dup_13_entries.json").read_text(encoding="utf-8"))
+    _, dup13_retry_hosted = run_close(
+        "dup_13_entries_retry",
+        dup13_emitted_receipt,
+        prior_sidecar=current_id,
+    )
+    assert dup13_retry_hosted["phase_status"] == "completed"
+    assert dup13_retry_hosted["all12_passed"] is False
+    assert dup13_retry_hosted["all12_natural"] is False
+    assert any("duplicate receipt" in err for err in dup13_retry_hosted.get("loop_set_errors", []))
+
+    # Same replay guard for 12 canonical + 1 unknown = 13 entries.
+    extra_unknown_13 = _synthetic_canonical_loops(list(CANONICAL_LOOP_IDS) + ["unknown_loop_extra"])
+    _, unk13_hosted = run_close(
+        "unknown_13_entries",
+        _synthetic_prior_receipt(loops=extra_unknown_13),
+        prior_sidecar=current_id,
+    )
+    assert unk13_hosted["all12_passed"] is False
+    assert any("noncanonical" in err for err in unk13_hosted.get("loop_set_errors", []))
+    unk13_emitted = json.loads((tmp_path / "unknown_13_entries.json").read_text(encoding="utf-8"))
+    _, unk13_retry_hosted = run_close(
+        "unknown_13_entries_retry",
+        unk13_emitted,
+        prior_sidecar=current_id,
+    )
+    assert unk13_retry_hosted["all12_passed"] is False
+    assert unk13_retry_hosted["all12_natural"] is False
+    assert any("noncanonical" in err for err in unk13_retry_hosted.get("loop_set_errors", []))
+
+    # Legitimate retry of a valid same-pair 12-loop E_close (after transient fleet pause) still passes.
+    _, paused_close = run_close(
+        "valid_close_paused",
+        _synthetic_prior_receipt(l10_trigger="natural"),
+        prior_sidecar=current_id,
+        fleet_active=False,
+    )
+    assert paused_close["phase_status"] == "paused"
+    assert paused_close["all12_passed"] is False
+    assert "loop_set_errors" not in paused_close
+    paused_close_receipt = json.loads((tmp_path / "valid_close_paused.json").read_text(encoding="utf-8"))
+    _, resumed_close = run_close(
+        "valid_close_resumed",
+        paused_close_receipt,
+        prior_sidecar=current_id,
+        fleet_active=True,
+    )
+    assert resumed_close["phase_status"] == "completed"
+    assert resumed_close["all12_passed"] is True
+    assert resumed_close["all12_natural"] is True
+
     # 5. Missing E_close verified baseline cannot pass.
     _, no_base_hosted = run_close(
         "missing_baseline",
@@ -3230,8 +3415,22 @@ def test_e_close_classification_requires_exact_canonical_12_and_exact_pair(tmp_p
     assert no_base_hosted["all12_passed"] is False
     assert no_base_hosted["all12_natural"] is False
 
-    # 6. Mismatched pairs (old backend, old frontend, missing identity, malformed identity) still allow
-    # safe owner-verified cleanup on E_close, but NEVER claim all12_passed or all12_natural.
+    # 6. Mismatched pairs, missing historical phase provenance, and malformed identities
+    # (including array/dict deployment_state) still allow safe owner-verified cleanup on E_close
+    # without raising TypeError, and NEVER claim all12_passed or all12_natural.
+    missing_all_phase_ids = _synthetic_prior_receipt()
+    for rec in missing_all_phase_ids["hosted"]["phases"].values():
+        rec.pop("accepted_identity", None)
+    only_d_phase_id = _synthetic_prior_receipt()
+    for pname, rec in only_d_phase_id["hosted"]["phases"].items():
+        if pname != "D_observe":
+            rec.pop("accepted_identity", None)
+    explicit_old_a = _synthetic_prior_receipt(
+        phase_identity_override={
+            "A_research": {"accepted_backend_sha": _PAIR_CURRENT_BE, "accepted_frontend_sha": _PAIR_OLD_FE}
+        }
+    )
+
     mismatch_cases = (
         (
             "old_pair_both",
@@ -3251,19 +3450,69 @@ def test_e_close_classification_requires_exact_canonical_12_and_exact_pair(tmp_p
             None,
         ),
         (
-            "malformed_prior_identity",
+            "missing_all_phase_identities",
+            missing_all_phase_ids,
+            current_id,
+        ),
+        (
+            "only_d_phase_identity",
+            only_d_phase_id,
+            current_id,
+        ),
+        (
+            "explicit_old_a_phase_identity",
+            explicit_old_a,
+            current_id,
+        ),
+        (
+            "malformed_prior_identity_sha",
             _synthetic_prior_receipt(),
             {"accepted_backend_sha": "not-a-sha", "accepted_frontend_sha": _PAIR_CURRENT_FE},
+        ),
+        (
+            "malformed_prior_identity_list_deployment_state",
+            _synthetic_prior_receipt(),
+            _synthetic_accepted_identity(_PAIR_CURRENT_BE, _PAIR_CURRENT_FE, deployment_state=["accepted"]),
+        ),
+        (
+            "malformed_prior_identity_dict_deployment_state",
+            _synthetic_prior_receipt(),
+            _synthetic_accepted_identity(
+                _PAIR_CURRENT_BE, _PAIR_CURRENT_FE, deployment_state={"state": "accepted"}
+            ),
+        ),
+        (
+            "malformed_prior_identity_list_object",
+            _synthetic_prior_receipt(),
+            ["not-a-json-object"],
         ),
     )
     for case_name, prior, prior_sidecar in mismatch_cases:
         owner, hosted = run_close(case_name, prior, prior_sidecar=prior_sidecar)
-        assert owner.writes, f"{case_name}: safe cleanup of verified earlier chain resources should still run"
+        assert len(owner.writes) == 3, (
+            f"{case_name}: safe cleanup of verified earlier chain resources should execute all 3 writes"
+        )
         assert hosted["pair_identity_verified"] is False
         assert hosted["pair_identity_mismatch"]
         assert hosted["all12_passed"] is False
         assert hosted["all12_natural"] is False
         assert hosted["loops"] == []
+        for prior_phase in ("A_research", "B_learning", "C_promote", "D_observe"):
+            assert prior_phase not in hosted["phases"], f"{case_name}: must not restamp/admit {prior_phase}"
+
+    # Malformed current accepted_identity with array deployment_state also preserves safe E_close cleanup.
+    bad_curr_owner, bad_curr_hosted = run_close(
+        "malformed_current_identity_list_state",
+        _synthetic_prior_receipt(),
+        prior_sidecar=current_id,
+        current_identity=_synthetic_accepted_identity(
+            _PAIR_CURRENT_BE, _PAIR_CURRENT_FE, deployment_state=["accepted"]
+        ),
+    )
+    assert len(bad_curr_owner.writes) == 3
+    assert bad_curr_hosted["pair_identity_verified"] is False
+    assert bad_curr_hosted["all12_passed"] is False
+    assert bad_curr_hosted["all12_natural"] is False
 
 
 def test_workflow_hosted_prior_hint_and_segment_result_enforce_exact_pair_and_loops(
@@ -3328,17 +3577,37 @@ def test_workflow_hosted_prior_hint_and_segment_result_enforce_exact_pair_and_lo
     assert (ok_dir / "prior-receipt.json").is_file()
     assert (ok_dir / "prior-accepted-identity.json").is_file()
 
-    # Progression rejects old backend, old frontend, missing sidecar, malformed sidecar.
+    # Progression rejects old backend, old frontend, missing/malformed sidecar (incl. array deployment_state),
+    # missing historical per-phase provenance, mixed old-A phase, and unresolved loop_set_errors.
+    missing_all_phases = _synthetic_prior_receipt()
+    for rec in missing_all_phases["hosted"]["phases"].values():
+        rec.pop("accepted_identity", None)
+    only_d_phase = _synthetic_prior_receipt()
+    for pname, rec in only_d_phase["hosted"]["phases"].items():
+        if pname != "D_observe":
+            rec.pop("accepted_identity", None)
+    old_a_phase = _synthetic_prior_receipt(
+        phase_identity_override={
+            "A_research": {"accepted_backend_sha": _PAIR_CURRENT_BE, "accepted_frontend_sha": _PAIR_OLD_FE}
+        }
+    )
+    tainted_loops = _synthetic_prior_receipt()
+    tainted_loops["hosted"]["loop_set_errors"] = ["duplicate receipt"]
     for name, prior, sidecar in (
         ("old_be", _synthetic_prior_receipt(backend_sha=_PAIR_OLD_BE, frontend_sha=_PAIR_CURRENT_FE), _synthetic_accepted_identity(_PAIR_OLD_BE, _PAIR_CURRENT_FE)),
         ("old_fe", _synthetic_prior_receipt(backend_sha=_PAIR_CURRENT_BE, frontend_sha=_PAIR_OLD_FE), _synthetic_accepted_identity(_PAIR_CURRENT_BE, _PAIR_OLD_FE)),
         ("missing_sidecar", _synthetic_prior_receipt(), None),
         ("malformed_sidecar", _synthetic_prior_receipt(), "{bad-json"),
+        ("array_state_sidecar", _synthetic_prior_receipt(), _synthetic_accepted_identity(deployment_state=["accepted"])),
+        ("missing_all_phase_ids", missing_all_phases, "SAME"),
+        ("only_d_phase_id", only_d_phase, "SAME"),
+        ("old_a_phase_id", old_a_phase, "SAME"),
+        ("tainted_loop_errors", tainted_loops, "SAME"),
     ):
         res_bad = run_fetch(tmp_path / f"fetch_{name}", phase="C_promote", prior_receipt=prior, prior_sidecar=sidecar)
         assert res_bad.returncode != 0, f"{name} should fail closed before progression"
 
-    # E_close still passes prior receipt + prior sidecar through for safe cleanup (runner denies all-12 claim).
+    # E_close still passes prior receipt + prior sidecar (or explicit missing-sidecar marker) for safe cleanup.
     close_dir = tmp_path / "fetch_e_close_old"
     res_close = run_fetch(
         close_dir,
@@ -3349,15 +3618,34 @@ def test_workflow_hosted_prior_hint_and_segment_result_enforce_exact_pair_and_lo
     assert res_close.returncode == 0, res_close.stderr
     assert (close_dir / "prior-accepted-identity.json").is_file()
 
-    # segment-result.json classification checks exact pair + canonical 12 loops + verified baseline.
-    def run_result(case_name: str, hosted_payload: Mapping[str, Any]) -> dict[str, Any]:
+    close_missing_dir = tmp_path / "fetch_e_close_missing_sidecar"
+    res_close_missing = run_fetch(
+        close_missing_dir,
+        phase="E_close",
+        prior_receipt=_synthetic_prior_receipt(),
+        prior_sidecar=None,
+    )
+    assert res_close_missing.returncode == 0, res_close_missing.stderr
+    marker = json.loads((close_missing_dir / "prior-accepted-identity.json").read_text(encoding="utf-8"))
+    assert "_malformed_accepted_identity_error" in marker
+
+    # segment-result.json classification checks exact pair across all 5 phases + canonical 12 loops + verified baseline.
+    def run_result(
+        case_name: str,
+        hosted_payload: Mapping[str, Any] | None = None,
+        *,
+        full_receipt: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
         ev_dir = tmp_path / f"res_{case_name}"
         ev_dir.mkdir()
         (ev_dir / "accepted-identity.json").write_text(json.dumps(curr_id), encoding="utf-8")
         (ev_dir / "segment-meta.json").write_text(json.dumps({"harness_source": {"sha": _PAIR_CURRENT_BE}}), encoding="utf-8")
-        (ev_dir / "receipt.json").write_text(
-            json.dumps({"expected_sha": _PAIR_CURRENT_BE, "hosted": hosted_payload}), encoding="utf-8"
+        receipt_body = (
+            dict(full_receipt)
+            if full_receipt is not None
+            else {"expected_sha": _PAIR_CURRENT_BE, "hosted": hosted_payload}
         )
+        (ev_dir / "receipt.json").write_text(json.dumps(receipt_body), encoding="utf-8")
         proc = subprocess.run(
             [sys.executable, "-c", result_py, str(ev_dir), "0", "E_close"],
             env={
@@ -3375,8 +3663,18 @@ def test_workflow_hosted_prior_hint_and_segment_result_enforce_exact_pair_and_lo
         assert proc.returncode == 0
         return json.loads((ev_dir / "segment-result.json").read_text(encoding="utf-8"))
 
+    pair_obj = {"accepted_backend_sha": _PAIR_CURRENT_BE, "accepted_frontend_sha": _PAIR_CURRENT_FE}
+    valid_phases = {
+        p: {
+            "accepted_identity": dict(pair_obj),
+            "phase": p,
+            "phase_status": "completed",
+            **({"baseline_fleet_check": "verified"} if p == "E_close" else {}),
+        }
+        for p in HOSTED_PHASES
+    }
     valid_hosted = {
-        "accepted_identity": {"accepted_backend_sha": _PAIR_CURRENT_BE, "accepted_frontend_sha": _PAIR_CURRENT_FE},
+        "accepted_identity": dict(pair_obj),
         "all12_natural": True,
         "all12_passed": True,
         "l10_trigger": "natural",
@@ -3384,7 +3682,7 @@ def test_workflow_hosted_prior_hint_and_segment_result_enforce_exact_pair_and_lo
         "pair_identity_mismatch": None,
         "pair_identity_verified": True,
         "phase_status": "completed",
-        "phases": {"E_close": {"baseline_fleet_check": "verified", "phase_status": "completed"}},
+        "phases": valid_phases,
     }
     pos = run_result("valid", valid_hosted)
     assert pos["all12_claim_allowed"] is True and pos["all12_natural"] is True
@@ -3401,11 +3699,82 @@ def test_workflow_hosted_prior_hint_and_segment_result_enforce_exact_pair_and_lo
     )
     assert bad_loops["all12_claim_allowed"] is False and bad_loops["all12_natural"] is False
 
-    no_base = run_result(
-        "no_base",
-        {**valid_hosted, "phases": {"E_close": {"baseline_fleet_check": "baseline_not_recorded", "phase_status": "completed"}}},
+    bad_loop_err = run_result(
+        "bad_loop_err",
+        {**valid_hosted, "loop_set_errors": ["duplicate receipt"]},
     )
+    assert bad_loop_err["all12_claim_allowed"] is False and bad_loop_err["all12_natural"] is False
+
+    phases_missing_a = copy.deepcopy(valid_phases)
+    phases_missing_a["A_research"].pop("accepted_identity")
+    bad_missing_a = run_result("bad_missing_a", {**valid_hosted, "phases": phases_missing_a})
+    assert bad_missing_a["all12_claim_allowed"] is False and bad_missing_a["all12_natural"] is False
+
+    phases_old_a = copy.deepcopy(valid_phases)
+    phases_old_a["A_research"]["accepted_identity"]["accepted_frontend_sha"] = _PAIR_OLD_FE
+    bad_old_a = run_result("bad_old_a", {**valid_hosted, "phases": phases_old_a})
+    assert bad_old_a["all12_claim_allowed"] is False and bad_old_a["all12_natural"] is False
+
+    phases_no_base = copy.deepcopy(valid_phases)
+    phases_no_base["E_close"]["baseline_fleet_check"] = "baseline_not_recorded"
+    no_base = run_result("no_base", {**valid_hosted, "phases": phases_no_base})
     assert no_base["all12_claim_allowed"] is False and no_base["all12_natural"] is False
+
+    # End-to-end actual HostedChainRunner E_close -> actual workflow segment-result.json classifier
+    # for missing phase provenance, only-D provenance, old-A provenance, malformed array deployment_state,
+    # and duplicate-13 replay across two consecutive E_close runs.
+    def run_e2e_close_and_classify(
+        case_name: str,
+        prior: Mapping[str, Any],
+        *,
+        prior_sidecar: Any = curr_id,
+    ) -> tuple[_SyntheticCloseOwner, dict[str, Any], dict[str, Any]]:
+        out_file = tmp_path / f"e2e_{case_name}_receipt.json"
+        close_owner = _SyntheticCloseOwner()
+        HostedChainRunner(
+            Settings(expected_sha=_PAIR_CURRENT_BE, evidence_output=out_file, timeout_seconds=60),
+            chain_id=_PAIR_CHAIN_ID,
+            phase="E_close",
+            tenant_id=_PAIR_TENANT_ID,
+            owner=close_owner,
+            prior_receipt=copy.deepcopy(prior),
+            accepted_identity=curr_id,
+            prior_accepted_identity=prior_sidecar,
+            require_accepted_identity=True,
+        ).run()
+        emitted = json.loads(out_file.read_text(encoding="utf-8"))
+        wf_res = run_result(f"e2e_{case_name}", full_receipt=emitted)
+        return close_owner, emitted, wf_res
+
+    ow_ok, _, wf_ok = run_e2e_close_and_classify("explicit_current", _synthetic_prior_receipt())
+    assert len(ow_ok.writes) == 3 and wf_ok["all12_claim_allowed"] is True and wf_ok["all12_natural"] is True
+
+    for neg_name, neg_prior, neg_sidecar in (
+        ("missing_all_phases", missing_all_phases, curr_id),
+        ("only_d_phase", only_d_phase, curr_id),
+        ("explicit_old_a", old_a_phase, curr_id),
+        (
+            "malformed_array_state",
+            _synthetic_prior_receipt(),
+            _synthetic_accepted_identity(deployment_state=["accepted"]),
+        ),
+    ):
+        ow_neg, em_neg, wf_neg = run_e2e_close_and_classify(neg_name, neg_prior, prior_sidecar=neg_sidecar)
+        assert len(ow_neg.writes) == 3, f"{neg_name}: must preserve 3 owner-verified cleanup writes"
+        assert em_neg["hosted"]["all12_passed"] is False
+        assert wf_neg["all12_claim_allowed"] is False and wf_neg["all12_natural"] is False
+
+    dup13_prior = _synthetic_prior_receipt(
+        loops=_synthetic_canonical_loops(list(CANONICAL_LOOP_IDS) + [CANONICAL_LOOP_IDS[0]])
+    )
+    _, em_dup1, wf_dup1 = run_e2e_close_and_classify("dup13_first", dup13_prior)
+    assert em_dup1["hosted"]["all12_passed"] is False
+    assert wf_dup1["all12_claim_allowed"] is False and wf_dup1["all12_natural"] is False
+    _, em_dup2, wf_dup2 = run_e2e_close_and_classify("dup13_second_replay", em_dup1)
+    assert em_dup2["hosted"]["all12_passed"] is False
+    assert em_dup2["hosted"]["all12_natural"] is False
+    assert any("duplicate receipt" in err for err in em_dup2["hosted"].get("loop_set_errors", []))
+    assert wf_dup2["all12_claim_allowed"] is False and wf_dup2["all12_natural"] is False
 
 
 def test_run_hosted_phase_from_env_enforces_sidecar_pair_on_progression_and_e_close(

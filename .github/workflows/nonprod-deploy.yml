@@ -4823,7 +4823,8 @@ jobs:
           version = fetch(os.environ["DEV_BFF_URL"].rstrip("/") + "/bff/version")
           sha = re.compile(r"^[0-9a-f]{40}$")
           backend, frontend = str(manifest.get("bffCommit") or ""), str(manifest.get("frontendSha") or "")
-          if manifest.get("deploymentState") not in {"accepted", "functional-accepted"} or not manifest.get("releaseAdmission"):
+          dep_state = manifest.get("deploymentState")
+          if not isinstance(dep_state, str) or dep_state not in {"accepted", "functional-accepted"} or not manifest.get("releaseAdmission"):
               raise SystemExit("hosted baseline is not an accepted exact pair; refusing to run a chain segment")
           if not (sha.match(backend) and sha.match(frontend)) or version.get("source_commit_sha") != backend:
               raise SystemExit("hosted FE manifest and BFF /bff/version do not agree on one exact backend commit")
@@ -4863,11 +4864,7 @@ jobs:
           sha40 = re.compile(r"^[0-9a-f]{40}$")
           accepted_states = {"accepted", "functional-accepted"}
 
-          def parse_pair(path, label):
-              try:
-                  data = json.loads(path.read_text(encoding="utf-8"))
-              except (OSError, ValueError) as exc:
-                  raise SystemExit(f"{label} is missing or unreadable JSON: {exc}") from exc
+          def parse_pair_obj(data, label):
               if not isinstance(data, dict):
                   raise SystemExit(f"{label} must be a JSON object")
               be = data.get("accepted_backend_sha")
@@ -4877,18 +4874,31 @@ jobs:
                       f"{label} must carry lowercase 40-char hex accepted_backend_sha and accepted_frontend_sha"
                   )
               reported = data.get("bff_reported_source_commit_sha")
-              if reported is not None and reported != be:
+              if reported is not None and (not isinstance(reported, str) or reported != be):
                   raise SystemExit(f"{label} bff_reported_source_commit_sha disagrees with accepted_backend_sha")
               state = data.get("deployment_state")
-              if state is not None and state not in accepted_states:
+              if state is not None and (not isinstance(state, str) or state not in accepted_states):
                   raise SystemExit(f"{label} deployment_state {state!r} is not an accepted state")
               return be, fe, data
+
+          def parse_pair(path, label):
+              try:
+                  data = json.loads(path.read_text(encoding="utf-8"))
+              except (OSError, ValueError) as exc:
+                  raise SystemExit(f"{label} is missing or unreadable JSON: {exc}") from exc
+              return parse_pair_obj(data, label)
 
           found = sorted(pathlib.Path(sys.argv[1]).rglob("receipt.json"))
           if len(found) != 1:
               raise SystemExit(f"expected exactly one prior receipt for this chain, found {len(found)}")
           receipt = json.loads(found[0].read_text(encoding="utf-8"))
-          hosted = receipt.get("hosted") or {}
+          if not isinstance(receipt, dict):
+              raise SystemExit("prior receipt must be a JSON object")
+          hosted = receipt.get("hosted")
+          if hosted is None:
+              hosted = {}
+          if not isinstance(hosted, dict):
+              raise SystemExit("prior receipt hosted payload must be a JSON object")
           if hosted.get("chain_id") != os.environ["CHAIN_ID"]:
               raise SystemExit("prior receipt belongs to a different chain id")
           curr_be, curr_fe, _ = parse_pair(pathlib.Path(sys.argv[3]), "current accepted-identity.json")
@@ -4896,6 +4906,11 @@ jobs:
           prior_id_out = pathlib.Path(sys.argv[4])
           phase = os.environ.get("CHAIN_PHASE", "")
           if phase != "E_close":
+              if hosted.get("pair_identity_verified") is False or hosted.get("pair_identity_mismatch") not in (None, ""):
+                  raise SystemExit("prior receipt carries an unverified or mismatched FE/BFF pair identity")
+              prior_loop_errors = hosted.get("loop_set_errors")
+              if prior_loop_errors is not None and not (isinstance(prior_loop_errors, list) and len(prior_loop_errors) == 0):
+                  raise SystemExit("prior receipt carries unresolved loop_set_errors")
               prior_be, prior_fe, prior_id_data = parse_pair(prior_id_path, "prior accepted-identity.json")
               receipt_sha = receipt.get("expected_sha")
               if not (isinstance(receipt_sha, str) and sha40.match(receipt_sha)) or receipt_sha != prior_be:
@@ -4904,11 +4919,8 @@ jobs:
                   )
               hosted_id = hosted.get("accepted_identity")
               if hosted_id is not None:
-                  if (
-                      not isinstance(hosted_id, dict)
-                      or hosted_id.get("accepted_backend_sha") != prior_be
-                      or hosted_id.get("accepted_frontend_sha") != prior_fe
-                  ):
+                  emb_be, emb_fe, _ = parse_pair_obj(hosted_id, "prior receipt hosted.accepted_identity")
+                  if (emb_be, emb_fe) != (prior_be, prior_fe):
                       raise SystemExit(
                           "prior receipt hosted.accepted_identity disagrees with prior accepted-identity.json"
                       )
@@ -4916,11 +4928,38 @@ jobs:
                   raise SystemExit(
                       f"prior receipt FE/BFF pair ({prior_be}, {prior_fe}) does not match current hosted pair ({curr_be}, {curr_fe})"
                   )
+              raw_phases = hosted.get("phases")
+              if raw_phases is not None and not isinstance(raw_phases, dict):
+                  raise SystemExit("prior receipt hosted.phases must be a JSON object")
+              phases = raw_phases or {}
+              if isinstance(hosted.get("loops"), list) and hosted["loops"] and not phases:
+                  raise SystemExit("prior receipt carries loop evidence without phase provenance")
+              for phase_name, phase_record in sorted(phases.items()):
+                  if not isinstance(phase_record, dict):
+                      raise SystemExit(f"prior phase {phase_name} record must be a JSON object")
+                  if phase_record.get("accepted_identity") is None:
+                      raise SystemExit(f"prior phase {phase_name} lacks accepted_identity")
+                  p_be, p_fe, _ = parse_pair_obj(
+                      phase_record.get("accepted_identity"),
+                      f"prior phase {phase_name} accepted_identity",
+                  )
+                  if (p_be, p_fe) != (curr_be, curr_fe):
+                      raise SystemExit(
+                          f"prior phase {phase_name} FE/BFF pair ({p_be}, {p_fe}) does not match current hosted pair ({curr_be}, {curr_fe})"
+                      )
               prior_id_out.write_text(json.dumps(prior_id_data, sort_keys=True), encoding="utf-8")
           elif prior_id_path.is_file():
               # Safe E_close cleanup still carries the prior sidecar so the parent runner can retire
               # verified earlier chain resources while denying any cross-pair all-12 claim.
               prior_id_out.write_text(prior_id_path.read_text(encoding="utf-8"), encoding="utf-8")
+          else:
+              prior_id_out.write_text(
+                  json.dumps(
+                      {"_malformed_accepted_identity_error": "prior accepted-identity.json sidecar is missing"},
+                      sort_keys=True,
+                  ),
+                  encoding="utf-8",
+              )
           pathlib.Path(sys.argv[2]).write_text(json.dumps(receipt, sort_keys=True), encoding="utf-8")
           PY
 
@@ -5554,30 +5593,59 @@ jobs:
               except (OSError, ValueError):
                   return None
 
-          receipt, meta = load("receipt.json") or {}, load("segment-meta.json") or {}
+          raw_receipt, raw_meta = load("receipt.json"), load("segment-meta.json")
+          receipt = raw_receipt if isinstance(raw_receipt, dict) else {}
+          meta = raw_meta if isinstance(raw_meta, dict) else {}
           accepted_identity = load("accepted-identity.json")
-          hosted = receipt.get("hosted") or {}
+          raw_hosted = receipt.get("hosted")
+          hosted = raw_hosted if isinstance(raw_hosted, dict) else {}
           status = hosted.get("phase_status")
 
-          curr_be = (accepted_identity or {}).get("accepted_backend_sha") if isinstance(accepted_identity, dict) else None
-          curr_fe = (accepted_identity or {}).get("accepted_frontend_sha") if isinstance(accepted_identity, dict) else None
+          accepted_states = {"accepted", "functional-accepted"}
+          required_phases = ("A_research", "B_learning", "C_promote", "D_observe", "E_close")
+
+          def parse_pair_obj(obj):
+              if not isinstance(obj, dict):
+                  return None
+              be = obj.get("accepted_backend_sha")
+              fe = obj.get("accepted_frontend_sha")
+              if not (isinstance(be, str) and sha40.match(be) and isinstance(fe, str) and sha40.match(fe)):
+                  return None
+              reported = obj.get("bff_reported_source_commit_sha")
+              if reported is not None and (not isinstance(reported, str) or reported != be):
+                  return None
+              state = obj.get("deployment_state")
+              if state is not None and (not isinstance(state, str) or state not in accepted_states):
+                  return None
+              return {"accepted_backend_sha": be, "accepted_frontend_sha": fe}
+
+          parsed_current = parse_pair_obj(accepted_identity)
           expected_pair = (
-              {"accepted_backend_sha": curr_be, "accepted_frontend_sha": curr_fe}
+              parsed_current
               if (
-                  isinstance(curr_be, str)
-                  and sha40.match(curr_be)
-                  and isinstance(curr_fe, str)
-                  and sha40.match(curr_fe)
-                  and curr_be == os.environ.get("ACCEPTED_BACKEND_SHA", "")
+                  parsed_current is not None
+                  and parsed_current["accepted_backend_sha"] == os.environ.get("ACCEPTED_BACKEND_SHA", "")
               )
               else None
           )
-          hosted_pair = hosted.get("accepted_identity")
+          hosted_pair = parse_pair_obj(hosted.get("accepted_identity"))
+          hosted_phases = hosted.get("phases") if isinstance(hosted.get("phases"), dict) else {}
+          phases_pair_ok = bool(
+              expected_pair is not None
+              and all(
+                  isinstance(hosted_phases.get(p), dict)
+                  and hosted_phases[p].get("phase_status") == "completed"
+                  and parse_pair_obj(hosted_phases[p].get("accepted_identity")) == expected_pair
+                  for p in required_phases
+              )
+          )
           pair_ok = bool(
               expected_pair is not None
+              and receipt.get("expected_sha") == expected_pair["accepted_backend_sha"]
               and hosted.get("pair_identity_verified") is True
               and hosted.get("pair_identity_mismatch") is None
               and hosted_pair == expected_pair
+              and phases_pair_ok
           )
           raw_loops = hosted.get("loops")
           loop_ids = (
@@ -5585,13 +5653,17 @@ jobs:
               if isinstance(raw_loops, list)
               else []
           )
+          loop_set_errors = hosted.get("loop_set_errors")
+          no_loop_errors = loop_set_errors is None or (isinstance(loop_set_errors, list) and len(loop_set_errors) == 0)
           loops_exact = (
               isinstance(raw_loops, list)
               and len(raw_loops) == len(canonical_loops)
               and len(loop_ids) == len(canonical_loops)
               and tuple(loop_ids) == canonical_loops
+              and no_loop_errors
           )
-          baseline_ok = (hosted.get("phases") or {}).get("E_close", {}).get("baseline_fleet_check") == "verified"
+          e_close_phase = hosted_phases.get("E_close") if isinstance(hosted_phases.get("E_close"), dict) else {}
+          baseline_ok = e_close_phase.get("baseline_fleet_check") == "verified"
           claim_allowed = bool(
               rc == 0
               and phase == "E_close"
@@ -5611,9 +5683,10 @@ jobs:
               "blocked_before": hosted.get("blocked_before"),
               "chain_id": os.environ["CHAIN_ID"],
               "complete": status == "completed",
-              "harness_source_sha": (meta.get("harness_source") or {}).get("sha") or os.environ.get("GITHUB_SHA", ""),
+              "harness_source_sha": (meta["harness_source"].get("sha") if isinstance(meta.get("harness_source"), dict) else None) or os.environ.get("GITHUB_SHA", ""),
               "l10_trigger": hosted.get("l10_trigger"),
               "incomplete_reason": None if status == "completed" else (hosted.get("blocked_before") or "segment_not_completed"),
+              "loop_set_errors": loop_set_errors,
               "pair_identity_mismatch": hosted.get("pair_identity_mismatch"),
               "pair_identity_verified": hosted.get("pair_identity_verified"),
               "phase": phase,
