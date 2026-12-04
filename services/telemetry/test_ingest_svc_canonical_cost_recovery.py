@@ -1109,6 +1109,154 @@ class PaperAccountDurableHistoryReadFailureDiagnosticTest(unittest.TestCase):
                     logged_message = line.split("message=", 1)[1]
                     self.assertLessEqual(len(logged_message), 300)
 
+    def test_durable_read_failure_redacts_conninfo_punctuation_bytes_repr_and_escaped_queries(self):
+        import json as _json
+        import logging
+        from unittest.mock import patch
+
+        marker = "SYNTHETIC_CREDENTIAL_987"
+        marker2 = "SYNTHETIC_SECOND_654"
+        comma_conninfo = f"host=pg.internal user=reader password=prefix,{marker} dbname=telemetry"
+        semi_conninfo = f"host=pg.internal user=reader password=prefix;{marker} dbname=telemetry"
+
+        try:
+            import psycopg.conninfo as _conninfo
+        except ImportError:
+            _conninfo = None
+        if _conninfo is not None:
+            self.assertEqual(_conninfo.conninfo_to_dict(comma_conninfo)["password"], f"prefix,{marker}")
+            self.assertEqual(_conninfo.conninfo_to_dict(semi_conninfo)["password"], f"prefix;{marker}")
+
+        cases = [
+            (
+                "libpq_conninfo_comma_password",
+                comma_conninfo,
+                [marker, "prefix,"],
+                "host=pg.internal user=reader password=[redacted] dbname=telemetry",
+            ),
+            (
+                "libpq_conninfo_semicolon_password",
+                semi_conninfo,
+                [marker, "prefix;"],
+                "host=pg.internal user=reader password=[redacted] dbname=telemetry",
+            ),
+            (
+                "libpq_conninfo_brackets_quotes_angles_and_escaped_space_passwords",
+                f"host=pg.internal password=prefix){marker} dbname=telemetry "
+                f"token=prefix>{marker2} secret=prefix\\ {marker} auth=[redacted],{marker2} status=503",
+                [marker, marker2],
+                "status=503",
+            ),
+            (
+                "bytes_repr_single_and_double_quoted_passwords",
+                f"host=pg.internal user=reader password=b'{marker}' token=b\"{marker2}\" dbname=telemetry",
+                [marker, marker2],
+                "host=pg.internal user=reader password=[redacted] token=[redacted] dbname=telemetry",
+            ),
+            (
+                "bytes_repr_nested_json_repr_inner_quote_and_truncated",
+                repr(_json.dumps(_json.dumps({"msg": f'host=pg password=b"{marker}"', "detail": "503"})))
+                + " "
+                + f"password=b'prefix\\'{marker2}' token=b'{marker}",
+                [marker, marker2],
+                "503",
+            ),
+            (
+                "bytes_keys_header_tuples_and_bytearray_wrapper",
+                f"{{b'password': b'{marker}', b'detail': b'503'}} "
+                f"[(b'x-service-cred', b'{marker2}')] "
+                f"Error(secret=bytearray(b'{marker}'), code=504)",
+                [marker, marker2],
+                "code=504",
+            ),
+            (
+                "escaped_url_query_u0026_plain",
+                f"request failed https://host/path?api_key=prefix\\u0026{marker}",
+                [marker, "\\u0026", "api_key"],
+                "request failed https://host/path",
+            ),
+            (
+                "escaped_url_query_u003f_and_standalone_relative_query",
+                f"request failed https://host/path\\u003fapi_key=prefix\\u0026{marker} "
+                f"GET /v1/events?api_key=prefix\\u0026{marker2} status=503",
+                [marker, marker2, "\\u0026", "\\u003f", "api_key"],
+                "https://host/path GET /v1/events status=503",
+            ),
+            (
+                "escaped_url_query_nested_json_and_repr",
+                repr(
+                    _json.dumps(
+                        _json.dumps(
+                            {
+                                "msg": f"request failed https://host/path?api_key=prefix\\u0026{marker}",
+                                "url": f'https://host/v2?api_key=prefix"{marker2}',
+                                "detail": "503",
+                            }
+                        )
+                    )
+                ),
+                [marker, marker2, "u0026", "api_key"],
+                "503",
+            ),
+            (
+                "escaped_url_query_truncated_inputs_and_escaped_userinfo",
+                repr(_json.dumps({"url": f"https://host/path?api_key=prefix\\u0026{marker}", "detail": "503"}))[:-20]
+                + " "
+                + f"https://user\\u003a{marker2}",
+                [marker, marker2, "u0026", "api_key"],
+                "https://host/path",
+            ),
+            (
+                "escaped_url_query_raw_truncated",
+                f"request failed https://host/path?api_key=prefix\\u0026{marker}"[:-3],
+                [marker[:-3], "\\u0026", "api_key"],
+                "request failed https://host/path",
+            ),
+            (
+                "compact_json_and_multiline_adjacent_secrets",
+                f'{{"msg":"failed https://host/path?api_key=prefix\\u0026{marker}","password":"{marker2} spaced"}} '
+                + repr(f"GET https://host/ok?k=1\\u0026{marker}\nX-Api-Key: {marker2}"),
+                [marker, marker2, "api_key"],
+                "X-Api-Key: [redacted]",
+            ),
+            (
+                "trailing_backslash_headers_mapping",
+                f"headers={{'X-A': 'abc\\\\', 'X-B': 'val}}{marker}'}} status=502",
+                [marker, "X-A", "X-B"],
+                "headers=[redacted] status=502",
+            ),
+        ]
+
+        for label, payload, forbidden, expected_fragment in cases:
+            with self.subTest(case=label):
+                def _failing_snapshot(_ids, _tenant, _msg=payload):
+                    raise OSError(_msg)
+
+                reader = self._make_reader(_failing_snapshot)
+                clock = [3000.0]
+                with patch("services.telemetry.ingest_svc.time.monotonic", side_effect=lambda: clock[0]):
+                    with self.assertLogs("services.telemetry.ingest_svc", level=logging.WARNING) as cm:
+                        first = reader.complete_paper_account_history(self.bindings[-1], self.bindings)
+                        clock[0] = 3100.0
+                        second = reader.complete_paper_account_history(self.bindings[-1], self.bindings)
+                        clock[0] = 3300.0
+                        third = reader.complete_paper_account_history(self.bindings[-1], self.bindings)
+
+                expected = {
+                    "complete": False,
+                    "reason": "paper_account_durable_history_read_failed",
+                    "error_class": "OSError",
+                }
+                for result in (first, second, third):
+                    self.assertEqual(result, expected)
+                self.assertEqual(len(cm.output), 2, cm.output)
+                for line in cm.output:
+                    for secret in forbidden:
+                        self.assertNotIn(secret, line, f"secret {secret!r} leaked in {line!r}")
+                    self.assertIn(expected_fragment, line)
+                    logged_message = line.split("message=", 1)[1]
+                    self.assertLessEqual(len(logged_message), 300)
+
 
 if __name__ == "__main__":
     unittest.main()
