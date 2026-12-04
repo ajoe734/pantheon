@@ -1327,3 +1327,253 @@ def test_change_reader_canceled_delta_resumes_and_preserves_admission_order(admi
     cursors = [params for sql,params in pg.statements if "(change_xid, append_id) >" in sql]
     assert cursors[0][4] == 10000
     assert int(cache.low_bound) > int(low) and not summary["source_read_partial"]
+
+
+def test_change_reader_baseline_page_deadline_interruption_and_resume(admission_pg_fake, tmp_path):
+    """DISTILLATION-COLD-TICK-BOUND-20261204: hitting the shared source-read deadline
+    mid-baseline preserves baseline_after and dirty ids, then resumes cleanly."""
+    from services.source_ingestion.pg_store import SourceAdmissionCache, read_source_records_for_tenant
+
+    pg, cache = admission_pg_fake, SourceAdmissionCache()
+    base = pg.rows[1]
+    pg.rows = {i: {**base, "source_id": f"s-{i}"} for i in range(1, 25002)}
+    clock_state = {"now": 1000.0}
+
+    def clock() -> float:
+        return clock_state["now"]
+
+    # Advance clock across the 60s deadline right after page 1 finishes (page 1 -> 10000 rows).
+    orig_connect = sys.modules["psycopg"].connect
+    page_calls = 0
+
+    def timed_connect(dsn, **kwargs):
+        conn = orig_connect(dsn, **kwargs)
+        orig_execute = conn.execute
+
+        def execute(sql, params=()):
+            nonlocal page_calls
+            res = orig_execute(sql, params)
+            if sql.startswith("WITH batch"):
+                page_calls += 1
+                clock_state["now"] += 35.0 if page_calls == 1 else 2.0
+            elif sql.startswith("SELECT payload"):
+                clock_state["now"] += 0.05
+            return res
+
+        conn.execute = execute
+        return conn
+
+    sys.modules["psycopg"].connect = timed_connect
+
+    summary1: dict[str, object] = {}
+    batch1 = read_source_records_for_tenant(
+        jsonl_path=tmp_path / "unused",
+        tenant_id="tenant-a",
+        limit=100,
+        admission_cache=cache,
+        summary=summary1,
+        already_admitted=lambda s: s.source_id != "s-1",
+        deadline=clock_state["now"] + 30.0,
+        monotonic=clock,
+    )
+    # Page 1 took 35s > 30s deadline: baseline pauses at append_id=10000 with partial progress intact.
+    assert batch1 == []
+    assert summary1["source_read_partial"] is True
+    assert summary1["source_read_deadline_reached"] is True
+    assert summary1["source_scan_complete"] is False
+    assert summary1["source_eligibility_complete"] is False
+    assert cache.baseline_complete is False
+    assert cache.baseline_after == 10000
+    assert len(cache.dirty) == 10000
+
+    # Next tick resumes from append_id > 10000 and finishes all 25,001 rows with a fresh budget.
+    pg.statements.clear()
+    summary2: dict[str, object] = {}
+    batch2 = read_source_records_for_tenant(
+        jsonl_path=tmp_path / "unused",
+        tenant_id="tenant-a",
+        limit=100,
+        admission_cache=cache,
+        summary=summary2,
+        already_admitted=lambda s: s.source_id != "s-1",
+        deadline=clock_state["now"] + 60.0,
+        monotonic=clock,
+    )
+    assert [s.source_id for s in batch2] == ["s-1"]
+    pages = [params for sql, params in pg.statements if sql.startswith("WITH batch")]
+    assert pages[0][0] == 10000
+    assert summary2["source_read_partial"] is False
+    assert summary2["source_read_deadline_reached"] is False
+    assert summary2["source_scan_complete"] is True
+    assert summary2["source_eligibility_complete"] is True
+    assert summary2["eligible_source_count"] == 25001
+
+
+def test_change_reader_cold_deadline_resumes_near_hosted_volume_with_updates_and_deletes(
+    monkeypatch, tmp_path
+):
+    """DISTILLATION-COLD-TICK-BOUND-20261204: 66,452-row near-hosted cold read (221.5272 s
+    unbounded) splits across bounded 60 s slices, carries forward ready records in append
+    order, detects mid-resume updates/deletes, and settles into a sub-second warm tick."""
+    from services.source_ingestion.pg_store import SourceAdmissionCache, read_source_records_for_tenant
+
+    total_rows = 66_452
+    unadmitted_ids = set(range(1, 151))  # 150 un-admitted so Tick 1 takes 100 and Tick 2 carries 50
+    deleted_ids: set[int] = set()
+    revisions: dict[int, int] = {}
+    revised_titles: dict[int, str] = {}
+    next_xid = 100
+    clock_state = {"now": 5000.0}
+    # 665 payload batches * (221.5272 / 665) == 221.5272 s unbounded cold read.
+    per_batch_seconds = 221.5272 / 665.0
+
+    def clock() -> float:
+        return clock_state["now"]
+
+    def make_payload(append_id: int) -> dict[str, object]:
+        return {
+            "source_id": f"s-{append_id}",
+            "connector_id": "conn",
+            "source_type": "paper",
+            "title": revised_titles.get(append_id, "Paper"),
+            "content_ref": f"ref://paper-{append_id}",
+            "status": "normalized",
+            "metadata": {"tenant_id": "tenant-a"},
+        }
+
+    class FastHostedConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+        def execute(self, sql, params=()):
+            if sql.startswith("SET"):
+                return _FakeCursor([])
+            if sql.startswith("SELECT pg_snapshot_xmin"):
+                clock_state["now"] += 0.001
+                return _FakeCursor([(str(next_xid),)])
+            if sql.startswith("WITH batch"):
+                after, page_size, tenant = params
+                assert tenant == "tenant-a"
+                clock_state["now"] += 0.02
+                start = max(1, int(after) + 1)
+                end = min(total_rows, start + int(page_size) - 1)
+                rows = [
+                    (i, str(revisions.get(i, 1)), True)
+                    for i in range(start, end + 1)
+                    if i not in deleted_ids
+                ]
+                return _FakeCursor(rows)
+            if sql.startswith("SELECT append_id, change_xid::text"):
+                low, high = int(params[1]), int(params[2])
+                after = (int(params[3]), int(params[4])) if len(params) == 6 else (-1, -1)
+                clock_state["now"] += 0.002
+                changed = [
+                    (i, str(xid))
+                    for i, xid in sorted(revisions.items(), key=lambda kv: (kv[1], kv[0]))
+                    if i not in deleted_ids and low <= xid < high and (xid, i) > after
+                ][: int(params[-1])]
+                return _FakeCursor(changed)
+            if sql.startswith("SELECT append_id FROM"):
+                clock_state["now"] += 0.002
+                live = [(i,) for i in params[1] if 1 <= i <= total_rows and i not in deleted_ids]
+                return _FakeCursor(live)
+            if sql.startswith("SELECT payload"):
+                ids = list(params[1])
+                assert len(ids) <= 100
+                clock_state["now"] += per_batch_seconds * (len(ids) / 100.0)
+                rows = [
+                    (
+                        make_payload(i),
+                        i,
+                        f"fp-{i}-{revised_titles.get(i, 'Paper')}",
+                        str(revisions.get(i, 1)),
+                    )
+                    for i in ids
+                    if 1 <= i <= total_rows and i not in deleted_ids
+                ]
+                return _FakeCursor(rows)
+            raise AssertionError(f"Unexpected SQL: {sql}")
+
+    monkeypatch.setitem(sys.modules, "psycopg", SimpleNamespace(connect=lambda *_a, **_kw: FastHostedConn()))
+    monkeypatch.setenv("SOURCE_INGEST_EVIDENCE_BACKEND", "postgres")
+    monkeypatch.setenv("SOURCE_INGEST_EVIDENCE_DSN", "postgresql://unused/test")
+
+    cache = SourceAdmissionCache()
+    admitted: set[tuple[str, str]] = {
+        (f"s-{i}", "Paper") for i in range(1, total_rows + 1) if i not in unadmitted_ids
+    }
+
+    def already_admitted(source) -> bool:
+        return (source.source_id, source.title) in admitted
+
+    ticks = []
+    # Run bounded 60s cold slices until baseline + dirty backlog completes.
+    for tick_idx in range(10):
+        # Between Tick 1 and Tick 2, rewrite an old row (append_id=5) and delete append_id=10.
+        if tick_idx == 1:
+            revised_titles[5] = "Revised-Paper"
+            revisions[5] = next_xid
+            next_xid += 1
+            deleted_ids.add(10)
+        summary: dict[str, object] = {}
+        batch = read_source_records_for_tenant(
+            jsonl_path=tmp_path / "unused",
+            tenant_id="tenant-a",
+            limit=100,
+            already_admitted=already_admitted,
+            summary=summary,
+            admission_cache=cache,
+            deadline=clock() + 60.0,
+            monotonic=clock,
+        )
+        for src in batch:
+            admitted.add((src.source_id, src.title))
+        cache.confirm_admitted()
+        ticks.append((batch, summary))
+        if summary["source_eligibility_complete"]:
+            break
+
+    # Tick 1 bounded near 60s (far below 221.5272s), admitted first 100 in strict append order.
+    assert len(ticks) >= 4
+    assert ticks[0][1]["source_read_partial"] is True
+    assert ticks[0][1]["source_read_deadline_reached"] is True
+    assert ticks[0][1]["source_read_seconds"] < 62.0
+    assert [s.source_id for s in ticks[0][0]] == [f"s-{i}" for i in range(1, 101)]
+    assert ticks[0][1]["source_pending_reads"] > 40_000
+
+    # Tick 2 detected the old-id revision (s-5) AND carried forward s-101..s-150 in append order.
+    tick2_ids = [s.source_id for s in ticks[1][0]]
+    assert tick2_ids[0] == "s-5"
+    assert ticks[1][0][0].title == "Revised-Paper"
+    assert tick2_ids[1:] == [f"s-{i}" for i in range(101, 151)]
+
+    # Final cold tick completed eligibility and pruned deleted append_id=10.
+    final_summary = ticks[-1][1]
+    assert final_summary["source_eligibility_complete"] is True
+    assert final_summary["source_pending_reads"] == 0
+    assert final_summary["source_read_partial"] is False
+    assert final_summary["source_read_deadline_reached"] is False
+    assert 10 not in cache.revisions
+    assert final_summary["eligible_source_count"] == total_rows - 1
+
+    # Warm tick after cold catch-up decodes 0 payloads and finishes in milliseconds.
+    warm_summary: dict[str, object] = {}
+    warm_batch = read_source_records_for_tenant(
+        jsonl_path=tmp_path / "unused",
+        tenant_id="tenant-a",
+        limit=100,
+        already_admitted=already_admitted,
+        summary=warm_summary,
+        admission_cache=cache,
+        deadline=clock() + 60.0,
+        monotonic=clock,
+    )
+    assert warm_batch == []
+    assert warm_summary["source_payloads_decoded"] == 0
+    assert warm_summary["source_read_partial"] is False
+    assert warm_summary["source_read_deadline_reached"] is False
+    assert warm_summary["source_read_seconds"] < 0.5
+    assert warm_summary["eligible_source_count"] == total_rows - 1
