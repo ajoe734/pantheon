@@ -2,9 +2,9 @@
   "task_id": "TW-OFFICIAL-PENDING-CASH-REQUEST-BINDING-20261204",
   "owner": "Antigravity2",
   "reviewer": "Codex",
-  "generated_at": "2026-12-04T18:13:15Z",
+  "generated_at": "2026-12-04T18:37:00Z",
   "scope": "Source and offline validation only: carry independently identified same-session collector-pending Taiwan cash symbols from existing ordinary official cash preflight (including calendar-evidence and snapshot-missing recovery paths) into the existing bounded official request parameters; zero hosted mutation, zero live provider calls, zero trading or cloud/VM writes.",
-  "review_state": "owner repair addressing Codex reopen on 4fa81d8dd submitted for independent exact-head review; no approval claimed",
+  "review_state": "merged origin/dev 316d51359 (PR #8459 CI-PYTHON-OPENTELEMETRY-COMPAT-20261204) after ci-red return on approved head f25b62112; all 6 code/test artifacts byte-identical; submitted for fresh independent exact-head review; no approval claimed",
   "delivery": {
     "merged": false,
     "deployed": false,
@@ -15,14 +15,18 @@
   "composes_with": [
     "TW-OFFICIAL-CASH-TWO-VENUE-BOUNDED-SELECTION-20261204 / PR #8448 (fbff61385)",
     "TW-OFFICIAL-RECONCILE-AFTER-COLLECTOR-20261117 / PR #7479",
-    "TW-REFRESH-LATEST-SESSION-ALL-ACTIVE-R2-20261102 / PR #6907"
+    "TW-REFRESH-LATEST-SESSION-ALL-ACTIVE-R2-20261102 / PR #6907",
+    "CI-PYTHON-OPENTELEMETRY-COMPAT-20261204 / PR #8459 (316d51359)"
   ],
   "branch_lineage": {
     "branch": "task/TW-OFFICIAL-PENDING-CASH-REQUEST-BINDING-20261204",
-    "dev_base_incorporated": "e3420aad00e6702a5ab8e24559d448e37d2223be",
+    "dev_base_incorporated": "316d5135913de32c0bdb2f4cc2b990ef34741f49",
     "anchor_commit": "626a75539e867e96c1ebcf493c54fb92ff8ab8e0",
-    "dev_merge_commit": "17767d2e98504bbd8df72638b978ea661d9e1e86",
-    "prior_reopened_head": "4fa81d8dd4a213e2177ee62330833b123baad0a2"
+    "prior_dev_merge_commit": "17767d2e98504bbd8df72638b978ea661d9e1e86",
+    "dev_merge_commit": "e1731c5c58908bcf74e874265a45e16c75281de5",
+    "prior_reopened_head": "4fa81d8dd4a213e2177ee62330833b123baad0a2",
+    "prior_ci_red_approved_head": "f25b6211219c246bbc973c476907c2aa61af86dc",
+    "ci_red_root_cause": "PR #8458 run 47395591607 (Smoke acceptance, Service suites heavy installs/runtime) and run 47395591741 (Persona provisioning owner contracts) failed on upstream FastAPI 0.165.1 + opentelemetry-api 1.46.0 get_logger() positional-argument TypeError; resolved on origin/dev by PR #8459 (CI-PYTHON-OPENTELEMETRY-COMPAT-20261204, merge commit 316d5135913de32c0bdb2f4cc2b990ef34741f49). Zero source or test code changes from approved head f25b62112."
   },
   "reviewed_source_sha256": {
     "scripts/deploy_nonprod_vm.sh": "a54e9c8f2a781dd1a3d0fd7e43bb0bdae73c693e86eae910cc656164472e1fc4",
@@ -31,7 +35,7 @@
     "scripts/test_dev_tw_market_refresh.py": "41a6236721898425de74d0f148687796f20a2c922b95044a7e00404b223784e4",
     "services/source_ingestion/tests/test_taiwan_official_connectors.py": "9611b121473c8dcabc2aa8f44c46d09fe9061d5623d2dc7800a50e509933df5a",
     "services/source_ingestion/tests/test_controller_worker.py": "55c5a2ccb062f8d44c7ac66b5e235f853f2495e91550b8747947eefffa7e164c",
-    "docs/operations/problem-register.md": "c315bc806827886d8dc2e8eb8e87a711000fd637e608317c34e570750e7ea48f"
+    "docs/operations/problem-register.md": "2c934840513d072b5bcb16b30d22a64407b40374d0fd1c3e30d6be267d0b470a"
   },
   "binding_contract": [
     "Ordinary official cash preflight (scripts/deploy_nonprod_vm.sh) reads already-governed SnapshotUniverse members (<SOURCE_INGEST_LATEST_MARKET_SNAPSHOT_PATH>.universe.json, schema source_ingest_snapshot_universe.v1) strictly read-only (indexed SQLite mode=ro query in sqlite/dual modes; LOCK_SH file read in journal mode; never instantiates LatestMarketSnapshotStore, never touches universe recency, never seeds, never scans non-members).",
@@ -249,6 +253,28 @@
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests -k \"active_universe or provider_adapter\"",
       "exit_code": 0,
       "summary": "17 passed, 3931 deselected, 0 failed in 41.44s"
+    }
+  ],
+  "post_merge_validation": [
+    {
+      "command": "bash -n scripts/deploy_nonprod_vm.sh && git diff --check origin/dev...HEAD",
+      "exit_code": 0,
+      "summary": "syntax check and whitespace/diff hygiene clean after merging origin/dev 316d51359"
+    },
+    {
+      "command": "python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD && python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+      "exit_code": 0,
+      "summary": "commit trailers valid; diff_budget production +542/-48 (net +494), test +1105/-3 (net +1102), docs/evidence +262/-1 (net +261)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_tw_official_reconcile_after_collector.py services/source_ingestion/tests/test_taiwan_official_connectors.py services/source_ingestion/tests/test_tw_close_reconcile.py services/source_ingestion/tests/test_controller_worker.py",
+      "exit_code": 0,
+      "summary": "327 passed, 1 skipped (opt-in live smoke), 0 failed in 68.17s on merged tree e1731c5c5"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_tw_market_refresh.py -k \"pending or calendar_evidence\"",
+      "exit_code": 0,
+      "summary": "7 passed, 188 deselected, 0 failed in 29.84s on merged tree e1731c5c5"
     }
   ],
   "hosted_acceptance_boundary": {
