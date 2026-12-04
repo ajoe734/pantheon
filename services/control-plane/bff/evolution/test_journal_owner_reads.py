@@ -173,10 +173,50 @@ def test_cap_failures_and_unclassified_unchanged():
     owner.get_incident = failed
     with client_for(owner, projection=None) as client:
         body = read(client, view="all", page_size=200)
+        assert sum(n for (kind, _), n in owner.calls.items() if kind == "incident") == 100
+        owner.calls.clear()
+        assert read(client, view="all", page_size=200) == body
+        assert {key: count for key, count in owner.calls.items() if key[0] == "incident"} == {("incident", "inc-2"): 1, ("incident", "inc-3"): 1}
     counts = body["data"]["summary"]["incident_class_reads"]
     assert counts == {"cap": 100, "read": 98, "unreadable": 2, "beyond_cap": 20}
-    assert sum(n for (kind, _), n in owner.calls.items() if kind == "incident") == 100
     assert all(row["subject_class"] == "unclassified" for row in body["data"]["items"] if row.get("decision", {}).get("linked_incident_id") in {"inc-2", "inc-3", "inc-119"})
+
+
+def test_expiry_refreshes_mutable_classes_and_caller_scope(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(journal, "JournalIncidentClassCache", lambda: JournalIncidentClassCache(clock=lambda: clock[0]))
+    owner = Owner()
+    with client_for(owner, projection=None) as client:
+        first = read(client, view="all", page_size=200)
+        # The changed owner class remains visible only after the absolute TTL.
+        owner.incidents["inc-59"]["incident_cluster_id"] = "infrastructure:changed"
+        owner.calls.clear()
+        clock[0] = 29.0
+        assert read(client, view="all", page_size=200) == first
+        assert not any(kind == "incident" for kind, _ in owner.calls)
+        clock[0] = 30.0
+        refreshed = read(client, view="all", page_size=200)
+        assert refreshed != first
+        assert sum(n for (kind, _), n in owner.calls.items() if kind == "incident") == 60
+        rows = [r for r in refreshed["data"]["items"] if r.get("decision", {}).get("linked_incident_id") == "inc-59"]
+        assert rows and all(r["subject_class"] == "infrastructure" for r in rows)
+        owner.calls.clear()
+        response = client.get(PATH, params={"view": "all"}, headers={"Authorization": "Bearer another-caller"})
+        assert response.status_code == 200
+        assert sum(n for (kind, _), n in owner.calls.items() if kind == "incident") == 60
+
+
+def test_warm_class_cache_keeps_live_projection_existence():
+    owner = Owner()
+    with client_for(owner) as client:
+        first = read(client, view="history", page_size=1)
+        row = first["data"]["items"][0]
+        assert row["mutation_review"]["meta"]["surfaces"]["mutation_review"] == "fresh"
+        del owner.incidents[row["decision"]["linked_incident_id"]]
+        owner.calls.clear()
+        second = read(client, view="history", page_size=1)
+        assert second["data"]["items"][0]["mutation_review"]["meta"]["surfaces"]["mutation_review"] == "unavailable"
+        assert sum(n for (kind, _), n in owner.calls.items() if kind == "incident") == 1
 
 
 def test_cache_absolute_ttl_lru_bytes_and_scope():
@@ -213,6 +253,17 @@ def test_proxy_aliases_misses_failures_and_persona_once():
     assert proxy.get_incident("missing") is None
     assert proxy.get_incident("missing") is None
     assert max(owner.calls.values()) == 1
+    calls = []
+
+    def broken(incident_id):
+        calls.append(incident_id)
+        raise RuntimeError("unavailable")
+
+    owner.get_incident = broken
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="unavailable"):
+            proxy.get_incident("broken")
+    assert calls == ["broken"]
 
 
 def canonical_digest(body):
