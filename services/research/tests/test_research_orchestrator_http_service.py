@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from unittest import mock
 
@@ -1955,3 +1956,192 @@ def test_execute_template_search_cancel_in_read_put_window_preserves_reason(monk
         "canceled_at": canceled_at,
     }
     assert any(e["event_type"] == "run_canceled" and e["summary"] == cancel_reason for e in persisted["events"])
+
+
+def test_cancel_task_stale_worker_put_run_race_finalizes_event_completed_at_and_claim() -> None:
+    module = _load_service_module()
+    store = module.store
+    task_id = "rtask-cancel-put-run-race"
+    run_id = "rrun-cancel-put-run-race"
+    prior_run_id = "rrun-prior-canceled-sibling"
+    completed_run_id = "rrun-completed-sibling"
+
+    store.put_task({"task_id": task_id, "id": task_id, "status": "running", "tenant_id": "tenant-dev"})
+    store.put_run(
+        {
+            "run_id": run_id,
+            "id": run_id,
+            "task_id": task_id,
+            "stage_id": "s1",
+            "tenant_id": "tenant-dev",
+            "status": "running",
+            "adapter": "template_demand_gate",
+            "parameters": {"action_type": "template_search", "demand_id": "rd-race-1"},
+            "events": [
+                {
+                    "event_id": "revt-race-start",
+                    "event_type": "run_started",
+                    "summary": "Started",
+                    "actor": "worker",
+                    "run_id": run_id,
+                    "emitted_at": "2026-12-03T23:55:00Z",
+                    "sequence_number": 1,
+                }
+            ],
+        }
+    )
+    prior_event = {
+        "event_id": "revt-prior-cancel",
+        "event_type": "run_canceled",
+        "summary": "Earlier run cancel",
+        "actor": "ops-prior",
+        "run_id": prior_run_id,
+        "emitted_at": "2026-12-03T23:00:00Z",
+        "sequence_number": 1,
+    }
+    store.put_run(
+        {
+            "run_id": prior_run_id,
+            "id": prior_run_id,
+            "task_id": task_id,
+            "tenant_id": "tenant-dev",
+            "status": "canceled",
+            "cancellation_fence": "2026-12-03T23:00:00Z",
+            "completed_at": "2026-12-03T23:00:00Z",
+            "cancellation": {
+                "code": "run_canceled",
+                "reason": "Earlier run cancel",
+                "actor": "ops-prior",
+                "canceled_at": "2026-12-03T23:00:00Z",
+            },
+            "events": [prior_event],
+        }
+    )
+    store.append_event(prior_event)
+    store.put_run(
+        {
+            "run_id": completed_run_id,
+            "id": completed_run_id,
+            "task_id": task_id,
+            "tenant_id": "tenant-dev",
+            "status": "completed",
+            "completed_at": "2026-12-03T22:00:00Z",
+            "events": [],
+        }
+    )
+    claim_key = f"agora-stage-claim:{run_id}:s1"
+    exec_path = store.data_dir / "stage_executions.json"
+    store._put_record(
+        exec_path,
+        claim_key,
+        {
+            "status": "in_progress",
+            "claim_token": "worker-race",
+            "claimed_at": "2026-12-03T23:55:00Z",
+            "run_id": run_id,
+            "stage_id": "s1",
+        },
+    )
+
+    stale = store.get_run(run_id)
+    assert stale is not None
+    parent_persisted = threading.Event()
+    worker_done = threading.Event()
+    errors: list[str] = []
+
+    def stale_worker() -> None:
+        try:
+            assert parent_persisted.wait(5), "timed out waiting for parent task cancellation"
+            stale["updated_at"] = "2026-12-04T00:00:01Z"
+            store.put_run(stale)
+        except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+            errors.append(str(exc))
+        finally:
+            worker_done.set()
+
+    real_put_task = store.put_task
+    interleaved = []
+
+    def interleave_parent_cancel(task: dict) -> dict:
+        result = real_put_task(task)
+        if task.get("status") == "canceled" and not interleaved:
+            interleaved.append(True)
+            parent_persisted.set()
+            assert worker_done.wait(5), "timed out waiting for interleaved stale put_run"
+        return result
+
+    canceled_at = "2026-12-04T00:00:00Z"
+    reason = "Operator canceled task during concurrent stale worker write"
+    thread = threading.Thread(target=stale_worker)
+    thread.start()
+    try:
+        with mock.patch.object(store, "put_task", interleave_parent_cancel):
+            canceled_task = module.cancel_task(
+                task_id,
+                module.CancelRunBody(reason=reason, actor_id="operator", canceled_at=canceled_at),
+            )
+    finally:
+        parent_persisted.set()
+        thread.join(5)
+
+    assert not thread.is_alive()
+    assert not errors, errors
+    assert interleaved == [True]
+    assert canceled_task["status"] == "canceled"
+    assert canceled_task["cancellation_fence"] == canceled_at
+
+    persisted = store.get_run(run_id)
+    assert persisted is not None
+    assert persisted["status"] == "canceled"
+    assert persisted["cancellation_fence"] == canceled_at
+    assert persisted["completed_at"] == canceled_at
+    assert persisted["cancellation"] == {
+        "code": "run_canceled",
+        "reason": reason,
+        "actor": "operator",
+        "canceled_at": canceled_at,
+    }
+    assert any(e["event_type"] == "run_started" for e in persisted["events"])
+    embedded_cancel_events = [e for e in persisted["events"] if e["event_type"] == "run_canceled"]
+    assert len(embedded_cancel_events) == 1
+    assert embedded_cancel_events[0]["summary"] == reason
+    assert embedded_cancel_events[0]["actor"] == "operator"
+
+    stored_cancel_events = [e for e in store.list_events(run_id) if e["event_type"] == "run_canceled"]
+    assert len(stored_cancel_events) == 1
+    assert stored_cancel_events[0]["event_id"] == embedded_cancel_events[0]["event_id"]
+    assert stored_cancel_events[0]["summary"] == reason
+    assert stored_cancel_events[0]["actor"] == "operator"
+
+    claim = store._get_record(exec_path, claim_key)
+    assert claim is not None
+    assert claim["status"] == "canceled"
+    assert claim["updated_at"] == canceled_at
+
+    # Prior canceled and completed siblings remain untouched.
+    prior = store.get_run(prior_run_id)
+    assert prior is not None
+    assert prior["cancellation"]["reason"] == "Earlier run cancel"
+    assert prior["completed_at"] == "2026-12-03T23:00:00Z"
+    assert len([e for e in prior["events"] if e["event_type"] == "run_canceled"]) == 1
+    assert len([e for e in store.list_events(prior_run_id) if e["event_type"] == "run_canceled"]) == 1
+
+    completed = store.get_run(completed_run_id)
+    assert completed is not None
+    assert completed["status"] == "completed"
+    assert "cancellation" not in completed
+    assert completed["events"] == []
+
+    # Repeat cancel_task is idempotent: no duplicate run_canceled events or metadata overwrite.
+    repeat_task = module.cancel_task(
+        task_id,
+        module.CancelRunBody(reason="Repeat cancel", actor_id="other", canceled_at="2026-12-04T00:05:00Z"),
+    )
+    assert repeat_task["cancellation_fence"] == canceled_at
+    assert repeat_task["cancellation"]["reason"] == reason
+    persisted_after_repeat = store.get_run(run_id)
+    assert persisted_after_repeat is not None
+    assert persisted_after_repeat["cancellation"] == persisted["cancellation"]
+    assert persisted_after_repeat["completed_at"] == canceled_at
+    assert len([e for e in persisted_after_repeat["events"] if e["event_type"] == "run_canceled"]) == 1
+    assert len([e for e in store.list_events(run_id) if e["event_type"] == "run_canceled"]) == 1

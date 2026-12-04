@@ -353,6 +353,21 @@ def _apply_run_cancellation(
     return event
 
 
+def _has_run_canceled_event(run: Dict[str, Any]) -> bool:
+    events = run.get("events")
+    return isinstance(events, list) and any(
+        isinstance(e, dict) and str(e.get("event_type") or "").strip().lower() == "run_canceled"
+        for e in events
+    )
+
+
+def _fenced_by_task_cancel(run: Dict[str, Any], cancel_fence: str) -> bool:
+    if run.get("cancellation_fence") == cancel_fence:
+        return True
+    cancel = run.get("cancellation")
+    return isinstance(cancel, dict) and cancel.get("canceled_at") == cancel_fence
+
+
 def _idempotent_match(records: List[Dict[str, Any]], key: str | None) -> Optional[Dict[str, Any]]:
     if not key:
         return None
@@ -640,10 +655,7 @@ class ResearchOrchestratorStore(_BaseResearchOrchestratorStore):
                 elif task_cancel and not isinstance(merged.get("cancellation"), dict):
                     merged["cancellation"] = dict(task_cancel)
                 existing_events = existing.get("events") if isinstance(existing.get("events"), list) else []
-                if any(
-                    isinstance(e, dict) and str(e.get("event_type") or "").strip().lower() == "run_canceled"
-                    for e in existing_events
-                ):
+                if _has_run_canceled_event(existing):
                     merged["events"] = _merge_preserved_events(existing_events, merged.get("events"))
                 return self._put_record(self.runs_path, run_id, merged)
             return self._put_record(self.runs_path, run_id, run)
@@ -1425,30 +1437,65 @@ def cancel_task(task_id: str, body: Optional[CancelRunBody] = None) -> Dict[str,
         raise HTTPException(status_code=404, detail="research task not found")
     b = body or CancelRunBody()
     timestamp = b.canceled_at or utc_now()
-    task_cancellation = _cancellation_record(b.reason, b.actor_id, timestamp)
     with _plan_progress_lock:
+        task = store.get_task(task_id) or task
+        already_canceled = str(task.get("status") or "").lower() in {"canceled", "cancelled"}
+        cancel_fence = (task.get("cancellation_fence") if already_canceled else None) or timestamp
+        effective_cancellation = (
+            dict(task["cancellation"])
+            if already_canceled and isinstance(task.get("cancellation"), dict)
+            else _cancellation_record(b.reason, b.actor_id, cancel_fence)
+        )
+        effective_ts = str(effective_cancellation.get("canceled_at") or cancel_fence)
         task.update(
             {
                 "status": "canceled",
-                "cancellation_fence": timestamp,
-                "cancellation": task_cancellation,
-                "updated_at": timestamp,
+                "cancellation_fence": cancel_fence,
+                "cancellation": effective_cancellation,
+                "updated_at": (
+                    task.get("updated_at")
+                    if already_canceled and task.get("updated_at")
+                    else timestamp
+                ),
             }
         )
         store.put_task(task)
         canceled_run_ids = set()
         for r in store.list_runs():
-            if str(r.get("task_id")) == task_id and str(r.get("status") or "").lower() in ACTIVE_STATUSES:
+            if str(r.get("task_id") or "") != task_id:
+                continue
+            run_status = str(r.get("status") or "").lower()
+            is_active = run_status in ACTIVE_STATUSES
+            # A stale worker put_run racing between put_task and list_runs can
+            # fence an active run to status=canceled with typed cancellation but
+            # without completed_at, a run_canceled event, or stage-claim cleanup.
+            is_unfinalized_same_cancel = (
+                run_status in {"canceled", "cancelled"}
+                and _fenced_by_task_cancel(r, cancel_fence)
+                and (not _has_run_canceled_event(r) or not r.get("completed_at"))
+            )
+            if not (is_active or is_unfinalized_same_cancel):
+                continue
+            if not _has_run_canceled_event(r):
                 event = _apply_run_cancellation(
                     r,
-                    reason=b.reason,
-                    actor_id=b.actor_id,
-                    timestamp=timestamp,
+                    reason=effective_cancellation["reason"],
+                    actor_id=effective_cancellation["actor"],
+                    timestamp=effective_ts,
                 )
                 store.put_run(r)
                 store.append_event(event)
-                canceled_run_ids.add(str(r.get("run_id") or ""))
-        _cancel_stage_claims(canceled_run_ids, timestamp)
+            else:
+                if not isinstance(r.get("cancellation"), dict):
+                    r["cancellation"] = dict(effective_cancellation)
+                if not r.get("completed_at"):
+                    r["completed_at"] = effective_ts
+                if not r.get("cancellation_fence"):
+                    r["cancellation_fence"] = cancel_fence
+                r["updated_at"] = effective_ts
+                store.put_run(r)
+            canceled_run_ids.add(str(r.get("run_id") or ""))
+        _cancel_stage_claims(canceled_run_ids, effective_ts)
     return task
 
 
@@ -4275,6 +4322,8 @@ def cancel_run(run_id: str, body: Optional[CancelRunBody] = None) -> Dict[str, A
             actor_id=b.actor_id,
             timestamp=timestamp,
         )
+        store.put_run(run)
+        store.append_event(event)
         task = store.get_task(run["task_id"])
         if task:
             sibling_runs = [r for r in store.list_runs() if r.get("task_id") == run["task_id"] and r.get("run_id") != run_id]
@@ -4282,8 +4331,6 @@ def cancel_run(run_id: str, body: Optional[CancelRunBody] = None) -> Dict[str, A
                 task.update({"status": "canceled", "cancellation_fence": task.get("cancellation_fence") or timestamp, "updated_at": timestamp})
                 store.put_task(task)
 
-        store.put_run(run)
-        store.append_event(event)
         _cancel_stage_claims({run_id}, timestamp)
     return run
 
