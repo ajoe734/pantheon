@@ -1122,7 +1122,7 @@ class PostgresSourceManagementStore(SourceManagementStore):
         result = {instance_id: {"desired": None, "observed": None} for instance_id in ids}
         if not ids:
             return result
-        # The same revision ordering as the point readers, without reading history payloads.
+        # Return only latest payloads, using the same revision ordering as the point readers.
         # Two statements on one connection regardless of the number of listed instances.
         with self._connect() as conn:
             for kind, query in (

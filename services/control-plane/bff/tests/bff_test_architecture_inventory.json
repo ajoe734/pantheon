@@ -3081,7 +3081,7 @@
       "layer": "router",
       "imports_main": false,
       "disposition": "DECOUPLED",
-      "rationale": "BFF-CONTROL-ROOM-CPU-INVENTORY-20261204: measurement-only calibrated six-read control-room CPU/owner-read/payload inventory extending test_cockpit_hosted_scale_routes.py with opt-in profiler and zero main imports."
+      "rationale": "BFF-CONTROL-ROOM-CPU-INVENTORY-20261204: measurement-only calibrated six-read control-room CPU/owner-read/payload inventory extending test_cockpit_hosted_scale_routes.py with opt-in profiler and zero main imports. BFF-DATA-SOURCES-ONE-OWNER-READ-20261204 adds five-round real-client embedded/legacy owner parity with CPU output opt-in only; no production candidate monkeypatches."
     }
   ],
   "live_scan_non_whitelisted_main_importer_ceiling": 0,

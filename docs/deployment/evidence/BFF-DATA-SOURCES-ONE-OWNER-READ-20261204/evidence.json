@@ -1,0 +1,159 @@
+{
+  "task_id": "BFF-DATA-SOURCES-ONE-OWNER-READ-20261204",
+  "owner": "Codex2",
+  "reviewer": "Antigravity",
+  "register_class": "RC3 WP3.4 cockpit row",
+  "source_review": "pending independent review",
+  "scope": "Additive source-owner list state read and BFF summary/full-list consumption; no frontend or BFF response schema change.",
+  "contract": {
+    "owner_query": "GET /api/source-ingest/management/sources?include_state=true",
+    "shape": "Existing sources and count unchanged; additive states map keyed by data_source_id, each containing desired and observed (including explicit null). The separate map keeps instance DTOs unchanged.",
+    "default": "Without include_state, or include_state=false, exact response bytes unchanged; no extra state reads.",
+    "state_selection": "Latest desired revision and latest observed_revision, exactly as point GET; no observed derivation/writer change, observed_at does not override revision ordering.",
+    "fallback": "Missing/malformed states map or row falls back per source. Explicit null is a successful absent-state read, displayed unavailable without extra GET. Existing legacy embedded-observation compatibility remains. If opt-in list fails, the real client retries once without include_state before point reads.",
+    "summary": "One list call; zero point GETs and zero definition reads (summary already projects without definitions).",
+    "full_list": "One list plus one connector-definitions call; zero point GETs. Instance, desired, observed, allowed actions, lineage, redaction and pagination DTOs preserved."
+  },
+  "validation": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_source_observed_from_runs.py services/source_ingestion/tests/test_source_management_import.py services/control-plane/bff/tests/test_bff_management_data_sources_contract.py services/control-plane/bff/tests/test_cockpit_data_sources_exclude_test_connectors.py services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py services/control-plane/bff/tests/test_control_room_cpu_inventory.py services/control-plane/bff/tests/test_bff_test_architecture.py",
+      "result": "137 passed, 1 skipped, 3 warnings in 148.39s",
+      "exit_status": 0,
+      "skip_reason": "CONTROL_ROOM_CPU_INVENTORY_OUTPUT not set; the separate new five-round comparison test ran normally."
+    },
+    {
+      "command": "SOURCE_EMBED_STATE_TEST_DSN=<isolated-local-postgres-dsn> .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_management_sources_embed_state.py",
+      "environment": "Disposable local postgres:16-alpine (16.15); TCP bound only to 127.0.0.1. No hosted database or VM access.",
+      "result": "6 passed, 1 warning in 8.93s",
+      "exit_status": 0,
+      "coverage": [
+        "35 real owner model instances through actual router and stores; opt-in state equals point GET for every row",
+        "No opt-in and false preserve exact default JSON bytes",
+        "Null desired/observed and latest observed_revision instead of observed_at; real R2 run-derived builder and writer",
+        "Constant bulk query counts for 0/1/35/70 IDs; duplicate IDs deduplicated",
+        "Real Postgres 35 rows, desired revision 2, null observed; three SELECTs total",
+        "Default real PostgreSQL list remains one SELECT after opt-in reads"
+      ],
+      "final_rerun": "6 passed, 1 warning in 8.65s"
+    },
+    {
+      "command": "DATA_SOURCES_ONE_OWNER_CPU_OUTPUT=/tmp/BFF-DATA-SOURCES-paired-cpu.json .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_control_room_cpu_inventory.py -k one_owner_state",
+      "result": "1 passed, 3 deselected, 3 warnings in 10.77s",
+      "exit_status": 0,
+      "note": "Alternates embedded and legacy owner mode by round; real client over loopback, no unsafe counterfactual patch applied; all six routes equal on all five rounds."
+    },
+    {
+      "command": "git diff --check",
+      "result": "passed",
+      "exit_status": 0
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_test_architecture.py",
+      "result": "39 passed, 3 warnings in 38.93s",
+      "exit_status": 0
+    }
+  ],
+  "paired_calibrated_fixture": {
+    "paired_rounds": [
+      {
+        "round": 1,
+        "six_routes_semantically_equal": true,
+        "legacy_summary_owner_calls": 36,
+        "embedded_summary_owner_calls": 1,
+        "legacy_bff_cpu_seconds": 0.438921,
+        "embedded_bff_cpu_seconds": 0.398837
+      },
+      {
+        "round": 2,
+        "six_routes_semantically_equal": true,
+        "legacy_summary_owner_calls": 36,
+        "embedded_summary_owner_calls": 1,
+        "legacy_bff_cpu_seconds": 0.447284,
+        "embedded_bff_cpu_seconds": 0.402275
+      },
+      {
+        "round": 3,
+        "six_routes_semantically_equal": true,
+        "legacy_summary_owner_calls": 36,
+        "embedded_summary_owner_calls": 1,
+        "legacy_bff_cpu_seconds": 0.44258,
+        "embedded_bff_cpu_seconds": 0.683327
+      },
+      {
+        "round": 4,
+        "six_routes_semantically_equal": true,
+        "legacy_summary_owner_calls": 36,
+        "embedded_summary_owner_calls": 1,
+        "legacy_bff_cpu_seconds": 0.451979,
+        "embedded_bff_cpu_seconds": 0.380434
+      },
+      {
+        "round": 5,
+        "six_routes_semantically_equal": true,
+        "legacy_summary_owner_calls": 36,
+        "embedded_summary_owner_calls": 1,
+        "legacy_bff_cpu_seconds": 0.464249,
+        "embedded_bff_cpu_seconds": 0.415889
+      }
+    ],
+    "normalized_timestamp_keys": [
+      "checked_at",
+      "computed_at",
+      "last_confirmed_at",
+      "last_known_at",
+      "observed_time",
+      "snapshot_at"
+    ],
+    "legacy_median_bff_cpu_seconds": 0.447284,
+    "embedded_median_bff_cpu_seconds": 0.402275,
+    "measurement_only": true,
+    "hosted_performance_claim": false
+  },
+  "runtime_budget": {
+    "cadence": "On-demand cold list/summary requests; existing 30s summary cache unchanged.",
+    "scale_sources": 35,
+    "owner_http_per_cold_summary": {
+      "legacy": 36,
+      "embedded": 1,
+      "opt_in_error_then_legacy_max": 37
+    },
+    "owner_http_per_full_list": {
+      "legacy": 37,
+      "embedded": 2,
+      "opt_in_error_then_legacy_max": 38
+    },
+    "postgres_queries_per_opt_in_list": 3,
+    "postgres_queries_per_default_list": 1,
+    "postgres_connections_per_opt_in_list": 2,
+    "state_payload_rows_returned_at_35_sources": "At most 35 latest desired and 35 latest observed plus 35 existing instance rows (105 total); SQL statement count stays 3 for nonempty lists of any size; 1 for empty list.",
+    "database_work_limit": "DISTINCT ON filters to listed IDs and returns one payload per ID. Database execution can examine matching historical revisions; existing revision PKs and observed retention apply, no new index or history retention rule.",
+    "jsonl": "Zero per-request file reads; one lock over in-memory selected IDs; latest revision serialization only.",
+    "hosted_shape_loopback_bytes": {
+      "legacy_source_list": 60397,
+      "opt_in_source_list": 244552,
+      "state_objects": 70
+    },
+    "cap": "Request memory scales with existing unpaged source list (N sources + at most 2N latest states), released after response/projection. No persistent copy/history cache added. Existing summary cache cap 16 entries / 2 MiB / 30 seconds unchanged.",
+    "new_persistent_writers": 0,
+    "new_recurring_jobs": 0,
+    "persistent_growth_bytes_per_day": 0,
+    "cleanup": "Request-local maps released normally. PostgreSQL verification used an isolated disposable local container, stopped and removed after test; no hosted access."
+  },
+  "existing_assertions": "No assertion weakened or deleted. Existing N+1 count tests retain the legacy-owner fixture. Existing fake list_sources methods accept the additive keyword but still return the legacy shape; new tests exercise embedded and malformed/null paths separately. The BFF architecture inventory rationale is extended for the existing test file only.",
+  "hosted_acceptance": {
+    "status": "pending chain owner after deployment",
+    "owner_conversation": "52a1dacf",
+    "companion_task": "BFF-CONTROL-ROOM-READ-CPU-20261204",
+    "requirement": "Same data-source items per source after deploy plus the companion ten-round hosted six-read sample; no VM/SSH access or hosted probe performed here. The calibrated fixture CPU ratio is not a hosted prediction."
+  },
+  "residual_findings": [],
+  "known_limitations": [
+    "Existing unpaged owner list remains unpaged; histories can affect DISTINCT ON execution work despite bounded result cardinality.",
+    "Separate RC3 hosted CPU contention and companion shell-summary work stay with their existing owners."
+  ],
+  "independent_review": {
+    "status": "pending",
+    "assigned_reviewer": "Antigravity",
+    "note": "Owner does not self-approve or merge; canonical supervisor integrator owns merge after exact-head review."
+  }
+}

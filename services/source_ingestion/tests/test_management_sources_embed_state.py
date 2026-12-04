@@ -157,3 +157,4 @@ def test_real_postgres_list_state_parity_and_three_select_bound(monkeypatch):
     assert embedded["states"][sid]["observed"]["observed_revision"] == 2
     assert embedded["states"]["src-tw-connector-00"]["observed"] is None
     assert client.get(URL).content == before.content
+    assert len(statements) == 4  # the default list still adds only its original single SELECT
