@@ -302,10 +302,13 @@ class DailyBarsCompleter:
             old_final = day.get("status") in ("complete", "unretained", "source_has_no_values")
             same_digest = False
             if old_final:
-                manifest = self.store.read_manifest(trade_date) or {}
-                same_digest = day.get("digest") == manifest.get("content_digest")
+                manifest_digest = self.store._manifest_digest(trade_date)
+                same_digest = bool(manifest_digest) and day.get("digest") == manifest_digest
                 if same_digest and _has_available_time_count(day):
                     continue
+            if len(report["completed_days"]) + len(report["unchanged_days"]) + report["examined_days"] >= max_days:
+                report["stopped"] = "days"
+                break
             # eligible once every partition with write date >= trade_date is indexed (newest first)
             for part in root_parts:
                 if part.name[5:] < trade_date:
@@ -321,9 +324,6 @@ class DailyBarsCompleter:
                     break
             if report["stopped"]:
                 break
-            if len(report["completed_days"]) + len(report["unchanged_days"]) >= max_days:
-                report["stopped"] = "days"
-                break
             reason = out_of_budget()
             if reason:
                 report["stopped"] = reason
@@ -337,7 +337,7 @@ class DailyBarsCompleter:
                 report["examined_days"] += 1
                 report["progress"] += 1
                 continue
-            if old_final and same_digest and missing["no_available_time"] == 0:
+            if day.get("status") in ("unretained", "source_has_no_values") and same_digest and missing["no_available_time"] == 0:
                 # Re-examining an old-version final day (unretained / source_has_no_values) once for available_time:
                 # volume/value were already resolved for this digest and no priced row lacks available_time.
                 state["days"][trade_date] = {**day, **missing}
@@ -386,7 +386,11 @@ class DailyBarsCompleter:
         report["unretained_days"] = unretained[:UNRETAINED_LIST_LIMIT]
         report["pending_days"] = sum(
             1 for d in stored
-            if d not in days or days[d].get("status") == "partial" or not _has_available_time_count(days[d])
+            if d not in days
+            or days[d].get("status") == "partial"
+            or not _has_available_time_count(days[d])
+            or not (digest := self.store._manifest_digest(d))
+            or days[d].get("digest") != digest
         )
         report["capture_pending_days"] = (
             sum(1 for d in set(stored) | set(state["files_by_date"]) if (state["captures"].get(d) or {}).get("status") is None)
@@ -721,7 +725,7 @@ class DailyBarsCompleter:
 
 def _has_available_time_count(day: Mapping[str, Any]) -> bool:
     val = day.get("no_available_time")
-    return isinstance(val, int) and not isinstance(val, bool)
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
 
 
 def _dump_stage_vals(row: Mapping[str, Any]) -> list[Any]:

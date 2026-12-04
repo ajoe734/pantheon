@@ -859,40 +859,53 @@ def test_complete_day_values_fills_null_available_time_and_protects_existing_and
 
 
 def test_volume_health_reports_null_available_time_without_parquet_reads_or_alarm_changes(tmp_path, monkeypatch):
+    from services.source_ingestion import daily_bars_store as dbs
+
     store = DailyBarsStore(tmp_path)
-    for d in ("2026-11-14", "2026-11-15", "2026-11-16", "2026-11-17"):
+    for d in ("2026-11-13", "2026-11-14", "2026-11-15", "2026-11-16", "2026-11-17"):
         store.write_records([record("2330", d, 100.0, volume=10.0, value=1000.0)], ingest_run_id="r", default_market="TW")
+    digests = {d: store.read_manifest(d)["content_digest"]
+               for d in ("2026-11-13", "2026-11-14", "2026-11-15", "2026-11-16", "2026-11-17")}
     (tmp_path / "daily_bars_completion_state.json").write_text(json.dumps({
         "schema_version": "daily_bars_completion_state.v1",
         "days": {
-            "2026-11-17": {"status": "complete", "traded_rows": 10, "no_value": 0, "no_available_time": 0},
-            "2026-11-16": {"status": "source_has_no_values", "traded_rows": 100, "no_value": 0, "no_available_time": 88},
-            "2026-11-15": {"status": "complete", "traded_rows": 10, "no_value": 0},  # old version: unexamined for field
+            "2026-11-17": {"status": "complete", "digest": digests["2026-11-17"],
+                           "traded_rows": 10, "no_value": 0, "no_available_time": 0},
+            "2026-11-16": {"status": "source_has_no_values", "digest": digests["2026-11-16"],
+                           "traded_rows": 100, "no_value": 0, "no_available_time": 88},
+            "2026-11-15": {"status": "complete", "digest": digests["2026-11-15"],
+                           "traded_rows": 10, "no_value": 0},  # old version: unexamined for field
             # 2026-11-14 not in state at all: also unexamined
-            "2020-01-01": {"status": "unretained", "traded_rows": 5, "no_value": 5, "no_available_time": 5},  # not stored
+            "2026-11-13": {"status": "complete", "digest": "stale-digest",
+                           "traded_rows": 10, "no_value": 0, "no_available_time": 7},  # stale digest: unexamined
+            "2020-01-01": {"status": "unretained", "digest": "orphan-digest",
+                           "traded_rows": 5, "no_value": 5, "no_available_time": 5},  # not stored
         },
     }), encoding="utf-8")
 
     def fail_parquet(*args, **kwargs):
         raise AssertionError("volume_health must not read parquet files")
 
+    monkeypatch.setattr(dbs, "_require_pyarrow", fail_parquet)
     monkeypatch.setattr(pq, "read_table", fail_parquet)
     monkeypatch.setattr(pq, "ParquetFile", fail_parquet)
     vh = store.volume_health()
-    assert vh["stored_days"] == 4
-    assert vh["examined_days"] == 3 and vh["unexamined_days"] == 1
+    assert vh["stored_days"] == 5
+    assert vh["examined_days"] == 4 and vh["unexamined_days"] == 1
     assert vh["null_available_time_rows"] == 88
     assert vh["null_available_time_days"] == ["2026-11-16"]
-    assert vh["available_time_unexamined_days"] == 2
+    assert vh["available_time_unexamined_days"] == 3
     assert store.health()["alarms"] == []
 
     # List of trade dates with null available_time is capped at 500 like `days` while the row total sums all days.
     many_dates = [f"2024-{(i // 28) + 1:02d}-{(i % 28) + 1:02d}" for i in range(300)] + [
         f"2025-{(i // 28) + 1:02d}-{(i % 28) + 1:02d}" for i in range(250)]
     monkeypatch.setattr(store, "read_manifest_dates", lambda: sorted(many_dates))
+    monkeypatch.setattr(store, "read_manifest", lambda d: {"content_digest": f"digest-{d}"})
     (tmp_path / "daily_bars_completion_state.json").write_text(json.dumps({
         "schema_version": "daily_bars_completion_state.v1",
-        "days": {d: {"status": "unretained", "traded_rows": 10, "no_value": 0, "no_available_time": 2}
+        "days": {d: {"status": "unretained", "digest": f"digest-{d}",
+                     "traded_rows": 10, "no_value": 0, "no_available_time": 2}
                  for d in many_dates},
     }), encoding="utf-8")
     capped = store.volume_health()
@@ -900,3 +913,78 @@ def test_volume_health_reports_null_available_time_without_parquet_reads_or_alar
     assert len(capped["null_available_time_days"]) == 500
     assert capped["null_available_time_days"][0] == max(many_dates)
     assert capped["available_time_unexamined_days"] == 0
+
+
+def test_volume_health_marks_day_unexamined_after_normal_write_changes_manifest(tmp_path, monkeypatch):
+    """P1 regression: ordinary write_records advancing manifest generation invalidates cached no_available_time
+    until DailyBarsCompleter refreshes the day; volume_health checks manifest identity without parquet reads."""
+    from services.source_ingestion import daily_bars_store as dbs
+    from services.source_ingestion.daily_bars_completion import DailyBarsCompleter
+
+    store = DailyBarsStore(tmp_path)
+    completer = DailyBarsCompleter(store)
+    # Generation 1: complete with zero null available_time.
+    store.write_records(
+        [record("2330", DAY, 1000.0, volume=1000.0, value=1_000_000.0, available_time=f"{DAY}T06:40:31Z")],
+        ingest_run_id="r1", default_market="TW",
+    )
+    assert store.read_manifest(DAY)["generation"] == 1
+    first = completer.run(capture_repair=False)
+    assert first["examined_days"] == 1 and first["pending_days"] == 0
+    vh1 = store.volume_health()
+    assert vh1["null_available_time_rows"] == 0
+    assert vh1["null_available_time_days"] == []
+    assert vh1["available_time_unexamined_days"] == 0
+
+    # Ordinary write_records appends priced 2317 with null available_time -> generation 2.
+    store.write_records(
+        [record("2317", DAY, 200.0, volume=500.0, value=100_000.0)],
+        ingest_run_id="r2", default_market="TW",
+    )
+    assert store.read_manifest(DAY)["generation"] == 2
+    assert completer.missing_values(DAY)["no_available_time"] == 1
+
+    # Patch _require_pyarrow to fail: volume_health and health must not read parquet, and must report stale day unexamined.
+    def fail_pyarrow(*args, **kwargs):
+        raise AssertionError("volume_health must not require pyarrow or read parquet")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(dbs, "_require_pyarrow", fail_pyarrow)
+        vh2 = store.volume_health()
+        full_health = store.health()
+    assert vh2["null_available_time_rows"] == 0
+    assert vh2["null_available_time_days"] == []
+    assert vh2["available_time_unexamined_days"] == 1
+    assert full_health["alarms"] == []
+
+    # Refreshing completion records the generation-2 digest and surfaces the 1 null available_time row.
+    refreshed = completer.run(capture_repair=False)
+    assert refreshed["examined_days"] == 1 and refreshed["pending_days"] == 0
+    with monkeypatch.context() as mp:
+        mp.setattr(dbs, "_require_pyarrow", fail_pyarrow)
+        vh3 = store.volume_health()
+    assert vh3["null_available_time_rows"] == 1
+    assert vh3["null_available_time_days"] == [DAY]
+    assert vh3["available_time_unexamined_days"] == 0
+
+    # Reverse stale transition: ordinary write_records supplies available_time on generation 3 -> stale 1 is not trusted.
+    store.write_records(
+        [record("2317", DAY, 200.0, volume=500.0, value=100_000.0, available_time=f"{DAY}T12:17:21Z")],
+        ingest_run_id="r3", default_market="TW",
+    )
+    assert store.read_manifest(DAY)["generation"] == 3
+    with monkeypatch.context() as mp:
+        mp.setattr(dbs, "_require_pyarrow", fail_pyarrow)
+        vh4 = store.volume_health()
+    assert vh4["null_available_time_rows"] == 0
+    assert vh4["null_available_time_days"] == []
+    assert vh4["available_time_unexamined_days"] == 1
+
+    final = completer.run(capture_repair=False)
+    assert final["examined_days"] == 1 and final["pending_days"] == 0
+    with monkeypatch.context() as mp:
+        mp.setattr(dbs, "_require_pyarrow", fail_pyarrow)
+        vh5 = store.volume_health()
+    assert vh5["null_available_time_rows"] == 0
+    assert vh5["null_available_time_days"] == []
+    assert vh5["available_time_unexamined_days"] == 0

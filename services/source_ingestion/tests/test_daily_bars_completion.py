@@ -988,3 +988,126 @@ def test_staged_available_time_resumes_file_by_file_in_any_order_and_restarts_v1
             break
     assert reports[-1]["completed_days"] == [nov16] and sum(r["staged_files"] for r in reports) == 3
     assert _rows_by_symbol(store, nov16)["2330"]["available_time"] == datetime(2026, 11, 16, 12, 17, 21, tzinfo=timezone.utc)
+
+
+def test_positive_max_days_bounds_reexamination_across_legacy_final_statuses_newest_first(tmp_path):
+    """P2 regression: every re-examined legacy final day (complete, source_has_no_values, unretained) consumes
+    positive max_days and resumes newest-first exactly once."""
+    # Part A: three legacy `complete` days lacking `no_available_time` under max_days=1.
+    complete_root = tmp_path / "all_complete"
+    store_a = DailyBarsStore(complete_root)
+    dates_a = ("2026-11-18", "2026-11-19", "2026-11-20")
+    for d in dates_a:
+        store_a.write_records(
+            [collector("2330", d, 2010.0, 1000.0, 2_010_000.0, available_time=f"{d}T06:40:31Z")],
+            ingest_run_id=f"r-{d}", default_market="TW",
+        )
+    (complete_root / "daily_bars_completion_state.json").write_text(json.dumps({
+        "schema_version": "daily_bars_completion_state.v1",
+        "indexed": {}, "files_by_date": {},
+        "days": {
+            d: {"status": "complete", "digest": store_a.read_manifest(d)["content_digest"],
+                "traded_rows": 1, "no_volume": 0, "no_value": 0}
+            for d in dates_a
+        },
+    }), encoding="utf-8")
+
+    completer_a = DailyBarsCompleter(store_a)
+    seen_a: list[str] = []
+    orig_missing_a = completer_a.missing_values
+
+    def spy_missing_a(trade_date: str):
+        seen_a.append(trade_date)
+        return orig_missing_a(trade_date)
+
+    completer_a.missing_values = spy_missing_a  # type: ignore[method-assign]
+
+    r1 = completer_a.run(max_days=1, capture_repair=False)
+    assert r1["examined_days"] == 1 and r1["stopped"] == "days" and r1["pending_days"] == 2
+    assert seen_a == ["2026-11-20"]
+    assert store_a.volume_health()["available_time_unexamined_days"] == 2
+
+    r2 = completer_a.run(max_days=1, capture_repair=False)
+    assert r2["examined_days"] == 1 and r2["stopped"] == "days" and r2["pending_days"] == 1
+    assert seen_a == ["2026-11-20", "2026-11-19"]
+    assert store_a.volume_health()["available_time_unexamined_days"] == 1
+
+    r3 = completer_a.run(max_days=1, capture_repair=False)
+    assert r3["examined_days"] == 1 and r3["stopped"] is None and r3["pending_days"] == 0
+    assert seen_a == ["2026-11-20", "2026-11-19", "2026-11-18"]
+    assert store_a.volume_health()["available_time_unexamined_days"] == 0
+
+    r4 = completer_a.run(max_days=1, capture_repair=False)
+    assert r4["examined_days"] == 0 and r4["progress"] == 0 and r4["stopped"] is None and r4["pending_days"] == 0
+    assert seen_a == ["2026-11-20", "2026-11-19", "2026-11-18"]
+
+    # Part B: mixed legacy final statuses (complete, source_has_no_values, unretained) under max_days=1.
+    mixed_root = tmp_path / "mixed_final"
+    store_b = DailyBarsStore(mixed_root)
+    d1, d2, d3 = "2026-11-18", "2026-11-19", "2026-11-20"
+    store_b.write_records(
+        [collector("2330", d3, 2010.0, 1000.0, 2_010_000.0, available_time=f"{d3}T06:40:31Z")],
+        ingest_run_id="r3", default_market="TW",
+    )
+    store_b.write_records(
+        [collector("2330", d2, 2010.0, None, None, available_time=f"{d2}T06:40:31Z")],
+        ingest_run_id="r2", default_market="TW",
+    )
+    write_run(mixed_root, d2, "run-d2", [run_line(collector("2330", d2, 2010.0, 88179393, 177284650))])
+    store_b.write_records([collector("2330", d1, 2010.0, None, None)], ingest_run_id="r1", default_market="TW")
+    (mixed_root / "daily_bars_completion_state.json").write_text(json.dumps({
+        "schema_version": "daily_bars_completion_state.v1",
+        "indexed": {f"date={d2}": {"dates": 1, "files": 1}},
+        "files_by_date": {d2: [f"normalized/tw_price_daily/date={d2}/run-d2.jsonl"]},
+        "days": {
+            d3: {"status": "complete", "digest": store_b.read_manifest(d3)["content_digest"],
+                 "traded_rows": 1, "no_volume": 0, "no_value": 0},
+            d2: {"status": "source_has_no_values", "digest": store_b.read_manifest(d2)["content_digest"],
+                 "traded_rows": 1, "no_volume": 1, "no_value": 1, "filled_rows": 0, "conflicts": 0, "rejected": {}},
+            d1: {"status": "unretained", "digest": store_b.read_manifest(d1)["content_digest"],
+                 "traded_rows": 1, "no_volume": 1, "no_value": 1},
+        },
+    }), encoding="utf-8")
+
+    completer_b = DailyBarsCompleter(store_b)
+    seen_b: list[str] = []
+    orig_missing_b = completer_b.missing_values
+
+    def spy_missing_b(trade_date: str):
+        seen_b.append(trade_date)
+        return orig_missing_b(trade_date)
+
+    completer_b.missing_values = spy_missing_b  # type: ignore[method-assign]
+
+    m1 = completer_b.run(max_days=1, capture_repair=False)
+    assert m1["examined_days"] == 1 and m1["staged_files"] == 0 and m1["stopped"] == "days" and m1["pending_days"] == 2
+    assert seen_b == [d3] and store_b.volume_health()["available_time_unexamined_days"] == 2
+
+    m2 = completer_b.run(max_days=1, capture_repair=False)
+    assert m2["examined_days"] == 1 and m2["staged_files"] == 0 and m2["stopped"] == "days" and m2["pending_days"] == 1
+    assert seen_b == [d3, d2] and store_b.volume_health()["available_time_unexamined_days"] == 1
+
+    m3 = completer_b.run(max_days=1, capture_repair=False)
+    assert m3["examined_days"] == 1 and m3["staged_files"] == 0 and m3["stopped"] is None and m3["pending_days"] == 0
+    assert seen_b == [d3, d2, d1] and store_b.volume_health()["available_time_unexamined_days"] == 0
+
+    m4 = completer_b.run(max_days=1, capture_repair=False)
+    assert m4["examined_days"] == 0 and m4["progress"] == 0 and m4["stopped"] is None and m4["pending_days"] == 0
+    assert seen_b == [d3, d2, d1]
+
+    state_b = completer_b.load_state()["days"]
+    assert (state_b[d3]["status"], state_b[d3]["no_available_time"]) == ("complete", 0)
+    assert (state_b[d2]["status"], state_b[d2]["no_available_time"]) == ("source_has_no_values", 0)
+    assert (state_b[d1]["status"], state_b[d1]["no_available_time"]) == ("unretained", 1)
+    vh_b = store_b.volume_health()
+    assert vh_b["null_available_time_rows"] == 1 and vh_b["null_available_time_days"] == [d1]
+
+    # Part C: ordinary write advancing a completed day makes it pending again until refreshed.
+    store_a.write_records([collector("2317", dates_a[0], 210.0, 500.0, 105_000.0)],
+                          ingest_run_id="r-append-null", default_market="TW")
+    paused = completer_a.run(max_days=0, capture_repair=False)
+    assert paused["stopped"] == "days" and paused["pending_days"] == 1
+    refreshed = completer_a.run(max_days=1, capture_repair=False)
+    assert refreshed["examined_days"] == 1 and refreshed["stopped"] is None and refreshed["pending_days"] == 0
+    assert store_a.volume_health()["null_available_time_rows"] == 1
+    assert store_a.volume_health()["null_available_time_days"] == [dates_a[0]]

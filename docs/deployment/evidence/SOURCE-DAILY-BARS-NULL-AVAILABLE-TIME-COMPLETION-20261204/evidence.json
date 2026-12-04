@@ -1,28 +1,33 @@
 {
   "task_id": "SOURCE-DAILY-BARS-NULL-AVAILABLE-TIME-COMPLETION-20261204",
   "owner": "Antigravity2",
-  "reviewer": "Codex",
+  "reviewer": "Codex2",
   "register_class": "RC2",
   "register_row": "daily_bars lineage lacks the TWSE all-market capture on 72 sessions the run files hold (market data owner cb4f6795)",
   "delivery_state": "source_ready_for_review_hosted_proof_pending",
-  "base_commit": "52e366f8fb496f8b0e66bc039eba150a42971eee",
+  "base_commit": "c858d8998d4dd435670503cf36fa335af608f5c1",
   "cause": "Stored rows written under manifest v1 (no available_time column) kept available_time=null after the day was upgraded to manifest v2. On hosted 2026-11-16 (generation 12, 6,644 rows), 88 TWSE rows from official bounded refresh ingest-6fbb6d05179f kept available_time=null; DailyBarsCompleter checked only null volume/traded_value and capture repair never alters stored rows, causing governed_market_dataset to drop them as bars_not_point_in_time.",
+  "reopen_fixes_applied": {
+    "reopened_head": "cb927a50a8d55f31cd58cdb990643a4006f50243",
+    "P1_volume_health_manifest_identity": "DailyBarsStore.volume_health now compares each stored day's completion-state digest against DailyBarsStore._manifest_digest(trade_date) (manifest JSON only, zero parquet reads) before trusting no_available_time. Days whose state digest is missing or stale relative to the current manifest (for example after an ordinary write_records creates a new generation) are counted in available_time_unexamined_days and excluded from null_available_time_rows / null_available_time_days until refreshed, with existing alarms unchanged. DailyBarsCompleter.run also uses _manifest_digest for skip and pending_days checks.",
+    "P2_max_days_counts_reexamined_days": "DailyBarsCompleter.run now enforces max_days against len(completed_days) + len(unchanged_days) + examined_days before indexing or examining another pending day, so every re-examined legacy final day (complete, source_has_no_values, unretained) consumes the day bound, stops with stopped='days' while pending_days > 0, and resumes newest-first exactly once."
+  },
   "implementation": {
     "services/source_ingestion/daily_bars_completion.py": [
       "DailyBarsCompleter.missing_values handles both v1 and v2 parquet files, skips status_only parts and rows where close is null or trading_status == 'not_traded', and reports no_available_time alongside traded_rows, no_volume, no_value.",
       "STAGE_SCHEMA bumped to daily_bars_completion_stage.v2 so per-day stages carry available_time (UTC ISO text in JSON, restored to UTC datetime for DailyBarsStore._merge_copies latest-copy merge across files); any legacy v1 stage restarts cleanly.",
-      "DailyBarsCompleter.run re-examines old-version final days (status complete, unretained, or source_has_no_values lacking integer no_available_time) exactly once under existing per-call bounds (max_days, max_seconds, max_rss_mb, max_growth_mb, max_partitions). Old unretained/source_has_no_values days with matching digest and no_available_time == 0 record no_available_time: 0 without re-staging run files. pending_days includes days unexamined for no_available_time."
+      "DailyBarsCompleter.run re-examines old-version final days (status complete, unretained, or source_has_no_values lacking non-negative integer no_available_time) and stale-digest days exactly once under existing per-call bounds (max_days counting completed_days + unchanged_days + examined_days, max_seconds, max_rss_mb, max_growth_mb, max_partitions). Old unretained/source_has_no_values days with matching current manifest digest and no_available_time == 0 record no_available_time: 0 without re-staging run files. pending_days includes days unexamined for no_available_time or whose state digest does not match the current manifest."
     ],
     "services/source_ingestion/daily_bars_store.py": [
       "DailyBarsStore.complete_day_values also fills null available_time on priced rows (close not null, trading_status not not_traded) from staged copies without overwriting any non-null available_time and without treating a differing non-null available_time as a conflict.",
       "OHLC price conflicts and volume/traded_value clashes are refused and counted; not_traded rows and every other row's content_hash remain unchanged.",
       "_coerce_available_time never invents a timestamp for null, naive, or unparseable values; the only date-to-14:30+08:00 conversion is DailyBarsStore._available_time on source date text.",
-      "DailyBarsStore.volume_health (read-only from daily_bars_completion_state.json; zero parquet reads) adds null_available_time_rows, null_available_time_days (newest first, capped at 500 like days), and available_time_unexamined_days; readiness and alarms are unchanged."
+      "DailyBarsStore._manifest_digest reads only the per-day manifest JSON (zero parquet reads). DailyBarsStore.volume_health requires a non-empty current manifest content_digest matching state['days'][d]['digest'] and a non-negative integer no_available_time before counting a day as examined for available_time; stale or unexamined days increment available_time_unexamined_days and are excluded from null_available_time_rows and null_available_time_days (newest first, capped at 500 like days). Readiness and existing alarms are unchanged."
     ]
   },
   "runtime_budget": {
     "new_writers_jobs_files_caches": "none (uses existing registered daily_bars_completion_state.json and daily_bars_completion_stage/<trade date>.json in docs/operations/storage-manifest.json)",
-    "cadence": "unchanged (existing single-flight daemon thread after daily bars write, throttled to 30 s, bounded calls)",
+    "cadence": "unchanged (existing single-flight daemon thread after daily bars write, throttled to 30 s, bounded calls with MAX_DAYS=3 and COMPLETION_MAX_CALLS=400)",
     "state_growth": {
       "field_added": "one integer (no_available_time) per stored day entry in state['days']",
       "measured_502_days_delta_bytes": 11044,
@@ -32,28 +37,45 @@
     },
     "reexamination_benchmark_hosted_shape": {
       "shape": "502 stored v2 trading days x 6,644 priced rows/day (3,335,288 rows total), seeded with old-version complete state lacking no_available_time",
-      "first_pass_examined_days": 502,
-      "first_pass_elapsed_seconds": 1.445,
-      "first_pass_stopped": null,
-      "rss_before_mb": 134.7,
-      "peak_rss_mb": 146.2,
-      "rss_growth_mb": 11.5,
-      "second_pass_elapsed_seconds": 0.034,
-      "second_pass_examined_days": 0,
-      "within_existing_bounds": "1.445 s << 20 s max_seconds; +11.5 MB << 768 MB max_growth_mb and 146.2 MB << 5120 MB max_rss_mb"
+      "first_default_call_max_days_3": {
+        "examined_days": 3,
+        "elapsed_seconds": 0.078,
+        "stopped": "days",
+        "pending_days": 499,
+        "peak_rss_mb": 141.1
+      },
+      "full_drain_at_default_max_days_3": {
+        "calls": 168,
+        "total_examined_days": 502,
+        "elapsed_seconds_without_sleep": 16.33,
+        "final_stopped": null,
+        "final_pending_days": 0,
+        "rss_before_mb": 128.7,
+        "peak_rss_mb": 144.0,
+        "rss_growth_mb": 15.3
+      },
+      "noop_second_pass_elapsed_seconds": 0.109,
+      "noop_second_pass_examined_days": 0,
+      "volume_health_502_manifests_elapsed_seconds": 0.054,
+      "within_existing_bounds": "0.078 s/call << 20 s max_seconds; 168 calls << 400 COMPLETION_MAX_CALLS; +15.3 MB << 768 MB max_growth_mb and 144.0 MB << 5120 MB max_rss_mb"
     }
   },
   "tests": {
     "commands": [
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_daily_bars_completion.py services/source_ingestion/tests/test_daily_bars_store.py services/source_ingestion/tests/test_candidate_pool_market_feed.py services/source_ingestion/tests/test_survivorship_attestation.py scripts/test_check_storage_manifest.py",
+        "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_daily_bars_completion.py services/source_ingestion/tests/test_daily_bars_store.py",
         "exit_code": 0,
-        "result": "188 passed, 1 warning in 106.67s"
+        "result": "99 passed in 143.50s"
       },
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_daily_bars_reader.py",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_candidate_pool_market_feed.py services/source_ingestion/tests/test_survivorship_attestation.py scripts/test_check_storage_manifest.py",
         "exit_code": 0,
-        "result": "14 passed in 32.12s"
+        "result": "91 passed, 1 warning in 55.70s"
+      },
+      {
+        "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_daily_bars_reader.py",
+        "exit_code": 0,
+        "result": "14 passed in 47.62s"
       },
       {
         "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py",
@@ -67,8 +89,10 @@
       "test_copies_without_available_time_stay_null_and_are_never_invented: copies carrying None or unparseable available_time leave stored available_time null and counted",
       "test_old_final_days_are_reexamined_once_under_bounds_without_restaging_clean_days: old complete/source_has_no_values/unretained days re-examined once under max_days, max_seconds, and max_rss_mb without re-staging clean days",
       "test_staged_available_time_resumes_file_by_file_in_any_order_and_restarts_v1_stage: file-by-file resume with latest timestamp first still picks 12:17:21Z and restarts stale v1 stage",
+      "test_positive_max_days_bounds_reexamination_across_legacy_final_statuses_newest_first: P2 regression verifying run(max_days=1, capture_repair=False) bounds re-examination on 3 legacy complete days and on mixed complete/source_has_no_values/unretained days, resumes newest-first exactly once (missing_values spy), and marks a day pending again after ordinary write_records",
       "test_complete_day_values_fills_null_available_time_and_protects_existing_and_conflicts: store-level fill, non-null preservation without conflict, OHLC conflict refusal, naive datetime refusal, not_traded untouched, content_hash stability",
-      "test_volume_health_reports_null_available_time_without_parquet_reads_or_alarm_changes: verifies zero parquet reads, exact counts, 500-day cap on null_available_time_days, exclusion of non-stored days, unchanged alarms"
+      "test_volume_health_reports_null_available_time_without_parquet_reads_or_alarm_changes: verifies zero parquet reads (_require_pyarrow patched to fail), current manifest digest enforcement, stale-digest unexamined accounting, 500-day cap on null_available_time_days, exclusion of non-stored days, unchanged alarms",
+      "test_volume_health_marks_day_unexamined_after_normal_write_changes_manifest: P1 normal-write regression completing generation 1 at zero nulls, appending priced 2317 with null available_time via write_records to generation 2, verifying volume_health with _require_pyarrow patched to fail reports available_time_unexamined_days=1 and alarms=[], then verifying refresh and reverse stale transition to generation 3"
     ]
   },
   "hosted_proof_pending": {
@@ -84,7 +108,7 @@
     {
       "id": "RESIDUAL-TAIWAN-OFFICIAL-AVAILABLE-TIME-1430",
       "location": "services/source_ingestion/connectors/taiwan_official.py:_tw_price_available_time (lines 681-707)",
-      "finding": "_tw_price_available_time stamps 14:30:00+08:00 (06:30:00Z) of the trade_date whenever no same-date ISO timestamp is supplied, including when TWSE STOCK_DAY_ALL is fetched after close or on a subsequent day (e.g. ingest-6fbb6d05179f fetched 2026-11-17T02:31:09Z for trade_date 2026-11-16, because line 690 rejects ISO timestamps that do not start with target_date). On hosted 2026-11-16, the TWSE collector close snapshot was observed at 06:40:31Z (14:40:31+08:00), ~10.5 minutes after 14:30:00+08:00. Therefore 14:30:00+08:00 is earlier than both the observed provider close availability (~14:40+08:00) and later-day official refresh fetch timestamps, creating a point-in-time look-ahead risk whenever an official copy is the sole copy for a key.",
+      "finding": "_tw_price_available_time stamps 14:30:00+08:00 (06:30:00Z) of the trade_date whenever no same-date ISO timestamp is supplied, including when TWSE STOCK_DAY_ALL is fetched after close or on a subsequent day (e.g. ingest-6fbb6d05179f fetched 2026-11-17T02:31:09Z for trade_date 2026-11-16, because line 690 rejects ISO timestamps that do not start with target_date). On hosted 2026-11-16, the TWSE collector close snapshot was observed at 06:40:31Z (14:40:31+08:00), ~10.5 minutes after 14:30:00+08:00. Therefore 14:30:00+08:00 is earlier than both the observed provider close availability (~14:40+08:00) and later-day official refresh fetch timestamps, creating a point-in-time look-ahead risk whenever an official copy is the sole copy for a key (note: actual first provider publication time is not established by local replay).",
       "action": "Recorded as residual finding for coordinator/register disposition; intentionally not modified in this task."
     }
   ]

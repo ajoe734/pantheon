@@ -1365,16 +1365,24 @@ class DailyBarsStore:
 
     VOLUME_NULL_SHARE = 0.05
 
+    def _manifest_digest(self, trade_date: str) -> str | None:
+        try:
+            manifest = self.read_manifest(trade_date)
+        except (OSError, DailyBarsCorrupt):
+            return None
+        digest = manifest.get("content_digest") if isinstance(manifest, Mapping) else None
+        return digest if isinstance(digest, str) and digest else None
+
     def volume_health(self) -> dict[str, Any]:
         """Read-only: stored days whose traded rows lack a traded value on more than 5 % of them, and stored rows
         with null ``available_time``, from the completion state (no parquet is read here); ``unexamined_days`` have
         not been looked at by the completion yet, and ``available_time_unexamined_days`` have not been examined for
-        ``available_time`` yet. DAILY-BARS-COLLECTOR-VOLUME-VALUE-20261125 /
+        ``available_time`` against the current manifest yet. DAILY-BARS-COLLECTOR-VOLUME-VALUE-20261125 /
         SOURCE-DAILY-BARS-NULL-AVAILABLE-TIME-COMPLETION-20261204."""
         try:
             state = json.loads((self.root / "daily_bars_completion_state.json").read_text(encoding="utf-8"))
-            days = state.get("days") or {}
-            last_run = state.get("last_run")
+            days = state.get("days") if isinstance(state, Mapping) and isinstance(state.get("days"), Mapping) else {}
+            last_run = state.get("last_run") if isinstance(state, Mapping) else None
         except (OSError, ValueError):
             days, last_run = {}, None
         stored = self.read_manifest_dates()
@@ -1383,19 +1391,26 @@ class DailyBarsStore:
             {"trade_date": d, "traded_rows": v.get("traded_rows"), "no_value": v.get("no_value"), "status": v.get("status")}
             for d, v in sorted(days.items(), reverse=True)
             if d in stored_set and v.get("traded_rows") and (v.get("no_value") or 0) / v["traded_rows"] > self.VOLUME_NULL_SHARE]
-        null_at_days = [
-            d for d, v in sorted(days.items(), reverse=True)
-            if d in stored_set and isinstance(v.get("no_available_time"), int)
-            and not isinstance(v.get("no_available_time"), bool) and v["no_available_time"] > 0]
-        null_at_rows = sum(
-            days[d]["no_available_time"]
-            for d in stored
-            if d in days and isinstance(days[d].get("no_available_time"), int)
-            and not isinstance(days[d].get("no_available_time"), bool))
-        at_unexamined = sum(
-            1 for d in stored
-            if d not in days or not isinstance(days[d].get("no_available_time"), int)
-            or isinstance(days[d].get("no_available_time"), bool))
+        null_at_days: list[str] = []
+        null_at_rows = 0
+        at_unexamined = 0
+        for d in sorted(stored, reverse=True):
+            entry = days.get(d)
+            digest = self._manifest_digest(d)
+            no_at = entry.get("no_available_time") if isinstance(entry, Mapping) else None
+            if (
+                not isinstance(entry, Mapping)
+                or not digest
+                or entry.get("digest") != digest
+                or not isinstance(no_at, int)
+                or isinstance(no_at, bool)
+                or no_at < 0
+            ):
+                at_unexamined += 1
+                continue
+            null_at_rows += no_at
+            if no_at > 0:
+                null_at_days.append(d)
         return {"stored_days": len(stored), "examined_days": sum(1 for d in stored if d in days),
                 "unexamined_days": sum(1 for d in stored if d not in days), "days_over_threshold": len(over),
                 "unretained_days": sum(1 for d in stored if (days.get(d) or {}).get("status") == "unretained"),
