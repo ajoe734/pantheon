@@ -354,19 +354,36 @@ def _resolve_search_access_context(
         effective_access = tuple(body.access_context.access_scopes)
 
     token_licenses = auth_ctx.claims.get("license_scopes")
-    if token_licenses:
+    if token_licenses is not None:
         if isinstance(token_licenses, str):
             token_licenses = [s.strip() for s in token_licenses.split(",") if s.strip()]
-        token_license_set = set(token_licenses)
-        req_license_set = set(body.access_context.license_scopes)
-        if not req_license_set.issubset(token_license_set):
-            raise HTTPException(
-                status_code=403,
-                detail=f"Requested license scopes {sorted(req_license_set - token_license_set)} exceed verified token licenses",
-            )
-        effective_licenses = tuple(body.access_context.license_scopes)
+        token_license_set = {str(s).strip() for s in token_licenses if str(s).strip()}
     else:
-        effective_licenses = tuple(body.access_context.license_scopes)
+        # Verified tokens without an explicit license_scopes claim stay bounded
+        # to the baseline internal/open ceiling; caller bodies may never widen it.
+        token_license_set = {"internal", "open"}
+    req_license_set = {str(s).strip() for s in body.access_context.license_scopes if str(s).strip()}
+    if not req_license_set.issubset(token_license_set):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Requested license scopes {sorted(req_license_set - token_license_set)} exceed verified token licenses",
+        )
+    effective_licenses = tuple(body.access_context.license_scopes)
+
+    token_entitlements = auth_ctx.claims.get("entitlements")
+    if token_entitlements is not None:
+        if isinstance(token_entitlements, str):
+            token_entitlements = [s.strip() for s in token_entitlements.split(",") if s.strip()]
+        token_entitlement_set = {str(s).strip() for s in token_entitlements if str(s).strip()}
+    else:
+        token_entitlement_set = set()
+    req_entitlements = tuple(str(s).strip() for s in (body.access_context.entitlements or ()) if str(s).strip())
+    if req_entitlements and not set(req_entitlements).issubset(token_entitlement_set):
+        raise HTTPException(
+            status_code=403,
+            detail=f"Requested entitlements {sorted(set(req_entitlements) - token_entitlement_set)} exceed verified token entitlements",
+        )
+    effective_entitlements = req_entitlements
 
     token_sens = auth_ctx.claims.get("sensitivity_scopes") or auth_ctx.claims.get("sensitivity")
     if token_sens:
@@ -416,7 +433,7 @@ def _resolve_search_access_context(
         license_scopes=effective_licenses,
         sensitivity_scopes=effective_sens,
         capital_pool_scopes=tuple(body.access_context.capital_pool_scopes),
-        entitlements=tuple(body.access_context.entitlements),
+        entitlements=effective_entitlements,
         as_of=body.access_context.as_of,
         tenant_id=effective_tenant,
     )
@@ -644,14 +661,19 @@ class _CapturingBackend:
 
     def __init__(self, inner: Any) -> None:
         self._inner = inner
-        self.candidates: list[Any] = []
+        self._candidates_by_id: dict[str, Any] = {}
+
+    @property
+    def candidates(self) -> list[Any]:
+        return list(self._candidates_by_id.values())
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
 
     def search(self, *args: Any, **kwargs: Any) -> Any:
         hits = self._inner.search(*args, **kwargs)
-        self.candidates = list(hits)
+        for hit in hits:
+            self._candidates_by_id[hit.id] = hit
         return hits
 
 

@@ -931,7 +931,17 @@ def _history(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets,
 
 # ---- evidence ----------------------------------------------------------------
 
-def _search_caller_identity(endpoint: Optional[OwnerEndpoint], caller: Caller) -> tuple[str, list[str]]:
+def _claim_strings(raw: Any) -> list[str]:
+    if isinstance(raw, str):
+        values = [s.strip() for s in raw.split(",") if s.strip()]
+    elif isinstance(raw, (list, tuple, set)):
+        values = [str(s).strip() for s in raw if str(s).strip()]
+    else:
+        values = []
+    return list(dict.fromkeys(values))
+
+
+def _search_token_claims(endpoint: Optional[OwnerEndpoint]) -> dict[str, Any]:
     token = str(getattr(endpoint, "token", "") or "").strip()
     if token.startswith(("Bearer ", "bearer ")):
         token = token.split(None, 1)[1].strip()
@@ -941,21 +951,55 @@ def _search_caller_identity(endpoint: Optional[OwnerEndpoint], caller: Caller) -
             padded = parts[1] + "=" * (-len(parts[1]) % 4)
             claims = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
             if isinstance(claims, Mapping):
-                actor = str(claims.get("actor_id") or claims.get("sub") or claims.get("service") or "").strip()
-                raw_roles = claims.get("roles") if claims.get("roles") is not None else claims.get("role")
-                if isinstance(raw_roles, str):
-                    roles = [r.strip() for r in raw_roles.split(",") if r.strip()]
-                elif isinstance(raw_roles, (list, tuple, set)):
-                    roles = [str(r).strip() for r in raw_roles if str(r).strip()]
-                else:
-                    roles = []
-                if actor and roles:
-                    return actor, roles
-                if actor:
-                    return actor, list(caller.actor_roles)
+                return dict(claims)
         except Exception:
             pass
+    return {}
+
+
+def _search_caller_identity(endpoint: Optional[OwnerEndpoint], caller: Caller) -> tuple[str, list[str]]:
+    claims = _search_token_claims(endpoint)
+    if claims:
+        actor = str(claims.get("actor_id") or claims.get("sub") or claims.get("service") or "").strip()
+        raw_roles = claims.get("roles") if claims.get("roles") is not None else claims.get("role")
+        roles = _claim_strings(raw_roles)
+        if actor and roles:
+            return actor, roles
+        if actor:
+            return actor, list(caller.actor_roles)
     return caller.actor_id, list(caller.actor_roles)
+
+
+def _search_caller_grants(endpoint: Optional[OwnerEndpoint]) -> tuple[list[str], list[str], list[str]]:
+    """Return (access_scopes, license_scopes, entitlements) for CaseFile Search calls.
+
+    Keeps the standard CaseFile access_scopes request so Search cryptographically
+    rejects under-scoped tokens with HTTP 403. Presents the token's own
+    license_scopes/entitlements when explicitly claimed, staying on the baseline
+    internal/open + [] ceiling when omitted; Search enforces the verified token
+    as an upper bound on every request.
+    """
+    claims = _search_token_claims(endpoint)
+    access_scopes = list(CASE_FILE_SEARCH_ACCESS_SCOPES)
+
+    if claims.get("license_scopes") is not None:
+        license_scopes = _claim_strings(claims.get("license_scopes"))
+    else:
+        license_scopes = list(CASE_FILE_SEARCH_LICENSE_SCOPES)
+
+    if claims.get("entitlements") is not None:
+        entitlements = _claim_strings(claims.get("entitlements"))
+    else:
+        entitlements = []
+
+    return access_scopes, license_scopes, entitlements
+
+
+_ALLOWED_SEARCH_INCOMPLETE_REASONS = frozenset({
+    "refill_time_budget_exceeded",
+    "refill_round_limit_reached",
+    "refill_excluded_id_cap_reached",
+})
 
 
 _MAX_SOURCE_EVENT_CHARS = 256
@@ -1022,6 +1066,7 @@ def resolve_search_citation(
         endpoint,
         Caller(actor_id="case-file-citation-reader", actor_roles=("researcher",), session_id=request_id),
     )
+    access_scopes, license_scopes, entitlements = _search_caller_grants(endpoint)
     body = {
         "schema_version": "governed_search_citation_request.v1",
         "request_id": request_id,
@@ -1043,9 +1088,10 @@ def resolve_search_citation(
             "workspace_id": tenant,
             "role_refs": role_refs,
             "environment": CASE_FILE_SEARCH_ENVIRONMENT,
-            "access_scopes": list(CASE_FILE_SEARCH_ACCESS_SCOPES),
-            "license_scopes": list(CASE_FILE_SEARCH_LICENSE_SCOPES),
+            "access_scopes": access_scopes,
+            "license_scopes": license_scopes,
             "sensitivity_scopes": list(CASE_FILE_SEARCH_SENSITIVITY_SCOPES),
+            "entitlements": entitlements,
             "tenant_id": tenant,
         },
     }
@@ -1133,12 +1179,25 @@ def source_event_ref(value: Any) -> Optional[str]:
 def _evidence(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets, g: _Group) -> None:
     query = evidence_query(subject)
     actor_ref, role_refs = _search_caller_identity(owners.search, caller)
+    access_scopes, license_scopes, entitlements = _search_caller_grants(owners.search)
     body = {"query": query, "retrieval_mode": "hybrid", "actor_ref": actor_ref,
             "role_refs": role_refs, "purpose": CASE_FILE_SEARCH_PURPOSE,
             "persona_id": subject.persona_id, "workspace_id": subject.tenant_id,
             "request_id": f"case-file-{caller.session_id}", "trace_id": f"case-file-{caller.session_id}",
             "top_k": budgets.max_items_per_group, "require_citations": True,
             "source_types": list(CASE_FILE_SEARCH_SOURCE_TYPES),
+            "access_context": {
+                "actor_ref": actor_ref,
+                "persona_id": subject.persona_id,
+                "workspace_id": subject.tenant_id,
+                "role_refs": role_refs,
+                "environment": CASE_FILE_SEARCH_ENVIRONMENT,
+                "access_scopes": access_scopes,
+                "license_scopes": license_scopes,
+                "sensitivity_scopes": list(CASE_FILE_SEARCH_SENSITIVITY_SCOPES),
+                "entitlements": entitlements,
+                "tenant_id": subject.tenant_id,
+            },
             # Existing nullable Search query-log attribution fields.
             "caller_decision_type": subject.decision_type,
             "source_event_id": source_event_ref(caller.source_event_id)}
@@ -1164,6 +1223,15 @@ def _evidence(subject: Subject, caller: Caller, owners: Owners, budgets: Budgets
                                  evidence_bundle_id=res.get("evidence_bundle_id"),
                                  # The query actually sent; only when a question drove it, so questionless digests are unchanged.
                                  subject_fields={"search_query": query} if subject.question else None))
+    if resp.get("results_incomplete") is True:
+        raw_reason = str(resp.get("incomplete_reason") or "").strip()
+        reason_code = (
+            raw_reason
+            if raw_reason in _ALLOWED_SEARCH_INCOMPLETE_REASONS
+            else "search_refill_incomplete"
+        )
+        g.truncated = True
+        g.missing("search_gateway", f"search_incomplete:{reason_code}")
 
 
 # ---- composer ----------------------------------------------------------------
@@ -1201,6 +1269,8 @@ def compose_case_file(subject: Subject, caller: Caller, owners: Owners, *,
     for g in rendered.values():  # re-derive status after trimming
         if not g["items"] and g["status"] in {"ok", "partial"}:
             g["status"] = "unavailable" if g["unavailable"] else "empty"
+            if g["status"] == "unavailable" and "reason" not in g:
+                g["reason"] = "; ".join(f"{u['owner']}:{u['reason']}" for u in g["unavailable"])
     query, tags = lesson_query(subject)
     body = {
         "schema_version": SCHEMA_VERSION,
