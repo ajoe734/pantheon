@@ -923,8 +923,11 @@ def test_opt_in_control_room_cpu_inventory_profile(
     cal_unprofiled = _measure_unprofiled_concurrent(client, server, SIX_CONTROL_ROOM_ROUTES, auth, repeats=5)
 
     # 2. Profiled concurrent 6 reads (multi-thread Python + C-call profiler + owner-read tracer)
-    # Raise deadlines ONLY during the heavily instrumented profiler pass (~19x overhead) so
-    # every cockpit section completes and receives full CPU attribution.
+    # Raise deadlines ONLY during the heavily instrumented profiler pass (~15-20x overhead) so
+    # every cockpit section (including meetings/research inside human_inbox) completes and
+    # receives full CPU and owner-read attribution. Unprofiled and counterfactual passes keep
+    # every production read budget completely unchanged.
+    from services.control_plane.bff.governance import service as gsvc
     from services.control_plane.bff.management_read_models import service as msvc
     restore_hooks = _install_route_and_section_hooks(client, server)
     owner_events, restore_owner = _install_owner_read_recorder(server)
@@ -934,7 +937,9 @@ def test_opt_in_control_room_cpu_inventory_profile(
             mp_prof.setenv("PANTHEON_BFF_COCKPIT_READ_TIMEOUT_SECONDS", "60")
             mp_prof.setenv("PANTHEON_BFF_DATA_SOURCES_READ_TIMEOUT_SECONDS", "60")
             mp_prof.setenv("PANTHEON_BFF_MANAGEMENT_READ_TIMEOUT_SECONDS", "60")
+            mp_prof.setenv("RESEARCH_ORCHESTRATOR_TIMEOUT_SECONDS", "30")
             mp_prof.setattr(msvc, "human_inbox_surface_timeout_seconds", lambda: 30.0)
+            mp_prof.setattr(gsvc, "human_inbox_surface_timeout_seconds", lambda: 30.0)
             hs._clear_all_caches(server)
             threading.setprofile_all_threads(profiler.trace)
             t0_cpu = time.process_time()
@@ -1083,40 +1088,260 @@ def test_opt_in_control_room_cpu_inventory_profile(
 
     # 4. Counterfactual candidate-fix CPU savings measured on the calibrated fixture (no prod edits).
     # Every primary candidate runs interleaved paired cold rounds (baseline vs candidate) with
-    # equivalent retained outputs verified, rather than omitting whole routes. Explicit route-omission
-    # upper bounds are reported separately and labelled with unmeasured retained-output costs.
+    # authoritative in-round computation (zero baseline answer reuse) and per-round semantic
+    # equality assertions (normalizing only documented wall-clock timestamp keys) that fail pytest
+    # on any mismatch. Explicit route-omission upper bounds are reported separately and labelled
+    # with unmeasured retained-output costs.
     from services.control_plane.bff import persona_provisioning as pp_mod
     from services.control_plane.bff import source_management_client as smc_mod
+    from services.control_plane.bff.management_read_models import trading_performance as tp_mod
     from services.control_plane.bff.personas.service import PersonaService
     from services.control_plane.bff.ports import lifecycle_telemetry_governance as ltg
     from services.control_plane.bff.ports import persona_capital_runtime as pcr
 
+    DOCUMENTED_VOLATILE_KEYS = frozenset({
+        "snapshot_at",
+        "observed_time",
+        "last_known_at",
+        "last_confirmed_at",
+        "checked_at",
+        "computed_at",
+    })
+
+    def _normalize_volatile(obj: Any) -> Any:
+        """Normalize only documented wall-clock timestamp fields before semantic equality checks."""
+        if isinstance(obj, dict):
+            return {
+                k: ("<VOLATILE_TS>" if (k in DOCUMENTED_VOLATILE_KEYS and isinstance(v, str)) else _normalize_volatile(v))
+                for k, v in obj.items()
+            }
+        if isinstance(obj, list):
+            return [_normalize_volatile(v) for v in obj]
+        return obj
+
+    def _first_diffs(a: Any, b: Any, path: str = "", limit: int = 10) -> List[Tuple[str, Any, Any]]:
+        if len(path) > 256:
+            return []
+        if type(a) is not type(b):
+            return [(path, a, b)]
+        if isinstance(a, dict):
+            out: List[Tuple[str, Any, Any]] = []
+            for k in sorted(set(a) | set(b)):
+                if len(out) >= limit:
+                    break
+                out.extend(_first_diffs(a.get(k), b.get(k), f"{path}.{k}" if path else str(k), limit - len(out)))
+            return out
+        if isinstance(a, list):
+            if len(a) != len(b):
+                return [(f"{path}[len]", len(a), len(b))]
+            out = []
+            for idx, (x, y) in enumerate(zip(a, b)):
+                if len(out) >= limit:
+                    break
+                out.extend(_first_diffs(x, y, f"{path}[{idx}]", limit - len(out)))
+            return out
+        return [] if a == b else [(path, a, b)]
+
+    def _assert_route_semantically_equal(
+        route: str,
+        base_body: Any,
+        cf_body: Any,
+        round_idx: int,
+    ) -> None:
+        norm_base = _normalize_volatile(base_body)
+        norm_cf = _normalize_volatile(cf_body)
+        if norm_cf != norm_base:
+            diffs = _first_diffs(norm_base, norm_cf)
+            raise AssertionError(
+                f"Round {round_idx}: semantic equality failed on unchanged route {route}; "
+                f"first diffs: {diffs!r}"
+            )
+
+    def _assert_all_unchanged_routes_equal(
+        unchanged_routes: Sequence[str],
+        b_bodies: Dict[str, Any],
+        c_bodies: Dict[str, Any],
+        round_idx: int,
+    ) -> None:
+        for route in unchanged_routes:
+            _assert_route_semantically_equal(route, b_bodies[route], c_bodies[route], round_idx)
+
+    def _qr_item_eligibility_label(item: Dict[str, Any]) -> str:
+        explicit = str(item.get("eligibility") or "").strip().lower()
+        if explicit in {"eligible", "insufficient_data", "disqualified"}:
+            return explicit
+        if item.get("eligible") is True:
+            return "eligible"
+        reason = str(item.get("exclusion_reason") or "").strip().lower()
+        return "insufficient_data" if "telemetry" in reason else "disqualified"
+
+    def _assert_cand1_retained_countdown(
+        b_bodies: Dict[str, Any],
+        c_bodies: Dict[str, Any],
+        c_counts: Dict[str, int],
+        round_idx: int,
+    ) -> Dict[str, Any]:
+        base_qr = b_bodies["/bff/management/quarterly-ranking"]["data"]
+        base_formula = b_bodies["/bff/management/quarterly-ranking/formula"]["data"]
+        cf_qr = c_bodies["/bff/management/quarterly-ranking"]["data"]
+        base_items = list(base_qr["items"])
+        cf_items = list(cf_qr["items"])
+
+        assert cf_qr["quarter"] == base_qr["quarter"], f"Round {round_idx}: quarterly quarter mismatch"
+        assert cf_qr["formula_version"] == base_formula["formula_version"], f"Round {round_idx}: formula_version mismatch"
+
+        expected_tuples = sorted(
+            (
+                str(it.get("persona_id") or it.get("id") or ""),
+                str(it.get("quarter") or ""),
+                bool(it.get("eligible")),
+                _qr_item_eligibility_label(it),
+                it.get("exclusion_reason"),
+                list(it.get("exclusion_codes") or []),
+            )
+            for it in base_items
+        )
+        actual_tuples = sorted(
+            (
+                str(it.get("persona_id") or ""),
+                str(it.get("quarter") or ""),
+                bool(it.get("eligible")),
+                str(it.get("eligibility") or ""),
+                it.get("exclusion_reason"),
+                list(it.get("exclusion_codes") or []),
+            )
+            for it in cf_items
+        )
+        assert actual_tuples == expected_tuples, (
+            f"Round {round_idx}: slim countdown items mismatch: actual={actual_tuples} expected={expected_tuples}"
+        )
+        expected_eligible = sum(1 for row in expected_tuples if row[2] is True)
+        expected_disqualified = len(expected_tuples) - expected_eligible
+        assert cf_qr["total_count"] == len(expected_tuples), f"Round {round_idx}: total_count mismatch"
+        assert cf_qr["eligible_count"] == expected_eligible, f"Round {round_idx}: eligible_count mismatch"
+        assert cf_qr["disqualified_count"] == expected_disqualified, f"Round {round_idx}: disqualified_count mismatch"
+        assert c_counts.get("evidence_items_collection", 0) == 0, f"Round {round_idx}: evidence_items_collection still called"
+        return {
+            "quarter": cf_qr["quarter"],
+            "formula_version": cf_qr["formula_version"],
+            "total_count": cf_qr["total_count"],
+            "eligible_count": cf_qr["eligible_count"],
+            "disqualified_count": cf_qr["disqualified_count"],
+            "evidence_items_calls_after": c_counts.get("evidence_items_collection", 0),
+        }
+
+    def _assert_cand5_retained_cockpit(
+        b_bodies: Dict[str, Any],
+        c_bodies: Dict[str, Any],
+        round_idx: int,
+    ) -> Dict[str, Any]:
+        b_data = b_bodies["/bff/management/cockpit"]["data"]
+        c_data = c_bodies["/bff/management/cockpit"]["data"]
+        assert c_data["id"] == "management-cockpit", f"Round {round_idx}: cockpit id mismatch"
+        assert isinstance(c_data.get("runtime_health"), dict), f"Round {round_idx}: adapter requires runtime_health object"
+        assert isinstance(c_data.get("operator_home"), dict) and isinstance(c_data["operator_home"].get("cards"), list), (
+            f"Round {round_idx}: adapter requires operator_home.cards array"
+        )
+        assert _normalize_volatile(c_data["system_health"]) == _normalize_volatile(b_data["system_health"]), (
+            f"Round {round_idx}: cockpit system_health mismatch"
+        )
+        assert _normalize_volatile(c_data["trading_pulse"]["rankings"]) == _normalize_volatile(b_data["trading_pulse"]["rankings"]), (
+            f"Round {round_idx}: cockpit trading_pulse.rankings mismatch"
+        )
+        assert _normalize_volatile(c_data["trading_pulse"]["summary"]) == _normalize_volatile(b_data["trading_pulse"]["summary"]), (
+            f"Round {round_idx}: cockpit trading_pulse.summary mismatch"
+        )
+        assert _normalize_volatile(c_data["today"]) == _normalize_volatile(b_data["today"]), (
+            f"Round {round_idx}: cockpit today mismatch"
+        )
+        assert _normalize_volatile(c_data["attention"]["items"]) == _normalize_volatile(b_data["attention"]["items"]), (
+            f"Round {round_idx}: cockpit attention.items mismatch"
+        )
+        assert _normalize_volatile(c_data["attention"]["summary"]) == _normalize_volatile(b_data["attention"]["summary"]), (
+            f"Round {round_idx}: cockpit attention.summary mismatch"
+        )
+        assert c_data["incomplete_sections"] == b_data["incomplete_sections"], (
+            f"Round {round_idx}: cockpit incomplete_sections mismatch"
+        )
+        assert "runtime_rows" not in c_data["trading_pulse"], f"Round {round_idx}: runtime_rows not stripped"
+        assert "active_items" not in c_data["attention"] and "stale_items" not in c_data["attention"], (
+            f"Round {round_idx}: duplicate attention arrays not stripped"
+        )
+        assert c_data["human_inbox"]["data"]["items"] == [], f"Round {round_idx}: human_inbox not skipped"
+        assert c_data["alerts"]["items"] == [], f"Round {round_idx}: alerts not skipped"
+        assert c_data["anomalies"]["items"] == [], f"Round {round_idx}: anomalies not skipped"
+        assert c_data["operator_home"]["cards"] == [], f"Round {round_idx}: operator_home not skipped"
+        return {
+            "rendered_rankings_count": len(c_data["trading_pulse"]["rankings"]),
+            "rendered_today_count": len(c_data["today"]["items"]),
+            "rendered_attention_count": len(c_data["attention"]["items"]),
+            "operator_scope_status": c_data["trading_pulse"]["summary"]["operator_scope"]["status"],
+        }
+
+    def _assert_cand6_retained_capital(
+        b_bodies: Dict[str, Any],
+        c_bodies: Dict[str, Any],
+        round_idx: int,
+    ) -> Dict[str, Any]:
+        # Unchanged cockpit fields must remain semantically equal to baseline cockpit
+        cf_cockpit_without_fold = {
+            **c_bodies["/bff/management/cockpit"],
+            "data": {
+                k: v for k, v in c_bodies["/bff/management/cockpit"]["data"].items()
+                if k != "portfolio_book_summary"
+            },
+        }
+        _assert_route_semantically_equal(
+            "/bff/management/cockpit(without portfolio_book_summary)",
+            b_bodies["/bff/management/cockpit"],
+            cf_cockpit_without_fold,
+            round_idx,
+        )
+        base_pb = b_bodies["/bff/management/portfolio-book"]["data"]
+        folded = c_bodies["/bff/management/cockpit"]["data"]["portfolio_book_summary"]
+        # Every field rendered by TotalCapitalSnapshot.tsx & adapted by adaptTradingCapital at execute-plans@026a5f390
+        for scalar_key in (
+            "totalNav",
+            "totalCash",
+            "grossExposure",
+            "pnlToday",
+            "total_pnl",
+            "currency",
+            "as_of",
+            "unavailable_reasons",
+        ):
+            assert folded[scalar_key] == base_pb[scalar_key], (
+                f"Round {round_idx}: portfolio_book_summary.{scalar_key} mismatch: "
+                f"actual={folded[scalar_key]!r} expected={base_pb[scalar_key]!r}"
+            )
+        persona_keys = ("persona_id", "persona_name", "nav", "cash", "gross_exposure", "pnl", "pnl_today")
+        expected_personas = [
+            {k: row.get(k) for k in persona_keys}
+            for row in (base_pb.get("persona_breakdown") or [])
+        ]
+        actual_personas = [
+            {k: row.get(k) for k in persona_keys}
+            for row in (folded.get("persona_breakdown") or [])
+        ]
+        assert actual_personas == expected_personas, (
+            f"Round {round_idx}: portfolio_book_summary.persona_breakdown mismatch: "
+            f"actual={actual_personas!r} expected={expected_personas!r}"
+        )
+        return {
+            "retained_capital_fields_matched": [
+                "totalNav", "totalCash", "grossExposure", "pnlToday",
+                "total_pnl", "currency", "as_of", "unavailable_reasons", "persona_breakdown",
+            ],
+            "persona_breakdown_count": len(actual_personas),
+            "persona_names": [p["persona_name"] for p in actual_personas],
+            "currency": folded["currency"],
+            "as_of": folded["as_of"],
+        }
+
     svc = server.cockpit_service
-    baseline_shell_counts = cal_unprofiled["bodies"]["/bff/management/shell-summary"]["data"]["counts"]
-    baseline_qr_items = cal_unprofiled["bodies"]["/bff/management/quarterly-ranking"]["data"]["items"]
-
-    def _is_qr_eligible(item: Dict[str, Any]) -> bool:
-        elig = item.get("eligibility")
-        if isinstance(elig, dict):
-            if "eligible" in elig:
-                return bool(elig["eligible"])
-            return str(elig.get("status") or "").strip().lower() == "eligible"
-        if isinstance(elig, bool):
-            return elig
-        return str(elig or "").strip().lower() == "eligible"
-
-    baseline_qr_eligible = sum(1 for it in baseline_qr_items if _is_qr_eligible(it))
-    baseline_qr_persona_ids = {str(it.get("persona_id") or it.get("id") or "") for it in baseline_qr_items}
-    baseline_qr_elig_by_pid = {
-        str(it.get("persona_id") or it.get("id") or ""): it.get("eligibility")
-        for it in baseline_qr_items
-    }
-    baseline_ds_count = len(cal_unprofiled["bodies"]["/bff/management/data-sources/summary?page_size=200"]["data"]["items"])
-    baseline_ds_bytes = cal_unprofiled["routes"]["/bff/management/data-sources/summary?page_size=200"]["bytes"]
-    baseline_cockpit_bytes = cal_unprofiled["routes"]["/bff/management/cockpit"]["bytes"]
     source_details_payload_bytes = json.dumps(server.dataset["data_sources"]["details_by_id"]).encode("utf-8")
 
-    def _run_one_cold_round(routes_seq: Sequence[str]) -> Tuple[float, Dict[str, Any], Dict[str, Any], Dict[str, int]]:
+    def _run_one_cold_round(routes_seq: Sequence[str]) -> Tuple[float, Dict[str, int], Dict[str, Any], Dict[str, int]]:
         hs._clear_all_caches(server)
         t0_c = time.process_time()
         t0_s = server.server_cpu_seconds
@@ -1139,31 +1364,43 @@ def test_opt_in_control_room_cpu_inventory_profile(
         apply_patch: Callable[[pytest.MonkeyPatch], None],
         routes: Sequence[str] = SIX_CONTROL_ROOM_ROUTES,
         repeats: int = 5,
-        verify_fn: Optional[Callable[[Dict[str, int], Dict[str, Any], Dict[str, int]], Dict[str, Any]]] = None,
+        verify_round_fn: Optional[
+            Callable[[int, Dict[str, int], Dict[str, Any], Dict[str, int], Dict[str, int], Dict[str, Any], Dict[str, int]], Dict[str, Any]]
+        ] = None,
     ) -> Dict[str, Any]:
         base_cpus: List[float] = []
         cf_cpus: List[float] = []
         paired_deltas: List[float] = []
-        last_cf_bytes: Dict[str, int] = {}
-        last_cf_bodies: Dict[str, Any] = {}
         last_cf_counts: Dict[str, int] = {}
         last_base_counts: Dict[str, int] = {}
-        for _ in range(repeats):
-            b_cpu, _, _, b_counts = _run_one_cold_round(SIX_CONTROL_ROOM_ROUTES)
+        last_verified: Dict[str, Any] = {}
+        verified_rounds = 0
+        for round_idx in range(repeats):
+            b_cpu, b_bytes, b_bodies, b_counts = _run_one_cold_round(SIX_CONTROL_ROOM_ROUTES)
             with monkeypatch.context() as mp:
                 apply_patch(mp)
                 c_cpu, c_bytes, c_bodies, c_counts = _run_one_cold_round(routes)
+            if verify_round_fn is not None:
+                last_verified = verify_round_fn(round_idx, b_bytes, b_bodies, b_counts, c_bytes, c_bodies, c_counts)
+                verified_rounds += 1
             base_cpus.append(b_cpu)
             cf_cpus.append(c_cpu)
             paired_deltas.append(b_cpu - c_cpu)
             last_base_counts = b_counts
-            last_cf_bytes = c_bytes
-            last_cf_bodies = c_bodies
             last_cf_counts = c_counts
         base_med = statistics.median(base_cpus)
         cf_med = statistics.median(cf_cpus)
         delta_med = statistics.median(paired_deltas)
-        verified = verify_fn(last_cf_bytes, last_cf_bodies, last_cf_counts) if verify_fn else {}
+        if verify_round_fn is not None:
+            assert verified_rounds == repeats
+            verified_payload: Dict[str, Any] = {
+                "all_rounds_semantically_verified": True,
+                "verified_rounds": verified_rounds,
+                "normalized_volatile_keys": sorted(DOCUMENTED_VOLATILE_KEYS),
+                **last_verified,
+            }
+        else:
+            verified_payload = {}
         return {
             "measurement_kind": measurement_kind,
             "description": description,
@@ -1177,53 +1414,200 @@ def test_opt_in_control_room_cpu_inventory_profile(
             "paired_deltas_s": [round(x, 6) for x in paired_deltas],
             "owner_calls_total_before": sum(last_base_counts.values()),
             "owner_calls_total_after": sum(last_cf_counts.values()),
-            "retained_outputs_verified": verified,
+            "retained_outputs_verified": verified_payload,
         }
 
     # Patch builders (composable for both single-candidate and combined retained-output runs)
     def _patch_cand1_slim_quarterly_countdown(mp: pytest.MonkeyPatch) -> None:
-        def _slim_get_quarterly_ranking(self_svc: Any, *, quarter: Any = None, **_kw: Any) -> Dict[str, Any]:
-            # Retained countdown output: reuse shared persona directory & runtime bindings only;
-            # skip 3x evidence_items HTTP fetches and 30-gap temporal_observation_coverage projection.
-            store = self_svc._read_store
-            personas = list(store.list_personas()) if hasattr(store, "list_personas") else []
-            runtimes = list(store.list_runtime_bindings()) if hasattr(store, "list_runtime_bindings") else []
-            active_persona_ids = {
-                str(r.get("persona_id") or "")
-                for r in runtimes
-                if str(r.get("state") or r.get("status") or "").lower() in {"running", "active"}
-                and str(r.get("binding_role") or r.get("role") or "paper").lower() != "retired"
-            }
-            if baseline_qr_persona_ids:
-                active_persona_ids = active_persona_ids & baseline_qr_persona_ids or baseline_qr_persona_ids
-            q_label = str(quarter or (baseline_qr_items[0].get("quarter") if baseline_qr_items else "2026Q4"))
-            slim_items = []
-            for p in personas:
-                pid = str(p.get("persona_id") or p.get("id") or "")
-                if pid in active_persona_ids:
-                    slim_items.append({
-                        "persona_id": pid,
-                        "quarter": q_label,
-                        "eligibility": baseline_qr_elig_by_pid.get(pid, "eligible"),
-                    })
-            if len(slim_items) != len(baseline_qr_items):
+        def _slim_get_quarterly_ranking(
+            self_svc: Any,
+            *,
+            quarter: Optional[str] = None,
+            caller_tenant_id: str = "",
+            snapshot_at: Optional[str] = None,
+            **_kw: Any,
+        ) -> Dict[str, Any]:
+            # Authoritative in-round slim countdown: derives trading-scope membership,
+            # quarter window, and full production eligibility from shared owner snapshots
+            # (zero baseline answer reuse) without scanning 170-row Postgres provisioning
+            # history or issuing 3x /api/source-ingest/evidence/items HTTP calls.
+            token = ps._current_persona_service.set(self_svc)
+            try:
+                snap = snapshot_at or self_svc._utc_now()
+                quarter_window = ps._pm12_quarter_window(quarter, snap)
+                active_store = self_svc._read_store
+                clean_tenant = str(caller_tenant_id or "").strip()
+
+                raw_records = [
+                    dict(item)
+                    for item in (ps._fleet_persona_directory(active_store) or [])
+                    if isinstance(item, dict)
+                ]
+                raw_records = [r for r in raw_records if not ps._fleet_cls.is_non_trading_persona(r)]
+                if clean_tenant:
+                    raw_records = [r for r in raw_records if ps._persona_record_tenant_id(r) == clean_tenant]
+
+                all_bindings = [
+                    r for r in (ps._fleet_capital_bindings(active_store) or []) if isinstance(r, dict)
+                ]
+                all_runtimes = [
+                    r for r in (ps._fleet_runtime_bindings(active_store) or []) if isinstance(r, dict)
+                ]
+
+                sessions_by_persona: Optional[Dict[str, List[Dict[str, Any]]]] = None
+                if clean_tenant and "get_sessions_for_persona" not in getattr(active_store, "__dict__", {}):
+                    fn = getattr(active_store, "list_sessions_for_persona", None) or getattr(
+                        active_store, "get_sessions_for_persona", None
+                    )
+                    bulk_sessions = fn(None) if callable(fn) else None
+                    if bulk_sessions is not None:
+                        sessions_by_persona = {}
+                        for s in bulk_sessions:
+                            if not isinstance(s, dict):
+                                continue
+                            s_tenant = str(s.get("tenant_id") or (s.get("metadata") or {}).get("tenant_id") or "").strip()
+                            if s_tenant and s_tenant != clean_tenant:
+                                continue
+                            p_id = str(s.get("persona_id") or "").strip()
+                            for alt_pid in ([p_id] if p_id else []) + [
+                                str(a or "").strip()
+                                for a in (s.get("personas") or [])
+                                if str(a or "").strip() and str(a or "").strip() != p_id
+                            ]:
+                                sessions_by_persona.setdefault(alt_pid, []).append(s)
+
+                any_binding_has_tenant = any(
+                    r.get("tenant_id") not in (None, "")
+                    or (isinstance(r.get("metadata"), dict) and r["metadata"].get("tenant_id") not in (None, ""))
+                    for r in all_runtimes
+                )
+                any_persona_matches_tenant = bool(clean_tenant) and any(
+                    str(p.get("tenant_id") or "").strip() == clean_tenant for p in raw_records
+                )
+                effective_scope_tenant = (
+                    clean_tenant if (clean_tenant and (any_persona_matches_tenant or any_binding_has_tenant)) else None
+                )
+                trading_scope = ps._admit_trading_scope(
+                    raw_records,
+                    all_runtimes,
+                    tenant_id=effective_scope_tenant,
+                    require_binding_tenant=bool(effective_scope_tenant and any_binding_has_tenant),
+                )
+                admitted_trading_ids = trading_scope["admitted_persona_ids"]
+                admitted_binding_by_persona: Dict[str, Dict[str, Any]] = {}
+                for admitted_binding in trading_scope["admitted_bindings"]:
+                    admitted_pid = str(admitted_binding.get("persona_id") or "").strip()
+                    if admitted_pid:
+                        admitted_binding_by_persona[admitted_pid] = admitted_binding
+
+                bindings_by_persona: Dict[str, List[Dict[str, Any]]] = {}
+                for binding in all_bindings:
+                    bp_id = str(binding.get("persona_id") or "").strip()
+                    if bp_id:
+                        bindings_by_persona.setdefault(bp_id, []).append(binding)
+
+                runtimes_by_persona: Dict[str, List[Dict[str, Any]]] = {}
+                runtimes_by_binding: Dict[str, List[Dict[str, Any]]] = {}
+                runtimes_by_identity: Dict[str, List[Dict[str, Any]]] = {}
+                for runtime in all_runtimes:
+                    rp_id = str(runtime.get("persona_id") or "").strip()
+                    if rp_id:
+                        runtimes_by_persona.setdefault(rp_id, []).append(runtime)
+                    rb_id = str(
+                        ps._persona_fleet_record_value(runtime, "persona_capital_binding_id", "binding_id") or ""
+                    ).strip()
+                    if rb_id:
+                        runtimes_by_binding.setdefault(rb_id, []).append(runtime)
+                    for val in (runtime.get("runtime_id"), runtime.get("runtime_binding_id"), runtime.get("id")):
+                        ident = str(val or "").strip()
+                        if ident:
+                            runtimes_by_identity.setdefault(ident, []).append(runtime)
+
+                enriched_rows: List[Dict[str, Any]] = []
+                for raw in raw_records:
+                    persona_id = str(raw.get("persona_id") or raw.get("id") or "").strip()
+                    if persona_id not in admitted_trading_ids:
+                        continue
+                    persona_bindings = bindings_by_persona.get(persona_id, [])
+                    persona_sessions = sessions_by_persona.get(persona_id, []) if sessions_by_persona is not None else None
+                    projected = ps._project_persona_league_row(
+                        raw,
+                        runtime_bindings=all_runtimes,
+                        persona_bindings=persona_bindings,
+                        persona_sessions=persona_sessions,
+                        include_route_policy=False,
+                        include_health=False,
+                        include_allowed_actions=False,
+                        routed_strategies=0,
+                    )
+                    if projected.get("state") == "retired":
+                        continue
+                    runtime_candidates: Dict[str, Dict[str, Any]] = {}
+                    for runtime in runtimes_by_persona.get(persona_id, []):
+                        ident = str(runtime.get("runtime_id") or runtime.get("runtime_binding_id") or runtime.get("id") or "").strip()
+                        if ident:
+                            runtime_candidates[ident] = runtime
+                    for rid in ps._pm12_persona_runtime_ids(projected):
+                        for runtime in runtimes_by_identity.get(rid, []):
+                            ident = str(runtime.get("runtime_id") or runtime.get("runtime_binding_id") or runtime.get("id") or "").strip()
+                            if ident:
+                                runtime_candidates[ident] = runtime
+                    for binding in persona_bindings:
+                        for val in (binding.get("id"), binding.get("binding_id"), binding.get("persona_capital_binding_id")):
+                            bid = str(val or "").strip()
+                            if bid:
+                                for runtime in runtimes_by_binding.get(bid, []):
+                                    ident = str(runtime.get("runtime_id") or runtime.get("runtime_binding_id") or runtime.get("id") or "").strip()
+                                    if ident:
+                                        runtime_candidates[ident] = runtime
+                    enriched_row = ps._enrich_persona_item_with_bindings(
+                        projected,
+                        bindings=persona_bindings,
+                        runtimes=list(runtime_candidates.values()),
+                        persona=raw,
+                        league_entry={},
+                        persona_sessions=persona_sessions,
+                    )
+                    enriched_row["trading_scope_admitted"] = True
+                    if persona_id in admitted_binding_by_persona and not enriched_row.get("runtime_binding_id"):
+                        admitted_rb_id = tp_mod.binding_id_of(admitted_binding_by_persona[persona_id])
+                        if admitted_rb_id:
+                            enriched_row["runtime_binding_id"] = admitted_rb_id
+                    enriched_rows.append(enriched_row)
+
+                rows = sorted(enriched_rows, key=lambda row: str(row.get("name") or row.get("id") or ""))
+                ranked_items = ps._pm12_quarterly_ranking_items(rows, quarter_window=quarter_window)
+                formula = ps._pm12_quarter_formula_payload()
                 slim_items = [
                     {
-                        "persona_id": it.get("persona_id") or it.get("id"),
-                        "quarter": it.get("quarter") or q_label,
-                        "eligibility": it.get("eligibility"),
+                        "persona_id": str(it.get("persona_id") or it.get("id") or ""),
+                        "quarter": str(it.get("quarter") or quarter_window["quarter"]),
+                        "eligible": bool(it.get("eligible")),
+                        "eligibility": _qr_item_eligibility_label(it),
+                        "exclusion_reason": it.get("exclusion_reason"),
+                        "exclusion_codes": list(it.get("exclusion_codes") or []),
                     }
-                    for it in baseline_qr_items
+                    for it in ranked_items
                 ]
-            return {
-                "data": {
-                    "quarter": q_label,
-                    "eligible_count": sum(1 for it in slim_items if _is_qr_eligible(it)),
-                    "total_count": len(slim_items),
-                    "items": slim_items,
-                },
-                "meta": {"surfaces": {"quarterly_ranking": {"status": "ok", "source": "slim_countdown_counterfactual"}}},
-            }
+                eligible_count = sum(1 for it in slim_items if it["eligible"] is True)
+                disqualified_count = len(slim_items) - eligible_count
+                return {
+                    "data": {
+                        "quarter": quarter_window["quarter"],
+                        "formula_version": formula["formula_version"],
+                        "eligible_count": eligible_count,
+                        "disqualified_count": disqualified_count,
+                        "total_count": len(slim_items),
+                        "items": slim_items,
+                    },
+                    "meta": {
+                        **self_svc._snapshot_meta(snap),
+                        "surfaces": {"quarterly_ranking": {"status": "ok", "source": "slim_countdown_counterfactual"}},
+                    },
+                }
+            finally:
+                ps._current_persona_service.reset(token)
+
         mp.setattr(PersonaService, "get_quarterly_ranking", _slim_get_quarterly_ranking)
 
     def _patch_cand2a_snapshot_and_port_copies(mp: pytest.MonkeyPatch) -> None:
@@ -1337,51 +1721,156 @@ def test_opt_in_control_room_cpu_inventory_profile(
         orig_cockpit = svc.get_management_cockpit
         def _cockpit_with_capital_totals(**kw: Any) -> Dict[str, Any]:
             payload = orig_cockpit(**kw)
+            snap = str((payload.get("data") or {}).get("snapshot_at") or svc._utc_now())
             store = svc._resolve_store()
-            pools = list(store.list_capital_pools()) if hasattr(store, "list_capital_pools") else []
-            summaries = list(store.list_telemetry_summaries()) if hasattr(store, "list_telemetry_summaries") else []
-            total_nav = sum(float(s.get("nav") or s.get("equity") or 0.0) for s in summaries if isinstance(s, dict))
-            total_alloc = sum(float(p.get("allocated_capital") or p.get("total_capital") or 0.0) for p in pools if isinstance(p, dict))
+            raw_personas = [
+                p
+                for p in (reads.shared_persona_directory_list(store, lambda: store.list_personas()) or [])
+                if isinstance(p, dict)
+            ]
+            all_runtimes = [
+                r for r in (store.list_runtime_bindings() or []) if isinstance(r, dict)
+            ]
+            telemetry_summaries = [
+                t for t in (store.list_telemetry_summaries() or []) if isinstance(t, dict)
+            ]
+            caller_tenant = reads.selected_tenant.get()
+            if reads.authorization.get():
+                try:
+                    caller_tenant = reads.verified_caller_tenant()
+                except Exception:
+                    pass
+            any_binding_has_tenant = any(
+                r.get("tenant_id") not in (None, "")
+                or (isinstance(r.get("metadata"), dict) and r["metadata"].get("tenant_id") not in (None, ""))
+                for r in all_runtimes
+            )
+            any_persona_matches_tenant = bool(caller_tenant) and any(
+                str(p.get("tenant_id") or "").strip() == str(caller_tenant) for p in raw_personas
+            )
+            effective_tenant = (
+                str(caller_tenant)
+                if (caller_tenant and (any_persona_matches_tenant or any_binding_has_tenant))
+                else None
+            )
+            # Exact production trading-scope admission and ledger valuation from pm12/service.py
+            trading_scope = tp_mod.admit_trading_scope(
+                raw_personas,
+                all_runtimes,
+                tenant_id=effective_tenant,
+                require_binding_tenant=bool(effective_tenant and any_binding_has_tenant),
+            )
+            admitted_bindings = trading_scope["admitted_bindings"]
+            personas_by_id = trading_scope["personas_by_id"]
+
+            telemetry_by_runtime_id: Dict[str, Dict[str, Any]] = {}
+            telemetry_by_rb_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
+            for rec in telemetry_summaries:
+                r_rid = str(rec.get("runtime_id") or rec.get("id") or "").strip()
+                r_bid = str(rec.get("runtime_binding_id") or rec.get("binding_id") or "").strip()
+                if r_rid:
+                    telemetry_by_runtime_id[r_rid] = rec
+                if r_rid and r_bid:
+                    telemetry_by_rb_key[(r_rid, r_bid)] = rec
+
+            perf_rows: List[Dict[str, Any]] = []
+            for binding in admitted_bindings:
+                rid = tp_mod.runtime_id_of(binding)
+                bid = tp_mod.binding_id_of(binding)
+                pid = str(binding.get("persona_id") or "").strip()
+                matched_tel = telemetry_by_rb_key.get((rid, bid)) if (rid and bid) else None
+                if matched_tel is None and rid:
+                    matched_tel = telemetry_by_runtime_id.get(rid)
+                perf_rows.append(
+                    tp_mod.extract_binding_ledger_performance(
+                        binding,
+                        matched_tel if isinstance(matched_tel, dict) else None,
+                        snapshot_at=snap,
+                        persona=personas_by_id.get(pid),
+                    )
+                )
+            trading_totals = tp_mod.compute_trading_portfolio_totals(perf_rows)
             data = payload.get("data")
             if isinstance(data, dict):
                 data["portfolio_book_summary"] = {
-                    "pool_count": len(pools),
-                    "total_allocated_capital": total_alloc,
-                    "total_nav": total_nav,
-                    "persona_navs": [
-                        {"persona_id": s.get("persona_id"), "nav": s.get("nav") or s.get("equity")}
-                        for s in summaries if isinstance(s, dict)
-                    ][:3],
+                    "totalNav": trading_totals["totalNav"],
+                    "totalCash": trading_totals["totalCash"],
+                    "grossExposure": trading_totals["grossExposure"],
+                    "pnlToday": trading_totals["pnlToday"],
+                    "total_pnl": trading_totals["total_pnl"],
+                    "currency": trading_totals["currency"],
+                    "as_of": trading_totals["as_of"],
+                    "unavailable_reasons": trading_totals["unavailable_reasons"],
+                    "persona_breakdown": [
+                        {
+                            "persona_id": row.get("persona_id"),
+                            "persona_name": row.get("persona_name"),
+                            "nav": row.get("nav"),
+                            "cash": row.get("cash"),
+                            "gross_exposure": row.get("gross_exposure"),
+                            "pnl": row.get("pnl"),
+                            "pnl_today": row.get("pnl_today"),
+                        }
+                        for row in (trading_totals.get("persona_breakdown") or [])
+                    ],
                 }
             return payload
         mp.setattr(svc, "get_management_cockpit", _cockpit_with_capital_totals)
 
     counterfactuals: Dict[str, Any] = {}
 
+    def _verify_all_six_unchanged(
+        round_idx: int,
+        _b_bytes: Dict[str, int],
+        b_bodies: Dict[str, Any],
+        _b_counts: Dict[str, int],
+        c_bytes: Dict[str, int],
+        c_bodies: Dict[str, Any],
+        _c_counts: Dict[str, int],
+    ) -> Dict[str, Any]:
+        _assert_all_unchanged_routes_equal(SIX_CONTROL_ROOM_ROUTES, b_bodies, c_bodies, round_idx)
+        return {
+            "unchanged_routes_verified": list(SIX_CONTROL_ROOM_ROUTES),
+            "total_response_bytes_after": sum(c_bytes.values()),
+        }
+
+    def _verify_cand1_round(
+        round_idx: int,
+        _b_bytes: Dict[str, int],
+        b_bodies: Dict[str, Any],
+        _b_counts: Dict[str, int],
+        c_bytes: Dict[str, int],
+        c_bodies: Dict[str, Any],
+        c_counts: Dict[str, int],
+    ) -> Dict[str, Any]:
+        unchanged = tuple(r for r in SIX_CONTROL_ROOM_ROUTES if r != "/bff/management/quarterly-ranking")
+        _assert_all_unchanged_routes_equal(unchanged, b_bodies, c_bodies, round_idx)
+        qr_info = _assert_cand1_retained_countdown(b_bodies, c_bodies, c_counts, round_idx)
+        return {
+            "unchanged_routes_verified": list(unchanged),
+            "quarterly_ranking_bytes": c_bytes["/bff/management/quarterly-ranking"],
+            **qr_info,
+        }
+
     counterfactuals["cand1_slim_quarterly_ranking_countdown"] = _measure_paired_counterfactual(
         measurement_kind="retained_output_counterfactual",
-        description="All 6 routes run; /quarterly-ranking returns slim countdown counts + quarter + eligibility items from shared snapshots, skipping 3x evidence_items reads and 30-gap temporal_observation_coverage.",
+        description="All 6 routes run; /quarterly-ranking derives trading-scope membership, quarter window, and full production eligibility in-round from shared snapshots (zero baseline answer reuse) without scanning 170-row Postgres provisioning history or 3x evidence_items HTTP fetches.",
         apply_patch=_patch_cand1_slim_quarterly_countdown,
-        verify_fn=lambda b, bodies, cnts: {
-            "quarterly_ranking_bytes": b["/bff/management/quarterly-ranking"],
-            "eligible_count": bodies["/bff/management/quarterly-ranking"]["data"]["eligible_count"],
-            "matches_baseline_eligible_count": bodies["/bff/management/quarterly-ranking"]["data"]["eligible_count"] == baseline_qr_eligible,
-            "evidence_items_calls_after": cnts.get("evidence_items_collection", 0),
-        },
+        verify_round_fn=_verify_cand1_round,
     )
 
     counterfactuals["cand2a_snapshot_size_and_port_deep_copies"] = _measure_paired_counterfactual(
         measurement_kind="retained_output_counterfactual",
-        description="All 6 routes run with unchanged responses; O(1) _snapshot_size charge and zero-copy borrowed reads on DomainTelemetryPort._copy_json_value and pcr._deep_copy.",
+        description="All 6 routes run with semantically identical responses; O(1) _snapshot_size charge and zero-copy borrowed reads on DomainTelemetryPort._copy_json_value and pcr._deep_copy.",
         apply_patch=_patch_cand2a_snapshot_and_port_copies,
-        verify_fn=lambda b, _bodies, _cnts: {"cockpit_bytes_unchanged": b["/bff/management/cockpit"] == baseline_cockpit_bytes},
+        verify_round_fn=_verify_all_six_unchanged,
     )
 
     counterfactuals["cand2b_provisioning_directory_deepcopy_and_sizing"] = _measure_paired_counterfactual(
         measurement_kind="retained_output_counterfactual",
-        description="All 6 routes run with unchanged responses; skip deepcopy + _directory_size graph walk in PostgresPersonaProvisioningStore.list_for_directory.",
+        description="All 6 routes run with semantically identical responses; skip deepcopy + _directory_size graph walk in PostgresPersonaProvisioningStore.list_for_directory.",
         apply_patch=_patch_cand2b_provisioning_deepcopy,
-        verify_fn=lambda b, _bodies, _cnts: {"cockpit_bytes_unchanged": b["/bff/management/cockpit"] == baseline_cockpit_bytes},
+        verify_round_fn=_verify_all_six_unchanged,
     )
 
     def _patch_cand2_combined(mp: pytest.MonkeyPatch) -> None:
@@ -1390,62 +1879,120 @@ def test_opt_in_control_room_cpu_inventory_profile(
 
     counterfactuals["cand2_combined_copy_and_sizing_elimination"] = _measure_paired_counterfactual(
         measurement_kind="retained_output_counterfactual",
-        description="All 6 routes run with unchanged responses; combines CAND-2a (_snapshot_size + port deep copies) and CAND-2b (provisioning directory deepcopy + sizing).",
+        description="All 6 routes run with semantically identical responses; combines CAND-2a (_snapshot_size + port deep copies) and CAND-2b (provisioning directory deepcopy + sizing).",
         apply_patch=_patch_cand2_combined,
-        verify_fn=lambda b, _bodies, _cnts: {"cockpit_bytes_unchanged": b["/bff/management/cockpit"] == baseline_cockpit_bytes},
+        verify_round_fn=_verify_all_six_unchanged,
     )
+
+    def _verify_cand3_round(
+        round_idx: int,
+        _b_bytes: Dict[str, int],
+        b_bodies: Dict[str, Any],
+        _b_counts: Dict[str, int],
+        c_bytes: Dict[str, int],
+        c_bodies: Dict[str, Any],
+        c_counts: Dict[str, int],
+    ) -> Dict[str, Any]:
+        _assert_all_unchanged_routes_equal(SIX_CONTROL_ROOM_ROUTES, b_bodies, c_bodies, round_idx)
+        assert c_counts.get("governance_approvals_collection", 0) <= 1, f"Round {round_idx}: approvals not deduped"
+        assert c_counts.get("evolution_decisions_collection", 0) <= 1, f"Round {round_idx}: evolution not deduped"
+        assert c_counts.get("incidents_collection", 0) <= 1, f"Round {round_idx}: incidents not deduped"
+        assert c_counts.get("deployment_plans_collection", 0) <= 1, f"Round {round_idx}: plans not deduped"
+        return {
+            "unchanged_routes_verified": list(SIX_CONTROL_ROOM_ROUTES),
+            "shell_summary_bytes": c_bytes["/bff/management/shell-summary"],
+            "approvals_calls_after": c_counts.get("governance_approvals_collection", 0),
+            "evolution_calls_after": c_counts.get("evolution_decisions_collection", 0),
+            "incidents_calls_after": c_counts.get("incidents_collection", 0),
+            "deployment_plans_calls_after": c_counts.get("deployment_plans_collection", 0),
+        }
 
     counterfactuals["cand3_shell_summary_share_and_dedupe_owner_reads"] = _measure_paired_counterfactual(
         measurement_kind="retained_output_counterfactual",
-        description="All 6 routes run; /shell-summary added to _COCKPIT_READ_PATHS, redundant dataset_source() approval GET removed, and approvals/evolution/incidents/plans shared across cockpit and shell-summary.",
+        description="All 6 routes run with semantically identical responses; /shell-summary added to _COCKPIT_READ_PATHS, redundant dataset_source() approval GET removed, and approvals/evolution/incidents/plans shared across cockpit and shell-summary.",
         apply_patch=_patch_cand3_shell_summary_share_and_dedupe,
-        verify_fn=lambda b, bodies, cnts: {
-            "shell_summary_bytes": b["/bff/management/shell-summary"],
-            "shell_counts_match_baseline": bodies["/bff/management/shell-summary"]["data"]["counts"] == baseline_shell_counts,
-            "approvals_calls_after": cnts.get("governance_approvals_collection", 0),
-            "evolution_calls_after": cnts.get("evolution_decisions_collection", 0),
-            "incidents_calls_after": cnts.get("incidents_collection", 0),
-            "deployment_plans_calls_after": cnts.get("deployment_plans_collection", 0),
-        },
+        verify_round_fn=_verify_cand3_round,
     )
+
+    def _verify_cand4_round(
+        round_idx: int,
+        _b_bytes: Dict[str, int],
+        b_bodies: Dict[str, Any],
+        _b_counts: Dict[str, int],
+        c_bytes: Dict[str, int],
+        c_bodies: Dict[str, Any],
+        c_counts: Dict[str, int],
+    ) -> Dict[str, Any]:
+        _assert_all_unchanged_routes_equal(SIX_CONTROL_ROOM_ROUTES, b_bodies, c_bodies, round_idx)
+        assert c_counts.get("source_mgmt_list_sources", 0) == 1, f"Round {round_idx}: expected 1 list_sources call"
+        assert c_counts.get("source_mgmt_get_source", 0) == 0, f"Round {round_idx}: expected 0 get_source calls"
+        return {
+            "unchanged_routes_verified": list(SIX_CONTROL_ROOM_ROUTES),
+            "data_sources_items": len(c_bodies["/bff/management/data-sources/summary?page_size=200"]["data"]["items"]),
+            "data_sources_bytes": c_bytes["/bff/management/data-sources/summary?page_size=200"],
+            "list_sources_calls_after": c_counts.get("source_mgmt_list_sources", 0),
+            "get_source_calls_after": c_counts.get("source_mgmt_get_source", 0),
+        }
 
     counterfactuals["cand4_batch_data_sources_summary_owner_read"] = _measure_paired_counterfactual(
         measurement_kind="retained_output_counterfactual",
-        description="All 6 routes run; /data-sources/summary executes 1 list_sources HTTP call + 1 batch JSON decode of 35 details and full 35-item projection/serialization instead of 35 N+1 get_source HTTP calls.",
+        description="All 6 routes run with semantically identical responses; /data-sources/summary executes 1 list_sources HTTP call + 1 batch JSON decode of 35 details and full 35-item projection/serialization instead of 35 N+1 get_source HTTP calls.",
         apply_patch=_patch_cand4_batch_data_sources,
-        verify_fn=lambda b, bodies, cnts: {
-            "data_sources_items": len(bodies["/bff/management/data-sources/summary?page_size=200"]["data"]["items"]),
-            "matches_baseline_items": len(bodies["/bff/management/data-sources/summary?page_size=200"]["data"]["items"]) == baseline_ds_count,
-            "matches_baseline_bytes": b["/bff/management/data-sources/summary?page_size=200"] == baseline_ds_bytes,
-            "list_sources_calls_after": cnts.get("source_mgmt_list_sources", 0),
-            "get_source_calls_after": cnts.get("source_mgmt_get_source", 0),
-        },
+        verify_round_fn=_verify_cand4_round,
     )
+
+    def _verify_cand5_round(
+        round_idx: int,
+        b_bytes: Dict[str, int],
+        b_bodies: Dict[str, Any],
+        _b_counts: Dict[str, int],
+        c_bytes: Dict[str, int],
+        c_bodies: Dict[str, Any],
+        _c_counts: Dict[str, int],
+    ) -> Dict[str, Any]:
+        unchanged = tuple(r for r in SIX_CONTROL_ROOM_ROUTES if r != "/bff/management/cockpit")
+        _assert_all_unchanged_routes_equal(unchanged, b_bodies, c_bodies, round_idx)
+        cockpit_info = _assert_cand5_retained_cockpit(b_bodies, c_bodies, round_idx)
+        return {
+            "unchanged_routes_verified": list(unchanged),
+            "cockpit_bytes_before": b_bytes["/bff/management/cockpit"],
+            "cockpit_bytes_after": c_bytes["/bff/management/cockpit"],
+            **cockpit_info,
+        }
 
     counterfactuals["cand5_overview_only_cockpit_skip_unrendered"] = _measure_paired_counterfactual(
         measurement_kind="retained_output_counterfactual",
-        description="All 6 routes run; /cockpit skips 4 unrendered sections (human_inbox/persona_readiness, alerts, anomalies, operator_home) and omits unrendered trading_pulse.runtime_rows + duplicate attention arrays while retaining all rendered fields.",
+        description="All 6 routes run; /cockpit skips 4 unrendered sections (human_inbox/persona_readiness, alerts, anomalies, operator_home) and omits unrendered trading_pulse.runtime_rows + duplicate attention arrays while retaining all rendered fields verified against baseline.",
         apply_patch=_patch_cand5_overview_only_cockpit,
-        verify_fn=lambda b, bodies, _cnts: {
-            "cockpit_bytes_before": baseline_cockpit_bytes,
-            "cockpit_bytes_after": b["/bff/management/cockpit"],
-            "rendered_rankings_preserved": len(bodies["/bff/management/cockpit"]["data"]["trading_pulse"]["rankings"]) == 3,
-            "rendered_today_preserved": len(bodies["/bff/management/cockpit"]["data"]["today"]["items"]) == 3,
-            "rendered_attention_preserved": len(bodies["/bff/management/cockpit"]["data"]["attention"]["items"]) == 8,
-            "operator_scope_verified": bodies["/bff/management/cockpit"]["data"]["trading_pulse"]["summary"]["operator_scope"]["status"] == "verified",
-        },
+        verify_round_fn=_verify_cand5_round,
     )
+
+    def _verify_cand6_round(
+        round_idx: int,
+        _b_bytes: Dict[str, int],
+        b_bodies: Dict[str, Any],
+        _b_counts: Dict[str, int],
+        c_bytes: Dict[str, int],
+        c_bodies: Dict[str, Any],
+        _c_counts: Dict[str, int],
+    ) -> Dict[str, Any]:
+        unchanged = tuple(
+            r for r in SIX_CONTROL_ROOM_ROUTES if r not in {"/bff/management/cockpit", "/bff/management/portfolio-book"}
+        )
+        _assert_all_unchanged_routes_equal(unchanged, b_bodies, c_bodies, round_idx)
+        cap_info = _assert_cand6_retained_capital(b_bodies, c_bodies, round_idx)
+        return {
+            "unchanged_routes_verified": list(unchanged),
+            "cockpit_bytes_after": c_bytes["/bff/management/cockpit"],
+            **cap_info,
+        }
 
     counterfactuals["cand6_fold_portfolio_book_totals_into_cockpit"] = _measure_paired_counterfactual(
         measurement_kind="retained_output_counterfactual",
-        description="5 concurrent routes (omitting standalone /portfolio-book) while /cockpit computes and returns the retained capital totals + 3 persona NAVs from shared snapshots.",
+        description="5 concurrent routes (omitting standalone /portfolio-book) while /cockpit computes and returns all retained TotalCapitalSnapshot.tsx display values (totalNav, totalCash, grossExposure, pnlToday, total_pnl, currency, as_of, unavailable_reasons, persona_breakdown with persona names) using production trading-scope/valuation semantics on shared snapshots.",
         apply_patch=_patch_cand6_fold_portfolio_book_into_cockpit,
         routes=tuple(r for r in SIX_CONTROL_ROOM_ROUTES if r != "/bff/management/portfolio-book"),
-        verify_fn=lambda b, bodies, _cnts: {
-            "cockpit_bytes_after": b["/bff/management/cockpit"],
-            "portfolio_book_summary_present": "portfolio_book_summary" in bodies["/bff/management/cockpit"]["data"],
-            "persona_nav_count": len(bodies["/bff/management/cockpit"]["data"]["portfolio_book_summary"]["persona_navs"]),
-        },
+        verify_round_fn=_verify_cand6_round,
     )
 
     def _patch_combined_bff_internal(mp: pytest.MonkeyPatch) -> None:
@@ -1453,16 +2000,32 @@ def test_opt_in_control_room_cpu_inventory_profile(
         _patch_cand3_shell_summary_share_and_dedupe(mp)
         _patch_cand4_batch_data_sources(mp)
 
+    def _verify_combined_internal_round(
+        round_idx: int,
+        _b_bytes: Dict[str, int],
+        b_bodies: Dict[str, Any],
+        _b_counts: Dict[str, int],
+        c_bytes: Dict[str, int],
+        c_bodies: Dict[str, Any],
+        c_counts: Dict[str, int],
+    ) -> Dict[str, Any]:
+        _assert_all_unchanged_routes_equal(SIX_CONTROL_ROOM_ROUTES, b_bodies, c_bodies, round_idx)
+        assert c_counts.get("source_mgmt_get_source", 0) == 0, f"Round {round_idx}: get_source not batched"
+        assert c_counts.get("governance_approvals_collection", 0) <= 1, f"Round {round_idx}: approvals not deduped"
+        assert c_counts.get("evolution_decisions_collection", 0) <= 1, f"Round {round_idx}: evolution not deduped"
+        assert c_counts.get("incidents_collection", 0) <= 1, f"Round {round_idx}: incidents not deduped"
+        assert c_counts.get("deployment_plans_collection", 0) <= 1, f"Round {round_idx}: plans not deduped"
+        return {
+            "unchanged_routes_verified": list(SIX_CONTROL_ROOM_ROUTES),
+            "total_response_bytes_after": sum(c_bytes.values()),
+            "get_source_calls_after": c_counts.get("source_mgmt_get_source", 0),
+        }
+
     counterfactuals["combined_bff_internal_only_cand_2_3_4"] = _measure_paired_counterfactual(
         measurement_kind="retained_output_counterfactual",
-        description="All 6 routes run with unchanged responses (zero FE/schema changes): CAND-2 (copy/sizing) + CAND-3 (shell-summary sharing/dedupe) + CAND-4 (batched data-sources).",
+        description="All 6 routes run with semantically identical responses (zero FE/schema changes): CAND-2 (copy/sizing) + CAND-3 (shell-summary sharing/dedupe) + CAND-4 (batched data-sources).",
         apply_patch=_patch_combined_bff_internal,
-        verify_fn=lambda b, bodies, cnts: {
-            "cockpit_bytes_unchanged": b["/bff/management/cockpit"] == baseline_cockpit_bytes,
-            "data_sources_bytes_unchanged": b["/bff/management/data-sources/summary?page_size=200"] == baseline_ds_bytes,
-            "shell_counts_match_baseline": bodies["/bff/management/shell-summary"]["data"]["counts"] == baseline_shell_counts,
-            "get_source_calls_after": cnts.get("source_mgmt_get_source", 0),
-        },
+        verify_round_fn=_verify_combined_internal_round,
     )
 
     def _patch_combined_cand_1_to_5(mp: pytest.MonkeyPatch) -> None:
@@ -1472,19 +2035,44 @@ def test_opt_in_control_room_cpu_inventory_profile(
         _patch_cand4_batch_data_sources(mp)
         _patch_cand5_overview_only_cockpit(mp)
 
+    def _verify_combined_cand_1_to_5_round(
+        round_idx: int,
+        _b_bytes: Dict[str, int],
+        b_bodies: Dict[str, Any],
+        _b_counts: Dict[str, int],
+        c_bytes: Dict[str, int],
+        c_bodies: Dict[str, Any],
+        c_counts: Dict[str, int],
+    ) -> Dict[str, Any]:
+        unchanged = (
+            "/bff/management/portfolio-book",
+            "/bff/management/quarterly-ranking/formula",
+            "/bff/management/shell-summary",
+            "/bff/management/data-sources/summary?page_size=200",
+        )
+        _assert_all_unchanged_routes_equal(unchanged, b_bodies, c_bodies, round_idx)
+        qr_info = _assert_cand1_retained_countdown(b_bodies, c_bodies, c_counts, round_idx)
+        cockpit_info = _assert_cand5_retained_cockpit(b_bodies, c_bodies, round_idx)
+        assert c_counts.get("source_mgmt_get_source", 0) == 0, f"Round {round_idx}: get_source not batched"
+        assert c_counts.get("governance_approvals_collection", 0) <= 1, f"Round {round_idx}: approvals not deduped"
+        assert c_counts.get("evolution_decisions_collection", 0) <= 1, f"Round {round_idx}: evolution not deduped"
+        assert c_counts.get("incidents_collection", 0) <= 1, f"Round {round_idx}: incidents not deduped"
+        assert c_counts.get("deployment_plans_collection", 0) <= 1, f"Round {round_idx}: plans not deduped"
+        return {
+            "unchanged_routes_verified": list(unchanged),
+            "total_response_bytes_after": sum(c_bytes.values()),
+            "cockpit_bytes_after": c_bytes["/bff/management/cockpit"],
+            "quarterly_ranking_bytes_after": c_bytes["/bff/management/quarterly-ranking"],
+            "get_source_calls_after": c_counts.get("source_mgmt_get_source", 0),
+            **qr_info,
+            **cockpit_info,
+        }
+
     counterfactuals["combined_retained_output_cand_1_to_5"] = _measure_paired_counterfactual(
         measurement_kind="retained_output_counterfactual",
-        description="All 6 routes run with every rendered control-room output computed and serialized: CAND-1 (slim countdown) + CAND-2 (copy/sizing) + CAND-3 (shell-summary share/dedupe) + CAND-4 (batched data-sources) + CAND-5 (overview-only cockpit), plus full /portfolio-book and /formula.",
+        description="All 6 routes run with every rendered control-room output computed from authoritative inputs and semantically verified on every round: CAND-1 (in-round slim countdown) + CAND-2 (copy/sizing) + CAND-3 (shell-summary share/dedupe) + CAND-4 (batched data-sources) + CAND-5 (overview-only cockpit), plus full /portfolio-book and /formula.",
         apply_patch=_patch_combined_cand_1_to_5,
-        verify_fn=lambda b, bodies, cnts: {
-            "total_response_bytes_after": sum(b.values()),
-            "cockpit_bytes_after": b["/bff/management/cockpit"],
-            "quarterly_ranking_bytes_after": b["/bff/management/quarterly-ranking"],
-            "shell_counts_match_baseline": bodies["/bff/management/shell-summary"]["data"]["counts"] == baseline_shell_counts,
-            "data_sources_items": len(bodies["/bff/management/data-sources/summary?page_size=200"]["data"]["items"]),
-            "get_source_calls_after": cnts.get("source_mgmt_get_source", 0),
-            "evidence_items_calls_after": cnts.get("evidence_items_collection", 0),
-        },
+        verify_round_fn=_verify_combined_cand_1_to_5_round,
     )
 
     # Explicit optimistic route-omission upper bounds (retained-output costs unmeasured; NOT primary candidate savings)
