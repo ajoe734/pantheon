@@ -1198,20 +1198,43 @@ def build_postgres_event_reader(
 
 _READ_FAILURE_URL_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s'\"<>)\]}]+)")
 _READ_FAILURE_QUERY_RE = re.compile(r"\?[^\s'\"<>)\]}]+")
-_READ_FAILURE_HEADERS_MAP_RE = re.compile(r"(?i)\bheaders\s*[:=]\s*\{[^}]*\}")
-_READ_FAILURE_HEADER_RE = re.compile(
-    r"(?i)\b(authorization|proxy-authorization|set-cookie|cookie|x-[a-z0-9-]+)\s*[:=]\s*[^\r\n,;'\"]+"
+_READ_FAILURE_HEADERS_START_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_-])(?:\\?['\"])?(?:(?:request|response|http)[_-])?headers(?:\\?['\"])?"
+    r"(?:\s*[:=]\s*(?P<wrap>[A-Za-z_][A-Za-z0-9_.]*\(\s*)?|(?P<call>\(\s*))"
+    r"(?P<open>[{\[])"
 )
-_READ_FAILURE_AUTH_SCHEME_RE = re.compile(r"(?i)\b(bearer|basic|token)\s+[A-Za-z0-9._~+/=-]{4,}")
+_READ_FAILURE_HEADERS_STR_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_-])(?:\\?['\"])?(?:(?:request|response|http)[_-])?headers(?:\\?['\"])?\s*[:=]\s*"
+    r"(?:\\\"(?:\\\\.|[^\"\\\r\n])*\\\"|\\'(?:\\\\.|[^'\\\r\n])*\\'|"
+    r"\"(?:\\.|[^\"\\\r\n])*\"|'(?:\\.|[^'\\\r\n])*')"
+)
+_READ_FAILURE_HEADER_NAMES = (
+    r"authorization|proxy-authorization|www-authenticate|proxy-authenticate|"
+    r"set-cookie|cookie|x-[a-z0-9-]+|"
+    r"[a-z0-9]+(?:-[a-z0-9]+)*-(?:key|token|secret|auth|cred|credential|credentials|password|passwd|signature|session)"
+)
+_READ_FAILURE_HEADER_TUPLE_RE = re.compile(
+    rf"(?i)\(\s*(?:\\?['\"])(?P<name>{_READ_FAILURE_HEADER_NAMES})(?:\\?['\"])\s*,\s*"
+    r"(?:\\\"(?:\\\\.|[^\"\\\r\n])*\\\"|\\'(?:\\\\.|[^'\\\r\n])*\\'|"
+    r"\"(?:\\.|[^\"\\\r\n])*\"|'(?:\\.|[^'\\\r\n])*'|[^)\r\n]+)\s*\)"
+)
+_READ_FAILURE_HEADER_RE = re.compile(
+    rf"(?i)(?<![A-Za-z0-9_-])(?:\\?['\"])?(?P<name>{_READ_FAILURE_HEADER_NAMES})(?:\\?['\"])?\s*[:=]\s*"
+    r"(?:\\\"(?:\\\\.|[^\"\\\r\n])*\\\"|\\'(?:\\\\.|[^'\\\r\n])*\\'|"
+    r"\"(?:\\.|[^\"\\\r\n])*\"|'(?:\\.|[^'\\\r\n])*'|[^\r\n,}\]]+)"
+)
+_READ_FAILURE_AUTH_SCHEME_RE = re.compile(r"(?i)\b(bearer|basic|token|apikey)\s+[A-Za-z0-9._~+/=-]{4,}")
 _READ_FAILURE_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)?")
 _READ_FAILURE_PROVIDER_SECRET_RE = re.compile(
     r"\b(?:sk|pk|ghp|gho|ghs|ghu|github_pat|xox[baprs]|AKIA)[A-Za-z0-9_-]{8,}\b"
 )
 _READ_FAILURE_SECRET_KV_RE = re.compile(
-    r"(?i)(['\"]?(?:password|passwd|pwd|secret|token|access_token|refresh_token|id_token|"
-    r"api_key|apikey|api-key|auth|authorization|credential|credentials|private_key|"
-    r"client_secret|session_id|session|cookie|dsn|connection_string)['\"]?\s*[:=]\s*)"
-    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;'\")\]}]+)"
+    r"(?i)((?:\\?['\"])?(?:password|passwd|pwd|secret|token|access[_-]?token|refresh[_-]?token|id[_-]?token|"
+    r"api[_-]?key|apikey|subscription[_-]?key|access[_-]?key|secret[_-]?key|signing[_-]?key|"
+    r"auth|authorization|cred|credential|credentials|private[_-]?key|"
+    r"client[_-]?secret|session[_-]?id|session|cookie|dsn|connection[_-]?string)(?:\\?['\"])?\s*[:=]\s*)"
+    r"(?:\[redacted\]|\\\"(?:\\\\.|[^\"\\\r\n])*\\\"|\\'(?:\\\\.|[^'\\\r\n])*\\'|"
+    r"\"(?:\\.|[^\"\\\r\n])*\"|'(?:\\.|[^'\\\r\n])*'|[^\s,;'\")\]}]+)"
 )
 
 
@@ -1226,12 +1249,57 @@ def _strip_url_credentials_and_query(match: re.Match[str]) -> str:
     return f"{scheme}{authority}{path}"
 
 
+def _redact_headers_mappings(text: str) -> str:
+    out: list[str] = []
+    pos = 0
+    length = len(text)
+    while pos < length:
+        match = _READ_FAILURE_HEADERS_START_RE.search(text, pos)
+        if match is None:
+            out.append(text[pos:])
+            break
+        out.append(text[pos:match.start()])
+        out.append("headers=[redacted]")
+        open_ch = match.group("open")
+        close_ch = "}" if open_ch == "{" else "]"
+        idx = match.end() - 1
+        depth = 0
+        in_quote: Optional[str] = None
+        while idx < length:
+            ch = text[idx]
+            if ch == "\\":
+                idx += 2
+                continue
+            if in_quote is not None:
+                if ch == in_quote:
+                    in_quote = None
+            elif ch in ("'", '"'):
+                in_quote = ch
+            elif ch == open_ch:
+                depth += 1
+            elif ch == close_ch:
+                depth -= 1
+                if depth == 0:
+                    idx += 1
+                    break
+            idx += 1
+        if match.group("wrap") or match.group("call"):
+            while idx < length and text[idx].isspace():
+                idx += 1
+            if idx < length and text[idx] == ")":
+                idx += 1
+        pos = idx
+    return "".join(out)
+
+
 def _sanitize_read_failure_message(raw: Any, *, max_len: int = 300) -> str:
     text = str(raw or "")
     text = _READ_FAILURE_URL_RE.sub(_strip_url_credentials_and_query, text)
     text = _READ_FAILURE_QUERY_RE.sub("", text)
-    text = _READ_FAILURE_HEADERS_MAP_RE.sub("headers=[redacted]", text)
-    text = _READ_FAILURE_HEADER_RE.sub(lambda m: f"{m.group(1)}: [redacted]", text)
+    text = _redact_headers_mappings(text)
+    text = _READ_FAILURE_HEADERS_STR_RE.sub("headers=[redacted]", text)
+    text = _READ_FAILURE_HEADER_TUPLE_RE.sub(lambda m: f"({m.group('name')}: [redacted])", text)
+    text = _READ_FAILURE_HEADER_RE.sub(lambda m: f"{m.group('name')}: [redacted]", text)
     text = _READ_FAILURE_AUTH_SCHEME_RE.sub(lambda m: f"{m.group(1)} [redacted]", text)
     text = _READ_FAILURE_JWT_RE.sub("[redacted]", text)
     text = _READ_FAILURE_PROVIDER_SECRET_RE.sub("[redacted]", text)

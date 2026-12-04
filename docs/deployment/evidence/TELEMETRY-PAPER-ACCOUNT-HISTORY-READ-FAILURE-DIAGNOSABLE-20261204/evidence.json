@@ -2,22 +2,22 @@
   "task_id": "TELEMETRY-PAPER-ACCOUNT-HISTORY-READ-FAILURE-DIAGNOSABLE-20261204",
   "owner": "Antigravity2",
   "reviewer": "Codex",
-  "recorded_utc": "2026-12-04T01:02:40Z",
+  "recorded_utc": "2026-12-04T03:49:00Z",
   "register_class": "RC2 binding-replacement / paper account zero-reset row (owner 77b586b6; registered in PR #8403)",
   "chain": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
   "merge_target": "dev",
-  "base_sha": "1ef7e957ac5489737a103ef44dc6312b6d23bec4",
+  "base_sha": "f2a1a7c9fa1c02f640dbd119a281e798c028b9d9",
   "delivery_states": {
     "source": "implemented_and_locally_verified",
     "merged": "not_yet_merged",
     "deployed": "not_yet_deployed",
     "accepted": "pending_post_deploy_hosted_check"
   },
-  "independent_review": "Pending assigned independent reviewer Codex exact-head decision in canonical TaskStore.",
+  "independent_review": "Addressed Codex P1 reopen on PR #8410 head 8f0fdaa0b90fdf0258ddb091ab13afbbc9be51fc (quoted headers mappings and standalone quoted headers), synced branch with origin/dev f2a1a7c9fa1c02f640dbd119a281e798c028b9d9 (including PR #8401), and prepared fresh exact head for independent Codex review.",
   "scope_summary": {
-    "ingest_svc": "services/telemetry/ingest_svc.py: in CanonicalFillHistoryReader.complete_paper_account_history final except Exception branch, preserve reason='paper_account_durable_history_read_failed', include error_class=type(exc).__name__ in the returned dict, and emit one rate-limited WARNING log naming tenant, current binding_id, lineage_length, error_class, and a sanitized message truncated to <=300 characters (stripping URL userinfo, URL query strings, HTTP headers, auth tokens, JWTs, and secret key-value pairs). Rate-limited per (current binding_id, error_class) to at most 1 line per 300s via time.monotonic() with bounded expiry pruning. TimeoutError, ValueError/TypeError/KeyError/AttributeError, all other incomplete reasons, and the complete path are unchanged.",
-    "runtime_summary": "services/telemetry/runtime_summary.py: propagate error_class from incomplete complete_paper_account_history results through _paper_account_recovery_error_class into one additional diagnostic field positions_unavailable_error_class next to unchanged positions_status='unavailable' and positions_unavailable_reason. Cleared on binding rollover, complete recovery, and non-error_class unavailability. Every other incomplete reason, the complete path, ledger replay, lineage verification, and rebuilt book values remain unchanged.",
-    "concurrent_pr_8401_coordination": "Checked live PR #8401 (task/PAPER-QUANTITY-CORPORATE-ACTION-ADJUST-20261202) diff before editing; kept changes strictly isolated to the final durable history-read failure path, unavailable-book diagnostic projection, and dedicated test methods so both tasks compose cleanly."
+    "ingest_svc": "services/telemetry/ingest_svc.py: in CanonicalFillHistoryReader.complete_paper_account_history final except Exception branch, preserve reason='paper_account_durable_history_read_failed', include error_class=type(exc).__name__ in the returned dict, and emit one rate-limited WARNING log naming tenant, current binding_id, lineage_length, error_class, and a sanitized message truncated to <=300 characters. Sanitization strips URL userinfo and URL query strings, masks entire headers/request_headers/response_headers/http_headers mappings across unquoted, JSON double-quoted, Python single-quoted, JSON-escaped, wrapper/constructor (Headers({...})), list-of-tuples, nested/brace-in-value, and truncated/unclosed forms, masks standalone quoted/unquoted/tuple headers (Authorization, Proxy-Authorization, WWW-Authenticate, Proxy-Authenticate, Cookie, Set-Cookie, X-*, and *-(key|token|secret|auth|cred|credential|credentials|password|passwd|signature|session)), auth schemes, JWTs, provider secrets, and secret key-value pairs without double-redacting [redacted]. Rate-limited per (current binding_id, error_class) to at most 1 line per 300s via time.monotonic() with bounded expiry pruning. TimeoutError, ValueError/TypeError/KeyError/AttributeError, all other incomplete reasons, and the complete path are unchanged.",
+    "runtime_summary": "services/telemetry/runtime_summary.py: propagate error_class from incomplete complete_paper_account_history results through _paper_account_recovery_error_class into one additional diagnostic field positions_unavailable_error_class next to unchanged positions_status='unavailable' and positions_unavailable_reason. Cleared on binding rollover, complete recovery, and non-error_class unavailability (including _corporate_action_order_error after merging PR #8401 from origin/dev). Every other incomplete reason, the complete path, ledger replay, lineage verification, and rebuilt book values remain unchanged.",
+    "review_p1_remediation": "Reproduced Codex P1 on OSError(json.dumps({'headers': {'Ocp-Apim-Subscription-Key': 'SYNTHETIC_SUBSCRIPTION_CREDENTIAL_987', 'X-Service-Cred': 'SYNTHETIC_SERVICE_CREDENTIAL_123'}})), fixed _redact_headers_mappings and standalone header/kv regexes in services/telemetry/ingest_svc.py, and added regression coverage through complete_paper_account_history in services/telemetry/test_ingest_svc_canonical_cost_recovery.py covering JSON/Python/escaped/wrapped/unclosed headers mappings, standalone quoted/unquoted/tuple headers, cookies, and 300-char truncation."
   },
   "runtime_budget": {
     "new_writers": [
@@ -42,19 +42,19 @@
       "batch": "focused-telemetry-ledger-and-runtime-summary",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_ingest_svc_canonical_cost_recovery.py services/telemetry/test_runtime_summary_projection.py",
       "exit_status": 0,
-      "result": "175 passed, 67 subtests passed in 10.49s"
+      "result": "182 passed, 83 subtests passed in 10.59s"
     },
     {
       "batch": "related-paper-account-carry-and-bff-positions-unavailable",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_main_routes.py services/telemetry/test_paper_runtime_ingest_contract.py services/control-plane/bff/test_bff_pm12_positions_unavailable.py services/execution/lean_runtime/test_paper_runtime.py -k 'paper_account or PaperAccount or positions_unavailable or complete_paper'",
       "exit_status": 0,
-      "result": "31 passed, 231 deselected, 3 warnings, 47 subtests passed in 16.46s"
+      "result": "31 passed, 246 deselected, 3 warnings, 47 subtests passed in 14.45s"
     },
     {
-      "batch": "telemetry-persist-contract-and-main-routes",
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_runtime_summary_persist_cost.py services/telemetry/test_paper_runtime_ingest_contract.py services/telemetry/test_main_routes.py",
+      "batch": "telemetry-persist-cost-and-ingest-contract",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_runtime_summary_persist_cost.py services/telemetry/test_paper_runtime_ingest_contract.py",
       "exit_status": 0,
-      "result": "80 passed, 1 skipped (requires local Postgres), 15 subtests passed in 49.62s"
+      "result": "27 passed, 1 skipped (requires local Postgres) in 28.10s"
     }
   ],
   "artifacts": [

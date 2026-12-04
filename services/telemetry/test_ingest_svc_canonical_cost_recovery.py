@@ -815,6 +815,119 @@ class PaperAccountDurableHistoryReadFailureDiagnosticTest(unittest.TestCase):
         finally:
             logger.removeHandler(handler)
 
+    def test_durable_read_failure_masks_quoted_headers_mappings_and_standalone_headers(self):
+        import json as _json
+        import logging
+
+        cases = [
+            (
+                "json_headers_mapping",
+                _json.dumps(
+                    {
+                        "headers": {
+                            "Ocp-Apim-Subscription-Key": "SYNTHETIC_SUBSCRIPTION_CREDENTIAL_987",
+                            "X-Service-Cred": "SYNTHETIC_SERVICE_CREDENTIAL_123",
+                        },
+                        "detail": "upstream 503",
+                    }
+                ),
+                ["SYNTHETIC_SUBSCRIPTION_CREDENTIAL_987", "SYNTHETIC_SERVICE_CREDENTIAL_123", "Ocp-Apim-Subscription-Key", "X-Service-Cred"],
+                "upstream 503",
+            ),
+            (
+                "python_repr_headers_mapping",
+                repr(
+                    {
+                        "headers": {
+                            "Ocp-Apim-Subscription-Key": "SYNTHETIC_SUBSCRIPTION_CREDENTIAL_987",
+                            "X-Service-Cred": "SYNTHETIC_SERVICE_CREDENTIAL_123",
+                        },
+                        "status": 502,
+                    }
+                ),
+                ["SYNTHETIC_SUBSCRIPTION_CREDENTIAL_987", "SYNTHETIC_SERVICE_CREDENTIAL_123"],
+                "502",
+            ),
+            (
+                "wrapped_and_list_headers_and_braces_in_value",
+                "RequestError(headers=Headers({'X-Weird': 'val}SYNTHETIC_BRACE_1', 'Ocp-Apim-Subscription-Key': 'SYNTHETIC_WRAP_2'}), "
+                "request_headers=[('Authorization', 'Bearer SYNTHETIC_TUPLE_3')], status=504)",
+                ["SYNTHETIC_BRACE_1", "SYNTHETIC_WRAP_2", "SYNTHETIC_TUPLE_3"],
+                "status=504",
+            ),
+            (
+                "escaped_json_headers_and_unclosed_headers",
+                'wrapper "{\\"headers\\": {\\"Ocp-Apim-Subscription-Key\\": \\"SYNTHETIC_ESC_1\\"}}" '
+                'tail {"headers": {"X-Service-Cred": "SYNTHETIC_UNCLOSED_2',
+                ["SYNTHETIC_ESC_1", "SYNTHETIC_UNCLOSED_2"],
+                "wrapper",
+            ),
+            (
+                "standalone_json_and_python_quoted_headers",
+                _json.dumps(
+                    {
+                        "Ocp-Apim-Subscription-Key": "SYNTHETIC_SUBSCRIPTION_CREDENTIAL_987",
+                        "X-Service-Cred": "SYNTHETIC_SERVICE_CREDENTIAL_123",
+                        "status": 503,
+                    }
+                )
+                + " "
+                + repr({"Authorization": "Bearer SYNTHETIC_BEARER_456", "X-Custom-Auth": "SYNTHETIC_PY_789"}),
+                [
+                    "SYNTHETIC_SUBSCRIPTION_CREDENTIAL_987",
+                    "SYNTHETIC_SERVICE_CREDENTIAL_123",
+                    "SYNTHETIC_BEARER_456",
+                    "SYNTHETIC_PY_789",
+                ],
+                "503",
+            ),
+            (
+                "standalone_unquoted_name_quoted_value_tuple_and_cookies",
+                'X-Service-Cred: "SYNTHETIC_QUOTED_VAL_1", Ocp-Apim-Subscription-Key=\'SYNTHETIC_QUOTED_VAL_2\', '
+                "('X-Service-Cred', 'SYNTHETIC_STANDALONE_TUPLE_3'), Cookie: sid=SYNTHETIC_C1; other=SYNTHETIC_C2",
+                [
+                    "SYNTHETIC_QUOTED_VAL_1",
+                    "SYNTHETIC_QUOTED_VAL_2",
+                    "SYNTHETIC_STANDALONE_TUPLE_3",
+                    "SYNTHETIC_C1",
+                    "SYNTHETIC_C2",
+                ],
+                "X-Service-Cred: [redacted]",
+            ),
+        ]
+
+        for label, payload, forbidden, expected_fragment in cases:
+            with self.subTest(case=label):
+                def _failing_snapshot(_ids, _tenant, _msg=payload):
+                    raise OSError(_msg)
+
+                reader = self._make_reader(_failing_snapshot)
+                with self.assertLogs("services.telemetry.ingest_svc", level=logging.WARNING) as cm:
+                    result = reader.complete_paper_account_history(self.bindings[-1], self.bindings)
+                self.assertEqual(
+                    result,
+                    {
+                        "complete": False,
+                        "reason": "paper_account_durable_history_read_failed",
+                        "error_class": "OSError",
+                    },
+                )
+                self.assertEqual(len(cm.output), 1, cm.output)
+                line = cm.output[0]
+                for secret in forbidden:
+                    self.assertNotIn(secret, line, f"secret {secret!r} leaked in {line!r}")
+                self.assertIn(expected_fragment, line)
+                logged_message = line.split("message=", 1)[1]
+                self.assertLessEqual(len(logged_message), 300)
+
+        # Verify long diagnostic messages are truncated to <= 300 characters with ellipsis.
+        long_reader = self._make_reader(lambda *_: (_ for _ in ()).throw(OSError("pg error " + ("x" * 400))))
+        with self.assertLogs("services.telemetry.ingest_svc", level=logging.WARNING) as cm:
+            long_reader.complete_paper_account_history(self.bindings[-1], self.bindings)
+        logged_message = cm.output[0].split("message=", 1)[1]
+        self.assertEqual(len(logged_message), 300)
+        self.assertTrue(logged_message.endswith("..."))
+
 
 if __name__ == "__main__":
     unittest.main()
