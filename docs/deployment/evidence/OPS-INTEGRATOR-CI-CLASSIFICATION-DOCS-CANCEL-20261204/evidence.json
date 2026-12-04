@@ -22,6 +22,15 @@
     "cancelled_job_started_at": "2026-12-04T01:01:32Z",
     "cancelled_job_completed_at": "2026-12-04T01:10:08Z",
     "cancelled_job_is_required": false,
+    "cancelled_job_steps_observed": [
+      {"number": 1, "name": "Set up job", "status": "completed", "conclusion": "success", "started_at": "2026-12-04T01:01:33Z", "completed_at": "2026-12-04T01:01:35Z"},
+      {"number": 2, "name": "Run actions/checkout@v6", "status": "completed", "conclusion": "success", "started_at": "2026-12-04T01:01:35Z", "completed_at": "2026-12-04T01:01:48Z"},
+      {"number": 3, "name": "Classify the pull request diff", "status": "completed", "conclusion": "success", "started_at": "2026-12-04T01:01:48Z", "completed_at": "2026-12-04T01:01:49Z"},
+      {"number": 6, "name": "Post Run actions/checkout@v6", "status": "completed", "conclusion": "success", "started_at": "2026-12-04T01:01:49Z", "completed_at": "2026-12-04T01:01:49Z"},
+      {"number": 7, "name": "Complete job", "status": "completed", "conclusion": "success", "started_at": "2026-12-04T01:01:49Z", "completed_at": "2026-12-04T01:01:49Z"}
+    ],
+    "cancelled_job_observed_output": "Job log recorded {\"docs_only\": false, \"reason\": \"acceptance/probes/persona-member-book-official-open: not markdown\"} at 2026-12-04T01:01:49.098Z and Set output 'docs_only' at 2026-12-04T01:01:49.286Z before the job concluded cancelled at 2026-12-04T01:10:08Z",
+    "cancelled_job_cancellation_cause": "unconfirmed",
     "running_required_smoke_job_id": 144731745406,
     "dev_branch_protection_required_checks": [
       "Commit trailers",
@@ -35,12 +44,13 @@
     "workflow_file": ".github/workflows/branch-ci.yml",
     "workflow_changed": false,
     "full_coverage_confirmed_without_classifier_output": true,
+    "observed_incident_behavior": "On run 47239936743, job 144728614449 completed all five steps with conclusion=success (01:01:33Z-01:01:49Z), logged docs_only=false at 01:01:49.098Z, and ran Set output 'docs_only' at 01:01:49.286Z before its job conclusion became cancelled at 01:10:08Z (cause unconfirmed). After 01:10:08Z, Smoke acceptance (144731745406) and all six Service suites legs started; runtime (144731991602), heavy (144731991569), test-inventory-guard (144731991599), and test-sweep shard 1 (144731991487) completed success before the retry push at 01:23:37Z cancelled the rest.",
+    "code_level_empty_output_fallback": "Distinct from the observed docs_only=false output on run 47239936743, the workflow YAML itself also fails open when docs-only is cancelled before setting any output (leaving needs.docs-only.outputs.docs_only empty): smoke does not depend on docs-only and runs its own continue-on-error: true docs_only step; all six Service suites legs use explicit !cancelled() and needs.docs-only.outputs.docs_only != 'true' so empty output evaluates to true and runs every leg; and the required service-suites aggregator (if: ${{ always() }}) allows skipped legs only when DOCS_ONLY == 'true', rejecting any skipped, failed, or cancelled leg whenever DOCS_ONLY is empty or 'false'.",
     "findings": [
       "docs-only ('Classify docs-only change') is not in dev branch protection or .orchestrator/config.json branch_workflow.task_pr.required_status_checks.",
       "smoke ('Smoke acceptance') depends only on [trailers, generated-files], never on the docs-only job, and runs its own continue-on-error: true docs_only step where any failure or empty output executes every smoke step.",
-      "All six Service suites legs (service-suites-postgres, service-suites-heavy, service-suites-runtime, service-suites-misc, test-inventory-guard, test-sweep shards 0/1) use explicit !cancelled() and needs.docs-only.outputs.docs_only != 'true'; when only docs-only is cancelled, !cancelled() remains true and output is empty, so every leg runs full checks.",
-      "The required service-suites aggregator (if: ${{ always() }}) permits skipped legs only when DOCS_ONLY == 'true'; with docs-only cancelled (DOCS_ONLY empty), any skipped, failed, or cancelled leg fails the required Service suites check.",
-      "Empirically confirmed on run 47239936743: after job 144728614449 concluded cancelled at 01:10:08Z, Smoke acceptance (144731745406) and all six Service suites legs started; runtime (144731991602), heavy (144731991569), test-inventory-guard (144731991599), and test-sweep shard 1 (144731991487) completed success before the retry push at 01:23:37Z cancelled the rest."
+      "All six Service suites legs (service-suites-postgres, service-suites-heavy, service-suites-runtime, service-suites-misc, test-inventory-guard, test-sweep shards 0/1) use explicit !cancelled() and needs.docs-only.outputs.docs_only != 'true'; both observed docs_only=false output and the code-level empty-output fallback satisfy != 'true' while !cancelled() remains true for unaffected downstream jobs, so every leg runs full checks.",
+      "The required service-suites aggregator (if: ${{ always() }}) permits skipped legs only when DOCS_ONLY == 'true'; when DOCS_ONLY is 'false' or empty, any skipped, failed, or cancelled leg fails the required Service suites check."
     ]
   },
   "reproduction": {
@@ -67,10 +77,10 @@
     }
   },
   "changes": [
-    "scripts/git/auto_integrator.py: added BRANCH_CI_DOCS_CLASSIFIER_CHECK ('Classify docs-only change'), BRANCH_CI_DOCS_CLASSIFIER_WORKFLOWS ({'Branch CI Gate'}), and _is_cancelled_only helper inside the existing is_ignorable_diagnostic classifier so only an explicitly optional (isRequired: false, CheckRun, not in required_contexts) completed CANCELLED/CANCELED 'Classify docs-only change' check from workflow 'Branch CI Gate' is classified as non-source CI interruption",
+    "scripts/git/auto_integrator.py: added BRANCH_CI_DOCS_CLASSIFIER_CHECK ('Classify docs-only change'), BRANCH_CI_DOCS_CLASSIFIER_WORKFLOWS ({'Branch CI Gate'}), and _is_cancelled_only helper inside the existing is_ignorable_diagnostic classifier so only a positively identified optional (isRequired: false, exact __typename == 'CheckRun', not in required_contexts) completed CANCELLED/CANCELED 'Classify docs-only change' check from workflow 'Branch CI Gate' is classified as non-source CI interruption",
     "scripts/git/auto_integrator.py: guarded summarize_status_rollup so a rollup containing only ignored diagnostics and zero genuine passing checks returns pending rather than green, and appended ignored_diagnostic_note(checks) to waiting results for auditability",
-    "scripts/git/test_auto_integrator.py: added positive, negative, provenance, GraphQL enrichment, exact-head review, end-to-end integrate_candidate, and branch-ci.yml fail-open workflow audit regression tests under CheckClassifierTests",
-    "docs/operations/problem-register.md: recorded the PR #8406 incident and exact review/delivery status under RC4 / WP4.3 referencing completed work package OPS-INTEGRATOR-CI-CLASSIFICATION-20261112 (#7205)"
+    "scripts/git/test_auto_integrator.py: added positive, negative (including missing, empty, whitespace, and null __typename with both running smoke and all required/substantive checks passing), provenance, GraphQL enrichment, exact-head review, end-to-end integrate_candidate, and branch-ci.yml fail-open workflow audit regression tests under CheckClassifierTests",
+    "docs/operations/problem-register.md: recorded the PR #8406 incident (with verified 5-step job API output, docs_only=false log before 01:10:08Z cancellation, unconfirmed cancellation cause, and code-level empty-output fallback distinction) and exact review/delivery status under RC4 / WP4.3 referencing completed work package OPS-INTEGRATOR-CI-CLASSIFICATION-20261112 (#7205)"
   ],
   "positive_and_negative_tests": {
     "positive": [
@@ -81,16 +91,17 @@
     ],
     "negative": [
       "CheckClassifierTests.test_optional_cancelled_docs_classifier_preserves_exact_head_review_authority",
-      "CheckClassifierTests.test_docs_classifier_provenance_and_failure_modes_still_block (required, unknown requiredness, missing/wrong workflow, StatusContext typename, context-only without CheckRun name, FAILURE/TIMED_OUT/ACTION_REQUIRED/STARTUP_FAILURE, IN_PROGRESS)",
+      "CheckClassifierTests.test_docs_classifier_provenance_and_failure_modes_still_block (required, unknown requiredness, missing/wrong workflow, StatusContext typename, missing/empty/whitespace/null __typename both with running smoke and with all required/substantive checks passing, context-only without CheckRun name, FAILURE/TIMED_OUT/ACTION_REQUIRED/STARTUP_FAILURE, IN_PROGRESS)",
       "CheckClassifierTests.test_docs_classifier_graphql_failure_or_missing_node_stays_blocking",
       "CheckClassifierTests.test_arbitrary_optional_branch_ci_cancellations_and_required_failures_still_block (postgres/misc/shard-0/packaging/research-suite/other optional cancellations, declared required context, required Smoke/Service suites/canonical gate failures)"
     ]
   },
   "validation": [
-    ".venv-pantheon/bin/python3 -m unittest scripts.git.test_auto_integrator (191 OK)",
-    "PYTHONPATH=.orchestrator .venv-pantheon/bin/python3 -m pytest -q scripts/git/test_auto_integrator.py scripts/git/test_task_review_merge_gate.py scripts/git/test_github_review_bridge.py scripts/test_run_auto_integrator.py scripts/test_ci_docs_only_change.py scripts/test_branch_ci_gate_selection.py (472 passed, 953 subtests passed)",
-    ".venv-pantheon/bin/python3 -m unittest scripts.test_check_storage_manifest (11 OK) && .venv-pantheon/bin/python3 scripts/check_storage_manifest.py (passed: true, failures: [])",
-    ".venv-pantheon/bin/python3 -m py_compile scripts/git/auto_integrator.py scripts/git/test_auto_integrator.py (exit 0)"
+    ".venv-pantheon/bin/python3 -m unittest scripts.git.test_auto_integrator (Ran 191 tests in 2.466s, OK)",
+    "PYTHONPATH=.orchestrator .venv-pantheon/bin/python3 -m pytest -q scripts/git/test_auto_integrator.py scripts/git/test_task_review_merge_gate.py scripts/git/test_github_review_bridge.py scripts/test_run_auto_integrator.py scripts/test_ci_docs_only_change.py scripts/test_branch_ci_gate_selection.py (472 passed, 961 subtests passed in 36.82s)",
+    ".venv-pantheon/bin/python3 -m unittest scripts.test_check_storage_manifest (Ran 11 tests in 4.107s, OK) && .venv-pantheon/bin/python3 scripts/check_storage_manifest.py (passed: true, failures: [])",
+    ".venv-pantheon/bin/python3 -m py_compile scripts/git/auto_integrator.py scripts/git/test_auto_integrator.py (exit 0)",
+    "git diff --check origin/dev (exit 0)"
   ],
   "runtime_budget": {
     "recurring_jobs_added": 0,
@@ -99,6 +110,7 @@
     "polling_or_retry_mechanisms_added": 0
   },
   "residual_findings": [
+    "PR #8412 CI run 47245055822 Test sweep shard 1 job 144750514699 failed services/control-plane/bff/tests/test_shell_summary_jobs_read.py::test_real_source_ingestion_at_hosted_size_is_reachable_and_totals_span_owner_pages after source-ingestion GET timeout and unexpected source_ingestion=unreachable; required Service suites job 144762185879 concluded FAILURE. Substantive failure kept blocking and routed to its register owner; out of scope for this tooling patch.",
     "Pre-existing unrelated build-input reader inventory gaps observed during read-only check of scripts/test_auto_deploy_dev_pair.py (RC2 build-input-inventory owner): deploy/collector/collector_stack/backfill.py:85, scripts/dev_acceptance_stage.py:356, and services/source_ingestion/survivorship_attestation.py:371; zero reader errors from scripts/git/auto_integrator.py or scripts/git/test_auto_integrator.py."
   ],
   "runtime_adoption": "not performed; source delivery only, pending independent Codex review, CI, canonical integration, and governed runtime promotion"

@@ -2976,6 +2976,51 @@ class CheckClassifierTests(unittest.TestCase):
                 self.assertEqual(summary.state, "red")
                 self.assertIn("Classify docs-only change", summary.failing)
 
+        # Missing, empty, whitespace, or null __typename must stay blocking even
+        # when every required and substantive check passed.
+        typename_cases: tuple[tuple[str, Any, bool], ...] = (
+            ("missing typename", None, True),
+            ("empty typename", "", False),
+            ("whitespace typename", "   ", False),
+            ("null typename", None, False),
+        )
+        for label, value, remove_key in typename_cases:
+            for scenario, rollup_kwargs in (
+                ("running smoke", {}),
+                (
+                    "all required and substantive checks passed",
+                    {
+                        "smoke_status": "COMPLETED",
+                        "smoke_conclusion": "SUCCESS",
+                        "include_legs": True,
+                        "include_service_suites": True,
+                        "service_suites_conclusion": "SUCCESS",
+                    },
+                ),
+            ):
+                with self.subTest(typename_case=label, scenario=scenario):
+                    rollup = self._pr8406_rollup(**rollup_kwargs)
+                    docs_item = rollup[-1]
+                    if remove_key:
+                        docs_item.pop("__typename", None)
+                    else:
+                        docs_item["__typename"] = value
+                    self.assertFalse(
+                        auto_integrator.is_ignorable_diagnostic(
+                            docs_item,
+                            review_bridge_is_required=True,
+                            required_contexts=self.DEV_REQUIRED_CHECKS,
+                        )
+                    )
+                    summary = auto_integrator.integration_status_rollup(
+                        rollup,
+                        review_bridge_is_required=True,
+                        required_contexts=self.DEV_REQUIRED_CHECKS,
+                    )
+                    self.assertEqual(summary.state, "red")
+                    self.assertIn("Classify docs-only change", summary.failing)
+                    self.assertEqual(summary.ignored_diagnostic, ())
+
         # In-progress docs classifier is pending, not ignored.
         in_progress_rollup = self._pr8406_rollup(
             smoke_status="COMPLETED",

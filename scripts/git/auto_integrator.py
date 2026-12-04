@@ -805,15 +805,16 @@ def is_ignorable_diagnostic(
         and workflow_name in CANONICAL_REVIEW_PUBLISHER_WORKFLOWS
     ):
         return _is_cancelled_only(item)
-    # The Branch CI Gate docs-only classifier is optional and fail-open: when
-    # cancelled (e.g., runner startup timeout), its output is empty so Smoke
-    # acceptance and every Service suites leg run full checks, and the required
-    # Service suites aggregator rejects any skipped leg. Ignore only a positively
-    # identified optional CheckRun cancellation from Branch CI Gate.
-    typename = str(item.get("__typename") or "").strip()
+    # The Branch CI Gate docs-only classifier is optional and fail-open:
+    # whether it records docs_only=false or is cancelled with an empty output,
+    # Smoke acceptance (which does not depend on docs-only) and every Service
+    # suites leg run full checks, and the required Service suites aggregator
+    # rejects any skipped leg unless DOCS_ONLY == 'true'. Ignore only a
+    # positively identified optional CheckRun cancellation from Branch CI Gate.
+    typename = item.get("__typename")
     explicit_name = str(item.get("name") or "").strip()
     if (
-        typename in {"", "CheckRun"}
+        typename == "CheckRun"
         and explicit_name == BRANCH_CI_DOCS_CLASSIFIER_CHECK
         and workflow_name in BRANCH_CI_DOCS_CLASSIFIER_WORKFLOWS
     ):
