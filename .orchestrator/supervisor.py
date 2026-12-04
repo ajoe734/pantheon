@@ -37,7 +37,9 @@ from review_independence import (
     agent_family,
     attach_review_independence_exception,
     build_review_independence_exception,
+    find_audited_manual_reviewer_recovery_exception,
     review_exception_capacity_evidence,
+    validate_manual_review_independence_exception,
 )
 import model_rotation
 import pi_runtime
@@ -47,7 +49,11 @@ from approval_queue import prune_stale_approvals
 from adapters import ADAPTERS, build_adapter
 from adapters.base import DeliveryRequest
 from common import (
+    ACTIVITY_LOG_ARCHIVE_SUBDIR,
     LockContentionError,
+    _activity_source_payload,
+    _recent_activity_sources_unlocked,
+    activity_audit_lock_file,
     agent_config_for,
     bound_commit_subject,
     canonical_task_state_lock_file,
@@ -2483,8 +2489,8 @@ def materialize_auto_integrator_unblock_requests(config: dict[str, Any]) -> bool
                     continue
                 timestamp = utc_now()
                 detail = str(valid["detail"])
-                status.setdefault("tasks", []).append(
-                {
+                unblock_next = f"{detail}\n\n{AUTO_INTEGRATOR_UNBLOCK_DELIVERY_RULE}"
+                unblock_task: dict[str, Any] = {
                     "id": task_id,
                     "title": f"Unblock integration for {valid['source_task_id']}: {valid['reason']}",
                     "phase": "Auto-integrator unblock",
@@ -2509,7 +2515,7 @@ def materialize_auto_integrator_unblock_requests(config: dict[str, Any]) -> bool
                         "scripts/git/auto_integrator.py",
                         f"docs/deployment/evidence/{task_id}/evidence.json",
                     ],
-                    "next": f"{detail}\n\n{AUTO_INTEGRATOR_UNBLOCK_DELIVERY_RULE}",
+                    "next": unblock_next,
                     "last_update": timestamp,
                     "auto_created_by": "supervisor:auto_integrator_unblock_request",
                     "auto_generated": True,
@@ -2523,7 +2529,9 @@ def materialize_auto_integrator_unblock_requests(config: dict[str, Any]) -> bool
                         "command_runtime_sha": valid["command_runtime_sha"],
                     },
                 }
-                )
+                if len(unblock_next.encode("utf-8")) <= 16 * 1024:
+                    unblock_task["brief"] = unblock_next
+                status.setdefault("tasks", []).append(unblock_task)
                 event = {
                 "event_id": f"auto-integrator-unblock-{path.stem}",
                 "ts": timestamp,
@@ -3025,13 +3033,100 @@ def _replace_request_context_path(
     )
 
 
+def _append_request_context_path(
+    request: DeliveryRequest,
+    after_path: str,
+    extra_path: str,
+) -> None:
+    if not extra_path or f"- {extra_path}" in request.message:
+        return
+    anchor = f"- {after_path}"
+    if anchor in request.message:
+        request.message = request.message.replace(
+            anchor,
+            f"{anchor}\n- {extra_path}",
+            1,
+        )
+    else:
+        request.message = request.message.rstrip() + f"\n- {extra_path}\n"
+
+
+def _canonical_task_for_worker_context(
+    config: dict[str, Any],
+    task_id: str | None,
+    request: DeliveryRequest | None = None,
+) -> Mapping[str, Any] | None:
+    normalized_id = str(task_id or "").strip()
+    if normalized_id:
+        task = task_index_from_status(config, load_status(config)).get(normalized_id)
+        if isinstance(task, Mapping):
+            return task
+    if request is not None:
+        meta_task = request.metadata.get("task")
+        if isinstance(meta_task, Mapping):
+            meta_id = str(meta_task.get("id") or "").strip()
+            if not normalized_id or not meta_id or meta_id == normalized_id:
+                return meta_task
+    return None
+
+
+def _task_canonical_brief_text(task: Mapping[str, Any] | None) -> str:
+    if not isinstance(task, Mapping):
+        return ""
+    raw = task.get("brief")
+    return raw.strip() if isinstance(raw, str) else ""
+
+
+def _render_static_brief_with_canonical_context(
+    source_text: str,
+    task: Mapping[str, Any],
+    *,
+    finalization_context: bool = False,
+) -> str:
+    brief_text = _task_canonical_brief_text(task)
+    if not brief_text:
+        return source_text
+    if finalization_context:
+        status_line = (
+            "- Status: query the governed `ai-status.sh show` command; "
+            "do not transcribe it into this file."
+        )
+        next_line = (
+            "- Next: close out only the already-reviewed delivery; "
+            "do not commit this generated brief as an approval record."
+        )
+    else:
+        status_line = f"- Status: {task.get('status') or '-'}"
+        next_line = f"- Next: {task.get('next') or '-'}"
+    canonical_block = "\n".join(
+        [
+            "## Canonical Task Context",
+            status_line,
+            next_line,
+            "",
+            "## Brief",
+            brief_text,
+            "",
+        ]
+    )
+    prefix = source_text.rstrip()
+    if not prefix:
+        return canonical_block
+    return f"{prefix}\n\n{canonical_block}"
+
+
 def _generated_worker_task_brief(
     config: dict[str, Any],
     task_id: str | None,
     *,
     finalization_context: bool = False,
+    task_override: Mapping[str, Any] | None = None,
 ) -> str:
-    task = task_index_from_status(config, load_status(config)).get(str(task_id or ""))
+    task = (
+        task_override
+        if isinstance(task_override, Mapping)
+        else task_index_from_status(config, load_status(config)).get(str(task_id or ""))
+    )
     if not task:
         return "\n".join(
             [
@@ -3064,6 +3159,7 @@ def _generated_worker_task_brief(
                 f"- Next: {task.get('next') or '-'}",
             ]
         )
+    brief_text = str(task.get("brief") or "").strip()
     acceptance_lines = _generated_task_brief_bullets(task, "acceptance")
     artifact_lines = _generated_task_brief_bullets(task, "artifacts")
     dependency_lines = _generated_task_brief_bullets(task, "depends_on")
@@ -3075,6 +3171,9 @@ def _generated_worker_task_brief(
             "",
             "## Task",
             *task_lines,
+            "",
+            "## Brief",
+            brief_text or "-",
             "",
             "## Summary",
             str(task.get("summary_zh") or "-"),
@@ -3114,6 +3213,19 @@ def materialize_worker_context_files(
     materialized: list[str] = []
     generated: list[str] = []
     effective_context_files: list[str] = []
+    is_finalize = request.reason == "owned_finalize_dispatch"
+    canonical_task: Mapping[str, Any] | None = None
+    canonical_task_loaded = False
+
+    def _load_canonical_task() -> Mapping[str, Any] | None:
+        nonlocal canonical_task, canonical_task_loaded
+        if not canonical_task_loaded:
+            canonical_task = _canonical_task_for_worker_context(
+                config, request.task_id, request
+            )
+            canonical_task_loaded = True
+        return canonical_task
+
     for rel_context_path in request.context_files:
         rel_value = str(rel_context_path or "").strip().replace("\\", "/")
         if not rel_value:
@@ -3131,12 +3243,36 @@ def materialize_worker_context_files(
             effective_context_files.append(tracked_context)
             materialized.append(tracked_context)
             _replace_request_context_path(request, rel_value, tracked_context)
+            task = _load_canonical_task()
+            if _task_canonical_brief_text(task):
+                # Never mutate a git-tracked reviewed brief. Emit an ignored
+                # runtime companion so every owner/reviewer/finalize dispatch
+                # carries the current canonical `brief` next to `next`.
+                generated_context = _generated_worker_task_brief_path(request.task_id)
+                destination = workspace_path / generated_context
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_text(
+                    _generated_worker_task_brief(
+                        config,
+                        request.task_id,
+                        finalization_context=is_finalize,
+                        task_override=task,
+                    ),
+                    encoding="utf-8",
+                )
+                effective_context_files.append(generated_context)
+                materialized.append(generated_context)
+                generated.append(generated_context)
+                _append_request_context_path(
+                    request, tracked_context, generated_context
+                )
             continue
 
         generated_context = _generated_worker_task_brief_path(request.task_id)
         destination = workspace_path / generated_context
         destination.parent.mkdir(parents=True, exist_ok=True)
-        if request.reason == "owned_finalize_dispatch":
+        task = _load_canonical_task()
+        if is_finalize:
             # A fresh finalize worktree still needs task context, but the
             # ignored fallback must not transcribe the just-recorded approval.
             # Canonical status remains available through governed `show`.
@@ -3145,6 +3281,7 @@ def materialize_worker_context_files(
                     config,
                     request.task_id,
                     finalization_context=True,
+                    task_override=task,
                 ),
                 encoding="utf-8",
             )
@@ -3154,12 +3291,26 @@ def materialize_worker_context_files(
                 source = status_root / candidate
                 if not source.exists() or not source.is_file():
                     continue
-                shutil.copy2(source, destination)
+                if task is not None and _task_canonical_brief_text(task):
+                    destination.write_text(
+                        _render_static_brief_with_canonical_context(
+                            source.read_text(encoding="utf-8"),
+                            task,
+                            finalization_context=False,
+                        ),
+                        encoding="utf-8",
+                    )
+                else:
+                    shutil.copy2(source, destination)
                 copied = True
                 break
             if not copied:
                 destination.write_text(
-                    _generated_worker_task_brief(config, request.task_id),
+                    _generated_worker_task_brief(
+                        config,
+                        request.task_id,
+                        task_override=task,
+                    ),
                     encoding="utf-8",
                 )
         effective_context_files.append(generated_context)
@@ -3191,6 +3342,19 @@ def bind_external_worker_context(
     bound_context: list[str] = []
     missing_context: list[str] = []
     inline_task_briefs: list[tuple[str, str]] = []
+    is_finalize = request.reason == "owned_finalize_dispatch"
+    canonical_task: Mapping[str, Any] | None = None
+    canonical_task_loaded = False
+
+    def _load_canonical_task() -> Mapping[str, Any] | None:
+        nonlocal canonical_task, canonical_task_loaded
+        if not canonical_task_loaded:
+            canonical_task = _canonical_task_for_worker_context(
+                config, request.task_id, request
+            )
+            canonical_task_loaded = True
+        return canonical_task
+
     for raw_path in request.context_files:
         raw_value = str(raw_path or "").strip()
         if not raw_value:
@@ -3221,11 +3385,34 @@ def bind_external_worker_context(
                 found = True
                 break
         if found:
+            if ".orchestrator/task-briefs/" in raw_value and request.task_id:
+                task = _load_canonical_task()
+                if _task_canonical_brief_text(task):
+                    inline_task_briefs.append(
+                        (
+                            f"{raw_value} (canonical task context)",
+                            _generated_worker_task_brief(
+                                config,
+                                request.task_id,
+                                finalization_context=is_finalize,
+                                task_override=task,
+                            ),
+                        )
+                    )
             continue
         missing_context.append(raw_value)
         if ".orchestrator/task-briefs/" in raw_value and request.task_id:
+            task = _load_canonical_task()
             inline_task_briefs.append(
-                (raw_value, _generated_worker_task_brief(config, request.task_id))
+                (
+                    raw_value,
+                    _generated_worker_task_brief(
+                        config,
+                        request.task_id,
+                        finalization_context=is_finalize,
+                        task_override=task,
+                    ),
+                )
             )
 
     # Keep the delivery checkout pristine.  A generated Pantheon task brief in
@@ -10460,6 +10647,184 @@ def other_review_families_terminal(
     return True
 
 
+_MANUAL_REVIEW_AUDIT_ROTATION_WINDOW_SECONDS = 86400
+
+
+def _extract_task_governance_events(
+    payload: bytes,
+    task_id: str,
+) -> list[dict[str, Any]]:
+    needle = task_id.encode("utf-8")
+    events: list[dict[str, Any]] = []
+    for raw_line in payload.splitlines():
+        if not raw_line.strip() or needle not in raw_line:
+            continue
+        try:
+            event = json.loads(raw_line.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if (
+            isinstance(event, dict)
+            and str(event.get("task_id") or "").strip() == task_id
+            and str(event.get("type") or "") in GOVERNANCE_LIFECYCLE_EVENT_TYPES
+        ):
+            events.append(event)
+    return events
+
+
+def _task_governance_activity_events(
+    config: dict[str, Any],
+    task_id: str,
+    *,
+    include_recent_archives: bool = False,
+) -> list[dict[str, Any]] | None:
+    """Read task-scoped governance events from the active log (and recent archives).
+
+    Acquires only the rank-3 shared activity_audit lock, so it is safe both
+    unlocked and under rank-2 task_state. Fails closed (None) on missing or
+    unreadable audit files.
+    """
+
+    normalized_task_id = str(task_id or "").strip()
+    if not normalized_task_id:
+        return None
+    try:
+        log_path = config_path(config, "activity_log")
+    except (KeyError, ValueError):
+        return None
+    if not log_path.exists() or log_path.is_symlink() or not log_path.is_file():
+        return None
+    events: list[dict[str, Any]] = []
+    try:
+        with activity_audit_lock_file(log_path, shared=True, nonblocking=False):
+            if include_recent_archives:
+                archive_dir = log_path.parent / ACTIVITY_LOG_ARCHIVE_SUBDIR
+                if archive_dir.is_dir():
+                    sources = _recent_activity_sources_unlocked(
+                        log_path,
+                        not_before=time.time() - _MANUAL_REVIEW_AUDIT_ROTATION_WINDOW_SECONDS,
+                    )
+                    for _source, payload in sources:
+                        events.extend(
+                            _extract_task_governance_events(payload, normalized_task_id)
+                        )
+                    return events
+            payload = _activity_source_payload(log_path)
+            events.extend(_extract_task_governance_events(payload, normalized_task_id))
+    except Exception:  # noqa: BLE001 - unreadable audit must fail closed
+        return None
+    return events
+
+
+def _has_eligible_cross_family_reviewer_fallback(
+    config: dict[str, Any],
+    state: dict[str, Any] | None,
+    task: dict[str, Any],
+    *,
+    owner: str,
+    reviewer: str,
+    previous_owner: str = "",
+    previous_reviewer: str = "",
+    lost_agent: str = "",
+) -> bool:
+    """Whether any configured cross-family reviewer fallback is currently eligible."""
+
+    owner_family = agent_family(owner)
+    if owner_family is None:
+        return False
+    settings = worker_reassignment_settings(config)
+    candidates = reassignment_candidate_order(
+        config,
+        settings.get("reviewer_fallbacks", {}) or {},
+        roots=[reviewer, owner, previous_reviewer, previous_owner],
+        exclude={reviewer, owner, lost_agent},
+    )
+    for candidate in candidates:
+        if agent_family(candidate) == owner_family:
+            continue
+        if agent_can_take_task(config, candidate, task, state=state):
+            return True
+    return False
+
+
+def _audited_manual_reviewer_recovery_exception(
+    config: dict[str, Any],
+    status: Mapping[str, Any],
+    task: Mapping[str, Any],
+    receipt: Mapping[str, Any],
+    *,
+    owner: str,
+    reviewer: str,
+) -> dict[str, Any] | None:
+    """Return the validated audited manual exception for unchanged review recovery."""
+
+    if (
+        not isinstance(receipt, Mapping)
+        or str(task.get("status") or "").strip().lower() != "review"
+        or str(receipt.get("recovery_role") or "").strip().lower() != "reviewer"
+        or str(receipt.get("reason_kind") or "").strip().lower() != "worker_process_missing"
+        or str(receipt.get("status") or "").strip().lower() != "pending"
+    ):
+        return None
+    canonical_owner = canonical_agent_name(config, owner)
+    canonical_reviewer = canonical_agent_name(config, reviewer)
+    owner_family = agent_family(canonical_owner)
+    if (
+        owner_family is None
+        or owner_family != agent_family(canonical_reviewer)
+        or reviewer_is_explicit_human_gate(canonical_reviewer)
+    ):
+        return None
+    task_id = str(task.get("id") or "").strip()
+    active_events = _task_governance_activity_events(
+        config, task_id, include_recent_archives=False
+    )
+    if active_events is None:
+        return None
+    canonicalize = lambda name: canonical_agent_name(config, name)
+    result = find_audited_manual_reviewer_recovery_exception(
+        task=task,
+        status=status,
+        receipt=receipt,
+        activity_events=active_events,
+        owner=canonical_owner,
+        reviewer=canonical_reviewer,
+        canonicalize=canonicalize,
+        validate_reassignment_event=rewrite_task_machine.validate_assignment_activity_event,
+        validate_assign_event=_ai_status_activity_event_id_matches,
+    )
+    has_prior_handoff = any(
+        str(event.get("type") or "").strip() == "handoff" for event in active_events
+    )
+    if result is not None and has_prior_handoff:
+        return result
+    # Active log either rotated after the appointment/prior handoff or held only
+    # a chained recovery hop: check recent rotated archives if present.
+    try:
+        log_path = config_path(config, "activity_log")
+        has_archives = (log_path.parent / ACTIVITY_LOG_ARCHIVE_SUBDIR).is_dir()
+    except (KeyError, ValueError, OSError):
+        has_archives = False
+    if not has_archives:
+        return result
+    recent_events = _task_governance_activity_events(
+        config, task_id, include_recent_archives=True
+    )
+    if not recent_events:
+        return None
+    return find_audited_manual_reviewer_recovery_exception(
+        task=task,
+        status=status,
+        receipt=receipt,
+        activity_events=recent_events,
+        owner=canonical_owner,
+        reviewer=canonical_reviewer,
+        canonicalize=canonicalize,
+        validate_reassignment_event=rewrite_task_machine.validate_assignment_activity_event,
+        validate_assign_event=_ai_status_activity_event_id_matches,
+    )
+
+
 def _persist_task_reassignment_locked(
     config: dict[str, Any],
     *,
@@ -10545,15 +10910,64 @@ def _persist_task_reassignment_locked(
             review_state = load_runtime_state_snapshot(config)
         except Exception:  # noqa: BLE001
             return False
-        if not other_review_families_terminal(config, review_state, new_owner):
-            return False
-        exception = build_review_independence_exception(
-            owner=new_owner,
-            reviewer=new_reviewer,
-            capacity_evidence=_review_exception_capacity_evidence(
-                config, new_owner, new_reviewer, task, state=review_state
-            ),
-        )
+        if other_review_families_terminal(config, review_state, new_owner):
+            exception = build_review_independence_exception(
+                owner=new_owner,
+                reviewer=new_reviewer,
+                capacity_evidence=_review_exception_capacity_evidence(
+                    config, new_owner, new_reviewer, task, state=review_state
+                ),
+            )
+        else:
+            same_pair = (
+                canonical_agent_name(config, old_owner).casefold()
+                == canonical_agent_name(config, new_owner).casefold()
+                and canonical_agent_name(config, old_reviewer).casefold()
+                == canonical_agent_name(config, new_reviewer).casefold()
+            )
+            previous = (
+                recovery_receipt.get("previous")
+                if isinstance(recovery_receipt, Mapping)
+                and isinstance(recovery_receipt.get("previous"), Mapping)
+                else {}
+            )
+            lost_agent = (
+                str((recovery_receipt.get("worker") or {}).get("agent") or "")
+                if isinstance(recovery_receipt, Mapping)
+                and isinstance(recovery_receipt.get("worker"), Mapping)
+                else ""
+            )
+            if (
+                recovery_receipt is None
+                or lifecycle_action is not None
+                or not same_pair
+                or _has_eligible_cross_family_reviewer_fallback(
+                    config,
+                    review_state,
+                    task,
+                    owner=new_owner,
+                    reviewer=new_reviewer,
+                    previous_owner=canonical_agent_name(
+                        config, str(previous.get("owner") or "")
+                    ),
+                    previous_reviewer=canonical_agent_name(
+                        config, str(previous.get("reviewer") or "")
+                    ),
+                    lost_agent=lost_agent,
+                )
+                or not agent_can_take_task(config, new_reviewer, task, state=review_state)
+            ):
+                return False
+            exception = _audited_manual_reviewer_recovery_exception(
+                config,
+                status,
+                task,
+                recovery_receipt,
+                owner=new_owner,
+                reviewer=new_reviewer,
+            )
+            if exception is None:
+                return False
         reasons = "; ".join(
             f"{entry['family']}={entry['reason']}" for entry in exception["considered"]
         )
@@ -13715,6 +14129,30 @@ def worker_recovery_assignment_pair(
                 allowed_reviewers=[reviewer],
                 require_owner_ready=False,
             )
+            if (
+                pair is None
+                and not _has_eligible_cross_family_reviewer_fallback(
+                    config,
+                    state,
+                    task,
+                    owner=owner,
+                    reviewer=reviewer,
+                    previous_owner=previous_owner,
+                    previous_reviewer=previous_reviewer,
+                    lost_agent=lost_agent,
+                )
+                and _audited_manual_reviewer_recovery_exception(
+                    config,
+                    status,
+                    task,
+                    receipt,
+                    owner=owner,
+                    reviewer=reviewer,
+                )
+                is not None
+                and agent_can_take_task(config, reviewer, task, state=state)
+            ):
+                pair = (owner, reviewer)
             if pair and _worker_recovery_candidate_has_capacity(
                 config, state, status, task,
                 owner=pair[0], reviewer=pair[1], target_agent=pair[1],
@@ -16115,6 +16553,7 @@ def build_dispatch_event(
         "owner": task.get("owner"),
         "reviewer": task.get("reviewer"),
         "artifacts": list(task.get("artifacts", []) or []),
+        "brief": task.get("brief"),
         "next": (
             replay_next_override
             if replay_next_override is not None

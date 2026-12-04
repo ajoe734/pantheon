@@ -716,6 +716,7 @@ class DistillationRunResult:
     lease_lost: tuple[str, ...] = ()
     # Today's L2 extraction spend (ledger summary) when an extractor is wired.
     extraction: Mapping[str, Any] | None = None
+    tick_deadline_reached: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -736,6 +737,7 @@ class DistillationRunResult:
             "model_answer_shape_retried": self.model_answer_shape_retried,
             "superseded_versions": self.superseded_versions,
             "lease_lost": list(self.lease_lost),
+            "tick_deadline_reached": self.tick_deadline_reached,
             **({"extraction": dict(self.extraction)} if self.extraction is not None else {}),
         }
 
@@ -799,15 +801,23 @@ class DistillationJobQueue:
             with connection:
                 yield connection
 
+    def _open_integrity_check(self, connection: sqlite3.Connection) -> None:
+        """Whole-file check before any schema write (reads every page, so its cost grows with the file).
+
+        ``IngestDistillationJobQueue`` (source-ingest runtime) replaces it with a bounded open check and runs this
+        same whole-file check after construction (SOURCE-INGEST-COLD-START-CONSTRUCTION-STAGES-20261201).
+        """
+        # Never rename a live SQLite family or silently discard its outbox,
+        # inbox, leases and DLQ. Recovery requires all users to be quiesced.
+        checks = connection.execute("PRAGMA quick_check").fetchall()
+        if len(checks) != 1 or checks[0][0] != "ok":
+            raise sqlite3.DatabaseError(
+                "distillation queue integrity check failed; offline recovery required"
+            )
+
     def _bootstrap(self) -> None:
         with self._connect() as connection:
-            # Never rename a live SQLite family or silently discard its outbox,
-            # inbox, leases and DLQ. Recovery requires all users to be quiesced.
-            checks = connection.execute("PRAGMA quick_check").fetchall()
-            if len(checks) != 1 or checks[0][0] != "ok":
-                raise sqlite3.DatabaseError(
-                    "distillation queue integrity check failed; offline recovery required"
-                )
+            self._open_integrity_check(connection)
             # First-time rollback->WAL conversion returns SQLITE_BUSY at once
             # (the busy handler is not consulted) when a peer is initializing
             # the same fresh file. Retry only that, within the 30s busy bound.
@@ -3871,8 +3881,31 @@ class DistillationWorker:
         self._tick_extractor_answered = False
         self._tick_extractor_unavailable = False
         self._tick_adapter_unavailable = False
+        self._tick_deadline: float | None = None
+        self._tick_clock: Callable[[], float] = time.monotonic
+        self._tick_deadline_reached = False
+        self._tick_extraction_deferred = False
         self._retry_base_seconds = max(0.0, float(retry_base_seconds))
         self._registry_sync = registry_sync
+
+    def _remaining_tick_seconds(self) -> float | None:
+        if self._tick_deadline is None:
+            return None
+        return self._tick_deadline - self._tick_clock()
+
+    def _tick_budget_exhausted(self, required_seconds: float = 0.0) -> bool:
+        remaining = self._remaining_tick_seconds()
+        if remaining is None:
+            return False
+        if remaining <= max(0.0, float(required_seconds)):
+            self._tick_deadline_reached = True
+            return True
+        return False
+
+    def _extraction_call_required_seconds(self) -> float:
+        if self._hypothesis_extractor is None:
+            return 0.0
+        return max(0.0, float(getattr(self._hypothesis_extractor, "call_deadline_seconds", 0.0) or 0.0))
 
     def enqueue_from_source_record(self, source: SourceRecord) -> DistillationJob:
         """Enqueue a distillation job when a source record becomes normalized.
@@ -3896,6 +3929,8 @@ class DistillationWorker:
         limit: int = 100,
         now: str | None = None,
         tenant_id: str | None = None,
+        deadline: float | None = None,
+        monotonic: Callable[[], float] | None = None,
     ) -> DistillationRunResult:
         """Process pending distillation jobs.
 
@@ -3905,13 +3940,19 @@ class DistillationWorker:
                 replay their transactionally committed source snapshot.
             limit: maximum number of jobs to process in this pass.
             now: override for the current timestamp (used in tests).
+            deadline: optional monotonic clock deadline shared across the tick.
+            monotonic: optional monotonic clock callable (used in tests).
 
         Returns:
             A DistillationRunResult summarising what happened.
         """
         effective_now = _timestamp(now) if now is not None else self._queue._now()
+        self._tick_deadline = deadline
+        self._tick_clock = monotonic if monotonic is not None else (lambda: time.monotonic())
+        self._tick_deadline_reached = False
+        self._tick_extraction_deferred = False
         superseded_resolved: list[str] = []
-        if self._queue.dead_letter_count():
+        if self._queue.dead_letter_count() and not self._tick_budget_exhausted():
             superseded_resolved.extend(
                 self._queue.resolve_superseded_dead_letters(
                     requested_by=self._created_by,
@@ -3922,8 +3963,14 @@ class DistillationWorker:
                 )
             )
         priorities = {}
-        if self._hypothesis_extractor is not None and self._demand_reader is not None:
+        if (
+            self._hypothesis_extractor is not None
+            and self._demand_reader is not None
+            and not self._tick_budget_exhausted()
+        ):
             for tenant in self._queue.due_tenants(now=effective_now, tenant_id=tenant_id):
+                if self._tick_budget_exhausted():
+                    break
                 priorities[tenant] = self._demand_reader.read(tenant, now=effective_now)
         superseded_versions: list[str] = []
         self._tick_extraction_seconds = 0.0
@@ -3980,14 +4027,18 @@ class DistillationWorker:
                 elif delivery == "dead_letter":
                     dead_lettered += 1
 
-        # Claim one job at a time while L2 is enabled: a socket/policy failure
-        # must leave the rest of the backlog unclaimed for the next tick.
+        # Claim one job at a time while L2 is enabled or a shared tick deadline
+        # is active: stopping on adapter unavailability or tick deadline must
+        # leave the rest of the backlog unclaimed for the next tick.
         claimed: list[DistillationJob] = []
         phase1_job_ids: set[str] = set()
+        claim_step = 1 if (self._hypothesis_extractor is not None or deadline is not None) else max(0, int(limit))
         while len(claimed) < max(0, int(limit)):
+            if self._tick_budget_exhausted():
+                break
             batch = self._queue.claim_due(
                 worker_id=self._worker_id, lease_seconds=self._lease_seconds, now=now,
-                limit=1 if self._hypothesis_extractor is not None else max(0, int(limit)),
+                limit=claim_step,
                 tenant_id=tenant_id, priority_by_tenant=priorities,
                 superseded_out=superseded_versions, exclude_job_ids=tuple(phase1_job_ids),
             )
@@ -3996,17 +4047,24 @@ class DistillationWorker:
             claimed.extend(batch)
             phase1_job_ids.update(job.job_id for job in batch)
             run_batch(batch)
-            if self._tick_adapter_unavailable:
+            if (
+                self._tick_adapter_unavailable
+                or self._tick_deadline_reached
+                or self._tick_extraction_deferred
+            ):
                 break
 
         # Phase 2: after all due fresh records have run, redrive newest-version
         # extraction-unavailable dead letters and re-attempt newest-version
         # fixed-defect/answer-shape records once, within the daily call cap, per-record
-        # attempt limits (3/day, 6/total) and the tick extraction time budget.
+        # attempt limits (3/day, 6/total) and the shared tick/extraction budget.
         while (
             self._hypothesis_extractor is not None
             and processed < max(0, int(limit))
             and self._tick_extraction_seconds < self._tick_extraction_budget
+            and not self._tick_deadline_reached
+            and not self._tick_extraction_deferred
+            and not self._tick_budget_exhausted(self._extraction_call_required_seconds())
         ):
             if self._tick_adapter_unavailable or (self._tick_extractor_unavailable and not self._tick_extractor_answered):
                 break
@@ -4094,6 +4152,7 @@ class DistillationWorker:
             superseded_versions=len(superseded_versions),
             lease_lost=tuple(lease_lost),
             extraction=self._extraction_summary(),
+            tick_deadline_reached=self._tick_deadline_reached,
         )
 
     def _extraction_summary(self) -> dict[str, Any] | None:
@@ -4161,6 +4220,8 @@ class DistillationWorker:
         limit: int = 500,
         now: str | None = None,
         tenant_id: str | None = None,
+        deadline: float | None = None,
+        monotonic: Callable[[], float] | None = None,
     ) -> DistillationRunResult:
         """Idempotently enqueue and process all normalized sources without done seeds.
 
@@ -4171,6 +4232,8 @@ class DistillationWorker:
             source_records: all known normalized source records.
             limit: maximum number of sources to enqueue in this pass.
             now: timestamp override for tests.
+            deadline: optional monotonic clock deadline shared across the tick.
+            monotonic: optional monotonic clock callable (used in tests).
 
         Returns:
             A DistillationRunResult including the enqueued count.
@@ -4202,7 +4265,9 @@ class DistillationWorker:
         # Read the committed source snapshot from the same ledger as the job.
         # This prevents a later revision in the caller's map from being used to
         # process an earlier versioned event.
-        run_result = self.run_pending(None, now=now, tenant_id=tenant)
+        run_result = self.run_pending(
+            None, now=now, tenant_id=tenant, deadline=deadline, monotonic=monotonic,
+        )
         return DistillationRunResult(
             processed=run_result.processed,
             created=run_result.created,
@@ -4222,6 +4287,7 @@ class DistillationWorker:
             superseded_versions=run_result.superseded_versions,
             lease_lost=run_result.lease_lost,
             extraction=run_result.extraction,
+            tick_deadline_reached=run_result.tick_deadline_reached,
         )
 
     def redispatch(self, source_id: str, source: SourceRecord) -> DistillationJob:
@@ -4315,16 +4381,22 @@ class DistillationWorker:
                         job.job_id, reason=reason, processed_at=now, claim_token=job.lease_token,
                     )
                     return "skipped", reason.split(":")[0]
-                if self._tick_extraction_seconds >= self._tick_extraction_budget:
+                required_call_seconds = self._extraction_call_required_seconds()
+                if (
+                    self._tick_extraction_seconds >= self._tick_extraction_budget
+                    or self._tick_budget_exhausted(required_call_seconds)
+                ):
                     # One tick must stay inside the controller's health window:
-                    # once this tick spent its extraction time, return the job
-                    # for the next tick without counting an attempt.
+                    # once this tick spent its extraction time or cannot fit
+                    # another call before the shared tick deadline, return the
+                    # job for the next tick without counting an attempt.
+                    self._tick_extraction_deferred = True
                     self._queue.defer_budget(
                         job, now=_timestamp(now) if now is not None else self._queue._now(),
                         reason=DEFERRAL_EXTRACTION_TICK_BUDGET, next_window=False,
                     )
                     return "deferred", DEFERRAL_EXTRACTION_TICK_BUDGET
-                started = time.monotonic()
+                started = self._tick_clock()
                 try:
                     compiler_reattempt = bool(job.defect_reattempts) and next(reversed(job.defect_reattempts)) in COMPILER_ONLY_DEFECTS
                     if compiler_reattempt:
@@ -4343,7 +4415,7 @@ class DistillationWorker:
                     else:
                         outcome = self._hypothesis_extractor.extract(source, digest=version_key or "")
                 finally:
-                    self._tick_extraction_seconds += time.monotonic() - started
+                    self._tick_extraction_seconds += max(0.0, self._tick_clock() - started)
                 if (job.defect_reattempts
                         and next(reversed(job.defect_reattempts)) == MODEL_ANSWER_SHAPE_RETRY
                         and (outcome.extra or {}).get("event_id") is not None
@@ -4419,9 +4491,21 @@ class DistillationWorker:
                         )
                         return "skipped", CARD_REUSED_REASON
                 if self._hypothesis_compiler is not None:
+                    if (
+                        self._tick_extraction_seconds >= self._tick_extraction_budget
+                        or self._tick_budget_exhausted(required_call_seconds)
+                    ):
+                        # The extracted card is already cached in ExtractionLedger;
+                        # defer compilation to the next tick before overshooting.
+                        self._tick_extraction_deferred = True
+                        self._queue.defer_budget(
+                            job, now=_timestamp(now) if now is not None else self._queue._now(),
+                            reason=DEFERRAL_EXTRACTION_TICK_BUDGET, next_window=False,
+                        )
+                        return "deferred", DEFERRAL_EXTRACTION_TICK_BUDGET
                     if compiler_reattempt:
                         self._hypothesis_compiler.store.retire_fixed_shape_outcome(outcome.card)
-                    compile_started = time.monotonic()
+                    compile_started = self._tick_clock()
                     try:
                         compiled = self._hypothesis_compiler.compile(
                             outcome.card,
@@ -4429,7 +4513,7 @@ class DistillationWorker:
                             digest=version_key or "",
                         )
                     finally:
-                        self._tick_extraction_seconds += time.monotonic() - compile_started
+                        self._tick_extraction_seconds += max(0.0, self._tick_clock() - compile_started)
                     if compiled.status == DEFERRAL_EXTRACTION_UNAVAILABLE:
                         self._tick_adapter_unavailable = True
                         self._queue.defer_budget(

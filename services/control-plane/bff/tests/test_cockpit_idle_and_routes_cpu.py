@@ -19,7 +19,16 @@ import sys
 from types import SimpleNamespace
 
 
-def hosted_acceptance():
+DEFAULT_HOSTED_CONTROL_ROOM_ROUTES = (
+    "cockpit",
+    "portfolio-book",
+    "quarterly-ranking",
+    "quarterly-ranking/formula",
+    "data-sources/summary",
+)
+
+
+def hosted_acceptance(argv=None):
     """Stdlib-only read-only probe, runnable inside the BFF container.
 
     python tests/test_cockpit_idle_and_routes_cpu.py --pid 1 --base-url http://127.0.0.1:8000
@@ -34,7 +43,11 @@ def hosted_acceptance():
     parser.add_argument("--pid", type=int, required=True)
     parser.add_argument("--base-url", required=True)
     parser.add_argument("--idle-only", action="store_true")
-    args = parser.parse_args()
+    parser.add_argument("--rounds", type=int, default=10)
+    parser.add_argument("--interval-seconds", type=float, default=20.0)
+    parser.add_argument("--idle-seconds", type=float, default=60.0)
+    parser.add_argument("--routes", default=",".join(DEFAULT_HOSTED_CONTROL_ROOM_ROUTES))
+    args = parser.parse_args(argv)
     hz = os.sysconf("SC_CLK_TCK")
 
     def stat(path):
@@ -62,13 +75,36 @@ def hosted_acceptance():
         return {"cpu_seconds": after["process"]["cpu"] - before["process"]["cpu"],
                 "threads": threads, "before": before, "after": after}
 
+    def extract_cockpit_surfaces(body):
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except Exception:
+            return None, ["cockpit_invalid_json"]
+        surfaces = ((payload.get("meta") or {}).get("surfaces")) if isinstance(payload, dict) else None
+        if not isinstance(surfaces, dict):
+            return None, ["cockpit_missing_surfaces"]
+        summary = {}
+        read_timeouts = []
+        for surface_name, info in sorted(surfaces.items()):
+            if isinstance(info, dict):
+                status = info.get("status")
+                reason = info.get("reason")
+            else:
+                status = None
+                reason = None
+            summary[str(surface_name)] = {"status": status, "reason": reason}
+            if reason == "read_timeout":
+                read_timeouts.append(str(surface_name))
+        return summary, read_timeouts
+
     before = sample()
-    time.sleep(60)
+    if args.idle_seconds > 0:
+        time.sleep(args.idle_seconds)
     result = {"idle_60_seconds": delta(before, sample()), "rounds": []}
     if not args.idle_only:
         authorization = os.environ["COCKPIT_AUTHORIZATION"]
-        routes = ["cockpit", "portfolio-book", "persona-league/rankings?criteria=overall&limit=200",
-                  "persona-league", "quarterly-ranking", "quarterly-ranking/formula", "persona-fleet"]
+        routes = [r.strip().lstrip("/") for r in str(args.routes).split(",") if r.strip()]
+        result["routes"] = routes
 
         def get(route):
             started = time.monotonic()
@@ -80,21 +116,46 @@ def hosted_acceptance():
                 response = error
             with response:
                 body = response.read()
-                return {"route": route, "status": response.status, "bytes": len(body),
-                        "wall_seconds": time.monotonic() - started}
-        for index in range(10):
+                row = {"route": route, "status": response.status, "bytes": len(body),
+                       "wall_seconds": time.monotonic() - started}
+                if route.split("?", 1)[0] == "cockpit":
+                    surfaces, timeouts = extract_cockpit_surfaces(body)
+                    row["cockpit_surfaces"] = surfaces
+                    row["cockpit_read_timeouts"] = timeouts
+                return row
+        for index in range(args.rounds):
             started, before = time.monotonic(), sample()
-            with ThreadPoolExecutor(max_workers=7) as pool:
+            with ThreadPoolExecutor(max_workers=max(1, len(routes))) as pool:
                 responses = list(pool.map(get, routes))
-            result["rounds"].append({"reads": responses, **delta(before, sample())})
-            if index < 9:
-                time.sleep(max(0, 20 - (time.monotonic() - started)))
+            round_entry = {"reads": responses, **delta(before, sample())}
+            round_entry["body_bytes"] = {r["route"]: r["bytes"] for r in responses}
+            cockpit_row = next((r for r in responses if r["route"].split("?", 1)[0] == "cockpit"), None)
+            if cockpit_row is not None:
+                round_entry["cockpit_surfaces"] = cockpit_row.get("cockpit_surfaces")
+                round_entry["cockpit_read_timeouts"] = cockpit_row.get("cockpit_read_timeouts", [])
+            else:
+                round_entry["cockpit_surfaces"] = None
+                round_entry["cockpit_read_timeouts"] = []
+            result["rounds"].append(round_entry)
+            if index < args.rounds - 1 and args.interval_seconds > 0:
+                time.sleep(max(0.0, args.interval_seconds - (time.monotonic() - started)))
         result["median_slowest_seconds"] = statistics.median(
             max(row["wall_seconds"] for row in r["reads"]) for r in result["rounds"])
         result["median_cpu_seconds"] = statistics.median(r["cpu_seconds"] for r in result["rounds"])
-        result["bounds_pass"] = (all(row["status"] == 200 for r in result["rounds"] for row in r["reads"])
-                                 and result["median_slowest_seconds"] < 4
-                                 and result["median_cpu_seconds"] < 3.5)
+        result["any_cockpit_read_timeout"] = any(
+            bool(r.get("cockpit_read_timeouts"))
+            or (
+                any(row["route"].split("?", 1)[0] == "cockpit" for row in r["reads"])
+                and r.get("cockpit_surfaces") is None
+            )
+            for r in result["rounds"]
+        )
+        result["bounds_pass"] = (
+            all(row["status"] == 200 for r in result["rounds"] for row in r["reads"])
+            and not result["any_cockpit_read_timeout"]
+            and result["median_slowest_seconds"] < 4
+            and result["median_cpu_seconds"] < 3.5
+        )
     print(json.dumps(result, indent=2))
     return 0 if args.idle_only or result["bounds_pass"] else 1
 
@@ -605,3 +666,85 @@ def test_profile_background_jobs(hosted_client, tmp_path, monkeypatch):
     assert counts["provider_reads"] == 3
     assert counts["evidence_discovery_reads"] == 3
     assert counts["sse_waits"] == 3
+
+
+def test_hosted_acceptance_probe_records_surfaces_and_fails_on_read_timeout(monkeypatch, capsys):
+    """AC5: hosted_acceptance() reads the 5 post-overview control-room routes, records body sizes
+    and cockpit meta.surfaces status/reason per round, and fails bounds_pass on any read_timeout.
+    """
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    state = {"round": 0, "inject_timeout": False, "seen_paths": []}
+    lock = threading.Lock()
+
+    class StubHandler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            return None
+
+        def do_GET(self):
+            with lock:
+                state["seen_paths"].append(self.path)
+                inject = state["inject_timeout"]
+            if self.path == "/bff/management/cockpit":
+                surfaces = {
+                    "management_cockpit": {"status": "degraded" if inject else "ok", "reason": "read_timeout" if inject else None},
+                    "human_inbox": {"status": "unavailable" if inject else "ok", "reason": "read_timeout" if inject else None},
+                    "runtime_health": {"status": "ok"},
+                }
+                body = json.dumps({"data": {"id": "management-cockpit"}, "meta": {"surfaces": surfaces}}).encode("utf-8")
+            else:
+                body = json.dumps({"data": {"route": self.path}, "meta": {}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), StubHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{server.server_port}"
+        monkeypatch.setenv("COCKPIT_AUTHORIZATION", "Bearer test-readonly")
+
+        # 1. Clean 2-round run passes bounds_pass and records all 5 routes + bytes + cockpit surfaces
+        rc_ok = hosted_acceptance([
+            "--pid", str(os.getpid()),
+            "--base-url", base_url,
+            "--rounds", "2",
+            "--interval-seconds", "0",
+            "--idle-seconds", "0",
+        ])
+        out_ok = json.loads(capsys.readouterr().out)
+        assert rc_ok == 0
+        assert out_ok["bounds_pass"] is True
+        assert out_ok["any_cockpit_read_timeout"] is False
+        assert out_ok["routes"] == list(DEFAULT_HOSTED_CONTROL_ROOM_ROUTES)
+        assert len(out_ok["rounds"]) == 2
+        for rnd in out_ok["rounds"]:
+            assert set(rnd["body_bytes"].keys()) == set(DEFAULT_HOSTED_CONTROL_ROOM_ROUTES)
+            assert all(b > 0 for b in rnd["body_bytes"].values())
+            assert rnd["cockpit_surfaces"]["runtime_health"] == {"status": "ok", "reason": None}
+            assert rnd["cockpit_read_timeouts"] == []
+
+        # 2. Any cockpit surface with reason == "read_timeout" makes bounds_pass False and exit 1
+        state["inject_timeout"] = True
+        rc_fail = hosted_acceptance([
+            "--pid", str(os.getpid()),
+            "--base-url", base_url,
+            "--rounds", "2",
+            "--interval-seconds", "0",
+            "--idle-seconds", "0",
+        ])
+        out_fail = json.loads(capsys.readouterr().out)
+        assert rc_fail == 1
+        assert out_fail["bounds_pass"] is False
+        assert out_fail["any_cockpit_read_timeout"] is True
+        assert out_fail["rounds"][0]["cockpit_surfaces"]["human_inbox"] == {
+            "status": "unavailable",
+            "reason": "read_timeout",
+        }
+        assert "human_inbox" in out_fail["rounds"][0]["cockpit_read_timeouts"]
+    finally:
+        server.shutdown()
+        server.server_close()

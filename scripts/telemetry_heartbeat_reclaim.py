@@ -884,6 +884,11 @@ async def run_reclaim_on_connection(
                 bff_health_sqlite_path=bff_health_sqlite_path,
                 extra_protected_event_ids=extra_protected_event_ids,
             )
+            if retention_result.status != "ok":
+                raise HeartbeatRetentionError(
+                    f"Retention pass did not complete cleanly before reclaim (status={retention_result.status}): "
+                    f"{retention_result.error}"
+                )
             retention_dict = retention_result.to_dict()
 
         reclaim_info = await execute_space_reclaim(

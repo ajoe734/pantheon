@@ -675,6 +675,7 @@ def test_price_only_factor_rule_does_not_require_decision_time() -> None:
 
 def _mutate(operator: str | None, seed: int = 7, artifact: dict[str, Any] | None = None):
     import random
+    from services.registry import factor_rule as fr
 
     from services.registry.factor_rule import mutate_factor_rule_structure
 
@@ -716,6 +717,7 @@ def test_add_filter_uses_catalogue_feature_and_declared_controls_then_remove_res
     assert lag["availability_lag_days"] >= get_feature_definition(desc["dataset"], desc["field"]).min_availability_lag_days
 
     import random
+    from services.registry import factor_rule as fr
 
     from services.registry.factor_rule import mutate_factor_rule_structure
 
@@ -792,3 +794,58 @@ def test_tx_daily_front_month_series_are_mirrored_with_declared_lag() -> None:
         definition = get_feature_definition("taifex_market_tx_daily", name)
         assert definition.min_availability_lag_days == lag_days_for("taifex_market_tx_daily", name) == 0
         assert definition.release_cadence == "daily"
+
+
+def test_trailing_bars_required_bounds_every_operator_exactly():
+    """The latest value over the last L bars equals the latest value over the whole history."""
+    import random
+    from services.registry import factor_rule as fr
+
+    ops = sorted(fr.TIME_SERIES_OPERATORS)
+    rng = random.Random(20261202)
+    close = [100.0 + rng.uniform(-5, 5) for _ in range(120)]
+    open_ = [c + rng.uniform(-1, 1) for c in close]
+    env = {"close": tuple(close), "open": tuple(open_)}
+    parameters = {"w": 5, "k": 3, "q": 0.3}
+    w, k, q = ({"const_param": n} for n in ("w", "k", "q"))
+    c, o = {"ref": "close"}, {"ref": "open"}
+    nodes = []
+    for op in ops:
+        arity = fr.OPERATOR_ARITY[op]
+        if op in {"lag", "delta", "pct_change"}:
+            nodes.append({"op": op, "args": [c, k]})
+        elif op == "ts_quantile":
+            nodes.append({"op": op, "args": [c, w, q]})
+        elif op in {"ts_corr", "ts_cov"}:
+            nodes.append({"op": op, "args": [c, o, w]})
+        elif op.startswith("ts_"):
+            nodes.append({"op": op, "args": [c, w]})
+        elif arity == 1:
+            nodes.append({"op": op, "args": [{"op": "sub", "args": [c, o]}]})
+        else:
+            nodes.append({"op": op, "args": [c, o]})
+    nodes.append({"op": "ts_mean", "args": [{"op": "delta", "args": [{"op": "sub", "args": [c, o]}, k]}, w]})
+    nodes.append({"op": "gt", "args": [{"op": "ts_zscore", "args": [c, w]}, {"op": "lag", "args": [o, k]}]})
+    checked = 0
+    for node in nodes:
+        try:
+            parsed = fr.parse_factor_expression(node, allow_literal_constants=False)
+        except fr.FactorRuleValidationError:
+            continue
+        need = fr.trailing_bars_required(parsed, parameters)
+        assert need is not None, node
+        try:
+            full = fr.evaluate_factor_expression(parsed, env, parameters)
+        except fr.FactorRuleValidationError:
+            full = None
+        for extra in (0, 1):
+            tail = {name: series[-(need + extra):] for name, series in env.items()}
+            try:
+                trimmed = fr.evaluate_factor_expression(parsed, tail, parameters)
+            except fr.FactorRuleValidationError:
+                trimmed = None
+            assert trimmed == full, (node, need, extra)
+        checked += 1
+    assert checked >= 30
+    assert fr.trailing_bars_required({"op": "mystery", "args": []}, parameters) is None
+    assert fr.trailing_bars_required({"ref": "signal"}, parameters) is None

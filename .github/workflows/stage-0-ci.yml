@@ -525,3 +525,42 @@ jobs:
           path: .artifacts/TJ-E2E-012/${{ github.run_id }}-${{ github.run_attempt }}
           if-no-files-found: error
           retention-days: 30
+
+  nightly-status:
+    name: Report nightly stage-0 status
+    if: ${{ always() && github.event_name == 'schedule' && github.ref == 'refs/heads/dev' }}
+    runs-on: ubuntu-latest
+    needs:
+      - discover
+      - baseline
+      - changed-verify
+      - changed-build-dry-run
+      - import-smoke-plan
+      - image-import-smoke
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Update nightly stage-0 failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          STAGE0_NEEDS_JSON: ${{ toJson(needs) }}
+        run: python3 scripts/ci_stage0.py report-nightly-status

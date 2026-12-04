@@ -10,6 +10,7 @@ import atexit
 import fcntl
 import hmac
 import json
+import logging
 import os
 import re
 import threading
@@ -18,7 +19,7 @@ import urllib.parse
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Iterator, Mapping
 from .tw_close_reconcile import COLLECTOR_PRICE_HISTORY_SOURCE_IDS
 
 from fastapi import HTTPException
@@ -67,6 +68,7 @@ from .connectors import (
 )
 from .chip_publication_schedule import (
     CHIP_PUBLICATION_SCHEDULES,
+    collector_publication_due_at,
     evaluate_chip_record_session,
     FINMIND_FUNDAMENTAL_PUBLICATION_DATASETS,
     finmind_fundamental_publication_fresh,
@@ -133,9 +135,12 @@ from .source_management_store import (
     SourceManagementContractError,
 )
 from .source_management_commands import (
+    PENDING_NEXT_COMPLETED_RUN,
     SourceCommandEngine,
     CommandPreconditionError,
     AdapterNotSupportedError,
+    record_run_observed_state,
+    record_unoffered_collector_observed_state,
 )
 from .api_models import (
     ConfigureConnectorRequest,
@@ -254,12 +259,19 @@ class _StartupStage:
         self.facts = facts
 
     def __enter__(self) -> dict[str, Any]:
+        self.facts.setdefault("rss_before_mb", _process_rss_mb())
         self._t0 = time.monotonic()
         return self.facts
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
         if exc_type is not None:
             self.facts["error"] = exc_type.__name__
+            # A typed construction failure (e.g. EvidenceBootstrapLockTimeout) carries the facts the stage line
+            # would otherwise have read from the object it never built.
+            failure_facts = getattr(exc, "startup_facts", None)
+            if isinstance(failure_facts, Mapping):
+                for key, value in failure_facts.items():
+                    self.facts.setdefault(key, value)
         self.clock.record(self.name, time.monotonic() - self._t0, self.facts)
         return False
 
@@ -1016,13 +1028,22 @@ class SourceIngestionRuntime:
         self.source_execution_lock = threading.RLock()
         # The dated security listing: the collector host's state, read through the bundle transport (no provider
         # egress from hosted), kept as one file. Mode: SOURCE_INGEST_SECURITY_LISTING_MODE off|shadow|enforce.
-        with startup.stage("listing_storage_writer_distillation_queue"):
+        # One stage line each (SOURCE-INGEST-COLD-START-CONSTRUCTION-STAGES-20261201; Root 35 measured the three
+        # together as listing_storage_writer_distillation_queue 38.4 s).
+        with startup.stage("hosted_listing", bytes=_file_size(self.DATA_DIR / HOSTED_STATE_FILENAME)):
             self.hosted_listing = HostedListing(self.DATA_DIR / HOSTED_STATE_FILENAME, transport=self._listing_transport)
             set_hosted_listing(self.hosted_listing)
+        with startup.stage("market_data_storage_writer"):
             self.market_data_storage_writer = MarketDataStorageWriter(
                 self.MARKET_DATA_STORAGE_ROOT, listing_provider=self.hosted_listing
             )
+        with startup.stage(
+            "distillation_job_queue",
+            bytes=_file_size(self.DISTILLATION_JOB_QUEUE_PATH),
+            wal_bytes=_file_size(Path(f"{self.DISTILLATION_JOB_QUEUE_PATH}-wal")),
+        ) as facts:
             self.distillation_job_queue = IngestDistillationJobQueue(self.DISTILLATION_JOB_QUEUE_PATH)
+            facts["open_check"] = getattr(self.distillation_job_queue, "open_check", None)
         with startup.stage("source_management_store"):
             self.source_management_store = build_source_management_store(self.DATA_DIR)
         self._STRATEGY_SEED_STORE_PATH = Path(
@@ -1045,6 +1066,7 @@ class SourceIngestionRuntime:
         self._evidence_pg_initialized_repo_id: int | None = None
         self._evidence_pg_last_append_id: int = 0
         self._evidence_pg_last_count: int = 0
+        self._run_winner_records: dict[str, tuple[str, SourceRecord]] = {}
         self._latest_record_cache_key: Any | None = None
         self._latest_record_cache_records: tuple[SourceRecord, ...] = ()
         self._latest_record_cache_value: dict[str, SourceRecord] = {}
@@ -1072,6 +1094,10 @@ class SourceIngestionRuntime:
         self.controller_readback_warm_error: str | None = None
         with startup.stage("warm_controller_readback"):
             self._warm_controller_readback(clock=startup)
+        # The whole-file queue check reads every page; it starts only now so it never competes with the warm-up.
+        start_queue_check = getattr(self.distillation_job_queue, "start_integrity_check", None)
+        if start_queue_check is not None:
+            start_queue_check()
         startup.total("runtime")
 
     def import_configured_connectors_if_changed(self, *, force: bool = False) -> Any | None:
@@ -1215,7 +1241,11 @@ class SourceIngestionRuntime:
 
     def _register_or_validate_connector(self, connector: SourceConnector) -> SourceConnector:
         connector = validate_external_source_connector(connector)
-        existing = self.manager.get_connector(connector.connector_id)
+        # The manager is only a process-local cache and starts empty in the bounded runtime.
+        # Compare against persisted ownership/contract even before a reconciler has warmed it,
+        # and prefer that authority if another process has updated a cached connector.
+        config = self.connector_store.get_config(connector.connector_id)
+        existing = config.connector if config is not None else self.manager.get_connector(connector.connector_id)
         if existing is None:
             return self.manager.register_connector(connector)
         incoming = connector.to_dict()
@@ -1229,6 +1259,7 @@ class SourceIngestionRuntime:
             stored = {**stored, "metadata": stored_metadata}
         if stored != incoming:
             raise SourceEvidenceError(f"Connector already registered with different contract: {connector.connector_id}")
+        self.manager.upsert_connector(existing)
         return existing
 
     def _assert_fetch_within_limit(self, fetch: ConfiguredFetchBody) -> None:
@@ -1378,14 +1409,33 @@ class SourceIngestionRuntime:
         if not _preordered_receipts:
             receipts = _ordered_run_receipts(receipts, runs)
         latest_receipt = receipts[-1] if receipts else None
-        latest_success_receipt = next(
-            (receipt for receipt in reversed(receipts) if receipt.status == "completed"),
-            None,
+        latest_success_receipt = None
+        last_failed_receipt = None
+        newest_source_receipt = None
+        newest_source_dt = None
+        future_limit = now + timedelta(seconds=self.SOURCE_TIMESTAMP_FUTURE_TOLERANCE_SECONDS)
+        # Publication-based connectors keep their existing latest-receipt contract.
+        publication_based = (
+            connector_id in CHIP_PUBLICATION_SCHEDULES
+            or connector_id in FINMIND_FUNDAMENTAL_PUBLICATION_DATASETS
         )
-        last_failed_receipt = next(
-            (receipt for receipt in reversed(receipts) if receipt.typed_failure is not None),
-            None,
-        )
+        # Completion order describes job health, not data recency: a backfill
+        # can finish after today's collection. Select both in one receipt pass.
+        for receipt in reversed(receipts):
+            if last_failed_receipt is None and receipt.typed_failure is not None:
+                last_failed_receipt = receipt
+            if receipt.status != "completed":
+                continue
+            if latest_success_receipt is None:
+                latest_success_receipt = receipt
+            if publication_based:
+                continue
+            candidate_dt = _parse_utc_datetime(receipt.source_timestamp)
+            if candidate_dt is not None and candidate_dt <= future_limit and (
+                newest_source_dt is None or candidate_dt > newest_source_dt
+            ):
+                newest_source_receipt = receipt
+                newest_source_dt = candidate_dt
 
         schedule_enabled = bool(schedule and schedule.enabled and schedule.interval_seconds > 0)
         last_success_at = (
@@ -1394,11 +1444,13 @@ class SourceIngestionRuntime:
             else (watermark.updated_at if watermark is not None and not receipts else None)
         )
         last_success_dt = _parse_utc_datetime(last_success_at)
-        source_timestamp = latest_success_receipt.source_timestamp if latest_success_receipt is not None else None
+        # Retain the latest completed receipt's diagnostics if none is valid.
+        source_receipt = newest_source_receipt or latest_success_receipt
+        source_timestamp = source_receipt.source_timestamp if source_receipt is not None else None
         source_timestamp_dt = _parse_utc_datetime(source_timestamp)
         source_timestamp_status = (
-            latest_success_receipt.source_timestamp_status
-            if latest_success_receipt is not None
+            source_receipt.source_timestamp_status
+            if source_receipt is not None
             else "missing"
         )
         if source_timestamp:
@@ -1408,6 +1460,10 @@ class SourceIngestionRuntime:
                 source_timestamp_status = "future"
             elif source_timestamp_status in {"unknown", "missing", "invalid", "future"}:
                 source_timestamp_status = "valid"
+        elif not publication_based and source_timestamp_status == "valid":
+            # Missing values cannot prove freshness; retain upstream failure
+            # diagnostics (e.g. an invalid provider value normalized to None).
+            source_timestamp_status = "missing"
         latest_run_at = self._run_effective_at(latest_run) if latest_run else None
         latest_run_status = self._run_status_value(latest_run) if latest_run else None
         next_due_at: str | None = None
@@ -1485,6 +1541,10 @@ class SourceIngestionRuntime:
             is_due = True
         else:
             due_at = last_success_dt + timedelta(seconds=schedule.interval_seconds)
+            # SOURCE-TW-SUSPENSION-SAME-DAY-COVERAGE: a publication slot may only make a pull earlier.
+            publication_due = collector_publication_due_at(connector_id, last_success_at=last_success_dt)
+            if publication_due is not None and publication_due < due_at:
+                due_at = publication_due
             next_due_at = due_at.replace(microsecond=0).isoformat().replace("+00:00", "Z")
             staleness_seconds = max(0, int((now - last_success_dt).total_seconds()))
             seconds_until_due = int((due_at - now).total_seconds())
@@ -1649,6 +1709,14 @@ class SourceIngestionRuntime:
                 runs_by_connector=grouped["runs_by_connector"],
                 connector_ids=(connector_id,),
             ).get(connector_id)
+            # Readback already paid for the record scan: seed the run-hook winner slot (legacy/cold
+            # instances) so the ingest path never has to scan for it.
+            latest_completed = next((r for r in reversed(receipts) if r.status == "completed"), None)
+            if latest_record is not None and latest_completed is not None and latest_completed.ingest_run_id:
+                with self._registry_cache_lock:
+                    held = self._run_winner_records.get(connector_id)
+                    if held is None or held[0] != str(latest_completed.ingest_run_id):
+                        self._run_winner_records[connector_id] = (str(latest_completed.ingest_run_id), latest_record)
         else:
             latest_record = None
         return self._connector_freshness_summary_from_snapshot(
@@ -1663,6 +1731,228 @@ class SourceIngestionRuntime:
             _preordered_receipts=True,
             _precomputed_latest_run=latest_run,
         )
+
+    def _note_run_winner_record(
+        self, connector_id: str, run_id: str, records: Sequence[SourceRecord]
+    ) -> None:
+        """Maintain the connector's receipt-bound freshness record from the run's own records.
+
+        The existing rank (``_source_record_rank_key``) is applied to the records the finished run
+        produced, with that run as the accepted run, so no stored record is read.  The winner is kept
+        per connector (one slot) and is only consulted while its run is the latest completed one.
+        """
+        if not run_id:
+            return
+        # Rejected rows are never persisted (pipeline keeps only non-rejected records), so they cannot
+        # be the receipt-bound freshness record; a run with only rejected rows delivered nothing new.
+        records = [record for record in records if not record.is_rejected]
+        if not records:
+            # A completed run that delivered nothing new (provider still serving the prior session, or
+            # every row deduped) keeps the previous winner: carry it forward to this run, in process or
+            # by the persisted pointer (keyed read), so the state stays run-derived.
+            with self._registry_cache_lock:
+                held = self._run_winner_records.get(connector_id)
+            if held is None:
+                carried = self._persisted_run_winner(connector_id, None)
+                if carried is not None:
+                    held = (run_id, carried)
+            if held is not None:
+                with self._registry_cache_lock:
+                    self._run_winner_records[connector_id] = (run_id, held[1])
+            return
+        active_symbols = _active_contract_symbols()
+        best: tuple[tuple[Any, ...], SourceRecord] | None = None
+        from .pipeline import with_source_ingest_run
+
+        for record in records:
+            # Rank the run's rows exactly as the durable projection will carry them.
+            stamped = with_source_ingest_run(record, run_id)
+            key = self._source_record_rank_key(stamped, run_id, active_symbols)
+            if best is None or key > best[0]:
+                best = (key, stamped)
+        if best is not None:
+            with self._registry_cache_lock:
+                self._run_winner_records[connector_id] = (run_id, best[1])
+
+    def _persisted_run_winner(self, connector_id: str, run_id: str | None) -> SourceRecord | None:
+        """The receipt-bound freshness record named by the instance's last run-derived snapshot (keyed read)."""
+        mgmt = self.source_management_store
+        instance = mgmt.get_instance_by_connector_id(connector_id)
+        if instance is None:
+            return None
+        # Bounded keyed read: at most the per-instance retention cap of snapshots, newest first. Command
+        # handlers (validate/canary) write snapshots without usage, so the pointer may sit behind them.
+        pointer = None
+        for snap in mgmt.list_observed_snapshots(instance.data_source_id, limit=int(getattr(mgmt, "max_observed_snapshots_per_instance", 100))):
+            candidate = (snap.usage or {}).get("freshness_input")
+            if isinstance(candidate, Mapping) and (run_id is None or str(candidate.get("run_id") or "") == run_id):
+                pointer = candidate
+                break
+        if pointer is None:
+            return None
+        source_id = str(pointer.get("source_id") or "")
+        record = self.evidence_repository.get_source_record(source_id) if source_id else None
+        if record is None or record.connector_id != connector_id:
+            return None
+        return record
+
+    def record_run_observed_state(
+        self,
+        connector_id: str,
+        *,
+        run_status: str,
+        records: Sequence[SourceRecord] = (),
+        run_id: str = "",
+    ) -> bool:
+        """Update the registered instance's observed state after one completed ingest run.
+
+        One connector-scoped freshness read (the same ``_connector_freshness_summary_from_snapshot``
+        rule as health readback) and one bounded store write; never scans the management store.
+        Best effort: an observed-state failure must not fail the ingest that already finished.
+        """
+        try:
+            store = self.store
+            if not hasattr(store, "read_connector_latest_freshness_facts"):
+                return False
+            if run_status == "completed":
+                self._note_run_winner_record(connector_id, run_id, records)
+            snapshot = store.read_connector_latest_freshness_facts(connector_id)
+            runs = snapshot["runs"]
+            # Facts are already in full-snapshot order (durable positions); re-sorting with one run would lose it.
+            receipts = tuple(snapshot["receipts"])
+            latest_run = max(reversed(runs), key=self._run_effective_at) if runs else None
+            config = self.connector_store.get_config(connector_id)
+            latest_record = None
+            freshness_input: dict[str, str] | None = None
+            pending_reason: str | None = None
+            if connector_id == "tw-twse-tpex-official-market" or connector_id in CHIP_PUBLICATION_SCHEDULES:
+                with self._registry_cache_lock:
+                    winner = self._run_winner_records.get(connector_id)
+                latest_completed = next((r for r in reversed(receipts) if r.status == "completed"), None)
+                if winner is not None and latest_completed is not None and winner[0] == latest_completed.ingest_run_id:
+                    latest_record = winner[1]
+                    freshness_input = {"run_id": winner[0], "source_id": winner[1].source_id}
+                elif latest_completed is not None:
+                    # Restart / cold cache: the pointer persisted with the last run-derived snapshot is
+                    # re-read by key (one lookup), only while it still names the latest completed run.
+                    latest_record = self._persisted_run_winner(connector_id, str(latest_completed.ingest_run_id))
+                    if latest_record is None:
+                        # No in-process winner and no persisted pointer (legacy/imported instance, or a command
+                        # snapshot hid it): read nothing from the evidence table. The next completed run writes
+                        # the pointer; until then the state reads pending_next_completed_run.
+                        pending_reason = PENDING_NEXT_COMPLETED_RUN
+                    if latest_record is not None:
+                        with self._registry_cache_lock:
+                            self._run_winner_records[connector_id] = (str(latest_completed.ingest_run_id), latest_record)
+                        freshness_input = {"run_id": str(latest_completed.ingest_run_id), "source_id": latest_record.source_id}
+            freshness = self._connector_freshness_summary_from_snapshot(
+                connector_id,
+                connector_metadata=(config.connector.metadata if config is not None else {}),
+                schedule=self.schedule_config_store.get_schedule(connector_id),
+                watermark=snapshot["watermarks"].get(connector_id),
+                runs=runs,
+                receipts=receipts,
+                now=datetime.now(timezone.utc),
+                latest_record=latest_record,
+                _preordered_receipts=True,
+                _precomputed_latest_run=latest_run,
+            )
+            return record_run_observed_state(
+                self.source_management_store,
+                connector_id=connector_id,
+                freshness=freshness,
+                run_status=run_status,
+                freshness_input=freshness_input,
+                pending_reason=pending_reason,
+            ) is not None
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "run-derived observed state update failed for %s", connector_id, exc_info=True
+            )
+            return False
+
+    def _connector_latest_freshness_summary(self, connector_id: str) -> Mapping[str, Any] | None:
+        """Compute connector-scoped freshness via O(1) maintained facts without full-store scans."""
+        store = self.store
+        if not hasattr(store, "read_connector_latest_freshness_facts"):
+            return None
+        snapshot = store.read_connector_latest_freshness_facts(connector_id)
+        runs = snapshot["runs"]
+        receipts = tuple(snapshot["receipts"])
+        latest_run = max(reversed(runs), key=self._run_effective_at) if runs else None
+        config = self.connector_store.get_config(connector_id)
+        return self._connector_freshness_summary_from_snapshot(
+            connector_id,
+            connector_metadata=(config.connector.metadata if config is not None else {}),
+            schedule=self.schedule_config_store.get_schedule(connector_id),
+            watermark=snapshot["watermarks"].get(connector_id),
+            runs=runs,
+            receipts=receipts,
+            now=datetime.now(timezone.utc),
+            latest_record=None,
+            _preordered_receipts=True,
+            _precomputed_latest_run=latest_run,
+        )
+
+    def record_unoffered_collector_observed_state(
+        self,
+        connector_id: str,
+        *,
+        offering: Mapping[str, Any],
+        freshness: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """Bounded change-only observed-state update for a Collector connector skipped with offered=False.
+
+        Reuses the caller's precomputed freshness summary when supplied (reconcile post-readback),
+        or computes connector-scoped freshness via O(1) maintained facts inside the store lock after
+        reading management prior. Stale readback never replaces a newer completed receipt, lineage,
+        watermark, or desired scope.
+        Best effort: never fails reconciliation or scheduling and never manufactures an ingest run.
+        """
+        if not isinstance(offering, Mapping) or offering.get("offered") is not False:
+            return False
+        try:
+            supplied_freshness = freshness if isinstance(freshness, Mapping) else None
+            return (
+                record_unoffered_collector_observed_state(
+                    self.source_management_store,
+                    connector_id=connector_id,
+                    offering=offering,
+                    freshness=supplied_freshness,
+                    freshness_provider=(
+                        None
+                        if supplied_freshness is not None
+                        else lambda: self._connector_latest_freshness_summary(connector_id)
+                    ),
+                )
+                is not None
+            )
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "unoffered collector observed state update failed for %s", connector_id, exc_info=True
+            )
+            return False
+
+    def _reconcile_unoffered_collector_observations(self, readback: Mapping[str, Any]) -> int:
+        """Project offered=False Collector statuses already present in reconcile post-readback."""
+        updated = 0
+        for item in readback.get("connectors") or ():
+            if not isinstance(item, Mapping):
+                continue
+            offering = item.get("collector_offering")
+            if not isinstance(offering, Mapping) or offering.get("offered") is not False:
+                continue
+            connector_id = str(item.get("connector_id") or "").strip()
+            if not connector_id:
+                continue
+            freshness = item.get("freshness") if isinstance(item.get("freshness"), Mapping) else None
+            if self.record_unoffered_collector_observed_state(
+                connector_id,
+                offering=offering,
+                freshness=freshness,
+            ):
+                updated += 1
+        return updated
 
     def _warm_snapshot_lookup(self) -> None:
         """Run the first due universe sweep once, before readiness, instead of inside the first lookup.
@@ -2417,6 +2707,52 @@ class SourceIngestionRuntime:
 
         return tuple(repo._source_records.values())
 
+    @staticmethod
+    def _source_record_rank_key(
+        record: SourceRecord, target_run_id: str, active_symbols: Iterable[str]
+    ) -> tuple[Any, ...]:
+        cid = record.connector_id
+        # Historical sweeps grow this population on every tick. Ranking only
+        # reads scalar metadata; avoid allocating serialized record and
+        # metadata mappings for every stored row in each readback.
+        rec_meta = record.metadata or {}
+        norm_row = rec_meta.get("normalized_row") if isinstance(rec_meta.get("normalized_row"), dict) else {}
+        rec_run_id = str(rec_meta.get("source_ingest_run_id") or rec_meta.get("ingest_run_id") or "")
+        is_accepted_run = 1 if (target_run_id and rec_run_id == target_run_id) else 0
+
+        dataset = str(rec_meta.get("dataset") or norm_row.get("dataset") or "")
+        is_price = 1 if dataset == "tw_price_daily" or dataset.endswith("_price_daily") else 0
+
+        symbol = str(rec_meta.get("symbol") or norm_row.get("symbol") or "").strip().upper()
+        is_active_symbol = 1 if (active_symbols and symbol in active_symbols) else 0
+
+        rec_avail = str(
+            rec_meta.get("available_time")
+            or rec_meta.get("date")
+            or norm_row.get("available_time")
+            or norm_row.get("date")
+            or ""
+        )
+        rec_created = (
+            record.created_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+            if isinstance(record.created_at, datetime) else str(record.created_at or "")
+        )
+        source_id = str(record.source_id or "")
+
+        if cid in COLLECTOR_PRICE_HISTORY_SOURCE_IDS:
+            # The collector backfills oldest-first after a same-day close is admitted, so the
+            # latest completed run can be an older session; newest admitted session wins.
+            # Rank by the validated trade date / event time, never available_time: the collector
+            # sets available_time to fetched_at, so a later backfill fetch would otherwise displace
+            # a newer close.
+            rec_session = str(
+                rec_meta.get("trade_date") or norm_row.get("trade_date") or str(rec_meta.get("event_time") or "")[:10]
+            )[:10]
+            rec_key = (is_price, rec_session, is_accepted_run, is_active_symbol, rec_avail, rec_created, source_id)
+        else:
+            rec_key = (is_accepted_run, is_price, is_active_symbol, rec_avail, rec_created, source_id)
+        return rec_key
+
     def _latest_source_record_by_connector(
         self,
         receipts_by_connector: Mapping[str, Sequence[IngestReceipt]] | None = None,
@@ -2472,46 +2808,7 @@ class SourceIngestionRuntime:
         latest: dict[str, tuple[tuple[Any, ...], SourceRecord]] = {}
         for record in records:
             cid = record.connector_id
-            # Historical sweeps grow this population on every tick. Ranking only
-            # reads scalar metadata; avoid allocating serialized record and
-            # metadata mappings for every stored row in each readback.
-            rec_meta = record.metadata or {}
-            norm_row = rec_meta.get("normalized_row") if isinstance(rec_meta.get("normalized_row"), dict) else {}
-            rec_run_id = str(rec_meta.get("source_ingest_run_id") or rec_meta.get("ingest_run_id") or "")
-            target_run_id = latest_run_by_connector.get(cid, "")
-            is_accepted_run = 1 if (target_run_id and rec_run_id == target_run_id) else 0
-
-            dataset = str(rec_meta.get("dataset") or norm_row.get("dataset") or "")
-            is_price = 1 if dataset == "tw_price_daily" or dataset.endswith("_price_daily") else 0
-
-            symbol = str(rec_meta.get("symbol") or norm_row.get("symbol") or "").strip().upper()
-            is_active_symbol = 1 if (active_symbols and symbol in active_symbols) else 0
-
-            rec_avail = str(
-                rec_meta.get("available_time")
-                or rec_meta.get("date")
-                or norm_row.get("available_time")
-                or norm_row.get("date")
-                or ""
-            )
-            rec_created = (
-                record.created_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-                if isinstance(record.created_at, datetime) else str(record.created_at or "")
-            )
-            source_id = str(record.source_id or "")
-
-            if cid in COLLECTOR_PRICE_HISTORY_SOURCE_IDS:
-                # The collector backfills oldest-first after a same-day close is admitted, so the
-                # latest completed run can be an older session; newest admitted session wins.
-                # Rank by the validated trade date / event time, never available_time: the collector
-                # sets available_time to fetched_at, so a later backfill fetch would otherwise displace
-                # a newer close.
-                rec_session = str(
-                    rec_meta.get("trade_date") or norm_row.get("trade_date") or str(rec_meta.get("event_time") or "")[:10]
-                )[:10]
-                rec_key = (is_price, rec_session, is_accepted_run, is_active_symbol, rec_avail, rec_created, source_id)
-            else:
-                rec_key = (is_accepted_run, is_price, is_active_symbol, rec_avail, rec_created, source_id)
+            rec_key = self._source_record_rank_key(record, latest_run_by_connector.get(cid, ""), active_symbols)
             if cid not in latest or rec_key > latest[cid][0]:
                 latest[cid] = (rec_key, record)
 
@@ -2524,7 +2821,43 @@ class SourceIngestionRuntime:
             return result
         return {cid: rec for cid, rec in result.items() if cid in target_cids}
 
-    def _collector_offerings(self, configs: Sequence[ConfiguredConnector]) -> dict[str, dict[str, Any]]:
+    @staticmethod
+    def _collector_has_consumed(
+        config: ConfiguredConnector,
+        *,
+        watermark: Any,
+        receipts: Sequence[IngestReceipt],
+        fetch_state: Mapping[str, Any] | None,
+    ) -> bool:
+        """True once the connector has any cursor/watermark or completed ingest receipt."""
+        if watermark is not None and str(getattr(watermark, "value", None) or "").strip():
+            return True
+        if any(getattr(receipt, "status", None) == "completed" for receipt in receipts):
+            return True
+        fetch = getattr(config, "fetch", None)
+        if isinstance(fetch, Mapping):
+            if str(fetch.get("next_watermark") or "").strip():
+                return True
+            request = fetch.get("request")
+            if isinstance(request, Mapping) and (
+                str(request.get("cursor") or "").strip()
+                or str(request.get("watermark") or "").strip()
+            ):
+                return True
+        if isinstance(fetch_state, Mapping):
+            outcome = fetch_state.get("collector_outcome")
+            if isinstance(outcome, Mapping) and str(outcome.get("next_cursor") or "").strip():
+                return True
+        return False
+
+    def _collector_offerings(
+        self,
+        configs: Sequence[ConfiguredConnector],
+        *,
+        watermarks: Mapping[str, Any] | None = None,
+        receipts_by_connector: Mapping[str, Sequence[IngestReceipt]] | None = None,
+        fetch_states: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> dict[str, dict[str, Any]]:
         from .connectors.collector_bundle import (
             COLLECTOR_BUNDLE_ADAPTER_TOKEN, CollectorBundleAdapter, HttpBundleTransport,
             collector_host, operation_deadline, source_offering,
@@ -2532,6 +2865,9 @@ class SourceIngestionRuntime:
         documents: dict[str, Any] = {}
         offerings = {}
         reconciler = self._source_provisioning_reconciler()
+        resolved_watermarks = watermarks
+        resolved_receipts = receipts_by_connector
+        resolved_fetch_states = fetch_states
         for config in configs:
             undefined = reconciler.undefined_reason(config)
             if undefined is not None:
@@ -2557,12 +2893,41 @@ class SourceIngestionRuntime:
                         ).read_status()
                     except SourceEvidenceError:
                         documents[host] = None  # unavailable/malformed capability is never invented
-            offerings[config.connector.connector_id] = source_offering(documents[host], str(spec.get("source_id") or ""))
+            if resolved_watermarks is None or resolved_receipts is None:
+                grouped = self._grouped_freshness_snapshot()
+                if resolved_watermarks is None:
+                    resolved_watermarks = grouped["watermarks"]
+                if resolved_receipts is None:
+                    resolved_receipts = grouped["ordered_receipts_by_connector"]
+            if resolved_fetch_states is None:
+                if hasattr(self.connector_store, "read_snapshot"):
+                    _, resolved_fetch_states = self.connector_store.read_snapshot()
+                else:
+                    resolved_fetch_states = {}
+            connector_id = config.connector.connector_id
+            fetch_state = resolved_fetch_states.get(connector_id)
+            if (
+                fetch_state is None
+                and fetch_states is None
+                and not hasattr(self.connector_store, "read_snapshot")
+                and hasattr(self.connector_store, "get_fetch_state")
+            ):
+                fetch_state = self.connector_store.get_fetch_state(connector_id)
+            has_consumed = self._collector_has_consumed(
+                config,
+                watermark=resolved_watermarks.get(connector_id),
+                receipts=resolved_receipts.get(connector_id, ()),
+                fetch_state=fetch_state,
+            )
+            offerings[connector_id] = source_offering(
+                documents[host],
+                str(spec.get("source_id") or ""),
+                has_consumed=has_consumed,
+            )
         return offerings
 
     def _controller_connector_readbacks(self) -> list[dict[str, Any]]:
         configs, fetch_states = self.connector_store.read_snapshot()
-        offerings = self._collector_offerings(configs)
         schedules = {
             schedule.connector_id: schedule
             for schedule in self.schedule_config_store.list_schedules()
@@ -2572,6 +2937,12 @@ class SourceIngestionRuntime:
         receipts_by_connector = grouped["ordered_receipts_by_connector"]
         latest_run_by_connector = grouped["latest_run_by_connector"]
         watermarks = grouped["watermarks"]
+        offerings = self._collector_offerings(
+            configs,
+            watermarks=watermarks,
+            receipts_by_connector=receipts_by_connector,
+            fetch_states=fetch_states,
+        )
         observed_at = datetime.now(timezone.utc)
         latest_by_connector = self._latest_source_record_by_connector(
             receipts_by_connector=receipts_by_connector,
@@ -2685,7 +3056,9 @@ class SourceIngestionRuntime:
         controller_state = read_controller_state(self.CONTROLLER_STATE_PATH)
         requirement_snapshot = self.requirement_snapshot_store.latest
         dlq_summary = self._dlq_readback_summary()
-        if hasattr(self.evidence_repository, "_source_records"):
+        if hasattr(self.evidence_repository, "_source_records") and getattr(
+            self.evidence_repository, "startup_replay", True
+        ):
             source_record_count = len(self.evidence_repository._source_records)
         else:
             source_record_count = len(self._sync_and_list_source_records())
@@ -2774,6 +3147,9 @@ class SourceIngestionRuntime:
         skipped_items = self._dedupe_skipped(
             [*self._skipped_requirements(results), *skipped_items, *self._undefined_stored_records(reconciler)]
         )
+        post_readback = self._controller_readback_payload()
+        if not request.dry_run and not summary["conflicts"] and not summary["unsupported"]:
+            self._reconcile_unoffered_collector_observations(post_readback)
         return {
             "schema_version": "persona_source_provisioning_response.v1",
             "controller": "persona_source_provisioning_reconciler",
@@ -2789,7 +3165,7 @@ class SourceIngestionRuntime:
             "skipped_count": len(skipped_items),
             "accepted_requirement_snapshot": accepted_snapshot.to_dict() if accepted_snapshot is not None else None,
             "pre_readback": pre_readback,
-            "post_readback": self._controller_readback_payload(),
+            "post_readback": post_readback,
         }
 
     def _connector_for_job(self, request: TriggerIngestJobRequest) -> SourceConnector:

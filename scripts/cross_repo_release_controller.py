@@ -81,6 +81,13 @@ RATE_LIMIT_FALLBACK_WAIT_SECONDS = 60.0
 RATE_LIMIT_RESET_SLACK_SECONDS = 1.0
 FETCH_MAX_ATTEMPTS = 3
 FETCH_BACKOFF_SECONDS = 1.0
+TRANSIENT_TRANSPORT_ERRORS = (
+    http.client.HTTPException,
+    ConnectionError,
+    TimeoutError,
+    urllib.error.URLError,
+)
+RUN_DISCOVERY_LOOKBACK_SECONDS = 120
 
 
 def rate_limit_wait_seconds(
@@ -324,12 +331,7 @@ def fetch_url_json(
             if exc.code < 500:
                 raise
             last = exc
-        except (
-            urllib.error.URLError,
-            TimeoutError,
-            ConnectionError,
-            http.client.HTTPException,
-        ) as exc:
+        except TRANSIENT_TRANSPORT_ERRORS as exc:
             last = exc
         else:
             return json.loads(raw.decode("utf-8"))
@@ -733,12 +735,6 @@ class ExpectedRun:
 
 
 TRANSIENT_HTTP_STATUS_CODES = frozenset({502, 503, 504})
-TRANSIENT_TRANSPORT_ERRORS = (
-    http.client.RemoteDisconnected,
-    ConnectionResetError,
-    TimeoutError,
-    urllib.error.URLError,
-)
 GET_RETRY_MAX_ATTEMPTS = 4
 GET_RETRY_BASE_DELAY_SECONDS = 0.5
 
@@ -869,10 +865,17 @@ class GitHubClient:
                 f"GitHub API {method} {path} returned invalid JSON"
             ) from exc
 
-    def list_runs(self, workflow: str, *, branch: str = FRONTEND_BRANCH) -> list[dict[str, Any]]:
-        query = urllib.parse.urlencode(
-            {"branch": branch, "event": "workflow_dispatch", "per_page": 100}
-        )
+    def list_runs(
+        self, workflow: str, *, branch: str = FRONTEND_BRANCH,
+        created: str | None = None,
+    ) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {
+            "branch": branch, "event": "workflow_dispatch", "per_page": 100,
+        }
+        if created is not None:
+            params["created"] = created
+        query = urllib.parse.urlencode(params)
+        print(f"GitHub workflow run listing: {workflow}?{query}", file=sys.stderr)
         payload = self.request(
             "GET",
             f"/repos/{self.repository}/actions/workflows/{workflow}/runs?{query}",
@@ -964,9 +967,15 @@ def dispatch_and_wait(
     poll_seconds: float,
     sleep: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
+    # Fix the lower bound before the baseline read so it covers both existing
+    # runs and the dispatch, including a small allowance for clock skew. Keep
+    # the page capacity to preserve detection of simultaneous matching runs.
+    created = ">=" + (
+        datetime.now(UTC) - timedelta(seconds=RUN_DISCOVERY_LOOKBACK_SECONDS)
+    ).isoformat(timespec="seconds").replace("+00:00", "Z")
     existing_ids = {
         run.get("id")
-        for run in client.list_runs(expected.workflow, branch=FRONTEND_BRANCH)
+        for run in client.list_runs(expected.workflow, branch=FRONTEND_BRANCH, created=created)
         if run.get("id")
     }
     # Workflow definitions are dispatched from the trusted execute-plans/dev
@@ -979,7 +988,7 @@ def dispatch_and_wait(
     while time.monotonic() < deadline:
         matches = [
             run
-            for run in client.list_runs(expected.workflow, branch=FRONTEND_BRANCH)
+            for run in client.list_runs(expected.workflow, branch=FRONTEND_BRANCH, created=created)
             if run.get("id") not in existing_ids
             and str(run.get("display_title") or "") == expected.title
         ]
