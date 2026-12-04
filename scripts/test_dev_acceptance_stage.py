@@ -183,6 +183,7 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
         "probe:mgmt-evolution-pages-readable",
         "probe:mgmt-registry-pages-readable",
         "probe:mgmt-strategy-meeting-research-readable",
+        "probe:paper-corporate-action-quantity",
         "probe:paper-ledger-carry-across-bindings",
         "probe:paper-parked-decision-superseded",
         "probe:paper-parked-operator-pause",
@@ -201,10 +202,12 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
     assert container_services_seen == [
         "source-ingest-scheduler",
         "paper-fleet-reconciler",
+        "paper-fleet-reconciler",
         "paper-signal-producer",
         "paper-signal-producer",
     ]
     for probe_id in ("probe:cockpit-roster-under-concurrent-reads",
+                     "probe:paper-corporate-action-quantity",
                      "probe:paper-ledger-carry-across-bindings",
                      "probe:paper-parked-decision-superseded", "probe:paper-parked-operator-pause", "probe:paper-producer-functional",
                      "probe:paper-risk-journey", "probe:paper-risk-policy-binding",
@@ -213,6 +216,8 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
                      "probe:trade-journey-quantity-adjustment"):
         risk_probe = next(r for r in results if r["id"] == probe_id)
         assert risk_probe["status"] == "skipped" and risk_probe["exit_code"] == 77
+    ca_probe = next(r for r in results if r["id"] == "probe:paper-corporate-action-quantity")
+    assert ca_probe["owner"] == "PAPER-QUANTITY-CORPORATE-ACTION-ADJUST-20261202"
     ledger_probe = next(r for r in results if r["id"] == "probe:paper-ledger-carry-across-bindings")
     assert ledger_probe["owner"] == "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202"
     pause_probe = next(r for r in results if r["id"] == "probe:paper-parked-operator-pause")
@@ -1833,16 +1838,17 @@ def test_compose_service_header_parsing_and_repo_declarations(tmp_path):
     assert runner_calls == []
     assert all(r["status"] == "failed" for r in results[1:])
 
-    # The four hosted-input probes in the repository declare their exact compose services; all others stay runner-side.
+    # The five hosted-input probes in the repository declare their exact compose services; all others stay runner-side.
     repo_probes = {p["id"]: p for p in stage.discover_probes(Path(__file__).resolve().parent.parent / "acceptance" / "probes")}
     expected_container = {
+        "probe:paper-corporate-action-quantity": "paper-fleet-reconciler",
         "probe:paper-ledger-carry-across-bindings": "paper-fleet-reconciler",
         "probe:paper-parked-decision-superseded": "paper-signal-producer",
         "probe:paper-parked-operator-pause": "paper-signal-producer",
         "probe:daily-bars-volume": "source-ingest-scheduler",
     }
     assert {pid: p["compose_service"] for pid, p in repo_probes.items() if p["compose_service"]} == expected_container
-    assert stage.plan([], list(repo_probes.values()))["container_probes"] == 4
+    assert stage.plan([], list(repo_probes.values()))["container_probes"] == 5
 
 
 def test_runner_versus_container_dispatch_streams_probe_and_acceptance_helpers_without_secrets(tmp_path):

@@ -128,6 +128,7 @@ PERMANENT_TELEMETRY_EVENT_TYPES: tuple[str, ...] = (
 CANONICAL_FILL_AND_REJECTION_EVENT_TYPES: tuple[str, ...] = (
     "paper_fill_simulated",
     "paper_futures_settled",
+    "paper_corporate_action_adjusted",
     "order_filled",
     "fill_received",
     "fill_observation",
@@ -164,6 +165,7 @@ LIFECYCLE_IDENTITY_EVENT_TYPES: tuple[str, ...] = (
     "position_snapshot",
     "position_snapshot_received",
     "broker_position_snapshot",
+    "paper_corporate_action_adjusted",
     "reconciliation_completed",
     "reconciliation_failed",
 )
