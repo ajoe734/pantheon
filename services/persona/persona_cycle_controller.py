@@ -209,10 +209,27 @@ class CaseFileTurnOutput(BaseModel):
 
 
 _DUPLICATED_ACTION_CASE_FIELDS = ("review_decision", "prior_submission", "reviewer_sources")
+_BOOK_IDENTITY_KEYS = ("member_id", "artifact_id", "checksum", "envelope_checksum", "binding_id", "as_of", "version")
+_LIFECYCLE_SCOPE_KEYS = ("tenant_id", "runtime_id", "binding_id", "persona_capital_binding_id")
 
 
 def _prompt_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, allow_nan=False)
+
+
+def _prompt_json_bytes(value: Any) -> int:
+    return len(_prompt_json(value).encode("utf-8"))
+
+
+def _json_equal(a: Any, b: Any) -> bool:
+    """Type-aware structural equality for JSON values (distinguishes bool/int/float)."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, Mapping):
+        return len(a) == len(b) and all(k in b and _json_equal(v, b[k]) for k, v in a.items())
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_json_equal(x, y) for x, y in zip(a, b))
+    return a == b
 
 
 def _truncate_utf8(text: str, max_bytes: int) -> str:
@@ -228,7 +245,8 @@ def _project_case_file_for_prompt(case_file: Mapping[str, Any], observe: Mapping
     """Replace byte-identical CaseFile copies of Observe meeting_actions fields with citation anchors.
 
     Persisted case files are never mutated. Matching review metadata, source
-    identities and prior-work previews become anchors pointing back to Observe.
+    identities, verified-result copies and prior-work previews become anchors
+    pointing back to Observe.
     """
     projected = dict(case_file)
     actions = observe.get("meeting_actions")
@@ -262,17 +280,17 @@ def _project_case_file_for_prompt(case_file: Mapping[str, Any], observe: Mapping
         new_sf = dict(sf)
         new_item = dict(item)
         item_changed = False
-        matching_fields = {k for k in sf if k in obs_row and sf[k] == obs_row[k]}
+        matching_fields = {k for k in sf if k in obs_row and _json_equal(sf[k], obs_row[k])}
         # Source identities are repeated in the case anchor; full bounded text
         # and all snapshot fields already occur in Observe.
         from services.consultation.meeting_outputs import source_identity
-        if item.get("evidence_refs") == [source_identity(r) for r in obs_row.get("evidence_refs", [])]:
+        if _json_equal(item.get("evidence_refs"), [source_identity(r) for r in obs_row.get("evidence_refs", [])]):
             anchor = {"observe_ref": f"Observe.meeting_actions.{lane}[ticket_id={tid}].evidence_refs"}
-            if len(_prompt_json(anchor)) < len(_prompt_json(item.get("evidence_refs"))):
+            if _prompt_json_bytes(anchor) < _prompt_json_bytes(item.get("evidence_refs")):
                 new_item["evidence_refs"] = anchor
                 item_changed = True
         for field in _DUPLICATED_ACTION_CASE_FIELDS:
-            same = field in new_sf and field in obs_row and new_sf[field] == obs_row[field]
+            same = field in new_sf and field in obs_row and _json_equal(new_sf[field], obs_row[field])
             if field == "prior_submission" and not same:
                 # A large persisted anchor can carry a shorter duplicate note
                 # preview. Only collapse explicit truncation of the same text.
@@ -287,7 +305,7 @@ def _project_case_file_for_prompt(case_file: Mapping[str, Any], observe: Mapping
             if same:
                 matching_fields.add(field)
                 anchor = {"observe_ref": f"Observe.meeting_actions.{lane}[ticket_id={tid}].{field}"}
-                if len(_prompt_json(anchor).encode("utf-8")) < len(_prompt_json(new_sf[field]).encode("utf-8")):
+                if _prompt_json_bytes(anchor) < _prompt_json_bytes(new_sf[field]):
                     new_sf[field] = anchor
                     item_changed = True
         if "reviewer_sources" in obs_row and set(sf) <= matching_fields:
@@ -295,6 +313,16 @@ def _project_case_file_for_prompt(case_file: Mapping[str, Any], observe: Mapping
             item_changed = True
             # The original source-preview excerpt is also repeated in Observe.
             new_item["excerpt"] = f"[{obs_row.get('state')}] {obs_row.get('deliverable', '')}"[:400]
+        elif (kind == "meeting_action_result" and "observe_ref" not in sf and matching_fields
+              and obs_row.get("ticket_id") == tid
+              and ("revision" not in sf or _json_equal(sf["revision"], obs_row.get("revision")))
+              and ("state" not in sf or _json_equal(sf["state"], obs_row.get("state")))
+              and ("accepted" not in sf or _json_equal(sf["accepted"], obs_row.get("accepted")))):
+            diff_sf = {k: v for k, v in sf.items() if k not in matching_fields}
+            candidate_sf = {"observe_ref": f"Observe.meeting_actions.{lane}[ticket_id={tid}]", **diff_sf}
+            if _prompt_json_bytes(candidate_sf) < _prompt_json_bytes(sf):
+                new_sf = candidate_sf
+                item_changed = True
         if item_changed:
             changed = True
             new_items.append({**new_item, "subject_fields": new_sf})
@@ -379,8 +407,12 @@ def _project_observe_for_prompt(observe: Mapping[str, Any]) -> dict[str, Any]:
     """Replace byte-identical nested Observe copies with anchors for prompt rendering only.
 
     Persisted Observe bundles are never mutated. Telemetry rows repeat virtual
-    books already present under Observe.books and recent pool observations
-    already present under Observe.observations.
+    books already present under Observe.books (differing only where Observe.books
+    overlays net_of_costs onto the same member book), recent pool observations
+    already present at the tail of Observe.observations, elided latest_valued
+    copies of last_valued[-1], and top-level runtime identity fields repeated
+    inside last_lifecycle_identity. Any differing valuation, snapshot, position,
+    or metadata field is retained verbatim.
     """
     projected = dict(observe)
     telemetry = observe.get("telemetry")
@@ -390,7 +422,7 @@ def _project_observe_for_prompt(observe: Mapping[str, Any]) -> dict[str, Any]:
     observations = observe.get("observations") if isinstance(observe.get("observations"), list) else []
     changed = False
     new_telemetry = []
-    for row in telemetry:
+    for idx, row in enumerate(telemetry):
         if not isinstance(row, Mapping):
             new_telemetry.append(row)
             continue
@@ -400,22 +432,65 @@ def _project_observe_for_prompt(observe: Mapping[str, Any]) -> dict[str, Any]:
             new_books = []
             books_changed = False
             for book in row["member_virtual_books"]:
-                mid = (book.get("member_id") or book.get("artifact_id")) if isinstance(book, Mapping) else None
-                if isinstance(mid, str) and mid and mid in books and books[mid] == book:
-                    anchor = {"observe_ref": f"Observe.books[{mid}]"}
-                    if len(_prompt_json(anchor).encode("utf-8")) < len(_prompt_json(book).encode("utf-8")):
-                        new_books.append(anchor)
-                        books_changed = True
-                        continue
+                if isinstance(book, Mapping) and "observe_ref" not in book:
+                    mid = book.get("member_id") or book.get("artifact_id")
+                    target = books.get(mid) if isinstance(mid, str) and mid else None
+                    if (isinstance(target, Mapping) and "observe_ref" not in target
+                            and set(target) <= set(book)
+                            and all(
+                                (k not in book and k not in target)
+                                or (k in book and k in target and _json_equal(book[k], target[k]))
+                                for k in _BOOK_IDENTITY_KEYS
+                            )):
+                        diff = {k: v for k, v in book.items() if k not in target or not _json_equal(target[k], v)}
+                        anchor = {"observe_ref": f"Observe.books[{mid}]", **diff}
+                        if _prompt_json_bytes(anchor) < _prompt_json_bytes(book):
+                            new_books.append(anchor)
+                            books_changed = True
+                            continue
                 new_books.append(book)
             if books_changed:
                 new_row["member_virtual_books"] = new_books
                 row_changed = True
-        if observations and row.get("pool_observations") == observations:
-            anchor = {"observe_ref": "Observe.observations"}
-            if len(_prompt_json(anchor).encode("utf-8")) < len(_prompt_json(row["pool_observations"]).encode("utf-8")):
-                new_row["pool_observations"] = anchor
-                row_changed = True
+        po = row.get("pool_observations")
+        if observations and isinstance(po, list) and po:
+            if _json_equal(po, observations):
+                anchor = {"observe_ref": "Observe.observations"}
+                if _prompt_json_bytes(anchor) < _prompt_json_bytes(po):
+                    new_row["pool_observations"] = anchor
+                    row_changed = True
+            elif len(po) < len(observations) and _json_equal(observations[-len(po):], po):
+                anchor = {"observe_ref": f"Observe.observations[-{len(po)}:]"}
+                if _prompt_json_bytes(anchor) < _prompt_json_bytes(po):
+                    new_row["pool_observations"] = anchor
+                    row_changed = True
+        for key, value in row.items():
+            if (key.endswith("_elided") and isinstance(value, Mapping)
+                    and isinstance(value.get("last_valued"), list) and value["last_valued"]
+                    and "latest_valued" in value
+                    and not (isinstance(value["latest_valued"], Mapping) and "observe_ref" in value["latest_valued"])
+                    and _json_equal(value["latest_valued"], value["last_valued"][-1])):
+                anchor = {"observe_ref": f"Observe.telemetry[{idx}].{key}.last_valued[-1]"}
+                if _prompt_json_bytes(anchor) < _prompt_json_bytes(value["latest_valued"]):
+                    new_row[key] = {**value, "latest_valued": anchor}
+                    row_changed = True
+        lli = row.get("last_lifecycle_identity")
+        if (isinstance(lli, Mapping) and "observe_ref" not in lli and "same_fields" not in lli
+                and all(k not in lli or (k in new_row and _json_equal(lli[k], new_row[k]))
+                        for k in _LIFECYCLE_SCOPE_KEYS)):
+            same_fields = [
+                k for k in lli
+                if k != "last_lifecycle_identity" and k in new_row
+                and not (isinstance(new_row[k], Mapping) and "observe_ref" in new_row[k])
+                and _json_equal(lli[k], new_row[k])
+            ]
+            if same_fields:
+                same_set = set(same_fields)
+                diff = {k: v for k, v in lli.items() if k not in same_set}
+                anchor = {"observe_ref": f"Observe.telemetry[{idx}]", "same_fields": same_fields, **diff}
+                if _prompt_json_bytes(anchor) < _prompt_json_bytes(lli):
+                    new_row["last_lifecycle_identity"] = anchor
+                    row_changed = True
         if row_changed:
             changed = True
             new_telemetry.append(new_row)
@@ -660,6 +735,49 @@ def _revision_prompt_suffix(output: Any, proposal_cases: Mapping[str, Mapping[st
     )
 
 
+def _project_proposal_case_against_cycle_case(
+    proposal_case: Mapping[str, Any],
+    cycle_case: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Anchor byte-identical ProposalCaseFiles items back to CaseFile while keeping every item_id."""
+    groups = proposal_case.get("groups")
+    cycle_groups = cycle_case.get("groups")
+    if not isinstance(groups, Mapping) or not isinstance(cycle_groups, Mapping):
+        return dict(proposal_case)
+    changed = False
+    new_groups = dict(groups)
+    for gname, group in groups.items():
+        c_group = cycle_groups.get(gname)
+        if (not isinstance(group, Mapping) or not isinstance(group.get("items"), list)
+                or not isinstance(c_group, Mapping) or not isinstance(c_group.get("items"), list)):
+            continue
+        cycle_by_id = {
+            it["item_id"]: it for it in c_group["items"]
+            if isinstance(it, Mapping) and isinstance(it.get("item_id"), str) and it["item_id"]
+        }
+        if not cycle_by_id:
+            continue
+        group_changed = False
+        new_items = []
+        for item in group["items"]:
+            iid = item.get("item_id") if isinstance(item, Mapping) else None
+            if (isinstance(iid, str) and iid in cycle_by_id
+                    and "case_file_ref" not in item
+                    and _json_equal(item, cycle_by_id[iid])):
+                anchor = {"item_id": iid, "case_file_ref": f"CaseFile.groups.{gname}[item_id={iid}]"}
+                if _prompt_json_bytes(anchor) < _prompt_json_bytes(item):
+                    new_items.append(anchor)
+                    group_changed = True
+                    continue
+            new_items.append(item)
+        if group_changed:
+            changed = True
+            new_groups[gname] = {**group, "items": new_items}
+    if not changed:
+        return dict(proposal_case)
+    return {**proposal_case, "groups": new_groups}
+
+
 def build_proposal_case_prompt(persona: Mapping[str, Any], observe: Mapping[str, Any], cycle_case: Mapping[str, Any],
                                output: Any, proposal_cases: Mapping[int, Mapping[str, Any]]) -> str:
     """Second run: show the actual decision case file of each proposal before it is finalized."""
@@ -672,8 +790,21 @@ def build_proposal_case_prompt(persona: Mapping[str, Any], observe: Mapping[str,
     projected_cases = {str(i): _project_case_file_for_prompt(c, bounded) for i, c in proposal_cases.items()}
     projected_observe = _project_observe_for_prompt(bounded)
     projected_suffix = _revision_prompt_suffix(output, projected_cases)
-    return _fit_prompt_within_budget(
+    fitted = _fit_prompt_within_budget(
         lambda obs: _render_case_file_prompt(persona, obs, projected_cycle_case) + projected_suffix,
+        projected_observe,
+    )
+    if len(fitted.encode("utf-8")) <= TURN_INPUT_BYTES_BUDGET:
+        return fitted
+    compact_cases = {
+        k: _project_proposal_case_against_cycle_case(c, projected_cycle_case)
+        for k, c in projected_cases.items()
+    }
+    if compact_cases == projected_cases:
+        return fitted
+    compact_suffix = _revision_prompt_suffix(output, compact_cases)
+    return _fit_prompt_within_budget(
+        lambda obs: _render_case_file_prompt(persona, obs, projected_cycle_case) + compact_suffix,
         projected_observe,
     )
 
