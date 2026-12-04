@@ -19,6 +19,7 @@ from services.incident.incident import (
     is_infrastructure_health_incident,
     is_monitor_agent_finding_incident,
 )
+from services.evolution.auto_consumer_runtime import PersonaBindingAttributionError
 
 _CP_GOV = Path(__file__).resolve().parent.parent / "control-plane" / "governance"
 if str(_CP_GOV) not in sys.path:
@@ -100,6 +101,7 @@ def run_daily_sweep(
     sweep_id: str = "daily",
     evaluator: ThresholdEvaluator | None = None,
     tenant_id: str = DEFAULT_TENANT_ID,
+    binding_owner: Any | None = None,
 ) -> DailySweepResult:
     """Create EvolutionDecision proposals for eligible incident triggers."""
     incidents = _select_incidents(
@@ -168,12 +170,26 @@ def run_daily_sweep(
             continue
 
         try:
+            persona_id = None
+            if incident.persona_capital_binding_id:
+                if binding_owner is None:
+                    raise PersonaBindingAttributionError(
+                        "binding_owner_unavailable",
+                        "Capital binding owner reader unavailable; retry on next sweep",
+                        status_code=503,
+                    )
+                persona_id = binding_owner.resolve_binding_persona(
+                    incident.persona_capital_binding_id,
+                    tenant_id=tenant_id,
+                    capital_pool_id=incident.capital_pool_id,
+                )["persona_id"]
             decision = build_decision_from_incident(
                 incident,
                 evaluator=classifier,
                 sweep_id=sweep_id,
                 tenant_id=tenant_id,
             )
+            decision.persona_id = persona_id
             decision_store.put(decision)
         except (EvolutionControllerError, EvolutionDecisionError, ValueError, TypeError) as exc:
             items.append(

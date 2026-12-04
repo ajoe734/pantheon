@@ -1218,14 +1218,15 @@ def _resolve_verified_binding_persona(
 ) -> str | None:
     """Verify Persona attribution through the existing same-tenant Capital binding owner.
 
-    Returns the verified ``persona_id`` when the existing Capital reader
-    boundary is configured, or ``None`` when no Capital reader authority is
-    configured in this service environment. Never infers a Persona from an
-    opaque binding identifier string.
+    Unbound proposals remain valid without a reader. Bound proposals must
+    wait for the existing reader before a decision or receipt is sealed.
+    Never infer a Persona from an opaque binding identifier string.
     """
+    if not binding_id:
+        return None
     owner = _configured_binding_owner(tenant_id)
     if owner is None:
-        return None
+        raise HTTPException(status_code=503, detail="Capital binding owner reader unavailable; retry proposal admission")
     try:
         verified = owner.resolve_binding_persona(
             binding_id or "",
@@ -1712,16 +1713,22 @@ def _propose_internal(
         has_delivery_event=(delivery is not None),
     ):
         tenant_id = _authorized_request_tenant(body.tenant_id)
+        incident = incident_store.get_incident(body.linked_incident_id) if body.linked_incident_id else None
+        postmortem = incident_store.get_postmortem(body.linked_postmortem_id) if body.linked_postmortem_id else None
         binding_id = _merge_attribution_values(
             "persona_capital_binding_id",
             metadata.get("persona_capital_binding_id"),
             delivery.get("binding_id") if delivery else None,
+            incident.persona_capital_binding_id if incident else None,
+            postmortem.persona_capital_binding_id if postmortem else None,
         )
         capital_pool_id = _merge_attribution_values(
             "capital_pool_id",
             body.capital_pool_id,
             metadata.get("capital_pool_id"),
             delivery.get("capital_pool_id") if delivery else None,
+            incident.capital_pool_id if incident else None,
+            postmortem.capital_pool_id if postmortem else None,
         )
         persona_id_override = _resolve_verified_binding_persona(
             tenant_id=tenant_id,
@@ -1929,6 +1936,13 @@ def propose_from_postmortem_published(
         )
     tenant_id = _authorized_request_tenant(None)
     binding_owner = _configured_binding_owner(tenant_id)
+    binding_id = _merge_attribution_values(
+        "persona_capital_binding_id",
+        postmortem.persona_capital_binding_id,
+        incident.persona_capital_binding_id,
+    )
+    if binding_id and binding_owner is None:
+        raise HTTPException(status_code=503, detail="Capital binding owner reader unavailable; retry proposal admission")
     try:
         proposal_payload = build_published_postmortem_proposal_request(
             postmortem,
@@ -1937,7 +1951,7 @@ def propose_from_postmortem_published(
             publish_event_id=body.publish_event_id,
             created_by_id=body.created_by_id,
             created_by_role=body.created_by_role,
-            binding_owner=binding_owner,
+            binding_owner=binding_owner if binding_id else None,
             tenant_id=tenant_id,
         )
     except PostmortemBridgeError as exc:
@@ -2014,6 +2028,7 @@ def daily_sweep(body: DailySweepRequest):
             sweep_id=body.sweep_id,
             evaluator=evaluator,
             tenant_id=tenant_id,
+            binding_owner=_configured_binding_owner(tenant_id),
         )
     except ValueError as exc:
         _sweep_state["last_failure_at"] = now_str
