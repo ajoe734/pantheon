@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -776,40 +777,55 @@ class NightlyStage0IssueReportingTests(unittest.TestCase):
                 self.assertEqual(decision["reason"], "non_scheduled_or_non_dev")
 
     def test_cli_non_scheduled_event_makes_zero_github_api_calls(self) -> None:
-        args = SimpleNamespace(
-            event_name="workflow_dispatch",
-            ref="refs/heads/dev",
-            repository="ajoe734/pantheon",
-            run_id="46747642442",
-            head_sha=self.REAL_HEAD_SHA,
-            server_url="https://github.com",
-            api_url="https://api.github.com",
-            run_url="",
-            needs_json=json.dumps(self.REAL_FAILED_NEEDS),
-            label="ci:nightly-stage0",
-            token="fake-token",
-            dry_run=False,
-        )
-        with mock.patch("ci_stage0._github_api_request") as api_req:
-            rc = ci_stage0.cmd_report_nightly_status(args)
-        self.assertEqual(rc, 0)
-        api_req.assert_not_called()
+        for event_name, ref in (
+            ("workflow_dispatch", "refs/heads/dev"),
+            ("pull_request", "refs/pull/8417/merge"),
+            ("schedule", "refs/heads/master"),
+        ):
+            with self.subTest(event_name=event_name, ref=ref):
+                args = SimpleNamespace(
+                    event_name=event_name,
+                    ref=ref,
+                    repository="ajoe734/pantheon",
+                    run_id="46747642442",
+                    head_sha=self.REAL_HEAD_SHA,
+                    server_url="https://github.com",
+                    api_url="https://api.github.com",
+                    run_url="",
+                    needs_json=json.dumps(self.REAL_FAILED_NEEDS),
+                    label="ci:nightly-stage0",
+                    token="fake-token",
+                    dry_run=False,
+                )
+                with mock.patch("ci_stage0._github_api_request") as api_req:
+                    rc = ci_stage0.cmd_report_nightly_status(args)
+                self.assertEqual(rc, 0)
+                api_req.assert_not_called()
 
-    def test_cli_scheduled_fail_and_recover_use_mocked_api_only(self) -> None:
-        args = SimpleNamespace(
+    def _make_cli_args(
+        self,
+        *,
+        run_id: str = "46747642442",
+        needs: dict | None = None,
+        head_sha: str | None = None,
+    ) -> SimpleNamespace:
+        return SimpleNamespace(
             event_name="schedule",
             ref="refs/heads/dev",
             repository="ajoe734/pantheon",
-            run_id="46747642442",
-            head_sha=self.REAL_HEAD_SHA,
+            run_id=run_id,
+            head_sha=self.REAL_HEAD_SHA if head_sha is None else head_sha,
             server_url="https://github.com",
             api_url="https://api.github.com",
             run_url="",
-            needs_json=json.dumps(self.REAL_FAILED_NEEDS),
+            needs_json=json.dumps(self.REAL_FAILED_NEEDS if needs is None else needs),
             label="ci:nightly-stage0",
             token="fake-token",
             dry_run=False,
         )
+
+    def test_cli_scheduled_fail_and_recover_use_mocked_api_only(self) -> None:
+        args = self._make_cli_args()
         calls: list[tuple[str, str, dict | None]] = []
 
         def fake_api(method: str, url: str, token: str, payload=None):
@@ -818,6 +834,8 @@ class NightlyStage0IssueReportingTests(unittest.TestCase):
                 return {"jobs": self.REAL_FAILED_JOBS}
             if method == "GET" and "/issues?" in url:
                 return []
+            if method == "GET" and "/labels/ci%3Anightly-stage0" in url:
+                return {"name": "ci:nightly-stage0"}
             if method == "POST" and url.endswith("/issues"):
                 return {"number": 9123, "html_url": "https://github.com/ajoe734/pantheon/issues/9123"}
             raise AssertionError(f"Unexpected call: {method} {url}")
@@ -829,6 +847,230 @@ class NightlyStage0IssueReportingTests(unittest.TestCase):
         self.assertEqual(len(post_calls), 1)
         self.assertEqual(post_calls[0][2]["labels"], ["ci:nightly-stage0"])
         self.assertIn("Verify changed services (persona)", post_calls[0][2]["body"])
+        self.assertIn("<!-- pantheon-stage0-run-id:46747642442 -->", post_calls[0][2]["body"])
+
+    def test_cli_open_provisions_missing_label_on_404_and_handles_422_race(self) -> None:
+        for post_label_422 in (False, True):
+            with self.subTest(post_label_422=post_label_422):
+                args = self._make_cli_args()
+                calls: list[tuple[str, str, dict | None]] = []
+
+                def fake_api(method: str, url: str, token: str, payload=None):
+                    calls.append((method, url, payload))
+                    if method == "GET" and "/actions/runs/" in url:
+                        return {"jobs": self.REAL_FAILED_JOBS}
+                    if method == "GET" and "/issues?" in url:
+                        return []
+                    if method == "GET" and "/labels/ci%3Anightly-stage0" in url:
+                        raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+                    if method == "POST" and url.endswith("/labels"):
+                        if post_label_422:
+                            raise urllib.error.HTTPError(url, 422, "Unprocessable Entity", {}, None)
+                        return {"name": "ci:nightly-stage0"}
+                    if method == "POST" and url.endswith("/issues"):
+                        return {"number": 9124, "html_url": "https://github.com/ajoe734/pantheon/issues/9124"}
+                    raise AssertionError(f"Unexpected call: {method} {url}")
+
+                with mock.patch("ci_stage0._github_api_request", side_effect=fake_api):
+                    self.assertEqual(ci_stage0.cmd_report_nightly_status(args), 0)
+
+                label_posts = [c for c in calls if c[0] == "POST" and c[1].endswith("/labels")]
+                issue_posts = [c for c in calls if c[0] == "POST" and c[1].endswith("/issues")]
+                self.assertEqual(len(label_posts), 1)
+                self.assertEqual(label_posts[0][2]["name"], "ci:nightly-stage0")
+                self.assertEqual(len(issue_posts), 1)
+
+    def test_cli_retry_same_run_id_with_open_issue_emits_at_most_one_comment(self) -> None:
+        args = self._make_cli_args(run_id="46747642442")
+        calls: list[tuple[str, str, dict | None]] = []
+        comments: list[dict] = [
+            {
+                "id": 500,
+                "body": f"Operator note: investigating {self.REAL_RUN_URL}",
+            }
+        ]
+        current_jobs = list(self.REAL_FAILED_JOBS)
+
+        def fake_api(method: str, url: str, token: str, payload=None):
+            calls.append((method, url, payload))
+            if method == "GET" and "/actions/runs/" in url:
+                return {"jobs": current_jobs}
+            if method == "GET" and "/issues?" in url:
+                return [
+                    {
+                        "number": 9001,
+                        "state": "open",
+                        "title": "Nightly Stage 0 CI on dev is failing",
+                        "body": "Earlier night failure\n<!-- pantheon-stage0-run-id:46000000000 -->\n",
+                    }
+                ]
+            if method == "GET" and "/issues/9001/comments" in url:
+                return list(comments)
+            if method == "POST" and url.endswith("/issues/9001/comments"):
+                created = {
+                    "id": 500 + len(comments),
+                    "body": payload["body"],
+                    "html_url": "https://github.com/ajoe734/pantheon/issues/9001#issuecomment-501",
+                }
+                comments.append(created)
+                return created
+            if method == "PATCH" and url.endswith("/issues/comments/501"):
+                comments[1]["body"] = payload["body"]
+                return comments[1]
+            raise AssertionError(f"Unexpected call: {method} {url}")
+
+        with mock.patch("ci_stage0._github_api_request", side_effect=fake_api):
+            self.assertEqual(ci_stage0.cmd_report_nightly_status(args), 0)
+            self.assertEqual(ci_stage0.cmd_report_nightly_status(args), 0)
+
+        comment_posts = [c for c in calls if c[0] == "POST" and c[1].endswith("/comments")]
+        comment_patches = [c for c in calls if c[0] == "PATCH" and "/issues/comments/" in c[1]]
+        self.assertEqual(len(comment_posts), 1)
+        self.assertEqual(len(comment_patches), 0)
+        self.assertEqual(len(comments), 2)
+        self.assertEqual(comments[0]["id"], 500)
+
+        # Retry with a changed set of failing jobs updates the same bot comment in place (still 1 POST).
+        current_jobs = [
+            {"name": "Verify changed services (bff)", "conclusion": "failure"},
+        ]
+        with mock.patch("ci_stage0._github_api_request", side_effect=fake_api):
+            self.assertEqual(ci_stage0.cmd_report_nightly_status(args), 0)
+
+        comment_posts = [c for c in calls if c[0] == "POST" and c[1].endswith("/comments")]
+        comment_patches = [c for c in calls if c[0] == "PATCH" and "/issues/comments/" in c[1]]
+        self.assertEqual(len(comment_posts), 1)
+        self.assertEqual(len(comment_patches), 1)
+        self.assertIn("Verify changed services (bff)", comments[1]["body"])
+        self.assertNotIn("Verify changed services (persona)", comments[1]["body"])
+        self.assertIn("Operator note", comments[0]["body"])
+
+    def test_cli_retry_same_run_id_after_opening_issue_updates_issue_without_commenting(self) -> None:
+        args = self._make_cli_args(run_id="46747642442")
+        calls: list[tuple[str, str, dict | None]] = []
+        issues: list[dict] = []
+        current_jobs = list(self.REAL_FAILED_JOBS)
+
+        def fake_api(method: str, url: str, token: str, payload=None):
+            calls.append((method, url, payload))
+            if method == "GET" and "/actions/runs/" in url:
+                return {"jobs": current_jobs}
+            if method == "GET" and "/issues?" in url:
+                return list(issues)
+            if method == "GET" and "/labels/ci%3Anightly-stage0" in url:
+                return {"name": "ci:nightly-stage0"}
+            if method == "GET" and "/issues/9001/comments" in url:
+                return []
+            if method == "POST" and url.endswith("/issues"):
+                created = {
+                    "number": 9001,
+                    "state": "open",
+                    "title": payload["title"],
+                    "body": payload["body"],
+                    "html_url": "https://github.com/ajoe734/pantheon/issues/9001",
+                }
+                issues.append(created)
+                return created
+            if method == "PATCH" and url.endswith("/issues/9001"):
+                issues[0]["body"] = payload["body"]
+                return issues[0]
+            raise AssertionError(f"Unexpected call: {method} {url}")
+
+        with mock.patch("ci_stage0._github_api_request", side_effect=fake_api):
+            self.assertEqual(ci_stage0.cmd_report_nightly_status(args), 0)
+            # Identical retry: noop, zero comments, zero issue PATCHes.
+            self.assertEqual(ci_stage0.cmd_report_nightly_status(args), 0)
+            # Retry with different failing jobs: PATCH issue body, still zero comments.
+            current_jobs = [{"name": "Verify changed services (cron)", "conclusion": "failure"}]
+            self.assertEqual(ci_stage0.cmd_report_nightly_status(args), 0)
+
+        self.assertEqual([c for c in calls if "/comments" in c[1] and c[0] == "POST"], [])
+        issue_posts = [c for c in calls if c[0] == "POST" and c[1].endswith("/issues")]
+        issue_patches = [c for c in calls if c[0] == "PATCH" and c[1].endswith("/issues/9001")]
+        self.assertEqual(len(issue_posts), 1)
+        self.assertEqual(len(issue_patches), 1)
+        self.assertIn("Verify changed services (cron)", issues[0]["body"])
+
+    def test_cli_retry_fail_then_pass_same_run_id_reuses_comment_and_closes(self) -> None:
+        fail_args = self._make_cli_args(run_id="46747642442", needs=self.REAL_FAILED_NEEDS)
+        pass_args = self._make_cli_args(run_id="46747642442", needs=self.REAL_PASSING_NEEDS)
+        calls: list[tuple[str, str, dict | None]] = []
+        comments: list[dict] = []
+        issue_state = {"state": "open"}
+        current_jobs = list(self.REAL_FAILED_JOBS)
+
+        def fake_api(method: str, url: str, token: str, payload=None):
+            calls.append((method, url, payload))
+            if method == "GET" and "/actions/runs/" in url:
+                return {"jobs": current_jobs}
+            if method == "GET" and "/issues?" in url:
+                if issue_state["state"] == "open":
+                    return [{"number": 9001, "state": "open", "body": "earlier run"}]
+                return []
+            if method == "GET" and "/issues/9001/comments" in url:
+                return list(comments)
+            if method == "POST" and url.endswith("/issues/9001/comments"):
+                created = {"id": 701, "body": payload["body"], "html_url": "https://example/701"}
+                comments.append(created)
+                return created
+            if method == "PATCH" and url.endswith("/issues/comments/701"):
+                comments[0]["body"] = payload["body"]
+                return comments[0]
+            if method == "PATCH" and url.endswith("/issues/9001"):
+                issue_state["state"] = payload["state"]
+                return {"number": 9001, "state": payload["state"]}
+            raise AssertionError(f"Unexpected call: {method} {url}")
+
+        with mock.patch("ci_stage0._github_api_request", side_effect=fake_api):
+            self.assertEqual(ci_stage0.cmd_report_nightly_status(fail_args), 0)
+            current_jobs = [{"name": "Run baseline stage-0 gate", "conclusion": "success"}]
+            self.assertEqual(ci_stage0.cmd_report_nightly_status(pass_args), 0)
+
+        comment_posts = [c for c in calls if c[0] == "POST" and c[1].endswith("/comments")]
+        comment_patches = [c for c in calls if c[0] == "PATCH" and c[1].endswith("/issues/comments/701")]
+        issue_closes = [c for c in calls if c[0] == "PATCH" and c[1].endswith("/issues/9001")]
+        self.assertEqual(len(comment_posts), 1)
+        self.assertEqual(len(comment_patches), 1)
+        self.assertEqual(len(issue_closes), 1)
+        self.assertEqual(issue_state["state"], "closed")
+        self.assertIn("passed every job", comments[0]["body"])
+
+    def test_cli_recovery_with_duplicate_open_issues_bounds_to_one_comment(self) -> None:
+        args = self._make_cli_args(run_id="46999999999", needs=self.REAL_PASSING_NEEDS)
+        calls: list[tuple[str, str, dict | None]] = []
+
+        def fake_api(method: str, url: str, token: str, payload=None):
+            calls.append((method, url, payload))
+            if method == "GET" and "/actions/runs/" in url:
+                return {"jobs": [{"name": "Run baseline stage-0 gate", "conclusion": "success"}]}
+            if method == "GET" and "/issues?" in url:
+                return [
+                    {"number": 9002, "state": "open", "body": "duplicate"},
+                    {"number": 9001, "state": "open", "body": "primary"},
+                ]
+            if method == "GET" and "/issues/9001/comments" in url:
+                return []
+            if method == "POST" and url.endswith("/issues/9001/comments"):
+                return {"id": 801, "body": payload["body"], "html_url": "https://example/801"}
+            if method == "PATCH" and url.endswith(("/issues/9001", "/issues/9002")):
+                return {"state": "closed"}
+            raise AssertionError(f"Unexpected call: {method} {url}")
+
+        with mock.patch("ci_stage0._github_api_request", side_effect=fake_api):
+            self.assertEqual(ci_stage0.cmd_report_nightly_status(args), 0)
+
+        comment_posts = [c for c in calls if c[0] == "POST" and c[1].endswith("/comments")]
+        issue_closes = [c for c in calls if c[0] == "PATCH" and "/issues/900" in c[1]]
+        self.assertEqual(len(comment_posts), 1)
+        self.assertTrue(comment_posts[0][1].endswith("/issues/9001/comments"))
+        self.assertIn("#9002", comment_posts[0][2]["body"])
+        self.assertIn("<!-- pantheon-stage0-run-id:46999999999 -->", comment_posts[0][2]["body"])
+        self.assertEqual(
+            sorted(c[1].rsplit("/", 1)[-1] for c in issue_closes),
+            ["9001", "9002"],
+        )
+        for _, _, payload in issue_closes:
+            self.assertEqual(payload, {"state": "closed", "state_reason": "completed"})
 
 
 if __name__ == "__main__":

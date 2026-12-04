@@ -27,6 +27,8 @@ DEFAULT_COMPOSE_PATH = ROOT / "docker-compose.yml"
 EXTRA_COMPOSE_PATHS = [ROOT / "docker-compose.control.yml"]  # builds feedback from an image docker-compose.yml does not
 WAVE1_HEADING = "### 4.3 Wave 1 core service inventory"
 NIGHTLY_STAGE0_ISSUE_LABEL = "ci:nightly-stage0"
+NIGHTLY_STAGE0_ISSUE_LABEL_COLOR = "b60205"
+NIGHTLY_STAGE0_ISSUE_LABEL_DESCRIPTION = "Nightly Stage 0 CI on dev failure visibility"
 NIGHTLY_STAGE0_ISSUE_TITLE = "Nightly Stage 0 CI on dev is failing"
 NIGHTLY_STAGE0_TARGET_REF = "refs/heads/dev"
 NIGHTLY_STAGE0_REPORTER_JOB_NAME = "Report nightly stage-0 status"
@@ -577,12 +579,76 @@ def classify_nightly_run(
     }
 
 
+def _extract_run_id(run_id: str = "", run_url: str = "") -> str:
+    cleaned = str(run_id or "").strip()
+    if cleaned:
+        return cleaned
+    match = re.search(r"/actions/runs/(\d+)(?:/|$)", str(run_url or ""))
+    return match.group(1) if match else ""
+
+
+def _nightly_run_marker(*, run_id: str = "", run_url: str = "") -> str:
+    effective_run_id = _extract_run_id(run_id, run_url)
+    if effective_run_id:
+        return f"<!-- pantheon-stage0-run-id:{effective_run_id} -->"
+    cleaned_url = str(run_url or "").strip()
+    if cleaned_url:
+        return f"<!-- pantheon-stage0-run-url:{cleaned_url} -->"
+    return ""
+
+
+def _body_matches_run(body: str, *, run_id: str = "", run_url: str = "") -> bool:
+    text = str(body or "")
+    if not text:
+        return False
+    marker = _nightly_run_marker(run_id=run_id, run_url=run_url)
+    if marker and marker in text:
+        return True
+    cleaned_url = str(run_url or "").strip()
+    if cleaned_url and "Scheduled Stage 0 CI on `dev`" in text:
+        pattern = re.escape(cleaned_url) + r"(?![0-9A-Za-z_/-])"
+        if re.search(pattern, text):
+            return True
+    return False
+
+
+def _find_matching_run_comment(
+    comments: list[dict[str, Any]] | None,
+    *,
+    run_id: str = "",
+    run_url: str = "",
+) -> dict[str, Any] | None:
+    for comment in comments or []:
+        if not isinstance(comment, dict):
+            continue
+        if comment.get("id") is None:
+            continue
+        if _body_matches_run(str(comment.get("body") or ""), run_id=run_id, run_url=run_url):
+            return comment
+    return None
+
+
+def _normalize_open_nightly_issues(open_issues: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    return sorted(
+        (
+            issue
+            for issue in (open_issues or [])
+            if isinstance(issue, dict)
+            and "pull_request" not in issue
+            and str(issue.get("state") or "open").lower() == "open"
+            and issue.get("number") is not None
+        ),
+        key=lambda item: int(item["number"]),
+    )
+
+
 def _format_nightly_failure_body(
     *,
     conclusion: str,
     run_url: str,
     head_sha: str,
     failing_jobs: list[str],
+    run_id: str = "",
 ) -> str:
     lines = [
         f"Scheduled Stage 0 CI on `dev` concluded `{conclusion}`.",
@@ -598,10 +664,19 @@ def _format_nightly_failure_body(
             lines.append(f"- `{name}`")
     else:
         lines.append("- `(no individual failing job name returned)`")
+    marker = _nightly_run_marker(run_id=run_id, run_url=run_url)
+    if marker:
+        lines.extend(["", marker])
     return "\n".join(lines) + "\n"
 
 
-def _format_nightly_recovery_body(*, run_url: str, head_sha: str) -> str:
+def _format_nightly_recovery_body(
+    *,
+    run_url: str,
+    head_sha: str,
+    run_id: str = "",
+    duplicate_issue_numbers: list[int] | None = None,
+) -> str:
     lines = [
         "Scheduled Stage 0 CI on `dev` passed every job; closing this issue.",
         "",
@@ -609,6 +684,12 @@ def _format_nightly_recovery_body(*, run_url: str, head_sha: str) -> str:
     ]
     if head_sha:
         lines.append(f"- Head SHA: `{head_sha}`")
+    if duplicate_issue_numbers:
+        refs = ", ".join(f"#{num}" for num in duplicate_issue_numbers)
+        lines.append(f"- Also closed duplicate open issues: {refs}")
+    marker = _nightly_run_marker(run_id=run_id, run_url=run_url)
+    if marker:
+        lines.extend(["", marker])
     return "\n".join(lines) + "\n"
 
 
@@ -620,15 +701,18 @@ def decide_nightly_issue_action(
     open_issues: list[dict[str, Any]],
     run_url: str,
     head_sha: str = "",
+    run_id: str = "",
     run_jobs: list[dict[str, Any]] | None = None,
+    existing_comments: list[dict[str, Any]] | None = None,
     label: str = NIGHTLY_STAGE0_ISSUE_LABEL,
     title: str = NIGHTLY_STAGE0_ISSUE_TITLE,
     reporter_job_name: str = NIGHTLY_STAGE0_REPORTER_JOB_NAME,
 ) -> dict[str, Any]:
     """Pure decision logic for the single `ci:nightly-stage0` visibility issue.
 
-    Runtime budget: at most one open issue and at most one comment per scheduled run;
-    non-scheduled events and non-dev refs always return `noop`.
+    Runtime budget: at most one open issue and at most one comment per scheduled run
+    (across retries/reruns and duplicate open issues); non-scheduled events and
+    non-dev refs always return `noop`.
     """
     if event_name != "schedule" or ref != NIGHTLY_STAGE0_TARGET_REF:
         return {
@@ -636,6 +720,7 @@ def decide_nightly_issue_action(
             "reason": "non_scheduled_or_non_dev",
             "issue_number": None,
             "issue_numbers": [],
+            "comment_id": None,
             "failing_jobs": [],
             "conclusion": "ignored",
         }
@@ -645,17 +730,7 @@ def decide_nightly_issue_action(
         run_jobs=run_jobs,
         reporter_job_name=reporter_job_name,
     )
-    normalized_open = sorted(
-        (
-            issue
-            for issue in (open_issues or [])
-            if isinstance(issue, dict)
-            and "pull_request" not in issue
-            and str(issue.get("state") or "open").lower() == "open"
-            and issue.get("number") is not None
-        ),
-        key=lambda item: int(item["number"]),
-    )
+    normalized_open = _normalize_open_nightly_issues(open_issues)
 
     if classified["failed"]:
         body = _format_nightly_failure_body(
@@ -663,6 +738,7 @@ def decide_nightly_issue_action(
             run_url=run_url,
             head_sha=head_sha,
             failing_jobs=classified["failing_jobs"],
+            run_id=run_id,
         )
         if not normalized_open:
             return {
@@ -670,18 +746,75 @@ def decide_nightly_issue_action(
                 "reason": "scheduled_run_failed_no_open_issue",
                 "issue_number": None,
                 "issue_numbers": [],
+                "comment_id": None,
                 "title": title,
                 "labels": [label],
                 "body": body,
                 "failing_jobs": classified["failing_jobs"],
                 "conclusion": classified["conclusion"],
             }
-        issue_number = int(normalized_open[0]["number"])
+        primary_issue = normalized_open[0]
+        issue_number = int(primary_issue["number"])
+        matching_comment = _find_matching_run_comment(
+            existing_comments,
+            run_id=run_id,
+            run_url=run_url,
+        )
+        if matching_comment is not None:
+            comment_id = int(matching_comment["id"])
+            if str(matching_comment.get("body") or "").strip() == body.strip():
+                return {
+                    "action": "noop",
+                    "reason": "scheduled_run_already_reported_comment",
+                    "issue_number": issue_number,
+                    "issue_numbers": [issue_number],
+                    "comment_id": comment_id,
+                    "body": body,
+                    "failing_jobs": classified["failing_jobs"],
+                    "conclusion": classified["conclusion"],
+                }
+            return {
+                "action": "update_comment",
+                "reason": "scheduled_run_retry_update_comment",
+                "issue_number": issue_number,
+                "issue_numbers": [issue_number],
+                "comment_id": comment_id,
+                "body": body,
+                "failing_jobs": classified["failing_jobs"],
+                "conclusion": classified["conclusion"],
+            }
+        if _body_matches_run(
+            str(primary_issue.get("body") or ""),
+            run_id=run_id,
+            run_url=run_url,
+        ):
+            if str(primary_issue.get("body") or "").strip() == body.strip():
+                return {
+                    "action": "noop",
+                    "reason": "scheduled_run_already_opened_issue",
+                    "issue_number": issue_number,
+                    "issue_numbers": [issue_number],
+                    "comment_id": None,
+                    "body": body,
+                    "failing_jobs": classified["failing_jobs"],
+                    "conclusion": classified["conclusion"],
+                }
+            return {
+                "action": "update_issue",
+                "reason": "scheduled_run_retry_update_issue",
+                "issue_number": issue_number,
+                "issue_numbers": [issue_number],
+                "comment_id": None,
+                "body": body,
+                "failing_jobs": classified["failing_jobs"],
+                "conclusion": classified["conclusion"],
+            }
         return {
             "action": "comment",
             "reason": "scheduled_run_failed_open_issue_exists",
             "issue_number": issue_number,
             "issue_numbers": [issue_number],
+            "comment_id": None,
             "body": body,
             "failing_jobs": classified["failing_jobs"],
             "conclusion": classified["conclusion"],
@@ -689,12 +822,37 @@ def decide_nightly_issue_action(
 
     if normalized_open:
         issue_numbers = [int(item["number"]) for item in normalized_open]
-        body = _format_nightly_recovery_body(run_url=run_url, head_sha=head_sha)
+        primary_number = issue_numbers[0]
+        duplicate_numbers = issue_numbers[1:]
+        body = _format_nightly_recovery_body(
+            run_url=run_url,
+            head_sha=head_sha,
+            run_id=run_id,
+            duplicate_issue_numbers=duplicate_numbers,
+        )
+        matching_comment = _find_matching_run_comment(
+            existing_comments,
+            run_id=run_id,
+            run_url=run_url,
+        )
+        if matching_comment is not None:
+            comment_id = int(matching_comment["id"])
+            comment_action = (
+                "noop"
+                if str(matching_comment.get("body") or "").strip() == body.strip()
+                else "update_comment"
+            )
+        else:
+            comment_id = None
+            comment_action = "create_comment"
         return {
             "action": "close",
             "reason": "scheduled_run_passed_open_issue_exists",
-            "issue_number": issue_numbers[0],
+            "issue_number": primary_number,
             "issue_numbers": issue_numbers,
+            "comment_issue_number": primary_number,
+            "comment_action": comment_action,
+            "comment_id": comment_id,
             "body": body,
             "failing_jobs": [],
             "conclusion": "success",
@@ -705,6 +863,7 @@ def decide_nightly_issue_action(
         "reason": "scheduled_run_passed_no_open_issue",
         "issue_number": None,
         "issue_numbers": [],
+        "comment_id": None,
         "failing_jobs": [],
         "conclusion": "success",
     }
@@ -760,6 +919,58 @@ def fetch_open_nightly_issues(
     return data if isinstance(data, list) else []
 
 
+def fetch_issue_comments(
+    api_url: str,
+    repository: str,
+    issue_number: int,
+    token: str,
+) -> list[dict[str, Any]]:
+    comments: list[dict[str, Any]] = []
+    page = 1
+    while True:
+        url = f"{api_url.rstrip('/')}/repos/{repository}/issues/{issue_number}/comments?per_page=100&page={page}"
+        batch = _github_api_request("GET", url, token)
+        if not isinstance(batch, list) or not batch:
+            break
+        comments.extend(batch)
+        if len(batch) < 100:
+            break
+        page += 1
+    return comments
+
+
+def ensure_nightly_issue_label(
+    api_url: str,
+    repository: str,
+    label: str,
+    token: str,
+) -> dict[str, Any]:
+    base = f"{api_url.rstrip('/')}/repos/{repository}"
+    encoded_label = urllib.parse.quote(label, safe="")
+    try:
+        _github_api_request("GET", f"{base}/labels/{encoded_label}", token)
+        return {"label": label, "created": False}
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            raise
+    try:
+        _github_api_request(
+            "POST",
+            f"{base}/labels",
+            token,
+            {
+                "name": label,
+                "color": NIGHTLY_STAGE0_ISSUE_LABEL_COLOR,
+                "description": NIGHTLY_STAGE0_ISSUE_LABEL_DESCRIPTION,
+            },
+        )
+        return {"label": label, "created": True}
+    except urllib.error.HTTPError as exc:
+        if exc.code == 422:
+            return {"label": label, "created": False}
+        raise
+
+
 def execute_nightly_issue_action(
     decision: dict[str, Any],
     *,
@@ -772,6 +983,8 @@ def execute_nightly_issue_action(
     if action == "noop":
         return {"executed": False, "action": "noop"}
     if action == "open":
+        for label in decision["labels"]:
+            ensure_nightly_issue_label(api_url, repository, label, token)
         created = _github_api_request(
             "POST",
             f"{base}/issues",
@@ -788,6 +1001,20 @@ def execute_nightly_issue_action(
             "issue_number": created.get("number"),
             "issue_url": created.get("html_url"),
         }
+    if action == "update_issue":
+        number = decision["issue_number"]
+        updated = _github_api_request(
+            "PATCH",
+            f"{base}/issues/{number}",
+            token,
+            {"body": decision["body"]},
+        )
+        return {
+            "executed": True,
+            "action": "update_issue",
+            "issue_number": number,
+            "issue_url": updated.get("html_url"),
+        }
     if action == "comment":
         number = decision["issue_number"]
         comment = _github_api_request(
@@ -800,17 +1027,52 @@ def execute_nightly_issue_action(
             "executed": True,
             "action": "comment",
             "issue_number": number,
+            "comment_id": comment.get("id"),
+            "comment_url": comment.get("html_url"),
+        }
+    if action == "update_comment":
+        number = decision["issue_number"]
+        comment_id = decision["comment_id"]
+        comment = _github_api_request(
+            "PATCH",
+            f"{base}/issues/comments/{comment_id}",
+            token,
+            {"body": decision["body"]},
+        )
+        return {
+            "executed": True,
+            "action": "update_comment",
+            "issue_number": number,
+            "comment_id": comment_id,
             "comment_url": comment.get("html_url"),
         }
     if action == "close":
+        comment_issue_number = decision.get("comment_issue_number")
+        if comment_issue_number is None and decision["issue_numbers"]:
+            comment_issue_number = decision["issue_numbers"][0]
+        comment_action = decision.get("comment_action", "create_comment")
+        comment_id = decision.get("comment_id")
+        comment_url = None
+        if comment_issue_number is not None:
+            if comment_action == "create_comment":
+                comment = _github_api_request(
+                    "POST",
+                    f"{base}/issues/{comment_issue_number}/comments",
+                    token,
+                    {"body": decision["body"]},
+                )
+                comment_id = comment.get("id")
+                comment_url = comment.get("html_url")
+            elif comment_action == "update_comment" and comment_id is not None:
+                comment = _github_api_request(
+                    "PATCH",
+                    f"{base}/issues/comments/{comment_id}",
+                    token,
+                    {"body": decision["body"]},
+                )
+                comment_url = comment.get("html_url")
         closed_numbers: list[int] = []
         for number in decision["issue_numbers"]:
-            _github_api_request(
-                "POST",
-                f"{base}/issues/{number}/comments",
-                token,
-                {"body": decision["body"]},
-            )
             _github_api_request(
                 "PATCH",
                 f"{base}/issues/{number}",
@@ -822,6 +1084,10 @@ def execute_nightly_issue_action(
             "executed": True,
             "action": "close",
             "issue_numbers": closed_numbers,
+            "comment_action": comment_action,
+            "comment_issue_number": comment_issue_number,
+            "comment_id": comment_id,
+            "comment_url": comment_url,
         }
     raise Stage0ConfigError(f"Unsupported nightly issue action: {action}")
 
@@ -829,9 +1095,10 @@ def execute_nightly_issue_action(
 def cmd_report_nightly_status(args: argparse.Namespace) -> int:
     event_name = args.event_name or ""
     ref = args.ref or ""
+    run_id = str(args.run_id or "").strip()
     run_url = args.run_url or ""
-    if not run_url and args.server_url and args.repository and args.run_id:
-        run_url = f"{args.server_url.rstrip('/')}/{args.repository}/actions/runs/{args.run_id}"
+    if not run_url and args.server_url and args.repository and run_id:
+        run_url = f"{args.server_url.rstrip('/')}/{args.repository}/actions/runs/{run_id}"
 
     try:
         needs_results = json.loads(args.needs_json) if args.needs_json else {}
@@ -848,6 +1115,7 @@ def cmd_report_nightly_status(args: argparse.Namespace) -> int:
             open_issues=[],
             run_url=run_url,
             head_sha=args.head_sha or "",
+            run_id=run_id,
             label=args.label,
         )
         print(json.dumps({"decision": decision, "result": {"executed": False, "action": "noop"}}, indent=2))
@@ -859,13 +1127,22 @@ def cmd_report_nightly_status(args: argparse.Namespace) -> int:
 
     run_jobs: list[dict[str, Any]] = []
     open_issues: list[dict[str, Any]] = []
+    existing_comments: list[dict[str, Any]] = []
     if token and args.repository:
-        if args.run_id:
+        if run_id:
             try:
-                run_jobs = fetch_run_jobs(args.api_url, args.repository, str(args.run_id), token)
+                run_jobs = fetch_run_jobs(args.api_url, args.repository, run_id, token)
             except (urllib.error.URLError, OSError) as exc:
                 print(f"warning: failed to fetch run jobs from Actions API: {exc}", file=sys.stderr)
         open_issues = fetch_open_nightly_issues(args.api_url, args.repository, args.label, token)
+        normalized_open = _normalize_open_nightly_issues(open_issues)
+        if normalized_open:
+            existing_comments = fetch_issue_comments(
+                args.api_url,
+                args.repository,
+                int(normalized_open[0]["number"]),
+                token,
+            )
 
     decision = decide_nightly_issue_action(
         event_name=event_name,
@@ -874,7 +1151,9 @@ def cmd_report_nightly_status(args: argparse.Namespace) -> int:
         open_issues=open_issues,
         run_url=run_url,
         head_sha=args.head_sha or "",
+        run_id=run_id,
         run_jobs=run_jobs,
+        existing_comments=existing_comments,
         label=args.label,
     )
     if args.dry_run:
