@@ -4158,6 +4158,8 @@ def _assert_ordinary_persona_memory_authority(persona_id: str) -> None:
     tools = agent_entry.get("tools")
     if not isinstance(tools, dict):
         raise ValueError("memory materialization requires a valid ordinary persona tool profile")
+    if not isinstance(tools.get("allow"), list) or not isinstance(tools.get("deny"), list):
+        raise ValueError("memory materialization requires explicit allow/deny tool lists")
     try:
         assert_persona_research_readonly_tool_profile(tools)
     except ValueError:
@@ -4165,9 +4167,9 @@ def _assert_ordinary_persona_memory_authority(persona_id: str) -> None:
     else:
         raise ValueError("memory materialization is denied for research_readonly persona agents")
     assert_persona_agent_tool_profile(tools, allow_legacy=True)
-    allow_set = {str(item) for item in tools.get("allow") or []}
-    deny_set = {str(item) for item in tools.get("deny") or []}
-    if "*" in deny_set or (allow_set & deny_set):
+    allow_list = _gateway_str_list(tools.get("allow"))
+    deny_list = _gateway_str_list(tools.get("deny"))
+    if any(_gateway_pattern_matches(tool, deny_list) for tool in (*allow_list, "read")):
         raise ValueError("memory materialization is denied by persona tool profile")
 
 

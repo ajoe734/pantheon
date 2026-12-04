@@ -498,10 +498,23 @@ def test_memory_materialize_requires_positive_ordinary_authority_and_fails_close
         memory_calls.append(request.full_url)
         return _Memory(sentinel_memory)
 
-    # 1. Registry lookup exception (Codex2 P1 repro) -> 503, zero Memory calls, zero workspace writes.
+    # 1. Registry lookup exception (Codex2 P1 repro) and real CLI runner outage -> 503, zero Memory calls/writes.
     with patch.object(
         adapter_main, "_persona_agent_registry_lookup", side_effect=RuntimeError("registry unavailable")
     ), patch("integrations.openclaw.persona_memory_bridge.urllib.request.urlopen", side_effect=_sentinel_urlopen):
+        resp = client.post("/api/openclaw-adapter/agents/persona/memory/materialize", headers=HEADERS, json=body)
+    assert resp.status_code == 503, resp.text
+    assert resp.json()["error_code"] == "PERSONA_MEMORY_MATERIALIZATION_FAILED"
+    assert memory_calls == []
+    assert not (workspace / "MEMORY.md").exists()
+    assert not (workspace / "memory" / "context.json").exists()
+
+    def _failing_cli(args):
+        return subprocess.CompletedProcess(args, 1, "", "gateway registry unavailable")
+
+    with patch.object(adapter_main, "_gateway_state_agent_runner", _failing_cli), patch(
+        "integrations.openclaw.persona_memory_bridge.urllib.request.urlopen", side_effect=_sentinel_urlopen
+    ):
         resp = client.post("/api/openclaw-adapter/agents/persona/memory/materialize", headers=HEADERS, json=body)
     assert resp.status_code == 503, resp.text
     assert resp.json()["error_code"] == "PERSONA_MEMORY_MATERIALIZATION_FAILED"
@@ -517,6 +530,8 @@ def test_memory_materialize_requires_positive_ordinary_authority_and_fails_close
         ("mismatched_id", {"id": "other-persona", **persona_agent_runtime_policy()}),
         ("missing_tools", {"id": pid}),
         ("non_dict_tools", {"id": pid, "tools": ["read"]}),
+        ("non_list_allow", {"id": pid, "tools": {**ordinary_tools, "allow": "read"}}),
+        ("non_list_deny", {"id": pid, "tools": {**ordinary_tools, "deny": {"exec": True}}}),
         ("empty_tools", {"id": pid, "tools": {}}),
         (
             "opinion_deny_all",
@@ -540,6 +555,21 @@ def test_memory_materialize_requires_positive_ordinary_authority_and_fails_close
                 "tools": {
                     **ordinary_tools,
                     "deny": [*ordinary_tools["deny"], "persona_memory_recall"],
+                },
+            },
+        ),
+        (
+            "glob_deny_persona_tools",
+            {"id": pid, "tools": {**ordinary_tools, "deny": [*ordinary_tools["deny"], "persona_*"]}},
+        ),
+        (
+            "deny_read_without_allow_read",
+            {
+                "id": pid,
+                "tools": {
+                    **ordinary_tools,
+                    "allow": [t for t in ordinary_tools["allow"] if t != "read"],
+                    "deny": [*ordinary_tools["deny"], "read"],
                 },
             },
         ),
