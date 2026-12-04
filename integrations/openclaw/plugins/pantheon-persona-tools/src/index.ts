@@ -203,7 +203,7 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
     description:
       "Read this session's bound capability snapshot separating effective (invocable now), " +
       "requestable (discoverable for this tenant), and unknown or degraded capabilities. " +
-      "Read-only; daily-cycle runs only; subject and tenant are bound by the host.",
+      "Read-only; authorized daily-cycle or research-readonly runs only; subject and tenant are bound by the host.",
     parameters: capabilitySnapshotParameters,
   },
   {
@@ -405,10 +405,10 @@ export function createPlugin(deps: PluginDeps = {}) {
       const hostPluginId = typeof api.id === "string" && api.id.trim() !== "" ? api.id.trim() : undefined;
       const hostPluginVersion = typeof api.version === "string" && api.version.trim() !== "" ? api.version.trim() : undefined;
 
-      // (agentId|sessionKey) -> tools its broker run allows, learned from authorize responses.
+      // (agentId|sessionKey) -> tools and purpose its broker run allows, learned from authorize responses.
       // Scoped per session so a daily_cycle run's cache cannot widen a concurrent panel_interpretation
-      // session for the same persona agent (V02).
-      const personaSessions = new Map<string, { tools: Set<string>; at: number }>();
+      // or research_readonly session for the same persona agent (V02).
+      const personaSessions = new Map<string, { tools: Set<string>; purpose?: string; at: number }>();
 
       function sessionCacheKey(agentId: string | undefined, sessionKey: string | undefined): string | null {
         if (!agentId || !sessionKey) return null;
@@ -420,10 +420,10 @@ export function createPlugin(deps: PluginDeps = {}) {
         return `${hostPluginId ?? ""}|${hostPluginVersion ?? ""}|${agentId}|${sessionKey}|${runId}`;
       }
 
-      function rememberSessionTools(agentId: string, sessionKey: string, tools: string[]): void {
+      function rememberSessionTools(agentId: string, sessionKey: string, tools: string[], purpose?: string): void {
         const key = `${agentId}|${sessionKey}`;
         personaSessions.delete(key);
-        personaSessions.set(key, { tools: new Set(tools), at: now() });
+        personaSessions.set(key, { tools: new Set(tools), ...(purpose ? { purpose } : {}), at: now() });
         while (personaSessions.size > PERSONA_SESSION_CACHE_MAX) {
           const oldest = personaSessions.keys().next().value;
           if (oldest === undefined) break;
@@ -528,7 +528,13 @@ export function createPlugin(deps: PluginDeps = {}) {
             // tools.allow/deny stays the primary control, this only narrows further.
             const cacheKey = sessionCacheKey(ctx.agentId, ctx.sessionKey);
             const known = cacheKey ? personaSessions.get(cacheKey) : undefined;
-            if (known && now() - known.at <= PERSONA_CACHE_TTL_MS && tool !== "read" && !known.tools.has(tool)) {
+            const allowNativeRead = known?.purpose !== "research_readonly";
+            if (
+              known &&
+              now() - known.at <= PERSONA_CACHE_TTL_MS &&
+              !(allowNativeRead && tool === "read") &&
+              !known.tools.has(tool)
+            ) {
               return { block: true, blockReason: `tool ${tool} is outside the persona tool profile` };
             }
             return undefined;
@@ -587,7 +593,8 @@ export function createPlugin(deps: PluginDeps = {}) {
               return { block: true, blockReason: "broker did not allow the call" };
             }
             const allowedTools = Array.isArray(result["allowed_tools"]) ? (result["allowed_tools"] as unknown[]).map(String) : [];
-            rememberSessionTools(agentId, sessionKey, allowedTools);
+            const purpose = typeof result["purpose"] === "string" && result["purpose"].trim() ? result["purpose"].trim() : undefined;
+            rememberSessionTools(agentId, sessionKey, allowedTools, purpose);
             return undefined;
           } catch (error) {
             // Handler error, timeout, refusal and unreachable broker all block (fail closed).
