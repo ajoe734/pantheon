@@ -1327,8 +1327,16 @@ def cancel_task(task_id: str, body: Optional[CancelRunBody] = None) -> Dict[str,
         raise HTTPException(status_code=404, detail="research task not found")
     b = body or CancelRunBody()
     timestamp = b.canceled_at or utc_now()
+    task_cancellation = _cancellation_record(b.reason, b.actor_id, timestamp)
     with _plan_progress_lock:
-        task.update({"status": "canceled", "cancellation_fence": timestamp, "updated_at": timestamp})
+        task.update(
+            {
+                "status": "canceled",
+                "cancellation_fence": timestamp,
+                "cancellation": task_cancellation,
+                "updated_at": timestamp,
+            }
+        )
         store.put_task(task)
         canceled_run_ids = set()
         for r in store.list_runs():
@@ -3517,7 +3525,9 @@ def _execute_template_search(run_id: str, params: Dict[str, Any]) -> None:
         run["created_at"] = utc_now()
     run_as_of = _template_search_as_of(run)
     run.update(status="running", updated_at=utc_now())
-    store.put_run(run)
+    saved = store.put_run(run)
+    if str(saved.get("status") or "").lower() in {"canceled", "cancelled"} or saved.get("cancellation_fence"):
+        return
     from services.research.candidate_registration import TemplateCandidateRegistrar
     from services.research.template_demand_search import TemplateDemandSearch
     from services.research.alpha_replication.shared_stores import SharedBacktestRunStore, SharedReplicationGate
@@ -3578,7 +3588,9 @@ def _execute_template_search(run_id: str, params: Dict[str, Any]) -> None:
     if run.get("cancellation_fence"):
         return
     run["template_search"] = {"demand_ref": demand["demand_id"], **result}
-    store.put_run(run)
+    saved = store.put_run(run)
+    if str(saved.get("status") or "").lower() in {"canceled", "cancelled"} or saved.get("cancellation_fence"):
+        return
     reason = result.get("reason", "demand_closed")
     if reason.startswith("template_search_unavailable:"):
         raise _RetrainFailure("template_search", reason)
@@ -4154,6 +4166,9 @@ def cancel_run(run_id: str, body: Optional[CancelRunBody] = None) -> Dict[str, A
     b = body or CancelRunBody()
     timestamp = b.canceled_at or utc_now()
     with _plan_progress_lock:
+        run = store.get_run(run_id) or run
+        if str(run.get("status") or "").lower() == "canceled":
+            return run
         event = _apply_run_cancellation(
             run,
             reason=b.reason,
@@ -4281,6 +4296,7 @@ def _create_retry_run(run_id: str, body: Optional[RetryRunBody]) -> tuple[Dict[s
         task["status"] = "running"
         task["cancellation_fence"] = None
         task.pop("cancellation_fence", None)
+        task.pop("cancellation", None)
         task["generation"] = int(task.get("generation") or 1) + 1
         task["updated_at"] = timestamp
         store.put_task(task)

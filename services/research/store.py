@@ -97,6 +97,37 @@ class PostgresResearchEventStore:
         return records
 
 
+def _event_identity(event: Dict[str, Any]) -> tuple[Any, ...]:
+    event_id = str(event.get("event_id") or "").strip()
+    if event_id:
+        return ("id", event_id)
+    return (
+        "shape",
+        str(event.get("event_type") or ""),
+        str(event.get("summary") or ""),
+        str(event.get("actor") or ""),
+        str(event.get("emitted_at") or ""),
+        event.get("sequence_number"),
+    )
+
+
+def _merge_preserved_events(existing_events: Any, incoming_events: Any) -> List[Dict[str, Any]]:
+    merged: List[Dict[str, Any]] = []
+    seen: set[tuple[Any, ...]] = set()
+    for source in (existing_events, incoming_events):
+        if not isinstance(source, list):
+            continue
+        for item in source:
+            if not isinstance(item, dict):
+                continue
+            key = _event_identity(item)
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(item)
+    return merged
+
+
 class ResearchOrchestratorStore:
     def __init__(self, data_dir: str | Path, event_store: PostgresResearchEventStore | None = None) -> None:
         self.data_dir = Path(data_dir)
@@ -172,12 +203,42 @@ class ResearchOrchestratorStore:
             ex_fence = existing.get("cancellation_fence") if existing else None
             task = self._get_record(self.tasks_path, str(run.get("task_id") or "")) if run.get("task_id") else None
             t_canc = bool(task and (str(task.get("status") or "").lower() in {"canceled", "cancelled"} or task.get("cancellation_fence")))
+            existing_cancel = (
+                existing.get("cancellation")
+                if isinstance(existing, dict) and isinstance(existing.get("cancellation"), dict)
+                else None
+            )
+            task_cancel = (
+                task.get("cancellation")
+                if isinstance(task, dict) and isinstance(task.get("cancellation"), dict)
+                else None
+            )
             if (ex_fence or ex_st in {"canceled", "cancelled"} or t_canc) and new_status not in {"canceled", "cancelled"}:
-                merged = dict(run)
+                # Preserve the persisted canceled/fenced record so a stale pre-cancel
+                # snapshot cannot erase cancellation provenance, embedded run_canceled
+                # events, or overwrite the canceled run with late worker output.
+                merged = dict(existing) if existing else dict(run)
                 merged["status"] = "canceled"
                 merged["cancellation_fence"] = ex_fence or (task.get("cancellation_fence") if task else None) or run.get("updated_at")
                 if existing and existing.get("completed_at"):
                     merged["completed_at"] = existing["completed_at"]
+                if existing_cancel:
+                    merged["cancellation"] = dict(existing_cancel)
+                elif task_cancel and not isinstance(merged.get("cancellation"), dict):
+                    merged["cancellation"] = dict(task_cancel)
+                return self._put_record(self.runs_path, run_id, merged)
+            if existing and (ex_fence or ex_st in {"canceled", "cancelled"}):
+                merged = dict(run)
+                if existing_cancel and not isinstance(merged.get("cancellation"), dict):
+                    merged["cancellation"] = dict(existing_cancel)
+                elif task_cancel and not isinstance(merged.get("cancellation"), dict):
+                    merged["cancellation"] = dict(task_cancel)
+                existing_events = existing.get("events") if isinstance(existing.get("events"), list) else []
+                if any(
+                    isinstance(e, dict) and str(e.get("event_type") or "").strip().lower() == "run_canceled"
+                    for e in existing_events
+                ):
+                    merged["events"] = _merge_preserved_events(existing_events, merged.get("events"))
                 return self._put_record(self.runs_path, run_id, merged)
             return self._put_record(self.runs_path, run_id, run)
 
