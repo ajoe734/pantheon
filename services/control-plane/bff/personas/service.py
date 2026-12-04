@@ -19919,7 +19919,7 @@ class PersonaService:
         finally:
             _current_persona_service.reset(token)
 
-    @read_model_snapshot
+    @request_read_scope()
     def get_quarterly_countdown(self, *, quarter: Optional[str], caller_tenant_id: str) -> Dict[str, Any]:
         """Count the trading cohort using canonical directory and production eligibility."""
         token = _current_persona_service.set(self)

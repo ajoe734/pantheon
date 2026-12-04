@@ -6252,7 +6252,9 @@ class ManagementService:
             except Exception as exc:
                 log.warning("bff.cockpit section %s unavailable: %s", name, type(exc).__name__)
                 value = {"meta": {"surfaces": {surface_key: {
-                    "status": "unavailable", "source": "error", "reason": "section_error",
+                    "status": "unavailable", "source": "error",
+                    "reason": ("read_timeout" if isinstance(exc, TimeoutError) else "capital_read_error")
+                    if name == "capital_snapshot" else "section_error",
                 }}}}
             after_remaining = remaining_management_read_budget()
             if after_remaining is None or after_remaining > 0.0 or name in ("runtime_health", "operator_home"):
