@@ -3077,6 +3077,13 @@
       "rationale": "Event-controlled shared owner read deadline isolation, narrow-port unavailability, and eight-request concurrent cockpit roster proofs; no main imports."
     },
     {
+      "file": "tests/test_control_room_slim_views.py",
+      "layer": "router",
+      "imports_main": false,
+      "disposition": "DECOUPLED",
+      "rationale": "Calibrated hosted-shape countdown/overview parity, excluded section work, capital failure and opt-in paired six-to-four read measurement; no main imports."
+    },
+    {
       "file": "tests/test_control_room_cpu_inventory.py",
       "layer": "router",
       "imports_main": false,
