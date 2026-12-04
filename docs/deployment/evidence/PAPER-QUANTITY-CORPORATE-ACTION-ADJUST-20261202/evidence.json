@@ -4,7 +4,7 @@
   "reviewer": "Codex2",
   "register_class": "RC2",
   "coordination_owner": "persona-loop owner 77b586b6",
-  "created_at": "2026-12-04T00:56:00Z",
+  "created_at": "2026-12-04T01:24:00Z",
   "delivery": {
     "merged": false,
     "deployed": false,
@@ -38,6 +38,11 @@
     "p1_1_truncated_reverse_split_exact_ratio": "Resolved: paper_runtime.py _resolve_corporate_action_quantity_ratio / validate_corporate_action_row derives exact rational quantity_factor_numerator/quantity_factor_denominator for published truncated/rounded reverse-split/split/par-value decimals (e.g. 00632R 0.14285714 -> 1/7, 00676R 0.16666667 -> 1/6) when matching within publication ULP and confirmed within one Taiwan exchange tick by official reference_price/previous_close (or price_factor), preserving exact per-1000 decimals for capital_reduction/stock_dividend and refusing conflicting explicit ratios. compute_corporate_action_quantity and compute_corporate_action_adjustment compute whole shares, fractional remainders, and fractional cash credits in exact Fraction arithmetic and are wired consistently across paper_runtime ledger & replay, paper_signal_producer parked decisions, member_virtual_book marks & gate replay, telemetry runtime_summary projection, and acceptance/probes/paper-corporate-action-quantity. Regressions cover 00632R (7000 -> 1000 exact, 7001 -> 1000 + 1/7, 1000 -> 142 + 6/7), 00676R (6000 -> 1000 exact, 6005 -> 1000 + 5/6), unconfirmed/conflicting ratios, genuine per-1000 capital reduction decimals, parked conversion, member virtual book, telemetry projection, and hosted probe.",
     "p1_2_runtime_summary_causal_ca_boundary": "Resolved: RuntimeSummaryProjectionStore records bounded persisted _book_fill_log (cap 5000), _corporate_action_log (cap 256), and _futures_settlement_log in _PAPER_ACCOUNT_BOOK_KEYS, and _recompute_book_with_corporate_actions replays fills, corporate actions, and futures settlements in strict causal order (committed ledger_fill_count boundary when present, Taiwan effective_date midnight boundary otherwise) rather than folding a CA against an arbitrary current book. Early CAs with missing prerequisite fills withhold positions fail-closed until prerequisite fills arrive, late CAs rebuild positions/cost/realized_pnl/ledger_cash/applied_ids cleanly without regressing ledger_cash, late pre-ex-date marks scale idempotently, and legacy persisted summaries without a complete fill log fail closed with corporate_action_causal_order_mismatch on out-of-order CAs. Verified across ordered, delayed (BUY/SELL/CA), early (CA/BUY/SELL), and reversed (SELL/CA/BUY) permutations, mid-sequence restarts, and end-to-end TelemetryIngestService ingestion.",
     "p1_3_legacy_position_per_symbol_entitlement": "Resolved: paper_runtime.py ApplyCorporateAction no longer assumes legacy positions lacking opened_session/last_fill_session are entitled from account-wide first_fill_at when account_first_session < effective_session <= account_last_session; it fails closed with named refusal corporate_action_legacy_position_entitlement_unknown (persisted in corporate_action_refusals, leaving holdings/cash/applied_ids unchanged). _commit_fill preserves opened_session=None when adding to an existing legacy open position without a known opening session, and BindPerformanceAccount recovers missing per-symbol opened_session/last_fill_session from verified fill replay during existing-ledger adoption/upgrade and persists them. Regressions cover Codex2's exact 2317 (2025-06-10) + 0050 (2025-06-19) legacy upgrade/restart scenario, the pre-split 0050 converse, and live/replay equality."
+  },
+  "pr_8401_review_remediation_round3": {
+    "rejected_head": "0af6b17c40f38f85dccfb868b86563420ae5b911",
+    "reviewer": "Codex2",
+    "p1_durable_ca_publication_atomicity": "Resolved: eliminated the commit-to-stage durability gap in services/execution/lean_runtime/paper_runtime.py ApplyCorporateAction. Deterministic paper_corporate_action_adjusted OrderEvent payloads are now constructed via _build_order_event and staged into _pending_fill_publications BEFORE the single atomic _persist_state() write alongside adjusted holdings, cash, execution_prices, instrument_positions, and applied_corporate_action_ids; any BaseException or persistence failure rolls back all in-memory mutations including _pending_fill_publications while leaving disk untouched and emitting zero events. _publish accepts prebuilt_event/already_staged so already-staged events are dispatched without duplicate staging; _load_state() now accepts paper_corporate_action_adjusted in pending_fill_publications on restart instead of failing as malformed; and PaperRuntimeService._handle_order_event fails closed (deferring ack so pending_fill_publications retains the event) when build_event returns None or delivery returns False under durable_fill_publication=True. Verified by two new fault-injection restart tests in test_paper_runtime.py covering KeyboardInterrupt at entry to _publish after atomic commit, staging/commit persistence OSError rollback, telemetry delivery failure, and telemetry build failure across restarts, proving single adjustment, eventual schema-valid canonical event delivery, and exact live/replay/RuntimeSummaryProjectionStore equality."
   },
   "factor_convention_alignment": {
     "source_schema": "tw_corporate_action (PR #8298) and services/source_ingestion/price_adjustment.py",
@@ -116,22 +121,22 @@
     {
       "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_paper_runtime_ingest_contract.py services/telemetry/test_ingest_svc_canonical_cost_recovery.py services/telemetry/test_runtime_summary_projection.py services/telemetry/test_tel001_rebaseline_schema.py services/telemetry/test_ingest_shock_absorption.py scripts/test_dev_acceptance_stage.py scripts/test_run_acceptance.py scripts/test_paper_runtime_topology_contract.py scripts/test_ci_test_inventory.py",
       "exit_code": 0,
-      "result": "371 passed, 1 warning, 70 subtests passed in 62.63s"
+      "result": "371 passed, 1 warning, 70 subtests passed in 57.26s"
     },
     {
       "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_runtime.py services/execution/lean_runtime/test_intraday_settlement.py services/execution/lean_runtime/test_member_virtual_book.py services/execution/lean_runtime/test_paper_signal_producer.py",
       "exit_code": 0,
-      "result": "469 passed, 47 warnings, 122 subtests passed in 91.13s"
+      "result": "473 passed, 47 warnings, 122 subtests passed in 94.80s"
     },
     {
       "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_heartbeat_retention.py -k 'not pg_cluster'",
       "exit_code": 0,
-      "result": "21 passed in 26.34s"
+      "result": "21 passed in 27.30s"
     },
     {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q deploy/collector/tests/test_tw_corporate_action_reports.py",
+      "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q deploy/collector/tests/test_tw_corporate_action_reports.py",
       "exit_code": 0,
-      "result": "66 passed in 16.68s"
+      "result": "66 passed in 12.73s"
     },
     {
       "command": "./acceptance/probes/paper-corporate-action-quantity",

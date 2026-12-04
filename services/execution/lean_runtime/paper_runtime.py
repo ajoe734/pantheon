@@ -6080,9 +6080,11 @@ class PaperExecutionAlgorithm:
             "reversal_info": self._reversal_info,
             "instrument_positions": {k: dict(v) for k, v in self._instrument_positions.items()},
             "applied_ids": list(self._applied_corporate_action_ids),
+            "pending_fill_publications": list(self._pending_fill_publications),
         }
 
         adjusted_records: list[dict[str, Any]] = []
+        prepared_publications: list[tuple[dict[str, Any], dict[str, Any], "OrderEvent"]] = []
         try:
             binding_id = self._resolve_persona_binding_id()
             for holding_symbol in cash_symbols:
@@ -6199,11 +6201,68 @@ class PaperExecutionAlgorithm:
 
             self._applied_corporate_action_ids.append(validated["action_id"])
             self.assert_ledger_reconciliation()
+            account_scope = (
+                json.dumps(self._paper_account, sort_keys=True)
+                if self._paper_account
+                else str(self._performance_binding_id or "default")
+            )
+            for rec in adjusted_records:
+                det_event_id = str(
+                    uuid.uuid5(
+                        _LIFECYCLE_UUID_NAMESPACE,
+                        f"{CORPORATE_ACTION_ADJUSTED_EVENT_TYPE}:{account_scope}:{validated['action_id']}:{rec['symbol']}",
+                    )
+                )
+                rec["event_id"] = det_event_id
+                if emit_event:
+                    event_meta = {
+                        **rec,
+                        "ledger_committed": True,
+                        "applied_corporate_action_ids": list(self._applied_corporate_action_ids),
+                        "decision_status": "no_order",
+                        "order_status": "not_submitted",
+                        "risk_status": "skipped",
+                    }
+                    if self._paper_account is not None:
+                        event_meta["paper_account"] = dict(self._paper_account)
+                        event_meta["ledger_initial_cash"] = float(self._initial_cash)
+                    if non_cash_refusals:
+                        event_meta["non_cash_refusals"] = list(non_cash_refusals)
+                    order_event = self._build_order_event(
+                        CORPORATE_ACTION_ADJUSTED_EVENT_TYPE,
+                        rec["symbol"],
+                        rec["quantity_after"],
+                        "corporate_action_adjusted",
+                        broker_submission_status="not_submitted_corporate_action",
+                        submitted_to_broker=False,
+                        metadata=event_meta,
+                        event_id=det_event_id,
+                        created_at=event_created_at,
+                    )
+                    prepared_publications.append((rec, event_meta, order_event))
+            if emit_event and self._durable_fill_publication and prepared_publications:
+                existing_pending_ids = {
+                    str(item.get("event_id"))
+                    for item in self._pending_fill_publications
+                    if isinstance(item, Mapping) and item.get("event_id") is not None
+                }
+                new_pending_records: list[dict[str, Any]] = []
+                for _rec, _event_meta, order_event in prepared_publications:
+                    if order_event.event_id in existing_pending_ids:
+                        continue
+                    record = json.loads(json.dumps(order_event.to_dict(), allow_nan=False))
+                    new_pending_records.append(record)
+                    existing_pending_ids.add(order_event.event_id)
+                if new_pending_records:
+                    self._pending_fill_publications = [
+                        *self._pending_fill_publications,
+                        *new_pending_records,
+                    ]
             if not self._persist_state():
                 raise RuntimeError(
                     f"paper corporate action persistence failed: {self._state_error or 'unknown persistence error'}"
                 )
-        except Exception:
+        except BaseException:
             self.Portfolio = {sym: _Holding(qty) for sym, qty in checkpoint["portfolio"].items()}
             self.Securities = {}
             for sym, (px, as_of, src, auth) in checkpoint["securities"].items():
@@ -6220,46 +6279,23 @@ class PaperExecutionAlgorithm:
             self._reversal_info = checkpoint["reversal_info"]
             self._instrument_positions = checkpoint["instrument_positions"]
             self._applied_corporate_action_ids = checkpoint["applied_ids"]
+            self._pending_fill_publications = list(checkpoint["pending_fill_publications"])
             raise
 
-        account_scope = (
-            json.dumps(self._paper_account, sort_keys=True)
-            if self._paper_account
-            else str(self._performance_binding_id or "default")
-        )
-        for rec in adjusted_records:
-            det_event_id = str(
-                uuid.uuid5(
-                    _LIFECYCLE_UUID_NAMESPACE,
-                    f"{CORPORATE_ACTION_ADJUSTED_EVENT_TYPE}:{account_scope}:{validated['action_id']}:{rec['symbol']}",
-                )
+        for rec, event_meta, order_event in prepared_publications:
+            self._publish(
+                CORPORATE_ACTION_ADJUSTED_EVENT_TYPE,
+                rec["symbol"],
+                rec["quantity_after"],
+                "corporate_action_adjusted",
+                broker_submission_status="not_submitted_corporate_action",
+                submitted_to_broker=False,
+                metadata=event_meta,
+                event_id=order_event.event_id,
+                created_at=event_created_at,
+                prebuilt_event=order_event,
+                already_staged=self._durable_fill_publication,
             )
-            rec["event_id"] = det_event_id
-            if emit_event:
-                event_meta = {
-                    **rec,
-                    "ledger_committed": True,
-                    "applied_corporate_action_ids": list(self._applied_corporate_action_ids),
-                    "decision_status": "no_order",
-                    "order_status": "not_submitted",
-                    "risk_status": "skipped",
-                }
-                if self._paper_account is not None:
-                    event_meta["paper_account"] = dict(self._paper_account)
-                    event_meta["ledger_initial_cash"] = float(self._initial_cash)
-                if non_cash_refusals:
-                    event_meta["non_cash_refusals"] = list(non_cash_refusals)
-                self._publish(
-                    CORPORATE_ACTION_ADJUSTED_EVENT_TYPE,
-                    rec["symbol"],
-                    rec["quantity_after"],
-                    "corporate_action_adjusted",
-                    broker_submission_status="not_submitted_corporate_action",
-                    submitted_to_broker=False,
-                    metadata=event_meta,
-                    event_id=det_event_id,
-                    created_at=event_created_at,
-                )
 
         return {
             "status": "applied",
@@ -6369,7 +6405,7 @@ class PaperExecutionAlgorithm:
             raise err
         return dict(order)
 
-    def _publish(
+    def _build_order_event(
         self,
         event_type: str,
         symbol: str,
@@ -6381,10 +6417,7 @@ class PaperExecutionAlgorithm:
         metadata: dict[str, Any] | None = None,
         event_id: str | None = None,
         created_at: str | None = None,
-    ) -> None:
-        if self._event_sink is None:
-            self._reversal_info = None
-            return
+    ) -> OrderEvent:
         event_metadata = (
             {}
             if event_type == CORPORATE_ACTION_ADJUSTED_EVENT_TYPE
@@ -6451,10 +6484,44 @@ class PaperExecutionAlgorithm:
             order_event_kwargs["created_at"] = str(created_at)
         elif callable(getattr(self, "_session_clock", None)):
             order_event_kwargs["created_at"] = self._current_clock_iso()
-        order_event = OrderEvent(**order_event_kwargs)
+        return OrderEvent(**order_event_kwargs)
+
+    def _publish(
+        self,
+        event_type: str,
+        symbol: str,
+        quantity: float,
+        action: str,
+        *,
+        broker_submission_status: str | None = None,
+        submitted_to_broker: bool = False,
+        metadata: dict[str, Any] | None = None,
+        event_id: str | None = None,
+        created_at: str | None = None,
+        prebuilt_event: "OrderEvent | None" = None,
+        already_staged: bool = False,
+    ) -> None:
+        if self._event_sink is None:
+            self._reversal_info = None
+            return
+        if prebuilt_event is not None:
+            order_event = prebuilt_event
+        else:
+            order_event = self._build_order_event(
+                event_type,
+                symbol,
+                quantity,
+                action,
+                broker_submission_status=broker_submission_status,
+                submitted_to_broker=submitted_to_broker,
+                metadata=metadata,
+                event_id=event_id,
+                created_at=created_at,
+            )
         if (
             event_type in {"paper_fill_simulated", CORPORATE_ACTION_ADJUSTED_EVENT_TYPE}
             and self._durable_fill_publication
+            and not already_staged
             and not self._stage_fill_publication(order_event)
         ):
             # The fill is already committed; keep going so the event is still
@@ -7669,8 +7736,13 @@ class PaperExecutionAlgorithm:
         return json.loads(json.dumps(self._pending_fill_publications))
 
     def _stage_fill_publication(self, event: "OrderEvent") -> bool:
-        record = json.loads(json.dumps(event.to_dict(), allow_nan=False))
         previous = self._pending_fill_publications
+        if any(
+            isinstance(r, Mapping) and r.get("event_id") == event.event_id
+            for r in previous
+        ):
+            return True
+        record = json.loads(json.dumps(event.to_dict(), allow_nan=False))
         self._pending_fill_publications = [*previous, record]
         if not self._persist_state():
             self._pending_fill_publications = previous
@@ -8217,7 +8289,8 @@ class PaperExecutionAlgorithm:
                 if (
                     not isinstance(record, dict)
                     or not isinstance(record.get("event_id"), str)
-                    or record.get("event_type") != "paper_fill_simulated"
+                    or record.get("event_type")
+                    not in {"paper_fill_simulated", CORPORATE_ACTION_ADJUSTED_EVENT_TYPE}
                 ):
                     raise ValueError("pending fill publication record is malformed")
                 restored_publications.append(json.loads(json.dumps(record, allow_nan=False)))
@@ -11010,10 +11083,26 @@ class PaperRuntimeService:
                         raise RuntimeError(
                             f"corporate action telemetry delivery deferred for {event.event_id}"
                         )
+                elif (
+                    getattr(self._telemetry, "enabled", False)
+                    and self._algo._durable_fill_publication
+                ):
+                    raise RuntimeError(
+                        f"corporate action telemetry payload build failed for {event.event_id}"
+                    )
                 else:
                     self._telemetry.emit(event.event_type, metrics, metadata=telemetry_metadata)
             else:
-                self._telemetry.emit(event.event_type, metrics, metadata=telemetry_metadata)
+                delivered = self._telemetry.emit(event.event_type, metrics, metadata=telemetry_metadata)
+                if (
+                    event.event_type == CORPORATE_ACTION_ADJUSTED_EVENT_TYPE
+                    and delivered is False
+                    and getattr(self._telemetry, "enabled", False)
+                    and self._algo._durable_fill_publication
+                ):
+                    raise RuntimeError(
+                        f"corporate action telemetry delivery deferred for {event.event_id}"
+                    )
 
         if (
             committed_fill

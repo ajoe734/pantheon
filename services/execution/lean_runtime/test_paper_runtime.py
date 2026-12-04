@@ -11356,5 +11356,505 @@ class TestPaperCorporateActionQuantityAdjustment(unittest.TestCase):
                 reloaded2.performance_ledger()["applied_corporate_action_ids"],
             )
 
+    def test_corporate_action_crash_at_publish_entry_recovers_pending_event_and_matches_replay_projection(self):
+        from services.execution.lean_runtime.paper_runtime import (
+            CORPORATE_ACTION_ADJUSTED_EVENT_TYPE,
+            RuntimeTelemetryEmitter,
+            paper_account_identity,
+            paper_account_state_filename,
+        )
+        from services.source_ingestion.corporate_action_reader import persist_verified_actions
+        from services.telemetry.runtime_summary import RuntimeSummaryProjectionStore
+
+        schema_path = Path(__file__).resolve().parents[2] / "telemetry" / "telemetry_event.schema.json"
+        telemetry_schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        import jsonschema
+
+        split_0050 = _ca_row()
+        binding = {
+            **self._account_binding(
+                binding_id="rb-ca-crash-publish",
+                runtime_id="rt-ca-crash-publish",
+                persona_id="persona-ca-crash-publish",
+            ),
+            "artifact_id": "art-ca-crash",
+            "artifact_version": "1.0.0",
+            "plan_id": "plan-ca-crash",
+            "persona_capital_binding_id": "pcb-ca-crash",
+        }
+        identity = paper_account_identity(binding)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ca_root = tmp_path / "market_data_store"
+            persist_verified_actions(ca_root, [split_0050])
+            ledger_path = tmp_path / "ledgers" / paper_account_state_filename(binding)
+            ledger_path.parent.mkdir(parents=True, exist_ok=True)
+
+            # Persist a valid pre-ex-date BUY 1000 0050.TW @ 188.65 with durable_fill_publication=True.
+            seed = PaperExecutionAlgorithm(
+                initial_cash=1_000_000.0,
+                state_path=str(ledger_path),
+                durable_fill_publication=True,
+            )
+            seed._paper_account = identity
+            seed._binding_lineage = [binding["binding_id"]]
+            seed.BindPerformanceBinding(binding["binding_id"])
+            seed._commit_fill(
+                "0050.TW",
+                next_quantity=1000.0,
+                next_cash=1_000_000.0 - 1000.0 * 188.65,
+                cost_delta=0.0,
+                execution_price=188.65,
+                price_as_of="2025-06-10T01:05:00Z",
+                filled_at="2025-06-10T01:05:00Z",
+            )
+            seed._ledger_started_at = "2025-06-10T01:00:00Z"
+            seed._first_fill_at = "2025-06-10T01:05:00Z"
+            seed._last_fill_at = "2025-06-10T01:05:00Z"
+            seed._persist_state()
+
+            delivered_payloads = []
+            projection_store = RuntimeSummaryProjectionStore(
+                path=tmp_path / "runtime_summary.json",
+            )
+
+            # Seed canonical BUY fill into RuntimeSummaryProjectionStore.
+            buy_fill_payload = {
+                "event_id": "11111111-1111-4111-8111-111111111111",
+                "event_type": "paper_fill_simulated",
+                "created_at": "2025-06-10T01:05:00Z",
+                "execution_mode": "paper",
+                "environment": "paper",
+                "deployment_stage": "paper",
+                "binding_id": binding["binding_id"],
+                "runtime_id": binding["runtime_id"],
+                "capital_pool_id": binding["capital_pool_id"],
+                "artifact_id": binding["artifact_id"],
+                "artifact_version": binding["artifact_version"],
+                "plan_id": binding["plan_id"],
+                "persona_capital_binding_id": binding["persona_capital_binding_id"],
+                "tenant_id": "default",
+                "authority_refs": {"persona_id": "persona-ca-crash-publish"},
+                "target": {
+                    "registry_id": binding["artifact_id"],
+                    "strategy_id": "strat-ca-crash",
+                    "artifact_version": binding["artifact_version"],
+                    "artifact_type": "execution_bundle",
+                    "promotion_state": "paper",
+                },
+                "metrics": {
+                    "fill_quantity": 1000.0,
+                    "fill_price": 188.65,
+                    "action": "market_order",
+                    "submitted_to_broker": False,
+                },
+                "metadata": {
+                    "symbol": "0050.TW",
+                    "side": "BUY",
+                    "ledger_committed": True,
+                    "ledger_fill_count": 1,
+                    "fee": 0.0,
+                    "tax": 0.0,
+                    "ledger_cash": 1_000_000.0 - 1000.0 * 188.65,
+                    "ledger_initial_cash": 1_000_000.0,
+                    "position_quantity": 1000.0,
+                    "paper_account": dict(identity),
+                },
+            }
+            jsonschema.validate(buy_fill_payload, telemetry_schema)
+            projection_store.project_event(buy_fill_payload)
+
+            def _make_service(deliver_ok: bool = True) -> PaperRuntimeService:
+                runtime_ident = RuntimeIdentity.from_env(
+                    {
+                        "PANTHEON_RUNTIME_ROLE": "pantheon-paper-execution-runtime",
+                        "PANTHEON_RUNTIME_MODE": "paper",
+                        "PANTHEON_RUNTIME_ID": binding["runtime_id"],
+                        "PANTHEON_RUNTIME_BINDING_ID": binding["binding_id"],
+                        "PANTHEON_CAPITAL_POOL_ID": binding["capital_pool_id"],
+                        "PANTHEON_PERSONA_ID": "persona-ca-crash-publish",
+                        "PANTHEON_TELEMETRY_URL": "http://telemetry.local",
+                    }
+                )
+                rm_client = _FakeRuntimeManagerClient([binding])
+                resolver = RuntimeBindingResolver(
+                    rm_client,
+                    binding["runtime_id"],
+                    runtime_binding_id=binding["binding_id"],
+                )
+                emitter = RuntimeTelemetryEmitter(runtime_ident, resolver)
+
+                def _fake_emit_payload(payload) -> bool:
+                    if not deliver_ok:
+                        return False
+                    copied = json.loads(json.dumps(dict(payload)))
+                    copied.setdefault("tenant_id", "default")
+                    delivered_payloads.append(copied)
+                    if copied.get("event_type") == CORPORATE_ACTION_ADJUSTED_EVENT_TYPE:
+                        jsonschema.validate(copied, telemetry_schema)
+                        projection_store.project_event(copied)
+                    return True
+
+                emitter.emit_payload = _fake_emit_payload  # type: ignore[method-assign]
+                with patch.dict(
+                    os.environ,
+                    {
+                        "PANTHEON_PERFORMANCE_STATE_PATH": str(ledger_path),
+                        "PANTHEON_PAPER_ACCOUNT_LEDGER": "false",
+                    },
+                    clear=False,
+                ):
+                    svc = PaperRuntimeService(
+                        store=InMemoryPendingSignalStore([]),
+                        identity=runtime_ident,
+                        runtime_manager_client=rm_client,
+                        telemetry_emitter=emitter,
+                        lifecycle_outbox_path=tmp_path / "lifecycle.json",
+                        corporate_action_root=ca_root,
+                        capital_pool_reader=lambda _pid: {
+                            **TEST_POOL_RECORD,
+                            "pool_id": binding["capital_pool_id"],
+                            "budget": 1_000_000.0,
+                        },
+                    )
+                ex_now = datetime(2025, 6, 18, 1, 0, tzinfo=timezone.utc)
+                svc._valuation_now = lambda: ex_now
+                svc._algo.Time = ex_now
+                return svc
+
+            # Fault injection: KeyboardInterrupt at entry to _publish after atomic adjustment commit.
+            crashed = _make_service(deliver_ok=True)
+            with patch.object(crashed._algo, "_publish", side_effect=KeyboardInterrupt("simulated crash")):
+                with self.assertRaises(KeyboardInterrupt):
+                    crashed._algo.ApplyCorporateAction(
+                        split_0050,
+                        as_of_session="2025-06-18",
+                        applied_at="2025-06-18T01:00:00Z",
+                    )
+
+            # Verify disk state atomically holds adjusted holdings, applied_id, AND pending publication.
+            disk_after_crash = json.loads(ledger_path.read_text(encoding="utf-8"))
+            self.assertEqual(disk_after_crash["holdings"]["0050.TW"], 4000.0)
+            self.assertEqual(
+                disk_after_crash["applied_corporate_action_ids"],
+                [split_0050["action_id"]],
+            )
+            self.assertEqual(len(disk_after_crash["pending_fill_publications"]), 1)
+            staged_record = disk_after_crash["pending_fill_publications"][0]
+            self.assertEqual(staged_record["event_type"], CORPORATE_ACTION_ADJUSTED_EVENT_TYPE)
+            self.assertEqual(staged_record["metadata"]["action_id"], split_0050["action_id"])
+            self.assertEqual(staged_record["metadata"]["quantity_before"], 1000.0)
+            self.assertEqual(staged_record["metadata"]["quantity_after"], 4000.0)
+            self.assertEqual(
+                [p for p in delivered_payloads if p.get("event_type") == CORPORATE_ACTION_ADJUSTED_EVENT_TYPE],
+                [],
+            )
+
+            # Restart: ledger reloads cleanly with pending CA publication intact; retry returns already_applied.
+            restarted = _make_service(deliver_ok=True)
+            self.assertIsNone(restarted._algo.performance_ledger()["state_load_error"])
+            self.assertEqual(restarted._algo.Portfolio["0050.TW"].Quantity, 4000.0)
+            self.assertEqual(len(restarted._algo.pending_fill_publications()), 1)
+            retry_res = restarted._algo.ApplyCorporateAction(
+                split_0050,
+                as_of_session="2025-06-18",
+                applied_at="2025-06-18T01:00:00Z",
+            )
+            self.assertEqual(retry_res["status"], "already_applied")
+            self.assertEqual(len(restarted._algo.pending_fill_publications()), 1)
+
+            # Drain replays pending CA publication once and acks; second drain is a no-op.
+            restarted.drain_once()
+            restarted.drain_once()
+            self.assertEqual(restarted.snapshot()["pending_fill_publication_count"], 0)
+            self.assertEqual(restarted._algo.Portfolio["0050.TW"].Quantity, 4000.0)
+            ca_delivered = [
+                p for p in delivered_payloads
+                if p.get("event_type") == CORPORATE_ACTION_ADJUSTED_EVENT_TYPE
+            ]
+            self.assertEqual(len(ca_delivered), 1)
+            self.assertEqual(ca_delivered[0]["event_id"], staged_record["event_id"])
+            disk_after_replay = json.loads(ledger_path.read_text(encoding="utf-8"))
+            self.assertEqual(disk_after_replay["pending_fill_publications"], [])
+
+            # Replay from delivered canonical events (buy fill + recovered CA event) equals live ledger.
+            live = restarted._algo.performance_ledger()
+            replay = PaperExecutionAlgorithm._replay_account_fills(
+                identity,
+                [binding["binding_id"]],
+                [buy_fill_payload, ca_delivered[0]],
+                1_000_000.0,
+                as_of_session="2025-06-18",
+            )
+            self.assertEqual(replay.Portfolio["0050.TW"].Quantity, 4000.0)
+            self.assertAlmostEqual(replay._cash, live["cash"], places=6)
+            self.assertEqual(
+                replay.performance_ledger()["applied_corporate_action_ids"],
+                live["applied_corporate_action_ids"],
+            )
+            summary = projection_store.get(binding["runtime_id"], tenant_id="default")
+            self.assertIsNotNone(summary)
+            self.assertEqual(len(summary["positions"]), 1)
+            self.assertEqual(summary["positions"][0]["symbol"], "0050.TW")
+            self.assertEqual(summary["positions"][0]["quantity"], 4000.0)
+            self.assertAlmostEqual(summary["positions"][0]["average_price"], 47.16, places=4)
+            self.assertAlmostEqual(summary["ledger_cash"], live["cash"], places=6)
+            projection_store.close()
+
+    def test_corporate_action_staging_persistence_failure_rolls_back_and_recovers_on_restart(self):
+        from services.execution.lean_runtime.paper_runtime import (
+            CORPORATE_ACTION_ADJUSTED_EVENT_TYPE,
+            RuntimeTelemetryEmitter,
+            paper_account_identity,
+            paper_account_state_filename,
+        )
+        from services.source_ingestion.corporate_action_reader import persist_verified_actions
+        from services.telemetry.runtime_summary import RuntimeSummaryProjectionStore
+
+        schema_path = Path(__file__).resolve().parents[2] / "telemetry" / "telemetry_event.schema.json"
+        telemetry_schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        import jsonschema
+
+        split_0050 = _ca_row()
+        binding = {
+            **self._account_binding(
+                binding_id="rb-ca-stage-fail",
+                runtime_id="rt-ca-stage-fail",
+                persona_id="persona-ca-stage-fail",
+            ),
+            "artifact_id": "art-ca-stage",
+            "artifact_version": "1.0.0",
+            "plan_id": "plan-ca-stage",
+            "persona_capital_binding_id": "pcb-ca-stage",
+        }
+        identity = paper_account_identity(binding)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ca_root = tmp_path / "market_data_store"
+            persist_verified_actions(ca_root, [split_0050])
+            ledger_path = tmp_path / "ledgers" / paper_account_state_filename(binding)
+            ledger_path.parent.mkdir(parents=True, exist_ok=True)
+
+            seed = PaperExecutionAlgorithm(
+                initial_cash=1_000_000.0,
+                state_path=str(ledger_path),
+                durable_fill_publication=True,
+            )
+            seed._paper_account = identity
+            seed._binding_lineage = [binding["binding_id"]]
+            seed.BindPerformanceBinding(binding["binding_id"])
+            seed._commit_fill(
+                "0050.TW",
+                next_quantity=1000.0,
+                next_cash=1_000_000.0 - 1000.0 * 188.65,
+                cost_delta=0.0,
+                execution_price=188.65,
+                price_as_of="2025-06-10T01:05:00Z",
+                filled_at="2025-06-10T01:05:00Z",
+            )
+            seed._ledger_started_at = "2025-06-10T01:00:00Z"
+            seed._first_fill_at = "2025-06-10T01:05:00Z"
+            seed._last_fill_at = "2025-06-10T01:05:00Z"
+            seed._persist_state()
+
+            delivered_payloads = []
+            projection_store = RuntimeSummaryProjectionStore(
+                path=tmp_path / "runtime_summary.json",
+            )
+            buy_fill_payload = {
+                "event_id": "22222222-2222-4222-8222-222222222222",
+                "event_type": "paper_fill_simulated",
+                "created_at": "2025-06-10T01:05:00Z",
+                "execution_mode": "paper",
+                "environment": "paper",
+                "deployment_stage": "paper",
+                "binding_id": binding["binding_id"],
+                "runtime_id": binding["runtime_id"],
+                "capital_pool_id": binding["capital_pool_id"],
+                "artifact_id": binding["artifact_id"],
+                "artifact_version": binding["artifact_version"],
+                "plan_id": binding["plan_id"],
+                "persona_capital_binding_id": binding["persona_capital_binding_id"],
+                "tenant_id": "default",
+                "authority_refs": {"persona_id": "persona-ca-stage-fail"},
+                "target": {
+                    "registry_id": binding["artifact_id"],
+                    "strategy_id": "strat-ca-stage",
+                    "artifact_version": binding["artifact_version"],
+                    "artifact_type": "execution_bundle",
+                    "promotion_state": "paper",
+                },
+                "metrics": {
+                    "fill_quantity": 1000.0,
+                    "fill_price": 188.65,
+                    "action": "market_order",
+                    "submitted_to_broker": False,
+                },
+                "metadata": {
+                    "symbol": "0050.TW",
+                    "side": "BUY",
+                    "ledger_committed": True,
+                    "ledger_fill_count": 1,
+                    "fee": 0.0,
+                    "tax": 0.0,
+                    "ledger_cash": 1_000_000.0 - 1000.0 * 188.65,
+                    "ledger_initial_cash": 1_000_000.0,
+                    "position_quantity": 1000.0,
+                    "paper_account": dict(identity),
+                },
+            }
+            jsonschema.validate(buy_fill_payload, telemetry_schema)
+            projection_store.project_event(buy_fill_payload)
+
+            def _make_service(deliver_ok: bool = True) -> PaperRuntimeService:
+                runtime_ident = RuntimeIdentity.from_env(
+                    {
+                        "PANTHEON_RUNTIME_ROLE": "pantheon-paper-execution-runtime",
+                        "PANTHEON_RUNTIME_MODE": "paper",
+                        "PANTHEON_RUNTIME_ID": binding["runtime_id"],
+                        "PANTHEON_RUNTIME_BINDING_ID": binding["binding_id"],
+                        "PANTHEON_CAPITAL_POOL_ID": binding["capital_pool_id"],
+                        "PANTHEON_PERSONA_ID": "persona-ca-stage-fail",
+                        "PANTHEON_TELEMETRY_URL": "http://telemetry.local",
+                    }
+                )
+                rm_client = _FakeRuntimeManagerClient([binding])
+                resolver = RuntimeBindingResolver(
+                    rm_client,
+                    binding["runtime_id"],
+                    runtime_binding_id=binding["binding_id"],
+                )
+                emitter = RuntimeTelemetryEmitter(runtime_ident, resolver)
+
+                def _fake_emit_payload(payload) -> bool:
+                    if not deliver_ok:
+                        return False
+                    copied = json.loads(json.dumps(dict(payload)))
+                    copied.setdefault("tenant_id", "default")
+                    delivered_payloads.append(copied)
+                    if copied.get("event_type") == CORPORATE_ACTION_ADJUSTED_EVENT_TYPE:
+                        jsonschema.validate(copied, telemetry_schema)
+                        projection_store.project_event(copied)
+                    return True
+
+                emitter.emit_payload = _fake_emit_payload  # type: ignore[method-assign]
+                with patch.dict(
+                    os.environ,
+                    {
+                        "PANTHEON_PERFORMANCE_STATE_PATH": str(ledger_path),
+                        "PANTHEON_PAPER_ACCOUNT_LEDGER": "false",
+                    },
+                    clear=False,
+                ):
+                    svc = PaperRuntimeService(
+                        store=InMemoryPendingSignalStore([]),
+                        identity=runtime_ident,
+                        runtime_manager_client=rm_client,
+                        telemetry_emitter=emitter,
+                        lifecycle_outbox_path=tmp_path / "lifecycle.json",
+                        corporate_action_root=ca_root,
+                        capital_pool_reader=lambda _pid: {
+                            **TEST_POOL_RECORD,
+                            "pool_id": binding["capital_pool_id"],
+                            "budget": 1_000_000.0,
+                        },
+                    )
+                ex_now = datetime(2025, 6, 18, 1, 0, tzinfo=timezone.utc)
+                svc._valuation_now = lambda: ex_now
+                svc._algo.Time = ex_now
+                return svc
+
+            # Phase 1: Fault-inject staging/commit persistence failure on the account ledger write.
+            from services.execution.lean_runtime.paper_runtime import atomic_write_text as _real_atomic_write_text
+
+            def _fail_ledger_write(path, content):
+                if Path(path) == ledger_path:
+                    raise OSError("ENOSPC: simulated staging persistence failure")
+                return _real_atomic_write_text(path, content)
+
+            svc_disk_fail = _make_service(deliver_ok=True)
+            with patch(
+                "services.execution.lean_runtime.paper_runtime.atomic_write_text",
+                side_effect=_fail_ledger_write,
+            ):
+                svc_disk_fail.drain_once()
+
+            self.assertEqual(svc_disk_fail.snapshot()["status"], "degraded")
+            self.assertIn("paper corporate action persistence failed", svc_disk_fail._last_error or "")
+            # Full rollback in memory AND untouched disk state: no partial adjustment, no applied_id, no event.
+            self.assertEqual(svc_disk_fail._algo.Portfolio["0050.TW"].Quantity, 1000.0)
+            self.assertEqual(svc_disk_fail._algo.performance_ledger()["applied_corporate_action_ids"], [])
+            self.assertEqual(svc_disk_fail._algo.pending_fill_publications(), [])
+            disk_after_stage_fail = json.loads(ledger_path.read_text(encoding="utf-8"))
+            self.assertEqual(disk_after_stage_fail["holdings"]["0050.TW"], 1000.0)
+            self.assertEqual(disk_after_stage_fail.get("applied_corporate_action_ids", []), [])
+            self.assertEqual(disk_after_stage_fail["pending_fill_publications"], [])
+            self.assertEqual(
+                [p for p in delivered_payloads if p.get("event_type") == CORPORATE_ACTION_ADJUSTED_EVENT_TYPE],
+                [],
+            )
+
+            # Phase 2: Restart with writable disk, but telemetry delivery fails (event stays durably pending).
+            svc_telem_down = _make_service(deliver_ok=False)
+            svc_telem_down.drain_once()
+            self.assertEqual(svc_telem_down._algo.Portfolio["0050.TW"].Quantity, 4000.0)
+            self.assertEqual(
+                svc_telem_down._algo.performance_ledger()["applied_corporate_action_ids"],
+                [split_0050["action_id"]],
+            )
+            self.assertEqual(svc_telem_down.snapshot()["pending_fill_publication_count"], 1)
+            self.assertIsNotNone(svc_telem_down.snapshot()["fill_publication_error"])
+            self.assertEqual(
+                [p for p in delivered_payloads if p.get("event_type") == CORPORATE_ACTION_ADJUSTED_EVENT_TYPE],
+                [],
+            )
+
+            # Phase 3: Restart with telemetry build failure -> still retains pending event (never silently acked).
+            svc_build_fail = _make_service(deliver_ok=True)
+            self.assertIsNone(svc_build_fail._algo.performance_ledger()["state_load_error"])
+            self.assertEqual(len(svc_build_fail._algo.pending_fill_publications()), 1)
+            with patch.object(svc_build_fail._telemetry, "build_event", return_value=None):
+                svc_build_fail.drain_once()
+            self.assertEqual(svc_build_fail.snapshot()["pending_fill_publication_count"], 1)
+            self.assertIn("payload build failed", svc_build_fail.snapshot()["fill_publication_error"] or "")
+
+            # Phase 4: Restart with healthy telemetry; replays exactly one event, never double-adjusts.
+            svc_recovered = _make_service(deliver_ok=True)
+            self.assertIsNone(svc_recovered._algo.performance_ledger()["state_load_error"])
+            self.assertEqual(len(svc_recovered._algo.pending_fill_publications()), 1)
+            svc_recovered.drain_once()
+            svc_recovered.drain_once()
+            self.assertEqual(svc_recovered.snapshot()["pending_fill_publication_count"], 0)
+            self.assertIsNone(svc_recovered.snapshot()["fill_publication_error"])
+            self.assertEqual(svc_recovered._algo.Portfolio["0050.TW"].Quantity, 4000.0)
+            ca_delivered = [
+                p for p in delivered_payloads
+                if p.get("event_type") == CORPORATE_ACTION_ADJUSTED_EVENT_TYPE
+            ]
+            self.assertEqual(len(ca_delivered), 1)
+
+            # Replay from delivered canonical events (buy fill + recovered CA event) equals live ledger.
+            live = svc_recovered._algo.performance_ledger()
+            replay = PaperExecutionAlgorithm._replay_account_fills(
+                identity,
+                [binding["binding_id"]],
+                [buy_fill_payload, ca_delivered[0]],
+                1_000_000.0,
+                as_of_session="2025-06-18",
+            )
+            self.assertEqual(replay.Portfolio["0050.TW"].Quantity, 4000.0)
+            self.assertAlmostEqual(replay._cash, live["cash"], places=6)
+            summary = projection_store.get(binding["runtime_id"], tenant_id="default")
+            self.assertIsNotNone(summary)
+            self.assertEqual(len(summary["positions"]), 1)
+            self.assertEqual(summary["positions"][0]["symbol"], "0050.TW")
+            self.assertEqual(summary["positions"][0]["quantity"], 4000.0)
+            self.assertAlmostEqual(summary["positions"][0]["average_price"], 47.16, places=4)
+            self.assertAlmostEqual(summary["ledger_cash"], live["cash"], places=6)
+            projection_store.close()
+
+
 
 
