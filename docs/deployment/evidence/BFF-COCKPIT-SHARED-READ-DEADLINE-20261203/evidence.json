@@ -121,51 +121,63 @@
     "finding": "[P2] ReadSnapshots.read bypassed a retained shorter-deadline empty entry and replaced self.entries[key] without subtracting the old entry's byte charge or clearing its deadline metadata, leaking self.bytes across TTL expiry and retries.",
     "fix": "In services/control-plane/bff/core/owner_reads.py ReadSnapshots.read, atomically prune expired entries with a single now_after timestamp and pop any existing self.entries[key] / self._entry_deadlines[key] while subtracting old[2] from self.bytes under self.lock before checking LRU/bytes_limit caps and inserting the replacement at the MRU end. Added deterministic logical-clock regression coverage in test_read_snapshots_replacement_accounting_expiry_discard_lru_and_retries covering exact replacement accounting, TTL expiry, explicit discard, unretainable replacement cleanup, LRU promotion and entry/bytes cap eviction, and 20 cycles of repeated escalating deadline retries under a tight bytes_limit."
   },
+  "conflict_refresh": {
+    "reopened_head": "39a7f8297ae276f73468dcaaa1a3780f1381cb30",
+    "reason": "Canonical approve on PR #8409 head 39a7f8297ae276f73468dcaaa1a3780f1381cb30 was rejected due to merge conflicts with dev (no source blocker found).",
+    "refreshed_origin_dev": "c858d8998d4dd435670503cf36fa335af608f5c1",
+    "merge_commit": "9e298fc705feeea3204d7306c8e2feb1a37b52cb",
+    "resolved_conflicts": [
+      "docs/operations/problem-register.md (preserved all origin/dev updates including BFF-INBOX-READINESS-READ-LESS-20261203 and OPS-INTEGRATOR-CI-CLASSIFICATION-DOCS-CANCEL-20261204 while keeping the BFF-COCKPIT-SHARED-READ-DEADLINE-20261203 RC3 WP3.4 update intact)",
+      "services/control-plane/bff/tests/bff_test_architecture_inventory.json (preserved tests/test_human_inbox_persona_readiness_cost.py from origin/dev and registered tests/test_cockpit_section_start_order.py and tests/test_cockpit_shared_read_deadline.py; total_test_files=422, application=193, router=131, DECOUPLED=343)"
+    ],
+    "auto_merged_verified": "services/control-plane/bff/management_read_models/service.py diff vs origin/dev verified line-for-line identical to 1ef7e957a..39a7f8297 while retaining BFF-INBOX-READINESS-READ-LESS-20261203.",
+    "diff_budget_vs_origin_dev": "production +396/-156 net +240; test +1328/-7 net +1321"
+  },
   "validation": [
     {
-      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_cockpit_shared_read_deadline.py services/control-plane/bff/tests/test_cockpit_section_start_order.py services/control-plane/bff/tests/test_cockpit_directory_timeout_roster.py services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_management_read_budget.py",
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_cockpit_shared_read_deadline.py services/control-plane/bff/tests/test_cockpit_section_start_order.py services/control-plane/bff/tests/test_cockpit_directory_timeout_roster.py services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_management_read_budget.py services/control-plane/bff/tests/test_human_inbox_persona_readiness_cost.py services/control-plane/bff/tests/test_bff_test_architecture.py",
       "exit_code": 0,
-      "result": "59 passed, 12 warnings in 45.06s"
+      "result": "103 passed, 12 warnings in 76.77s"
     },
     {
-      "command": "for i in 1 2 3 4 5; do timeout 30 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_cockpit_shared_read_deadline.py || exit 1; done && python3 scripts/ci_test_inventory.py check && git diff --check",
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_cockpit_shared_read_deadline.py services/control-plane/bff/tests/test_cockpit_section_start_order.py services/control-plane/bff/tests/test_cockpit_directory_timeout_roster.py services/control-plane/bff/tests/test_human_inbox_persona_readiness_cost.py services/control-plane/bff/tests/test_quarterly_rank_ledger_gaps.py services/control-plane/bff/tests/test_bff_test_architecture.py",
       "exit_code": 0,
-      "result": "5/5 consecutive flake-free runs passed (11 passed each in 2.07s-3.32s); test inventory ok; whitespace check passed"
+      "result": "83 passed, 3 warnings in 67.27s (post-c858d8998 verification covering BFF-INBOX-READINESS-READ-LESS-20261203 and BFF-QUARTERLY-SAME-VALUATION-PROVENANCE-20261204)"
     },
     {
-      "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_cockpit_fanout_cpu.py services/control-plane/bff/tests/test_cockpit_idle_and_routes_cpu.py services/control-plane/bff/tests/test_owner_read_context_lifespan.py acceptance/test_cockpit_roster_under_concurrent_reads.py",
+      "command": "for i in 1 2 3 4 5; do timeout 30 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_cockpit_shared_read_deadline.py || exit 1; done",
       "exit_code": 0,
-      "result": "44 passed, 3 warnings in 105.02s"
+      "result": "5/5 consecutive flake-free runs passed (11 passed each in 1.97s-3.75s)"
+    },
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_owner_read_context_lifespan.py acceptance/test_cockpit_roster_under_concurrent_reads.py",
+      "exit_code": 0,
+      "result": "22 passed, 3 warnings in 2.11s"
+    },
+    {
+      "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_cockpit_fanout_cpu.py services/control-plane/bff/tests/test_cockpit_idle_and_routes_cpu.py",
+      "exit_code": 0,
+      "result": "22 passed, 3 warnings in 107.43s"
     },
     {
       "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py",
       "exit_code": 0,
-      "result": "9 passed, 3 warnings in 66.63s (includes 10-round 6-GET hosted-shape roster identity check)"
+      "result": "9 passed, 3 warnings in 63.53s (includes 10-round 6-GET hosted-shape roster identity check on merged c858d8998)"
     },
     {
       "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_meetings_human_inbox.py services/control-plane/bff/tests/test_persona_capital_runtime_ports.py services/control-plane/bff/tests/test_ranking_evolution_projection_ports.py services/control-plane/bff/tests/test_cockpit_data_sources_exclude_test_connectors.py",
       "exit_code": 0,
-      "result": "110 passed, 3 warnings in 21.55s"
+      "result": "110 passed, 3 warnings in 31.84s"
     },
     {
-      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_bff_b3_trading_pulse.py",
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_trading_pulse_snapshot_freshness.py services/control-plane/bff/tests/test_bff_b3_trading_pulse.py services/control-plane/bff/tests/test_cockpit_trading_overview.py services/control-plane/bff/tests/test_bff_b3_human_inbox.py services/control-plane/bff/tests/test_event_loop_owner_reads_guard.py",
       "exit_code": 0,
-      "result": "85 passed, 3 warnings in 8.11s"
+      "result": "112 passed, 123 warnings in 114.42s (earlier 120s combined run hit timeout exit 124 and was not counted; split reruns exited 0)"
     },
     {
-      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_event_loop_owner_reads_guard.py",
+      "command": ".venv-pantheon/bin/python3 -c '<exact ReadSnapshots replacement & TTL expiry repro>' && python3 scripts/ci_test_inventory.py check && python3 scripts/git/diff_budget.py --base c858d8998 --head HEAD && git diff --check c858d8998..HEAD",
       "exit_code": 0,
-      "result": "5 passed, 123 warnings in 25.05s"
-    },
-    {
-      "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_cockpit_trading_overview.py services/control-plane/bff/tests/test_bff_b3_human_inbox.py",
-      "exit_code": 0,
-      "result": "12 passed, 3 warnings in 5.18s"
-    },
-    {
-      "command": ".venv-pantheon/bin/python3 -c '<exact Codex2 ReadSnapshots replacement & TTL expiry repro>'",
-      "exit_code": 0,
-      "result": "after_replace: bytes=211 sum=211 entries=1 deadlines={'k': 3.0}; after_expiry: bytes=0 entries=0 deadlines={}; EXACT_REPRO_FIXED_OK"
+      "result": "after_replace: bytes=701 sum=701 deadlines={'k': 3.0}; after_expiry: bytes=0 entries=0 deadlines={}; EXACT_REPRO_FIXED_OK; idle_threads before=1 after=1 section=0 health=0; test inventory ok; diff_budget exit 0; git diff --check ok"
     }
   ],
   "residual_findings": [
