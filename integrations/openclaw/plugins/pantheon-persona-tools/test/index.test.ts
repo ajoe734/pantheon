@@ -564,7 +564,7 @@ test("llm_input observation survives across register() instances for same api.id
   assert.equal(calls[1]!.body.plugin_runtime, undefined);
 });
 
-test("research_readonly session allows capability_snapshot with observed schema and blocks proposal, memory, and non-read tools", async () => {
+test("research_readonly session allows capability_snapshot with observed schema and blocks proposal, memory, native read, and host tools", async () => {
   const { calls, hook, llmInputHook, factory } = harness({
     apiId: PLUGIN_ID,
     apiVersion: "1.0.0",
@@ -590,13 +590,20 @@ test("research_readonly session allows capability_snapshot with observed schema 
   const res = await snapTool.execute("tc-ro-1", { include_schema_ref: TOOL_CAPABILITY_SNAPSHOT });
   assert.deepEqual(res.details, { snapshot_id: "cap-ro-v1", purpose: "research_readonly" });
 
-  // Proposal, memory recall, mental model, and non-read host tools are all blocked in this session.
+  // Proposal, memory recall, mental model, exec, and native `read` (both outside-workspace and workspace) are all blocked.
   for (const deniedTool of [TOOL_PROPOSAL, TOOL_RECALL, TOOL_MENTAL_MODEL]) {
     const blocked = await hook({ toolName: deniedTool, params: {}, toolCallId: `tc-deny-${deniedTool}` }, roCtx);
     assert.equal(blocked?.block, true);
   }
+  const callsBeforeNative = calls.length;
   const blockedExec = await hook({ toolName: "exec", params: {}, toolCallId: "tc-deny-exec" }, roCtx);
   assert.equal(blockedExec?.block, true);
-  // Workspace `read` stays permitted by the session defense-in-depth hook.
-  assert.equal(await hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: "tc-allow-read" }, roCtx), undefined);
+  const blockedOutsideRead = await hook(
+    { toolName: "read", params: { path: "/tmp/outside-workspace-review-sentinel" }, toolCallId: "tc-deny-read-outside" },
+    roCtx,
+  );
+  assert.equal(blockedOutsideRead?.block, true);
+  const blockedWorkspaceRead = await hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: "tc-deny-read-ws" }, roCtx);
+  assert.equal(blockedWorkspaceRead?.block, true);
+  assert.equal(calls.length, callsBeforeNative);
 });

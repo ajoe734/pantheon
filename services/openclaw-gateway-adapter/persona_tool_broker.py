@@ -71,10 +71,10 @@ PURPOSE_RESEARCH_READONLY = "research_readonly"
 PURPOSES = (PURPOSE_DAILY_CYCLE, PURPOSE_PANEL_INTERPRETATION, PURPOSE_RESEARCH_READONLY)
 # A panel-interpretation run is a pre-meeting read of what may be shared in the meeting.
 PANEL_ALLOWED_TOOLS = frozenset({PERSONA_MEMORY_RECALL_TOOL})
-# A bounded research-readonly run exposes only session-bound capability snapshot inspection
-# (plus workspace `read` at the Gateway layer) and refuses proposals, consultation, and memory tools.
+# A bounded research-readonly run exposes only brokered session-bound capability snapshot inspection
+# and refuses native `read`, proposals, consultation, and memory tools.
 RESEARCH_READONLY_ALLOWED_TOOLS = frozenset({PERSONA_CAPABILITY_SNAPSHOT_TOOL})
-RESEARCH_READONLY_PURPOSE_ALLOWED = frozenset({"read", PERSONA_CAPABILITY_SNAPSHOT_TOOL})
+RESEARCH_READONLY_PURPOSE_ALLOWED = frozenset({PERSONA_CAPABILITY_SNAPSHOT_TOOL})
 _CAPABILITY_SNAPSHOT_PURPOSES = frozenset({PURPOSE_DAILY_CYCLE, PURPOSE_RESEARCH_READONLY})
 RECALL_REQUIRED_BEFORE_PROPOSAL = "recall_required_before_proposal"
 RECALL_REQUIRED_MESSAGE = (

@@ -3416,7 +3416,7 @@ def test_p0b_research_readonly_second_tenant_end_to_end_owner_adapter_broker_and
                 "snapshot_id": snap_id,
                 "persona_id": BETA_RO,
                 "capabilities": ["research_readonly"],
-                "effective_tools": ["read", PERSONA_CAPABILITY_SNAPSHOT_TOOL],
+                "effective_tools": [PERSONA_CAPABILITY_SNAPSHOT_TOOL],
                 "effective_workflows": ["research_readonly"],
                 "restrictions": ["read_only", "no_trading", "no_proposal_submit", "no_shared_memory"],
                 "generated_at": "2026-12-04T00:00:00Z",
@@ -3498,26 +3498,31 @@ def test_p0b_research_readonly_second_tenant_end_to_end_owner_adapter_broker_and
         if method == "tools.effective":
             aid = (params or {}).get("agentId") or ALPHA
             allowed_plugin = [PERSONA_CAPABILITY_SNAPSHOT_TOOL] if aid != ALPHA else list(PERSONA_BROKERED_TOOLS)
-            return {
-                "agentId": aid,
-                "profile": "minimal",
-                "groups": [
+            groups = []
+            if aid == ALPHA:
+                groups.append(
                     {
                         "id": "core",
                         "label": "Built-in",
                         "source": "core",
                         "tools": [{"id": "read", "label": "Read", "description": "Read workspace file", "rawDescription": "Read workspace file", "source": "core"}],
-                    },
-                    {
-                        "id": "plugin",
-                        "label": "Plugins",
-                        "source": "plugin",
-                        "tools": [
-                            {"id": t, "label": t, "description": f"Tool {t}", "rawDescription": f"Tool {t}", "source": "plugin", "pluginId": PLUGIN_ID}
-                            for t in allowed_plugin
-                        ],
-                    },
-                ],
+                    }
+                )
+            groups.append(
+                {
+                    "id": "plugin",
+                    "label": "Plugins",
+                    "source": "plugin",
+                    "tools": [
+                        {"id": t, "label": t, "description": f"Tool {t}", "rawDescription": f"Tool {t}", "source": "plugin", "pluginId": PLUGIN_ID}
+                        for t in allowed_plugin
+                    ],
+                }
+            )
+            return {
+                "agentId": aid,
+                "profile": "minimal",
+                "groups": groups,
             }
         if method == "status":
             return {"runtimeVersion": "2026.7.1"}
@@ -3711,9 +3716,9 @@ def test_p0b_research_readonly_second_tenant_end_to_end_owner_adapter_broker_and
         assert eff_snap["invocable"] is True and eff_snap["availability_status"] == "verified"
         assert eff_snap["server_id"] == PLUGIN_ID and eff_snap["version"] == "1.0.0"
         assert eff_snap["schema_digest"] == snap_digest and eff_snap["schema_provenance"] == "llm_input_observed"
-        assert [u["capability_id"] for u in res_b1["unknown_or_degraded"]] == ["read"]
+        assert res_b1["unknown_or_degraded"] == []
         assert [r["capability_id"] for r in res_b1["requestable"]] == ["cap-beta-research-v1"]
-        assert res_b1["pagination"]["total_visible"] == 3  # 1 effective + 1 requestable + 1 unknown (0 hidden/foreign leaked)
+        assert res_b1["pagination"]["total_visible"] == 2  # 1 effective + 1 requestable (0 native read / 0 hidden/foreign leaked)
         assert res_b1["schema_lookup"]["status"] == "found"
         assert res_b1["schema_lookup"]["schema"] == snap_schema
         assert res_b1["schema_lookup"]["schema_digest"] == snap_digest
@@ -3744,9 +3749,10 @@ def test_p0b_research_readonly_second_tenant_end_to_end_owner_adapter_broker_and
         assert c_b1_again.json()["result"]["snapshot_id"] == "cap-beta-ro-v1"
         assert [r["capability_id"] for r in c_b1_again.json()["result"]["requestable"]] == ["cap-beta-research-v1"]
 
-        # 5. Direct broker call refusals: proposal, memory (facts & own), mental model, shell/write/trading/capital/consultation.
+        # 5. Direct broker call refusals: native read, proposal, memory (facts & own), mental model, shell/write/trading/capital/consultation.
         sk_b1 = f"agent:{BETA_RO}:openresponses-user:s-beta-1"
         for forbidden_tool, bad_params in (
+            ("read", {"path": "/tmp/outside-workspace-review-sentinel"}),
             ("persona_proposal_submit", {"kind": "no_action", "reason": "x", "evidence_refs": [], "none_applicable_reason": "x"}),
             ("persona_memory_recall", {"query": "shared tenant facts", "bank": "facts"}),
             ("persona_memory_recall", {"query": "foreign private", "bank": "own"}),
@@ -3809,7 +3815,25 @@ def test_p0b_research_readonly_second_tenant_end_to_end_owner_adapter_broker_and
             json={"persona_id": BETA_RO, "purpose": PURPOSE_RESEARCH_READONLY, "session_user": "s-beta-3", "tenant_id": "tenant-beta", "snapshot_id": "cap-beta-ro-v2"},
         )
         assert r_after_rev.status_code == 403 and r_after_rev.json()["reason"] == "research_readonly_not_authorized"
-        assert PERSONA_RESEARCH_READONLY_TOOL_PROFILE["allow"] == ["read", PERSONA_CAPABILITY_SNAPSHOT_TOOL]
+        assert PERSONA_RESEARCH_READONLY_TOOL_PROFILE["allow"] == [PERSONA_CAPABILITY_SNAPSHOT_TOOL]
+        assert "read" in PERSONA_RESEARCH_READONLY_TOOL_PROFILE["deny"]
+        with pytest.raises(BrokerRefusal) as read_exc:
+            PersonaToolBroker._verify_research_readonly_owner_payload(
+                BETA_RO,
+                {
+                    "persona_id": BETA_RO,
+                    "status": "allowed",
+                    "executable": True,
+                    "run_purpose": PURPOSE_RESEARCH_READONLY,
+                    "can_mutate_trading_state": False,
+                    "can_be_assigned": False,
+                    "can_receive_persona_action": False,
+                    "snapshot_id": "cap-beta-ro-v1",
+                    "effective_tools": ["read", PERSONA_CAPABILITY_SNAPSHOT_TOOL],
+                },
+            )
+        assert read_exc.value.status_code == 403
+        assert read_exc.value.message == "owner_effective_tools_outside_readonly_scope"
 
 
 def test_p0b_research_readonly_real_compiled_plugin_http_roundtrip(tmp_path, monkeypatch):
@@ -3867,12 +3891,6 @@ def test_p0b_research_readonly_real_compiled_plugin_http_roundtrip(tmp_path, mon
                 "agentId": pilot_id,
                 "profile": "minimal",
                 "groups": [
-                    {
-                        "id": "core",
-                        "label": "Built-in",
-                        "source": "core",
-                        "tools": [{"id": "read", "label": "Read", "description": "Read", "rawDescription": "Read", "source": "core"}],
-                    },
                     {
                         "id": "plugin",
                         "label": "Plugins",
@@ -3932,7 +3950,7 @@ def test_p0b_research_readonly_real_compiled_plugin_http_roundtrip(tmp_path, mon
                 "snapshot_id": "cap-live-http-v1",
                 "persona_id": pilot_id,
                 "capabilities": ["research_readonly"],
-                "effective_tools": ["read", PERSONA_CAPABILITY_SNAPSHOT_TOOL],
+                "effective_tools": [PERSONA_CAPABILITY_SNAPSHOT_TOOL],
                 "restrictions": ["read_only", "no_trading"],
                 "generated_at": "2026-12-04T00:00:00Z",
                 "metadata": {"scope": "research_readonly", "tenant_id": "pantheon-dev"},
@@ -3989,6 +4007,8 @@ out.proposalHook = await hook({ toolName: "persona_proposal_submit", params: {},
 out.recallFactsHook = await hook({ toolName: "persona_memory_recall", params: { query: "x", bank: "facts" }, runId, toolCallId: "tc-3" }, ctx);
 out.recallOwnHook = await hook({ toolName: "persona_memory_recall", params: { query: "x", bank: "own" }, runId, toolCallId: "tc-4" }, ctx);
 out.mentalHook = await hook({ toolName: "persona_mental_model_read", params: {}, runId, toolCallId: "tc-5" }, ctx);
+out.readOutsideHook = await hook({ toolName: "read", params: { path: "/tmp/outside-workspace-review-sentinel" }, runId, toolCallId: "tc-6" }, ctx);
+out.readWorkspaceHook = await hook({ toolName: "read", params: { path: "SOUL.md" }, runId, toolCallId: "tc-7" }, ctx);
 process.stdout.write(JSON.stringify(out));
 """
             driver = tmp_path / "ro_live_driver.mjs"
@@ -4025,6 +4045,8 @@ process.stdout.write(JSON.stringify(out));
             assert out["recallFactsHook"]["block"] is True
             assert out["recallOwnHook"]["block"] is True
             assert out["mentalHook"]["block"] is True
+            assert out["readOutsideHook"]["block"] is True
+            assert out["readWorkspaceHook"]["block"] is True
 
             rec = httpx.get(
                 f"http://127.0.0.1:{a_port}/api/openclaw-adapter/agents/persona-tools/runs/{run_ref}",

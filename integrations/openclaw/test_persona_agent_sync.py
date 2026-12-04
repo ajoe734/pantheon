@@ -830,13 +830,14 @@ def test_sync_follows_gateway_default_chain_and_registry_at_sync_time():
 
 
 def test_research_readonly_tool_profile_validator_revision_and_soul():
-    """Bounded research_readonly profile allows only read + capability_snapshot and denies all writes/proposals/memory."""
+    """Bounded research_readonly profile allows only capability_snapshot and denies native read plus all writes/proposals/memory."""
     import pytest
 
     policy = sync.persona_research_readonly_runtime_policy()
     tools = policy["tools"]
-    assert tools["allow"] == ["read", sync.PERSONA_CAPABILITY_SNAPSHOT_TOOL]
+    assert tools["allow"] == [sync.PERSONA_CAPABILITY_SNAPSHOT_TOOL]
     assert {
+        "read",
         sync.PERSONA_PROPOSAL_TOOL,
         sync.PERSONA_MEMORY_RECALL_TOOL,
         sync.PERSONA_MENTAL_MODEL_READ_TOOL,
@@ -860,12 +861,20 @@ def test_research_readonly_tool_profile_validator_revision_and_soul():
     # Ordinary validator still rejects research_readonly profile (separation preserved).
     with pytest.raises(ValueError, match="persona_agent_tool_profile_missing_tool"):
         sync.assert_persona_agent_tool_profile(tools)
-    # Research-readonly validator rejects ordinary profile, missing denies, forbidden tools, or missing exec deny.
+    # Research-readonly validator rejects ordinary profile, native read, missing denies, forbidden tools, or missing exec deny.
     with pytest.raises(ValueError, match="persona_research_readonly_tool_profile_forbidden_tool"):
         sync.assert_persona_research_readonly_tool_profile(sync.PERSONA_AGENT_TOOL_PROFILE)
+    with pytest.raises(ValueError, match="persona_research_readonly_tool_profile_forbidden_tool:read"):
+        sync.assert_persona_research_readonly_tool_profile(
+            {**tools, "allow": ["read", sync.PERSONA_CAPABILITY_SNAPSHOT_TOOL]}
+        )
+    with pytest.raises(ValueError, match="persona_research_readonly_tool_profile_missing_deny:read"):
+        sync.assert_persona_research_readonly_tool_profile(
+            {**tools, "deny": [d for d in tools["deny"] if d != "read"]}
+        )
     for bad in (
-        {**tools, "allow": ["read"]},
-        {**tools, "allow": ["read", sync.PERSONA_CAPABILITY_SNAPSHOT_TOOL, sync.PERSONA_MEMORY_RECALL_TOOL]},
+        {**tools, "allow": []},
+        {**tools, "allow": [sync.PERSONA_CAPABILITY_SNAPSHOT_TOOL, sync.PERSONA_MEMORY_RECALL_TOOL]},
         {**tools, "deny": [d for d in tools["deny"] if d != sync.PERSONA_PROPOSAL_TOOL]},
         {**tools, "deny": [d for d in tools["deny"] if d != sync.PERSONA_MEMORY_RECALL_TOOL]},
         {**tools, "exec": {"security": "allow"}},
@@ -887,4 +896,5 @@ def test_research_readonly_tool_profile_validator_revision_and_soul():
     assert "research_readonly" in spec.soul
     assert sync.PERSONA_CAPABILITY_SNAPSHOT_TOOL in spec.soul
     assert "MEMORY.md" not in spec.soul
+    assert "NO native filesystem `read`" in spec.soul
     assert "NO proposal submission" in spec.soul

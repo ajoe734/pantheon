@@ -867,7 +867,7 @@ def _filter_disclosable_requestable_capabilities(
 
 _RESEARCH_READONLY_PURPOSE = "research_readonly"
 _RESEARCH_READONLY_LIFECYCLE_STATES = frozenset({"draft", "research_only", "frozen", "retired"})
-_RESEARCH_READONLY_ALLOWED_TOOLS = frozenset({"read", "persona_capability_snapshot"})
+_RESEARCH_READONLY_ALLOWED_TOOLS = frozenset({"persona_capability_snapshot"})
 _RESEARCH_READONLY_BLOCKING_RESTRICTIONS = frozenset(
     {"advisory_only", "no_execution", "deny_all", "no_tools", "revoked", "suspended"}
 )

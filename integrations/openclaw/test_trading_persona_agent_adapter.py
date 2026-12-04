@@ -384,7 +384,37 @@ def test_research_readonly_ensure_requires_owner_verification_and_denies_memory_
     assert down.status_code == 503
     assert not cli.agents
 
-    # 4. Owner-verified research_readonly ensure stamps least-privilege profile and performs ZERO memory materialization.
+    # 3b. Owner payload widening effective_tools with native `read` is refused fail-closed.
+    def _owner_with_read(pid, *, tenant_id, run_purpose, snapshot_id=None):
+        return {
+            "persona_id": pid,
+            "status": "allowed",
+            "executable": True,
+            "run_purpose": "research_readonly",
+            "can_mutate_trading_state": False,
+            "can_be_assigned": False,
+            "can_receive_persona_action": False,
+            "snapshot_id": snapshot_id or "cap-ro-v1",
+            "effective_tools": ["persona_capability_snapshot", "read"],
+            "profile_revision": "persona-research-readonly-profile-v1:owner",
+        }
+
+    with patch.object(adapter_main._PERSONA_TOOL_BROKER, "_capability_get", side_effect=_owner_with_read):
+        read_denied = client.post(
+            "/api/openclaw-adapter/agents/persona/ensure",
+            headers=HEADERS,
+            json={
+                "persona": ro_persona,
+                "workspace_ref": str(root / "persona-ro-pilot"),
+                "profile_scope": "research_readonly",
+                "snapshot_id": "cap-ro-v1",
+            },
+        )
+    assert read_denied.status_code == 400
+    assert read_denied.json()["error_code"] == "AGENT_SYNC_POLICY_DENIED"
+    assert not cli.agents
+
+    # 4. Owner-verified research_readonly ensure stamps snapshot-only profile and performs ZERO memory materialization.
     def _owner_ok(pid, *, tenant_id, run_purpose, snapshot_id=None):
         assert pid == "persona-ro-pilot"
         assert tenant_id == "pantheon-dev"
@@ -398,7 +428,7 @@ def test_research_readonly_ensure_requires_owner_verification_and_denies_memory_
             "can_be_assigned": False,
             "can_receive_persona_action": False,
             "snapshot_id": snapshot_id or "cap-ro-v1",
-            "effective_tools": ["persona_capability_snapshot", "read"],
+            "effective_tools": ["persona_capability_snapshot"],
             "profile_revision": "persona-research-readonly-profile-v1:owner",
         }
 
@@ -421,8 +451,8 @@ def test_research_readonly_ensure_requires_owner_verification_and_denies_memory_
     assert agent["profile_scope"] == "research_readonly"
     assert agent["snapshot_id"] == "cap-ro-v1"
     assert agent["memory"] == {"status": "disabled_for_research_readonly"}
-    assert agent["tool_profile"]["allow"] == ["read", "persona_capability_snapshot"]
-    assert {"persona_proposal_submit", "persona_memory_recall", "persona_mental_model_read", "exec", "write"} <= set(
+    assert agent["tool_profile"]["allow"] == ["persona_capability_snapshot"]
+    assert {"read", "persona_proposal_submit", "persona_memory_recall", "persona_mental_model_read", "exec", "write"} <= set(
         agent["tool_profile"]["deny"]
     )
     assert not (root / "persona-ro-pilot" / "MEMORY.md").exists()

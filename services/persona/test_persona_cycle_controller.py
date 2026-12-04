@@ -3369,24 +3369,28 @@ def test_research_readonly_pilot_stays_outside_daily_cycle_cohort_and_fails_clos
     )
     assert escalate.status_code in (403, 422)
 
-    # Upserting a research_readonly snapshot with proposal_submit or memory_recall is refused 422.
-    bad_snap = client.put(
-        "/api/personas/persona-p0b-ro-pilot/capability-snapshots/cap-ro-bad",
-        headers=svc_hdr,
-        json={
-            "actor_id": "operator-bff",
-            "snapshot_id": "cap-ro-bad",
-            "persona_id": "persona-p0b-ro-pilot",
-            "capabilities": ["research_readonly"],
-            "effective_tools": ["read", "persona_capability_snapshot", "persona_proposal_submit"],
-            "restrictions": ["read_only"],
-            "generated_at": "2026-12-04T00:00:00Z",
-            "metadata": {"scope": "research_readonly", "tenant_id": "pantheon-dev"},
-        },
-    )
-    assert bad_snap.status_code == 422
+    # Upserting a research_readonly snapshot with native read, proposal_submit, or memory_recall is refused 422.
+    for bad_snap_id, bad_tools in (
+        ("cap-ro-bad-proposal", ["persona_capability_snapshot", "persona_proposal_submit"]),
+        ("cap-ro-bad-read", ["read", "persona_capability_snapshot"]),
+    ):
+        bad_snap = client.put(
+            f"/api/personas/persona-p0b-ro-pilot/capability-snapshots/{bad_snap_id}",
+            headers=svc_hdr,
+            json={
+                "actor_id": "operator-bff",
+                "snapshot_id": bad_snap_id,
+                "persona_id": "persona-p0b-ro-pilot",
+                "capabilities": ["research_readonly"],
+                "effective_tools": bad_tools,
+                "restrictions": ["read_only"],
+                "generated_at": "2026-12-04T00:00:00Z",
+                "metadata": {"scope": "research_readonly", "tenant_id": "pantheon-dev"},
+            },
+        )
+        assert bad_snap.status_code == 422
 
-    # Valid bounded research_readonly snapshot succeeds.
+    # Valid bounded snapshot-only research_readonly snapshot succeeds.
     good_snap = client.put(
         "/api/personas/persona-p0b-ro-pilot/capability-snapshots/cap-ro-v1",
         headers=svc_hdr,
@@ -3395,7 +3399,7 @@ def test_research_readonly_pilot_stays_outside_daily_cycle_cohort_and_fails_clos
             "snapshot_id": "cap-ro-v1",
             "persona_id": "persona-p0b-ro-pilot",
             "capabilities": ["research_readonly"],
-            "effective_tools": ["read", "persona_capability_snapshot"],
+            "effective_tools": ["persona_capability_snapshot"],
             "restrictions": ["read_only", "no_trading", "no_proposal_submit"],
             "generated_at": "2026-12-04T00:00:00Z",
             "metadata": {"scope": "research_readonly", "tenant_id": "pantheon-dev"},
@@ -3414,7 +3418,7 @@ def test_research_readonly_pilot_stays_outside_daily_cycle_cohort_and_fails_clos
     assert ac_daily.json()["executable"] is False
     assert ac_daily.json()["effective_tools"] == []
 
-    # research_readonly action-capability succeeds strictly within bounded read-only scope.
+    # research_readonly action-capability succeeds strictly within bounded snapshot-only scope.
     ac_ro = client.get(
         "/api/personas/persona-p0b-ro-pilot/action-capability",
         params={"run_purpose": "research_readonly", "snapshot_id": "cap-ro-v1"},
@@ -3427,7 +3431,7 @@ def test_research_readonly_pilot_stays_outside_daily_cycle_cohort_and_fails_clos
     assert body["can_mutate_trading_state"] is False
     assert body["can_be_assigned"] is False
     assert body["can_receive_persona_action"] is False
-    assert body["effective_tools"] == ["persona_capability_snapshot", "read"]
+    assert body["effective_tools"] == ["persona_capability_snapshot"]
 
     # Cross-tenant read returns 404.
     assert client.get(
