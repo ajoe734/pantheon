@@ -1397,7 +1397,11 @@ class PersonaToolBroker:
         observed_at = _utc_now()
 
         offset = 0
-        if args.cursor is not None:
+        # Strict tool-calling models (e.g. openai-api/gpt-6.2-sol on unmodified schemas)
+        # may emit "" for omitted optional string arguments on page 1. Treat exactly empty
+        # cursor as absent while keeping every non-empty value (including whitespace,
+        # malformed, tampered, expired, or cross-session tokens) strictly validated.
+        if args.cursor is not None and args.cursor != "":
             offset = self._decode_capability_cursor(
                 args.cursor,
                 expected_tenant=bound_tenant,
