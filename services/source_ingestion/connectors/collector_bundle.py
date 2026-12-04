@@ -3062,7 +3062,9 @@ class CollectorBundleAdapter:
             with ledger_path.open("a", encoding="utf-8") as handle:
                 for entry in fresh_theme_entries:
                     handle.write(json.dumps({**entry, "persisted": persisted}, sort_keys=True, ensure_ascii=False) + "\n")
-        if ledger_path.is_file() and (fresh_theme_entries or selected_themes):
+        if ledger_path.is_file():
+            # Enforce §6.4 90-day text retention even on empty/no-new-input acknowledgements;
+            # _compact_community_theme_ledger is a no-op (no rewrite) unless expired/duplicate/over-cap.
             _compact_community_theme_ledger(ledger_path, now=now)
         if not selected_themes:
             return

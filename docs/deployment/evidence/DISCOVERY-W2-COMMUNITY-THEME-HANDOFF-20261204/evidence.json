@@ -1,11 +1,11 @@
 {
   "task_id": "DISCOVERY-W2-COMMUNITY-THEME-HANDOFF-20261204",
   "owner": "Antigravity2",
-  "reviewer": "Codex2",
+  "reviewer": "Codex",
   "delivery_state": "source and offline verification ready for independent review; not merged, deployed, or accepted",
   "problem_register_row": "Discovery W2 community theme handoff missing between verified social intake and L2 community_theme consumer (RC2 Discovery W2, SD §8.2/§8.5; docs/operations/problem-register.md)",
   "ownership_and_scope_recheck": {
-    "base_commit": "b2fec3c7f55cce1a735fbc0f11c4f173a8ea77a8 (origin/dev)",
+    "base_commit": "9a93a991e35404be1baeb18b7304736506ed10e5 (origin/dev)",
     "sole_existing_source_owner": "services/source_ingestion/connectors/collector_bundle.py",
     "live_tasks_naming_collector_bundle": [
       "COLLECTOR-INTAKE-RESOLVED-PARTIAL-CONTINUATION-20261202 (functional=done merged PR #8256, hosted=external_wait)",
@@ -90,7 +90,7 @@
         "measured_avg_bytes_per_theme_post": 1434.9,
         "hosted_scale_growth_per_day": "~70-215 KB/day across 5 social connectors (~10-30 unique finance-relevant posts/connector/day at COLLECTOR_COMMUNITY_TEST_VOLUME=50) before 90-day steady-state compaction",
         "cap": "COMMUNITY_THEME_RETENTION_DAYS = 90 and COMMUNITY_THEME_MAX_LEDGER_POSTS = 2000 per connector (<= ~3.0 MB/connector, <= ~15 MB across 5 connectors)",
-        "cleanup": "Atomic write-time compaction in _compact_community_theme_ledger prunes >90-day theme_post entries and excess oldest theme_post entries while preserving daily-feature entries untouched"
+        "cleanup": "Atomic compaction in _compact_community_theme_ledger runs on every social connector acknowledgement/commit when community_ledger.jsonl exists (including empty/no-new-input acknowledgements, skipping rewrite when nothing is expired/duplicated/over-cap), pruning >90-day theme_post entries and excess oldest theme_post entries while preserving daily-feature entries untouched"
       },
       "community_emitted.jsonl": {
         "measured_avg_bytes_per_theme_marker": 218.8,
@@ -104,6 +104,12 @@
       }
     }
   },
+  "review_rework": {
+    "reopened_head": "43f001b1e5ad8cb8e419fef2e7c5deb9338e0cc0",
+    "finding": "P1 (Codex): _persist_theme_ledger_and_markers gated _compact_community_theme_ledger on (fresh_theme_entries or selected_themes), leaving >90-day theme_post excerpts physically in community_ledger.jsonl on deferred empty/no-new-input acknowledgements.",
+    "fix": "Removed the (fresh_theme_entries or selected_themes) gate in CollectorBundleAdapter._persist_theme_ledger_and_markers so _compact_community_theme_ledger runs whenever community_ledger.jsonl exists on social connector acknowledgements/commits (including empty/no-new-input acknowledgements), retaining the single owner ack/cleanup, selection, daily-feature, and emitter authority; _compact_community_theme_ledger remains a no-rewrite no-op when nothing is expired/duplicated/over-cap and preserves daily rows verbatim.",
+    "regression_test": "services/source_ingestion/tests/test_collector_bundle_connector.py::test_weekly_community_theme_deferred_empty_input_ack_prunes_expired_preserves_daily (covers deferred pull -> validate -> acknowledge with empty bundle index and zero output, pre-ack non-mutation, physical expiry of >90-day theme_post text, verbatim daily-row preservation, in-window theme_post preservation, no-rewrite no-op on clean follow-up ack, and minimal daily+expired control)."
+  },
   "validation": {
     "mode": "offline_only",
     "batches": [
@@ -113,29 +119,29 @@
         "result": "passed; 389 entries, 0 failures, 4 waivers; 0 new writers"
       },
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_empty_attempt_recovery.py services/source_ingestion/tests/test_collector_outcome_truth.py services/source_ingestion/tests/test_feature_catalogue.py",
+        "command": "timeout 240s .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_bundle_connector.py services/source_ingestion/tests/test_hypothesis_extraction.py",
         "exit_status": 0,
-        "result": "177 passed in 28.95s"
+        "result": "343 passed, 1 skipped in 141.08s (includes 8 weekly community_theme tests in test_collector_bundle_connector.py including deferred empty-input expiry + daily-row preservation control, plus 2 end-to-end tests in test_hypothesis_extraction.py)"
       },
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_bundle_connector.py",
+        "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_partial_bundle_resolution.py services/source_ingestion/tests/test_collector_empty_attempt_recovery.py services/source_ingestion/tests/test_collector_outcome_truth.py services/source_ingestion/tests/test_feature_catalogue.py",
         "exit_status": 0,
-        "result": "149 passed, 1 skipped in 72.88s (includes 7 new weekly community_theme tests covering closed-week availability, replay/retry, partial/unacknowledged negative controls, bounded selection + author dominance, tenant/platform isolation, masking/90-day retention/license boundaries, real captured fixture pipeline handoff, and writer caps)"
+        "result": "227 passed in 35.42s"
       },
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_hypothesis_extraction.py",
+        "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_datasets_keyed_write.py",
         "exit_status": 0,
-        "result": "193 passed in 48.44s (includes 2 new end-to-end tests proving actual CollectorBundleAdapter community_theme handoff admission, exact quote/offset verification, replay reuse, raw social_post pre-adapter rejection, fabricated citation rejection, and prohibited license denial with zero provider calls)"
+        "result": "43 passed in 25.61s"
       },
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_datasets_keyed_write.py",
+        "command": "timeout 60s .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_tw_corporate_action_intake.py",
         "exit_status": 0,
-        "result": "43 passed in 21.66s"
+        "result": "63 passed in 12.49s"
       },
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_partial_bundle_resolution.py",
+        "command": "timeout 60s .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_market_provenance_bound.py",
         "exit_status": 0,
-        "result": "50 passed in 4.17s"
+        "result": "9 passed, 3 skipped in 16.88s"
       }
     ]
   },

@@ -3698,3 +3698,132 @@ def test_weekly_community_theme_writer_caps_and_volume_posture_preserved(tmp_pat
     kept_theme_markers = [d for d in kept_emitted if d.get("kind") == cb.COMMUNITY_THEME_KIND]
     assert len(kept_theme_markers) == 2
     assert [d["day"] for d in kept_theme_markers] == ["2026-W46", "2026-W47"]
+
+
+def test_weekly_community_theme_deferred_empty_input_ack_prunes_expired_preserves_daily(tmp_path):
+    from services.source_ingestion.connectors import collector_bundle as cb
+
+    now = datetime(2026, 10, 1, tzinfo=timezone.utc)
+    adapter = adapter_for(
+        {}, [], tmp_path,
+        source_id="collector-tw-ptt-stock", source_type="social", platform="ptt",
+        dataset="collector_social_posts", max_records=50, clock=lambda: now,
+    )
+    ledger = adapter._community_ledger_path()
+    emitted = ledger.with_name("community_emitted.jsonl")
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    daily = {
+        "key": "daily|2330.TWSE",
+        "symbol": "2330.TWSE",
+        "day": "2026-07-01",
+        "available": "2026-07-01T08:00:00Z",
+        "first_seen": "2026-07-01T08:00:00Z",
+        "stance": "bull",
+        "persisted": True,
+    }
+    expired_theme = {
+        "kind": cb.COMMUNITY_THEME_LEDGER_KIND,
+        "key": "theme_post||ptt|expired-jul01",
+        "day": "2026-07-01",
+        "event_time": "2026-07-01T08:00:00Z",
+        "available_time": "2026-07-01T09:00:00Z",
+        "platform": "ptt",
+        "week": "2026-W27",
+        "title": "synthetic expired finance title",
+        "excerpt": "synthetic expired finance excerpt that must not outlive 90 days",
+        "persisted": True,
+    }
+    in_window_theme = {
+        "kind": cb.COMMUNITY_THEME_LEDGER_KIND,
+        "key": "theme_post||ptt|fresh-sep20",
+        "tenant_id": "",
+        "platform": "ptt",
+        "post_id": "fresh-sep20",
+        "source_id": "collector:collector-tw-ptt-stock:fresh-sep20",
+        "day": "2026-09-20",
+        "week": "2026-W38",
+        "event_time": "2026-09-20T08:00:00Z",
+        "available": "2026-09-20T09:00:00Z",
+        "first_seen": "2026-09-20T09:05:00Z",
+        "author": hashlib.sha256(b"fresh-sep20-author").hexdigest(),
+        "engagement": 12.0,
+        "stance": "bull",
+        "symbols": ["2330.TW"],
+        "matched_terms": ["台積電", "營收"],
+        "title": "台積電法說觀察",
+        "excerpt": "台積電月營收與外資籌碼追蹤",
+        "content_hash": "sha256:" + "b" * 64,
+        "raw_uri": "raw/fresh-sep20.json",
+        "url": "https://www.ptt.cc/bbs/Stock/M.fresh-sep20.html",
+        "terms_ref": "https://www.ptt.cc/robots.txt (read 2026-11-10)",
+        "robots_decision": "allowed",
+        "license_scope": "collector_public_web",
+        "attribution_text": "",
+        "persisted": True,
+    }
+    daily_line = json.dumps(daily, sort_keys=True)
+    initial_text = "\n".join([
+        daily_line,
+        json.dumps(expired_theme, sort_keys=True),
+        json.dumps(in_window_theme, sort_keys=True),
+    ]) + "\n"
+    ledger.write_text(initial_text, encoding="utf-8")
+    emitted_lines = [
+        {"symbol": "2330.TWSE", "day": "2026-07-01", "step": "2026-07-01T16:00:00Z", "persisted": True},
+        {
+            "kind": cb.COMMUNITY_THEME_KIND,
+            "symbol": "__theme__:ptt",
+            "day": "2026-W38",
+            "step": "2026-09-20T16:00:00Z",
+            "content_hash": "sha256:w38-already-emitted",
+            "persisted": True,
+        },
+    ]
+    emitted.write_text("\n".join(json.dumps(x, sort_keys=True) for x in emitted_lines) + "\n", encoding="utf-8")
+
+    # Normal deferred empty-input pull with zero output: must NOT mutate ledger before acknowledge().
+    with cb.deferred_collector_acknowledgement():
+        result = adapter.pull()
+    assert result.records == ()
+    assert result.delivery is not None
+    assert ledger.read_text(encoding="utf-8") == initial_text
+
+    # Delivery validate + acknowledge reuses the single owner ack/cleanup path: prunes >90-day
+    # theme_post physically while preserving the daily row verbatim and keeping in-window posts.
+    result.delivery.validate(result.records)
+    result.delivery.acknowledge()
+    raw_after_ack = ledger.read_text(encoding="utf-8")
+    assert "synthetic expired finance excerpt" not in raw_after_ack
+    after_lines = [line for line in raw_after_ack.splitlines() if line.strip()]
+    assert after_lines[0] == daily_line
+    after_docs = [json.loads(line) for line in after_lines]
+    assert after_docs == [daily, in_window_theme]
+    assert [json.loads(line) for line in emitted.read_text(encoding="utf-8").splitlines() if line.strip()] == emitted_lines
+
+    # Subsequent empty-input ack with nothing expired/duplicated/over-cap is a no-rewrite no-op.
+    stat_before = ledger.stat()
+    with cb.deferred_collector_acknowledgement():
+        noop = adapter.pull()
+    assert noop.records == ()
+    noop.delivery.validate(noop.records)
+    noop.delivery.acknowledge()
+    stat_after = ledger.stat()
+    assert stat_after.st_ino == stat_before.st_ino
+    assert stat_after.st_mtime_ns == stat_before.st_mtime_ns
+
+    # Control: when only the acknowledged daily row and expired theme_post exist, only the daily row survives.
+    adapter_only_expired = adapter_for(
+        {}, [], tmp_path / "only_expired",
+        source_id="collector-tw-ptt-stock", source_type="social", platform="ptt",
+        dataset="collector_social_posts", max_records=50, clock=lambda: now,
+    )
+    ledger2 = adapter_only_expired._community_ledger_path()
+    ledger2.parent.mkdir(parents=True, exist_ok=True)
+    ledger2.write_text("\n".join([daily_line, json.dumps(expired_theme, sort_keys=True)]) + "\n", encoding="utf-8")
+    ledger2.with_name("community_emitted.jsonl").write_text(json.dumps(emitted_lines[0]) + "\n", encoding="utf-8")
+    with cb.deferred_collector_acknowledgement():
+        empty2 = adapter_only_expired.pull()
+    assert empty2.records == ()
+    empty2.delivery.validate(empty2.records)
+    empty2.delivery.acknowledge()
+    assert [json.loads(line) for line in ledger2.read_text(encoding="utf-8").splitlines() if line.strip()] == [daily]
