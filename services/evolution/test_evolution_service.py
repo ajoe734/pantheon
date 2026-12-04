@@ -94,7 +94,26 @@ def _reset_sweep_state():
 
 
 @pytest.fixture(autouse=True)
-def reset_store():
+def reset_store(monkeypatch):
+    # Lifecycle regressions use an external-HTTP-only Capital fake. Tests of
+    # missing readers explicitly remove these settings.
+    monkeypatch.setenv("AUTO_CONSUMER_CAPITAL_URL", "http://capital.test")
+    monkeypatch.setenv("AUTO_CONSUMER_CAPITAL_TOKEN", "synthetic-capital-reader")
+    monkeypatch.delenv("AUTO_CONSUMER_CAPITAL_TOKEN_FILE", raising=False)
+
+    def capital_get(method, url, headers, body):
+        from urllib.parse import unquote
+        assert method == "GET" and body is None
+        key = unquote(url.rsplit("/", 1)[1])
+        incident = next((i for i in evo_main.incident_store.list_incidents()
+                         if i.persona_capital_binding_id == key), None)
+        if incident is None:
+            return 404, {}
+        return 200, {"binding_id": key, "tenant_id": headers["X-Tenant-Id"],
+                     "capital_pool_id": incident.capital_pool_id,
+                     "persona_id": "persona-test-owner", "status": "active"}
+
+    monkeypatch.setattr(evo_main, "_binding_owner_transport", capital_get)
     evo_main.store._decisions.clear()
     if evo_main.store._storage_path and evo_main.store._storage_path.exists():
         evo_main.store._storage_path.unlink()
@@ -3680,3 +3699,68 @@ def test_daily_sweep_strategy_incident_keeps_cooldown_rule():
     assert body["created_decisions"] == 1
     assert body["cooldown_blocked"] == 1
     assert body["infrastructure_skipped"] == 0
+
+
+@pytest.mark.parametrize("failure", ["absent", "unavailable", "revoked", "wrong_pool", "wrong_tenant"])
+def test_bound_sweep_defers_failed_attribution_then_retries_original_incident(monkeypatch, failure):
+    incident = _drift_incident()
+    evo_main.incident_store.create_incident(incident)
+    restored_transport = evo_main._binding_owner_transport
+    with monkeypatch.context() as failed:
+        if failure == "absent":
+            for key in ("AUTO_CONSUMER_CAPITAL_URL", "AUTO_CONSUMER_CAPITAL_TOKEN", "AUTO_CONSUMER_CAPITAL_TOKEN_FILE"):
+                failed.delenv(key, raising=False)
+        else:
+            def rejected(method, url, headers, body):
+                status, row = restored_transport(method, url, headers, body)
+                if failure == "unavailable":
+                    return 503, {}
+                field, value = {"revoked": ("status", "revoked"),
+                                "wrong_pool": ("capital_pool_id", "another-pool"),
+                                "wrong_tenant": ("tenant_id", "foreign-tenant")}[failure]
+                return status, {**row, field: value}
+            failed.setattr(evo_main, "_binding_owner_transport", rejected)
+        deferred = client.post("/api/evolution/daily-sweep", json={
+            "sweep_id": "original-sweep", "incident_ids": [incident.incident_id], "max_incidents": 1})
+        assert deferred.status_code == 200, deferred.text
+        assert deferred.json()["created_decisions"] == 0
+        assert deferred.json()["skipped_incidents"] == 1
+        assert deferred.json()["items"][0]["reason"]
+        assert evo_main.store.list_all() == []
+
+    admitted = client.post("/api/evolution/daily-sweep", json={
+        "sweep_id": "original-sweep", "incident_ids": [incident.incident_id], "max_incidents": 1})
+    assert admitted.status_code == 200, admitted.text
+    assert admitted.json()["created_decisions"] == 1
+    decision = evo_main.store.list_all()[0]
+    assert decision.persona_id == "persona-test-owner"
+    assert decision.linked_incident_id == incident.incident_id
+    before = decision.to_dict()
+    # Existing decisions retain their original identity and need no reader.
+    for key in ("AUTO_CONSUMER_CAPITAL_URL", "AUTO_CONSUMER_CAPITAL_TOKEN", "AUTO_CONSUMER_CAPITAL_TOKEN_FILE"):
+        monkeypatch.delenv(key, raising=False)
+    replay = client.post("/api/evolution/daily-sweep", json={"incident_ids": [incident.incident_id]})
+    assert replay.json()["existing_decisions"] == 1
+    assert evo_main.store.get(decision.decision_id).to_dict() == before
+
+
+def test_unbound_incident_source_proposal_needs_no_capital_reader(monkeypatch):
+    for key in ("AUTO_CONSUMER_CAPITAL_URL", "AUTO_CONSUMER_CAPITAL_TOKEN", "AUTO_CONSUMER_CAPITAL_TOKEN_FILE"):
+        monkeypatch.delenv(key, raising=False)
+    body = {**LOW_RISK_BODY, "decision_id": uid(),
+            "metadata": {"source": "incident_postmortem", "persona_id": "unverified"}}
+    response = client.post("/api/evolution/proposals", json=body)
+    assert response.status_code == 201, response.text
+    assert response.json()["persona_id"] is None
+    assert "persona_id" not in response.json()["metadata"]
+
+
+def test_direct_linked_incident_cannot_omit_required_binding_reference(monkeypatch):
+    incident_id = _seed_incident_and_postmortem("pm-direct-bound")
+    for key in ("AUTO_CONSUMER_CAPITAL_URL", "AUTO_CONSUMER_CAPITAL_TOKEN", "AUTO_CONSUMER_CAPITAL_TOKEN_FILE"):
+        monkeypatch.delenv(key, raising=False)
+    decision_id = uid()
+    response = client.post("/api/evolution/proposals", json={
+        **LOW_RISK_BODY, "decision_id": decision_id, "linked_incident_id": incident_id})
+    assert response.status_code == 503, response.text
+    assert evo_main.store.get(decision_id) is None

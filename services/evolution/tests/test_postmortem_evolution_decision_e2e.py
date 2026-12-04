@@ -98,6 +98,20 @@ def clean_evolution_postmortem_env(tmp_path, monkeypatch):
     monkeypatch.setenv("POSTMORTEMS_OUTBOX_BACKOFF_BASE_SECONDS", "0")
     monkeypatch.setenv("POSTMORTEMS_OUTBOX_MAX_ATTEMPTS", "3")
 
+    # Baseline entry-point tests use only a fake external Capital GET owner.
+    monkeypatch.setenv("AUTO_CONSUMER_CAPITAL_URL", "http://capital.test")
+    monkeypatch.setenv("AUTO_CONSUMER_CAPITAL_TOKEN", "synthetic-capital-reader")
+    monkeypatch.delenv("AUTO_CONSUMER_CAPITAL_TOKEN_FILE", raising=False)
+
+    def capital_get(method, url, headers, body):
+        assert method == "GET" and body is None
+        assert headers["X-Tenant-Id"] == "pantheon-default"
+        assert url == "http://capital.test/api/bindings/pcb-l12-001"
+        return 200, {"binding_id": "pcb-l12-001", "tenant_id": "pantheon-default",
+                     "capital_pool_id": "pool-l12-001", "persona_id": "persona-baseline",
+                     "status": "active"}
+
+    monkeypatch.setattr(evolution_main, "_binding_owner_transport", capital_get)
     _clean_stores(tmp_path)
     yield
     _clean_stores(tmp_path)
@@ -449,11 +463,45 @@ def _wait_for_evolution_proposals(
     raise AssertionError(f"Timeout waiting for {expected} proposals at {url}; last={last_payload}")
 
 
+@pytest.fixture
+def capital_http_owner():
+    """Only external Capital HTTP is faked in the multi-process lifecycle test."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    calls = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            calls.append((self.path, self.headers.get("Authorization"), self.headers.get("X-Tenant-Id")))
+            body = json.dumps({"binding_id": "pcb-http-e2e", "tenant_id": "pantheon-default",
+                               "capital_pool_id": "pool-http-e2e", "persona_id": "persona-http-owner",
+                               "status": "active"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = Thread(target=server.serve_forever)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}", calls
+    finally:
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+
+
 @pytest.mark.skipif(
     importlib.util.find_spec("uvicorn") is None,
     reason="Real HTTP test requires uvicorn runtime dependency",
 )
-def test_real_http_postmortem_to_evolution_decision_e2e(tmp_path):
+def test_real_http_postmortem_to_evolution_decision_e2e(tmp_path, capital_http_owner):
     """Spawn real postmortems and evolution HTTP processes with EVOLUTION_AUTH_TOKEN and assert linkage."""
     incident_dir = tmp_path / "incidents"
     evolution_dir = tmp_path / "evolution"
@@ -523,6 +571,9 @@ def test_real_http_postmortem_to_evolution_decision_e2e(tmp_path):
         "POSTMORTEMS_DATA_DIR": str(incident_dir),
         "INCIDENT_DATA_DIR": str(incident_dir),
         "EVOLUTION_DATA_DIR": str(evolution_dir),
+        "AUTO_CONSUMER_CAPITAL_URL": capital_http_owner[0],
+        "AUTO_CONSUMER_CAPITAL_TOKEN": "synthetic-http-capital-reader",
+        "AUTO_CONSUMER_CAPITAL_TOKEN_FILE": "",
         "EVOLUTION_AUTH_MODE": "token",
         "EVOLUTION_AUTH_TOKEN": shared_auth_token,
         "EVOLUTION_AUTH_ALLOWED_TENANTS": "pantheon-default",
@@ -585,6 +636,9 @@ def test_real_http_postmortem_to_evolution_decision_e2e(tmp_path):
         assert decision["linked_incident_id"] == incident_id
         assert decision["target_id"] == "artifact-http-e2e"
         assert decision["decision_state"] == "proposed"
+        assert decision["persona_id"] == "persona-http-owner"
+        assert capital_http_owner[1] == [("/api/bindings/pcb-http-e2e",
+                                          "Bearer synthetic-http-capital-reader", "pantheon-default")]
 
         # 3. Unauthenticated HTTP request to evolution fails closed with 401
         unauth_resp = client.get(
@@ -829,9 +883,12 @@ def test_from_postmortem_published_preserves_verified_persona_and_replay_idempot
     assert len(evolution_main.store.list_all()) == 1
 
 
+@pytest.mark.parametrize("reader_failure", ["absent", "unavailable", "empty_file", "auth_rejected"])
 def test_postmortem_outbox_delivery_preserves_verified_persona_and_bridge_consumes_terminal_only(
     verified_binding_owner_env,
     monkeypatch,
+    tmp_path,
+    reader_failure,
 ):
     """Existing postmortem.published event flow preserves verified persona_id; unchanged bridge writes only terminal executed decisions."""
     monkeypatch.setenv("PANTHEON_MEMORY_AUTH_TOKEN", "offline-memory-test-token")
@@ -899,6 +956,32 @@ def test_postmortem_outbox_delivery_preserves_verified_persona_and_bridge_consum
         kwargs["transport"] = evo_transport
         return real_async_client(*args, **kwargs)
 
+    original_event = postmortems_main.outbox_store.list_pending_and_failed()[0].event.to_dict()
+    decision_id = original_event["payload"]["proposal"]["decision_id"]
+    with monkeypatch.context() as failed:
+        if reader_failure == "absent":
+            for key in ("AUTO_CONSUMER_CAPITAL_URL", "AUTO_CONSUMER_CAPITAL_TOKEN", "AUTO_CONSUMER_CAPITAL_TOKEN_FILE"):
+                failed.delenv(key, raising=False)
+        elif reader_failure == "empty_file":
+            token_file = tmp_path / "empty-capital-token"
+            token_file.write_text("")
+            failed.delenv("AUTO_CONSUMER_CAPITAL_TOKEN", raising=False)
+            failed.setenv("AUTO_CONSUMER_CAPITAL_TOKEN_FILE", str(token_file))
+        else:
+            failed.setattr(evolution_main, "_binding_owner_transport",
+                           lambda *args: (503 if reader_failure == "unavailable" else 401, {}))
+        with patch("httpx.AsyncClient", side_effect=make_client):
+            asyncio.run(postmortems_main.process_postmortems_outbox())
+        pending = postmortems_main.outbox_store.list_pending_and_failed()
+        assert len(pending) == 1
+        assert pending[0].event.to_dict() == original_event
+        assert pending[0].status == "failed"
+        assert "503" in pending[0].last_error
+        assert evolution_main.store.list_all() == []
+        assert evolution_main.proposal_inbox.for_decision_unlocked(decision_id) == []
+        assert postmortems_main.store.get_postmortem(pm.postmortem_id).linked_evolution_decision_id is None
+
+    # Restore the reader and redeliver the SAME queued event, without changing its payload.
     with patch("httpx.AsyncClient", side_effect=make_client):
         asyncio.run(postmortems_main.process_postmortems_outbox())
 
@@ -910,6 +993,13 @@ def test_postmortem_outbox_delivery_preserves_verified_persona_and_bridge_consum
     assert decision.linked_postmortem_id == pm.postmortem_id
     assert decision.linked_incident_id == inc.incident_id
     assert decision.metadata["persona_capital_binding_id"] == binding_id
+
+    assert decision.decision_id == decision_id
+    receipts = evolution_main.proposal_inbox.for_decision_unlocked(decision_id)
+    assert len(receipts) == 1
+    assert receipts[0]["receipt"]["event_id"] == original_event["event_id"]
+    assert receipts[0]["receipt"]["idempotency_key"] == original_event["idempotency_key"]
+    admitted_snapshot = decision.to_dict()
 
     # Replay of the exact same outbox record remains idempotent
     from services.foundation.reliable_delivery import ReliableOutboxRecord
@@ -929,6 +1019,18 @@ def test_postmortem_outbox_delivery_preserves_verified_persona_and_bridge_consum
     assert len(evolution_main.store.list_all()) == 1
     assert evolution_main.store.list_all()[0].decision_id == decision.decision_id
     assert evolution_main.store.list_all()[0].persona_id == "persona-verified-gamma"
+
+    assert evolution_main.store.get(decision_id).to_dict() == admitted_snapshot
+    assert evolution_main.proposal_inbox.for_decision_unlocked(decision_id) == receipts
+    replay_body = {**original_event["payload"]["proposal"], "delivery_event": original_event}
+    replay = TestClient(evolution_main.app).post("/api/evolution/proposals",
+        headers=verified_binding_owner_env["auth_headers"], json=replay_body)
+    assert replay.status_code == 200, replay.text
+    divergent = {**replay_body, "rationale": "divergent retry"}
+    rejected = TestClient(evolution_main.app).post("/api/evolution/proposals",
+        headers=verified_binding_owner_env["auth_headers"], json=divergent)
+    assert rejected.status_code == 409, rejected.text
+    assert evolution_main.store.get(decision_id).to_dict() == admitted_snapshot
 
     # Offline verification against the UNCHANGED learning_feedback_bridge:
     # 1) Nonterminal proposed decision -> 0 memory writes
@@ -1062,7 +1164,7 @@ def test_never_infers_persona_from_parseable_binding_when_owner_unconfigured_or_
         )
         evo_client = TestClient(evolution_main.app)
 
-        # Without Capital reader authority configured, credential boundary is preserved and persona_id stays None
+        # Without reader authority, bound proposals wait without persisting attribution.
         r_inc = evo_client.post(
             "/api/evolution/proposals/from-incident",
             headers=headers,
@@ -1073,16 +1175,16 @@ def test_never_infers_persona_from_parseable_binding_when_owner_unconfigured_or_
                 "metadata": {"persona_id": "unverified-spoof"},
             },
         )
-        assert r_inc.status_code == 201, r_inc.text
-        assert r_inc.json()["persona_id"] is None
+        assert r_inc.status_code == 503, r_inc.text
+        assert evolution_main.store.get("evd-no-infer-inc") is None
 
         r_pm = evo_client.post(
             "/api/evolution/proposals/from-postmortem-published",
             headers=headers,
             json={"postmortem_id": pm2.postmortem_id, "decision_id": "evd-no-infer-pm"},
         )
-        assert r_pm.status_code == 201, r_pm.text
-        assert r_pm.json()["persona_id"] is None
+        assert r_pm.status_code == 503, r_pm.text
+        assert evolution_main.store.get("evd-no-infer-pm") is None
 
         # With Capital reader configured returning 404, parseable PCB string MUST fail closed (422)
         def not_found_transport(method, url, req_headers, body):
@@ -1542,11 +1644,11 @@ def test_pool_owner_resolve_binding_persona_direct_checks(verified_binding_owner
     assert verified_binding_owner_env["calls"] == []
 
 
-def test_absent_reader_omits_unverified_persona_claims_and_preserves_ordinary_proposals(
+def test_absent_reader_defers_bound_admission_and_preserves_ordinary_proposals(
     clean_evolution_postmortem_env,
     monkeypatch,
 ):
-    """When no Capital reader is configured, direct/delivery_event/builder claims never persist unverified persona_id, while ordinary non-incident proposals keep persona_id."""
+    """Absent Capital reader defers bound admissions before durable writes; ordinary proposals retain persona_id."""
     from services.evolution.postmortem_bridge import (
         PostmortemBridgeError,
         build_published_postmortem_proposal_request,
@@ -1631,13 +1733,8 @@ def test_absent_reader_omits_unverified_persona_claims_and_preserves_ordinary_pr
                 },
             },
         )
-        assert r_direct.status_code == 201, r_direct.text
-        assert r_direct.json()["persona_id"] is None
-        assert "persona_id" not in (r_direct.json().get("metadata") or {})
-        stored_direct = evolution_main.store.get("evd-absent-direct-spoof")
-        assert stored_direct is not None
-        assert stored_direct.persona_id is None
-        assert "persona_id" not in (stored_direct.metadata or {})
+        assert r_direct.status_code == 503, r_direct.text
+        assert evolution_main.store.get("evd-absent-direct-spoof") is None
 
         # 2b. Direct POST /api/evolution/proposals with opaque binding only (no linked_postmortem_id/source) and top-level persona_id
         r_direct_binding_only = evo_client.post(
@@ -1666,11 +1763,8 @@ def test_absent_reader_omits_unverified_persona_claims_and_preserves_ordinary_pr
                 },
             },
         )
-        assert r_direct_binding_only.status_code == 201, r_direct_binding_only.text
-        assert r_direct_binding_only.json()["persona_id"] is None
-        stored_binding_only = evolution_main.store.get("evd-absent-binding-only-spoof")
-        assert stored_binding_only is not None
-        assert stored_binding_only.persona_id is None
+        assert r_direct_binding_only.status_code == 503, r_direct_binding_only.text
+        assert evolution_main.store.get("evd-absent-binding-only-spoof") is None
 
         # 3. POST /api/evolution/proposals with postmortem.published delivery_event and top-level persona_id claim
         delivery_proposal = {
@@ -1739,20 +1833,15 @@ def test_absent_reader_omits_unverified_persona_claims_and_preserves_ordinary_pr
             headers=headers,
             json=delivery_body,
         )
-        assert r_delivery.status_code == 201, r_delivery.text
-        assert r_delivery.json()["persona_id"] is None
-        stored_delivery = evolution_main.store.get("evd-absent-delivery-spoof")
-        assert stored_delivery is not None
-        assert stored_delivery.persona_id is None
+        assert r_delivery.status_code == 503, r_delivery.text
+        assert evolution_main.store.get("evd-absent-delivery-spoof") is None
+        assert evolution_main.proposal_inbox.for_decision_unlocked("evd-absent-delivery-spoof") == []
 
-        # Replay of the same delivery_event remains idempotent with persona_id=None
+        # The identical event is still retryable without a successful receipt.
         r_delivery_replay = evo_client.post(
-            "/api/evolution/proposals",
-            headers=headers,
-            json=delivery_body,
+            "/api/evolution/proposals", headers=headers, json=delivery_body,
         )
-        assert r_delivery_replay.status_code == 200, r_delivery_replay.text
-        assert r_delivery_replay.json()["persona_id"] is None
+        assert r_delivery_replay.status_code == 503, r_delivery_replay.text
 
         # 4. Ordinary non-incident proposal preserves its explicit persona_id when Capital reader is absent
         r_ordinary = evo_client.post(

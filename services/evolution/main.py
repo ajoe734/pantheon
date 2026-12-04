@@ -1713,16 +1713,22 @@ def _propose_internal(
         has_delivery_event=(delivery is not None),
     ):
         tenant_id = _authorized_request_tenant(body.tenant_id)
+        incident = incident_store.get_incident(body.linked_incident_id) if body.linked_incident_id else None
+        postmortem = incident_store.get_postmortem(body.linked_postmortem_id) if body.linked_postmortem_id else None
         binding_id = _merge_attribution_values(
             "persona_capital_binding_id",
             metadata.get("persona_capital_binding_id"),
             delivery.get("binding_id") if delivery else None,
+            incident.persona_capital_binding_id if incident else None,
+            postmortem.persona_capital_binding_id if postmortem else None,
         )
         capital_pool_id = _merge_attribution_values(
             "capital_pool_id",
             body.capital_pool_id,
             metadata.get("capital_pool_id"),
             delivery.get("capital_pool_id") if delivery else None,
+            incident.capital_pool_id if incident else None,
+            postmortem.capital_pool_id if postmortem else None,
         )
         persona_id_override = _resolve_verified_binding_persona(
             tenant_id=tenant_id,
