@@ -14,7 +14,7 @@ DEPLOY_WORKFLOW = ROOT / ".github" / "workflows" / "nonprod-deploy.yml"
 
 def _failure_diagnostics_function() -> str:
     deploy = DEPLOY_SCRIPT.read_text(encoding="utf-8")
-    start = deploy.index("dump_dev_root_failure_diagnostics() {")
+    start = deploy.index("dump_named_component_failure_diagnostics() {")
     end = deploy.index("\n}\n\nretire_dormant_and_one_off_profile_containers()", start) + 2
     return deploy[start:end]
 
@@ -32,12 +32,18 @@ import sys
 from pathlib import Path
 
 args = sys.argv[1:]
+components = json.loads(os.getenv('COMPONENTS', '{}'))
 with open(os.environ['DOCKER_CALLS'], 'a') as stream:
     stream.write(json.dumps(args) + '\\n')
 if args[:1] == ['compose']:
     if args[-4:-1] == ['ps', '-a', '-q']:
         service = args[-1]
-        if service == 'search-index-scheduler':
+        if service in components:
+            if components[service] != 'missing':
+                print('named-' + service)
+                if components[service] == 'duplicate':
+                    print('extra-' + service)
+        elif service == 'search-index-scheduler':
             if os.getenv('MISSING'):
                 sys.exit(0)
             if os.getenv('PS_FAIL'):
@@ -45,10 +51,18 @@ if args[:1] == ['compose']:
             print('failing-worker-id')
         elif service == 'search-svc':
             print('healthy-service-id')
+    elif 'images' in args:
+        print('sha256:' + 'b' * 64)
     elif 'logs' in args:
         print('healthy-service-log' if args[-1] == 'search-svc' else 'other-service-log')
     sys.exit(0)
 if args[:1] == ['logs']:
+    if args[-1].startswith('named-'):
+        assert args[1:3] == ['--tail', '200']
+        assert not Path(os.environ['RESTORE_MARKER']).exists()
+        print('named-log Authorization: Bearer NAMED_LOG_SECRET', flush=True)
+        print('named-stderr eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzZWNyZXQifQ.signature', file=sys.stderr)
+        sys.exit(20 if os.getenv('NAMED_DOCKER_FAIL') == 'logs' else 0)
     assert args == ['logs', '--tail', '200', 'failing-worker-id']
     assert not Path(os.environ['RESTORE_MARKER']).exists()
     if os.getenv('LOGS_FAIL'):
@@ -60,6 +74,39 @@ if args[:1] == ['logs']:
     sys.exit(0)
 if args[:1] == ['inspect']:
     assert args[1] == '--format'
+    if args[-1].startswith('named-'):
+        case = components[args[-1][6:]]
+        fmt = args[2]
+        if fmt.startswith('status=') or '.State.Health.Log' in fmt:
+            assert not Path(os.environ['RESTORE_MARKER']).exists()
+            assert '.Config' not in fmt and '{{json .State}}' not in fmt
+            if os.getenv('NAMED_DOCKER_FAIL') == 'inspect':
+                print('INSPECT_SECRET_SENTINEL', file=sys.stderr)
+                sys.exit(21)
+            if fmt.startswith('status='):
+                print('status=running restart_count=3 health=unhealthy exit_code=7 '
+                      'oom_killed=true started_at=2026-12-04T01:39:34Z finished_at=2026-12-04T01:49:12Z')
+            elif os.getenv('HEALTH_MALFORMED'):
+                print('invalid health JSON')
+            else:
+                print(json.dumps([{'Start': 'start-' + str(i), 'End': 'end-' + str(i), 'ExitCode': i,
+                    'Output': 'check-' + str(i) + ' Authorization: Bearer HEALTH_SECRET '
+                    + 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzZWNyZXQifQ.signature ' + 'x' * 400}
+                    for i in range(7)]))
+        else:
+            values = {
+                '{{.State.Status}}': 'restarting' if case == 'restarting' else 'running',
+                '{{.RestartCount}}': '3', '{{.State.StartedAt}}': '2026-12-04T01:39:34Z',
+                '{{.Config.Image}}': 'candidate:latest', '{{.Image}}': 'sha256:' + 'b' * 64,
+                '{{json .Config.Cmd}}': '["python", "worker.py"]',
+            }
+            if 'org.opencontainers.image.revision' in fmt:
+                print('c' * 40 if case == 'wrong_sha' else os.environ['GIT_SHA'])
+            elif '.State.Health.Status' in fmt:
+                print(case if case in ('unhealthy', 'starting') else 'healthy')
+            else:
+                print(values[fmt])
+        sys.exit(0)
     if args[-1] == 'failing-worker-id':
         assert not Path(os.environ['RESTORE_MARKER']).exists()
         assert args[2] == ('status={{.State.Status}} restart_count={{.RestartCount}} '
@@ -85,12 +132,29 @@ sys.exit(91)
     rollback_end = deploy.index("\n}\n", rollback_start) + 2
     script = """set -euo pipefail
 info() { echo "$*"; }
+verify_steady_services_restored() { return 0; }
 run_dev_artifact_driver() {
   printf '%s\\n' "$1" > "$RESTORE_MARKER"
   echo "artifact-driver:$1"
   return "${RESTORE_STATUS:-0}"
 }
-""" + deploy[redact_start:redact_end] + "\n" + _failure_diagnostics_function() + "\n" + deploy[rollback_start:rollback_end] + """
+""" + deploy[redact_start:redact_end] + "\n" + _failure_diagnostics_function() + "\n" + deploy[rollback_start:rollback_end]
+    if settings.get('COMPONENTS'):
+        verifier_start = deploy.index('verify_exact_component_deployment() {')
+        verifier_end = deploy.index('\n}\n', verifier_start) + 2
+        script += '\n' + deploy[verifier_start:verifier_end] + """
+sleep() { :; }
+git() { echo "$GIT_SHA"; }
+mapfile -t check_services < <(python3 -c 'import json,os; print("\\n".join(json.loads(os.environ["COMPONENTS"])))')
+release_labelled_services() { printf '%s\\n' "${check_services[@]}"; }
+DEV_FAILED_COMPONENTS=(stale-worker)
+if verify_exact_component_deployment "${check_services[@]}"; then
+  echo CHECK_PASSED
+else
+  echo CHECK_FAILED
+fi
+"""
+    script += """
 rollback_dev_bff_on_failure exact_component_deployment
 echo UNREACHABLE_SUCCESS
 """
@@ -103,10 +167,13 @@ echo UNREACHABLE_SUCCESS
         "DEV_CANDIDATE_RECEIPT_ACKED": "true",
         "WORKER_LOG": "",
         "WORKER_STDERR": "",
+        "GIT_SHA": "a" * 40,
+        "PANTHEON_DEV_FRONTEND_SHA": "f" * 40,
+        "PANTHEON_BACKEND_COMPONENTS_RECEIPT_PATH": str(tmp_path / 'receipt.json'),
         **settings,
     }
     result = subprocess.run(
-        ["bash", "-c", script], capture_output=True, text=True, env=env, timeout=10, check=False,
+        ["bash", "-c", script], capture_output=True, text=True, env=env, timeout=30, check=False,
     )
     return result, [json.loads(line) for line in calls.read_text().splitlines()]
 
