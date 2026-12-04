@@ -2,22 +2,22 @@
   "task_id": "TELEMETRY-PAPER-ACCOUNT-HISTORY-READ-FAILURE-DIAGNOSABLE-20261204",
   "owner": "Antigravity2",
   "reviewer": "Codex",
-  "recorded_utc": "2026-12-04T04:26:30Z",
+  "recorded_utc": "2026-12-04T04:49:30Z",
   "register_class": "RC2 binding-replacement / paper account zero-reset row (owner 77b586b6; registered in PR #8403)",
   "chain": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
   "merge_target": "dev",
-  "base_sha": "d6bcedb8ec51ceeb813d521d7b170541b2dbf474",
+  "base_sha": "9ff0e0d0664549f6f4098bbfcf06da77c72385e9",
   "delivery_states": {
     "source": "implemented_and_locally_verified",
     "merged": "not_yet_merged",
     "deployed": "not_yet_deployed",
     "accepted": "pending_post_deploy_hosted_check"
   },
-  "independent_review": "Addressed Codex P1 reopen on PR #8410 exact head 1bd4ee35812209a6553c588a2833aad0b88ebc75 (positive even-backslash quoted secret/header values introduced by repr+json nesting, unquoted colon-delimited header strings including multiline/comma/truncated forms, repr-doubled inner quotes inside unescaped strings, escaped-newline boundaries, and truncated URL credentials), verified on base origin/dev d6bcedb8ec51ceeb813d521d7b170541b2dbf474, and prepared fresh exact head for independent Codex review.",
+  "independent_review": "Addressed Codex P1 reopen on PR #8410 exact head 875b90ec4d1d02e86b3c10b6d69c19504cbde599 (libpq conninfo punctuation-containing passwords with commas/semicolons/brackets/quotes/angles/escaped spaces, bytes-repr sensitive values such as password=b'...' and bytes-keyed/tuple/constructor wrappers, and backslash-escaped URL/query tails such as \\u0026/\\u003f across plain, nested JSON/repr, inner-quoted, and truncated inputs), merged current origin/dev 9ff0e0d0664549f6f4098bbfcf06da77c72385e9, re-verified all test suites, and prepared fresh exact head for independent Codex review.",
   "scope_summary": {
-    "ingest_svc": "services/telemetry/ingest_svc.py: in CanonicalFillHistoryReader.complete_paper_account_history final except Exception branch, preserve reason='paper_account_durable_history_read_failed', include error_class=type(exc).__name__ in the returned dict, and emit one rate-limited WARNING log naming tenant, current binding_id, lineage_length, error_class, and a sanitized message truncated to <=300 characters. Sanitization strips URL userinfo (including truncated credentials before @) and URL query strings without consuming escaped-quote backslashes, uses exact-opening-depth quoted-string and balanced container scanning (_scan_quoted_string/_scan_container) across arbitrary 0, odd, and positive even backslash depths (json.dumps/repr combinations) so inner escaped quotes never close scanning early and unclosed/truncated values redact conservatively to EOF, masks headers mappings and both colon- and equals-delimited unquoted/quoted headers strings (including comma-containing, multiline, and truncated forms), handles escaped-newline/tab boundaries and tuple/list header pairs, and masks standalone headers, secret key-value pairs, auth schemes, JWTs, and provider secrets. Rate-limited per (current binding_id, error_class) to at most 1 line per 300s via time.monotonic() with bounded expiry pruning. TimeoutError, ValueError/TypeError/KeyError/AttributeError, all other incomplete reasons, and the complete path are unchanged.",
-    "runtime_summary": "services/telemetry/runtime_summary.py: propagate error_class from incomplete complete_paper_account_history results through _paper_account_recovery_error_class into one additional diagnostic field positions_unavailable_error_class next to unchanged positions_status='unavailable' and positions_unavailable_reason. Cleared on binding rollover, complete recovery, and non-error_class unavailability (including _corporate_action_order_error after merging PR #8401 from origin/dev). Every other incomplete reason, the complete path, ledger replay, lineage verification, and rebuilt book values remain unchanged.",
-    "review_p1_remediation": "Independently reproduced all three Codex P1 leaks on head 1bd4ee35812209a6553c588a2833aad0b88ebc75: (1) repr(json.dumps(json.dumps({'password': marker, 'detail': '503'}))), (2) repr(json.dumps(json.dumps({'headers': 'Custom: prefix, ' + marker, 'detail': '503'}))), and (3) 'request failed headers: Custom: ' + marker, plus additional repr(json.dumps(...)) inner-quote, escaped-newline, and truncated-URL-credential leaks. Removed the even-backslash rejection in _scan_quoted_string, simplified closing to exact opening backslash depth so repr-doubled inner quotes cannot terminate early, replaced fixed \\{0,7} caps with unbounded \\* with escaped-newline/tab boundary lookbehinds, extended _redact_headers_string_values to conservatively redact unquoted colon- and equals-delimited headers values (preserving None/null/[redacted]), and added end-to-end complete_paper_account_history regressions (including truncated variants and 300s rate-limit verification) in services/telemetry/test_ingest_svc_canonical_cost_recovery.py."
+    "ingest_svc": "services/telemetry/ingest_svc.py: in CanonicalFillHistoryReader.complete_paper_account_history final except Exception branch, preserve reason='paper_account_durable_history_read_failed', include error_class=type(exc).__name__ in the returned dict, and emit one rate-limited WARNING log naming tenant, current binding_id, lineage_length, error_class, and a sanitized message truncated to <=300 characters. Sanitization uses conservative format-aware scanners: _strip_urls and _strip_standalone_queries strip URL userinfo (including escaped @/: and truncated credentials) and full URL/relative query strings across backslash escapes (\\u0026, \\u003d, \\u003f, nested JSON/repr escapes, inner escaped quotes, and truncated inputs); _scan_quoted_string and _scan_container handle arbitrary 0, odd, and positive even backslash depths plus Python string/bytes literal prefixes (b'...', b\"...\", rb'...', etc.) and trailing-backslash quote parity; _scan_unquoted_secret_value redacts full unquoted sensitive values across embedded punctuation (commas, semicolons, brackets, angle brackets, quotes, escaped spaces) while stopping at real whitespace, closing quotes of enclosing serialized strings, or delimiters before another sensitive field and trimming trailing structural closers; headers mappings/strings/tuples, standalone headers, auth schemes, JWTs, and provider secrets remain masked. Rate-limited per (current binding_id, error_class) to at most 1 line per 300s via time.monotonic() with bounded expiry pruning. TimeoutError, ValueError/TypeError/KeyError/AttributeError, all other incomplete reasons, and the complete path are unchanged.",
+    "runtime_summary": "services/telemetry/runtime_summary.py: propagate error_class from incomplete complete_paper_account_history results through _paper_account_recovery_error_class into one additional diagnostic field positions_unavailable_error_class next to unchanged positions_status='unavailable' and positions_unavailable_reason. Cleared on binding rollover, complete recovery, and non-error_class unavailability (including _corporate_action_order_error). Every other incomplete reason, the complete path, ledger replay, lineage verification, and rebuilt book values remain unchanged.",
+    "review_p1_remediation": "Independently reproduced all four Codex P1 leaks on head 875b90ec4d1d02e86b3c10b6d69c19504cbde599: (1) host=pg.internal user=reader password=prefix,SYNTHETIC_CREDENTIAL_987 dbname=telemetry, (2) semicolon variant host=pg.internal user=reader password=prefix;SYNTHETIC_CREDENTIAL_987 dbname=telemetry (both confirmed valid by psycopg.conninfo.conninfo_to_dict), (3) bytes-repr password=b'SYNTHETIC_CREDENTIAL_987', and (4) request failed https://host/path?api_key=prefix\\u0026SYNTHETIC_CREDENTIAL_987. Replaced comma/semicolon-splitting _READ_FAILURE_UNQUOTED_SECRET_RE with format-aware _scan_unquoted_secret_value and unified _is_delimiter_boundary checks; extended _scan_quoted_string, header/key regexes, and _redact_keyed_values for Python bytes/string literal prefixes (b'...', b\"...\", rb'...', etc.), constructor wrappers (bytearray(b'...')), and trailing-backslash quote parity; replaced backslash-stopping URL/query regexes with _strip_urls and _strip_standalone_queries; and added end-to-end complete_paper_account_history regressions (preserving error_class, reason, and 300s rate limiting) in services/telemetry/test_ingest_svc_canonical_cost_recovery.py."
   },
   "runtime_budget": {
     "new_writers": [
@@ -42,19 +42,19 @@
       "batch": "focused-telemetry-ledger-and-runtime-summary",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_ingest_svc_canonical_cost_recovery.py services/telemetry/test_runtime_summary_projection.py",
       "exit_status": 0,
-      "result": "183 passed, 99 subtests passed in 9.89s"
+      "result": "184 passed, 112 subtests passed in 11.07s"
     },
     {
       "batch": "related-paper-account-carry-and-bff-positions-unavailable",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_main_routes.py services/telemetry/test_paper_runtime_ingest_contract.py services/control-plane/bff/test_bff_pm12_positions_unavailable.py services/execution/lean_runtime/test_paper_runtime.py -k 'paper_account or PaperAccount or positions_unavailable or complete_paper'",
       "exit_status": 0,
-      "result": "31 passed, 246 deselected, 3 warnings, 47 subtests passed in 16.71s"
+      "result": "31 passed, 246 deselected, 3 warnings, 47 subtests passed in 14.21s"
     },
     {
       "batch": "telemetry-persist-cost-and-ingest-contract",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_runtime_summary_persist_cost.py services/telemetry/test_paper_runtime_ingest_contract.py",
       "exit_status": 0,
-      "result": "27 passed, 1 skipped (requires local Postgres) in 28.13s"
+      "result": "27 passed, 1 skipped (requires local Postgres) in 25.34s"
     }
   ],
   "artifacts": [
