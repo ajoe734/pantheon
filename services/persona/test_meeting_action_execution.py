@@ -2099,3 +2099,160 @@ def test_unavailable_issuing_item_keeps_independent_sources_and_requires_citing_
     assert plan([reviewer])
     with pytest.raises(ValueError,match='approved_source_unavailable:meeting_source_not_resolved'):
         plan([issuing])
+
+
+def test_return_source_full_page_distinct_reasons_selection_and_immutable_refusal(action_system):
+    from types import SimpleNamespace
+    from integrations.openclaw.persona_ooda_runtime import TURN_INPUT_BYTES_BUDGET
+    from services.consultation.meeting_outputs import source_identity
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    pid = persona["persona_id"]
+    orig_mandate = persona["mandate"]
+    distinct_reasons = [
+        f"甲{'一二三四'[n - 1]}修正理由：" + ("甲乙丙丁"[n - 1] * 1993)
+        for n in range(1, 5)
+    ]
+    assert len(set(distinct_reasons)) == 4
+    assert all(len(r) == 2000 and len(r.encode("utf-8")) == 6000 for r in distinct_reasons)
+
+    template, prior = returned_ticket(research, pid, reason=distinct_reasons[0])
+    research["tickets"] = {}
+    distinct_prior_digests = set()
+    for n, reason in enumerate(distinct_reasons, 1):
+        row = copy.deepcopy(template)
+        tid = ticket(n)["ticket_id"]
+        row.update(ticket_id=tid, action_id=tid, evidence_refs=[])
+        row["review_decision"]["reason"] = reason
+        for i in range(8):
+            clean = {
+                "meeting_ticket_id": tid,
+                "idempotency_key": f"prior-{n}-{i}",
+                "title": f"Prior work {n}-{i}",
+                "body": f"前{n}-{i}：" + ("前" * 260),
+                "source_refs": [],
+            }
+            note_digest = digest(clean)
+            distinct_prior_digests.add(note_digest)
+            saved = {
+                **clean,
+                "note_id": f"prior-{n}-{i}",
+                "_meeting_digest": note_digest,
+                "_meeting_binding": {"tenant_id": "tenant-a", "ticket_id": tid, "actor_id": pid},
+            }
+            research["notes"][saved["note_id"]] = saved
+            row["evidence_refs"].append({
+                "kind": "research_note",
+                "artifact_id": saved["note_id"],
+                "checksum": note_digest,
+                "tenant_id": "tenant-a",
+            })
+        old, new = local_review_sources(research, persona, row)
+        for m in (old, new):
+            m["meeting_id"] += f"-{n}"
+            m["case_file"]["groups"] = {"facts": {"items": [
+                {"item_id": f"facts:source:{i}", "source_owner": "registry",
+                 "excerpt": f"證{n}-{i}：" + ("證" * 260)}
+                for i in range(8)
+            ]}}
+            research["meetings"][m["meeting_id"]] = m
+        row["meeting_action"].update(meeting_id=old["meeting_id"], source_refs=[f"facts:source:{i}" for i in range(8)])
+        row["review_decision"]["review_source"] = new["meeting_id"]
+        new["prior_actions"][0]["meeting_id"] = old["meeting_id"]
+        research["tickets"][tid] = row
+    assert len(distinct_prior_digests) == 32
+    owner_tickets_before = copy.deepcopy(research["tickets"])
+
+    first_tid = ticket(1)["ticket_id"]
+    gateway["answer"] = {"proposals": [{"kind": "no_action", "reason": "Review all four distinct returned tickets",
+        "evidence_refs": [], "case_file_item_ids": [f"facts:meeting_action_ticket:{first_tid}"]}]}
+    packet = controller.consume_run(persona, "job-1", run(1))
+    cycle = packet["persona_cycle"]
+    assert cycle["failure_reason"] is None, cycle["failure_reason"]
+    assert len([p for _, p in research["calls"] if "/api/consult/meetings/" in p]) == 8
+
+    prompt = gateway["prompts"][pid]
+    assert len(prompt.encode("utf-8")) <= TURN_INPUT_BYTES_BUDGET
+    assert orig_mandate in prompt
+    prompt_observe = json.loads(prompt.split("Observe:\n", 1)[1].split("\nCaseFile", 1)[0])
+    prompt_runnable = prompt_observe["meeting_actions"]["runnable"]
+    persisted_runnable = cycle["observe_bundle"]["meeting_actions"]["runnable"]
+    assert len(prompt_runnable) == 4 and len(persisted_runnable) == 4
+    assert [r["review_decision"]["reason"] for r in prompt_runnable] == distinct_reasons
+    assert research["tickets"] == owner_tickets_before
+
+    # Persisted observe bundle and allowlist stay uncompacted and intact; compacted prompt expands losslessly.
+    for orig_row, sent_row in zip(persisted_runnable, prompt_runnable):
+        assert "source_snapshots" not in orig_row
+        assert len(orig_row["evidence_refs"]) == 16
+        assert all(len(r["excerpt"].encode("utf-8")) > 200 for r in orig_row["evidence_refs"])
+        snaps = sent_row["source_snapshots"]
+        assert len(snaps) == 2
+        expanded = [
+            {**snaps[r["snapshot"]], "artifact_id": r["artifact_id"]}
+            if "snapshot" in r else source_identity(r)
+            for r in sent_row["evidence_refs"]
+        ]
+        assert expanded == [source_identity(r) for r in orig_row["evidence_refs"]]
+        assert len(sent_row["prior_submission"]["evidence_refs"]) == 8
+        assert [r["checksum"] for r in sent_row["prior_submission"]["evidence_refs"]] == [
+            r["checksum"] for r in orig_row["prior_submission"]["evidence_refs"]
+        ]
+
+    # Exact scoped reference selection using expanded prompt snapshot refs against unchanged stored allowlist.
+    target_orig = persisted_runnable[0]
+    target_sent = prompt_runnable[0]
+    snaps = target_sent["source_snapshots"]
+    same_id_refs = [
+        {**snaps[r["snapshot"]], "artifact_id": r["artifact_id"]}
+        for r in target_sent["evidence_refs"]
+        if r["artifact_id"] == "facts:source:0"
+    ]
+    assert len(same_id_refs) == 2
+    assert same_id_refs[0]["meeting_id"] != same_id_refs[1]["meeting_id"]
+    assert same_id_refs[0]["checksum"] != same_id_refs[1]["checksum"]
+    reviewer_ref = next(r for r in same_id_refs if r["meeting_id"] == target_orig["reviewer_sources"]["meeting_id"])
+    plan_packet = {"packet_id": packet["packet_id"], "persona_cycle": {"tool_use": cycle["tool_use"]}}
+
+    plan = controller.owners.meeting_action_plan(
+        persona, target_orig,
+        SimpleNamespace(parameters={
+            "action": "submit", "title": "Corrected using reviewer snapshot",
+            "analysis": "Selected the verified reviewer snapshot directly from source_snapshots.",
+            "evidence_refs": [reviewer_ref],
+        }),
+        plan_packet,
+    )
+    assert plan["note"]["source_refs"][0] == reviewer_ref
+    assert plan["note"]["source_refs"][-1] == f"persona:{pid};packet:{packet['packet_id']};run:{cycle['tool_use']['run_id']}"
+
+    with pytest.raises(ValueError, match="^ambiguous_analysis_reference$"):
+        controller.owners.meeting_action_plan(
+            persona, target_orig,
+            SimpleNamespace(parameters={
+                "action": "submit", "title": "Ambiguous",
+                "analysis": "Bare artifact_id without snapshot checksum.",
+                "evidence_refs": [{"kind": "meeting_case_item", "artifact_id": "facts:source:0"}],
+            }),
+            plan_packet,
+        )
+    with pytest.raises(ValueError, match="^unapproved_analysis_reference$"):
+        controller.owners.meeting_action_plan(
+            persona, target_orig,
+            SimpleNamespace(parameters={
+                "action": "submit", "title": "Prior work",
+                "analysis": "Must never select prior_submission as support.",
+                "evidence_refs": [target_orig["prior_submission"]["evidence_refs"][0]],
+            }),
+            plan_packet,
+        )
+
+    # Safe fail-closed refusal when immutable inputs actually cannot fit under 65536 bytes.
+    turns_before = gateway["turns"]
+    oversize_persona = {**persona, "mandate": "原" * 3000}
+    refused = controller.consume_run(oversize_persona, "job-1", run(2))
+    assert refused["persona_cycle"]["failure_reason"] == "turn_input_budget_exceeded"
+    assert refused["persona_cycle"]["turn_input_bytes"] > TURN_INPUT_BYTES_BUDGET
+    assert gateway["turns"] == turns_before
+    assert oversize_persona["mandate"] == "原" * 3000
+    assert research["tickets"] == owner_tickets_before
