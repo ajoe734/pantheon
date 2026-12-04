@@ -70,7 +70,8 @@
       ],
       "verify": {
         "setup": [
-          "python3 -m pip install -r dependencies/locks/services-control-plane-persona.txt -r dependencies/locks/root-tests.txt"
+          "python3 -m pip install -r dependencies/locks/services-control-plane-persona.txt -r dependencies/locks/root-tests.txt",
+          "python3 -m pip install --require-hashes -r dependencies/locks/services-research-vectorbt.txt"
         ],
         "commands": [
           "python3 -m pytest -q services/control-plane/persona",
