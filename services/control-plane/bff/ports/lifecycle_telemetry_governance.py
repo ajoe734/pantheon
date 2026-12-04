@@ -24,7 +24,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from services.control_plane.bff.core.owner_reads import cached_owner_call, selected_tenant
+from services.control_plane.bff.core.owner_reads import cached_owner_call, selected_tenant, cockpit_read_reuse
 from services.control_plane.bff.trade_journey_projection_store import (
     configured_projection_reader,
 )
@@ -1805,6 +1805,9 @@ class DomainTelemetryPort:
 
     @staticmethod
     def _copy_json_value(value: Any) -> Any:
+        # Projection callers own the row, and borrow its nested read-only facts.
+        if cockpit_read_reuse.get():
+            return dict(value) if isinstance(value, dict) else list(value) if isinstance(value, list) else value
         if isinstance(value, dict):
             return {k: DomainTelemetryPort._copy_json_value(v) for k, v in value.items()}
         if isinstance(value, list):

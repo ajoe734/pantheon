@@ -583,6 +583,13 @@ class PostgresPersonaProvisioningStore:
         and later requests from response/projection mutation. Point reads and
         the ordinary list methods remain uncached.
         """
+        from .core.owner_reads import cockpit_read_reuse
+
+        def result(records):
+            # The opted-in GET directory projector only reads these records.
+            # Other callers keep the historical mutable-copy contract.
+            return list(records) if cockpit_read_reuse.get() else deepcopy(records)
+
         with self._directory_lock:
             with self._connect(self.dsn) as conn, conn.cursor() as cur:
                 cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -597,7 +604,7 @@ class PostgresPersonaProvisioningStore:
                     if cached[0] == stamp and cached[1] is not None:
                         self._directory_cache[tenant_id] = cached
                         self._directory_cache_bytes += cached[2]
-                        return deepcopy(cached[1])
+                        return result(cached[1])
                 where = " WHERE tenant_id=%s" if tenant_id is not None else ""
                 cur.execute(
                     f"SELECT {self._DIRECTORY_COLUMNS} FROM {self.table}{where} ORDER BY created_at ASC, persona_id ASC",
@@ -617,7 +624,7 @@ class PostgresPersonaProvisioningStore:
                     self._directory_cache_bytes -= evicted[2] if evicted[1] is not None else 0
                 self._directory_cache[tenant_id] = (stamp, records, entry_bytes)
                 self._directory_cache_bytes += entry_bytes
-                return deepcopy(records)
+                return result(records)
             while len(self._directory_cache) >= self._DIRECTORY_MAX_ENTRIES:
                 _, evicted = self._directory_cache.popitem(last=False)
                 self._directory_cache_bytes -= evicted[2] if evicted[1] is not None else 0

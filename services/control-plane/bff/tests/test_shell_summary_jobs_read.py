@@ -133,7 +133,17 @@ def env(monkeypatch) -> Iterator[Dict[str, Any]]:
 
 def _serve(env: Dict[str, Any], name: str, rows: Any) -> _Source:
     envvar, path = _SOURCE_ENVS[name]
-    src = _Source(path, rows if callable(rows) else (lambda _q: rows))
+    def filtered(q):
+        if callable(rows):
+            return rows(q)
+        records = rows if isinstance(rows, list) else next(v for v in rows.values() if isinstance(v, list))
+        state = (q.get("status") or [""])[0]
+        if state:
+            records = [r for r in records if str(r.get("status") or "").lower() == state.lower()]
+        if name in {"training_session", "research_orchestrator"} and "limit" in q:
+            records = records[:int(q["limit"][0])]
+        return records
+    src = _Source(path, filtered)
     env["closers"].append(src.close)
     env["monkeypatch"].setenv(envvar, src.url)
     return src

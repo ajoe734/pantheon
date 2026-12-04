@@ -943,6 +943,26 @@ class HostedScaleOwnerServer(source.CountingOwnerServer):
                             self.send_raw_json(200, raw_detail)
                         else:
                             self.send_raw_json(404, b'{"error":"not found"}')
+                elif path in {
+                    "/api/research-worker-gateway/jobs", "/api/research-orchestrator/runs",
+                    "/api/training/preview-jobs", "/api/policy-learning/jobs",
+                }:
+                    names = {
+                        "/api/research-worker-gateway/jobs": "research_worker_gateway",
+                        "/api/research-orchestrator/runs": "research_orchestrator",
+                        "/api/training/preview-jobs": "training_session",
+                        "/api/policy-learning/jobs": "policy_learning",
+                    }
+                    outer._record(f"other:{path}", self.path)
+                    rows = jobs_by_source.get(names[path], [])
+                    state = (query.get("status") or [""])[0]
+                    if state:
+                        rows = [r for r in rows if str(r.get("status") or "").lower() == state.lower()]
+                    if path == "/api/training/preview-jobs":
+                        rows = sorted(rows, key=lambda r: str(r.get("requested_at") or ""))[:int((query.get("limit") or [50])[0])]
+                    elif path == "/api/research-orchestrator/runs" and "limit" in query:
+                        rows = rows[:int(query["limit"][0])]
+                    self.send_json(200, rows)
                 elif path in encoded:
                     key_map = {
                         "/api/source-ingest/evidence/items": "evidence_items_collection",

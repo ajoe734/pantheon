@@ -313,6 +313,26 @@ class JobReadPort:
         and ``None`` when the owner did not report one.
         """
         if not spec.bounded_list:
+            if statuses:
+                # These owners accept ONE exact status, not a comma-separated
+                # union. Query each active state and decode no terminal history.
+                records = []
+                flag = ""
+                owner_limit = 200 if spec.name in {"training_session", "research_orchestrator"} else None
+                for state in sorted(statuses):
+                    query = {"status": state}
+                    if owner_limit is not None:
+                        query["limit"] = owner_limit
+                    ok, payload = self.http_get(f"{base}{spec.list_path}?{urllib.parse.urlencode(query)}")
+                    if not ok:
+                        return (True, records, "partial", None) if records else (False, [], "", None)
+                    page = _extract_list(payload)
+                    records.extend(page)
+                    # Training cannot page; exactly the cap is ambiguous even
+                    # if it happens to be the complete set. Never claim exact.
+                    if owner_limit is not None and len(page) >= owner_limit:
+                        flag = "partial"
+                return True, records, flag, None
             ok, payload = self.http_get(f"{base}{spec.list_path}")
             return ok, (_extract_list(payload) if ok else []), "", None
         # Bounded owner form. ``limit``: read only the newest ``limit`` rows (the
