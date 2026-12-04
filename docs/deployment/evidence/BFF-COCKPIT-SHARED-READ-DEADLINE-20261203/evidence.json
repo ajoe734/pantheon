@@ -1,0 +1,203 @@
+{
+  "task_id": "BFF-COCKPIT-SHARED-READ-DEADLINE-20261203",
+  "owner": "Antigravity",
+  "reviewer": "Codex2",
+  "register_class": "RC3 WP3.4",
+  "prerequisites_verified": [
+    "BFF-COCKPIT-PARALLEL-READS-REVERT-20261203 (PR #8369, merged a0b1e3f92)",
+    "BFF-COCKPIT-DIRECTORY-TIMEOUT-NOT-EMPTY-ROSTER-20261203 (PR #8355, merged c747bd01d)"
+  ],
+  "root_cause_reproduced_before_change": {
+    "anchor_commit": "b9c746914",
+    "unmodified_dev_base": "0dc89ced5",
+    "recorded_path": [
+      "ReadSurfacePorts.list_personas -> PersonaCapitalRuntimeDomainPort.list_personas -> PersonaFleetPort.list_personas",
+      "PersonaFleetPort._get_raw_records -> _cached_port_records -> _cached_port_records_with_error: source exception retained as (unavailable, [], exc) under pcr_personas request key",
+      "_cached_port_records discards exception; PersonaFleetPort.list_personas discards source and returns []",
+      "shared_persona_directory_list -> cached_owner_call: retains this [] as a successful persona_directory_list_shared result, shared by concurrent sections",
+      "Parallel path: ReadSurfacePorts.list_runtime_bindings -> PersonaCapitalRuntimeDomainPort.list_runtime_bindings -> RuntimePort.list_runtime_bindings -> _cached_port_records_with_error (pcr_runtime_bindings) -> _cockpit_shared_runtime_bindings (cockpit_req_runtime_bindings) retains []"
+    ],
+    "baseline_commands": [
+      {
+        "command": "COCKPIT_EXPECT_SHARED_DEADLINE_BUG=1 timeout 60 .venv-pantheon/bin/python3 -m pytest -q -s -p no:cacheprovider services/control-plane/bff/tests/test_cockpit_shared_read_deadline.py",
+        "exit_code": 0,
+        "result": "3 passed in 1.78s (no wall-clock sleep or bound; logical clock + threading.Event). All three scenarios (persona_directory_read_surface_ports, runtime_bindings_read_surface_ports, runtime_bindings_narrow_facade) called the fake owner exactly once under the 1.0 s human_inbox deadline and trading_pulse admitted 0 runtimes without retrying under the 3.0 s cockpit deadline; runtime_bindings_narrow_facade reported operator_scope verified with 0 runtimes and today ok with 0 personas."
+      },
+      {
+        "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_cockpit_shared_read_deadline.py",
+        "exit_code": 1,
+        "result": "3 failed in 2.03s on unmodified dev 0dc89ced5, confirming the post-fix assertions catch all three roster-loss paths before any runtime change."
+      }
+    ]
+  },
+  "implementation": {
+    "summary": [
+      "services/control-plane/bff/core/owner_reads.py: track per-key caller deadlines on _RequestReadCache (and plain-dict request caches without altering the 2-tuple (ok, val) entry shape) and on ReadSnapshots entries/in-flight flights; never reuse a failed, unavailable, or bare empty result produced under a strictly shorter deadline for a caller with a longer deadline, while keeping complete reads (including authoritative empty port tuples ('service', [], None) / ('store', [], None)) single-flighted once per request; add note_narrow_port_unavailable / capture_narrow_port_unavailable so an unavailable narrow port fallback (such as []) is never cached in enclosing shared wrappers or retained in cockpit_snapshots; prevent partial/unavailable cockpit or trading-pulse DTOs from being retained in cockpit_snapshots.",
+      "services/control-plane/bff/ports/persona_capital_runtime.py: signal note_narrow_port_unavailable whenever _cached_port_records_with_error, _cached_port_records, RankingProjectionPort._read, or EvolutionProjectionPort._read observes source == 'unavailable' (including cached same-deadline unavailable hits and caught TimeoutErrors).",
+      "services/control-plane/bff/management_read_models/service.py: _cockpit_shared_runtime_bindings detects unavailable RuntimePort reads via capture_narrow_port_unavailable and raises the underlying error instead of returning an empty binding list (so trading_pulse never reports operator_scope verified with 0 runtimes and runtime_health/today never report ok with 0); _pulse_operator_scope also checks capture_narrow_port_unavailable around shared_persona_directory_list while preserving all #8355 labelling; restore round-4 parallel cockpit section scheduling on bounded _COCKPIT_SECTION_EXECUTOR (max_workers=40) starting runtime_health, trading_pulse, human_inbox, alerts, and anomalies together, operator_home after runtime_health reusing its payload, today after trading_pulse, attention after runtime_health and trading_pulse, with deadline-bounded _pulse_read_batch, telemetry_future, and human_inbox wait_budget.",
+      "services/control-plane/bff/management_read_models/router.py: classify TimeoutError raised by get_management_cockpit as reason='read_timeout' while preserving completed_sections partial composition."
+    ],
+    "preserved_labelling": "All labelling and tests from BFF-COCKPIT-DIRECTORY-TIMEOUT-NOT-EMPTY-ROSTER-20261203 (services/control-plane/bff/tests/test_cockpit_directory_timeout_roster.py and acceptance/test_cockpit_roster_under_concurrent_reads.py) are unchanged and pass."
+  },
+  "runtime_budget": {
+    "cockpit_read_timeout_seconds_default": 3.0,
+    "human_inbox_surface_timeout_seconds_default": 1.0,
+    "other_read_budgets_changed": false,
+    "sections_skipped_or_stubbed": false,
+    "uvicorn_process_model_and_worker_count_changed": false,
+    "new_recurring_jobs": 0,
+    "new_persistent_writers": 0,
+    "new_workflow_inputs": 0,
+    "new_services": 0,
+    "new_cross_request_caches": 0,
+    "growth_bytes_per_day": 0,
+    "executors": {
+      "_COCKPIT_SECTION_EXECUTOR": {
+        "max_workers": 40,
+        "thread_name_prefix": "bff-cockpit-section",
+        "policy": "lazy, process-wide, bounded; zero threads at idle; keeps composite sections out of _HEALTH_OWNER_READ_EXECUTOR (max_workers=16) so no owner-read executor thread ever waits on a future of its own executor"
+      },
+      "_HEALTH_OWNER_READ_EXECUTOR": {
+        "max_workers": 16,
+        "thread_name_prefix": "bff-health-owner-read",
+        "unchanged": true
+      },
+      "_HUMAN_INBOX_CONTRIBUTOR_EXECUTOR": {
+        "max_workers": 8,
+        "thread_name_prefix": "mgmt_human_inbox_contributor",
+        "unchanged": true
+      },
+      "_HUMAN_INBOX_READ_EXECUTOR": {
+        "max_workers": 4,
+        "thread_name_prefix": "bff-human-inbox-read",
+        "unchanged": true
+      }
+    },
+    "idle_bff_thread_count": {
+      "before_import": 1,
+      "after_import": 1,
+      "section_executor_threads_at_idle": 0,
+      "health_owner_executor_threads_at_idle": 0,
+      "eight_request_concurrency_test_before_after": {
+        "before": 69,
+        "after": 69,
+        "section_cap": 40,
+        "leaf_cap": 16
+      }
+    },
+    "cleanup": "Lazy process-wide ThreadPoolExecutor bounded at 40 workers; pending section and warm futures cancelled on deadline or completion; per-key deadline maps live inside request_read_cache and are garbage-collected at request end."
+  },
+  "test_changes_justification": {
+    "weakened_or_deleted_tests": "None. All existing tests remain intact and strengthened.",
+    "changes": [
+      {
+        "file": "services/control-plane/bff/tests/test_cockpit_shared_read_deadline.py",
+        "reason": "New deterministic pre-change reproduction, shared read deadline isolation unit tests, 8-request concurrent roster isolation + executor self-wait guard tests, and runtime budget default tests."
+      },
+      {
+        "file": "services/control-plane/bff/tests/test_cockpit_section_start_order.py",
+        "reason": "Restored round-4 event-controlled section start order, 8-request leaf executor guard, hosted-shape HTTP body parity against sequential reference, and pulse join cancellation tests."
+      },
+      {
+        "file": "services/control-plane/bff/tests/test_bff_management_cockpit.py",
+        "reason": "Added TimeoutError -> read_timeout parametrized case back to test_cockpit_failure_reason_is_not_always_timeout (matching router.py)."
+      },
+      {
+        "file": "services/control-plane/bff/tests/test_cockpit_fanout_cpu.py",
+        "reason": "Restored ThreadingHTTPServer subclass with request_queue_size=128 in local loopback test fixture so concurrent cockpit sections do not hit Python's 5-slot listen backlog."
+      },
+      {
+        "file": "services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py",
+        "reason": "Restored OwnerServer request_queue_size=128 and server.cockpit_service handle used by test_full_hosted_shape_body_matches_sequential_reference; kept test_reverted_cockpit_keeps_hosted_roster_under_six_concurrent_reads unchanged and passing."
+      },
+      {
+        "file": "services/control-plane/bff/tests/bff_test_architecture_inventory.json",
+        "reason": "Registered test_cockpit_section_start_order.py (router, DECOUPLED) and test_cockpit_shared_read_deadline.py (application, DECOUPLED)."
+      }
+    ]
+  },
+  "validation": [
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_cockpit_shared_read_deadline.py services/control-plane/bff/tests/test_cockpit_section_start_order.py services/control-plane/bff/tests/test_cockpit_directory_timeout_roster.py services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_management_read_budget.py",
+      "exit_code": 0,
+      "result": "58 passed, 12 warnings in 30.14s"
+    },
+    {
+      "command": "for i in 1 2 3 4 5; do timeout 30 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_cockpit_shared_read_deadline.py || exit 1; done",
+      "exit_code": 0,
+      "result": "5/5 consecutive flake-free runs passed (10 passed each in 1.87s-2.07s)"
+    },
+    {
+      "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py",
+      "exit_code": 0,
+      "result": "9 passed, 3 warnings in 67.67s (includes 10-round 6-GET hosted-shape roster identity check)"
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_cockpit_fanout_cpu.py",
+      "exit_code": 0,
+      "result": "10 passed, 3 warnings in 55.45s"
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_cockpit_idle_and_routes_cpu.py",
+      "exit_code": 0,
+      "result": "12 passed, 3 warnings in 52.31s"
+    },
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_bff_b3_trading_pulse.py",
+      "exit_code": 0,
+      "result": "85 passed, 3 warnings in 7.55s"
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_trading_pulse_snapshot_freshness.py",
+      "exit_code": 0,
+      "result": "10 passed, 3 warnings in 99.09s"
+    },
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_event_loop_owner_reads_guard.py",
+      "exit_code": 0,
+      "result": "5 passed, 123 warnings in 24.16s"
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_bff_test_architecture.py",
+      "exit_code": 0,
+      "result": "39 passed, 3 warnings in 44.86s"
+    },
+    {
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_bff_b3_human_inbox.py services/control-plane/bff/tests/test_human_inbox_truth.py services/control-plane/bff/tests/test_human_inbox_governance_latency.py services/control-plane/bff/tests/test_human_inbox_owner_filtered_reads.py services/control-plane/bff/tests/test_meetings_human_inbox.py",
+      "exit_code": 0,
+      "result": "96 passed, 3 warnings in 44.71s"
+    },
+    {
+      "command": "timeout 90 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_persona_capital_runtime_ports.py services/control-plane/bff/tests/test_ranking_evolution_projection_ports.py services/control-plane/bff/tests/test_owner_read_context_lifespan.py services/control-plane/bff/tests/test_cockpit_trading_overview.py acceptance/test_cockpit_roster_under_concurrent_reads.py",
+      "exit_code": 0,
+      "result": "78 passed (49 + 9 + 20 across two runs)"
+    },
+    {
+      "command": "python3 scripts/ci_test_inventory.py check && git diff --check",
+      "exit_code": 0,
+      "result": "test inventory ok; whitespace check passed"
+    }
+  ],
+  "residual_findings": [
+    {
+      "id": "RESIDUAL-HUMAN-INBOX-WARM-THREAD-NAME-TEST",
+      "location": "services/control-plane/bff/tests/test_management_read_timeout_and_capacity.py::test_human_inbox_contributor_carries_caller_auth_context_and_projects_live_approvals",
+      "description": "Pre-existing test failure outside task scope: get_human_inbox warms read_pending_approval_decisions on _HEALTH_OWNER_READ_EXECUTOR (introduced in 09e5830c2 HUMAN-INBOX-OWNER-FILTERED-READ-20261107) before contributor threads run; when that warmer finishes first, stub_list_decisions runs on bff-health-owner-read_* and caches the result, so the test assertion requiring thread name prefix mgmt_human_inbox_contributor fails even though caller authorization is preserved in both arg and contextvar.",
+      "disposition": "Recorded as residual finding for the Human Inbox / RC3 coordinator; file is outside this task's artifact contract and untouched."
+    }
+  ],
+  "hosted_acceptance": {
+    "status": "pending",
+    "owner": "cockpit chain owner (post-deploy read-only GET session)",
+    "required": "After deploy: idle CPU over 60 s with per-thread split; ten rounds 20 s apart of the six control-room reads issued together all answer 200 with no cockpit surface reason read_timeout, every cockpit trading_pulse operator_scope verified with the same runtime count as standalone GET /bff/management/trading-pulse, median slowest read under 4.0 s, median summed BFF CPU per round under 3.5 s; first Root crawl after deploy has no failed read on /management/control-room, /management/cockpit, or /management/trading-pulse. No hosted calls, VM/SSH access, or secret reads made by worker."
+  },
+  "review": {
+    "status": "pending independent exact-head review",
+    "assigned_reviewer": "Codex2",
+    "model_family_independence": "Antigravity owner; Codex2 reviewer (distinct model families)."
+  },
+  "delivery": {
+    "status": "source review pending; not merged, deployed, or accepted",
+    "merge_authority": "canonical supervisor integrator after independent exact-head approval"
+  }
+}

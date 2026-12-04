@@ -31,18 +31,22 @@ No test here uses a wall-clock sleep or wall-clock assertion.
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextvars import copy_context
 import os
 import threading
 from types import SimpleNamespace
 from typing import Any, Dict, List
+import weakref
 
 import pytest
 
 from services.control_plane.bff.core import owner_reads as reads
+from services.control_plane.bff.governance import service as governance_service
+from services.control_plane.bff.management_read_models import router as management_router
 from services.control_plane.bff.management_read_models import service as management
 from services.control_plane.bff.management_read_models.service import ManagementService
+from services.control_plane.bff.personas import cycle_views
 from services.control_plane.bff.ports.persona_capital_runtime import (
     CapitalPoolPort,
     DeploymentPlanPort,
@@ -71,6 +75,19 @@ RECORDED_DIRECTORY_LOSS_PATH = (
 )
 
 
+def _stub_cycle_health(_store: Any, _tenant: str, persona_ids: List[str]) -> Dict[str, Dict[str, Any]]:
+    return {
+        pid: {
+            "status": "completed",
+            "updated_at": SNAP,
+            "failure_reason": None,
+            "stage": "post_trade",
+            "last_packet_id": f"pkt-{pid}",
+        }
+        for pid in persona_ids
+    }
+
+
 def _build_store_with_narrow_ports(
     dataset: Dict[str, Any],
     *,
@@ -80,6 +97,7 @@ def _build_store_with_narrow_ports(
 ) -> Any:
     persona_port = PersonaFleetPort(records_provider=persona_owner)
     runtime_port = RuntimePort(runtime_bindings_provider=runtime_owner)
+    fake_ooda = SimpleNamespace(ooda=object())
     if use_narrow_facade:
         return SimpleNamespace(
             list_personas=persona_port.list_personas,
@@ -92,6 +110,7 @@ def _build_store_with_narrow_ports(
             list_capital_pools=lambda: list(dataset["capital_pools"]),
             list_deployment_plans=lambda: list(dataset["deployment_plans"]),
             get_kill_switch_status=lambda: {"status": "armed", "active": False},
+            ooda_management=fake_ooda,
         )
     pcr = PersonaCapitalRuntimeDomainPort(
         persona_port=persona_port,
@@ -104,7 +123,7 @@ def _build_store_with_narrow_ports(
             plans_provider=lambda: list(dataset["deployment_plans"]),
         ),
     )
-    return ReadSurfacePorts(persona_capital_runtime=pcr)
+    return ReadSurfacePorts(persona_capital_runtime=pcr, ooda_management=fake_ooda)
 
 
 @pytest.mark.parametrize(
@@ -136,6 +155,7 @@ def test_short_inbox_deadline_never_poisons_cockpit_trading_pulse_roster(
     monkeypatch.setattr(
         management, "human_inbox_surface_timeout_seconds", lambda: INBOX_DEADLINE_SECONDS
     )
+    monkeypatch.setattr(cycle_views, "read_fleet_cycle_health", _stub_cycle_health)
 
     short_read_entered = threading.Event()
     short_read_release = threading.Event()
@@ -171,12 +191,8 @@ def test_short_inbox_deadline_never_poisons_cockpit_trading_pulse_roster(
     )
     svc = ManagementService(read_store=store)
 
-    # Keep persona_readiness deterministic: it reads personas and runtime_bindings
-    # under human_inbox's 1.0 s deadline through the real store/narrow ports.
     def _fake_readiness_items(snapshot_at: str, read_store: Any = None, **_kwargs: Any):
         target = read_store or store
-        # Exercise the exact shared directory & runtime binding reads under the
-        # human_inbox 1.0 s contributor deadline.
         reads.shared_persona_directory_list(target, lambda: target.list_personas())
         management._cockpit_shared_runtime_bindings(target)
         return []
@@ -220,9 +236,6 @@ def test_short_inbox_deadline_never_poisons_cockpit_trading_pulse_roster(
     fault_kind = "personas" if fault_is_personas else "runtime_bindings"
 
     if os.getenv("COCKPIT_EXPECT_SHARED_DEADLINE_BUG") == "1":
-        # Pre-change baseline: the 1.0 s inbox timeout/empty result poisoned the
-        # shared request cache so trading_pulse admits 0 runtimes without ever
-        # retrying under its 3.0 s cockpit deadline.
         assert runtime_rows == [], (scenario, scope, calls)
         assert len(calls[fault_kind]) == 1, (scenario, calls[fault_kind])
         assert calls[fault_kind][0]["deadline"] == INBOX_DEADLINE_SECONDS
@@ -240,9 +253,6 @@ def test_short_inbox_deadline_never_poisons_cockpit_trading_pulse_roster(
         )
         return
 
-    # Post-change contract: the longer 3.0 s cockpit caller never reuses the
-    # 1.0 s failure/unavailable/empty result; it reads once with its own budget
-    # and admits the full fake roster across trading_pulse, today, and health.
     assert len(calls[fault_kind]) == 2, (scenario, calls[fault_kind])
     assert calls[fault_kind][0]["deadline"] == INBOX_DEADLINE_SECONDS
     assert calls[fault_kind][1]["deadline"] == COCKPIT_DEADLINE_SECONDS
@@ -254,3 +264,520 @@ def test_short_inbox_deadline_never_poisons_cockpit_trading_pulse_roster(
     assert today["summary"]["persona_count"] == len(TRADERS)
     assert runtime_group["status"] in {"ok", "degraded"}
     assert runtime_group["details"]["total_runtimes"] == len(TRADERS)
+
+
+@pytest.mark.parametrize("fault_kind", ["personas", "runtime_bindings"])
+def test_cockpit_parallel_human_inbox_timeout_does_not_poison_same_request_trading_pulse(
+    monkeypatch, fault_kind: str
+) -> None:
+    """Inside real parallel get_management_cockpit, force human_inbox (1.0 s) to
+    enter and time out on the shared owner read before trading_pulse / runtime_health
+    (3.0 s) read it; verify trading_pulse still admits the complete fake roster.
+    """
+    dataset = hosted_scale_dataset(retired=5)
+    clock = [0.0]
+    clock_lock = threading.Lock()
+
+    def now_monotonic() -> float:
+        with clock_lock:
+            return clock[0]
+
+    monkeypatch.setattr(reads, "time", SimpleNamespace(monotonic=now_monotonic))
+    monkeypatch.setattr(management, "time", SimpleNamespace(monotonic=now_monotonic))
+    monkeypatch.setattr(
+        management, "human_inbox_surface_timeout_seconds", lambda: INBOX_DEADLINE_SECONDS
+    )
+    monkeypatch.setattr(cycle_views, "read_fleet_cycle_health", _stub_cycle_health)
+
+    short_done = threading.Event()
+    calls: Dict[str, List[float]] = {"personas": [], "runtime_bindings": []}
+    calls_lock = threading.Lock()
+
+    def _make_owner(kind: str, records: List[Dict[str, Any]]):
+        def _owner() -> List[Dict[str, Any]]:
+            deadline = reads.management_read_deadline.get()
+            with calls_lock:
+                calls[kind].append(deadline)
+            if kind == fault_kind and deadline is not None and deadline <= INBOX_DEADLINE_SECONDS:
+                try:
+                    with clock_lock:
+                        clock[0] = max(clock[0], INBOX_DEADLINE_SECONDS)
+                    raise TimeoutError(f"{kind} timed out under 1.0s human_inbox deadline")
+                finally:
+                    short_done.set()
+            return list(records)
+
+        return _owner
+
+    store = _build_store_with_narrow_ports(
+        dataset,
+        persona_owner=_make_owner("personas", dataset["personas"]),
+        runtime_owner=_make_owner("runtime_bindings", dataset["runtime_bindings"]),
+        use_narrow_facade=True,
+    )
+    svc = ManagementService(read_store=store)
+
+    # Gate runtime_health and trading_pulse BEFORE they acquire the shared key
+    # lock so human_inbox deterministically starts and times out the shared read
+    # first under its 1.0 s deadline without lock-inversion in the test harness.
+    orig_health = svc.get_operator_health_status
+    orig_pulse = svc.get_trading_pulse
+
+    def _gated_health(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+        assert short_done.wait(15), "human_inbox must exercise short deadline first"
+        return orig_health(*args, **kwargs)
+
+    def _gated_pulse(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+        assert short_done.wait(15), "human_inbox must exercise short deadline first"
+        return orig_pulse(*args, **kwargs)
+
+    monkeypatch.setattr(svc, "get_operator_health_status", _gated_health)
+    monkeypatch.setattr(svc, "get_trading_pulse", _gated_pulse)
+
+    def _readiness_under_short(snapshot_at: str, read_store: Any = None, **_kwargs: Any):
+        target = read_store or store
+        if fault_kind == "personas":
+            reads.shared_persona_directory_list(target, lambda: target.list_personas())
+        else:
+            management._cockpit_shared_runtime_bindings(target)
+        return []
+
+    monkeypatch.setattr(management, "_build_persona_readiness_items", _readiness_under_short)
+    monkeypatch.setattr(svc, "get_operator_alerts", lambda **kw: {"alerts": [], "summary": {}, "meta": {"surfaces": {"alerts": {"status": "ok"}}}})
+    monkeypatch.setattr(svc, "get_management_anomalies", lambda **kw: {"items": [], "summary": {}, "meta": {"surfaces": {"management_anomalies": {"status": "ok"}}}})
+
+    tenant_tok = reads.selected_tenant.set(TENANT)
+    deadline_tok = reads.management_read_deadline.set(COCKPIT_DEADLINE_SECONDS)
+    try:
+        body = svc.get_management_cockpit(snapshot_at=SNAP)
+    finally:
+        reads.management_read_deadline.reset(deadline_tok)
+        reads.selected_tenant.reset(tenant_tok)
+
+    assert not body["data"]["incomplete_sections"]
+    pulse = body["data"]["trading_pulse"]
+    scope = pulse["summary"]["operator_scope"]
+    assert scope["status"] == "verified", scope
+    assert scope["persona_count"] == len(TRADERS)
+    assert scope["verified_runtime_count"] == len(TRADERS)
+    assert {row["runtime_id"] for row in pulse["runtime_rows"]} == EXPECTED_RUNTIME_IDS
+    assert body["data"]["today"]["meta"]["surfaces"]["today"]["status"] == "ok"
+    assert body["data"]["today"]["summary"]["persona_count"] == len(TRADERS)
+    # One call under 1.0 s (timed out), one call under 3.0 s (reused across all cockpit sections).
+    assert calls[fault_kind] == [INBOX_DEADLINE_SECONDS, COCKPIT_DEADLINE_SECONDS]
+
+
+def test_shared_owner_read_deadline_isolation_and_single_flight(monkeypatch) -> None:
+    """Direct unit proofs for AC 2 across cached_owner_call, narrow ports, and ReadSnapshots."""
+    clock = [0.0]
+    monkeypatch.setattr(reads, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    # 1. TimeoutError under shorter deadline is NOT reused by longer deadline;
+    #    complete read under longer deadline IS single-flighted for later callers.
+    attempts: List[Any] = []
+
+    def flaky_owner() -> List[Dict[str, str]]:
+        dl = reads.management_read_deadline.get()
+        attempts.append(dl)
+        if dl is not None and dl <= 1.0:
+            raise TimeoutError("short deadline timeout")
+        return [{"persona_id": "p1"}]
+
+    with reads.request_read_scope():
+        t_short = reads.management_read_deadline.set(1.0)
+        try:
+            with pytest.raises(TimeoutError):
+                reads.cached_owner_call(("unit_key", "exc"), flaky_owner)
+        finally:
+            reads.management_read_deadline.reset(t_short)
+
+        t_long = reads.management_read_deadline.set(3.0)
+        try:
+            assert reads.cached_owner_call(("unit_key", "exc"), flaky_owner) == [{"persona_id": "p1"}]
+            # Second call with same 3.0 s deadline reuses cached complete read.
+            assert reads.cached_owner_call(("unit_key", "exc"), flaky_owner) == [{"persona_id": "p1"}]
+        finally:
+            reads.management_read_deadline.reset(t_long)
+
+        # Shorter caller arriving after complete read also reuses it.
+        t_short2 = reads.management_read_deadline.set(1.0)
+        try:
+            assert reads.cached_owner_call(("unit_key", "exc"), flaky_owner) == [{"persona_id": "p1"}]
+        finally:
+            reads.management_read_deadline.reset(t_short2)
+    assert attempts == [1.0, 3.0]
+
+    # 2. Empty list returned under shorter deadline is NOT reused by longer deadline.
+    empty_attempts: List[Any] = []
+
+    def empty_when_short() -> List[Dict[str, str]]:
+        dl = reads.management_read_deadline.get()
+        empty_attempts.append(dl)
+        return [] if (dl is not None and dl <= 1.0) else [{"id": "ok"}]
+
+    with reads.request_read_scope():
+        t_short = reads.management_read_deadline.set(1.0)
+        try:
+            assert reads.cached_owner_call(("unit_key", "empty"), empty_when_short) == []
+        finally:
+            reads.management_read_deadline.reset(t_short)
+        t_long = reads.management_read_deadline.set(3.0)
+        try:
+            assert reads.cached_owner_call(("unit_key", "empty"), empty_when_short) == [{"id": "ok"}]
+            assert reads.cached_owner_call(("unit_key", "empty"), empty_when_short) == [{"id": "ok"}]
+        finally:
+            reads.management_read_deadline.reset(t_long)
+    assert empty_attempts == [1.0, 3.0]
+
+    # 3. Narrow port unavailable read is NEVER cached as [] in shared wrappers.
+    port_calls = 0
+
+    def failing_persona_owner() -> List[Dict[str, Any]]:
+        nonlocal port_calls
+        port_calls += 1
+        if reads.management_read_deadline.get() == 1.0:
+            raise TimeoutError("directory timeout")
+        return [{"persona_id": "p1", "tenant_id": TENANT}]
+
+    persona_port = PersonaFleetPort(records_provider=failing_persona_owner)
+    runtime_port = RuntimePort(
+        runtime_bindings_provider=lambda: (_ for _ in ()).throw(TimeoutError("bindings timeout"))
+    )
+    fake_store = SimpleNamespace(
+        list_personas=persona_port.list_personas,
+        list_runtime_bindings=runtime_port.list_runtime_bindings,
+    )
+    tenant_tok = reads.selected_tenant.set(TENANT)
+    try:
+        with reads.request_read_scope():
+            cache = reads.request_read_cache.get()
+            t_short = reads.management_read_deadline.set(1.0)
+            try:
+                assert reads.shared_persona_directory_list(fake_store, fake_store.list_personas) == []
+                assert ("persona_directory_list_shared", id(fake_store), TENANT) not in cache
+                with pytest.raises(TimeoutError):
+                    management._cockpit_shared_runtime_bindings(fake_store)
+                assert ("cockpit_req_runtime_bindings", id(fake_store), TENANT) not in cache
+            finally:
+                reads.management_read_deadline.reset(t_short)
+
+            t_long = reads.management_read_deadline.set(3.0)
+            try:
+                res = reads.shared_persona_directory_list(fake_store, fake_store.list_personas)
+                assert res == [{"persona_id": "p1", "tenant_id": TENANT}]
+                assert ("persona_directory_list_shared", id(fake_store), TENANT) in cache
+                assert reads.shared_persona_directory_list(fake_store, fake_store.list_personas) == res
+            finally:
+                reads.management_read_deadline.reset(t_long)
+    finally:
+        reads.selected_tenant.reset(tenant_tok)
+    assert port_calls == 2
+
+    # 4. Complete read finished under shorter deadline IS single-flighted once per request.
+    fast_calls = 0
+
+    def fast_owner() -> List[Dict[str, str]]:
+        nonlocal fast_calls
+        fast_calls += 1
+        return [{"persona_id": "fast-p1"}]
+
+    with reads.request_read_scope():
+        t_short = reads.management_read_deadline.set(1.0)
+        try:
+            assert reads.cached_owner_call(("unit_key", "fast"), fast_owner) == [{"persona_id": "fast-p1"}]
+        finally:
+            reads.management_read_deadline.reset(t_short)
+        t_long = reads.management_read_deadline.set(3.0)
+        try:
+            assert reads.cached_owner_call(("unit_key", "fast"), fast_owner) == [{"persona_id": "fast-p1"}]
+        finally:
+            reads.management_read_deadline.reset(t_long)
+    assert fast_calls == 1
+
+    # 5. Concurrent ReadSnapshots in-flight leader (1.0 s) fails -> waiter (3.0 s)
+    #    retries with its own budget and succeeds without inheriting the 1.0 s failure.
+    pool_snapshots = reads.ReadSnapshots(clock=lambda: clock[0])
+    leader_entered = threading.Event()
+    leader_release = threading.Event()
+    snap_calls: List[Any] = []
+
+    def snap_compute() -> Any:
+        dl = reads.management_read_deadline.get()
+        snap_calls.append(dl)
+        if dl == 1.0:
+            leader_entered.set()
+            assert leader_release.wait(15)
+            return ("unavailable", [], TimeoutError("1.0s snapshot timeout"))
+        return ("service", [{"persona_id": "p1"}], None)
+
+    def run_snap(dl: float) -> Any:
+        tok = reads.management_read_deadline.set(dl)
+        try:
+            return pool_snapshots.read(("caller", TENANT, ("pcr_personas", 1, TENANT)), snap_compute)
+        finally:
+            reads.management_read_deadline.reset(tok)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_short = pool.submit(run_snap, 1.0)
+        assert leader_entered.wait(15)
+        f_long = pool.submit(run_snap, 3.0)
+        # Wait deterministically until f_long is waiting on the inflight entry
+        # (only 1 leader call happened while leader is held).
+        leader_release.set()
+        res_short = f_short.result(timeout=15)
+        res_long = f_long.result(timeout=15)
+    assert res_short[0] == "unavailable"
+    assert res_long == ("service", [{"persona_id": "p1"}], None)
+    assert snap_calls == [1.0, 3.0]
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "inbox_short_deadline_only",
+        "persona_directory_timeout",
+        "runtime_bindings_timeout_empty",
+    ],
+)
+def test_eight_concurrent_cockpit_requests_roster_isolation_and_no_self_wait(
+    monkeypatch, mode: str
+) -> None:
+    """AC 4: Eight concurrent cockpit requests against hosted-shaped slow fake owners.
+
+    Proves:
+      - In every request, trading_pulse operator_scope is verified with the full
+        fake roster OR the affected sections declare unavailable/partial with a reason.
+      - No section ever reports status ok with zero personas.
+      - Timed-out persona directory AND timed-out runtime bindings returning empty []
+        never cause trading_pulse to report operator_scope verified with zero runtimes.
+      - No owner-read executor thread ever waits on a future of its own executor.
+    """
+    dataset = hosted_scale_dataset(retired=10)
+    clock = [0.0]
+    clock_lock = threading.Lock()
+
+    def now_monotonic() -> float:
+        with clock_lock:
+            return clock[0]
+
+    monkeypatch.setattr(reads, "time", SimpleNamespace(monotonic=now_monotonic))
+    monkeypatch.setattr(management, "time", SimpleNamespace(monotonic=now_monotonic))
+    monkeypatch.setattr(
+        management, "human_inbox_surface_timeout_seconds", lambda: INBOX_DEADLINE_SECONDS
+    )
+    monkeypatch.setattr(cycle_views, "read_fleet_cycle_health", _stub_cycle_health)
+    reads.cockpit_snapshots.clear()
+
+    # Guard: no _HEALTH_OWNER_READ_EXECUTOR thread may ever wait on a Future of
+    # its own executor, and no _COCKPIT_SECTION_EXECUTOR thread may wait on its own.
+    violations: List[str] = []
+    original_result, original_wait = Future.result, management._futures_wait
+    leaf_futures: weakref.WeakSet[Future] = weakref.WeakSet()
+    section_futures: weakref.WeakSet[Future] = weakref.WeakSet()
+    fut_lock = threading.Lock()
+
+    def _track_submit(pool_obj: ThreadPoolExecutor, bucket: weakref.WeakSet[Future]):
+        orig_submit = pool_obj.submit
+
+        def _wrapped(*args: Any, **kwargs: Any) -> Future:
+            fut = orig_submit(*args, **kwargs)
+            with fut_lock:
+                bucket.add(fut)
+            return fut
+
+        return _wrapped
+
+    def _check_wait(futures: Any) -> None:
+        tname = threading.current_thread().name
+        if tname.startswith("test-ac4-leaf"):
+            with fut_lock:
+                if any(f in leaf_futures for f in futures):
+                    violations.append(f"{tname} waited on a future of its own leaf executor")
+                    raise AssertionError(violations[-1])
+        if tname.startswith("bff-cockpit-section"):
+            with fut_lock:
+                if any(f in section_futures for f in futures):
+                    violations.append(f"{tname} waited on a future of its own section executor")
+                    raise AssertionError(violations[-1])
+
+    def guarded_result(self_fut: Future, *args: Any, **kwargs: Any) -> Any:
+        _check_wait((self_fut,))
+        return original_result(self_fut, *args, **kwargs)
+
+    def guarded_wait(fs: Any, *args: Any, **kwargs: Any) -> Any:
+        _check_wait(fs)
+        return original_wait(fs, *args, **kwargs)
+
+    monkeypatch.setattr(Future, "result", guarded_result)
+    monkeypatch.setattr(management, "_futures_wait", guarded_wait)
+    monkeypatch.setattr(
+        management._COCKPIT_SECTION_EXECUTOR,
+        "submit",
+        _track_submit(management._COCKPIT_SECTION_EXECUTOR, section_futures),
+    )
+
+    all_requests_entered = threading.Event()
+    release_all = threading.Event()
+    entered_callers: set[str] = set()
+    entered_lock = threading.Lock()
+    per_caller_inbox_done = {f"caller-{i}": threading.Event() for i in range(8)}
+
+    def _note_entered(caller: str) -> None:
+        with entered_lock:
+            entered_callers.add(caller)
+            if len(entered_callers) == 8:
+                all_requests_entered.set()
+
+    def _make_request_store(caller: str) -> Any:
+        def persona_owner() -> List[Dict[str, Any]]:
+            dl = reads.management_read_deadline.get()
+            _note_entered(caller)
+            assert release_all.wait(15), "test must release all 8 concurrent requests"
+            if mode == "persona_directory_timeout":
+                raise TimeoutError("persona directory owner timed out")
+            if mode == "inbox_short_deadline_only" and dl is not None and dl <= INBOX_DEADLINE_SECONDS:
+                raise TimeoutError("persona directory timed out under 1.0s inbox deadline")
+            return list(dataset["personas"])
+
+        def runtime_owner() -> List[Dict[str, Any]]:
+            dl = reads.management_read_deadline.get()
+            _note_entered(caller)
+            assert release_all.wait(15), "test must release all 8 concurrent requests"
+            if mode == "runtime_bindings_timeout_empty":
+                # RuntimePort catches this TimeoutError and converts it into
+                # ("unavailable", []) -> list_runtime_bindings() returns [].
+                raise TimeoutError("runtime bindings owner timed out")
+            if mode == "inbox_short_deadline_only" and dl is not None and dl <= INBOX_DEADLINE_SECONDS:
+                try:
+                    raise TimeoutError("runtime bindings timed out under 1.0s inbox deadline")
+                finally:
+                    per_caller_inbox_done[caller].set()
+            return list(dataset["runtime_bindings"])
+
+        return _build_store_with_narrow_ports(
+            dataset,
+            persona_owner=persona_owner,
+            runtime_owner=runtime_owner,
+            use_narrow_facade=(mode == "runtime_bindings_timeout_empty"),
+        )
+
+    def _readiness_items(snapshot_at: str, read_store: Any = None, **_kwargs: Any):
+        reads.shared_persona_directory_list(read_store, lambda: read_store.list_personas())
+        management._cockpit_shared_runtime_bindings(read_store)
+        return []
+
+    monkeypatch.setattr(management, "_build_persona_readiness_items", _readiness_items)
+
+    def run_cockpit(index: int) -> Dict[str, Any]:
+        caller = f"caller-{index}"
+        auth_tok = reads.authorization.set(None)
+        tenant_tok = reads.selected_tenant.set(TENANT)
+        deadline_tok = reads.management_read_deadline.set(COCKPIT_DEADLINE_SECONDS)
+        try:
+            store = _make_request_store(caller)
+            svc = ManagementService(read_store=store)
+            if mode == "inbox_short_deadline_only":
+                orig_health = svc.get_operator_health_status
+                orig_pulse = svc.get_trading_pulse
+
+                def _gated_health(*args: Any, _orig=orig_health, _ev=per_caller_inbox_done[caller], **kwargs: Any):
+                    assert _ev.wait(15), "inbox short read must finish before 3.0s health read"
+                    return _orig(*args, **kwargs)
+
+                def _gated_pulse(*args: Any, _orig=orig_pulse, _ev=per_caller_inbox_done[caller], **kwargs: Any):
+                    assert _ev.wait(15), "inbox short read must finish before 3.0s pulse read"
+                    return _orig(*args, **kwargs)
+
+                svc.get_operator_health_status = _gated_health  # type: ignore[method-assign]
+                svc.get_trading_pulse = _gated_pulse  # type: ignore[method-assign]
+            monkeypatch.setattr(
+                svc,
+                "get_operator_alerts",
+                lambda **kw: {"alerts": [], "summary": {}, "meta": {"surfaces": {"alerts": {"status": "ok"}}}},
+            )
+            monkeypatch.setattr(
+                svc,
+                "get_management_anomalies",
+                lambda **kw: {"items": [], "summary": {}, "meta": {"surfaces": {"management_anomalies": {"status": "ok"}}}},
+            )
+            completed: Dict[str, Any] = {}
+            try:
+                return svc.get_management_cockpit(snapshot_at=SNAP, completed_sections=completed)
+            except TimeoutError:
+                return svc.get_management_cockpit_degraded_payload(
+                    snapshot_at=SNAP, reason="read_timeout", completed_sections=dict(completed)
+                )
+        finally:
+            reads.management_read_deadline.reset(deadline_tok)
+            reads.selected_tenant.reset(tenant_tok)
+            reads.authorization.reset(auth_tok)
+
+    with ThreadPoolExecutor(max_workers=16, thread_name_prefix="test-ac4-leaf") as leaf:
+        monkeypatch.setattr(leaf, "submit", _track_submit(leaf, leaf_futures))
+        monkeypatch.setattr(management, "_HEALTH_OWNER_READ_EXECUTOR", leaf)
+        with ThreadPoolExecutor(max_workers=8) as callers:
+            futures = [callers.submit(run_cockpit, i) for i in range(8)]
+            try:
+                assert all_requests_entered.wait(15), f"only {len(entered_callers)}/8 entered"
+            finally:
+                release_all.set()
+            bodies = [f.result(timeout=15) for f in futures]
+
+    assert not violations, violations
+    assert len(bodies) == 8
+
+    for idx, body in enumerate(bodies):
+        data = body["data"]
+        pulse = data["trading_pulse"]
+        scope = pulse["summary"]["operator_scope"]
+        today = data["today"]
+        today_surface = today["meta"]["surfaces"]["today"]
+        runtime_group = next(g for g in data["runtime_health"]["groups"] if g["group_id"] == "runtime")
+
+        # Global invariant: NO section may ever report status ok with zero personas.
+        if today["summary"]["persona_count"] == 0:
+            assert today_surface["status"] != "ok", (mode, idx, today_surface)
+            assert today_surface.get("reason"), (mode, idx, today_surface)
+
+        if mode == "inbox_short_deadline_only":
+            assert not data["incomplete_sections"], (idx, data["incomplete_sections"])
+            assert scope["status"] == "verified", (idx, scope)
+            assert scope["persona_count"] == len(TRADERS), (idx, scope)
+            assert scope["verified_runtime_count"] == len(TRADERS), (idx, scope)
+            assert {row["runtime_id"] for row in pulse["runtime_rows"]} == EXPECTED_RUNTIME_IDS
+            assert today_surface["status"] == "ok", (idx, today_surface)
+            assert today["summary"]["persona_count"] == len(TRADERS)
+            assert runtime_group["details"]["total_runtimes"] == len(TRADERS)
+        elif mode == "persona_directory_timeout":
+            assert scope["status"] in {"unavailable", "partial"}, (idx, scope)
+            assert scope.get("reason") == "persona_directory_unavailable", (idx, scope)
+            assert today_surface["status"] in {"unavailable", "degraded"}, (idx, today_surface)
+            assert today_surface.get("reason") == "persona_directory_unavailable"
+            assert runtime_group["status"] in {"unavailable", "degraded"}, (idx, runtime_group)
+            assert runtime_group["details"]["total_runtimes"] is None
+            assert data["system_health"]["status"] != "ok"
+        elif mode == "runtime_bindings_timeout_empty":
+            # Critical invariant from AC 4: a timed-out runtime binding read that
+            # comes back empty from RuntimePort NEVER produces verified/0 runtimes.
+            assert not (scope["status"] == "verified" and (scope.get("verified_runtime_count") or 0) == 0), (
+                idx,
+                scope,
+            )
+            assert scope["status"] == "unavailable", (idx, scope)
+            assert scope.get("reason") == "runtime_bindings_unavailable", (idx, scope)
+            assert today_surface["status"] == "unavailable", (idx, today_surface)
+            assert today_surface.get("reason") == "runtime_bindings_unavailable", (idx, today_surface)
+            assert runtime_group["status"] in {"unavailable", "degraded"}, (idx, runtime_group)
+            assert runtime_group["details"]["total_runtimes"] is None
+            assert data["system_health"]["status"] != "ok"
+
+
+def test_runtime_budget_defaults_and_bounded_executors(monkeypatch) -> None:
+    """AC 5: Verify read budgets remain at canonical defaults and executors are bounded."""
+    monkeypatch.delenv("PANTHEON_BFF_COCKPIT_READ_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.delenv("PANTHEON_BFF_HUMAN_INBOX_SURFACE_TIMEOUT_SECONDS", raising=False)
+    assert management_router._get_management_cockpit_read_timeout() == 3.0
+    assert governance_service.human_inbox_surface_timeout_seconds() == 1.0
+    assert management._COCKPIT_SECTION_EXECUTOR._max_workers == 40
+    assert management._HEALTH_OWNER_READ_EXECUTOR._max_workers == 16
+    assert management._HUMAN_INBOX_CONTRIBUTOR_EXECUTOR._max_workers == 8
