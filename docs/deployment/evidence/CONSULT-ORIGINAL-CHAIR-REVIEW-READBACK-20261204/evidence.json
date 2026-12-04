@@ -1,0 +1,124 @@
+{
+  "task_id": "CONSULT-ORIGINAL-CHAIR-REVIEW-READBACK-20261204",
+  "title": "Expose the last unrecorded chair review of the original submitted Research ticket",
+  "owner": "Antigravity",
+  "reviewer": "Codex2",
+  "delivery_state": "source_ready_for_independent_review",
+  "generated_at": "2026-12-04T17:40:00Z",
+  "register_linkage": {
+    "primary_class": "RC6 WP6.4 (Research items / meeting tickets)",
+    "linked_class": "RC2 WP2.3 (MEETING-ACTION-REVIEW-EVIDENCE-BINDING-20261201)",
+    "register_file": "docs/operations/problem-register.md",
+    "fe_handoff_task": "FE-ORIGINAL-CHAIR-REVIEW-READBACK-20261204",
+    "hosted_acceptance_owner": "PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112"
+  },
+  "incident_reference": {
+    "observed_fe_sha": "244849e91cf381db8d9d930030eaebac60b2ea48",
+    "observed_bff_sha": "b2fec3c7f55cce1a735fbc0f11c4f173a8ea77a8",
+    "observed_root_run_id": "47352408894",
+    "ticket_id": "rt-action-2062525f1f69efb40a3dee02571203bc",
+    "origin_meeting_id": "mtg-9857b34f04dac356",
+    "reviewing_meeting_id": "mtg-59471efd53feb455",
+    "submitted_revision": 1,
+    "recorded_reason": "invalid_review_criterion_or_evidence",
+    "recorded_detail": "criterion_changed",
+    "unaffected_submitted_originals": [
+      "rt-action-2bebc64659c5aa1913b5e06bea047e92",
+      "rt-action-ac71eba28b4007b1941a4c4adceab910",
+      "rt-action-c8c0934c075a98f5d94f4bf7f44faacd"
+    ],
+    "positive_controls": {
+      "qinghe_returned": {
+        "ticket_id": "rt-action-978778a2e816de5292558b64c31fb79e",
+        "reviewing_meeting_id": "mtg-1c19d48e07b2e695"
+      },
+      "hengyue_accepted": {
+        "ticket_id": "rt-action-16f4b51de06f6629684a6ab4402dbc5a",
+        "reviewing_meeting_id": "mtg-10c3352ec89c3bfd"
+      }
+    }
+  },
+  "wire_contract": {
+    "field_name": "last_failed_chair_review",
+    "meeting_level_list_field": "prior_action_review_failures",
+    "surface_key": "meta.surfaces.chair_review_readback",
+    "consultation_batch_endpoint": "POST /api/consult/meetings/action-review-failures/lookup",
+    "exact_example": {
+      "action_id": "rt-action-2062525f1f69efb40a3dee02571203bc",
+      "origin_meeting_id": "mtg-9857b34f04dac356",
+      "reviewing_meeting_id": "mtg-59471efd53feb455",
+      "reviewing_meeting_href": "/management/meetings/mtg-59471efd53feb455?action=rt-action-2062525f1f69efb40a3dee02571203bc",
+      "submitted_revision": 1,
+      "reason": "invalid_review_criterion_or_evidence",
+      "detail": "criterion_changed",
+      "reviewed_at": "2026-12-03T10:08:00Z"
+    },
+    "consumer_paths": [
+      "GET /api/v1/research/tickets?meeting_linked=true -> data[i].last_failed_chair_review",
+      "GET /api/v1/research/tickets/{ticket_id} -> last_failed_chair_review",
+      "GET /bff/management/meetings/{meeting_id} and /bff/meetings/{meeting_id} (origin) -> actions[i].last_failed_chair_review, synthesis.actions[i].last_failed_chair_review, data.*",
+      "GET /bff/management/meetings/{meeting_id} and /bff/meetings/{meeting_id} (reviewing) -> prior_actions[i].last_failed_chair_review, prior_action_review_failures, data.*"
+    ],
+    "preserved_aggregates": {
+      "conclusion": "Unchanged 5-field aggregate (proposal_count, adopted_action_count, rejected_action_count, has_dissent_memo, convened_by_kind)"
+    },
+    "handoff_doc": "docs/deployment/evidence/CONSULT-ORIGINAL-CHAIR-REVIEW-READBACK-20261204/wire-contract-and-fe-handoff.md"
+  },
+  "runtime_and_read_budget": {
+    "new_persisted_bytes_per_day": 0,
+    "new_jobs_per_day": 0,
+    "new_tables_or_migrations": 0,
+    "new_writers_or_queues": 0,
+    "in_memory_projection": {
+      "owners": [
+        "ConsultationStore (JSONL lifecycle log replay + put_meeting updates)",
+        "PostgresConsultationStore (consult_svc.lifecycle_events reload + put_meeting updates)"
+      ],
+      "cardinality_at_hosted_scale": "O(failed_chair_review_entries_in_closed_meetings); currently 1 active entry across 26 meetings (~0.5 KiB RAM); bounded by unique (tenant_id, action_id, origin_meeting_id, meeting_type, subject_ref, submitted_revision) tuples",
+      "per_request_lookup_complexity": "O(K) dict lookups where K <= 200 visible submitted tickets on the page; 0 DB queries, 0 disk reads, 0 meeting scans"
+    },
+    "http_read_budget": {
+      "research_linked_list": "At most 1 bounded POST /api/consult/meetings/action-review-failures/lookup (<=200 keys, <=256 KiB reply cap) when visible submitted tickets exist; 0 calls on empty or ineligible pages; ~450 B reply at hosted scale (K=4 submitted, 1 match)",
+      "research_single_ticket": "At most 1 lookup for a meeting-linked submitted ticket; 0 calls for non-meeting or non-submitted tickets",
+      "meeting_detail_normal_consultation": "0 extra HTTP calls (enriched in-memory on existing GET /api/consult/meetings/{id})",
+      "meeting_detail_legacy_fallback": "At most 1 bounded batch lookup only when Consultation omits chair_review_readback and eligible submitted actions exist; 0 calls otherwise"
+    }
+  },
+  "local_validation": {
+    "interpreter": ".venv-pantheon/bin/python3 (provisioned via scripts/dev/provision_python_distribution.py)",
+    "commands": [
+      {
+        "command": "$PANTHEON_PY -m pytest -q services/consultation/tests/test_persona_meeting_routes.py services/control-plane/bff/meetings/test_client_conclusion.py services/control-plane/bff/test_rw01_research_ticket_contract.py",
+        "exit_code": 0,
+        "summary": "68 passed, 0 failed"
+      },
+      {
+        "command": "$PANTHEON_PY -m pytest -q services/consultation/tests/test_meeting_action_review_evidence_binding.py services/consultation/tests/test_meeting_list_conclusion.py services/control-plane/bff/meetings/test_client_execution_state.py services/control-plane/bff/tests/test_meeting_action_human_response.py services/control-plane/bff/tests/test_meetings_views.py services/control-plane/bff/tests/test_research_router.py -k 'ticket or meeting or conclusion or review'",
+        "exit_code": 0,
+        "summary": "315 passed, 3 skipped, 45 deselected, 0 failed"
+      }
+    ],
+    "covered_scenarios": [
+      "Real stored Chengchuan incident (rt-action-2062525f1f69efb40a3dee02571203bc / mtg-9857b34f04dac356 / mtg-59471efd53feb455 / criterion_changed) across all 4 consumer routes",
+      "JSONL replay and PostgresConsultationStore reload parity",
+      "Three first-time submitted originals (including historical open rev-0 mtg-c7bc36c4e4522551), Qinghe returned, and Hengyue recovered-accepted produce no failed-review reference",
+      "Index-only rejected proposal (mtg-b6daec0bc86b1651) preserves conclusion.rejected_action_count=1 with prior_action_review_failures=[]",
+      "Older failure followed by new submitted revision (rev 2) or recorded decision (returned/accepted)",
+      "Multiple failed attempts ordering by closed_at (immune to older meeting operator_review update) and recovery superseding prior failures",
+      "Ambiguous/malformed bindings (missing series, duplicate prior_actions, conflicting rejection details, non-integer/bool revision, oversized batch >200)",
+      "Existing viewer and operator access (anonymous viewer sees safe ref without actor leaks; withheld trader prior_actions never leak; Research 404/403 makes 0 Consultation calls)",
+      "Consultation and Research owner outages keep tickets and meetings HTTP 200 usable and set meta.surfaces.chair_review_readback.status='unavailable'"
+    ]
+  },
+  "expected_hosted_readback": {
+    "product_writes_required": 0,
+    "gated_on_future_native_meeting": false,
+    "assertions_after_dev_deploy": [
+      "GET /api/v1/research/tickets?meeting_linked=true returns last_failed_chair_review pointing to mtg-59471efd53feb455 (reason=invalid_review_criterion_or_evidence, detail=criterion_changed, submitted_revision=1) ONLY on rt-action-2062525f1f69efb40a3dee02571203bc (if still submitted rev 1) and omits it on the 3 first-time submitted originals, Qinghe returned, and Hengyue accepted",
+      "GET /api/v1/research/tickets/rt-action-2062525f1f69efb40a3dee02571203bc returns the identical last_failed_chair_review object with action_state='submitted' and review_decision=null",
+      "GET /bff/management/meetings/mtg-9857b34f04dac356 exposes the identical last_failed_chair_review on actions[*]",
+      "GET /bff/management/meetings/mtg-59471efd53feb455 exposes the identical last_failed_chair_review on prior_actions[*], prior_action_review_failures=[ref], and unchanged conclusion counts (proposal_count=0, adopted_action_count=1, rejected_action_count=1)"
+    ]
+  },
+  "residual_findings": []
+}

@@ -38,6 +38,9 @@ from services.control_plane.bff.core.owner_reads import (
 
 MEETING_OPERATOR_REVIEW_NOTE_MAX_CHARS = 2000
 MEETING_OWNER_WRITE_TIMEOUT_SECONDS = 30.0
+FAILED_CHAIR_REVIEW_REASON = "invalid_review_criterion_or_evidence"
+MAX_FAILED_CHAIR_REVIEW_LOOKUP_KEYS = 200
+_SAFE_REVIEW_CODE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 
 # Failure-only reuse, independent of the cockpit's short healthy-read reuse.
 _INBOX_MEETING_SNAPSHOTS = ReadSnapshots(
@@ -1117,6 +1120,249 @@ def _bounded_text(value: Any, limit: int) -> Optional[str]:
     return text[:limit] if text else None
 
 
+def _clean_safe_review_code(value: Any, *, allow_none: bool = False) -> Tuple[bool, Optional[str]]:
+    if value is None:
+        return (True, None) if allow_none else (False, None)
+    if not isinstance(value, str):
+        return (False, None)
+    text = value.strip()
+    if not text:
+        return (True, None) if allow_none else (False, None)
+    if _SAFE_REVIEW_CODE_RE.fullmatch(text) is None:
+        return (False, None)
+    return (True, text)
+
+
+def shape_failed_chair_review_ref(
+    raw: Any,
+    *,
+    expected_action_id: Optional[str] = None,
+    expected_origin_meeting_id: Optional[str] = None,
+    expected_revision: Optional[int] = None,
+) -> Optional[Dict[str, Any]]:
+    """Validate and project the fixed safe read-only failed chair review reference."""
+    if not isinstance(raw, Mapping):
+        return None
+    action_id = raw.get("action_id")
+    origin_meeting_id = raw.get("origin_meeting_id")
+    reviewing_meeting_id = raw.get("reviewing_meeting_id")
+    submitted_revision = raw.get("submitted_revision")
+    if (
+        not isinstance(action_id, str)
+        or not action_id.strip()
+        or len(action_id.strip()) > 256
+        or not isinstance(origin_meeting_id, str)
+        or not origin_meeting_id.strip()
+        or len(origin_meeting_id.strip()) > 256
+        or not isinstance(reviewing_meeting_id, str)
+        or not reviewing_meeting_id.strip()
+        or len(reviewing_meeting_id.strip()) > 256
+        or type(submitted_revision) is not int
+        or submitted_revision < 0
+    ):
+        return None
+    action_id = action_id.strip()
+    origin_meeting_id = origin_meeting_id.strip()
+    reviewing_meeting_id = reviewing_meeting_id.strip()
+    if origin_meeting_id == reviewing_meeting_id:
+        return None
+    if expected_action_id is not None and action_id != expected_action_id:
+        return None
+    if expected_origin_meeting_id is not None and origin_meeting_id != expected_origin_meeting_id:
+        return None
+    if expected_revision is not None and submitted_revision != expected_revision:
+        return None
+    reason_ok, reason = _clean_safe_review_code(raw.get("reason"), allow_none=False)
+    if not reason_ok or reason != FAILED_CHAIR_REVIEW_REASON:
+        return None
+    detail_ok, detail = _clean_safe_review_code(raw.get("detail"), allow_none=True)
+    if not detail_ok:
+        return None
+    reviewed_at_raw = raw.get("reviewed_at")
+    reviewed_at = (
+        reviewed_at_raw.strip()[:64]
+        if isinstance(reviewed_at_raw, str) and reviewed_at_raw.strip()
+        else None
+    )
+    return {
+        "action_id": action_id,
+        "origin_meeting_id": origin_meeting_id,
+        "reviewing_meeting_id": reviewing_meeting_id,
+        "reviewing_meeting_href": (
+            f"/management/meetings/{quote(reviewing_meeting_id, safe='')}"
+            f"?action={quote(action_id, safe='')}"
+        ),
+        "submitted_revision": submitted_revision,
+        "reason": reason,
+        "detail": detail,
+        "reviewed_at": reviewed_at,
+    }
+
+
+def extract_embedded_failed_chair_reviews(
+    raw: Mapping[str, Any],
+    *,
+    visible_prior_actions: Sequence[Mapping[str, Any]],
+    visible_series: Optional[Mapping[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Derive actual saved failed chair review attempts from this meeting's own frozen fields."""
+    status = str(raw.get("status") or "").strip().lower()
+    if status not in {"closed", "completed"}:
+        return []
+    reviewing_meeting_id = str(raw.get("meeting_id") or raw.get("id") or "").strip()
+    if not reviewing_meeting_id or len(reviewing_meeting_id) > 256:
+        return []
+    if not isinstance(visible_series, Mapping):
+        return []
+    series_type = str(visible_series.get("meeting_type") or "").strip()
+    series_subject = str(visible_series.get("subject_ref") or "").strip()
+    if not series_type or not series_subject:
+        return []
+    raw_synthesis = raw.get("synthesis")
+    if not isinstance(raw_synthesis, Mapping):
+        return []
+    raw_rejected = raw_synthesis.get("rejected_actions")
+    if not isinstance(raw_rejected, list) or not raw_rejected:
+        return []
+    effective_ids: set[str] = set()
+    for rev in raw_synthesis.get("action_reviews") or []:
+        if isinstance(rev, Mapping) and isinstance(rev.get("action_id"), str) and rev["action_id"].strip():
+            effective_ids.add(rev["action_id"].strip())
+    for rec in raw.get("action_review_recoveries") or []:
+        if isinstance(rec, Mapping) and isinstance(rec.get("action_id"), str) and rec["action_id"].strip():
+            effective_ids.add(rec["action_id"].strip())
+
+    pa_by_id: Dict[str, List[Mapping[str, Any]]] = {}
+    for pa in visible_prior_actions:
+        if isinstance(pa, Mapping) and isinstance(pa.get("action_id"), str) and pa["action_id"].strip():
+            pa_by_id.setdefault(pa["action_id"].strip(), []).append(pa)
+
+    rej_by_id: Dict[str, List[Mapping[str, Any]]] = {}
+    for rej in raw_rejected:
+        if isinstance(rej, Mapping) and isinstance(rej.get("action_id"), str) and rej["action_id"].strip():
+            rej_by_id.setdefault(rej["action_id"].strip(), []).append(rej)
+
+    reviewed_at = _bounded_text(raw.get("closed_at"), 64) or _bounded_text(raw.get("created_at"), 64)
+    out: List[Dict[str, Any]] = []
+    for aid, rej_entries in rej_by_id.items():
+        if aid in effective_ids:
+            continue
+        pa_entries = pa_by_id.get(aid, [])
+        if len(pa_entries) != 1:
+            continue
+        pa = pa_entries[0]
+        if pa.get("ticket_id") is not None and str(pa.get("ticket_id")).strip() != aid:
+            continue
+        if pa.get("meeting_type") is not None and str(pa.get("meeting_type")).strip() != series_type:
+            continue
+        if pa.get("subject_ref") is not None and str(pa.get("subject_ref")).strip() != series_subject:
+            continue
+        origin_mid = pa.get("meeting_id")
+        if (
+            not isinstance(origin_mid, str)
+            or not origin_mid.strip()
+            or origin_mid.strip() == reviewing_meeting_id
+        ):
+            continue
+        if pa.get("state") != "submitted":
+            continue
+        rev = pa.get("revision")
+        if type(rev) is not int or rev < 0:
+            continue
+        pairs: set[Tuple[str, Optional[str]]] = set()
+        valid = True
+        for entry in rej_entries:
+            if "index" in entry:
+                valid = False
+                break
+            reason_ok, reason = _clean_safe_review_code(entry.get("reason"), allow_none=False)
+            if not reason_ok or reason != FAILED_CHAIR_REVIEW_REASON:
+                valid = False
+                break
+            detail_ok, detail = _clean_safe_review_code(entry.get("detail"), allow_none=True)
+            if not detail_ok:
+                valid = False
+                break
+            pairs.add((reason, detail))
+        if not valid or len(pairs) != 1:
+            continue
+        reason, detail = next(iter(pairs))
+        shaped = shape_failed_chair_review_ref(
+            {
+                "action_id": aid,
+                "origin_meeting_id": origin_mid.strip(),
+                "reviewing_meeting_id": reviewing_meeting_id,
+                "submitted_revision": rev,
+                "reason": reason,
+                "detail": detail,
+                "reviewed_at": reviewed_at,
+            }
+        )
+        if shaped is not None:
+            out.append(shaped)
+    return out
+
+
+def extract_meeting_detail_submitted_action_lookup_keys(raw: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    """Collect bounded submitted-action lookup keys for a meeting detail missing owner readback."""
+    if not isinstance(raw, Mapping):
+        return []
+    meeting_id = str(raw.get("meeting_id") or raw.get("id") or "").strip()
+    series = raw.get("meeting_series")
+    if not isinstance(series, Mapping) or not meeting_id:
+        return []
+    series_type = str(series.get("meeting_type") or "").strip()
+    series_subject = str(series.get("subject_ref") or "").strip()
+    if not series_type or not series_subject:
+        return []
+    raw_actions = raw.get("actions")
+    if raw_actions is None and isinstance(raw.get("synthesis"), Mapping):
+        raw_actions = raw["synthesis"].get("actions")
+    if not isinstance(raw_actions, list):
+        return []
+    keys: List[Dict[str, Any]] = []
+    seen: set[Tuple[str, str, int]] = set()
+    for act in raw_actions:
+        if not isinstance(act, Mapping):
+            continue
+        aid = str(act.get("ticket_id") or act.get("action_id") or "").strip()
+        live = act.get("live_owner_status")
+        if not aid or not isinstance(live, Mapping) or live.get("status") != "ok":
+            continue
+        ticket = live.get("ticket")
+        if not isinstance(ticket, Mapping):
+            continue
+        t_state = ticket.get("state") if "state" in ticket else ticket.get("action_state")
+        t_rev = ticket.get("revision")
+        if t_state != "submitted" or type(t_rev) is not int or t_rev < 0:
+            continue
+        rd = ticket.get("review_decision")
+        if isinstance(rd, Mapping) and rd.get("submission_revision") == t_rev:
+            continue
+        t_aid = str(ticket.get("ticket_id") or ticket.get("action_id") or "").strip()
+        if t_aid and t_aid != aid:
+            continue
+        origin_mid = str(ticket.get("meeting_id") or meeting_id).strip()
+        if not origin_mid or origin_mid != meeting_id:
+            continue
+        dedup = (aid, origin_mid, t_rev)
+        if dedup in seen:
+            continue
+        seen.add(dedup)
+        keys.append(
+            {
+                "action_id": aid,
+                "origin_meeting_id": origin_mid,
+                "meeting_type": series_type,
+                "subject_ref": series_subject,
+                "submitted_revision": t_rev,
+            }
+        )
+        if len(keys) >= MAX_FAILED_CHAIR_REVIEW_LOOKUP_KEYS:
+            break
+    return keys
+
+
 def _shape_evidence_search(raw: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
     """Bounded public Search outcome the meeting's case file recorded for its own question.
 
@@ -1149,6 +1395,8 @@ def shape_meeting_detail(
     caller_user_id: Optional[str],
     snapshot_at: str,
     tenant_id: Optional[str] = None,
+    failed_chair_reviews: Optional[Mapping[Tuple[str, str, int], Mapping[str, Any]]] = None,
+    chair_review_readback_surface: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     meeting_id = str(raw.get("meeting_id") or raw.get("id") or "").strip()
     meeting_trader_id = _extract_trader_id(raw)
@@ -1355,6 +1603,102 @@ def shape_meeting_detail(
         "reason": "live_action_owner_status_not_recorded" if has_actions else "meeting_actions_not_recorded",
     })
 
+    # Reconcile read-only failed chair review references strictly against visible
+    # items and Research's authoritative current state/revision.
+    # Enforce tenant/private/trader visibility on meeting_series before binding,
+    # while allowing anonymous-mode viewers to still read safe actor-free refs.
+    permitted_series = _visible_action_data(
+        raw.get("meeting_series"),
+        tenant_id=tenant_id or raw.get("tenant_id"),
+        is_operator=is_operator,
+        caller_user_id=caller_user_id,
+        withheld_ids=withheld_ids,
+    )
+    raw_own_failures = extract_embedded_failed_chair_reviews(
+        raw,
+        visible_prior_actions=action_fields["prior_actions"] if isinstance(action_fields["prior_actions"], list) else [],
+        visible_series=permitted_series if isinstance(permitted_series, Mapping) else None,
+    )
+    visible_own_failures = [
+        cleaned
+        for item in raw_own_failures
+        if isinstance((cleaned := visible_action_data(item)), dict)
+        and shape_failed_chair_review_ref(cleaned) is not None
+    ]
+    own_failures_by_key = {
+        (item["action_id"], item["origin_meeting_id"], item["submitted_revision"]): item
+        for item in visible_own_failures
+    }
+    action_fields["prior_action_review_failures"] = visible_own_failures
+
+    research_outage_reason: Optional[str] = None
+    evaluated_submitted_actions = False
+
+    def _reconcile_action_failed_review(act: Dict[str, Any], *, is_issuing: bool) -> None:
+        nonlocal research_outage_reason, evaluated_submitted_actions
+        existing_ref = act.pop("last_failed_chair_review", None)
+        live = act.get("live_owner_status")
+        if not isinstance(live, Mapping):
+            return
+        if live.get("status") != "ok":
+            if research_outage_reason is None:
+                research_outage_reason = str(live.get("reason") or "research_owner_unavailable")
+            return
+        ticket = live.get("ticket")
+        if not isinstance(ticket, Mapping):
+            return
+        t_state = ticket.get("state") if "state" in ticket else ticket.get("action_state")
+        t_rev = ticket.get("revision")
+        if t_state != "submitted" or type(t_rev) is not int or t_rev < 0:
+            return
+        rd = ticket.get("review_decision")
+        if isinstance(rd, Mapping) and rd.get("submission_revision") == t_rev:
+            return
+        aid = str(act.get("ticket_id") or act.get("action_id") or "").strip()
+        t_aid = str(ticket.get("ticket_id") or ticket.get("action_id") or "").strip()
+        if not aid or (t_aid and t_aid != aid):
+            return
+        t_origin = str(ticket.get("meeting_id") or "").strip()
+        if is_issuing:
+            origin_mid = t_origin or meeting_id
+            if not origin_mid or origin_mid != meeting_id:
+                return
+        else:
+            snap_origin = str(act.get("meeting_id") or "").strip()
+            if snap_origin and t_origin and snap_origin != t_origin:
+                return
+            origin_mid = t_origin or snap_origin
+            if not origin_mid or origin_mid == meeting_id:
+                return
+        evaluated_submitted_actions = True
+        lookup_key = (aid, origin_mid, t_rev)
+        candidate = existing_ref
+        if candidate is None and failed_chair_reviews is not None:
+            candidate = failed_chair_reviews.get(lookup_key)
+        if candidate is None and not is_issuing:
+            candidate = own_failures_by_key.get(lookup_key)
+        shaped_ref = shape_failed_chair_review_ref(
+            candidate,
+            expected_action_id=aid,
+            expected_origin_meeting_id=origin_mid,
+            expected_revision=t_rev,
+        )
+        if shaped_ref is not None:
+            visible_ref = visible_action_data(shaped_ref)
+            if isinstance(visible_ref, dict) and shape_failed_chair_review_ref(visible_ref) is not None:
+                act["last_failed_chair_review"] = visible_ref
+
+    if isinstance(action_fields["actions"], list):
+        for act in action_fields["actions"]:
+            if isinstance(act, dict):
+                _reconcile_action_failed_review(act, is_issuing=True)
+        if "actions" in synthesis:
+            synthesis["actions"] = action_fields["actions"]
+    if isinstance(action_fields["prior_actions"], list):
+        for pa in action_fields["prior_actions"]:
+            if isinstance(pa, dict):
+                _reconcile_action_failed_review(pa, is_issuing=False)
+
     # 6. Writebacks: never expose private memory text, only ids/status
     raw_writebacks = raw.get("writebacks") if isinstance(raw.get("writebacks"), list) else []
     writebacks: List[Dict[str, Any]] = []
@@ -1442,6 +1786,29 @@ def shape_meeting_detail(
             if k in raw:
                 detail[k] = raw[k]
 
+    surfaces: Dict[str, Any] = {
+        "meeting_detail": {
+            "status": "ok",
+            "source": "consultation",
+            "snapshot_at": snapshot_at,
+        }
+    }
+    if chair_review_readback_surface is not None:
+        surfaces["chair_review_readback"] = dict(chair_review_readback_surface)
+    elif research_outage_reason is not None:
+        surfaces["chair_review_readback"] = {
+            "status": "unavailable",
+            "source": "research",
+            "reason": research_outage_reason,
+            "snapshot_at": snapshot_at,
+        }
+    elif evaluated_submitted_actions and isinstance(raw.get("chair_review_readback"), Mapping):
+        surfaces["chair_review_readback"] = {
+            "status": str(raw["chair_review_readback"].get("status") or "ok"),
+            "source": "consultation",
+            "snapshot_at": snapshot_at,
+        }
+
     return {
         "status": "ok",
         "owner": "consultation",
@@ -1457,13 +1824,7 @@ def shape_meeting_detail(
             "snapshot_at": snapshot_at,
             "status": "ok",
             "source": "consultation",
-            "surfaces": {
-                "meeting_detail": {
-                    "status": "ok",
-                    "source": "consultation",
-                    "snapshot_at": snapshot_at,
-                }
-            },
+            "surfaces": surfaces,
         },
     }
 
@@ -1700,16 +2061,22 @@ class MeetingsOwnerClient:
         *,
         extra_headers: Optional[Dict[str, str]] = None,
         owner_write: bool = False,
+        max_response_bytes: Optional[int] = None,
     ) -> Any:
         self._ensure_ready(owner_write=owner_write)
         if not extra_headers and not owner_write:
             try:
+                kwargs: Dict[str, Any] = {
+                    "tenant_id": self.tenant_id,
+                    "service_actor": f"bff:{self.actor_id}",
+                }
+                if max_response_bytes is not None:
+                    kwargs["max_response_bytes"] = max_response_bytes
                 return self.client._request_json(
                     method,
                     path,
                     payload,
-                    tenant_id=self.tenant_id,
-                    service_actor=f"bff:{self.actor_id}",
+                    **kwargs,
                 )
             except ConsultationClientError as exc:
                 self._raise_mapped_error(exc, path=path)
@@ -1860,6 +2227,25 @@ class MeetingsOwnerClient:
         item_tenant = raw.get("tenant_id")
         if item_tenant and self.tenant_id and str(item_tenant) != self.tenant_id:
             raise MeetingsOwnerNotFoundError(clean_id)
+        return dict(raw)
+
+    def lookup_failed_chair_reviews(self, items: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+        """Single bounded batch lookup of recorded failed chair reviews for visible submitted tickets."""
+        clean_items = [dict(item) for item in items][:MAX_FAILED_CHAIR_REVIEW_LOOKUP_KEYS]
+        if not clean_items:
+            return {"status": "ok", "checked_count": 0, "items": []}
+        raw = self._call(
+            "POST",
+            "/api/consult/meetings/action-review-failures/lookup",
+            {"items": clean_items},
+            max_response_bytes=262144,
+        )
+        if (
+            not isinstance(raw, Mapping)
+            or not isinstance(raw.get("items"), list)
+            or len(raw["items"]) > len(clean_items)
+        ):
+            raise MeetingsOwnerUnavailableError("invalid_failed_chair_reviews_response")
         return dict(raw)
 
     # ---- Persona gate panels (operator decision 2026-11-26) -------------------
