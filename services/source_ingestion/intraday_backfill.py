@@ -33,6 +33,7 @@ from .connectors.finmind_taiwan import (
     FinMindTaiwanKBarAdapter,
     KBarHourlyBudget,
     fetch_kbar,
+    sanitize_finmind_message,
     shared_kbar_budget,
 )
 from .intraday_reconcile import (
@@ -69,6 +70,71 @@ STOP_CREDENTIAL = "credential_error"
 STOP_DISK = "disk_budget_exhausted"
 STOP_MAX_REQUESTS = "max_requests_reached"
 STOP_FETCH_ERRORS = "repeated_fetch_errors"
+
+_SAFE_CREDENTIAL_QUOTA_META_KEYS = frozenset(
+    {
+        "http_status",
+        "api_status",
+        "ratelimit_limit",
+        "ratelimit_remaining",
+        "ratelimit_reset",
+        "retry_after_seconds",
+        "quota_limit",
+        "quota_remaining",
+        "quota_reset",
+    }
+)
+
+
+def _safe_quota_meta(quota_meta: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Allowlisted, secret-free rate-limit/status metadata (never retains request_url or tokens)."""
+    if not isinstance(quota_meta, Mapping):
+        return {}
+    out: dict[str, Any] = {}
+    for key in sorted(_SAFE_CREDENTIAL_QUOTA_META_KEYS):
+        value = quota_meta.get(key)
+        if value is not None and isinstance(value, (int, float, str, bool)):
+            out[key] = value[:64] if isinstance(value, str) else value
+    return out
+
+
+def _fetcher_token(fetcher: Any) -> str | None:
+    resolve = getattr(fetcher, "resolve_token", None)
+    if callable(resolve):
+        try:
+            token = resolve()
+        except Exception:
+            return None
+        return str(token) if token else None
+    return None
+
+
+def _credential_error_detail(
+    exc: FinMindCredentialError,
+    *,
+    symbol: str,
+    session_date: str,
+    fetcher: Any,
+) -> dict[str, Any]:
+    token = _fetcher_token(fetcher)
+    request_sent = bool(getattr(exc, "request_sent", True))
+    safe_msg = sanitize_finmind_message(str(exc), token)
+    safe_provider_msg = sanitize_finmind_message(getattr(exc, "provider_msg", "") or "", token)
+    safe_meta = _safe_quota_meta(getattr(exc, "quota_meta", None))
+    detail: dict[str, Any] = {
+        "error": type(exc).__name__,
+        "symbol": symbol,
+        "session_date": session_date,
+        "request_sent": request_sent,
+        "message": safe_msg,
+        "provider_msg": safe_provider_msg,
+        "quota_meta": safe_meta,
+    }
+    if "http_status" in safe_meta:
+        detail["http_status"] = safe_meta["http_status"]
+    if "api_status" in safe_meta:
+        detail["api_status"] = safe_meta["api_status"]
+    return detail
 
 
 def normalize_kbar_symbol(symbol: str) -> str:
@@ -176,6 +242,7 @@ def run_backfill(
     except DiskBudgetExhausted as exc:
         return finish(STOP_DISK, detail=exc.detail)
 
+    checked_credentials = False
     consecutive_errors = 0
     for day in days:
         day_iso = day.isoformat()
@@ -194,15 +261,41 @@ def run_backfill(
                 store.check_disk_budget(max(remaining, 0))
             except DiskBudgetExhausted as exc:
                 return finish(STOP_DISK, detail=exc.detail)
+            if not checked_credentials and hasattr(fetcher, "credential_status"):
+                checked_credentials = True
+                cred = fetcher.credential_status()
+                if isinstance(cred, Mapping) and not cred.get("available"):
+                    secret_ref = str(
+                        cred.get("secret_ref_id")
+                        or getattr(fetcher, "secret_ref_id", "env://FINMIND_API_TOKEN")
+                    )
+                    return finish(
+                        STOP_CREDENTIAL,
+                        detail={
+                            "error": FinMindCredentialError.__name__,
+                            "symbol": symbol,
+                            "session_date": day_iso,
+                            "request_sent": False,
+                            "message": f"missing credential at {secret_ref}",
+                            "provider_msg": "",
+                            "quota_meta": {},
+                            "secret_ref_id": secret_ref,
+                        },
+                    )
             remaining -= 1
             try:
                 result = fetch_kbar(fetcher, symbol, day_iso, budget=budget)
             except FinMindCredentialError as exc:
                 # Credential error: report and stop; never retry, never substitute data.
-                return finish(STOP_CREDENTIAL, detail={"error": type(exc).__name__, "symbol": symbol,
-                                                      "session_date": day_iso})
+                detail = _credential_error_detail(
+                    exc, symbol=symbol, session_date=day_iso, fetcher=fetcher
+                )
+                if detail["request_sent"]:
+                    report.requests += 1
+                return finish(STOP_CREDENTIAL, detail=detail)
             except FinMindFetchError as exc:
-                report.requests += 1
+                if bool(getattr(exc, "request_sent", True)):
+                    report.requests += 1
                 consecutive_errors += 1
                 report.fetch_errors.append({"symbol": symbol, "session_date": day_iso,
                                             "error": type(exc).__name__})
@@ -399,20 +492,24 @@ def _attach_failure_outcome(
     symbol_count: int,
     report: BackfillReport,
 ) -> Exception:
-    setattr(
-        exc,
-        "intraday_outcome",
-        {
-            "schema_version": POST_CLOSE_OUTCOME_SCHEMA,
-            "status": "failed",
-            "session_date": session_date,
-            "symbol_count": symbol_count,
-            "error_type": type(exc).__name__,
-            "reason": str(exc)[:200],
-            "backfill": _backfill_summary(report),
-            "budget": dict(report.budget or {}),
-        },
-    )
+    outcome: dict[str, Any] = {
+        "schema_version": POST_CLOSE_OUTCOME_SCHEMA,
+        "status": "failed",
+        "session_date": session_date,
+        "symbol_count": symbol_count,
+        "error_type": type(exc).__name__,
+        "reason": str(exc)[:200],
+        "backfill": _backfill_summary(report),
+        "budget": dict(report.budget or {}),
+    }
+    if isinstance(exc, FinMindFetchError):
+        outcome["request_sent"] = bool(exc.request_sent)
+        if exc.provider_msg:
+            outcome["provider_msg"] = str(exc.provider_msg)[:200]
+        safe_meta = _safe_quota_meta(exc.quota_meta)
+        if safe_meta:
+            outcome["quota_meta"] = safe_meta
+    setattr(exc, "intraday_outcome", outcome)
     return exc
 
 
@@ -586,8 +683,31 @@ def run_post_close_session(
     if pending and hasattr(fetcher, "credential_status"):
         cred = fetcher.credential_status()
         if isinstance(cred, Mapping) and not cred.get("available"):
-            secret_ref = cred.get("secret_ref_id") or getattr(fetcher, "secret_ref_id", "env://FINMIND_API_TOKEN")
-            raise FinMindCredentialError(f"missing credential at {secret_ref}", request_sent=False)
+            secret_ref = str(
+                cred.get("secret_ref_id")
+                or getattr(fetcher, "secret_ref_id", "env://FINMIND_API_TOKEN")
+            )
+            msg = f"missing credential at {secret_ref}"
+            missing_report = BackfillReport(
+                status=STOP_CREDENTIAL,
+                budget=active_budget.snapshot(),
+                detail={
+                    "error": FinMindCredentialError.__name__,
+                    "symbol": pending[0],
+                    "session_date": day_iso,
+                    "request_sent": False,
+                    "message": msg,
+                    "provider_msg": "",
+                    "quota_meta": {},
+                    "secret_ref_id": secret_ref,
+                },
+            )
+            raise _attach_failure_outcome(
+                FinMindCredentialError(msg, request_sent=False),
+                session_date=day_iso,
+                symbol_count=len(syms),
+                report=missing_report,
+            )
 
     report = run_backfill(
         store,
@@ -614,11 +734,30 @@ def run_post_close_session(
             report=report,
         )
     if report.status == STOP_CREDENTIAL:
-        sym_err = report.detail.get("symbol") or ""
+        detail = report.detail if isinstance(report.detail, Mapping) else {}
+        sym_err = str(detail.get("symbol") or "").strip()
+        request_sent = bool(detail.get("request_sent", False))
+        token = _fetcher_token(fetcher)
+        raw_msg = sanitize_finmind_message(detail.get("message") or "", token) if detail.get("message") else ""
+        provider_msg = (
+            sanitize_finmind_message(detail.get("provider_msg") or "", token)
+            if detail.get("provider_msg")
+            else ""
+        )
+        quota_meta = _safe_quota_meta(detail.get("quota_meta"))
+        base_msg = f"FinMind KBar credential error for {sym_err} {day_iso}".strip()
+        if raw_msg:
+            exc_msg = f"{base_msg}: {raw_msg}"
+        elif provider_msg:
+            exc_msg = f"{base_msg}: {provider_msg}"
+        else:
+            exc_msg = base_msg
         raise _attach_failure_outcome(
             FinMindCredentialError(
-                f"FinMind KBar credential error for {sym_err} {day_iso}".strip(),
-                request_sent=False,
+                exc_msg,
+                provider_msg=provider_msg,
+                quota_meta=quota_meta,
+                request_sent=request_sent,
             ),
             session_date=day_iso,
             symbol_count=len(syms),
@@ -639,7 +778,7 @@ def run_post_close_session(
         raise _attach_failure_outcome(
             FinMindFetchError(
                 f"FinMind KBar fetch failed for {len(report.fetch_errors)} symbol(s) on {day_iso}",
-                request_sent=True,
+                request_sent=(report.requests > 0),
             ),
             session_date=day_iso,
             symbol_count=len(syms),

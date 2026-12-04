@@ -1137,8 +1137,8 @@ def test_scheduled_intraday_quarantines_mismatch_and_preserves_quarantine_on_ret
 def test_scheduled_intraday_typed_failures_for_credential_quota_disk_root_and_cap(tmp_path, monkeypatch):
     from services.source_ingestion.connectors.finmind_taiwan import FinMindLiveFetcher, FinMindQuotaError
 
-    # 1. Missing FINMIND_API_TOKEN -> typed credential_unavailable, 0 calls, 0 manifests
-    rt1, c1, root1, _m1, _b1 = _setup_scheduled_intraday_app(tmp_path / "c1", monkeypatch, token=None)
+    # 1. Missing FINMIND_API_TOKEN -> typed credential_unavailable, 0 calls, 0 requests, 0 budget, 0 manifests
+    rt1, c1, root1, _m1, b1 = _setup_scheduled_intraday_app(tmp_path / "c1", monkeypatch, token=None)
     calls1: list[tuple[str, str]] = []
     monkeypatch.setattr(FinMindLiveFetcher, "fetch_kbar", lambda self, s, d: calls1.append((s, d)))
     c1.post("/api/source-ingest/active-universe/schedule", json={"run_date": DAY, "members": [{"symbol": "2330", "tier": "core_universe"}], "enqueue": True})
@@ -1146,6 +1146,13 @@ def test_scheduled_intraday_typed_failures_for_credential_quota_disk_root_and_ca
     assert calls1 == [] and len(r1["failed"]) == 1
     tf1 = r1["failed"][0]["receipt"]["typed_failure"]
     assert tf1["category"] == "credential" and tf1["code"] == "credential_unavailable" and tf1["retryable"] is False
+    assert b1.snapshot()["used_this_hour"] == 0
+    fs1 = rt1.connector_store.get_fetch_state("tw-finmind-kbar-1m")
+    assert fs1["attempts"] == 1 and fs1["failed_attempts"] == 1 and fs1["successful_attempts"] == 0
+    assert fs1["intraday_outcome"]["request_sent"] is False
+    assert fs1["intraday_outcome"]["backfill"]["status"] == "credential_error"
+    assert fs1["intraday_outcome"]["backfill"]["requests"] == 0
+    assert fs1["intraday_outcome"]["budget"]["used_this_hour"] == 0
     assert not (root1 / "normalized").exists()
 
     # 2. HTTP 402 quota -> typed provider_quota_or_rate_limit, same-hour retry makes 0 network calls
@@ -1212,15 +1219,15 @@ def test_scheduled_intraday_single_attempt_blocks_inner_retry_without_affecting_
     from services.source_ingestion.connectors.base import SourceConnector
     from services.source_ingestion.connectors.finmind_taiwan import FinMindFetchError, FinMindLiveFetcher
 
-    # 1. Single 2330 HTTP 403 FinMindFetchError -> exactly 1 provider call, 1 fetch attempt, 1 DLQ attempt
-    rt1, c1, root1, _m1, budget1 = _setup_scheduled_intraday_app(tmp_path / "err403", monkeypatch)
+    # 1. Single 2330 provider FinMindFetchError (e.g. HTTP 502) -> exactly 1 provider call, 1 fetch attempt, 1 DLQ attempt
+    rt1, c1, root1, _m1, budget1 = _setup_scheduled_intraday_app(tmp_path / "err502", monkeypatch)
     calls1: list[tuple[str, str]] = []
 
-    def fail_403(self, symbol: str, day: str):
+    def fail_502(self, symbol: str, day: str):
         calls1.append((symbol, day))
-        raise FinMindFetchError("HTTP 403 forbidden")
+        raise FinMindFetchError("HTTP 502 bad gateway")
 
-    monkeypatch.setattr(FinMindLiveFetcher, "fetch_kbar", fail_403)
+    monkeypatch.setattr(FinMindLiveFetcher, "fetch_kbar", fail_502)
     s1 = c1.post(
         "/api/source-ingest/active-universe/schedule",
         json={"run_date": DAY, "members": [{"symbol": "2330", "tier": "core_universe"}], "enqueue": True},
@@ -1440,3 +1447,115 @@ def test_scheduled_intraday_works_with_daily_bars_reader_and_refuses_invalid_rea
     run_bad = client.post("/api/source-ingest/run-scheduled", json={}).json()
     assert len(run_bad["failed"]) == 1
     assert run_bad["failed"][0]["receipt"]["typed_failure"]["error_type"] == "ValueError"
+
+
+@pytest.mark.parametrize(
+    "mode,status_code,provider_msg",
+    [
+        ("app_json", 403, "Your level is not permitted"),
+        ("app_json", 401, "Token invalid or expired"),
+        ("http_error", 401, "Invalid API token"),
+        ("http_error", 403, "Your level is not permitted"),
+    ],
+)
+def test_scheduled_intraday_real_shaped_401_and_403_credential_refusals_account_once_with_no_retries(
+    tmp_path, monkeypatch, mode, status_code, provider_msg
+):
+    import io
+    import urllib.error
+    from email.message import Message
+    from services.source_ingestion.connectors import finmind_taiwan as fm
+    from services.source_ingestion.connectors.finmind_taiwan import FinMindLiveFetcher
+
+    secret_token = f"finmind-live-secret-{mode}-{status_code}"
+    rt, client, intraday_root, _market_root, budget = _setup_scheduled_intraday_app(
+        tmp_path / f"{mode}_{status_code}", monkeypatch, token=secret_token
+    )
+    calls: list[str] = []
+
+    if mode == "app_json":
+        def fake_fetch_kbar(self, symbol: str, day: str):
+            calls.append(f"{symbol}:{day}")
+            raw = json.dumps(
+                {"status": status_code, "msg": f"{provider_msg} token_tail=tail{status_code}"}
+            ).encode("utf-8")
+            return self.parse_json_payload(
+                raw,
+                {
+                    "http_status": 200,
+                    "ratelimit_remaining": 4499,
+                    "request_url": f"https://api.finmindtrade.com/api/v4/data?token={secret_token}",
+                },
+            )
+
+        monkeypatch.setattr(FinMindLiveFetcher, "fetch_kbar", fake_fetch_kbar)
+        expected_http_status = 200
+        expected_remaining = 4499
+    else:
+        def fake_open_external_url(request, *, caller, timeout):
+            calls.append(request.full_url)
+            headers = Message()
+            headers["X-RateLimit-Remaining"] = "5999"
+            body = json.dumps(
+                {"status": status_code, "msg": f"{provider_msg} {secret_token} token_tail=tail{status_code}"}
+            ).encode("utf-8")
+            raise urllib.error.HTTPError(
+                request.full_url, status_code, "Unauthorized" if status_code == 401 else "Forbidden", headers, io.BytesIO(body)
+            )
+
+        monkeypatch.setattr(fm, "open_external_url", fake_open_external_url)
+        expected_http_status = status_code
+        expected_remaining = 5999
+
+    members = [
+        {"symbol": "2317.TWSE", "tier": "core_universe"},
+        {"symbol": "2330.TWSE", "tier": "core_universe"},
+    ]
+    sched = client.post(
+        "/api/source-ingest/active-universe/schedule",
+        json={"run_date": DAY, "members": members, "enqueue": True},
+    )
+    assert sched.status_code == 200 and sched.json()["summary"]["enqueued_count"] == 1
+    assert sched.json()["enqueued"][0]["max_attempts"] == 1
+
+    res = client.post("/api/source-ingest/run-scheduled", json={})
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["ran"] == [] and len(body["failed"]) == 1
+    # Exactly 1 provider/fixture call: stopped immediately on first symbol, no second symbol, no inner retry
+    assert len(calls) == 1
+    assert budget.snapshot()["used_this_hour"] == 1
+
+    failed_row = body["failed"][0]
+    tf = failed_row["receipt"]["typed_failure"]
+    assert tf["category"] == "credential"
+    assert tf["code"] == "credential_unavailable"
+    assert tf["error_type"] == "FinMindCredentialError"
+    assert tf["retryable"] is False
+    assert failed_row["frontier"]["status"] == "failed"
+    assert failed_row["frontier"]["attempts"] == 1
+    assert failed_row["frontier"]["max_attempts"] == 1
+
+    dlq = rt.dead_letter_queue.entries()
+    assert len(dlq) == 1 and dlq[0].event.payload["attempts"] == 1
+
+    fs = rt.connector_store.get_fetch_state("tw-finmind-kbar-1m")
+    assert fs["attempts"] == 1 and fs["failed_attempts"] == 1 and fs["successful_attempts"] == 0
+    outcome = fs["intraday_outcome"]
+    assert outcome["status"] == "failed"
+    assert outcome["error_type"] == "FinMindCredentialError"
+    assert outcome["request_sent"] is True
+    assert provider_msg in outcome["provider_msg"]
+    assert outcome["quota_meta"]["http_status"] == expected_http_status
+    assert outcome["quota_meta"]["ratelimit_remaining"] == expected_remaining
+    assert "request_url" not in outcome["quota_meta"]
+    assert outcome["backfill"]["status"] == "credential_error"
+    assert outcome["backfill"]["requests"] == 1
+    assert outcome["budget"]["used_this_hour"] == 1
+    assert IntradayStore(intraday_root).read_manifest(DAY) is None
+
+    # No secret token or token_tail leaked in persisted fetch state, receipt, or DLQ
+    persisted_text = rt.connector_store.path.read_text(encoding="utf-8")
+    assert secret_token not in persisted_text and f"tail{status_code}" not in persisted_text
+    assert secret_token not in json.dumps(failed_row) and f"tail{status_code}" not in json.dumps(failed_row)
+    assert "request_url" not in json.dumps(outcome)

@@ -486,3 +486,121 @@ def test_post_close_session_gates_prepublication_and_keeps_same_day_empty_non_te
     )
     assert next_day_store.symbol_day_status("2330", day) == "provider_empty"
     assert next_day_store.is_symbol_day_complete("2330", day)
+
+
+def test_credential_refusal_accounting_preserves_request_sent_and_safe_metadata(tmp_path, monkeypatch):
+    import json
+    from datetime import timezone
+    from services.source_ingestion.connectors.finmind_taiwan import FinMindLiveFetcher
+    from services.source_ingestion.intraday_backfill import run_post_close_session
+
+    day = "2026-11-10"
+    now = datetime(2026, 11, 10, 9, 0, tzinfo=timezone.utc)
+
+    # 1. Missing token via FinMindLiveFetcher in run_backfill: 0 calls, 0 requests, 0 budget used, request_sent=False
+    monkeypatch.delenv("FINMIND_API_TOKEN", raising=False)
+    live_missing = FinMindLiveFetcher()
+    budget_missing = KBarHourlyBudget(4500, clock=lambda: 0)
+    rep_missing = run_backfill(
+        _store(tmp_path / "missing_bf"),
+        live_missing,
+        ["2330", "2317"],
+        end_date=date(2026, 11, 10),
+        trading_days=[date(2026, 11, 10)],
+        is_trading_day=lambda d: True,
+        budget=budget_missing,
+    )
+    assert rep_missing.status == "credential_error"
+    assert rep_missing.requests == 0
+    assert rep_missing.budget["used_this_hour"] == 0
+    assert rep_missing.detail["request_sent"] is False
+
+    # 2. Missing token via FinMindLiveFetcher in run_post_close_session: request_sent=False, 0 requests/budget
+    budget_missing_pc = KBarHourlyBudget(4500, clock=lambda: 0)
+    with pytest.raises(FinMindCredentialError) as missing_exc_info:
+        run_post_close_session(
+            store=_store(tmp_path / "missing_pc"),
+            fetcher=live_missing,
+            symbols=["2330", "2317"],
+            session_date=day,
+            official_daily_root=tmp_path / "official",
+            budget=budget_missing_pc,
+            clock=lambda: now,
+        )
+    missing_exc = missing_exc_info.value
+    assert missing_exc.request_sent is False
+    assert missing_exc.intraday_outcome["request_sent"] is False
+    assert missing_exc.intraday_outcome["backfill"]["status"] == "credential_error"
+    assert missing_exc.intraday_outcome["backfill"]["requests"] == 0
+    assert missing_exc.intraday_outcome["budget"]["used_this_hour"] == 0
+
+    # 3. Synthetic pre-request FinMindCredentialError(request_sent=False): 0 requests counted
+    pre_req_fetcher = FakeFetcher(
+        fail={("2330", day): FinMindCredentialError("pre-request missing token", request_sent=False)}
+    )
+    rep_pre = run_backfill(
+        _store(tmp_path / "pre_req"),
+        pre_req_fetcher,
+        ["2330", "2317"],
+        end_date=date(2026, 11, 10),
+        trading_days=[date(2026, 11, 10)],
+        is_trading_day=lambda d: True,
+        budget=KBarHourlyBudget(4500, clock=lambda: 0),
+    )
+    assert rep_pre.status == "credential_error"
+    assert rep_pre.requests == 0
+    assert rep_pre.detail["request_sent"] is False
+
+    # 4. Real-shaped app-level 403 parsed via FinMindLiveFetcher.parse_json_payload:
+    #    counted once, stops immediately (no 2nd symbol), preserves request_sent=True and safe metadata, redacts token
+    secret_token = "finmind-secret-tok-999"
+    monkeypatch.setenv("FINMIND_API_TOKEN", secret_token)
+    calls: list[tuple[str, str]] = []
+
+    def fake_fetch_kbar_403(self, symbol: str, d: str):
+        calls.append((symbol, d))
+        raw = json.dumps(
+            {"status": 403, "msg": f"Your level is not permitted token_tail=tok999 {secret_token}"}
+        ).encode("utf-8")
+        return self.parse_json_payload(
+            raw,
+            {
+                "http_status": 200,
+                "ratelimit_remaining": 4499,
+                "request_url": f"https://api.finmindtrade.com/api/v4/data?token={secret_token}",
+            },
+        )
+
+    monkeypatch.setattr(FinMindLiveFetcher, "fetch_kbar", fake_fetch_kbar_403)
+    budget_403 = KBarHourlyBudget(4500, clock=lambda: 0)
+    store_403 = _store(tmp_path / "sent_403")
+    with pytest.raises(FinMindCredentialError) as sent_exc_info:
+        run_post_close_session(
+            store=store_403,
+            fetcher=FinMindLiveFetcher(),
+            symbols=["2330", "2317"],
+            session_date=day,
+            official_daily_root=tmp_path / "official",
+            budget=budget_403,
+            clock=lambda: now,
+        )
+    assert calls == [("2330", day)]  # stopped immediately, never requested 2317
+    assert store_403.read_manifest(day) is None
+    sent_exc = sent_exc_info.value
+    assert sent_exc.request_sent is True
+    assert "Your level is not permitted" in sent_exc.provider_msg
+    assert secret_token not in str(sent_exc) and secret_token not in sent_exc.provider_msg
+    assert "tok999" not in str(sent_exc) and "tok999" not in sent_exc.provider_msg
+    assert sent_exc.quota_meta == {"http_status": 200, "ratelimit_remaining": 4499}
+    assert "request_url" not in sent_exc.quota_meta
+    outcome = sent_exc.intraday_outcome
+    assert outcome["status"] == "failed"
+    assert outcome["error_type"] == "FinMindCredentialError"
+    assert outcome["request_sent"] is True
+    assert "Your level is not permitted" in outcome["provider_msg"]
+    assert outcome["quota_meta"] == {"http_status": 200, "ratelimit_remaining": 4499}
+    assert outcome["backfill"]["status"] == "credential_error"
+    assert outcome["backfill"]["requests"] == 1
+    assert outcome["budget"]["used_this_hour"] == 1
+    assert secret_token not in json.dumps(outcome)
+    assert "tok999" not in json.dumps(outcome)
