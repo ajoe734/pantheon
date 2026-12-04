@@ -1,0 +1,134 @@
+{
+  "task_id": "PERSONA-MEETING-ACTION-PROMPT-LIVE-TELEMETRY-20261204",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "register_class": "RC2 WP2.3",
+  "attached_to": [
+    "RC2 WP2.3",
+    "PR #8427 (PERSONA-MEETING-ACTION-PROMPT-BUDGET-FOLLOWTHROUGH-20261204)",
+    "PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112"
+  ],
+  "merge_target": "dev",
+  "base_sha": "9a93a991e35404be1baeb18b7304736506ed10e5",
+  "delivery_state": "source_ready_for_independent_review",
+  "independent_review": "Pending assigned reviewer (Codex) exact-head decision in canonical TaskStore; no approval manufactured.",
+  "hosted_acceptance": "Not claimed; PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112 retains Dev release, verified actual root, and next natural daily/inbox observation.",
+  "root_cause": {
+    "symptom": "On the 2026-12-04 ordinary paper cycle on Root 47297470715, Chengchuan (persona-6507750312870d03a241, packet ooda-persona-2dcbf8128ab1a6d9132c15f19eff6423b4eb2407c99bd39478db77d1214af3ba) stopped at 74,487 bytes and Qinghe (persona-2448c7053e33ea48da47, packet ooda-persona-b2081836186daad9020c73949dc0a047d6dbdb5d037eb9796f2a1498751858e0) stopped at 72,988 bytes with turn_input_budget_exceeded (cap 65,536). Independent owner-side replay under #8427 still yielded 73,708 and 69,771 minimum bytes.",
+    "duplications_identified": [
+      "Observe.books[mid] is built via {**b, **b.get('net_of_costs', {})} (overriding only the 6 gross-vs-net valuation keys: basis, max_drawdown, return_series, returns, sharpe_ratio, total_return), so 30 of 36 keys (~7.8 KB) in Observe.telemetry[*].member_virtual_books[*] were byte-identical to Observe.books[mid] while whole-object equality returned False.",
+      "Observe.telemetry[*].last_lifecycle_identity (~2.26 KB) repeated 23 byte-identical top-level keys of the same telemetry row (including correlation_envelope and authority_refs, ~1.7 KB) alongside 5 event-specific keys (created_at, event_id, event_type, metadata, target).",
+      "Observe.telemetry[*].pool_observations is sliced to the last DAILY_SERIES_KEPT=1 element (~226 B) by bound_observe, matching Observe.observations[-1:] rather than the full 9-20 row list.",
+      "Observe.telemetry[*].quarter_equity_observations_elided repeated latest_valued (~455 B) byte-identically to last_valued[-1].",
+      "CaseFile facts items of kind meeting_action_result repeated all 16 subject_fields (including acceptance_criterion, ~1.0-1.5 KB each; ~3.8 KB across Chengchuan's 3 submitted results and ~1.0 KB on Qinghe's submitted result) byte-identically to Observe.meeting_actions.verified_results[ticket_id=...], differing only by the derived awaiting_chair_review boolean.",
+      "On over-budget revision turns (build_proposal_case_prompt), ProposalCaseFiles repeated byte-identical CaseFile items verbatim (~9-11 KB) when the initial revision projection still exceeded 65,536 bytes."
+    ],
+    "boundary": "Changes remain strictly inside the existing Prompt/Observe/CaseFile projection helpers in services/persona/persona_cycle_controller.py. Stored Observe bundles, CaseFile records, Research tickets, allowlists, TURN_INPUT_BYTES_BUDGET (65,536), single prompt renderer, UTF-8 byte boundary, broker, and consultation reads are unchanged. Differing valuations (gross vs net_of_costs), positions, live snapshots/versions, mandates, acceptance criteria, review decisions, citations, and hard-overage refusal are all preserved."
+  },
+  "before_after_byte_breakdown": {
+    "budget_cap_bytes": 65536,
+    "read_only_owner_saved_repros": {
+      "method": "Strictly read-only in-memory evaluation of final services/persona/persona_cycle_controller.py against both owner-saved 2026-12-04 packets and live persona records inside pantheon-persona-1; zero writes, zero model turns, raw tenant packets retained privately in their owner.",
+      "chengchuan_persona_6507750312870d03a241": {
+        "packet_id": "ooda-persona-2dcbf8128ab1a6d9132c15f19eff6423b4eb2407c99bd39478db77d1214af3ba",
+        "recorded_20261204_bytes": 74487,
+        "minimum_under_8427_bytes": 73708,
+        "raw_replay_bytes": 76231,
+        "final_prompt_bytes": 63069,
+        "final_headroom_bytes": 2467,
+        "zero_excerpt_floor_bytes": 60707,
+        "zero_excerpt_floor_headroom_bytes": 4829,
+        "observe_bytes_before": 53989,
+        "observe_bytes_after": 44332,
+        "case_bytes_before": 14902,
+        "case_bytes_after": 11397,
+        "revision_prompt_bytes": 65536,
+        "revision_under_cap": true,
+        "oversize_immutable_mandate_refusal_bytes": 98454,
+        "citation_id_count": 11,
+        "all_citations_and_evidence_links_preserved": true,
+        "lossless_telemetry_reconstruction_verified": true,
+        "stored_inputs_mutated": false
+      },
+      "qinghe_persona_2448c7053e33ea48da47": {
+        "packet_id": "ooda-persona-b2081836186daad9020c73949dc0a047d6dbdb5d037eb9796f2a1498751858e0",
+        "recorded_20261204_bytes": 72988,
+        "minimum_under_8427_bytes": 69771,
+        "raw_replay_bytes": 80023,
+        "final_prompt_bytes": 64115,
+        "final_headroom_bytes": 1421,
+        "zero_excerpt_floor_bytes": 59266,
+        "zero_excerpt_floor_headroom_bytes": 6270,
+        "observe_bytes_before": 56374,
+        "observe_bytes_after": 46738,
+        "case_bytes_before": 15502,
+        "case_bytes_after": 9230,
+        "revision_prompt_bytes": 65536,
+        "revision_under_cap": true,
+        "oversize_immutable_mandate_refusal_bytes": 99506,
+        "citation_id_count": 9,
+        "all_citations_and_evidence_links_preserved": true,
+        "lossless_telemetry_reconstruction_verified": true,
+        "stored_inputs_mutated": false
+      }
+    }
+  },
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_emitters_or_persistent_writers": 0,
+    "added_storage_bytes_per_day": 0,
+    "new_runtime_io_or_services": 0,
+    "retention_and_allowlist_changes": "none; prompt-only in-memory projection never mutates stored Observe, CaseFile, Research tickets, or allowlists"
+  },
+  "scoped_artifacts": [
+    "services/persona/persona_cycle_controller.py",
+    "services/persona/test_persona_cycle_controller.py",
+    "services/persona/test_meeting_action_execution.py",
+    "docs/deployment/evidence/PERSONA-MEETING-ACTION-PROMPT-LIVE-TELEMETRY-20261204/evidence.json"
+  ],
+  "validation": [
+    {
+      "batch": "meeting-action-execution-full",
+      "command": "timeout 300s .venv-pantheon/bin/python3 -m pytest services/persona/test_meeting_action_execution.py -q --tb=short",
+      "exit_status": 0,
+      "result": "131 passed, 1 skipped (PG-only without RESEARCH_MEETING_TEST_DSN), 143.97s; plus focused 3 passed (7.71s) after trimming trailing blank line at EOF."
+    },
+    {
+      "batch": "persona-cycle-controller-full",
+      "command": "timeout 300s .venv-pantheon/bin/python3 -m pytest services/persona/test_persona_cycle_controller.py -q --tb=short",
+      "exit_status": 0,
+      "result": "138 passed, 159.33s; covers both observed live shapes, gross-vs-net book variants, differing versions/scopes, bool/int/float distinction, escaped/unicode content, fit-path, revision turns, and hard oversize refusal."
+    },
+    {
+      "batch": "persona-ooda-runtime",
+      "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest integrations/openclaw/test_persona_ooda_runtime.py -q --tb=short",
+      "exit_status": 0,
+      "result": "45 passed, 8.94s."
+    },
+    {
+      "batch": "consultation-loop-and-followthrough-acceptance",
+      "command": "timeout 180s .venv-pantheon/bin/python3 -m pytest services/consultation/tests/test_persona_meeting_action_loop.py acceptance/test_meeting_action_followthrough.py -q --tb=short",
+      "exit_status": 0,
+      "result": "221 passed, 18 skipped (PG-only without DSN), 60.64s."
+    },
+    {
+      "batch": "meeting-triggers",
+      "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest services/persona/test_meeting_triggers.py -q --tb=short",
+      "exit_status": 0,
+      "result": "74 passed, 15.83s."
+    },
+    {
+      "batch": "syntax-and-diff-check",
+      "command": ".venv-pantheon/bin/python3 -m py_compile services/persona/persona_cycle_controller.py services/persona/test_persona_cycle_controller.py services/persona/test_meeting_action_execution.py && git diff --check",
+      "exit_status": 0,
+      "result": "clean compile and diff check."
+    },
+    {
+      "batch": "read-only-owner-saved-repros",
+      "command": "read-only in-memory exec of final services/persona/persona_cycle_controller.py inside pantheon-persona-1 against both 2026-12-04 saved packets",
+      "exit_status": 0,
+      "result": "both exact owner-saved repros fit <= 65,536 bytes on initial (63,069 B and 64,115 B, zero excerpts truncated) and revision turns (65,536 B), with all citations, evidence links, valuations, positions, lossless reconstruction, and oversize refusal verified."
+    }
+  ],
+  "residual_findings": []
+}
