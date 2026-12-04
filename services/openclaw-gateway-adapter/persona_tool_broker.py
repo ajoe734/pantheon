@@ -54,7 +54,9 @@ from integrations.openclaw.persona_agent_sync import (
     PERSONA_MEMORY_RECALL_TOOL,
     PERSONA_MENTAL_MODEL_READ_TOOL,
     PERSONA_PROPOSAL_TOOL,
+    PERSONA_RESEARCH_READONLY_TOOL_PROFILE,
     assert_persona_agent_tool_profile,
+    assert_persona_research_readonly_tool_profile,
     persona_tool_profile_revision,
 )
 from integrations.openclaw.persona_memory_bridge import normalize_retrieval_hits
@@ -65,9 +67,15 @@ LOGGER = logging.getLogger("pantheon.persona_tool_broker")
 
 PURPOSE_DAILY_CYCLE = "daily_cycle"
 PURPOSE_PANEL_INTERPRETATION = "panel_interpretation"
-PURPOSES = (PURPOSE_DAILY_CYCLE, PURPOSE_PANEL_INTERPRETATION)
+PURPOSE_RESEARCH_READONLY = "research_readonly"
+PURPOSES = (PURPOSE_DAILY_CYCLE, PURPOSE_PANEL_INTERPRETATION, PURPOSE_RESEARCH_READONLY)
 # A panel-interpretation run is a pre-meeting read of what may be shared in the meeting.
 PANEL_ALLOWED_TOOLS = frozenset({PERSONA_MEMORY_RECALL_TOOL})
+# A bounded research-readonly run exposes only session-bound capability snapshot inspection
+# (plus workspace `read` at the Gateway layer) and refuses proposals, consultation, and memory tools.
+RESEARCH_READONLY_ALLOWED_TOOLS = frozenset({PERSONA_CAPABILITY_SNAPSHOT_TOOL})
+RESEARCH_READONLY_PURPOSE_ALLOWED = frozenset({"read", PERSONA_CAPABILITY_SNAPSHOT_TOOL})
+_CAPABILITY_SNAPSHOT_PURPOSES = frozenset({PURPOSE_DAILY_CYCLE, PURPOSE_RESEARCH_READONLY})
 RECALL_REQUIRED_BEFORE_PROPOSAL = "recall_required_before_proposal"
 RECALL_REQUIRED_MESSAGE = (
     'call persona_memory_recall with bank="own" at least once before persona_proposal_submit'
@@ -864,15 +872,53 @@ class PersonaToolBroker:
         if not isinstance(entry, Mapping) or str(entry.get("id") or "") != agent_id:
             raise BrokerRefusal(403, "unregistered_agent")
         profile = entry.get("tools") if isinstance(entry.get("tools"), Mapping) else {}
+        profile_scope = "ordinary"
         try:
             assert_persona_agent_tool_profile(profile, allow_legacy=True)
-        except ValueError as exc:
-            raise BrokerRefusal(403, "not_a_persona_agent", str(exc)) from exc
+        except ValueError as ordinary_exc:
+            try:
+                assert_persona_research_readonly_tool_profile(profile)
+                profile_scope = PURPOSE_RESEARCH_READONLY
+            except ValueError:
+                raise BrokerRefusal(403, "not_a_persona_agent", str(ordinary_exc)) from ordinary_exc
         return {
             "persona_id": agent_id,
             "profile": dict(profile),
             "profile_revision": persona_tool_profile_revision(profile),
+            "profile_scope": profile_scope,
         }
+
+    @staticmethod
+    def _verify_research_readonly_owner_payload(
+        persona_id: str,
+        payload: Any,
+        *,
+        expected_snapshot_id: str = "",
+    ) -> tuple[str, str]:
+        if not isinstance(payload, Mapping):
+            raise BrokerRefusal(403, "research_readonly_not_authorized", "capability_owner_invalid_response")
+        if str(payload.get("persona_id") or "") != persona_id:
+            raise BrokerRefusal(403, "research_readonly_not_authorized", "owner_persona_mismatch")
+        if str(payload.get("status") or "") != "allowed" or payload.get("executable") is not True:
+            reason = str(payload.get("reason") or payload.get("status") or "not_allowed")
+            raise BrokerRefusal(403, "research_readonly_not_authorized", reason)
+        if str(payload.get("run_purpose") or "") != PURPOSE_RESEARCH_READONLY:
+            raise BrokerRefusal(403, "research_readonly_not_authorized", "owner_run_purpose_mismatch")
+        if (
+            payload.get("can_mutate_trading_state") is not False
+            or payload.get("can_be_assigned") is not False
+            or payload.get("can_receive_persona_action") is not False
+        ):
+            raise BrokerRefusal(403, "research_readonly_not_authorized", "owner_trading_or_action_authority_present")
+        resolved_snapshot = str(payload.get("snapshot_id") or "").strip()
+        if not resolved_snapshot:
+            raise BrokerRefusal(403, "research_readonly_not_authorized", "owner_snapshot_id_missing")
+        if expected_snapshot_id and resolved_snapshot != expected_snapshot_id:
+            raise BrokerRefusal(403, "research_readonly_not_authorized", "owner_snapshot_id_mismatch")
+        eff_tools = {str(t).strip() for t in (payload.get("effective_tools") or []) if str(t).strip()}
+        if PERSONA_CAPABILITY_SNAPSHOT_TOOL not in eff_tools or not (eff_tools <= RESEARCH_READONLY_PURPOSE_ALLOWED):
+            raise BrokerRefusal(403, "research_readonly_not_authorized", "owner_effective_tools_outside_readonly_scope")
+        return resolved_snapshot, str(payload.get("profile_revision") or "").strip()
 
     @staticmethod
     def _profile_allows(profile: Mapping[str, Any], tool: str) -> bool:
@@ -900,10 +946,55 @@ class PersonaToolBroker:
             raise BrokerRefusal(422, "persona_and_session_required")
         self._registry_cache.pop(persona_id, None)  # registration always re-reads the registry
         agent = self.resolve_agent(persona_id)
+        profile_scope = str(agent.get("profile_scope") or "ordinary")
+        if profile_scope == PURPOSE_RESEARCH_READONLY and purpose != PURPOSE_RESEARCH_READONLY:
+            raise BrokerRefusal(
+                403,
+                "purpose_not_allowed_for_profile",
+                "research_readonly agent may only register research_readonly runs",
+            )
+        if purpose == PURPOSE_RESEARCH_READONLY and profile_scope != PURPOSE_RESEARCH_READONLY:
+            raise BrokerRefusal(
+                403,
+                "profile_not_research_readonly",
+                "research_readonly runs require a research_readonly persona profile",
+            )
         bound_tenant = str(tenant_id or "").strip()
         bound_snapshot = str(snapshot_id or "").strip()
         bound_revision = str(profile_revision or "").strip() or str(agent.get("profile_revision") or "")
-        if bound_tenant and not bound_snapshot and purpose == PURPOSE_DAILY_CYCLE and self._capability_get is not None:
+        if purpose == PURPOSE_RESEARCH_READONLY:
+            if not bound_tenant:
+                raise BrokerRefusal(422, "tenant_required", "research_readonly run requires verified tenant_id")
+            if self._capability_get is None:
+                raise BrokerRefusal(
+                    503,
+                    "capability_owner_unconfigured",
+                    "research_readonly run requires Persona owner verification",
+                )
+            try:
+                initial = self._capability_get(
+                    persona_id,
+                    tenant_id=bound_tenant,
+                    run_purpose=PURPOSE_RESEARCH_READONLY,
+                    snapshot_id=bound_snapshot or None,
+                )
+            except CapabilityCallError as exc:
+                if exc.status_code == 404:
+                    raise BrokerRefusal(404, "capability_snapshot_not_found", exc.reason) from exc
+                if exc.status_code in (401, 403):
+                    raise BrokerRefusal(403, "capability_owner_refused", exc.reason) from exc
+                raise BrokerRefusal(503, "capability_owner_unavailable", exc.reason) from exc
+            except Exception as exc:  # noqa: BLE001
+                raise BrokerRefusal(503, "capability_owner_unavailable", type(exc).__name__) from exc
+            resolved_snapshot, owner_rev = self._verify_research_readonly_owner_payload(
+                persona_id,
+                initial,
+                expected_snapshot_id=bound_snapshot,
+            )
+            bound_snapshot = resolved_snapshot
+            if owner_rev and not str(profile_revision or "").strip():
+                bound_revision = owner_rev
+        elif bound_tenant and not bound_snapshot and purpose == PURPOSE_DAILY_CYCLE and self._capability_get is not None:
             try:
                 initial = self._capability_get(
                     persona_id,
@@ -998,9 +1089,17 @@ class PersonaToolBroker:
                 raise BrokerRefusal(403, "run_not_registered")
             if not self._store.bind_run_id(run["run_ref"], run_id):
                 raise BrokerRefusal(403, "run_id_mismatch")
+            profile_scope = str(agent.get("profile_scope") or "ordinary")
+            if run["purpose"] == PURPOSE_RESEARCH_READONLY:
+                if profile_scope != PURPOSE_RESEARCH_READONLY:
+                    raise BrokerRefusal(403, "profile_not_research_readonly")
+                if tool not in RESEARCH_READONLY_ALLOWED_TOOLS:
+                    raise BrokerRefusal(403, "tool_not_allowed_for_purpose")
+            elif profile_scope == PURPOSE_RESEARCH_READONLY:
+                raise BrokerRefusal(403, "purpose_not_allowed_for_profile")
             if run["purpose"] == PURPOSE_PANEL_INTERPRETATION and tool not in PANEL_ALLOWED_TOOLS:
                 raise BrokerRefusal(403, "tool_not_allowed_for_purpose")
-            if tool == PERSONA_CAPABILITY_SNAPSHOT_TOOL and run["purpose"] != PURPOSE_DAILY_CYCLE:
+            if tool == PERSONA_CAPABILITY_SNAPSHOT_TOOL and run["purpose"] not in _CAPABILITY_SNAPSHOT_PURPOSES:
                 raise BrokerRefusal(403, "tool_not_allowed_for_purpose")
             if authorize_only:
                 if isinstance(tool_call_id, str) and tool_call_id.strip():
@@ -1019,7 +1118,8 @@ class PersonaToolBroker:
                                                               if t in PERSONA_BROKERED_TOOLS
                                                               and self._profile_allows(agent["profile"], t)
                                                               and (run["purpose"] != PURPOSE_PANEL_INTERPRETATION or t in PANEL_ALLOWED_TOOLS)
-                                                              and (t != PERSONA_CAPABILITY_SNAPSHOT_TOOL or run["purpose"] == PURPOSE_DAILY_CYCLE)]})
+                                                              and (run["purpose"] != PURPOSE_RESEARCH_READONLY or t in RESEARCH_READONLY_ALLOWED_TOOLS)
+                                                              and (t != PERSONA_CAPABILITY_SNAPSHOT_TOOL or run["purpose"] in _CAPABILITY_SNAPSHOT_PURPOSES)]})
             if self._store.count(run["run_ref"], tool) >= self.config.limit_for(tool):
                 raise BrokerRefusal(429, "run_call_limit_exceeded")
             cap_error = self._store.ensure_call_capacity(run["run_ref"], self._clock())
@@ -1283,7 +1383,7 @@ class PersonaToolBroker:
         hook_runtime: Any = None,
         call_runtime: Any = None,
     ):
-        if run.get("purpose") != PURPOSE_DAILY_CYCLE:
+        if run.get("purpose") not in _CAPABILITY_SNAPSHOT_PURPOSES:
             raise BrokerRefusal(403, "tool_not_allowed_for_purpose")
         try:
             args = _CapabilitySnapshotInput.model_validate(params)
@@ -1545,6 +1645,15 @@ class PersonaToolBroker:
             elif owner_status_label in {"suspended", "downgraded_access", "advisory_only", "no_workflow", "owner_unavailable"} or not owner_data.get("executable"):
                 owner_status = "revoked" if owner_status_label in {"suspended", "downgraded_access"} else "unavailable"
                 degraded_reasons.extend(owner_denials or [str(owner_data.get("reason") or owner_status_label or "not_executable")])
+            elif run.get("purpose") == PURPOSE_RESEARCH_READONLY and (
+                str(owner_data.get("run_purpose") or "") != PURPOSE_RESEARCH_READONLY
+                or owner_data.get("can_mutate_trading_state") is not False
+                or owner_data.get("can_be_assigned") is not False
+                or owner_data.get("can_receive_persona_action") is not False
+                or not (set(owner_tools) <= RESEARCH_READONLY_PURPOSE_ALLOWED)
+            ):
+                owner_status = "revoked"
+                degraded_reasons.append("research_readonly_owner_scope_violation")
             else:
                 owner_executable = True
 
@@ -1554,7 +1663,11 @@ class PersonaToolBroker:
             str(t) for t in (profile.get("allow") or [])
             if self._profile_allows(profile, str(t)) and not _is_forbidden_capability(str(t))
         }
-        purpose_allowed = {"read", *PERSONA_BROKERED_TOOLS}
+        purpose_allowed = (
+            set(RESEARCH_READONLY_PURPOSE_ALLOWED)
+            if run.get("purpose") == PURPOSE_RESEARCH_READONLY
+            else {"read", *PERSONA_BROKERED_TOOLS}
+        )
 
         effective_items: List[Dict[str, Any]] = []
         requestable_items: List[Dict[str, Any]] = []
@@ -1842,6 +1955,8 @@ class PersonaToolBroker:
         return {**actor, "actor_roles": list(self.config.memory_actor_roles)}
 
     def _recall(self, params: Dict[str, Any], persona_id: str, run: Dict[str, Any]):
+        if run.get("purpose") == PURPOSE_RESEARCH_READONLY:
+            raise BrokerRefusal(403, "tool_not_allowed_for_purpose")
         try:
             args = _RecallInput.model_validate(params)
         except ValidationError as exc:
@@ -1879,6 +1994,8 @@ class PersonaToolBroker:
                 canonical_ids, None)
 
     def _mental_model(self, params: Dict[str, Any], persona_id: str, run: Dict[str, Any]):
+        if run.get("purpose") == PURPOSE_RESEARCH_READONLY:
+            raise BrokerRefusal(403, "tool_not_allowed_for_purpose")
         try:
             _NoInput.model_validate(params)
         except ValidationError as exc:
@@ -1895,6 +2012,8 @@ class PersonaToolBroker:
         return ({"derived": True, "count": len(answers), "answers": answers}, canonical_ids, None)
 
     def _proposal(self, params: Dict[str, Any], persona_id: str, run: Dict[str, Any]):
+        if run.get("purpose") == PURPOSE_RESEARCH_READONLY:
+            raise BrokerRefusal(403, "tool_not_allowed_for_purpose")
         try:
             proposal = _ProposalInput.model_validate(params)
         except ValidationError as exc:
@@ -2042,7 +2161,8 @@ __all__ = [
     "MAX_RUNS", "MAX_CALLS", "MAX_AUTHORIZATIONS", "AUTHORIZATION_TTL_SECONDS",
     "MAX_CAPABILITY_CURSOR_CHARS", "MAX_CAPABILITY_QUERY_CHARS",
     "PLUGIN_ID", "MAX_PLUGIN_RUNTIME_BYTES", "PLUGIN_RUNTIME_MAX_AGE_SECONDS",
-    "PURPOSES", "PURPOSE_DAILY_CYCLE", "PURPOSE_PANEL_INTERPRETATION", "PERSONA_AGENT_TOOL_PROFILE",
+    "PURPOSES", "PURPOSE_DAILY_CYCLE", "PURPOSE_PANEL_INTERPRETATION", "PURPOSE_RESEARCH_READONLY",
+    "PERSONA_AGENT_TOOL_PROFILE", "PERSONA_RESEARCH_READONLY_TOOL_PROFILE",
     "PERSONA_CAPABILITY_SNAPSHOT_TOOL", "CAPABILITY_SNAPSHOT_SCHEMA_VERSION",
     "RECALL_REQUIRED_BEFORE_PROPOSAL", "RECALL_REQUIRED_MESSAGE",
     "http_memory_get", "http_capability_get",

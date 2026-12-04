@@ -203,7 +203,7 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
     description:
       "Read this session's bound capability snapshot separating effective (invocable now), " +
       "requestable (discoverable for this tenant), and unknown or degraded capabilities. " +
-      "Read-only; daily-cycle runs only; subject and tenant are bound by the host.",
+      "Read-only; authorized daily-cycle or research-readonly runs only; subject and tenant are bound by the host.",
     parameters: capabilitySnapshotParameters,
   },
   {

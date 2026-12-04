@@ -57,7 +57,7 @@ import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Literal, Optional, Tuple
 
 import httpx
 from fastapi import FastAPI, Header, Request
@@ -75,7 +75,9 @@ from persona_tool_broker import (
     adapter_memory_credential,
     BrokerConfig as PersonaToolBrokerConfig,
     BrokerRefusal as PersonaToolBrokerRefusal,
+    CapabilityCallError as PersonaToolCapabilityCallError,
     GatewayCatalogError as PersonaToolGatewayCatalogError,
+    PURPOSE_RESEARCH_READONLY,
     PersonaToolBroker,
     http_capability_get as _persona_tool_http_capability_get,
     http_memory_get as _persona_tool_http_memory_get,
@@ -129,8 +131,10 @@ from assistant_provider_runtime import (
 from integrations.openclaw.adapter.agora_servant import ensure_agora_servant_agent
 from integrations.openclaw.persona_agent_sync import (
     agent_registry_lock,
+    assert_persona_research_readonly_tool_profile,
     desired_agent_spec,
     persona_agent_runtime_policy,
+    persona_research_readonly_runtime_policy,
     sync_persona_agents,
 )
 from integrations.openclaw.persona_memory_bridge import materialize_persona_memory_from_api
@@ -3102,10 +3106,13 @@ class OpenClawPersonaOpinionEnsureRequest(BaseModel):
 
 
 class OpenClawTradingPersonaEnsureRequest(BaseModel):
-    """Registry record of one trading persona to reconcile into its own agent.
+    """Registry record of one persona to reconcile into its own agent.
 
     The harness (``metadata.persona_harness``) travels with the Persona owner
     record and is validated by the shared SOUL renderer; it is never invented.
+    ``profile_scope`` defaults closed to ``ordinary``; ``research_readonly``
+    requires an explicitly opted-in ``research_only`` persona with
+    ``execution_authority='none'`` and live Persona owner authorization.
     """
 
     model_config = {"extra": "forbid"}
@@ -3113,6 +3120,8 @@ class OpenClawTradingPersonaEnsureRequest(BaseModel):
     persona: Dict[str, Any]
     workspace_ref: str
     model_routing: Optional[Dict[str, Any]] = None
+    profile_scope: Literal["ordinary", "research_readonly"] = "ordinary"
+    snapshot_id: Optional[str] = Field(default=None, min_length=1, max_length=160)
 
     @model_validator(mode="after")
     def validate_trading_persona(self) -> "OpenClawTradingPersonaEnsureRequest":
@@ -3125,6 +3134,28 @@ class OpenClawTradingPersonaEnsureRequest(BaseModel):
         workspace = Path(str(self.workspace_ref or "").strip()).resolve()
         if workspace != expected or _OPENCLAW_AGENT_WORKSPACE_ROOT not in workspace.parents:
             raise ValueError("workspace_ref does not match the trading persona agent")
+        persona_meta = self.persona.get("metadata") if isinstance(self.persona.get("metadata"), dict) else {}
+        if self.profile_scope == "ordinary":
+            if persona_meta.get("research_readonly_enabled") is True:
+                raise ValueError("research_readonly persona cannot be provisioned with ordinary trading profile")
+            return self
+        from services.control_plane.persona.persona_policy_resolver import non_trading_identity_source
+
+        if not str(self.persona.get("tenant_id") or "").strip():
+            raise ValueError("research_readonly ensure requires an explicit persona tenant_id")
+        if str(self.persona.get("lifecycle_state") or "") != "research_only":
+            raise ValueError("research_readonly ensure requires lifecycle_state='research_only'")
+        if str(self.persona.get("status") or "active") != "active":
+            raise ValueError("research_readonly ensure requires status='active'")
+        if (
+            persona_meta.get("research_readonly_enabled") is not True
+            or str(persona_meta.get("execution_authority") or "").strip() != "none"
+        ):
+            raise ValueError(
+                "research_readonly ensure requires metadata.research_readonly_enabled=true and execution_authority='none'"
+            )
+        if non_trading_identity_source(self.persona) is not None:
+            raise ValueError("research_readonly ensure rejects consult_panel and agora_servant personas")
         return self
 
 
@@ -3565,19 +3596,77 @@ def _gateway_state_memory_materializer(
     return result
 
 
+def _verify_research_readonly_ensure_authority(
+    persona_id: str,
+    *,
+    tenant_id: str,
+    snapshot_id: Optional[str] = None,
+) -> str:
+    """Independently verify bounded research_readonly authority with the real Persona owner."""
+    capability_get = getattr(_PERSONA_TOOL_BROKER, "_capability_get", None)
+    if capability_get is None:
+        raise RuntimeError("persona_owner_unconfigured_for_research_readonly_ensure")
+    try:
+        owner_payload = capability_get(
+            persona_id,
+            tenant_id=tenant_id,
+            run_purpose=PURPOSE_RESEARCH_READONLY,
+            snapshot_id=snapshot_id,
+        )
+    except PersonaToolCapabilityCallError as exc:
+        if exc.status_code in (401, 403, 404):
+            raise ValueError(f"research_readonly_owner_authorization_denied:{exc.reason}") from exc
+        raise RuntimeError(f"persona_owner_unavailable_for_research_readonly_ensure:{exc.reason}") from exc
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(
+            f"persona_owner_unavailable_for_research_readonly_ensure:{type(exc).__name__}"
+        ) from exc
+    try:
+        resolved_snapshot, _ = PersonaToolBroker._verify_research_readonly_owner_payload(
+            persona_id,
+            owner_payload,
+            expected_snapshot_id=str(snapshot_id or "").strip(),
+        )
+    except PersonaToolBrokerRefusal as exc:
+        raise ValueError(
+            f"research_readonly_owner_authorization_denied:{exc.message or exc.reason}"
+        ) from exc
+    return resolved_snapshot
+
+
 def _sync_trading_persona_agent(req: OpenClawTradingPersonaEnsureRequest) -> Dict[str, Any]:
     """Create/update the persona's own agent; memory failure degrades, never hides."""
 
     persona = dict(req.persona)
     persona["workspace_ref"] = req.workspace_ref
-    spec = desired_agent_spec(persona, route_policy=req.model_routing)
+    is_research_readonly = req.profile_scope == PURPOSE_RESEARCH_READONLY
+    resolved_snapshot_id: Optional[str] = None
+    if is_research_readonly:
+        persona_id = str(persona.get("persona_id") or persona.get("id") or "").strip()
+        tenant_id = str(persona.get("tenant_id") or "").strip()
+        resolved_snapshot_id = _verify_research_readonly_ensure_authority(
+            persona_id,
+            tenant_id=tenant_id,
+            snapshot_id=req.snapshot_id,
+        )
+        runtime_policy = persona_research_readonly_runtime_policy()
+        materializer = None
+    else:
+        runtime_policy = persona_agent_runtime_policy()
+        materializer = _gateway_state_memory_materializer
+    spec = desired_agent_spec(
+        persona,
+        route_policy=req.model_routing,
+        profile_scope=req.profile_scope,
+    )
     report = sync_persona_agents(
         [persona],
         runner=_gateway_state_agent_runner,
         soul_writer=_gateway_state_soul_writer,
-        memory_materializer=_gateway_state_memory_materializer,
+        memory_materializer=materializer,
         route_policy_resolver=(lambda _persona: req.model_routing) if req.model_routing else None,
-        runtime_policy=persona_agent_runtime_policy(),
+        runtime_policy=runtime_policy,
+        profile_scope=req.profile_scope,
     ).to_dict()
     memory_failures = [
         item for item in report["failed"]
@@ -3592,12 +3681,15 @@ def _sync_trading_persona_agent(req: OpenClawTradingPersonaEnsureRequest) -> Dic
         status = "updated"
     else:
         status = "unknown"
-    memory = (
-        {"status": "degraded", "reason": str(memory_failures[0]["error"])[:300]}
-        if memory_failures
-        else {"status": "materialized" if spec.persona_id in report["memory_materialized"] else "not_requested"}
-    )
-    return {
+    if is_research_readonly:
+        memory: Dict[str, Any] = {"status": "disabled_for_research_readonly"}
+    else:
+        memory = (
+            {"status": "degraded", "reason": str(memory_failures[0]["error"])[:300]}
+            if memory_failures
+            else {"status": "materialized" if spec.persona_id in report["memory_materialized"] else "not_requested"}
+        )
+    out: Dict[str, Any] = {
         "status": status,
         "agent_id": spec.persona_id,
         "model_id": f"openclaw/{spec.persona_id}",
@@ -3606,9 +3698,13 @@ def _sync_trading_persona_agent(req: OpenClawTradingPersonaEnsureRequest) -> Dic
         "model_policy": spec.model_policy(),
         "routing_mode": spec.routing_mode,
         "workspace_ref": spec.workspace,
-        "tool_profile": persona_agent_runtime_policy()["tools"],
+        "tool_profile": runtime_policy["tools"],
         "memory": memory,
     }
+    if is_research_readonly:
+        out["profile_scope"] = PURPOSE_RESEARCH_READONLY
+        out["snapshot_id"] = resolved_snapshot_id
+    return out
 
 
 def _refresh_trading_persona_memory(
@@ -4055,6 +4151,19 @@ def materialize_trading_persona_memory(req: OpenClawPersonaMemoryRefreshRequest)
         OpenClawTradingPersonaEnsureRequest(
             persona={"persona_id": req.persona_id}, workspace_ref=req.workspace_ref
         )
+        try:
+            agent_entry = _persona_agent_registry_lookup(req.persona_id)
+        except Exception:  # noqa: BLE001 - best-effort check when Gateway registry is unconfigured
+            agent_entry = None
+        if isinstance(agent_entry, dict) and isinstance(agent_entry.get("tools"), dict):
+            is_readonly = False
+            try:
+                assert_persona_research_readonly_tool_profile(agent_entry["tools"])
+                is_readonly = True
+            except ValueError:
+                is_readonly = False
+            if is_readonly:
+                raise ValueError("memory materialization is denied for research_readonly persona agents")
         result = _refresh_trading_persona_memory(req.persona_id, req.workspace_ref, req.query, req.tags)
     except ValueError as exc:
         return JSONResponse(

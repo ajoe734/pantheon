@@ -3335,3 +3335,707 @@ def test_prereq_p0b_fail_closed_negatives_stale_missing_split_version_revocation
         assert r_rev.status_code == 200
         assert r_rev.body["result"]["owner_status"] == "revoked"
         assert r_rev.body["result"]["effective"] == []
+
+
+def test_p0b_research_readonly_second_tenant_end_to_end_owner_adapter_broker_and_direct_refusals(
+    tmp_path, monkeypatch
+):
+    """End-to-end real Persona owner + real Adapter HTTP + real Broker + plugin runtime proof for bounded research_readonly."""
+    from unittest.mock import patch
+    from fastapi.testclient import TestClient
+    import main as adapter_main
+    from integrations.openclaw.persona_agent_sync import (
+        PERSONA_CAPABILITY_SNAPSHOT_TOOL,
+        PERSONA_RESEARCH_READONLY_TOOL_PROFILE,
+        persona_research_readonly_runtime_policy,
+    )
+    from persona_tool_broker import (
+        DEFAULT_RUN_LIMITS,
+        PLUGIN_ID,
+        PURPOSE_RESEARCH_READONLY,
+        _schema_digest,
+    )
+
+    now = [1_700_000_000.0]
+    persona_client, persona_owner, _, upsert_snap, capability_get, persona_svc_headers = _seed_persona_owner_app(
+        tmp_path, monkeypatch
+    )
+    upsert_snap(snapshot_id="snap-alpha-daily-v1", persona_id=ALPHA, tenant_id="tenant-alpha")
+
+    svc_hdr = persona_svc_headers("tenant-beta")
+    BETA_RO = "persona-beta-ro-pilot"
+    BETA_DEFAULT = "persona-beta-default-ro"
+
+    # Seed opted-in research_readonly pilot in separate tenant-beta (lifecycle: draft -> research_only).
+    assert persona_client.post(
+        "/api/personas",
+        headers=svc_hdr,
+        json={
+            "actor_id": "operator-bff",
+            "persona_id": BETA_RO,
+            "name": "Beta Research Readonly Pilot",
+            "mandate": "Bounded read-only capability acceptance",
+            "lifecycle_state": "draft",
+            "tenant_id": "tenant-beta",
+            "metadata": {"research_readonly_enabled": True, "execution_authority": "none"},
+        },
+    ).status_code == 201
+    assert persona_client.patch(
+        f"/api/personas/{BETA_RO}/lifecycle",
+        headers=svc_hdr,
+        json={"actor_id": "operator-bff", "target_state": "research_only"},
+    ).status_code == 200
+
+    # Seed non-opted-in research_only persona in tenant-beta (must default closed).
+    assert persona_client.post(
+        "/api/personas",
+        headers=svc_hdr,
+        json={
+            "actor_id": "operator-bff",
+            "persona_id": BETA_DEFAULT,
+            "name": "Beta Default Research Only",
+            "mandate": "Not opted into research_readonly",
+            "lifecycle_state": "draft",
+            "tenant_id": "tenant-beta",
+            "metadata": {"execution_authority": "none"},
+        },
+    ).status_code == 201
+    assert persona_client.patch(
+        f"/api/personas/{BETA_DEFAULT}/lifecycle",
+        headers=svc_hdr,
+        json={"actor_id": "operator-bff", "target_state": "research_only"},
+    ).status_code == 200
+
+    # Upsert two revisions (v1 and v2) for BETA_RO with tenant-scoped requestable items + hidden leaks.
+    def _put_ro_snap(snap_id: str, *, requestable: List[Dict[str, Any]], access_status: str = "active", rev: str = "ro-rev-1"):
+        resp = persona_client.put(
+            f"/api/personas/{BETA_RO}/capability-snapshots/{snap_id}",
+            headers=svc_hdr,
+            json={
+                "actor_id": "operator-bff",
+                "snapshot_id": snap_id,
+                "persona_id": BETA_RO,
+                "capabilities": ["research_readonly"],
+                "effective_tools": ["read", PERSONA_CAPABILITY_SNAPSHOT_TOOL],
+                "effective_workflows": ["research_readonly"],
+                "restrictions": ["read_only", "no_trading", "no_proposal_submit", "no_shared_memory"],
+                "generated_at": "2026-12-04T00:00:00Z",
+                "source_refs": [f"persona-owner://{snap_id}"],
+                "metadata": {
+                    "scope": "research_readonly",
+                    "tenant_id": "tenant-beta",
+                    "access_status": access_status,
+                    "profile_revision": rev,
+                    "requestable_capabilities": requestable,
+                },
+            },
+        )
+        assert resp.status_code == 200, resp.text
+
+    _put_ro_snap(
+        "cap-beta-ro-v1",
+        requestable=[
+            {
+                "capability_id": "cap-beta-research-v1",
+                "name": "Beta Research V1",
+                "description": "Disclosable read-only beta capability",
+                "tenant_id": "tenant-beta",
+                "disclosable": True,
+                "side_effects": "read_only",
+            },
+            {
+                "capability_id": "cap-beta-hidden-secret",
+                "name": "Hidden Beta",
+                "tenant_id": "tenant-beta",
+                "disclosable": False,
+            },
+            {
+                "capability_id": "cap-alpha-foreign",
+                "name": "Foreign Alpha",
+                "tenant_id": "tenant-alpha",
+                "disclosable": True,
+            },
+        ],
+        rev="ro-rev-1",
+    )
+    _put_ro_snap(
+        "cap-beta-ro-v2",
+        requestable=[
+            {
+                "capability_id": "cap-beta-research-v1",
+                "name": "Beta Research V1",
+                "description": "Disclosable read-only beta capability",
+                "tenant_id": "tenant-beta",
+                "disclosable": True,
+                "side_effects": "read_only",
+            },
+            {
+                "capability_id": "cap-beta-research-v2",
+                "name": "Beta Research V2",
+                "description": "Second revision disclosable beta capability",
+                "tenant_id": "tenant-beta",
+                "disclosable": True,
+                "side_effects": "read_only",
+            },
+        ],
+        rev="ro-rev-2",
+    )
+    _put_ro_snap("cap-beta-ro-revoked", requestable=[], access_status="revoked", rev="ro-rev-3")
+
+    ro_profile = persona_research_readonly_runtime_policy()["tools"]
+    agents_by_id = {
+        ALPHA: {"id": ALPHA, "model": "anthropic/claude-opus-4-8", "tools": _profile()},
+        BETA_RO: {"id": BETA_RO, "model": "anthropic/claude-opus-4-8", "tools": ro_profile},
+        BETA_DEFAULT: {"id": BETA_DEFAULT, "model": "anthropic/claude-opus-4-8", "tools": ro_profile},
+    }
+    gw_down = {"fail": False}
+
+    def _gw_rpc(method: str, params=None, *, timeout_seconds=None):
+        if gw_down["fail"]:
+            raise RuntimeError("gateway_unreachable")
+        if method == "config.get":
+            return {"valid": True, "config": {"agents": {"list": [copy.deepcopy(v) for v in agents_by_id.values()]}}}
+        if method == "tools.effective":
+            aid = (params or {}).get("agentId") or ALPHA
+            allowed_plugin = [PERSONA_CAPABILITY_SNAPSHOT_TOOL] if aid != ALPHA else list(PERSONA_BROKERED_TOOLS)
+            return {
+                "agentId": aid,
+                "profile": "minimal",
+                "groups": [
+                    {
+                        "id": "core",
+                        "label": "Built-in",
+                        "source": "core",
+                        "tools": [{"id": "read", "label": "Read", "description": "Read workspace file", "rawDescription": "Read workspace file", "source": "core"}],
+                    },
+                    {
+                        "id": "plugin",
+                        "label": "Plugins",
+                        "source": "plugin",
+                        "tools": [
+                            {"id": t, "label": t, "description": f"Tool {t}", "rawDescription": f"Tool {t}", "source": "plugin", "pluginId": PLUGIN_ID}
+                            for t in allowed_plugin
+                        ],
+                    },
+                ],
+            }
+        if method == "status":
+            return {"runtimeVersion": "2026.7.1"}
+        raise AssertionError(method)
+
+    snap_schema = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "query": {"type": "string", "maxLength": 200},
+            "cursor": {"type": "string", "maxLength": 512},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+            "include_schema_ref": {"type": "string", "maxLength": 200},
+        },
+    }
+    snap_digest = _schema_digest(snap_schema)
+
+    broker_cfg = BrokerConfig(
+        enabled=True,
+        token=TOKEN,
+        registry_ttl_seconds=0.0,
+        state_path=str(tmp_path / "p0b_ro_broker.sqlite3"),
+        limits={**DEFAULT_RUN_LIMITS, PERSONA_CAPABILITY_SNAPSHOT_TOOL: 30},
+    )
+    broker = PersonaToolBroker(
+        broker_cfg,
+        agent_lookup=lambda aid: copy.deepcopy(agents_by_id.get(aid)),
+        memory_get=Memory(),
+        capability_get=capability_get,
+        gateway_catalog_get=adapter_main._persona_gateway_catalog_get,
+        clock=lambda: now[0],
+    )
+
+    svc_adapter_hdrs = {"X-Pantheon-Service-Token": "adapter-svc-secret"}
+    broker_hdrs = {"Authorization": f"Bearer {TOKEN}"}
+
+    with patch.object(adapter_main._OPENCLAW_AGENT_PROVIDER, "_gateway_call", side_effect=_gw_rpc), patch.multiple(
+        adapter_main,
+        _PERSONA_TOOL_BROKER_CONFIG=broker_cfg,
+        _PERSONA_TOOL_BROKER=broker,
+        _ASSISTANT_SERVICE_TOKEN="adapter-svc-secret",
+        _ASSISTANT_SERVICE_AUTH_REQUIRED=True,
+    ):
+        client = TestClient(adapter_main.app)
+
+        # 1. Default-closed & cross-scope registration refusals.
+        # Non-opted-in persona fails closed.
+        r_def = client.post(
+            "/api/openclaw-adapter/agents/persona-tools/runs",
+            headers=svc_adapter_hdrs,
+            json={"persona_id": BETA_DEFAULT, "purpose": PURPOSE_RESEARCH_READONLY, "session_user": "s-def", "tenant_id": "tenant-beta"},
+        )
+        assert r_def.status_code == 403 and r_def.json()["reason"] == "research_readonly_not_authorized"
+        # Ordinary trading persona cannot register research_readonly.
+        r_ord_ro = client.post(
+            "/api/openclaw-adapter/agents/persona-tools/runs",
+            headers=svc_adapter_hdrs,
+            json={"persona_id": ALPHA, "purpose": PURPOSE_RESEARCH_READONLY, "session_user": "s-ord-ro", "tenant_id": "tenant-alpha"},
+        )
+        assert r_ord_ro.status_code == 403 and r_ord_ro.json()["reason"] == "profile_not_research_readonly"
+        # research_readonly pilot cannot register daily_cycle or panel_interpretation.
+        for bad_purpose in ("daily_cycle", "panel_interpretation"):
+            r_bad_p = client.post(
+                "/api/openclaw-adapter/agents/persona-tools/runs",
+                headers=svc_adapter_hdrs,
+                json={"persona_id": BETA_RO, "purpose": bad_purpose, "session_user": f"s-{bad_purpose}", "tenant_id": "tenant-beta"},
+            )
+            assert r_bad_p.status_code == 403 and r_bad_p.json()["reason"] == "purpose_not_allowed_for_profile"
+        # Missing tenant_id is rejected 422.
+        r_notenant = client.post(
+            "/api/openclaw-adapter/agents/persona-tools/runs",
+            headers=svc_adapter_hdrs,
+            json={"persona_id": BETA_RO, "purpose": PURPOSE_RESEARCH_READONLY, "session_user": "s-notenant"},
+        )
+        assert r_notenant.status_code == 422 and r_notenant.json()["reason"] == "tenant_required"
+        # Cross-tenant registration is rejected 404.
+        r_xtenant = client.post(
+            "/api/openclaw-adapter/agents/persona-tools/runs",
+            headers=svc_adapter_hdrs,
+            json={"persona_id": BETA_RO, "purpose": PURPOSE_RESEARCH_READONLY, "session_user": "s-xt", "tenant_id": "tenant-alpha", "snapshot_id": "cap-beta-ro-v1"},
+        )
+        assert r_xtenant.status_code == 404 and r_xtenant.json()["reason"] == "capability_snapshot_not_found"
+        # Revoked snapshot cannot register.
+        r_rev_reg = client.post(
+            "/api/openclaw-adapter/agents/persona-tools/runs",
+            headers=svc_adapter_hdrs,
+            json={"persona_id": BETA_RO, "purpose": PURPOSE_RESEARCH_READONLY, "session_user": "s-rev-reg", "tenant_id": "tenant-beta", "snapshot_id": "cap-beta-ro-revoked"},
+        )
+        assert r_rev_reg.status_code == 403 and r_rev_reg.json()["reason"] == "research_readonly_not_authorized"
+
+        # 2. Register two-tenant sessions: tenant-alpha ordinary daily_cycle + tenant-beta research_readonly v1 & v2.
+        reg_alpha = client.post(
+            "/api/openclaw-adapter/agents/persona-tools/runs",
+            headers=svc_adapter_hdrs,
+            json={"persona_id": ALPHA, "purpose": "daily_cycle", "session_user": "s-alpha-1", "tenant_id": "tenant-alpha", "snapshot_id": "snap-alpha-daily-v1"},
+        )
+        assert reg_alpha.status_code == 201, reg_alpha.text
+        reg_beta_1 = client.post(
+            "/api/openclaw-adapter/agents/persona-tools/runs",
+            headers=svc_adapter_hdrs,
+            json={"persona_id": BETA_RO, "purpose": PURPOSE_RESEARCH_READONLY, "session_user": "s-beta-1", "tenant_id": "tenant-beta", "snapshot_id": "cap-beta-ro-v1"},
+        )
+        assert reg_beta_1.status_code == 201, reg_beta_1.text
+        beta_run_1 = reg_beta_1.json()["run"]
+        assert beta_run_1["purpose"] == PURPOSE_RESEARCH_READONLY
+        assert beta_run_1["snapshot_id"] == "cap-beta-ro-v1"
+        assert beta_run_1["tenant_id"] == "tenant-beta"
+
+        reg_beta_2 = client.post(
+            "/api/openclaw-adapter/agents/persona-tools/runs",
+            headers=svc_adapter_hdrs,
+            json={"persona_id": BETA_RO, "purpose": PURPOSE_RESEARCH_READONLY, "session_user": "s-beta-2", "tenant_id": "tenant-beta", "snapshot_id": "cap-beta-ro-v2"},
+        )
+        assert reg_beta_2.status_code == 201, reg_beta_2.text
+        beta_run_2 = reg_beta_2.json()["run"]
+        assert beta_run_2["snapshot_id"] == "cap-beta-ro-v2"
+
+        def _invoke_ro(session_user: str, run_id: str, tc_id: str, params: Dict[str, Any]):
+            sk = f"agent:{BETA_RO}:openresponses-user:{session_user}"
+            hook_rt = {
+                "plugin_id": PLUGIN_ID,
+                "plugin_version": "1.0.0",
+                "provenance": "llm_input_observed",
+                "agent_id": BETA_RO,
+                "session_key": sk,
+                "run_id": run_id,
+                "observed_at_ms": int(now[0] * 1000),
+                "tools": [
+                    {
+                        "name": PERSONA_CAPABILITY_SNAPSHOT_TOOL,
+                        "parameters": snap_schema,
+                        "schema_digest": snap_digest,
+                        "schema_transformed": False,
+                    }
+                ],
+            }
+            call_rt = {
+                "plugin_id": PLUGIN_ID,
+                "plugin_version": "1.0.0",
+                "provenance": "tool_factory_registered",
+                "agent_id": BETA_RO,
+                "session_key": sk,
+                "observed_at_ms": int(now[0] * 1000),
+                "tools": [
+                    {
+                        "name": PERSONA_CAPABILITY_SNAPSHOT_TOOL,
+                        "parameters": snap_schema,
+                        "schema_digest": snap_digest,
+                    }
+                ],
+            }
+            ar = client.post(
+                "/internal/persona-tools/v1/authorize",
+                headers=broker_hdrs,
+                json={
+                    "tool": PERSONA_CAPABILITY_SNAPSHOT_TOOL,
+                    "agent_id": BETA_RO,
+                    "run_id": run_id,
+                    "session_key": sk,
+                    "tool_call_id": tc_id,
+                    "params": params,
+                    "plugin_runtime": hook_rt,
+                },
+            )
+            assert ar.status_code == 200, ar.text
+            assert ar.json()["allowed_tools"] == [PERSONA_CAPABILITY_SNAPSHOT_TOOL]
+            return client.post(
+                "/internal/persona-tools/v1/call",
+                headers=broker_hdrs,
+                json={
+                    "tool": PERSONA_CAPABILITY_SNAPSHOT_TOOL,
+                    "agent_id": BETA_RO,
+                    "run_id": run_id,
+                    "session_key": sk,
+                    "tool_call_id": tc_id,
+                    "params": params,
+                    "plugin_runtime": call_rt,
+                },
+            )
+
+        # 3. Verify Session 1 (v1): real verified snapshot + schema, no hidden/foreign counts, matching owner readback.
+        c_b1 = _invoke_ro("s-beta-1", "r-beta-1", "tc-b1-1", {"include_schema_ref": PERSONA_CAPABILITY_SNAPSHOT_TOOL})
+        assert c_b1.status_code == 200, c_b1.text
+        res_b1 = c_b1.json()["result"]
+        assert res_b1["purpose"] == PURPOSE_RESEARCH_READONLY
+        assert res_b1["tenant_id"] == "tenant-beta"
+        assert res_b1["snapshot_id"] == "cap-beta-ro-v1"
+        assert res_b1["owner_status"] == "ok" and res_b1["gateway_status"] == "ok"
+        assert [e["capability_id"] for e in res_b1["effective"]] == [PERSONA_CAPABILITY_SNAPSHOT_TOOL]
+        eff_snap = res_b1["effective"][0]
+        assert eff_snap["invocable"] is True and eff_snap["availability_status"] == "verified"
+        assert eff_snap["server_id"] == PLUGIN_ID and eff_snap["version"] == "1.0.0"
+        assert eff_snap["schema_digest"] == snap_digest and eff_snap["schema_provenance"] == "llm_input_observed"
+        assert [u["capability_id"] for u in res_b1["unknown_or_degraded"]] == ["read"]
+        assert [r["capability_id"] for r in res_b1["requestable"]] == ["cap-beta-research-v1"]
+        assert res_b1["pagination"]["total_visible"] == 3  # 1 effective + 1 requestable + 1 unknown (0 hidden/foreign leaked)
+        assert res_b1["schema_lookup"]["status"] == "found"
+        assert res_b1["schema_lookup"]["schema"] == snap_schema
+        assert res_b1["schema_lookup"]["schema_digest"] == snap_digest
+
+        # Independent owner HTTP readback and broker run record match exact snapshot_id.
+        run_rec_b1 = client.get(
+            f"/api/openclaw-adapter/agents/persona-tools/runs/{beta_run_1['run_ref']}",
+            headers=svc_adapter_hdrs,
+        ).json()["record"]
+        owner_rb_b1 = persona_client.get(
+            f"/api/personas/{BETA_RO}/action-capability",
+            params={"run_purpose": PURPOSE_RESEARCH_READONLY, "snapshot_id": "cap-beta-ro-v1"},
+            headers=persona_svc_headers("tenant-beta"),
+        )
+        assert owner_rb_b1.status_code == 200
+        assert owner_rb_b1.json()["snapshot_id"] == res_b1["snapshot_id"] == run_rec_b1["snapshot_id"] == "cap-beta-ro-v1"
+        assert run_rec_b1["calls"][0]["canonical_ids"] == ["capability_snapshot:cap-beta-ro-v1"]
+
+        # 4. Verify Session 2 (v2) sees v2 requestable capability while Session 1 retains v1 without gaining v2.
+        c_b2 = _invoke_ro("s-beta-2", "r-beta-2", "tc-b2-1", {})
+        assert c_b2.status_code == 200
+        assert [r["capability_id"] for r in c_b2.json()["result"]["requestable"]] == [
+            "cap-beta-research-v1",
+            "cap-beta-research-v2",
+        ]
+        c_b1_again = _invoke_ro("s-beta-1", "r-beta-1", "tc-b1-2", {})
+        assert c_b1_again.status_code == 200
+        assert c_b1_again.json()["result"]["snapshot_id"] == "cap-beta-ro-v1"
+        assert [r["capability_id"] for r in c_b1_again.json()["result"]["requestable"]] == ["cap-beta-research-v1"]
+
+        # 5. Direct broker call refusals: proposal, memory (facts & own), mental model, shell/write/trading/capital/consultation.
+        sk_b1 = f"agent:{BETA_RO}:openresponses-user:s-beta-1"
+        for forbidden_tool, bad_params in (
+            ("persona_proposal_submit", {"kind": "no_action", "reason": "x", "evidence_refs": [], "none_applicable_reason": "x"}),
+            ("persona_memory_recall", {"query": "shared tenant facts", "bank": "facts"}),
+            ("persona_memory_recall", {"query": "foreign private", "bank": "own"}),
+            ("persona_mental_model_read", {}),
+            ("exec", {"cmd": "id"}),
+            ("write", {"path": "x"}),
+            ("order_place", {}),
+            ("paper_book_write", {}),
+            ("runtime_binding_set", {}),
+            ("capital_allocate", {}),
+            ("consultation_convene", {}),
+        ):
+            r_auth = client.post(
+                "/internal/persona-tools/v1/authorize",
+                headers=broker_hdrs,
+                json={
+                    "tool": forbidden_tool,
+                    "agent_id": BETA_RO,
+                    "run_id": "r-beta-1",
+                    "session_key": sk_b1,
+                    "tool_call_id": f"tc-forbid-{forbidden_tool}",
+                    "params": bad_params,
+                },
+            )
+            assert r_auth.status_code == 403 and r_auth.json()["reason"] == "tool_outside_profile"
+
+        # Defense-in-depth: even bypassing profile directly into broker._execute refuses proposal/memory/mental_model.
+        raw_run = {"run_ref": beta_run_1["run_ref"], "purpose": PURPOSE_RESEARCH_READONLY, "persona_id": BETA_RO}
+        for direct_tool, direct_params in (
+            ("persona_proposal_submit", {"kind": "no_action", "reason": "x", "evidence_refs": [], "none_applicable_reason": "x"}),
+            ("persona_memory_recall", {"query": "x", "bank": "facts"}),
+            ("persona_memory_recall", {"query": "x", "bank": "own"}),
+            ("persona_mental_model_read", {}),
+        ):
+            with pytest.raises(BrokerRefusal) as exc_info:
+                broker._execute(direct_tool, direct_params, BETA_RO, raw_run)
+            assert exc_info.value.status_code == 403 and exc_info.value.reason == "tool_not_allowed_for_purpose"
+
+        # Forged identity parameter in snapshot call -> 422 invalid_parameters.
+        c_forged = _invoke_ro("s-beta-1", "r-beta-1", "tc-b1-forged", {"tenant_id": "tenant-alpha"})
+        assert c_forged.status_code == 422 and c_forged.json()["reason"] == "invalid_parameters"
+
+        # 6. Gateway outage fails closed; persona suspension immediately revokes active session & blocks new registration.
+        gw_down["fail"] = True
+        c_gw_down = _invoke_ro("s-beta-2", "r-beta-2", "tc-b2-gwdown", {})
+        assert c_gw_down.status_code == 200
+        assert c_gw_down.json()["result"]["gateway_status"] == "unavailable"
+        assert c_gw_down.json()["result"]["effective"] == []
+        gw_down["fail"] = False
+
+        rec_ro = persona_owner._records.get(BETA_RO)
+        persona_owner._records.compare_and_set(BETA_RO, rec_ro, dict(rec_ro, status="suspended"))
+        c_rev = _invoke_ro("s-beta-2", "r-beta-2", "tc-b2-revoked", {})
+        assert c_rev.status_code == 200
+        assert c_rev.json()["result"]["owner_status"] == "revoked"
+        assert c_rev.json()["result"]["effective"] == []
+        r_after_rev = client.post(
+            "/api/openclaw-adapter/agents/persona-tools/runs",
+            headers=svc_adapter_hdrs,
+            json={"persona_id": BETA_RO, "purpose": PURPOSE_RESEARCH_READONLY, "session_user": "s-beta-3", "tenant_id": "tenant-beta", "snapshot_id": "cap-beta-ro-v2"},
+        )
+        assert r_after_rev.status_code == 403 and r_after_rev.json()["reason"] == "research_readonly_not_authorized"
+        assert PERSONA_RESEARCH_READONLY_TOOL_PROFILE["allow"] == ["read", PERSONA_CAPABILITY_SNAPSHOT_TOOL]
+
+
+def test_p0b_research_readonly_real_compiled_plugin_http_roundtrip(tmp_path, monkeypatch):
+    """Real compiled Node.js plugin -> real HTTP Adapter/Broker -> real HTTP Persona write_owner round-trip."""
+    from unittest.mock import patch
+    import httpx
+    import main as adapter_main
+    from integrations.openclaw.persona_agent_sync import (
+        PERSONA_CAPABILITY_SNAPSHOT_TOOL,
+        persona_research_readonly_runtime_policy,
+    )
+    from persona_tool_broker import (
+        PLUGIN_ID,
+        PURPOSE_RESEARCH_READONLY,
+        http_capability_get,
+    )
+    from services.persona.write_owner import (
+        PersistentCapabilitySnapshotOwner,
+        PersistentPersonaOwner,
+        create_app as create_persona_app,
+    )
+
+    plugin_path = _build_plugin()
+    monkeypatch.setenv("PERSONA_AUTH_MODE", "strict")
+    monkeypatch.setenv("PERSONA_JWT_SECRET", "p0b-ro-rt-jwt-secret")
+    monkeypatch.setenv("PANTHEON_PERSONA_SERVICE_TOKEN", "p0b-ro-rt-persona-tok")
+    monkeypatch.setenv("PANTHEON_PERSONA_SERVICE_ACTOR_ID", "operator-bff")
+
+    persona_owner = PersistentPersonaOwner.from_json_path(tmp_path / "personas.json")
+    cap_owner = PersistentCapabilitySnapshotOwner.from_json_path(tmp_path / "caps.json")
+    persona_app = create_persona_app(persona_owner, capability_owner=cap_owner)
+    p_server, p_thread, p_port = _serve(persona_app)
+
+    pilot_id = "persona-ro-live-http"
+    ro_profile = persona_research_readonly_runtime_policy()["tools"]
+    adapter_svc_tok = "p0b-ro-rt-adapter-svc"
+    broker_tok = "p0b-ro-rt-broker-tok"
+    broker_cfg = BrokerConfig(
+        enabled=True,
+        token=broker_tok,
+        registry_ttl_seconds=0.0,
+        state_path=str(tmp_path / "broker_http.sqlite3"),
+        persona_api_url=f"http://127.0.0.1:{p_port}",
+        persona_auth_token="p0b-ro-rt-persona-tok",
+    )
+
+    def _gw_rpc(method: str, params=None, *, timeout_seconds=None):
+        if method == "config.get":
+            return {
+                "valid": True,
+                "config": {"agents": {"list": [{"id": pilot_id, "model": "anthropic/claude-opus-4-8", "tools": ro_profile}]}},
+            }
+        if method == "tools.effective":
+            return {
+                "agentId": pilot_id,
+                "profile": "minimal",
+                "groups": [
+                    {
+                        "id": "core",
+                        "label": "Built-in",
+                        "source": "core",
+                        "tools": [{"id": "read", "label": "Read", "description": "Read", "rawDescription": "Read", "source": "core"}],
+                    },
+                    {
+                        "id": "plugin",
+                        "label": "Plugins",
+                        "source": "plugin",
+                        "tools": [
+                            {
+                                "id": PERSONA_CAPABILITY_SNAPSHOT_TOOL,
+                                "label": PERSONA_CAPABILITY_SNAPSHOT_TOOL,
+                                "description": "Snapshot",
+                                "rawDescription": "Snapshot",
+                                "source": "plugin",
+                                "pluginId": PLUGIN_ID,
+                            }
+                        ],
+                    },
+                ],
+            }
+        if method == "status":
+            return {"runtimeVersion": "2026.7.1"}
+        raise AssertionError(method)
+
+    broker = PersonaToolBroker(
+        broker_cfg,
+        agent_lookup=lambda aid: {"id": pilot_id, "tools": copy.deepcopy(ro_profile)} if aid == pilot_id else None,
+        memory_get=Memory(),
+        capability_get=http_capability_get(broker_cfg),
+        gateway_catalog_get=adapter_main._persona_gateway_catalog_get,
+    )
+
+    a_server = None
+    a_thread = None
+    try:
+        p_hdrs = {"Authorization": "Bearer p0b-ro-rt-persona-tok"}
+        assert httpx.post(
+            f"http://127.0.0.1:{p_port}/api/personas",
+            headers=p_hdrs,
+            json={
+                "actor_id": "operator-bff",
+                "persona_id": pilot_id,
+                "name": "Live HTTP RO Pilot",
+                "mandate": "Real compiled plugin HTTP proof",
+                "lifecycle_state": "draft",
+                "tenant_id": "pantheon-dev",
+                "metadata": {"research_readonly_enabled": True, "execution_authority": "none"},
+            },
+        ).status_code == 201
+        assert httpx.patch(
+            f"http://127.0.0.1:{p_port}/api/personas/{pilot_id}/lifecycle",
+            headers=p_hdrs,
+            json={"actor_id": "operator-bff", "target_state": "research_only"},
+        ).status_code == 200
+        assert httpx.put(
+            f"http://127.0.0.1:{p_port}/api/personas/{pilot_id}/capability-snapshots/cap-live-http-v1",
+            headers=p_hdrs,
+            json={
+                "actor_id": "operator-bff",
+                "snapshot_id": "cap-live-http-v1",
+                "persona_id": pilot_id,
+                "capabilities": ["research_readonly"],
+                "effective_tools": ["read", PERSONA_CAPABILITY_SNAPSHOT_TOOL],
+                "restrictions": ["read_only", "no_trading"],
+                "generated_at": "2026-12-04T00:00:00Z",
+                "metadata": {"scope": "research_readonly", "tenant_id": "pantheon-dev"},
+            },
+        ).status_code == 200
+
+        with patch.object(adapter_main._OPENCLAW_AGENT_PROVIDER, "_gateway_call", side_effect=_gw_rpc), patch.multiple(
+            adapter_main,
+            _PERSONA_TOOL_BROKER_CONFIG=broker_cfg,
+            _PERSONA_TOOL_BROKER=broker,
+            _ASSISTANT_SERVICE_TOKEN=adapter_svc_tok,
+            _ASSISTANT_SERVICE_AUTH_REQUIRED=True,
+        ):
+            a_server, a_thread, a_port = _serve(adapter_main.app)
+            reg = httpx.post(
+                f"http://127.0.0.1:{a_port}/api/openclaw-adapter/agents/persona-tools/runs",
+                headers={"X-Pantheon-Service-Token": adapter_svc_tok},
+                json={
+                    "persona_id": pilot_id,
+                    "purpose": PURPOSE_RESEARCH_READONLY,
+                    "session_user": "s-live-http-1",
+                    "tenant_id": "pantheon-dev",
+                    "snapshot_id": "cap-live-http-v1",
+                },
+            )
+            assert reg.status_code == 201, reg.text
+            run_ref = reg.json()["run"]["run_ref"]
+
+            driver_src = """
+import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+const { config, pluginPath, agentId, sessionKey, runId } = JSON.parse(readFileSync(0, "utf8"));
+const mod = await import(pathToFileURL(pluginPath).href);
+const plugin = mod.default;
+let hook, llmHook, factory;
+plugin.register({
+  id: "pantheon-persona-tools",
+  version: "1.0.0",
+  pluginConfig: config,
+  registerTool(f) { factory = f; },
+  on(name, h) { if (name === "llm_input") llmHook = h; else hook = h; },
+});
+const snapSpec = mod.TOOL_SPECS.find((s) => s.name === "persona_capability_snapshot");
+await llmHook({ runId, tools: [{ name: snapSpec.name, description: snapSpec.description, parameters: snapSpec.parameters }] }, { agentId, sessionKey, runId });
+const ctx = { agentId, sessionKey, runId };
+const out = {};
+// 1. Permitted snapshot + schema_ref call.
+const vSnap = await hook({ toolName: "persona_capability_snapshot", params: { include_schema_ref: "persona_capability_snapshot" }, runId, toolCallId: "tc-1" }, ctx);
+const snapTool = factory({ agentId, sessionKey }).find((t) => t.name === "persona_capability_snapshot");
+out.snapHook = vSnap ?? null;
+out.snapResult = (await snapTool.execute("tc-1", { include_schema_ref: "persona_capability_snapshot" })).details;
+// 2. Denied tools in same session.
+out.proposalHook = await hook({ toolName: "persona_proposal_submit", params: {}, runId, toolCallId: "tc-2" }, ctx);
+out.recallFactsHook = await hook({ toolName: "persona_memory_recall", params: { query: "x", bank: "facts" }, runId, toolCallId: "tc-3" }, ctx);
+out.recallOwnHook = await hook({ toolName: "persona_memory_recall", params: { query: "x", bank: "own" }, runId, toolCallId: "tc-4" }, ctx);
+out.mentalHook = await hook({ toolName: "persona_mental_model_read", params: {}, runId, toolCallId: "tc-5" }, ctx);
+process.stdout.write(JSON.stringify(out));
+"""
+            driver = tmp_path / "ro_live_driver.mjs"
+            driver.write_text(driver_src, encoding="utf-8")
+            done = subprocess.run(
+                ["node", str(driver)],
+                input=json.dumps({
+                    "config": {
+                        "brokerUrl": f"http://127.0.0.1:{a_port}/internal/persona-tools/v1",
+                        "brokerToken": broker_tok,
+                    },
+                    "pluginPath": str(plugin_path),
+                    "agentId": pilot_id,
+                    "sessionKey": f"agent:{pilot_id}:openresponses-user:s-live-http-1",
+                    "runId": "run-live-http-1",
+                }),
+                text=True,
+                capture_output=True,
+                timeout=60,
+            )
+            assert done.returncode == 0, done.stderr
+            out = json.loads(done.stdout)
+            assert out["snapHook"] is None
+            res = out["snapResult"]
+            assert res["snapshot_id"] == "cap-live-http-v1"
+            assert res["purpose"] == PURPOSE_RESEARCH_READONLY
+            assert res["tenant_id"] == "pantheon-dev"
+            assert [e["capability_id"] for e in res["effective"]] == [PERSONA_CAPABILITY_SNAPSHOT_TOOL]
+            assert res["effective"][0]["version"] == "1.0.0"
+            assert res["effective"][0]["schema_provenance"] == "llm_input_observed"
+            assert res["schema_lookup"]["status"] == "found"
+            assert res["schema_lookup"]["schema"]["type"] == "object"
+            assert out["proposalHook"]["block"] is True
+            assert out["recallFactsHook"]["block"] is True
+            assert out["recallOwnHook"]["block"] is True
+            assert out["mentalHook"]["block"] is True
+
+            rec = httpx.get(
+                f"http://127.0.0.1:{a_port}/api/openclaw-adapter/agents/persona-tools/runs/{run_ref}",
+                headers={"X-Pantheon-Service-Token": adapter_svc_tok},
+            ).json()["record"]
+            assert rec["snapshot_id"] == "cap-live-http-v1"
+            assert rec["calls"][0]["canonical_ids"] == ["capability_snapshot:cap-live-http-v1"]
+    finally:
+        if a_server is not None:
+            a_server.should_exit = True
+        if a_thread is not None:
+            a_thread.join(timeout=5)
+        p_server.should_exit = True
+        p_thread.join(timeout=5)

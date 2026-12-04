@@ -3310,3 +3310,166 @@ def test_lesson_candidate_cannot_use_meeting_action_request_input_and_today_gove
     assert p2["persona_cycle"]["decisions"][0]["status"] == "rejected"
     assert p2["persona_cycle"]["decisions"][0]["reason"] == "assigned_ticket_and_citation_required"
     assert not [c for c in opened if c.get("meeting_type") == "MT-2"]
+
+
+def test_research_readonly_pilot_stays_outside_daily_cycle_cohort_and_fails_closed_on_escalation(
+    tmp_path, monkeypatch
+):
+    """An opted-in research_readonly pilot stays out of daily trading cohorts and schedules, and revokes fail-closed."""
+    from fastapi.testclient import TestClient
+    from services.persona.persona_cycle_controller import is_daily_cycle_persona
+    from services.persona.write_owner import (
+        PersistentCapabilitySnapshotOwner,
+        PersistentPersonaOwner,
+        create_app,
+    )
+
+    monkeypatch.setenv("PANTHEON_PERSONA_SERVICE_TOKEN", "test-persona-svc-tok")
+    monkeypatch.setenv("PANTHEON_PERSONA_READ_AUTH_REQUIRED", "true")
+    monkeypatch.setenv("PANTHEON_PERSONA_MUTATION_AUTH_REQUIRED", "true")
+    persona_owner = PersistentPersonaOwner.from_json_path(tmp_path / "personas.json")
+    cap_owner = PersistentCapabilitySnapshotOwner.from_json_path(tmp_path / "caps.json")
+    client = TestClient(create_app(persona_owner, capability_owner=cap_owner))
+    svc_hdr = {"Authorization": "Bearer test-persona-svc-tok"}
+
+    # 1. Create opted-in research_readonly pilot in separate tenant (draft -> research_only).
+    created = client.post(
+        "/api/personas",
+        headers=svc_hdr,
+        json={
+            "actor_id": "operator-bff",
+            "persona_id": "persona-p0b-ro-pilot",
+            "name": "P0-B Research Readonly Pilot",
+            "mandate": "Read-only capability snapshot acceptance",
+            "lifecycle_state": "draft",
+            "tenant_id": "pantheon-dev",
+            "metadata": {
+                "research_readonly_enabled": True,
+                "execution_authority": "none",
+            },
+        },
+    )
+    assert created.status_code == 201, created.text
+    adv = client.patch(
+        "/api/personas/persona-p0b-ro-pilot/lifecycle",
+        headers=svc_hdr,
+        json={"actor_id": "operator-bff", "target_state": "research_only"},
+    )
+    assert adv.status_code == 200, adv.text
+    pilot = adv.json()
+
+    # Pilot MUST stay outside trading cohorts / daily-cycle schedules.
+    assert is_daily_cycle_persona(pilot) is False
+
+    # Advancing a research_readonly persona beyond research_only (e.g. consultable) is refused.
+    escalate = client.patch(
+        "/api/personas/persona-p0b-ro-pilot/lifecycle",
+        headers=svc_hdr,
+        json={"actor_id": "operator-bff", "target_state": "consultable"},
+    )
+    assert escalate.status_code in (403, 422)
+
+    # Upserting a research_readonly snapshot with proposal_submit or memory_recall is refused 422.
+    bad_snap = client.put(
+        "/api/personas/persona-p0b-ro-pilot/capability-snapshots/cap-ro-bad",
+        headers=svc_hdr,
+        json={
+            "actor_id": "operator-bff",
+            "snapshot_id": "cap-ro-bad",
+            "persona_id": "persona-p0b-ro-pilot",
+            "capabilities": ["research_readonly"],
+            "effective_tools": ["read", "persona_capability_snapshot", "persona_proposal_submit"],
+            "restrictions": ["read_only"],
+            "generated_at": "2026-12-04T00:00:00Z",
+            "metadata": {"scope": "research_readonly", "tenant_id": "pantheon-dev"},
+        },
+    )
+    assert bad_snap.status_code == 422
+
+    # Valid bounded research_readonly snapshot succeeds.
+    good_snap = client.put(
+        "/api/personas/persona-p0b-ro-pilot/capability-snapshots/cap-ro-v1",
+        headers=svc_hdr,
+        json={
+            "actor_id": "operator-bff",
+            "snapshot_id": "cap-ro-v1",
+            "persona_id": "persona-p0b-ro-pilot",
+            "capabilities": ["research_readonly"],
+            "effective_tools": ["read", "persona_capability_snapshot"],
+            "restrictions": ["read_only", "no_trading", "no_proposal_submit"],
+            "generated_at": "2026-12-04T00:00:00Z",
+            "metadata": {"scope": "research_readonly", "tenant_id": "pantheon-dev"},
+        },
+    )
+    assert good_snap.status_code == 200, good_snap.text
+
+    # daily_cycle action-capability STILL fails closed (advisory_only / not enrolled).
+    ac_daily = client.get(
+        "/api/personas/persona-p0b-ro-pilot/action-capability",
+        params={"run_purpose": "daily_cycle"},
+        headers={**svc_hdr, "X-Tenant-Id": "pantheon-dev"},
+    )
+    assert ac_daily.status_code == 200
+    assert ac_daily.json()["status"] == "advisory_only"
+    assert ac_daily.json()["executable"] is False
+    assert ac_daily.json()["effective_tools"] == []
+
+    # research_readonly action-capability succeeds strictly within bounded read-only scope.
+    ac_ro = client.get(
+        "/api/personas/persona-p0b-ro-pilot/action-capability",
+        params={"run_purpose": "research_readonly", "snapshot_id": "cap-ro-v1"},
+        headers={**svc_hdr, "X-Tenant-Id": "pantheon-dev"},
+    )
+    assert ac_ro.status_code == 200
+    body = ac_ro.json()
+    assert body["status"] == "allowed"
+    assert body["executable"] is True
+    assert body["can_mutate_trading_state"] is False
+    assert body["can_be_assigned"] is False
+    assert body["can_receive_persona_action"] is False
+    assert body["effective_tools"] == ["persona_capability_snapshot", "read"]
+
+    # Cross-tenant read returns 404.
+    assert client.get(
+        "/api/personas/persona-p0b-ro-pilot/action-capability",
+        params={"run_purpose": "research_readonly", "snapshot_id": "cap-ro-v1"},
+        headers={**svc_hdr, "X-Tenant-Id": "tenant-dev"},
+    ).status_code == 404
+
+    # Disabling research_readonly_enabled immediately fails closed.
+    disable = client.patch(
+        "/api/personas/persona-p0b-ro-pilot",
+        headers=svc_hdr,
+        json={"actor_id": "operator-bff", "metadata": {"research_readonly_enabled": False}},
+    )
+    assert disable.status_code == 200
+    ac_disabled = client.get(
+        "/api/personas/persona-p0b-ro-pilot/action-capability",
+        params={"run_purpose": "research_readonly", "snapshot_id": "cap-ro-v1"},
+        headers={**svc_hdr, "X-Tenant-Id": "pantheon-dev"},
+    )
+    assert ac_disabled.status_code == 200
+    assert ac_disabled.json()["status"] == "advisory_only"
+    assert ac_disabled.json()["reason"] == "research_readonly_not_enabled"
+    assert ac_disabled.json()["executable"] is False
+
+    # Re-enabling then suspending the persona immediately revokes research_readonly.
+    assert client.patch(
+        "/api/personas/persona-p0b-ro-pilot",
+        headers=svc_hdr,
+        json={"actor_id": "operator-bff", "metadata": {"research_readonly_enabled": True}},
+    ).status_code == 200
+    suspend = client.patch(
+        "/api/personas/persona-p0b-ro-pilot",
+        headers=svc_hdr,
+        json={"actor_id": "operator-bff", "status": "suspended"},
+    )
+    assert suspend.status_code == 200
+    ac_suspended = client.get(
+        "/api/personas/persona-p0b-ro-pilot/action-capability",
+        params={"run_purpose": "research_readonly", "snapshot_id": "cap-ro-v1"},
+        headers={**svc_hdr, "X-Tenant-Id": "pantheon-dev"},
+    )
+    assert ac_suspended.status_code == 200
+    assert ac_suspended.json()["status"] == "suspended"
+    assert ac_suspended.json()["executable"] is False

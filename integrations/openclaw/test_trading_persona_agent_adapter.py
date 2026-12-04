@@ -313,3 +313,132 @@ def test_servant_ensure_initializes_fresh_nested_ledger_dir_and_replays(env, tmp
     assert replay.json() == first.json()
     assert nested.exists()
     ensure.assert_called_once()
+
+
+def test_research_readonly_ensure_requires_owner_verification_and_denies_memory_materialization(env):
+    """research_readonly ensure verifies real Persona owner, stamps least-privilege profile, skips memory, and blocks materialize."""
+    from persona_tool_broker import CapabilityCallError
+
+    root, cli, client = env
+    ro_persona = {
+        "persona_id": "persona-ro-pilot",
+        "name": "Pilot RO",
+        "mandate": "Read-only capability snapshot pilot",
+        "lifecycle_state": "research_only",
+        "status": "active",
+        "tenant_id": "pantheon-dev",
+        "metadata": {
+            "research_readonly_enabled": True,
+            "execution_authority": "none",
+        },
+    }
+
+    # 1. Ordinary ensure refuses a research_readonly_enabled persona (fail closed).
+    ord_resp = client.post(
+        "/api/openclaw-adapter/agents/persona/ensure",
+        headers=HEADERS,
+        json={"persona": ro_persona, "workspace_ref": str(root / "persona-ro-pilot")},
+    )
+    assert ord_resp.status_code == 422
+
+    # 2. research_readonly ensure refuses non-opted-in or paper_owner persona.
+    bad_paper = {**ro_persona, "lifecycle_state": "paper_owner"}
+    assert client.post(
+        "/api/openclaw-adapter/agents/persona/ensure",
+        headers=HEADERS,
+        json={"persona": bad_paper, "workspace_ref": str(root / "persona-ro-pilot"), "profile_scope": "research_readonly"},
+    ).status_code == 422
+
+    # 3. research_readonly ensure fails closed when Persona owner denies (404 / advisory_only) or is unavailable.
+    def _owner_deny(*_a, **_kw):
+        raise CapabilityCallError(404, "persona_http_404")
+
+    with patch.object(adapter_main._PERSONA_TOOL_BROKER, "_capability_get", side_effect=_owner_deny):
+        denied = client.post(
+            "/api/openclaw-adapter/agents/persona/ensure",
+            headers=HEADERS,
+            json={
+                "persona": ro_persona,
+                "workspace_ref": str(root / "persona-ro-pilot"),
+                "profile_scope": "research_readonly",
+                "snapshot_id": "cap-ro-v1",
+            },
+        )
+    assert denied.status_code == 400
+    assert denied.json()["error_code"] == "AGENT_SYNC_POLICY_DENIED"
+    assert not cli.agents
+
+    def _owner_down(*_a, **_kw):
+        raise CapabilityCallError(503, "persona_owner_unreachable")
+
+    with patch.object(adapter_main._PERSONA_TOOL_BROKER, "_capability_get", side_effect=_owner_down):
+        down = client.post(
+            "/api/openclaw-adapter/agents/persona/ensure",
+            headers=HEADERS,
+            json={
+                "persona": ro_persona,
+                "workspace_ref": str(root / "persona-ro-pilot"),
+                "profile_scope": "research_readonly",
+            },
+        )
+    assert down.status_code == 503
+    assert not cli.agents
+
+    # 4. Owner-verified research_readonly ensure stamps least-privilege profile and performs ZERO memory materialization.
+    def _owner_ok(pid, *, tenant_id, run_purpose, snapshot_id=None):
+        assert pid == "persona-ro-pilot"
+        assert tenant_id == "pantheon-dev"
+        assert run_purpose == "research_readonly"
+        return {
+            "persona_id": pid,
+            "status": "allowed",
+            "executable": True,
+            "run_purpose": "research_readonly",
+            "can_mutate_trading_state": False,
+            "can_be_assigned": False,
+            "can_receive_persona_action": False,
+            "snapshot_id": snapshot_id or "cap-ro-v1",
+            "effective_tools": ["persona_capability_snapshot", "read"],
+            "profile_revision": "persona-research-readonly-profile-v1:owner",
+        }
+
+    with patch.object(adapter_main._PERSONA_TOOL_BROKER, "_capability_get", side_effect=_owner_ok), patch(
+        "integrations.openclaw.persona_memory_bridge.urllib.request.urlopen",
+        side_effect=AssertionError("memory must never be fetched for research_readonly ensure"),
+    ):
+        ok = client.post(
+            "/api/openclaw-adapter/agents/persona/ensure",
+            headers=HEADERS,
+            json={
+                "persona": ro_persona,
+                "workspace_ref": str(root / "persona-ro-pilot"),
+                "profile_scope": "research_readonly",
+                "snapshot_id": "cap-ro-v1",
+            },
+        )
+    assert ok.status_code == 201, ok.text
+    agent = ok.json()["agent"]
+    assert agent["profile_scope"] == "research_readonly"
+    assert agent["snapshot_id"] == "cap-ro-v1"
+    assert agent["memory"] == {"status": "disabled_for_research_readonly"}
+    assert agent["tool_profile"]["allow"] == ["read", "persona_capability_snapshot"]
+    assert {"persona_proposal_submit", "persona_memory_recall", "persona_mental_model_read", "exec", "write"} <= set(
+        agent["tool_profile"]["deny"]
+    )
+    assert not (root / "persona-ro-pilot" / "MEMORY.md").exists()
+    soul = (root / "persona-ro-pilot" / "SOUL.md").read_text(encoding="utf-8")
+    assert "research_readonly" in soul and "MEMORY.md" not in soul
+
+    # 5. Direct POST /agents/persona/memory/materialize is refused for a research_readonly agent.
+    ro_entry = next(a for a in cli.agents if a["id"] == "persona-ro-pilot")
+    with patch.object(adapter_main, "_persona_agent_registry_lookup", return_value=ro_entry), patch(
+        "integrations.openclaw.persona_memory_bridge.urllib.request.urlopen",
+        side_effect=AssertionError("memory must never be fetched for research_readonly materialize"),
+    ):
+        mat = client.post(
+            "/api/openclaw-adapter/agents/persona/memory/materialize",
+            headers=HEADERS,
+            json={"persona_id": "persona-ro-pilot", "workspace_ref": str(root / "persona-ro-pilot")},
+        )
+    assert mat.status_code == 400
+    assert mat.json()["error_code"] == "AGENT_MEMORY_POLICY_DENIED"

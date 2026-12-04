@@ -563,3 +563,40 @@ test("llm_input observation survives across register() instances for same api.id
   assert.equal(await otherVer.hook({ toolName: TOOL_CAPABILITY_SNAPSHOT, params: {}, toolCallId: "tc-diff" }, HOOK_CTX), undefined);
   assert.equal(calls[1]!.body.plugin_runtime, undefined);
 });
+
+test("research_readonly session allows capability_snapshot with observed schema and blocks proposal, memory, and non-read tools", async () => {
+  const { calls, hook, llmInputHook, factory } = harness({
+    apiId: PLUGIN_ID,
+    apiVersion: "1.0.0",
+    respond: (call) => {
+      if (call.url.endsWith("/authorize") && call.body.tool === TOOL_CAPABILITY_SNAPSHOT) {
+        return { status: 200, body: { allowed: true, persona_id: "persona-ro", purpose: "research_readonly", allowed_tools: [TOOL_CAPABILITY_SNAPSHOT] } };
+      }
+      if (call.url.endsWith("/authorize")) {
+        return { status: 403, body: { error: "refused", reason: "tool_not_allowed_for_purpose" } };
+      }
+      return { status: 200, body: { status: "ok", result: { snapshot_id: "cap-ro-v1", purpose: "research_readonly" } } };
+    },
+  });
+  const roCtx = { agentId: "persona-ro", sessionKey: "agent:persona-ro:openresponses-user:s-ro-1", runId: "run-ro-1" };
+  const snapSpec = TOOL_SPECS.find((s) => s.name === TOOL_CAPABILITY_SNAPSHOT)!;
+  await llmInputHook({ runId: roCtx.runId, tools: [{ name: snapSpec.name, description: snapSpec.description, parameters: snapSpec.parameters }] }, roCtx);
+
+  assert.equal(await hook({ toolName: TOOL_CAPABILITY_SNAPSHOT, params: { include_schema_ref: TOOL_CAPABILITY_SNAPSHOT }, toolCallId: "tc-ro-1" }, roCtx), undefined);
+  assert.equal(calls[0]!.body.plugin_runtime.provenance, "llm_input_observed");
+  assert.deepEqual(calls[0]!.body.plugin_runtime.tools.map((t: any) => t.name), [TOOL_CAPABILITY_SNAPSHOT]);
+
+  const snapTool = factory({ agentId: roCtx.agentId, sessionKey: roCtx.sessionKey }).find((t: any) => t.name === TOOL_CAPABILITY_SNAPSHOT);
+  const res = await snapTool.execute("tc-ro-1", { include_schema_ref: TOOL_CAPABILITY_SNAPSHOT });
+  assert.deepEqual(res.details, { snapshot_id: "cap-ro-v1", purpose: "research_readonly" });
+
+  // Proposal, memory recall, mental model, and non-read host tools are all blocked in this session.
+  for (const deniedTool of [TOOL_PROPOSAL, TOOL_RECALL, TOOL_MENTAL_MODEL]) {
+    const blocked = await hook({ toolName: deniedTool, params: {}, toolCallId: `tc-deny-${deniedTool}` }, roCtx);
+    assert.equal(blocked?.block, true);
+  }
+  const blockedExec = await hook({ toolName: "exec", params: {}, toolCallId: "tc-deny-exec" }, roCtx);
+  assert.equal(blockedExec?.block, true);
+  // Workspace `read` stays permitted by the session defense-in-depth hook.
+  assert.equal(await hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: "tc-allow-read" }, roCtx), undefined);
+});
