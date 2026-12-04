@@ -93,6 +93,17 @@ _REQUIRED_FIELDS = (
 class PostmortemBridgeError(ValueError):
     """Raised when the postmortem event payload is malformed."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str | None = None,
+        status_code: int = 422,
+    ) -> None:
+        super().__init__(message)
+        self.reason = reason
+        self.status_code = status_code
+
 
 def on_postmortem_published(
     postmortem: Dict[str, Any],
@@ -233,6 +244,9 @@ def build_published_postmortem_proposal_request(
     publish_event_id: str | None = None,
     created_by_id: str = _BRIDGE_CREATED_BY_ID,
     created_by_role: str = _BRIDGE_CREATED_BY_ROLE,
+    persona_id: str | None = None,
+    binding_owner: Any | None = None,
+    tenant_id: str | None = None,
 ) -> Dict[str, Any]:
     """
     Build a ProposeRequest-compatible payload from a published postmortem.
@@ -241,10 +255,58 @@ def build_published_postmortem_proposal_request(
     legacy pure event filter above, every published postmortem produces a
     review-gated proposal keyed by target and incident cluster. Duplicate
     publish events therefore resolve to the same deterministic decision id.
+
+    When ``binding_owner`` is supplied, Persona attribution is resolved from
+    the same-tenant Capital binding owner and verified against exact binding,
+    tenant, pool, active status, and non-conflicting Persona checks. Persona is
+    never inferred from an opaque ``persona_capital_binding_id`` string.
     """
     pm = _payload(postmortem, "postmortem")
     inc = _payload(incident, "incident")
     _validate_postmortem_incident_pair(pm, inc, require_published=True)
+
+    binding_id = _merge_consistent_attribution(
+        "persona_capital_binding_id",
+        pm.get("persona_capital_binding_id"),
+        inc.get("persona_capital_binding_id"),
+    )
+    capital_pool_id = _merge_consistent_attribution(
+        "capital_pool_id",
+        pm.get("capital_pool_id"),
+        inc.get("capital_pool_id"),
+    )
+    claimed_persona_id = _merge_consistent_attribution(
+        "persona_id",
+        persona_id,
+        pm.get("persona_id"),
+        inc.get("persona_id"),
+    )
+
+    resolved_persona_id = claimed_persona_id
+    if binding_owner is not None:
+        try:
+            verified = binding_owner.resolve_binding_persona(
+                binding_id or "",
+                tenant_id=tenant_id,
+                capital_pool_id=capital_pool_id,
+                expected_persona_id=claimed_persona_id,
+            )
+        except ValueError as exc:
+            raise PostmortemBridgeError(
+                str(exc),
+                reason=getattr(exc, "reason", "binding_attribution_rejected"),
+                status_code=int(getattr(exc, "status_code", 422)),
+            ) from exc
+        resolved_persona_id = _clean_optional_str(
+            verified.get("persona_id") if isinstance(verified, Mapping) else None,
+            "persona_id",
+        )
+        if not resolved_persona_id:
+            raise PostmortemBridgeError(
+                "Binding owner verification returned no non-empty persona_id",
+                reason="binding_persona_missing",
+                status_code=422,
+            )
 
     target_type = _DEFAULT_TARGET_TYPE
     bridge_key = postmortem_bridge_key(pm, inc, target_type=target_type)
@@ -269,8 +331,7 @@ def build_published_postmortem_proposal_request(
         "incident_cluster_id": incident_cluster_id,
         "runtime_binding_id": pm.get("binding_id") or inc.get("binding_id"),
         "deployment_plan_id": pm.get("deployment_plan_id") or inc.get("deployment_plan_id"),
-        "persona_capital_binding_id": pm.get("persona_capital_binding_id")
-        or inc.get("persona_capital_binding_id"),
+        "persona_capital_binding_id": binding_id,
         "runtime_id": pm.get("runtime_id") or inc.get("runtime_id"),
         "deployment_stage_snapshot": target_stage,
         "bridge_legacy_proposed_action": _legacy_proposed_action(pm, inc),
@@ -287,7 +348,7 @@ def build_published_postmortem_proposal_request(
     if metadata["bridge_legacy_proposed_action"] == "rollback":
         metadata["rollback_is_followthrough"] = True
 
-    return {
+    proposal: Dict[str, Any] = {
         "decision_id": resolved_decision_id,
         "target_type": target_type,
         "target_id": pm["artifact_id"],
@@ -297,13 +358,16 @@ def build_published_postmortem_proposal_request(
         "created_by_id": created_by_id,
         "created_by_role": created_by_role,
         "target_stage": target_stage,
-        "capital_pool_id": pm.get("capital_pool_id") or inc.get("capital_pool_id"),
+        "capital_pool_id": capital_pool_id,
         "linked_incident_id": inc["incident_id"],
         "linked_postmortem_id": pm["postmortem_id"],
         "evidence_refs": _published_postmortem_evidence_refs(pm, inc),
         "threshold_snapshots": [_published_postmortem_threshold_snapshot(pm, inc)],
         "metadata": metadata,
     }
+    if resolved_persona_id is not None:
+        proposal["persona_id"] = resolved_persona_id
+    return proposal
 
 
 # ---------------------------------------------------------------------------
@@ -374,6 +438,34 @@ def _payload(value: Mapping[str, Any] | Any, name: str) -> Dict[str, Any]:
     if not isinstance(value, Mapping):
         raise PostmortemBridgeError(f"{name} must be a mapping")
     return dict(value)
+
+
+def _clean_optional_str(value: Any, field_name: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise PostmortemBridgeError(
+            f"{field_name} must be a string, got {type(value).__name__!r}",
+            reason="invalid_attribution_type",
+            status_code=422,
+        )
+    cleaned = value.strip()
+    return cleaned or None
+
+
+def _merge_consistent_attribution(field_name: str, *values: Any) -> str | None:
+    distinct: list[str] = []
+    for raw in values:
+        cleaned = _clean_optional_str(raw, field_name)
+        if cleaned is not None and cleaned not in distinct:
+            distinct.append(cleaned)
+    if len(distinct) > 1:
+        raise PostmortemBridgeError(
+            f"Conflicting {field_name} attribution values: {distinct!r}",
+            reason=f"{field_name}_conflict",
+            status_code=409,
+        )
+    return distinct[0] if distinct else None
 
 
 def _validate_postmortem_incident_pair(
