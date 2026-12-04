@@ -965,6 +965,7 @@ def test_postmortem_outbox_delivery_preserves_verified_persona_and_bridge_consum
         elif reader_failure == "empty_file":
             token_file = tmp_path / "empty-capital-token"
             token_file.write_text("")
+            token_file.chmod(0o600)
             failed.delenv("AUTO_CONSUMER_CAPITAL_TOKEN", raising=False)
             failed.setenv("AUTO_CONSUMER_CAPITAL_TOKEN_FILE", str(token_file))
         else:
@@ -1877,3 +1878,30 @@ def test_absent_reader_defers_bound_admission_and_preserves_ordinary_proposals(
         assert stored_ordinary.persona_id == "persona-ordinary-alpha"
     finally:
         _clean_evolution_incident_store()
+
+
+@pytest.mark.parametrize("entry", ["incident", "published"])
+def test_owner_entry_defers_without_reader_and_retries_same_request(verified_binding_owner_env, monkeypatch, entry):
+    binding_id, pool_id = "pcb-retry-owner", "pool-retry-owner"
+    verified_binding_owner_env["bindings"][binding_id] = (200, {
+        "binding_id": binding_id, "tenant_id": "pantheon-default", "capital_pool_id": pool_id,
+        "persona_id": "persona-retry-owner", "status": "active"})
+    inc, pm = _seed_evolution_incident_and_postmortem(
+        incident_id="inc-retry-owner", postmortem_id="pm-retry-owner",
+        binding_id=binding_id, capital_pool_id=pool_id)
+    route, body = (
+        ("/api/evolution/proposals/from-incident", {"decision_id": "evd-retry-owner", "incident_id": inc.incident_id})
+        if entry == "incident" else
+        ("/api/evolution/proposals/from-postmortem-published", {"postmortem_id": pm.postmortem_id}))
+    client = TestClient(evolution_main.app)
+    with monkeypatch.context() as failed:
+        for key in ("AUTO_CONSUMER_CAPITAL_URL", "AUTO_CONSUMER_CAPITAL_TOKEN", "AUTO_CONSUMER_CAPITAL_TOKEN_FILE"):
+            failed.delenv(key, raising=False)
+        response = client.post(route, headers=verified_binding_owner_env["auth_headers"], json=body)
+        assert response.status_code == 503, response.text
+        assert evolution_main.store.list_all() == []
+        assert evolution_main.incident_store.get_postmortem(pm.postmortem_id).linked_evolution_decision_id is None
+    admitted = client.post(route, headers=verified_binding_owner_env["auth_headers"], json=body)
+    assert admitted.status_code == 201, admitted.text
+    assert admitted.json()["persona_id"] == "persona-retry-owner"
+    assert len(evolution_main.store.list_all()) == 1

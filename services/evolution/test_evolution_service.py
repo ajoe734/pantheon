@@ -3764,3 +3764,45 @@ def test_direct_linked_incident_cannot_omit_required_binding_reference(monkeypat
         **LOW_RISK_BODY, "decision_id": decision_id, "linked_incident_id": incident_id})
     assert response.status_code == 503, response.text
     assert evo_main.store.get(decision_id) is None
+
+
+def test_legacy_unattributed_decision_is_never_upgraded_by_delivery_replay():
+    from services.evolution.models import ProposeRequest
+    incident = _drift_incident()
+    evo_main.incident_store.create_incident(incident)
+    proposal = postmortem_delivery_request()["delivery_event"]["payload"]["proposal"]
+    proposal.update(capital_pool_id=incident.capital_pool_id,
+                    metadata={"source": "postmortem.published",
+                              "persona_capital_binding_id": incident.persona_capital_binding_id})
+    body = postmortem_delivery_request(proposal=proposal)
+    # Seed a pre-correction, unattributed owner record, without running historical ingress.
+    legacy = evo_main._build_proposed_decision(
+        ProposeRequest(**body), require_local_postmortem=False, persona_id_override=None)
+    evo_main.store.put(legacy)
+    before = legacy.to_dict()
+    response = client.post("/api/evolution/proposals", json=body)
+    assert response.status_code == 409, response.text
+    assert evo_main.store.get(legacy.decision_id).to_dict() == before
+    assert evo_main.proposal_inbox.for_decision_unlocked(legacy.decision_id) == []
+
+
+def test_sweep_lookup_count_respects_requested_cap_and_existing_decisions(monkeypatch):
+    for index in range(3):
+        evo_main.incident_store.create_incident(_recorded_shape_incident(
+            f"inc-bounded-{index}", artifact_id=f"artifact-bounded-{index}",
+            persona_capital_binding_id=f"pcb-bounded-{index}"))
+    calls = []
+    transport = evo_main._binding_owner_transport
+
+    def counted(*args):
+        calls.append(args)
+        return transport(*args)
+
+    monkeypatch.setattr(evo_main, "_binding_owner_transport", counted)
+    first = client.post("/api/evolution/daily-sweep", json={"max_incidents": 2})
+    assert first.json()["scanned_incidents"] == first.json()["created_decisions"] == 2
+    assert len(calls) == 2
+    assert all(call[0] == "GET" and call[3] is None for call in calls)
+    replay = client.post("/api/evolution/daily-sweep", json={"max_incidents": 2})
+    assert replay.json()["existing_decisions"] == 2
+    assert len(calls) == 2

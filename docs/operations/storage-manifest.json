@@ -7390,6 +7390,27 @@
     "file": "services/source_ingestion/intraday_backfill.py",
     "contains": "def run_post_close_session"
    }
+  },
+  {
+   "name": "AUTO_CONSUMER_CAPITAL_TOKEN (dev-paper-evolution-tokens:/run/pantheon-principals/AUTO_CONSUMER_CAPITAL_TOKEN)",
+   "owner": "evolution (issued by existing dev-paper-principal-issuer)",
+   "writer": "scripts/issue_dev_paper_principals.py refresh_files -> _atomic_private, existing rotating issuer; no new writer implementation or recurring job",
+   "task": "EVOLUTION-MEMORY-VERIFIED-INGRESS-20261204",
+   "register_class": "RC2 WP2.3",
+   "cadence": "Existing issuer startup/deploy and hourly refresh (REFRESH_SECONDS=3600); existing JWT TTL 86400 seconds; no new schedule",
+   "count_at_hosted_scale": "One extra file in the existing evolution directory (5 total principal files there); no extra subjects or roles are issued; existing scheduler credential directory unchanged",
+   "size": "One existing short-lived HS256 reader JWT, ordinarily less than 1 KiB; reader rejects files larger than 16384 bytes; no secret value recorded",
+   "growth_per_day": "0 bytes/day net after initial file creation; 24 replacements/day at steady hourly cadence, no history",
+   "cap": "1 fixed-name token file (<=16384 bytes accepted by configured_service_token), plus at most one temporary .rotating-* file during its atomic replacement; no per-event storage",
+   "cleanup": "_atomic_private os.replace replaces the old file; finally unlinks temporary files after success/failure; existing revoke_files unlinks the fixed file. No change to decision/outbox retention.",
+   "readers": [
+    "services/evolution/auto_consumer_runtime.py",
+    "services/service_token_file.py"
+   ],
+   "bound_proof": {
+    "file": "scripts/issue_dev_paper_principals.py",
+    "contains": "\"AUTO_CONSUMER_CAPITAL_TOKEN\","
+   }
   }
  ]
 }

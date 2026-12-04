@@ -1,0 +1,133 @@
+{
+  "schema_version": 1,
+  "task_id": "EVOLUTION-MEMORY-VERIFIED-INGRESS-20261204",
+  "owner": "Codex2",
+  "reviewer": "Antigravity",
+  "register_class": "RC2 WP2.3 / original MEMORY-WRITEBACK-WIRING-20261112 AC2 producer residual",
+  "source_base": "56922d9d416082eb04de2627392aa11fbe77b313",
+  "prior_delivery": {
+    "pr": "https://github.com/ajoe734/pantheon/pull/8455",
+    "merge_commit": "283182ae4c6105e7af06efceee90510c1df68c3f",
+    "evidence": "docs/deployment/evidence/EVOLUTION-MEMORY-OWNER-ATTRIBUTION-20261204/evidence.json",
+    "preserved": true
+  },
+  "review": {
+    "status": "pending_independent_review",
+    "scope": "Source only; exact PR/head are bound by the governed handoff, not self-approved in this file."
+  },
+  "changes": {
+    "docker-compose.yml": "Evolution receives only the existing AUTO_CONSUMER_CAPITAL URL/token/file configuration through its existing own read-only dev-paper-evolution-tokens volume. No scheduler volume, proposer, gate, BFF or unrelated scheduler credentials added.",
+    "scripts/issue_dev_paper_principals.py": "Add the existing AUTO_CONSUMER_CAPITAL_TOKEN to CONSUMER_FILES[evolution]. Existing runtime-manager / capital-reader subject, dev tenant, issuer/audience, TTL and issuance authority remain unchanged. No new credential profile or role is defined; no real credentials were read or issued during this task.",
+    "services/evolution/main.py": "Bound incident, published Postmortem and generic outbox admissions require the existing same-tenant binding lookup before storing a decision or successful receipt. Entirely absent reader returns retryable 503. Partial config, missing/unsafe/empty token file and upstream read/auth failures already map to 503 in PoolOwner. Generic linked-local incident/postmortem inputs merge their canonical binding/pool to prevent omission of metadata bypassing required verification. Unbound inputs remain valid; unverified claims are omitted. No historical repair or fingerprint relaxation.",
+    "services/evolution/sweep.py": "For new eligible bound incidents, resolve active binding Persona before put. Existing/cooldown/infrastructure checks run first. A rejected/unavailable attribution yields existing skipped item + recorded reason, no decision, and eligibility on a later sweep. Existing linked decisions are returned unchanged without a lookup.",
+    "docs/operations/storage-manifest.json": "Required runtime-budget registration of the existing issuer output file in the evolution principal volume; no new writer implementation, store or recurring job."
+  },
+  "acceptance": [
+    {
+      "criterion": 1,
+      "verdict": "source_verified",
+      "proof": "109 synthetic issuer tests include existing JWT identity/tenant/role/issuer, file delivery, own read-only volume and absence of unrelated scheduler credentials. No hosted credentials or tenant privilege widening."
+    },
+    {
+      "criterion": 2,
+      "verdict": "source_verified",
+      "proof": "Production Postmortems publish -> existing outbox -> real Evolution admission is exercised with only external HTTP faked. Four failure cases (no reader, upstream 503, private empty token file, upstream 401) leave the identical event failed and retryable with recorded 503, zero owner decisions, zero successful receipts and no backlink. Restoring reader admits the original event with one verified Persona decision and matching event/idempotency receipt. Exact API replay returns 200, divergent replay 409, snapshots unchanged. Incident and published owner routes also fail 503 without writes then accept the same request after restoration. Daily sweep defers then retries; unbound proposals remain valid. Existing negative exact-key, active/non-revoked, tenant/pool/nonempty Persona and conflict checks remain covered. Legacy unattributed decision is explicitly preserved and cannot be upgraded by replay."
+    },
+    {
+      "criterion": 3,
+      "verdict": "source_verified_hosted_remains_parent",
+      "proof": "No new route, queue, writer implementation, job, execution or capital mutation. Full Evolution suite, issuer suite and storage inventory pass. Lookup/retention limits and residual findings follow below. Independent review and normal supervisor merge remain required; no hosted acceptance claimed."
+    }
+  ],
+  "validation": [
+    {
+      "command": "timeout 180 /tmp/evolution-verified-venv312/bin/python -m pytest -q --disable-warnings services/evolution",
+      "exit_code": 0,
+      "result": "653 passed, 3 skipped, 18 subtests passed in 76.78s; run before the two additional legacy/cap tests below",
+      "log": "/tmp/evolution-all312.log"
+    },
+    {
+      "command": "timeout 180 /tmp/evolution-verified-venv312/bin/python -m pytest -q --disable-warnings services/evolution/test_evolution_service.py -k 'legacy_unattributed or sweep_lookup_count' services/evolution/tests/test_postmortem_evolution_decision_e2e.py",
+      "exit_code": 0,
+      "result": "2 passed, 233 deselected in 1.55s; -k selects only the two additional service regressions",
+      "log": "/tmp/evolution-final-regressions.log"
+    },
+    {
+      "command": "timeout 180 /tmp/evolution-verified-venv312/bin/python -m pytest -q --disable-warnings services/evolution/tests/test_postmortem_evolution_decision_e2e.py",
+      "exit_code": 0,
+      "result": "34 passed in 5.30s, including final private empty-file case, owner retries and real multi-process HTTP Capital GET attribution",
+      "log": "/tmp/evolution-e2e-final312.log"
+    },
+    {
+      "command": "timeout 180 /tmp/evolution-verified-venv312/bin/python -m pytest -q --disable-warnings scripts/test_issue_dev_paper_principals.py",
+      "exit_code": 0,
+      "result": "109 passed in 40.78s",
+      "log": "/tmp/evolution-principals312.log"
+    },
+    {
+      "command": "timeout 60 /tmp/evolution-verified-venv312/bin/python scripts/check_storage_manifest.py",
+      "exit_code": 0,
+      "result": "passed=true, failures=[]; 389 discovered entries unchanged",
+      "log": "/tmp/evolution-storage-check.json"
+    },
+    {
+      "command": "git diff --check",
+      "exit_code": 0,
+      "result": "passed"
+    }
+  ],
+  "validation_environment": {
+    "python": "3.12.3",
+    "fastapi": "0.115.14",
+    "httpx": "0.28.1",
+    "note": "Isolated /tmp venv. Python 3.11 issuer inventory first failed parsing an existing unrelated Python 3.12 nested f-string; rerun on 3.12 passed. Early missing local Flask and incompatible latest FastAPI/telemetry dependencies were resolved locally; no dependency files changed and those failed attempts are not counted as passed."
+  },
+  "runtime_budget": {
+    "capital_reader": "Existing GET /api/bindings/{id} only, URL-encoded exact key, authenticated request tenant, existing capital-reader token read at request time. No GET bodies or writes.",
+    "proposal_lookups": "At most one Capital GET per bound admission attempt (including replay); zero for valid unbound inputs. Existing PoolOwner urllib transport socket timeout is 15 seconds; no new retries or cache.",
+    "sweep_cadence": "Existing EVOLUTION_SCHEDULER_INTERVAL_SECONDS defaults to 86400 seconds (one daily sweep); manual endpoint calls unchanged. No recurring job added.",
+    "sweep_count_bound": "Let N be selected incidents after existing include_closed/incident_ids/max_incidents selection. At most N GETs, once per eligible new bound incident; no GET for infrastructure/existing/cooldown items. Test: three stored incidents, max_incidents=2 -> two reads; same sweep repeat -> zero additional reads. Current source defaults EVOLUTION_SWEEP_MAX_INCIDENTS empty and DailySweepRequest.max_incidents=None; THERE IS NO FINITE DEFAULT INCIDENT CAP. Hosted active incident count/config was not read by this worker.",
+    "sweep_time_bound": "Per-read socket timeout 15s, sequential reads, no retries; potential N*15s stalled socket waits plus local work, not a strict total wall-clock bound. Three new eligible incidents could consume 45s in stalled reads, exceeding existing scheduler HTTP timeout 30s. Source defaults are not a hosted measurement; this pre-existing overall sweep budget gap is explicitly residual.",
+    "sweep_failure_disposition": "Each unavailable/invalid binding skips only that item with a reason and no stored decision. Same incident may be tried by the next existing daily/manual sweep, without new durable retry state. Successful response/last_success means a completed scan, not that every incident was admitted; skipped counts and reasons remain visible. Existing decisions are never rewritten.",
+    "principal_file": {
+      "cadence": "Existing hourly issuer refresh plus startup/deploy; TTL 86400s unchanged",
+      "count": "One additional fixed-name file in evolution volume, five total files in that consumer directory",
+      "size": "Ordinarily <1 KiB reader JWT; accepted-file bound 16384 bytes; no secret sampled",
+      "growth_per_day": "0 net bytes/day after initial file; 24 atomic replacements/day",
+      "cap": "One fixed file plus one transient atomic replacement file per write",
+      "cleanup": "Existing os.replace, finally unlink of temp and revoke_files unlink; no history",
+      "registration": "docs/operations/storage-manifest.json runtime_budgets entry AUTO_CONSUMER_CAPITAL_TOKEN (dev-paper-evolution-tokens)"
+    },
+    "decisions_and_receipts": "No new per-event record type or payload collection. Only existing successful decisions/receipts are written; failed attribution creates neither. Finite overall retention/cap is not established here: existing evolution.decisions and incident.postmortems_outbox are registered unreviewed under RC3 WP3.1, with growth unmeasured under WP3.3. Existing retention is preserved, not claimed bounded."
+  },
+  "parent_hosted_acceptance": {
+    "owner_task": "MEMORY-WRITEBACK-WIRING-20261112",
+    "track": "hosted external_wait remains unchanged",
+    "criteria_preserved": [
+      "Authorized operator and committee-scoped memory retrieval succeeds; another persona private entries are refused.",
+      "Deployed learning feedback bridge produces one persona and one institutional entry for executed Evolution and published Postmortem events, idempotently by source event id.",
+      "Research findings reach deployed Memory with service authority and the owning demand/pool Persona, never a fixed legacy Persona.",
+      "Approved pool/harness/consultation writer identities and event types are accepted; others refused.",
+      "Delivery failure remains queued with a reason and retries without duplicates.",
+      "Each writer is driven through its real production entry point with only external HTTP faked."
+    ],
+    "hosted_writes": 0,
+    "historical_replays": 0,
+    "revoked_historical_bindings": "Remain skipped; no historical repair or synthetic hosted evidence.",
+    "next": "Existing authorized parent delivery/acceptance lane must verify the actually served source, natural valid binding trigger and owner/readback receipts; this source task does not close the six hosted criteria."
+  },
+  "residual_findings": [
+    {
+      "register_class": "RC2 WP2.3",
+      "owner": "Original Memory/Evolution parent chain",
+      "finding": "Source-only result still needs independent review/normal merge and actual parent hosted natural-event acceptance; current hosted credentials/config/records were not inspected or changed.",
+      "disposition": "Preserve parent six criteria and hosted external_wait; no new dependency or request for credential authority."
+    },
+    {
+      "register_class": "RC2 WP2.3 runtime budget / RC3 WP3.1",
+      "owner": "Existing Evolution sweep and storage owners",
+      "finding": "Existing sweep defaults have no finite incident cap; serial 15s Capital socket waits can exceed scheduler 30s HTTP timeout, while scan/decision stores retain existing unbounded/unreviewed retention. No hosted incident load bound was provided.",
+      "disposition": "Recorded explicitly for coordinator register attachment, without adding a new scheduler, queue, cap, retention policy or deployment gate in this source correction."
+    }
+  ]
+}
