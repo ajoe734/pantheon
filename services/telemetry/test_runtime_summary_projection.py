@@ -5751,3 +5751,209 @@ class CorporateActionRuntimeSummaryProjectionTest(unittest.TestCase):
         self.assertAlmostEqual(pos["average_price"], 47.16, places=5)
         self.assertAlmostEqual(summary["ledger_cash"], 1_000_000.0 - 188_650.0 + 47_570.0, places=6)
 
+    def test_recovery_with_real_canonical_fill_history_reader_across_rollover_and_restart(self):
+        from services.telemetry.ingest_svc import CanonicalFillHistoryReader
+
+        identity = {
+            "tenant_id": "default",
+            "runtime_id": "rt-real-ca",
+            "capital_pool_id": "pool-real-ca",
+            "deployment_mode": "paper",
+        }
+        old_b = {
+            "binding_id": "rb-old-real-ca",
+            "runtime_id": "rt-real-ca",
+            "capital_pool_id": "pool-real-ca",
+            "deployment_mode": "paper",
+            "status": "retired",
+            "replacement_binding_id": "rb-new-real-ca",
+            "metadata": {"tenant_id": "default", "persona_id": "persona-real-ca"},
+        }
+        new_b = {
+            "binding_id": "rb-new-real-ca",
+            "runtime_id": "rt-real-ca",
+            "capital_pool_id": "pool-real-ca",
+            "deployment_mode": "paper",
+            "status": "active",
+            "metadata": {
+                "tenant_id": "default",
+                "persona_id": "persona-real-ca",
+                "replacement_parent_binding_id": "rb-old-real-ca",
+                "replacement_kind": "forward",
+            },
+        }
+        buy_ev = {
+            "event_id": "fill-buy-real-ca",
+            "event_type": "paper_fill_simulated",
+            "created_at": "2025-06-17T01:05:00Z",
+            "tenant_id": "default",
+            "runtime_id": "rt-real-ca",
+            "capital_pool_id": "pool-real-ca",
+            "binding_id": "rb-old-real-ca",
+            "runtime_binding_id": "rb-old-real-ca",
+            "deployment_stage": "paper",
+            "metrics": {"fill_quantity": 1000.0, "fill_price": 188.65, "action": "BUY", "submitted_to_broker": False},
+            "metadata": {
+                "symbol": "0050.TW",
+                "kind": "cash_share",
+                "ledger_committed": True,
+                "ledger_fill_count": 1,
+                "ledger_initial_cash": 1_000_000.0,
+                "fee": 0.0,
+                "tax": 0.0,
+                "paper_account": identity,
+            },
+        }
+        ca_ev = {
+            "event_id": "ca-split-real-ca",
+            "event_type": "paper_corporate_action_adjusted",
+            "created_at": "2025-06-18T01:00:00Z",
+            "tenant_id": "default",
+            "runtime_id": "rt-real-ca",
+            "capital_pool_id": "pool-real-ca",
+            "binding_id": "rb-old-real-ca",
+            "runtime_binding_id": "rb-old-real-ca",
+            "deployment_stage": "paper",
+            "metrics": {
+                "action": "corporate_action_adjusted",
+                "quantity_before": 1000.0,
+                "quantity_after": 4000.0,
+                "quantity_factor": 4.0,
+                "price_factor": 0.25,
+                "cash_delta": 0.0,
+            },
+            "metadata": {
+                "symbol": "0050",
+                "venue": "TWSE",
+                "kind": "cash_share",
+                "action_id": "twse:2025-06-18:0050:split",
+                "action_type": "split",
+                "effective_date": "2025-06-18",
+                "quantity_factor": 4.0,
+                "price_factor": 0.25,
+                "reference_price": 47.57,
+                "capital_return": 0.0,
+                "ledger_committed": True,
+                "ledger_initial_cash": 1_000_000.0,
+                "paper_account": identity,
+            },
+        }
+        sell_all_ev = {
+            "event_id": "fill-sell-real-ca",
+            "event_type": "paper_fill_simulated",
+            "created_at": "2025-06-19T01:05:00Z",
+            "tenant_id": "default",
+            "runtime_id": "rt-real-ca",
+            "capital_pool_id": "pool-real-ca",
+            "binding_id": "rb-new-real-ca",
+            "runtime_binding_id": "rb-new-real-ca",
+            "deployment_stage": "paper",
+            "metrics": {"fill_quantity": -4000.0, "fill_price": 47.57, "action": "SELL", "submitted_to_broker": False},
+            "metadata": {
+                "symbol": "0050.TW",
+                "kind": "cash_share",
+                "ledger_committed": True,
+                "ledger_fill_count": 2,
+                "ledger_initial_cash": 1_000_000.0,
+                "fee": 0.0,
+                "tax": 0.0,
+                "paper_account": identity,
+            },
+        }
+
+        class _BindingStore:
+            def get_binding(self, bid):
+                return new_b if bid == "rb-new-real-ca" else old_b
+
+            def list_by_pool(self, _pid):
+                return [old_b, new_b]
+
+        def _make_real_reader(durable_rows):
+            def _be(*_a, **_kw):
+                raise AssertionError("legacy partial reader must not be used")
+
+            def _snapshot(ids, tenant):
+                self.assertEqual(ids, ["rb-old-real-ca", "rb-new-real-ca"])
+                self.assertEqual(tenant, "default")
+                return {"complete": True, "events": list(durable_rows)}
+
+            _be.paper_account_snapshot = _snapshot
+            return CanonicalFillHistoryReader(None, _be)
+
+        # Case 1: Pre-split BUY 1000 + durable split CA + post-split SELL 4000 across rollover -> flat (0, never -3000)
+        with tempfile.TemporaryDirectory() as tmp:
+            store_path = Path(tmp) / "summaries.json"
+            store = RuntimeSummaryProjectionStore(path=store_path)
+            store.set_paper_account_history_source(
+                _BindingStore(), _make_real_reader([buy_ev, ca_ev, sell_all_ev])
+            )
+            summary = store.project_event(
+                {
+                    "event_id": "hb-real-ca-flat",
+                    "event_type": "heartbeat",
+                    "created_at": "2025-06-19T02:00:00Z",
+                    "tenant_id": "default",
+                    "runtime_id": "rt-real-ca",
+                    "capital_pool_id": "pool-real-ca",
+                    "binding_id": "rb-new-real-ca",
+                    "runtime_binding_id": "rb-new-real-ca",
+                    "deployment_stage": "paper",
+                    "metrics": {"heartbeat": 1},
+                    "metadata": {"paper_account": identity},
+                }
+            )
+            self.assertIsNotNone(summary)
+            self.assertEqual(summary["positions"], [])
+            self.assertAlmostEqual(
+                summary["ledger_cash"],
+                1_000_000.0 - 1000.0 * 188.65 + 4000.0 * 47.57,
+                places=6,
+            )
+
+            # Restart: reload from persisted store and confirm flat state survives cleanly
+            reloaded = RuntimeSummaryProjectionStore(path=store_path)
+            reloaded_summary = reloaded.get("rt-real-ca", tenant_id="default")
+            self.assertIsNotNone(reloaded_summary)
+            self.assertEqual(reloaded_summary["positions"], [])
+            self.assertAlmostEqual(
+                reloaded_summary["ledger_cash"],
+                1_000_000.0 - 1000.0 * 188.65 + 4000.0 * 47.57,
+                places=6,
+            )
+
+        # Case 2: Held across rollover (BUY 1000 + durable split CA) -> 4000 shares preserved across rollover + restart
+        with tempfile.TemporaryDirectory() as tmp:
+            store_path = Path(tmp) / "summaries_open.json"
+            store = RuntimeSummaryProjectionStore(path=store_path)
+            store.set_paper_account_history_source(
+                _BindingStore(), _make_real_reader([buy_ev, ca_ev])
+            )
+            summary = store.project_event(
+                {
+                    "event_id": "hb-real-ca-open",
+                    "event_type": "heartbeat",
+                    "created_at": "2025-06-18T02:00:00Z",
+                    "tenant_id": "default",
+                    "runtime_id": "rt-real-ca",
+                    "capital_pool_id": "pool-real-ca",
+                    "binding_id": "rb-new-real-ca",
+                    "runtime_binding_id": "rb-new-real-ca",
+                    "deployment_stage": "paper",
+                    "metrics": {"heartbeat": 1},
+                    "metadata": {"paper_account": identity},
+                }
+            )
+            self.assertIsNotNone(summary)
+            (pos,) = summary["positions"]
+            self.assertEqual(pos["symbol"], "0050.TW")
+            self.assertEqual(pos["quantity"], 4000.0)
+            self.assertAlmostEqual(pos["average_price"], 188.65 * 0.25, places=6)
+
+            reloaded = RuntimeSummaryProjectionStore(path=store_path)
+            reloaded_summary = reloaded.get("rt-real-ca", tenant_id="default")
+            self.assertIsNotNone(reloaded_summary)
+            (rpos,) = reloaded_summary["positions"]
+            self.assertEqual(rpos["symbol"], "0050.TW")
+            self.assertEqual(rpos["quantity"], 4000.0)
+            self.assertAlmostEqual(rpos["average_price"], 188.65 * 0.25, places=6)
+

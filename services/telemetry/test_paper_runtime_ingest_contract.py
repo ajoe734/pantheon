@@ -642,6 +642,120 @@ class PaperRuntimeTelemetryIngestContractTest(unittest.TestCase):
         self.assertEqual(row["currency"], "TWD")
         self.assertEqual(row["broker_id"], "tw-paper-sim")
 
+    def test_paper_corporate_action_adjusted_validates_ingests_and_projects_summary(self):
+        from services.telemetry.backpressure import (
+            BackpressureController,
+            CRITICAL_EVENT_TYPES,
+            PressureLevel,
+        )
+        from services.telemetry.heartbeat_retention import (
+            CANONICAL_FILL_AND_REJECTION_EVENT_TYPES,
+            LIFECYCLE_IDENTITY_EVENT_TYPES,
+        )
+
+        self.assertIn("paper_corporate_action_adjusted", CRITICAL_EVENT_TYPES)
+        self.assertIn("paper_corporate_action_adjusted", CANONICAL_FILL_AND_REJECTION_EVENT_TYPES)
+        self.assertIn("paper_corporate_action_adjusted", LIFECYCLE_IDENTITY_EVENT_TYPES)
+        bp = BackpressureController()
+        bp._pressure_level = PressureLevel.CRITICAL
+        self.assertFalse(bp.should_delay("paper_corporate_action_adjusted"))
+        self.assertFalse(bp.should_drop("paper_corporate_action_adjusted"))
+
+        async def scenario():
+            summary_store = RuntimeSummaryProjectionStore(heartbeat_stale_after_seconds=60)
+            svc = TelemetryIngestService(
+                schema_path=SCHEMA_PATH,
+                binding_store=_StubBindingStore(),
+                runtime_summary_store=summary_store,
+                batch_size=10,
+                batch_interval=0.01,
+            )
+            await svc.start()
+            emitter = RuntimeTelemetryEmitter(_runtime_identity(), _FakeBindingResolver())
+            fill_ev = emitter.build_event(
+                "paper_fill_simulated",
+                {"fill_quantity": 1000.0, "fill_price": 188.65, "action": "BUY", "submitted_to_broker": False},
+                metadata={
+                    "symbol": "0050.TW",
+                    "kind": "cash_share",
+                    "currency": "TWD",
+                    "broker": "tw-paper-sim",
+                    "ledger_committed": True,
+                    "ledger_fill_count": 1,
+                    "fee": 0.0,
+                    "tax": 0.0,
+                    "ledger_initial_cash": 1_000_000.0,
+                    "ledger_cash": 811_350.0,
+                    "position_quantity": 1000.0,
+                },
+                event_id=str(uuid.uuid4()),
+                created_at="2026-06-17T01:05:00Z",
+            )
+            ca_ev = emitter.build_event(
+                "paper_corporate_action_adjusted",
+                {
+                    "action": "corporate_action_adjusted",
+                    "quantity_before": 1000.0,
+                    "quantity_after": 4000.0,
+                    "quantity_factor": 4.0,
+                    "price_factor": 0.25,
+                    "cash_delta": 0.0,
+                    "submitted_to_broker": False,
+                },
+                metadata={
+                    "symbol": "0050",
+                    "instrument_id": "eq:0050",
+                    "kind": "cash_share",
+                    "action_id": "twse:2026-06-18:0050:split",
+                    "venue": "TWSE",
+                    "action_type": "split",
+                    "effective_date": "2026-06-18",
+                    "quantity_factor": 4.0,
+                    "price_factor": 0.25,
+                    "reference_price": 47.16,
+                    "capital_return": 0.0,
+                    "quantity_before": 1000.0,
+                    "quantity_after": 4000.0,
+                    "cash_delta": 0.0,
+                    "ledger_cash": 811_350.0,
+                    "ledger_initial_cash": 1_000_000.0,
+                    "ledger_fill_count": 1,
+                    "ledger_committed": True,
+                    "applied_corporate_action_ids": ["twse:2026-06-18:0050:split"],
+                },
+                event_id=str(uuid.uuid4()),
+                created_at="2026-06-18T01:00:00Z",
+            )
+            self.assertIsNotNone(fill_ev)
+            self.assertIsNotNone(ca_ev)
+            accepted = [
+                await svc.ingest(fill_ev),
+                await svc.ingest(ca_ev),
+                await svc.ingest(copy.deepcopy(ca_ev)),
+            ]
+            await asyncio.sleep(0.05)
+            summary = svc.get_runtime_summary(_known_binding().runtime_id)
+            stats = svc.stats()
+            dlq = svc.get_dlq_entries()
+            await svc.stop(graceful=True)
+            return accepted, summary, stats, dlq
+
+        accepted, summary, stats, dlq = asyncio.run(scenario())
+        self.assertEqual(accepted, [True, True, True])
+        self.assertEqual(dlq, [])
+        self.assertEqual(stats["service"]["total_ingested"], 2)
+        self.assertEqual(stats["service"]["total_duplicates"], 1)
+        self.assertEqual(stats["service"]["total_rejected"], 0)
+        self.assertEqual(stats["writer"]["total_written"], 2)
+        self.assertIsNotNone(summary)
+        self.assertEqual(len(summary["positions"]), 1)
+        pos = summary["positions"][0]
+        self.assertEqual(pos["symbol"], "0050.TW")
+        self.assertEqual(pos["quantity"], 4000.0)
+        self.assertAlmostEqual(pos["average_price"], 188.65 * 0.25, places=6)
+        self.assertAlmostEqual(summary["ledger_cash"], 811_350.0, places=6)
+        self.assertEqual(summary.get("executed_trade_count"), 1)
+
     def test_canonical_batch_read_cross_run_and_ineligible_guards(self):
         async def scenario():
             summary_store = RuntimeSummaryProjectionStore(heartbeat_stale_after_seconds=60)

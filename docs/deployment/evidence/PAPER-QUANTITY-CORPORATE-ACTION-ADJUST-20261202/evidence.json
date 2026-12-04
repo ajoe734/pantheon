@@ -4,14 +4,14 @@
   "reviewer": "Codex",
   "register_class": "RC2",
   "coordination_owner": "persona-loop owner 77b586b6",
-  "created_at": "2026-12-03T23:08:00Z",
+  "created_at": "2026-12-04T00:16:30Z",
   "delivery": {
     "merged": false,
     "deployed": false,
     "accepted": false,
     "status": "source_ready_for_independent_review",
     "no_hosted_mutation_performed": true,
-    "hosted_note": "Read-only hosted probe acceptance/probes/paper-corporate-action-quantity is delivered and locally verified (exit 77 without event / exit 0 on matching event / exit 1 on mismatch). Hosted deployment and hosted acceptance remain pending deployment."
+    "hosted_note": "Read-only hosted probe acceptance/probes/paper-corporate-action-quantity is delivered, registered in scripts/test_dev_acceptance_stage.py, and locally verified (exit 77 without event / exit 0 on matching event / exit 1 on mismatch). Hosted deployment and hosted acceptance remain pending deployment."
   },
   "prerequisites_consumed": {
     "SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202": {
@@ -24,6 +24,13 @@
       "merge_commit": "37fbc57b14ff7389d4fa39a2dbf12ebae7f6a0e0",
       "interface": "services/execution/lean_runtime/paper_runtime.py:PaperExecutionAlgorithm._replay_account_fills"
     }
+  },
+  "pr_8401_review_remediation": {
+    "rejected_head": "9c83f491eabbb6266a908261abe1f952db2c94ee",
+    "p1_1_ex_date_entitlement_boundary": "Resolved in commit e818f5b86: paper_runtime.py tracks per-position opened_session and last_fill_session, enforces Taiwan midnight effective_date entitlement boundaries in live ApplyCorporateAction and ordered replay (refusing mixed pre/post-ex-date fills before adjustment, skipping post-event acquisitions/same-day ex-date buys/flat-then-rebuy, handling delayed pre-event fills), wires service clock into _maybe_apply_corporate_actions, and enforces clean/durable paper_corporate_action_adjusted emission. Verified by 6 dedicated regressions in test_paper_runtime.py.",
+    "p1_2_telemetry_schema_ingest_retention": "Resolved: added paper_corporate_action_adjusted to services/telemetry/telemetry_event.schema.json event_type enum, services/telemetry/backpressure.py CRITICAL_EVENT_TYPES, and services/telemetry/heartbeat_retention.py CANONICAL_FILL_AND_REJECTION_EVENT_TYPES and LIFECYCLE_IDENTITY_EVENT_TYPES. Verified end-to-end through real TelemetryIngestService.ingest -> RuntimeSummaryProjectionStore in test_paper_runtime_ingest_contract.py (zero DLQ rejections, idempotent duplicate dedup, critical backpressure immunity).",
+    "p1_3_durable_account_history_reader": "Resolved: services/telemetry/ingest_svc.py _account_snapshot queries event_type IN ('paper_fill_simulated', 'paper_futures_settled', 'paper_corporate_action_adjusted'), and CanonicalFillHistoryReader.complete_paper_account_history validates committed cash_share corporate action events, replays fills + corporate_actions via PaperExecutionAlgorithm._replay_account_fills, and returns ordered corporate_actions alongside fills. Preserves the existing except branches and reason codes for TELEMETRY-PAPER-ACCOUNT-HISTORY-READ-FAILURE-DIAGNOSABLE-20261204 compatibility. Verified with real CanonicalFillHistoryReader (not a fake) across pre-split BUY 1000 + split + post-split SELL 4000 (0 shares, not -3000) and held-across-rollover + disk restart in test_ingest_svc_canonical_cost_recovery.py and test_runtime_summary_projection.py.",
+    "p2_4_acceptance_stage_probe_inventory": "Resolved: registered probe:paper-corporate-action-quantity (owner PAPER-QUANTITY-CORPORATE-ACTION-ADJUST-20261202, compose_service paper-fleet-reconciler) in scripts/test_dev_acceptance_stage.py preserving all existing probes and compose-service declarations including persona-member-book-official-open, paper-parked-decision-superseded, paper-parked-operator-pause, paper-ledger-carry-across-bindings, and daily-bars-volume."
   },
   "factor_convention_alignment": {
     "source_schema": "tw_corporate_action (PR #8298) and services/source_ingestion/price_adjustment.py",
@@ -38,28 +45,29 @@
     }
   },
   "implemented": [
-    "AC1: Governed tw_corporate_action reader integration in paper_runtime.py (ApplyCorporateAction, ApplyCorporateActions, PaperRuntimeService._maybe_apply_corporate_actions) adjusts held cash_share positions for split, reverse_split, par_value_change, capital_reduction, and stock_dividend before ex-date open; cash_dividend is explicitly skipped unadjusted.",
+    "AC1: Governed tw_corporate_action reader integration in paper_runtime.py (ApplyCorporateAction, ApplyCorporateActions, PaperRuntimeService._maybe_apply_corporate_actions) adjusts held cash_share positions opened before the ex-date open for split, reverse_split, par_value_change, capital_reduction, and stock_dividend; post-event acquisitions are never retroactively adjusted and cash_dividend is explicitly skipped unadjusted.",
     "AC2: Fractional shares round down to whole shares and credit remainder * reference_price to cash; capital_reduction credits Q_0 * capital_return; rows missing quantity_factor, price_factor, reference_price, capital_return, or adjustment_eligible=false are refused with named reasons leaving the account unchanged.",
-    "AC3: Account ledger persists applied_corporate_action_ids (idempotent per action_id, second application is a strict no-op), publishes deterministic-id paper_corporate_action_adjusted lifecycle events, and PaperExecutionAlgorithm._replay_account_fills interleaves corporate actions in ex-date order between fills so replaying fills plus adjustments equals the live ledger.",
-    "AC4: PaperSignalProducer.settle_pending_intraday converts parked cash_share decisions sized before the event (decision_day < effective_date <= target_day) by the official quantity_factor before release, preserves original_quantity and converted_quantity on the immutable settlement record and released signal metadata, and closes parked decisions whose target_day lies inside an official [halt_start, resume_date) halt window as expired_no_price with reason corporate_action_halt.",
+    "AC3: Account ledger persists applied_corporate_action_ids (idempotent per action_id, second application is a strict no-op), publishes deterministic-id paper_corporate_action_adjusted lifecycle events accepted by telemetry_event.schema.json, protected from backpressure shedding (CRITICAL_EVENT_TYPES) and 14-day pruning (CANONICAL_FILL_AND_REJECTION_EVENT_TYPES / LIFECYCLE_IDENTITY_EVENT_TYPES), read by CanonicalFillHistoryReader._account_snapshot/complete_paper_account_history, and interleaved in ex-date order in PaperExecutionAlgorithm._replay_account_fills so replaying fills plus adjustments equals the live ledger.",
+    "AC4: PaperSignalProducer.settle_pending_intraday converts parked cash_share decisions sized before the event (decision_day < effective_date <= target_day) by the official quantity_factor before release, preserves original_quantity and converted_quantity on the immutable settlement record and released signal metadata, and closes parked decisions whose target_day lies inside an official [halt_start, resume_date) halt window as expired_no_price with reason corporate_action_halt; preserves retired-binding supersede ordering from PAPER-PARKED-DECISION-SETTLE-BEFORE-RETIREMENT-R2-20261130.",
     "AC5: MemberVirtualBooks supports governed_corporate_action_source and apply_corporate_actions; pre-ex-date marks are scaled by official price_factor for next_open_net_returns while preserving raw observations for _same_mark and complete_official_opens, units_factor records cumulative quantity_factor, and gate_basis_metrics applies quantity_factor and fractional/capital-return cash to held shares across ex-dates so returns show no artificial jump.",
-    "AC6: RuntimeSummaryProjectionStore projects paper_corporate_action_adjusted lifecycle events idempotently (updating _positions_by_symbol, _cost_by_symbol, pre-ex-date _marks_by_symbol, ledger_cash, and _applied_corporate_action_ids without altering ledger_fill_count) and replays fills plus corporate actions in ex-date order during forward-lineage account recovery.",
+    "AC6: RuntimeSummaryProjectionStore projects ingested paper_corporate_action_adjusted lifecycle events idempotently (updating _positions_by_symbol, _cost_by_symbol, pre-ex-date _marks_by_symbol, ledger_cash, and _applied_corporate_action_ids without altering ledger_fill_count) and replays fills plus durable corporate actions from CanonicalFillHistoryReader in ex-date order during forward-lineage account recovery and restart.",
     "AC7: Only cash_share positions are adjusted; stock_future and any non-cash_share positions (both held in ledger and parked in producer) are refused with named reason corporate_action_non_cash_share_unsupported recorded in corporate_action_refusals / settlement record (TAIFEX adjusted contracts are out of scope).",
-    "AC8: Added 14 targeted unit and end-to-end integration tests covering 0050 1-for-4 split with held long + parked SELL, 4-for-1 reverse split with fractional remainder, capital reduction with cash return + missing amount refusal, stock dividend, par-value change, cash dividend unadjusted, official halt window expiry, idempotent second application, replay equality, non-cash_share refusal, member virtual books, runtime summary projection, and hosted probe exit codes 77/0/1.",
-    "AC9: Runtime budget documented below.",
+    "AC8: Added comprehensive unit and integration tests covering 0050 1-for-4 split with held long + parked SELL, post-event first buy / same-day ex-date buy / flat-then-rebuy / delayed pre-event fill / mixed pre-post refusal, 4-for-1 reverse split with fractional remainder, capital reduction with cash return + missing amount refusal, stock dividend, par-value change, cash dividend unadjusted, official halt window expiry, idempotent second application, replay equality, real TelemetryIngestService schema-to-summary projection, real CanonicalFillHistoryReader rollover + restart recovery, non-cash_share refusal, member virtual books, runtime summary projection, acceptance-stage probe inventory, and hosted probe exit codes 77/0/1.",
+    "AC9: Runtime budget documented below (zero new recurring jobs, zero new tables/queues/caches, existing telemetry ingress/backpressure/retention and indexed snapshot cursor reused).",
     "AC10: Executable read-only hosted probe acceptance/probes/paper-corporate-action-quantity checks 青禾 (persona-2448c7053e33ea48da47), 衡岳 (persona-ee7112a829d38b9135ac), and 澄川 (persona-6507750312870d03a241); exits 77 until a held or parked symbol has an official corporate action event, then verifies adjusted holdings, cash, applied event IDs, parked conversions/halts, and telemetry replay equality."
   ],
   "runtime_budget": {
     "new_recurring_jobs": 0,
     "new_threads_or_timers": 0,
-    "reader_query_cadence": "At most once per runtime drain tick (PaperRuntimeService._maybe_apply_corporate_actions) and once per producer tick (PaperSignalProducer.tick / settle_pending_intraday), strictly for currently held or parked Taiwan symbols only; zero queries when no Taiwan symbol is held or parked. Uses indexed SQLite mode=ro reads via corporate_action_reader.read_corporate_actions (<=2 indexed probes per venue-qualified symbol).",
+    "reader_query_cadence": "At most once per runtime drain tick (PaperRuntimeService._maybe_apply_corporate_actions) and once per producer tick (PaperSignalProducer.tick / settle_pending_intraday), strictly for currently held or parked Taiwan symbols only; zero queries when no Taiwan symbol is held or parked. Uses indexed SQLite mode=ro reads via corporate_action_reader.read_corporate_actions (<=2 indexed probes per venue-qualified symbol). Telemetry _account_snapshot includes paper_corporate_action_adjusted inside its existing indexed binding/tenant event_type IN (...) cursor with zero extra queries.",
     "account_ledger_growth": {
       "writer": "Existing per-account ledger JSON (paper-account-<sha256>.json)",
       "fields_added": [
         "applied_corporate_action_ids (list[str], omitted when empty)",
-        "corporate_action_refusals (list[dict], omitted when empty, capped at 256 entries)"
+        "corporate_action_refusals (list[dict], omitted when empty, capped at 256 entries)",
+        "position_sessions (dict[symbol, {opened_session, last_fill_session}], omitted when empty)"
       ],
-      "size_per_event_bytes": "~40 bytes per applied action_id; ~260 bytes per distinct refusal entry",
+      "size_per_event_bytes": "~40 bytes per applied action_id; ~260 bytes per distinct refusal entry; ~70 bytes per held symbol session entry",
       "count_at_hosted_scale": "3 trading persona accounts x ~1-3 corporate actions per held symbol per year (<50 entries/account/year)",
       "growth_per_day": "<10 bytes/day average across hosted fleet",
       "cap": "Existing 8 MiB serialized account ledger cap (paper_account_ledger_byte_limit); corporate_action_refusals capped at 256 entries",
@@ -72,7 +80,7 @@
       "count_at_hosted_scale": "<50 events/account/year (<150 events/year fleet-wide)",
       "growth_per_day": "<1 KiB/day",
       "cap": "Bounded by official exchange capital-event frequency and idempotent action_id deduplication",
-      "cleanup": "Managed by existing telemetry retention policy."
+      "cleanup": "Retained permanently alongside paper_fill_simulated in public.telemetry_events via CANONICAL_FILL_AND_REJECTION_EVENT_TYPES so binding-rollover and restart replay remain exact; protected from backpressure shedding via CRITICAL_EVENT_TYPES."
     },
     "member_virtual_book_growth": {
       "writer": "Existing per-persona member virtual books JSON (member-books/<sha256>.json)",
@@ -92,49 +100,38 @@
   },
   "validation": [
     {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_runtime.py services/execution/lean_runtime/test_intraday_settlement.py services/execution/lean_runtime/test_member_virtual_book.py services/telemetry/test_runtime_summary_projection.py",
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_paper_runtime_ingest_contract.py services/telemetry/test_ingest_svc_canonical_cost_recovery.py services/telemetry/test_runtime_summary_projection.py services/telemetry/test_tel001_rebaseline_schema.py services/telemetry/test_ingest_shock_absorption.py scripts/test_dev_acceptance_stage.py scripts/test_run_acceptance.py scripts/test_paper_runtime_topology_contract.py scripts/test_ci_test_inventory.py",
       "exit_code": 0,
-      "result": "415 passed, 44 warnings, 143 subtests passed in 73.93s"
+      "result": "369 passed, 1 warning, 64 subtests passed in 55.13s"
     },
     {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_signal_producer.py",
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_runtime.py services/execution/lean_runtime/test_intraday_settlement.py services/execution/lean_runtime/test_member_virtual_book.py services/execution/lean_runtime/test_paper_signal_producer.py",
       "exit_code": 0,
-      "result": "181 passed, 3 warnings, 15 subtests passed in 19.21s"
+      "result": "465 passed, 47 warnings, 118 subtests passed in 90.96s"
     },
     {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_run_acceptance.py scripts/test_paper_runtime_topology_contract.py scripts/test_ci_test_inventory.py",
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_heartbeat_retention.py -k 'not pg_cluster'",
       "exit_code": 0,
-      "result": "33 passed in 4.47s"
+      "result": "21 passed in 25.92s"
     },
     {
       "command": "./acceptance/probes/paper-corporate-action-quantity",
       "exit_code": 77,
       "result": "{\"status\": \"unverifiable\", \"code\": \"paper_corporate_action_read_only_inputs_unavailable\"}"
-    },
-    {
-      "command": ".venv-pantheon/bin/python3 -c 'import scripts.dev_acceptance_stage as stage; from pathlib import Path; probes = stage.discover_probes(Path(\"acceptance/probes\")); print([p for p in probes if p[\"id\"] == \"probe:paper-corporate-action-quantity\"])'",
-      "exit_code": 0,
-      "result": "Discovered probe:paper-corporate-action-quantity with owner=PAPER-QUANTITY-CORPORATE-ACTION-ADJUST-20261202, executable=True, compose_service=paper-fleet-reconciler"
     }
   ],
   "residual_findings": [
-    {
-      "id": "RESIDUAL-ACCEPTANCE-STAGE-PROBE-INVENTORY",
-      "file": "scripts/test_dev_acceptance_stage.py",
-      "scope": "outside_task_artifact_contract",
-      "detail": "scripts/test_dev_acceptance_stage.py hardcodes the exact list of probes in acceptance/probes/ (test_replay_root_44247825979_daily_probe_failure_does_not_fail_release and test_compose_service_header_parsing_and_repo_declarations). Adding acceptance/probes/paper-corporate-action-quantity causes those two local unit tests in scripts/test_dev_acceptance_stage.py to see the new probe (not in branch-ci.yml required checks). Needs coordinator attachment or artifact-contract follow-up to register probe:paper-corporate-action-quantity in scripts/test_dev_acceptance_stage.py."
-    },
-    {
-      "id": "RESIDUAL-TELEMETRY-ACCOUNT-HISTORY-EVENT-FILTER",
-      "file": "services/telemetry/ingest_svc.py",
-      "scope": "outside_task_artifact_contract",
-      "detail": "services/telemetry/ingest_svc.py:_account_snapshot currently queries event_type IN ('paper_fill_simulated', 'paper_futures_settled') and does not yet include 'paper_corporate_action_adjusted'. PaperRuntimeService._bind_performance_ledger and acceptance/probes/paper-corporate-action-quantity supply official corporate_actions directly from the governed tw_corporate_action SQLite reader so replay is complete; adding 'paper_corporate_action_adjusted' to ingest_svc.py:_account_snapshot is optional defense-in-depth for Telemetry-side recovery without mounted market_data_store."
-    },
     {
       "id": "RESIDUAL-TAIFEX-ADJUSTED-CONTRACTS",
       "file": "services/execution/lean_runtime/paper_runtime.py",
       "scope": "explicitly_out_of_scope_per_AC7",
       "detail": "Stock futures and non-cash_share positions held across a corporate action are refused with named reason corporate_action_non_cash_share_unsupported and recorded in corporate_action_refusals (TAIFEX adjusted contracts are out of scope per AC7)."
+    },
+    {
+      "id": "RESIDUAL-LEDGER-CARRY-PROBE-CA-ARG",
+      "file": "acceptance/probes/paper-ledger-carry-across-bindings",
+      "scope": "outside_task_artifact_contract",
+      "detail": "acceptance/probes/paper-ledger-carry-across-bindings:95 calls PaperExecutionAlgorithm._replay_account_fills(identity, ids, history['events'], history['initial_cash'], pnl_snapshots=history.get('pnl_snapshots')) without forwarding corporate_actions=history.get('corporate_actions'). Unaffected while no hosted persona holds a cash_share across an official corporate action, but should forward corporate_actions=history.get('corporate_actions') in a follow-up under RC2 so the carry probe stays aligned once a held symbol experiences a split/reduction/dividend."
     }
   ],
   "scoped_artifacts": [
@@ -147,6 +144,13 @@
     "services/telemetry/runtime_summary.py",
     "services/telemetry/test_runtime_summary_projection.py",
     "acceptance/probes/paper-corporate-action-quantity",
-    "docs/deployment/evidence/PAPER-QUANTITY-CORPORATE-ACTION-ADJUST-20261202/evidence.json"
+    "docs/deployment/evidence/PAPER-QUANTITY-CORPORATE-ACTION-ADJUST-20261202/evidence.json",
+    "services/telemetry/telemetry_event.schema.json",
+    "services/telemetry/ingest_svc.py",
+    "services/telemetry/backpressure.py",
+    "services/telemetry/heartbeat_retention.py",
+    "services/telemetry/test_ingest_svc_canonical_cost_recovery.py",
+    "services/telemetry/test_paper_runtime_ingest_contract.py",
+    "scripts/test_dev_acceptance_stage.py"
   ]
 }
