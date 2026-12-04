@@ -24,7 +24,9 @@ from typing import Any, Callable, Mapping, Sequence
 from .connectors.base import SourceEvidenceError
 from .connectors.finmind_taiwan import (
     FINMIND_KBAR_DATASET,
+    FINMIND_KBAR_DOCUMENTED_PUBLICATION_LOCAL,
     FINMIND_KBAR_HOURLY_SELF_LIMIT,
+    TAIPEI_TZ,
     FinMindCredentialError,
     FinMindFetchError,
     FinMindQuotaError,
@@ -141,6 +143,8 @@ def run_backfill(
     trading_days: Sequence[date] | None = None,
     is_trading_day: Callable[[date], bool] | None = None,
     max_records_per_symbol_day: int | None = None,
+    persist_provider_empty: bool = True,
+    clock: Callable[[], datetime] | None = None,
 ) -> BackfillReport:
     """Run (or resume) the backfill until done, throttled, blocked or out of disk."""
     budget = budget or shared_kbar_budget()
@@ -216,17 +220,28 @@ def run_backfill(
                 store.check_disk_budget(max(remaining + 1, 0))  # re-check before the write
             except DiskBudgetExhausted as exc:
                 return finish(STOP_DISK, detail=exc.detail)
-            _store_result(
-                store,
-                adapter,
-                report,
-                symbol,
-                day,
-                day_iso,
-                result,
-                gate,
-                max_records_per_symbol_day=max_records_per_symbol_day,
-            )
+            try:
+                _store_result(
+                    store,
+                    adapter,
+                    report,
+                    symbol,
+                    day,
+                    day_iso,
+                    result,
+                    gate,
+                    max_records_per_symbol_day=max_records_per_symbol_day,
+                    persist_provider_empty=persist_provider_empty,
+                    clock=clock,
+                )
+            except SourceEvidenceError as exc:
+                report.budget = budget.snapshot()
+                raise _attach_failure_outcome(
+                    exc,
+                    session_date=day_iso,
+                    symbol_count=len(syms),
+                    report=report,
+                ) from None
     return finish(STOP_COMPLETED)
 
 
@@ -241,10 +256,12 @@ def _store_result(
     gate: Callable[[date], bool],
     *,
     max_records_per_symbol_day: int | None = None,
+    persist_provider_empty: bool = True,
+    clock: Callable[[], datetime] | None = None,
 ) -> None:
     fetched_at = str((result.quota_meta or {}).get("fetched_at") or "")
     if not fetched_at:
-        fetched_at = datetime.now(timezone.utc).isoformat()
+        fetched_at = (clock or _utc_now)().astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
     norm = adapter.normalize_kbar_payload(
         result.payload or {}, symbol=symbol, session_date=day_iso, fetched_at=fetched_at,
         quota_meta=result.quota_meta, is_trading_day=gate,
@@ -279,6 +296,11 @@ def _store_result(
         )
         report.quarantined += 1
         return
+    if not rows:
+        fetched_dt = datetime.fromisoformat(fetched_at.replace("Z", "+00:00"))
+        if not persist_provider_empty or _as_taipei(fetched_dt) < kbar_publication_time(day):
+            report.provider_empty += 1
+            return
     put = store.put_symbol_day(symbol, day_iso, rows, raw_envelope=envelope)
     if put.status in ("written", "added"):
         report.written += 1
@@ -343,6 +365,57 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _as_taipei(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(TAIPEI_TZ)
+
+
+def kbar_publication_time(session_day: date) -> datetime:
+    """Documented KBar post-close publication timestamp in Asia/Taipei (SD §3, §6.4: 15:50)."""
+    hh, mm = (int(part) for part in FINMIND_KBAR_DOCUMENTED_PUBLICATION_LOCAL.split(":", 1))
+    return datetime(session_day.year, session_day.month, session_day.day, hh, mm, tzinfo=TAIPEI_TZ)
+
+
+def _backfill_summary(report: BackfillReport) -> dict[str, Any]:
+    return {
+        "status": report.status,
+        "requests": int(report.requests),
+        "written": int(report.written),
+        "unchanged": int(report.unchanged),
+        "quarantined": int(report.quarantined),
+        "provider_empty": int(report.provider_empty),
+        "non_trading_day": int(report.non_trading_day),
+        "skipped_already_complete": int(report.skipped_already_complete),
+        "fetch_error_count": len(report.fetch_errors),
+        "resume_after_seconds": int(report.resume_after_seconds),
+    }
+
+
+def _attach_failure_outcome(
+    exc: Exception,
+    *,
+    session_date: str,
+    symbol_count: int,
+    report: BackfillReport,
+) -> Exception:
+    setattr(
+        exc,
+        "intraday_outcome",
+        {
+            "schema_version": POST_CLOSE_OUTCOME_SCHEMA,
+            "status": "failed",
+            "session_date": session_date,
+            "symbol_count": symbol_count,
+            "error_type": type(exc).__name__,
+            "reason": str(exc)[:200],
+            "backfill": _backfill_summary(report),
+            "budget": dict(report.budget or {}),
+        },
+    )
+    return exc
+
+
 def _trading_day_gate(
     *,
     closed_dates: Sequence[str] = (),
@@ -384,18 +457,7 @@ class PostCloseIntradayResult:
             "status": self.status,
             "session_date": self.session_date,
             "symbol_count": len(self.symbols),
-            "backfill": {
-                "status": self.backfill.status,
-                "requests": int(self.backfill.requests),
-                "written": int(self.backfill.written),
-                "unchanged": int(self.backfill.unchanged),
-                "quarantined": int(self.backfill.quarantined),
-                "provider_empty": int(self.backfill.provider_empty),
-                "non_trading_day": int(self.backfill.non_trading_day),
-                "skipped_already_complete": int(self.backfill.skipped_already_complete),
-                "fetch_error_count": len(self.backfill.fetch_errors),
-                "resume_after_seconds": int(self.backfill.resume_after_seconds),
-            },
+            "backfill": _backfill_summary(self.backfill),
             "reconciliation": {
                 "outcome_counts": dict(rec.get("outcome_counts") or {}),
                 "decided_symbol_days": int(rec.get("decided_symbol_days") or 0),
@@ -436,7 +498,7 @@ def run_post_close_session(
     closed_dates: Sequence[str] = (),
     holidays: Sequence[str] = (),
     is_trading_day: Callable[[date], bool] | None = None,
-    clock: Callable[[], datetime] = _utc_now,
+    clock: Callable[[], datetime] | None = None,
 ) -> PostCloseIntradayResult:
     """Execute one bounded post-close ``tw_price_1m`` session through K1 -> K2 -> K3 -> K4.
 
@@ -444,9 +506,14 @@ def run_post_close_session(
     * Reuses ``run_backfill`` (4,500/h shared budget, 20 GB / 10x disk guard, idempotency,
       raw/normalized/manifest/quarantine) and ``reconcile_day`` (versioned official comparison,
       quarantine, reconciled-only ``tw_price_1m`` snapshot projection).
+    * Respects KBar's documented post-close publication window (15:50 Asia/Taipei): runs
+      before publication return ``not_yet_published`` with zero provider calls and zero store
+      writes, and same-day empty provider responses are never persisted as terminal
+      ``provider_empty`` so a legitimate later run remains eligible.
     * Never writes ``tw_price_daily`` or daily snapshots, never fabricates bars, and preserves
       original hostile failure semantics on credential, quota, disk, cap, or corrupt-official errors.
     """
+    active_clock = clock or _utc_now
     if isinstance(session_date, date) and not isinstance(session_date, datetime):
         session_day = session_date
     else:
@@ -495,6 +562,26 @@ def run_post_close_session(
             official_root=str(official_daily_root),
         )
 
+    now_taipei = _as_taipei(active_clock())
+    if now_taipei < kbar_publication_time(session_day):
+        report = BackfillReport(status=STOP_COMPLETED, budget=active_budget.snapshot())
+        return PostCloseIntradayResult(
+            status="not_yet_published",
+            session_date=day_iso,
+            symbols=tuple(syms),
+            backfill=report,
+            reconciliation_summary={"outcome_counts": {}, "decided_symbol_days": 0, "pass_rate": None,
+                                    "operator_review_required": False, "tolerance_widened": False},
+            reconciliation_outcomes={},
+            projection={},
+            official_daily_status="skipped",
+            official_daily_reason=(
+                f"before_kbar_publication_window:{FINMIND_KBAR_DOCUMENTED_PUBLICATION_LOCAL}_Asia/Taipei"
+            ),
+            store_root=str(store.root),
+            official_root=str(official_daily_root),
+        )
+
     pending = [s for s in syms if not store.is_symbol_day_complete(s, day_iso)]
     if pending and hasattr(fetcher, "credential_status"):
         cred = fetcher.credential_status()
@@ -515,31 +602,58 @@ def run_post_close_session(
         trading_days=[session_day],
         is_trading_day=gate,
         max_records_per_symbol_day=max_records_per_symbol_day,
+        persist_provider_empty=(now_taipei.date() > session_day),
+        clock=active_clock,
     )
 
     if report.status == STOP_DISK:
-        raise DiskBudgetExhausted(report.detail)
+        raise _attach_failure_outcome(
+            DiskBudgetExhausted(report.detail),
+            session_date=day_iso,
+            symbol_count=len(syms),
+            report=report,
+        )
     if report.status == STOP_CREDENTIAL:
         sym_err = report.detail.get("symbol") or ""
-        raise FinMindCredentialError(
-            f"FinMind KBar credential error for {sym_err} {day_iso}".strip(),
-            request_sent=False,
+        raise _attach_failure_outcome(
+            FinMindCredentialError(
+                f"FinMind KBar credential error for {sym_err} {day_iso}".strip(),
+                request_sent=False,
+            ),
+            session_date=day_iso,
+            symbol_count=len(syms),
+            report=report,
         )
     if report.status in (STOP_QUOTA, STOP_BUDGET):
-        raise FinMindQuotaError(
-            f"FinMind KBar fetch stopped ({report.status}); resume after {report.resume_after_seconds}s; "
-            "no retry in this window",
-            request_sent=(report.status == STOP_QUOTA),
+        raise _attach_failure_outcome(
+            FinMindQuotaError(
+                f"FinMind KBar fetch stopped ({report.status}); resume after {report.resume_after_seconds}s; "
+                "no retry in this window",
+                request_sent=(report.status == STOP_QUOTA),
+            ),
+            session_date=day_iso,
+            symbol_count=len(syms),
+            report=report,
         )
     if report.status == STOP_FETCH_ERRORS or report.fetch_errors:
-        raise FinMindFetchError(
-            f"FinMind KBar fetch failed for {len(report.fetch_errors)} symbol(s) on {day_iso}",
-            request_sent=True,
+        raise _attach_failure_outcome(
+            FinMindFetchError(
+                f"FinMind KBar fetch failed for {len(report.fetch_errors)} symbol(s) on {day_iso}",
+                request_sent=True,
+            ),
+            session_date=day_iso,
+            symbol_count=len(syms),
+            report=report,
         )
     if report.status == STOP_MAX_REQUESTS:
-        raise SourceEvidenceError(
-            f"FinMind KBar post-close session reached max_requests={effective_max_requests} "
-            f"before completing {len(syms)} symbols"
+        raise _attach_failure_outcome(
+            SourceEvidenceError(
+                f"FinMind KBar post-close session reached max_requests={effective_max_requests} "
+                f"before completing {len(syms)} symbols"
+            ),
+            session_date=day_iso,
+            symbol_count=len(syms),
+            report=report,
         )
 
     cfg = load_reconcile_config(reconcile_config_path)
@@ -559,7 +673,7 @@ def run_post_close_session(
         day_iso,
         cfg,
         symbols=syms,
-        clock=clock,
+        clock=active_clock,
         write=True,
         snapshot_store=snapshot_store,
         projection_report=projection_report,

@@ -371,3 +371,118 @@ def test_post_close_session_enforces_calendar_caps_and_hostile_failures(tmp_path
             budget=KBarHourlyBudget(4500, clock=lambda: 0),
         )
     assert cred_store.read_manifest(day) is None
+
+
+def test_post_close_session_gates_prepublication_and_keeps_same_day_empty_non_terminal(tmp_path):
+    import json
+    from datetime import timezone
+    from zoneinfo import ZoneInfo
+    from services.source_ingestion.intraday_backfill import kbar_publication_time, run_post_close_session
+    from services.source_ingestion.intraday_reconcile import read_reconciled_rows
+    from services.source_ingestion.requirement_state import LatestMarketSnapshotStore
+
+    day = "2026-11-10"
+    taipei = ZoneInfo("Asia/Taipei")
+    assert kbar_publication_time(date(2026, 11, 10)) == datetime(2026, 11, 10, 15, 50, tzinfo=taipei)
+
+    off_dir = tmp_path / "official" / "normalized" / "tw_price_daily" / f"date={day}"
+    off_dir.mkdir(parents=True)
+    body = {
+        "symbol": "2330", "date": day, "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0,
+        "volume": 271 * 5 * 1000, "available_time": f"{day}T06:30:00Z",
+    }
+    (off_dir / "official.jsonl").write_text(json.dumps({"metadata": {"body": json.dumps(body)}}) + "\n", encoding="utf-8")
+
+    store = _store(tmp_path / "intraday")
+    snap = LatestMarketSnapshotStore(tmp_path / "snap.jsonl")
+    budget = KBarHourlyBudget(4500, clock=lambda: 0)
+
+    # 1. Pre-publication at 10:00 Taipei: 0 provider calls, 0 store writes, never terminal
+    early_fetcher = FakeFetcher(empty={("2330", day)})
+    res_10 = run_post_close_session(
+        store=store,
+        fetcher=early_fetcher,
+        symbols=["2330"],
+        session_date=day,
+        official_daily_root=tmp_path / "official",
+        snapshot_store=snap,
+        budget=budget,
+        clock=lambda: datetime(2026, 11, 10, 10, 0, tzinfo=taipei),
+    )
+    assert res_10.status == "not_yet_published"
+    assert early_fetcher.calls == []
+    assert store.read_manifest(day) is None
+    assert not store.is_symbol_day_complete("2330", day)
+    assert snap.get("2330", "tw_price_1m") is None
+
+    # 2. Same-day delayed empty at 15:55 Taipei: 1 call, NOT persisted as terminal provider_empty
+    delayed_fetcher = FakeFetcher(empty={("2330", day)})
+    res_1555 = run_post_close_session(
+        store=store,
+        fetcher=delayed_fetcher,
+        symbols=["2330"],
+        session_date=day,
+        official_daily_root=tmp_path / "official",
+        snapshot_store=snap,
+        budget=budget,
+        clock=lambda: datetime(2026, 11, 10, 15, 55, tzinfo=taipei),
+    )
+    assert res_1555.status == "provider_empty"
+    assert delayed_fetcher.calls == [("2330", day)]
+    assert res_1555.backfill.provider_empty == 1
+    assert store.read_manifest(day) is None
+    assert not store.is_symbol_day_complete("2330", day)
+
+    # 3. Same store at 17:00 Taipei with now-available 271-bar fixture: fetches, reconciles pass, projects
+    live_fetcher = FakeFetcher()
+    res_1700 = run_post_close_session(
+        store=store,
+        fetcher=live_fetcher,
+        symbols=["2330"],
+        session_date=day,
+        official_daily_root=tmp_path / "official",
+        snapshot_store=snap,
+        budget=budget,
+        clock=lambda: datetime(2026, 11, 10, 17, 0, tzinfo=taipei),
+    )
+    assert res_1700.status == "reconciled"
+    assert live_fetcher.calls == [("2330", day)]
+    assert res_1700.reconciliation_outcomes == {"2330": "pass"}
+    assert len(read_reconciled_rows(store, "2330", day)) == 271
+    assert snap.get("2330", "tw_price_1m") is not None
+
+    # 4. Next-day empty: pre-15:50 fetched_at stays non-terminal; post-publication fetched_at persists provider_empty
+    class StampedEmptyFetcher:
+        def __init__(self, fetched_at: str):
+            self.fetched_at = fetched_at
+            self.calls: list[tuple[str, str]] = []
+
+        def fetch_kbar(self, symbol: str, d: str):
+            self.calls.append((symbol, d))
+            return {"data": []}, {"fetched_at": self.fetched_at}
+
+    next_day_store = _store(tmp_path / "next_day")
+    pre_stamp = StampedEmptyFetcher("2026-11-10T02:00:00Z")  # 10:00 Taipei (pre-publication)
+    run_post_close_session(
+        store=next_day_store,
+        fetcher=pre_stamp,
+        symbols=["2330"],
+        session_date=day,
+        official_daily_root=tmp_path / "official",
+        budget=KBarHourlyBudget(4500, clock=lambda: 0),
+        clock=lambda: datetime(2026, 11, 11, 1, 0, tzinfo=timezone.utc),
+    )
+    assert not next_day_store.is_symbol_day_complete("2330", day)
+
+    post_stamp = StampedEmptyFetcher("2026-11-11T01:00:00Z")
+    run_post_close_session(
+        store=next_day_store,
+        fetcher=post_stamp,
+        symbols=["2330"],
+        session_date=day,
+        official_daily_root=tmp_path / "official",
+        budget=KBarHourlyBudget(4500, clock=lambda: 0),
+        clock=lambda: datetime(2026, 11, 11, 1, 0, tzinfo=timezone.utc),
+    )
+    assert next_day_store.symbol_day_status("2330", day) == "provider_empty"
+    assert next_day_store.is_symbol_day_complete("2330", day)

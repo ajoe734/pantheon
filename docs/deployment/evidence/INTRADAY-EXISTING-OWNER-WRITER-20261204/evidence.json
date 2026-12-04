@@ -67,37 +67,55 @@
       "PIT bar_availability_ts >= reconciled_at > bar_end (never backdated to 13:31), session day identity, and accurate UTC timestamps",
       "Official comparison via both run_files and daily_bars readers; invalid PANTHEON_DAILY_PRICE_READER fails closed with ValueError; absent official store raises OfficialDailyUnavailableError and records pending_official without quarantining while withdrawing any stale minute snapshot",
       "Quarantine creation on K2/K3 failure and quarantine preservation across retries (never auto-cleared or silently promoted to pass)",
-      "Active-universe fanout caps tw-finmind-kbar-1m at <=200 symbols in one batch with excess skipped as universe-cap-exceeded, and enqueues frontier items with max_attempts=1",
+      "Active-universe fanout caps tw-finmind-kbar-1m at <=200 symbols in one batch with excess skipped as universe-cap-exceeded, and enforces max_attempts=1 at both frontier enqueue and the inner IngestionScheduler.run_once execution boundary for this minute job only without changing unrelated connectors' inner max_attempts=2 retry behavior",
       "Auth/missing/disabled connector boundaries preserved (unauthenticated controller-owned schedule rejected with 401; missing/disabled skipped)",
       "Governed non-trading day skipped without reopening closures and with 0 provider calls",
-      "Hostile stops preserved: missing FINMIND_API_TOKEN (FinMindCredentialError), HTTP 402 / exhausted 4,500/h shared budget (FinMindQuotaError), free disk < max(10x projected remaining, 20 GiB) (DiskBudgetExhausted), per-symbol-day max_records exceeded (SourceEvidenceError without writing/truncating), and provider fetch errors (FinMindFetchError)"
+      "KBar post-close publication window (15:50 Asia/Taipei) enforced: pre-publication runs (e.g. 10:00 Taipei) return not_yet_published with 0 provider calls and 0 store writes; same-day delayed empty responses (e.g. 15:55 Taipei) and pre-15:50 fetched_at empties are never persisted as terminal provider_empty, preserving eligibility for a legitimate later run (e.g. 17:00 Taipei) without automatic or extra provider retries",
+      "Hostile stops preserved on a single inner attempt: missing FINMIND_API_TOKEN (FinMindCredentialError), HTTP 402 / exhausted 4,500/h shared budget (FinMindQuotaError), free disk < max(10x projected remaining, 20 GiB) (DiskBudgetExhausted), per-symbol-day max_records exceeded (SourceEvidenceError without writing/truncating), configured fetch.request.max_requests cap (SourceEvidenceError without counter-reset retry, persisting truthful backfill.requests=1 and failed outcome), and provider fetch errors such as HTTP 403 FinMindFetchError (exactly 1 provider call, 1 fetch attempt, 1 DLQ attempt)"
     ],
+    "review_remediation_pr_8450": {
+      "rejected_head_sha": "7c780cd1099249d2b2a4f11de667a891d709f9cb",
+      "reopened_by": "Codex",
+      "p1_1_inner_single_attempt": {
+        "fix": "Bound single-attempt inner IngestionScheduler execution (max_attempts=1) in routers/catalog_controller.py for tw-finmind-kbar-1m intraday minute store jobs only, leaving runtime.scheduler.max_attempts=2 intact for all unrelated connectors; attached compact O(1) failure backfill/budget outcome in intraday_backfill.py and persisted it in configured.py.",
+        "verified_regressions": [
+          "test_scheduled_intraday_single_attempt_blocks_inner_retry_without_affecting_other_connectors (HTTP 403 FinMindFetchError: 1 call, 1 attempt, 1 DLQ attempt; 2317+2330 with max_requests=1: 1 call, ran=0/failed=1, backfill.requests=1/written=1, subsequent run resumes cleanly; unrelated static_records connector with fail_until_attempt=1 still succeeds on attempt 2)"
+        ]
+      },
+      "p1_2_prepublication_empty_terminal": {
+        "fix": "Gated run_post_close_session on KBar's documented 15:50 Asia/Taipei publication time (kbar_publication_time using FINMIND_KBAR_DOCUMENTED_PUBLICATION_LOCAL and TAIPEI_TZ), fixed dynamic _utc_now clock binding, and prevented same-day or pre-15:50 fetched_at empty responses from being persisted as terminal STATUS_PROVIDER_EMPTY in IntradayStore.",
+        "verified_regressions": [
+          "test_post_close_session_gates_prepublication_and_keeps_same_day_empty_non_terminal",
+          "test_scheduled_intraday_prepublication_and_early_empty_preserve_later_run_eligibility (10:00 Taipei -> not_yet_published, 0 calls, 0 writes; 15:55 Taipei empty -> 1 call, non-terminal; 17:00 Taipei 271-bar fixture on same store -> fetches, reconciles pass, projects 1m snapshot)"
+        ]
+      }
+    },
     "pytest_runs": [
       {
         "batch": "focused_intraday_and_active_universe",
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_active_universe.py services/source_ingestion/tests/test_intraday_store.py services/source_ingestion/tests/test_intraday_backfill.py services/source_ingestion/tests/test_intraday_reconcile.py services/source_ingestion/tests/test_intraday_snapshot_projection.py services/source_ingestion/tests/test_finmind_kbar.py services/source_ingestion/tests/test_pipeline_snapshot_dataset_isolation.py",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_active_universe.py services/source_ingestion/tests/test_intraday_store.py services/source_ingestion/tests/test_intraday_backfill.py services/source_ingestion/tests/test_intraday_reconcile.py services/source_ingestion/tests/test_intraday_snapshot_projection.py services/source_ingestion/tests/test_finmind_kbar.py services/source_ingestion/tests/test_finmind_kbar_availability.py services/source_ingestion/tests/test_pipeline_snapshot_dataset_isolation.py",
         "exit_code": 0,
-        "result": "189 passed, 1 warning in 39.62s"
+        "result": "197 passed, 1 warning in 40.88s"
       },
       {
         "batch": "related_source_ingestion_regressions",
-        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_market_data_foundation.py services/source_ingestion/tests/test_refresh_connector_reregistration.py services/source_ingestion/tests/test_finmind_taiwan_connectors.py services/source_ingestion/tests/test_bounded_ingestion.py services/source_ingestion/tests/test_collector_outcome_truth.py services/source_ingestion/tests/test_latest_market_snapshot.py",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_market_data_foundation.py services/source_ingestion/tests/test_refresh_connector_reregistration.py services/source_ingestion/tests/test_finmind_taiwan_connectors.py services/source_ingestion/tests/test_bounded_ingestion.py services/source_ingestion/tests/test_collector_outcome_truth.py services/source_ingestion/tests/test_latest_market_snapshot.py services/source_ingestion/tests/test_scheduler.py",
         "exit_code": 0,
-        "result": "279 passed, 1 warning in 63.18s"
+        "result": "281 passed, 1 warning in 62.05s"
       },
       {
-        "batch": "storage_manifest_validator",
-        "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py",
+        "batch": "storage_manifest_validator_and_tests",
+        "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 -m pytest -q scripts/test_check_storage_manifest.py",
         "exit_code": 0,
-        "result": "passed=true, failures=[]"
+        "result": "passed=true, failures=[]; 11 passed in 3.85s"
       }
     ],
-    "total_pytest_passed": 468,
+    "total_pytest_passed": 489,
     "total_pytest_failed": 0
   },
   "writer_budget_and_measurements": {
     "measurement_basis": "Offline fixture measurement (not hosted) via POST /api/source-ingest/active-universe/schedule + POST /api/source-ingest/run-scheduled on 2330, 2026-11-10, 271 regular-session minute bars",
-    "cadence": "At most 1 post-close run per governed TW trading day, single-session scope [session_day] only, max_attempts=1",
+    "cadence": "At most 1 post-close run per governed TW trading day at/after 15:50 Asia/Taipei, single-session scope [session_day] only, max_attempts=1 at both frontier and inner IngestionScheduler boundaries",
     "hosted_scale_caps": {
       "max_symbols_per_session": 200,
       "max_bars_per_session": 54200,
@@ -105,7 +123,8 @@
       "shared_hourly_kbar_request_limit": 4500,
       "disk_guard_formula": "max(10 * projected_remaining_bytes, 20 GiB)",
       "disk_floor_bytes": 21474836480,
-      "per_symbol_day_max_records": "Enforced from connector fetch_config.max_records (fails closed with SourceEvidenceError without writing or truncating)"
+      "per_symbol_day_max_records": "Enforced from connector fetch_config.max_records (fails closed with SourceEvidenceError without writing or truncating)",
+      "configured_max_requests": "Enforced on a single inner attempt without counter-reset retries (fails closed with SourceEvidenceError and truthful backfill.requests/budget outcome)"
     },
     "offline_measured_1_symbol_day": {
       "realistic_varied_271_bars": {
@@ -116,6 +135,7 @@
         "intraday_store_total_bytes": 9568,
         "per_symbol_day_files_bytes": 8796,
         "connector_config_jsonl_delta_bytes": 1154,
+        "connector_config_jsonl_failed_max_requests_delta_bytes": 943,
         "ingest_schedule_jsonl_delta_bytes": 11935,
         "latest_market_snapshots_jsonl_delta_bytes": 19538,
         "market_data_storage_root_files_written": 0,

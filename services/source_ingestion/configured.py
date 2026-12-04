@@ -784,13 +784,17 @@ class ConfiguredConnectorFetcher:
                     "complete": False, "no_new_data": False,
                 }
             if is_intraday_dispatch and intraday_outcome is None:
-                intraday_outcome = {
-                    "schema_version": POST_CLOSE_OUTCOME_SCHEMA,
-                    "status": "failed",
-                    "session_date": str((job_parameters or {}).get("run_date") or (job_parameters or {}).get("date") or "")[:10] or None,
-                    "error_type": type(exc).__name__,
-                    "reason": str(exc)[:200],
-                }
+                attached = getattr(exc, "intraday_outcome", None)
+                if isinstance(attached, Mapping):
+                    intraday_outcome = dict(attached)
+                else:
+                    intraday_outcome = {
+                        "schema_version": POST_CLOSE_OUTCOME_SCHEMA,
+                        "status": "failed",
+                        "session_date": str((job_parameters or {}).get("run_date") or (job_parameters or {}).get("date") or "")[:10] or None,
+                        "error_type": type(exc).__name__,
+                        "reason": str(exc)[:200],
+                    }
             self.store.record_fetch_attempt(connector_id, success=False, error=str(exc),
                                            collector_outcome=collector_outcome,
                                            intraday_outcome=intraday_outcome)
