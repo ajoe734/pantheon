@@ -141,7 +141,7 @@ run_dev_artifact_driver() {
 """ + deploy[redact_start:redact_end] + "\n" + _failure_diagnostics_function() + "\n" + deploy[rollback_start:rollback_end]
     if settings.get('COMPONENTS'):
         verifier_start = deploy.index('verify_exact_component_deployment() {')
-        verifier_end = deploy.index('\n}\n', verifier_start) + 2
+        verifier_end = deploy.index('\n}\n\ndocker_storage_diagnostics()', verifier_start) + 2
         script += '\n' + deploy[verifier_start:verifier_end] + """
 sleep() { :; }
 git() { echo "$GIT_SHA"; }
@@ -175,6 +175,7 @@ echo UNREACHABLE_SUCCESS
     result = subprocess.run(
         ["bash", "-c", script], capture_output=True, text=True, env=env, timeout=30, check=False,
     )
+    assert calls.exists(), result.stdout + result.stderr
     return result, [json.loads(line) for line in calls.read_text().splitlines()]
 
 
@@ -258,6 +259,109 @@ def test_search_worker_success_only_logs_do_not_export_business_snapshot(tmp_pat
     assert 'SUCCESS_ONLY_SENTINEL' not in result.stdout + result.stderr
     assert '"tick": 1' not in result.stdout
     assert 'artifact-driver:restore' in result.stdout
+
+
+def test_named_unhealthy_component_dumps_candidate_before_compensation(tmp_path: Path) -> None:
+    result, calls = _run_root_failure(
+        tmp_path, COMPONENTS=json.dumps({'strategy-distillation-worker': 'unhealthy'}),
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 1, output
+    assert 'CHECK_FAILED' in output
+    assert 'required component(s) unhealthy or unknown: strategy-distillation-worker' in output
+    for text in (
+        'named component strategy-distillation-worker: container state',
+        'status=running restart_count=3 health=unhealthy exit_code=7 oom_killed=true',
+        'started_at=2026-12-04T01:39:34Z finished_at=2026-12-04T01:49:12Z',
+        'named component strategy-distillation-worker: last five health results',
+        'named-log Authorization: Bearer [REDACTED]',
+        'named-stderr [REDACTED_JWT]',
+    ):
+        assert text in output
+        assert output.index(text) < output.index('artifact-driver:restore')
+    health = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('{"end":')]
+    assert [row['exit_code'] for row in health] == [2, 3, 4, 5, 6]
+    for index, row in enumerate(health, 2):
+        assert row['start'] == f'start-{index}' and row['end'] == f'end-{index}'
+        assert len(row['output']) == 300
+        assert 'Bearer [REDACTED]' in row['output'] and '[REDACTED_JWT]' in row['output']
+    assert 'NAMED_LOG_SECRET' not in output and 'HEALTH_SECRET' not in output
+    assert 'eyJ' not in output and 'stale-worker' not in output
+    assert calls.count(['logs', '--tail', '200', 'named-strategy-distillation-worker']) == 1
+    # Only the pre-existing verifier inspects Config identity; diagnostic
+    # formats are allowlisted state fields and Health.Log (never full inspect).
+    assert all(call[1] == '--format' for call in calls if call[0] == 'inspect')
+    assert not any('.Config.Env' in arg for call in calls for arg in call)
+    receipt = json.loads((tmp_path / 'receipt.json').read_text())
+    assert receipt['status'] == 'failed'
+
+
+@pytest.mark.parametrize('case', ['missing', 'restarting', 'wrong_sha', 'duplicate', 'starting'])
+def test_named_component_failure_categories_are_taken_from_same_check(tmp_path: Path, case: str) -> None:
+    result, calls = _run_root_failure(tmp_path, COMPONENTS=json.dumps({'new-worker': case}))
+    output = result.stdout + result.stderr
+    assert result.returncode == 1 and 'CHECK_FAILED' in output, output
+    assert 'stale-worker' not in output
+    if case == 'missing':
+        assert 'named component new-worker: no container' in output
+        assert not any('named-new-worker' in call for call in calls)
+    else:
+        assert 'named component new-worker: container state' in output
+        assert ['logs', '--tail', '200', 'named-new-worker'] in calls
+    assert 'artifact-driver:restore' in output
+
+
+def test_named_component_dump_is_deduplicated_capped_and_cleared_after_success(tmp_path: Path) -> None:
+    components = {f'worker-{i}': 'unhealthy' for i in range(10)}
+    components['healthy-worker'] = 'healthy'
+    result, calls = _run_root_failure(tmp_path, COMPONENTS=json.dumps(components))
+    output = result.stdout + result.stderr
+    assert result.returncode == 1
+    for i in range(8):
+        assert output.count(f'named component worker-{i}: container state') == 1
+    for i in (8, 9):
+        assert f'component failure diagnostics limit reached; name only: worker-{i}' in output
+    assert 'named component healthy-worker:' not in output
+    assert len([call for call in calls if call[0] == 'logs' and call[-1].startswith('named-')]) == 8
+    assert not any(call[0] == 'logs' and call[-1] in ('named-worker-8', 'named-worker-9') for call in calls)
+    # A fresh passing check clears names even if a previous check left them.
+    success_dir = tmp_path / 'success'
+    success_dir.mkdir()
+    result, calls = _run_root_failure(success_dir, COMPONENTS=json.dumps({'healthy-worker': 'healthy'}))
+    assert 'CHECK_PASSED' in result.stdout
+    assert 'named component' not in result.stdout and 'stale-worker' not in result.stdout
+    assert not any(call[0] == 'logs' and call[-1].startswith('named-') for call in calls)
+
+
+@pytest.mark.parametrize('failure', ['inspect', 'logs', 'health_json'])
+@pytest.mark.parametrize('acked,restore_status,operation', [('true', '0', 'restore'), ('true', '23', 'restore'), ('false', '0', 'verify')])
+def test_named_diagnostic_errors_preserve_exit_code_and_compensation(
+    tmp_path: Path, failure: str, acked: str, restore_status: str, operation: str,
+) -> None:
+    result, _ = _run_root_failure(
+        tmp_path, COMPONENTS=json.dumps({'strategy-distillation-worker': 'unhealthy'}),
+        NAMED_DOCKER_FAIL=failure, HEALTH_MALFORMED='1' if failure == 'health_json' else '',
+        DEV_CANDIDATE_RECEIPT_ACKED=acked, RESTORE_STATUS=restore_status,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 1, output
+    assert f'artifact-driver:{operation}' in output
+    assert 'UNREACHABLE_SUCCESS' not in output
+    assert 'INSPECT_SECRET_SENTINEL' not in output and 'NAMED_LOG_SECRET' not in output
+    assert 'eyJ' not in output and 'Traceback' not in output
+
+
+def test_named_search_scheduler_keeps_structure_only_output(tmp_path: Path) -> None:
+    result, calls = _run_root_failure(
+        tmp_path, COMPONENTS=json.dumps({'search-index-scheduler': 'unhealthy'}),
+        NAMED_DOCKER_FAIL='inspect', WORKER_LOG='SUCCESS_PAYLOAD_SENTINEL',
+    )
+    # The existing structure-only path is solely responsible for this service;
+    # the generic named path must never expose health outputs or raw tick logs.
+    assert result.returncode == 1
+    assert 'named component search-index-scheduler:' not in result.stdout
+    assert not any(call[0] == 'inspect' and '.State.Health.Log' in call[2] for call in calls)
+    assert 'SUCCESS_PAYLOAD_SENTINEL' not in result.stdout + result.stderr
 
 
 def _bounded_wait_function() -> str:
