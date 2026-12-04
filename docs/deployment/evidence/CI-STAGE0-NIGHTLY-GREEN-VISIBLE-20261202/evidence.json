@@ -1,12 +1,13 @@
 {
   "schema_version": "pantheon.ci-stage0-nightly-green-visible.evidence.v1",
   "task_id": "CI-STAGE0-NIGHTLY-GREEN-VISIBLE-20261202",
-  "recorded_at_utc": "2026-12-04T02:31:00Z",
+  "recorded_at_utc": "2026-12-04T03:38:00Z",
   "delivery_state": "ready_for_review_pending_merge_and_two_scheduled_nights",
-  "base_commit": "52e366f8fb496f8b0e66bc039eba150a42971eee",
+  "base_commit": "6e626cf3e2e71d3a19ececbc93936ac910bc46ab",
   "anchor_commit": "1e8d7f327dbb1819d951ef2aade55566884a3937",
   "prior_validated_commit": "fe4a3035a1ab5b65a1374fd16352b8384fade271",
   "tested_workflow_dispatch_commit": "2dfa731dc4807a7b4ca7bdc6d0260eec10527245",
+  "comment_budget_fix_commit": "659b2ededde4450808fda965daa3f65881cfdb2b",
   "superseded_uncondensed_evidence_sha256": "1078aa661159b3dc21a675fc8565f13320066c41b6b98e371050654b0d1603e2",
   "baseline_failing_run": {
     "database_id": 46747642442,
@@ -127,11 +128,20 @@
     "runtime_budget": {
       "writer": "GitHub Issues REST API via workflow GITHUB_TOKEN",
       "cadence": "At most once per scheduled Stage 0 run on refs/heads/dev (1/day under cron 17 3 * * *)",
-      "size_and_count_at_hosted_scale": "At most 1 open issue labelled ci:nightly-stage0 and 1 comment per scheduled run (~0.5-2 KB markdown)",
-      "growth_per_day": "At most 1 comment per failing scheduled day; 0 writes on consecutive passing days",
-      "cap": "1 open issue (existing open ci:nightly-stage0 issue is reused rather than duplicated)",
-      "cleanup": "Closed with state_reason=completed and one recovery comment on the next passing scheduled run on dev",
-      "permissions": "issues: write on nightly-status job only (with contents: read, actions: read); top-level workflow remains contents: read; nothing else written"
+      "size_and_count_at_hosted_scale": "At most 1 open issue labelled ci:nightly-stage0 and 1 comment per scheduled run (~0.5-2 KB markdown), enforced across retries/reruns and duplicate open issues",
+      "growth_per_day": "At most 1 comment per failing scheduled day; retries/reruns of the same run_id reuse/update the existing run marker comment or issue body (0 duplicate comment POSTs); 0 writes on consecutive passing days",
+      "cap": "1 open issue (existing open ci:nightly-stage0 issue is reused) and <=1 comment per scheduled run_id (marker <!-- pantheon-stage0-run-id:<run_id> -->; recovery closes duplicate open issues while posting at most 1 comment on the primary issue)",
+      "cleanup": "Closed with state_reason=completed and at most one recovery comment (reusing an existing run_id comment when a failing run passes on retry) on the next passing scheduled run on dev",
+      "permissions": "issues: write on nightly-status job only (with contents: read, actions: read); top-level workflow remains contents: read; nothing else written",
+      "label_provisioning": {
+        "repository": "ajoe734/pantheon",
+        "label": "ci:nightly-stage0",
+        "label_id": 13336116244,
+        "color": "b60205",
+        "verified_via_get_status": 200,
+        "issues_created_during_provisioning": 0,
+        "runtime_fallback": "ensure_nightly_issue_label in scripts/ci_stage0.py runs on action==open only (GET /labels/{label}; POST /labels on 404 under issues: write; tolerates 422 race)"
+      }
     }
   },
   "scheduler_lateness_investigation": {
@@ -179,6 +189,7 @@
   "workflow_dispatch_proof": {
     "status": "passed",
     "counts_toward_ac9_scheduled_nights": false,
+    "delta_since_dispatch_proof": "Commit 659b2eded modifies only nightly-status reporting functions in scripts/ci_stage0.py (skipped during workflow_dispatch) and mocked unit tests in scripts/test_ci_stage0.py; .github/workflows/stage-0-ci.yml, .github/pantheon-stage0-matrix.json, all verify/build/import-smoke paths, and smoke fixtures are unchanged from tested_workflow_dispatch_commit 2dfa731dc4807a7b4ca7bdc6d0260eec10527245.",
     "prior_attempt_run": {
       "database_id": 47239330902,
       "url": "https://github.com/ajoe734/pantheon/actions/runs/47239330902",
@@ -220,7 +231,7 @@
     "commands": [
       "/usr/bin/python3 -m py_compile scripts/ci_stage0.py scripts/test_ci_stage0.py services/control-plane/cron/smoke_test.py services/control-plane/governance/smoke_test_approval_decision.py services/control-plane/governance/smoke_test_evolution_decision.py -> exit 0",
       "/usr/bin/python3 scripts/ci_stage0.py validate -> exit 0",
-      "/usr/bin/python3 -m unittest scripts/test_ci_stage0.py -> 37 tests OK",
+      "/usr/bin/python3 -m unittest scripts/test_ci_stage0.py -> 42 tests OK (incl. mocked retry/rerun comment cap, fail-then-pass retry reuse, duplicate-issue recovery bound, and 404/422 label provisioning; 0 real network writes)",
       ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py check -> test inventory ok",
       ".venv-pantheon/bin/python3 -m unittest scripts.test_branch_ci_gate_selection -> 28 tests OK",
       ".venv-pantheon/bin/python3 -m pytest -q scripts/test_ci_docs_only_change.py scripts/test_dev_direct_ssh_workflow_contract.py scripts/test_dev_deploy_worktree_isolation_contract.py scripts/test_verify_hosted_scenarios.py scripts/test_check_service_lock_shared_deps.py -> 76 passed",
