@@ -84,6 +84,18 @@
       "Scoped readback fail-open on mount discovery errors (storage-discovery-read-error-exact.json): replaced silent docker inspect continue with bounded single retry and explicit @@mount_errors -> red mount_discovery_failed findings for both docker_ps and docker_inspect failures."
     ]
   },
+  "dev_base_refresh": {
+    "prior_approved_head": "d6c30c801c404a72b066b108b09d736390745470",
+    "prior_base_sha": "9ff0e0d0664549f6f4098bbfcf06da77c72385e9",
+    "refreshed_base_sha": "a5df7cc136bdc0180a6113a5b60b0b5f90caa169",
+    "merge_commit": "77bfb831c275e7c61f5a04580a1f35290382dfa7",
+    "unblocking_dependency": {
+      "task_id": "PERSONA-MEETING-ACTION-PROMPT-BUDGET-FOLLOWTHROUGH-20261204",
+      "pr": 8427,
+      "merge_commit": "a5df7cc136bdc0180a6113a5b60b0b5f90caa169"
+    },
+    "code_and_register_delta_vs_prior_approved_head": "zero (scripts/measure_hosted_storage.py, scripts/test_measure_hosted_storage.py, and RC3 WP3.3 row in docs/operations/problem-register.md merged cleanly with no conflicts onto a5df7cc13)"
+  },
   "runtime_budget": {
     "new_jobs_or_workflows": 0,
     "new_persistent_writers": 0,
@@ -118,6 +130,11 @@
         "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_measure_hosted_storage.py scripts/test_dev_storage_budget_workflow.py scripts/test_check_storage_manifest.py",
         "exit_code": 0,
         "result": "47 passed"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_meeting_action_execution.py -k test_return_source_full_page_preserves_existing_byte_and_owner_read_budgets",
+        "exit_code": 0,
+        "result": "1 passed (confirms prior base-dev CI failure resolved by #8427)"
       }
     ]
   },
