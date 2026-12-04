@@ -1737,6 +1737,8 @@ def read_source_records_for_tenant(
     already_admitted: Callable[[SourceRecord], bool] | None = None,
     summary: dict[str, Any] | None = None,
     admission_cache: SourceAdmissionCache | None = None,
+    deadline: float | None = None,
+    monotonic: Callable[[], float] | None = None,
 ) -> list[SourceRecord]:
     """Read normalized records for one tenant without taking source write ownership.
 
@@ -1795,11 +1797,14 @@ def read_source_records_for_tenant(
     where = "record_type = %s AND payload->'metadata'->>'tenant_id' = %s"
     params: tuple[Any, ...] = ("source_record", tenant)
 
+    def clock() -> float:
+        return monotonic() if monotonic is not None else time.monotonic()
+
     def read_rows(sql: str, values: tuple[Any, ...]) -> list[Any]:
         # execute() consumes the result before returning; autocommit releases
         # its snapshot immediately. No transaction spans Python processing,
         # receipt lookups, or a subsequent payload batch. No schema changes.
-        started = time.monotonic()
+        started = clock()
         try:
             with psycopg.connect(dsn, autocommit=True, application_name="distillation-worker") as conn:
                 conn.execute("SET default_transaction_read_only = on")
@@ -1809,7 +1814,7 @@ def read_source_records_for_tenant(
             if summary is not None:
                 summary["source_read_statements"] = summary.get("source_read_statements", 0) + 1
                 summary["source_longest_read_upper_seconds"] = max(
-                    summary.get("source_longest_read_upper_seconds", 0.0), time.monotonic() - started,
+                    summary.get("source_longest_read_upper_seconds", 0.0), clock() - started,
                 )
 
     def decode(row: Any) -> SourceRecord:
@@ -1823,7 +1828,7 @@ def read_source_records_for_tenant(
             raise EvidenceValidationError("Source evidence owner returned a record outside the requested tenant")
         return source
 
-    read_started = time.monotonic()
+    read_started = clock()
     if summary is not None:
         summary.update(source_read_statements=0, source_longest_read_upper_seconds=0.0, source_payloads_decoded=0)
     try:
@@ -1838,6 +1843,15 @@ def read_source_records_for_tenant(
         cache.pending.clear()
         stored_scope = "record_type = 'source_record' AND evidence_tenant_id = %s"
         partial = False
+        deadline_reached = False
+
+        def over_deadline() -> bool:
+            nonlocal partial, deadline_reached
+            if deadline is not None and clock() >= deadline:
+                partial = True
+                deadline_reached = True
+                return True
+            return False
 
         def values(row: Any, *names: str) -> tuple[Any, ...]:
             return tuple(row[name] for name in names) if isinstance(row, dict) else tuple(row)
@@ -1858,7 +1872,7 @@ def read_source_records_for_tenant(
         # delete writer today. A future retention owner must accept this bounded
         # delay or provide deletion revisions before enabling retention.
         probe = list(islice(cache.prune_ids, 1000))
-        if probe:
+        if probe and not over_deadline():
             rows = resumable_read(
                 f"SELECT append_id FROM {table} WHERE {stored_scope} AND append_id = ANY(%s)",
                 (tenant, probe),
@@ -1872,7 +1886,7 @@ def read_source_records_for_tenant(
                     else:
                         cache.forget(append_id)
 
-        if cache.high_bound is None:
+        if cache.high_bound is None and not over_deadline():
             rows = resumable_read("SELECT pg_snapshot_xmin(pg_current_snapshot())::text AS high_bound", ())
             if rows is not None:
                 cache.high_bound = str(values(rows[0], "high_bound")[0])
@@ -1882,6 +1896,8 @@ def read_source_records_for_tenant(
                     cache.low_bound = cache.high_bound
         page_size = 10_000
         while cache.high_bound is not None:
+            if over_deadline():
+                break
             if not cache.baseline_complete:
                 projection = resumable_read(
                     # Bound physical work even across a long run of other
@@ -1986,24 +2002,54 @@ def read_source_records_for_tenant(
             return True
 
         # Seed/update eligibility even when admission is limited to one batch.
-        # Dirty ids retain canceled payload work independently of the scan cursor.
+        # Dirty ids retain canceled or deadline-paused payload work independently
+        # of the scan cursor. Only pre-fetch carried-over ready ids strictly
+        # below the next unresolved dirty id (``batch[0]``), and never admit any
+        # ready id at or above ``min(cache.dirty)``, preserving strict append
+        # order across deadline/cancel interruptions and resumes.
         dirty = sorted(cache.dirty)
+        carried_ready = [i for i in sorted(cache.ready)[:limit] if i not in cache.dirty]
+        carried_idx = 0
         for start in range(0, len(dirty), limit):
-            if not fetch(dirty[start:start + limit]):
+            batch = dirty[start:start + limit]
+            if carried_idx < len(carried_ready) and carried_ready[carried_idx] < batch[0]:
+                carried_before: list[int] = []
+                while carried_idx < len(carried_ready) and carried_ready[carried_idx] < batch[0]:
+                    append_id = carried_ready[carried_idx]
+                    carried_idx += 1
+                    if append_id in cache.ready and append_id not in available:
+                        carried_before.append(append_id)
+                if carried_before:
+                    if over_deadline() or not fetch(carried_before):
+                        break
+            if over_deadline():
                 break
-        selected = sorted(cache.ready)[:limit]
-        missing = [i for i in selected if i not in available and i not in cache.dirty]
-        if missing:
+            if not fetch(batch):
+                break
+        lowest_dirty = min(cache.dirty) if cache.dirty else None
+        selected = [
+            i for i in sorted(cache.ready)[:limit]
+            if lowest_dirty is None or i < lowest_dirty
+        ]
+        missing = [i for i in selected if i not in available]
+        if missing and not over_deadline():
             fetch(missing)
         for append_id in selected:
-            if append_id in available and append_id in cache.ready and append_id not in cache.dirty:
-                records.append(available[append_id])
-                cache.pending[append_id] = cache.ready[append_id]
+            if append_id not in cache.ready:
+                continue
+            if append_id not in available:
+                # Preserve append order if an earlier ready id could not be
+                # fetched before cancellation or the shared tick deadline.
+                break
+            records.append(available[append_id])
+            cache.pending[append_id] = cache.ready[append_id]
         if summary is not None:
             summary.update(eligible_source_count=len(cache.eligible), source_read_limit=limit,
                            source_summary_origin="source-ingest.postgres.change_xid_memo",
                            source_scan_complete=cache.baseline_complete and cache.high_bound is None,
-                           source_read_partial=partial, source_eligibility_complete=cache.baseline_complete and not cache.dirty,
+                           source_read_partial=partial,
+                           source_read_deadline_reached=deadline_reached,
+                           source_eligibility_complete=cache.baseline_complete and not cache.dirty,
                            source_changed_count=len(dirty), source_cached_count=len(cache.checked),
                            source_payloads_decoded=summary.get("source_payloads_decoded", 0),
                            source_pending_reads=len(cache.dirty), source_memo_rows=len(cache.revisions))
@@ -2014,7 +2060,7 @@ def read_source_records_for_tenant(
         raise RuntimeError(f"PostgreSQL evidence query failed: {type(exc).__name__}") from None
     finally:
         if summary is not None:
-            summary["source_read_seconds"] = time.monotonic() - read_started
+            summary["source_read_seconds"] = clock() - read_started
     return records
 
 
