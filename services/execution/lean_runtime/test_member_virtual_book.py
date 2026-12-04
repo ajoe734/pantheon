@@ -1181,3 +1181,155 @@ def test_two_members_with_the_same_symbol_and_session_are_each_compared_and_comp
     assert mismatches == [("2026-11-30T05:30:00Z", 100.0, 105.0)] * 2
     # One shared source read in the pass for the symbol, not one per member.
     assert [c[0] for c in source.calls] == ["2330.TW"]
+
+
+# --- corporate action adjustment (PAPER-QUANTITY-CORPORATE-ACTION-ADJUST-20261202) ---
+
+
+def test_member_virtual_book_0050_split_adjusts_units_and_marks_without_return_jump(tmp_path):
+    from services.execution.lean_runtime.member_virtual_book import (
+        gate_basis_metrics,
+        governed_corporate_action_source,
+    )
+    from services.source_ingestion.corporate_action_reader import DATASET, action_id, persist_verified_actions
+
+    ca_root = tmp_path / "market_data_store"
+    split_0050 = {
+        "dataset": DATASET,
+        "action_id": action_id("TWSE", "0050", "split", "2025-06-18"),
+        "venue": "TWSE",
+        "symbol": "0050",
+        "action_type": "split",
+        "effective_date": "2025-06-18",
+        "halt_start": "2025-06-11",
+        "resume_date": "2025-06-18",
+        "previous_close": 188.65,
+        "reference_price": 47.16,
+        "quantity_factor": 4.0,
+        "price_factor": 47.16 / 188.65,
+        "capital_return": None,
+        "cash_dividend": None,
+        "adjustment_eligible": True,
+        "available_time": "2025-06-10T10:00:00Z",
+    }
+    persist_verified_actions(ca_root, [split_0050])
+
+    path = tmp_path / "persona-0050.json"
+    books = MemberVirtualBooks(
+        path,
+        corporate_action_source=governed_corporate_action_source(root=ca_root),
+    )
+    _mark(books, "0050.TW", "2025-06-09", 185.0, direction="LONG", open_price=184.0)
+    _mark(books, "0050.TW", "2025-06-10", 188.65, direction="LONG", open_price=186.0)
+    [summary] = _mark(books, "0050.TW", "2025-06-18", 47.57, direction="LONG", open_price=47.16)
+
+    # Across the ex-date (2025-06-10 -> 2025-06-18), return is ~+0.87%, NOT -74.8%!
+    assert len(summary["returns"]) == 2
+    assert summary["returns"][0] == _pytest.approx(188.65 / 186.0 - 1.0, rel=1e-9)
+    assert summary["returns"][1] == _pytest.approx(47.57 / 47.16 - 1.0, rel=1e-9)
+    assert abs(summary["returns"][1]) < 0.02
+    assert summary["underlyings"][0]["units_factor"] == _pytest.approx(4.0)
+    assert [a["action_id"] for a in summary["corporate_actions"]] == [split_0050["action_id"]]
+
+    # Second application is a no-op.
+    assert books.apply_corporate_actions([split_0050]) == 0
+
+    # Gate basis replay scales held shares x4 across the split without a crash.
+    gate, reason = gate_basis_metrics(list(books.books.values()), order_quantity=100)
+    assert reason is None and gate is not None
+    assert gate["max_drawdown"] < 0.02
+
+    # Re-observing an existing bar still succeeds (_same_mark unaffected).
+    _mark(books, "0050.TW", "2025-06-18", 47.57, direction="LONG", open_price=47.16)
+
+
+def test_member_virtual_book_reverse_split_capital_reduction_and_cash_dividend_unadjusted(tmp_path):
+    from services.source_ingestion.corporate_action_reader import DATASET, action_id
+
+    cap_red = {
+        "dataset": DATASET,
+        "action_id": action_id("TWSE", "2371", "capital_reduction", "2025-06-23"),
+        "venue": "TWSE",
+        "symbol": "2371",
+        "action_type": "capital_reduction",
+        "effective_date": "2025-06-23",
+        "previous_close": 100.0,
+        "reference_price": 122.5,
+        "quantity_factor": 0.8,
+        "price_factor": 1.225,
+        "capital_return": 2.0,
+        "adjustment_eligible": True,
+        "available_time": "2025-06-10T10:00:00Z",
+    }
+    cash_div = {
+        "dataset": DATASET,
+        "action_id": action_id("TWSE", "2317", "cash_dividend", "2025-07-30"),
+        "venue": "TWSE",
+        "symbol": "2317",
+        "action_type": "cash_dividend",
+        "effective_date": "2025-07-30",
+        "previous_close": 200.0,
+        "reference_price": 195.0,
+        "quantity_factor": 1.0,
+        "price_factor": 1.0,
+        "cash_dividend": 5.0,
+        "adjustment_eligible": False,
+        "available_time": "2025-07-29T10:00:00Z",
+    }
+    books = MemberVirtualBooks(tmp_path / "p.json")
+    _mark(books, "2371.TW", "2025-06-09", 99.0, direction="LONG", open_price=98.0)
+    _mark(books, "2371.TW", "2025-06-10", 100.0, direction="LONG", open_price=99.5)
+    _mark(books, "2371.TW", "2025-06-23", 122.5, direction="LONG", open_price=122.5)
+    assert books.apply_corporate_actions([cap_red]) == 1
+    [cap_summary] = books.snapshot()
+    assert cap_summary["returns"][1] == _pytest.approx(0.0, abs=1e-9)
+    assert cap_summary["underlyings"][0]["units_factor"] == _pytest.approx(0.8)
+
+    books_cd = MemberVirtualBooks(tmp_path / "cd.json")
+    _mark(books_cd, "2317.TW", "2025-07-29", 200.0, direction="LONG", open_price=199.0)
+    _mark(books_cd, "2317.TW", "2025-07-30", 195.0, direction="LONG", open_price=195.0)
+    assert books_cd.apply_corporate_actions([cash_div]) == 0
+    [cd_summary] = books_cd.snapshot()
+    assert "corporate_actions" not in cd_summary
+    assert cd_summary["returns"][0] == _pytest.approx(0.0, abs=1e-9)
+
+
+def test_member_virtual_book_truncated_reverse_split_00632r_exact_ratio(tmp_path):
+    from services.execution.lean_runtime.member_virtual_book import gate_basis_metrics
+    from services.source_ingestion.corporate_action_reader import DATASET, action_id
+
+    rev_00632r = {
+        "dataset": DATASET,
+        "action_id": action_id("TWSE", "00632R", "reverse_split", "2024-12-11"),
+        "venue": "TWSE",
+        "symbol": "00632R",
+        "action_type": "reverse_split",
+        "effective_date": "2024-12-11",
+        "halt_start": "2024-12-04",
+        "resume_date": "2024-12-11",
+        "previous_close": 3.28,
+        "reference_price": 22.96,
+        "ratio_as_published": "0.14285714",
+        "quantity_factor": 0.14285714,
+        "price_factor": 22.96 / 3.28,
+        "capital_return": None,
+        "cash_dividend": None,
+        "adjustment_eligible": True,
+        "available_time": "2024-12-03T10:00:00Z",
+    }
+    books = MemberVirtualBooks(tmp_path / "00632r.json")
+    _mark(books, "00632R.TW", "2024-12-02", 3.25, direction="LONG", open_price=3.24)
+    _mark(books, "00632R.TW", "2024-12-03", 3.28, direction="LONG", open_price=3.26)
+    _mark(books, "00632R.TW", "2024-12-11", 23.00, direction="FLAT", open_price=22.96)
+    assert books.apply_corporate_actions([rev_00632r]) == 1
+    [summary] = books.snapshot()
+    assert summary["underlyings"][0]["units_factor"] == _pytest.approx(1.0 / 7.0, rel=1e-12)
+    assert summary["returns"][1] == _pytest.approx(23.00 / 22.96 - 1.0, rel=1e-9)
+    assert abs(summary["returns"][1]) < 0.01
+
+    # Gate basis replay with 7000 shares converts cleanly to 1000 shares without a spurious fractional cash jump.
+    gate, reason = gate_basis_metrics(list(books.books.values()), order_quantity=7000)
+    assert reason is None and gate is not None
+    assert gate["max_drawdown"] < 0.01
+
+

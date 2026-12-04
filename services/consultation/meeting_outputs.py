@@ -1331,6 +1331,53 @@ def select_action_source(ref: Mapping[str, Any], available: Sequence[Mapping[str
     return source_identity(next(iter(unique.values())))
 
 
+_FIXED_PUBLIC_SOURCE_REASONS: frozenset[str] = frozenset(
+    {
+        "meeting_source_scope_mismatch",
+        "meeting_source_not_resolved",
+        "private_source_forbidden",
+        "test_source_forbidden",
+        "unproven_memory_sharing_scope",
+        "prior_submission_not_source_support",
+        "meeting_source_content_missing",
+    }
+)
+
+
+def is_search_case_item(item: Mapping[str, Any]) -> bool:
+    """Return True iff ``item`` is authoritatively owned by Search.
+
+    Retains legitimate legacy Search aliases (``source_owner='search'``,
+    ``kind='search_excerpt'``, ``source_kind='search_excerpt'``, or an
+    unowned/wrapper-defaulted ``evidence:search_excerpt:*`` item). An explicit
+    non-Search authoritative owner (for example a Research-owned note carrying
+    the dependent ``evidence_bundle_id`` it analysed) is not reassigned to
+    Search.
+    """
+    if not isinstance(item, Mapping):
+        return False
+    owner = str(item.get("source_owner") or "").strip().lower()
+    kind = str(item.get("kind") or "").strip().lower()
+    source_kind = str(item.get("source_kind") or "").strip().lower()
+    if owner == "search" or kind == "search_excerpt" or source_kind == "search_excerpt":
+        return True
+    item_id = str(item.get("item_id") or item.get("id") or "").strip()
+    recorded_by = str(item.get("recorded_by") or "").strip().lower()
+    return item_id.startswith("evidence:search_excerpt:") and (
+        not owner or owner == "consultation" or (bool(recorded_by) and owner == recorded_by)
+    )
+
+
+def normalize_public_source_error(exc: Exception) -> str:
+    """Map a shared-item validation exception to a fixed leak-free reason code."""
+    if isinstance(exc, ValueError):
+        reason = str(exc).strip()
+        if reason.startswith("search_source_") or reason in _FIXED_PUBLIC_SOURCE_REASONS:
+            return reason
+        return "search_source_owner_invalid_response"
+    return "search_source_owner_unavailable"
+
+
 def _archived_search_source(item: Mapping[str, Any], tenant: str, cache: dict,
                             env: Mapping[str, str], *, persona_reader: bool,
                             persona_id: str | None = None) -> None:
@@ -1407,38 +1454,82 @@ def _archived_search_source(item: Mapping[str, Any], tenant: str, cache: dict,
         raise saved
 
 
-def public_meeting_source(meeting: Mapping[str, Any], item_id: str, tenant: str, *,
-                          source_cache: dict | None = None, env: Mapping[str, str] | None = None,
-                          persona_reader: bool = False) -> dict:
-    """The frozen shared case, never a live URL, private bank or prior submitted note."""
+def validate_public_meeting_item(
+    item: Mapping[str, Any],
+    *,
+    meeting: Mapping[str, Any],
+    case_file: Mapping[str, Any],
+    tenant: str,
+    item_id: str | None = None,
+    source_cache: dict | None = None,
+    env: Mapping[str, str] | None = None,
+    persona_reader: bool = False,
+    allow_meeting_action_ref: bool = False,
+) -> str:
+    """Validate one frozen shared case/evidence item under the single public source policy.
+
+    Shared by ``public_meeting_source`` (chair and ordinary note readback) and
+    formal deliberation prompt/citation screening (opening + late chair evidence)
+    so owner identification, scope/visibility/test rules, non-empty excerpt
+    content, and exact authenticated Search readback stay identical.
+    """
     if meeting.get("tenant_id") != tenant:
         raise ValueError("meeting_source_scope_mismatch")
-    case = meeting.get("case_file") or {}
-    items = [i for g in (case.get("groups") or {}).values() for i in g.get("items", [])
-             if isinstance(i, Mapping) and i.get("item_id") == item_id]
-    if len(items) != 1 or not case.get("digest") or items[0].get("status") in {"unavailable", "denied", "missing", "error"}:
+    if not isinstance(item, Mapping):
         raise ValueError("meeting_source_not_resolved")
-    item = items[0]
-    for value in (meeting, case, case.get("subject") or {}, item, item.get("subject_fields") or {}):
+    resolved_item_id = str(
+        item_id if item_id is not None else (item.get("item_id") or item.get("id") or "")
+    ).strip()
+    if not resolved_item_id:
+        raise ValueError("meeting_source_not_resolved")
+    if str(item.get("status") or "").strip().lower() in {"unavailable", "denied", "missing", "error"}:
+        raise ValueError("meeting_source_not_resolved")
+
+    subject = case_file.get("subject") if isinstance(case_file.get("subject"), Mapping) else {}
+    subject_fields = item.get("subject_fields") if isinstance(item.get("subject_fields"), Mapping) else {}
+    for value in (meeting, case_file, subject, item, subject_fields):
+        if not isinstance(value, Mapping):
+            continue
         if value.get("tenant_id", tenant) != tenant:
             raise ValueError("meeting_source_scope_mismatch")
-        if (value.get("memory_layer") == "persona_private" or value.get("relevance_scope") == "persona_private"
-                or value.get("visibility") == "private" or value.get("private") is True):
+        if (
+            value.get("memory_layer") == "persona_private"
+            or value.get("relevance_scope") == "persona_private"
+            or value.get("visibility") == "private"
+            or value.get("visibility_scope") == "private"
+            or value.get("private") is True
+        ):
             raise ValueError("private_source_forbidden")
-        if (value.get("is_test") is True or value.get("test_only") is True
-                or value.get("data_origin") in {"test", "fixture", "synthetic"}):
+        if (
+            value.get("is_test") is True
+            or value.get("test_only") is True
+            or value.get("data_origin") in {"test", "fixture", "synthetic"}
+        ):
             raise ValueError("test_source_forbidden")
-    if (item.get("source_owner") == "memory" and item.get("memory_layer") != "institutional"
-            and item.get("relevance_scope") != "persona_and_committee"):
+
+    if (
+        item.get("source_owner") == "memory"
+        and item.get("memory_layer") != "institutional"
+        and item.get("relevance_scope") != "persona_and_committee"
+    ):
         raise ValueError("unproven_memory_sharing_scope")
-    if (item.get("kind") in {"meeting_action_ticket", "meeting_action_result"}
-            or item.get("source_kind") == "meeting_action" or item_id.startswith("meeting_action:")):
+
+    if not allow_meeting_action_ref and (
+        item.get("kind") in {"meeting_action_ticket", "meeting_action_result"}
+        or item.get("source_kind") == "meeting_action"
+        or resolved_item_id.startswith("meeting_action:")
+    ):
         raise ValueError("prior_submission_not_source_support")
+
     excerpt = str(item.get("excerpt") or "")
-    if not excerpt or excerpt in {item_id, item.get("source_id")}:
+    stripped_excerpt = excerpt.strip()
+    if not stripped_excerpt or stripped_excerpt in {
+        resolved_item_id,
+        str(item.get("source_id") or "").strip(),
+    }:
         raise ValueError("meeting_source_content_missing")
-    if item.get("source_owner") == "search" or item.get("kind") == "search_excerpt":
-        subject = case.get("subject") if isinstance(case.get("subject"), Mapping) else {}
+
+    if is_search_case_item(item):
         effective_persona_id = str(
             subject.get("persona_id")
             or meeting.get("chair_persona_id")
@@ -1453,6 +1544,31 @@ def public_meeting_source(meeting: Mapping[str, Any], item_id: str, tenant: str,
             persona_reader=persona_reader,
             persona_id=effective_persona_id,
         )
+    return excerpt
+
+
+def public_meeting_source(meeting: Mapping[str, Any], item_id: str, tenant: str, *,
+                          source_cache: dict | None = None, env: Mapping[str, str] | None = None,
+                          persona_reader: bool = False) -> dict:
+    """The frozen shared case, never a live URL, private bank or prior submitted note."""
+    if meeting.get("tenant_id") != tenant:
+        raise ValueError("meeting_source_scope_mismatch")
+    case = meeting.get("case_file") or {}
+    items = [i for g in (case.get("groups") or {}).values() for i in g.get("items", [])
+             if isinstance(i, Mapping) and i.get("item_id") == item_id]
+    if len(items) != 1 or not case.get("digest"):
+        raise ValueError("meeting_source_not_resolved")
+    excerpt = validate_public_meeting_item(
+        items[0],
+        meeting=meeting,
+        case_file=case,
+        tenant=tenant,
+        item_id=item_id,
+        source_cache=source_cache,
+        env=env,
+        persona_reader=persona_reader,
+        allow_meeting_action_ref=False,
+    )
     ref = {"kind": "meeting_case_item", "artifact_id": item_id, "checksum": case["digest"],
            "meeting_id": meeting["meeting_id"], "excerpt": excerpt.encode()[:800].decode(errors="ignore")}
     if case.get("case_file_id"):

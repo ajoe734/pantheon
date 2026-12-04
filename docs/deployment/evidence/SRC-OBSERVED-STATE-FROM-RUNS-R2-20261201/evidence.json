@@ -183,5 +183,64 @@
     "fix": "_note_run_winner_record drops is_rejected rows before ranking (same filter as pipeline persist_source_evidence_refs); an all-rejected run takes the zero-record carry-forward path. Freshness rule unchanged.",
     "test": "test_mixed_accepted_rejected_batch_ranks_only_accepted_rows (warm write pointer + cold _persisted_run_winner + status equals _connector_freshness_summary); reviewer repro was the base of it; no existing assertion changed",
     "verification": "observed_from_runs, source_management_import, srcm_p1_contracts, srcm_p1_source_commands, controller_worker: 333 passed, exit 0"
+  },
+  "dec04_paused_collector_reconcile": {
+    "control_evidence": "Root 47182018543 (BFF 8090f759 containing #8241 d9734e420): collector-paper-arxiv Collector and Source offering agreed paused after two HTTP 403 blocks (last attempt 2026-12-02T12:19:22Z), while Source management detail stayed at legacy rev 1 dated 2026-11-20T08:14:54Z because select_collector_pull_connectors and pipeline.run_scheduled_connectors skip offered=false before pipeline.run_job -> record_run_observed_state.",
+    "fix": {
+      "builder_and_writer": "services/source_ingestion/source_management_commands.py adds build_unoffered_collector_observed_state and record_unoffered_collector_observed_state using COLLECTOR_OFFERING_REASON ('source:collector_offering') with bounded reason prefixing (collector_source_paused:<reason[:200]> for paused, collector_source_<status>:<reason[:200]> for partial, collector_source_not_installed / collector_not_offered for non-status unoffered). Reuses the instance's single runtime-observed revision across both source:run_derived and source:collector_offering, and skips writes entirely when semantic fields (excluding wall-clock observed_at and freshness.age_seconds) are unchanged.",
+      "reconcile_and_skip_hooks": "services/source_ingestion/runtime.py adds record_unoffered_collector_observed_state and _reconcile_unoffered_collector_observations called from _persona_source_provisioning_payload only when not dry_run and conflicts==0 and unsupported==0, reusing post_readback's already-computed collector_offering and freshness (zero extra Collector HTTP calls, zero management-store scans, GET /controller/readback and dry_run=True stay strictly read-only, startup stages unchanged). services/source_ingestion/pipeline.py invokes the same change-only helper when run_scheduled_connectors skips a not_offered connector.",
+      "preserved_boundaries": "Desired lifecycle stays enabled and untouched; Collector pause and offered=false ingest gates stay intact (no arXiv resume, no provider/bundle fetch, no manufactured ingest receipt); previous successful receipt (last_success_at, source_timestamp) and latest actual intake receipt are preserved; credential_state and boolean-only usage.credential preserve prior state without unearned READY/valid or secret reads; disabled/retired instances and not-defined-by-this-release offerings are never mutated; BFF and FE are unchanged."
+    },
+    "runtime_budget": {
+      "cadence": "change-only on reconcile/scheduler-skip for enabled offered=false Collector connectors (0 writes on steady-state ticks while paused/unchanged; 1 bounded in-place write on state transition)",
+      "cap_and_cleanup": "same source_observed_snapshots store and cap (100 revisions/instance, Postgres 1 UPSERT + 1 capped DELETE, JSONL append-only with 500-line compaction), ~78 live rows at 39 hosted instances (0 extra revisions)",
+      "manifest_updated": "docs/operations/storage-manifest.json (both source_observed_snapshots.jsonl and source_ingest.source_observed_snapshots)"
+    },
+    "tests": {
+      "new_tests": [
+        "test_paused_collector_reconcile_updates_legacy_observed_state_faithfully_and_idempotently (genuine Root 47182018543 paused arXiv fixture, read-only readback/dry-run guard, list_instances/reload guard, token non-leak guard, exact merged BFF #8400 _project_source_health/_project_v2_source_summary_item compatibility, 5 unchanged ticks -> 0 writes, unpause recovery reuses rev 2 in place)",
+        "test_paused_collector_skipped_by_scheduler_updates_observed_state_once_without_fake_run",
+        "test_already_run_derived_collector_paused_later_rewrites_same_revision_in_place",
+        "test_unoffered_collector_variants_lifecycle_guards_and_postgres_bound"
+      ],
+      "results": {
+        "test_source_observed_from_runs": "52 passed, exit 0",
+        "focused_batch_1_observed_import_contracts_commands_controller_paused_recovery": "367 passed, exit 0",
+        "focused_batch_2_cold_start_freshness_read_cost_latest_record_outcome_truth_service": "230 passed, 63 skipped (PG-gated), exit 0",
+        "bff_compatibility_test_management_data_sources_v2": "94 passed, exit 0",
+        "storage_manifest_check": "unittest 11 passed + scripts/check_storage_manifest.py passed=true (389 entries, 0 failures), exit 0"
+      },
+      "changed_existing_assertions": []
+    },
+    "residual_findings": [
+      "Live Postgres pruning and hosted post-deploy acceptance (including hosted paper-arxiv observed state and cadence checks) remain unverified until deployed on dev; no deployed/accepted claim."
+    ]
+  },
+  "dec04_stale_readback_ordering_fix": {
+    "trigger": "DEC04_8411_EXACT_PAUSE_STALE_READBACK_REGRESSION: controlled interleaving where an unoffered Collector reconcile pre-read held an older 01:00 receipt (4 rows, fixture-old), a completed 01:05 run (9 rows, fixture-new, ingest-fixture-newer) wrote next, and delayed unoffered observation consumed the 01:00 pre-read and overwrote last_success_at, watermark, ingest_run_id, and row_count while leaving the newer run in usage.freshness_input.",
+    "fix": {
+      "builder_monotonic_preservation": "services/source_ingestion/source_management_commands.py adds _freshness_is_stale_for_prior and updates build_unoffered_collector_observed_state so stale pre-read freshness (older last_success_at, older latest_run/receipt finished_at, older source_timestamp without newer last_success_at, or same-second/non-advancing differing ingest_run_id or freshness_input pointer) never replaces prior's newer completed receipt, lineage, watermark, freshness, or usage.freshness_input while still overlaying the authoritative Collector offered=false/paused state (health_state=degraded, reconciliation_status=drifted, collector_source_paused:<reason>, last_run.collector_offered/collector_status/paused_reason). observed_at never moves backwards and desired_revision never regresses.",
+      "atomic_read_and_fallback_ordering": "record_run_observed_state and record_unoffered_collector_observed_state execute instance/desired/prior lookup, build, and save under store._thread_lock (re-entrant, zero reload/full-store scan). runtime.record_unoffered_collector_observed_state uses a lazy freshness_provider on the fallback path (when precomputed freshness is not passed) so management eligibility and prior are read before connector freshness facts; stale pre-read freshness supplied by _reconcile_unoffered_collector_observations is guarded by _freshness_is_stale_for_prior.",
+      "store_guards_jsonl_and_postgres": "services/source_ingestion/source_management_store.py adds observed_snapshot_regresses and enforces monotonic non-regression in JsonlSourceManagementStore.save_run_observed_snapshot (rejects stale desired_revision, older observed_revision, non-runtime command revision overwrite, and regressed last_success_at/completed_at/source_timestamp/same-second run-id swap), JsonlSourceManagementStore.reload (ignores out-of-order stale appended lines on disk), and PostgresSourceManagementStore.save_run_observed_snapshot (exact 2-statement O(1) bound: guarded INSERT..SELECT WHERE NOT EXISTS (newer desired/observed revision) ON CONFLICT (source_instance_id, observed_revision) DO UPDATE SET ... WHERE monotonic guards with NULLIF(...,'')::timestamptz + capped instance DELETE)."
+    },
+    "tests": {
+      "new_tests": [
+        "test_delayed_unoffered_stale_preread_keeps_pause_without_regressing_newer_completed_run (exact 01:00/01:05/01:06 interleaving + fresh JsonlSourceManagementStore reload + zero-write idempotency on repeated stale/caught-up ticks)",
+        "test_runtime_reconcile_preread_and_fallback_ordering_preserve_newer_run (real SourceIngestionRuntime stale post_readback interleaving + merged BFF #8400 projector check + exact fallback call order management_prior before connector_facts)",
+        "test_store_monotonic_guards_jsonl_desired_scope_reload_and_postgres_sql_contract (JSONL direct stale write, same-second run-id swap, cross-process stale JSONL reload, desired_revision=2 scope protection, and Postgres 2-statement guarded SQL contract)"
+      ],
+      "results": {
+        "test_source_observed_from_runs": "55 passed, exit 0",
+        "focused_batch_1_observed_import_contracts_commands_controller": "340 passed, exit 0",
+        "test_collector_paused_recovery": "30 passed, exit 0",
+        "focused_batch_2_cold_start_freshness_read_cost_latest_record_outcome_truth": "192 passed, 61 skipped (PG-gated), exit 0",
+        "bff_compatibility_test_management_data_sources_v2": "94 passed, exit 0",
+        "storage_manifest_check": "unittest 11 passed + scripts/check_storage_manifest.py passed=true (389 entries, 0 failures), exit 0"
+      },
+      "changed_existing_assertions": []
+    },
+    "residual_findings": [
+      "Live Postgres execution of the guarded UPSERT/pruning SQL and hosted post-deploy acceptance (including hosted paper-arxiv observed state and cadence checks) remain unverified until deployed on dev; no deployed/accepted claim."
+    ]
   }
 }

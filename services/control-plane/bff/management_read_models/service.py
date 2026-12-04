@@ -5164,7 +5164,7 @@ class ManagementService:
 
 
     def _bounded_persona_readiness_rows(
-        self, snapshot_at: str, store: Any, *, only_human_needed: bool = False
+        self, snapshot_at: str, store: Any, *, only_human_needed: bool = True
     ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
         """Bound the read in a copy of the caller authorization and tenant context.
 
@@ -5179,39 +5179,18 @@ class ManagementService:
             if timeout_budget <= 0.0:
                 return [], "read_timeout"
 
-        def _build_with_parallel_owner_warm() -> List[Dict[str, Any]]:
+        def _build_readiness_rows() -> List[Dict[str, Any]]:
             with request_read_scope():
-                raw_store = getattr(store, "_target", store)
-                if (
-                    _is_unpatched_port_method(raw_store, "list_personas")
-                    and _is_unpatched_port_method(raw_store, "list_persona_league")
-                ):
-                    warm_futs = [
-                        fut
-                        for warm_name in (
-                            "list_personas",
-                            "list_bindings",
-                            "list_capital_pools",
-                            "list_runtime_bindings",
-                        )
-                        if _is_unpatched_port_method(raw_store, warm_name)
-                        for fut in (submit_owner_read(
-                            _HEALTH_OWNER_READ_EXECUTOR, getattr(raw_store, warm_name), warm_key=warm_name,
-                        ),)
-                        if fut is not None
-                    ]
-                    if warm_futs:
-                        _futures_wait(warm_futs, timeout=timeout_budget)
-                if only_human_needed:
-                    return _build_persona_readiness_items(
-                        snapshot_at, read_store=store, only_human_needed=True
-                    )
-                return _build_persona_readiness_items(snapshot_at, read_store=store)
+                return _build_persona_readiness_items(
+                    snapshot_at,
+                    read_store=store,
+                    only_human_needed=only_human_needed,
+                )
 
         if not capacity.acquire(blocking=False):
             return [], "read_capacity_saturated"
         try:
-            future = executor.submit(copy_context().run, _build_with_parallel_owner_warm)
+            future = executor.submit(copy_context().run, _build_readiness_rows)
         except BaseException:
             capacity.release()
             raise
@@ -5259,7 +5238,7 @@ class ManagementService:
             snap,
             identity=identity,
             contributors=target_contributors,
-            only_human_needed=compact,
+            only_human_needed=True,
         )
         if not readers:
             return self.compose_human_inbox(
@@ -5300,7 +5279,6 @@ class ManagementService:
             review_queue = getattr(getattr(raw_store, "ooda_management", None), "review_queue", None)
             need_approvals = "approval_queue" in readers
             need_reviews = "governance_review_queue" in readers
-            need_personas = "persona_readiness" in readers
             if (
                 (need_approvals or need_reviews)
                 and review_queue is not None
@@ -5322,29 +5300,19 @@ class ManagementService:
                             if _warm is not None:
                                 warm_futures.append(_warm)
             if (
-                (need_reviews or need_personas)
+                need_reviews
                 and _is_unpatched_port_method(raw_store, "list_approval_queue_items")
                 and _is_unpatched_port_method(raw_store, "list_governance_review_queue_items")
                 and _is_unpatched_port_method(raw_store, "list_incidents")
+                and _is_unpatched_port_method(raw_store, "list_deployment_plans")
             ):
-                warm_targets: Tuple[str, ...] = (
-                    *(("list_deployment_plans",) if need_reviews else ()),
-                    *(
-                        (
-                            "list_personas",
-                            "list_bindings",
-                            "list_capital_pools",
-                            "list_runtime_bindings",
-                        )
-                        if need_personas
-                        else ()
-                    ),
+                _warm = submit_owner_read(
+                    _HEALTH_OWNER_READ_EXECUTOR,
+                    raw_store.list_deployment_plans,
+                    warm_key="list_deployment_plans",
                 )
-                for warm_name in warm_targets:
-                    if _is_unpatched_port_method(raw_store, warm_name):
-                        _warm = submit_owner_read(_HEALTH_OWNER_READ_EXECUTOR, getattr(raw_store, warm_name), warm_key=warm_name)
-                        if _warm is not None:
-                            warm_futures.append(_warm)
+                if _warm is not None:
+                    warm_futures.append(_warm)
 
             def _run(key: str, reader: Callable[[], Tuple[List[Dict[str, Any]], Dict[str, Any]]]) -> None:
                 try:
@@ -5425,7 +5393,7 @@ class ManagementService:
         *,
         identity: Optional[Any] = None,
         contributors: Optional[Sequence[str]] = None,
-        only_human_needed: bool = False,
+        only_human_needed: bool = True,
     ) -> Dict[str, Callable[[], Tuple[List[Dict[str, Any]], Dict[str, Any]]]]:
         """One reader per contributor; each returns (records, surface) or raises."""
         readers: Dict[str, Callable[[], Tuple[List[Dict[str, Any]], Dict[str, Any]]]] = {}
