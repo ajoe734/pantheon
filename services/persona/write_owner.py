@@ -30,7 +30,10 @@ from services.foundation.reliable_delivery import (
 )
 from services.runtime_auth_inbound import AuthContext, AuthError, validate_request_auth
 from services.persona.harness import PersistentHarnessOwner, register_harness_routes
-from services.control_plane.persona.persona_policy_resolver import evaluate_participant_action_capability
+from services.control_plane.persona.persona_policy_resolver import (
+    evaluate_participant_action_capability,
+    non_trading_identity_source,
+)
 
 
 def _utc_now() -> str:
@@ -860,6 +863,82 @@ def _filter_disclosable_requestable_capabilities(
     return visible
 
 
+_RESEARCH_READONLY_PURPOSE = "research_readonly"
+_RESEARCH_READONLY_LIFECYCLE_STATES = frozenset({"draft", "research_only", "frozen", "retired"})
+_RESEARCH_READONLY_ALLOWED_TOOLS = frozenset({"persona_capability_snapshot"})
+
+
+def _validate_research_readonly_persona(
+    record: Mapping[str, Any],
+    *,
+    current: Mapping[str, Any] | None = None,
+) -> None:
+    meta = record.get("metadata") if isinstance(record.get("metadata"), Mapping) else {}
+    current_meta = (
+        current.get("metadata")
+        if isinstance(current, Mapping) and isinstance(current.get("metadata"), Mapping)
+        else {}
+    )
+    enabled = meta.get("research_readonly_enabled")
+    if enabled is not None and not isinstance(enabled, bool):
+        raise PersonaOwnerError("metadata.research_readonly_enabled must be a boolean")
+    state = str(record.get("lifecycle_state") or "")
+    if current_meta.get("research_readonly_enabled") is True and state not in _RESEARCH_READONLY_LIFECYCLE_STATES:
+        raise PersonaOwnerError("research_readonly personas cannot advance to consultable or trading states")
+    if enabled is True:
+        if not str(record.get("tenant_id") or "").strip():
+            raise PersonaOwnerError("research_readonly persona requires an explicit tenant_id")
+        if str(meta.get("execution_authority") or "").strip() != "none":
+            raise PersonaOwnerError("research_readonly persona requires metadata.execution_authority='none'")
+        if state not in _RESEARCH_READONLY_LIFECYCLE_STATES:
+            raise PersonaOwnerError(
+                "research_readonly persona must remain in draft, research_only, frozen, or retired state"
+            )
+        if non_trading_identity_source(record) is not None:
+            raise PersonaOwnerError(
+                "research_readonly persona cannot combine with consult_panel or agora_servant identity"
+            )
+
+
+def _validate_research_readonly_snapshot_write(
+    persona: PersonaBody,
+    body: UpsertCapabilitySnapshotRequest,
+) -> None:
+    snap_meta = body.metadata if isinstance(body.metadata, Mapping) else {}
+    if snap_meta.get("scope") != _RESEARCH_READONLY_PURPOSE:
+        return
+    persona_meta = persona.metadata if isinstance(persona.metadata, Mapping) else {}
+    persona_tenant = str(persona.tenant_id or "").strip()
+    snap_tenant = str(snap_meta.get("tenant_id") or "").strip()
+    if not persona_tenant or snap_tenant != persona_tenant:
+        raise PersonaOwnerError(
+            "research_readonly capability snapshot requires metadata.tenant_id matching persona tenant_id"
+        )
+    if (
+        persona_meta.get("research_readonly_enabled") is not True
+        or str(persona_meta.get("execution_authority") or "").strip() != "none"
+    ):
+        raise PersonaOwnerError(
+            "research_readonly capability snapshot requires an explicitly opted-in research_readonly persona"
+        )
+    if (
+        persona.lifecycle_state not in {"draft", "research_only"}
+        or non_trading_identity_source(persona.model_dump(mode="json")) is not None
+    ):
+        raise PersonaOwnerError(
+            "research_readonly capability snapshot requires a draft or research_only persona outside trading/panel cohorts"
+        )
+    if _RESEARCH_READONLY_PURPOSE not in set(body.capabilities):
+        raise PersonaOwnerError(
+            "research_readonly capability snapshot must declare 'research_readonly' in capabilities"
+        )
+    extra_tools = sorted(set(body.effective_tools) - _RESEARCH_READONLY_ALLOWED_TOOLS)
+    if extra_tools:
+        raise PersonaOwnerError(
+            f"research_readonly capability snapshot exceeds read-only tool ceiling: {','.join(extra_tools)}"
+        )
+
+
 def _is_private_persona(record: Any) -> bool:
     tenant = record.tenant_id if isinstance(record, PersonaBody) else (record.get("tenant_id") if isinstance(record, dict) else None)
     if bool(tenant and str(tenant).strip()):
@@ -910,6 +989,7 @@ class PersistentPersonaOwner:
             validate_panel_persona(record)
         except ValueError as exc:
             raise PersonaOwnerError(str(exc)) from exc
+        _validate_research_readonly_persona(record)
         inserted, existing = self._records.compare_and_set(persona_id, None, record)
         if not inserted:
             raise PersonaAlreadyExists(
@@ -1127,6 +1207,7 @@ class PersistentPersonaOwner:
             validate_panel_persona(record)
         except ValueError as exc:
             raise PersonaOwnerError(str(exc)) from exc
+        _validate_research_readonly_persona(record, current=current)
         record["updated_at"] = _utc_now()
         record["updated_by"] = request.actor_id
         return PersonaBody.model_validate(record).model_dump(mode="json")
@@ -1205,10 +1286,18 @@ class PersistentCapabilitySnapshotOwner:
             if str(record.get("persona_id") or "") == persona_id
         ]
         if run_purpose == "daily_cycle":
-            # A later paper_advisory receipt must not shadow an explicit daily
-            # grant, denial or expiry; it is only the fallback when none exists.
-            explicit = [m for m in matches if (m.metadata or {}).get("scope") != "paper_advisory"]
-            matches = explicit or matches
+            # A later paper_advisory or research_readonly receipt must not shadow an
+            # explicit daily grant, denial or expiry; paper_advisory stays the fallback
+            # only when no explicit daily receipt exists.
+            non_readonly = [
+                m for m in matches if (m.metadata or {}).get("scope") != _RESEARCH_READONLY_PURPOSE
+            ]
+            explicit = [m for m in non_readonly if (m.metadata or {}).get("scope") != "paper_advisory"]
+            matches = explicit or non_readonly
+        elif run_purpose == _RESEARCH_READONLY_PURPOSE:
+            matches = [
+                m for m in matches if (m.metadata or {}).get("scope") == _RESEARCH_READONLY_PURPOSE
+            ]
         if not matches:
             raise CapabilitySnapshotNotFound(
                 f"Capability snapshot for Persona {persona_id!r} not found"
@@ -1973,7 +2062,9 @@ def create_app(
             except HTTPException:
                 raise
             except Exception:
-                return evaluate_participant_action_capability(persona, None, owner_available=False)
+                return evaluate_participant_action_capability(
+                    persona, None, run_purpose=run_purpose, owner_available=False
+                )
             evaluated = evaluate_participant_action_capability(
                 persona, snapshot, run_purpose=run_purpose,
                 requirements={"required_data": required_data}, resolver=action_policy_resolver)
@@ -2164,7 +2255,8 @@ def create_app(
                 raise PersonaOwnerError(
                     "Capability snapshot path identity must match the request body"
                 )
-            persistent_owner.get(persona_id)
+            persona = persistent_owner.get(persona_id)
+            _validate_research_readonly_snapshot_write(persona, body)
             return persistent_capability_owner.upsert(body)
         except PersonaAuthorityError as exc:
             raise HTTPException(status_code=exc.status_code, detail=f"{exc.code}: {exc.message}") from exc

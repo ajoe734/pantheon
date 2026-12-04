@@ -174,8 +174,9 @@ def test_route_requires_service_token(env):
 
 
 def test_on_request_memory_refresh_before_a_cycle_turn_is_private_and_bound(env):
-    root, _, client = env
+    root, cli, client = env
     (root / "persona-a").mkdir(parents=True)
+    cli.agents.append({"id": "persona-a", **adapter_main.persona_agent_runtime_policy()})
     memory = {"hits": [_hit("persona-a", "mem-new", "fresh lesson"), _hit("persona-b", "mem-x", "LEAK")]}
     with patch("integrations.openclaw.persona_memory_bridge.urllib.request.urlopen",
                return_value=_Memory(memory)):
@@ -313,3 +314,305 @@ def test_servant_ensure_initializes_fresh_nested_ledger_dir_and_replays(env, tmp
     assert replay.json() == first.json()
     assert nested.exists()
     ensure.assert_called_once()
+
+
+def test_research_readonly_ensure_requires_owner_verification_and_denies_memory_materialization(env):
+    """research_readonly ensure verifies real Persona owner, stamps least-privilege profile, skips memory, and blocks materialize."""
+    from persona_tool_broker import CapabilityCallError
+
+    root, cli, client = env
+    ro_persona = {
+        "persona_id": "persona-ro-pilot",
+        "name": "Pilot RO",
+        "mandate": "Read-only capability snapshot pilot",
+        "lifecycle_state": "research_only",
+        "status": "active",
+        "tenant_id": "pantheon-dev",
+        "metadata": {
+            "research_readonly_enabled": True,
+            "execution_authority": "none",
+        },
+    }
+
+    # 1. Ordinary ensure refuses a research_readonly_enabled persona (fail closed).
+    ord_resp = client.post(
+        "/api/openclaw-adapter/agents/persona/ensure",
+        headers=HEADERS,
+        json={"persona": ro_persona, "workspace_ref": str(root / "persona-ro-pilot")},
+    )
+    assert ord_resp.status_code == 422
+
+    # 2. research_readonly ensure refuses non-opted-in or paper_owner persona.
+    bad_paper = {**ro_persona, "lifecycle_state": "paper_owner"}
+    assert client.post(
+        "/api/openclaw-adapter/agents/persona/ensure",
+        headers=HEADERS,
+        json={"persona": bad_paper, "workspace_ref": str(root / "persona-ro-pilot"), "profile_scope": "research_readonly"},
+    ).status_code == 422
+
+    # 3. research_readonly ensure fails closed when Persona owner denies (404 / advisory_only) or is unavailable.
+    def _owner_deny(*_a, **_kw):
+        raise CapabilityCallError(404, "persona_http_404")
+
+    with patch.object(adapter_main._PERSONA_TOOL_BROKER, "_capability_get", side_effect=_owner_deny):
+        denied = client.post(
+            "/api/openclaw-adapter/agents/persona/ensure",
+            headers=HEADERS,
+            json={
+                "persona": ro_persona,
+                "workspace_ref": str(root / "persona-ro-pilot"),
+                "profile_scope": "research_readonly",
+                "snapshot_id": "cap-ro-v1",
+            },
+        )
+    assert denied.status_code == 400
+    assert denied.json()["error_code"] == "AGENT_SYNC_POLICY_DENIED"
+    assert not cli.agents
+
+    def _owner_down(*_a, **_kw):
+        raise CapabilityCallError(503, "persona_owner_unreachable")
+
+    with patch.object(adapter_main._PERSONA_TOOL_BROKER, "_capability_get", side_effect=_owner_down):
+        down = client.post(
+            "/api/openclaw-adapter/agents/persona/ensure",
+            headers=HEADERS,
+            json={
+                "persona": ro_persona,
+                "workspace_ref": str(root / "persona-ro-pilot"),
+                "profile_scope": "research_readonly",
+            },
+        )
+    assert down.status_code == 503
+    assert not cli.agents
+
+    # 3b. Owner payload widening effective_tools with native `read` is refused fail-closed.
+    def _owner_with_read(pid, *, tenant_id, run_purpose, snapshot_id=None):
+        return {
+            "persona_id": pid,
+            "status": "allowed",
+            "executable": True,
+            "run_purpose": "research_readonly",
+            "can_mutate_trading_state": False,
+            "can_be_assigned": False,
+            "can_receive_persona_action": False,
+            "snapshot_id": snapshot_id or "cap-ro-v1",
+            "effective_tools": ["persona_capability_snapshot", "read"],
+            "profile_revision": "persona-research-readonly-profile-v1:owner",
+        }
+
+    with patch.object(adapter_main._PERSONA_TOOL_BROKER, "_capability_get", side_effect=_owner_with_read):
+        read_denied = client.post(
+            "/api/openclaw-adapter/agents/persona/ensure",
+            headers=HEADERS,
+            json={
+                "persona": ro_persona,
+                "workspace_ref": str(root / "persona-ro-pilot"),
+                "profile_scope": "research_readonly",
+                "snapshot_id": "cap-ro-v1",
+            },
+        )
+    assert read_denied.status_code == 400
+    assert read_denied.json()["error_code"] == "AGENT_SYNC_POLICY_DENIED"
+    assert not cli.agents
+
+    # 4. Owner-verified research_readonly ensure stamps snapshot-only profile and performs ZERO memory materialization.
+    def _owner_ok(pid, *, tenant_id, run_purpose, snapshot_id=None):
+        assert pid == "persona-ro-pilot"
+        assert tenant_id == "pantheon-dev"
+        assert run_purpose == "research_readonly"
+        return {
+            "persona_id": pid,
+            "status": "allowed",
+            "executable": True,
+            "run_purpose": "research_readonly",
+            "can_mutate_trading_state": False,
+            "can_be_assigned": False,
+            "can_receive_persona_action": False,
+            "snapshot_id": snapshot_id or "cap-ro-v1",
+            "effective_tools": ["persona_capability_snapshot"],
+            "profile_revision": "persona-research-readonly-profile-v1:owner",
+        }
+
+    with patch.object(adapter_main._PERSONA_TOOL_BROKER, "_capability_get", side_effect=_owner_ok), patch(
+        "integrations.openclaw.persona_memory_bridge.urllib.request.urlopen",
+        side_effect=AssertionError("memory must never be fetched for research_readonly ensure"),
+    ):
+        ok = client.post(
+            "/api/openclaw-adapter/agents/persona/ensure",
+            headers=HEADERS,
+            json={
+                "persona": ro_persona,
+                "workspace_ref": str(root / "persona-ro-pilot"),
+                "profile_scope": "research_readonly",
+                "snapshot_id": "cap-ro-v1",
+            },
+        )
+    assert ok.status_code == 201, ok.text
+    agent = ok.json()["agent"]
+    assert agent["profile_scope"] == "research_readonly"
+    assert agent["snapshot_id"] == "cap-ro-v1"
+    assert agent["memory"] == {"status": "disabled_for_research_readonly"}
+    assert agent["tool_profile"]["allow"] == ["persona_capability_snapshot"]
+    assert {"read", "persona_proposal_submit", "persona_memory_recall", "persona_mental_model_read", "exec", "write"} <= set(
+        agent["tool_profile"]["deny"]
+    )
+    assert not (root / "persona-ro-pilot" / "MEMORY.md").exists()
+    soul = (root / "persona-ro-pilot" / "SOUL.md").read_text(encoding="utf-8")
+    assert "research_readonly" in soul and "MEMORY.md" not in soul
+
+    # 5. Direct POST /agents/persona/memory/materialize is refused for a research_readonly agent.
+    ro_entry = next(a for a in cli.agents if a["id"] == "persona-ro-pilot")
+    with patch.object(adapter_main, "_persona_agent_registry_lookup", return_value=ro_entry), patch(
+        "integrations.openclaw.persona_memory_bridge.urllib.request.urlopen",
+        side_effect=AssertionError("memory must never be fetched for research_readonly materialize"),
+    ):
+        mat = client.post(
+            "/api/openclaw-adapter/agents/persona/memory/materialize",
+            headers=HEADERS,
+            json={"persona_id": "persona-ro-pilot", "workspace_ref": str(root / "persona-ro-pilot")},
+        )
+    assert mat.status_code == 400
+    assert mat.json()["error_code"] == "AGENT_MEMORY_POLICY_DENIED"
+    assert not (root / "persona-ro-pilot" / "MEMORY.md").exists()
+    assert not (root / "persona-ro-pilot" / "memory" / "context.json").exists()
+
+
+def test_memory_materialize_requires_positive_ordinary_authority_and_fails_closed(env):
+    """Unavailable, missing, readonly, or malformed registry entries fail closed with zero Memory calls/writes."""
+    from integrations.openclaw.persona_agent_sync import (
+        LEGACY_PERSONA_BROKERED_TOOLS,
+        PERSONA_AGENT_TOOL_PROFILE,
+        persona_agent_runtime_policy,
+        persona_research_readonly_runtime_policy,
+    )
+
+    root, _, client = env
+    pid = "persona-ro-guard"
+    workspace = root / pid
+    workspace.mkdir(parents=True)
+    body = {"persona_id": pid, "workspace_ref": str(workspace)}
+    sentinel_memory = {"hits": [_hit(pid, "mem-sentinel", "PRIVATE_SENTINEL_MUST_NOT_WRITE")]}
+    memory_calls: list[str] = []
+
+    def _sentinel_urlopen(request, timeout):
+        memory_calls.append(request.full_url)
+        return _Memory(sentinel_memory)
+
+    # 1. Registry lookup exception (Codex2 P1 repro) and real CLI runner outage -> 503, zero Memory calls/writes.
+    with patch.object(
+        adapter_main, "_persona_agent_registry_lookup", side_effect=RuntimeError("registry unavailable")
+    ), patch("integrations.openclaw.persona_memory_bridge.urllib.request.urlopen", side_effect=_sentinel_urlopen):
+        resp = client.post("/api/openclaw-adapter/agents/persona/memory/materialize", headers=HEADERS, json=body)
+    assert resp.status_code == 503, resp.text
+    assert resp.json()["error_code"] == "PERSONA_MEMORY_MATERIALIZATION_FAILED"
+    assert memory_calls == []
+    assert not (workspace / "MEMORY.md").exists()
+    assert not (workspace / "memory" / "context.json").exists()
+
+    def _failing_cli(args):
+        return subprocess.CompletedProcess(args, 1, "", "gateway registry unavailable")
+
+    with patch.object(adapter_main, "_gateway_state_agent_runner", _failing_cli), patch(
+        "integrations.openclaw.persona_memory_bridge.urllib.request.urlopen", side_effect=_sentinel_urlopen
+    ):
+        resp = client.post("/api/openclaw-adapter/agents/persona/memory/materialize", headers=HEADERS, json=body)
+    assert resp.status_code == 503, resp.text
+    assert resp.json()["error_code"] == "PERSONA_MEMORY_MATERIALIZATION_FAILED"
+    assert memory_calls == []
+    assert not (workspace / "MEMORY.md").exists()
+    assert not (workspace / "memory" / "context.json").exists()
+
+    # 2. research_readonly, missing, mismatched, and malformed/denied profiles -> 400, zero Memory calls/writes.
+    ordinary_tools = persona_agent_runtime_policy()["tools"]
+    denied_entries = [
+        ("research_readonly", {"id": pid, **persona_research_readonly_runtime_policy()}),
+        ("unregistered", None),
+        ("mismatched_id", {"id": "other-persona", **persona_agent_runtime_policy()}),
+        ("missing_tools", {"id": pid}),
+        ("non_dict_tools", {"id": pid, "tools": ["read"]}),
+        ("non_list_allow", {"id": pid, "tools": {**ordinary_tools, "allow": "read"}}),
+        ("non_list_deny", {"id": pid, "tools": {**ordinary_tools, "deny": {"exec": True}}}),
+        ("empty_tools", {"id": pid, "tools": {}}),
+        (
+            "opinion_deny_all",
+            {"id": pid, "tools": {"allow": [], "deny": ["*"], "exec": {"security": "deny", "ask": "always"}}},
+        ),
+        (
+            "missing_brokered_tools",
+            {
+                "id": pid,
+                "tools": {
+                    "allow": ["read"],
+                    "deny": list(PERSONA_AGENT_TOOL_PROFILE["deny"]),
+                    "exec": {"security": "deny", "ask": "always"},
+                },
+            },
+        ),
+        (
+            "contradictory_deny_memory_recall",
+            {
+                "id": pid,
+                "tools": {
+                    **ordinary_tools,
+                    "deny": [*ordinary_tools["deny"], "persona_memory_recall"],
+                },
+            },
+        ),
+        (
+            "glob_deny_persona_tools",
+            {"id": pid, "tools": {**ordinary_tools, "deny": [*ordinary_tools["deny"], "persona_*"]}},
+        ),
+        (
+            "deny_read_without_allow_read",
+            {
+                "id": pid,
+                "tools": {
+                    **ordinary_tools,
+                    "allow": [t for t in ordinary_tools["allow"] if t != "read"],
+                    "deny": [*ordinary_tools["deny"], "read"],
+                },
+            },
+        ),
+        (
+            "wildcard_deny",
+            {"id": pid, "tools": {**ordinary_tools, "deny": [*ordinary_tools["deny"], "*"]}},
+        ),
+        (
+            "exec_not_denied",
+            {"id": pid, "tools": {**ordinary_tools, "exec": {"security": "allow"}}},
+        ),
+    ]
+    for label, entry in denied_entries:
+        with patch.object(adapter_main, "_persona_agent_registry_lookup", return_value=entry), patch(
+            "integrations.openclaw.persona_memory_bridge.urllib.request.urlopen", side_effect=_sentinel_urlopen
+        ):
+            resp = client.post("/api/openclaw-adapter/agents/persona/memory/materialize", headers=HEADERS, json=body)
+        assert resp.status_code == 400, f"{label}: {resp.status_code} {resp.text}"
+        assert resp.json()["error_code"] == "AGENT_MEMORY_POLICY_DENIED", f"{label}: {resp.text}"
+        assert memory_calls == [], f"{label} unexpectedly called Memory API"
+        assert not (workspace / "MEMORY.md").exists(), f"{label} wrote MEMORY.md"
+        assert not (workspace / "memory" / "context.json").exists(), f"{label} wrote memory/context.json"
+
+    # 3. Authorized ordinary v2 and legacy v1 3-tool profiles still succeed.
+    legacy_entry = {
+        "id": pid,
+        "tools": {
+            "allow": ["read", *LEGACY_PERSONA_BROKERED_TOOLS],
+            "deny": list(PERSONA_AGENT_TOOL_PROFILE["deny"]),
+            "exec": {"security": "deny", "ask": "always"},
+        },
+    }
+    for label, entry in (
+        ("ordinary_v2", {"id": pid, **persona_agent_runtime_policy()}),
+        ("ordinary_legacy_v1", legacy_entry),
+    ):
+        memory_calls.clear()
+        with patch.object(adapter_main, "_persona_agent_registry_lookup", return_value=entry), patch(
+            "integrations.openclaw.persona_memory_bridge.urllib.request.urlopen", side_effect=_sentinel_urlopen
+        ):
+            resp = client.post("/api/openclaw-adapter/agents/persona/memory/materialize", headers=HEADERS, json=body)
+        assert resp.status_code == 200, f"{label}: {resp.status_code} {resp.text}"
+        assert resp.json()["memory"]["hit_count"] == 1
+        assert len(memory_calls) >= 1
+        assert "PRIVATE_SENTINEL_MUST_NOT_WRITE" in (workspace / "MEMORY.md").read_text(encoding="utf-8")
+        assert (workspace / "memory" / "context.json").exists()
