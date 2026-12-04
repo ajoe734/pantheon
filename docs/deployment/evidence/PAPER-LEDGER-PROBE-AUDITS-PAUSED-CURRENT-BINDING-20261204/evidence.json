@@ -4,9 +4,15 @@
   "title": "Ledger probe audits the current paper binding while it is paused after the close",
   "owner": "Antigravity",
   "reviewer": "Codex",
-  "generated_at": "2026-12-04T06:18:00Z",
-  "base_commit_sha": "7c845cfea47ca094e447eb54e378443f94f2d47a",
+  "generated_at": "2026-12-04T07:03:00Z",
+  "base_commit_sha": "a5df7cc136bdc0180a6113a5b60b0b5f90caa169",
   "delivery_state": "source_ready_for_review",
+  "ci_return_resolution": {
+    "prior_head_sha": "dba7465eb2569e4a318083706019746303f50f38",
+    "prior_failed_check": "Service suites (misc) (run 47280355643, job 144867703242)",
+    "root_cause": "Pre-existing origin/dev (7c845cfea47ca094e447eb54e378443f94f2d47a) failure in services/persona/test_meeting_action_execution.py::test_return_source_full_page_preserves_existing_byte_and_owner_read_budgets (turn_input_budget_exceeded); all other PR #8428 checks including Smoke acceptance, Service suites (postgres/heavy installs/runtime), Test sweep shards 0/1, Commit trailers, and Runtime mirror guard passed.",
+    "resolution": "Merged origin/dev a5df7cc136bdc0180a6113a5b60b0b5f90caa169 (which landed PR #8427 / PERSONA-MEETING-ACTION-PROMPT-BUDGET-FOLLOWTHROUGH-20261204) into task/PAPER-LEDGER-PROBE-AUDITS-PAUSED-CURRENT-BINDING-20261204 without changing any file outside task scope, and re-verified both the task suite and the previously failing base test."
+  },
   "register_class": {
     "class": "RC2",
     "row": "RC2 binding-replacement / paper account reset row (owner 77b586b6; registered PR #8403; chain PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202)",
@@ -32,9 +38,9 @@
   },
   "validation": [
     {
-      "command": "python3 scripts/dev/provision_python_distribution.py",
+      "command": "python3 scripts/dev/provision_python_distribution.py --check-only",
       "exit_code": 0,
-      "result": "Provisioned checkout-scoped .venv-pantheon from $PANTHEON_DEPENDENCY_PYTHON and verified foreign-cwd imports with no PYTHONPATH."
+      "result": "Verified checkout-scoped .venv-pantheon from $PANTHEON_DEPENDENCY_PYTHON with foreign-cwd imports and no PYTHONPATH."
     },
     {
       "command": "test -x acceptance/probes/paper-ledger-carry-across-bindings && .venv-pantheon/bin/python3 acceptance/probes/paper-ledger-carry-across-bindings --help",
@@ -44,12 +50,17 @@
     {
       "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py services/execution/lean_runtime/test_paper_runtime.py::PaperAccountCarryTest",
       "exit_code": 0,
-      "result": "96 passed, 1 warning, 47 subtests passed in 25.95s (bounded foreground batch; terminal output and exit status collected)."
+      "result": "96 passed, 1 warning, 47 subtests passed in 25.90s (bounded foreground batch; terminal output and exit status collected)."
     },
     {
-      "command": "git diff --check && python3 -m json.tool docs/deployment/evidence/PAPER-LEDGER-PROBE-AUDITS-PAUSED-CURRENT-BINDING-20261204/evidence.json >/dev/null",
+      "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest -q services/persona/test_meeting_action_execution.py::test_return_source_full_page_preserves_existing_byte_and_owner_read_budgets",
       "exit_code": 0,
-      "result": "Clean diff formatting and valid JSON manifest."
+      "result": "1 passed, 1 warning in 4.31s after merging origin/dev a5df7cc136bdc0180a6113a5b60b0b5f90caa169 (PR #8427)."
+    },
+    {
+      "command": "python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --skip-merge --delivery-class auto --task-id PAPER-LEDGER-PROBE-AUDITS-PAUSED-CURRENT-BINDING-20261204 && git diff --check origin/dev...HEAD && python3 -m json.tool docs/deployment/evidence/PAPER-LEDGER-PROBE-AUDITS-PAUSED-CURRENT-BINDING-20261204/evidence.json >/dev/null",
+      "exit_code": 0,
+      "result": "Valid trailers, clean diff formatting, and valid JSON manifest."
     }
   ],
   "hosted_acceptance": {
