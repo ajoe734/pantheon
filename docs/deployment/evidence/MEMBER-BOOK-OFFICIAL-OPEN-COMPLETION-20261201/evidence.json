@@ -439,7 +439,9 @@
     "owner": "Antigravity",
     "reviewer": "Codex",
     "prior_approved_head": "fb8e54eecf3dd8f1a4127c86f8c3af621d77194f",
-    "base_ref": "1ef7e957ac5489737a103ef44dc6312b6d23bec4",
+    "prior_rejected_head": "12725092382131aa3e093db754d22c51e61dcee7",
+    "prior_frozen_base_ref": "1ef7e957ac5489737a103ef44dc6312b6d23bec4",
+    "base_ref": "2cc66976f4af46a9d3e67d313f7271052e3793f6",
     "pr": 8406,
     "ci_return_provenance": {
       "returned_at": "2026-12-04T01:15:29Z",
@@ -450,10 +452,20 @@
       "started_at": "2026-12-04T01:01:32Z",
       "completed_at": "2026-12-04T01:10:08Z",
       "conclusion": "cancelled",
-      "steps_count": 0,
-      "cause": "Transient GitHub Actions runner/API degradation stalled job startup (steps: [], 8m36s against timeout-minutes: 5) while Commit trailers, Runtime mirror guard, Service suites (runtime), and Pantheon canonical review gate all succeeded. Sibling PR runs experienced concurrent HTTP 502 responses on the Actions jobs API and startup stalls; newer PR run 47241286599 completed Classify docs-only change with success in 37s."
+      "check_run_annotation": "The job has exceeded the maximum execution time of 5m0s",
+      "live_api_steps_count": 5,
+      "live_api_steps": [
+        "1: Set up job (success, 01:01:33Z-01:01:35Z)",
+        "2: Run actions/checkout@v6 (success, 01:01:35Z-01:01:48Z)",
+        "3: Classify the pull request diff (success, 01:01:48Z-01:01:49Z)",
+        "6: Post Run actions/checkout@v6 (success, 01:01:49Z-01:01:49Z)",
+        "7: Complete job (success, 01:01:49Z-01:01:49Z)"
+      ],
+      "downloaded_job_log_summary": "Classifier printed {\"docs_only\": false, \"reason\": \"acceptance/probes/persona-member-book-official-open: not markdown\"} at 01:01:49.098Z; Complete job evaluated and set output 'docs_only' at 01:01:49.286Z and logged 'Cleaning up orphan processes' at 01:01:49.286Z.",
+      "earlier_snapshot_note": "Rejected head 12725092382131aa3e093db754d22c51e61dcee7 recorded steps_count=0 and attributed the cancellation to a startup stall before step 1 based on an earlier transient empty API snapshot; independent live Actions jobs API and downloaded job logs instead show all five steps succeeded by 01:01:49Z.",
+      "cause": "Verified: check-run 144728614449 completed as cancelled at 2026-12-04T01:10:08Z with annotation 'The job has exceeded the maximum execution time of 5m0s' (timeout-minutes: 5), even though the live Actions jobs API reports all five steps succeeded between 01:01:33Z and 01:01:49Z and the downloaded job log confirms Complete job evaluated and set output 'docs_only' at 01:01:49.286Z. Unconfirmed: the underlying GitHub Actions infrastructure cause between the final log line at 01:01:49.286Z and the cancelled completion at 01:10:08Z is unconfirmed, and a pre-step-1 startup stall is not supported. Commit trailers (01:06:52Z) and Runtime mirror guard (01:09:26Z) succeeded in run 47239936743 prior to the 01:15:29Z return; the subsequent Branch CI Gate run on PR #8406 head 12725092382131aa3e093db754d22c51e61dcee7 completed Classify docs-only change with success in 20s."
     },
-    "action_taken": "Preserved the Codex-approved probe and test diff (acceptance/probes/persona-member-book-official-open and scripts/test_dev_acceptance_stage.py unchanged), re-verified all local tests and CI guards, recorded the runner-timeout provenance and out-of-scope residual finding here, and pushed a fresh head on PR #8406 to trigger a clean Branch CI Gate run and fresh exact-head Codex review.",
+    "action_taken": "Preserved the Codex-approved probe and test diff (acceptance/probes/persona-member-book-official-open and scripts/test_dev_acceptance_stage.py unchanged), merged current origin/dev (2cc66976f4af46a9d3e67d313f7271052e3793f6), revised the run 47239936743 job 144728614449 cancellation/timeout provenance and residual finding here to distinguish any earlier transient empty API snapshot from the completed five-step and job-log evidence while leaving the underlying infrastructure cause unconfirmed, re-verified local tests and CI guards, and pushed a fresh head on PR #8406 for a clean Branch CI Gate run and fresh exact-head Codex review.",
     "not_changed": "acceptance/probes/persona-member-book-official-open, scripts/test_dev_acceptance_stage.py, runtime writers, .github/workflows/branch-ci.yml, scripts/git/auto_integrator.py, storage-manifest.json, build-input-inventory.json, and AC9 hosted acceptance obligations are unchanged.",
     "runtime_budget": "Unchanged: evidence record update only; 0 new writers, rows, files, or recurring jobs.",
     "hosted_acceptance": "Still external_wait (unchanged): AC9 requires a Dev Root serving this probe plus hosted post-switch read-only verification of persona-2448c7053e33ea48da47, persona-ee7112a829d38b9135ac, and persona-6507750312870d03a241.",
@@ -461,23 +473,23 @@
       {
         "class": "CI / auto-integrator",
         "owner": "CI workflow / auto-integrator owners (outside MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201 scope)",
-        "detail": "In Branch CI Gate (.github/workflows/branch-ci.yml), optional job 'Classify docs-only change' has timeout-minutes: 5 and can cancel before step 1 (steps: []) under transient GitHub Actions runner startup latency; scripts/git/auto_integrator.py treats that optional cancellation as source-owned ci-red and reopens already-approved product tasks instead of retrying or ignoring transient optional classifier cancellation."
+        "detail": "In Branch CI Gate (.github/workflows/branch-ci.yml), optional non-required job 'Classify docs-only change' (timeout-minutes: 5; designed so downstream test jobs still run if its output is empty or it fails) finished as cancelled at 01:10:08Z with the 5m0s maximum-execution-time annotation on run 47239936743 job 144728614449 despite all five steps completing successfully by 01:01:49Z and Complete job setting docs_only at 01:01:49.286Z (underlying GitHub Actions infrastructure cause unconfirmed). Because scripts/git/auto_integrator.py treats CANCELLED on non-diagnostic Branch CI Gate jobs as a failing check, that optional classifier cancellation caused the approved task to be reopened as CI-red."
       }
     ],
     "verification": [
       {
-        "cmd": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py services/execution/lean_runtime/test_member_virtual_book.py",
-        "result": "118 passed, 1 warning, 6 subtests passed in 56.64s",
-        "exit_code": 0
-      },
-      {
-        "cmd": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_ci_docs_only_change.py",
-        "result": "41 passed in 4.25s",
+        "cmd": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py services/execution/lean_runtime/test_member_virtual_book.py scripts/test_ci_docs_only_change.py",
+        "result": "159 passed, 1 warning, 6 subtests passed in 43.61s",
         "exit_code": 0
       },
       {
         "cmd": "python3 scripts/check_storage_manifest.py && python3 -m unittest scripts.test_check_storage_manifest",
-        "result": "passed true, failures []; Ran 11 tests in 3.596s OK",
+        "result": "passed true, failures []; Ran 11 tests in 3.423s OK",
+        "exit_code": 0
+      },
+      {
+        "cmd": "python3 scripts/dev/provision_python_distribution.py --check-only && python3 -m json.tool docs/deployment/evidence/MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201/evidence.json >/dev/null && git diff fb8e54eecf3dd8f1a4127c86f8c3af621d77194f -- acceptance/probes/persona-member-book-official-open scripts/test_dev_acceptance_stage.py",
+        "result": "provision verified; JSON valid; 0 diff lines against approved probe/test bytes",
         "exit_code": 0
       },
       {
