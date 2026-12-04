@@ -2555,6 +2555,79 @@ def test_revision_prompt_deduplicates_proposal_case_files_and_fits_budget():
         }
 
 
+def test_prompt_observe_and_snapshot_compaction_are_lossless_scoped_and_idempotent():
+    book = {
+        "member_id": "artifact-1",
+        "checksum": "sha256:" + "a" * 64,
+        "dates": [f"2026-10-{d:02d}" for d in range(1, 21)],
+        "returns": [0.001] * 20,
+    }
+    different_book = {**book, "member_id": "artifact-2", "returns": [0.002] * 20}
+    obs_rows = [{"as_of": f"2026-10-{d:02d}", "gross": 0.5} for d in range(1, 11)]
+    observe = {
+        "books": {"artifact-1": copy.deepcopy(book), "artifact-2": {**different_book, "extra": 1}},
+        "observations": copy.deepcopy(obs_rows),
+        "telemetry": [{
+            "runtime_id": "rt-1",
+            "member_virtual_books": [copy.deepcopy(book), copy.deepcopy(different_book)],
+            "pool_observations": copy.deepcopy(obs_rows),
+        }],
+        "meeting_actions": {
+            "runnable": [{
+                "ticket_id": "t-1",
+                "evidence_refs": [
+                    {"kind": "research_note", "artifact_id": "human-note", "checksum": "h" * 64, "excerpt": "human"},
+                    {"kind": "meeting_case_item", "artifact_id": "facts:a", "checksum": "1" * 64,
+                     "meeting_id": "mtg-old", "case_file_id": "cf-old", "excerpt": "證" * 20},
+                    {"kind": "meeting_case_item", "artifact_id": "facts:b", "checksum": "1" * 64,
+                     "meeting_id": "mtg-old", "case_file_id": "cf-old", "excerpt": "證" * 20},
+                    # Same checksum but different meeting identity gets its own distinct snapshot key.
+                    {"kind": "meeting_case_item", "artifact_id": "facts:a", "checksum": "1" * 64,
+                     "meeting_id": "mtg-new", "case_file_id": "cf-new", "excerpt": "新" * 20},
+                    {"kind": "meeting_case_item", "artifact_id": "facts:b", "checksum": "1" * 64,
+                     "meeting_id": "mtg-new", "case_file_id": "cf-new", "excerpt": "新" * 20},
+                    # Singleton meeting_case_item stays expanded.
+                    {"kind": "meeting_case_item", "artifact_id": "facts:solo", "checksum": "2" * 64,
+                     "meeting_id": "mtg-solo", "case_file_id": "cf-solo", "excerpt": "獨"},
+                ],
+            }],
+            "verified_results": [],
+        },
+    }
+    orig_copy = copy.deepcopy(observe)
+    proj = regime_consumer._project_observe_for_prompt(observe)
+    assert observe == orig_copy
+    assert proj["telemetry"][0]["member_virtual_books"] == [
+        {"observe_ref": "Observe.books[artifact-1]"},
+        different_book,
+    ]
+    assert proj["telemetry"][0]["pool_observations"] == {"observe_ref": "Observe.observations"}
+
+    compact = regime_consumer._compact_action_snapshot_fields(proj)
+    assert compact == regime_consumer._compact_action_snapshot_fields(compact)
+    row = compact["meeting_actions"]["runnable"][0]
+    snaps = row["source_snapshots"]
+    assert snaps == {
+        "s1": {"kind": "meeting_case_item", "checksum": "1" * 64, "meeting_id": "mtg-old", "case_file_id": "cf-old"},
+        "s2": {"kind": "meeting_case_item", "checksum": "1" * 64, "meeting_id": "mtg-new", "case_file_id": "cf-new"},
+    }
+    assert row["evidence_refs"][0] == orig_copy["meeting_actions"]["runnable"][0]["evidence_refs"][0]
+    assert row["evidence_refs"][-1] == orig_copy["meeting_actions"]["runnable"][0]["evidence_refs"][-1]
+    reconstructed = [
+        {**snaps[r["snapshot"]], **{k: v for k, v in r.items() if k != "snapshot"}} if "snapshot" in r else r
+        for r in row["evidence_refs"]
+    ]
+    assert reconstructed == orig_copy["meeting_actions"]["runnable"][0]["evidence_refs"]
+
+    # Sub-character UTF-8 limit omits excerpt cleanly rather than writing empty excerpt text.
+    tiny = regime_consumer._bound_action_source_excerpts(compact, 1)
+    tiny_row = tiny["meeting_actions"]["runnable"][0]
+    assert tiny_row["source_excerpts_omitted"] is True
+    for ref in tiny_row["evidence_refs"]:
+        if "excerpt" in ref:
+            assert ref["excerpt"] != ""
+
+
 def test_daily_brokered_turn_wires_owner_tenant_and_original_snapshot_through_real_client_and_broker(
     system, tmp_path, monkeypatch
 ):
