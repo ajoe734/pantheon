@@ -1,0 +1,192 @@
+{
+  "schema_version": "pantheon_task_evidence.v1",
+  "task_id": "INTRADAY-EXISTING-OWNER-WRITER-20261204",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "register_class": "RC2 / RC3",
+  "domain": "Market data and source storage (cb4f6795)",
+  "branch": "task/INTRADAY-EXISTING-OWNER-WRITER-20261204",
+  "base_ref": "origin/dev",
+  "base_sha": "3e3795c61",
+  "delivery_state": "open_source_review_pending",
+  "delivery_truth": {
+    "merged": false,
+    "deployed": false,
+    "accepted": false,
+    "offline_source_only": true,
+    "default_live_activation_changed": false,
+    "live_provider_calls_made": 0
+  },
+  "summary": "Connects the existing authorized post-close active-universe intake (POST /api/source-ingest/active-universe/schedule -> POST /api/source-ingest/run-scheduled) for tw-finmind-kbar-1m (tw_price_1m) to the already merged K1 FinMindLiveFetcher / shared_kbar_budget, K2 IntradayStore / run_backfill, K3 intraday_reconcile.reconcile_day / OfficialDaily / quarantine, and K4 project_reconciled_minute_snapshots (dataset='tw_price_1m') without adding any new scheduler, service, public route, runner, second raw store, new gate, or recurring historical backfill.",
+  "scoped_artifacts": [
+    "services/source_ingestion/active_universe.py",
+    "services/source_ingestion/routers/catalog_controller.py",
+    "services/source_ingestion/configured.py",
+    "services/source_ingestion/intraday_backfill.py",
+    "services/source_ingestion/intraday_reconcile.py",
+    "services/source_ingestion/tests/test_active_universe.py",
+    "services/source_ingestion/tests/test_intraday_backfill.py",
+    "services/source_ingestion/tests/test_intraday_reconcile.py",
+    "docs/operations/problem-register.md",
+    "docs/operations/storage-manifest.json",
+    "docs/deployment/evidence/INTRADAY-EXISTING-OWNER-WRITER-20261204/evidence.json"
+  ],
+  "pre_patch_reproduction": {
+    "base_sha": "3e3795c61",
+    "hosted_observation_reference": "Root 46939789344 read-only audit: 0 tw_price_1m manifests, 0 quarantine entries",
+    "case_1_unconfigured_connector": {
+      "caller": "POST /api/source-ingest/active-universe/schedule",
+      "planned_jobs_for_tw_finmind_kbar_1m": 1,
+      "skipped_reasons": [
+        "connector-config-missing"
+      ]
+    },
+    "case_2_configured_connector_scheduled_execution": {
+      "caller": "POST /api/source-ingest/active-universe/schedule -> POST /api/source-ingest/run-scheduled",
+      "schedule_enqueued": 1,
+      "inert_runner_metadata": "services.source_ingestion.intraday_backfill.run_backfill",
+      "run_scheduled_outcome": "failed",
+      "error": "provider-owned adapter request.symbol is required",
+      "typed_failure": {
+        "category": "validation",
+        "code": "source_evidence_rejected",
+        "error_type": "SourceEvidenceError",
+        "retryable": false
+      },
+      "provider_calls": 0,
+      "intraday_manifests_written": 0,
+      "snapshot_1m_status": 404
+    }
+  },
+  "post_patch_offline_verification": {
+    "actual_scheduled_caller": "POST /api/source-ingest/active-universe/schedule -> POST /api/source-ingest/run-scheduled -> GET /api/source-ingest/snapshots/latest?symbol=2330&frequency=1m",
+    "behaviors_proven_in_pytest": [
+      "Scheduled post-close run executes K1 FinMindLiveFetcher + shared_kbar_budget -> K2 IntradayStore/run_backfill (single session [session_day] only) -> K3 intraday_reconcile.reconcile_day -> K4 project_reconciled_minute_snapshots",
+      "Idempotent rerun makes 0 provider calls, preserves raw/normalized shard SHA-256 and manifest/reconciled_at timestamps, and keeps tw_price_daily latest close byte-for-byte untouched",
+      "Zero duplicate raw/normalized files written under MARKET_DATA_STORAGE_ROOT (IngestBatch(records=(), empty_ok=True))",
+      "PIT bar_availability_ts >= reconciled_at > bar_end (never backdated to 13:31), session day identity, and accurate UTC timestamps",
+      "Official comparison via both run_files and daily_bars readers; invalid PANTHEON_DAILY_PRICE_READER fails closed with ValueError; absent official store raises OfficialDailyUnavailableError and records pending_official without quarantining while withdrawing any stale minute snapshot",
+      "Quarantine creation on K2/K3 failure and quarantine preservation across retries (never auto-cleared or silently promoted to pass)",
+      "Active-universe fanout caps tw-finmind-kbar-1m at <=200 symbols in one batch with excess skipped as universe-cap-exceeded, and enqueues frontier items with max_attempts=1",
+      "Auth/missing/disabled connector boundaries preserved (unauthenticated controller-owned schedule rejected with 401; missing/disabled skipped)",
+      "Governed non-trading day skipped without reopening closures and with 0 provider calls",
+      "Hostile stops preserved: missing FINMIND_API_TOKEN (FinMindCredentialError), HTTP 402 / exhausted 4,500/h shared budget (FinMindQuotaError), free disk < max(10x projected remaining, 20 GiB) (DiskBudgetExhausted), per-symbol-day max_records exceeded (SourceEvidenceError without writing/truncating), and provider fetch errors (FinMindFetchError)"
+    ],
+    "pytest_runs": [
+      {
+        "batch": "focused_intraday_and_active_universe",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_active_universe.py services/source_ingestion/tests/test_intraday_store.py services/source_ingestion/tests/test_intraday_backfill.py services/source_ingestion/tests/test_intraday_reconcile.py services/source_ingestion/tests/test_intraday_snapshot_projection.py services/source_ingestion/tests/test_finmind_kbar.py services/source_ingestion/tests/test_pipeline_snapshot_dataset_isolation.py",
+        "exit_code": 0,
+        "result": "189 passed, 1 warning in 39.62s"
+      },
+      {
+        "batch": "related_source_ingestion_regressions",
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_market_data_foundation.py services/source_ingestion/tests/test_refresh_connector_reregistration.py services/source_ingestion/tests/test_finmind_taiwan_connectors.py services/source_ingestion/tests/test_bounded_ingestion.py services/source_ingestion/tests/test_collector_outcome_truth.py services/source_ingestion/tests/test_latest_market_snapshot.py",
+        "exit_code": 0,
+        "result": "279 passed, 1 warning in 63.18s"
+      },
+      {
+        "batch": "storage_manifest_validator",
+        "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py",
+        "exit_code": 0,
+        "result": "passed=true, failures=[]"
+      }
+    ],
+    "total_pytest_passed": 468,
+    "total_pytest_failed": 0
+  },
+  "writer_budget_and_measurements": {
+    "measurement_basis": "Offline fixture measurement (not hosted) via POST /api/source-ingest/active-universe/schedule + POST /api/source-ingest/run-scheduled on 2330, 2026-11-10, 271 regular-session minute bars",
+    "cadence": "At most 1 post-close run per governed TW trading day, single-session scope [session_day] only, max_attempts=1",
+    "hosted_scale_caps": {
+      "max_symbols_per_session": 200,
+      "max_bars_per_session": 54200,
+      "max_scheduled_provider_requests_per_day": 200,
+      "shared_hourly_kbar_request_limit": 4500,
+      "disk_guard_formula": "max(10 * projected_remaining_bytes, 20 GiB)",
+      "disk_floor_bytes": 21474836480,
+      "per_symbol_day_max_records": "Enforced from connector fetch_config.max_records (fails closed with SourceEvidenceError without writing or truncating)"
+    },
+    "offline_measured_1_symbol_day": {
+      "realistic_varied_271_bars": {
+        "raw_gz_bytes": 2763,
+        "normalized_gz_bytes": 3181,
+        "manifest_json_1_symbol_bytes": 772,
+        "reconciled_json_bytes": 2852,
+        "intraday_store_total_bytes": 9568,
+        "per_symbol_day_files_bytes": 8796,
+        "connector_config_jsonl_delta_bytes": 1154,
+        "ingest_schedule_jsonl_delta_bytes": 11935,
+        "latest_market_snapshots_jsonl_delta_bytes": 19538,
+        "market_data_storage_root_files_written": 0,
+        "market_data_storage_root_bytes_written": 0
+      },
+      "uniform_271_bars": {
+        "raw_gz_bytes": 1077,
+        "normalized_gz_bytes": 1899,
+        "manifest_json_1_symbol_bytes": 772,
+        "reconciled_json_bytes": 2842,
+        "intraday_store_total_bytes": 6590,
+        "per_symbol_day_files_bytes": 5818,
+        "connector_config_jsonl_delta_bytes": 1154,
+        "ingest_schedule_jsonl_delta_bytes": 11935,
+        "latest_market_snapshots_jsonl_delta_bytes": 19418,
+        "market_data_storage_root_files_written": 0,
+        "market_data_storage_root_bytes_written": 0
+      }
+    },
+    "projected_hosted_scale_200_symbols": {
+      "realistic_varied_basis": {
+        "raw_plus_normalized_plus_manifest_per_session_bytes": 1319320,
+        "raw_plus_normalized_plus_manifest_490_sessions_mib": 616.52,
+        "reconciled_json_per_session_bytes": 570400,
+        "reconciled_json_490_sessions_mib": 266.55,
+        "combined_intraday_store_per_session_bytes": 1889720,
+        "combined_intraday_store_490_sessions_mib": 883.07,
+        "sd_budget_ceiling_gb": 3.0,
+        "connector_config_jsonl_per_session_bytes": 1154,
+        "latest_market_snapshots_jsonl_journal_mode_per_session_bytes": 3907600
+      },
+      "uniform_basis": {
+        "combined_intraday_store_per_session_bytes": 1294120,
+        "combined_intraday_store_490_sessions_mib": 604.74
+      }
+    },
+    "retention_and_cleanup": {
+      "raw_and_normalized_rolling_retention_days": 730,
+      "resolved_quarantine_retention_days": 90,
+      "quarantine_retry_policy": "Preserved across retries; never auto-cleared",
+      "disclosed_unbounded_or_unmeasured_maintenance_paths_kept_outside_execution": [
+        {
+          "path": "_logs/tw_price_1m_prune.jsonl",
+          "manifest_status": "unreviewed (RC3 WP3.1)",
+          "disposition": "Append-only deletion log written only by IntradayStore.prune(); no verified cap/rotation; kept outside scheduled post-close execution."
+        },
+        {
+          "path": "normalized/tw_price_1m_reconciled/<session_date>/<SYMBOL>.json",
+          "manifest_status": "not yet deleted by IntradayStore.prune()",
+          "disposition": "~557 KiB/session (~266.5 MiB / 490 sessions) at 200 symbols; disclosed as RC3 retention follow-up; no pruner added inside scheduled execution."
+        },
+        {
+          "path": "connector_config.jsonl",
+          "manifest_status": "unreviewed (RC3 WP3.1)",
+          "disposition": "Existing append-only fetch state journal; incremental +1,154 B/scheduled run (O(1) aggregate intraday_outcome); whole-file retention stays with RC3 WP3.1."
+        },
+        {
+          "path": "latest_market_snapshots.jsonl",
+          "manifest_status": "unbounded in journal mode (existing RC3 entry)",
+          "disposition": "Existing snapshot store; +19,538 B realistic per passing symbol-day (~3.73 MiB/session at 200 symbols in journal mode; capped to max_closes=60 per (symbol, dataset) in sqlite mode)."
+        }
+      ]
+    }
+  },
+  "pending_hosted_acceptance_boundaries": {
+    "k1_hosted_sponsor_entitlement": "PENDING: requires separate live hosted entitlement verification with real FinMind Sponsor token after activation authorization (not verified in this offline task).",
+    "k3_real_two_week_reconciliation": "PENDING: requires two weeks of real hosted post-close minute bars reconciled against real hosted official TWSE/TPEx daily closes/components.",
+    "w5_twenty_true_sessions_and_next_session_paper": "PENDING: requires twenty true hosted post-close sessions with clean minute manifests/reconciliation and next-session Paper consumption proof after merge, deploy, and separate activation."
+  },
+  "residual_findings": [
+    "IntradayStore.prune() does not delete normalized/tw_price_1m_reconciled/<session_date>/ files (~266.5 MiB over 490 sessions at 200 symbols) and appends to unreviewed _logs/tw_price_1m_prune.jsonl; both are disclosed in docs/operations/storage-manifest.json and docs/operations/problem-register.md and kept outside scheduled post-close execution under RC3.",
+    "Existing latest_market_snapshots.jsonl remains unbounded in journal mode (~19.5 KiB per passing minute symbol-day, ~3.73 MiB/session at 200 symbols) and connector_config.jsonl remains unreviewed under RC3 WP3.1; both are disclosed without claiming whole-file bounds."
+  ]
+}

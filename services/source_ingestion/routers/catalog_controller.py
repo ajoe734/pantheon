@@ -16,6 +16,7 @@ from ..active_universe import (
     DEFAULT_SOURCE_UPDATE_RULES,
     build_active_universe_job_fanout,
     build_active_universe_update_plan,
+    is_intraday_minute_store_job,
 )
 from ..api_models import (
     ActiveUniversePlanRequest,
@@ -46,6 +47,13 @@ def _get_financial_catalog() -> dict[str, Any]:
 
 def create_catalog_controller_router(runtime: SourceIngestionRuntime) -> APIRouter:
     router = APIRouter(tags=["catalog-controller"])
+    fetcher = getattr(runtime, "configured_fetcher", None)
+    bind_intraday = getattr(fetcher, "bind_intraday_context", None)
+    if callable(bind_intraday):
+        bind_intraday(
+            official_daily_root=getattr(runtime, "MARKET_DATA_STORAGE_ROOT", None),
+            latest_market_snapshot_store=getattr(runtime, "latest_market_snapshot_store", None),
+        )
 
     @router.get("/api/source-ingest/registry")
     def source_connector_registry() -> dict[str, Any]:
@@ -145,11 +153,16 @@ def create_catalog_controller_router(runtime: SourceIngestionRuntime) -> APIRout
                     if config.connector.status == ConnectorStatus.DISABLED:
                         skipped.append({**job, "reason": "connector-disabled"})
                         continue
+                    frontier_max_attempts = (
+                        1
+                        if is_intraday_minute_store_job(connector_id, job)
+                        else runtime.FRONTIER_MAX_ATTEMPTS
+                    )
                     frontier = runtime.store.enqueue_frontier(
                         connector_id=connector_id,
                         trace_id=request.trace_id or f"active-universe-{connector_id}-{request.run_date}",
                         trigger_type="active_universe_scheduled",
-                        max_attempts=runtime.FRONTIER_MAX_ATTEMPTS,
+                        max_attempts=frontier_max_attempts,
                         available_at=now_iso,
                         job_parameters=job,
                     )

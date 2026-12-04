@@ -16,14 +16,20 @@ from typing import Any, Mapping
 
 from services.external_egress import is_internal_host, open_external_url, open_internal_service_url
 
+from .active_universe import is_intraday_minute_store_job
 from .connectors import SourceConnector, SourceEvidenceError, SourceRecord
 from .connectors.collector_bundle import (
     COLLECTOR_BUNDLE_ADAPTER_TOKEN, CollectorPullResult, deferred_collector_acknowledgement,
 )
+from .connectors.finmind_taiwan import FinMindLiveFetcher, FinMindTaiwanKBarAdapter
 from .external_sources import validate_external_source_connector, validate_external_source_record
+from .intraday_backfill import DEFAULT_UNIVERSE_SIZE, POST_CLOSE_OUTCOME_SCHEMA, run_post_close_session
+from .intraday_store import IntradayStore
 from .provider_adapters import execute_provider_owned_adapter, validate_provider_adapter_token
 from .process_lock import exclusive_file_lock
 from .scheduler import IngestBatch
+
+FINMIND_KBAR_ADAPTER_TOKEN = "FinMindTaiwanKBarAdapter.records_from_kbar_payload"
 
 
 # TW-OFFICIAL-CHIP-FULL-MARKET-AND-SESSION-DATE-20261120: the full TWSE/TPEx chip response (~1310 rows) must fit one
@@ -369,6 +375,7 @@ class JsonlConfiguredConnectorStore:
     def record_fetch_attempt(
         self, connector_id: str, *, success: bool, error: str | None = None,
         collector_outcome: Mapping[str, Any] | None = None,
+        intraday_outcome: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         with exclusive_file_lock(self._lock_path, self._lock):
             self._reload_unlocked()
@@ -377,6 +384,8 @@ class JsonlConfiguredConnectorStore:
             state["attempts"] = int(state.get("attempts") or 0) + 1
             if collector_outcome is not None:
                 state["collector_outcome"] = dict(collector_outcome)
+            if intraday_outcome is not None:
+                state["intraday_outcome"] = dict(intraday_outcome)
             if success:
                 state["successful_attempts"] = int(state.get("successful_attempts") or 0) + 1
                 state["last_error"] = None
@@ -514,8 +523,141 @@ class JsonlConfiguredConnectorStore:
 class ConfiguredConnectorFetcher:
     """Fetches source batches from connector-owned service configuration."""
 
-    def __init__(self, store: JsonlConfiguredConnectorStore) -> None:
+    def __init__(
+        self,
+        store: JsonlConfiguredConnectorStore,
+        *,
+        intraday_store_root: str | Path | None = None,
+        official_daily_root: str | Path | None = None,
+        latest_market_snapshot_store: Any | None = None,
+        intraday_reconcile_config_path: str | Path | None = None,
+    ) -> None:
         self.store = store
+        self._intraday_store_root = Path(intraday_store_root) if intraday_store_root is not None else None
+        self._official_daily_root = Path(official_daily_root) if official_daily_root is not None else None
+        self._latest_market_snapshot_store = latest_market_snapshot_store
+        self._intraday_reconcile_config_path = (
+            Path(intraday_reconcile_config_path) if intraday_reconcile_config_path is not None else None
+        )
+
+    def bind_intraday_context(
+        self,
+        *,
+        intraday_store_root: str | Path | None = None,
+        official_daily_root: str | Path | None = None,
+        latest_market_snapshot_store: Any | None = None,
+        intraday_reconcile_config_path: str | Path | None = None,
+    ) -> None:
+        """Bind existing runtime storage and snapshot stores for intraday post-close dispatch."""
+        if intraday_store_root is not None:
+            self._intraday_store_root = Path(intraday_store_root)
+        if official_daily_root is not None:
+            self._official_daily_root = Path(official_daily_root)
+        if latest_market_snapshot_store is not None:
+            self._latest_market_snapshot_store = latest_market_snapshot_store
+        if intraday_reconcile_config_path is not None:
+            self._intraday_reconcile_config_path = Path(intraday_reconcile_config_path)
+
+    def _resolve_intraday_store(self) -> IntradayStore:
+        if self._intraday_store_root is not None:
+            return IntradayStore(self._intraday_store_root)
+        return IntradayStore.from_env()
+
+    def _resolve_official_daily_root(self) -> Path:
+        if self._official_daily_root is not None:
+            return self._official_daily_root
+        env_market_root = str(os.environ.get("SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT") or "").strip()
+        if env_market_root:
+            return Path(env_market_root)
+        env_data_dir = str(os.environ.get("SOURCE_INGEST_DATA_DIR") or "").strip()
+        if env_data_dir:
+            return Path(env_data_dir) / "market_data_store"
+        return self.store.path.parent / "market_data_store"
+
+    def _resolve_intraday_snapshot_store(self) -> Any | None:
+        if self._latest_market_snapshot_store is not None:
+            return self._latest_market_snapshot_store
+        env_snap = str(os.environ.get("SOURCE_INGEST_LATEST_MARKET_SNAPSHOT_PATH") or "").strip()
+        if env_snap:
+            from .requirement_state import LatestMarketSnapshotStore
+
+            return LatestMarketSnapshotStore(Path(env_snap))
+        return None
+
+    def _execute_intraday_minute_post_close(
+        self,
+        *,
+        connector: SourceConnector,
+        fetch: Mapping[str, Any],
+        watermark: str | None,
+        job_parameters: Mapping[str, Any] | None,
+    ) -> tuple[dict[str, Any], str | None, str]:
+        adapter_config = dict(fetch.get("adapter_config") or {})
+        fetch_request = dict(fetch.get("request") or {})
+        params = dict(job_parameters or {})
+        merged = {**adapter_config, **fetch_request, **params}
+
+        secret_ref_id = str(
+            adapter_config.get("secret_ref_id")
+            or connector.secret_ref_id
+            or "env://FINMIND_API_TOKEN"
+        )
+        adapter = FinMindTaiwanKBarAdapter(
+            connector_id=connector.connector_id,
+            secret_ref_id=secret_ref_id,
+        )
+        fetcher = FinMindLiveFetcher(secret_ref_id=adapter.secret_ref_id)
+
+        limits = [
+            int(value)
+            for value in (fetch.get("max_records"), merged.get("max_records"))
+            if value is not None
+        ]
+        max_records_per_symbol_day = min(limits, default=adapter.max_records)
+        if max_records_per_symbol_day < 1:
+            raise SourceEvidenceError("fetch.max_records must be > 0 for provider_owned_adapter")
+
+        symbols = _normalized_string_list(merged.get("symbols"))
+        single_symbol = str(merged.get("symbol") or "").strip()
+        if single_symbol and single_symbol not in symbols:
+            symbols.append(single_symbol)
+        session_date = str(merged.get("run_date") or merged.get("date") or "").strip()
+        job_meta = merged.get("metadata") if isinstance(merged.get("metadata"), Mapping) else {}
+        raw_max_symbols = job_meta.get("default_universe_size")
+        max_symbols = (
+            min(int(raw_max_symbols), DEFAULT_UNIVERSE_SIZE)
+            if raw_max_symbols not in (None, "")
+            else DEFAULT_UNIVERSE_SIZE
+        )
+        max_requests = (
+            int(merged["max_requests"])
+            if merged.get("max_requests") not in (None, "")
+            else None
+        )
+        closed_dates = _normalized_string_list(merged.get("closed_dates"))
+        holidays = _normalized_string_list(merged.get("holidays"))
+        is_trading_day = merged.get("is_trading_day") if callable(merged.get("is_trading_day")) else None
+
+        result = run_post_close_session(
+            store=self._resolve_intraday_store(),
+            fetcher=fetcher,
+            symbols=symbols,
+            session_date=session_date,
+            official_daily_root=self._resolve_official_daily_root(),
+            snapshot_store=self._resolve_intraday_snapshot_store(),
+            adapter=adapter,
+            reconcile_config_path=self._intraday_reconcile_config_path,
+            max_symbols=max_symbols,
+            max_requests=max_requests,
+            max_records_per_symbol_day=max_records_per_symbol_day,
+            closed_dates=closed_dates,
+            holidays=holidays,
+            is_trading_day=is_trading_day,
+        )
+        outcome = result.compact_outcome()
+        next_watermark = result.session_date if result.status == "reconciled" else watermark
+        empty_reason = f"intraday_post_close:{result.status}:{result.session_date}"
+        return outcome, next_watermark, empty_reason
 
     def fetch_batch(
         self,
@@ -539,6 +681,9 @@ class ConfiguredConnectorFetcher:
 
         collector_outcome = None
         collector_result = None
+        intraday_outcome = None
+        intraday_empty_reason = None
+        is_intraday_dispatch = False
         try:
             if config.fetch.get("mode") == "external_feed":
                 payload = self._fetch_external_payload(config.fetch)
@@ -560,39 +705,62 @@ class ConfiguredConnectorFetcher:
                 )
             elif config.fetch.get("mode") == "provider_owned_adapter":
                 fetch = config.fetch
-                if fetch.get("adapter") == COLLECTOR_BUNDLE_ADAPTER_TOKEN:
-                    request = dict(fetch.get("request") or {})
-                    request.setdefault("watermark", watermark)
-                    fetch = {**fetch, "request": request}
-                with deferred_collector_acknowledgement():
-                    result = execute_provider_owned_adapter(
-                        connector=config.connector,
-                        fetch=fetch,
-                        trace_id=trace_id,
-                        job_parameters=job_parameters,
-                        preserve_collector_outcome=True,
+                adapter_token = validate_provider_adapter_token(
+                    str(fetch.get("adapter") or fetch.get("provider_owned_fetcher") or "")
+                )
+                has_inline_payload = bool(
+                    isinstance(fetch.get("request"), Mapping)
+                    and fetch["request"].get("payload") not in (None, "", [], {})
+                )
+                if adapter_token == FINMIND_KBAR_ADAPTER_TOKEN and is_intraday_minute_store_job(
+                    config.connector.connector_id,
+                    job_parameters,
+                    has_inline_payload=has_inline_payload,
+                ):
+                    is_intraday_dispatch = True
+                    intraday_outcome, next_watermark, intraday_empty_reason = (
+                        self._execute_intraday_minute_post_close(
+                            connector=config.connector,
+                            fetch=fetch,
+                            watermark=watermark,
+                            job_parameters=job_parameters,
+                        )
                     )
-                if isinstance(result, CollectorPullResult):
-                    collector_result = result
-                    records = result.records
-                    next_watermark = result.next_cursor
-                    collector_outcome = {
-                        "observed": dict(result.observed), "paused_reasons": list(result.paused_reasons),
-                        "complete": result.complete, "no_new_data": result.no_new_data,
-                        "bundle_count": result.bundle_count, "next_cursor": result.next_cursor,
-                        "feature_rejected": list(result.feature_rejected),
-                    }
-                    if not records and not result.no_new_data:
-                        reasons = [*result.paused_reasons, *result.observed.get("reasons", ())]
-                        collector_outcome["observed"] = {
-                            **result.observed, "health_state": "degraded",
-                            "reasons": [*result.observed.get("reasons", ()), "collector_empty_unproven"],
-                        }
-                        raise SourceEvidenceError("collector empty outcome is not verified no-new-data: "
-                                                  + "; ".join(reasons or ["no complete consumed bundle evidence"]))
+                    records = ()
                 else:
-                    records = result
-                    next_watermark = config.fetch.get("next_watermark")
+                    if fetch.get("adapter") == COLLECTOR_BUNDLE_ADAPTER_TOKEN:
+                        request = dict(fetch.get("request") or {})
+                        request.setdefault("watermark", watermark)
+                        fetch = {**fetch, "request": request}
+                    with deferred_collector_acknowledgement():
+                        result = execute_provider_owned_adapter(
+                            connector=config.connector,
+                            fetch=fetch,
+                            trace_id=trace_id,
+                            job_parameters=job_parameters,
+                            preserve_collector_outcome=True,
+                        )
+                    if isinstance(result, CollectorPullResult):
+                        collector_result = result
+                        records = result.records
+                        next_watermark = result.next_cursor
+                        collector_outcome = {
+                            "observed": dict(result.observed), "paused_reasons": list(result.paused_reasons),
+                            "complete": result.complete, "no_new_data": result.no_new_data,
+                            "bundle_count": result.bundle_count, "next_cursor": result.next_cursor,
+                            "feature_rejected": list(result.feature_rejected),
+                        }
+                        if not records and not result.no_new_data:
+                            reasons = [*result.paused_reasons, *result.observed.get("reasons", ())]
+                            collector_outcome["observed"] = {
+                                **result.observed, "health_state": "degraded",
+                                "reasons": [*result.observed.get("reasons", ()), "collector_empty_unproven"],
+                            }
+                            raise SourceEvidenceError("collector empty outcome is not verified no-new-data: "
+                                                      + "; ".join(reasons or ["no complete consumed bundle evidence"]))
+                    else:
+                        records = result
+                        next_watermark = config.fetch.get("next_watermark")
             else:
                 record_payloads = config.fetch.get("records", [])
                 next_watermark = config.fetch.get("next_watermark")
@@ -615,15 +783,28 @@ class ConfiguredConnectorFetcher:
                     "observed": {"health_state": "degraded", "reasons": ["collector_pull_failed"]},
                     "complete": False, "no_new_data": False,
                 }
+            if is_intraday_dispatch and intraday_outcome is None:
+                intraday_outcome = {
+                    "schema_version": POST_CLOSE_OUTCOME_SCHEMA,
+                    "status": "failed",
+                    "session_date": str((job_parameters or {}).get("run_date") or (job_parameters or {}).get("date") or "")[:10] or None,
+                    "error_type": type(exc).__name__,
+                    "reason": str(exc)[:200],
+                }
             self.store.record_fetch_attempt(connector_id, success=False, error=str(exc),
-                                           collector_outcome=collector_outcome)
+                                           collector_outcome=collector_outcome,
+                                           intraday_outcome=intraday_outcome)
             raise
-        self.store.record_fetch_attempt(connector_id, success=True, collector_outcome=collector_outcome)
+        self.store.record_fetch_attempt(connector_id, success=True, collector_outcome=collector_outcome,
+                                       intraday_outcome=intraday_outcome)
         empty_ok = bool(config.fetch.get("allow_empty", False))
         empty_reason = str(config.fetch.get("empty_reason") or "") or None
         if collector_result is not None:
             empty_ok = collector_result.no_new_data
             empty_reason = "verified collector consumed cursor; no new data" if empty_ok else None
+        elif intraday_outcome is not None:
+            empty_ok = True
+            empty_reason = intraday_empty_reason
         return IngestBatch(
             records=tuple(r for r in records if not (
                 collector_result is not None and r.source_type.value == "market"
@@ -639,6 +820,7 @@ class ConfiguredConnectorFetcher:
                 "fetch_mode": config.fetch.get("mode"),
                 "job_parameters": dict(job_parameters or {}),
                 **({"collector_outcome": collector_outcome} if collector_outcome is not None else {}),
+                **({"intraday_outcome": intraday_outcome} if intraday_outcome is not None else {}),
             },
         )
 
