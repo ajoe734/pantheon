@@ -200,6 +200,10 @@ class SourceManagementStore(ABC):
         """List all canonical source instances with optional filters."""
 
     @abstractmethod
+    def get_instance_states(self, source_instance_ids: Sequence[str]) -> dict[str, dict[str, Any]]:
+        """Read latest desired/observed payloads for listed IDs; absent state is explicit null."""
+
+    @abstractmethod
     def get_desired_state(
         self,
         source_instance_id: str,
@@ -600,6 +604,18 @@ class JsonlSourceManagementStore(SourceManagementStore):
             if lifecycle_state:
                 items = [i for i in items if i.lifecycle_state == lifecycle_state]
             return items
+
+    def get_instance_states(self, source_instance_ids: Sequence[str]) -> dict[str, dict[str, Any]]:
+        with self._thread_lock:
+            result = {}
+            for instance_id in source_instance_ids:
+                desired = self._desired.get(instance_id, {})
+                observed = self._observed.get(instance_id, {})
+                result[instance_id] = {
+                    "desired": desired[max(desired)].to_dict() if desired else None,
+                    "observed": observed[max(observed)].to_dict() if observed else None,
+                }
+            return result
 
     def get_desired_state(
         self,
@@ -1100,6 +1116,28 @@ class PostgresSourceManagementStore(SourceManagementStore):
                 payload = row[0] if isinstance(row[0], dict) else json.loads(row[0])
                 results.append(DataSourceEntryV2.from_dict(payload))
             return results
+
+    def get_instance_states(self, source_instance_ids: Sequence[str]) -> dict[str, dict[str, Any]]:
+        ids = list(dict.fromkeys(source_instance_ids))
+        result = {instance_id: {"desired": None, "observed": None} for instance_id in ids}
+        if not ids:
+            return result
+        # The same revision ordering as the point readers, without reading history payloads.
+        # Two statements on one connection regardless of the number of listed instances.
+        with self._connect() as conn:
+            for kind, query in (
+                ("desired", """SELECT DISTINCT ON (source_instance_id) source_instance_id, payload
+                    FROM source_ingest.source_desired_states WHERE source_instance_id = ANY(%s)
+                    ORDER BY source_instance_id, revision DESC"""),
+                ("observed", """SELECT DISTINCT ON (source_instance_id) source_instance_id, payload
+                    FROM source_ingest.source_observed_snapshots WHERE source_instance_id = ANY(%s)
+                    ORDER BY source_instance_id, observed_revision DESC"""),
+            ):
+                model = SourceDesiredState if kind == "desired" else SourceObservedState
+                for instance_id, payload in conn.execute(query, (ids,)).fetchall():
+                    raw = payload if isinstance(payload, dict) else json.loads(payload)
+                    result[instance_id][kind] = model.from_dict(raw).to_dict()
+        return result
 
     def get_desired_state(
         self,
