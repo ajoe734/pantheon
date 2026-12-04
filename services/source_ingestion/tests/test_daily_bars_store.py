@@ -813,3 +813,90 @@ def test_first_generation_failure_does_not_authorize_later_uncaptured_row(tmp_pa
     assert store.read_manifest(DAY)["lineage_captures"] == {}
     assert store.lineage_venues(DAY) == set()
     assert _feed_read(tmp_path, [DAY], include_symbols=False) == {}
+
+
+# -- SOURCE-DAILY-BARS-NULL-AVAILABLE-TIME-COMPLETION-20261204 --------------------------------------------------------
+
+def test_complete_day_values_fills_null_available_time_and_protects_existing_and_conflicts(tmp_path):
+    store = DailyBarsStore(tmp_path)
+    store.write_records([
+        record("2330", DAY, 100.0, open=99.0, high=101.0, low=98.0, volume=1000.0, value=100_000.0),
+        record("2317", DAY, 200.0, open=199.0, high=201.0, low=198.0, volume=None, value=None,
+               available_time=f"{DAY}T06:40:31Z"),
+        record("2454", DAY, 300.0, open=299.0, high=301.0, low=298.0, volume=500.0, value=150_000.0),
+        record("2603", DAY, 40.0, open=39.0, high=41.0, low=38.0, volume=200.0, value=8_000.0),
+        SourceRecord(source_id="s-1102", connector_id="c", source_type="market", title="t", content_ref="r",
+                     metadata={"symbol": "1102", "trade_date": DAY, "market": "TW", "trading_status": "not_traded"}),
+    ], ingest_run_id="r1", default_market="TW")
+    before = {r["symbol"]: dict(r) for r in store._read_day_rows(store.read_manifest(DAY)).values()}
+    t_late = datetime(2026, 11, 13, 12, 17, 21, tzinfo=timezone.utc)
+    out = store.complete_day_values(DAY, [
+        # fills null available_time on priced row
+        {"market": "TW", "symbol": "2330", "trade_date": DAY, "open": 99.0, "high": 101.0, "low": 98.0,
+         "close": 100.0, "volume": 1000.0, "traded_value": 100_000.0, "available_time": t_late},
+        # fills null volume/traded_value without overwriting non-null available_time or counting conflict
+        {"market": "TW", "symbol": "2317", "trade_date": DAY, "open": 199.0, "high": 201.0, "low": 198.0,
+         "close": 200.0, "volume": 500.0, "traded_value": 100_000.0, "available_time": t_late},
+        # price conflict refused and counted
+        {"market": "TW", "symbol": "2454", "trade_date": DAY, "open": 299.0, "high": 301.0, "low": 298.0,
+         "close": 305.0, "volume": 500.0, "traded_value": 152_500.0, "available_time": t_late},
+        # naive datetime or None is never invented
+        {"market": "TW", "symbol": "2603", "trade_date": DAY, "open": 39.0, "high": 41.0, "low": 38.0,
+         "close": 40.0, "volume": 200.0, "traded_value": 8_000.0, "available_time": datetime(2026, 11, 13, 12, 0)},
+        # not_traded row is untouched
+        {"market": "TW", "symbol": "1102", "trade_date": DAY, "open": None, "high": None, "low": None,
+         "close": None, "volume": None, "traded_value": None, "available_time": t_late},
+    ])
+    assert out["filled_rows"] == 2 and out["conflicts"] == 1 and out["written"] is True
+    after = {r["symbol"]: dict(r) for r in store._read_day_rows(store.read_manifest(DAY)).values()}
+    assert after["2330"]["available_time"] == t_late
+    assert after["2317"]["available_time"] == datetime(2026, 11, 13, 6, 40, 31, tzinfo=timezone.utc)
+    assert (after["2317"]["volume"], after["2317"]["traded_value"]) == (500.0, 100_000.0)
+    assert after["2454"]["available_time"] is None and after["2454"]["content_hash"] == before["2454"]["content_hash"]
+    assert after["2603"]["available_time"] is None and after["2603"]["content_hash"] == before["2603"]["content_hash"]
+    assert after["1102"]["available_time"] is None and after["1102"]["content_hash"] == before["1102"]["content_hash"]
+    assert store.verify_day(DAY)["verified"] is True
+
+
+def test_volume_health_reports_null_available_time_without_parquet_reads_or_alarm_changes(tmp_path, monkeypatch):
+    store = DailyBarsStore(tmp_path)
+    for d in ("2026-11-14", "2026-11-15", "2026-11-16", "2026-11-17"):
+        store.write_records([record("2330", d, 100.0, volume=10.0, value=1000.0)], ingest_run_id="r", default_market="TW")
+    (tmp_path / "daily_bars_completion_state.json").write_text(json.dumps({
+        "schema_version": "daily_bars_completion_state.v1",
+        "days": {
+            "2026-11-17": {"status": "complete", "traded_rows": 10, "no_value": 0, "no_available_time": 0},
+            "2026-11-16": {"status": "source_has_no_values", "traded_rows": 100, "no_value": 0, "no_available_time": 88},
+            "2026-11-15": {"status": "complete", "traded_rows": 10, "no_value": 0},  # old version: unexamined for field
+            # 2026-11-14 not in state at all: also unexamined
+            "2020-01-01": {"status": "unretained", "traded_rows": 5, "no_value": 5, "no_available_time": 5},  # not stored
+        },
+    }), encoding="utf-8")
+
+    def fail_parquet(*args, **kwargs):
+        raise AssertionError("volume_health must not read parquet files")
+
+    monkeypatch.setattr(pq, "read_table", fail_parquet)
+    monkeypatch.setattr(pq, "ParquetFile", fail_parquet)
+    vh = store.volume_health()
+    assert vh["stored_days"] == 4
+    assert vh["examined_days"] == 3 and vh["unexamined_days"] == 1
+    assert vh["null_available_time_rows"] == 88
+    assert vh["null_available_time_days"] == ["2026-11-16"]
+    assert vh["available_time_unexamined_days"] == 2
+    assert store.health()["alarms"] == []
+
+    # List of trade dates with null available_time is capped at 500 like `days` while the row total sums all days.
+    many_dates = [f"2024-{(i // 28) + 1:02d}-{(i % 28) + 1:02d}" for i in range(300)] + [
+        f"2025-{(i // 28) + 1:02d}-{(i % 28) + 1:02d}" for i in range(250)]
+    monkeypatch.setattr(store, "read_manifest_dates", lambda: sorted(many_dates))
+    (tmp_path / "daily_bars_completion_state.json").write_text(json.dumps({
+        "schema_version": "daily_bars_completion_state.v1",
+        "days": {d: {"status": "unretained", "traded_rows": 10, "no_value": 0, "no_available_time": 2}
+                 for d in many_dates},
+    }), encoding="utf-8")
+    capped = store.volume_health()
+    assert capped["null_available_time_rows"] == 550 * 2
+    assert len(capped["null_available_time_days"]) == 500
+    assert capped["null_available_time_days"][0] == max(many_dates)
+    assert capped["available_time_unexamined_days"] == 0
