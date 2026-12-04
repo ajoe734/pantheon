@@ -1,10 +1,10 @@
 {
   "task_id": "PAPER-QUANTITY-CORPORATE-ACTION-ADJUST-20261202",
   "owner": "Antigravity",
-  "reviewer": "Codex",
+  "reviewer": "Codex2",
   "register_class": "RC2",
   "coordination_owner": "persona-loop owner 77b586b6",
-  "created_at": "2026-12-04T00:16:30Z",
+  "created_at": "2026-12-04T00:56:00Z",
   "delivery": {
     "merged": false,
     "deployed": false,
@@ -32,13 +32,20 @@
     "p1_3_durable_account_history_reader": "Resolved: services/telemetry/ingest_svc.py _account_snapshot queries event_type IN ('paper_fill_simulated', 'paper_futures_settled', 'paper_corporate_action_adjusted'), and CanonicalFillHistoryReader.complete_paper_account_history validates committed cash_share corporate action events, replays fills + corporate_actions via PaperExecutionAlgorithm._replay_account_fills, and returns ordered corporate_actions alongside fills. Preserves the existing except branches and reason codes for TELEMETRY-PAPER-ACCOUNT-HISTORY-READ-FAILURE-DIAGNOSABLE-20261204 compatibility. Verified with real CanonicalFillHistoryReader (not a fake) across pre-split BUY 1000 + split + post-split SELL 4000 (0 shares, not -3000) and held-across-rollover + disk restart in test_ingest_svc_canonical_cost_recovery.py and test_runtime_summary_projection.py.",
     "p2_4_acceptance_stage_probe_inventory": "Resolved: registered probe:paper-corporate-action-quantity (owner PAPER-QUANTITY-CORPORATE-ACTION-ADJUST-20261202, compose_service paper-fleet-reconciler) in scripts/test_dev_acceptance_stage.py preserving all existing probes and compose-service declarations including persona-member-book-official-open, paper-parked-decision-superseded, paper-parked-operator-pause, paper-ledger-carry-across-bindings, and daily-bars-volume."
   },
+  "pr_8401_review_remediation_round2": {
+    "rejected_head": "db8ac969f8aeb814affc6ff6ba11bd19804c9817",
+    "reviewer": "Codex2",
+    "p1_1_truncated_reverse_split_exact_ratio": "Resolved: paper_runtime.py _resolve_corporate_action_quantity_ratio / validate_corporate_action_row derives exact rational quantity_factor_numerator/quantity_factor_denominator for published truncated/rounded reverse-split/split/par-value decimals (e.g. 00632R 0.14285714 -> 1/7, 00676R 0.16666667 -> 1/6) when matching within publication ULP and confirmed within one Taiwan exchange tick by official reference_price/previous_close (or price_factor), preserving exact per-1000 decimals for capital_reduction/stock_dividend and refusing conflicting explicit ratios. compute_corporate_action_quantity and compute_corporate_action_adjustment compute whole shares, fractional remainders, and fractional cash credits in exact Fraction arithmetic and are wired consistently across paper_runtime ledger & replay, paper_signal_producer parked decisions, member_virtual_book marks & gate replay, telemetry runtime_summary projection, and acceptance/probes/paper-corporate-action-quantity. Regressions cover 00632R (7000 -> 1000 exact, 7001 -> 1000 + 1/7, 1000 -> 142 + 6/7), 00676R (6000 -> 1000 exact, 6005 -> 1000 + 5/6), unconfirmed/conflicting ratios, genuine per-1000 capital reduction decimals, parked conversion, member virtual book, telemetry projection, and hosted probe.",
+    "p1_2_runtime_summary_causal_ca_boundary": "Resolved: RuntimeSummaryProjectionStore records bounded persisted _book_fill_log (cap 5000), _corporate_action_log (cap 256), and _futures_settlement_log in _PAPER_ACCOUNT_BOOK_KEYS, and _recompute_book_with_corporate_actions replays fills, corporate actions, and futures settlements in strict causal order (committed ledger_fill_count boundary when present, Taiwan effective_date midnight boundary otherwise) rather than folding a CA against an arbitrary current book. Early CAs with missing prerequisite fills withhold positions fail-closed until prerequisite fills arrive, late CAs rebuild positions/cost/realized_pnl/ledger_cash/applied_ids cleanly without regressing ledger_cash, late pre-ex-date marks scale idempotently, and legacy persisted summaries without a complete fill log fail closed with corporate_action_causal_order_mismatch on out-of-order CAs. Verified across ordered, delayed (BUY/SELL/CA), early (CA/BUY/SELL), and reversed (SELL/CA/BUY) permutations, mid-sequence restarts, and end-to-end TelemetryIngestService ingestion.",
+    "p1_3_legacy_position_per_symbol_entitlement": "Resolved: paper_runtime.py ApplyCorporateAction no longer assumes legacy positions lacking opened_session/last_fill_session are entitled from account-wide first_fill_at when account_first_session < effective_session <= account_last_session; it fails closed with named refusal corporate_action_legacy_position_entitlement_unknown (persisted in corporate_action_refusals, leaving holdings/cash/applied_ids unchanged). _commit_fill preserves opened_session=None when adding to an existing legacy open position without a known opening session, and BindPerformanceAccount recovers missing per-symbol opened_session/last_fill_session from verified fill replay during existing-ledger adoption/upgrade and persists them. Regressions cover Codex2's exact 2317 (2025-06-10) + 0050 (2025-06-19) legacy upgrade/restart scenario, the pre-split 0050 converse, and live/replay equality."
+  },
   "factor_convention_alignment": {
     "source_schema": "tw_corporate_action (PR #8298) and services/source_ingestion/price_adjustment.py",
-    "quantity_factor": "new_shares / old_shares (e.g. 4.0 for 0050 1-for-4 split, 0.25 for 4-for-1 reverse split, 0.8 for 20% capital reduction, 2.9828 for 6669 stock dividend)",
-    "price_factor": "(reference_price + cash_dividend / quantity_factor) / previous_close (e.g. 47.16/188.65 ~= 0.25 for 0050 1-for-4 split, 4.0 for 4-for-1 reverse split, 1.225 for capital reduction with cash return)",
+    "quantity_factor": "Exact rational new_shares / old_shares derived from official published ratio with tick-level price confirmation for truncated/rounded decimals (e.g. 4/1 for 0050 1-for-4 split, 1/7 for 00632R published 0.14285714, 1/6 for 00676R published 0.16666667, 1/4 for 4-for-1 reverse split, 4/5 for 20% capital reduction, 7457/2500 for 6669 stock dividend)",
+    "price_factor": "(reference_price + cash_dividend / quantity_factor) / previous_close (e.g. 47.16/188.65 ~= 0.25 for 0050 1-for-4 split, 7.0 for 00632R 7-for-1 reverse split, 4.0 for 4-for-1 reverse split, 1.225 for capital reduction with cash return)",
     "applied_formulas": {
-      "quantity": "exact = Q_0 * quantity_factor (1e-9 integer snap); whole = floor(exact) for long / -floor(abs(exact)) for short; remainder = exact - whole",
-      "cash_delta": "remainder * reference_price + Q_0 * capital_return",
+      "quantity": "exact = Fraction(Q_0) * Fraction(quantity_factor_numerator, quantity_factor_denominator); whole = floor(exact) for long / -floor(abs(exact)) for short; remainder = exact - whole",
+      "cash_delta": "Fraction(remainder) * Fraction(reference_price) + Fraction(Q_0) * Fraction(capital_return)",
       "average_entry_price": "C_1 = C_0 * price_factor (0.0 if whole == 0)",
       "execution_price": "P_1 = P_0 * price_factor",
       "realized_pnl_delta": "cash_delta + (whole * C_1 - Q_0 * C_0) preserving exact assert_ledger_reconciliation() identity equity - initial_cash == realized_pnl + unrealized_pnl - costs"
@@ -91,28 +98,40 @@
       "cleanup": "Retained with member book history; retired when member leaves pool."
     },
     "runtime_summary_projection": {
-      "writer": "Existing RuntimeSummaryProjectionStore",
-      "field_added": "_applied_corporate_action_ids (list[str] inside _PAPER_ACCOUNT_BOOK_KEYS)",
-      "size_per_event_bytes": "~40 bytes per applied action_id",
-      "cap": "Bounded by existing 8 MiB projected account book cap (paper_account_projection_byte_limit)",
-      "cleanup": "Cleared on non-verified rollover; carried on verified forward lineage."
+      "writer": "Existing RuntimeSummaryProjectionStore JSON and delta journal (no new file, table, or recurring job)",
+      "fields_added": [
+        "_applied_corporate_action_ids (list[str] inside _PAPER_ACCOUNT_BOOK_KEYS)",
+        "_book_fill_log (list[dict], bounded at _MAX_BOOK_FILL_LOG=5000, ~120 bytes/fill)",
+        "_corporate_action_log (dict[action_id, dict], bounded at _MAX_CORPORATE_ACTION_LOG=256, ~320 bytes/action)",
+        "_futures_settlement_log (list[dict], omitted when empty)"
+      ],
+      "size_per_event_bytes": "~120 bytes per projected fill; ~320 bytes per projected corporate action",
+      "count_at_hosted_scale": "3 trading personas x <= ~20 fills/month and <50 corporate actions/year",
+      "growth_per_day": "<1 KiB/day across hosted fleet",
+      "cap": "Hard caps of 5000 fill entries, 256 corporate action entries, and existing 8 MiB projected account book cap (paper_account_projection_byte_limit)",
+      "cleanup": "Cleared on non-verified rollover; carried on verified forward lineage; fails closed on overflow."
     }
   },
   "validation": [
     {
       "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_paper_runtime_ingest_contract.py services/telemetry/test_ingest_svc_canonical_cost_recovery.py services/telemetry/test_runtime_summary_projection.py services/telemetry/test_tel001_rebaseline_schema.py services/telemetry/test_ingest_shock_absorption.py scripts/test_dev_acceptance_stage.py scripts/test_run_acceptance.py scripts/test_paper_runtime_topology_contract.py scripts/test_ci_test_inventory.py",
       "exit_code": 0,
-      "result": "369 passed, 1 warning, 64 subtests passed in 55.13s"
+      "result": "371 passed, 1 warning, 70 subtests passed in 62.63s"
     },
     {
       "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_runtime.py services/execution/lean_runtime/test_intraday_settlement.py services/execution/lean_runtime/test_member_virtual_book.py services/execution/lean_runtime/test_paper_signal_producer.py",
       "exit_code": 0,
-      "result": "465 passed, 47 warnings, 118 subtests passed in 90.96s"
+      "result": "469 passed, 47 warnings, 122 subtests passed in 91.13s"
     },
     {
       "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_heartbeat_retention.py -k 'not pg_cluster'",
       "exit_code": 0,
-      "result": "21 passed in 25.92s"
+      "result": "21 passed in 26.34s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q deploy/collector/tests/test_tw_corporate_action_reports.py",
+      "exit_code": 0,
+      "result": "66 passed in 16.68s"
     },
     {
       "command": "./acceptance/probes/paper-corporate-action-quantity",
