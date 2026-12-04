@@ -6,7 +6,7 @@
   "reviewer": "Codex2",
   "target_repo": "pantheon",
   "base_branch": "dev",
-  "base_commit": "e2d990657",
+  "base_commit": "316d5135913de32c0bdb2f4cc2b990ef34741f49",
   "delivery_state": {
     "merged": false,
     "running_version": "5295302070e14599e8bd99c94aed03503884ded9",
@@ -95,6 +95,17 @@
       "P2: Opened runner receipts with O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC plus fstat S_ISREG and before/after lstat identity verification; added SIGALRM-bounded FIFO and directory receipt regression tests verifying non-blocking fail-closed behavior and uninterrupted bounded maintenance."
     ]
   },
+  "ci_resume_refresh": {
+    "pr_number": 8453,
+    "prior_approved_head": "cb5416d8b9a9f80a8e97564ddbde21dd998845c2",
+    "prior_reviewer": "Codex2",
+    "shared_ci_fix_task_id": "CI-PYTHON-OPENTELEMETRY-COMPAT-20261204",
+    "shared_ci_fix_pr": 8459,
+    "shared_ci_fix_dev_commit": "316d5135913de32c0bdb2f4cc2b990ef34741f49",
+    "shared_ci_fix_ci_run": "https://github.com/ajoe734/pantheon/actions/runs/47391172960",
+    "forward_merge_commit": "7147b58f917d57c6534597897fdd21a26a94c9e9",
+    "summary": "Brought protected origin/dev (316d5135913de32c0bdb2f4cc2b990ef34741f49, including #8459 opentelemetry-api<1.46.0 pin and #8452) into the existing task branch via normal forward merge without modifying the approved implementation or test scope; refreshed frozen-head evidence and reran full local orchestrator validation before re-submitting PR #8453 for required CI and independent Codex2 exact-head review."
+  },
   "verification": {
     "status": "passed",
     "commands": [
@@ -103,6 +114,7 @@
       "env -u ORCH_RUN_ID python3 .orchestrator/test_codex_worker_home_isolation.py -v",
       "\"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q .orchestrator/rewrite/test_worker_workspace.py .orchestrator/rewrite/test_worker_lifecycle.py .orchestrator/test_worker_runner.py",
       "\"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -v .orchestrator/test_supervisor.py -k \"test_poll_workers_skips_worktree_cleanup_on_dispatch_critical_path or test_reserved_worktree_prunes_preserve_worker_outcome_when_catalog_cleanup_fails or OrphanUnmergedWorktreeStalenessTests\"",
+      "\"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q .orchestrator/test_supervisor.py",
       "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
       "git diff --check origin/dev...HEAD"
     ],
@@ -111,6 +123,7 @@
       "test_codex_worker_home_isolation.py: 3 passed",
       "test_worker_workspace.py + test_worker_lifecycle.py + test_worker_runner.py: 102 passed, 17 subtests passed (81 workspace including swap/rename/FIFO regressions, 18 lifecycle, 3 runner)",
       "test_supervisor.py focused reserved-prune and orphan-staleness suite: 6 passed",
+      "test_supervisor.py full suite (post-merge with origin/dev 316d51359): 459 passed, 195 subtests passed (564 total orchestrator tests passed)",
       "diff_budget.py and git diff --check exited 0 with no whitespace or evidence-cap issues",
       "No provider CLI invocation, new login, service restart, or live worker mutation performed during validation"
     ]
