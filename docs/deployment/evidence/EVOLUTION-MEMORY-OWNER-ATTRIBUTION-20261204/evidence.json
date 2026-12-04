@@ -6,12 +6,22 @@
   "register_class": "RC2 WP2.3 (Memory AC2 owner dependency)",
   "parent_task_id": "MEMORY-WRITEBACK-WIRING-20261112",
   "delivery_state": "source_ready_for_independent_review",
-  "generated_at": "2026-12-04T17:38:30Z",
+  "generated_at": "2026-12-04T18:44:00Z",
   "repository": "ajoe734/pantheon",
   "branch": "task/EVOLUTION-MEMORY-OWNER-ATTRIBUTION-20261204",
   "base_ref": "origin/dev",
-  "base_sha": "e3420aad00e6702a5ab8e24559d448e37d2223be",
-  "code_head_before_evidence_commit": "e18e4e56fd0b5e14a04128d3588630dedaffb13b",
+  "base_sha": "316d5135913de32c0bdb2f4cc2b990ef34741f49",
+  "code_head_before_evidence_commit": "6f48954d7dceee0bf3218f79f79d0d0215e85925",
+  "dev_sync_for_shared_ci_fix": {
+    "previous_reviewed_head_sha": "30b7ece50898e8097fca599ea673b95a8b60bd15",
+    "previous_reviewer": "Codex2",
+    "shared_ci_fix_pr": 8459,
+    "shared_ci_fix_reviewed_head_sha": "ba564a728abcbe104725a6265063828b330b612e",
+    "shared_ci_fix_ci_run_id": 47391172960,
+    "shared_ci_fix_dev_merge_sha": "316d5135913de32c0bdb2f4cc2b990ef34741f49",
+    "branch_merge_commit_sha": "6f48954d7dceee0bf3218f79f79d0d0215e85925",
+    "code_changes_since_previous_reviewed_head": "none (clean merge of origin/dev 316d5135913de32c0bdb2f4cc2b990ef34741f49 plus this evidence refresh)"
+  },
   "rework_for_review_reject": {
     "rejected_head_sha": "0a5a73062c7b22ebc590a0888505a9be6320791f",
     "reviewer": "Codex2",
@@ -102,12 +112,18 @@
     ".venv-pantheon/bin/python3 -m py_compile services/evolution/auto_consumer_runtime.py services/evolution/postmortem_bridge.py services/evolution/main.py services/evolution/tests/test_postmortem_evolution_decision_e2e.py",
     "timeout 180 .venv-pantheon/bin/python3 -m pytest -v services/evolution/tests/test_postmortem_evolution_decision_e2e.py",
     "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -rs --disable-warnings services/evolution/tests/test_postmortem_evolution_decision_e2e.py services/evolution/test_postmortem_bridge.py services/evolution/test_auto_consumer_runtime.py services/evolution/test_auto_consumer.py services/evolution/test_auto_consumer_dispatch.py services/evolution/test_evolution_service.py services/postmortems/test_evochain_003_delivery.py services/research/tests/test_memory_writeback_wiring.py",
-    "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD"
+    "git diff --check origin/dev...HEAD",
+    "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+    "python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD",
+    "git diff --name-status origin/dev HEAD | python3 scripts/check_staged_generated_files.py --diff-name-status"
   ],
   "verification_results": {
     "py_compile": "exit 0 (4 files compiled cleanly)",
-    "postmortem_evolution_decision_e2e": "exit 0 (29 passed, 3 warnings in 4.87s)",
-    "focused_regression_suite_post_merge": "exit 0 (338 passed, 15 warnings in 54.99s on base e3420aad00e6702a5ab8e24559d448e37d2223be)",
-    "diff_budget": "exit 0 (production +512/-32 net +480; test +1177/-0 net +1177; docs/evidence updated)"
+    "postmortem_evolution_decision_e2e": "exit 0 (29 passed, 3 warnings in 9.07s)",
+    "focused_regression_suite_post_merge": "exit 0 (338 passed, 15 warnings in 76.06s on base 316d5135913de32c0bdb2f4cc2b990ef34741f49)",
+    "git_diff_check": "exit 0",
+    "diff_budget": "exit 0 (production +512/-32 net +480; test +1177/-0 net +1177; docs/evidence updated)",
+    "commit_trailers": "exit 0",
+    "runtime_mirror_guard": "exit 0"
   }
 }
