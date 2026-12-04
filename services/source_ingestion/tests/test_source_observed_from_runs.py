@@ -10,9 +10,12 @@ import pytest
 from services.source_ingestion.chip_publication_schedule import CHIP_PUBLICATION_SCHEDULES
 from services.source_ingestion.registry.data_source_registry import DataSourceEntryV2  # noqa: F401
 from services.source_ingestion.source_management_commands import (
+    COLLECTOR_OFFERING_REASON,
     RUN_DERIVED_REASON,
     build_run_derived_observed_state,
+    build_unoffered_collector_observed_state,
     record_run_observed_state,
+    record_unoffered_collector_observed_state,
 )
 from services.source_ingestion.source_management_import import import_configured_connectors
 from services.source_ingestion.source_management_models import (
@@ -1021,3 +1024,1076 @@ def test_mixed_accepted_rejected_batch_ranks_only_accepted_rows(tmp_path, monkey
             'pointer': observed.usage.get('freshness_input'), 'full': full}
     finally:
         runtime.snapshot_universe.stop_background_sweeps()
+
+
+_ARXIV_HOSTED_PAUSED_REASON = (
+    "auto_paused_after_2_consecutive_blocks:http_403:"
+    "https://export.arxiv.org/api/query?search_query=%28cat%3Aq-fin.%2A+OR+cat%3Astat.ML%29"
+    "+AND+%28all%3A%22quantitative+finance%22+OR+all%3A%22machine+learning%22%29&max_results=10;"
+    "http_403:https://export.arxiv.org/api/query?search_query=%28cat%3Aq-fin.%2A+OR+cat%3Astat.ML%29"
+    "+AND+%28all%3A%22quantitative+finance%22+OR+all%3A%22machine+learning%22%29&max_results=10"
+)
+
+
+def _setup_paused_arxiv_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status_doc: dict):
+    """Build a real runtime with collector-paper-arxiv at legacy rev 1 and realistic receipts."""
+    import json as _json
+    from services.source_ingestion import runtime as _rt
+    from services.source_ingestion.connectors import collector_bundle as _cb
+    from services.source_ingestion.connectors import (
+        IngestRun,
+        IngestRunStatus,
+    )
+    from services.source_ingestion.scheduler import IngestReceipt
+
+    monkeypatch.setenv("SOURCE_INGEST_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("SOURCE_INGEST_EVIDENCE_BACKEND", "jsonl")
+    monkeypatch.setenv("SOURCE_MANAGEMENT_STORE_BACKEND", "jsonl")
+    monkeypatch.setenv("SOURCE_INGEST_STORAGE_BACKEND", "jsonl")
+    monkeypatch.delenv("PANTHEON_COLLECTOR_BUNDLE_TOKEN", raising=False)
+    monkeypatch.setenv("PANTHEON_COLLECTOR_HOST", "collector.example.test")
+
+    status_reads: list[str] = []
+
+    def _fake_read(self, relative_path: str, *, max_bytes: int = 0) -> bytes:
+        status_reads.append(relative_path)
+        if relative_path != "status.json":
+            raise AssertionError(f"provider/bundle read must not happen while paused: {relative_path}")
+        return _json.dumps(status_doc).encode("utf-8")
+
+    monkeypatch.setattr(_cb.HttpBundleTransport, "read", _fake_read)
+
+    runtime = _rt.SourceIngestionRuntime(data_dir=tmp_path)
+    cid = "collector-paper-arxiv"
+    from services.source_ingestion.api_models import PersonaSourceProvisioningRequest
+
+    personas = [{
+        "persona_id": "persona-source-ingest-public-market",
+        "required_data_sources": [{
+            "market": "GLOBAL",
+            "dataset": "strategy_seed_metadata",
+            "cadence": "daily",
+            "source_class": "live_pull",
+            "connector_candidates": [cid],
+            "policy_gates": [
+                "require_connector_approved",
+                "require_schedule_active",
+                "require_source_health_ok",
+                "no_live_capital",
+            ],
+        }],
+    }]
+    sha = runtime._desired_state_digest(personas)
+    init_resp = runtime._persona_source_provisioning_payload(
+        PersonaSourceProvisioningRequest(
+            personas=personas,
+            authoritative_snapshot=True,
+            desired_state_sha256=sha,
+            source_authority="test://desired",
+            dry_run=False,
+        )
+    )
+    assert init_resp["summary"]["conflicts"] == 0 and init_resp["summary"]["unsupported"] == 0, init_resp
+    status_reads.clear()
+
+    # Seed realistic Root 47182018543 history: prior completed receipt Nov 15, latest failed intake Nov 29.
+    runtime.store.upsert_run(IngestRun(
+        ingest_run_id="ingest-prev-ok",
+        connector_id=cid,
+        source_type="paper",
+        trace_id="trace-prev-ok",
+        trigger_type="scheduled",
+        status=IngestRunStatus.COMPLETED,
+        started_at="2026-11-15T06:25:00Z",
+        finished_at="2026-11-15T06:25:06Z",
+        raw_count=4,
+        normalized_count=4,
+        rejected_count=0,
+    ))
+    runtime.store.upsert_receipt(IngestReceipt(
+        ingest_run_id="ingest-prev-ok",
+        connector_id=cid,
+        trace_id="trace-prev-ok",
+        trigger_type="scheduled",
+        status="completed",
+        started_at="2026-11-15T06:25:00Z",
+        finished_at="2026-11-15T06:25:06Z",
+        watermark="2026-11-15T06:25:06Z#run-prev-ok",
+        raw_count=4,
+        normalized_count=4,
+        rejected_count=0,
+        source_timestamp="2026-11-11T18:16:51Z",
+        source_timestamp_status="valid",
+    ))
+    runtime.store.upsert_run(IngestRun(
+        ingest_run_id="ingest-31a6bef1febc",
+        connector_id=cid,
+        source_type="paper",
+        trace_id="trace-nov29-fail",
+        trigger_type="scheduled",
+        status=IngestRunStatus.FAILED,
+        started_at="2026-11-29T16:05:25Z",
+        finished_at="2026-11-29T16:05:30Z",
+        raw_count=0,
+        normalized_count=0,
+        rejected_count=0,
+    ))
+    runtime.store.upsert_receipt(IngestReceipt(
+        ingest_run_id="ingest-31a6bef1febc",
+        connector_id=cid,
+        trace_id="trace-nov29-fail",
+        trigger_type="scheduled",
+        status="failed",
+        started_at="2026-11-29T16:05:25Z",
+        finished_at="2026-11-29T16:05:30Z",
+        watermark=None,
+        raw_count=0,
+        normalized_count=0,
+        rejected_count=0,
+        source_timestamp=None,
+        source_timestamp_status="missing",
+    ))
+
+    import_configured_connectors(
+        management_store=runtime.source_management_store,
+        connector_store=runtime.connector_store,
+        schedule_config_store=runtime.schedule_config_store,
+        runtime=runtime,
+        exclude_test_fixtures=False,
+    )
+    instance = runtime.source_management_store.get_instance_by_connector_id(cid)
+    assert instance is not None
+    # Pin legacy rev 1 to match hosted Root 47182018543 state before reconcile.
+    legacy = SourceObservedState(
+        source_instance_id=instance.data_source_id,
+        desired_revision=1,
+        observed_revision=1,
+        reconciliation_status=ReconciliationStatus.DRIFTED,
+        effective_lifecycle=EffectiveLifecycleState.ENABLED,
+        definition={"definition_id": "srcdef-collector-paper-arxiv", "deployment_sha": "sha", "state": "supported"},
+        credential_state=CredentialState.CREDENTIAL_UNAVAILABLE,
+        validation_state=ValidationState.PASSED,
+        canary_state=CanaryState.PASSED,
+        health_state=HealthState.DEGRADED,
+        freshness={"last_success_at": "2026-11-15T06:25:06Z", "sla_seconds": 86400},
+        last_run={"ingest_run_id": "ingest-8a5699591822", "completed_at": "2026-11-19T06:24:27Z", "row_count": 0},
+        reasons=("source:legacy_projection", "legacy_error:source_evidence_rejected"),
+        observed_at="2026-11-20T08:14:54Z",
+    )
+    runtime.source_management_store.save_observed_snapshot(legacy)
+    return runtime, cid, instance, status_reads
+
+
+def test_paused_collector_reconcile_updates_legacy_observed_state_faithfully_and_idempotently(tmp_path, monkeypatch):
+    """Faithful Root 47182018543 regression: genuine Collector pause updates observed state once via reconcile."""
+    from services.control_plane.bff.console_gap.datasources import (
+        _project_source_health,
+        _project_v2_source_summary_item,
+    )
+    from services.source_ingestion.api_models import PersonaSourceProvisioningRequest
+    from services.source_ingestion.controller_worker import select_collector_pull_connectors
+    from services.source_ingestion.source_management_models import DesiredLifecycleState
+
+    status_doc = {
+        "sources": {
+            "collector-paper-arxiv": {
+                "offered": True,
+                "status": "paused",
+                "reason": None,
+                "last_run_at": "2026-12-02T12:19:22Z",
+                "last_run_id": "run-20261202T121922Z",
+                "paused_reason": _ARXIV_HOSTED_PAUSED_REASON,
+            }
+        }
+    }
+    runtime, cid, instance, status_reads = _setup_paused_arxiv_runtime(tmp_path, monkeypatch, status_doc)
+    try:
+        store = runtime.source_management_store
+        receipt_count_before = len(runtime.store.list_receipts())
+        save_calls: list[int] = []
+        orig_save = store.save_run_observed_snapshot
+
+        def _counting_save(obs):
+            save_calls.append(obs.observed_revision)
+            return orig_save(obs)
+
+        monkeypatch.setattr(store, "save_run_observed_snapshot", _counting_save)
+        monkeypatch.setattr(store, "list_instances", lambda *a, **k: (_ for _ in ()).throw(AssertionError("list_instances forbidden")))
+        monkeypatch.setattr(store, "reload", lambda *a, **k: (_ for _ in ()).throw(AssertionError("reload forbidden")))
+        secret_tok = "collector-secret-tok-dec04-never-persist"
+        monkeypatch.setenv("PANTHEON_COLLECTOR_BUNDLE_TOKEN", secret_tok)
+
+        # 1. Read-only controller readback must not mutate source_management_store.
+        readback = runtime._controller_readback_payload()
+        assert save_calls == []
+        assert store.get_latest_observed_snapshot(instance.data_source_id).observed_revision == 1
+        assert any(
+            c["connector_id"] == cid and c.get("collector_offering", {}).get("offered") is False
+            for c in readback["connectors"]
+        )
+
+        personas = [{
+            "persona_id": "persona-source-ingest-public-market",
+            "required_data_sources": [{
+                "market": "GLOBAL",
+                "dataset": "strategy_seed_metadata",
+                "cadence": "daily",
+                "source_class": "live_pull",
+                "connector_candidates": [cid],
+                "policy_gates": [
+                    "require_connector_approved",
+                    "require_schedule_active",
+                    "require_source_health_ok",
+                    "no_live_capital",
+                ],
+            }],
+        }]
+        sha = runtime._desired_state_digest(personas)
+
+        # 2. Dry-run reconcile must perform zero writes.
+        dry_req = PersonaSourceProvisioningRequest(
+            personas=personas,
+            authoritative_snapshot=True,
+            desired_state_sha256=sha,
+            source_authority="test://desired",
+            dry_run=True,
+        )
+        runtime._persona_source_provisioning_payload(dry_req)
+        assert save_calls == []
+        assert store.get_latest_observed_snapshot(instance.data_source_id).observed_revision == 1
+
+        # 3. Live reconcile updates legacy rev 1 -> rev 2 with genuine pause truth (1 bounded write).
+        live_req = PersonaSourceProvisioningRequest(
+            personas=personas,
+            authoritative_snapshot=True,
+            desired_state_sha256=sha,
+            source_authority="test://desired",
+            dry_run=False,
+        )
+        reconcile_resp = runtime._persona_source_provisioning_payload(live_req)
+        assert reconcile_resp["summary"]["conflicts"] == 0, reconcile_resp
+        assert reconcile_resp["summary"]["unsupported"] == 0, reconcile_resp
+        assert save_calls == [2], (reconcile_resp["summary"], reconcile_resp["post_readback"]["connectors"])
+        assert set(status_reads) == {"status.json"}  # no bundle/provider fetch
+        assert len(runtime.store.list_receipts()) == receipt_count_before  # no manufactured receipt
+
+        obs = store.get_latest_observed_snapshot(instance.data_source_id)
+        desired = store.get_desired_state(instance.data_source_id)
+        assert obs is not None and desired is not None
+        assert obs.observed_revision == 2
+        assert len(store.list_observed_snapshots(instance.data_source_id)) == 2
+        assert obs.health_state == HealthState.DEGRADED
+        assert obs.reconciliation_status == ReconciliationStatus.DRIFTED
+        assert obs.effective_lifecycle == EffectiveLifecycleState.ENABLED
+        assert desired.desired_lifecycle == DesiredLifecycleState.ENABLED
+        assert desired.revision == 1
+        assert "source:legacy_projection" not in obs.reasons
+        assert COLLECTOR_OFFERING_REASON in obs.reasons
+        assert "freshness:stale" in obs.reasons
+        expected_bounded = _ARXIV_HOSTED_PAUSED_REASON[:200]
+        expected_primary = f"collector_source_paused:{expected_bounded}"
+        assert obs.reasons[0] == expected_primary
+        assert obs.freshness["last_success_at"] == "2026-11-15T06:25:06Z"
+        assert obs.freshness["source_timestamp"] == "2026-11-11T18:16:51Z"
+        assert obs.freshness["status"] == "stale"
+        assert obs.freshness["stale"] is True
+        assert obs.last_run["ingest_run_id"] == "ingest-31a6bef1febc"
+        assert obs.last_run["status"] == "failed"
+        assert obs.last_run["completed_at"] == "2026-11-29T16:05:30Z"
+        assert obs.last_run["collector_offered"] is False
+        assert obs.last_run["collector_status"] == "paused"
+        assert obs.last_run["paused_reason"] == expected_bounded
+        # Credential boundary preserved: no unearned READY/valid, booleans only.
+        assert obs.credential_state == CredentialState.CREDENTIAL_UNAVAILABLE
+        assert obs.usage["credential"] == {"required": True, "present": False, "valid": False}
+
+        # 4. Normal ingest gate still excludes the paused connector.
+        post_actual = dict(reconcile_resp["post_readback"])
+        post_actual["connectors"] = [
+            {
+                **c,
+                "fetch_binding": {"mode": "provider_owned_adapter", "adapter": "collector_bundle"},
+            }
+            for c in post_actual["connectors"]
+        ]
+        assert select_collector_pull_connectors(post_actual, reconcile_resp) == []
+
+        # 5. Merged BFF #8400 projector renders paused=True + single reason while preserving desired enabled.
+        projected_health = _project_source_health(desired.to_dict(), obs.to_dict())
+        projected_summary = _project_v2_source_summary_item(
+            instance.to_dict(), obs.to_dict(), desired=desired.to_dict()
+        )
+        assert projected_health["health_state"] == "degraded"
+        assert projected_health["desired_lifecycle"] == "enabled"
+        assert projected_health["effective_lifecycle"] == "enabled"
+        assert projected_health["paused"] is True
+        assert projected_health["pause_reasons"] == [expected_primary]
+        assert projected_summary["status"] == "degraded"
+        assert projected_summary["freshness"] == "stale"
+        assert projected_summary["reason"] == expected_primary
+
+        # 6. Subsequent reconcile ticks while still paused perform ZERO writes (even as wall-clock age grows).
+        obs_path = tmp_path / "source_observed_snapshots.jsonl"
+        obs_raw = obs_path.read_text(encoding="utf-8")
+        assert secret_tok not in obs_raw
+        lines_before = len(obs_raw.splitlines())
+        for _ in range(5):
+            runtime._persona_source_provisioning_payload(live_req)
+        assert save_calls == [2]  # still only the 1 initial write
+        assert len(obs_path.read_text(encoding="utf-8").splitlines()) == lines_before
+        assert store.get_latest_observed_snapshot(instance.data_source_id).observed_revision == 2
+
+        # 7. Recovery: when Collector unpauses and a real run completes, rev 2 is reused in place and pause clears.
+        status_doc["sources"][cid].update(status="complete", paused_reason=None)
+        from services.source_ingestion.connectors import IngestRun, IngestRunStatus
+        from services.source_ingestion.scheduler import IngestReceipt
+
+        runtime.store.upsert_run(IngestRun(
+            ingest_run_id="ingest-recovered-1",
+            connector_id=cid,
+            source_type="paper",
+            trace_id="trace-rec-1",
+            trigger_type="scheduled",
+            status=IngestRunStatus.COMPLETED,
+            started_at="2026-12-04T02:00:00Z",
+            finished_at="2026-12-04T02:00:05Z",
+            raw_count=3,
+            normalized_count=3,
+            rejected_count=0,
+        ))
+        runtime.store.upsert_receipt(IngestReceipt(
+            ingest_run_id="ingest-recovered-1",
+            connector_id=cid,
+            trace_id="trace-rec-1",
+            trigger_type="scheduled",
+            status="completed",
+            started_at="2026-12-04T02:00:00Z",
+            finished_at="2026-12-04T02:00:05Z",
+            watermark="2026-12-04T02:00:05Z#run-rec-1",
+            raw_count=3,
+            normalized_count=3,
+            rejected_count=0,
+            source_timestamp="2026-12-04T01:55:00Z",
+            source_timestamp_status="valid",
+        ))
+        assert runtime.record_run_observed_state(cid, run_status="completed", run_id="ingest-recovered-1")
+        recovered = store.get_latest_observed_snapshot(instance.data_source_id)
+        assert recovered.observed_revision == 2  # reused in place, no rev 3
+        assert len(store.list_observed_snapshots(instance.data_source_id)) == 2
+        assert RUN_DERIVED_REASON in recovered.reasons
+        assert not any("collector_source_paused" in r for r in recovered.reasons)
+        assert "paused_reason" not in recovered.last_run
+        assert recovered.last_run["ingest_run_id"] == "ingest-recovered-1"
+        rec_health = _project_source_health(desired.to_dict(), recovered.to_dict())
+        assert rec_health["paused"] is False
+        assert rec_health["pause_reasons"] is None
+    finally:
+        runtime.snapshot_universe.stop_background_sweeps()
+
+
+def test_paused_collector_skipped_by_scheduler_updates_observed_state_once_without_fake_run(tmp_path, monkeypatch):
+    """Direct run_scheduled_connectors skip also reconciles observed state once without minting receipts."""
+    from services.source_ingestion.api_models import RunScheduledRequest
+
+    status_doc = {
+        "sources": {
+            "collector-paper-arxiv": {
+                "offered": True,
+                "status": "paused",
+                "paused_reason": "auto_paused_after_2_consecutive_blocks:http_403",
+            }
+        }
+    }
+    runtime, cid, instance, status_reads = _setup_paused_arxiv_runtime(tmp_path, monkeypatch, status_doc)
+    try:
+        store = runtime.source_management_store
+        receipts_before = len(runtime.store.list_receipts())
+        saves: list[int] = []
+        orig_save = store.save_run_observed_snapshot
+        monkeypatch.setattr(store, "save_run_observed_snapshot", lambda o: (saves.append(o.observed_revision), orig_save(o))[1])
+
+        out1 = runtime.pipeline.run_scheduled_connectors(RunScheduledRequest(exclusive_connector_ids=[cid]))
+        assert out1["skipped"] == [cid]
+        assert out1["ran"] == [] and out1["failed"] == []
+        assert len(runtime.store.list_receipts()) == receipts_before
+        assert set(status_reads) == {"status.json"}
+        assert saves == [2]
+
+        obs = store.get_latest_observed_snapshot(instance.data_source_id)
+        assert obs.observed_revision == 2
+        assert obs.health_state == HealthState.DEGRADED
+        assert "collector_source_paused:auto_paused_after_2_consecutive_blocks:http_403" in obs.reasons
+        assert obs.freshness["last_success_at"] == "2026-11-15T06:25:06Z"
+
+        # Second scheduled skip while still paused: zero additional writes.
+        out2 = runtime.pipeline.run_scheduled_connectors(RunScheduledRequest(exclusive_connector_ids=[cid]))
+        assert out2["skipped"] == [cid]
+        assert saves == [2]
+    finally:
+        runtime.snapshot_universe.stop_background_sweeps()
+
+
+def test_already_run_derived_collector_paused_later_rewrites_same_revision_in_place(tmp_path):
+    """A connector already at run-derived rev 2 rewrites rev 2 in place when Collector pauses it."""
+    store = _jsonl_store(tmp_path, cap=5)
+    from services.source_ingestion.registry.data_source_registry import DataSourceEntryV2
+    from services.source_ingestion.source_management_models import (
+        CommandType,
+        DesiredLifecycleState,
+        ReceiptStatus,
+        SourceDesiredState,
+        SourceManagementReceipt,
+    )
+
+    inst = DataSourceEntryV2(
+        data_source_id="src-arxiv",
+        connector_id="collector-paper-arxiv",
+        definition_id="srcdef-collector-paper-arxiv",
+        provider="arXiv",
+        source_class="news",
+        datasets=({"dataset_id": "strategy_seed_metadata", "dataset_class": "news"},),
+        markets=("GLOBAL",),
+        license_scope="collector_public_web",
+        allowed_use=("research_data",),
+        retention_policy_ref="ret-default",
+        deletion_policy_ref="del-default",
+        lifecycle_state="enabled",
+        entitlement_tags=("public",),
+        revision=1,
+    )
+    desired = SourceDesiredState(
+        source_instance_id="src-arxiv",
+        revision=1,
+        desired_lifecycle=DesiredLifecycleState.ENABLED,
+        definition_id="srcdef-collector-paper-arxiv",
+        definition_deployment_sha="sha",
+        connector_config={"public": {}},
+        schedule={"enabled": True, "cadence": "daily", "interval_seconds": 86400},
+        limits={"max_records": 500, "max_bytes": 1000000, "timeout_seconds": 30},
+        allowed_hosts=("collector.example.test",),
+    )
+    rcp = SourceManagementReceipt(
+        receipt_id="rcp-1",
+        command_id="cmd-1",
+        idempotency_key_hash="hash-1",
+        source_instance_id="src-arxiv",
+        command_type=CommandType.CREATE,
+        status=ReceiptStatus.SUCCEEDED,
+        before_revision=0,
+        after_revision=1,
+        effect_refs=(),
+        readback={},
+        actor_id="test",
+        service_deployment_sha="sha",
+    )
+    store.create_instance(inst, desired, rcp)
+    store.save_observed_snapshot(_prior("src-arxiv", revision=1, cred=CredentialState.READY))
+    run_obs = build_run_derived_observed_state(
+        prior=store.get_latest_observed_snapshot("src-arxiv"),
+        desired=desired,
+        instance=inst,
+        freshness={"status": "fresh", "last_success_at": "2026-12-01T00:00:00Z"},
+        run_status="completed",
+    )
+    store.save_run_observed_snapshot(run_obs)
+    assert run_obs.observed_revision == 2
+
+    paused = record_unoffered_collector_observed_state(
+        store,
+        connector_id="collector-paper-arxiv",
+        offering={"offered": False, "collector_status": "paused", "reason": "http_403"},
+        freshness={"status": "stale", "stale": True, "last_success_at": "2026-12-01T00:00:00Z"},
+    )
+    assert paused is not None
+    assert paused.observed_revision == 2  # rewritten in place, never rev 3
+    assert len(store.list_observed_snapshots("src-arxiv")) == 2
+    assert paused.reasons[0] == "collector_source_paused:http_403"
+    assert paused.freshness["last_success_at"] == "2026-12-01T00:00:00Z"
+    assert paused.usage["credential"] == {"required": True, "present": True, "valid": True}
+    # Second call with different age_seconds only is a no-op.
+    assert record_unoffered_collector_observed_state(
+        store,
+        connector_id="collector-paper-arxiv",
+        offering={"offered": False, "collector_status": "paused", "reason": "http_403"},
+        freshness={"status": "stale", "stale": True, "last_success_at": "2026-12-01T00:00:00Z", "age_seconds": 999999},
+    ) is None
+
+
+def test_unoffered_collector_variants_lifecycle_guards_and_postgres_bound(tmp_path, monkeypatch):
+    """Non-paused unoffered states, disabled/retired guards, release-undefined skips, and Postgres SQL bound."""
+    from services.control_plane.bff.console_gap.datasources import (
+        _project_source_health,
+        _project_v2_source_summary_item,
+    )
+    from services.source_ingestion.registry.data_source_registry import DataSourceEntryV2
+    from services.source_ingestion.source_management_models import (
+        CommandType,
+        DesiredLifecycleState,
+        ReceiptStatus,
+        SourceDesiredState,
+        SourceManagementReceipt,
+    )
+
+    # 1. partial and not_installed do not falsely claim paused=True in BFF projector.
+    partial_obs = build_unoffered_collector_observed_state(
+        prior=_prior("src-x", revision=1),
+        desired=_Desired(),
+        instance=_Inst(),
+        freshness={"status": "stale", "stale": True, "last_success_at": "2026-11-15T00:00:00Z"},
+        offering={"offered": False, "collector_status": "partial", "reason": "parse_failed: bad number"},
+    )
+    assert partial_obs.reasons[0] == "collector_source_partial:parse_failed: bad number"
+    assert "paused_reason" not in partial_obs.last_run
+    partial_health = _project_source_health({"desired_lifecycle": "enabled"}, partial_obs.to_dict())
+    assert partial_health["paused"] is False and partial_health["pause_reasons"] is None
+    assert _project_v2_source_summary_item({"data_source_id": "src-x"}, partial_obs.to_dict(), desired={"desired_lifecycle": "enabled"})["reason"] == "collector_source_partial:parse_failed: bad number"
+
+    not_inst_obs = build_unoffered_collector_observed_state(
+        prior=_prior("src-x", revision=1),
+        desired=_Desired(),
+        instance=_Inst(),
+        freshness={"status": "never_ingested"},
+        offering={"offered": False, "reason": "collector_source_not_installed"},
+    )
+    assert not_inst_obs.reasons[0] == "collector_source_not_installed"
+    assert "paused_reason" not in not_inst_obs.last_run
+    not_inst_health = _project_source_health({"desired_lifecycle": "enabled"}, not_inst_obs.to_dict())
+    assert not_inst_health["paused"] is False and not_inst_health["pause_reasons"] is None
+
+    # 2. Undefined release, disabled, and retired instances are never mutated.
+    store = _jsonl_store(tmp_path, cap=5)
+    for idx, (lifecycle, desired_lc) in enumerate([
+        ("disabled", DesiredLifecycleState.DISABLED),
+        ("retired", DesiredLifecycleState.RETIRED),
+        ("enabled", DesiredLifecycleState.ENABLED),
+    ]):
+        sid = f"src-{lifecycle}"
+        cid = f"collector-{lifecycle}"
+        store.create_instance(
+            DataSourceEntryV2(
+                data_source_id=sid, connector_id=cid, definition_id="srcdef-collector-paper-arxiv",
+                provider="arXiv", source_class="news",
+                datasets=({"dataset_id": "strategy_seed_metadata", "dataset_class": "news"},), markets=("GLOBAL",),
+                license_scope="collector_public_web", allowed_use=("research_data",),
+                retention_policy_ref="ret-default", deletion_policy_ref="del-default",
+                lifecycle_state=lifecycle, revision=1,
+            ),
+            SourceDesiredState(
+                source_instance_id=sid, revision=1, desired_lifecycle=desired_lc,
+                definition_id="srcdef-collector-paper-arxiv", definition_deployment_sha="sha",
+                connector_config={"public": {}},
+                schedule={"enabled": lifecycle == "enabled", "cadence": "daily", "interval_seconds": 86400},
+                limits={"max_records": 500, "max_bytes": 1000000, "timeout_seconds": 30},
+                allowed_hosts=("collector.example.test",),
+            ),
+            SourceManagementReceipt(
+                receipt_id=f"rcp-{idx}", command_id=f"cmd-{idx}", idempotency_key_hash=f"h-{idx}",
+                source_instance_id=sid, command_type=CommandType.CREATE, status=ReceiptStatus.SUCCEEDED,
+                before_revision=0, after_revision=1, effect_refs=(), readback={},
+                actor_id="test", service_deployment_sha="sha",
+            ),
+        )
+        store.save_observed_snapshot(_prior(sid, revision=1))
+
+    assert record_unoffered_collector_observed_state(
+        store, connector_id="collector-disabled",
+        offering={"offered": False, "collector_status": "paused", "reason": "http_403"},
+        freshness={"status": "disabled"},
+    ) is None
+    assert record_unoffered_collector_observed_state(
+        store, connector_id="collector-retired",
+        offering={"offered": False, "collector_status": "paused", "reason": "http_403"},
+        freshness={"status": "disabled"},
+    ) is None
+    assert record_unoffered_collector_observed_state(
+        store, connector_id="collector-enabled",
+        offering={"offered": False, "reason": "not-defined-by-this-release: unknown"},
+        freshness={"status": "stale"},
+    ) is None
+
+    # 3. Postgres SQL capture: one upsert + capped DELETE (bounded, same as run-derived).
+    pg_store = PostgresSourceManagementStore(
+        "postgresql://localhost/test", bootstrap=False, max_observed_snapshots_per_instance=7
+    )
+    sql_log: list = []
+
+    @contextlib.contextmanager
+    def _fake_connect():
+        yield _FakeConn(sql_log)
+
+    monkeypatch.setattr(pg_store, "_connect", _fake_connect)
+    pg_store.save_run_observed_snapshot(partial_obs)
+    assert len(sql_log) == 2
+    assert sql_log[0][0].startswith("INSERT INTO source_ingest.source_observed_snapshots")
+    assert "ON CONFLICT (source_instance_id, observed_revision) DO UPDATE" in sql_log[0][0]
+    assert sql_log[1][0].startswith("DELETE FROM source_ingest.source_observed_snapshots")
+    assert sql_log[1][1][-1] == 7
+
+
+def test_delayed_unoffered_stale_preread_keeps_pause_without_regressing_newer_completed_run(tmp_path):
+    """Exact DEC04_8411 regression: stale 01:00 pre-read never clobbers a newer 01:05 completed run."""
+    from services.source_ingestion.registry.data_source_registry import DataSourceEntryV2
+    from services.source_ingestion.source_management_models import (
+        CommandType,
+        DesiredLifecycleState,
+        ReceiptStatus,
+        SourceDesiredState,
+        SourceManagementReceipt,
+    )
+
+    connector = "collector-paper-arxiv"
+    instance_id = "src-collector-paper-arxiv"
+    inst = DataSourceEntryV2(
+        data_source_id=instance_id,
+        connector_id=connector,
+        definition_id=f"srcdef-{connector}",
+        provider="arXiv",
+        source_class="news",
+        datasets=({"dataset_id": "strategy_seed_metadata", "dataset_class": "news"},),
+        markets=("GLOBAL",),
+        license_scope="collector_public_web",
+        allowed_use=("research_data",),
+        retention_policy_ref="ret-default",
+        deletion_policy_ref="del-default",
+        lifecycle_state="enabled",
+        entitlement_tags=("public",),
+        revision=1,
+    )
+    desired = SourceDesiredState(
+        source_instance_id=instance_id,
+        revision=1,
+        desired_lifecycle=DesiredLifecycleState.ENABLED,
+        definition_id=inst.definition_id,
+        definition_deployment_sha="sha",
+        connector_config={"public": {}},
+        schedule={"enabled": True, "cadence": "daily", "interval_seconds": 86400},
+        limits={"max_records": 500, "max_bytes": 1000000, "timeout_seconds": 30},
+        allowed_hosts=("collector.example.test",),
+    )
+    creation = SourceManagementReceipt(
+        receipt_id="rcp-1",
+        command_id="cmd-1",
+        idempotency_key_hash="hash-1",
+        source_instance_id=instance_id,
+        command_type=CommandType.CREATE,
+        status=ReceiptStatus.SUCCEEDED,
+        before_revision=0,
+        after_revision=1,
+        effect_refs=(),
+        readback={},
+        actor_id="fixture",
+        service_deployment_sha="sha",
+    )
+    pause = {"offered": False, "collector_status": "paused", "reason": "http_403"}
+    old_ts = "2026-12-04T01:00:00Z"
+    new_ts = "2026-12-04T01:05:00Z"
+    old_id = "ingest-fixture-older"
+    new_id = "ingest-fixture-newer"
+
+    def _inputs(run_id: str, finished: str, count: int, watermark: str) -> dict:
+        row = {
+            "ingest_run_id": run_id,
+            "status": "completed",
+            "finished_at": finished,
+            "normalized_count": count,
+            "trigger_type": "scheduled",
+        }
+        return {
+            "status": "fresh",
+            "stale": False,
+            "last_success_at": finished,
+            "last_watermark": watermark,
+            "source_timestamp": finished,
+            "latest_run": row,
+            "latest_receipt": row,
+        }
+
+    old_fresh = _inputs(old_id, old_ts, 4, "fixture-old")
+    new_fresh = _inputs(new_id, new_ts, 9, "fixture-new")
+
+    store = _jsonl_store(tmp_path, cap=5)
+    store.create_instance(inst, desired, creation)
+
+    # 1. Control: normal pause with matching 01:00 snapshot preserves 4-row ingest.
+    record_run_observed_state(
+        store,
+        connector_id=connector,
+        freshness=old_fresh,
+        run_status="completed",
+        observed_at=old_ts,
+        freshness_input={"run_id": old_id, "source_id": "fixture-old-source"},
+    )
+    steady = record_unoffered_collector_observed_state(
+        store,
+        connector_id=connector,
+        offering=pause,
+        freshness=old_fresh,
+        observed_at="2026-12-04T01:01:00Z",
+    )
+    assert steady is not None
+    assert steady.reasons[0] == "collector_source_paused:http_403"
+    assert steady.last_run["ingest_run_id"] == old_id
+    assert steady.last_run["row_count"] == 4
+    assert steady.last_run["paused_reason"] == "http_403"
+    assert steady.freshness["last_success_at"] == old_ts
+    assert steady.freshness["watermark"] == "fixture-old"
+    assert steady.usage["freshness_input"] == {"run_id": old_id, "source_id": "fixture-old-source"}
+
+    # 2. Newer completed 01:05 run writes next (9 rows, fixture-new, ingest-fixture-newer).
+    newer = record_run_observed_state(
+        store,
+        connector_id=connector,
+        freshness=new_fresh,
+        run_status="completed",
+        observed_at=new_ts,
+        freshness_input={"run_id": new_id, "source_id": "fixture-new-source"},
+    )
+    assert newer is not None and newer.observed_revision == 1
+    assert newer.last_run["ingest_run_id"] == new_id and newer.last_run["row_count"] == 9
+
+    # 3. Delayed unoffered observation consumes stale 01:00 pre-read:
+    #    must keep actual Collector paused state AND preserve newer 01:05 receipt, lineage, watermark.
+    delayed = record_unoffered_collector_observed_state(
+        store,
+        connector_id=connector,
+        offering=pause,
+        freshness=old_fresh,
+        observed_at="2026-12-04T01:06:00Z",
+    )
+    assert delayed is not None
+    after = store.get_latest_observed_snapshot(instance_id)
+    reopened = _jsonl_store(tmp_path, cap=5)
+    reloaded = reopened.get_latest_observed_snapshot(instance_id)
+    assert after is not None and reloaded is not None
+    assert after.to_dict() == reloaded.to_dict()
+    for snap in (after, reloaded):
+        assert snap.observed_revision == 1
+        assert snap.health_state == HealthState.DEGRADED
+        assert snap.reconciliation_status == ReconciliationStatus.DRIFTED
+        assert snap.reasons[0] == "collector_source_paused:http_403"
+        assert COLLECTOR_OFFERING_REASON in snap.reasons
+        assert "freshness:fresh" in snap.reasons
+        assert snap.last_run["ingest_run_id"] == new_id
+        assert snap.last_run["row_count"] == 9
+        assert snap.last_run["completed_at"] == new_ts
+        assert snap.last_run["collector_offered"] is False
+        assert snap.last_run["collector_status"] == "paused"
+        assert snap.last_run["paused_reason"] == "http_403"
+        assert snap.freshness["last_success_at"] == new_ts
+        assert snap.freshness["watermark"] == "fixture-new"
+        assert snap.freshness["source_timestamp"] == new_ts
+        assert snap.freshness["status"] == "fresh"
+        assert snap.usage["freshness_input"] == {"run_id": new_id, "source_id": "fixture-new-source"}
+
+    # 4. Repeated delayed stale pre-read or caught-up 01:05 pre-read performs zero extra writes.
+    lines_before = len((tmp_path / "source_observed_snapshots.jsonl").read_text(encoding="utf-8").splitlines())
+    assert record_unoffered_collector_observed_state(
+        store, connector_id=connector, offering=pause, freshness=old_fresh, observed_at="2026-12-04T01:01:00Z",
+    ) is None
+    assert record_unoffered_collector_observed_state(
+        store, connector_id=connector, offering=pause, freshness=new_fresh, observed_at="2026-12-04T01:07:00Z",
+    ) is None
+    assert len((tmp_path / "source_observed_snapshots.jsonl").read_text(encoding="utf-8").splitlines()) == lines_before
+
+
+def test_runtime_reconcile_preread_and_fallback_ordering_preserve_newer_run(tmp_path, monkeypatch):
+    """Runtime reconcile stale pre-read keeps pause+newer run; fallback reads management prior before connector facts."""
+    from services.control_plane.bff.console_gap.datasources import (
+        _project_source_health,
+        _project_v2_source_summary_item,
+    )
+    from services.source_ingestion.connectors import IngestRun, IngestRunStatus
+    from services.source_ingestion.scheduler import IngestReceipt, SourceWatermark
+
+    status_doc = {
+        "sources": {
+            "collector-paper-arxiv": {
+                "offered": True,
+                "status": "paused",
+                "paused_reason": "http_403",
+            }
+        }
+    }
+    runtime, cid, instance, _ = _setup_paused_arxiv_runtime(tmp_path, monkeypatch, status_doc)
+    try:
+        # 1. Seed older watermark and capture pre-read post_readback BEFORE a newer 01:05 run writes.
+        runtime.store.update_watermark(SourceWatermark(
+            connector_id=cid,
+            source_type="paper",
+            value="2026-11-15T06:25:06Z#older",
+            updated_at="2026-11-15T06:25:06Z",
+            last_ingest_run_id="ingest-prev-ok",
+        ))
+        stale_readback = runtime._controller_readback_payload()
+
+        runtime.store.upsert_run(IngestRun(
+            ingest_run_id="ingest-newer-0105",
+            connector_id=cid,
+            source_type="paper",
+            trace_id="trace-0105",
+            trigger_type="scheduled",
+            status=IngestRunStatus.COMPLETED,
+            started_at="2026-12-04T01:04:55Z",
+            finished_at="2026-12-04T01:05:00Z",
+            raw_count=9,
+            normalized_count=9,
+            rejected_count=0,
+        ))
+        runtime.store.upsert_receipt(IngestReceipt(
+            ingest_run_id="ingest-newer-0105",
+            connector_id=cid,
+            trace_id="trace-0105",
+            trigger_type="scheduled",
+            status="completed",
+            started_at="2026-12-04T01:04:55Z",
+            finished_at="2026-12-04T01:05:00Z",
+            watermark="2026-12-04T01:05:00Z#newer",
+            raw_count=9,
+            normalized_count=9,
+            rejected_count=0,
+            source_timestamp="2026-12-04T01:04:00Z",
+            source_timestamp_status="valid",
+        ))
+        runtime.store.update_watermark(SourceWatermark(
+            connector_id=cid,
+            source_type="paper",
+            value="2026-12-04T01:05:00Z#newer",
+            updated_at="2026-12-04T01:05:00Z",
+            last_ingest_run_id="ingest-newer-0105",
+        ))
+        assert runtime.record_run_observed_state(cid, run_status="completed", run_id="ingest-newer-0105")
+        before = runtime.source_management_store.get_latest_observed_snapshot(instance.data_source_id)
+        assert before is not None and before.last_run["ingest_run_id"] == "ingest-newer-0105"
+
+        # Delayed reconcile consumes stale_readback (with Nov 15 / Nov 29 freshness) + paused offering.
+        assert runtime._reconcile_unoffered_collector_observations(stale_readback) == 1
+        after = runtime.source_management_store.get_latest_observed_snapshot(instance.data_source_id)
+        desired = runtime.source_management_store.get_desired_state(instance.data_source_id)
+        assert after is not None and desired is not None
+        assert after.observed_revision == before.observed_revision
+        assert after.reasons[0] == "collector_source_paused:http_403"
+        assert after.last_run["ingest_run_id"] == "ingest-newer-0105"
+        assert after.last_run["row_count"] == 9
+        assert after.last_run["paused_reason"] == "http_403"
+        assert after.freshness["last_success_at"] == "2026-12-04T01:05:00Z"
+        assert after.freshness["watermark"] == "2026-12-04T01:05:00Z#newer"
+        # BFF #8400 projector still sees paused=True with desired enabled.
+        proj_health = _project_source_health(desired.to_dict(), after.to_dict())
+        proj_summary = _project_v2_source_summary_item(instance.to_dict(), after.to_dict(), desired=desired.to_dict())
+        assert proj_health["paused"] is True and proj_health["desired_lifecycle"] == "enabled"
+        assert proj_summary["reason"] == "collector_source_paused:http_403"
+
+        # 2. Fallback path (freshness=None) reads management prior BEFORE connector freshness facts.
+        call_order: list[str] = []
+        orig_prior = runtime.source_management_store.get_latest_observed_snapshot
+        orig_facts = runtime.store.read_connector_latest_freshness_facts
+
+        def _spy_prior(sid):
+            call_order.append("management_prior")
+            return orig_prior(sid)
+
+        def _spy_facts(c):
+            call_order.append("connector_facts")
+            return orig_facts(c)
+
+        monkeypatch.setattr(runtime.source_management_store, "get_latest_observed_snapshot", _spy_prior)
+        monkeypatch.setattr(runtime.store, "read_connector_latest_freshness_facts", _spy_facts)
+
+        runtime.record_unoffered_collector_observed_state(
+            cid, offering={"offered": False, "collector_status": "paused", "reason": "http_403"},
+        )
+        assert call_order == ["management_prior", "connector_facts"]
+
+        # Unregistered connector exits early without touching connector freshness facts.
+        call_order.clear()
+        assert runtime.record_unoffered_collector_observed_state(
+            "collector-unregistered",
+            offering={"offered": False, "collector_status": "paused", "reason": "http_403"},
+        ) is False
+        assert call_order == []
+    finally:
+        runtime.snapshot_universe.stop_background_sweeps()
+
+
+def test_store_monotonic_guards_jsonl_desired_scope_reload_and_postgres_sql_contract(tmp_path, monkeypatch):
+    """JSONL save/reload and Postgres SQL contract reject stale receipts, revisions, and desired scope."""
+    import json as _json
+    from services.source_ingestion.registry.data_source_registry import DataSourceEntryV2
+    from services.source_ingestion.source_management_models import (
+        CommandType,
+        DesiredLifecycleState,
+        ReceiptStatus,
+        SourceDesiredState,
+        SourceManagementReceipt,
+    )
+
+    store = _jsonl_store(tmp_path, cap=5)
+    inst = DataSourceEntryV2(
+        data_source_id="src-order",
+        connector_id="collector-paper-arxiv",
+        definition_id="srcdef-collector-paper-arxiv",
+        provider="arXiv",
+        source_class="news",
+        datasets=({"dataset_id": "strategy_seed_metadata", "dataset_class": "news"},),
+        markets=("GLOBAL",),
+        license_scope="collector_public_web",
+        allowed_use=("research_data",),
+        retention_policy_ref="ret-default",
+        deletion_policy_ref="del-default",
+        lifecycle_state="enabled",
+        entitlement_tags=("public",),
+        revision=1,
+    )
+    desired_v1 = SourceDesiredState(
+        source_instance_id="src-order",
+        revision=1,
+        desired_lifecycle=DesiredLifecycleState.ENABLED,
+        definition_id=inst.definition_id,
+        definition_deployment_sha="sha",
+        connector_config={"public": {}},
+        schedule={"enabled": True, "cadence": "daily", "interval_seconds": 86400},
+        limits={"max_records": 500, "max_bytes": 1000000, "timeout_seconds": 30},
+        allowed_hosts=("collector.example.test",),
+    )
+    rcp1 = SourceManagementReceipt(
+        receipt_id="rcp-1", command_id="cmd-1", idempotency_key_hash="hash-1",
+        source_instance_id="src-order", command_type=CommandType.CREATE,
+        status=ReceiptStatus.SUCCEEDED, before_revision=0, after_revision=1,
+        effect_refs=(), readback={}, actor_id="test", service_deployment_sha="sha",
+    )
+    store.create_instance(inst, desired_v1, rcp1)
+
+    newer_obs = build_run_derived_observed_state(
+        prior=None,
+        desired=desired_v1,
+        instance=inst,
+        freshness={
+            "status": "fresh",
+            "last_success_at": "2026-12-04T01:05:00Z",
+            "last_watermark": "wm-new",
+            "source_timestamp": "2026-12-04T01:05:00Z",
+            "latest_run": {"ingest_run_id": "run-new", "status": "completed", "finished_at": "2026-12-04T01:05:00Z", "normalized_count": 9},
+        },
+        run_status="completed",
+        observed_at="2026-12-04T01:05:00Z",
+        freshness_input={"run_id": "run-new", "source_id": "src-row-new"},
+    )
+    stale_obs = build_unoffered_collector_observed_state(
+        prior=None,
+        desired=desired_v1,
+        instance=inst,
+        freshness={
+            "status": "fresh",
+            "last_success_at": "2026-12-04T01:00:00Z",
+            "last_watermark": "wm-old",
+            "source_timestamp": "2026-12-04T01:00:00Z",
+            "latest_run": {"ingest_run_id": "run-old", "status": "completed", "finished_at": "2026-12-04T01:00:00Z", "normalized_count": 4},
+        },
+        offering={"offered": False, "collector_status": "paused", "reason": "http_403"},
+        observed_at="2026-12-04T01:06:00Z",
+    )
+    same_sec_diff_run_obs = build_unoffered_collector_observed_state(
+        prior=None,
+        desired=desired_v1,
+        instance=inst,
+        freshness={
+            "status": "fresh",
+            "last_success_at": "2026-12-04T01:05:00Z",
+            "last_watermark": "wm-other",
+            "source_timestamp": "2026-12-04T01:05:00Z",
+            "latest_run": {"ingest_run_id": "run-other", "status": "completed", "finished_at": "2026-12-04T01:05:00Z", "normalized_count": 2},
+        },
+        offering={"offered": False, "collector_status": "paused", "reason": "http_403"},
+        observed_at="2026-12-04T01:06:00Z",
+    )
+
+    # 1. Direct stale save_run_observed_snapshot and same-second run-id swap are rejected in JSONL.
+    store.save_run_observed_snapshot(newer_obs)
+    store.save_run_observed_snapshot(stale_obs)
+    store.save_run_observed_snapshot(same_sec_diff_run_obs)
+    cur = store.get_latest_observed_snapshot("src-order")
+    assert cur is not None
+    assert cur.last_run["ingest_run_id"] == "run-new"
+    assert cur.freshness["watermark"] == "wm-new"
+
+    # 2. Even if an out-of-order stale line was appended on disk by another process, reload preserves newer_obs.
+    obs_path = tmp_path / "source_observed_snapshots.jsonl"
+    with obs_path.open("a", encoding="utf-8") as fh:
+        fh.write(_json.dumps({
+            "record_type": "source_observed_snapshot",
+            "record_id": "src-order::1",
+            "payload": stale_obs.to_dict(),
+            "written_at": "2026-12-04T01:06:00Z",
+        }, sort_keys=True) + "\n")
+    reloaded = _jsonl_store(tmp_path, cap=5).get_latest_observed_snapshot("src-order")
+    assert reloaded is not None and reloaded.last_run["ingest_run_id"] == "run-new"
+    assert reloaded.freshness["last_success_at"] == "2026-12-04T01:05:00Z"
+
+    # 3. Advancing desired scope to rev 2 blocks any stale desired_revision=1 write.
+    desired_v2 = SourceDesiredState(
+        source_instance_id="src-order",
+        revision=2,
+        desired_lifecycle=DesiredLifecycleState.DISABLED,
+        definition_id=inst.definition_id,
+        definition_deployment_sha="sha",
+        connector_config={"public": {}},
+        schedule={"enabled": False, "cadence": "daily", "interval_seconds": 86400},
+        limits={"max_records": 500, "max_bytes": 1000000, "timeout_seconds": 30},
+        allowed_hosts=("collector.example.test",),
+    )
+    rcp2 = SourceManagementReceipt(
+        receipt_id="rcp-2", command_id="cmd-2", idempotency_key_hash="hash-2",
+        source_instance_id="src-order", command_type=CommandType.DISABLE,
+        status=ReceiptStatus.SUCCEEDED, before_revision=1, after_revision=2,
+        effect_refs=(), readback={}, actor_id="test", service_deployment_sha="sha",
+    )
+    store.update_desired_state("src-order", 1, desired_v2, rcp2, new_lifecycle="disabled")
+    newer_paused_stale_desired = build_unoffered_collector_observed_state(
+        prior=newer_obs,
+        desired=desired_v1,
+        instance=inst,
+        freshness={
+            "status": "fresh",
+            "last_success_at": "2026-12-04T01:05:00Z",
+            "last_watermark": "wm-new",
+            "source_timestamp": "2026-12-04T01:05:00Z",
+            "latest_run": {"ingest_run_id": "run-new", "status": "completed", "finished_at": "2026-12-04T01:05:00Z", "normalized_count": 9},
+        },
+        offering={"offered": False, "collector_status": "paused", "reason": "http_403"},
+        observed_at="2026-12-04T01:07:00Z",
+    )
+    store.save_run_observed_snapshot(newer_paused_stale_desired)
+    after_desired = store.get_latest_observed_snapshot("src-order")
+    assert after_desired is not None and after_desired.reasons[0] == RUN_DERIVED_REASON
+
+    # 4. Postgres SQL contract: 2 statements (guarded INSERT..ON CONFLICT DO UPDATE + capped DELETE).
+    pg_store = PostgresSourceManagementStore(
+        "postgresql://localhost/test", bootstrap=False, max_observed_snapshots_per_instance=7
+    )
+    sql_log: list = []
+
+    @contextlib.contextmanager
+    def _fake_connect():
+        yield _FakeConn(sql_log)
+
+    monkeypatch.setattr(pg_store, "_connect", _fake_connect)
+    pg_store.save_run_observed_snapshot(stale_obs)
+    assert len(sql_log) == 2
+    upsert_sql, upsert_params = sql_log[0]
+    prune_sql, prune_params = sql_log[1]
+    assert upsert_sql.startswith("INSERT INTO source_ingest.source_observed_snapshots")
+    assert "FROM source_ingest.source_desired_states d WHERE d.source_instance_id = %s::text AND d.revision > %s::integer" in upsert_sql
+    assert "FROM source_ingest.source_observed_snapshots newer WHERE newer.source_instance_id = %s::text AND newer.observed_revision > %s::integer" in upsert_sql
+    assert "ON CONFLICT (source_instance_id, observed_revision) DO UPDATE SET" in upsert_sql
+    assert "EXCLUDED.desired_revision >= source_ingest.source_observed_snapshots.desired_revision" in upsert_sql
+    assert "NULLIF(EXCLUDED.payload -> 'freshness' ->> 'last_success_at', '')::timestamptz >=" in upsert_sql
+    assert "NULLIF(EXCLUDED.payload -> 'last_run' ->> 'completed_at', '')::timestamptz >=" in upsert_sql
+    assert "NULLIF(EXCLUDED.payload -> 'freshness' ->> 'source_timestamp', '')::timestamptz >=" in upsert_sql
+    assert "COALESCE(EXCLUDED.payload -> 'reasons', '[]'::jsonb) @> '[\"source:collector_offering\"]'::jsonb" in upsert_sql
+    assert "IS DISTINCT FROM NULLIF(source_ingest.source_observed_snapshots.payload -> 'last_run' ->> 'ingest_run_id', '')" in upsert_sql
+    assert len(upsert_params) == 11
+    assert upsert_params[0] == "src-order" and upsert_params[1] == 1 and upsert_params[2] == 1
+    assert upsert_params[7:] == ("src-order", 1, "src-order", 1)
+    assert prune_sql.startswith("DELETE FROM source_ingest.source_observed_snapshots")
+    assert prune_params == ("src-order", "src-order", 7)
+
