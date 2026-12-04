@@ -1871,6 +1871,29 @@ class SourceIngestionRuntime:
             )
             return False
 
+    def _connector_latest_freshness_summary(self, connector_id: str) -> Mapping[str, Any] | None:
+        """Compute connector-scoped freshness via O(1) maintained facts without full-store scans."""
+        store = self.store
+        if not hasattr(store, "read_connector_latest_freshness_facts"):
+            return None
+        snapshot = store.read_connector_latest_freshness_facts(connector_id)
+        runs = snapshot["runs"]
+        receipts = tuple(snapshot["receipts"])
+        latest_run = max(reversed(runs), key=self._run_effective_at) if runs else None
+        config = self.connector_store.get_config(connector_id)
+        return self._connector_freshness_summary_from_snapshot(
+            connector_id,
+            connector_metadata=(config.connector.metadata if config is not None else {}),
+            schedule=self.schedule_config_store.get_schedule(connector_id),
+            watermark=snapshot["watermarks"].get(connector_id),
+            runs=runs,
+            receipts=receipts,
+            now=datetime.now(timezone.utc),
+            latest_record=None,
+            _preordered_receipts=True,
+            _precomputed_latest_run=latest_run,
+        )
+
     def record_unoffered_collector_observed_state(
         self,
         connector_id: str,
@@ -1881,42 +1904,26 @@ class SourceIngestionRuntime:
         """Bounded change-only observed-state update for a Collector connector skipped with offered=False.
 
         Reuses the caller's precomputed freshness summary when supplied (reconcile post-readback),
-        or computes connector-scoped freshness via O(1) maintained facts without full-store scans.
+        or computes connector-scoped freshness via O(1) maintained facts inside the store lock after
+        reading management prior. Stale readback never replaces a newer completed receipt, lineage,
+        watermark, or desired scope.
         Best effort: never fails reconciliation or scheduling and never manufactures an ingest run.
         """
         if not isinstance(offering, Mapping) or offering.get("offered") is not False:
             return False
         try:
-            resolved_freshness: Mapping[str, Any]
-            if isinstance(freshness, Mapping):
-                resolved_freshness = freshness
-            else:
-                store = self.store
-                if not hasattr(store, "read_connector_latest_freshness_facts"):
-                    return False
-                snapshot = store.read_connector_latest_freshness_facts(connector_id)
-                runs = snapshot["runs"]
-                receipts = tuple(snapshot["receipts"])
-                latest_run = max(reversed(runs), key=self._run_effective_at) if runs else None
-                config = self.connector_store.get_config(connector_id)
-                resolved_freshness = self._connector_freshness_summary_from_snapshot(
-                    connector_id,
-                    connector_metadata=(config.connector.metadata if config is not None else {}),
-                    schedule=self.schedule_config_store.get_schedule(connector_id),
-                    watermark=snapshot["watermarks"].get(connector_id),
-                    runs=runs,
-                    receipts=receipts,
-                    now=datetime.now(timezone.utc),
-                    latest_record=None,
-                    _preordered_receipts=True,
-                    _precomputed_latest_run=latest_run,
-                )
+            supplied_freshness = freshness if isinstance(freshness, Mapping) else None
             return (
                 record_unoffered_collector_observed_state(
                     self.source_management_store,
                     connector_id=connector_id,
                     offering=offering,
-                    freshness=resolved_freshness,
+                    freshness=supplied_freshness,
+                    freshness_provider=(
+                        None
+                        if supplied_freshness is not None
+                        else lambda: self._connector_latest_freshness_summary(connector_id)
+                    ),
                 )
                 is not None
             )

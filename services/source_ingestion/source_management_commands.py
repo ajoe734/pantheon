@@ -33,7 +33,7 @@ import os
 import re
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from services.knowledge.evidence import (
     EvidenceBundle,
@@ -98,6 +98,8 @@ from services.source_ingestion.source_management_store import (
     SourceManagementStore,
     SourceManagementStoreError,
     StaleRevisionError,
+    _parse_iso_utc,
+    observed_snapshot_regresses,
 )
 
 
@@ -1759,27 +1761,38 @@ def record_run_observed_state(
 ) -> SourceObservedState | None:
     """One bounded write: look up the instance by connector id, rewrite its run-derived record.
 
-    Returns None for connectors that are not registered source instances.
+    Returns None for connectors that are not registered source instances, or when the candidate
+    would regress a newer desired revision or completed receipt already stored.
     """
-    instance = store.get_instance_by_connector_id(connector_id)
-    if instance is None:
-        return None
-    desired = store.get_desired_state(instance.data_source_id)
-    if desired is None:
-        return None
-    prior = store.get_latest_observed_snapshot(instance.data_source_id)
-    observed = build_run_derived_observed_state(
-        prior=prior,
-        desired=desired,
-        instance=instance,
-        freshness=freshness,
-        run_status=run_status,
-        observed_at=observed_at,
-        freshness_input=freshness_input,
-        pending_reason=pending_reason,
-    )
-    store.save_run_observed_snapshot(observed)
-    return observed
+    store_lock = getattr(store, "_thread_lock", None)
+    with (store_lock if store_lock is not None else contextlib.nullcontext()):
+        instance = store.get_instance_by_connector_id(connector_id)
+        if instance is None:
+            return None
+        desired = store.get_desired_state(instance.data_source_id)
+        if desired is None:
+            return None
+        prior = store.get_latest_observed_snapshot(instance.data_source_id)
+        if prior is not None and int(prior.desired_revision) > int(desired.revision):
+            return None
+        observed = build_run_derived_observed_state(
+            prior=prior,
+            desired=desired,
+            instance=instance,
+            freshness=freshness,
+            run_status=run_status,
+            observed_at=observed_at,
+            freshness_input=freshness_input,
+            pending_reason=pending_reason,
+        )
+        if (
+            prior is not None
+            and observed.observed_revision == prior.observed_revision
+            and observed_snapshot_regresses(prior, observed)
+        ):
+            return None
+        store.save_run_observed_snapshot(observed)
+        return observed
 
 
 def _normalize_unoffered_collector_reason(offering: Mapping[str, Any]) -> tuple[str, str, str]:
@@ -1824,6 +1837,79 @@ def _observed_semantic_payload(observed: SourceObservedState) -> dict[str, Any]:
     return payload
 
 
+_OFFERING_LAST_RUN_KEYS = frozenset({"collector_offered", "collector_status", "paused_reason", "offering_reason"})
+
+
+def _freshness_is_stale_for_prior(
+    prior: SourceObservedState | None,
+    freshness: Mapping[str, Any],
+) -> bool:
+    """Return True when incoming freshness readback is older than or regresses prior's receipt/run state."""
+    if prior is None:
+        return False
+    prior_fresh = prior.freshness if isinstance(prior.freshness, Mapping) else {}
+    prior_last_run = prior.last_run if isinstance(prior.last_run, Mapping) else {}
+
+    prior_success_ts = _parse_iso_utc(prior_fresh.get("last_success_at"))
+    inc_success_ts = _parse_iso_utc(freshness.get("last_success_at"))
+
+    latest_run = freshness.get("latest_run") if isinstance(freshness.get("latest_run"), Mapping) else {}
+    latest_receipt = freshness.get("latest_receipt") if isinstance(freshness.get("latest_receipt"), Mapping) else {}
+    inc_run = (
+        latest_run
+        if latest_run.get("ingest_run_id")
+        else (latest_receipt if latest_receipt.get("ingest_run_id") else {})
+    )
+
+    prior_run_id = str(prior_last_run.get("ingest_run_id") or "").strip()
+    inc_run_id = str(inc_run.get("ingest_run_id") or "").strip()
+    prior_run_ts = _parse_iso_utc(prior_last_run.get("completed_at") or prior_last_run.get("started_at"))
+    inc_run_ts = _parse_iso_utc(inc_run.get("finished_at") or inc_run.get("started_at"))
+
+    # 1. Completed receipt timestamp regression or loss.
+    if prior_success_ts is not None:
+        if inc_success_ts is not None and inc_success_ts < prior_success_ts:
+            return True
+        if inc_success_ts is None:
+            if inc_run_ts is None or (prior_run_ts is not None and inc_run_ts <= prior_run_ts):
+                return True
+
+    # 2. Latest run / receipt timestamp regression.
+    if prior_run_ts is not None and inc_run_ts is not None and inc_run_ts < prior_run_ts:
+        return True
+
+    # 3. Source timestamp regression when last_success_at did not advance.
+    prior_source_ts = _parse_iso_utc(prior_fresh.get("source_timestamp"))
+    inc_source_ts = _parse_iso_utc(freshness.get("source_timestamp"))
+    success_advanced = (
+        prior_success_ts is not None and inc_success_ts is not None and inc_success_ts > prior_success_ts
+    )
+    if prior_source_ts is not None and inc_source_ts is not None and not success_advanced:
+        if inc_source_ts < prior_source_ts:
+            return True
+
+    # 4. Same-second / untimestamped different run id against an already runtime-observed prior.
+    if (
+        bool(_RUNTIME_OBSERVED_REASONS.intersection(prior.reasons))
+        and prior_run_id
+        and inc_run_id
+        and inc_run_id != prior_run_id
+    ):
+        run_advanced = prior_run_ts is not None and inc_run_ts is not None and inc_run_ts > prior_run_ts
+        if not run_advanced and not success_advanced:
+            return True
+
+    # 5. Receipt-bound freshness_input pointer disagreement without strictly newer timestamps.
+    prior_input = (prior.usage or {}).get("freshness_input") if isinstance(prior.usage, Mapping) else None
+    prior_input_run_id = str(prior_input.get("run_id") or "").strip() if isinstance(prior_input, Mapping) else ""
+    if prior_input_run_id and inc_run_id and inc_run_id != prior_input_run_id:
+        run_advanced = prior_run_ts is not None and inc_run_ts is not None and inc_run_ts > prior_run_ts
+        if not run_advanced and not success_advanced:
+            return True
+
+    return False
+
+
 def build_unoffered_collector_observed_state(
     *,
     prior: SourceObservedState | None,
@@ -1836,7 +1922,8 @@ def build_unoffered_collector_observed_state(
     """Project an unoffered/paused Collector offering onto the instance's observed state.
 
     Preserves desired lifecycle, credential boundaries (no unearned READY/valid), and previous
-    successful receipts; never manufactures an ingest run or receipt.
+    successful receipts; never manufactures an ingest run or receipt and never replaces a newer
+    completed receipt, lineage, watermark, or desired scope with stale pre-read freshness.
     """
     from services.source_ingestion.source_management_models import (
         CanaryState,
@@ -1847,7 +1934,31 @@ def build_unoffered_collector_observed_state(
         ValidationState,
     )
 
-    fresh_status = str(freshness.get("status") or "")
+    prior_fresh = dict(prior.freshness) if prior is not None and isinstance(prior.freshness, Mapping) else {}
+    prior_last_run = dict(prior.last_run) if prior is not None and isinstance(prior.last_run, Mapping) else {}
+    stale_freshness = _freshness_is_stale_for_prior(prior, freshness)
+
+    if stale_freshness:
+        fresh_status = str(prior_fresh.get("status") or "")
+        observed_freshness = dict(prior_fresh)
+    else:
+        fresh_status = str(freshness.get("status") or prior_fresh.get("status") or "")
+        age = freshness.get("age_seconds")
+        observed_freshness = {
+            "last_success_at": freshness.get("last_success_at") or prior_fresh.get("last_success_at"),
+            "watermark": (
+                freshness.get("last_watermark")
+                if freshness.get("last_watermark") is not None
+                else prior_fresh.get("watermark")
+            ),
+            "age_seconds": age if isinstance(age, int) and age >= 0 else None,
+            "sla_seconds": prior_fresh.get("sla_seconds") or freshness.get("stale_threshold_seconds") or 86400,
+            "status": fresh_status or None,
+            "stale": bool(freshness.get("stale")) if "stale" in freshness else bool(prior_fresh.get("stale")),
+            "source_timestamp": freshness.get("source_timestamp") or prior_fresh.get("source_timestamp"),
+            "next_due_at": freshness.get("next_due_at") or prior_fresh.get("next_due_at"),
+        }
+
     collector_status, bounded_reason, primary_reason = _normalize_unoffered_collector_reason(offering)
     reasons: list[str] = [primary_reason, COLLECTOR_OFFERING_REASON, f"freshness:{fresh_status or 'unknown'}"]
 
@@ -1871,29 +1982,16 @@ def build_unoffered_collector_observed_state(
         "deployment_sha": os.getenv("PANTHEON_DEPLOYMENT_SHA", "").strip() or "unknown",
         "state": "active",
     }
-    prior_fresh = dict(prior.freshness) if prior is not None else {}
-    age = freshness.get("age_seconds")
-    observed_freshness = {
-        "last_success_at": freshness.get("last_success_at") or prior_fresh.get("last_success_at"),
-        "watermark": (
-            freshness.get("last_watermark")
-            if freshness.get("last_watermark") is not None
-            else prior_fresh.get("watermark")
-        ),
-        "age_seconds": age if isinstance(age, int) and age >= 0 else None,
-        "sla_seconds": prior_fresh.get("sla_seconds") or freshness.get("stale_threshold_seconds") or 86400,
-        "status": fresh_status or prior_fresh.get("status"),
-        "stale": bool(freshness.get("stale")) if "stale" in freshness else bool(prior_fresh.get("stale")),
-        "source_timestamp": freshness.get("source_timestamp") or prior_fresh.get("source_timestamp"),
-        "next_due_at": freshness.get("next_due_at") or prior_fresh.get("next_due_at"),
-    }
 
     latest_run = freshness.get("latest_run") if isinstance(freshness.get("latest_run"), Mapping) else {}
     latest_receipt = freshness.get("latest_receipt") if isinstance(freshness.get("latest_receipt"), Mapping) else {}
-    prior_last_run = dict(prior.last_run) if prior is not None and isinstance(prior.last_run, Mapping) else {}
-    if latest_run.get("ingest_run_id"):
-        receipt_matches = latest_receipt.get("ingest_run_id") == latest_run.get("ingest_run_id")
+    if stale_freshness:
         last_run: dict[str, Any] = {
+            k: v for k, v in prior_last_run.items() if k not in _OFFERING_LAST_RUN_KEYS
+        }
+    elif latest_run.get("ingest_run_id"):
+        receipt_matches = latest_receipt.get("ingest_run_id") == latest_run.get("ingest_run_id")
+        last_run = {
             "ingest_run_id": latest_run.get("ingest_run_id"),
             "status": latest_run.get("status"),
             "trigger_type": latest_run.get("trigger_type"),
@@ -1918,9 +2016,7 @@ def build_unoffered_collector_observed_state(
         }
     else:
         last_run = {
-            k: v
-            for k, v in prior_last_run.items()
-            if k not in {"collector_offered", "collector_status", "paused_reason", "offering_reason"}
+            k: v for k, v in prior_last_run.items() if k not in _OFFERING_LAST_RUN_KEYS
         }
     last_run["collector_offered"] = False
     if collector_status:
@@ -1934,9 +2030,35 @@ def build_unoffered_collector_observed_state(
     revision = prior.observed_revision if reuse else ((prior.observed_revision + 1) if prior is not None else 1)
     usage = dict(prior.usage) if prior is not None else {}
     usage["credential"] = credential_flags
+    if not stale_freshness and isinstance(usage.get("freshness_input"), Mapping):
+        prior_success_ts = _parse_iso_utc(prior_fresh.get("last_success_at"))
+        inc_success_ts = _parse_iso_utc(observed_freshness.get("last_success_at"))
+        ptr_run_id = str(usage["freshness_input"].get("run_id") or "").strip()
+        new_run_id = str(last_run.get("ingest_run_id") or "").strip()
+        if (
+            prior_success_ts is not None
+            and inc_success_ts is not None
+            and inc_success_ts > prior_success_ts
+            and new_run_id
+            and ptr_run_id
+            and ptr_run_id != new_run_id
+            and str(last_run.get("status") or "").lower() == "completed"
+        ):
+            usage.pop("freshness_input", None)
+
+    resolved_desired_revision = (
+        max(int(desired.revision), int(prior.desired_revision)) if prior is not None else int(desired.revision)
+    )
+    resolved_observed_at = observed_at or _utc_now()
+    if prior is not None:
+        prior_obs_ts = _parse_iso_utc(prior.observed_at)
+        inc_obs_ts = _parse_iso_utc(resolved_observed_at)
+        if prior_obs_ts is not None and inc_obs_ts is not None and inc_obs_ts < prior_obs_ts:
+            resolved_observed_at = prior.observed_at
+
     return SourceObservedState(
         source_instance_id=instance.data_source_id,
-        desired_revision=desired.revision,
+        desired_revision=resolved_desired_revision,
         observed_revision=revision,
         reconciliation_status=ReconciliationStatus.DRIFTED,
         effective_lifecycle=(
@@ -1960,7 +2082,7 @@ def build_unoffered_collector_observed_state(
         usage=usage,
         dependent_refs=tuple(prior.dependent_refs) if prior is not None else (),
         reasons=tuple(reasons),
-        observed_at=observed_at or _utc_now(),
+        observed_at=resolved_observed_at,
     )
 
 
@@ -1969,42 +2091,62 @@ def record_unoffered_collector_observed_state(
     *,
     connector_id: str,
     offering: Mapping[str, Any],
-    freshness: Mapping[str, Any],
+    freshness: Mapping[str, Any] | None = None,
+    freshness_provider: Callable[[], Mapping[str, Any] | None] | None = None,
     observed_at: str | None = None,
 ) -> SourceObservedState | None:
     """Bounded change-only write for an enabled Collector connector skipped with offered=False.
 
     Returns the saved snapshot when a write occurred, or None when unchanged/unregistered/disabled.
+    Reads instance/desired/prior atomically under the store thread lock (without full-store reload)
+    and evaluates ``freshness_provider`` after reading management prior when precomputed freshness
+    is not supplied. Stale pre-read freshness never replaces a newer completed receipt, lineage,
+    watermark, or desired scope.
     """
     if not isinstance(offering, Mapping) or offering.get("offered") is not False:
         return None
     if str(offering.get("reason") or "").strip().startswith(_UNDEFINED_RELEASE_PREFIX):
         return None
-    instance = store.get_instance_by_connector_id(connector_id)
-    if instance is None:
-        return None
-    if str(getattr(instance, "lifecycle_state", "") or "").strip().lower() == DataSourceLifecycleState.RETIRED.value:
-        return None
-    desired = store.get_desired_state(instance.data_source_id)
-    if desired is None:
-        return None
-    desired_lifecycle = (
-        desired.desired_lifecycle.value
-        if hasattr(desired.desired_lifecycle, "value")
-        else str(desired.desired_lifecycle)
-    )
-    if desired_lifecycle != DesiredLifecycleState.ENABLED.value:
-        return None
-    prior = store.get_latest_observed_snapshot(instance.data_source_id)
-    observed = build_unoffered_collector_observed_state(
-        prior=prior,
-        desired=desired,
-        instance=instance,
-        freshness=freshness,
-        offering=offering,
-        observed_at=observed_at,
-    )
-    if prior is not None and _observed_semantic_payload(prior) == _observed_semantic_payload(observed):
-        return None
-    store.save_run_observed_snapshot(observed)
-    return observed
+    store_lock = getattr(store, "_thread_lock", None)
+    with (store_lock if store_lock is not None else contextlib.nullcontext()):
+        instance = store.get_instance_by_connector_id(connector_id)
+        if instance is None:
+            return None
+        if str(getattr(instance, "lifecycle_state", "") or "").strip().lower() == DataSourceLifecycleState.RETIRED.value:
+            return None
+        desired = store.get_desired_state(instance.data_source_id)
+        if desired is None:
+            return None
+        desired_lifecycle = (
+            desired.desired_lifecycle.value
+            if hasattr(desired.desired_lifecycle, "value")
+            else str(desired.desired_lifecycle)
+        )
+        if desired_lifecycle != DesiredLifecycleState.ENABLED.value:
+            return None
+        prior = store.get_latest_observed_snapshot(instance.data_source_id)
+        if prior is not None and int(prior.desired_revision) > int(desired.revision):
+            return None
+        resolved_freshness: Mapping[str, Any] | None = freshness
+        if not isinstance(resolved_freshness, Mapping) and freshness_provider is not None:
+            resolved_freshness = freshness_provider()
+        if not isinstance(resolved_freshness, Mapping):
+            return None
+        observed = build_unoffered_collector_observed_state(
+            prior=prior,
+            desired=desired,
+            instance=instance,
+            freshness=resolved_freshness,
+            offering=offering,
+            observed_at=observed_at,
+        )
+        if prior is not None and _observed_semantic_payload(prior) == _observed_semantic_payload(observed):
+            return None
+        if (
+            prior is not None
+            and observed.observed_revision == prior.observed_revision
+            and observed_snapshot_regresses(prior, observed)
+        ):
+            return None
+        store.save_run_observed_snapshot(observed)
+        return observed
