@@ -96,3 +96,106 @@ def test_session_with_official_rows_is_noop_and_before_publication_does_not_proc
     result = _preflight(held, "2026-06-10T12:00:00Z")
     assert result["status"] == "noop" and result["reason"] == "already_fresh"
 
+
+def test_monitored_snapshot_universe_pending_closes_proceed_read_only_and_bind_session_symbols(
+    tmp_path, monkeypatch
+) -> None:
+    """TW-OFFICIAL-PENDING-CASH-REQUEST-BINDING-20261204: read-only SnapshotUniverse discovery."""
+    import json
+    from services.source_ingestion.connectors.taiwan_official import governed_taiwan_calendar_evidence
+    from services.source_ingestion.requirement_state import MARKET_SNAPSHOT_STORE_ENV
+    from services.source_ingestion.snapshot_universe import STATE_SCHEMA_VERSION
+    from services.source_ingestion.tests.test_tw_close_reconcile import DAILY_QUOTES_URL
+
+    for store_mode in ("journal", "sqlite"):
+        sub = tmp_path / store_mode
+        sub.mkdir()
+        snap_path = sub / "latest_market_snapshots.jsonl"
+        monkeypatch.setenv(MARKET_SNAPSHOT_STORE_ENV, store_mode)
+        monkeypatch.setenv("SOURCE_INGEST_LATEST_MARKET_SNAPSHOT_PATH", str(snap_path))
+
+        store = LatestMarketSnapshotStore(snap_path)
+        # Active Paper symbol already holds official close for 2026-06-10.
+        store.append_normalized_records(_official_records(), ingest_run_id="official", observed_at="2026-06-10T11:00:00Z")
+
+        # Monitored TPEx symbols outside active Paper hold provisional collector closes for 2026-06-10,
+        # plus one older prior-session monitored row (2026-06-08) and one non-universe row (9999.TPEX).
+        monitored_same_session = ("4563.TPEX", "6488.TPEX", "8069.TPEX")
+        for sym in monitored_same_session:
+            code = sym.rsplit(".", 1)[0]
+            store.append_normalized_records(
+                _collector_records(
+                    sub,
+                    [{**_row(SESSION, 999.0, url=DAILY_QUOTES_URL), "symbol": code, "exchange": "TPEX"}],
+                    source_id="collector-tw-tpex-price-history",
+                ),
+                ingest_run_id=f"collector-{code}",
+                observed_at="2026-06-10T07:00:00Z",
+            )
+        store.append_normalized_records(
+            _collector_records(
+                sub,
+                [{**_row("2026-06-08", 888.0, url=DAILY_QUOTES_URL), "symbol": "8299", "exchange": "TPEX"}],
+                source_id="collector-tw-tpex-price-history",
+            ),
+            ingest_run_id="collector-8299",
+            observed_at="2026-06-08T07:00:00Z",
+        )
+        store.append_normalized_records(
+            _collector_records(
+                sub,
+                [{**_row(SESSION, 777.0, url=DAILY_QUOTES_URL), "symbol": "9999", "exchange": "TPEX"}],
+                source_id="collector-tw-tpex-price-history",
+            ),
+            ingest_run_id="collector-9999",
+            observed_at="2026-06-10T07:00:00Z",
+        )
+
+        # Write governed SnapshotUniverse state containing active Paper + monitored TPEx + older 8299,
+        # deliberately excluding unmonitored 9999.TPEX.
+        universe_path = snap_path.with_name(snap_path.name + ".universe.json")
+        universe_payload = {
+            "schema_version": STATE_SCHEMA_VERSION,
+            "updated_at": "2026-06-10T07:05:00Z",
+            "members": {
+                "2330": {"symbol": "2330.TWSE", "last_requested_date": SESSION, "origin": "static"},
+                "4563": {"symbol": "4563.TPEX", "last_requested_date": SESSION, "origin": "request"},
+                "6488": {"symbol": "6488.TPEX", "last_requested_date": SESSION, "origin": "request"},
+                "8069": {"symbol": "8069.TPEX", "last_requested_date": SESSION, "origin": "request"},
+                "8299": {"symbol": "8299.TPEX", "last_requested_date": "2026-06-08", "origin": "request"},
+            },
+            "transitions": [],
+            "transitions_total": 0,
+        }
+        universe_bytes = json.dumps(universe_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        universe_path.write_bytes(universe_bytes)
+        mtime_before = universe_path.stat().st_mtime_ns
+
+        served_active = store.get(SYMBOL).to_public_dict()
+        served_active["calendar_evidence"] = {
+            **governed_taiwan_calendar_evidence(venue="TWSE", trade_date=SESSION),
+            "fetched_at": "2026-06-01T00:00:00Z",
+        }
+
+        # Before 07:00 Taipei next morning: does not proceed for 2026-06-10 (note 2026-06-08 is already due).
+        # Verify strictly with only same-session monitored closes for the 07:00 publication gate first:
+        early = _run_pinned_taiwan_preflight("2026-06-10T22:59:00Z", {SYMBOL: served_active}, symbols=SYMBOL)
+        assert early["status"] == "proceed"
+        assert early["pending_session_symbols"] == []
+        assert early["prior_session_pending"] == {"2026-06-08": ["8299.TPEX"]}
+
+        # After 07:00 Taipei next morning (07:30 Taipei): exact same-session monitored TPEx symbols bind.
+        after = _run_pinned_taiwan_preflight("2026-06-10T23:30:00Z", {SYMBOL: served_active}, symbols=SYMBOL)
+        assert after["status"] == "proceed"
+        assert after["reason"] == "official_rows_missing_collector_only"
+        assert after["session_date"] == SESSION
+        assert after["pending_session_symbols"] == ["4563.TPEX", "6488.TPEX", "8069.TPEX"]
+        assert after["prior_session_pending"] == {"2026-06-08": ["8299.TPEX"]}
+        assert after["pending_trade_dates"] == ["2026-06-08", SESSION]
+        assert "9999.TPEX" not in after["symbols"]
+        assert "9999.TPEX" not in after["pending_session_symbols"]
+
+        # Read-only guarantee: universe.json was neither touched nor modified.
+        assert universe_path.read_bytes() == universe_bytes
+        assert universe_path.stat().st_mtime_ns == mtime_before
+

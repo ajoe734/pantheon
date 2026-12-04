@@ -230,10 +230,16 @@ def _attach_run_metadata(record: SourceRecord, *, token: str, request: Mapping[s
             metadata.setdefault("ingest_job", job)
             if "dataset" in job:
                 metadata.setdefault("dataset", job["dataset"])
-            if "run_date" in job:
-                metadata.setdefault("as_of_date", job["run_date"])
-            if "date" in job:
-                metadata.setdefault("as_of_date", job["date"])
+            # Daily cash bars carry their own authoritative row date (priority history
+            # spans multiple sessions and an older official row must never be stamped
+            # with the job's run_date, which storage date-keying prefers over ``date``).
+            if metadata.get("dataset") != "tw_price_daily" or not (
+                metadata.get("date") or metadata.get("event_time") or metadata.get("trade_date")
+            ):
+                if "run_date" in job:
+                    metadata.setdefault("as_of_date", job["run_date"])
+                if "date" in job:
+                    metadata.setdefault("as_of_date", job["date"])
             symbol = _single_symbol(job)
             if symbol:
                 metadata.setdefault("symbol", symbol)
