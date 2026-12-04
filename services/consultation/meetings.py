@@ -42,6 +42,11 @@ import uuid
 
 from services.persona import consult_triggers
 
+from .meeting_outputs import (
+    is_search_case_item,
+    normalize_public_source_error,
+    validate_public_meeting_item,
+)
 from .workflow_state import recovery_exhausted
 from .models import (
     ActorRef,
@@ -1834,6 +1839,8 @@ def validate_position_citations(
     claims: Sequence[Any],
     allowed_case_ids: set[str],
     allowed_own_preread_ids: set[str],
+    proposals: Sequence[Any] = (),
+    summary_evidence_refs: Sequence[Any] = (),
 ) -> Optional[str]:
     """Verify every claim and position citation references only the shared case file or own pre-read (AC4)."""
     allowed = allowed_case_ids | allowed_own_preread_ids
@@ -1843,6 +1850,10 @@ def validate_position_citations(
     for cid in clean_citations:
         if cid not in allowed:
             return f"citation_outside_case_file_or_own_pre_read:{cid}"
+    for ref in summary_evidence_refs or []:
+        ref_str = str(ref).strip()
+        if ref_str and ref_str not in allowed:
+            return f"summary_citation_outside_case_file_or_own_pre_read:{ref_str}"
     for claim in claims or []:
         if not isinstance(claim, Mapping):
             return "claim_malformed"
@@ -1853,6 +1864,15 @@ def validate_position_citations(
             ref_str = str(ref).strip()
             if not ref_str or ref_str not in allowed:
                 return f"claim_citation_outside_case_file_or_own_pre_read:{ref_str}"
+    for prop in proposals or []:
+        if not isinstance(prop, Mapping):
+            continue
+        prop_cits = prop.get("citations")
+        if isinstance(prop_cits, list):
+            for ref in prop_cits:
+                ref_str = str(ref).strip()
+                if ref_str and ref_str not in allowed:
+                    return f"proposal_citation_outside_case_file_or_own_pre_read:{ref_str}"
     return None
 
 
@@ -1860,17 +1880,52 @@ def anonymise_round_positions(
     positions: Sequence[Mapping[str, Any]],
     *,
     allowed_case_ids: set[str],
+    blocked_aliases: Optional[set[str]] = None,
 ) -> List[Dict[str, Any]]:
-    """Strip persona_id and any private/persona-identifying fields for Round 2 cross-visibility."""
-    default_case_id = next(iter(sorted(allowed_case_ids)), "case-item-1")
+    """Strip persona_id and any private/persona-identifying fields for Round 2/3 cross-visibility."""
+    blocked = set(blocked_aliases or ())
+    effective_allowed = allowed_case_ids - blocked if blocked else allowed_case_ids
+    default_case_id = next(iter(sorted(effective_allowed)), "case-item-1")
     anonymised: List[Dict[str, Any]] = []
-    for idx, pos in enumerate(positions):
+    for idx, raw_pos in enumerate(positions):
+        orig_citations = list(raw_pos.get("citations") or [])
+        pos = _filter_position_for_prompt(raw_pos, blocked) if blocked else raw_pos
         role = str(pos.get("role") or "participant")
         style = str(pos.get("style") or "general")
         label = str(pos.get("label") or f"role:{role}|style:{style}#{idx + 1}")
-        shared_citations = [
-            str(c) for c in (pos.get("citations") or []) if str(c) in allowed_case_ids
-        ] or [default_case_id]
+        filtered_citations = [
+            str(c)
+            for c in (pos.get("citations") or [])
+            if str(c) in effective_allowed
+            and (not blocked or not _secondary_ref_matches_blocked(c, blocked))
+        ]
+        all_citations_blocked = (
+            bool(blocked)
+            and bool(orig_citations)
+            and all(_secondary_ref_matches_blocked(c, blocked) for c in orig_citations)
+        )
+        shared_citations = (
+            filtered_citations
+            if (filtered_citations or all_citations_blocked)
+            else [default_case_id]
+        )
+        sanitized_proposals: List[Dict[str, Any]] = []
+        for p in (pos.get("proposals") or []):
+            if not isinstance(p, Mapping):
+                continue
+            cleaned_prop = {
+                k: v
+                for k, v in p.items()
+                if k not in {"sponsor_persona_id", "persona_id"}
+            }
+            if isinstance(cleaned_prop.get("citations"), list):
+                cleaned_prop["citations"] = [
+                    str(c)
+                    for c in cleaned_prop["citations"]
+                    if str(c) in effective_allowed
+                    and (not blocked or not _secondary_ref_matches_blocked(c, blocked))
+                ]
+            sanitized_proposals.append(cleaned_prop)
         anonymised.append(
             {
                 "label": label,
@@ -1879,15 +1934,7 @@ def anonymise_round_positions(
                 "stance": str(pos.get("stance") or ""),
                 "confidence": float(pos.get("confidence", 0.7)),
                 "citations": shared_citations,
-                "proposals": [
-                    {
-                        k: v
-                        for k, v in p.items()
-                        if k not in {"sponsor_persona_id", "persona_id"}
-                    }
-                    for p in (pos.get("proposals") or [])
-                    if isinstance(p, Mapping)
-                ],
+                "proposals": sanitized_proposals,
             }
         )
     return anonymised
@@ -3100,7 +3147,8 @@ _MEETING_FROZEN_STATUSES = frozenset({"closed", "refused", "review"})
 _PRIVATE_EVIDENCE_MARKERS = frozenset({"persona_private", "private", "user_private", "private_memory"})
 # Authorized provenance carried verbatim from the caller's evidence item.
 _EVIDENCE_PROVENANCE_KEYS = ("ticket_id", "origin_meeting_id", "tenant_id", "source_context",
-                             "visibility_scope", "relevance_scope", "source_ref", "source_url")
+                             "visibility_scope", "relevance_scope", "source_ref", "source_url",
+                             "evidence_bundle_id", "source_kind")
 
 
 def _evidence_body(item: Mapping[str, Any], chair: str = "") -> Dict[str, Any]:
@@ -4120,6 +4168,612 @@ def _restore_action_review_state(store: Any, meeting: Dict[str, Any]) -> None:
         meeting["action_review_scan"] = previous.get("action_review_scan") or {}
 
 
+def _item_primary_aliases(item: Mapping[str, Any], *, is_search: bool) -> set[str]:
+    """Primary identity aliases owned by a shared case/evidence item.
+
+    Search-owned excerpts own their ``evidence_bundle_id`` and legacy
+    ``evidence:search_excerpt:<source_id>`` aliases. Other owners (e.g. a
+    Research note referencing a dependent bundle) own only their own IDs.
+    """
+    aliases: set[str] = set()
+    keys = ("item_id", "id", "source_id", "evidence_bundle_id") if is_search else ("item_id", "id", "source_id")
+    for key in keys:
+        val = str(item.get(key) or "").strip()
+        if val:
+            aliases.add(val)
+    if is_search:
+        sid = str(item.get("source_id") or "").strip()
+        if sid:
+            aliases.add(f"evidence:search_excerpt:{sid}")
+        item_id_val = str(item.get("item_id") or item.get("id") or "").strip()
+        if item_id_val.startswith("evidence:search_excerpt:"):
+            bare = item_id_val[len("evidence:search_excerpt:"):].strip()
+            if bare:
+                aliases.add(bare)
+    return aliases
+
+
+def _mapping_ref_aliases(entry: Mapping[str, Any]) -> set[str]:
+    """Extract reference identity aliases from a mapping entry in cited_refs/citations."""
+    aliases: set[str] = set()
+    for sub_key in ("item_id", "id", "source_id", "artifact_id", "evidence_bundle_id"):
+        val = str(entry.get(sub_key) or "").strip()
+        if val:
+            aliases.add(val)
+            if val.startswith("evidence:search_excerpt:"):
+                bare = val[len("evidence:search_excerpt:"):].strip()
+                if bare:
+                    aliases.add(bare)
+    sid = str(entry.get("source_id") or "").strip()
+    if sid:
+        aliases.add(f"evidence:search_excerpt:{sid}")
+    return aliases
+
+
+def _item_secondary_aliases(item: Mapping[str, Any]) -> set[str]:
+    """Secondary citation/cited_ref aliases carried on a shared case/evidence item."""
+    aliases: set[str] = set()
+    for seq_key in ("cited_refs", "citations"):
+        seq = item.get(seq_key)
+        if isinstance(seq, (list, tuple, set)):
+            for entry in seq:
+                if isinstance(entry, Mapping):
+                    aliases.update(_mapping_ref_aliases(entry))
+                else:
+                    val = str(entry or "").strip()
+                    if val:
+                        aliases.add(val)
+    return aliases
+
+
+def _item_all_aliases(item: Mapping[str, Any], *, is_search: bool) -> set[str]:
+    """Collect all citation aliases exposed by a shared case/evidence item."""
+    return _item_primary_aliases(item, is_search=is_search) | _item_secondary_aliases(item)
+
+
+def _item_owner_label(item: Mapping[str, Any], *, is_search: bool) -> str:
+    if is_search:
+        return "search"
+    return str(item.get("source_owner") or "case_file").strip() or "case_file"
+
+
+def _append_group_unavailable(group: Dict[str, Any], owner: str, reason: str) -> None:
+    unavail = [dict(u) for u in (group.get("unavailable") or []) if isinstance(u, Mapping)]
+    entry = {"owner": owner, "reason": reason}
+    if entry not in unavail:
+        unavail.append(entry)
+    group["unavailable"] = unavail
+
+
+def _recompute_group_status(group: Dict[str, Any]) -> None:
+    g_items = group.get("items") or []
+    g_unavail = [u for u in (group.get("unavailable") or []) if isinstance(u, Mapping)]
+    if g_unavail and not g_items:
+        group["status"] = "unavailable"
+        group["reason"] = "; ".join(f"{u.get('owner')}:{u.get('reason')}" for u in g_unavail)
+    elif g_unavail:
+        group["status"] = "partial"
+        group.pop("reason", None)
+    else:
+        group["status"] = "ok" if g_items else "empty"
+        group.pop("reason", None)
+
+
+def _secondary_ref_matches_blocked(entry: Any, blocked_aliases: set[str]) -> bool:
+    if isinstance(entry, Mapping):
+        return bool((_mapping_ref_aliases(entry) | _item_secondary_aliases(entry)) & blocked_aliases)
+    val = str(entry or "").strip()
+    if not val:
+        return False
+    if val in blocked_aliases:
+        return True
+    if val.startswith("evidence:search_excerpt:"):
+        bare = val[len("evidence:search_excerpt:"):].strip()
+        if bare and bare in blocked_aliases:
+            return True
+    elif f"evidence:search_excerpt:{val}" in blocked_aliases:
+        return True
+    return False
+
+
+_STRUCTURED_REF_SEQ_KEYS = (
+    "citations",
+    "cited_refs",
+    "evidence_refs",
+    "source_refs",
+    "summary_evidence_refs",
+)
+_STRUCTURED_REF_SCALAR_KEYS = (
+    "item_id",
+    "id",
+    "source_id",
+    "artifact_id",
+    "evidence_bundle_id",
+    "target_id",
+)
+
+
+def _strip_blocked_structured_refs(
+    value: Any,
+    blocked_aliases: set[str],
+    *,
+    _depth: int = 0,
+) -> Any:
+    """Recursively strip blocked structured citation/id references without altering prose."""
+    if not blocked_aliases or _depth > 4:
+        return value
+    if isinstance(value, Mapping):
+        out: Dict[str, Any] = {}
+        for k, v in value.items():
+            if k in _STRUCTURED_REF_SEQ_KEYS and isinstance(v, (list, tuple, set)):
+                out[k] = [
+                    entry
+                    for entry in v
+                    if not _secondary_ref_matches_blocked(entry, blocked_aliases)
+                ]
+            elif k in _STRUCTURED_REF_SCALAR_KEYS and _secondary_ref_matches_blocked(v, blocked_aliases):
+                continue
+            elif k == "claims" and isinstance(v, list):
+                kept_claims: List[Any] = []
+                for claim in v:
+                    if isinstance(claim, Mapping):
+                        filtered_claim = _filter_claim_for_prompt(claim, blocked_aliases)
+                        if filtered_claim is not None:
+                            kept_claims.append(filtered_claim)
+                    else:
+                        kept_claims.append(claim)
+                out[k] = kept_claims
+            elif isinstance(v, Mapping):
+                out[k] = _strip_blocked_structured_refs(v, blocked_aliases, _depth=_depth + 1)
+            elif isinstance(v, list):
+                out[k] = [
+                    _strip_blocked_structured_refs(el, blocked_aliases, _depth=_depth + 1)
+                    if isinstance(el, Mapping)
+                    else el
+                    for el in v
+                ]
+            else:
+                out[k] = v
+        return out
+    return value
+
+
+def _filter_claim_for_prompt(
+    claim: Mapping[str, Any],
+    blocked_aliases: set[str],
+) -> Optional[Dict[str, Any]]:
+    """Filter blocked refs from a structured claim; drop claim if all refs were blocked."""
+    out = copy.deepcopy(dict(claim))
+    had_refs = False
+    removed_any = False
+    remaining_refs = 0
+    for key in ("evidence_refs", "citations", "cited_refs", "source_refs"):
+        seq = out.get(key)
+        if isinstance(seq, (list, tuple, set)):
+            orig = list(seq)
+            if orig:
+                had_refs = True
+            kept = [r for r in orig if not _secondary_ref_matches_blocked(r, blocked_aliases)]
+            if len(kept) < len(orig):
+                removed_any = True
+            remaining_refs += len(kept)
+            out[key] = kept
+    for key in _STRUCTURED_REF_SCALAR_KEYS:
+        if key in out and _secondary_ref_matches_blocked(out[key], blocked_aliases):
+            out.pop(key, None)
+            removed_any = True
+    if removed_any and had_refs and remaining_refs == 0:
+        return None
+    return out
+
+
+def _filter_proposal_for_prompt(
+    proposal: Mapping[str, Any],
+    blocked_aliases: set[str],
+) -> Optional[Dict[str, Any]]:
+    """Filter blocked refs from a structured proposal; drop if all support was blocked."""
+    out = copy.deepcopy(dict(proposal))
+    had_refs = False
+    removed_any = False
+    removed_scalar = False
+    remaining_refs = 0
+    for key in ("citations", "cited_refs", "evidence_refs", "source_refs"):
+        seq = out.get(key)
+        if isinstance(seq, (list, tuple, set)):
+            orig = list(seq)
+            if orig:
+                had_refs = True
+            kept = [r for r in orig if not _secondary_ref_matches_blocked(r, blocked_aliases)]
+            if len(kept) < len(orig):
+                removed_any = True
+            remaining_refs += len(kept)
+            out[key] = kept
+    for key in _STRUCTURED_REF_SCALAR_KEYS:
+        if key in out and _secondary_ref_matches_blocked(out[key], blocked_aliases):
+            out.pop(key, None)
+            removed_any = True
+            removed_scalar = True
+    if isinstance(out.get("claims"), list):
+        kept_claims: List[Any] = []
+        for claim in out["claims"]:
+            if isinstance(claim, Mapping):
+                filtered = _filter_claim_for_prompt(claim, blocked_aliases)
+                if filtered is not None:
+                    kept_claims.append(filtered)
+            else:
+                kept_claims.append(claim)
+        out["claims"] = kept_claims
+    if isinstance(out.get("payload"), Mapping):
+        out["payload"] = _strip_blocked_structured_refs(out["payload"], blocked_aliases)
+    if (removed_any and had_refs and remaining_refs == 0) or (removed_scalar and remaining_refs == 0):
+        return None
+    return out
+
+
+def _filter_position_for_prompt(
+    position: Mapping[str, Any],
+    blocked_aliases: set[str],
+) -> Dict[str, Any]:
+    """Build a transient eligibility-filtered copy of a round position for later prompts."""
+    out = copy.deepcopy(dict(position))
+    if not blocked_aliases:
+        return out
+    for key in _STRUCTURED_REF_SEQ_KEYS:
+        seq = out.get(key)
+        if isinstance(seq, (list, tuple, set)):
+            out[key] = [
+                entry for entry in seq if not _secondary_ref_matches_blocked(entry, blocked_aliases)
+            ]
+    for key in ("accepted", "disputed"):
+        seq = out.get(key)
+        if isinstance(seq, (list, tuple, set)):
+            out[key] = [
+                entry for entry in seq if not _secondary_ref_matches_blocked(entry, blocked_aliases)
+            ]
+    if isinstance(out.get("claims"), list):
+        kept_claims: List[Any] = []
+        for claim in out["claims"]:
+            if isinstance(claim, Mapping):
+                filtered_claim = _filter_claim_for_prompt(claim, blocked_aliases)
+                if filtered_claim is not None:
+                    kept_claims.append(filtered_claim)
+            else:
+                kept_claims.append(claim)
+        out["claims"] = kept_claims
+    if isinstance(out.get("proposals"), list):
+        kept_proposals: List[Any] = []
+        for prop in out["proposals"]:
+            if isinstance(prop, Mapping):
+                filtered_prop = _filter_proposal_for_prompt(prop, blocked_aliases)
+                if filtered_prop is not None:
+                    kept_proposals.append(filtered_prop)
+            else:
+                kept_proposals.append(prop)
+        out["proposals"] = kept_proposals
+    return out
+
+
+def _filter_rounds_for_prompt(
+    rounds: Sequence[Mapping[str, Any]],
+    blocked_aliases: set[str],
+) -> List[Dict[str, Any]]:
+    """Build a transient eligibility-filtered rounds projection without mutating stored history."""
+    if not blocked_aliases:
+        return [dict(rec) for rec in rounds if isinstance(rec, Mapping)]
+    projected: List[Dict[str, Any]] = []
+    for rec in rounds:
+        if not isinstance(rec, Mapping):
+            continue
+        rec_copy = dict(rec)
+        positions = rec_copy.get("positions")
+        if isinstance(positions, list):
+            rec_copy["positions"] = [
+                _filter_position_for_prompt(pos, blocked_aliases)
+                if isinstance(pos, Mapping)
+                else pos
+                for pos in positions
+            ]
+        projected.append(rec_copy)
+    return projected
+
+
+def _filter_preread_for_prompt(
+    preread: Optional[Mapping[str, Any]],
+    blocked_aliases: set[str],
+) -> Optional[Dict[str, Any]]:
+    """Build a transient eligibility-filtered pre-read copy without mutating stored pre-read."""
+    if not isinstance(preread, Mapping):
+        return None
+    if not blocked_aliases:
+        return dict(preread)
+    out = copy.deepcopy(dict(preread))
+    if isinstance(out.get("entry_ids"), list):
+        out["entry_ids"] = [
+            eid for eid in out["entry_ids"] if not _secondary_ref_matches_blocked(eid, blocked_aliases)
+        ]
+    if isinstance(out.get("entries"), list):
+        out["entries"] = [
+            entry
+            for entry in out["entries"]
+            if not (
+                isinstance(entry, Mapping)
+                and (
+                    _secondary_ref_matches_blocked(entry.get("item_id"), blocked_aliases)
+                    or _secondary_ref_matches_blocked(entry.get("entry_id"), blocked_aliases)
+                    or _secondary_ref_matches_blocked(entry.get("source_id"), blocked_aliases)
+                )
+            )
+        ]
+    return out
+
+
+def _strip_blocked_aliases_from_item(item: Dict[str, Any], blocked_aliases: set[str]) -> Dict[str, Any]:
+    if not blocked_aliases:
+        return item
+    out = dict(item)
+    for seq_key in ("cited_refs", "citations"):
+        seq = out.get(seq_key)
+        if isinstance(seq, (list, tuple, set)):
+            out[seq_key] = [
+                entry
+                for entry in seq
+                if not _secondary_ref_matches_blocked(entry, blocked_aliases)
+            ]
+    return out
+
+
+def _strip_blocked_aliases_from_case(
+    case_file: Dict[str, Any],
+    items: List[Dict[str, Any]],
+    blocked_aliases: set[str],
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    if not blocked_aliases:
+        return case_file, items
+    out_case = dict(case_file)
+    if isinstance(out_case.get("groups"), Mapping):
+        groups_copy = dict(out_case["groups"])
+        for g_name, g_val in list(groups_copy.items()):
+            if isinstance(g_val, Mapping) and isinstance(g_val.get("items"), list):
+                grp = dict(g_val)
+                grp["items"] = [
+                    _strip_blocked_aliases_from_item(it, blocked_aliases)
+                    if isinstance(it, Mapping)
+                    else it
+                    for it in grp["items"]
+                ]
+                groups_copy[g_name] = grp
+        out_case["groups"] = groups_copy
+    if isinstance(out_case.get("items"), list):
+        out_case["items"] = [
+            _strip_blocked_aliases_from_item(it, blocked_aliases)
+            if isinstance(it, Mapping)
+            else it
+            for it in out_case["items"]
+        ]
+    out_items = [_strip_blocked_aliases_from_item(it, blocked_aliases) for it in items]
+    return out_case, out_items
+
+
+def _screen_formal_case_detailed(
+    *,
+    case_file: Mapping[str, Any],
+    case_file_items: Sequence[Mapping[str, Any]],
+    meeting: Mapping[str, Any],
+    tenant_id: str,
+    search_cache: dict,
+    env: Optional[Mapping[str, str]] = None,
+    extra_blocked_aliases: Optional[set[str]] = None,
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]], set[str], set[str], set[str], set[str], List[str]]:
+    """Screen shared case-file items via the single public reader policy without mutating stored records.
+
+    Reuses ``meeting_outputs.validate_public_meeting_item`` and ``is_search_case_item``
+    so formal effective opening/late case screening matches ``public_meeting_source`` on
+    owner identification, visibility/test/scope rules, non-empty excerpt content,
+    missing/ambiguous identity outcomes, and exact authenticated Search readback.
+    Secondary ``cited_refs``/``citations`` never enter ``eligible_primary_aliases`` and
+    therefore can never re-authorize a separately denied source.
+    Preserves original stored minutes, case_file, and digest on ``meeting``.
+    """
+    screened_case = copy.deepcopy(dict(case_file)) if isinstance(case_file, Mapping) else {}
+    eligible_primary_aliases: set[str] = set()
+    withheld_primary_aliases: set[str] = set()
+    withheld_secondary_aliases: set[str] = set()
+    withheld_reasons: List[str] = []
+    recorded_group_entries: set[Tuple[str, str]] = set()
+    unrecorded_entries: List[Tuple[str, str]] = []
+
+    raw_groups = screened_case.get("groups")
+    group_id_counts: Dict[str, int] = {}
+    if isinstance(raw_groups, Mapping):
+        for g_val in raw_groups.values():
+            if not isinstance(g_val, Mapping):
+                continue
+            for raw_it in g_val.get("items") or []:
+                if isinstance(raw_it, Mapping):
+                    iid = str(raw_it.get("item_id") or raw_it.get("id") or "").strip()
+                    if iid:
+                        group_id_counts[iid] = group_id_counts.get(iid, 0) + 1
+    top_id_counts: Dict[str, int] = {}
+    if isinstance(screened_case.get("items"), list):
+        for raw_it in screened_case["items"]:
+            if isinstance(raw_it, Mapping):
+                iid = str(raw_it.get("item_id") or raw_it.get("id") or "").strip()
+                if iid:
+                    top_id_counts[iid] = top_id_counts.get(iid, 0) + 1
+    ambiguous_ids: set[str] = {
+        iid for iid, count in group_id_counts.items() if count > 1
+    } | {
+        iid for iid, count in top_id_counts.items() if count > 1
+    }
+
+    def _check_item(raw_it: Mapping[str, Any]) -> Optional[str]:
+        iid = str(raw_it.get("item_id") or raw_it.get("id") or "").strip()
+        if not iid or iid in ambiguous_ids:
+            return "meeting_source_not_resolved"
+        try:
+            validate_public_meeting_item(
+                raw_it,
+                meeting=meeting,
+                case_file=case_file,
+                tenant=tenant_id,
+                item_id=iid,
+                source_cache=search_cache,
+                env=env,
+                persona_reader=False,
+                allow_meeting_action_ref=True,
+            )
+        except Exception as exc:
+            return normalize_public_source_error(exc)
+        return None
+
+    if isinstance(raw_groups, Mapping):
+        screened_groups: Dict[str, Any] = {}
+        for g_name, g_val in raw_groups.items():
+            if not isinstance(g_val, Mapping):
+                screened_groups[g_name] = g_val
+                continue
+            grp = dict(g_val)
+            kept_items: List[Dict[str, Any]] = []
+            group_unavail_entries: List[Tuple[str, str]] = []
+            for raw_it in grp.get("items") or []:
+                if not isinstance(raw_it, Mapping):
+                    continue
+                is_search = is_search_case_item(raw_it)
+                reason = _check_item(raw_it)
+                if reason is None:
+                    eligible_primary_aliases.update(_item_primary_aliases(raw_it, is_search=is_search))
+                    kept_items.append(dict(raw_it))
+                else:
+                    owner_label = _item_owner_label(raw_it, is_search=is_search)
+                    withheld_primary_aliases.update(_item_primary_aliases(raw_it, is_search=is_search))
+                    withheld_secondary_aliases.update(_item_secondary_aliases(raw_it))
+                    entry = (owner_label, reason)
+                    if entry not in group_unavail_entries:
+                        group_unavail_entries.append(entry)
+                    recorded_group_entries.add(entry)
+                    if reason not in withheld_reasons:
+                        withheld_reasons.append(reason)
+            if group_unavail_entries:
+                grp["items"] = kept_items
+                for owner_label, r in group_unavail_entries:
+                    _append_group_unavailable(grp, owner_label, r)
+                _recompute_group_status(grp)
+            screened_groups[g_name] = grp
+        screened_case["groups"] = screened_groups
+
+    if isinstance(screened_case.get("items"), list):
+        kept_top: List[Dict[str, Any]] = []
+        top_changed = False
+        for raw_it in screened_case["items"]:
+            if not isinstance(raw_it, Mapping):
+                continue
+            is_search = is_search_case_item(raw_it)
+            reason = _check_item(raw_it)
+            if reason is None:
+                eligible_primary_aliases.update(_item_primary_aliases(raw_it, is_search=is_search))
+                kept_top.append(dict(raw_it))
+            else:
+                top_changed = True
+                owner_label = _item_owner_label(raw_it, is_search=is_search)
+                withheld_primary_aliases.update(_item_primary_aliases(raw_it, is_search=is_search))
+                withheld_secondary_aliases.update(_item_secondary_aliases(raw_it))
+                entry = (owner_label, reason)
+                if entry not in recorded_group_entries and entry not in unrecorded_entries:
+                    unrecorded_entries.append(entry)
+                if reason not in withheld_reasons:
+                    withheld_reasons.append(reason)
+        if top_changed:
+            screened_case["items"] = kept_top
+
+    screened_items: List[Dict[str, Any]] = []
+    for raw_it in case_file_items or []:
+        if not isinstance(raw_it, Mapping):
+            continue
+        is_search = is_search_case_item(raw_it)
+        reason = _check_item(raw_it)
+        if reason is None:
+            eligible_primary_aliases.update(_item_primary_aliases(raw_it, is_search=is_search))
+            screened_items.append(dict(raw_it))
+        else:
+            owner_label = _item_owner_label(raw_it, is_search=is_search)
+            withheld_primary_aliases.update(_item_primary_aliases(raw_it, is_search=is_search))
+            withheld_secondary_aliases.update(_item_secondary_aliases(raw_it))
+            entry = (owner_label, reason)
+            if entry not in recorded_group_entries and entry not in unrecorded_entries:
+                unrecorded_entries.append(entry)
+            if reason not in withheld_reasons:
+                withheld_reasons.append(reason)
+
+    blocked_aliases = (
+        withheld_primary_aliases
+        | set(extra_blocked_aliases or ())
+        | (withheld_secondary_aliases - eligible_primary_aliases)
+    )
+    if blocked_aliases:
+        screened_case, screened_items = _strip_blocked_aliases_from_case(
+            screened_case,
+            screened_items,
+            blocked_aliases,
+        )
+
+    if unrecorded_entries and isinstance(screened_case.get("groups"), Mapping) and isinstance(
+        screened_case["groups"].get("evidence"), Mapping
+    ):
+        ev_grp = dict(screened_case["groups"]["evidence"])
+        existing_entries = {
+            (str(u.get("owner") or ""), str(u.get("reason") or ""))
+            for u in (ev_grp.get("unavailable") or [])
+            if isinstance(u, Mapping)
+        }
+        added = False
+        for owner_label, r in unrecorded_entries:
+            if (owner_label, r) not in existing_entries:
+                _append_group_unavailable(ev_grp, owner_label, r)
+                added = True
+        if added:
+            _recompute_group_status(ev_grp)
+            screened_case["groups"]["evidence"] = ev_grp
+
+    return (
+        screened_case,
+        screened_items,
+        eligible_primary_aliases,
+        withheld_primary_aliases,
+        withheld_secondary_aliases,
+        blocked_aliases,
+        withheld_reasons,
+    )
+
+
+def _screen_formal_case_for_prompts(
+    *,
+    case_file: Mapping[str, Any],
+    case_file_items: Sequence[Mapping[str, Any]],
+    meeting: Mapping[str, Any],
+    tenant_id: str,
+    search_cache: dict,
+    env: Optional[Mapping[str, str]] = None,
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]], set[str], set[str], List[str]]:
+    """Screen shared case-file items via the single public reader policy without mutating stored records."""
+    (
+        screened_case,
+        screened_items,
+        eligible_primary_aliases,
+        _withheld_primary_aliases,
+        _withheld_secondary_aliases,
+        blocked_aliases,
+        withheld_reasons,
+    ) = _screen_formal_case_detailed(
+        case_file=case_file,
+        case_file_items=case_file_items,
+        meeting=meeting,
+        tenant_id=tenant_id,
+        search_cache=search_cache,
+        env=env,
+    )
+    return screened_case, screened_items, eligible_primary_aliases, blocked_aliases, withheld_reasons
+
+
 def execute_persona_meeting(
     *,
     store: Any,
@@ -4256,11 +4910,14 @@ def execute_persona_meeting(
         str(i.get("item_id")) for i in meeting.get("new_evidence") or []
         if isinstance(i, Mapping) and str(i.get("item_id")) not in _opening_ids
     }
+    opening_case_file: Dict[str, Any] = case_file
+    opening_case_file_items: List[Dict[str, Any]] = case_file_items
     if _late_ids:
-        full_case_file, full_case_file_items = case_file, case_file_items
-        case_file_items = [i for i in full_case_file_items if str(i.get("item_id") or i.get("id")) not in _late_ids]
-        case_file = copy.deepcopy(dict(full_case_file))
-        _g = dict((case_file.get("groups") or {}))
+        opening_case_file_items = [
+            i for i in case_file_items if str(i.get("item_id") or i.get("id")) not in _late_ids
+        ]
+        opening_case_file = copy.deepcopy(dict(case_file))
+        _g = dict((opening_case_file.get("groups") or {}))
         if isinstance(_g.get("evidence"), Mapping):
             _eg = dict(_g["evidence"])
             _eg["items"] = [i for i in _eg.get("items") or []
@@ -4268,31 +4925,60 @@ def execute_persona_meeting(
             if meeting.get("opening_evidence_status"):
                 _eg["status"] = meeting["opening_evidence_status"]
             _g["evidence"] = _eg
-            case_file["groups"] = _g
+            opening_case_file["groups"] = _g
+
+    # Screen saved/supplied shared case items through the single consolidated public
+    # reader policy (meeting_outputs.validate_public_meeting_item) before any outbound
+    # prompt or citation validation. Stored meeting["case_file"], digest, and
+    # case_file_items remain untouched.
+    search_cache: dict = {}
+    (
+        prompt_case_file,
+        effective_case_items,
+        eligible_case_aliases,
+        withheld_primary_case_aliases,
+        withheld_secondary_case_aliases,
+        blocked_case_aliases,
+        _opening_withheld_reasons,
+    ) = _screen_formal_case_detailed(
+        case_file=opening_case_file,
+        case_file_items=opening_case_file_items,
+        meeting=meeting,
+        tenant_id=tenant_id,
+        search_cache=search_cache,
+    )
 
     allowed_case_ids = {
-        str(cid)
-        for item in case_file_items
+        str(cid).strip()
+        for item in effective_case_items
         for cid in (
             item.get("item_id"),
             item.get("source_id"),
-            *(item.get("cited_refs") or ()),
+            *(
+                ref
+                for ref in (item.get("cited_refs") or ())
+                if not isinstance(ref, Mapping)
+            ),
         )
-        if cid
+        if str(cid or "").strip()
     }
     if meeting.get("attribution_record_id"):
         allowed_case_ids.add(str(meeting["attribution_record_id"]))
     allowed_case_ids.update(f"meeting_action:{a['action_id']}" for a in meeting.get("prior_actions") or [])
+    if blocked_case_aliases:
+        allowed_case_ids -= blocked_case_aliases
     preread_ids_by_persona: Dict[str, set[str]] = {
-        str(pr["persona_id"]): set(str(eid) for eid in (pr.get("entry_ids") or []))
+        str(pr["persona_id"]): {
+            str(eid) for eid in (pr.get("entry_ids") or []) if str(eid) not in blocked_case_aliases
+        }
         for pr in pre_read
     }
     preread_by_persona: Dict[str, Dict[str, Any]] = {
         str(pr["persona_id"]): pr for pr in pre_read
     }
     default_case_id = (
-        str(case_file_items[0]["item_id"])
-        if case_file_items and case_file_items[0].get("item_id")
+        str(effective_case_items[0]["item_id"])
+        if effective_case_items and effective_case_items[0].get("item_id")
         else next(iter(sorted(allowed_case_ids)), f"facts:meeting_topic:{meeting_id}")
     )
 
@@ -4332,7 +5018,11 @@ def execute_persona_meeting(
         nonlocal calls_made
         round_positions: List[Dict[str, Any]] = []
         anonymised_prior = (
-            anonymise_round_positions(prior_positions, allowed_case_ids=allowed_case_ids)
+            anonymise_round_positions(
+                prior_positions,
+                allowed_case_ids=allowed_case_ids,
+                blocked_aliases=blocked_case_aliases,
+            )
             if prior_positions
             else []
         )
@@ -4376,7 +5066,9 @@ def execute_persona_meeting(
                 "round": round_no,
                 "topic": topic,
                 "agenda": meeting.get("agenda") or [topic],
-                "own_pre_read": preread_by_persona.get(pid),
+                "own_pre_read": _filter_preread_for_prompt(
+                    preread_by_persona.get(pid), blocked_case_aliases
+                ),
                 "prior_actions": meeting.get("prior_actions") or [],
                 "prior_action_evidence": meeting.get("prior_action_evidence") or [],
                 "prior_actions_source": meeting.get("prior_actions_source"),
@@ -4399,7 +5091,7 @@ def execute_persona_meeting(
                 "target_id": str(meeting.get("subject_ref") or meeting_id),
                 "task": topic,
                 "trace_id": trace_id,
-                "case_file": case_file,
+                "case_file": prompt_case_file,
                 "participant": {
                     "persona_id": pid,
                     "role": p["role"],
@@ -4428,11 +5120,15 @@ def execute_persona_meeting(
             if assigned_case and not position.get("assigned_case"):
                 position["assigned_case"] = assigned_case
 
+            ev_content_round = dict(getattr(contribution, "event_content", None) or {})
+            raw_summary_refs = ev_content_round.get("summary_evidence_refs")
             rejection = validate_position_citations(
                 citations=position.get("citations") or [],
                 claims=raw_claims,
                 allowed_case_ids=allowed_case_ids,
                 allowed_own_preread_ids=preread_ids_by_persona.get(pid, set()),
+                proposals=position.get("proposals") or (),
+                summary_evidence_refs=raw_summary_refs if isinstance(raw_summary_refs, list) else (),
             )
             if rejection is not None:
                 rej_record = {
@@ -4476,6 +5172,8 @@ def execute_persona_meeting(
             )
             for ev in contribution.evidence:
                 ev_id = str(ev.get("id") or default_case_id)
+                if ev_id in blocked_case_aliases:
+                    continue
                 att_id = f"cea-{meeting_id}-r{round_no}-{pid}-{hashlib.sha256(ev_id.encode()).hexdigest()[:8]}"
                 if store.get_evidence_attachment(att_id) is None:
                     store.put_evidence_attachment(
@@ -4498,6 +5196,8 @@ def execute_persona_meeting(
     rounds_recorded.append({"round": 1, "positions": r1_positions})
     meeting["round"] = 1
     meeting["rounds"] = rounds_recorded
+    if not hasattr(store, "freeze_evidence"):
+        merge_owner_chair_evidence(store.get_meeting(meeting_id), meeting)
     store.put_meeting(meeting)
 
     # Execute Round 2 (anonymised cross-visibility)
@@ -4505,6 +5205,8 @@ def execute_persona_meeting(
     rounds_recorded.append({"round": 2, "positions": r2_positions})
     meeting["round"] = 2
     meeting["rounds"] = rounds_recorded
+    if not hasattr(store, "freeze_evidence"):
+        merge_owner_chair_evidence(store.get_meeting(meeting_id), meeting)
     store.put_meeting(meeting)
 
     # Execute Round 3 ONLY when the chair recorded new evidence (AC2 & M3d)
@@ -4515,7 +5217,107 @@ def execute_persona_meeting(
     fresh = freezer(meeting_id)
     if isinstance(fresh, Mapping):
         merge_owner_chair_evidence(fresh, meeting)
-    new_evidence = list(meeting.get("new_evidence") or [])
+    raw_new_evidence = list(meeting.get("new_evidence") or [])
+    raw_new_by_id: Dict[str, Dict[str, Any]] = {
+        str(i.get("item_id")): dict(i)
+        for i in raw_new_evidence
+        if isinstance(i, Mapping) and i.get("item_id")
+    }
+    eligible_new_evidence: List[Dict[str, Any]] = []
+    withheld_new_entries: List[Tuple[str, str]] = []
+    withheld_new_reasons: List[str] = []
+    withheld_new_item_ids: List[str] = []
+    if raw_new_evidence:
+        # Refresh only the per-phase Search wall-clock deadline after Rounds 1-2 LLM calls,
+        # while retaining all cached opening verdicts and the shared 64-read cap.
+        search_cache.pop(("search_deadline", tenant_id), None)
+        owner_case_for_late = (
+            meeting.get("case_file") if isinstance(meeting.get("case_file"), Mapping) else case_file
+        )
+        late_withheld_primary_aliases: set[str] = set()
+        late_withheld_secondary_aliases: set[str] = set()
+        for item in raw_new_evidence:
+            if not isinstance(item, Mapping):
+                continue
+            is_search = is_search_case_item(item)
+            reason: Optional[str] = None
+            try:
+                validate_public_meeting_item(
+                    item,
+                    meeting=meeting,
+                    case_file=owner_case_for_late,
+                    tenant=tenant_id,
+                    source_cache=search_cache,
+                    persona_reader=False,
+                    allow_meeting_action_ref=True,
+                )
+            except Exception as exc:
+                reason = normalize_public_source_error(exc)
+            if reason is None:
+                eligible_case_aliases.update(_item_primary_aliases(item, is_search=is_search))
+                eligible_new_evidence.append(dict(item))
+            else:
+                owner_label = _item_owner_label(item, is_search=is_search)
+                late_withheld_primary_aliases.update(_item_primary_aliases(item, is_search=is_search))
+                late_withheld_secondary_aliases.update(_item_secondary_aliases(item))
+                entry = (owner_label, reason)
+                if entry not in withheld_new_entries:
+                    withheld_new_entries.append(entry)
+                if reason not in withheld_new_reasons:
+                    withheld_new_reasons.append(reason)
+                if item.get("item_id"):
+                    withheld_new_item_ids.append(str(item["item_id"]))
+        withheld_primary_case_aliases.update(late_withheld_primary_aliases)
+        withheld_secondary_case_aliases.update(late_withheld_secondary_aliases)
+        blocked_case_aliases = withheld_primary_case_aliases | (
+            withheld_secondary_case_aliases - eligible_case_aliases
+        )
+        if blocked_case_aliases:
+            eligible_new_evidence = [
+                _strip_blocked_aliases_from_item(it, blocked_case_aliases)
+                for it in eligible_new_evidence
+            ]
+            prompt_case_file, effective_case_items = _strip_blocked_aliases_from_case(
+                prompt_case_file,
+                effective_case_items,
+                blocked_case_aliases,
+            )
+            allowed_case_ids -= blocked_case_aliases
+            preread_ids_by_persona = {
+                pid: ids - blocked_case_aliases
+                for pid, ids in preread_ids_by_persona.items()
+            }
+            if _secondary_ref_matches_blocked(default_case_id, blocked_case_aliases):
+                default_case_id = (
+                    str(effective_case_items[0]["item_id"])
+                    if effective_case_items and effective_case_items[0].get("item_id")
+                    else next(iter(sorted(allowed_case_ids)), f"facts:meeting_topic:{meeting_id}")
+                )
+        if withheld_new_entries and isinstance(prompt_case_file.get("groups"), Mapping):
+            groups_copy = dict(prompt_case_file["groups"])
+            ev_grp = dict(
+                groups_copy.get("evidence")
+                or {"status": "empty", "items": [], "truncated": False, "unavailable": []}
+            )
+            for owner_label, r in withheld_new_entries:
+                _append_group_unavailable(ev_grp, owner_label, r)
+            _recompute_group_status(ev_grp)
+            groups_copy["evidence"] = ev_grp
+            prompt_case_file["groups"] = groups_copy
+        if not eligible_new_evidence and withheld_new_reasons:
+            multi_reason = (
+                "search_source_ineligible"
+                if all(o == "search" for o, _ in withheld_new_entries)
+                else "meeting_source_ineligible"
+            )
+            meeting["evidence_outcome"] = {
+                "status": "not_used",
+                "reason": withheld_new_reasons[0] if len(withheld_new_reasons) == 1 else multi_reason,
+                "reasons": list(withheld_new_reasons),
+                "item_ids": withheld_new_item_ids,
+            }
+
+    new_evidence = eligible_new_evidence
     if new_evidence:
         max_rounds_ev = int((meeting.get("usage") or {}).get("max_rounds_with_evidence") or 3)
         if max_rounds_ev < 3 or calls_made + len(participants) + 1 > max_calls:
@@ -4524,14 +5326,86 @@ def execute_persona_meeting(
                 "item_ids": [str(i.get("item_id")) for i in new_evidence if isinstance(i, Mapping)]}
             new_evidence = []
     if new_evidence:
+        stored_case_items = list(meeting.get("case_file_items") or [])
         for item in new_evidence:
-            if isinstance(item, Mapping) and item.get("item_id"):
-                allowed_case_ids.add(str(item["item_id"]))
-                if not any(ci.get("item_id") == item["item_id"] for ci in case_file_items):
-                    case_file_items.append(dict(item))
-        meeting["case_file_items"] = case_file_items
+            if isinstance(item, Mapping):
+                for cid in (
+                    item.get("item_id"),
+                    item.get("source_id"),
+                    *(
+                        ref
+                        for ref in (item.get("cited_refs") or ())
+                        if not isinstance(ref, Mapping)
+                    ),
+                ):
+                    cid_str = str(cid or "").strip()
+                    if cid_str and not _secondary_ref_matches_blocked(cid_str, blocked_case_aliases):
+                        allowed_case_ids.add(cid_str)
+                if item.get("item_id"):
+                    iid = str(item["item_id"])
+                    if not any(ci.get("item_id") == iid for ci in effective_case_items):
+                        effective_case_items.append(dict(item))
+                    if not any(ci.get("item_id") == iid for ci in stored_case_items):
+                        stored_case_items.append(dict(raw_new_by_id.get(iid) or item))
+        meeting["case_file_items"] = stored_case_items
         if isinstance(meeting.get("case_file"), Mapping):
-            case_file = meeting["case_file"]  # round 3 sees the same merged case context
+            # Re-screen merged owner case_file using the same search_cache so Round 3 and
+            # Chair Synthesis see eligible late items without exposing withheld items
+            # or mutating stored meeting["case_file"] / digest.
+            (
+                prompt_case_file,
+                effective_case_items,
+                r3_elig,
+                r3_wh_prim,
+                r3_wh_sec,
+                _r3_blocked,
+                _,
+            ) = _screen_formal_case_detailed(
+                case_file=meeting["case_file"],
+                case_file_items=effective_case_items,
+                meeting=meeting,
+                tenant_id=tenant_id,
+                search_cache=search_cache,
+                extra_blocked_aliases=blocked_case_aliases,
+            )
+            eligible_case_aliases.update(r3_elig)
+            withheld_primary_case_aliases.update(r3_wh_prim)
+            withheld_secondary_case_aliases.update(r3_wh_sec)
+            blocked_case_aliases = withheld_primary_case_aliases | (
+                withheld_secondary_case_aliases - eligible_case_aliases
+            )
+            if blocked_case_aliases:
+                new_evidence = [
+                    _strip_blocked_aliases_from_item(it, blocked_case_aliases)
+                    for it in new_evidence
+                ]
+                prompt_case_file, effective_case_items = _strip_blocked_aliases_from_case(
+                    prompt_case_file,
+                    effective_case_items,
+                    blocked_case_aliases,
+                )
+                allowed_case_ids -= blocked_case_aliases
+                preread_ids_by_persona = {
+                    pid: ids - blocked_case_aliases
+                    for pid, ids in preread_ids_by_persona.items()
+                }
+                if _secondary_ref_matches_blocked(default_case_id, blocked_case_aliases):
+                    default_case_id = (
+                        str(effective_case_items[0]["item_id"])
+                        if effective_case_items and effective_case_items[0].get("item_id")
+                        else next(iter(sorted(allowed_case_ids)), f"facts:meeting_topic:{meeting_id}")
+                    )
+            if withheld_new_entries and isinstance(prompt_case_file.get("groups"), Mapping):
+                groups_copy = dict(prompt_case_file["groups"])
+                ev_grp = dict(
+                    groups_copy.get("evidence")
+                    or {"status": "empty", "items": [], "truncated": False, "unavailable": []}
+                )
+                for owner_label, r in withheld_new_entries:
+                    _append_group_unavailable(ev_grp, owner_label, r)
+                _recompute_group_status(ev_grp)
+                groups_copy["evidence"] = ev_grp
+                prompt_case_file["groups"] = groups_copy
         r3_positions = _run_round(3, prior_positions=r2_positions, round_new_evidence=new_evidence)
         rounds_recorded.append({"round": 3, "positions": r3_positions})
         meeting["round"] = 3
@@ -4562,6 +5436,7 @@ def execute_persona_meeting(
             meeting_type=str(meeting["meeting_type"]),
         )
 
+    prompt_rounds = _filter_rounds_for_prompt(rounds_recorded, blocked_case_aliases)
     chair_participant = next(
         (p for p in participants if p["persona_id"] == chair_persona_id),
         participants[0],
@@ -4574,13 +5449,15 @@ def execute_persona_meeting(
         "phase": "synthesis",
         "topic": topic,
         "agenda": meeting.get("agenda") or [topic],
-        "rounds": rounds_recorded,
+        "rounds": prompt_rounds,
         "attribution_record": meeting.get("attribution_record"),
         "prior_actions": meeting.get("prior_actions") or [],
         "prior_action_evidence": meeting.get("prior_action_evidence") or [],
         "prior_actions_source": meeting.get("prior_actions_source"),
         "participant_action_capabilities": meeting.get("participant_action_capabilities") or [],
-        "own_pre_read": preread_by_persona.get(chair_persona_id),
+        "own_pre_read": _filter_preread_for_prompt(
+            preread_by_persona.get(chair_persona_id), blocked_case_aliases
+        ),
     }
     synth_ask: Dict[str, Any] = {
         "tenant_id": tenant_id,
@@ -4590,7 +5467,7 @@ def execute_persona_meeting(
         "target_id": str(meeting.get("subject_ref") or meeting_id),
         "task": topic,
         "trace_id": trace_id,
-        "case_file": case_file,
+        "case_file": prompt_case_file,
         "participant": {
             "persona_id": chair_persona_id,
             "role": chair_participant["role"],
@@ -4687,7 +5564,7 @@ def execute_persona_meeting(
         chair_persona_id=chair_persona_id,
         convened_by=meeting.get("convened_by") or {},
         participants=participants,
-        rounds=rounds_recorded,
+        rounds=prompt_rounds,
         raw_synthesis=raw_synthesis,
         allowed_case_ids=allowed_case_ids,
         chair_preread_ids=preread_ids_by_persona.get(chair_persona_id, set()),
@@ -4712,11 +5589,17 @@ def execute_persona_meeting(
                    action_decision_frozen=True)
     meeting["usage"]["calls"] = calls_made
     store.put_meeting(meeting)
-    return _close_persona_meeting(store=store, meeting=meeting, spec=spec, memory_url=memory_url)
+    return _close_persona_meeting(
+        store=store,
+        meeting=meeting,
+        spec=spec,
+        memory_url=memory_url,
+        default_case_id=default_case_id,
+    )
 
 
 def _close_persona_meeting(*, store: Any, meeting: Dict[str, Any], spec: Mapping[str, Any],
-                           memory_url: str) -> Dict[str, Any]:
+                           memory_url: str, default_case_id: Optional[str] = None) -> Dict[str, Any]:
     """Resume a frozen close without asking the model to adopt a different decision."""
     meeting_id, tenant_id = str(meeting["meeting_id"]), str(meeting["tenant_id"])
     meeting_code, topic = str(meeting["meeting_code"]), str(meeting["topic"])
@@ -4725,8 +5608,14 @@ def _close_persona_meeting(*, store: Any, meeting: Dict[str, Any], spec: Mapping
     synthesis = meeting["synthesis"]
     rejected_positions = meeting.get("rejected_positions") or []
     calls_made = int((meeting.get("usage") or {}).get("calls") or 0)
-    default_case_id = next((str(i["item_id"]) for i in meeting.get("case_file_items") or [] if i.get("item_id")),
-                           f"facts:meeting_topic:{meeting_id}")
+    default_case_id = default_case_id or next(
+        (
+            str(i["item_id"])
+            for i in meeting.get("case_file_items") or []
+            if isinstance(i, Mapping) and i.get("item_id") and not is_search_case_item(i)
+        ),
+        f"facts:meeting_topic:{meeting_id}",
+    )
 
     # Step 8: Record & publish Dissent Memo + Summary Memo in store
     now_closed = utc_now()
