@@ -5,7 +5,7 @@
   "delivery_state": "source and offline verification ready for independent review; not merged, deployed, or accepted",
   "problem_register_row": "Discovery W2 community theme handoff missing between verified social intake and L2 community_theme consumer (RC2 Discovery W2, SD §8.2/§8.5; docs/operations/problem-register.md)",
   "ownership_and_scope_recheck": {
-    "base_commit": "72ca22f078981371a7f35cf695a50649b7444cf3 (origin/dev)",
+    "base_commit": "b2fec3c7f55cce1a735fbc0f11c4f173a8ea77a8 (origin/dev)",
     "sole_existing_source_owner": "services/source_ingestion/connectors/collector_bundle.py",
     "live_tasks_naming_collector_bundle": [
       "COLLECTOR-INTAKE-RESOLVED-PARTIAL-CONTINUATION-20261202 (functional=done merged PR #8256, hosted=external_wait)",
