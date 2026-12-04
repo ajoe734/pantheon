@@ -14,10 +14,10 @@
   ],
   "source_baseline": {
     "target_branch": "origin/dev",
-    "base_commit_sha": "9a93a991e35404be1baeb18b7304736506ed10e5",
-    "merge_commit_sha": "a00a1cc0693f880e341374d96d189207ecbf7046",
-    "prior_approved_head_sha": "188b316e33aaa630eff2e37b7c01514bf8422613",
-    "prior_approved_base_sha": "b2fec3c7f55cce1a735fbc0f11c4f173a8ea77a8",
+    "base_commit_sha": "3e3795c610c0f691399ecfef6e462b2076b4b4ae",
+    "merge_commit_sha": "e1f30149d297987fbff4c0a6620e1cddd7818d26",
+    "prior_approved_head_sha": "fc6b3b20c54f56c8ad8a813c5b0a5a956cca6ab5",
+    "prior_approved_base_sha": "9a93a991e35404be1baeb18b7304736506ed10e5",
     "prior_harness_blob": "bb25fa2b11a4f8e73a289eae70dc32a4766f5c1a",
     "updated_harness_blob": "debcd6acdb3e6ca3ed5c01ecf5e38cd722397a90",
     "updated_workflow_blob": "37f9f5b7ce64d9dc24f08682104aa12ba5a47bd1",
@@ -25,16 +25,26 @@
   },
   "review": {
     "status": "pending",
-    "manifest_role": "owner evidence for independent exact-head review by Codex on PR #8425 after auto-integrator ci-red return on head 188b316e33aaa630eff2e37b7c01514bf8422613 (unrelated Service suites (misc) registry CPU benchmark flake in run 47298984907 job 144930119666), clean normal merge of current origin/dev (9a93a991e35404be1baeb18b7304736506ed10e5) via merge commit a00a1cc0693f880e341374d96d189207ecbf7046, and full bounded revalidation while preserving byte-identical harness, workflow, storage-manifest, and problem-register scope",
+    "manifest_role": "owner evidence for independent exact-head review by Codex on PR #8425 after DEC04_8425_RESUME_AFTER_AGORA_CI_FIX: clean normal merge of current origin/dev (3e3795c610c0f691399ecfef6e462b2076b4b4ae, which merged PR #8444 CI-AGORA-TRADER-REPORT-FIXTURE-CLOCK-20261204 head 8fb5e1c7efcec50a810d09fddddc5bb290a344ab at 2026-12-04T15:30:38Z after exact-head Branch CI 47358198629 passed shard 0 440/0 and Agora module 13/0) via merge commit e1f30149d297987fbff4c0a6620e1cddd7818d26, and full bounded revalidation while preserving byte-identical harness, workflow, storage-manifest, and problem-register scope",
     "prior_exact_approval_history": {
       "latest_prior_approval": {
+        "reviewer": "Codex",
+        "pr_number": 8425,
+        "approved_head_sha": "fc6b3b20c54f56c8ad8a813c5b0a5a956cca6ab5",
+        "frozen_base_sha": "9a93a991e35404be1baeb18b7304736506ed10e5",
+        "evidence_blob_sha": "505696821d3c20835a81bff926f5d5041c39d891",
+        "resume_marker": "DEC04_8425_RESUME_AFTER_AGORA_CI_FIX",
+        "return_reason": "Unrelated deterministic origin/dev CI-red in Test sweep (shard 0): PR #8425 CI run 47355111037 job 145120518693 (439 passed / 1 failed) passed all task tests and failed solely on services/control-plane/bff/tests/test_agora_servant_revisions_and_report.py (2 hardcoded 2026-11-27 fixture-clock failures crossing 7-day purge on 2026-12-04). Fixed independently by CI-AGORA-TRADER-REPORT-FIXTURE-CLOCK-20261204 (PR #8444 head 8fb5e1c7efcec50a810d09fddddc5bb290a344ab, merged to dev as 3e3795c610c0f691399ecfef6e462b2076b4b4ae). Merged current origin/dev (3e3795c610c0f691399ecfef6e462b2076b4b4ae) cleanly (e1f30149d297987fbff4c0a6620e1cddd7818d26) without rewriting published history; harness, workflow, storage-manifest, and problem-register scope remain byte-identical.",
+        "historical_note": "Retained as historical record only; prior approval does not carry to a changed head, so this new head requires fresh independent Codex approval and green required CI."
+      },
+      "earlier_codex_approval": {
         "reviewer": "Codex",
         "pr_number": 8425,
         "approved_head_sha": "188b316e33aaa630eff2e37b7c01514bf8422613",
         "frozen_base_sha": "b2fec3c7f55cce1a735fbc0f11c4f173a8ea77a8",
         "evidence_blob_sha": "be6196db9e940a710bd6e0a4adc0a26a56a2c5c6",
         "return_reason": "Auto-integrator source-owned return (ci-red): PR #8425 CI run 47298984907 job 144930119666 (Service suites (misc)) failed unchanged registry benchmark services/registry/test_strategy_summary_page_bounded.py::test_strategy_summary_page_cpu_reduction_over_3400_real_shape_strategy_families (63.9% vs >=70% CPU reduction; PR touches zero registry files). Merged current origin/dev (9a93a991e35404be1baeb18b7304736506ed10e5) cleanly (a00a1cc0693f880e341374d96d189207ecbf7046) to publish a fresh head and trigger a new CI run; harness, workflow, and storage-manifest blobs remain byte-identical.",
-        "historical_note": "Retained as historical record only; prior approval does not carry to a changed head, so this new head requires fresh independent Codex approval and green required CI."
+        "historical_note": "Retained as historical record only; superseded by later exact-head merges."
       },
       "earlier_codex2_approval": {
         "reviewer": "Codex2",
@@ -289,6 +299,26 @@
         "command": "timeout 60 .venv-pantheon/bin/python3 -m unittest scripts.test_check_storage_manifest && timeout 60 .venv-pantheon/bin/python3 scripts/check_storage_manifest.py --output /tmp/storage-manifest-report-all12-9a9.json && bare /usr/bin/python3 stdlib+manifest check && YAML/input-limit check && git diff --check origin/dev..HEAD && python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --delivery-class auto && python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
         "exit_code": 0,
         "result": "11 storage-manifest unit tests OK (3.421s); check_storage_manifest.py passed (389 entries, 0 failures); bare /usr/bin/python3 stdlib import OK (12 canonical loops, 5 hosted phases, 45 runtime_budgets); YAML OK (workflow_dispatch inputs=25); git diff --check clean; all 11 branch commits pass check_commit_trailers.py; harness/workflow/storage-manifest blobs byte-identical to prior Codex-approved head 188b316e33aaa630eff2e37b7c01514bf8422613; diff_budget prior to evidence refresh: production +210/-12 net +198, test +1853/-17 net +1836, docs/evidence +308/-0 net +308"
+      },
+      {
+        "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_agora_servant_revisions_and_report.py",
+        "exit_code": 0,
+        "result": "13 passed, 3 warnings in 13.92s on merged head e1f30149d297987fbff4c0a6620e1cddd7818d26 against current origin/dev 3e3795c610c0f691399ecfef6e462b2076b4b4ae (verifying the PR #8444 Agora fixture-clock fix is present and green locally)"
+      },
+      {
+        "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q tests/integration/l12/test_stimulus_cross_loop_deployed_e2e.py tests/unit/l12/test_hosted_stimulus_contract.py tests/unit/l12/test_hosted_domain_contract.py scripts/test_acceptance_workflows_truthful.py scripts/test_nonprod_restore_accepted_baseline.py scripts/test_ci_docs_only_change.py scripts/test_measure_hosted_storage.py",
+        "exit_code": 0,
+        "result": "272 passed, 2 skipped in 38.94s on merged head e1f30149d297987fbff4c0a6620e1cddd7818d26 against current origin/dev 3e3795c610c0f691399ecfef6e462b2076b4b4ae (the 2 skipped tests are the opt-in live-hosted gates)"
+      },
+      {
+        "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q scripts/test_isolated_l12_provider_workflow.py -k 'not (test_tempgit_multipayload_fetch_and_mismatch_guard or test_hosted_mode_is_explicit_and_mutually_exclusive or test_hosted_validation_guard_script)'",
+        "exit_code": 0,
+        "result": "22 passed, 3 deselected in 1.18s on merged head e1f30149d297987fbff4c0a6620e1cddd7818d26"
+      },
+      {
+        "command": "timeout 60 .venv-pantheon/bin/python3 -m unittest scripts.test_check_storage_manifest && timeout 60 .venv-pantheon/bin/python3 scripts/check_storage_manifest.py --output /tmp/storage-manifest-report-all12-3e3.json && bare /usr/bin/python3 stdlib+manifest check && YAML/input-limit check && git diff --check origin/dev..HEAD && python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --delivery-class auto && python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+        "exit_code": 0,
+        "result": "11 storage-manifest unit tests OK (3.747s); check_storage_manifest.py passed (389 entries, 0 failures); bare /usr/bin/python3 stdlib import OK (12 canonical loops, 5 hosted phases, 45 runtime_budgets); YAML OK (workflow_dispatch inputs=25); git diff --check clean; all 13 branch commits pass check_commit_trailers.py; harness/workflow/storage-manifest blobs byte-identical to prior Codex-approved head fc6b3b20c54f56c8ad8a813c5b0a5a956cca6ab5; diff_budget prior to evidence refresh: production +210/-12 net +198, test +1853/-17 net +1836, docs/evidence +343/-0 net +343"
       }
     ]
   },
