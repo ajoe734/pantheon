@@ -2,7 +2,7 @@
   "task_id": "TELEMETRY-PAPER-ACCOUNT-HISTORY-READ-FAILURE-DIAGNOSABLE-20261204",
   "owner": "Antigravity2",
   "reviewer": "Codex",
-  "recorded_utc": "2026-12-04T05:19:30Z",
+  "recorded_utc": "2026-12-04T05:36:00Z",
   "register_class": "RC2 binding-replacement / paper account zero-reset row (owner 77b586b6; registered in PR #8403)",
   "chain": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
   "merge_target": "dev",
@@ -13,11 +13,11 @@
     "deployed": "not_yet_deployed",
     "accepted": "pending_post_deploy_hosted_check"
   },
-  "independent_review": "Addressed Codex P2 runtime-budget acceptance gap on PR #8410 exact head bf734255d6a65cb74778b0f23a8e92563df17418 (functional review already passed). Registered the rate-limited WARNING diagnostic emitter, its bounded in-memory rate-limit map (_read_failure_log_last_at), and the in-place runtime_summaries.json error_class diagnostic fields in docs/operations/storage-manifest.json (runtime_budgets) and docs/operations/storage-manifest.md with offline-measured byte/RAM figures and hosted cadence/count/growth. Replaced the unverified Docker json-file log-rotation cap claim with the truthful repository/hosted status: docker-compose.yml (services.telemetry lines 1464-1505) configures no logging max-size/max-file cap and no verified hosted /etc/docker/daemon.json numeric cap is established in repo evidence (prior hosted observation in docs/deployment/evidence/COMPAT-RESIDUAL-HOSTED-ACCEPT-20261111/evidence.json recorded driver=json-file only); container logs are discarded on container recreation (docs/operations/problem-register.md:1047) and the absence of a declared Docker log-rotation cap is recorded truthfully as an existing RC3 container-runtime hygiene residual outside this task (no unrelated deployment gate added). Re-ran check_storage_manifest.py, storage-manifest unit tests, and all focused telemetry/related suites on base 9ff0e0d0664549f6f4098bbfcf06da77c72385e9 and prepared a fresh exact head for independent Codex review.",
+  "independent_review": "Addressed Codex P2 AC2 rate-limit saturation finding on PR #8410 exact head 230ebb8c9a6cd9035494940f0451cf192d682a1c (base 9ff0e0d0664549f6f4098bbfcf06da77c72385e9). Replaced oldest-key eviction in CanonicalFillHistoryReader._log_durable_history_read_failure (services/telemetry/ingest_svc.py) with a fail-closed saturation policy: expired entries ((now - ts) >= 300.0) are pruned first, and if active tracked keys remain at _READ_FAILURE_LOG_MAX_KEYS (256), untracked keys are suppressed without evicting any unexpired suppression entry until slots expire. Keys are also normalized through _sanitize_log_token (<=128 chars) so the dict RAM ceiling is strictly bounded (<=116,312 B / ~113.6 KiB worst-case at 256 max-length key pairs). Added >256-key regression test (test_rate_limit_saturation_preserves_active_suppression_and_resumes_after_expiry) covering both Codex's 257-key + revisit-0 repro at t=1000.0 (proving active_keys=256, total_warnings=256, <=1 warning per key inside 300s, and emission resumption at t=1300.0) and staggered partial expiry. Updated docs/operations/storage-manifest.json and docs/operations/storage-manifest.md to match. Reason codes, ledger replay, and runtime summary behavior are unchanged. Preserved RC3 residual finding (existing telemetry Docker log sink lacks a verified numeric rotation cap). Re-ran all focused telemetry, related paper/BFF, persist-cost/ingest, storage-manifest check/unit tests, and exact >256-key repro.",
   "scope_summary": {
-    "ingest_svc": "services/telemetry/ingest_svc.py: in CanonicalFillHistoryReader.complete_paper_account_history final except Exception branch, preserve reason='paper_account_durable_history_read_failed', include error_class=type(exc).__name__ in the returned dict, and emit one rate-limited WARNING log naming tenant, current binding_id, lineage_length, error_class, and a bounded fail-closed diagnostic message (<=300 characters) built strictly from allowlisted structured exception attributes only (PostgreSQL 5-char SQLSTATE validated against standard PG classes, non-localized PG severity from closed set, POSIX errno mapped via stdlib errno.errorcode, HTTP status 100..599, and chained cause_class matching strict ASCII identifier). Raw exception text (str(exc), repr(exc), exc.args, filenames, driver message payloads) is never serialized, guaranteeing zero URL query string, header, conninfo credential, token, or unlabelled opaque secret leakage. Control characters in logged scope tokens are normalized to keep single-line log output. Rate-limited per (current binding_id, error_class) to at most 1 line per 300s via time.monotonic() with bounded expiry pruning (max 256 keys). TimeoutError, ValueError/TypeError/KeyError/AttributeError, all other incomplete reasons, and the complete path are unchanged.",
+    "ingest_svc": "services/telemetry/ingest_svc.py: in CanonicalFillHistoryReader.complete_paper_account_history final except Exception branch, preserve reason='paper_account_durable_history_read_failed', include error_class=type(exc).__name__ in the returned dict, and emit one rate-limited WARNING log naming tenant, current binding_id, lineage_length, error_class, and a bounded fail-closed diagnostic message (<=300 characters) built strictly from allowlisted structured exception attributes only (PostgreSQL 5-char SQLSTATE validated against standard PG classes, non-localized PG severity from closed set, POSIX errno mapped via stdlib errno.errorcode, HTTP status 100..599, and chained cause_class matching strict ASCII identifier). Raw exception text (str(exc), repr(exc), exc.args, filenames, driver message payloads) is never serialized, guaranteeing zero URL query string, header, conninfo credential, token, or unlabelled opaque secret leakage. Control characters in logged scope tokens are normalized to keep single-line log output. Rate-limited per sanitized (current binding_id, error_class) to at most 1 line per 300s via time.monotonic() with bounded expiry pruning (max 256 active keys) and fail-closed saturation (never evicting unexpired suppression entries; untracked keys suppressed until expired slots free up). TimeoutError, ValueError/TypeError/KeyError/AttributeError, all other incomplete reasons, and the complete path are unchanged.",
     "runtime_summary": "services/telemetry/runtime_summary.py: propagate error_class from incomplete complete_paper_account_history results through _paper_account_recovery_error_class into one additional diagnostic field positions_unavailable_error_class next to unchanged positions_status='unavailable' and positions_unavailable_reason. Cleared on binding rollover, complete recovery, and non-error_class unavailability (including _corporate_action_order_error). Every other incomplete reason, the complete path, ledger replay, lineage verification, and rebuilt book values remain unchanged.",
-    "storage_manifest": "docs/operations/storage-manifest.json (runtime_budgets) and docs/operations/storage-manifest.md: registered CanonicalFillHistoryReader._log_durable_history_read_failure, CanonicalFillHistoryReader._read_failure_log_last_at, and in-place _paper_account_recovery_error_class / positions_unavailable_error_class fields with exact offline-measured sizes, hosted cadence/count/growth, in-process bounds (_READ_FAILURE_LOG_INTERVAL_SECONDS = 300.0, _READ_FAILURE_MESSAGE_MAX_CHARS = 300, _READ_FAILURE_LOG_MAX_KEYS = 256), and truthful Docker container stdout/stderr log cap/cleanup status."
+    "storage_manifest": "docs/operations/storage-manifest.json (runtime_budgets) and docs/operations/storage-manifest.md: registered CanonicalFillHistoryReader._log_durable_history_read_failure, CanonicalFillHistoryReader._read_failure_log_last_at, and in-place _paper_account_recovery_error_class / positions_unavailable_error_class fields with exact offline-measured sizes, hosted cadence/count/growth, in-process bounds (_READ_FAILURE_LOG_INTERVAL_SECONDS = 300.0, _READ_FAILURE_MESSAGE_MAX_CHARS = 300, _READ_FAILURE_LOG_MAX_KEYS = 256 with fail-closed saturation), and truthful Docker container stdout/stderr log cap/cleanup status."
   },
   "runtime_budget": {
     "manifest_registration": [
@@ -31,15 +31,15 @@
         "hosted_scale_count": "At 4 hosted paper bindings (3 named trading accounts rt-ad81501b, rt-3252fa75, rt-3b65a843 plus 1 additional paper binding): 0 lines/hour under healthy reads; at most 48 lines/hour (<= 1,152 lines/day) across 4 bindings for a single persistent error class",
         "size_per_record_bytes": "Offline measurements (not hosted): 217 B plain (RuntimeError), 237 B OSError (errno=111(ECONNREFUSED)), 253 B typical OperationalError (sqlstate=08006; severity=FATAL; ~353 B with Python logger prefix + Docker json-file wrapper framing), 369 B with all 5 allowlisted attributes + 64-char cause_class (~469 B framed); hard payload bound ~780 B at max 128-char tokens + 300-char message (_READ_FAILURE_MESSAGE_MAX_CHARS = 300)",
         "growth_per_day": "0 bytes/day and 0 WARNING lines/day while reads succeed; during a continuous 24h persistent single-error outage across 4 hosted paper bindings (<= 1,152 lines/day): ~291 KB/day raw payload (~407 KB/day framed) for typical OperationalError, or ~425 KB/day raw payload (~540 KB/day framed) with all allowlisted attributes",
-        "cap_and_cleanup": "In-process rate limit (300 s), message cap (300 chars), token cap (128 chars), and rate-limit dict cap (256 keys, expiry + oldest-key eviction) are enforced in services/telemetry/ingest_svc.py. Container stdout/stderr sink status (truthful): docker-compose.yml (services.telemetry lines 1464-1505) declares NO logging max-size/max-file cap, and no verified hosted /etc/docker/daemon.json numeric retained-byte/file cap is established in repo evidence (docs/deployment/evidence/COMPAT-RESIDUAL-HOSTED-ACCEPT-20261111/evidence.json observed driver=json-file only, without max-size/max-file options). Container logs are discarded whenever a release recreates the telemetry container (docs/operations/problem-register.md:1047). This task does not claim a verified numeric Docker log-rotation cap; container log rotation configuration remains an existing RC3 container-runtime hygiene residual outside this task.",
+        "cap_and_cleanup": "In-process rate limit (300 s), message cap (300 chars), token cap (128 chars), and rate-limit dict cap (256 keys, expiry pruning + fail-closed saturation without evicting unexpired keys) are enforced in services/telemetry/ingest_svc.py. Container stdout/stderr sink status (truthful): docker-compose.yml (services.telemetry lines 1464-1505) declares NO logging max-size/max-file cap, and no verified hosted /etc/docker/daemon.json numeric retained-byte/file cap is established in repo evidence (docs/deployment/evidence/COMPAT-RESIDUAL-HOSTED-ACCEPT-20261111/evidence.json observed driver=json-file only, without max-size/max-file options). Container logs are discarded whenever a release recreates the telemetry container (docs/operations/problem-register.md:1047). This task does not claim a verified numeric Docker log-rotation cap; container log rotation configuration remains an existing RC3 container-runtime hygiene residual outside this task.",
         "new_files_tables_queues_caches": "none (writes only to existing container stdout/stderr, bounded in-process dict, and in-place field in existing runtime_summaries.json)"
       }
     ],
     "in_memory_state": {
       "state": "CanonicalFillHistoryReader._read_failure_log_last_at (dict[tuple[str, str], float] guarded by _read_failure_log_lock)",
       "hosted_scale_count": "0 entries while reads succeed; 4 entries under a single-error outage across 4 hosted paper bindings; hard cap _READ_FAILURE_LOG_MAX_KEYS = 256",
-      "size_bytes": "Offline measurement: <= 62,040 B (~60.6 KiB) RAM at 256 distinct keys (0 disk bytes)",
-      "cap_and_cleanup": "All expired entries ((now - ts) >= 300.0) are pruned on every emission; oldest key evicted if len >= 256; released on process restart"
+      "size_bytes": "Offline measurement: ~64,088 B (~62.6 KiB) RAM at 256 typical 36-char binding_id + 16-char error_class keys; <= 116,312 B (~113.6 KiB) RAM hard ceiling at 256 max-length 128-char sanitized key pairs (0 disk bytes)",
+      "cap_and_cleanup": "All expired entries ((now - ts) >= 300.0) are pruned on every candidate emission; if len >= 256 after pruning, untracked keys are suppressed fail-closed without evicting unexpired active suppression entries until slots expire; released on process restart"
     },
     "existing_store_field_additions": {
       "store": "Existing runtime_summaries.json (services/telemetry/runtime_summary.py)",
@@ -67,31 +67,31 @@
       "batch": "storage-manifest-and-budget-unit-tests",
       "command": "python3 -m unittest scripts.test_check_storage_manifest scripts.test_measure_hosted_storage scripts.test_dev_storage_budget_workflow",
       "exit_status": 0,
-      "result": "Ran 35 tests in 3.539s OK"
+      "result": "Ran 35 tests in 3.481s OK"
     },
     {
       "batch": "focused-telemetry-ledger-and-runtime-summary",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_ingest_svc_canonical_cost_recovery.py services/telemetry/test_runtime_summary_projection.py",
       "exit_status": 0,
-      "result": "183 passed, 105 subtests passed in 10.71s"
+      "result": "184 passed, 105 subtests passed in 10.77s"
     },
     {
       "batch": "related-paper-account-carry-and-bff-positions-unavailable",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_main_routes.py services/telemetry/test_paper_runtime_ingest_contract.py services/control-plane/bff/test_bff_pm12_positions_unavailable.py services/execution/lean_runtime/test_paper_runtime.py -k 'paper_account or PaperAccount or positions_unavailable or complete_paper'",
       "exit_status": 0,
-      "result": "31 passed, 246 deselected, 3 warnings, 47 subtests passed in 13.15s"
+      "result": "31 passed, 246 deselected, 3 warnings, 47 subtests passed in 13.28s"
     },
     {
       "batch": "telemetry-persist-cost-and-ingest-contract",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_runtime_summary_persist_cost.py services/telemetry/test_paper_runtime_ingest_contract.py",
       "exit_status": 0,
-      "result": "27 passed, 1 skipped (requires local Postgres) in 24.96s"
+      "result": "27 passed, 1 skipped (requires local Postgres) in 25.04s"
     },
     {
-      "batch": "runtime-budget-offline-byte-measurements-and-bound-proof",
-      "command": ".venv-pantheon/bin/python3 inline measurement of rendered WARNING payloads, _read_failure_log_last_at 256-key RAM footprint, runtime_summaries.json error_class delta, and storage-manifest.json bound_proof check",
+      "batch": "codex-saturation-repro-and-ram-bound-check",
+      "command": ".venv-pantheon/bin/python3 end-to-end 257-key review-binding-0..256 + revisit-0 saturation check and 256-key RAM measurement",
       "exit_status": 0,
-      "result": "PASS: WARNING 217-253 B typical / 369 B max-allowlisted; _read_failure_log_last_at <= 62,040 B (~60.6 KiB) at 256 keys; runtime_summaries.json +116 B on failure / 0 B healthy; bound_proof verified in services/telemetry/ingest_svc.py"
+      "result": "active_keys=256, total_warnings=256, warnings_binding_0=1, max_per_key=1 (CODEX_REPRO_PASS); dict RAM ~64,088 B typical / <= 116,312 B hard ceiling at 256 max-length sanitized key pairs"
     }
   ],
   "artifacts": [

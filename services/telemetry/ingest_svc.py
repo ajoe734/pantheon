@@ -1354,8 +1354,10 @@ class CanonicalFillHistoryReader:
         error_class: str,
         exc: Exception,
     ) -> None:
+        safe_binding = _sanitize_log_token(binding_id)
+        safe_error_class = _sanitize_log_token(error_class)
         now = time.monotonic()
-        key = (binding_id, error_class)
+        key = (safe_binding, safe_error_class)
         interval = self._READ_FAILURE_LOG_INTERVAL_SECONDS
         with self._read_failure_log_lock:
             last = self._read_failure_log_last_at.get(key)
@@ -1365,8 +1367,10 @@ class CanonicalFillHistoryReader:
             for k in expired:
                 del self._read_failure_log_last_at[k]
             if len(self._read_failure_log_last_at) >= self._READ_FAILURE_LOG_MAX_KEYS:
-                oldest = min(self._read_failure_log_last_at, key=self._read_failure_log_last_at.__getitem__)
-                del self._read_failure_log_last_at[oldest]
+                # Fail closed on saturation: keep active suppression entries
+                # intact until slots expire rather than evicting unexpired keys
+                # and permitting repeat warnings inside the 300s window.
+                return
             self._read_failure_log_last_at[key] = now
         message = _format_read_failure_diagnostic_message(
             exc,
@@ -1375,9 +1379,9 @@ class CanonicalFillHistoryReader:
         log.warning(
             "paper_account_durable_history_read_failed tenant=%s binding_id=%s lineage_length=%d error_class=%s message=%s",
             _sanitize_log_token(tenant_id),
-            _sanitize_log_token(binding_id),
+            safe_binding,
             lineage_length,
-            _sanitize_log_token(error_class),
+            safe_error_class,
             message,
         )
 

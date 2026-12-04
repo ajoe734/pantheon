@@ -1079,6 +1079,112 @@ class PaperAccountDurableHistoryReadFailureDiagnosticTest(unittest.TestCase):
         self.assertTrue(truncated.endswith("..."))
         self.assertLessEqual(len(_format_read_failure_diagnostic_message(pg_err, max_len=300)), 300)
 
+    def test_rate_limit_saturation_preserves_active_suppression_and_resumes_after_expiry(self):
+        import logging
+        from collections import Counter
+        from unittest.mock import patch
+
+        def _failing_snapshot(_ids, _tenant):
+            raise OSError("connection refused")
+
+        base_binding = self.bindings[0]
+
+        def _single_catalog(binding_id: str):
+            b = dict(base_binding, binding_id=binding_id)
+            return b, [b]
+
+        expected = {
+            "complete": False,
+            "reason": "paper_account_durable_history_read_failed",
+            "error_class": "OSError",
+        }
+
+        # 1. >256 distinct keys at the same timestamp must never evict active
+        # suppression entries or permit repeat emissions inside 300s.
+        reader = self._make_reader(_failing_snapshot)
+        cap = reader._READ_FAILURE_LOG_MAX_KEYS
+        self.assertEqual(cap, 256)
+        clock = [1000.0]
+
+        def _extract_key(log_line: str) -> tuple[str, str]:
+            tokens = dict(part.split("=", 1) for part in log_line.split() if "=" in part)
+            return (tokens["binding_id"], tokens["error_class"])
+
+        with patch("services.telemetry.ingest_svc.time.monotonic", side_effect=lambda: clock[0]):
+            with self.assertLogs("services.telemetry.ingest_svc", level=logging.WARNING) as cm:
+                for idx in range(cap + 1):
+                    b, catalog = _single_catalog(f"review-binding-{idx}")
+                    self.assertEqual(reader.complete_paper_account_history(b, catalog), expected)
+                # Revisit key 0 and saturated key 256 at the same timestamp and just before expiry.
+                for ts in (1000.0, 1299.9):
+                    clock[0] = ts
+                    for idx in (0, cap - 1, cap):
+                        b, catalog = _single_catalog(f"review-binding-{idx}")
+                        self.assertEqual(reader.complete_paper_account_history(b, catalog), expected)
+
+            counts = Counter(_extract_key(line) for line in cm.output)
+            self.assertEqual(len(reader._read_failure_log_last_at), cap)
+            self.assertEqual(len(cm.output), cap)
+            self.assertEqual(counts[("review-binding-0", "OSError")], 1)
+            self.assertEqual(counts[(f"review-binding-{cap - 1}", "OSError")], 1)
+            self.assertEqual(counts[(f"review-binding-{cap}", "OSError")], 0)
+            self.assertTrue(all(c <= 1 for c in counts.values()))
+
+            # After the 300s window expires, expired entries prune and emission resumes.
+            clock[0] = 1300.0
+            with self.assertLogs("services.telemetry.ingest_svc", level=logging.WARNING) as cm_after:
+                for idx in (cap, 0):
+                    b, catalog = _single_catalog(f"review-binding-{idx}")
+                    self.assertEqual(reader.complete_paper_account_history(b, catalog), expected)
+                    # Immediate repeat after resumption is suppressed again.
+                    self.assertEqual(reader.complete_paper_account_history(b, catalog), expected)
+
+            resumed_keys = [_extract_key(line) for line in cm_after.output]
+            self.assertEqual(
+                resumed_keys,
+                [(f"review-binding-{cap}", "OSError"), ("review-binding-0", "OSError")],
+            )
+            self.assertEqual(len(reader._read_failure_log_last_at), 2)
+
+        # 2. Staggered expiry frees only expired slots while keeping newer keys suppressed.
+        staggered = self._make_reader(_failing_snapshot)
+        clock[0] = 1000.0
+        with patch("services.telemetry.ingest_svc.time.monotonic", side_effect=lambda: clock[0]):
+            with self.assertLogs("services.telemetry.ingest_svc", level=logging.WARNING) as cm_fill:
+                b0, c0 = _single_catalog("review-binding-0")
+                self.assertEqual(staggered.complete_paper_account_history(b0, c0), expected)
+                clock[0] = 1100.0
+                for idx in range(1, cap):
+                    b, c = _single_catalog(f"review-binding-{idx}")
+                    self.assertEqual(staggered.complete_paper_account_history(b, c), expected)
+                # Saturated at t=1200.0: untracked key suppressed.
+                clock[0] = 1200.0
+                b_over, c_over = _single_catalog(f"review-binding-{cap}")
+                self.assertEqual(staggered.complete_paper_account_history(b_over, c_over), expected)
+            self.assertEqual(len(cm_fill.output), cap)
+
+            # At t=1300.0 only review-binding-0 has expired (1300-1000=300); review-binding-1..255 remain active.
+            clock[0] = 1300.0
+            with self.assertLogs("services.telemetry.ingest_svc", level=logging.WARNING) as cm_partial:
+                self.assertEqual(staggered.complete_paper_account_history(b_over, c_over), expected)
+                b1, c1 = _single_catalog("review-binding-1")
+                self.assertEqual(staggered.complete_paper_account_history(b1, c1), expected)
+                b_over2, c_over2 = _single_catalog(f"review-binding-{cap + 1}")
+                self.assertEqual(staggered.complete_paper_account_history(b_over2, c_over2), expected)
+            self.assertEqual([_extract_key(line) for line in cm_partial.output], [(f"review-binding-{cap}", "OSError")])
+            self.assertEqual(len(staggered._read_failure_log_last_at), cap)
+
+            # At t=1400.0 review-binding-1..255 expire; review-binding-256 (logged at 1300) stays suppressed.
+            clock[0] = 1400.0
+            with self.assertLogs("services.telemetry.ingest_svc", level=logging.WARNING) as cm_next:
+                self.assertEqual(staggered.complete_paper_account_history(b_over, c_over), expected)
+                self.assertEqual(staggered.complete_paper_account_history(b1, c1), expected)
+                self.assertEqual(staggered.complete_paper_account_history(b_over2, c_over2), expected)
+            self.assertEqual(
+                [_extract_key(line) for line in cm_next.output],
+                [("review-binding-1", "OSError"), (f"review-binding-{cap + 1}", "OSError")],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
