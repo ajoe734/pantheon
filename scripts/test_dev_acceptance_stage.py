@@ -674,14 +674,17 @@ def _oo_fill(day, price, filled=True, reason=None, symbol="2317.TW"):
     return fill
 
 
-def _oo_detail(books, *, lifecycle="paper_running", surfaces=None, members=None):
+def _oo_detail(books, *, lifecycle="paper_running", surfaces=None, members=None, observed_at=None):
     """GET /bff/personas/{id} body: ``books`` is {artifact_ref: book | None (unavailable row)}."""
     members = members if members is not None else list(books)
     rows = [{"artifact_ref": ref, "status": "ok" if book is not None else "unavailable",
              "reason": None if book is not None else "member_book_missing_incomplete_or_mismatched", "book": book}
             for ref, book in books.items()]
-    surfaces = surfaces or {"strategy_pool": {"status": "ok"}, "member_virtual_books": {
-        "status": "ok" if all(b is not None for b in books.values()) else "unavailable"}}
+    if surfaces is None:
+        mvb = {"status": "ok" if all(b is not None for b in books.values()) else "unavailable"}
+        if observed_at is not None:
+            mvb["observed_at"] = observed_at
+        surfaces = {"strategy_pool": {"status": "ok"}, "member_virtual_books": mvb}
     return {"meta": {"surfaces": surfaces},
             "data": {"ownerLifecycleState": lifecycle, "strategyPool": {
                 "current": {"members": [{"artifact_ref": ref, "stage": "active"} for ref in members]},
@@ -697,14 +700,117 @@ def _oo_hosted_bff():
     return lambda path: http.get(path, headers=HEADERS).json()
 
 
-def _oo_fetch(details, journeys=None, build=_OO_BUILD):
+def _oo_official_observed(*, finished_at, source_timestamp, run_id="ingest-official-1", row_count=100,
+                          run_status="completed", run_completed_at=None,
+                          source_id="tw-official:tw_price_daily:TWSE:0050:f008aad477eaba7b",
+                          reasons=None, observed_revision=2, include_freshness_input=True, fi_run_id=None):
+    usage = {"credential": {"required": False, "present": True, "valid": True}}
+    if include_freshness_input:
+        usage["freshness_input"] = {"run_id": fi_run_id or run_id, "source_id": source_id}
+    return {
+        "source_instance_id": "src-tw-twse-tpex-official-market",
+        "observed_revision": observed_revision,
+        "freshness": {
+            "last_success_at": finished_at,
+            "source_timestamp": source_timestamp,
+            "status": "fresh",
+            "stale": False,
+        },
+        "last_run": {
+            "ingest_run_id": run_id,
+            "status": run_status,
+            "row_count": row_count,
+            "rejected_count": 0,
+            "completed_at": run_completed_at or finished_at,
+        },
+        "usage": usage,
+        "reasons": list(reasons) if reasons is not None else ["source:run_derived", "freshness:fresh"],
+    }
+
+
+def _oo_source_detail(observed, *, source_instance_id="src-tw-twse-tpex-official-market",
+                      connector_id="tw-twse-tpex-official-market", status="ok"):
+    return {
+        "data": {
+            "id": f"source-detail-{source_instance_id}",
+            "source_instance_id": source_instance_id,
+            "instance": {"data_source_id": source_instance_id, "connector_id": connector_id},
+            "definition": {"definition_id": connector_id},
+            "observed": observed,
+            "status": status,
+            "source": "service_client",
+        },
+        "meta": {
+            "status": status,
+            "source": "service_client",
+            "surfaces": {"data_source_detail": {"status": status, "source": "service_client"}},
+        },
+    }
+
+
+def _oo_default_source(details, build):
+    from datetime import datetime, timedelta, timezone
+
+    built = datetime.fromisoformat(build.replace("Z", "+00:00"))
+    build_day = built.astimezone(timezone(timedelta(hours=8))).date().isoformat()
+    bars = []
+    for detail in details.values():
+        rows = ((detail.get("data") or {}).get("strategyPool") or {}).get("memberVirtualBooks") or []
+        for row in rows:
+            latest = ((row.get("book") or {}).get("official_open") or {}).get("latest_official_bar")
+            if isinstance(latest, str) and latest:
+                bars.append(latest)
+    newest = max(bars) if bars else None
+    if newest is not None and newest > build_day:
+        obs = _oo_official_observed(
+            finished_at=f"{newest}T23:35:25Z",
+            source_timestamp=f"{newest}T06:30:00Z",
+        )
+    else:
+        prior = (built - timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+        session = newest or (built.astimezone(timezone(timedelta(hours=8))).date() - timedelta(days=1)).isoformat()
+        obs = _oo_official_observed(
+            finished_at=prior,
+            source_timestamp=f"{session}T06:30:00Z",
+            run_id="ingest-pre-deploy",
+        )
+    return _oo_source_detail(obs)
+
+
+def _oo_fetch(details, journeys=None, build=_OO_BUILD, *, source=None, source_runs=None, source_list=None):
     """``details`` is {persona_id: detail body}; ``journeys`` serves /bff/management/trade-journeys*."""
     seen = []
+    default_source = _oo_default_source(details, build) if source is None else source
 
     def fetch(path):
         seen.append(path)
         if path == "/bff/version":
             return {"data": {"build_time": build}}
+        if path.startswith("/bff/management/data-sources?") or path == "/bff/management/data-sources":
+            if callable(source_list):
+                return source_list(path)
+            if isinstance(source_list, Exception):
+                raise source_list
+            if source_list is not None:
+                return source_list
+            return {"data": {"items": [], "status": "ok"}, "page_info": {"next_page_token": None},
+                    "meta": {"status": "ok", "surfaces": {"data_sources": {"status": "ok"}}}}
+        if path.startswith("/bff/management/data-sources/") and "/runs" in path:
+            if callable(source_runs):
+                return source_runs(path)
+            if isinstance(source_runs, Exception):
+                raise source_runs
+            if source_runs is not None:
+                return source_runs
+            obs = (default_source.get("data") or {}).get("observed") if isinstance(default_source, dict) else None
+            return {"data": {"observations": [obs] if isinstance(obs, dict) else [], "canaries": [], "status": "ok"},
+                    "meta": {"status": "ok", "surfaces": {"data_source_runs": {"status": "ok"}}}}
+        if path.startswith("/bff/management/data-sources/"):
+            if callable(default_source):
+                return default_source(path)
+            if isinstance(default_source, Exception):
+                raise default_source
+            return default_source
         if path.startswith("/bff/personas?"):
             return {"data": {"items": [{"id": pid, "lifecycle_state": "paper_running"} for pid in details]}}
         if path.startswith("/bff/personas/"):
@@ -941,16 +1047,25 @@ def test_official_open_probe_passes_a_completed_or_named_first_observation_of_th
         assert report["passed"] is True and report["failed"] == {} and report["books_checked"] == 1
 
 
-def _oo_main(monkeypatch, capsys, probe_module, details, *, journeys=None, build=_OO_BUILD):
-    """Run probe_module.main() with mocked BFF responses and return (exit_code, report)."""
-    fetch, _ = _oo_fetch(details, journeys, build=build)
+def _oo_main(monkeypatch, capsys, probe_module, details, *, journeys=None, build=_OO_BUILD,
+             deployed_at=None, source=None, source_runs=None, source_list=None, manifest=None):
+    """Run probe_module.main() with mocked BFF/FE responses and return (exit_code, report)."""
+    fetch, _ = _oo_fetch(details, journeys, build=build, source=source,
+                         source_runs=source_runs, source_list=source_list)
     base = "https://bff.example"
+    fe_base = "https://fe.example"
     monkeypatch.setenv("ACCEPTANCE_BFF_URL", base)
+    monkeypatch.setenv("ACCEPTANCE_FE_URL", fe_base)
     monkeypatch.setenv("ACCEPTANCE_VIEWER_CLIENT_ID", "viewer")
     monkeypatch.setenv("ACCEPTANCE_VIEWER_CLIENT_SECRET", "secret")
+    dep_manifest = {"deployedAt": deployed_at or build} if manifest is None else manifest
 
     def fake_request(req):
         url = req.full_url
+        if url == fe_base + "/deployment.json":
+            if isinstance(dep_manifest, Exception):
+                raise dep_manifest
+            return dep_manifest
         assert url.startswith(base)
         path = url[len(base):]
         if path == "/bff/auth/dev-login":
@@ -1069,6 +1184,341 @@ def test_official_open_probe_without_credentials_exits_77():
     env = {k: v for k, v in os.environ.items() if not k.startswith("ACCEPTANCE_")}
     done = subprocess.run([sys.executable, str(_OO_PATH)], env=env, capture_output=True, text=True, timeout=30)
     assert done.returncode == 77 and "skipped" in done.stdout
+
+
+def _oo_real_datasources_bff(observations):
+    """Real BFF create_datasources_router (viewer role) serving authentic SourceObservedState rows."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from services.control_plane.bff.auth.policy import (
+        bff_error,
+        require_operator_role,
+        require_read_role,
+    )
+    from services.control_plane.bff.console_gap.datasources import create_datasources_router
+    from services.control_plane.bff.core.errors import register_error_handlers
+    from services.control_plane.bff.management_read_models.router import _default_snapshot_meta
+    from services.control_plane.bff.models import OperatorIdentity, utc_now
+    from services.control_plane.bff.source_management_client import SourceManagementClientError
+
+    sid = "src-tw-twse-tpex-official-market"
+    cid = "tw-twse-tpex-official-market"
+    instance = {
+        "data_source_id": sid, "source_instance_id": sid, "connector_id": cid,
+        "definition_id": cid, "provider": "TWSE/TPEX", "source_class": "market_daily",
+        "datasets": [{"dataset_id": "tw_price_daily", "dataset_class": "market_daily"}],
+        "markets": ["TW"], "lifecycle_state": "enabled", "revision": 1,
+    }
+    desired = {
+        "source_instance_id": sid, "revision": 1, "desired_lifecycle": "enabled",
+        "definition_id": cid, "definition_deployment_sha": "8090f759",
+        "connector_config": {}, "schedule": {"enabled": True, "interval_seconds": 86400},
+    }
+    defn = {"definition_id": cid, "provider": "TWSE/TPEX", "definition_state": "supported",
+            "deployment_sha": "8090f759"}
+
+    class FakeClient:
+        configured = True
+
+        def get_source(self, source_instance_id):
+            if source_instance_id != sid:
+                raise SourceManagementClientError("not found", status_code=404)
+            return {"source": instance, "desired": desired,
+                    "observed": observations[0] if observations else None}
+
+        def get_connector_definition(self, def_id):
+            return {"definition": defn}
+
+        def list_source_observations(self, source_instance_id, limit=50):
+            if source_instance_id != sid:
+                raise SourceManagementClientError("not found", status_code=404)
+            return {"observations": list(observations)[:limit]}
+
+        def list_source_canaries(self, source_instance_id, limit=50):
+            return {"canaries": []}
+
+    def viewer_identity(auth):
+        assert auth == "Bearer viewer-001:viewer"
+        return OperatorIdentity(operator_id="viewer-001", roles=["viewer"])
+
+    app = FastAPI()
+    register_error_handlers(app)
+    app.include_router(create_datasources_router(
+        extract_identity=viewer_identity,
+        require_read_role=require_read_role,
+        require_operator_role=require_operator_role,
+        snapshot_meta=_default_snapshot_meta,
+        utc_now=utc_now,
+        get_source_management_client=lambda: FakeClient(),
+        bff_error=bff_error,
+    ))
+    http = TestClient(app, raise_server_exceptions=False)
+    headers = {"Authorization": "Bearer viewer-001:viewer"}
+
+    def call(path):
+        resp = http.get(path, headers=headers)
+        if resp.status_code >= 400:
+            raise RuntimeError(f"http_{resp.status_code}")
+        return resp.json()
+
+    return call
+
+
+def test_official_open_probe_root_47182018543_post_switch_prior_session_receipt_via_real_bff(monkeypatch, capsys):
+    """DEC04 Root 47182018543 regression through real build_run_derived_observed_state + real BFF datasources
+    router (viewer role) + real BFF trade-journey detail router.
+
+    Build: 2026-12-03T19:30:26Z (Taipei build_session 2026-12-04).
+    Hosted switch/activation: 2026-12-03T21:00:33Z.
+    Scheduled ingest-31008487183c finished 2026-12-03T23:35:25Z (9292s after activation) with real
+    Taipei 2026-12-03 official bars (0050, 2317, 2330). Session-date cutoff (newest > build_day) used to
+    falsely skip this genuinely post-deploy evidence.
+    """
+    from types import SimpleNamespace
+    from services.source_ingestion.source_management_commands import build_run_derived_observed_state
+    from services.source_ingestion.source_management_models import (
+        CanaryState, CredentialState, EffectiveLifecycleState, HealthState,
+        ReconciliationStatus, SourceObservedState, ValidationState,
+    )
+
+    probe_module = _official_open_probe()
+    build = "2026-12-03T19:30:26Z"       # Taipei 2026-12-04 03:30:26
+    deployed_at = "2026-12-03T21:00:33Z"  # Root 47182018543 hosted activation
+    third = "persona-2448c7053e33ea48da47"
+    instance = SimpleNamespace(data_source_id="src-tw-twse-tpex-official-market",
+                               definition_id="tw-twse-tpex-official-market")
+    desired = SimpleNamespace(revision=1, desired_lifecycle="enabled")
+
+    def build_obs(*, run_id, finished_at, source_ts, source_id, normalized_count=100):
+        return build_run_derived_observed_state(
+            prior=None, desired=desired, instance=instance,
+            freshness={
+                "status": "fresh", "stale": False, "last_success_at": finished_at,
+                "source_timestamp": source_ts, "last_watermark": source_ts[:10],
+                "age_seconds": 10, "stale_threshold_seconds": 86400,
+                "latest_run": {"ingest_run_id": run_id, "status": "completed", "trigger_type": "scheduled",
+                               "normalized_count": normalized_count, "rejected_count": 0, "finished_at": finished_at},
+                "latest_receipt": {"started_at": finished_at, "finished_at": finished_at},
+            },
+            run_status="completed",
+            observed_at=finished_at,
+            freshness_input={"run_id": run_id, "source_id": source_id},
+        ).to_dict()
+
+    # A. Pre-arrival (ingest-aea8b29b2398 from 2026-12-02T23:36:51Z <= deploy_cutoff): legitimate wait (77).
+    pre_obs = build_obs(
+        run_id="ingest-aea8b29b2398", finished_at="2026-12-02T23:36:51Z",
+        source_ts="2026-12-02T06:30:00Z", source_id="tw-official:tw_price_daily:TWSE:0050:eb897e7817ca9f9b",
+    )
+    pre_ds = _oo_real_datasources_bff([pre_obs])
+    stale_details = {
+        third: _oo_detail({"artifact-a": _oo_book("2026-12-02", [])}, observed_at="2026-12-03T10:05:00Z"),
+        _OO_PID: _oo_detail({_OO_REF: _oo_book("2026-12-02", [_oo_fill("2026-11-27", 217.5)])},
+                            observed_at="2026-12-03T10:05:00Z"),
+        _OO_OTHER: _oo_detail({"artifact-c": _oo_book("2026-12-02", [])}, observed_at="2026-12-03T10:05:00Z"),
+    }
+    rc, report = _oo_main(monkeypatch, capsys, probe_module, stale_details, journeys=_oo_hosted_bff(),
+                          build=build, deployed_at=deployed_at, source=pre_ds, source_runs=pre_ds)
+    assert rc == 77
+    assert report["skipped"] is True and report["passed"] is False and report["reason"] == probe_module.NO_BOOK
+    assert report["build_session"] == "2026-12-04" and report["deploy_cutoff"] == "2026-12-03T21:00:33+00:00"
+    assert report["official_receipt"]["arrived_after_deploy"] is False and report["books_checked"] == 0
+
+    # B. Post-switch ingest-31008487183c arrived at 23:35:25Z (session 2026-12-03), books still on 2026-12-02 -> pending (77).
+    post_obs = build_obs(
+        run_id="ingest-31008487183c", finished_at="2026-12-03T23:35:25Z",
+        source_ts="2026-12-03T06:30:00Z", source_id="tw-official:tw_price_daily:TWSE:0050:f008aad477eaba7b",
+    )
+    post_ds = _oo_real_datasources_bff([post_obs])
+    rc, report = _oo_main(monkeypatch, capsys, probe_module, stale_details, journeys=_oo_hosted_bff(),
+                          build=build, deployed_at=deployed_at, source=post_ds, source_runs=post_ds)
+    assert rc == 77
+    assert report["skipped"] is True and report["passed"] is False and report["reason"] == probe_module.PENDING
+    assert report["target_official_bar"] == "2026-12-03"
+    assert report["official_receipt"]["qualifies"] is True
+    assert report["official_receipt"]["ingest_run_id"] == "ingest-31008487183c"
+    assert set(report["pending"]) == {third, _OO_PID, _OO_OTHER}
+
+    # C. Books refreshed post-switch with 2026-12-03 (even though build_session is 2026-12-04!) -> PASS (0).
+    fresh_details = {
+        third: _oo_detail({"artifact-a": _oo_book("2026-12-03", [_oo_fill("2026-12-02", 95.35, symbol="0050.TW")])},
+                          observed_at="2026-12-04T00:05:00Z"),
+        _OO_PID: _oo_detail({_OO_REF: _oo_book("2026-12-03", [_oo_fill("2026-11-27", 217.5)])},
+                            observed_at="2026-12-04T00:05:00Z"),
+        _OO_OTHER: _oo_detail({"artifact-c": _oo_book("2026-12-03", [_oo_fill("2026-12-02", 2225.0, symbol="2330.TW")])},
+                              observed_at="2026-12-04T00:05:00Z"),
+    }
+    rc, report = _oo_main(monkeypatch, capsys, probe_module, fresh_details, journeys=_oo_hosted_bff(),
+                          build=build, deployed_at=deployed_at, source=post_ds, source_runs=post_ds)
+    assert rc == 0
+    assert report["passed"] is True and report["skipped"] is False and report["failed"] == {}
+    assert report["build_session"] == "2026-12-04" and report["target_official_bar"] == "2026-12-03"
+    assert report["books_checked"] == 3 and report["results"] == {third: "ok", _OO_PID: "ok", _OO_OTHER: "ok"}
+
+    # D. Same post-switch ingest with a wrong settlement price -> FAIL (1), never skipped.
+    bad_details = {
+        **fresh_details,
+        _OO_PID: _oo_detail({_OO_REF: _oo_book("2026-12-03", [_oo_fill("2026-11-27", 217.0)])},
+                            observed_at="2026-12-04T00:05:00Z"),
+    }
+    rc, report = _oo_main(monkeypatch, capsys, probe_module, bad_details, journeys=_oo_hosted_bff(),
+                          build=build, deployed_at=deployed_at, source=post_ds, source_runs=post_ds)
+    assert rc == 1 and report["passed"] is False and report["skipped"] is False
+    assert report["failed"][_OO_PID] == [
+        f"fill_price_not_settlement:{_OO_REF}:2317.TW:2026-11-27:member=217.0:settlement=217.5"]
+
+    # E. Command snapshot sitting above the run-derived observation -> falls back to real /runs?limit=50 and PASSES (0).
+    cmd_snap = SourceObservedState(
+        source_instance_id="src-tw-twse-tpex-official-market", desired_revision=1, observed_revision=2,
+        reconciliation_status=ReconciliationStatus.CONVERGED, effective_lifecycle=EffectiveLifecycleState.ENABLED,
+        definition={"definition_id": "tw-twse-tpex-official-market", "deployment_sha": "8090f759", "state": "supported"},
+        credential_state=CredentialState.NOT_REQUIRED, validation_state=ValidationState.PASSED,
+        canary_state=CanaryState.PASSED, health_state=HealthState.HEALTHY,
+        freshness={}, last_run={}, usage={}, reasons=(), observed_at="2026-12-03T23:40:00Z",
+    ).to_dict()
+    cmd_ds = _oo_real_datasources_bff([cmd_snap, post_obs])
+    rc, report = _oo_main(monkeypatch, capsys, probe_module, fresh_details, journeys=_oo_hosted_bff(),
+                          build=build, deployed_at=deployed_at, source=cmd_ds, source_runs=cmd_ds)
+    assert rc == 0 and report["passed"] is True and report["books_checked"] == 3
+
+
+def test_official_open_probe_same_session_bar_after_deploy_passes_and_stale_observed_at_waits(monkeypatch, capsys):
+    """A same-session official bar delivered after deploy passes once books refresh post-deploy;
+    a persona whose member_virtual_books.observed_at is at/before deploy_cutoff stays pending even if
+    its latest_official_bar already matches receipt_session."""
+    probe_module = _official_open_probe()
+    build = "2026-12-03T01:00:00Z"       # Taipei 2026-12-03 09:00
+    deployed_at = "2026-12-03T02:00:00Z"  # Taipei 2026-12-03 10:00
+    obs = _oo_official_observed(
+        finished_at="2026-12-03T07:00:00Z", source_timestamp="2026-12-03T06:30:00Z", run_id="ingest-same-day",
+    )
+    src = _oo_source_detail(obs)
+
+    # observed_at before deploy_cutoff -> pending (77) even though latest_official_bar == 2026-12-03.
+    stale_obs_details = {
+        _OO_PID: _oo_detail({_OO_REF: _oo_book("2026-12-03", [_oo_fill("2026-11-27", 217.5)])},
+                            observed_at="2026-12-03T01:30:00Z"),
+    }
+    rc, report = _oo_main(monkeypatch, capsys, probe_module, stale_obs_details, journeys=_oo_hosted_bff(),
+                          build=build, deployed_at=deployed_at, source=src)
+    assert rc == 77 and report["reason"] == probe_module.PENDING
+    assert any("observed_at=2026-12-03T01:30:00+00:00" in item for item in report["pending"][_OO_PID])
+
+    # observed_at after deploy_cutoff -> same-session bar passes (0).
+    fresh_obs_details = {
+        _OO_PID: _oo_detail({_OO_REF: _oo_book("2026-12-03", [_oo_fill("2026-11-27", 217.5)])},
+                            observed_at="2026-12-03T10:00:00Z"),
+    }
+    rc, report = _oo_main(monkeypatch, capsys, probe_module, fresh_obs_details, journeys=_oo_hosted_bff(),
+                          build=build, deployed_at=deployed_at, source=src)
+    assert rc == 0 and report["passed"] is True and report["build_session"] == "2026-12-03"
+    assert report["target_official_bar"] == "2026-12-03" and report["books_checked"] == 1
+
+
+def test_official_open_probe_rejects_empty_non_official_pending_or_failed_receipts_and_handles_later_failure(
+    monkeypatch, capsys,
+):
+    """0-row completed runs, non-tw-official lineage, pending_next_completed_run, and same-run
+    post-processing failures never qualify as post-switch official delivery; a different later failed
+    run does not erase an earlier completed post-switch official receipt."""
+    probe_module = _official_open_probe()
+    build = "2026-12-03T19:30:26Z"
+    deployed_at = "2026-12-03T21:00:33Z"
+    details = {_OO_PID: _oo_detail({_OO_REF: _oo_book("2026-12-03", [_oo_fill("2026-11-27", 217.5)])},
+                                   observed_at="2026-12-04T00:05:00Z")}
+
+    non_qualifying = {
+        "empty_delivery": _oo_official_observed(
+            finished_at="2026-12-03T23:35:25Z", source_timestamp="2026-12-03T06:30:00Z", row_count=0,
+        ),
+        "collector_lineage": _oo_official_observed(
+            finished_at="2026-12-03T23:35:25Z", source_timestamp="2026-12-03T06:30:00Z",
+            source_id="collector:collector-tw-twse-price-history:2026-12-03",
+        ),
+        "pending_next_run": _oo_official_observed(
+            finished_at="2026-12-03T23:35:25Z", source_timestamp="2026-12-03T06:30:00Z",
+            reasons=["source:run_derived", "freshness:fresh", "pending_next_completed_run"],
+        ),
+        "same_run_post_proc_failed": _oo_official_observed(
+            finished_at="2026-12-03T23:35:25Z", source_timestamp="2026-12-03T06:30:00Z",
+            run_id="ingest-same", fi_run_id="ingest-same", run_status="failed", row_count=100,
+        ),
+    }
+    for name, obs in non_qualifying.items():
+        rc, report = _oo_main(monkeypatch, capsys, probe_module, details, journeys=_oo_hosted_bff(),
+                              build=build, deployed_at=deployed_at, source=_oo_source_detail(obs))
+        assert rc == 77, name
+        assert report["skipped"] is True and report["passed"] is False and report["reason"] == probe_module.NO_BOOK, name
+        assert report["official_receipt"]["qualifies"] is False, name
+
+    # A DIFFERENT later failed run keeps last_success_at + freshness_input from the post-switch completed run -> PASS (0).
+    later_failed = _oo_official_observed(
+        finished_at="2026-12-03T23:35:25Z", source_timestamp="2026-12-03T06:30:00Z",
+        run_id="ingest-later-failed", fi_run_id="ingest-31008487183c",
+        run_status="failed", run_completed_at="2026-12-03T23:55:00Z", row_count=0,
+    )
+    rc, report = _oo_main(monkeypatch, capsys, probe_module, details, journeys=_oo_hosted_bff(),
+                          build=build, deployed_at=deployed_at, source=_oo_source_detail(later_failed))
+    assert rc == 0 and report["passed"] is True and report["official_receipt"]["ingest_run_id"] == "ingest-31008487183c"
+
+
+def test_official_open_probe_fails_on_unavailable_or_missing_official_source_and_supports_list_fallback(
+    monkeypatch, capsys,
+):
+    """Unavailable/missing official source surfaces or missing deployedAt fail (exit 1), never skip;
+    HTTP 404 on the direct detail path falls back to paginated /bff/management/data-sources."""
+    probe_module = _official_open_probe()
+    build = "2026-12-03T19:30:26Z"
+    deployed_at = "2026-12-03T21:00:33Z"
+    details = {_OO_PID: _oo_detail({_OO_REF: _oo_book("2026-12-03", [_oo_fill("2026-11-27", 217.5)])},
+                                   observed_at="2026-12-04T00:05:00Z")}
+
+    # 1. Detail returns HTTP 503 -> fail (1).
+    rc, report = _oo_main(monkeypatch, capsys, probe_module, details, build=build, deployed_at=deployed_at,
+                          source=RuntimeError("http_503"))
+    assert rc == 1 and report["skipped"] is False and report["failed"]["official_source"] == ["official_source_unavailable:http_503"]
+
+    # 2. Detail returns 404 and list has no matching connector -> fail (1).
+    rc, report = _oo_main(monkeypatch, capsys, probe_module, details, build=build, deployed_at=deployed_at,
+                          source=RuntimeError("http_404"))
+    assert rc == 1 and report["skipped"] is False and report["failed"]["official_source"] == ["official_source_missing"]
+
+    # 3. Detail returns 404 and paginated list finds tw-twse-tpex-official-market on page 2 -> PASS (0).
+    post_obs = _oo_official_observed(finished_at="2026-12-03T23:35:25Z", source_timestamp="2026-12-03T06:30:00Z")
+
+    def paged_list(path):
+        if "page_token=p2" not in path:
+            return {"data": {"items": [{"source_instance_id": "src-other", "connector_id": "other"}], "status": "ok"},
+                    "page_info": {"next_page_token": "p2"},
+                    "meta": {"status": "ok", "surfaces": {"data_sources": {"status": "ok"}}}}
+        return {"data": {"items": [{"source_instance_id": "src-alt-official",
+                                    "connector_id": "tw-twse-tpex-official-market", "observed": post_obs}],
+                         "status": "ok"},
+                "page_info": {"next_page_token": None},
+                "meta": {"status": "ok", "surfaces": {"data_sources": {"status": "ok"}}}}
+
+    rc, report = _oo_main(monkeypatch, capsys, probe_module, details, journeys=_oo_hosted_bff(),
+                          build=build, deployed_at=deployed_at, source=RuntimeError("http_404"),
+                          source_list=paged_list)
+    assert rc == 0 and report["passed"] is True and report["official_receipt"]["source_instance_id"] == "src-alt-official"
+
+    # 4. Qualifying post-deploy run missing source_timestamp -> fail (1), never silently skipped.
+    no_ts = _oo_official_observed(finished_at="2026-12-03T23:35:25Z", source_timestamp=None)
+    rc, report = _oo_main(monkeypatch, capsys, probe_module, details, build=build, deployed_at=deployed_at,
+                          source=_oo_source_detail(no_ts))
+    assert rc == 1 and report["failed"]["official_source"] == ["official_source_timestamp_missing"]
+
+    # 5. deployment.json missing deployedAt -> fail (1).
+    rc, report = _oo_main(monkeypatch, capsys, probe_module, details, build=build, manifest={"frontendSha": "abc"})
+    assert rc == 1 and report["passed"] is False and report["skipped"] is False and report["reason"] == "deployed_at_unknown"
+
+    # 6. BFF PR #8400 degraded observation_unavailable payload (via real create_datasources_router) -> fail (1).
+    real_unavail_ds = _oo_real_datasources_bff([])
+    rc, report = _oo_main(monkeypatch, capsys, probe_module, details, build=build, deployed_at=deployed_at,
+                          source=real_unavail_ds, source_runs=real_unavail_ds)
+    assert rc == 1 and report["skipped"] is False
+    assert report["failed"]["official_source"] == ["official_source_observation_unavailable"]
 
 
 # --- hosted-container probe dispatch (DEV-ACCEPT-HOSTED-INPUT-PROBES-20261203) ---------------------

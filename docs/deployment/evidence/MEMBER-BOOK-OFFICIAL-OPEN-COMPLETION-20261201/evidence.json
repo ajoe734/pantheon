@@ -110,7 +110,11 @@
         "scripts/test_dev_acceptance_stage.py::test_official_open_probe_without_credentials_exits_77",
         "scripts/test_dev_acceptance_stage.py::test_replay_root_44247825979_daily_probe_failure_does_not_fail_release",
         "scripts/test_dev_acceptance_stage.py::test_official_open_probe_fails_an_older_unresolved_first_observation_of_the_real_snapshot",
-        "scripts/test_dev_acceptance_stage.py::test_official_open_probe_passes_a_completed_or_named_first_observation_of_the_real_snapshot"
+        "scripts/test_dev_acceptance_stage.py::test_official_open_probe_passes_a_completed_or_named_first_observation_of_the_real_snapshot",
+        "scripts/test_dev_acceptance_stage.py::test_official_open_probe_root_47182018543_post_switch_prior_session_receipt_via_real_bff",
+        "scripts/test_dev_acceptance_stage.py::test_official_open_probe_same_session_bar_after_deploy_passes_and_stale_observed_at_waits",
+        "scripts/test_dev_acceptance_stage.py::test_official_open_probe_rejects_empty_non_official_pending_or_failed_receipts_and_handles_later_failure",
+        "scripts/test_dev_acceptance_stage.py::test_official_open_probe_fails_on_unavailable_or_missing_official_source_and_supports_list_fallback"
       ],
       "real_bff_serialization": "test_official_open_probe_reads_the_settlement_price_from_the_real_bff_journey_detail serves the recorded hosted journey tj_e6eb7d82 (persona-6507750312870d03a241, 45 x 2317.TWSE at the 2026-11-27 official open 217.5) through the real create_trade_journeys_router list and detail routes over TradeJourneyProjectionStore._projection_from_journey. The probe passes at member price 217.5, fails with settlement=217.5 at 217.0, and the test asserts that the timeline serialization carries no price.",
       "observation_coverage": "fills omit each underlying's first observation (next_open_fills starts at index 1), so the snapshot's official_open now carries unresolved (every observation, the first included, whose open is still null without a named no-official-open reason, with its session) and observations (per underlying count and first_session). The probe fails every unresolved entry older than the book's latest_official_bar as open_not_completed:...:reason=unresolved_null_open, and a book without both fields as official_open_coverage_missing."
@@ -274,6 +278,93 @@
       {
         "cmd": "python3 scripts/check_storage_manifest.py && python3 -m unittest scripts.test_check_storage_manifest",
         "result": "passed true, failures []; Ran 11 tests in 3.310s OK",
+        "exit_code": 0
+      },
+      {
+        "cmd": "python3 -m py_compile acceptance/probes/persona-member-book-official-open scripts/test_dev_acceptance_stage.py && git diff --check",
+        "result": "clean",
+        "exit_code": 0
+      }
+    ]
+  },
+  "reopen_post_switch_receipt_timing_fix": {
+    "scope_tag": "DEC04_MEMBER_BOOK_NATURAL_OFFICIAL_INGEST_EXPOSES_PROBE_DATE",
+    "owner": "Antigravity",
+    "reviewer": "Codex",
+    "base_ref": "0dc89ced56efbfa181fadb35c9ac14637001cade",
+    "prior_merges": [
+      {
+        "pr": 8192,
+        "approved_head_sha": "3c73aa4053bc6bf5c1a087acc16aadb55f9713e6",
+        "merge_commit_sha": "4c18bfa081c63eff3dcdd2fe195409f6b98d9016"
+      },
+      {
+        "pr": 8277,
+        "approved_head_sha": "65f1d3484e744bffc71f22ba2b6da0c331e65194",
+        "merge_commit_sha": "ec057cff344905f2e1b3b92a363765a96c54dfa5"
+      }
+    ],
+    "incident_provenance": {
+      "root_run": 47182018543,
+      "frontend_sha": "c3e036c5a1b462a501679b81a518a51c3c15dd82",
+      "backend_sha": "8090f759484aee1559fc1ffd09168edc09dbe10d",
+      "scheduled_run": 47227895999,
+      "official_ingest_run_id": "ingest-31008487183c",
+      "connector_id": "tw-twse-tpex-official-market",
+      "build_time": "2026-12-03T19:30:26+00:00",
+      "build_session_taipei": "2026-12-04",
+      "host_activation": "2026-12-03T21:00:33+00:00",
+      "receipt_finished_at": "2026-12-03T23:35:25Z",
+      "seconds_after_activation": 9292.0,
+      "official_trade_date": "2026-12-03",
+      "normalized_count": 100,
+      "rejected_count": 0,
+      "completed_evidence_path": "/tmp/pantheon-delivery-audit-20261201/root56-official-open-provenance.5CWU6pza/completed-47227895999.RmI02Qc6.json",
+      "completed_evidence_sha256": "684d899824b9594d7fbfab0fd09c2a96f93f6a937289682a932353803299e4f4",
+      "paper_after_evidence_path": "/tmp/pantheon-delivery-audit-20261201/root56-official-open-provenance.5CWU6pza/paper-after-47227895999.xmhZb9Rj.json",
+      "paper_after_evidence_sha256": "2a73a93f541698e6bc0603f096a1c54c67141c23d0c817cdb9ff4aa75e5708a1",
+      "defect": "The probe gated post-deploy arrival on Asia/Taipei session date (newest > build_day). Root 47182018543 was built at 2026-12-03T19:30:26Z (Taipei 2026-12-04 03:30:26) and activated at 2026-12-03T21:00:33Z; scheduled run 47227895999 completed official receipt ingest-31008487183c at 2026-12-03T23:35:25Z (9292s after activation) delivering real 0050, 2317, and 2330 tw-official bars for Taipei 2026-12-03. Because 2026-12-03 <= 2026-12-04, newest > build_day falsely skipped genuinely post-deploy official evidence (and also skipped any same-session bar arriving after build)."
+    },
+    "authoritative_witnesses_reused": {
+      "deploy_cutoff": "max(GET /bff/version build_time, GET {ACCEPTANCE_FE_URL}/deployment.json deployedAt), matching existing post-switch probes (trade-journey-parked-expired, paper-risk-journey).",
+      "official_source_receipt": "GET /bff/management/data-sources/src-tw-twse-tpex-official-market (viewer read role via require_read_role; falls back on HTTP 404 to paginated GET /bff/management/data-sources?page_size=200, and to GET /bff/management/data-sources/{id}/runs?limit=50 when a command snapshot or non-qualifying post-switch observation sits above a run-derived observation). Reads the existing SourceObservedState maintained by source_ingestion.pipeline -> record_run_observed_state (freshness.last_success_at, freshness.source_timestamp, last_run, usage.freshness_input, reasons).",
+      "persona_observation_freshness": "GET /bff/personas/{id} meta.surfaces.member_virtual_books.observed_at (existing persona_pool.py cycle updated_at) and book.official_open.latest_official_bar."
+    },
+    "fix": "In acceptance/probes/persona-member-book-official-open: (1) compute deploy_cutoff = max(build_time, deployment.json deployedAt); (2) read the authoritative tw-twse-tpex-official-market receipt and require freshness.last_success_at > deploy_cutoff, not pending_next_completed_run, tw-official: lineage on v2 run-derived snapshots (usage.freshness_input.source_id), non-empty delivery (row_count/normalized_count > 0 when last_run matches the receipt, rejecting same-run failed/rejected post-processing while allowing a different later failed run), and valid freshness.source_timestamp naming receipt_session; (3) fail closed (exit 1) on unavailable/missing official source surfaces, PR #8400 source_observation_unavailable payloads, missing deployedAt, or missing source_timestamp on a qualifying post-deploy delivery, while keeping structural failures ahead of skip states; (4) once a qualifying post-switch receipt arrives, set target_official_bar = max(newest book watermark, receipt_session), keep any persona whose member_virtual_books.observed_at <= deploy_cutoff or any book behind target_official_bar pending (exit 77), and preserve all per-member open, explicit no-open reason, first-observation unresolved, open_mismatch, paper settlement price comparison, legitimate pre-arrival wait, and read-only non-rollback behavior.",
+    "scoped_changed_files": [
+      "acceptance/probes/persona-member-book-official-open",
+      "scripts/test_dev_acceptance_stage.py",
+      "docs/deployment/evidence/MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201/evidence.json"
+    ],
+    "not_changed": "No product route, runtime writer, fixture data, policy/gate, provider operation, storage-manifest, build-input-inventory, or broader runtime scope.",
+    "runtime_budget": "Unchanged: read-only post-switch probe timing fix only; 0 new persistent writers, rows, files, or recurring jobs; adds 1 public GET (/deployment.json) and 1 bounded read-only BFF GET (/bff/management/data-sources/src-tw-twse-tpex-official-market, with bounded fallback to /runs?limit=50 or paginated list on 404).",
+    "hosted_acceptance": "Still pending (not declared by this source delivery). AC9 still requires a Dev Root serving this probe plus hosted post-switch read-only verification of persona-2448c7053e33ea48da47, persona-ee7112a829d38b9135ac, and persona-6507750312870d03a241.",
+    "residual_findings": [
+      {
+        "class": "RC2 / build-input-inventory",
+        "owner": "DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201 / repository reader inventory owners",
+        "detail": "Pre-existing scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory fails on three unrelated files outside this task scope: deploy/collector/collector_stack/backfill.py:85, scripts/dev_acceptance_stage.py:356, and services/source_ingestion/survivorship_attestation.py:371. None of those files were modified by this change."
+      },
+      {
+        "class": "RC2",
+        "owner": "paper parked/retired decision chain",
+        "detail": "Root 47182018543 post-ingest readback paper-after-47227895999.xmhZb9Rj.json records three successor fills alongside waiting reason replacement_not_named:rb-23c9d71a91c5420dae77ca14eea9f988; preserved read-only outside this probe scope."
+      }
+    ],
+    "verification": [
+      {
+        "cmd": "timeout 120 .venv-pantheon/bin/python -m pytest -q scripts/test_dev_acceptance_stage.py",
+        "result": "75 passed, 1 warning in 19.34s",
+        "exit_code": 0
+      },
+      {
+        "cmd": "timeout 120 .venv-pantheon/bin/python -m pytest -q services/execution/lean_runtime/test_member_virtual_book.py",
+        "result": "42 passed, 6 subtests passed in 12.99s",
+        "exit_code": 0
+      },
+      {
+        "cmd": "python3 scripts/check_storage_manifest.py && python3 -m unittest scripts.test_check_storage_manifest",
+        "result": "passed true, failures []; Ran 11 tests in 3.590s OK",
         "exit_code": 0
       },
       {
