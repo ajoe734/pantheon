@@ -2396,3 +2396,318 @@ def test_superseded_probe_resolves_producer_telemetry_env_and_sends_tenant_heade
         monkeypatch.delenv(key, raising=False)
     url, token, _ = mod._telemetry_config()
     assert url == "" and token == ""
+
+
+# --- paused current binding ledger audit (PAPER-LEDGER-PROBE-AUDITS-PAUSED-CURRENT-BINDING-20261204) ---
+
+
+def _load_paper_ledger_probe():
+    from importlib.machinery import SourceFileLoader
+    from importlib.util import module_from_spec, spec_from_loader
+
+    probe_path = Path(__file__).resolve().parent.parent / "acceptance" / "probes" / "paper-ledger-carry-across-bindings"
+    loader = SourceFileLoader("paper_ledger_carry_across_bindings_probe", str(probe_path))
+    mod = module_from_spec(spec_from_loader(loader.name, loader))
+    loader.exec_module(mod)
+    return mod
+
+
+def _build_paper_ledger_fixture(state_root: Path, *, runtime_id: str, pool_id: str, persona_id: str,
+                                binding_ids: list[str], current_status: str, tenant_id: str = "tenant-dev"):
+    from services.execution.lean_runtime.paper_runtime import (
+        PaperExecutionAlgorithm, paper_account_state_filename,
+    )
+
+    bindings = []
+    for idx, bid in enumerate(binding_ids):
+        meta = {"tenant_id": tenant_id, "persona_id": persona_id}
+        if idx > 0:
+            meta.update(replacement_kind="forward", replacement_parent_binding_id=binding_ids[idx - 1])
+        bindings.append({
+            "binding_id": bid,
+            "runtime_id": runtime_id,
+            "capital_pool_id": pool_id,
+            "deployment_mode": "paper",
+            "status": current_status if idx == len(binding_ids) - 1 else "retired",
+            "effective_at": f"2026-11-{10 + idx * 10:02d}T01:00:00Z",
+            "metadata": meta,
+        })
+    events = [
+        {
+            "event_id": f"{runtime_id}-fill-1",
+            "event_type": "paper_fill_simulated",
+            "binding_id": binding_ids[0],
+            "tenant_id": tenant_id,
+            "runtime_id": runtime_id,
+            "capital_pool_id": pool_id,
+            "deployment_stage": "paper",
+            "created_at": "2026-11-20T02:00:00Z",
+            "metadata": {
+                "symbol": "2330.TWSE", "kind": "cash_share", "ledger_committed": True,
+                "ledger_fill_count": 1, "fee": 14.25, "tax": 0.0, "ledger_initial_cash": 100000.0,
+            },
+            "metrics": {"fill_quantity": 10.0, "fill_price": 1000.0},
+        },
+        {
+            "event_id": f"{runtime_id}-fill-2",
+            "event_type": "paper_fill_simulated",
+            "binding_id": binding_ids[-1],
+            "tenant_id": tenant_id,
+            "runtime_id": runtime_id,
+            "capital_pool_id": pool_id,
+            "deployment_stage": "paper",
+            "created_at": "2026-12-03T02:00:00Z",
+            "metadata": {
+                "symbol": "2330.TWSE", "kind": "cash_share", "ledger_committed": True,
+                "ledger_fill_count": 1, "fee": 15.0, "tax": 0.0, "ledger_initial_cash": 100000.0,
+            },
+            "metrics": {"fill_quantity": 5.0, "fill_price": 1020.0},
+        },
+    ]
+    history = {"complete": True, "initial_cash": 100000.0, "events": events}
+    ledger_path = state_root / paper_account_state_filename(bindings[-1])
+    algo = PaperExecutionAlgorithm(initial_cash=100000.0, state_path=str(ledger_path))
+    assert algo.BindPerformanceAccount(bindings[-1], bindings, history=history)
+    return bindings, history, ledger_path
+
+
+def test_paper_ledger_probe_terminal_statuses_match_runtime_manager():
+    from services.runtime_manager.runtime_binding import RuntimeBinding, RuntimeBindingStatus
+
+    mod = _load_paper_ledger_probe()
+    rm_terminal = {
+        status.value for status in RuntimeBindingStatus
+        if RuntimeBinding(
+            binding_id="rb-1", runtime_id="rt-1", capital_pool_id="pool-1",
+            artifact_id="art-1", artifact_version="1.0.0", deployment_mode="paper",
+            effective_at="2026-12-04T00:00:00Z", status=status.value,
+            plan_id="plan-1", persona_capital_binding_id="pcb-1",
+        ).is_terminal()
+    }
+    assert mod.TERMINAL_BINDING_STATUSES == frozenset(rm_terminal) == frozenset({"retired", "failed"})
+    assert mod.CURRENT_BINDING_STATUSES == frozenset({"active", "paused"})
+
+
+def test_paper_ledger_probe_audits_active_and_paused_current_bindings_and_rejects_ambiguous_catalogs(tmp_path):
+    """Covers active current binding, paused current binding with retired predecessors, paused+active,
+    only retired, non-terminal sibling, failed terminal sibling, and tampered ledger on a paused binding."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+    from urllib.parse import parse_qs, urlparse
+
+    mod = _load_paper_ledger_probe()
+    repo_root = Path(__file__).resolve().parent.parent
+    probe_path = repo_root / "acceptance" / "probes" / "paper-ledger-carry-across-bindings"
+    fake_ws = tmp_path / "container_ws"
+    fake_ws.mkdir()
+    os.symlink(repo_root / "services", fake_ws / "services")
+
+    state_root = tmp_path / "paper_performance"
+    state_root.mkdir()
+
+    # Build the three hosted default runtimes in post-close paused state with retired predecessors.
+    hosted_specs = [
+        ("rt-3b65a843", "pool-hengyue", "persona-hengyue", ["rb-3516fc86", "rb-2b0df305", "rb-d2ad01c5"]),
+        ("rt-3252fa75", "pool-chengchuan", "persona-chengchuan", ["rb-7f3c1be5", "rb-a2cb762c", "rb-8d0d3156"]),
+        ("rt-ad81501b", "pool-qinghe", "persona-qinghe", ["rb-3823397e", "rb-eb74118d", "rb-4da67abc"]),
+    ]
+    paused_catalog = []
+    histories_by_key = {}
+    ledger_paths = {}
+    for runtime_id, pool_id, persona_id, bids in hosted_specs:
+        bindings, history, ledger_path = _build_paper_ledger_fixture(
+            state_root, runtime_id=runtime_id, pool_id=pool_id, persona_id=persona_id,
+            binding_ids=bids, current_status="paused",
+        )
+        paused_catalog.extend(bindings)
+        histories_by_key[(runtime_id, bids[-1])] = history
+        ledger_paths[runtime_id] = ledger_path
+
+    # Single active current binding fixture (also verifies failed terminal non-account sibling is accepted).
+    active_state_root = tmp_path / "active_state"
+    active_state_root.mkdir()
+    active_bindings, active_history, _ = _build_paper_ledger_fixture(
+        active_state_root, runtime_id="rt-active", pool_id="pool-active", persona_id="persona-active",
+        binding_ids=["rb-act-old", "rb-act-cur"], current_status="active",
+    )
+    active_failed_sibling = {
+        "binding_id": "rb-act-failed-canary",
+        "runtime_id": "rt-active",
+        "capital_pool_id": "pool-other",
+        "deployment_mode": "canary",
+        "status": "failed",
+        "metadata": {"tenant_id": "tenant-dev"},
+    }
+    histories_by_key[("rt-active", "rb-act-cur")] = active_history
+
+    server_state = {"catalog": list(paused_catalog)}
+    seen_requests = []
+
+    class FakeOwnerHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            parsed = urlparse(self.path)
+            seen_requests.append((
+                self.command, parsed.path, parsed.query,
+                self.headers.get("Authorization"), self.headers.get("X-Tenant-Id"),
+            ))
+            if parsed.path == "/api/runtime-bindings":
+                body = json.dumps({"bindings": server_state["catalog"]}).encode("utf-8")
+            elif parsed.path.startswith("/api/telemetry/paper-accounts/") and parsed.path.endswith("/history"):
+                runtime_id = parsed.path.split("/")[4]
+                binding_id = (parse_qs(parsed.query).get("binding_id") or [""])[0]
+                history = histories_by_key.get((runtime_id, binding_id))
+                if history is None:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                body = json.dumps(history).encode("utf-8")
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_):
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), FakeOwnerHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{server.server_port}"
+    rm_token = "rm-secret-tok-991"
+    tel_token = "tel-secret-tok-882"
+    base_env = {
+        "PATH": os.environ.get("PATH", ""),
+        "PANTHEON_RUNTIME_MANAGER_URL": base_url,
+        "PANTHEON_RUNTIME_MANAGER_TOKEN": rm_token,
+        "PANTHEON_TELEMETRY_URL": base_url,
+        "PANTHEON_TELEMETRY_SERVICE_TOKEN": tel_token,
+        "PANTHEON_TENANT_ID": "tenant-dev",
+    }
+
+    try:
+        # 1. One paused current binding per default runtime with retired predecessors via stdin bootstrap
+        #    and no arguments (exact hosted reconciler acceptance path): exits 0, reports binding_status=paused,
+        #    leaves state files untouched, and leaks no tokens or paths.
+        before_bytes = {p.name: p.read_bytes() for p in state_root.iterdir()}
+        _, probe_stdin = stage._probe_exec_plan(probe_path, probe_path.read_text(encoding="utf-8"))
+        paused_run = subprocess.run(
+            [sys.executable, "-c", stage.CONTAINER_PYTHON_BOOTSTRAP],
+            input=probe_stdin, cwd=fake_ws,
+            env={**base_env, "PANTHEON_PERFORMANCE_STATE_ROOT": str(state_root)},
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert paused_run.returncode == 0, paused_run.stdout + paused_run.stderr
+        assert paused_run.stderr == ""
+        payload = json.loads(paused_run.stdout)
+        assert payload == {
+            "status": "passed",
+            "scope": "ledger_invariants",
+            "accounts": [
+                {"runtime_id": "rt-3b65a843", "binding_id": "rb-d2ad01c5", "binding_status": "paused", "fill_count": 2, "status": "passed"},
+                {"runtime_id": "rt-3252fa75", "binding_id": "rb-8d0d3156", "binding_status": "paused", "fill_count": 2, "status": "passed"},
+                {"runtime_id": "rt-ad81501b", "binding_id": "rb-4da67abc", "binding_status": "paused", "fill_count": 2, "status": "passed"},
+            ],
+        }
+        assert {p.name: p.read_bytes() for p in state_root.iterdir()} == before_bytes
+        for forbidden in (rm_token, tel_token, str(state_root)):
+            assert forbidden not in paused_run.stdout
+        assert [(m, p, q) for m, p, q, _, _ in seen_requests] == [
+            ("GET", "/api/runtime-bindings", ""),
+            ("GET", "/api/telemetry/paper-accounts/rt-3b65a843/history", "binding_id=rb-d2ad01c5"),
+            ("GET", "/api/telemetry/paper-accounts/rt-3252fa75/history", "binding_id=rb-8d0d3156"),
+            ("GET", "/api/telemetry/paper-accounts/rt-ad81501b/history", "binding_id=rb-4da67abc"),
+        ]
+
+        # 2. One active current binding with retired predecessor and failed terminal sibling passes and reports active.
+        server_state["catalog"] = list(active_bindings) + [active_failed_sibling]
+        active_run = subprocess.run(
+            [sys.executable, str(probe_path), "--runtime-id", "rt-active"],
+            cwd=repo_root,
+            env={**base_env, "PANTHEON_PERFORMANCE_STATE_ROOT": str(active_state_root)},
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert active_run.returncode == 0, active_run.stdout + active_run.stderr
+        assert json.loads(active_run.stdout) == {
+            "status": "passed",
+            "scope": "ledger_invariants",
+            "accounts": [
+                {"runtime_id": "rt-active", "binding_id": "rb-act-cur", "binding_status": "active", "fill_count": 2, "status": "passed"},
+            ],
+        }
+
+        # 3. Ambiguous / invalid catalogs fail closed in both owner_snapshot() and audit() with
+        #    paper_account_probe_active_binding_ambiguous, and CLI exits 1 without leaking payloads/tokens/paths.
+        paused_plus_active = list(active_bindings) + [{**active_bindings[-1], "binding_id": "rb-act-paused", "status": "paused"}]
+        two_paused = [
+            {**active_bindings[0]},
+            {**active_bindings[-1], "status": "paused"},
+            {**active_bindings[-1], "binding_id": "rb-act-paused-2", "status": "paused"},
+        ]
+        only_retired = [{**b, "status": "retired"} for b in active_bindings]
+        pending_pause_sibling = list(active_bindings) + [{
+            "binding_id": "rb-act-pending", "runtime_id": "rt-active", "capital_pool_id": "pool-other",
+            "deployment_mode": "paper", "status": "pending_pause", "metadata": {"tenant_id": "tenant-dev"},
+        }]
+        non_paper_active_sibling = list(active_bindings) + [{
+            "binding_id": "rb-act-live", "runtime_id": "rt-active", "capital_pool_id": "pool-other",
+            "deployment_mode": "live", "status": "active", "metadata": {"tenant_id": "tenant-dev"},
+        }]
+        unknown_status_sibling = list(active_bindings) + [{
+            "binding_id": "rb-act-unknown", "runtime_id": "rt-active", "capital_pool_id": "pool-other",
+            "deployment_mode": "canary", "status": "draining", "metadata": {"tenant_id": "tenant-dev"},
+        }]
+
+        for case_name, bad_catalog in (
+            ("paused_plus_active", paused_plus_active),
+            ("two_paused", two_paused),
+            ("only_retired", only_retired),
+            ("pending_pause_sibling", pending_pause_sibling),
+            ("non_paper_active_sibling", non_paper_active_sibling),
+            ("unknown_status_sibling", unknown_status_sibling),
+        ):
+            server_state["catalog"] = bad_catalog
+            with pytest.raises(ValueError, match="^paper_account_probe_active_binding_ambiguous$"):
+                mod.select_current_paper_binding(bad_catalog, "rt-active")
+            with pytest.raises(ValueError, match="^paper_account_probe_active_binding_ambiguous$"):
+                mod.audit({"bindings": bad_catalog, "histories": {"rt-active": active_history}},
+                          str(active_state_root), ["rt-active"])
+            seen_before = len(seen_requests)
+            bad_run = subprocess.run(
+                [sys.executable, str(probe_path), "--runtime-id", "rt-active"],
+                cwd=repo_root,
+                env={**base_env, "PANTHEON_PERFORMANCE_STATE_ROOT": str(active_state_root)},
+                capture_output=True, text=True, timeout=30, check=False,
+            )
+            assert bad_run.returncode == 1, (case_name, bad_run.stdout, bad_run.stderr)
+            assert bad_run.stderr == "", case_name
+            assert json.loads(bad_run.stdout) == {"status": "failed", "code": "paper_account_ledger_audit_failed"}, case_name
+            # owner_snapshot refused before requesting telemetry history for an ambiguous catalog.
+            assert [p for _, p, _, _, _ in seen_requests[seen_before:]] == ["/api/runtime-bindings"], case_name
+            for forbidden in (rm_token, tel_token, str(active_state_root), "paper_account_probe_active_binding_ambiguous"):
+                assert forbidden not in bad_run.stdout + bad_run.stderr, case_name
+
+        # 4. Paused current binding is NEVER treated as passing when its ledger invariants fail.
+        server_state["catalog"] = list(paused_catalog)
+        tampered_path = ledger_paths["rt-3b65a843"]
+        tampered = json.loads(tampered_path.read_text(encoding="utf-8"))
+        tampered["cash"] = 100000.0
+        tampered_path.write_text(json.dumps(tampered), encoding="utf-8")
+        fail_run = subprocess.run(
+            [sys.executable, "-c", stage.CONTAINER_PYTHON_BOOTSTRAP],
+            input=probe_stdin, cwd=fake_ws,
+            env={**base_env, "PANTHEON_PERFORMANCE_STATE_ROOT": str(state_root)},
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert fail_run.returncode == 1, fail_run.stdout + fail_run.stderr
+        assert fail_run.stderr == ""
+        assert json.loads(fail_run.stdout) == {"status": "failed", "code": "paper_account_ledger_audit_failed"}
+        for forbidden in (rm_token, tel_token, str(state_root), "paper_account_probe_cash_mismatch"):
+            assert forbidden not in fail_run.stdout + fail_run.stderr
+    finally:
+        server.shutdown()
+        server.server_close()
