@@ -666,19 +666,30 @@ class MarketDataStorageWriter:
                 [record.to_dict() for record in dataset_records],
                 compression=str(raw_policy.get("compression") or "none"),
             )
-            _append_jsonl(
-                normalized_path,
-                [
-                    {
-                        "source_id": record.source_id,
-                        "connector_id": record.connector_id,
-                        "dataset": dataset,
-                        "content_ref": record.content_ref,
-                        "metadata": dict(record.metadata),
-                    }
-                    for record in dataset_records
-                ],
-            )
+            normalized_rows = [
+                {
+                    "source_id": record.source_id,
+                    "connector_id": record.connector_id,
+                    "dataset": dataset,
+                    "content_ref": record.content_ref,
+                    "metadata": dict(record.metadata),
+                }
+                for record in dataset_records
+            ]
+            _append_jsonl(normalized_path, normalized_rows)
+            if dataset_slug in {"tw_trading_suspension", "tw_trading_holidays", "tw_market_status_capture"}:
+                try:
+                    from .candidate_pool_market_feed import update_auxiliary_survivorship_summary
+
+                    update_auxiliary_survivorship_summary(
+                        self.root,
+                        dataset_slug,
+                        run_date,
+                        new_path=normalized_path,
+                        new_rows=normalized_rows,
+                    )
+                except Exception as exc:  # noqa: BLE001 - summary update must not fail normalized run write
+                    self.daily_bars_store.record_dual_write_error(exc)
             if dataset_slug in CORPORATE_ACTION_RUN_FILE_DATASETS:
                 protected_corporate_action_paths.add(raw_path)
                 protected_corporate_action_paths.add(normalized_path)

@@ -87,7 +87,14 @@ def _file_signature(path: Path) -> tuple[int, int, int] | None:
     return st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
-def _window_evidence(root: Path, window: Sequence[str], *, manifest_contents: bool = True):
+def _window_evidence(
+    root: Path,
+    window: Sequence[str],
+    *,
+    manifest_contents: bool = True,
+    parsed_manifests: dict[str, dict[str, Any]] | None = None,
+    file_signatures: dict[Path, tuple[int, int, int] | None] | None = None,
+):
     """Small manifests plus exact auxiliary file signatures; never opens Parquet.
 
     Include stored interior sessions even when omitted by the caller, so an
@@ -118,14 +125,24 @@ def _window_evidence(root: Path, window: Sequence[str], *, manifest_contents: bo
         digest = manifest["content_digest"]
         if not isinstance(digest, str) or not digest:
             raise ValueError(f"day manifest has no content_digest for {session}")
+        if parsed_manifests is not None:
+            parsed_manifests[session] = manifest
         manifests.append((session, digest, hashlib.sha256(raw).hexdigest(), signature, lineage))
     paths = {dataset: _partitions(root, dataset) for dataset in (SUSPENSION_DATASET, HOLIDAY_DATASET, STATUS_CAPTURE_DATASET)}
     # _partitions constructs paths beneath root. Avoid Path.relative_to's
     # repeated parent walks over the ~8,000 auxiliary partitions on hosted.
     prefix = str(root).rstrip("/") + "/"
+    datasets_sig: dict[str, list[tuple[str, tuple[int, int, int] | None]]] = {}
+    for d, ps in paths.items():
+        entries: list[tuple[str, tuple[int, int, int] | None]] = []
+        for p in ps:
+            sig = _file_signature(p)
+            if file_signatures is not None:
+                file_signatures[p] = sig
+            entries.append((str(p).removeprefix(prefix), sig))
+        datasets_sig[d] = entries
     signature = {"today": date.today().isoformat(), "sessions": list(window), "day_manifests": manifests,
-                 "datasets": {d: [(str(p).removeprefix(prefix), _file_signature(p)) for p in ps]
-                              for d, ps in paths.items()}}
+                 "datasets": datasets_sig}
     digest = hashlib.sha256(json.dumps(signature, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     return digest, stored, paths
 
@@ -192,19 +209,40 @@ def attest_daily_bars_window(root: str | Path, sessions: Sequence[str], *,
             cached = _WINDOW_CACHE.get(key)
             if cached is not None:
                 return deepcopy(cached[1])
-        digest, stored, paths = _window_evidence(root, window)
+        parsed_manifests: dict[str, dict[str, Any]] = {}
+        file_signatures: dict[Path, tuple[int, int, int] | None] = {}
+        digest, stored, paths = _window_evidence(
+            root, window, parsed_manifests=parsed_manifests, file_signatures=file_signatures,
+        )
         if selected is not None:
             digest = hashlib.sha256(json.dumps([digest, projection], separators=(",", ":")).encode()).hexdigest()
         from .candidate_pool_market_feed import (
-            _read_captures_from_daily_bars, _read_closed_days, _suspension_captures)
+            _read_captures_from_daily_bars, _read_closed_days, _read_status_captures, _suspension_captures)
 
+        status_observations = _read_status_captures(
+            paths[STATUS_CAPTURE_DATASET], file_signatures=file_signatures,
+        )
         # The non-traded symbols are exposed per session and venue (additive ``suspended.non_traded``), so the
         # capture read keeps them; the memo holds only the result and is bounded by _WINDOW_CACHE_BYTE_LIMIT.
-        captures = _read_captures_from_daily_bars(root, [s for s in window if s in stored],
-                                                include_symbols=True, symbols=selected)
-        known, unknown = _suspension_captures(paths[SUSPENSION_DATASET], window, captures, symbols=selected)
-        result = attest_survivorship(window, captures, known, _read_closed_days(paths[HOLIDAY_DATASET], paths[STATUS_CAPTURE_DATASET]),
-                                     suspension_unknown=unknown)
+        captures = _read_captures_from_daily_bars(
+            root, [s for s in window if s in stored],
+            include_symbols=True, symbols=selected,
+            parsed_manifests=parsed_manifests,
+            status_paths=paths[STATUS_CAPTURE_DATASET],
+            status_observations=status_observations,
+            file_signatures=file_signatures,
+        )
+        known, unknown = _suspension_captures(
+            paths[SUSPENSION_DATASET], window, captures, symbols=selected, file_signatures=file_signatures,
+        )
+        if getattr(_read_closed_days, "__name__", "") == "_read_closed_days":
+            closed_days = _read_closed_days(
+                paths[HOLIDAY_DATASET], paths[STATUS_CAPTURE_DATASET],
+                status_observations=status_observations, file_signatures=file_signatures,
+            )
+        else:
+            closed_days = _read_closed_days(paths[HOLIDAY_DATASET], paths[STATUS_CAPTURE_DATASET])
+        result = attest_survivorship(window, captures, known, closed_days, suspension_unknown=unknown)
         omitted = sorted(stored - set(window))
         if omitted:
             result["delisted"]["gaps"].extend(
@@ -335,6 +373,79 @@ def attest_survivorship(
             "delisted": delisted_block, "suspended": suspended_block}
 
 
+def attest_daily_bars_window_full(
+    root: str | Path, sessions: Sequence[str], *, symbols: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Read-only full-path computation bypassing per-day/per-date write-time summaries.
+
+    Used for equivalence verification and the read-only hosted ``--compare-full`` probe.
+    Does not read or populate ``_WINDOW_CACHE`` and never writes to storage.
+    """
+    window: list[str] = []
+    digest = None
+    try:
+        if isinstance(sessions, (str, bytes)) or not isinstance(sessions, Sequence):
+            raise ValueError("sessions must be an exact list of ISO dates")
+        if not 1 <= len(sessions) <= MAX_ATTESTATION_SESSIONS:
+            raise ValueError(f"sessions must contain 1..{MAX_ATTESTATION_SESSIONS} dates")
+        for session in sessions:
+            if not isinstance(session, str) or date.fromisoformat(session).isoformat() != session:
+                raise ValueError("sessions must contain canonical ISO dates")
+        window = list(sessions)
+        if any(a >= b for a, b in zip(window, window[1:])):
+            raise ValueError("sessions must be sorted ascending without duplicates")
+        if (date.fromisoformat(window[-1]) - date.fromisoformat(window[0])).days > MAX_ATTESTATION_SPAN_DAYS:
+            raise ValueError(f"window exceeds {MAX_ATTESTATION_SPAN_DAYS} calendar days")
+        selected = None
+        if symbols is not None:
+            from .candidate_pool_market_feed import _canonical
+            from .daily_bars_reader import MAX_SYMBOLS
+
+            if isinstance(symbols, (str, bytes)) or not isinstance(symbols, Sequence) or not 1 <= len(symbols) <= MAX_SYMBOLS:
+                raise ValueError(f"symbols must contain 1..{MAX_SYMBOLS} qualified Taiwan codes")
+            canonical = [_canonical(s) if isinstance(s, str) else None for s in symbols]
+            if any(s is None for s in canonical):
+                raise ValueError("symbols must contain qualified Taiwan codes")
+            selected = frozenset(s.rsplit('.', 1)[0] + ('.TWSE' if s.endswith('.TW') else '.TPEx') for s in canonical)
+        root = Path(root).resolve()
+        fast_digest, _, _ = _window_evidence(root, window, manifest_contents=False)
+        digest, stored, paths = _window_evidence(root, window)
+        projection = tuple(sorted(selected)) if selected is not None else None
+        if selected is not None:
+            digest = hashlib.sha256(json.dumps([digest, projection], separators=(",", ":")).encode()).hexdigest()
+        from .candidate_pool_market_feed import (
+            _read_captures_from_daily_bars, _read_closed_days, _suspension_captures)
+
+        captures = _read_captures_from_daily_bars(
+            root, [s for s in window if s in stored],
+            include_symbols=True, symbols=selected, use_summaries=False,
+        )
+        known, unknown = _suspension_captures(
+            paths[SUSPENSION_DATASET], window, captures, symbols=selected, use_summaries=False,
+        )
+        closed_days = _read_closed_days(
+            paths[HOLIDAY_DATASET], paths[STATUS_CAPTURE_DATASET], use_summaries=False,
+        )
+        result = attest_survivorship(window, captures, known, closed_days, suspension_unknown=unknown)
+        omitted = sorted(stored - set(window))
+        if omitted:
+            result["delisted"]["gaps"].extend(
+                {"session": s, "reason": "stored session omitted from requested window"} for s in omitted)
+            for name in ("delisted", "suspended"):
+                result[name]["attested"] = False
+                result[name]["reasons"].append("requested window omits stored sessions")
+            result["includes_delisted"] = result["includes_suspended"] = False
+        result.update(store="daily_bars", evidence_digest=digest)
+        if selected is not None:
+            result["symbol_projection"] = list(projection)
+        if _window_evidence(root, window, manifest_contents=False)[0] != fast_digest:
+            return _window_failure(window, "evidence changed during attestation; retry the window")
+        return result
+    except Exception as exc:
+        return _window_failure(window, f"daily_bars window attestation refused: {type(exc).__name__}: {exc}",
+                               digest=digest)
+
+
 def _measure_main() -> int:
     """Executable read-only cold/warm acceptance probe, run in a fresh process.
 
@@ -353,6 +464,11 @@ def _measure_main() -> int:
     parser.add_argument("--last-session", help="Inclusive ISO window end (default: last stored session)")
     parser.add_argument("--recollection-inventory", action="store_true", help="Print read-only planning input; no requests")
     parser.add_argument("--require-complete", action="store_true", help="Fail unless both survivorship flags are attested")
+    parser.add_argument("--cold-budget-seconds", type=float, default=90.0, help="Cold-read wall-time budget in seconds (default: 90)")
+    parser.add_argument("--cold-disk-budget-mb", type=float, default=None, help="Optional cold-read disk-I/O budget in MB (from ru_inblock)")
+    parser.add_argument("--compare-full", action="store_true", help="Compare summary read against old full path (flags, gaps, full payload)")
+    parser.add_argument("--no-warm", action="store_true", help="Skip warm-memo check (for full-market windows larger than the 8 MiB memo)")
+    parser.add_argument("--omit-attestation", action="store_true", help="Print summary metrics without the full attestation payload")
     args = parser.parse_args()
     # Enumerate directly: do not import the builder or Arrow before the cold measurement.
     sessions = sorted(p.name[5:-5] for p in (args.root / "daily_bars" / "_manifest").glob("date=*.json"))
@@ -377,37 +493,82 @@ def _measure_main() -> int:
                           "closed_days": sorted(d for d in closed if sessions and sessions[0] <= d <= sessions[-1])},
                          sort_keys=True))
         return 0 if sessions else 1
-    baseline = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+    ru_before = resource.getrusage(resource.RUSAGE_SELF)
+    baseline = ru_before.ru_maxrss / 1024
     start = time.perf_counter()
     cold = attest_daily_bars_window(args.root, sessions, symbols=args.symbols)
     cold_seconds = time.perf_counter() - start
-    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
-    # Instrument all Parquet entry points, so the warm probe proves zero reads.
-    import pyarrow.parquet as pq
+    ru_after = resource.getrusage(resource.RUSAGE_SELF)
+    peak = ru_after.ru_maxrss / 1024
+    cold_inblocks = max(0, ru_after.ru_inblock - ru_before.ru_inblock)
+    cold_disk_read_mb = round(cold_inblocks * 512 / (1000 * 1000), 3)
+    warm_seconds = 0.0
+    reads: list[bool] = []
+    if not args.no_warm:
+        # Instrument all Parquet entry points, so the warm probe proves zero reads.
+        import pyarrow.parquet as pq
 
-    reads = []
+        def refuse(*args, **kwargs):
+            reads.append(True)
+            raise RuntimeError("warm memo opened Parquet")
 
-    def refuse(*args, **kwargs):
-        reads.append(True)
-        raise RuntimeError("warm memo opened Parquet")
-
-    pq.ParquetFile = pq.read_table = refuse
-    start = time.perf_counter()
-    warm = attest_daily_bars_window(args.root, sessions, symbols=args.symbols)
-    warm_seconds = time.perf_counter() - start
-    passed = bool(sessions and cold.get("evidence_digest") and _WINDOW_CACHE and cold_seconds < 90 and
-                  cold == warm and not reads and warm_seconds < 1)
+        orig_pf, orig_rt = pq.ParquetFile, pq.read_table
+        pq.ParquetFile = pq.read_table = refuse
+        try:
+            start = time.perf_counter()
+            warm = attest_daily_bars_window(args.root, sessions, symbols=args.symbols)
+            warm_seconds = time.perf_counter() - start
+        finally:
+            pq.ParquetFile, pq.read_table = orig_pf, orig_rt
+        warm_ok = bool(_WINDOW_CACHE and cold == warm and not reads and warm_seconds < 1)
+    else:
+        warm_ok = True
+    passed = bool(sessions and cold.get("evidence_digest") and cold_seconds <= args.cold_budget_seconds and warm_ok)
+    if args.cold_disk_budget_mb is not None:
+        passed = passed and cold_disk_read_mb <= args.cold_disk_budget_mb
     if args.require_complete:
         passed = passed and cold["includes_delisted"] is True and cold["includes_suspended"] is True
-    print(json.dumps({"probe": "source_survivorship_window_read.v1", "passed": passed,
-                      "cold_seconds": cold_seconds, "cold_budget_seconds": 90, "warm_seconds": warm_seconds,
-                      "baseline_rss_mib": baseline, "process_peak_rss_mib": peak,
-                      "function_peak_increment_mib": max(0, peak - baseline),
-                      "function_process_fits_256_mib": peak < 256,
-                      "consumer_dataset_headroom_mib": 256 - peak,
-                      "warm_parquet_reads": len(reads), "memo_entries": len(_WINDOW_CACHE),
-                      "memo_bytes_upper_bound": sum(item[0] for item in _WINDOW_CACHE.values()),
-                      "attestation": cold}, sort_keys=True))
+    full_comparison: dict[str, Any] | None = None
+    if args.compare_full:
+        full_start = time.perf_counter()
+        full = attest_daily_bars_window_full(args.root, sessions, symbols=args.symbols)
+        full_seconds = time.perf_counter() - full_start
+        flags_gaps_match = (
+            cold.get("includes_delisted") == full.get("includes_delisted")
+            and cold.get("includes_suspended") == full.get("includes_suspended")
+            and cold.get("delisted", {}).get("gaps") == full.get("delisted", {}).get("gaps")
+            and cold.get("suspended", {}).get("gaps") == full.get("suspended", {}).get("gaps")
+        )
+        exact_match = cold == full
+        full_comparison = {
+            "full_seconds": round(full_seconds, 3),
+            "flags_gaps_match": flags_gaps_match,
+            "exact_match": exact_match,
+        }
+        passed = passed and flags_gaps_match and exact_match
+    payload: dict[str, Any] = {
+        "probe": "source_survivorship_window_read.v1", "passed": passed,
+        "cold_seconds": cold_seconds, "cold_budget_seconds": args.cold_budget_seconds,
+        "cold_inblocks": cold_inblocks, "cold_disk_read_mb": cold_disk_read_mb,
+        "warm_seconds": warm_seconds,
+        "baseline_rss_mib": baseline, "process_peak_rss_mib": peak,
+        "function_peak_increment_mib": max(0, peak - baseline),
+        "function_process_fits_256_mib": peak < 256,
+        "consumer_dataset_headroom_mib": 256 - peak,
+        "warm_parquet_reads": len(reads), "memo_entries": len(_WINDOW_CACHE),
+        "memo_bytes_upper_bound": sum(item[0] for item in _WINDOW_CACHE.values()),
+        "includes_delisted": cold.get("includes_delisted"),
+        "includes_suspended": cold.get("includes_suspended"),
+        "evidence_digest": cold.get("evidence_digest"),
+        "window": cold.get("window"),
+    }
+    if args.cold_disk_budget_mb is not None:
+        payload["cold_disk_budget_mb"] = args.cold_disk_budget_mb
+    if full_comparison is not None:
+        payload["full_comparison"] = full_comparison
+    if not args.omit_attestation:
+        payload["attestation"] = cold
+    print(json.dumps(payload, sort_keys=True))
     return 0 if passed else 1
 
 

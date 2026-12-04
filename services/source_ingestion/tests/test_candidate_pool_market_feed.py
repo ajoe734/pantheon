@@ -428,3 +428,66 @@ def test_daily_bars_pool_market_applies_split_adjustment_refreshes_cache_and_fai
     assert refreshed["price_adjustment"]["applied_actions"]
     assert any(ref.startswith("tw_corporate_action@sha256:") for ref in refreshed["source_refs"])
     _market(refreshed)
+
+
+# --- SOURCE-SURVIVORSHIP-EVIDENCE-AT-WRITE-20261204: auxiliary write-time summaries ---
+
+def test_suspension_and_holiday_writers_maintain_incremental_summaries_and_read_without_scanning_run_files(
+    tmp_path, monkeypatch
+):
+    from services.source_ingestion.connectors import SourceConnector, SourceRecord
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+
+    writer = MarketDataStorageWriter(tmp_path)
+    s_conn = SourceConnector(connector_id="collector-tw-trading-suspension", source_type="market",
+                             provider="collector", license_scope="internal", metadata={})
+    h_conn = SourceConnector(connector_id="collector-tw-trading-holidays", source_type="market",
+                             provider="collector", license_scope="internal", metadata={})
+    ep1 = "https://www.twse.com.tw/rwd/zh/afterTrading/TWTAWU?startDate=20260101&endDate=20261110&response=json"
+    ep2 = "https://www.twse.com.tw/rwd/zh/afterTrading/TWTAWU?startDate=20260101&endDate=20261112&response=json"
+    r1 = SourceRecord(
+        source_id="s-1", connector_id="c", source_type="market", title="t", content_ref="r",
+        metadata={"dataset": "tw_trading_suspension", "date": "2026-11-10", "normalized_row": {
+            "dataset": "tw_trading_suspension", "venue": "TWSE", "api_endpoint": ep1,
+            "symbol": "2314", "suspended_date": "2026-11-10", "resumed_date": "2026-11-12", "date": "2026-11-10",
+        }},
+    )
+    r2 = SourceRecord(
+        source_id="s-2", connector_id="c", source_type="market", title="t", content_ref="r",
+        metadata={"dataset": "tw_trading_suspension", "date": "2026-11-10", "normalized_row": {
+            "dataset": "tw_trading_suspension", "venue": "TWSE", "api_endpoint": ep2,
+            "symbol": "2454", "suspended_date": "2026-11-10", "resumed_date": None, "date": "2026-11-10",
+        }},
+    )
+    writer.write_run(result=SimpleNamespace(records=[r1], run=SimpleNamespace(ingest_run_id="run-001")), connector=s_conn)
+    summary_path = tmp_path / "normalized" / "tw_trading_suspension" / "date=2026-11-10" / feed.AUXILIARY_SUMMARY_FILENAME
+    assert summary_path.is_file()
+
+    # Second append uses incremental merge without re-reading run-001.jsonl!
+    with monkeypatch.context() as mp:
+        mp.setattr(feed, "_iter_normalized_rows", lambda p: (_ for _ in ()).throw(AssertionError(f"re-read {p}")))
+        writer.write_run(
+            result=SimpleNamespace(records=[r2], run=SimpleNamespace(ingest_run_id="run-002")), connector=s_conn,
+        )
+    assert writer.daily_bars_store.counters["dual_write_errors"] == 0
+
+    h_recs = [
+        SourceRecord(source_id="h1", connector_id="c", source_type="market", title="t", content_ref="r",
+                     metadata={"dataset": "tw_trading_holidays", "date": "2026-11-11", "normalized_row": {
+                         "dataset": "tw_trading_holidays", "venue": "TWSE", "date": "2026-11-11", "closed": True,
+                         "api_endpoint": "https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?date=20260101"}}),
+        SourceRecord(source_id="h2", connector_id="c", source_type="market", title="t", content_ref="r",
+                     metadata={"dataset": "tw_trading_holidays", "date": "2026-11-11", "normalized_row": {
+                         "dataset": "tw_trading_holidays", "venue": "TPEx", "date": "2026-11-11", "closed": True,
+                         "api_endpoint": "https://www.tpex.org.tw/www/zh-tw/bulletin/tradingDate?date=2026"}}),
+    ]
+    writer.write_run(result=SimpleNamespace(records=h_recs, run=SimpleNamespace(ingest_run_id="run-h1")), connector=h_conn)
+
+    susp_paths = feed._partitions(tmp_path, "tw_trading_suspension")
+    hol_paths = feed._partitions(tmp_path, "tw_trading_holidays")
+    expected_susp = feed._suspension_windows(susp_paths, use_summaries=False)
+    expected_hol = feed._read_closed_days(hol_paths, use_summaries=False)
+    with monkeypatch.context() as mp:
+        mp.setattr(feed, "_iter_normalized_rows", lambda p: (_ for _ in ()).throw(AssertionError(f"scanned {p}")))
+        assert feed._suspension_windows(susp_paths, use_summaries=True) == expected_susp
+        assert feed._read_closed_days(hol_paths, use_summaries=True) == expected_hol

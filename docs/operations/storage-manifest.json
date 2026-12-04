@@ -1256,6 +1256,31 @@
      },
      "kind": "jsonl",
      "growth_driver": "At most one retained observation per authorized historical date and venue, capped by the separate 600-date ledgers; stable source identity/content hash on resume."
+    },
+    {
+     "name": "Per-day daily_bars manifest survivorship_evidence and per-date auxiliary survivorship summaries (tw_trading_suspension, tw_trading_holidays, tw_market_status_capture)",
+     "task": "SOURCE-SURVIVORSHIP-EVIDENCE-AT-WRITE-20261204",
+     "owner": "market-data domain cb4f6795 / source_ingestion",
+     "writer": "DailyBarsStore._publish_day / remove_rows / summarize_day_survivorship (in-place inside existing daily_bars/_manifest/date=YYYY-MM-DD.json); MarketDataStorageWriter.write_run -> update_auxiliary_survivorship_summary (in-place per-date _survivorship_summary.json inside existing normalized/<dataset>/date=YYYY-MM-DD/ partition); DailyBarsCompleter._fill_survivorship_summaries bounded existing-data fill",
+     "register_class": "RC2 / RC3",
+     "bound_status": "bounded",
+     "cadence": "Write-time only in existing DailyBarsStore and MarketDataStorageWriter writers (no new process, job, cadence, or cache). Existing stored days and auxiliary date partitions are backfilled once through existing DailyBarsCompleter per-call bounds (MAX_SURVIVORSHIP_DAYS=20, max_seconds=20, max_growth_mb=768, max_rss_mb=5120, COMPLETION_MAX_CALLS=400).",
+     "count_at_hosted_scale": "One survivorship_evidence object inside each stored daily_bars/_manifest/date=YYYY-MM-DD.json (502 days) plus one _survivorship_summary.json per existing date partition of tw_trading_suspension (~500 dates), tw_trading_holidays (~45 dates), and tw_market_status_capture (~485-500 dates).",
+     "size": "Measured on hosted-shaped 502-day benchmark: daily_bars survivorship_evidence 447 B (legacy pre-intake day) / 882 B (modern day with 30 not_traded symbols), all 502 manifests total 364 KB; tw_trading_suspension 3,940 B/date avg (1.97 MB across 500 dates vs 406 MB raw); tw_trading_holidays 1,666 B/date avg (63 KB across 38 dates vs 31 MB raw); tw_market_status_capture 19,004 B/date avg (9.22 MB at 1,000 codes/venue-day, ~27 MB projected at full hosted scale vs 81 MB raw). Write-time overhead: 0.102 ms/day (daily_bars build_day_survivorship_evidence), 5.61 ms/date (incremental suspension summary atomic write).",
+     "growth_per_day": "~0.9 KB/trading day inside daily_bars/_manifest/date=*.json + ~4 KB/new suspension date (and ~100 B/day for new TWSE endDate entry in existing suspension dates) + ~0 B/day for holidays (~15 dates/year) and status_capture (finite historical recollection, 0 B/day steady-state).",
+     "cap": "Bounded 1-to-1 by existing stored daily_bars days (DAILY_BARS_RETENTION_DAYS=2555) and existing normalized/<dataset>/date=* partitions; each summary is replaced atomically in place and bound to exact content_digest/files_digest so stale summaries are never trusted.",
+     "cleanup": "Removed automatically with each daily_bars day manifest by DailyBarsStore.delete_day / retention.py, and removed with each normalized/<dataset>/date=* partition directory when cleaned up.",
+     "readers": [
+      "services/source_ingestion/candidate_pool_market_feed.py",
+      "services/source_ingestion/survivorship_attestation.py",
+      "services/source_ingestion/daily_bars_completion.py"
+     ],
+     "bound_proof": {
+      "file": "services/source_ingestion/daily_bars_store.py",
+      "contains": "SURVIVORSHIP_EVIDENCE_SCHEMA_VERSION = \"daily_bars_survivorship_evidence.v1\""
+     },
+     "kind": "jsonl",
+     "growth_driver": "One replaced per-day summary inside daily_bars/_manifest/date=*.json and one replaced per-date _survivorship_summary.json inside each auxiliary normalized date partition, written inline by existing writers."
     }
    ]
   },

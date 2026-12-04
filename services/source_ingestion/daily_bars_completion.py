@@ -78,6 +78,7 @@ MAX_SECONDS = float(os.getenv("SOURCE_INGEST_DAILY_BARS_COMPLETION_MAX_SECONDS",
 MAX_GROWTH_MB = float(os.getenv("SOURCE_INGEST_DAILY_BARS_COMPLETION_MAX_GROWTH_MB", "768"))
 MAX_RSS_MB = float(os.getenv("SOURCE_INGEST_DAILY_BARS_COMPLETION_MAX_RSS_MB", "5120"))
 MAX_PARTITIONS = int(os.getenv("SOURCE_INGEST_DAILY_BARS_COMPLETION_MAX_PARTITIONS", "40"))
+MAX_SURVIVORSHIP_DAYS = int(os.getenv("SOURCE_INGEST_SURVIVORSHIP_SUMMARY_MAX_DAYS", "20"))
 UNRETAINED_LIST_LIMIT = 500
 # SOURCE-DAILY-BARS-LINEAGE-TWSE-CAPTURE-GAP-20261129: venue capture repair (see ``run``). Off unless the operator sets
 # SOURCE_INGEST_DAILY_BARS_CAPTURE_REPAIR=on (hosted: after the 2026-11-30 full-day acceptance).
@@ -266,19 +267,32 @@ class DailyBarsCompleter:
     # -- one bounded call ----------------------------------------------------------------------
     def run(self, *, max_days: int = MAX_DAYS, max_seconds: float = MAX_SECONDS, max_rss_mb: float = MAX_RSS_MB,
             max_growth_mb: float = MAX_GROWTH_MB, max_partitions: int = MAX_PARTITIONS,
+            max_survivorship_days: int | None = None,
             capture_repair: bool | None = None) -> dict[str, Any]:
         if capture_repair is None:
             capture_repair = self.capture_repair_enabled()
         started = self._clock()
         baseline_rss = self._rss()
         state = self.load_state()
+        from .candidate_pool_market_feed import (
+            HOLIDAY_DATASET,
+            STATUS_CAPTURE_DATASET,
+            SUSPENSION_DATASET,
+            auxiliary_partition_dates,
+            has_fresh_auxiliary_summary,
+        )
+
+        aux_datasets = (SUSPENSION_DATASET, HOLIDAY_DATASET, STATUS_CAPTURE_DATASET)
         report: dict[str, Any] = {
             "baseline_rss_mb": round(baseline_rss, 1), "max_growth_mb": max_growth_mb, "max_rss_mb": max_rss_mb,
             "completed_days": [], "unchanged_days": [], "indexed_partitions": 0, "indexed_files": 0,
             "staged_files": 0, "examined_days": 0, "progress": 0, "filled_rows": 0,
             "conflicts": 0, "rejected": {}, "stopped": None, "peak_rss_mb": 0.0,
             "capture_repaired_days": [], "capture_complete_days": 0, "capture_rows_added": 0,
-            "capture_partial_days": {}}
+            "capture_partial_days": {},
+            "survivorship_daily_bars_summarized": [],
+            "survivorship_auxiliary_summarized": {ds: [] for ds in aux_datasets},
+        }
 
         def out_of_budget() -> str | None:
             report["peak_rss_mb"] = max(report["peak_rss_mb"], round(self._rss(), 1))
@@ -376,6 +390,22 @@ class DailyBarsCompleter:
             report["progress"] += 1
             self._save(state)  # resumable after every day
         self._save(state)
+        if not report["stopped"]:
+            effective_summary_limit = (
+                max_survivorship_days
+                if max_survivorship_days is not None
+                else (MAX_SURVIVORSHIP_DAYS if max_days == MAX_DAYS else min(max_days, MAX_SURVIVORSHIP_DAYS))
+            )
+            daily_pending, aux_pending = self._fill_survivorship_summaries(
+                stored, aux_datasets, report, out_of_budget, effective_summary_limit,
+            )
+        else:
+            daily_pending = sum(1 for d in stored if not self.store.has_fresh_survivorship_evidence(d))
+            aux_pending = {
+                ds: sum(1 for d in auxiliary_partition_dates(self.root, ds)
+                        if not has_fresh_auxiliary_summary(self.root, ds, d))
+                for ds in aux_datasets
+            }
         if capture_repair and not report["stopped"]:
             self._repair_captures(state, root_parts, set(stored), report, out_of_budget, max_days, max_partitions)
             self._save(state)
@@ -392,6 +422,9 @@ class DailyBarsCompleter:
             or not (digest := self.store._manifest_digest(d))
             or days[d].get("digest") != digest
         )
+        report["survivorship_daily_bars_pending"] = daily_pending
+        report["survivorship_auxiliary_pending"] = aux_pending
+        report["survivorship_pending_total"] = daily_pending + sum(aux_pending.values())
         report["capture_pending_days"] = (
             sum(1 for d in set(stored) | set(state["files_by_date"]) if (state["captures"].get(d) or {}).get("status") is None)
             if capture_repair else None)
@@ -413,9 +446,84 @@ class DailyBarsCompleter:
         state["last_run"]["capture_repaired_days"] = len(report["capture_repaired_days"])
         state["last_run"]["capture_partial_total"] = report["capture_partial_total"]
         state["last_run"]["completed_days"] = len(report["completed_days"])
+        state["last_run"]["survivorship_daily_bars_summarized"] = len(report["survivorship_daily_bars_summarized"])
+        state["last_run"]["survivorship_daily_bars_pending"] = report["survivorship_daily_bars_pending"]
+        state["last_run"]["survivorship_auxiliary_summarized"] = {
+            ds: len(v) for ds, v in report["survivorship_auxiliary_summarized"].items()
+        }
+        state["last_run"]["survivorship_auxiliary_pending"] = dict(report["survivorship_auxiliary_pending"])
+        state["last_run"]["survivorship_pending_total"] = report["survivorship_pending_total"]
         state["last_run"]["finished_at"] = time.time()
         self._save(state)
         return report
+
+    # -- survivorship evidence summary fill (SOURCE-SURVIVORSHIP-EVIDENCE-AT-WRITE-20261204) --
+    def _fill_survivorship_summaries(
+        self,
+        stored: list[str],
+        aux_datasets: tuple[str, ...],
+        report: dict[str, Any],
+        out_of_budget,
+        max_summary_days: int,
+    ) -> tuple[int, dict[str, int]]:
+        """Bounded, newest-first fill of missing/stale per-day daily_bars manifest summaries and
+        per-date auxiliary survivorship summaries. Never rewrites Parquet or changes content_digest.
+        Returns ``(daily_bars_pending, {aux_dataset: pending})`` in one pass."""
+        from .candidate_pool_market_feed import (
+            auxiliary_partition_dates,
+            has_fresh_auxiliary_summary,
+            update_auxiliary_survivorship_summary,
+        )
+
+        done = 0
+        daily_pending = 0
+        aux_pending = {ds: 0 for ds in aux_datasets}
+        for trade_date in stored:
+            if self.store.has_fresh_survivorship_evidence(trade_date):
+                continue
+            if report["stopped"]:
+                daily_pending += 1
+                continue
+            if done >= max_summary_days:
+                report["stopped"] = "days"
+                daily_pending += 1
+                continue
+            reason = out_of_budget()
+            if reason:
+                report["stopped"] = reason
+                daily_pending += 1
+                continue
+            res = self.store.summarize_day_survivorship(trade_date)
+            if res.get("written"):
+                report["survivorship_daily_bars_summarized"].append(trade_date)
+                done += 1
+                report["progress"] += 1
+            elif not self.store.has_fresh_survivorship_evidence(trade_date):
+                daily_pending += 1
+        for ds in aux_datasets:
+            for part_date in sorted(auxiliary_partition_dates(self.root, ds), reverse=True):
+                if has_fresh_auxiliary_summary(self.root, ds, part_date):
+                    continue
+                if report["stopped"]:
+                    aux_pending[ds] += 1
+                    continue
+                if done >= max_summary_days:
+                    report["stopped"] = "days"
+                    aux_pending[ds] += 1
+                    continue
+                reason = out_of_budget()
+                if reason:
+                    report["stopped"] = reason
+                    aux_pending[ds] += 1
+                    continue
+                res = update_auxiliary_survivorship_summary(self.root, ds, part_date)
+                if res.get("written"):
+                    report["survivorship_auxiliary_summarized"][ds].append(part_date)
+                    done += 1
+                    report["progress"] += 1
+                elif not has_fresh_auxiliary_summary(self.root, ds, part_date):
+                    aux_pending[ds] += 1
+        return daily_pending, aux_pending
 
     # -- venue capture repair ------------------------------------------------------------------
     def capture_repair_enabled(self) -> bool:
