@@ -114,6 +114,7 @@
         "scripts/test_dev_acceptance_stage.py::test_official_open_probe_root_47182018543_post_switch_prior_session_receipt_via_real_bff",
         "scripts/test_dev_acceptance_stage.py::test_official_open_probe_same_session_bar_after_deploy_passes_and_stale_observed_at_waits",
         "scripts/test_dev_acceptance_stage.py::test_official_open_probe_rejects_empty_non_official_pending_or_failed_receipts_and_handles_later_failure",
+        "scripts/test_dev_acceptance_stage.py::test_official_open_probe_retained_winner_counterexample_and_independent_job_proof",
         "scripts/test_dev_acceptance_stage.py::test_official_open_probe_fails_on_unavailable_or_missing_official_source_and_supports_list_fallback"
       ],
       "real_bff_serialization": "test_official_open_probe_reads_the_settlement_price_from_the_real_bff_journey_detail serves the recorded hosted journey tj_e6eb7d82 (persona-6507750312870d03a241, 45 x 2317.TWSE at the 2026-11-27 official open 217.5) through the real create_trade_journeys_router list and detail routes over TradeJourneyProjectionStore._projection_from_journey. The probe passes at member price 217.5, fails with settlement=217.5 at 217.0, and the test asserts that the timeline serialization carries no price.",
@@ -365,6 +366,66 @@
       {
         "cmd": "python3 scripts/check_storage_manifest.py && python3 -m unittest scripts.test_check_storage_manifest",
         "result": "passed true, failures []; Ran 11 tests in 3.590s OK",
+        "exit_code": 0
+      },
+      {
+        "cmd": "python3 -m py_compile acceptance/probes/persona-member-book-official-open scripts/test_dev_acceptance_stage.py && git diff --check",
+        "result": "clean",
+        "exit_code": 0
+      }
+    ]
+  },
+  "reopen_retained_winner_delivery_proof_fix": {
+    "scope_tag": "DEC04_MEMBER_PROBE_RETAINED_WINNER_COUNTEREXAMPLE",
+    "owner": "Antigravity",
+    "reviewer": "Codex",
+    "rejected_head": "d6bb42e17aa577ccb867a2d253985ac3ea9469e4",
+    "base_ref": "1ef7e957ac5489737a103ef44dc6312b6d23bec4",
+    "counterexample_provenance": {
+      "replay_readback": "/tmp/pantheon-delivery-audit-20261201/pr8406-receipt-carry-review.27b9eyHe/readback.json",
+      "replay_script": "/tmp/pantheon-delivery-audit-20261201/pr8406-receipt-carry-review.27b9eyHe/verify-carry.py",
+      "source_functions": [
+        "SourceIngestionRuntime._note_run_winner_record",
+        "build_run_derived_observed_state"
+      ],
+      "defect": "An empty completed post-deploy ingest (ingest-empty-post-deploy, normalized_count=0) carries forward the prior pre-deploy TWSE winner record (2026-12-02) via _note_run_winner_record. When a different later failed run (ingest-later-failed) overwrote last_run, d6bb42e17 computed same_run=False, bypassed row_count without reading /runs or matching intake evidence, and returned passed=True (books_checked=1) on a complete old 2026-12-02 member book."
+    },
+    "fix": "In acceptance/probes/persona-member-book-official-open: (1) require positive run-bound delivery (row_count/normalized_count > 0) for every qualifying completed run and never bypass row_count when last_run differs from usage.freshness_input.run_id (or on legacy projections when last_run does not bind to finished_at); (2) when last_run belongs to another run (such as a later failed ingest), first inspect existing /bff/management/data-sources/{id}/runs?limit=50 observations for an earlier directly matching positive run-derived snapshot (delivery_proof=observed_last_run), and if absent verify the exact named run via existing read-only GET /bff/jobs/job-ingest-{ingest_run_id} (JobReadPort -> /api/source-ingest/jobs/{ingest_run_id}, viewer role), requiring both IngestRun and IngestReceipt for tw-twse-tpex-official-market with status=completed, typed_failure=null, finished_at > deploy_cutoff matching last_success_at, normalized_count > 0, valid source_timestamp, and tw-official: lineage (delivery_proof=bff_ingest_job); (3) never read /bff/management/data-sources/{id}/receipts (command receipts, distinct from ingest receipts); (4) keep unrecovered proof pending (HTTP 404 or missing receipt -> qualifies=False, reason=run_delivery_unverified, exit 77) while failing closed on 5xx/unavailable job surface outages (official_source_job_unavailable, exit 1).",
+    "replay_verification": {
+      "before_deploy_receipt": "qualifies=false, reason=before_deploy_cutoff, passed=false, skipped=true, books_checked=0, runs_read=false, job_read=false, command_receipts_read=false",
+      "empty_latest": "qualifies=false, reason=empty_official_delivery, passed=false, skipped=true, books_checked=0, runs_read=true, job_read=false, command_receipts_read=false",
+      "empty_then_later_failed": "qualifies=false, passed=false, skipped=true, books_checked=0, runs_read=true, job_read=true, command_receipts_read=false (reason=empty_official_delivery with real empty IngestRun/IngestReceipt; reason=run_delivery_unverified on 404)",
+      "positive_then_later_failed": "passes (exit 0) when independently proven via preserved /runs observation (delivery_proof=observed_last_run) or real BFF /bff/jobs/job-ingest-{run_id} (delivery_proof=bff_ingest_job, row_count=100); stays pending (exit 77) without independent proof"
+    },
+    "scoped_changed_files": [
+      "acceptance/probes/persona-member-book-official-open",
+      "scripts/test_dev_acceptance_stage.py",
+      "docs/deployment/evidence/MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201/evidence.json"
+    ],
+    "not_changed": "Existing runtime, BFF/source-ingest routes, writers, gates, book/settlement-price checks, storage-manifest, build-input-inventory, historical #8192/#8277 receipts, and AC9 hosted obligations are unchanged.",
+    "runtime_budget": "Unchanged: read-only post-switch probe only; 0 new persistent writers, rows, files, or recurring jobs; adds at most MAX_JOB_PROOF_READS=5 (normally 0 on steady path, 1 after a later failed run) bounded GET /bff/jobs/job-ingest-{run_id} lookups.",
+    "hosted_acceptance": "Still external_wait (unchanged): AC9 requires a Dev Root serving this probe plus hosted post-switch read-only verification of persona-2448c7053e33ea48da47, persona-ee7112a829d38b9135ac, and persona-6507750312870d03a241.",
+    "residual_findings": [
+      {
+        "class": "RC2 / build-input-inventory",
+        "owner": "DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201 / repository reader inventory owners",
+        "detail": "Pre-existing unrelated reader inventory gaps at backfill.py:85, dev_acceptance_stage.py:356, and survivorship_attestation.py:371 remain outside this task scope."
+      },
+      {
+        "class": "RC2",
+        "owner": "paper parked/retired decision chain",
+        "detail": "Root 47182018543 post-ingest readback paper-after-47227895999.xmhZb9Rj.json waiting reason replacement_not_named:rb-23c9d71a91c5420dae77ca14eea9f988 remains outside this probe scope."
+      }
+    ],
+    "verification": [
+      {
+        "cmd": "timeout 180 .venv-pantheon/bin/python -m pytest -q scripts/test_dev_acceptance_stage.py services/execution/lean_runtime/test_member_virtual_book.py",
+        "result": "118 passed, 1 warning, 6 subtests passed",
+        "exit_code": 0
+      },
+      {
+        "cmd": "python3 scripts/check_storage_manifest.py && python3 -m unittest scripts.test_check_storage_manifest",
+        "result": "passed true, failures []; Ran 11 tests OK",
         "exit_code": 0
       },
       {

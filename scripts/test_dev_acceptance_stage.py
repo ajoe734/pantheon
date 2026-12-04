@@ -777,7 +777,7 @@ def _oo_default_source(details, build):
     return _oo_source_detail(obs)
 
 
-def _oo_fetch(details, journeys=None, build=_OO_BUILD, *, source=None, source_runs=None, source_list=None):
+def _oo_fetch(details, journeys=None, build=_OO_BUILD, *, source=None, source_runs=None, source_list=None, jobs=None):
     """``details`` is {persona_id: detail body}; ``journeys`` serves /bff/management/trade-journeys*."""
     seen = []
     default_source = _oo_default_source(details, build) if source is None else source
@@ -811,6 +811,19 @@ def _oo_fetch(details, journeys=None, build=_OO_BUILD, *, source=None, source_ru
             if isinstance(default_source, Exception):
                 raise default_source
             return default_source
+        if path.startswith("/bff/jobs/"):
+            if callable(jobs):
+                return jobs(path)
+            if isinstance(jobs, Exception):
+                raise jobs
+            if isinstance(jobs, dict):
+                job_id = path.rsplit("/", 1)[1]
+                if job_id in jobs:
+                    val = jobs[job_id]
+                    if isinstance(val, Exception):
+                        raise val
+                    return val
+            raise RuntimeError("http_404")
         if path.startswith("/bff/personas?"):
             return {"data": {"items": [{"id": pid, "lifecycle_state": "paper_running"} for pid in details]}}
         if path.startswith("/bff/personas/"):
@@ -1048,10 +1061,10 @@ def test_official_open_probe_passes_a_completed_or_named_first_observation_of_th
 
 
 def _oo_main(monkeypatch, capsys, probe_module, details, *, journeys=None, build=_OO_BUILD,
-             deployed_at=None, source=None, source_runs=None, source_list=None, manifest=None):
+             deployed_at=None, source=None, source_runs=None, source_list=None, jobs=None, manifest=None):
     """Run probe_module.main() with mocked BFF/FE responses and return (exit_code, report)."""
     fetch, _ = _oo_fetch(details, journeys, build=build, source=source,
-                         source_runs=source_runs, source_list=source_list)
+                         source_runs=source_runs, source_list=source_list, jobs=jobs)
     base = "https://bff.example"
     fe_base = "https://fe.example"
     monkeypatch.setenv("ACCEPTANCE_BFF_URL", base)
@@ -1416,12 +1429,103 @@ def test_official_open_probe_same_session_bar_after_deploy_passes_and_stale_obse
     assert report["target_official_bar"] == "2026-12-03" and report["books_checked"] == 1
 
 
+def _oo_real_jobs_bff(monkeypatch, jobs_by_run_id, *, unavailable=False):
+    """Real BFF create_jobs_router + JobReadPort (viewer role) serving authentic IngestRun/IngestReceipt."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from services.control_plane.bff.auth.policy import bff_error, require_operator_role, require_read_role
+    from services.control_plane.bff.core.errors import register_error_handlers
+    from services.control_plane.bff.jobs.router import create_jobs_router
+    from services.control_plane.bff.models import OperatorIdentity, utc_now
+    from services.control_plane.bff.ports.job_read import JobReadPort
+
+    monkeypatch.setenv("PANTHEON_SOURCE_INGEST_API_URL", "http://source-ingest.test")
+
+    def fake_http_get(url):
+        if unavailable:
+            return False, None
+        prefix = "http://source-ingest.test/api/source-ingest/jobs/"
+        if url.startswith(prefix):
+            rid = url[len(prefix):]
+            return True, jobs_by_run_id.get(rid)
+        return True, None
+
+    port = JobReadPort(http_get=fake_http_get)
+
+    def viewer_identity(auth):
+        assert auth == "Bearer viewer-001:viewer"
+        return OperatorIdentity(operator_id="viewer-001", roles=["viewer"])
+
+    def read_surface_meta(_dataset, surface_key, *, snapshot_at, surface=None, has_data=True, **_kw):
+        status = "ok" if has_data else "unavailable"
+        return {"snapshot_at": snapshot_at, "status": status, "surfaces": {surface_key: surface or {"status": status}}}
+
+    def dataset_surface_status(_dataset, *, source="source_ingestion", has_data=True, **_kw):
+        return {"status": "ok" if has_data else "unavailable", "source": source}
+
+    app = FastAPI()
+    register_error_handlers(app)
+    app.include_router(create_jobs_router(
+        read_surface=port,
+        extract_identity=viewer_identity,
+        require_read_role=require_read_role,
+        require_operator_role=require_operator_role,
+        bff_error=bff_error,
+        utc_now=utc_now,
+        page_slice=lambda items, _tok, size: (items[:size], None),
+        read_surface_meta=read_surface_meta,
+        dataset_surface_status=dataset_surface_status,
+        raise_if_read_surface_unavailable=lambda *_a, **_kw: None,
+        reject_body_idempotency_key=lambda _b: None,
+        resolve_final_idempotency_key=lambda k: k or "idem",
+        submit_job_action=lambda *_a, **_kw: {},
+    ))
+    http = TestClient(app, raise_server_exceptions=False)
+    headers = {"Authorization": "Bearer viewer-001:viewer"}
+
+    def call(path):
+        resp = http.get(path, headers=headers)
+        if resp.status_code >= 400:
+            raise RuntimeError(f"http_{resp.status_code}")
+        return resp.json()
+
+    return call
+
+
+def _oo_ingest_job_payload(
+    *, run_id, finished_at, normalized_count, connector_id="tw-twse-tpex-official-market",
+    run_status="completed", receipt_status="completed", source_timestamp="2026-12-03T06:30:00Z",
+    source_timestamp_status="valid", typed_failure=None, source_ids=None,
+):
+    from services.source_ingestion.connectors.base import IngestRun, IngestRunStatus, SourceType
+    from services.source_ingestion.scheduler import IngestReceipt
+
+    run = IngestRun(
+        ingest_run_id=run_id, connector_id=connector_id, source_type=SourceType.MARKET,
+        trigger_type="scheduled", trace_id=f"trace-{run_id}", status=IngestRunStatus(run_status),
+        started_at=finished_at, finished_at=finished_at,
+        raw_count=normalized_count, normalized_count=normalized_count, rejected_count=0,
+    )
+    evidence_refs = {"source_ids": source_ids} if source_ids is not None else {}
+    receipt = IngestReceipt(
+        ingest_run_id=run_id, connector_id=connector_id, status=receipt_status,
+        trigger_type="scheduled", trace_id=f"trace-{run_id}",
+        started_at=finished_at, finished_at=finished_at,
+        raw_count=normalized_count, normalized_count=normalized_count, rejected_count=0,
+        watermark=source_timestamp[:10] if isinstance(source_timestamp, str) and len(source_timestamp) >= 10 else None,
+        source_timestamp=source_timestamp, source_timestamp_status=source_timestamp_status,
+        evidence_refs=evidence_refs, typed_failure=typed_failure,
+    )
+    return {"run": run.to_dict(), "receipt": receipt.to_dict()}
+
+
 def test_official_open_probe_rejects_empty_non_official_pending_or_failed_receipts_and_handles_later_failure(
     monkeypatch, capsys,
 ):
     """0-row completed runs, non-tw-official lineage, pending_next_completed_run, and same-run
-    post-processing failures never qualify as post-switch official delivery; a different later failed
-    run does not erase an earlier completed post-switch official receipt."""
+    post-processing failures never qualify; a different later failed run requires independent positive
+    run-bound proof (via /runs observation or /bff/jobs/job-ingest-{id}) and stays pending without it."""
     probe_module = _official_open_probe()
     build = "2026-12-03T19:30:26Z"
     deployed_at = "2026-12-03T21:00:33Z"
@@ -1452,7 +1556,7 @@ def test_official_open_probe_rejects_empty_non_official_pending_or_failed_receip
         assert report["skipped"] is True and report["passed"] is False and report["reason"] == probe_module.NO_BOOK, name
         assert report["official_receipt"]["qualifies"] is False, name
 
-    # A DIFFERENT later failed run keeps last_success_at + freshness_input from the post-switch completed run -> PASS (0).
+    # A DIFFERENT later failed run cannot bypass row_count on its own: without independent proof -> PENDING (77).
     later_failed = _oo_official_observed(
         finished_at="2026-12-03T23:35:25Z", source_timestamp="2026-12-03T06:30:00Z",
         run_id="ingest-later-failed", fi_run_id="ingest-31008487183c",
@@ -1460,7 +1564,170 @@ def test_official_open_probe_rejects_empty_non_official_pending_or_failed_receip
     )
     rc, report = _oo_main(monkeypatch, capsys, probe_module, details, journeys=_oo_hosted_bff(),
                           build=build, deployed_at=deployed_at, source=_oo_source_detail(later_failed))
-    assert rc == 0 and report["passed"] is True and report["official_receipt"]["ingest_run_id"] == "ingest-31008487183c"
+    assert rc == 77 and report["skipped"] is True and report["passed"] is False
+    assert report["reason"] == probe_module.NO_BOOK
+    assert report["official_receipt"]["qualifies"] is False
+    assert report["official_receipt"]["reason"] == "run_delivery_unverified"
+
+    # With an earlier qualifying observation preserved in /runs?limit=50 -> PASS (0).
+    from types import SimpleNamespace
+    from services.source_ingestion.source_management_commands import build_run_derived_observed_state
+
+    inst = SimpleNamespace(data_source_id="src-tw-twse-tpex-official-market",
+                           definition_id="tw-twse-tpex-official-market")
+    desired = SimpleNamespace(revision=1, desired_lifecycle="enabled")
+    earlier_pos = {**build_run_derived_observed_state(
+        prior=None, desired=desired, instance=inst,
+        freshness={"status": "fresh", "stale": False, "last_success_at": "2026-12-03T23:35:25Z",
+                   "source_timestamp": "2026-12-03T06:30:00Z",
+                   "latest_run": {"ingest_run_id": "ingest-31008487183c", "status": "completed",
+                                  "finished_at": "2026-12-03T23:35:25Z", "normalized_count": 100}},
+        run_status="completed", observed_at="2026-12-03T23:35:25Z",
+        freshness_input={"run_id": "ingest-31008487183c",
+                         "source_id": "tw-official:tw_price_daily:TWSE:0050:f008aad477eaba7b"},
+    ).to_dict(), "observed_revision": 1}
+    later_failed_obs = {**build_run_derived_observed_state(
+        prior=None, desired=desired, instance=inst,
+        freshness={"status": "fresh", "stale": False, "last_success_at": "2026-12-03T23:35:25Z",
+                   "source_timestamp": "2026-12-03T06:30:00Z",
+                   "latest_run": {"ingest_run_id": "ingest-later-failed", "status": "failed",
+                                  "finished_at": "2026-12-03T23:55:00Z", "normalized_count": 0}},
+        run_status="failed", observed_at="2026-12-03T23:55:00Z",
+        freshness_input={"run_id": "ingest-31008487183c",
+                         "source_id": "tw-official:tw_price_daily:TWSE:0050:f008aad477eaba7b"},
+    ).to_dict(), "observed_revision": 2}
+    runs_ds = _oo_real_datasources_bff([later_failed_obs, earlier_pos])
+    rc, report = _oo_main(monkeypatch, capsys, probe_module, details, journeys=_oo_hosted_bff(),
+                          build=build, deployed_at=deployed_at, source=runs_ds, source_runs=runs_ds)
+    assert rc == 0 and report["passed"] is True
+    assert report["official_receipt"]["ingest_run_id"] == "ingest-31008487183c"
+    assert report["official_receipt"]["delivery_proof"] == "observed_last_run"
+
+    # With overwritten single revision in /runs and real BFF /bff/jobs/job-ingest-{run_id} proving positive delivery -> PASS (0).
+    single_ds = _oo_real_datasources_bff([later_failed_obs])
+    real_jobs = _oo_real_jobs_bff(monkeypatch, {
+        "ingest-31008487183c": _oo_ingest_job_payload(
+            run_id="ingest-31008487183c", finished_at="2026-12-03T23:35:25Z", normalized_count=100,
+            source_timestamp="2026-12-03T06:30:00Z",
+            source_ids=["tw-official:tw_price_daily:TWSE:0050:f008aad477eaba7b"],
+        ),
+    })
+    rc, report = _oo_main(monkeypatch, capsys, probe_module, details, journeys=_oo_hosted_bff(),
+                          build=build, deployed_at=deployed_at, source=single_ds, source_runs=single_ds,
+                          jobs=real_jobs)
+    assert rc == 0 and report["passed"] is True and report["books_checked"] == 1
+    assert report["official_receipt"]["ingest_run_id"] == "ingest-31008487183c"
+    assert report["official_receipt"]["delivery_proof"] == "bff_ingest_job"
+    assert report["official_receipt"]["row_count"] == 100
+
+
+def test_official_open_probe_retained_winner_counterexample_and_independent_job_proof(monkeypatch, capsys):
+    """DEC04_MEMBER_PROBE_RETAINED_WINNER_COUNTEREXAMPLE regression using real
+    SourceIngestionRuntime._note_run_winner_record, build_run_derived_observed_state, real BFF
+    datasources router, and real BFF jobs router (IngestRun + IngestReceipt).
+
+    An empty post-deploy completed ingest carries forward the prior pre-deploy TWSE winner record.
+    Even after a different later failed run overwrites last_run, the probe must never bypass row_count
+    or pass on an old member book; it must read /runs and /bff/jobs/job-ingest-{run_id} (never
+    command /receipts), reject empty/failed/mismatched/pre-deploy jobs, fail closed on 503 job outage,
+    and keep unrecovered proof pending (exit 77).
+    """
+    from threading import RLock
+    from types import SimpleNamespace
+    from services.source_ingestion.runtime import SourceIngestionRuntime
+    from services.source_ingestion.source_management_commands import build_run_derived_observed_state
+
+    probe_module = _official_open_probe()
+    connector = "tw-twse-tpex-official-market"
+    record = SimpleNamespace(source_id="tw-official:tw_price_daily:TWSE:2317:retained-fixture", is_rejected=False)
+    runtime = SimpleNamespace(_registry_cache_lock=RLock(), _run_winner_records={connector: ("ingest-before-deploy", record)})
+    empty_run = "ingest-empty-post-deploy"
+    SourceIngestionRuntime._note_run_winner_record(runtime, connector, empty_run, [])
+    assert runtime._run_winner_records[connector] == (empty_run, record)
+
+    before, after, later = "2026-12-03T12:00:00Z", "2026-12-03T23:35:25Z", "2026-12-03T23:55:00Z"
+    deployed_at = "2026-12-03T21:00:33Z"
+    old_book_details = {
+        "member-book-replay-persona": _oo_detail({"retained-member": _oo_book("2026-12-02", [])},
+                                                 observed_at="2026-12-04T00:05:00Z"),
+    }
+
+    def make_state(success, proof, latest, status, completed, count):
+        return build_run_derived_observed_state(
+            prior=None, desired=SimpleNamespace(revision=1, desired_lifecycle="enabled"),
+            instance=SimpleNamespace(data_source_id="src-" + connector, definition_id=connector),
+            freshness={"status": "stale", "last_success_at": success, "source_timestamp": "2026-12-02T06:30:00Z",
+                       "latest_run": {"ingest_run_id": latest, "status": status, "finished_at": completed,
+                                      "normalized_count": count}},
+            run_status=status, observed_at="2026-12-04T00:00:00Z",
+            freshness_input={"run_id": proof, "source_id": record.source_id},
+        ).to_dict()
+
+    # 1. Exact verify-carry.py replay: all 3 cases skip (never pass on an old member book); never read /receipts.
+    empty_job_bff = _oo_real_jobs_bff(monkeypatch, {
+        empty_run: _oo_ingest_job_payload(
+            run_id=empty_run, finished_at=after, normalized_count=0,
+            source_timestamp=None, source_timestamp_status="missing", source_ids=[],
+        ),
+    })
+    replay_cases = {
+        "before_deploy_receipt": (before, "ingest-before-deploy", "ingest-before-deploy", "completed", before, 100, "before_deploy_cutoff", False, False),
+        "empty_latest": (after, empty_run, empty_run, "completed", after, 0, "empty_official_delivery", True, False),
+        "empty_then_later_failed": (after, empty_run, "ingest-later-failed", "failed", later, 0, "empty_official_delivery", True, True),
+    }
+    for name, (success, proof, latest, status, completed, count, exp_reason, exp_runs, exp_job) in replay_cases.items():
+        state = make_state(success, proof, latest, status, completed, count)
+        ds = _oo_real_datasources_bff([state])
+        fetch, seen = _oo_fetch(old_book_details, source=ds, source_runs=ds, jobs=empty_job_bff)
+        verdict = probe_module.run(fetch, manifest={"deployedAt": deployed_at})
+        assert verdict["passed"] is False and verdict["skipped"] is True and verdict["books_checked"] == 0, name
+        assert verdict["reason"] == probe_module.NO_BOOK, name
+        assert verdict["official_receipt"]["qualifies"] is False and verdict["official_receipt"]["reason"] == exp_reason, name
+        assert any("/runs?" in url for url in seen) is exp_runs, name
+        assert any(f"/bff/jobs/job-ingest-{empty_run}" == url for url in seen) is exp_job, name
+        assert not any("/receipts" in url for url in seen), name
+
+    # 2. empty_then_later_failed with 404 job lookup (no recoverable intake evidence) stays pending (exit 77).
+    later_state = make_state(after, empty_run, "ingest-later-failed", "failed", later, 0)
+    later_ds = _oo_real_datasources_bff([later_state])
+    rc, report = _oo_main(monkeypatch, capsys, probe_module, old_book_details,
+                          deployed_at=deployed_at, source=later_ds, source_runs=later_ds,
+                          jobs=_oo_real_jobs_bff(monkeypatch, {}))
+    assert rc == 77 and report["passed"] is False and report["skipped"] is True and report["books_checked"] == 0
+    assert report["official_receipt"]["reason"] == "run_delivery_unverified"
+
+    # 3. Negative job-proof controls via real BFF jobs router: post-proc failure, wrong connector, pre-deploy time, non-official source_ids.
+    pos_state = make_state(after, "ingest-pos-1", "ingest-later-failed", "failed", later, 0)
+    pos_ds = _oo_real_datasources_bff([pos_state])
+    bad_jobs = {
+        "post_proc_failed": (_oo_ingest_job_payload(
+            run_id="ingest-pos-1", finished_at=after, normalized_count=100,
+            run_status="completed", receipt_status="failed", typed_failure={"code": "ack_failed"},
+        ), "receipt_run_failed"),
+        "wrong_connector": (_oo_ingest_job_payload(
+            run_id="ingest-pos-1", finished_at=after, normalized_count=100, connector_id="other-connector",
+        ), "job_connector_mismatch"),
+        "pre_deploy_job": (_oo_ingest_job_payload(
+            run_id="ingest-pos-1", finished_at=before, normalized_count=100,
+        ), "before_deploy_cutoff"),
+        "collector_source_ids": (_oo_ingest_job_payload(
+            run_id="ingest-pos-1", finished_at=after, normalized_count=100,
+            source_ids=["collector:collector-tw-twse-price-history:2026-12-03"],
+        ), "non_official_lineage"),
+    }
+    for name, (payload, exp_reason) in bad_jobs.items():
+        jobs_bff = _oo_real_jobs_bff(monkeypatch, {"ingest-pos-1": payload})
+        rc, report = _oo_main(monkeypatch, capsys, probe_module, old_book_details,
+                              deployed_at=deployed_at, source=pos_ds, source_runs=pos_ds, jobs=jobs_bff)
+        assert rc == 77 and report["passed"] is False and report["skipped"] is True, name
+        assert report["official_receipt"]["qualifies"] is False and report["official_receipt"]["reason"] == exp_reason, name
+
+    # 4. Outage (HTTP 503 JobSourceUnavailableError) on /bff/jobs/job-ingest-{run_id} fails closed (exit 1).
+    unavail_jobs = _oo_real_jobs_bff(monkeypatch, {}, unavailable=True)
+    rc, report = _oo_main(monkeypatch, capsys, probe_module, old_book_details,
+                          deployed_at=deployed_at, source=pos_ds, source_runs=pos_ds, jobs=unavail_jobs)
+    assert rc == 1 and report["passed"] is False and report["skipped"] is False
+    assert report["failed"]["official_source"] == ["official_source_job_unavailable:http_503"]
 
 
 def test_official_open_probe_fails_on_unavailable_or_missing_official_source_and_supports_list_fallback(

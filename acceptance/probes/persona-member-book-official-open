@@ -6,8 +6,11 @@ Reads GET {ACCEPTANCE_FE_URL}/deployment.json (deployedAt, the hosted switch/act
 GET /bff/version (build_time of the deployed BFF), every page of GET /bff/personas (page_size=200),
 and the authoritative official Taiwan market source receipt for tw-twse-tpex-official-market via
 GET /bff/management/data-sources/src-tw-twse-tpex-official-market (falling back on 404 to paginated
-GET /bff/management/data-sources?page_size=200, and to /runs?limit=50 when a command snapshot or
-non-qualifying post-switch observation sits above an earlier run-derived observation).
+GET /bff/management/data-sources?page_size=200, to /runs?limit=50 when a command snapshot or
+non-qualifying post-switch observation sits above an earlier run-derived observation, and to
+GET /bff/jobs/job-ingest-{ingest_run_id} when a later run overwrote last_run and independent
+run-bound IngestRun/IngestReceipt delivery proof is needed; /bff/management/data-sources/{id}/receipts
+is never read because those are command receipts, distinct from ingest receipts).
 
 Every persona that is not retired or archived is read with GET /bff/personas/{id}; a persona is
 trading when its owner lifecycle (ownerLifecycleState, else lifecycle_state/state) is paper_running
@@ -22,10 +25,16 @@ The deploy cutoff is max(build_time, deployedAt) when deployment.json is provide
 Post-switch official data arrival is proven by a completed tw-twse-tpex-official-market receipt
 whose finished_at (freshness.last_success_at) is strictly after the deploy cutoff, is not
 pending_next_completed_run, carries tw-official: lineage (required on v2 run-derived snapshots via
-usage.freshness_input.source_id), has non-empty delivery (row_count/normalized_count > 0 when
-last_run matches that completed receipt), and carries a valid freshness.source_timestamp naming the
-delivered Asia/Taipei official session (receipt_session). This avoids session-date false skips when
-a prior-session or same-session official bar is genuinely ingested after deploy.
+usage.freshness_input.source_id), has positive run-bound delivery (row_count/normalized_count > 0
+directly on the matching completed last_run, or independently proven by an earlier matching
+observation in /runs?limit=50 or the exact IngestRun+IngestReceipt at
+GET /bff/jobs/job-ingest-{ingest_run_id} with status=completed, typed_failure=null, matching
+connector_id/ingest_run_id, finished_at > deploy_cutoff, and normalized_count > 0), and carries a
+valid freshness.source_timestamp naming the delivered Asia/Taipei official session (receipt_session).
+If no matching positive run-bound delivery can be recovered through existing evidence, the receipt
+stays non-qualifying (pending, exit 77) and never bypasses row_count. This avoids both session-date
+false skips when a prior-session or same-session official bar is genuinely ingested after deploy and
+retained-winner false passes when an empty post-deploy ingest is followed by a later failed run.
 
 When no structural or source failure exists and no qualifying post-switch official receipt has
 arrived yet, the probe exits 77 (legitimate pre-arrival wait). Once a qualifying post-switch
@@ -84,8 +93,10 @@ RUN_DERIVED_REASON = "source:run_derived"
 PENDING_NEXT_RUN_REASON = "pending_next_completed_run"
 OFFICIAL_SOURCE_DETAIL = f"/bff/management/data-sources/{OFFICIAL_SOURCE_INSTANCE_ID}"
 OFFICIAL_SOURCE_RUNS = "/bff/management/data-sources/{}/runs?limit=50"
+INGEST_JOB_DETAIL = "/bff/jobs/job-ingest-{}"
 DATA_SOURCES_LIST = "/bff/management/data-sources?page_size=200"
 MAX_SOURCE_PAGES = 10
+MAX_JOB_PROOF_READS = 5
 MAX_JOURNEY_PAGES = 10
 MAX_DETAIL_READS = 500
 SETTLEMENT_LOOKBACK_DAYS = 7
@@ -430,6 +441,10 @@ def _find_official_source_in_list(fetch):
     return None, "official_source_list_truncated"
 
 
+def _int_count(value):
+    return int(value) if isinstance(value, int) and not isinstance(value, bool) else None
+
+
 def _evaluate_receipt_snapshot(obs, deploy_cutoff, *, require_lineage):
     freshness = obs.get("freshness") if isinstance(obs.get("freshness"), dict) else {}
     last_run = obs.get("last_run") if isinstance(obs.get("last_run"), dict) else {}
@@ -445,7 +460,7 @@ def _evaluate_receipt_snapshot(obs, deploy_cutoff, *, require_lineage):
     run_status = str(last_run.get("status") or "").strip().lower()
     run_completed = _instant(last_run.get("completed_at") or last_run.get("finished_at"))
     raw_count = last_run.get("row_count") if last_run.get("row_count") is not None else last_run.get("normalized_count")
-    row_count = int(raw_count) if isinstance(raw_count, int) and not isinstance(raw_count, bool) else None
+    row_count = _int_count(raw_count)
     summary = {
         "finished_at": finished_at.isoformat() if finished_at else None,
         "source_timestamp": source_ts if isinstance(source_ts, str) and source_ts.strip() else None,
@@ -467,27 +482,162 @@ def _evaluate_receipt_snapshot(obs, deploy_cutoff, *, require_lineage):
     elif require_lineage:
         return {**summary, "qualifies": False, "arrived_after_deploy": True,
                 "reason": "official_lineage_missing", "failure": None}
-    same_run = (
-        (run_status == "completed" and (run_completed is None or run_completed == finished_at))
-        or (bool(fi_run_id) and run_id == fi_run_id)
-        or (run_completed is not None and run_completed == finished_at)
-    )
-    if same_run:
-        if run_status in ("failed", "rejected"):
-            return {**summary, "qualifies": False, "arrived_after_deploy": True,
-                    "reason": f"receipt_run_{run_status}", "failure": None}
-        if row_count is None or row_count <= 0:
-            return {**summary, "qualifies": False, "arrived_after_deploy": True,
-                    "reason": "empty_official_delivery", "failure": None}
-        if fi_run_id and run_id and fi_run_id != run_id:
+
+    # Positive run-bound delivery is required for any qualifying completed run: never bypass
+    # row_count when last_run belongs to a different (e.g. later failed) run.
+    if fi_run_id:
+        if run_id == fi_run_id:
+            if run_status in ("failed", "rejected"):
+                return {**summary, "qualifies": False, "arrived_after_deploy": True,
+                        "reason": f"receipt_run_{run_status}", "failure": None}
+            if run_status != "completed":
+                return {**summary, "qualifies": False, "arrived_after_deploy": True,
+                        "reason": f"receipt_run_{run_status or 'unknown'}", "failure": None}
+            if run_completed is not None and run_completed != finished_at:
+                return {**summary, "qualifies": False, "arrived_after_deploy": True,
+                        "reason": "receipt_run_time_mismatch", "failure": None}
+            if row_count is None or row_count <= 0:
+                return {**summary, "qualifies": False, "arrived_after_deploy": True,
+                        "reason": "empty_official_delivery", "failure": None}
+            if receipt_session is None:
+                return {**summary, "qualifies": False, "arrived_after_deploy": True,
+                        "reason": "official_source_timestamp_missing",
+                        "failure": "official_source_timestamp_missing"}
+            return {**summary, "qualifies": True, "arrived_after_deploy": True,
+                    "reason": None, "failure": None, "delivery_proof": "observed_last_run"}
+        if run_id and run_status == "completed" and (run_completed is None or run_completed == finished_at):
             return {**summary, "qualifies": False, "arrived_after_deploy": True,
                     "reason": "freshness_input_run_mismatch", "failure": None}
+        # last_run is another run (for example a later failure); require independent run-bound proof.
+        return {**summary, "row_count": None, "qualifies": False, "arrived_after_deploy": True,
+                "reason": "run_delivery_unverified", "failure": None,
+                "_needs_run_proof": True, "_proof_run_id": fi_run_id}
+
+    # No freshness_input.run_id (for example legacy projection): last_run itself must bind to finished_at.
+    if run_status in ("failed", "rejected") and (run_completed is None or run_completed == finished_at):
+        return {**summary, "qualifies": False, "arrived_after_deploy": True,
+                "reason": f"receipt_run_{run_status}", "failure": None}
+    if run_status != "completed" or (run_completed is not None and run_completed != finished_at):
+        return {**summary, "row_count": None, "qualifies": False, "arrived_after_deploy": True,
+                "reason": "run_delivery_unverified", "failure": None}
+    if require_lineage and not run_id:
+        return {**summary, "qualifies": False, "arrived_after_deploy": True,
+                "reason": "run_delivery_unverified", "failure": None}
+    if row_count is None or row_count <= 0:
+        return {**summary, "qualifies": False, "arrived_after_deploy": True,
+                "reason": "empty_official_delivery", "failure": None}
     if receipt_session is None:
         return {**summary, "qualifies": False, "arrived_after_deploy": True,
                 "reason": "official_source_timestamp_missing",
                 "failure": "official_source_timestamp_missing"}
     return {**summary, "qualifies": True, "arrived_after_deploy": True,
-            "reason": None, "failure": None}
+            "reason": None, "failure": None, "delivery_proof": "observed_last_run"}
+
+
+def _verify_run_delivery_via_job(fetch, ev, deploy_cutoff):
+    """Independently verify positive run-bound delivery via GET /bff/jobs/job-ingest-{run_id}.
+
+    Requires matching IngestRun + IngestReceipt for tw-twse-tpex-official-market with status=completed,
+    no typed_failure, finished_at > deploy_cutoff matching last_success_at, and normalized_count > 0.
+    HTTP 404 keeps the proof pending (run_delivery_unverified); unavailable/5xx errors fail closed.
+    """
+    run_id = ev.get("_proof_run_id") or ""
+    if not run_id:
+        return ev
+    path = INGEST_JOB_DETAIL.format(urllib.parse.quote(run_id, safe=""))
+    try:
+        body = fetch(path)
+    except RuntimeError as exc:
+        if str(exc) == "http_404":
+            return {**ev, "qualifies": False, "reason": "run_delivery_unverified", "failure": None}
+        err = f"official_source_job_unavailable:{exc}"
+        return {**ev, "qualifies": False, "reason": err, "failure": err}
+    unavail = _envelope_unavailable(body, "job_detail")
+    if unavail:
+        err = f"official_source_job_unavailable:{unavail}"
+        return {**ev, "qualifies": False, "reason": err, "failure": err}
+    data = body["data"]
+    detail = data.get("detail") if isinstance(data.get("detail"), dict) else None
+    run_obj = detail.get("run") if isinstance(detail, dict) and isinstance(detail.get("run"), dict) else None
+    receipt = detail.get("receipt") if isinstance(detail, dict) and isinstance(detail.get("receipt"), dict) else None
+    if run_obj is None or receipt is None:
+        return {**ev, "qualifies": False, "reason": "run_delivery_unverified", "failure": None}
+
+    native_id = str(data.get("native_id") or "").strip()
+    if (str(run_obj.get("ingest_run_id") or "").strip() != run_id
+            or str(receipt.get("ingest_run_id") or "").strip() != run_id
+            or (native_id and native_id != run_id)):
+        return {**ev, "qualifies": False, "reason": "job_run_id_mismatch", "failure": None}
+    top_conn = str(data.get("connector_id") or "").strip()
+    if (str(run_obj.get("connector_id") or "").strip() != OFFICIAL_CONNECTOR_ID
+            or str(receipt.get("connector_id") or "").strip() != OFFICIAL_CONNECTOR_ID
+            or (top_conn and top_conn != OFFICIAL_CONNECTOR_ID)):
+        return {**ev, "qualifies": False, "reason": "job_connector_mismatch", "failure": None}
+
+    top_status = str(data.get("status") or "").strip().lower()
+    run_status = str(run_obj.get("status") or "").strip().lower()
+    receipt_status = str(receipt.get("status") or "").strip().lower()
+    if receipt_status in ("failed", "rejected") or receipt.get("typed_failure") is not None:
+        return {**ev, "qualifies": False, "reason": f"receipt_run_{receipt_status or 'failed'}", "failure": None}
+    if run_status in ("failed", "rejected"):
+        return {**ev, "qualifies": False, "reason": f"receipt_run_{run_status}", "failure": None}
+    if top_status != "completed" or run_status != "completed" or receipt_status != "completed":
+        return {**ev, "qualifies": False, "reason": "run_delivery_unverified", "failure": None}
+
+    job_finished = _instant(receipt.get("finished_at") or run_obj.get("finished_at") or data.get("completed_at"))
+    ev_finished = _instant(ev.get("finished_at"))
+    if job_finished is None or job_finished <= deploy_cutoff:
+        return {**ev, "qualifies": False, "reason": "before_deploy_cutoff", "failure": None}
+    if ev_finished is not None and job_finished != ev_finished:
+        return {**ev, "qualifies": False, "reason": "receipt_run_time_mismatch", "failure": None}
+
+    receipt_count = _int_count(receipt.get("normalized_count"))
+    run_count = _int_count(run_obj.get("normalized_count"))
+    if receipt_count is None or receipt_count <= 0 or (run_count is not None and run_count <= 0):
+        return {**ev, "row_count": 0 if (receipt_count == 0 or run_count == 0) else None,
+                "qualifies": False, "reason": "empty_official_delivery", "failure": None}
+
+    ev_refs = receipt.get("evidence_refs") if isinstance(receipt.get("evidence_refs"), dict) else {}
+    source_ids = ev_refs.get("source_ids")
+    if isinstance(source_ids, list) and not any(
+        isinstance(sid, str) and sid.startswith(OFFICIAL_LINEAGE_PREFIX) for sid in source_ids
+    ):
+        return {**ev, "row_count": receipt_count, "qualifies": False,
+                "reason": "non_official_lineage" if source_ids else "empty_official_delivery",
+                "failure": None}
+
+    ts_status = str(receipt.get("source_timestamp_status") or "").strip().lower()
+    if ts_status in ("invalid", "future"):
+        return {**ev, "row_count": receipt_count, "qualifies": False,
+                "reason": f"official_source_timestamp_{ts_status}", "failure": None}
+    if ts_status == "missing":
+        return {**ev, "row_count": receipt_count, "qualifies": False,
+                "reason": "official_source_timestamp_missing",
+                "failure": "official_source_timestamp_missing" if ev.get("receipt_session") is None else None}
+    receipt_ts = receipt.get("source_timestamp")
+    job_session = _session(receipt_ts) if isinstance(receipt_ts, str) and receipt_ts.strip() else None
+    if isinstance(receipt_ts, str) and receipt_ts.strip() and job_session is None:
+        return {**ev, "row_count": receipt_count, "qualifies": False,
+                "reason": "official_source_timestamp_invalid", "failure": None}
+    effective_session = (
+        max(ev["receipt_session"], job_session)
+        if ev.get("receipt_session") and job_session
+        else (ev.get("receipt_session") or job_session)
+    )
+    if effective_session is None:
+        return {**ev, "row_count": receipt_count, "qualifies": False,
+                "reason": "official_source_timestamp_missing",
+                "failure": "official_source_timestamp_missing"}
+    return {
+        **ev,
+        "row_count": receipt_count,
+        "receipt_session": effective_session,
+        "source_timestamp": ev.get("source_timestamp") or (receipt_ts.strip() if isinstance(receipt_ts, str) and receipt_ts.strip() else None),
+        "qualifies": True,
+        "reason": None,
+        "failure": None,
+        "delivery_proof": "bff_ingest_job",
+    }
 
 
 def official_source_receipt(fetch, deploy_cutoff):
@@ -528,6 +678,7 @@ def official_source_receipt(fetch, deploy_cutoff):
                     "qualifies": False, "arrived_after_deploy": False}, ["official_source_observed_missing"]
 
     def _finish(ev):
+        ev = {k: v for k, v in ev.items() if not k.startswith("_")}
         ev = {**ev, "connector_id": OFFICIAL_CONNECTOR_ID, "source_instance_id": source_instance_id}
         failure = ev.pop("failure", None)
         return ev, ([failure] if failure else [])
@@ -575,12 +726,33 @@ def official_source_receipt(fetch, deploy_cutoff):
         for ev in evaluations:
             if ev["qualifies"]:
                 return _finish(ev)
-        return _finish(evaluations[0])
+        seen_proof_ids, resolved, first_failure = set(), [], None
+        for ev in evaluations:
+            if ev.get("_needs_run_proof") and ev.get("_proof_run_id"):
+                rid = ev["_proof_run_id"]
+                if rid in seen_proof_ids or len(seen_proof_ids) >= MAX_JOB_PROOF_READS:
+                    continue
+                seen_proof_ids.add(rid)
+                verified = _verify_run_delivery_via_job(fetch, ev, deploy_cutoff)
+                resolved.append(verified)
+                if verified["qualifies"]:
+                    return _finish(verified)
+                if verified.get("failure") and first_failure is None:
+                    first_failure = verified
+        if first_failure is not None:
+            return _finish(first_failure)
+        for ev in evaluations:
+            if ev.get("failure"):
+                return _finish(ev)
+        return _finish(resolved[0] if resolved else evaluations[0])
 
     fallback = next((snap for snap in candidates
                      if isinstance(snap.get("freshness"), dict) and snap["freshness"].get("last_success_at")),
                     observed)
-    return _finish(_evaluate_receipt_snapshot(fallback, deploy_cutoff, require_lineage=True))
+    ev = _evaluate_receipt_snapshot(fallback, deploy_cutoff, require_lineage=True)
+    if ev.get("_needs_run_proof") and ev.get("_proof_run_id"):
+        ev = _verify_run_delivery_via_job(fetch, ev, deploy_cutoff)
+    return _finish(ev)
 
 
 def run(fetch, *, manifest=None) -> dict:
