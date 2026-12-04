@@ -1,0 +1,144 @@
+{
+  "task_id": "DISTILLATION-SHARED-BUDGET-COMPILE-HANDOFF-20261204",
+  "class": "RC2",
+  "work_package": "WP2.1",
+  "parent_tasks": [
+    "L2-CALLS-PER-SOURCE-SPLIT-EXTRACTION-AND-COMPILE-20261128",
+    "DISTILLATION-SAME-ARTICLE-REPAID-PER-REFETCH-20261127"
+  ],
+  "owner": "Antigravity",
+  "reviewer": "Codex2",
+  "source_status": "ready_for_independent_review",
+  "hosted_status": "pending_after_deploy",
+  "base_dev_sha": "316d5135913de32c0bdb2f4cc2b990ef34741f49",
+  "dev_sync": {
+    "previous_reviewed_head": "e1874dc55280783b763343444e27f9884305f90d",
+    "previous_ci_run_id": 47385098916,
+    "previous_ci_failure_cause": "Isolated shared CI failure from opentelemetry-api 1.46.0 (FastAPI get_logger signature mismatch), cleared by RC1 WP1.4 PR #8459 merged as 316d5135913de32c0bdb2f4cc2b990ef34741f49 on dev.",
+    "merge_commit": "1a4e194c2d06818be982ca56a9a4e462b25f6890",
+    "pr_number": 8454
+  },
+  "code_commits": [
+    "d5a1556c1b3e2dab99bb9db575ea21630035beed",
+    "f64aa63832e1dd9e376fb7de6868ef911c6d6447"
+  ],
+  "cause": "ExtractionLedger.reserve_attempt enforced the same 6-call per-source lifetime ceiling for both step='extraction' and step='compile'. When extraction retries succeeded on the 6th lifetime call (as observed in Root62 source b3a7af77..., total=6, on_day=3), the valid persisted testable card had zero remaining lifetime calls for HypothesisCompiler.compile(), causing immediate RECORD_TOTAL_LIMIT (attempts_exhausted) and permanent skipped closure (l2_extraction_attempts_exhausted) without ever attempting compilation.",
+  "root62_provenance": {
+    "source_refs": [
+      "/tmp/pantheon-delivery-audit-20261201/root61-actual-delivery.dLRQy41P/root62-card-to-compile-denied-version-join.json",
+      "/tmp/pantheon-delivery-audit-20261201/root61-actual-delivery.dLRQy41P/root62-card-cap-boundary-isolated-replay.json"
+    ],
+    "observed_failures": {
+      "permanently_skipped_at_6_calls": {
+        "source_sha256": "b3a7af77c2c2f1c5665a6624c17b31d82662ce2f6f7a3802bdd40ce7eb9b70d8",
+        "card_key": "e641de6f72a0a7fba5fc674fd6266fca",
+        "ledger_total": 6,
+        "ledger_on_day": 3,
+        "queue_status": "skipped",
+        "reason": "l2_extraction_attempts_exhausted"
+      },
+      "deferred_at_3_per_day_with_remaining_lifetime_slot": [
+        {
+          "source_sha256": "e2207475aa2e35de26a253e96abd9a0f805def47dd8ba3eccde6536d69e24674",
+          "card_key": "37b07d5994dca82a4fc29f0620d00311",
+          "ledger_total": 5,
+          "ledger_on_day": 3,
+          "queue_status": "retry_wait",
+          "reason": "attempts_deferred"
+        },
+        {
+          "source_sha256": "a3723e4156995d4e0f38ecb47c15b2deee0addf8d428c6229022805f28da0e47",
+          "card_key": "b430e8fbdcb7fd90be056a7cc49556af",
+          "ledger_total": 5,
+          "ledger_on_day": 3,
+          "queue_status": "retry_wait",
+          "reason": "attempts_deferred"
+        }
+      ]
+    }
+  },
+  "changes": {
+    "services/source_ingestion/hypothesis_card.py": "Added COMPILE_LIFETIME_RESERVE_CALLS=1 and MAX_EXTRACTION_ATTEMPTS_WITH_COMPILER=5 while preserving DEFAULT_DAILY_CALL_CAP=400, MAX_RECORD_ATTEMPTS_PER_DAY=3, and MAX_RECORD_ATTEMPTS_TOTAL=6. Added ExtractionLedger(reserve_compile_slot=False), enable_compile_reserve(), and step-aware _total_limit_for_step() used atomically inside BEGIN IMMEDIATE by reserve_attempt() and read-only by can_attempt(). When compile reserve is active, step='extraction' stops at 5 lifetime calls (reporting '5 calls (1 reserved for compile); last: ...' on closure) so any card acquired on call <=5 retains at least one lifetime opportunity for step='compile' (up to the hard limit of 6).",
+    "services/source_ingestion/hypothesis_compiler.py": "HypothesisCompiler.__init__ delegates to bind_ledger(), and bind_ledger() enables compile reserve on the shared ExtractionLedger when attached.",
+    "services/source_ingestion/distillation_worker.py": "DistillationWorker.__init__ enables compile reserve on the extractor ledger whenever both hypothesis_extractor and hypothesis_compiler are wired. DistillationJobQueue.redrive_extraction_unavailable_dead_letters() and _reattempt_closed_records() pass step='compile' to can_attempt() when a persisted card already exists for (source_id, digest) and step='extraction' otherwise.",
+    "tests": [
+      "services/source_ingestion/tests/test_hypothesis_extraction.py::test_compile_reserve_preserves_sixth_lifetime_call_and_honest_accounting",
+      "services/source_ingestion/tests/test_hypothesis_extraction.py::test_extraction_retries_acquire_card_on_fifth_call_and_compile_succeeds",
+      "services/source_ingestion/tests/test_hypothesis_extraction.py::test_fifth_call_card_at_daily_limit_defers_durably_and_compiles_next_day_without_reextract",
+      "services/source_ingestion/tests/test_hypothesis_extraction.py::test_exhausted_extraction_closes_at_five_and_hard_limit_and_terminal_compile_failure",
+      "services/source_ingestion/tests/test_hypothesis_compiler.py::test_compiler_ledger_binding_reserves_sixth_call_for_compile_and_honors_hard_limit",
+      "services/source_ingestion/tests/test_distillation_worker.py::test_reopen_and_redrive_use_step_aware_can_attempt_at_compile_reserve_boundary"
+    ]
+  },
+  "acceptance_verification": {
+    "hard_limits_preserved": {
+      "overall_daily_cap": 400,
+      "per_source_daily_cap": 3,
+      "per_source_lifetime_cap": 6,
+      "extraction_lifetime_cap_with_compiler": 5,
+      "compile_lifetime_reserve": 1,
+      "atomic_reservation": "SQLite BEGIN IMMEDIATE + threading.Lock in ExtractionLedger.reserve_attempt"
+    },
+    "cached_card_reuse_and_daily_deferral": "Verified: 5th-call card at 3/day defers durably (attempts_deferred -> next UTC 00:00:00Z), replays persisted card with 0 extraction calls on Day 3, compiles on call #6, and subsequent unchanged refetches spend 0 extraction and 0 compile calls.",
+    "hard_limit_and_terminal_compile_failure": "Verified: compiler timeout on call #6 closes at 6 calls (l2_extraction_attempts_exhausted: 6 calls); terminal NOT_EXPRESSIBLE on call #6 closes cleanly with 0 seeds and caches outcome; genuinely exhausted extraction without a card closes cleanly at 5 calls (1 reserved for compile); extraction-only workers without a compiler retain existing 6-call exhaustion behavior.",
+    "no_external_provider_calls": true,
+    "no_historical_replay": true
+  },
+  "tests": {
+    "interpreter": ".venv-pantheon/bin/python3 provisioned via scripts/dev/provision_python_distribution.py (--check-only exit 0)",
+    "scoped_source_ingestion_suite": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_hypothesis_extraction.py services/source_ingestion/tests/test_hypothesis_compiler.py services/source_ingestion/tests/test_distillation_worker.py",
+      "exit": 0,
+      "passed": 399,
+      "failed": 0,
+      "duration_seconds": 125.9
+    },
+    "related_contract_acceptance_and_semantic_suite": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_hypothesis_compiler_wiring.py services/source_ingestion/tests/test_discovery_summary.py acceptance/test_discovery_pipeline_day.py services/control-plane/bff/tests/test_bff_alpha_factory_contract.py services/source_ingestion/tests/test_semantic_extraction.py scripts/test_l2_extraction_deploy_switch_contract.py",
+      "exit": 0,
+      "passed": 201,
+      "failed": 0,
+      "duration_seconds": 95.28
+    },
+    "storage_manifest": {
+      "command": "python3 scripts/check_storage_manifest.py",
+      "exit": 0,
+      "passed": true,
+      "entries": 389,
+      "failures": []
+    },
+    "commit_trailers": {
+      "command": "python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --delivery-class auto",
+      "exit": 0
+    },
+    "diff_budget": {
+      "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+      "exit": 0,
+      "production": "+95/-25 (net +70)",
+      "test": "+434/-0 (net +434)"
+    },
+    "diff_check": {
+      "command": "git diff --check origin/dev...HEAD",
+      "exit": 0
+    }
+  },
+  "runtime_budget": {
+    "cadence": "unchanged existing distillation tick",
+    "new_writers_tables_columns_files_queues_jobs": 0,
+    "size_and_count": "unchanged existing ExtractionLedger SQLite tables (calls, record_attempts, cards, input_answers, events) and DistillationJobQueue tables",
+    "growth_per_day": "0 additional bytes/rows; prevents spending a 6th extraction call that can never compile",
+    "cap": "unchanged hard limits: 400 calls/day overall, 3 calls/day/source, 6 calls/source lifetime over all versions",
+    "cleanup": "inherits existing 30-day record_attempts retention and MAX_INPUT_ANSWER_ROWS=12000 LRU bound"
+  },
+  "hosted_acceptance": {
+    "status": "separate_and_pending_after_deploy",
+    "note": "Hosted W2/W3 acceptance remains separate and requires normal merge and deployment of this change; offline repository tests do not constitute hosted acceptance."
+  },
+  "residual_findings": [
+    {
+      "class": "RC2 hosted acceptance",
+      "finding": "Hosted W2/W3 acceptance for the extraction-to-compile shared budget handoff remains pending merge and deployment.",
+      "disposition": "Track separately under parent RC2 WP2.1 hosted acceptance; do not report merged source delivery as hosted-accepted."
+    }
+  ]
+}

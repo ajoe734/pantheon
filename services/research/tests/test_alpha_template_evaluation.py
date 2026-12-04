@@ -816,3 +816,41 @@ def test_library_digest_change_reensures(monkeypatch):
     assert calls["n"] == 2
     at.reset_builtin_alpha_template_state()
     reset_store()
+
+
+def test_weekly_template_evaluation_daily_bars_reader_applies_split_adjustment_and_fails_closed(
+    tmp_path, monkeypatch
+):
+    """Acceptance 2 & 3: evaluator._read_daily_bars_rows / load_tw_price_daily_snapshot applies
+    shared split adjustment continuously and fails closed when the corporate-action reader fails."""
+    pytest.importorskip("pyarrow")
+    from services.research.alpha_templates.evaluator import (
+        _read_daily_bars_rows,
+        load_tw_price_daily_snapshot,
+    )
+    from services.research.tests.test_governed_market_dataset import store_from_records
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
+
+    fixture = json.loads(
+        (Path(__file__).parent / "fixtures" / "price_adjustment" / "recorded_tw_events.json").read_text(encoding="utf-8")
+    )
+    store_from_records(tmp_path, fixture["bars"], seed_corporate_actions=False)
+    monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "daily_bars")
+
+    with pytest.raises(TaiwanEvaluationDataError, match="corporate_action_reader_unavailable"):
+        _read_daily_bars_rows(tmp_path, symbols=["0050.TW"])
+
+    persist_verified_actions(tmp_path, fixture["actions"])
+    rows = _read_daily_bars_rows(tmp_path, symbols=["0050.TW", "2330.TW"])
+    assert math.isclose(rows[("0050.TW", "2025-06-10")]["close"], 47.16, rel_tol=1e-9)
+    assert math.isclose(rows[("0050.TW", "2025-06-18")]["close"], 47.57, rel_tol=1e-9)
+    raw_pre_0050 = next(r for r in fixture["bars"] if r["instrument"] == "0050.TW" and r["date"] == "2025-06-10")
+    assert math.isclose(rows[("0050.TW", "2025-06-10")]["volume"], raw_pre_0050["volume"] * 4.0, rel_tol=1e-12)
+    assert math.isclose(rows[("0050.TW", "2025-06-10")]["value"], raw_pre_0050["close"] * raw_pre_0050["volume"], rel_tol=1e-9)
+
+    uni = load_tw_price_daily_snapshot(tmp_path, symbols=["0050.TW", "2330.TW"], min_bars=5)
+    assert "price_adjustment" in uni["0050.TW"]["provenance"]
+    assert uni["0050.TW"]["provenance"]["price_adjustment"]["applied_actions"][0]["action_id"] == "TWSE:0050:split:2025-06-18"
+    by_day = {dt[:10]: px for dt, px in zip(uni["0050.TW"]["decision_times"], uni["0050.TW"]["closes"])}
+    # Consecutive jump across the 0050 1-for-4 split (2025-06-10 -> 2025-06-18) is +0.87%, not -75%.
+    assert abs((by_day["2025-06-18"] - by_day["2025-06-10"]) / by_day["2025-06-10"]) < 0.02

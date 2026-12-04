@@ -1,0 +1,27 @@
+{
+  "task": "COLLECTOR-NONMARKET-PIT-REJECT-ITEM-NOT-RUN-20261203",
+  "owner": "Claude2",
+  "reviewer": "Codex2",
+  "change": "collector_bundle.py: a non-market item whose published_at is after its fetched_at (parsed exactly as _record parses them) raises NonMarketItemRejected from _nonmarket_pit_rejection; validate_external_source_record is NOT wrapped, so connector/entitlement/allowed-use faults still fail the pull with no cursor advance and nothing acknowledged (owner B1). Rejected rows keep their manifest position (VerifiedBundle.rejected_ids): their raw is hash-verified in the same ordered, contiguous-prefix windowed read as kept rows (never stored; _without_rejected_raw), so the existing '|items=n' partial cursor carries per-item rejection progress across read budgets (review P1: a first bundle with several rejected items no longer dead-letters when the budget expires after one read). _select_raw maps kept-row counts to manifest offsets and consumes verified rejected rows around them; _consumed_rejections records each rejection exactly once, only for rows the returned cursor moves past, in observed.rejected_items with an exact rejected_item_count. A bundle with no kept rows remaining is acknowledged (traversal only, no_new_data); a verified rejection-only prefix cut by the per-pull rejection bound (50, one bundle's window always whole), the read deadline or the output cap (max_records; review P1 on 97bd5fcdd) is no_new_data with continuation_pending (reason collector_rejection_output_cap_continuation for the cap). PIT rule and event_time unchanged; market paths unchanged; no new writer/file; transport, manifest and hash failures still fail the pull.",
+  "tests": {
+    "added": [
+      "test_nonmarket_pit_violating_item_is_rejected_alone_and_cursor_advances",
+      "test_nonmarket_bundle_with_all_items_rejected_is_acknowledged",
+      "test_nonmarket_rejection_scheduler_ticks_never_dead_letter[False,True] (real provider adapter, ConfiguredConnectorFetcher, scheduler, repeated ticks)",
+      "test_nonmarket_rejected_item_raw_is_still_hash_verified_and_never_stored",
+      "test_nonmarket_rejection_overflow_records_every_rejection_across_pulls",
+      "test_nonmarket_rejection_only_prefix_survives_deadline_across_scheduler_ticks[between_bundles,inside_next_bundle] (real adapter, ConfiguredConnectorFetcher, scheduler; fails on prior head 52bb4b9d7)",
+      "test_first_rejected_bundle_progresses_per_item_under_read_budget (review P1: real adapter, ConfiguredConnectorFetcher, scheduler; every raw read spends the budget; 3 ticks, no DLQ, each rejection recorded once)",
+      "test_first_bundle_mixed_rows_keep_manifest_order_under_read_budget (rejected row before kept row; partial cursor #run-g|items=1; rejected raw never stored)",
+      "test_nonmarket_connector_fault_still_fails_the_pull (owner B1: unsafe allowed_use raises, nothing stored; passes on origin/dev, fails on c2a667596)",
+      "test_nonmarket_rejection_prefix_cut_by_output_cap_progresses_across_ticks[False,True] (review P1 on 97bd5fcdd: real adapter, ConfiguredConnectorFetcher, scheduler, max_records=1; 3 ticks, no DLQ, each rejection recorded once, kept b delivered, watermark #run-g; both fail on 97bd5fcdd)"
+    ],
+    "updated_to_new_contract": [
+      "test_rss_published_after_fetch_time_keeps_pit_failure",
+      "test_recorded_rss_bundle_negatives_future_time_order_and_hash",
+      "test_nonmarket_rejection_only_prefix_survives_deadline_across_scheduler_ticks (pressure now applied at transport.read; inside_next_bundle keeps verified per-item progress: watermark run-g2|items=1)"
+    ],
+    "results": "On c2a667596 the reviewer deadline repro, the two new P1 tests and the B1 test fail (4 failed); B1 test passes on origin/dev. Now: nonmarket/rss/rejected focused 34 passed 1 skipped; all services/source_ingestion/tests -k collector 552 passed 4 skipped exit 0; dependent suites (deploy/collector bundle+price+suspension, training-session dataset authority, research regime route, source management, persona reconciler, feature catalogue, controller worker, backfill daily bars) 508 passed exit 0; review P1 fix: new output-cap test 2 failed on 97bd5fcdd, 2 passed after; test_collector_bundle_connector + test_collector_empty_attempt_recovery + test_collector_outcome_truth 269 passed 1 skipped exit 0; market/suspension collector suites (whole_market_day, held_symbols_live, index_row_event_time, market_early_fetch_pit, market_provenance_bound, newest_session_progress, partial_bundle_resolution, paused_recovery, priority_latest_boundary_verify, priority_metadata_reads, raw_reads_pooled, source_alignment_contract, tw_suspension_holidays_intake) 219 passed 3 skipped exit 0"
+  },
+  "hosted_proof": "pending: cb4f6795 read-only after first serving Root; 283+ dead letters disposed only after acceptance with operator approval"
+}
