@@ -2,19 +2,21 @@
   "schema_version": "pantheon.persona-tool.p0-b-evidence.v1",
   "task_id": "PERSONA-TOOL-P0-B-20261201",
   "title": "Read the session-bound Persona capability snapshot",
-  "generation": 4,
-  "task_generation": 8,
+  "generation": 5,
+  "task_generation": 9,
   "owner": "Antigravity2",
   "reviewer": "Codex2",
   "design_pr": "https://github.com/ajoe734/pantheon/pull/8196",
   "design_v2_pr": "https://github.com/ajoe734/pantheon/pull/8268",
-  "base_dev_sha": "1ef7e957ac5489737a103ef44dc6312b6d23bec4",
+  "base_dev_sha": "b2fec3c7f55cce1a735fbc0f11c4f173a8ea77a8",
   "gen2_merged_pr": "https://github.com/ajoe734/pantheon/pull/8242",
   "gen2_merge_commit": "fd75a83a2ba2789263b3c961af24bb10b8987762",
   "schema_prereq_merged_pr": "https://github.com/ajoe734/pantheon/pull/8300",
   "schema_prereq_merge_commit": "9fb826f8d36d7053ecb231cfc105302968d70823",
   "gen3_merged_pr": "https://github.com/ajoe734/pantheon/pull/8336",
   "gen3_merge_commit": "9956b60321096afcb7d259e57a5e8cfe279b9bd4",
+  "gen4_merged_pr": "https://github.com/ajoe734/pantheon/pull/8407",
+  "gen4_merge_commit": "79a2af4c2834a4c7f51311fbcb49576df3a79106",
   "anchor_commits": [
     "b6e5a0cae394bc5ecd0ec4cc1b61314cc5d77467",
     "1418ea48b65dea90a6c3ded0d773dbb3a0dd5c57",
@@ -31,7 +33,9 @@
     "f9237d5a2bacf45ecc9581561107d8f2aa76e9a2",
     "8398e54ca49c6f73c8945cb6fa581c531b316c58",
     "9d627c94baf02cfcc911d7651be88cadb76e484e",
-    "d694eb4e62e9c9f2461318399e685b9ab795200d"
+    "d694eb4e62e9c9f2461318399e685b9ab795200d",
+    "6340c387637b57b65d7ebcebd49c5129b63c9f6d",
+    "4f81ac12e475da762b931840898ae839c861430e"
   ],
   "delivery_states": {
     "merged": false,
@@ -39,9 +43,67 @@
     "accepted": false,
     "gen2_source_merged": true,
     "gen3_source_merged": true,
-    "prior_deployed_root": "47182018543 (FE c3e036c5a1b462a501679b81a518a51c3c15dd82 accepted 2026-12-03T21:00:33Z; BFF 8090f759484aee1559fc1ffd09168edc09dbe10d carrying #8242/#8300/#8336)",
+    "gen4_source_merged": true,
+    "prior_deployed_root": "47274656383 (BFF 0f3c8acc0115b93596de5f14e6fa1817aa5e8ed5 sha256:fcfac55b07ee6b82fa147a1d8d5ffb2958bd37f106f102569309df218ffd3f15 + FE 026a5f390453147c5df348cb3c2f795c525d0715 carrying #8242/#8300/#8336/#8407)",
     "hosted_two_tenant_accepted": false,
-    "note": "Delivery states merged, deployed, and accepted are tracked separately. Generation 4 on PR #8407 (P0B_REPAIR_EXISTING_OWNER_READONLY_SESSION_TO_FINISH_ORIGINAL_AC + DEC04_P0B_EXISTING_RESOLVER_SCOPE_ADMITTED + DEC04_P0B_ORIGINAL_ORDINARY_FIXTURE_RESUME; supersedes rejected heads 4d1127137b58b4c173dbccc26cd524dd886deda2 and 8398e54ca49c6f73c8945cb6fa581c531b316c58) adds the default-closed, owner-verified snapshot-only research_readonly pilot across the existing shared Persona policy resolver, Persona owner, Gateway agent sync, adapter provisioning, fail-closed memory materialization authority, broker, and plugin without trading cohorts, schedules, proposals, consultation, native filesystem read, or shared/foreign Memory. This PR head is not yet merged, deployed, or accepted; completion_tracks.hosted remains external_wait until deployed on its paired dev release and verified live."
+    "note": "Delivery states merged, deployed, and accepted are tracked separately. Generation 5 (DEC04_P0B_FIX_HOSTED_FIRST_PAGE_AND_RPC_TIMEOUT) fixes the two live hosted defects captured on Root 47274656383 (sanitized receipt SHA256 9c3cc66796c8e2e2bf86985f9ce7954cdf5190e6dd572c935ecb67837042f368) while preserving merged/reviewed PR #8407 evidence and pilot persona-p0b-ro-pilot-dev in pantheon-dev. This PR head is not yet merged, deployed, or accepted; completion_tracks.hosted remains external_wait until paired deploy and post-deploy live pilot + separate 10:00Z ordinary read-only observation complete."
+  },
+  "generation_5_hosted_first_page_and_rpc_latency_fix": {
+    "reason_code": "DEC04_P0B_FIX_HOSTED_FIRST_PAGE_AND_RPC_TIMEOUT",
+    "hosted_pilot_artifact_sha256": "9c3cc66796c8e2e2bf86985f9ce7954cdf5190e6dd572c935ecb67837042f368",
+    "existing_pilot_preserved": {"tenant_id": "pantheon-dev", "persona_id": "persona-p0b-ro-pilot-dev", "snapshots": ["cap-p0b-ro-pilot-dev-v1", "cap-p0b-ro-pilot-dev-v2", "cap-p0b-ro-pilot-dev-revoked"]},
+    "rc2_wp2_3_measured_latency_breakdown": {
+      "register_class": "RC2 WP2.3 (docs/operations/problem-register.md:431, PERSONA-CYCLE-BROKER-REGISTER-DEADLINE-20261202)",
+      "host": "pantheon-dev-deploy (load average 9.15-9.93, 12 vCPU, 2026-12-04T08:08-08:15Z read-only diagnostics)",
+      "measurements": {
+        "python_direct_openclaw_json_load_ms": 0.90,
+        "node24_startup_ms": 56.0,
+        "openclaw_version_cli_ms": 70.0,
+        "openclaw_config_get_agents_list_cli_ms": 4019.0,
+        "tcp_connect_gateway_18789_ms": 14.76,
+        "cli_gateway_call_config_get_wall_ms": 9177.0,
+        "gateway_server_ws_config_get_rpc_ms": 229.0,
+        "cli_gateway_call_tools_effective_wall_ms": 8859.0,
+        "gateway_server_ws_tools_effective_rpc_ms": 375.0,
+        "cli_gateway_call_status_wall_ms": 9373.0,
+        "gateway_server_ws_status_rpc_ms": 411.0,
+        "single_ws_multiplexed_3_rpcs_trials_ms": [1256.0, 1058.3, 571.9],
+        "single_ws_multiplexed_peak_spike_ms": 2998.2
+      },
+      "root_cause_conclusion": "95.6%-97.5% of the 9-12s per-RPC delay (27.4-35.8s for 3 sequential calls) and 4-12s registry lookup delay is OpenClaw Node CLI bundle import overhead, not Gateway RPC execution (229-411ms) or local file I/O (0.90ms)."
+    },
+    "fixes": [
+      {
+        "finding_id": "HOSTED-P0B-FINDING-001",
+        "path": "services/openclaw-gateway-adapter/persona_tool_broker.py",
+        "symbol": "PersonaToolBroker._capability_snapshot",
+        "change": "Treat exact empty string optional cursor (args.cursor == '') as absent on page 1 for native strict-decoder calls ({query:'',cursor:'',limit:20,include_schema_ref:''}), while keeping all non-empty values (including whitespace-only, malformed, tampered, expired, and cross-tenant/persona/run/snapshot/revision/query cursors) strictly rejected by _decode_capability_cursor."
+      },
+      {
+        "finding_id": "HOSTED-P0B-FINDING-002",
+        "path": "services/openclaw-gateway-adapter/main.py",
+        "symbols": ["_config_requires_openclaw_cli", "_read_gateway_state_agents_list_direct", "_persona_agent_registry_lookup", "_OPENCLAW_WS_BATCH_SCRIPT", "_openclaw_node_binary", "_openclaw_adapter_device_identity_path", "_can_use_direct_gateway_ws_batch", "_persona_gateway_ws_batch_call", "_persona_gateway_catalog_get"],
+        "change": "1) _persona_agent_registry_lookup reads mounted plain-JSON /home/node/.openclaw/openclaw.json directly (~0.9ms) when the default runner is active and no $include/${VAR} directives exist, falling back to _gateway_state_agent_runner otherwise (eliminates cold authorize >5s timeout and RC2 WP2.3 register_run CLI delay). 2) _persona_gateway_catalog_get multiplexes config.get + tools.effective/tools.catalog + status over one authenticated Gateway WS v4 session (operator.read scope, existing /root/.openclaw/identity/device.json Ed25519 v3 auth, token via stdin only, async stdout flush for >265KB payloads) when _gateway_call is unpatched, cutting 3x CLI calls from 27-36s to ~0.6-1.3s while preserving exact fail-closed semantics and all test mocks."
+      }
+    ],
+    "guardrails_verified": {
+      "no_new_dispatcher_service_queue_or_recurring_job": true,
+      "no_broad_timeout_bump": true,
+      "no_fake_schema_or_widened_scopes": true,
+      "no_cross_identity_caching": true,
+      "no_credential_or_trading_scheduler_ordinary_persona_changes": true,
+      "zero_new_persistent_writers": true,
+      "strictly_within_declared_artifacts": true
+    },
+    "verification_commands": [
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py services/openclaw-gateway-adapter/test_persona_memory_materialize_query.py integrations/openclaw/test_trading_persona_agent_adapter.py integrations/openclaw/test_persona_agent_sync.py", "exit_code": 0, "result": "103 passed, 4 skipped in 25.40s (post-rebase on origin/dev b2fec3c7f; includes hosted cursor, direct registry lookup, and real loopback WS+Ed25519 >265KB payload regressions)"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py services/openclaw-gateway-adapter/test_persona_memory_materialize_query.py integrations/openclaw/test_trading_persona_agent_adapter.py integrations/openclaw/test_persona_agent_sync.py integrations/openclaw/test_persona_ooda_runtime.py", "exit_code": 0, "result": "148 passed, 4 skipped in 31.04s"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_main.py services/openclaw-gateway-adapter/test_tool_workflow_bridge.py services/openclaw-gateway-adapter/test_compose_activation.py services/openclaw-gateway-adapter/test_consult_agent_provisioning.py services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py services/openclaw-gateway-adapter/tests/test_persona_tool_broker_memory_credential.py services/openclaw-gateway-adapter/tests/test_persona_tool_runtime_schema_probe.py", "exit_code": 0, "result": "301 passed, 35 subtests passed in 29.43s"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_risk_runtime_capability.py services/control-plane/bff/tests/test_bff_consol_skills_mcp_registry_contract.py services/control-plane/bff/tests/test_tools_integrations_router.py services/openclaw-gateway-adapter/tests/test_structured_data_tool_contract.py", "exit_code": 0, "result": "149 passed in 44.22s"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py -k 'research_readonly or evaluate_participant_action_capability or ordinary_case_file_prompt or daily_brokered_turn or daily_run_capability_binding'", "exit_code": 0, "result": "5 passed in 4.52s"},
+      {"command": "cd integrations/openclaw/plugins/pantheon-persona-tools && npm run typecheck && npm test", "exit_code": 0, "result": "25 passed, 0 failed; tsc --noEmit clean"},
+      {"command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && git diff --check", "exit_code": 0, "result": "storage_manifest passed (389 entries, 0 failures), test inventory ok, git diff --check exit 0"}
+    ]
   },
   "codex2_reject_8398e54ca_closure": {
     "rejected_head": "8398e54ca49c6f73c8945cb6fa581c531b316c58",
@@ -583,6 +645,18 @@
       "severity": "resolved_preexisting_test_isolation_defect",
       "summary": "Codex's mixed-suite failure (87 failed / cron.list missing status) was caused by a pre-existing non-thread-safe unittest.mock.patch('...urllib.request.urlopen') inside concurrent worker threads in integrations/openclaw/test_trading_persona_agent_adapter.py:207 leaking a MagicMock onto urllib.request.urlopen. Isolated test_persona_cycle_controller.py took 124.72s (121 passed, no hang; exceeded 60s timeout purely by duration).",
       "required_action": "Fixed in-place in integrations/openclaw/test_trading_persona_agent_adapter.py (hoisted patch outside threads); full mixed batch now passes 257/257 (4 skipped)."
+    },
+    {
+      "id": "RES-P0B-007",
+      "severity": "coordinator_register_attachment_outside_declared_artifacts",
+      "summary": "Measured RC2 WP2.3 CLI startup latency recurrence on pantheon-dev-deploy (openclaw config get 4.02s vs 0.90ms direct openclaw.json read; gateway call config.get/tools.effective/status 8.86-9.37s wall vs 229-411ms Gateway WS RPC; single-WS batch 0.57-1.26s) is recorded in this manifest and needs attachment to docs/operations/problem-register.md:431 (PERSONA-CYCLE-BROKER-REGISTER-DEADLINE-20261202), which is outside P0-B's declared artifact contract.",
+      "required_action": "Persona-loop / register coordinator appends this measured instance to RC2 WP2.3 row 431 without widening P0-B's artifact contract."
+    },
+    {
+      "id": "RES-P0B-008",
+      "severity": "external_provider_billing_outside_scope",
+      "summary": "Hosted OpenClaw Gateway primary model anthropic/claude-opus-4-8 failed with HTTP 400 invalid_request_error (Anthropic credit balance too low) during S1/S2/S3 pilot turns on 2026-12-04T07:47-07:56Z and ongoing structured extractions at 08:08-08:09Z, causing automatic failover to openai-api/gpt-6.2-sol.",
+      "required_action": "Operator billing decision for Anthropic primary model credits; P0-B does not modify credentials or model chain."
     }
   ]
 }

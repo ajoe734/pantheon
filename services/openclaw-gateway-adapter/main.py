@@ -2013,14 +2013,61 @@ async def memory_llm_chat_completions(
     return JSONResponse(status_code=response.status_code, content=response.body, headers=response.headers)
 
 
+def _config_requires_openclaw_cli(value: Any) -> bool:
+    """True when a parsed JSON value contains OpenClaw $include or ${VAR} directives."""
+    if isinstance(value, str):
+        return "${" in value
+    if isinstance(value, list):
+        return any(_config_requires_openclaw_cli(item) for item in value)
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key == "$include" or _config_requires_openclaw_cli(item):
+                return True
+    return False
+
+
+def _read_gateway_state_agents_list_direct() -> Optional[List[Dict[str, Any]]]:
+    """Read agents.list directly from the mounted Gateway openclaw.json (~1 ms vs 4-12 s CLI spawn).
+
+    Returns None when the file is absent, unreadable, non-plain-JSON, missing an
+    agents.list array, or contains $include/${VAR} directives so the caller falls
+    back to `openclaw config get agents.list --json`.
+    """
+    config_path = _OPENCLAW_AGENT_STATE_DIR / "openclaw.json"
+    try:
+        parsed = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(parsed, dict) or "$include" in parsed:
+        return None
+    agents_cfg = parsed.get("agents")
+    if not isinstance(agents_cfg, dict) or "$include" in agents_cfg:
+        return None
+    agents = agents_cfg.get("list")
+    if not isinstance(agents, list) or _config_requires_openclaw_cli(agents):
+        return None
+    return agents
+
+
 def _persona_agent_registry_lookup(agent_id: str) -> Optional[Dict[str, Any]]:
-    """One agent's entry from the gateway's `agents.list` (the persona agent registry)."""
-    proc = _gateway_state_agent_runner(["openclaw", "config", "get", "agents.list", "--json"])
-    if proc.returncode != 0:
-        raise RuntimeError((proc.stderr or proc.stdout or "OpenClaw agent config read failed")[:200])
-    agents = json.loads(proc.stdout or "[]")
-    if not isinstance(agents, list):
-        raise RuntimeError("OpenClaw agent config is not a JSON list")
+    """One agent's entry from the gateway's `agents.list` (the persona agent registry).
+
+    Reads the mounted Gateway state `openclaw.json` directly when the default runner is
+    active and the file is plain JSON without $include/${VAR} directives, eliminating
+    the 4-12 s OpenClaw CLI cold startup on broker authorize and run registration
+    (RC2 WP2.3). Falls back to `_gateway_state_agent_runner` whenever overridden (tests)
+    or when CLI parsing/interpolation is needed.
+    """
+    agents: Optional[List[Any]] = None
+    if _gateway_state_agent_runner is _DEFAULT_GATEWAY_STATE_AGENT_RUNNER:
+        agents = _read_gateway_state_agents_list_direct()
+    if agents is None:
+        proc = _gateway_state_agent_runner(["openclaw", "config", "get", "agents.list", "--json"])
+        if proc.returncode != 0:
+            raise RuntimeError((proc.stderr or proc.stdout or "OpenClaw agent config read failed")[:200])
+        agents = json.loads(proc.stdout or "[]")
+        if not isinstance(agents, list):
+            raise RuntimeError("OpenClaw agent config is not a JSON list")
     return next((a for a in agents if isinstance(a, dict) and str(a.get("id") or "") == agent_id), None)
 
 
@@ -2238,6 +2285,224 @@ def _extract_runtime_tool_records(
     return [by_name[name] for name in order]
 
 
+_ORIGINAL_PROVIDER_GATEWAY_CALL = AssistantOpenClawProvider._gateway_call
+_OPENCLAW_BUNDLED_NODE_BIN = "/opt/openclaw/bin/node"
+_PERSONA_GATEWAY_WS_BATCH_TIMEOUT_SECONDS = 10.0
+
+# Single-connection authenticated OpenClaw 2026.7.1 WS RPC batch client (protocol v4,
+# read-only `operator.read` scope, existing adapter Ed25519 device identity). Avoids
+# 3x sequential 9-12 s `openclaw` CLI bundle startups per capability snapshot call
+# while keeping the exact pinned Gateway RPC contract and zero secrets in argv.
+_OPENCLAW_WS_BATCH_SCRIPT = r"""
+const fs = require("node:fs");
+const crypto = require("node:crypto");
+
+function emitAndExit(obj) {
+  const payload = JSON.stringify(obj);
+  process.stdout.write(payload, () => process.exit(0));
+}
+
+(function main() {
+let spec;
+try {
+  spec = JSON.parse(fs.readFileSync(0, "utf8"));
+} catch {
+  return emitAndExit({ ok: false, stage: "input", error: "invalid_spec", results: {} });
+}
+
+if (typeof globalThis.WebSocket !== "function") {
+  return emitAndExit({ ok: false, stage: "runtime", error: "websocket_unavailable", results: {} });
+}
+
+let dev, privKey, pubRawB64Url;
+try {
+  dev = JSON.parse(fs.readFileSync(spec.devicePath, "utf8"));
+  if (!dev || typeof dev.deviceId !== "string" || !dev.deviceId || !dev.privateKeyPem || !dev.publicKeyPem) {
+    throw new Error("incomplete_device_identity");
+  }
+  privKey = crypto.createPrivateKey(dev.privateKeyPem);
+  const pubDer = crypto.createPublicKey(dev.publicKeyPem).export({ type: "spki", format: "der" });
+  pubRawB64Url = pubDer.subarray(pubDer.length - 32).toString("base64url");
+} catch {
+  return emitAndExit({ ok: false, stage: "device_identity", error: "invalid_device_identity", results: {} });
+}
+
+const calls = Array.isArray(spec.calls) ? spec.calls : [];
+const expected = new Set(calls.map((c) => String(c.id)));
+const results = {};
+let done = false;
+let connectSent = false;
+let connected = false;
+let ws = null;
+
+function finish(obj) {
+  if (done) return;
+  done = true;
+  clearTimeout(timer);
+  try { if (ws) ws.close(); } catch {}
+  emitAndExit(obj);
+}
+
+const timeoutMs = Math.max(250, Math.min(Number(spec.timeoutMs) || 10000, 25000));
+const timer = setTimeout(() => {
+  finish({ ok: false, stage: connected ? "rpc" : "connect", error: "TimeoutError", results });
+}, timeoutMs);
+
+try {
+  ws = new WebSocket(spec.url);
+} catch {
+  return finish({ ok: false, stage: "connect", error: "invalid_ws_url", results });
+}
+
+ws.addEventListener("message", (ev) => {
+  let msg;
+  try { msg = JSON.parse(String(ev.data)); } catch { return; }
+  if (msg.type === "event" && msg.event === "connect.challenge" && !connectSent) {
+    connectSent = true;
+    const nonce = String((msg.payload && msg.payload.nonce) || "");
+    const signedAt = Date.now();
+    const scopes = ["operator.read"];
+    const payloadStr = [
+      "v3", dev.deviceId, "gateway-client", "backend", "operator",
+      scopes.join(","), String(signedAt), String(spec.token || ""), nonce, process.platform, ""
+    ].join("|");
+    let sig;
+    try {
+      sig = crypto.sign(null, Buffer.from(payloadStr, "utf8"), privKey).toString("base64url");
+    } catch {
+      finish({ ok: false, stage: "device_identity", error: "sign_failed", results });
+      return;
+    }
+    ws.send(JSON.stringify({
+      type: "req",
+      id: "__connect__",
+      method: "connect",
+      params: {
+        minProtocol: 4,
+        maxProtocol: 4,
+        client: { id: "gateway-client", version: "2026.7.1", platform: process.platform, mode: "backend" },
+        role: "operator",
+        scopes,
+        auth: { token: String(spec.token || "") },
+        device: { id: dev.deviceId, publicKey: pubRawB64Url, signature: sig, signedAt, nonce },
+      },
+    }));
+    return;
+  }
+  if (msg.type === "res" && msg.id === "__connect__") {
+    if (!msg.ok) {
+      const code = (msg.error && (msg.error.code || msg.error.message)) || "connect_failed";
+      finish({ ok: false, stage: "connect", error: String(code).slice(0, 120), results });
+      return;
+    }
+    connected = true;
+    if (expected.size === 0) {
+      finish({ ok: true, results });
+      return;
+    }
+    for (const c of calls) {
+      ws.send(JSON.stringify({ type: "req", id: String(c.id), method: String(c.method), params: c.params || {} }));
+    }
+    return;
+  }
+  if (msg.type === "res" && expected.has(String(msg.id))) {
+    const id = String(msg.id);
+    if (msg.ok) {
+      results[id] = { ok: true, payload: msg.payload === undefined ? {} : msg.payload };
+    } else {
+      const code = (msg.error && (msg.error.code || msg.error.message)) || "rpc_error";
+      results[id] = { ok: false, error: String(code).slice(0, 120) };
+    }
+    if (Object.keys(results).length >= expected.size) {
+      finish({ ok: true, results });
+    }
+  }
+});
+
+ws.addEventListener("error", () => {
+  finish({ ok: false, stage: connected ? "rpc" : "connect", error: "ws_error", results });
+});
+ws.addEventListener("close", (ev) => {
+  finish({ ok: false, stage: connected ? "rpc" : "connect", error: `ws_closed_${ev.code || 0}`, results });
+});
+})();
+"""
+
+
+def _openclaw_node_binary() -> Optional[str]:
+    explicit = os.getenv("OPENCLAW_NODE_BIN", "").strip()
+    if explicit and os.path.isfile(explicit) and os.access(explicit, os.X_OK):
+        return explicit
+    if os.path.isfile(_OPENCLAW_BUNDLED_NODE_BIN) and os.access(_OPENCLAW_BUNDLED_NODE_BIN, os.X_OK):
+        return _OPENCLAW_BUNDLED_NODE_BIN
+    return None
+
+
+def _openclaw_adapter_device_identity_path() -> Path:
+    explicit = os.getenv("OPENCLAW_DEVICE_IDENTITY_PATH", "").strip()
+    if explicit:
+        return Path(explicit)
+    return Path.home() / ".openclaw" / "identity" / "device.json"
+
+
+def _can_use_direct_gateway_ws_batch() -> bool:
+    """True when production direct WS batching is safe and no test has patched _gateway_call."""
+    if "_gateway_call" in _OPENCLAW_AGENT_PROVIDER.__dict__:
+        return False
+    if getattr(_OPENCLAW_AGENT_PROVIDER._gateway_call, "__func__", None) is not _ORIGINAL_PROVIDER_GATEWAY_CALL:
+        return False
+    if _OPENCLAW_AGENT_PROVIDER._run is not subprocess.run:
+        return False
+    if not _OPENCLAW_AGENT_PROVIDER._token:
+        return False
+    if _openclaw_node_binary() is None:
+        return False
+    return _openclaw_adapter_device_identity_path().is_file()
+
+
+def _persona_gateway_ws_batch_call(
+    calls: List[Tuple[str, str, Dict[str, Any]]],
+    *,
+    timeout_seconds: float = _PERSONA_GATEWAY_WS_BATCH_TIMEOUT_SECONDS,
+) -> Dict[str, Any]:
+    """Execute read-only OpenClaw Gateway RPCs over one authenticated WS connection."""
+    node_bin = _openclaw_node_binary()
+    if not node_bin:
+        return {"ok": False, "stage": "runtime", "error": "node_unavailable", "results": {}}
+    raw_url = (_OPENCLAW_AGENT_PROVIDER._gateway_url or "ws://openclaw-gateway:18789").strip()
+    if raw_url.startswith("http://"):
+        raw_url = "ws://" + raw_url[len("http://"):]
+    elif raw_url.startswith("https://"):
+        raw_url = "wss://" + raw_url[len("https://"):]
+    spec = {
+        "url": raw_url,
+        "token": _OPENCLAW_AGENT_PROVIDER._token,
+        "devicePath": str(_openclaw_adapter_device_identity_path()),
+        "timeoutMs": int(max(0.25, float(timeout_seconds)) * 1000),
+        "calls": [{"id": cid, "method": method, "params": params} for cid, method, params in calls],
+    }
+    try:
+        proc = subprocess.run(
+            [node_bin, "-e", _OPENCLAW_WS_BATCH_SCRIPT],
+            input=json.dumps(spec, separators=(",", ":")),
+            capture_output=True,
+            text=True,
+            timeout=max(1.0, float(timeout_seconds) + 2.0),
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "stage": "timeout", "error": "TimeoutExpired", "results": {}}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "stage": "runtime", "error": type(exc).__name__, "results": {}}
+    try:
+        parsed = json.loads(proc.stdout or "")
+    except ValueError:
+        return {"ok": False, "stage": "runtime", "error": f"node_exit_{proc.returncode}", "results": {}}
+    if not isinstance(parsed, dict):
+        return {"ok": False, "stage": "runtime", "error": "invalid_ws_response", "results": {}}
+    return parsed
+
+
 def _persona_gateway_catalog_get(agent_id: str, *, session_key: str = "") -> Dict[str, Any]:
     """Read live Gateway effective tool catalog via authenticated OpenClaw 2026.7.1 RPCs.
 
@@ -2255,16 +2520,48 @@ def _persona_gateway_catalog_get(agent_id: str, *, session_key: str = "") -> Dic
     `source` and `plugin_id` lets `PersonaToolBroker` merge verified session-bound runtime
     metadata strictly for `pantheon-persona-tools` plugin entries while keeping core/MCP and
     any unverified entries fail-closed as `"unknown"` (`runtime_identity_unverified`).
+
+    In production, all three read-only RPCs are multiplexed over a single authenticated
+    Gateway WS session (`_persona_gateway_ws_batch_call`, `operator.read` scope) so cold
+    CLI bundle startups (9-12 s each) never exhaust broker/plugin call budgets (RC2 WP2.3).
     """
     from integrations.openclaw.persona_agent_sync import PERSONA_BROKERED_TOOLS
 
     default_deployed = os.getenv("OPENCLAW_GATEWAY_VERSION") or "unknown"
     gateway_digest = os.getenv("OPENCLAW_GATEWAY_IMAGE_DIGEST") or "unknown"
 
-    try:
-        snapshot = _OPENCLAW_AGENT_PROVIDER._gateway_call("config.get", timeout_seconds=8.0)
-    except Exception as exc:  # noqa: BLE001
-        raise PersonaToolGatewayCatalogError(f"gateway_config_unavailable:{type(exc).__name__}") from exc
+    rpc_method = "tools.effective" if session_key else "tools.catalog"
+    rpc_params: Dict[str, Any] = (
+        {"sessionKey": session_key, "agentId": agent_id}
+        if session_key
+        else {"agentId": agent_id, "includePlugins": True}
+    )
+
+    ws_batch: Optional[Dict[str, Any]] = None
+    if _can_use_direct_gateway_ws_batch():
+        ws_batch = _persona_gateway_ws_batch_call(
+            [
+                ("config.get", "config.get", {}),
+                (rpc_method, rpc_method, rpc_params),
+                ("status", "status", {}),
+            ],
+            timeout_seconds=_PERSONA_GATEWAY_WS_BATCH_TIMEOUT_SECONDS,
+        )
+
+    if ws_batch is not None:
+        ws_results = ws_batch.get("results") if isinstance(ws_batch.get("results"), dict) else {}
+        cfg_res = ws_results.get("config.get")
+        if not isinstance(cfg_res, dict) or cfg_res.get("ok") is not True:
+            err_label = (
+                str(cfg_res.get("error") or "") if isinstance(cfg_res, dict) else ""
+            ) or str(ws_batch.get("error") or "ws_unavailable")
+            raise PersonaToolGatewayCatalogError(f"gateway_config_unavailable:{err_label}")
+        snapshot = cfg_res.get("payload")
+    else:
+        try:
+            snapshot = _OPENCLAW_AGENT_PROVIDER._gateway_call("config.get", timeout_seconds=8.0)
+        except Exception as exc:  # noqa: BLE001
+            raise PersonaToolGatewayCatalogError(f"gateway_config_unavailable:{type(exc).__name__}") from exc
     if not isinstance(snapshot, dict) or snapshot.get("valid") is not True:
         raise PersonaToolGatewayCatalogError("gateway_config_invalid")
     config = snapshot.get("config") if isinstance(snapshot.get("config"), dict) else {}
@@ -2296,34 +2593,52 @@ def _persona_gateway_catalog_get(agent_id: str, *, session_key: str = "") -> Dic
 
     # Query genuine live Gateway runtime tool inventory (`tools.effective` for a session,
     # `tools.catalog` only when no session key is provided).
-    rpc_method = "tools.effective" if session_key else "tools.catalog"
-    rpc_params: Dict[str, Any] = (
-        {"sessionKey": session_key, "agentId": agent_id}
-        if session_key
-        else {"agentId": agent_id, "includePlugins": True}
-    )
-    try:
-        runtime_payload = _OPENCLAW_AGENT_PROVIDER._gateway_call(rpc_method, rpc_params, timeout_seconds=8.0)
-    except Exception as exc:  # noqa: BLE001
-        return {
-            "status": "unavailable",
-            "reason": f"gateway_runtime_catalog_unavailable:{type(exc).__name__}",
-            "runner": runner,
-            "deployed_version": default_deployed,
-            "gateway_digest": gateway_digest,
-            "tools": [],
-        }
+    if ws_batch is not None:
+        ws_results = ws_batch.get("results") if isinstance(ws_batch.get("results"), dict) else {}
+        inv_res = ws_results.get(rpc_method)
+        if not isinstance(inv_res, dict) or inv_res.get("ok") is not True:
+            err_label = (
+                str(inv_res.get("error") or "") if isinstance(inv_res, dict) else ""
+            ) or str(ws_batch.get("error") or "ws_unavailable")
+            return {
+                "status": "unavailable",
+                "reason": f"gateway_runtime_catalog_unavailable:{err_label}",
+                "runner": runner,
+                "deployed_version": default_deployed,
+                "gateway_digest": gateway_digest,
+                "tools": [],
+            }
+        runtime_payload = inv_res.get("payload")
+    else:
+        try:
+            runtime_payload = _OPENCLAW_AGENT_PROVIDER._gateway_call(rpc_method, rpc_params, timeout_seconds=8.0)
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "status": "unavailable",
+                "reason": f"gateway_runtime_catalog_unavailable:{type(exc).__name__}",
+                "runner": runner,
+                "deployed_version": default_deployed,
+                "gateway_digest": gateway_digest,
+                "tools": [],
+            }
 
     # Read genuine live Gateway runtimeVersion from the existing `status` RPC (best-effort;
     # omitted/failed status leaves deployed_version at env fallback or "unknown" and core tool
     # version at "unknown").
     live_runtime_version = ""
-    try:
-        status_payload = _OPENCLAW_AGENT_PROVIDER._gateway_call("status", timeout_seconds=5.0)
+    if ws_batch is not None:
+        ws_results = ws_batch.get("results") if isinstance(ws_batch.get("results"), dict) else {}
+        st_res = ws_results.get("status")
+        status_payload = st_res.get("payload") if isinstance(st_res, dict) and st_res.get("ok") is True else None
         if isinstance(status_payload, dict):
             live_runtime_version = str(status_payload.get("runtimeVersion") or "").strip()
-    except Exception:  # noqa: BLE001 - best-effort; missing version remains "unknown" and fails closed
-        live_runtime_version = ""
+    else:
+        try:
+            status_payload = _OPENCLAW_AGENT_PROVIDER._gateway_call("status", timeout_seconds=5.0)
+            if isinstance(status_payload, dict):
+                live_runtime_version = str(status_payload.get("runtimeVersion") or "").strip()
+        except Exception:  # noqa: BLE001 - best-effort; missing version remains "unknown" and fails closed
+            live_runtime_version = ""
 
     deployed_version = live_runtime_version or default_deployed
     records = _extract_runtime_tool_records(runtime_payload, gateway_version=live_runtime_version)
@@ -3284,6 +3599,9 @@ def _gateway_state_agent_runner(args: List[str]) -> "subprocess.CompletedProcess
         group=1000,
         check=False,
     )
+
+
+_DEFAULT_GATEWAY_STATE_AGENT_RUNNER = _gateway_state_agent_runner
 
 
 _PERSONA_OPINION_RUNTIME_POLICY = {
