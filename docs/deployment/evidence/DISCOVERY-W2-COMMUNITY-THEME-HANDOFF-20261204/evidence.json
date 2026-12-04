@@ -5,7 +5,7 @@
   "delivery_state": "source and offline verification ready for independent review; not merged, deployed, or accepted",
   "problem_register_row": "Discovery W2 community theme handoff missing between verified social intake and L2 community_theme consumer (RC2 Discovery W2, SD §8.2/§8.5; docs/operations/problem-register.md)",
   "ownership_and_scope_recheck": {
-    "base_commit": "9a93a991e35404be1baeb18b7304736506ed10e5 (origin/dev)",
+    "base_commit": "3e3795c610c0f691399ecfef6e462b2076b4b4ae (origin/dev)",
     "sole_existing_source_owner": "services/source_ingestion/connectors/collector_bundle.py",
     "live_tasks_naming_collector_bundle": [
       "COLLECTOR-INTAKE-RESOLVED-PARTIAL-CONTINUATION-20261202 (functional=done merged PR #8256, hosted=external_wait)",
@@ -119,23 +119,38 @@
       "regression_test": "services/source_ingestion/tests/test_collector_bundle_connector.py::test_weekly_community_theme_late_arrival_once_per_week_preserves_daily_pit_and_ack"
     }
   ],
+  "baseline_refresh": {
+    "reason": "DEC04_AGORA_BASELINE_REFRESH_AFTER_EXACT_CI_RED",
+    "prior_approved_head": "ee7d0806efee3da17cf93aa1f4b4cc7245c39479",
+    "prior_base_commit": "9a93a991e35404be1baeb18b7304736506ed10e5",
+    "merge_commit": "8b036e3b7367246319ecaaed6b4e0d3af010ec35",
+    "new_base_commit": "3e3795c610c0f691399ecfef6e462b2076b4b4ae",
+    "ci_failure": "PR #8437 at ee7d0806efee3da17cf93aa1f4b4cc7245c39479 failed required Test sweep shard 0 (run 47359390604 job 145148516200) on two unmodified dev fixture assertions in services/control-plane/bff/tests/test_agora_servant_revisions_and_report.py (blob 9c0fe0d6d043c18ae1250e6ec079873a90a0e848)",
+    "shared_fix_incorporated": "Merged origin/dev 3e3795c610c0f691399ecfef6e462b2076b4b4ae carrying PR #8444 (test_agora_servant_revisions_and_report.py matches origin/dev blob b4fcf52c7d6b7712da3962216635f30b1288886e with zero branch diff)",
+    "source_diff_preserved": "Zero changes to collector_bundle.py, test_collector_bundle_connector.py, test_hypothesis_extraction.py, storage-manifest.json, or the W2 row in problem-register.md relative to approved head ee7d0806efee3da17cf93aa1f4b4cc7245c39479 (production +862/-26 net +836; test +994/-0 net +994); only this frozen evidence manifest was refreshed."
+  },
   "validation": {
     "mode": "offline_only",
     "batches": [
       {
-        "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && git diff --check",
+        "command": "python3 scripts/dev/provision_python_distribution.py --check-only && .venv-pantheon/bin/python3 scripts/check_storage_manifest.py && git diff --check origin/dev..HEAD",
         "exit_status": 0,
-        "result": "passed; 389 entries, 0 failures, 4 waivers; 0 new writers; git diff --check clean"
+        "result": "passed; provisioned interpreter verified from foreign cwd; storage manifest 389 entries, 0 failures, 4 waivers, 0 new writers; git diff --check clean"
+      },
+      {
+        "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_agora_servant_revisions_and_report.py",
+        "exit_status": 0,
+        "result": "13 passed, 3 warnings in 14.39s (confirms merged #8444 Agora fixture clock fix on refreshed branch)"
       },
       {
         "command": "timeout 240s .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_bundle_connector.py services/source_ingestion/tests/test_hypothesis_extraction.py",
         "exit_status": 0,
-        "result": "344 passed, 1 skipped in 158.32s (includes 9 weekly community_theme tests in test_collector_bundle_connector.py including deferred empty-input expiry + daily-row preservation and late-arrival once-per-week + daily PIT + sole ack regression, plus 2 end-to-end tests in test_hypothesis_extraction.py)"
+        "result": "344 passed, 1 skipped in 161.96s (includes 9 weekly community_theme tests in test_collector_bundle_connector.py including deferred empty-input expiry + daily-row preservation and late-arrival once-per-week + daily PIT + sole ack regression, plus 2 end-to-end tests in test_hypothesis_extraction.py)"
       },
       {
         "command": "timeout 180s .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_partial_bundle_resolution.py services/source_ingestion/tests/test_collector_empty_attempt_recovery.py services/source_ingestion/tests/test_collector_outcome_truth.py services/source_ingestion/tests/test_feature_catalogue.py services/source_ingestion/tests/test_datasets_keyed_write.py services/source_ingestion/tests/test_tw_corporate_action_intake.py services/source_ingestion/tests/test_collector_market_provenance_bound.py",
         "exit_status": 0,
-        "result": "342 passed, 3 skipped in 117.64s"
+        "result": "342 passed, 3 skipped in 119.03s"
       }
     ]
   },
