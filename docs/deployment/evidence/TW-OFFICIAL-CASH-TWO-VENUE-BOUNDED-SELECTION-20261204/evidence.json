@@ -16,6 +16,18 @@
     "TW-OFFICIAL-RECONCILE-AFTER-COLLECTOR-20261117 / PR #7479"
   ],
   "anchor_commit": "2f3337a81",
+  "resumed_delivery": {
+    "reason": "DEC04_8448_RESUME_AFTER_AGORA_CI_FIX; retain existing source author, reviewer, PR and selection contract",
+    "pr": "https://github.com/ajoe734/pantheon/pull/8448",
+    "previous_reviewed_head": "892af3ee116de7b1ce3cc90874edefe444583368",
+    "current_dev_base": "3e3795c610c0f691399ecfef6e462b2076b4b4ae",
+    "merge_anchor": "974758d28c9ba8b4b614125fa97e97822c2a7715",
+    "upstream_fix": "PR #8444; existing Agora test fixture clock and owner attribution fix incorporated by conflict-free merge of current dev",
+    "previous_ci": "Branch CI Gate run 47359845677 shard 0 job 145149274850 failed two unchanged Agora fixture assertions, also reproduced on protected pre-fix dev; this is not a passing result",
+    "source_integrity": "Both source SHA-256 values below match the previously independently reviewed head. No selection implementation or source test changes during resume.",
+    "review_requirement": "New exact head and refreshed manifest must be frozen by governed handoff and independently reviewed by Antigravity2; prior approval is historical only.",
+    "formal_ci_requirement": "Native Branch CI Gate must pass on the new exact head before supervisor integration; local Agora success does not substitute for formal CI."
+  },
   "reviewed_source_sha256": {
     "services/source_ingestion/provider_adapters.py": "aa1478278caba8b40ab64c4d964a601b756ffb50254eca97f729767f18e93c53",
     "services/source_ingestion/tests/test_taiwan_official_connectors.py": "3f4e036c47004eb56a476a8669566a8b38277f72ba5aa43bd912953bd782fa5c"
@@ -198,6 +210,31 @@
     "limitations": "Deterministic hosted-shaped offline fixtures, not fresh exchange data or a hosted acceptance result. Does not assert TPEx calendar evidence or change venue provenance."
   },
   "validation": [
+    {
+      "command": "python3 scripts/dev/provision_python_distribution.py",
+      "exit_code": 0,
+      "result": "Checkout-scoped interpreter provisioned from supervisor-provided dependency Python; imports verified from foreign cwd without PYTHONPATH."
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_taiwan_official_connectors.py services/source_ingestion/tests/test_tw_close_reconcile.py services/source_ingestion/tests/test_tw_official_chip_full_market.py scripts/test_tw_official_reconcile_after_collector.py",
+      "exit_code": 0,
+      "result": "Resume on merge anchor 974758d28: 118 passed, 1 skipped, 1 existing StarletteDeprecationWarning in 47.13s; opt-in live smoke disabled."
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_agora_servant_revisions_and_report.py",
+      "exit_code": 0,
+      "result": "13 passed, 3 existing deprecation warnings in 33.30s; includes previously failing report attribution/daily-cap and quick-task assertions."
+    },
+    {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_taiwan_official_fetch_retry.py services/source_ingestion/tests/test_paper_ingest_adapter.py services/source_ingestion/tests/test_taiwan_market_connectors.py",
+      "exit_code": 0,
+      "result": "30 passed in 4.98s."
+    },
+    {
+      "command": "timeout 60 .venv-pantheon/bin/python3 /tmp/tw_cash_offline_control.py; compare output to offline_control in this manifest",
+      "exit_code": 0,
+      "result": "All four historical baseline/candidate cases match the committed evidence exactly after incorporating current dev; provider methods forbidden. The temporary harness is supplementary; committed pytest cases retain the executable regression proof."
+    },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_taiwan_official_connectors.py services/source_ingestion/tests/test_tw_close_reconcile.py services/source_ingestion/tests/test_tw_official_chip_full_market.py scripts/test_tw_official_reconcile_after_collector.py",
       "exit_code": 0,
