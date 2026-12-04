@@ -2014,6 +2014,11 @@ class IngestPipelineService:
                 excluded.append(sched.connector_id)
                 continue
             if sched.connector_id in not_offered:
+                if hasattr(self.runtime, "record_unoffered_collector_observed_state"):
+                    self.runtime.record_unoffered_collector_observed_state(
+                        sched.connector_id,
+                        offering=offerings[sched.connector_id],
+                    )
                 skipped.append(sched.connector_id)
                 continue
             if not sched.enabled or sched.interval_seconds <= 0:

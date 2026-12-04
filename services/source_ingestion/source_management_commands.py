@@ -1598,9 +1598,13 @@ class SourceCommandEngine:
 
 
 RUN_DERIVED_REASON = "source:run_derived"
+COLLECTOR_OFFERING_REASON = "source:collector_offering"
+_RUNTIME_OBSERVED_REASONS = frozenset({RUN_DERIVED_REASON, COLLECTOR_OFFERING_REASON})
 # Legacy instance with no in-process winner and no persisted pointer: reads nothing, waits for its next run.
 PENDING_NEXT_COMPLETED_RUN = "pending_next_completed_run"
 _RUN_FAILURE_HEALTH_STATUSES = frozenset({"stale", "provider_publication_late"})
+_OFFERING_REASON_MAX_LEN = 200
+_UNDEFINED_RELEASE_PREFIX = "not-defined-by-this-release:"
 
 
 def build_run_derived_observed_state(
@@ -1710,8 +1714,8 @@ def build_run_derived_observed_state(
         if isinstance(freshness.get("latest_receipt"), Mapping) else None,
         "completed_at": latest_run.get("finished_at"),
     }
-    # Same revision when the latest record is already run-derived: one record per instance is rewritten.
-    reuse = prior is not None and RUN_DERIVED_REASON in tuple(prior.reasons)
+    # Same revision when the latest record is already runtime-observed (run-derived or collector offering).
+    reuse = prior is not None and bool(_RUNTIME_OBSERVED_REASONS.intersection(prior.reasons))
     revision = prior.observed_revision if reuse else ((prior.observed_revision + 1) if prior is not None else 1)
     usage = dict(prior.usage) if prior is not None else {}
     usage["credential"] = credential_flags
@@ -1774,5 +1778,233 @@ def record_run_observed_state(
         freshness_input=freshness_input,
         pending_reason=pending_reason,
     )
+    store.save_run_observed_snapshot(observed)
+    return observed
+
+
+def _normalize_unoffered_collector_reason(offering: Mapping[str, Any]) -> tuple[str, str, str]:
+    """Return (collector_status, bounded_reason, primary_reason) for an offered=False collector."""
+    collector_status = str(offering.get("collector_status") or "").strip().lower()
+    raw_reason = str(offering.get("reason") or "").strip()
+    bounded_reason = raw_reason[:_OFFERING_REASON_MAX_LEN] if raw_reason else ""
+    if collector_status == "paused":
+        if bounded_reason and bounded_reason.lower().startswith("collector_source_paused"):
+            primary = bounded_reason
+        elif bounded_reason:
+            primary = f"collector_source_paused:{bounded_reason}"
+        else:
+            primary = "collector_source_paused"
+    elif collector_status:
+        prefix = f"collector_source_{collector_status}"
+        if bounded_reason and bounded_reason.lower().startswith(prefix):
+            primary = bounded_reason
+        elif bounded_reason:
+            primary = f"{prefix}:{bounded_reason}"
+        else:
+            primary = prefix
+    else:
+        if bounded_reason and bounded_reason.lower().startswith("collector_"):
+            primary = bounded_reason
+        elif bounded_reason:
+            primary = f"collector_not_offered:{bounded_reason}"
+        else:
+            primary = "collector_not_offered"
+    return collector_status, bounded_reason, primary
+
+
+def _observed_semantic_payload(observed: SourceObservedState) -> dict[str, Any]:
+    """Semantic snapshot fields for change-only writes (ignores wall-clock observed_at and age_seconds)."""
+    payload = observed.to_dict()
+    payload.pop("observed_at", None)
+    freshness = payload.get("freshness")
+    if isinstance(freshness, dict):
+        freshness = dict(freshness)
+        freshness.pop("age_seconds", None)
+        payload["freshness"] = freshness
+    return payload
+
+
+def build_unoffered_collector_observed_state(
+    *,
+    prior: SourceObservedState | None,
+    desired: Any,
+    instance: Any,
+    freshness: Mapping[str, Any],
+    offering: Mapping[str, Any],
+    observed_at: str | None = None,
+) -> SourceObservedState:
+    """Project an unoffered/paused Collector offering onto the instance's observed state.
+
+    Preserves desired lifecycle, credential boundaries (no unearned READY/valid), and previous
+    successful receipts; never manufactures an ingest run or receipt.
+    """
+    from services.source_ingestion.source_management_models import (
+        CanaryState,
+        CredentialState,
+        EffectiveLifecycleState,
+        HealthState,
+        ReconciliationStatus,
+        ValidationState,
+    )
+
+    fresh_status = str(freshness.get("status") or "")
+    collector_status, bounded_reason, primary_reason = _normalize_unoffered_collector_reason(offering)
+    reasons: list[str] = [primary_reason, COLLECTOR_OFFERING_REASON, f"freshness:{fresh_status or 'unknown'}"]
+
+    prior_cred = CredentialState(
+        prior.credential_state.value if prior is not None and hasattr(prior.credential_state, "value")
+        else (str(prior.credential_state) if prior is not None else CredentialState.NOT_REQUIRED.value)
+    )
+    cred_required = prior_cred != CredentialState.NOT_REQUIRED
+    cred_state = prior_cred
+    prior_flags = (prior.usage or {}).get("credential") if prior is not None else None
+    prior_valid = prior_flags.get("valid") if isinstance(prior_flags, Mapping) else None
+    cred_valid: bool = bool(prior_valid) if cred_required else True
+    credential_flags = {
+        "required": cred_required,
+        "present": cred_state == CredentialState.READY or (not cred_required),
+        "valid": cred_valid,
+    }
+
+    defn = dict(prior.definition) if prior is not None else {
+        "definition_id": str(getattr(instance, "definition_id", "") or "unknown"),
+        "deployment_sha": os.getenv("PANTHEON_DEPLOYMENT_SHA", "").strip() or "unknown",
+        "state": "active",
+    }
+    prior_fresh = dict(prior.freshness) if prior is not None else {}
+    age = freshness.get("age_seconds")
+    observed_freshness = {
+        "last_success_at": freshness.get("last_success_at") or prior_fresh.get("last_success_at"),
+        "watermark": (
+            freshness.get("last_watermark")
+            if freshness.get("last_watermark") is not None
+            else prior_fresh.get("watermark")
+        ),
+        "age_seconds": age if isinstance(age, int) and age >= 0 else None,
+        "sla_seconds": prior_fresh.get("sla_seconds") or freshness.get("stale_threshold_seconds") or 86400,
+        "status": fresh_status or prior_fresh.get("status"),
+        "stale": bool(freshness.get("stale")) if "stale" in freshness else bool(prior_fresh.get("stale")),
+        "source_timestamp": freshness.get("source_timestamp") or prior_fresh.get("source_timestamp"),
+        "next_due_at": freshness.get("next_due_at") or prior_fresh.get("next_due_at"),
+    }
+
+    latest_run = freshness.get("latest_run") if isinstance(freshness.get("latest_run"), Mapping) else {}
+    latest_receipt = freshness.get("latest_receipt") if isinstance(freshness.get("latest_receipt"), Mapping) else {}
+    prior_last_run = dict(prior.last_run) if prior is not None and isinstance(prior.last_run, Mapping) else {}
+    if latest_run.get("ingest_run_id"):
+        receipt_matches = latest_receipt.get("ingest_run_id") == latest_run.get("ingest_run_id")
+        last_run: dict[str, Any] = {
+            "ingest_run_id": latest_run.get("ingest_run_id"),
+            "status": latest_run.get("status"),
+            "trigger_type": latest_run.get("trigger_type"),
+            "row_count": int(latest_run.get("normalized_count") or 0),
+            "rejected_count": int(latest_run.get("rejected_count") or 0),
+            "evidence_bundle_id": None,
+            "search_snapshot_id": None,
+            "started_at": latest_receipt.get("started_at") if receipt_matches else None,
+            "completed_at": latest_run.get("finished_at"),
+        }
+    elif latest_receipt.get("ingest_run_id"):
+        last_run = {
+            "ingest_run_id": latest_receipt.get("ingest_run_id"),
+            "status": latest_receipt.get("status"),
+            "trigger_type": latest_receipt.get("trigger_type"),
+            "row_count": int(latest_receipt.get("normalized_count") or 0),
+            "rejected_count": int(latest_receipt.get("rejected_count") or 0),
+            "evidence_bundle_id": None,
+            "search_snapshot_id": None,
+            "started_at": latest_receipt.get("started_at"),
+            "completed_at": latest_receipt.get("finished_at"),
+        }
+    else:
+        last_run = {
+            k: v
+            for k, v in prior_last_run.items()
+            if k not in {"collector_offered", "collector_status", "paused_reason", "offering_reason"}
+        }
+    last_run["collector_offered"] = False
+    if collector_status:
+        last_run["collector_status"] = collector_status
+    if collector_status == "paused":
+        last_run["paused_reason"] = bounded_reason or None
+    elif bounded_reason:
+        last_run["offering_reason"] = bounded_reason
+
+    reuse = prior is not None and bool(_RUNTIME_OBSERVED_REASONS.intersection(prior.reasons))
+    revision = prior.observed_revision if reuse else ((prior.observed_revision + 1) if prior is not None else 1)
+    usage = dict(prior.usage) if prior is not None else {}
+    usage["credential"] = credential_flags
+    return SourceObservedState(
+        source_instance_id=instance.data_source_id,
+        desired_revision=desired.revision,
+        observed_revision=revision,
+        reconciliation_status=ReconciliationStatus.DRIFTED,
+        effective_lifecycle=(
+            prior.effective_lifecycle
+            if prior is not None
+            else EffectiveLifecycleState(
+                desired.desired_lifecycle.value
+                if hasattr(desired.desired_lifecycle, "value")
+                else str(desired.desired_lifecycle)
+            )
+        ),
+        definition=defn,
+        credential_state=cred_state,
+        validation_state=prior.validation_state if prior is not None else ValidationState.PENDING,
+        canary_state=prior.canary_state if prior is not None else CanaryState.NOT_RUN,
+        health_state=HealthState.DEGRADED,
+        freshness=observed_freshness,
+        last_run=last_run,
+        dlq_unresolved_count=prior.dlq_unresolved_count if prior is not None else 0,
+        quota=dict(prior.quota) if prior is not None else {},
+        usage=usage,
+        dependent_refs=tuple(prior.dependent_refs) if prior is not None else (),
+        reasons=tuple(reasons),
+        observed_at=observed_at or _utc_now(),
+    )
+
+
+def record_unoffered_collector_observed_state(
+    store: Any,
+    *,
+    connector_id: str,
+    offering: Mapping[str, Any],
+    freshness: Mapping[str, Any],
+    observed_at: str | None = None,
+) -> SourceObservedState | None:
+    """Bounded change-only write for an enabled Collector connector skipped with offered=False.
+
+    Returns the saved snapshot when a write occurred, or None when unchanged/unregistered/disabled.
+    """
+    if not isinstance(offering, Mapping) or offering.get("offered") is not False:
+        return None
+    if str(offering.get("reason") or "").strip().startswith(_UNDEFINED_RELEASE_PREFIX):
+        return None
+    instance = store.get_instance_by_connector_id(connector_id)
+    if instance is None:
+        return None
+    if str(getattr(instance, "lifecycle_state", "") or "").strip().lower() == DataSourceLifecycleState.RETIRED.value:
+        return None
+    desired = store.get_desired_state(instance.data_source_id)
+    if desired is None:
+        return None
+    desired_lifecycle = (
+        desired.desired_lifecycle.value
+        if hasattr(desired.desired_lifecycle, "value")
+        else str(desired.desired_lifecycle)
+    )
+    if desired_lifecycle != DesiredLifecycleState.ENABLED.value:
+        return None
+    prior = store.get_latest_observed_snapshot(instance.data_source_id)
+    observed = build_unoffered_collector_observed_state(
+        prior=prior,
+        desired=desired,
+        instance=instance,
+        freshness=freshness,
+        offering=offering,
+        observed_at=observed_at,
+    )
+    if prior is not None and _observed_semantic_payload(prior) == _observed_semantic_payload(observed):
+        return None
     store.save_run_observed_snapshot(observed)
     return observed
