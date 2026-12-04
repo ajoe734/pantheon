@@ -7307,6 +7307,28 @@
     "file": "services/source_ingestion/market_data_storage.py",
     "contains": "CORPORATE_ACTION_RUN_FILES_MAX_BYTES = 128 * 1024 * 1024"
    }
+  },
+  {
+   "name": "Telemetry durable paper account history read-failure diagnostic emitter & rate-limit state",
+   "kind": "diagnostic_log_emitter_and_in_process_state",
+   "task": "TELEMETRY-PAPER-ACCOUNT-HISTORY-READ-FAILURE-DIAGNOSABLE-20261204",
+   "register_class": "RC2 / RC3",
+   "owner": "telemetry (services/telemetry/ingest_svc.py, services/telemetry/runtime_summary.py)",
+   "writer": "CanonicalFillHistoryReader._log_durable_history_read_failure (log.warning to existing telemetry container stdout/stderr), in-process CanonicalFillHistoryReader._read_failure_log_last_at rate-limit dict, and in-place _paper_account_recovery_error_class / positions_unavailable_error_class fields in existing runtime_summaries.json; no new file, table, queue, or disk cache",
+   "cadence": "Event-driven only on the final except Exception branch of CanonicalFillHistoryReader.complete_paper_account_history (0 WARNING lines while durable reads succeed). Rate-limited per (current binding_id, error_class) via time.monotonic() to at most 1 WARNING line per 300 s (_READ_FAILURE_LOG_INTERVAL_SECONDS = 300.0; <= 12 lines/hour, <= 288 lines/day per key). Runtime summary diagnostic field updates only when RuntimeSummaryProjectionStore records an incomplete recovery with error_class (existing per-binding recovery cadence unchanged).",
+   "count_at_hosted_scale": "At 4 hosted paper bindings (3 named trading accounts rt-ad81501b, rt-3252fa75, rt-3b65a843 plus 1 additional paper binding): 0 WARNING lines/hour under healthy reads; at most 48 WARNING lines/hour (<= 1,152 lines/day) across 4 bindings for a single persistent error class. In-memory _read_failure_log_last_at holds <= 256 active (binding_id, error_class) keys (_READ_FAILURE_LOG_MAX_KEYS = 256; 0 while healthy, 4 under a single-error outage across 4 bindings). At most 1 in-place error_class pair per affected paper runtime in existing runtime_summaries.json.",
+   "size": "Offline measurements (not hosted): WARNING payload is 217 B plain (RuntimeError), 237 B OSError (errno=111(ECONNREFUSED)), 253 B typical OperationalError (sqlstate=08006; severity=FATAL; ~353 B including Python logger prefix and Docker json-file wrapper framing), 369 B with all 5 allowlisted attributes + 64-char cause_class (~469 B framed); hard payload bound ~780 B at max 128-char tokens + 300-char diagnostic message (_READ_FAILURE_MESSAGE_MAX_CHARS = 300). In-memory _read_failure_log_last_at dict is ~64,088 B (~62.6 KiB) RAM at 256 typical 36-char binding_id + 16-char error_class keys and <= 116,312 B (~113.6 KiB) RAM hard ceiling at 256 max-length 128-char sanitized key pairs (0 disk bytes). Existing runtime_summaries.json adds +116 B per affected runtime for OperationalError (0 B when healthy/recovered).",
+   "growth_per_day": "0 bytes/day and 0 WARNING lines/day while reads succeed. During a continuous 24h persistent single-error outage across 4 hosted paper bindings (<= 1,152 lines/day): ~291 KB/day raw payload (~407 KB/day framed) for typical OperationalError (253 B), or ~425 KB/day raw payload (~540 KB/day framed) with all allowlisted attributes (369 B). In-memory rate-limit dict: 0 net growth above 256 keys (<= 113.6 KiB RAM hard ceiling). runtime_summaries.json: 0 unbounded growth/day (in-place field replacement, popped on recovery or binding rollover).",
+   "cap": "In-process emission and RAM state are bounded in code (_READ_FAILURE_LOG_INTERVAL_SECONDS = 300.0, _READ_FAILURE_MESSAGE_MAX_CHARS = 300, _sanitize_log_token max_len = 128, _READ_FAILURE_LOG_MAX_KEYS = 256 / <= 113.6 KiB RAM hard ceiling). Existing telemetry container stdout/stderr sink has NO repository-declared Docker logging max-size/max-file cap in docker-compose.yml (services.telemetry lines 1464-1505) and no verified hosted /etc/docker/daemon.json numeric retained-byte/file cap in repo evidence (prior hosted observation in docs/deployment/evidence/COMPAT-RESIDUAL-HOSTED-ACCEPT-20261111/evidence.json recorded driver=json-file only, without max-size/max-file options); container log rotation cap is NOT claimed bounded here and remains an existing RC3 container-runtime hygiene residual outside this task.",
+   "cleanup": "In-memory _read_failure_log_last_at prunes expired entries ((now - ts) >= 300.0) on every candidate emission and fails closed on saturation (when len >= 256 after pruning, untracked keys are suppressed without evicting unexpired active suppression entries until slots expire); process exit/restart releases all RAM. runtime_summaries.json pops _paper_account_recovery_error_class and positions_unavailable_error_class on binding rollover, complete recovery, or non-error_class unavailability. Existing telemetry container stdout/stderr logs are discarded when a release recreates the telemetry container (recorded in the RC2/RC3 problem register, PR #8403); no new log file, cleanup daemon, or deployment gate is added.",
+   "readers": [
+    "services/telemetry/ingest_svc.py",
+    "services/telemetry/runtime_summary.py"
+   ],
+   "bound_proof": {
+    "file": "services/telemetry/ingest_svc.py",
+    "contains": "_READ_FAILURE_LOG_MAX_KEYS = 256"
+   }
   }
  ]
 }

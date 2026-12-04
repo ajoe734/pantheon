@@ -49,11 +49,13 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import errno
 import hashlib
 import json
 import logging
 import math
 import os
+import re
 import threading
 import time
 import uuid
@@ -1195,6 +1197,130 @@ def build_postgres_event_reader(
     return _fetch_event, _fetch_binding_events
 
 
+_READ_FAILURE_PG_SQLSTATE_RE = re.compile(r"^[0-9A-Z]{5}$")
+_READ_FAILURE_PG_SQLSTATE_CLASSES = frozenset({
+    "00", "01", "02", "03", "08", "09", "0A", "0B", "0F", "0L", "0P", "0Z",
+    "20", "21", "22", "23", "24", "25", "26", "27", "28", "2B", "2D", "2F",
+    "34", "38", "39", "3B", "3D", "3F", "40", "42", "44", "53", "54", "55",
+    "57", "58", "72", "F0", "HV", "P0", "XX",
+})
+_READ_FAILURE_PG_SEVERITIES = frozenset({
+    "ERROR", "FATAL", "PANIC", "WARNING", "NOTICE", "DEBUG", "INFO", "LOG",
+})
+_READ_FAILURE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_READ_FAILURE_CTRL_RE = re.compile(r"[\r\n\t\x00-\x1f\x7f]+")
+
+
+def _safe_getattr(obj: Any, attr: str) -> Any:
+    try:
+        return getattr(obj, attr, None)
+    except Exception:
+        return None
+
+
+def _sanitize_log_token(raw: Any, *, default: str = "unknown", max_len: int = 128) -> str:
+    text = _READ_FAILURE_CTRL_RE.sub(" ", str(raw or "")).strip()
+    if not text:
+        return default
+    if len(text) > max_len:
+        return text[: max_len - 3] + "..."
+    return text
+
+
+def _extract_allowlisted_sqlstate(exc: BaseException) -> Optional[str]:
+    diag = _safe_getattr(exc, "diag")
+    candidates = (
+        _safe_getattr(exc, "sqlstate"),
+        _safe_getattr(exc, "pgcode"),
+        _safe_getattr(diag, "sqlstate") if diag is not None else None,
+    )
+    for raw in candidates:
+        if type(raw) is str:
+            code = raw.upper()
+            if _READ_FAILURE_PG_SQLSTATE_RE.fullmatch(code) and code[:2] in _READ_FAILURE_PG_SQLSTATE_CLASSES:
+                return code
+    return None
+
+
+def _extract_allowlisted_pg_severity(exc: BaseException) -> Optional[str]:
+    diag = _safe_getattr(exc, "diag")
+    if diag is None:
+        return None
+    raw = _safe_getattr(diag, "severity_nonlocalized")
+    if type(raw) is str:
+        sev = raw.upper()
+        if sev in _READ_FAILURE_PG_SEVERITIES:
+            return sev
+    return None
+
+
+def _extract_allowlisted_errno(exc: BaseException) -> Optional[str]:
+    raw = _safe_getattr(exc, "errno")
+    if type(raw) is int and raw in errno.errorcode:
+        return f"{raw}({errno.errorcode[raw]})"
+    return None
+
+
+def _extract_allowlisted_http_status(exc: BaseException) -> Optional[int]:
+    for attr in ("status_code", "status"):
+        raw = _safe_getattr(exc, attr)
+        if type(raw) is int and 100 <= raw <= 599:
+            return raw
+    return None
+
+
+def _format_read_failure_diagnostic_message(exc: BaseException, *, max_len: int = 300) -> str:
+    """Build a bounded, fail-closed diagnostic message from allowlisted
+    structured exception attributes only.
+
+    Raw exception text (``str(exc)``, ``exc.args``, driver message payloads,
+    filenames) is intentionally never serialized so URL query strings, headers,
+    conninfo credentials, tokens, and unlabelled opaque secrets cannot leak.
+    """
+    cause = _safe_getattr(exc, "__cause__")
+    if cause is None and not bool(_safe_getattr(exc, "__suppress_context__")):
+        cause = _safe_getattr(exc, "__context__")
+    if not isinstance(cause, BaseException) or cause is exc:
+        cause = None
+
+    chain = (exc, cause) if cause is not None else (exc,)
+    details: list[str] = []
+
+    sqlstate = next((v for obj in chain if (v := _extract_allowlisted_sqlstate(obj)) is not None), None)
+    if sqlstate is not None:
+        details.append(f"sqlstate={sqlstate}")
+
+    severity = next((v for obj in chain if (v := _extract_allowlisted_pg_severity(obj)) is not None), None)
+    if severity is not None:
+        details.append(f"severity={severity}")
+
+    errno_code = next((v for obj in chain if (v := _extract_allowlisted_errno(obj)) is not None), None)
+    if errno_code is not None:
+        details.append(f"errno={errno_code}")
+
+    http_status = next((v for obj in chain if (v := _extract_allowlisted_http_status(obj)) is not None), None)
+    if http_status is not None:
+        details.append(f"status={http_status}")
+
+    if cause is not None:
+        cause_name = type(cause).__name__
+        if type(cause_name) is str and _READ_FAILURE_IDENT_RE.fullmatch(cause_name):
+            details.append(f"cause_class={cause_name}")
+
+    if details:
+        msg = f"durable paper account history read failed ({'; '.join(details)}; raw exception text omitted)"
+    else:
+        msg = "durable paper account history read failed (raw exception text omitted)"
+
+    if max_len <= 0:
+        return ""
+    if len(msg) > max_len:
+        if max_len <= 3:
+            return msg[:max_len]
+        return msg[: max_len - 3] + "..."
+    return msg
+
+
 class CanonicalFillHistoryReader:
     """Read-only fill-history source for startup position-cost backfill.
 
@@ -1209,10 +1335,55 @@ class CanonicalFillHistoryReader:
 
     _FILL_PAGE_SIZE = 100
     _MAX_FILL_PAGES = 50
+    _READ_FAILURE_LOG_INTERVAL_SECONDS = 300.0
+    _READ_FAILURE_MESSAGE_MAX_CHARS = 300
+    _READ_FAILURE_LOG_MAX_KEYS = 256
 
     def __init__(self, retained_store: Any, binding_events: Optional[Callable[..., Any]]) -> None:
         self._retained_store = retained_store
         self._binding_events = binding_events
+        self._read_failure_log_lock = threading.Lock()
+        self._read_failure_log_last_at: dict[tuple[str, str], float] = {}
+
+    def _log_durable_history_read_failure(
+        self,
+        *,
+        tenant_id: str,
+        binding_id: str,
+        lineage_length: int,
+        error_class: str,
+        exc: Exception,
+    ) -> None:
+        safe_binding = _sanitize_log_token(binding_id)
+        safe_error_class = _sanitize_log_token(error_class)
+        now = time.monotonic()
+        key = (safe_binding, safe_error_class)
+        interval = self._READ_FAILURE_LOG_INTERVAL_SECONDS
+        with self._read_failure_log_lock:
+            last = self._read_failure_log_last_at.get(key)
+            if last is not None and (now - last) < interval:
+                return
+            expired = [k for k, ts in self._read_failure_log_last_at.items() if (now - ts) >= interval]
+            for k in expired:
+                del self._read_failure_log_last_at[k]
+            if len(self._read_failure_log_last_at) >= self._READ_FAILURE_LOG_MAX_KEYS:
+                # Fail closed on saturation: keep active suppression entries
+                # intact until slots expire rather than evicting unexpired keys
+                # and permitting repeat warnings inside the 300s window.
+                return
+            self._read_failure_log_last_at[key] = now
+        message = _format_read_failure_diagnostic_message(
+            exc,
+            max_len=self._READ_FAILURE_MESSAGE_MAX_CHARS,
+        )
+        log.warning(
+            "paper_account_durable_history_read_failed tenant=%s binding_id=%s lineage_length=%d error_class=%s message=%s",
+            _sanitize_log_token(tenant_id),
+            safe_binding,
+            lineage_length,
+            safe_error_class,
+            message,
+        )
 
     def complete_paper_account_history(self, binding: dict[str, Any], bindings: list[dict[str, Any]]) -> dict[str, Any]:
         """Strict recovery read; retained-only data never asserts completeness.
@@ -1225,12 +1396,23 @@ class CanonicalFillHistoryReader:
         )
         def incomplete(reason: str) -> dict[str, Any]:
             return {'complete': False, 'reason': reason}
+        tenant_id = ""
+        current_binding_id = ""
+        lineage_length = 0
+        if isinstance(binding, dict):
+            current_binding_id = str(binding.get('binding_id') or '').strip()
+            meta = binding.get('metadata') if isinstance(binding.get('metadata'), dict) else {}
+            tenant_id = str(binding.get('tenant_id') or meta.get('tenant_id') or '').strip()
         try:
             identity = paper_account_identity(binding)
+            tenant_id = str(identity.get('tenant_id') or tenant_id)
             if identity['tenant_id'] == 'tenant-capacity':
                 return incomplete('paper_account_history_retention_not_guaranteed')
             lineage = verified_paper_account_lineage(binding, bindings)
             ids = [item['binding_id'] for item in lineage]
+            lineage_length = len(ids)
+            if ids:
+                current_binding_id = str(ids[-1])
             source = getattr(self._binding_events, 'paper_account_snapshot', None)
             if not callable(source):
                 return incomplete('paper_account_durable_history_unavailable')
@@ -1366,8 +1548,20 @@ class CanonicalFillHistoryReader:
             return incomplete(reason)
         except TimeoutError:
             return incomplete('paper_account_history_deadline')
-        except Exception:  # durable source failure must not fall back to retained rows
-            return incomplete('paper_account_durable_history_read_failed')
+        except Exception as exc:  # durable source failure must not fall back to retained rows
+            error_class = type(exc).__name__
+            self._log_durable_history_read_failure(
+                tenant_id=tenant_id or 'unknown',
+                binding_id=current_binding_id or 'unknown',
+                lineage_length=lineage_length,
+                error_class=error_class,
+                exc=exc,
+            )
+            return {
+                'complete': False,
+                'reason': 'paper_account_durable_history_read_failed',
+                'error_class': error_class,
+            }
 
     def retained_paper_fill_events(
         self,
