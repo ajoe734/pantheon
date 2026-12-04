@@ -1,0 +1,227 @@
+{
+  "task_id": "TW-OFFICIAL-PENDING-CASH-REQUEST-BINDING-20261204",
+  "owner": "Antigravity2",
+  "reviewer": "Codex",
+  "generated_at": "2026-12-04T17:43:30Z",
+  "scope": "Source and offline validation only: carry independently identified same-session collector-pending Taiwan cash symbols from existing ordinary official cash preflight into the existing bounded official request parameters; zero hosted mutation, zero live provider calls, zero trading or cloud/VM writes.",
+  "review_state": "owner implementation submitted for independent exact-head review; no approval claimed",
+  "delivery": {
+    "merged": false,
+    "deployed": false,
+    "accepted": false,
+    "publication": "task PR; exact PR/head/manifest frozen by governed handoff"
+  },
+  "root_cause_class": "RC2 same-day close / next-morning official reconciliation; resolves residual finding filed by TW-OFFICIAL-CASH-TWO-VENUE-BOUNDED-SELECTION-20261204 (#8448)",
+  "composes_with": [
+    "TW-OFFICIAL-CASH-TWO-VENUE-BOUNDED-SELECTION-20261204 / PR #8448 (fbff61385)",
+    "TW-OFFICIAL-RECONCILE-AFTER-COLLECTOR-20261117 / PR #7479",
+    "TW-REFRESH-LATEST-SESSION-ALL-ACTIVE-R2-20261102 / PR #6907"
+  ],
+  "branch_lineage": {
+    "branch": "task/TW-OFFICIAL-PENDING-CASH-REQUEST-BINDING-20261204",
+    "dev_base_incorporated": "e3420aad00e6702a5ab8e24559d448e37d2223be",
+    "anchor_commit": "626a75539e867e96c1ebcf493c54fb92ff8ab8e0",
+    "dev_merge_commit": "17767d2e98504bbd8df72638b978ea661d9e1e86"
+  },
+  "reviewed_source_sha256": {
+    "scripts/deploy_nonprod_vm.sh": "3b5fafc854198a1463747df15f67045a694f1710c67dacc7d33ae45ab271c582",
+    "services/source_ingestion/provider_adapters.py": "7920edfc8070d74d953628831f038a6b2a6524214b654113b511f2246310f1c9",
+    "scripts/test_tw_official_reconcile_after_collector.py": "1d6afb1b7783c31aa4b15304a0bb87338514fdd4156d4bc4fadfdb2c83548afb",
+    "scripts/test_dev_tw_market_refresh.py": "99a7d263e399c399ce14577fead50c383ea014508befc10c9d723a605a48a793",
+    "services/source_ingestion/tests/test_taiwan_official_connectors.py": "9611b121473c8dcabc2aa8f44c46d09fe9061d5623d2dc7800a50e509933df5a",
+    "services/source_ingestion/tests/test_controller_worker.py": "55c5a2ccb062f8d44c7ac66b5e235f853f2495e91550b8747947eefffa7e164c",
+    "docs/operations/problem-register.md": "c315bc806827886d8dc2e8eb8e87a711000fd637e608317c34e570750e7ea48f"
+  },
+  "binding_contract": [
+    "Ordinary official cash preflight (scripts/deploy_nonprod_vm.sh) reads already-governed SnapshotUniverse members (<SOURCE_INGEST_LATEST_MARKET_SNAPSHOT_PATH>.universe.json, schema source_ingest_snapshot_universe.v1) strictly read-only (indexed SQLite mode=ro query in sqlite/dual modes; LOCK_SH file read in journal mode; never instantiates LatestMarketSnapshotStore, never touches universe recency, never seeds, never scans non-members).",
+    "Preflight preserves the 07:00 Asia/Taipei next-morning official publication cutoff and 7-day lookback, emitting exact canonical same-session pending_session_symbols strictly for entry_date == session_date while reporting older due dates separately under prior_session_pending so historical pending rows never displace current-session symbols or rewrite row dates.",
+    "When pending_session_symbols is non-empty for tw-twse-tpex-official-market / tw_price_daily, prepare_bounded_source_refresh_dataset binds them through the existing POST /api/source-ingest/active-universe/schedule endpoint (single bounded frontier item, max_symbols_per_run=SOURCE_INGEST_MAX_RECORDS) without modifying SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS, re-registering connectors, writing desired_state.json, or adding history fetches.",
+    "services/source_ingestion/provider_adapters._attach_run_metadata preserves per-row authoritative dates on tw_price_daily records instead of stamping job_parameters['run_date'] into metadata['as_of_date'], preventing historical priority bars or older official rows from being date-keyed as run_date.",
+    "Unrelated non-cash profiles (TAIFEX, FinMind, chip) never read monitored cash snapshots or invoke cash pending binding. Missing/suspended requested same-session pending symbols raise typed SourceEvidenceError; older-dated official rows keep their own date and leave current-session collector_close truthfully pending."
+  ],
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_persistent_writers": 0,
+    "new_provider_queries": 0,
+    "new_endpoints": 0,
+    "new_user_facing_settings": 0,
+    "new_persisted_queues": 0,
+    "storage_manifest_registration_needed": false,
+    "read_only_preflight_overhead": "One bounded read-only read of SnapshotUniverse membership (<SOURCE_INGEST_LATEST_MARKET_SNAPSHOT_PATH>.universe.json) and indexed/filtered member rows during ordinary official cash preflight only; zero disk growth, zero mtime mutation, zero universe recency refresh."
+  },
+  "offline_control": {
+    "method": "Real scripts/deploy_nonprod_vm.sh --refresh-only caller preflight + active-universe/schedule capture fed through build_active_universe_job_fanout into execute_provider_owned_adapter (unbound job_parameters=None vs bound job_parameters=captured) across both venue orders, cap 100, >100 preceding TPEx rows, and real LatestMarketSnapshotStore reload; live provider methods forbidden.",
+    "active_paper_symbols_preserved": [
+      "2330.TWSE",
+      "2317.TWSE",
+      "0050.TWSE"
+    ],
+    "monitored_same_session_pending_symbols_bound": [
+      "4563.TPEX",
+      "6488.TPEX",
+      "8069.TPEX"
+    ],
+    "older_prior_session_symbol_excluded_from_same_session_request": "8299.TPEX (2026-06-21)",
+    "unmonitored_non_universe_symbol_excluded": "9999.TPEX (2026-06-10)",
+    "universe_json_untouched_read_only": true,
+    "cases": [
+      {
+        "venues": [
+          "TWSE",
+          "TPEx"
+        ],
+        "max_records": 100,
+        "preceding_unrelated_tpex_rows": 104,
+        "unbound": {
+          "row_count": 100,
+          "retained_pending_tpex": [],
+          "priority_counts": {
+            "0050.TWSE": 33,
+            "2317.TWSE": 33,
+            "2330.TWSE": 33
+          }
+        },
+        "bound": {
+          "row_count": 100,
+          "retained_pending_tpex": [
+            "4563.TPEX",
+            "6488.TPEX",
+            "8069.TPEX"
+          ],
+          "priority_counts": {
+            "0050.TWSE": 32,
+            "2317.TWSE": 32,
+            "2330.TWSE": 32
+          },
+          "reconciled_readback": {
+            "4563.TPEX": {
+              "final_close": 118.5,
+              "collector_close_cleared": true,
+              "compared": 1,
+              "agreed": 0,
+              "mismatched": 1,
+              "kept": "official",
+              "reason_code": "collector_close_mismatch"
+            },
+            "6488.TPEX": {
+              "final_close": 118.5,
+              "collector_close_cleared": true,
+              "compared": 1,
+              "agreed": 0,
+              "mismatched": 1,
+              "kept": "official",
+              "reason_code": "collector_close_mismatch"
+            },
+            "8069.TPEX": {
+              "final_close": 118.5,
+              "collector_close_cleared": true,
+              "compared": 1,
+              "agreed": 0,
+              "mismatched": 1,
+              "kept": "official",
+              "reason_code": "collector_close_mismatch"
+            }
+          }
+        }
+      },
+      {
+        "venues": [
+          "TPEx",
+          "TWSE"
+        ],
+        "max_records": 100,
+        "preceding_unrelated_tpex_rows": 104,
+        "unbound": {
+          "row_count": 100,
+          "retained_pending_tpex": [],
+          "priority_counts": {
+            "0050.TWSE": 33,
+            "2317.TWSE": 33,
+            "2330.TWSE": 33
+          }
+        },
+        "bound": {
+          "row_count": 100,
+          "retained_pending_tpex": [
+            "4563.TPEX",
+            "6488.TPEX",
+            "8069.TPEX"
+          ],
+          "priority_counts": {
+            "0050.TWSE": 32,
+            "2317.TWSE": 32,
+            "2330.TWSE": 32
+          },
+          "reconciled_readback": {
+            "4563.TPEX": {
+              "final_close": 118.5,
+              "collector_close_cleared": true,
+              "compared": 1,
+              "agreed": 0,
+              "mismatched": 1,
+              "kept": "official",
+              "reason_code": "collector_close_mismatch"
+            },
+            "6488.TPEX": {
+              "final_close": 118.5,
+              "collector_close_cleared": true,
+              "compared": 1,
+              "agreed": 0,
+              "mismatched": 1,
+              "kept": "official",
+              "reason_code": "collector_close_mismatch"
+            },
+            "8069.TPEX": {
+              "final_close": 118.5,
+              "collector_close_cleared": true,
+              "compared": 1,
+              "agreed": 0,
+              "mismatched": 1,
+              "kept": "official",
+              "reason_code": "collector_close_mismatch"
+            }
+          }
+        }
+      }
+    ]
+  },
+  "validation": [
+    {
+      "command": "bash -n scripts/deploy_nonprod_vm.sh && git diff --check",
+      "exit_code": 0,
+      "summary": "syntax check and whitespace/diff hygiene clean"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_tw_official_reconcile_after_collector.py services/source_ingestion/tests/test_taiwan_official_connectors.py services/source_ingestion/tests/test_tw_close_reconcile.py services/source_ingestion/tests/test_controller_worker.py",
+      "exit_code": 0,
+      "summary": "326 passed, 1 skipped (opt-in live smoke), 0 failed in 64.76s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_tw_market_refresh.py",
+      "exit_code": 0,
+      "summary": "193 passed, 0 failed in 316.24s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_deploy_nonprod_vm.py -k \"preflight or shared_tw_refresh or taiwan\"",
+      "exit_code": 0,
+      "summary": "22 passed, 281 deselected, 0 failed in 92.45s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_finmind_*.py",
+      "exit_code": 0,
+      "summary": "215 passed, 0 failed in 48.63s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_market_data_foundation.py services/source_ingestion/tests/test_snapshot_universe.py",
+      "exit_code": 0,
+      "summary": "18 passed, 0 failed in 17.79s"
+    }
+  ],
+  "hosted_acceptance_boundary": {
+    "parent_task_id": "TW-SAME-DAY-CLOSE-HOSTED-ACCEPTANCE-20261112",
+    "hosted_mutation_performed": false,
+    "live_provider_calls_performed": false,
+    "note": "Natural post-deploy hosted dev acceptance (next-morning per-symbol two-venue official reconciliation and same-binding Paper resumption) remains owned by TW-SAME-DAY-CLOSE-HOSTED-ACCEPTANCE-20261112."
+  },
+  "residual_findings": []
+}
