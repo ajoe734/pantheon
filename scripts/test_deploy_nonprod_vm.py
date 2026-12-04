@@ -4396,12 +4396,15 @@ def test_strict_flag_is_parsed_and_forwarded_to_the_remote_payload():
 def _run_cache_cap(
     tmp_path: Path, *, cache_bytes_gb: float = 49.8, after_gb: float = 19.9, help_flag: str = "--reserved-space",
     prune_sleep: float = 0.0, protect_ok: bool = True, timeout: str = "45", component: str = "root",
+    df_sleeps: tuple[float, ...] = (), deploy_env: str = "dev", builder_prune_enabled: str = "true",
 ):
     state = tmp_path / "cache.json"
     calls = tmp_path / "calls.jsonl"
+    df_count = tmp_path / "df_count.txt"
     state.write_text(json.dumps({"gb": cache_bytes_gb}), encoding="utf-8")
+    df_count.write_text("0", encoding="utf-8")
     bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
+    bin_dir.mkdir(exist_ok=True)
     stub = bin_dir / "docker"
     stub.write_text(
         f"""#!/usr/bin/env python3
@@ -4412,6 +4415,12 @@ with Path({str(calls)!r}).open("a") as h:
     h.write(json.dumps(args) + "\\n")
 st = Path({str(state)!r})
 if args[:2] == ["system", "df"]:
+    cnt_path = Path({str(df_count)!r})
+    idx = int(cnt_path.read_text())
+    cnt_path.write_text(str(idx + 1))
+    sleeps = {list(df_sleeps)!r}
+    if idx < len(sleeps) and sleeps[idx] > 0:
+        time.sleep(sleeps[idx])
     print("Images|3GB"); print("Build Cache|%sGB" % json.loads(st.read_text())["gb"]); sys.exit(0)
 if args[:3] == ["builder", "prune", "--help"]:
     print("      {help_flag} bytes   keep"); sys.exit(0)
@@ -4434,10 +4443,13 @@ sys.exit(0)
         encoding="utf-8",
     )
     env = {
-        **os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "PANTHEON_DEPLOY_ENV": "dev",
+        **os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "PANTHEON_DEPLOY_ENV": deploy_env,
         "PANTHEON_DEPLOY_COMPONENT": component, "PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS": timeout,
+        "PANTHEON_DEV_DOCKER_BUILDER_PRUNE": builder_prune_enabled,
     }
+    t0 = time.monotonic()
     res = subprocess.run(["bash", str(runner)], env=env, capture_output=True, text=True, check=False, timeout=60)
+    res.elapsed = time.monotonic() - t0
     recorded = [json.loads(x) for x in calls.read_text().splitlines()] if calls.exists() else []
     return res, recorded
 
@@ -4491,6 +4503,211 @@ def test_build_cache_cap_runs_after_build_on_root_and_bff_and_timeout_forwarded(
     block = _prune_shell_function("cap_dev_docker_builder_cache_after_build")
     assert block.index("protect_dev_compose_container_images_for_builder_prune") < block.index("docker builder prune -f")
     assert not re.search(r"docker builder prune[^\n]*(-a|--all)\b", source) and "--all" not in block
+
+
+# --- DEV-DEPLOY-DOCKER-DIAGNOSTICS-TIME-BOUND-20261204 -----------------------
+
+def _parse_advisory_result(stdout: str) -> dict:
+    line = next(l for l in stdout.splitlines() if l.startswith("ADVISORY_CHECK_RESULT "))
+    return json.loads(line.split(" ", 1)[1])
+
+
+def test_build_cache_cap_bounds_slow_system_df_and_reports_unverifiable_cap(tmp_path: Path) -> None:
+    # Reproduces Root 47274656383: stuck `docker system df` both before and after prune.
+    res, calls = _run_cache_cap(tmp_path, df_sleeps=(30.0, 30.0), timeout="1")
+    assert res.returncode == 0, res.stderr
+    assert res.elapsed < 5.0, f"advisory reads exceeded declared bound: {res.elapsed:.2f}s"
+    assert "before_read (docker system df) timed out after 1s (status 124)" in res.stdout
+    assert "after_read (docker system df) timed out after 1s (status 124)" in res.stdout
+    assert "status=not_done reason=cache_size_unverifiable" in res.stdout
+    assert "before_bytes=unknown after_bytes=unknown" in res.stdout
+    advisory = _parse_advisory_result(res.stdout)
+    assert advisory["check"] == "docker_build_cache_cap"
+    assert advisory["mode"] == "advisory"
+    assert advisory["status"] == "failed"
+    assert "cache_size_unverifiable" in advisory["reason"]
+    prunes = [c for c in calls if c[:2] == ["builder", "prune"] and c[2:3] != ["--help"]]
+    assert prunes == [["builder", "prune", "-f", "--reserved-space", "20GB"]]
+
+
+def test_build_cache_cap_slow_after_read_cannot_report_verified_cap(tmp_path: Path) -> None:
+    res, calls = _run_cache_cap(tmp_path, df_sleeps=(0.0, 30.0), timeout="1", cache_bytes_gb=49.8, after_gb=19.9)
+    assert res.returncode == 0, res.stderr
+    assert res.elapsed < 4.0, f"after read exceeded declared bound: {res.elapsed:.2f}s"
+    assert "after_read (docker system df) timed out after 1s (status 124)" in res.stdout
+    assert "status=not_done reason=cache_size_unverifiable" in res.stdout
+    assert "before_bytes=49800000000 after_bytes=unknown" in res.stdout
+    advisory = _parse_advisory_result(res.stdout)
+    assert advisory["status"] == "failed"
+    assert "cache_size_unverifiable" in advisory["reason"]
+    prunes = [c for c in calls if c[:2] == ["builder", "prune"] and c[2:3] != ["--help"]]
+    assert len(prunes) == 1
+
+
+def test_build_cache_cap_slow_before_read_prunes_and_verifies_when_after_succeeds(tmp_path: Path) -> None:
+    res, calls = _run_cache_cap(tmp_path, df_sleeps=(30.0, 0.0), timeout="1", cache_bytes_gb=49.8, after_gb=19.9)
+    assert res.returncode == 0, res.stderr
+    assert res.elapsed < 4.0, f"before read exceeded declared bound: {res.elapsed:.2f}s"
+    assert "before_read (docker system df) timed out after 1s (status 124)" in res.stdout
+    assert "status=done reason=none cap=20GB before_bytes=unknown after_bytes=19900000000" in res.stdout
+    advisory = _parse_advisory_result(res.stdout)
+    assert advisory["status"] == "passed" and advisory["reason"] == ""
+    prunes = [c for c in calls if c[:2] == ["builder", "prune"] and c[2:3] != ["--help"]]
+    assert prunes == [["builder", "prune", "-f", "--reserved-space", "20GB"]]
+
+
+def test_build_cache_cap_minimizes_redundant_system_df_calls_on_skip_or_double_timeout(tmp_path: Path) -> None:
+    # 1. Image protection failure: no prune ran, so after reuses before without a second system df.
+    d1 = tmp_path / "protect_fail"
+    d1.mkdir()
+    res1, calls1 = _run_cache_cap(d1, protect_ok=False)
+    assert res1.returncode == 0, res1.stderr
+    assert "status=not_done reason=image_protection_incomplete" in res1.stdout
+    assert "before_bytes=49800000000 after_bytes=49800000000" in res1.stdout
+    assert len([c for c in calls1 if c[:2] == ["system", "df"]]) == 1
+    assert not [c for c in calls1 if c[:2] == ["builder", "prune"] and c[2:3] != ["--help"]]
+
+    # 2. Invalid timeout: never runs an unbounded docker system df.
+    d2 = tmp_path / "invalid_timeout"
+    d2.mkdir()
+    res2, calls2 = _run_cache_cap(d2, df_sleeps=(30.0,), timeout="999")
+    assert res2.returncode == 0, res2.stderr
+    assert res2.elapsed < 3.0
+    assert "status=not_done reason=invalid_timeout" in res2.stdout
+    assert "before_bytes=unknown after_bytes=unknown" in res2.stdout
+    assert not [c for c in calls2 if c[:2] == ["system", "df"]]
+    assert not [c for c in calls2 if c[:2] == ["builder", "prune"]]
+
+    # 3. Both before_read and prune time out: skips redundant third timeout on after_read.
+    d3 = tmp_path / "double_timeout"
+    d3.mkdir()
+    res3, calls3 = _run_cache_cap(d3, df_sleeps=(30.0, 30.0), prune_sleep=30.0, timeout="1")
+    assert res3.returncode == 0, res3.stderr
+    assert res3.elapsed < 5.0, f"double timeout exceeded bound: {res3.elapsed:.2f}s"
+    assert "skipping after_read after before_read and prune both timed out" in res3.stdout
+    assert "status=not_done reason=prune_timeout_1s" in res3.stdout
+    assert "before_bytes=unknown after_bytes=unknown" in res3.stdout
+    assert len([c for c in calls3 if c[:2] == ["system", "df"]]) == 1
+
+
+def test_docker_storage_diagnostics_bounded_in_dev_and_skips_after_when_no_prune_ran(tmp_path: Path) -> None:
+    calls = tmp_path / "calls.jsonl"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    stub = bin_dir / "docker"
+    stub.write_text(
+        f"""#!/usr/bin/env python3
+import json, os, sys, time
+from pathlib import Path
+args = sys.argv[1:]
+with Path({str(calls)!r}).open("a") as h:
+    h.write(json.dumps(args) + "\\n")
+if args[:2] == ["system", "df"]:
+    sleep_s = float(os.environ.get("TEST_DF_SLEEP", "0"))
+    if sleep_s > 0:
+        time.sleep(sleep_s)
+    print("TYPE TOTAL ACTIVE SIZE RECLAIMABLE")
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    runner = tmp_path / "diag.sh"
+    runner.write_text(
+        'set -euo pipefail\ninfo() { echo "[info] $*"; }\nerror() { echo "[error] $*" >&2; exit 1; }\n'
+        + _prune_shell_function("docker_storage_diagnostics")
+        + '\ndocker_storage_diagnostics "before prune"\n',
+        encoding="utf-8",
+    )
+
+    # 1. Dev: slow docker system df is cut at PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS and continues.
+    t0 = time.monotonic()
+    res_slow = subprocess.run(
+        ["bash", str(runner)],
+        env={
+            **os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "PANTHEON_DEPLOY_ENV": "dev", "PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS": "1",
+            "TEST_DF_SLEEP": "30",
+        },
+        capture_output=True, text=True, check=False, timeout=30,
+    )
+    elapsed_slow = time.monotonic() - t0
+    assert res_slow.returncode == 0, res_slow.stderr
+    assert elapsed_slow < 4.0, f"docker_storage_diagnostics exceeded bound: {elapsed_slow:.2f}s"
+    assert "docker storage diagnostics (before prune): docker system df timed out after 1s (status 124); continuing deployment" in res_slow.stdout
+
+    # 2. Dev with invalid timeout: skips unbounded docker system df.
+    calls.unlink(missing_ok=True)
+    res_bad = subprocess.run(
+        ["bash", str(runner)],
+        env={
+            **os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "PANTHEON_DEPLOY_ENV": "dev", "PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS": "999",
+            "TEST_DF_SLEEP": "30",
+        },
+        capture_output=True, text=True, check=False, timeout=30,
+    )
+    assert res_bad.returncode == 0, res_bad.stderr
+    assert "invalid PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS=999; skipping docker storage diagnostics" in res_bad.stdout
+    assert not calls.exists()
+
+    # 3. Non-dev: staging/prod behavior unchanged (no dev timeout warning or gate).
+    calls.unlink(missing_ok=True)
+    res_stage = subprocess.run(
+        ["bash", str(runner)],
+        env={
+            **os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "PANTHEON_DEPLOY_ENV": "staging-live", "PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS": "999",
+            "TEST_DF_SLEEP": "0",
+        },
+        capture_output=True, text=True, check=False, timeout=30,
+    )
+    assert res_stage.returncode == 0, res_stage.stderr
+    assert "TYPE TOTAL ACTIVE SIZE RECLAIMABLE" in res_stage.stdout
+    assert "invalid PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS" not in res_stage.stdout
+
+    # 4. Pre-build prune skips redundant after-prune system df when protection fails and no prune ran.
+    calls.unlink(missing_ok=True)
+    prune_runner = tmp_path / "prune.sh"
+    prune_runner.write_text(
+        'set -euo pipefail\ninfo() { echo "[info] $*"; }\nerror() { echo "[error] $*" >&2; exit 1; }\n'
+        "protect_dev_compose_container_images_for_builder_prune() { return 1; }\n"
+        + _prune_shell_function("docker_storage_diagnostics")
+        + _prune_shell_function("run_bounded_docker_prune")
+        + _prune_shell_function("prune_dev_docker_storage_for_build")
+        + "\nprune_dev_docker_storage_for_build\n",
+        encoding="utf-8",
+    )
+    res_skip = subprocess.run(
+        ["bash", str(prune_runner)],
+        env={
+            **os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "PANTHEON_DEPLOY_ENV": "dev", "PANTHEON_DEPLOY_COMPONENT": "root",
+            "PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS": "5", "PANTHEON_DEV_DOCKER_PRUNE": "false",
+            "TEST_DF_SLEEP": "0",
+        },
+        capture_output=True, text=True, check=False, timeout=30,
+    )
+    assert res_skip.returncode == 0, res_skip.stderr
+    recorded = [json.loads(x) for x in calls.read_text().splitlines()]
+    assert recorded == [["system", "df"]]
+    assert "after prune" not in res_skip.stdout
+
+
+def test_dev_docker_diagnostics_bound_preserves_existing_gates_and_reuses_timeout_knob() -> None:
+    source = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+    # Existing rollback and Dev health gates remain intact.
+    assert 'verify_steady_stack_complete \\\n      || rollback_dev_bff_on_failure "exact_component_deployment"' in source
+    assert 'verify_exact_component_deployment operator-bff agora-interaction-worker loop-run-projector-scheduler \\\n      || rollback_dev_bff_on_failure "bff_exact_component_deployment"' in source
+    assert 'wait_for_exact_bff_lifecycle_readiness \\\n      http://127.0.0.1:18001/readyz \\\n      || rollback_dev_bff_on_failure "bff_lifecycle_readiness"' in source
+    # No unbounded `docker system df` remains inside Dev-only helper functions.
+    for fn_name in ("dev_docker_builder_cache_bytes", "cap_dev_docker_builder_cache_after_build"):
+        fn_src = _prune_shell_function(fn_name)
+        assert "PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS" in fn_src
+    df_bytes_src = _prune_shell_function("dev_docker_builder_cache_bytes")
+    assert 'timeout --signal=TERM --kill-after=10s "${timeout_seconds}s" docker system df' in df_bytes_src
+    diag_src = _prune_shell_function("docker_storage_diagnostics")
+    assert 'timeout --signal=TERM --kill-after=10s "${timeout_seconds}s" docker system df' in diag_src
 
 
 def test_unselected_one_shot_service_containers_removed_but_never_running(tmp_path: Path) -> None:
