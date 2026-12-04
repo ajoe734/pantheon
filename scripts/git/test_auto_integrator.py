@@ -2619,6 +2619,514 @@ class CheckClassifierTests(unittest.TestCase):
         )
         self.assertEqual(summary.state, "red")
 
+    DOCS_CLASSIFIER = {
+        "__typename": "CheckRun",
+        "name": "Classify docs-only change",
+        "workflowName": "Branch CI Gate",
+        "status": "COMPLETED",
+        "startedAt": "2026-12-04T01:01:32Z",
+        "completedAt": "2026-12-04T01:10:08Z",
+        "detailsUrl": "https://github.com/ajoe734/pantheon/actions/runs/47239936743/job/144728614449",
+        "isRequired": False,
+    }
+
+    DEV_REQUIRED_CHECKS = (
+        "Commit trailers",
+        "Runtime mirror guard",
+        "Smoke acceptance",
+        "Service suites",
+        "Pantheon canonical review gate",
+    )
+
+    def _pr8406_rollup(
+        self,
+        *,
+        docs_overrides: dict[str, Any] | None = None,
+        smoke_status: str = "IN_PROGRESS",
+        smoke_conclusion: str = "",
+        include_service_suites: bool = False,
+        service_suites_conclusion: str = "SUCCESS",
+        include_legs: bool = False,
+        canonical_state: str = "SUCCESS",
+    ) -> list[dict[str, Any]]:
+        rollup: list[dict[str, Any]] = [
+            {
+                "__typename": "CheckRun",
+                "name": "Commit trailers",
+                "workflowName": "Branch CI Gate",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "startedAt": "2026-12-04T01:01:27Z",
+                "completedAt": "2026-12-04T01:06:52Z",
+                "isRequired": True,
+            },
+            {
+                "__typename": "CheckRun",
+                "name": "Runtime mirror guard",
+                "workflowName": "Branch CI Gate",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "startedAt": "2026-12-04T01:01:32Z",
+                "completedAt": "2026-12-04T01:09:26Z",
+                "isRequired": True,
+            },
+            {
+                "__typename": "CheckRun",
+                "name": "Smoke acceptance",
+                "workflowName": "Branch CI Gate",
+                "status": smoke_status,
+                "conclusion": smoke_conclusion,
+                "startedAt": "2026-12-04T01:10:12Z",
+                "completedAt": "0001-01-01T00:00:00Z" if smoke_status != "COMPLETED" else "2026-12-04T01:24:00Z",
+                "isRequired": True,
+            },
+            {
+                "__typename": "CheckRun",
+                "name": "Publish canonical review status",
+                "workflowName": "Canonical Review Gate",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "startedAt": "2026-12-04T01:02:53Z",
+                "completedAt": "2026-12-04T01:03:10Z",
+                "isRequired": False,
+            },
+            {
+                "__typename": "StatusContext",
+                "context": auto_integrator.github_review_bridge.CANONICAL_REVIEW_CONTEXT,
+                "state": canonical_state,
+                "startedAt": "2026-12-04T01:03:08Z",
+                "isRequired": True,
+            },
+        ]
+        if include_legs:
+            for leg_name in (
+                "Service suites (postgres)",
+                "Service suites (heavy installs)",
+                "Service suites (runtime)",
+                "Service suites (misc)",
+                "Test inventory guard",
+                "Test sweep (shard 0)",
+                "Test sweep (shard 1)",
+            ):
+                rollup.append(
+                    {
+                        "__typename": "CheckRun",
+                        "name": leg_name,
+                        "workflowName": "Branch CI Gate",
+                        "status": "COMPLETED",
+                        "conclusion": "SUCCESS",
+                        "startedAt": "2026-12-04T01:13:50Z",
+                        "completedAt": "2026-12-04T01:22:38Z",
+                        "isRequired": False,
+                    }
+                )
+        if include_service_suites:
+            rollup.append(
+                {
+                    "__typename": "CheckRun",
+                    "name": "Service suites",
+                    "workflowName": "Branch CI Gate",
+                    "status": "COMPLETED",
+                    "conclusion": service_suites_conclusion,
+                    "startedAt": "2026-12-04T01:24:05Z",
+                    "completedAt": "2026-12-04T01:24:29Z",
+                    "isRequired": True,
+                }
+            )
+        docs_item = dict(self.DOCS_CLASSIFIER, conclusion="CANCELLED")
+        if docs_overrides:
+            docs_item.update(docs_overrides)
+        if docs_item.get("isRequired") is None:
+            docs_item.pop("isRequired", None)
+        rollup.append(docs_item)
+        return rollup
+
+    def test_pr8406_optional_cancelled_docs_classifier_with_running_smoke_waits(self) -> None:
+        rollup = self._pr8406_rollup()
+        summary = auto_integrator.integration_status_rollup(
+            rollup,
+            review_bridge_is_required=True,
+            required_contexts=self.DEV_REQUIRED_CHECKS,
+        )
+        self.assertEqual(summary.state, "pending")
+        self.assertEqual(summary.failing, ())
+        self.assertEqual(summary.pending, ("Smoke acceptance", "Service suites"))
+        self.assertEqual(summary.ignored_diagnostic, ("Classify docs-only change",))
+
+    def test_pr8406_integrate_candidate_waits_without_source_reopen_or_unblock(self) -> None:
+        reviewed_head = "fb8e54eecf3dd8f1a4127c86f8c3af621d77194f"
+        task_id = "MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201"
+        candidate = auto_integrator.TaskCandidate(
+            task_id=task_id,
+            title="Official-open completion",
+            owner="Antigravity",
+            reviewer="Codex",
+            branch=f"task/{task_id}",
+            raw_task={
+                "id": task_id,
+                "status": "review_approved",
+                "owner": "Antigravity",
+                "reviewer": "Codex",
+                "generation": 8,
+            },
+        )
+        pr = green_pr(number=8406, task_id=task_id)
+        pr["url"] = "https://github.com/ajoe734/pantheon/pull/8406"
+        pr["headRefOid"] = reviewed_head
+        pr["mergeStateStatus"] = "BLOCKED"
+        pr["commits"] = [{"oid": reviewed_head, "committedDate": "2026-12-04T00:49:23Z"}]
+        # Omit isRequired on the raw PR rollup so integrate_candidate exercises
+        # the real authenticated GraphQL requiredness enrichment path.
+        pr["statusCheckRollup"] = [
+            {k: v for k, v in item.items() if k != "isRequired"}
+            for item in self._pr8406_rollup()
+        ]
+        gate = auto_integrator.ReviewGate(
+            state={
+                "tasks": [
+                    {
+                        "id": task_id,
+                        "title": "Official-open completion",
+                        "status": "review_approved",
+                        "owner": "Antigravity",
+                        "reviewer": "Codex",
+                    }
+                ]
+            },
+            events=[
+                {
+                    "ts": "2026-12-04T00:55:01Z",
+                    "agent": "Codex",
+                    "type": "review_approved",
+                    "task_id": task_id,
+                    "message": "Independent review passed on PR #8406 exact head.",
+                    "review_binding": {
+                        "pr": 8406,
+                        "head_sha": reviewed_head,
+                        "head_branch": f"task/{task_id}",
+                        "base": "dev",
+                    },
+                }
+            ],
+        )
+        config = {
+            "review_gate": {"github_review_bridge_required": True},
+            "branch_workflow": {
+                "task_pr": {"required_status_checks": list(self.DEV_REQUIRED_CHECKS)}
+            },
+        }
+        runner = FakeRunner(
+            pr=pr,
+            git_head=reviewed_head,
+            requiredness_nodes=[
+                {"__typename": "CheckRun", "name": "Commit trailers", "isRequired": True},
+                {"__typename": "CheckRun", "name": "Runtime mirror guard", "isRequired": True},
+                {"__typename": "CheckRun", "name": "Smoke acceptance", "isRequired": True},
+                {"__typename": "CheckRun", "name": "Publish canonical review status", "isRequired": False},
+                {"__typename": "CheckRun", "name": "Classify docs-only change", "isRequired": False},
+                {"__typename": "StatusContext", "context": "Pantheon canonical review gate", "isRequired": True},
+            ],
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            status_root = Path(tmpdir)
+            result = auto_integrator.integrate_candidate(
+                candidate,
+                auto_integrator.Settings(),
+                runner,
+                execute=True,
+                open_unblock=True,
+                gate=gate,
+                status_root=status_root,
+                config=config,
+            )
+            self.assertEqual(result.action, "waiting")
+            self.assertIsNone(result.unblock_task_id)
+            self.assertIn("checks are pending; not merging", result.detail)
+            self.assertIn("Classify docs-only change", result.detail)
+            self.assertFalse(
+                any("ai_status.py" in " ".join(cmd) for cmd in runner.commands),
+                "waiting path must not emit source reopen or status mutation",
+            )
+            self.assertFalse(
+                any("/merge" in " ".join(cmd) for cmd in runner.commands),
+                "waiting path must not merge while required checks are pending",
+            )
+            inbox = status_root / auto_integrator.UNBLOCK_REQUEST_INBOX
+            self.assertFalse(inbox.exists(), "waiting path must not enqueue a ci-red unblock request")
+
+    def test_optional_cancelled_docs_classifier_allows_green_only_after_full_required_and_substantive_pass(self) -> None:
+        # Cancelled docs classifier alone (with or without declared required contexts) never yields green.
+        only_cancelled = [dict(self.DOCS_CLASSIFIER, conclusion="CANCELLED")]
+        self.assertEqual(
+            auto_integrator.integration_status_rollup(
+                only_cancelled,
+                review_bridge_is_required=True,
+                required_contexts=self.DEV_REQUIRED_CHECKS,
+            ).state,
+            "pending",
+        )
+        self.assertEqual(
+            auto_integrator.summarize_status_rollup(only_cancelled).state,
+            "pending",
+        )
+
+        # Smoke passed, but Service suites still absent -> still pending.
+        missing_suites = self._pr8406_rollup(
+            smoke_status="COMPLETED",
+            smoke_conclusion="SUCCESS",
+            include_service_suites=False,
+        )
+        partial_summary = auto_integrator.integration_status_rollup(
+            missing_suites,
+            review_bridge_is_required=True,
+            required_contexts=self.DEV_REQUIRED_CHECKS,
+        )
+        self.assertEqual(partial_summary.state, "pending")
+        self.assertEqual(partial_summary.pending, ("Service suites",))
+
+        # All five required checks and every substantive Service suites leg succeeded -> green.
+        full_green = self._pr8406_rollup(
+            smoke_status="COMPLETED",
+            smoke_conclusion="SUCCESS",
+            include_legs=True,
+            include_service_suites=True,
+            service_suites_conclusion="SUCCESS",
+        )
+        green_summary = auto_integrator.integration_status_rollup(
+            full_green,
+            review_bridge_is_required=True,
+            required_contexts=self.DEV_REQUIRED_CHECKS,
+        )
+        self.assertEqual(green_summary.state, "green")
+        self.assertEqual(green_summary.failing, ())
+        self.assertEqual(green_summary.pending, ())
+        self.assertEqual(green_summary.ignored_diagnostic, ("Classify docs-only change",))
+
+    def test_optional_cancelled_docs_classifier_preserves_exact_head_review_authority(self) -> None:
+        candidate = auto_integrator.TaskCandidate(
+            task_id="ABC-001",
+            title="Ready",
+            owner="Codex",
+            reviewer="Claude",
+            branch="task/ABC-001",
+        )
+        full_green = self._pr8406_rollup(
+            smoke_status="COMPLETED",
+            smoke_conclusion="SUCCESS",
+            include_legs=True,
+            include_service_suites=True,
+        )
+        config = {
+            "review_gate": {"github_review_bridge_required": True},
+            "branch_workflow": {
+                "task_pr": {"required_status_checks": list(self.DEV_REQUIRED_CHECKS)}
+            },
+        }
+        # Exact reviewed head -> eligible (would_merge in dry-run) with diagnostic note.
+        pr_approved = green_pr(number=8406, task_id="ABC-001")
+        pr_approved["url"] = "https://github.com/ajoe734/pantheon/pull/8406"
+        pr_approved["statusCheckRollup"] = full_green
+        res_ok = auto_integrator.integrate_candidate(
+            candidate,
+            auto_integrator.Settings(),
+            FakeRunner(pr=pr_approved),
+            execute=False,
+            gate=approved_gate(task_id="ABC-001", pr_number=8406),
+            config=config,
+        )
+        self.assertEqual(res_ok.action, "would_merge")
+        self.assertIn("Classify docs-only change", res_ok.detail)
+
+        # Unreviewed head SHA -> still blocked by exact-head review gate despite green CI.
+        pr_unreviewed = dict(pr_approved, headRefOid="b" * 40)
+        res_unreviewed = auto_integrator.integrate_candidate(
+            candidate,
+            auto_integrator.Settings(),
+            FakeRunner(pr=pr_unreviewed),
+            execute=False,
+            gate=approved_gate(task_id="ABC-001", pr_number=8406),
+            config=config,
+        )
+        self.assertEqual(res_unreviewed.action, "blocked")
+        self.assertIn("approval_head_mismatch", res_unreviewed.detail)
+
+    def test_docs_classifier_provenance_and_failure_modes_still_block(self) -> None:
+        cases = {
+            "required": {"isRequired": True},
+            "unknown requiredness": {"isRequired": None},
+            "missing workflow": {"workflowName": ""},
+            "unknown issuer workflow": {"workflowName": "Some Other Workflow"},
+            "stage0 workflow": {"workflowName": "Pantheon Stage 0 CI"},
+            "canonical gate workflow": {"workflowName": "Canonical Review Gate"},
+            "status context typename": {"__typename": "StatusContext"},
+            "context without checkrun name": {"name": "", "context": "Classify docs-only change"},
+            "failed not cancelled": {"conclusion": "FAILURE"},
+            "timed out": {"conclusion": "TIMED_OUT"},
+            "action required": {"conclusion": "ACTION_REQUIRED"},
+            "startup failure": {"conclusion": "STARTUP_FAILURE"},
+        }
+        for label, overrides in cases.items():
+            with self.subTest(label):
+                rollup = self._pr8406_rollup(docs_overrides=overrides)
+                summary = auto_integrator.integration_status_rollup(
+                    rollup,
+                    review_bridge_is_required=True,
+                    required_contexts=self.DEV_REQUIRED_CHECKS,
+                )
+                self.assertEqual(summary.state, "red")
+                self.assertIn("Classify docs-only change", summary.failing)
+
+        # In-progress docs classifier is pending, not ignored.
+        in_progress_rollup = self._pr8406_rollup(
+            smoke_status="COMPLETED",
+            smoke_conclusion="SUCCESS",
+            include_legs=True,
+            include_service_suites=True,
+            docs_overrides={"status": "IN_PROGRESS", "conclusion": ""},
+        )
+        in_progress_summary = auto_integrator.integration_status_rollup(
+            in_progress_rollup,
+            review_bridge_is_required=True,
+            required_contexts=self.DEV_REQUIRED_CHECKS,
+        )
+        self.assertEqual(in_progress_summary.state, "pending")
+        self.assertEqual(in_progress_summary.pending, ("Classify docs-only change",))
+        self.assertEqual(in_progress_summary.ignored_diagnostic, ())
+
+    def test_docs_classifier_graphql_failure_or_missing_node_stays_blocking(self) -> None:
+        raw_docs = {k: v for k, v in dict(self.DOCS_CLASSIFIER, conclusion="CANCELLED").items() if k != "isRequired"}
+        pr = green_pr(number=8406)
+        pr["url"] = "https://github.com/ajoe734/pantheon/pull/8406"
+        pr["statusCheckRollup"] = [
+            {
+                "__typename": "CheckRun",
+                "name": "Smoke acceptance",
+                "workflowName": "Branch CI Gate",
+                "status": "IN_PROGRESS",
+                "conclusion": "",
+            },
+            raw_docs,
+        ]
+        # GraphQL failure -> isRequired absent -> fails closed as red.
+        enriched_fail = auto_integrator.enrich_pr_status_rollup(
+            pr, FakeRunner(requiredness_query_fails=True)
+        )
+        assert enriched_fail is not None
+        summary_fail = auto_integrator.integration_status_rollup(
+            enriched_fail["statusCheckRollup"],
+            review_bridge_is_required=True,
+            required_contexts=self.DEV_REQUIRED_CHECKS,
+        )
+        self.assertEqual(summary_fail.state, "red")
+        self.assertIn("Classify docs-only change", summary_fail.failing)
+
+        # GraphQL omits Classify docs-only change -> ambiguous -> fails closed as red.
+        enriched_missing = auto_integrator.enrich_pr_status_rollup(
+            pr,
+            FakeRunner(
+                requiredness_nodes=[
+                    {"__typename": "CheckRun", "name": "Smoke acceptance", "isRequired": True}
+                ]
+            ),
+        )
+        assert enriched_missing is not None
+        summary_missing = auto_integrator.integration_status_rollup(
+            enriched_missing["statusCheckRollup"],
+            review_bridge_is_required=True,
+            required_contexts=self.DEV_REQUIRED_CHECKS,
+        )
+        self.assertEqual(summary_missing.state, "red")
+        self.assertIn("Classify docs-only change", summary_missing.failing)
+
+    def test_arbitrary_optional_branch_ci_cancellations_and_required_failures_still_block(self) -> None:
+        for job_name in (
+            "Service suites (postgres)",
+            "Service suites (misc)",
+            "Test sweep (shard 0)",
+            "Python packaging provision",
+            "Research suite",
+            "Some other optional job",
+        ):
+            with self.subTest(optional_cancelled=job_name):
+                item = dict(self.DOCS_CLASSIFIER, name=job_name, conclusion="CANCELLED")
+                summary = auto_integrator.integration_status_rollup(
+                    [item],
+                    review_bridge_is_required=True,
+                    required_contexts=self.DEV_REQUIRED_CHECKS,
+                )
+                self.assertEqual(summary.state, "red")
+                self.assertIn(job_name, summary.failing)
+
+        # Declared required context named "Classify docs-only change" can never be ignored.
+        declared = auto_integrator.integration_status_rollup(
+            [dict(self.DOCS_CLASSIFIER, conclusion="CANCELLED")],
+            review_bridge_is_required=True,
+            required_contexts=(*self.DEV_REQUIRED_CHECKS, "Classify docs-only change"),
+        )
+        self.assertEqual(declared.state, "red")
+        self.assertIn("Classify docs-only change", declared.failing)
+
+        # Required Smoke or Service suites failure/cancellation beside cancelled docs classifier still blocks.
+        for label, kwargs in (
+            ("smoke failed", {"smoke_status": "COMPLETED", "smoke_conclusion": "FAILURE"}),
+            ("smoke cancelled", {"smoke_status": "COMPLETED", "smoke_conclusion": "CANCELLED"}),
+            (
+                "service suites failed",
+                {
+                    "smoke_status": "COMPLETED",
+                    "smoke_conclusion": "SUCCESS",
+                    "include_service_suites": True,
+                    "service_suites_conclusion": "FAILURE",
+                },
+            ),
+            ("canonical gate failed", {"canonical_state": "FAILURE"}),
+        ):
+            with self.subTest(label):
+                rollup = self._pr8406_rollup(**kwargs)
+                summary = auto_integrator.integration_status_rollup(
+                    rollup,
+                    review_bridge_is_required=True,
+                    required_contexts=self.DEV_REQUIRED_CHECKS,
+                )
+                self.assertEqual(summary.state, "red")
+
+    def test_branch_ci_workflow_runs_full_required_checks_when_docs_classifier_is_cancelled(self) -> None:
+        """Audit .github/workflows/branch-ci.yml fail-open coverage when docs-only output is empty."""
+        import yaml
+
+        workflow = yaml.safe_load(
+            (REPO_ROOT / ".github" / "workflows" / "branch-ci.yml").read_text(encoding="utf-8")
+        )
+        config = json.loads((REPO_ROOT / ".orchestrator" / "config.json").read_text(encoding="utf-8"))
+        required = set(config["branch_workflow"]["task_pr"]["required_status_checks"])
+        self.assertEqual(workflow["name"], "Branch CI Gate")
+        jobs = workflow["jobs"]
+        docs_job = jobs["docs-only"]
+        self.assertEqual(docs_job["name"], auto_integrator.BRANCH_CI_DOCS_CLASSIFIER_CHECK)
+        self.assertNotIn(docs_job["name"], required)
+
+        # Smoke does not depend on docs-only job and keeps fail-open internal step.
+        smoke_job = jobs["smoke"]
+        self.assertNotIn("docs-only", smoke_job.get("needs") or [])
+        smoke_classify = next(
+            s for s in smoke_job["steps"] if s.get("id") == "docs_only"
+        )
+        self.assertTrue(smoke_classify.get("continue-on-error"))
+
+        # Every required Service suites leg uses explicit !cancelled() and empty-output fail-open.
+        service_suites = jobs["service-suites"]
+        self.assertEqual(service_suites.get("if"), "${{ always() }}")
+        leg_ids = [n for n in service_suites["needs"] if n != "docs-only"]
+        self.assertTrue(leg_ids)
+        for leg_id in leg_ids:
+            cond = str(jobs[leg_id].get("if") or "")
+            self.assertIn("!cancelled()", cond, leg_id)
+            self.assertIn("needs.docs-only.outputs.docs_only != 'true'", cond, leg_id)
+
+        # Service suites aggregator rejects any skipped leg when DOCS_ONLY is empty.
+        agg_run = service_suites["steps"][0]["run"]
+        self.assertIn('[[ "$DOCS_ONLY" == "true" && "$r" == "skipped" ]]', agg_run)
+
     def test_non_required_actual_ci_failure_still_blocks(self) -> None:
         summary = auto_integrator.summarize_status_rollup(
             [

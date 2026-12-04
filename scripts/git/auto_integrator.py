@@ -104,6 +104,8 @@ CANONICAL_REVIEW_PUBLISHER_CHECK = "Publish canonical review status"
 CANONICAL_REVIEW_PUBLISHER_WORKFLOWS = frozenset(
     {"Canonical Review Gate", "Pantheon canonical review gate"}
 )
+BRANCH_CI_DOCS_CLASSIFIER_CHECK = "Classify docs-only change"
+BRANCH_CI_DOCS_CLASSIFIER_WORKFLOWS = frozenset({"Branch CI Gate"})
 ALLOWED_PRE_REBASE_MERGE_STATES = {"CLEAN", "HAS_HOOKS", "BEHIND", "UNSTABLE", "UNKNOWN"}
 ALLOWED_DIRECT_MERGE_STATES = {"CLEAN", "HAS_HOOKS", "UNSTABLE", "UNKNOWN"}
 BEHIND_MERGE_STATE = "BEHIND"
@@ -754,6 +756,17 @@ def is_check_required(item: Mapping[str, Any]) -> bool | None:
     return None
 
 
+def _is_cancelled_only(item: Mapping[str, Any]) -> bool:
+    status = normalize_state(item.get("status"))
+    if status and status != "COMPLETED":
+        return False
+    values = {
+        normalize_state(item.get("conclusion")),
+        normalize_state(item.get("state")),
+    } - {""}
+    return bool(values) and values <= {"CANCELLED", "CANCELED"}
+
+
 def is_ignorable_diagnostic(
     item: Mapping[str, Any],
     *,
@@ -791,11 +804,20 @@ def is_ignorable_diagnostic(
         name == CANONICAL_REVIEW_PUBLISHER_CHECK
         and workflow_name in CANONICAL_REVIEW_PUBLISHER_WORKFLOWS
     ):
-        values = {
-            normalize_state(item.get("conclusion")),
-            normalize_state(item.get("state")),
-        } - {""}
-        return bool(values) and values <= {"CANCELLED", "CANCELED"}
+        return _is_cancelled_only(item)
+    # The Branch CI Gate docs-only classifier is optional and fail-open: when
+    # cancelled (e.g., runner startup timeout), its output is empty so Smoke
+    # acceptance and every Service suites leg run full checks, and the required
+    # Service suites aggregator rejects any skipped leg. Ignore only a positively
+    # identified optional CheckRun cancellation from Branch CI Gate.
+    typename = str(item.get("__typename") or "").strip()
+    explicit_name = str(item.get("name") or "").strip()
+    if (
+        typename in {"", "CheckRun"}
+        and explicit_name == BRANCH_CI_DOCS_CLASSIFIER_CHECK
+        and workflow_name in BRANCH_CI_DOCS_CLASSIFIER_WORKFLOWS
+    ):
+        return _is_cancelled_only(item)
     return False
 
 
@@ -840,6 +862,7 @@ def summarize_status_rollup(
     pending: list[str] = []
     ignored_diagnostic: list[str] = []
     successful_contexts: set[str] = set()
+    successful_count = 0
 
     for item in latest_check_runs(rollup):
         if not isinstance(item, Mapping):
@@ -870,6 +893,7 @@ def summarize_status_rollup(
                 pending.append(name)
             continue
         if any(value in SUCCESS_VALUES for value in values):
+            successful_count += 1
             if name in required_set:
                 successful_contexts.add(name)
             continue
@@ -889,6 +913,8 @@ def summarize_status_rollup(
         return CheckSummary("red", len(rollup), tuple(failing), tuple(pending), tuple(ignored_diagnostic))
     if pending:
         return CheckSummary("pending", len(rollup), (), tuple(pending), tuple(ignored_diagnostic))
+    if ignored_diagnostic and successful_count == 0:
+        return CheckSummary("pending", len(rollup), (), (), tuple(ignored_diagnostic))
     return CheckSummary("green", len(rollup), (), (), tuple(ignored_diagnostic))
 
 
@@ -3529,6 +3555,7 @@ def integrate_candidate(
         )
     if checks.state in {"pending", "empty"}:
         detail = f"PR #{number} checks are {checks.state}; not merging."
+        detail += ignored_diagnostic_note(checks)
         return IntegrationResult(
             candidate.task_id,
             "waiting",
