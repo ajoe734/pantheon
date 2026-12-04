@@ -641,13 +641,15 @@ def _taiwan_official_records(
             f"symbols={','.join(priority_symbols)} "
             f"required={required_priority_records} allowed={max_records}"
         )
-    per_symbol_depth = history_trading_days
-    if dataset == "tw_price_daily" and priority_symbols:
-        # Even share of the record budget; each symbol keeps its newest dates.
-        per_symbol_depth = max(1, min(history_trading_days, max_records // len(priority_symbols)))
+    # Daily coverage preferences use the existing symbol request contract without
+    # turning those rows into additional monthly-history fetches.
+    desired_symbols = tuple(dict.fromkeys(
+        canonical_taiwan_equity_symbol(symbol)
+        for symbol in (*_string_list(request.get("symbols")), *_string_list(request.get("symbol")))
+    )) if dataset == "tw_price_daily" else ()
     records: list[SourceRecord] = []
     for venue in venues:
-        payload = payloads.get(venue) or payloads.get(str(venue).upper()) or single_payload
+        payload = payloads.get(venue, payloads.get(str(venue).upper(), single_payload))
         if payload in (None, ""):
             payload = adapter.fetch_payload(dataset, venue, timeout_seconds=timeout_seconds)
         records.extend(
@@ -660,12 +662,14 @@ def _taiwan_official_records(
                 trade_date=request.get("trade_date") or request.get("date") or request.get("run_date"),
                 available_time=request.get("available_time"),
                 universe_tier=str(request.get("universe_tier") or "core_universe"),
-                priority_symbols=priority_symbols,
+                priority_symbols=(*priority_symbols, *desired_symbols),
                 trace_id=trace_id,
             )
         )
-    if dataset == "tw_price_daily" and priority_symbols:
-        current_by_symbol: dict[str, SourceRecord] = {}
+    reserved_daily: list[SourceRecord] = []
+    per_symbol_depth = history_trading_days
+    if dataset == "tw_price_daily":
+        daily_by_symbol: dict[str, SourceRecord] = {}
         for record in records:
             symbol = str(record.metadata.get("symbol_canonical") or "").upper()
             normalized = record.metadata.get("normalized_row")
@@ -673,15 +677,45 @@ def _taiwan_official_records(
             close = row.get("close")
             event_time = str(row.get("date") or row.get("event_time") or "").strip()
             if (
-                symbol in priority_symbols
-                and symbol not in current_by_symbol
-                and isinstance(close, (int, float))
+                isinstance(close, (int, float))
                 and not isinstance(close, bool)
                 and math.isfinite(float(close))
                 and float(close) > 0
                 and event_time
             ):
-                current_by_symbol[symbol] = record
+                prior = daily_by_symbol.get(symbol)
+                if prior is None or event_time > str(prior.metadata.get("event_time") or ""):
+                    daily_by_symbol[symbol] = record
+        missing_desired = [symbol for symbol in desired_symbols if symbol not in daily_by_symbol]
+        if missing_desired:
+            raise SourceEvidenceError(
+                "bounded official refresh did not resolve requested Taiwan daily symbols: "
+                + ", ".join(missing_desired)
+            )
+        reserved_daily = [daily_by_symbol[symbol] for symbol in desired_symbols if symbol not in priority_symbols]
+        represented_venues = {
+            str(record.metadata.get("venue") or "").upper()
+            for symbol, record in daily_by_symbol.items()
+            if symbol in priority_symbols or symbol in desired_symbols
+        }
+        # Reserve one eligible current row for an otherwise unrepresented venue
+        # before sharing the remaining budget across priority history (#6907).
+        # Only accepted normalized rows can establish representation.
+        for symbol, record in daily_by_symbol.items():
+            venue = str(record.metadata.get("venue") or "").upper()
+            if venue not in represented_venues:
+                reserved_daily.append(record)
+                represented_venues.add(venue)
+        required_records = required_priority_records + len(reserved_daily)
+        if required_records > max_records:
+            raise SourceEvidenceError(
+                "bounded official refresh max_records cannot hold priority history and daily venue coverage: "
+                f"required={required_records} allowed={max_records}"
+            )
+        if priority_symbols:
+            per_symbol_depth = min(history_trading_days, (max_records - len(reserved_daily)) // len(priority_symbols))
+    if dataset == "tw_price_daily" and priority_symbols:
+        current_by_symbol = {symbol: daily_by_symbol[symbol] for symbol in priority_symbols if symbol in daily_by_symbol}
         missing = [symbol for symbol in priority_symbols if symbol not in current_by_symbol]
         if missing:
             raise SourceEvidenceError(
@@ -786,6 +820,17 @@ def _taiwan_official_records(
             if str(record.metadata.get("symbol_canonical") or "").upper() not in priority_set
         ]
         records = [*priority_history, *non_priority]
+    if dataset == "tw_price_daily" and len(records) > max_records:
+        # Keep the old under-cap ordering. Under pressure, place the reserved
+        # daily rows immediately after priority history, ahead of venue-ordered
+        # filler. Reuse the records themselves so lineage stays unchanged.
+        reserved_ids = {record.source_id for record in reserved_daily}
+        priority_count = len(priority_history) if priority_symbols else 0
+        records = [
+            *records[:priority_count],
+            *reserved_daily,
+            *(record for record in records[priority_count:] if record.source_id not in reserved_ids),
+        ]
     return tuple(records)
 
 
