@@ -4863,6 +4863,48 @@ jobs:
 
           sha40 = re.compile(r"^[0-9a-f]{40}$")
           accepted_states = {"accepted", "functional-accepted"}
+          canonical_loop_set = {
+              "source_ingestion",
+              "strategy_distillation",
+              "alpha_replication",
+              "persona_teaching",
+              "agora_interaction_evidence",
+              "human_imitation_shadow_evaluation",
+              "consultation",
+              "promotion_deployment",
+              "capital_pool_execution",
+              "telemetry_reconciliation",
+              "evolution",
+              "bff_health_monitoring",
+          }
+
+          def qualifying_loop_errors(item):
+              if not isinstance(item, dict):
+                  return None, ["loop receipt must be a JSON object"]
+              lid = item.get("loop_id")
+              if not isinstance(lid, str) or not lid or lid != lid.strip():
+                  return None, [f"invalid loop_id {lid!r}"]
+              if lid not in canonical_loop_set:
+                  return None, [f"noncanonical loop_id {lid!r}"]
+              errs = []
+              domain = item.get("domain")
+              if not isinstance(domain, str) or not domain.strip():
+                  errs.append(f"{lid}: domain must be a non-empty string")
+              for field_name in ("trigger", "terminal_output"):
+                  val = item.get(field_name)
+                  if isinstance(val, dict):
+                      if not val:
+                          errs.append(f"{lid}: {field_name} must not be empty")
+                  elif isinstance(val, str):
+                      if not val.strip():
+                          errs.append(f"{lid}: {field_name} must not be empty")
+                  else:
+                      errs.append(f"{lid}: {field_name} must be a non-empty string or object")
+              for field_name in ("authority_readback", "next_receipt", "owner_observation"):
+                  val = item.get(field_name)
+                  if not isinstance(val, dict) or not val:
+                      errs.append(f"{lid}: {field_name} must be a non-empty object")
+              return lid, errs
 
           def parse_pair_obj(data, label):
               if not isinstance(data, dict):
@@ -4947,6 +4989,22 @@ jobs:
                       raise SystemExit(
                           f"prior phase {phase_name} FE/BFF pair ({p_be}, {p_fe}) does not match current hosted pair ({curr_be}, {curr_fe})"
                       )
+              raw_loops = hosted.get("loops")
+              if raw_loops is not None:
+                  if not isinstance(raw_loops, list):
+                      raise SystemExit("prior receipt hosted.loops must be a list")
+                  seen_loops = set()
+                  for item in raw_loops:
+                      lid, errs = qualifying_loop_errors(item)
+                      if errs or lid is None:
+                          raise SystemExit(
+                              f"prior receipt hosted.loops contains invalid loop receipt: {'; '.join(errs)}"
+                          )
+                      if lid in seen_loops:
+                          raise SystemExit(
+                              f"prior receipt hosted.loops contains duplicate receipt for loop_id {lid!r}"
+                          )
+                      seen_loops.add(lid)
               prior_id_out.write_text(json.dumps(prior_id_data, sort_keys=True), encoding="utf-8")
           elif prior_id_path.is_file():
               # Safe E_close cleanup still carries the prior sidecar so the parent runner can retire
@@ -5648,20 +5706,65 @@ jobs:
               and phases_pair_ok
           )
           raw_loops = hosted.get("loops")
-          loop_ids = (
-              [item.get("loop_id") for item in raw_loops if isinstance(item, dict)]
-              if isinstance(raw_loops, list)
-              else []
-          )
+          canonical_loop_set = set(canonical_loops)
+
+          def qualifying_loop_errors(item):
+              if not isinstance(item, dict):
+                  return None, ["loop receipt must be a JSON object"]
+              lid = item.get("loop_id")
+              if not isinstance(lid, str) or not lid or lid != lid.strip():
+                  return None, [f"invalid loop_id {lid!r}"]
+              if lid not in canonical_loop_set:
+                  return None, [f"noncanonical loop_id {lid!r}"]
+              errs = []
+              domain = item.get("domain")
+              if not isinstance(domain, str) or not domain.strip():
+                  errs.append(f"{lid}: domain must be a non-empty string")
+              for field_name in ("trigger", "terminal_output"):
+                  val = item.get(field_name)
+                  if isinstance(val, dict):
+                      if not val:
+                          errs.append(f"{lid}: {field_name} must not be empty")
+                  elif isinstance(val, str):
+                      if not val.strip():
+                          errs.append(f"{lid}: {field_name} must not be empty")
+                  else:
+                      errs.append(f"{lid}: {field_name} must be a non-empty string or object")
+              for field_name in ("authority_readback", "next_receipt", "owner_observation"):
+                  val = item.get(field_name)
+                  if not isinstance(val, dict) or not val:
+                      errs.append(f"{lid}: {field_name} must be a non-empty object")
+              return lid, errs
+
+          loop_ids = []
+          loop_shape_errors = []
+          if isinstance(raw_loops, list):
+              seen_loop_ids = set()
+              for item in raw_loops:
+                  lid, errs = qualifying_loop_errors(item)
+                  if errs or lid is None:
+                      loop_shape_errors.extend(errs)
+                      continue
+                  if lid in seen_loop_ids:
+                      loop_shape_errors.append(f"duplicate receipt for loop_id {lid!r}")
+                      continue
+                  seen_loop_ids.add(lid)
+                  loop_ids.append(lid)
+          else:
+              loop_shape_errors.append("hosted.loops must be a list")
           loop_set_errors = hosted.get("loop_set_errors")
           no_loop_errors = loop_set_errors is None or (isinstance(loop_set_errors, list) and len(loop_set_errors) == 0)
           loops_exact = (
               isinstance(raw_loops, list)
+              and not loop_shape_errors
               and len(raw_loops) == len(canonical_loops)
               and len(loop_ids) == len(canonical_loops)
               and tuple(loop_ids) == canonical_loops
               and no_loop_errors
           )
+          reported_loop_errors = loop_set_errors
+          if no_loop_errors and loop_shape_errors and phase == "E_close":
+              reported_loop_errors = loop_shape_errors
           e_close_phase = hosted_phases.get("E_close") if isinstance(hosted_phases.get("E_close"), dict) else {}
           baseline_ok = e_close_phase.get("baseline_fleet_check") == "verified"
           claim_allowed = bool(
@@ -5686,7 +5789,7 @@ jobs:
               "harness_source_sha": (meta["harness_source"].get("sha") if isinstance(meta.get("harness_source"), dict) else None) or os.environ.get("GITHUB_SHA", ""),
               "l10_trigger": hosted.get("l10_trigger"),
               "incomplete_reason": None if status == "completed" else (hosted.get("blocked_before") or "segment_not_completed"),
-              "loop_set_errors": loop_set_errors,
+              "loop_set_errors": reported_loop_errors,
               "pair_identity_mismatch": hosted.get("pair_identity_mismatch"),
               "pair_identity_verified": hosted.get("pair_identity_verified"),
               "phase": phase,

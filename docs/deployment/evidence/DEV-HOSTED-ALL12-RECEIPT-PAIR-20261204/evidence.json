@@ -16,14 +16,15 @@
     "target_branch": "origin/dev",
     "base_commit_sha": "7c845cfea47ca094e447eb54e378443f94f2d47a",
     "prior_harness_blob": "bb25fa2b11a4f8e73a289eae70dc32a4766f5c1a",
-    "updated_harness_blob": "de3e224f76b54fa5ce3dc6067048150cfac61bda",
-    "updated_workflow_blob": "afacee3f9fd24ad2ec0b7c2f7132e1b2dfdde13c"
+    "updated_harness_blob": "3d0ad347c7224d35b51455ee56899e31a6b7d32f",
+    "updated_workflow_blob": "c42f173acfb73c5855dc040e0682bd450846d74e"
   },
   "review": {
     "status": "pending",
-    "manifest_role": "owner evidence for independent exact-head review by Codex2 after addressing PR #8425 review findings",
+    "manifest_role": "owner evidence for independent exact-head review by Codex2 on PR #8425 after addressing the qualifying-receipt shape reopen on b61ee2f940fbc0712b3143474a9976f6bc23fced",
     "addressed_review_findings": {
-      "prior_rejected_head": "0a6e548a7a5c2029d2667363929aab93f4f63561",
+      "prior_reopened_head_round1": "0a6e548a7a5c2029d2667363929aab93f4f63561",
+      "prior_reopened_head_round2": "b61ee2f940fbc0712b3143474a9976f6bc23fced",
       "codex2_p1_missing_historical_phase_provenance": {
         "defect": "HostedChainRunner.__init__ restamped current accepted_identity onto prior phases lacking accepted_identity, and _validate_prior_pair_identity skipped phases without accepted_identity, allowing A-D all missing identities or only-D identified to pass E_close and segment-result.json.",
         "fix": "Removed phase restamping in HostedChainRunner.__init__; enforced explicit valid per-phase accepted_identity matching current_identity on every prior phase in _validate_prior_pair_identity and nonprod-deploy.yml Fetch prior segment receipt hint; enforced all 5 completed phases carry exact matching accepted_identity in nonprod-deploy.yml segment-result.json; preserved proven same-pair pause/resume and safe 3-write owner-verified E_close cleanup without claim."
@@ -35,6 +36,11 @@
       "dec04_p2_malformed_unhashable_deployment_state_typeerror": {
         "defect": "Prior accepted-identity carrying an array (or dict) for deployment_state raised TypeError: unhashable type: 'list' during set membership check before E_close verified cleanup or receipt emission.",
         "fix": "Added strict isinstance(..., str) guards before membership/equality checks in _parse_accepted_pair and all nonprod-deploy.yml pair parsers plus defensive Mapping/dict guards on E_close, ensuring malformed identity denies the claim cleanly while executing all 3 owner-verified cleanup writes and writing the receipt."
+      },
+      "dec04_reopen_qualifying_loop_receipt_shape": {
+        "evidence_ref": "/tmp/pantheon-delivery-audit-20261201/root60-original-delivery.vaCbtYbd/8425-b61-imported-loop-shape-exact.json",
+        "defect": "Same-pair same-chain fixture E_close and exact workflow final classifier reported natural 12/12 with (a) all 12 rows containing only loop_id, (b) one missing next_receipt, or (c) one empty authority_readback because _load_prior_loops, _loop_set_problems, and nonprod-deploy.yml only checked canonical loop_id membership and uniqueness without verifying the existing _normalize_case loop receipt shape.",
+        "fix": "Added _validate_normalized_loop_receipt reusing the exact _normalize_case receipt shape (canonical loop_id, non-empty string domain, non-empty string or object trigger and terminal_output, and non-empty object authority_readback, next_receipt, and owner_observation). Enforced it in HostedChainRunner._load_prior_loops (unconditionally rejecting malformed imported loops on progression and excluding them with loop_set_errors on E_close while preserving all 3 owner-verified cleanup writes and retry persistence), in HostedChainRunner._loop_set_problems for pair-verified claims, and independently in both nonprod-deploy.yml Fetch prior segment receipt hint (progression) and segment-result.json final classifier."
       }
     }
   },
@@ -43,9 +49,9 @@
       "root_cause": "HostedChainRunner.__init__ checked only hosted.chain_id when loading prior_receipt and never checked accepted_backend_sha or accepted_frontend_sha against the current hosted accepted-identity.json sidecar or per-phase provenance; Fetch prior segment receipt hint in nonprod-deploy.yml likewise checked only chain_id and did not transport accepted-identity.json or prior-accepted-identity.json to run_phase.py.",
       "repair": "Added strict type-safe 40-char lowercase hex FE/BFF pair parsing and cross-consistency verification (_parse_accepted_pair, _validate_prior_pair_identity) in HostedChainRunner and run_hosted_phase_from_env, plus sidecar and per-phase validation and transport in nonprod-deploy.yml hosted-all12-chain-phase. Progression phases (A_research, B_learning, C_promote, D_observe) fail closed before admitting a prior receipt whose backend SHA, frontend SHA, per-phase accepted_identity, or sidecar is missing, malformed (including unhashable list/dict fields), or mismatched. Missing historical per-phase provenance is never restamped. E_close preserves safe owner-verified cleanup of earlier chain resources while refusing to admit cross-pair, missing-identity, missing-phase-provenance, or malformed-identity phases/loops toward all12_passed/all12_natural/all12_claim_allowed. Legitimate same-version pause/resumption and owner rereads are preserved."
     },
-    "noncanonical_or_duplicate_loop_count": {
-      "root_cause": "HostedChainRunner.__init__ folded hosted.loops via a dict comprehension (silently deduplicating duplicate loop receipts and admitting arbitrary noncanonical keys), and HostedChainRunner._receipt checked only len(self.loops) == len(CANONICAL_LOOP_IDS), allowing 11 canonical loop IDs plus one unknown ID (or duplicate receipts) to set all12_passed=true and all12_natural=true while emitting only 11 canonical items.",
-      "repair": "Added _load_prior_loop_errors, _load_prior_loops, _loop_set_problems, and _phase_pair_problems in HostedChainRunner so E_close classification requires the exact 12 canonical loop IDs with at most one qualifying receipt per loop, zero noncanonical substitutions, zero unresolved prior loop_set_errors across retries, verified E_close baseline_fleet_check == 'verified', and verified exact FE/BFF pair across every contributing phase. Hardened segment-result.json generation in nonprod-deploy.yml with the same exact-pair (all 5 completed phases), canonical 12-loop set, zero loop_set_errors, and verified baseline checks. Labelled operator_test_stimulus passes continue to set all12_natural=false."
+    "noncanonical_duplicate_or_nonqualifying_loop_receipts": {
+      "root_cause": "HostedChainRunner.__init__ folded hosted.loops via a dict comprehension (silently deduplicating duplicate loop receipts, admitting arbitrary noncanonical keys, and accepting ID-only or incomplete loop dicts lacking _normalize_case evidence), and HostedChainRunner._receipt checked only len(self.loops) == len(CANONICAL_LOOP_IDS).",
+      "repair": "Added _validate_normalized_loop_receipt, _load_prior_loop_errors, _load_prior_loops, _loop_set_problems, and _phase_pair_problems in HostedChainRunner so predecessor admission and E_close classification require the exact 12 canonical loop IDs with at most one qualifying normalized receipt per loop (matching the existing _normalize_case output shape: non-empty domain, trigger, terminal_output, authority_readback, next_receipt, and owner_observation), zero noncanonical substitutions, zero unresolved prior loop_set_errors across retries, verified E_close baseline_fleet_check == 'verified', and verified exact FE/BFF pair across every contributing phase. Hardened Fetch prior segment receipt hint and segment-result.json generation in nonprod-deploy.yml with the exact same qualifying loop receipt shape, exact-pair (all 5 completed phases), canonical 12-loop set, zero loop_set_errors, and verified baseline checks. Labelled operator_test_stimulus passes continue to set all12_natural=false."
     }
   },
   "scoped_artifacts": [
@@ -70,42 +76,27 @@
       {
         "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -v tests/integration/l12/test_stimulus_cross_loop_deployed_e2e.py",
         "exit_code": 0,
-        "result": "9 passed, 2 skipped in 1.50s (the 2 skipped tests are the opt-in live-hosted gates; covers cross-pair backend/frontend/missing/malformed/unhashable/missing-all-phases/only-D-identified/old-A-phase, same-pair pause/resume, self-alias isolation, E_close exact canonical 12-loop / 11+unknown / duplicate-12 / duplicate-13 + emitted-receipt retry / 12+unknown + emitted-receipt retry / valid paused E_close retry / missing-baseline / operator-stimulus / safe-cleanup, workflow fetch+run_phase+segment-result e2e, and run_hosted_phase_from_env)"
+        "result": "9 passed, 2 skipped in 3.47s (the 2 skipped tests are the opt-in live-hosted gates; covers cross-pair backend/frontend/missing/malformed/unhashable/missing-all-phases/only-D-identified/old-A-phase, same-pair pause/resume, self-alias isolation, E_close exact canonical 12-loop / 11+unknown / duplicate-12 / duplicate-13 + emitted-receipt retry / 12+unknown + emitted-receipt retry / valid paused E_close retry / missing-baseline / operator-stimulus / safe-cleanup, qualifying loop receipt shape regressions for id_only_all_loops, single_missing_consumer_receipt, single_empty_authority_readback, empty owner_observation, blank trigger, non-string/object terminal_output, blank domain, duplicate invalid+valid, direct mutation on pair-verified runner, workflow fetch+run_phase+segment-result e2e and direct crafted receipt checks, and run_hosted_phase_from_env)"
       },
       {
-        "command": "timeout 60 .venv-pantheon/bin/python3 /tmp/verify-8425-codex2-fix.py (exact Codex2 repro script writing to /tmp/verify-8425-codex2-fix.json)",
+        "command": "offline synthetic reproduction of 8425-b61-imported-loop-shape-exact.json (actual HostedChainRunner E_close + actual nonprod-deploy.yml segment-result.json classifier, both end-to-end and direct crafted receipt)",
         "exit_code": 0,
-        "result": "explicit_current passed (all12_claim_allowed=true, all12_natural=true, 3 writes); missing_all_phase_identity, only_D_identity, and explicit_old_A all denied (harness_all12_passed=false, workflow_all12_claim_allowed=false, workflow_all12_natural=false, output_phase_pairs=['E_close'], 3 simulated cleanup writes each)"
-      },
-      {
-        "command": "offline synthetic replay & malformed-identity verification (actual HostedChainRunner E_close + actual nonprod-deploy.yml segment-result heredoc)",
-        "exit_code": 0,
-        "result": "dup-13 first_close and second_close replay both preserved loop_set_errors and denied all12_passed/all12_claim_allowed/all12_natural; prior accepted-identity with deployment_state=['accepted'] wrote receipt without TypeError, executed 3 cleanup writes, set pair_identity_verified=false, and denied all12_passed/all12_claim_allowed/all12_natural"
+        "result": "normalized_control passed (cleanup_writes=3, harness_all12_passed=true, workflow_all12_claim_allowed=true, workflow_all12_natural=true); id_only_all_loops (emitted_loop_count=0), single_missing_consumer_receipt (emitted_loop_count=11), and single_empty_authority_readback (emitted_loop_count=11) all executed 3 owner-verified cleanup writes and returned harness_all12_passed=false, harness_all12_natural=false, workflow_all12_claim_allowed=false, workflow_all12_natural=false, direct_workflow_all12_claim_allowed=false, direct_workflow_all12_natural=false"
       },
       {
         "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q tests/integration/l12/test_stimulus_cross_loop_deployed_e2e.py tests/unit/l12/test_hosted_stimulus_contract.py tests/unit/l12/test_hosted_domain_contract.py scripts/test_acceptance_workflows_truthful.py scripts/test_nonprod_restore_accepted_baseline.py scripts/test_ci_docs_only_change.py",
         "exit_code": 0,
-        "result": "241 passed, 2 skipped in 26.17s"
-      },
-      {
-        "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_environment_lease_deploy_contract.py -k 'compensation_drill or qualification or lease'",
-        "exit_code": 0,
-        "result": "274 passed in 70.33s"
+        "result": "241 passed, 2 skipped in 28.32s"
       },
       {
         "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q scripts/test_isolated_l12_provider_workflow.py -k 'not (test_tempgit_multipayload_fetch_and_mismatch_guard or test_hosted_mode_is_explicit_and_mutually_exclusive or test_hosted_validation_guard_script)'",
         "exit_code": 0,
-        "result": "22 passed, 3 deselected in 1.25s"
+        "result": "22 passed, 3 deselected in 1.21s"
       },
       {
-        "command": "git diff --check && .venv-pantheon/bin/python3 -m unittest scripts.test_check_storage_manifest && .venv-pantheon/bin/python3 scripts/check_storage_manifest.py --output /tmp/storage-manifest-report-all12-fix2.json && YAML/input-limit check",
+        "command": "git diff --check && .venv-pantheon/bin/python3 -m unittest scripts.test_check_storage_manifest && .venv-pantheon/bin/python3 scripts/check_storage_manifest.py --output /tmp/storage-manifest-report-all12-fix3.json && YAML/input-limit check",
         "exit_code": 0,
         "result": "git diff --check clean; 11 storage-manifest unit tests OK; storage manifest check passed (389 entries, 0 failures); YAML OK, workflow_dispatch inputs=25"
-      },
-      {
-        "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q scripts/test_auto_deploy_dev_pair.py -k test_repository_readers_are_covered_by_build_input_inventory",
-        "exit_code": 1,
-        "result": "Confirmed only the 3 pre-existing out-of-scope origin/dev reader-inventory sites failed (deploy/collector/collector_stack/backfill.py:85, scripts/dev_acceptance_stage.py:356, services/source_ingestion/survivorship_attestation.py:371); zero unaudited reader sites in our modified files"
       }
     ]
   },

@@ -66,6 +66,8 @@ LOOP_CASES = (
     ("bff_health_monitoring", "runtime", "loop_12_bff_typed_health"),
 )
 CANONICAL_LOOP_IDS = tuple(case[0] for case in LOOP_CASES)
+_CANONICAL_LOOP_SET = frozenset(CANONICAL_LOOP_IDS)
+_CANONICAL_LOOP_DOMAINS = {loop_id: domain for loop_id, domain, _ in LOOP_CASES}
 
 
 class StimulusProofError(AssertionError):
@@ -907,6 +909,40 @@ def _parse_accepted_pair(identity: Any, *, label: str) -> dict[str, str]:
     }
 
 
+def _validate_normalized_loop_receipt(
+    item: Any, *, expected_loop_id: str | None = None
+) -> tuple[str | None, list[str]]:
+    """Validate an imported/claimed loop receipt against the _normalize_case output shape."""
+    if not isinstance(item, Mapping):
+        return None, ["loop receipt must be a JSON object"]
+    lid = item.get("loop_id")
+    if not isinstance(lid, str) or not lid or lid != lid.strip():
+        return None, [f"invalid loop_id {lid!r}"]
+    if lid not in _CANONICAL_LOOP_SET:
+        return None, [f"noncanonical loop_id {lid!r}"]
+    if expected_loop_id is not None and lid != expected_loop_id:
+        return lid, [f"loop {expected_loop_id!r} receipt loop_id {lid!r} does not match key"]
+    errors: list[str] = []
+    domain = item.get("domain")
+    if not isinstance(domain, str) or not domain.strip():
+        errors.append(f"{lid}: domain must be a non-empty string")
+    for field_name in ("trigger", "terminal_output"):
+        value = item.get(field_name)
+        if isinstance(value, Mapping):
+            if not value:
+                errors.append(f"{lid}: {field_name} must not be empty")
+        elif isinstance(value, str):
+            if not value.strip():
+                errors.append(f"{lid}: {field_name} must not be empty")
+        else:
+            errors.append(f"{lid}: {field_name} must be a non-empty string or object")
+    for field_name in ("authority_readback", "next_receipt", "owner_observation"):
+        value = item.get(field_name)
+        if not isinstance(value, Mapping) or not value:
+            errors.append(f"{lid}: {field_name} must be a non-empty object")
+    return lid, errors
+
+
 def _validate_prior_pair_identity(
     *,
     prior_receipt: Mapping[str, Any],
@@ -1175,7 +1211,7 @@ class HostedChainRunner:
         if not isinstance(raw_loops, list):
             self._loop_receipt_errors.append("prior receipt hosted.loops must be a list")
             return {}
-        canonical = set(CANONICAL_LOOP_IDS)
+        seen_ids: set[str] = set()
         loaded: dict[str, dict[str, Any]] = {}
         for item in raw_loops:
             if not isinstance(item, Mapping):
@@ -1187,15 +1223,23 @@ class HostedChainRunner:
                     f"prior receipt hosted.loops contains invalid loop_id {lid!r}"
                 )
                 continue
-            if lid not in canonical:
+            if lid not in _CANONICAL_LOOP_SET:
                 self._loop_receipt_errors.append(
                     f"prior receipt hosted.loops contains noncanonical loop_id {lid!r}"
                 )
                 continue
-            if lid in loaded:
+            if lid in seen_ids:
                 self._loop_receipt_errors.append(
                     f"prior receipt hosted.loops contains duplicate receipt for loop_id {lid!r}"
                 )
+                continue
+            seen_ids.add(lid)
+            _, shape_errors = _validate_normalized_loop_receipt(item, expected_loop_id=lid)
+            if shape_errors:
+                for err in shape_errors:
+                    msg = f"prior receipt hosted.loops invalid receipt: {err}"
+                    if msg not in self._loop_receipt_errors:
+                        self._loop_receipt_errors.append(msg)
                 continue
             loaded[lid] = dict(item)
         return loaded
@@ -1626,13 +1670,13 @@ class HostedChainRunner:
 
     def _loop_set_problems(self) -> list[str]:
         problems = list(self._loop_receipt_errors)
-        canonical = set(CANONICAL_LOOP_IDS)
         if not isinstance(self.loops, Mapping):
             problems.append("loops must be a mapping")
             return problems
+        require_shape = self.accepted_identity is not None or self.pair_identity_verified is not None
         seen: set[str] = set()
         for key, item in self.loops.items():
-            if not isinstance(key, str) or key not in canonical:
+            if not isinstance(key, str) or key not in _CANONICAL_LOOP_SET:
                 problems.append(f"noncanonical loop id {key!r}")
                 continue
             if not isinstance(item, Mapping):
@@ -1641,6 +1685,14 @@ class HostedChainRunner:
             if item.get("loop_id") != key:
                 problems.append(f"loop {key!r} receipt loop_id {item.get('loop_id')!r} does not match key")
                 continue
+            if require_shape:
+                _, shape_errors = _validate_normalized_loop_receipt(item, expected_loop_id=key)
+                if shape_errors:
+                    for err in shape_errors:
+                        msg = f"loop {key!r} invalid receipt: {err}"
+                        if msg not in problems:
+                            problems.append(msg)
+                    continue
             seen.add(key)
         missing = [lid for lid in CANONICAL_LOOP_IDS if lid not in seen]
         if missing:
@@ -2749,7 +2801,7 @@ def _synthetic_canonical_loops(loop_ids: tuple[str, ...] | list[str] = CANONICAL
     return [
         {
             "authority_readback": {"id": f"auth-{idx}"},
-            "domain": "runtime",
+            "domain": _CANONICAL_LOOP_DOMAINS.get(lid, "runtime"),
             "loop_id": lid,
             "next_receipt": {"id": f"next-{idx}"},
             "owner_observation": {"service": "owner"},
@@ -3514,6 +3566,94 @@ def test_e_close_classification_requires_exact_canonical_12_and_exact_pair(tmp_p
     assert bad_curr_hosted["all12_passed"] is False
     assert bad_curr_hosted["all12_natural"] is False
 
+    # 7. Qualifying normalized loop receipt shape is required on imported loops (progression AND E_close):
+    # (a) all 12 rows containing only loop_id, (b) one missing next_receipt, (c) one empty authority_readback,
+    # and missing/empty domain, trigger, terminal_output, or owner_observation cannot pass all12, while
+    # owner-verified E_close cleanup stays intact and emitted-receipt retry stays denied.
+    id_only_loops = [{"loop_id": lid} for lid in CANONICAL_LOOP_IDS]
+    missing_next_loops = _synthetic_canonical_loops()
+    missing_next_loops[0].pop("next_receipt")
+    empty_auth_loops = _synthetic_canonical_loops()
+    empty_auth_loops[0]["authority_readback"] = {}
+    empty_owner_loops = _synthetic_canonical_loops()
+    empty_owner_loops[5]["owner_observation"] = {}
+    blank_trigger_loops = _synthetic_canonical_loops()
+    blank_trigger_loops[7]["trigger"] = "   "
+    bool_terminal_loops = _synthetic_canonical_loops()
+    bool_terminal_loops[8]["terminal_output"] = True
+    blank_domain_loops = _synthetic_canonical_loops()
+    blank_domain_loops[11]["domain"] = ""
+    dup_invalid_then_valid = [{"loop_id": CANONICAL_LOOP_IDS[0]}] + _synthetic_canonical_loops()
+
+    for shape_name, bad_loops, expected_err_substr, expected_emitted_len in (
+        ("id_only_all_loops", id_only_loops, "domain must be a non-empty string", 0),
+        ("single_missing_consumer_receipt", missing_next_loops, "next_receipt must be a non-empty object", 11),
+        ("single_empty_authority_readback", empty_auth_loops, "authority_readback must be a non-empty object", 11),
+        ("single_empty_owner_observation", empty_owner_loops, "owner_observation must be a non-empty object", 11),
+        ("single_blank_trigger", blank_trigger_loops, "trigger must not be empty", 11),
+        ("single_bool_terminal_output", bool_terminal_loops, "terminal_output must be a non-empty string or object", 11),
+        ("single_blank_domain", blank_domain_loops, "domain must be a non-empty string", 11),
+        ("dup_invalid_then_valid", dup_invalid_then_valid, "duplicate receipt", 11),
+    ):
+        # Progression phase fails closed before admitting invalid imported loops.
+        with pytest.raises(StimulusProofError, match=expected_err_substr):
+            HostedChainRunner(
+                Settings(expected_sha=_PAIR_CURRENT_BE, evidence_output=tmp_path / f"prog_{shape_name}.json", timeout_seconds=60),
+                chain_id=_PAIR_CHAIN_ID,
+                phase="D_observe",
+                tenant_id=_PAIR_TENANT_ID,
+                owner=_SyntheticCloseOwner(),
+                prior_receipt=_synthetic_prior_receipt(
+                    completed_phases=HOSTED_PHASES[:3],
+                    loops=bad_loops,
+                ),
+                accepted_identity=current_id,
+                prior_accepted_identity=current_id,
+                require_accepted_identity=True,
+            )
+
+        # E_close preserves all 3 owner-verified cleanup writes while denying all12_passed/all12_natural.
+        shape_owner, shape_hosted = run_close(
+            f"shape_{shape_name}",
+            _synthetic_prior_receipt(loops=bad_loops, l10_trigger="natural"),
+            prior_sidecar=current_id,
+        )
+        assert len(shape_owner.writes) == 3, f"{shape_name}: safe cleanup must still execute all 3 writes"
+        assert shape_hosted["phase_status"] == "completed"
+        assert shape_hosted["all12_passed"] is False
+        assert shape_hosted["all12_natural"] is False
+        assert len(shape_hosted["loops"]) == expected_emitted_len
+        assert any(expected_err_substr in err for err in shape_hosted.get("loop_set_errors", []))
+
+        # Replaying the emitted E_close receipt into a second E_close keeps denying all12.
+        emitted_shape_receipt = json.loads((tmp_path / f"shape_{shape_name}.json").read_text(encoding="utf-8"))
+        _, shape_retry_hosted = run_close(
+            f"shape_{shape_name}_retry",
+            emitted_shape_receipt,
+            prior_sidecar=current_id,
+        )
+        assert shape_retry_hosted["all12_passed"] is False
+        assert shape_retry_hosted["all12_natural"] is False
+        assert any(expected_err_substr in err for err in shape_retry_hosted.get("loop_set_errors", []))
+
+    # Direct mutation of runner.loops with ID-only rows when pair-verified also fails _receipt().
+    shape_direct_runner = HostedChainRunner(
+        Settings(expected_sha=_PAIR_CURRENT_BE, evidence_output=tmp_path / "shape_direct.json", timeout_seconds=60),
+        chain_id=_PAIR_CHAIN_ID,
+        phase="E_close",
+        tenant_id=_PAIR_TENANT_ID,
+        owner=_SyntheticCloseOwner(),
+        prior_receipt=_synthetic_prior_receipt(),
+        accepted_identity=current_id,
+        prior_accepted_identity=current_id,
+        require_accepted_identity=True,
+    )
+    shape_direct_runner.run()
+    shape_direct_runner.loops = {lid: {"loop_id": lid} for lid in CANONICAL_LOOP_IDS}
+    shape_direct_rec = shape_direct_runner._receipt()
+    assert shape_direct_rec["all12_passed"] is False and shape_direct_rec["all12_natural"] is False
+    assert any("next_receipt must be a non-empty object" in err for err in shape_direct_rec.get("loop_set_errors", []))
+
 
 def test_workflow_hosted_prior_hint_and_segment_result_enforce_exact_pair_and_loops(
     tmp_path: Path,
@@ -3593,6 +3733,13 @@ def test_workflow_hosted_prior_hint_and_segment_result_enforce_exact_pair_and_lo
     )
     tainted_loops = _synthetic_prior_receipt()
     tainted_loops["hosted"]["loop_set_errors"] = ["duplicate receipt"]
+    id_only_prior = _synthetic_prior_receipt(loops=[{"loop_id": lid} for lid in CANONICAL_LOOP_IDS])
+    missing_next_loops_wf = _synthetic_canonical_loops()
+    missing_next_loops_wf[0].pop("next_receipt")
+    missing_next_prior = _synthetic_prior_receipt(loops=missing_next_loops_wf)
+    empty_auth_loops_wf = _synthetic_canonical_loops()
+    empty_auth_loops_wf[0]["authority_readback"] = {}
+    empty_auth_prior = _synthetic_prior_receipt(loops=empty_auth_loops_wf)
     for name, prior, sidecar in (
         ("old_be", _synthetic_prior_receipt(backend_sha=_PAIR_OLD_BE, frontend_sha=_PAIR_CURRENT_FE), _synthetic_accepted_identity(_PAIR_OLD_BE, _PAIR_CURRENT_FE)),
         ("old_fe", _synthetic_prior_receipt(backend_sha=_PAIR_CURRENT_BE, frontend_sha=_PAIR_OLD_FE), _synthetic_accepted_identity(_PAIR_CURRENT_BE, _PAIR_OLD_FE)),
@@ -3603,6 +3750,9 @@ def test_workflow_hosted_prior_hint_and_segment_result_enforce_exact_pair_and_lo
         ("only_d_phase_id", only_d_phase, "SAME"),
         ("old_a_phase_id", old_a_phase, "SAME"),
         ("tainted_loop_errors", tainted_loops, "SAME"),
+        ("id_only_all_loops", id_only_prior, "SAME"),
+        ("single_missing_consumer_receipt", missing_next_prior, "SAME"),
+        ("single_empty_authority_readback", empty_auth_prior, "SAME"),
     ):
         res_bad = run_fetch(tmp_path / f"fetch_{name}", phase="C_promote", prior_receipt=prior, prior_sidecar=sidecar)
         assert res_bad.returncode != 0, f"{name} should fail closed before progression"
@@ -3705,6 +3855,17 @@ def test_workflow_hosted_prior_hint_and_segment_result_enforce_exact_pair_and_lo
     )
     assert bad_loop_err["all12_claim_allowed"] is False and bad_loop_err["all12_natural"] is False
 
+    # Direct workflow segment-result.json classifier must independently reject non-qualifying loop shapes
+    # even if receipt.json forged all12_passed=True and omitted loop_set_errors.
+    for wf_shape_name, wf_bad_loops in (
+        ("wf_direct_id_only", [{"loop_id": lid} for lid in CANONICAL_LOOP_IDS]),
+        ("wf_direct_missing_next", missing_next_loops_wf),
+        ("wf_direct_empty_auth", empty_auth_loops_wf),
+    ):
+        wf_shape_res = run_result(wf_shape_name, {**valid_hosted, "loops": wf_bad_loops})
+        assert wf_shape_res["all12_claim_allowed"] is False and wf_shape_res["all12_natural"] is False
+        assert wf_shape_res["loop_set_errors"]
+
     phases_missing_a = copy.deepcopy(valid_phases)
     phases_missing_a["A_research"].pop("accepted_identity")
     bad_missing_a = run_result("bad_missing_a", {**valid_hosted, "phases": phases_missing_a})
@@ -3758,6 +3919,9 @@ def test_workflow_hosted_prior_hint_and_segment_result_enforce_exact_pair_and_lo
             _synthetic_prior_receipt(),
             _synthetic_accepted_identity(deployment_state=["accepted"]),
         ),
+        ("id_only_all_loops", id_only_prior, curr_id),
+        ("single_missing_consumer_receipt", missing_next_prior, curr_id),
+        ("single_empty_authority_readback", empty_auth_prior, curr_id),
     ):
         ow_neg, em_neg, wf_neg = run_e2e_close_and_classify(neg_name, neg_prior, prior_sidecar=neg_sidecar)
         assert len(ow_neg.writes) == 3, f"{neg_name}: must preserve 3 owner-verified cleanup writes"
