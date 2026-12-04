@@ -60,7 +60,10 @@ from services.research.experiment_candidate_intake import (
     ExperimentCandidateIntakeError,
     intake_imitation_candidate,
 )
-from services.research.store import ResearchOrchestratorStore, build_research_orchestrator_store
+from services.research.store import (
+    ResearchOrchestratorStore as _BaseResearchOrchestratorStore,
+    build_research_orchestrator_store as _build_base_research_orchestrator_store,
+)
 from services.research.research_memory_outbox import (
     ResearchMemoryEligibilityError,
     ResearchMemoryOutboxRecord,
@@ -554,6 +557,101 @@ def _memory_sponsor(run: Dict[str, Any], requested: Optional[str] = None) -> str
     exp = params.get("experiment_run") or {}
     contexts.extend([exp, exp.get("metadata") or {}])
     return resolve_memory_sponsor(*contexts, requested=requested)
+
+
+def _event_identity(event: Dict[str, Any]) -> tuple[Any, ...]:
+    event_id = str(event.get("event_id") or "").strip()
+    if event_id:
+        return ("id", event_id)
+    return (
+        "shape",
+        str(event.get("event_type") or ""),
+        str(event.get("summary") or ""),
+        str(event.get("actor") or ""),
+        str(event.get("emitted_at") or ""),
+        event.get("sequence_number"),
+    )
+
+
+def _merge_preserved_events(existing_events: Any, incoming_events: Any) -> List[Dict[str, Any]]:
+    merged: List[Dict[str, Any]] = []
+    seen: set[tuple[Any, ...]] = set()
+    for source in (existing_events, incoming_events):
+        if not isinstance(source, list):
+            continue
+        for item in source:
+            if not isinstance(item, dict):
+                continue
+            key = _event_identity(item)
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(item)
+    return merged
+
+
+class ResearchOrchestratorStore(_BaseResearchOrchestratorStore):
+    """Research orchestrator store preserving cancellation provenance across fenced writes."""
+
+    def put_run(self, run: Dict[str, Any]) -> Dict[str, Any]:
+        run_id = str(run.get("run_id") or run.get("id") or "").strip()
+        run["run_id"] = run_id
+        run["id"] = run_id
+        with self._lock:
+            existing = self._get_record(self.runs_path, run_id)
+            new_status = str(run.get("status") or "").lower()
+            ex_st = str(existing.get("status") or "").lower() if existing else ""
+            ex_fence = existing.get("cancellation_fence") if existing else None
+            task = self._get_record(self.tasks_path, str(run.get("task_id") or "")) if run.get("task_id") else None
+            t_canc = bool(
+                task
+                and (str(task.get("status") or "").lower() in {"canceled", "cancelled"} or task.get("cancellation_fence"))
+            )
+            existing_cancel = (
+                existing.get("cancellation")
+                if isinstance(existing, dict) and isinstance(existing.get("cancellation"), dict)
+                else None
+            )
+            task_cancel = (
+                task.get("cancellation")
+                if isinstance(task, dict) and isinstance(task.get("cancellation"), dict)
+                else None
+            )
+            if (ex_fence or ex_st in {"canceled", "cancelled"} or t_canc) and new_status not in {"canceled", "cancelled"}:
+                # Preserve the persisted canceled/fenced record so a stale pre-cancel
+                # snapshot cannot erase cancellation provenance, embedded run_canceled
+                # events, or overwrite the canceled run with late worker output.
+                merged = dict(existing) if existing else dict(run)
+                merged["status"] = "canceled"
+                merged["cancellation_fence"] = (
+                    ex_fence or (task.get("cancellation_fence") if task else None) or run.get("updated_at")
+                )
+                if existing and existing.get("completed_at"):
+                    merged["completed_at"] = existing["completed_at"]
+                if existing_cancel:
+                    merged["cancellation"] = dict(existing_cancel)
+                elif task_cancel and not isinstance(merged.get("cancellation"), dict):
+                    merged["cancellation"] = dict(task_cancel)
+                return self._put_record(self.runs_path, run_id, merged)
+            if existing and (ex_fence or ex_st in {"canceled", "cancelled"}):
+                merged = dict(run)
+                if existing_cancel and not isinstance(merged.get("cancellation"), dict):
+                    merged["cancellation"] = dict(existing_cancel)
+                elif task_cancel and not isinstance(merged.get("cancellation"), dict):
+                    merged["cancellation"] = dict(task_cancel)
+                existing_events = existing.get("events") if isinstance(existing.get("events"), list) else []
+                if any(
+                    isinstance(e, dict) and str(e.get("event_type") or "").strip().lower() == "run_canceled"
+                    for e in existing_events
+                ):
+                    merged["events"] = _merge_preserved_events(existing_events, merged.get("events"))
+                return self._put_record(self.runs_path, run_id, merged)
+            return self._put_record(self.runs_path, run_id, run)
+
+
+def build_research_orchestrator_store(data_dir: str | Path) -> ResearchOrchestratorStore:
+    base = _build_base_research_orchestrator_store(data_dir)
+    return ResearchOrchestratorStore(base.data_dir, event_store=base.event_store)
 
 
 store = build_research_orchestrator_store(DATA_DIR)
@@ -3514,20 +3612,21 @@ def _is_template_search_run(run: Dict[str, Any]) -> bool:
 
 
 def _execute_template_search(run_id: str, params: Dict[str, Any]) -> None:
-    run = get_run(run_id)
-    if run.get("cancellation_fence"):
-        return
     demand = next((row for row in research_demand_store.list(params["tenant_id"], params["persona_id"])
                    if row["demand_id"] == params["demand_id"]), None)
-    if not demand:
-        raise _RetrainFailure("template_search", "research_demand_missing")
-    if _parse_run_as_of(run.get("created_at")) is None:
-        run["created_at"] = utc_now()
-    run_as_of = _template_search_as_of(run)
-    run.update(status="running", updated_at=utc_now())
-    saved = store.put_run(run)
-    if str(saved.get("status") or "").lower() in {"canceled", "cancelled"} or saved.get("cancellation_fence"):
-        return
+    with _plan_progress_lock:
+        run = get_run(run_id)
+        if str(run.get("status") or "").lower() in {"canceled", "cancelled"} or run.get("cancellation_fence"):
+            return
+        if not demand:
+            raise _RetrainFailure("template_search", "research_demand_missing")
+        if _parse_run_as_of(run.get("created_at")) is None:
+            run["created_at"] = utc_now()
+        run_as_of = _template_search_as_of(run)
+        run.update(status="running", updated_at=utc_now())
+        saved = store.put_run(run)
+        if str(saved.get("status") or "").lower() in {"canceled", "cancelled"} or saved.get("cancellation_fence"):
+            return
     from services.research.candidate_registration import TemplateCandidateRegistrar
     from services.research.template_demand_search import TemplateDemandSearch
     from services.research.alpha_replication.shared_stores import SharedBacktestRunStore, SharedReplicationGate
@@ -3584,13 +3683,14 @@ def _execute_template_search(run_id: str, params: Dict[str, Any]) -> None:
     finally:
         _ACTIVE_TEMPLATE_SEARCH_AS_OF.reset(as_of_token)
     result = (row.get("discovery") or {}).get("template_search") or {}
-    run = get_run(run_id)
-    if run.get("cancellation_fence"):
-        return
-    run["template_search"] = {"demand_ref": demand["demand_id"], **result}
-    saved = store.put_run(run)
-    if str(saved.get("status") or "").lower() in {"canceled", "cancelled"} or saved.get("cancellation_fence"):
-        return
+    with _plan_progress_lock:
+        run = get_run(run_id)
+        if str(run.get("status") or "").lower() in {"canceled", "cancelled"} or run.get("cancellation_fence"):
+            return
+        run["template_search"] = {"demand_ref": demand["demand_id"], **result}
+        saved = store.put_run(run)
+        if str(saved.get("status") or "").lower() in {"canceled", "cancelled"} or saved.get("cancellation_fence"):
+            return
     reason = result.get("reason", "demand_closed")
     if reason.startswith("template_search_unavailable:"):
         raise _RetrainFailure("template_search", reason)

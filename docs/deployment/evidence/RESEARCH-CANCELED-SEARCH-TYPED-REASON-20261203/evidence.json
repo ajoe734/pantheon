@@ -11,7 +11,7 @@
   },
   "review_revisions": {
     "reopened_head": "da58d87e45a35ad1eacc595ff3ed2be0cfc289e4",
-    "p1_stale_write_durability": "Fixed in services/research/store.py (ResearchOrchestratorStore.put_run) and services/research/main.py (cancel_task, cancel_run, _execute_template_search, _create_retry_run). Fenced stale non-canceled put_run writes now preserve the persisted canceled record (status, cancellation_fence, completed_at, cancellation provenance, and embedded run_canceled events) without injecting stale worker fields, and canceled-status put_run writes preserve existing cancellation provenance and run_canceled events if omitted. _execute_template_search immediately returns if put_run returns a canceled/fenced record. Verified by deterministic regressions covering run/task cancel -> stale worker put_run -> Alpha Factory board -> discovery probe and the _execute_template_search read/put window.",
+    "p1_stale_write_durability": "Fixed within declared artifact services/research/main.py (ResearchOrchestratorStore subclass + build_research_orchestrator_store, cancel_task, cancel_run, _execute_template_search, _create_retry_run). ResearchOrchestratorStore.put_run in main.py now atomically preserves the persisted canceled/fenced record (status, cancellation_fence, completed_at, cancellation provenance, and embedded run_canceled events) across stale non-canceled put_run writes without injecting stale worker fields, and preserves existing cancellation provenance and run_canceled events across partial canceled writes. _execute_template_search also synchronizes its read/put transitions under _plan_progress_lock and aborts immediately when put_run returns a canceled/fenced record. Verified by deterministic regressions covering run/task cancel -> stale worker put_run -> Alpha Factory board -> discovery probe and the _execute_template_search read/put window.",
     "p2_truthful_runtime_budget": "Replaced the inaccurate bounded-lifecycle claim with measured serialized byte sizes, truthful hosted-scale count/daily-growth analysis, explicit unbounded whole-store cap/cleanup disclosure (no invented retention evidence), and existing storage-manifest.json / RC3 WP3.1 & WP3.3 ownership references."
   },
   "changed_fields": {
@@ -33,7 +33,7 @@
         "POST /api/research-orchestrator/runs/{run_id}/cancel writes cancellation dict in addition to existing run_canceled event (re-checking canceled state under _plan_progress_lock) and exposes cancellation on GET /runs/{run_id}/status",
         "POST /api/research-orchestrator/tasks/{task_id}/cancel writes the same cancellation dict on the task (cleared by retry_run) and on every active run it cancels, and appends a run_canceled event per canceled active run",
         "resume_queued_plan_stages startup recovery writes the same cancellation dict (actor='startup_recovery', reason naming 'startup recovery') and run_canceled event when turning a fenced queued or running run into canceled while preserving an existing cancellation_fence",
-        "ResearchOrchestratorStore.put_run preserves status='canceled', cancellation_fence, completed_at, cancellation provenance (from existing run or canceled parent task), and embedded run_canceled events across stale non-canceled and partial canceled writes; _execute_template_search aborts immediately when put_run returns a canceled/fenced run"
+        "services/research/main.py ResearchOrchestratorStore.put_run (used by the Research HTTP service and build_research_orchestrator_store) preserves status='canceled', cancellation_fence, completed_at, cancellation provenance (from existing run or canceled parent task), and embedded run_canceled events across stale non-canceled and partial canceled writes; _execute_template_search synchronizes read/put under _plan_progress_lock and aborts immediately when put_run returns a canceled/fenced run"
       ]
     },
     "alpha_factory_board_projection": {
@@ -107,13 +107,17 @@
     {
       "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD && python3 scripts/check_storage_manifest.py && git diff --check origin/dev..HEAD",
       "exit_code": 0,
-      "result": "diff_budget production +201/-21 (net +180), test +760/-0 (net +760); storage manifest passed=true (389 entries, failures=[]); git diff --check clean"
+      "result": "diff_budget production +253/-34 (net +219), test +760/-0 (net +760), docs/evidence +123/-0 (net +123); storage manifest passed=true (389 entries, failures=[]); git diff --check clean"
     }
   ],
   "residual_findings": [
     {
       "location": "services/control-plane/bff/research/routes/tasks.py:_run_reason_code",
       "finding": "The Research tasks demand-join helper only reads rejection.detail and template_search.reason, so GET /bff/research/tasks last_reason_code does not yet fall back to run.cancellation or legacy run_canceled events (outside this task's scoped artifacts; coordinator to attach to its problem-register owner)."
+    },
+    {
+      "location": "services/research/store.py:ResearchOrchestratorStore.put_run",
+      "finding": "Base ResearchOrchestratorStore.put_run lives outside this task's artifact contract (the Research orchestrator HTTP service and build_research_orchestrator_store in services/research/main.py now enforce full cancellation provenance/event preservation via a ResearchOrchestratorStore subclass). Any future non-main.py caller instantiating services.research.store.ResearchOrchestratorStore directly to update active cancelable runs should lift this override into store.py."
     }
   ]
 }
