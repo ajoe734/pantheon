@@ -1369,7 +1369,13 @@ def test_run_retry_idempotency_is_scoped_to_parent_and_actor(monkeypatch: pytest
     assert client.get(f"/api/research-orchestrator/tasks/{parent_a['task_id']}").json()["generation"] == 1
 
     # 1. raw key already used by an unrelated run's initial dispatch must not be returned
-    first = client.post(url(parent_a), json={"idempotency_key": "raw-shared", "actor_id": "alice"}).json()
+    alice_headers = {"Authorization": "Bearer alice:operator", "X-Tenant-Id": "tenant-dev"}
+    bob_headers = {"Authorization": "Bearer bob:operator", "X-Tenant-Id": "tenant-dev"}
+    first = client.post(
+        url(parent_a),
+        json={"idempotency_key": "raw-shared", "reason": "Retry A after fix"},
+        headers=alice_headers,
+    ).json()
     assert first["run_id"] != parent_b["run_id"]
     assert first["parent_run_id"] == parent_a["run_id"]
     assert first["attempt_number"] == 2
@@ -1377,7 +1383,11 @@ def test_run_retry_idempotency_is_scoped_to_parent_and_actor(monkeypatch: pytest
     assert retrain_dispatch_spy.call_count == 0
 
     # 2. retry key colliding with another parent's retry key (parent_b retrain dispatch)
-    other = client.post(url(parent_b), json={"idempotency_key": "raw-shared", "actor_id": "alice"}).json()
+    other = client.post(
+        url(parent_b),
+        json={"idempotency_key": "raw-shared", "reason": "Retry B after fix"},
+        headers=alice_headers,
+    ).json()
     assert other["run_id"] != first["run_id"]
     assert other["parent_run_id"] == parent_b["run_id"]
     assert other["attempt_number"] == 2
@@ -1385,7 +1395,11 @@ def test_run_retry_idempotency_is_scoped_to_parent_and_actor(monkeypatch: pytest
     assert retrain_dispatch_spy.call_count == 1
 
     # 3. different actor on same parent is a distinct retry
-    other_actor = client.post(url(parent_a), json={"idempotency_key": "raw-shared", "actor_id": "bob"}).json()
+    other_actor = client.post(
+        url(parent_a),
+        json={"idempotency_key": "raw-shared", "reason": "Bob retry A"},
+        headers=bob_headers,
+    ).json()
     assert other_actor["run_id"] not in {first["run_id"], other["run_id"]}
     assert other_actor["parent_run_id"] == parent_a["run_id"]
     assert other_actor["attempt_number"] == 2
@@ -1399,7 +1413,11 @@ def test_run_retry_idempotency_is_scoped_to_parent_and_actor(monkeypatch: pytest
     events_count = len(module.store.get_run(parent_a["run_id"])["events"])
     runs_count = len(module.store.list_runs())
 
-    replay = client.post(url(parent_a), json={"idempotency_key": "raw-shared", "actor_id": "alice"}).json()
+    replay = client.post(
+        url(parent_a),
+        json={"idempotency_key": "raw-shared", "reason": "Retry A after fix"},
+        headers=alice_headers,
+    ).json()
     assert replay["run_id"] == first["run_id"]
     assert replay["attempt_number"] == first["attempt_number"] == 2
     assert len(module.store.list_runs()) == runs_count
@@ -1418,7 +1436,11 @@ def test_run_retry_idempotency_is_scoped_to_parent_and_actor(monkeypatch: pytest
     reloaded_client = TestClient(reloaded_module.app)
 
     # Replay retry against the loaded owner
-    reloaded_replay = reloaded_client.post(url(parent_a), json={"idempotency_key": "raw-shared", "actor_id": "alice"}).json()
+    reloaded_replay = reloaded_client.post(
+        url(parent_a),
+        json={"idempotency_key": "raw-shared", "reason": "Retry A after fix"},
+        headers=alice_headers,
+    ).json()
     assert reloaded_replay["run_id"] == first["run_id"]
     assert reloaded_replay["attempt_number"] == 2
     # Zero duplicate dispatches against reloaded owner
@@ -1456,8 +1478,18 @@ def test_run_retry_overlapping_same_scope_requests_create_one_child(monkeypatch:
     assert parent_task_init["generation"] == 1
 
     url = f"/api/research-orchestrator/runs/{parent['run_id']}/retry"
+    alice_headers = {"Authorization": "Bearer alice:operator", "X-Tenant-Id": "tenant-dev"}
     with ThreadPoolExecutor(max_workers=6) as pool:
-        results = list(pool.map(lambda _: client.post(url, json={"idempotency_key": "k", "actor_id": "alice"}).json(), range(6)))
+        results = list(
+            pool.map(
+                lambda _: client.post(
+                    url,
+                    json={"idempotency_key": "k", "reason": "Concurrent operator retry"},
+                    headers=alice_headers,
+                ).json(),
+                range(6),
+            )
+        )
 
     # Invariant: exactly one child run ID returned across all concurrent responses
     child_ids = {r["run_id"] for r in results}
@@ -1493,7 +1525,11 @@ def test_run_retry_overlapping_same_scope_requests_create_one_child(monkeypatch:
     monkeypatch.setattr(reloaded_module, "_progress_plan_stages", reloaded_dispatch_spy)
     reloaded_client = TestClient(reloaded_module.app)
 
-    reloaded_res = reloaded_client.post(url, json={"idempotency_key": "k", "actor_id": "alice"}).json()
+    reloaded_res = reloaded_client.post(
+        url,
+        json={"idempotency_key": "k", "reason": "Concurrent operator retry"},
+        headers=alice_headers,
+    ).json()
     assert reloaded_res["run_id"] == child_id
     assert reloaded_res["attempt_number"] == 2
     assert reloaded_dispatch_spy.call_count == 0
@@ -1525,8 +1561,11 @@ def test_retry_applies_the_same_retrain_action_gate_as_run_creation(
     parent = _canceled_run(client, "gate-parent", "G", parameters=parameters)
     assert spy.call_count == 0
     # Retry: the second caller of the executor applies the same gate.
+    gate_headers = {"Authorization": "Bearer operator-gate:operator", "X-Tenant-Id": "tenant-dev"}
     retried = client.post(
-        f"/api/research-orchestrator/runs/{parent['run_id']}/retry", json={"idempotency_key": "gate-retry"}
+        f"/api/research-orchestrator/runs/{parent['run_id']}/retry",
+        json={"idempotency_key": "gate-retry", "reason": "Gate test retry"},
+        headers=gate_headers,
     )
     assert retried.status_code == 201, retried.text
     assert spy.call_count == 0
@@ -1536,7 +1575,12 @@ def test_retry_applies_the_same_retrain_action_gate_as_run_creation(
     retrain = dict(parameters, action_type="retrain")
     parent2 = _canceled_run(client, "gate-parent-2", "H", parameters=retrain)
     assert spy.call_count == 1
-    client.post(f"/api/research-orchestrator/runs/{parent2['run_id']}/retry", json={"idempotency_key": "gate-retry-2"})
+    retried2 = client.post(
+        f"/api/research-orchestrator/runs/{parent2['run_id']}/retry",
+        json={"idempotency_key": "gate-retry-2", "reason": "Gate test retrain retry"},
+        headers=gate_headers,
+    )
+    assert retried2.status_code == 201, retried2.text
     assert spy.call_count == 2
 
 
@@ -2145,3 +2189,256 @@ def test_cancel_task_stale_worker_put_run_race_finalizes_event_completed_at_and_
     assert persisted_after_repeat["completed_at"] == canceled_at
     assert len([e for e in persisted_after_repeat["events"] if e["event_type"] == "run_canceled"]) == 1
     assert len([e for e in store.list_events(run_id) if e["event_type"] == "run_canceled"]) == 1
+
+
+def _strict_retry_jwt(
+    *,
+    secret: str,
+    sub: str,
+    roles: list[str],
+    tenant_id: str = "tenant-dev",
+    issuer: str = "pantheon-test-issuer",
+    audience: str = "pantheon-test-audience",
+) -> str:
+    import time
+    from services.runtime_auth_inbound import encode_jwt_hs256
+
+    now = int(time.time())
+    return encode_jwt_hs256(
+        {
+            "sub": sub,
+            "roles": roles,
+            "tenant_id": tenant_id,
+            "allowed_tenants": [tenant_id],
+            "iss": issuer,
+            "aud": audience,
+            "iat": now,
+            "exp": now + 3600,
+        },
+        secret=secret,
+    )
+
+
+def test_retry_run_requires_verified_bearer_and_denies_viewer_and_cross_tenant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "retry-strict-auth-test-secret-0123456789"
+    monkeypatch.setenv("PANTHEON_RESEARCH_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", secret)
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_ISSUER", "pantheon-test-issuer")
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_AUDIENCE", "pantheon-test-audience")
+
+    module = _load_service_module()
+    client = TestClient(module.app)
+
+    task = client.post(
+        "/api/research-orchestrator/tasks",
+        json={
+            "title": "Auth retry test",
+            "objective": "template search",
+            "constraints": {"tenant_id": "tenant-dev"},
+        },
+    ).json()
+    run = client.post(
+        f"/api/research-orchestrator/tasks/{task['task_id']}/runs",
+        json={"adapter": "stub", "parameters": {"action_type": "template_search", "demand_id": "rd-auth-1"}},
+    ).json()
+    assert client.post(
+        f"/api/research-orchestrator/runs/{run['run_id']}/cancel",
+        json={"reason": "Operator stop", "actor_id": "operator-a"},
+    ).status_code == 200
+
+    url = f"/api/research-orchestrator/runs/{run['run_id']}/retry"
+    body = {"reason": "Attempt unauthorized retry", "actor_id": "Human/Ops"}
+
+    # 1. Anonymous caller -> 401
+    assert client.post(url, json=body).status_code == 401
+
+    # 2. Structured token rejected in strict mode -> 401
+    assert client.post(
+        url,
+        json=body,
+        headers={"Authorization": "Bearer Human/Ops:operator", "X-Tenant-Id": "tenant-dev"},
+    ).status_code == 401
+
+    # 3. Bad JWT signature -> 401
+    bad_jwt = _strict_retry_jwt(secret="wrong-secret-012345678901234567890123", sub="spoof", roles=["operator"])
+    assert client.post(
+        url,
+        json=body,
+        headers={"Authorization": f"Bearer {bad_jwt}", "X-Tenant-Id": "tenant-dev"},
+    ).status_code == 401
+
+    # 4. Viewer-role JWT (such as persona-pool-cycle's read-only token) -> 403
+    viewer_jwt = _strict_retry_jwt(secret=secret, sub="persona-pool-cycle", roles=["viewer"], tenant_id="tenant-dev")
+    assert client.post(
+        url,
+        json=body,
+        headers={"Authorization": f"Bearer {viewer_jwt}", "X-Tenant-Id": "tenant-dev"},
+    ).status_code == 403
+
+    # 5. Cross-tenant operator JWT -> 403
+    other_tenant_jwt = _strict_retry_jwt(secret=secret, sub="operator-other", roles=["operator"], tenant_id="tenant-b")
+    assert client.post(
+        url,
+        json=body,
+        headers={"Authorization": f"Bearer {other_tenant_jwt}", "X-Tenant-Id": "tenant-b"},
+    ).status_code == 403
+
+    # Parent run and canceled task remain untouched by all denied attempts.
+    assert len(module.store.list_runs()) == 1
+    assert module.store.get_task(task["task_id"])["status"] == "canceled"
+    assert module.store.get_task(task["task_id"]).get("cancellation_fence") is not None
+
+
+def test_retry_run_requires_non_empty_reason_422(monkeypatch: pytest.MonkeyPatch) -> None:
+    secret = "retry-reason-validation-secret-0123456789"
+    monkeypatch.setenv("PANTHEON_RESEARCH_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", secret)
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_ISSUER", "pantheon-test-issuer")
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_AUDIENCE", "pantheon-test-audience")
+
+    module = _load_service_module()
+    client = TestClient(module.app)
+
+    task = client.post(
+        "/api/research-orchestrator/tasks",
+        json={"title": "Reason required", "objective": "template search", "tenant_id": "tenant-dev"},
+    ).json()
+    run = client.post(
+        f"/api/research-orchestrator/tasks/{task['task_id']}/runs",
+        json={"adapter": "stub"},
+    ).json()
+    assert client.post(
+        f"/api/research-orchestrator/runs/{run['run_id']}/cancel",
+        json={"reason": "Stop", "actor_id": "operator-a"},
+    ).status_code == 200
+
+    op_jwt = _strict_retry_jwt(secret=secret, sub="operator-a", roles=["operator"], tenant_id="tenant-dev")
+    headers = {"Authorization": f"Bearer {op_jwt}", "X-Tenant-Id": "tenant-dev"}
+    url = f"/api/research-orchestrator/runs/{run['run_id']}/retry"
+
+    assert client.post(url, headers=headers).status_code == 422
+    assert client.post(url, json={}, headers=headers).status_code == 422
+    assert client.post(url, json={"reason": ""}, headers=headers).status_code == 422
+    assert client.post(url, json={"reason": "   "}, headers=headers).status_code == 422
+    assert len(module.store.list_runs()) == 1
+
+
+def test_retry_run_records_verified_actor_on_behalf_of_typed_retry_events_and_fence_clear(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "retry-typed-audit-secret-01234567890123"
+    monkeypatch.setenv("PANTHEON_RESEARCH_AUTH_MODE", "strict")
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_SECRET", secret)
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_ISSUER", "pantheon-test-issuer")
+    monkeypatch.setenv("PANTHEON_RESEARCH_JWT_AUDIENCE", "pantheon-test-audience")
+
+    module = _load_service_module()
+    monkeypatch.setattr(module, "_trigger_retrain_execution", lambda *_a, **_k: None)
+    client = TestClient(module.app)
+
+    task = client.post(
+        "/api/research-orchestrator/tasks",
+        json={"title": "Typed retry record", "objective": "template search", "tenant_id": "tenant-dev"},
+    ).json()
+    run = client.post(
+        f"/api/research-orchestrator/tasks/{task['task_id']}/runs",
+        json={
+            "adapter": "stub",
+            "parameters": {"action_type": "template_search", "demand_id": "rd-796e24e24bf2055d3c42"},
+        },
+    ).json()
+    cancel_ts = "2026-12-03T18:26:25Z"
+    assert client.post(
+        f"/api/research-orchestrator/tasks/{task['task_id']}/cancel",
+        json={"reason": "Stop after 3 GiB OOM", "actor_id": "operator-a", "canceled_at": cancel_ts},
+    ).status_code == 200
+
+    # Caller sends spoofed actor_id="Human/Ops" without on_behalf_of: verified principal wins.
+    op_jwt = _strict_retry_jwt(secret=secret, sub="verified-operator-1", roles=["operator"], tenant_id="tenant-dev")
+    retry_ts = "2026-12-04T12:00:00Z"
+    retry_reason = "Operator approved retry after survivorship cold-read bound landed"
+    resp = client.post(
+        f"/api/research-orchestrator/runs/{run['run_id']}/retry",
+        json={
+            "actor_id": "Human/Ops",
+            "reason": retry_reason,
+            "requested_at": retry_ts,
+            "idempotency_key": "retry-audit-1",
+        },
+        headers={"Authorization": f"Bearer {op_jwt}", "X-Tenant-Id": "tenant-dev"},
+    )
+    assert resp.status_code == 201, resp.text
+    new_run = resp.json()
+
+    assert new_run["created_by"] == "verified-operator-1"
+    assert new_run["retry"] == {
+        "code": "run_retried",
+        "reason": retry_reason,
+        "actor": "verified-operator-1",
+        "on_behalf_of": None,
+        "parent_run_id": run["run_id"],
+        "retried_at": retry_ts,
+    }
+
+    queued_events = [e for e in new_run["events"] if e["event_type"] == "run_queued"]
+    assert len(queued_events) == 1
+    assert queued_events[0]["actor"] == "verified-operator-1"
+    assert queued_events[0]["reason"] == retry_reason
+    assert retry_reason in queued_events[0]["summary"]
+
+    parent_after = module.store.get_run(run["run_id"])
+    assert parent_after is not None
+    retried_events = [e for e in parent_after["events"] if e["event_type"] == "run_retried"]
+    assert len(retried_events) == 1
+    assert retried_events[0]["actor"] == "verified-operator-1"
+    assert retried_events[0]["reason"] == retry_reason
+    assert retry_reason in retried_events[0]["summary"]
+
+    # Task cancellation_fence cleared and audited with who cleared it and why.
+    task_after = module.store.get_task(task["task_id"])
+    assert task_after is not None
+    assert task_after["status"] == "running"
+    assert "cancellation_fence" not in task_after
+    assert "cancellation" not in task_after
+    cleared = task_after["cancellation_fence_cleared"]
+    assert cleared["cleared_at"] == retry_ts
+    assert cleared["cleared_by"] == "verified-operator-1"
+    assert cleared["actor"] == "verified-operator-1"
+    assert cleared["on_behalf_of"] is None
+    assert cleared["reason"] == retry_reason
+    assert cleared["previous_cancellation_fence"] == cancel_ts
+    assert cleared["parent_run_id"] == run["run_id"]
+    assert cleared["retry_run_id"] == new_run["run_id"]
+
+    # Status route exposes the typed retry record too.
+    status_resp = client.get(f"/api/research-orchestrator/runs/{new_run['run_id']}/status")
+    assert status_resp.status_code == 200
+    assert status_resp.json()["retry"] == new_run["retry"]
+
+    # Service principal forwarding on_behalf_of records both verified principal and on_behalf_of.
+    assert client.post(
+        f"/api/research-orchestrator/runs/{new_run['run_id']}/cancel",
+        json={"reason": "Second halt", "actor_id": "operator-b", "canceled_at": "2026-12-04T12:05:00Z"},
+    ).status_code == 200
+    svc_jwt = _strict_retry_jwt(secret=secret, sub="control-plane-bff", roles=["service"], tenant_id="tenant-dev")
+    resp2 = client.post(
+        f"/api/research-orchestrator/runs/{new_run['run_id']}/retry",
+        json={
+            "actor_id": "spoofed-ignored",
+            "on_behalf_of": "signed-in-operator-b",
+            "reason": "BFF forwarded retry for signed-in operator",
+            "requested_at": "2026-12-04T12:10:00Z",
+        },
+        headers={"Authorization": f"Bearer {svc_jwt}", "X-Tenant-Id": "tenant-dev"},
+    )
+    assert resp2.status_code == 201, resp2.text
+    run3 = resp2.json()
+    assert run3["created_by"] == "control-plane-bff"
+    assert run3["retry"]["actor"] == "control-plane-bff"
+    assert run3["retry"]["on_behalf_of"] == "signed-in-operator-b"
+    assert run3["retry"]["reason"] == "BFF forwarded retry for signed-in operator"
+    task_after_2 = module.store.get_task(task["task_id"])
+    assert task_after_2["cancellation_fence_cleared"]["actor"] == "control-plane-bff"
+    assert task_after_2["cancellation_fence_cleared"]["on_behalf_of"] == "signed-in-operator-b"

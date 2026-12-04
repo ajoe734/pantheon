@@ -1897,6 +1897,15 @@ def _resolve_execution_params_for_record(
         elif command_type == CommandType.ADVANCE_LIFECYCLE:
             evidence = (record.get("audit") or {}).get("precondition_evidence") or {}
             params["confirm_token"] = str(evidence.get("confirm_token_id") or params.get("confirm_token_id") or "")
+        elif command_type == CommandType.JOB_ACTION:
+            audit = record.get("audit") or {}
+            audit_tenant = str(audit.get("tenant_id") or "").strip()
+            if audit_tenant and not str(params.get("tenant_id") or "").strip():
+                params["tenant_id"] = audit_tenant
+            if not str(params.get("reason") or "").strip():
+                audit_reason = str(audit.get("reason") or "").strip()
+                if audit_reason and audit_reason != command_type.value:
+                    params["reason"] = audit_reason
         return params
 
     target = record.get("target") or {}
