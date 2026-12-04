@@ -1293,3 +1293,43 @@ def test_member_virtual_book_reverse_split_capital_reduction_and_cash_dividend_u
     assert "corporate_actions" not in cd_summary
     assert cd_summary["returns"][0] == _pytest.approx(0.0, abs=1e-9)
 
+
+def test_member_virtual_book_truncated_reverse_split_00632r_exact_ratio(tmp_path):
+    from services.execution.lean_runtime.member_virtual_book import gate_basis_metrics
+    from services.source_ingestion.corporate_action_reader import DATASET, action_id
+
+    rev_00632r = {
+        "dataset": DATASET,
+        "action_id": action_id("TWSE", "00632R", "reverse_split", "2024-12-11"),
+        "venue": "TWSE",
+        "symbol": "00632R",
+        "action_type": "reverse_split",
+        "effective_date": "2024-12-11",
+        "halt_start": "2024-12-04",
+        "resume_date": "2024-12-11",
+        "previous_close": 3.28,
+        "reference_price": 22.96,
+        "ratio_as_published": "0.14285714",
+        "quantity_factor": 0.14285714,
+        "price_factor": 22.96 / 3.28,
+        "capital_return": None,
+        "cash_dividend": None,
+        "adjustment_eligible": True,
+        "available_time": "2024-12-03T10:00:00Z",
+    }
+    books = MemberVirtualBooks(tmp_path / "00632r.json")
+    _mark(books, "00632R.TW", "2024-12-02", 3.25, direction="LONG", open_price=3.24)
+    _mark(books, "00632R.TW", "2024-12-03", 3.28, direction="LONG", open_price=3.26)
+    _mark(books, "00632R.TW", "2024-12-11", 23.00, direction="FLAT", open_price=22.96)
+    assert books.apply_corporate_actions([rev_00632r]) == 1
+    [summary] = books.snapshot()
+    assert summary["underlyings"][0]["units_factor"] == _pytest.approx(1.0 / 7.0, rel=1e-12)
+    assert summary["returns"][1] == _pytest.approx(23.00 / 22.96 - 1.0, rel=1e-9)
+    assert abs(summary["returns"][1]) < 0.01
+
+    # Gate basis replay with 7000 shares converts cleanly to 1000 shares without a spurious fractional cash jump.
+    gate, reason = gate_basis_metrics(list(books.books.values()), order_quantity=7000)
+    assert reason is None and gate is not None
+    assert gate["max_drawdown"] < 0.01
+
+

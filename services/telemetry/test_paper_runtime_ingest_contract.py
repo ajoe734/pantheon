@@ -756,6 +756,133 @@ class PaperRuntimeTelemetryIngestContractTest(unittest.TestCase):
         self.assertAlmostEqual(summary["ledger_cash"], 811_350.0, places=6)
         self.assertEqual(summary.get("executed_trade_count"), 1)
 
+    def test_real_ingest_reordered_ca_and_truncated_reverse_split_projection(self):
+        async def scenario():
+            summary_store = RuntimeSummaryProjectionStore(heartbeat_stale_after_seconds=60)
+            svc = TelemetryIngestService(
+                schema_path=SCHEMA_PATH,
+                binding_store=_StubBindingStore(),
+                runtime_summary_store=summary_store,
+                batch_size=10,
+                batch_interval=0.01,
+            )
+            await svc.start()
+            emitter = RuntimeTelemetryEmitter(_runtime_identity(), _FakeBindingResolver())
+            buy_ev = emitter.build_event(
+                "paper_fill_simulated",
+                {"fill_quantity": 1000.0, "fill_price": 188.65, "action": "BUY", "submitted_to_broker": False},
+                metadata={
+                    "symbol": "0050.TW",
+                    "kind": "cash_share",
+                    "ledger_committed": True,
+                    "ledger_fill_count": 1,
+                    "fee": 0.0,
+                    "tax": 0.0,
+                    "ledger_initial_cash": 1_000_000.0,
+                    "ledger_cash": 811_350.0,
+                },
+                event_id=str(uuid.uuid4()),
+                created_at="2026-06-10T01:05:00Z",
+            )
+            sell_ev = emitter.build_event(
+                "paper_fill_simulated",
+                {"fill_quantity": -4000.0, "fill_price": 47.57, "action": "SELL", "submitted_to_broker": False},
+                metadata={
+                    "symbol": "0050.TW",
+                    "kind": "cash_share",
+                    "ledger_committed": True,
+                    "ledger_fill_count": 2,
+                    "fee": 0.0,
+                    "tax": 0.0,
+                    "ledger_initial_cash": 1_000_000.0,
+                    "ledger_cash": 811_350.0 + 4000.0 * 47.57,
+                },
+                event_id=str(uuid.uuid4()),
+                created_at="2026-06-19T01:05:00Z",
+            )
+            delayed_ca = emitter.build_event(
+                "paper_corporate_action_adjusted",
+                {"action": "corporate_action_adjusted", "submitted_to_broker": False},
+                metadata={
+                    "symbol": "0050",
+                    "instrument_id": "eq:0050",
+                    "kind": "cash_share",
+                    "action_id": "TWSE:0050:split:2026-06-18",
+                    "venue": "TWSE",
+                    "action_type": "split",
+                    "effective_date": "2026-06-18",
+                    "quantity_factor": 4.0,
+                    "price_factor": 47.16 / 188.65,
+                    "reference_price": 47.16,
+                    "capital_return": 0.0,
+                    "ledger_cash": 811_350.0,
+                    "ledger_fill_count": 1,
+                    "ledger_committed": True,
+                },
+                event_id=str(uuid.uuid4()),
+                created_at="2026-06-18T01:00:00Z",
+            )
+            buy_rev = emitter.build_event(
+                "paper_fill_simulated",
+                {"fill_quantity": 7000.0, "fill_price": 3.28, "action": "BUY", "submitted_to_broker": False},
+                metadata={
+                    "symbol": "00632R.TW",
+                    "kind": "cash_share",
+                    "ledger_committed": True,
+                    "ledger_fill_count": 3,
+                    "fee": 0.0,
+                    "tax": 0.0,
+                    "ledger_initial_cash": 1_000_000.0,
+                    "ledger_cash": 811_350.0 + 4000.0 * 47.57 - 7000.0 * 3.28,
+                },
+                event_id=str(uuid.uuid4()),
+                created_at="2026-12-03T01:05:00Z",
+            )
+            rev_ca = emitter.build_event(
+                "paper_corporate_action_adjusted",
+                {"action": "corporate_action_adjusted", "submitted_to_broker": False},
+                metadata={
+                    "symbol": "00632R",
+                    "instrument_id": "eq:00632R",
+                    "kind": "cash_share",
+                    "action_id": "TWSE:00632R:reverse_split:2026-12-11",
+                    "venue": "TWSE",
+                    "action_type": "reverse_split",
+                    "effective_date": "2026-12-11",
+                    "ratio_as_published": "0.14285714",
+                    "quantity_factor": 0.14285714,
+                    "previous_close": 3.28,
+                    "price_factor": 22.96 / 3.28,
+                    "reference_price": 22.96,
+                    "capital_return": 0.0,
+                    "ledger_fill_count": 3,
+                    "ledger_committed": True,
+                },
+                event_id=str(uuid.uuid4()),
+                created_at="2026-12-11T01:00:00Z",
+            )
+            # Deliver BUY, SELL, then delayed CA, then 00632R BUY + truncated reverse-split CA.
+            accepted = [await svc.ingest(ev) for ev in (buy_ev, sell_ev, delayed_ca, buy_rev, rev_ca)]
+            await asyncio.sleep(0.05)
+            summary = svc.get_runtime_summary(_known_binding().runtime_id)
+            dlq = svc.get_dlq_entries()
+            await svc.stop(graceful=True)
+            return accepted, summary, dlq
+
+        accepted, summary, dlq = asyncio.run(scenario())
+        self.assertEqual(accepted, [True, True, True, True, True])
+        self.assertEqual(dlq, [])
+        self.assertIsNotNone(summary)
+        self.assertEqual(summary["_positions_by_symbol"]["0050.TW"], 0.0)
+        (pos,) = summary["positions"]
+        self.assertEqual(pos["symbol"], "00632R.TW")
+        self.assertEqual(pos["quantity"], 1000.0)
+        self.assertAlmostEqual(
+            summary["ledger_cash"],
+            811_350.0 + 4000.0 * 47.57 - 7000.0 * 3.28,
+            places=6,
+        )
+
     def test_canonical_batch_read_cross_run_and_ineligible_guards(self):
         async def scenario():
             summary_store = RuntimeSummaryProjectionStore(heartbeat_stale_after_seconds=60)

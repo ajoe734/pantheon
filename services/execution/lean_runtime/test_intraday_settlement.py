@@ -997,3 +997,86 @@ def test_parked_decision_reverse_split_floor_and_stock_future_refused(tmp_path):
     assert settled_fut["status"] == _CA_STATUS_EXPIRED
     assert settled_fut["reason"] == "corporate_action_non_cash_share_unsupported"
 
+
+def test_parked_decision_truncated_reverse_split_00632r_exact_ratio(tmp_path):
+    from services.execution.lean_runtime.paper_signal_producer import PaperSignalProducer
+    from services.execution.lean_runtime.pending_signal_store import InMemoryPendingSignalStore
+    from services.source_ingestion.corporate_action_reader import DATASET, action_id, persist_verified_actions
+
+    ca_root = tmp_path / "market_data_store"
+    rev_00632r = {
+        "dataset": DATASET,
+        "action_id": action_id("TWSE", "00632R", "reverse_split", "2024-12-11"),
+        "venue": "TWSE",
+        "symbol": "00632R",
+        "action_type": "reverse_split",
+        "effective_date": "2024-12-11",
+        "halt_start": "2024-12-04",
+        "resume_date": "2024-12-11",
+        "previous_close": 3.28,
+        "reference_price": 22.96,
+        "ratio_as_published": "0.14285714",
+        "quantity_factor": 0.14285714,
+        "price_factor": 22.96 / 3.28,
+        "capital_return": None,
+        "cash_dividend": None,
+        "adjustment_eligible": True,
+        "available_time": "2024-12-03T10:00:00Z",
+    }
+    persist_verified_actions(ca_root, [rev_00632r])
+
+    store = InMemoryPendingSignalStore()
+    binding = {
+        "binding_id": "rb-00632r-park",
+        "runtime_binding_id": "rb-00632r-park",
+        "runtime_id": "rt-00632r-park",
+        "capital_pool_id": "pool-00632r-park",
+        "tenant_id": "default",
+        "deployment_mode": "paper",
+        "status": "active",
+    }
+    did_exact = "dec-00632r-7000"
+    did_frac = "dec-00632r-7001"
+    for slot, did, qty in ((0, did_exact, 7000), (1, did_frac, 7001)):
+        rec = _parked_daily_record(
+            decision_id=did,
+            binding_id=binding["binding_id"],
+            symbol="00632R.TW",
+            action="SELL",
+            quantity=qty,
+            decision_day="2024-12-03",
+            target_day="2024-12-11",
+            expires_at="2024-12-12T08:55:00+08:00",
+        )
+        store.put_decision_record(_ca_index_slot_id(binding["binding_id"], "2024-12-03", slot), {"decision_id": did})
+        store.put_decision_record(did + _CA_PENDING_SUFFIX, rec)
+
+    def daily_reader(symbol, session_date, now):
+        return [{
+            "symbol": symbol,
+            "bar_frequency": "1d",
+            "bar_start": f"{session_date}T09:00:00+08:00",
+            "bar_availability_ts": f"{session_date}T16:00:00+08:00",
+            "open": 22.96,
+            "close": 23.0,
+        }]
+
+    producer = PaperSignalProducer(
+        store_for=lambda _b: store,
+        strategy=lambda _b, _now: [],
+        daily_bar_reader=daily_reader,
+        telemetry_for=lambda _b: _NoopTelemetry(),
+        corporate_action_root=ca_root,
+    )
+    assert producer.settle_pending_intraday(binding, "2024-12-11T17:00:00+08:00", decision_ids=[did_exact, did_frac]) == 2
+    settled_exact = store.get_decision_record(did_exact + _CA_SETTLEMENT_SUFFIX)
+    assert settled_exact["original_quantity"] == 7000
+    assert settled_exact["converted_quantity"] == 1000
+    assert settled_exact["corporate_action_adjustment"]["actions"][0]["quantity_factor_numerator"] == 1
+    assert settled_exact["corporate_action_adjustment"]["actions"][0]["quantity_factor_denominator"] == 7
+
+    settled_frac = store.get_decision_record(did_frac + _CA_SETTLEMENT_SUFFIX)
+    assert settled_frac["original_quantity"] == 7001
+    assert settled_frac["converted_quantity"] == 1000
+
+

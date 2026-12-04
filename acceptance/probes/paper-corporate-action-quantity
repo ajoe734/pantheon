@@ -469,7 +469,10 @@ def audit(
                     if validated is None:
                         continue
                     _exact, expected_qty, _rem = compute_corporate_action_quantity(
-                        expected_qty, validated["quantity_factor"]
+                        expected_qty,
+                        validated["quantity_factor"],
+                        numerator=validated.get("quantity_factor_numerator"),
+                        denominator=validated.get("quantity_factor_denominator"),
                     )
                 if (
                     not isinstance(settled, dict)

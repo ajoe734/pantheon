@@ -2683,9 +2683,11 @@ class PaperSignalProducer:
         raw_qty = decision_out.get("quantity")
         if isinstance(raw_qty, bool) or not isinstance(raw_qty, (int, float)) or not math.isfinite(float(raw_qty)):
             return {"outcome": "none"}
+        from fractions import Fraction
+
         orig_qty = float(raw_qty)
         qty = orig_qty
-        cum_qf = 1.0
+        cum_qf_frac = Fraction(1, 1)
         cum_pf = 1.0
         applied_events: list[dict[str, Any]] = []
         for act in matching:
@@ -2698,8 +2700,17 @@ class PaperSignalProducer:
                     "reason": err_reason or "corporate_action_invalid_identity",
                     "action_id": str(act.get("action_id") or ""),
                 }
-            _exact, qty, _rem = compute_corporate_action_quantity(qty, validated["quantity_factor"])
-            cum_qf *= validated["quantity_factor"]
+            _exact, qty, _rem = compute_corporate_action_quantity(
+                qty,
+                validated["quantity_factor"],
+                numerator=validated.get("quantity_factor_numerator"),
+                denominator=validated.get("quantity_factor_denominator"),
+            )
+            act_ratio = Fraction(
+                int(validated["quantity_factor_numerator"]),
+                int(validated["quantity_factor_denominator"]),
+            )
+            cum_qf_frac *= act_ratio
             cum_pf *= validated["price_factor"]
             applied_events.append(
                 {
@@ -2707,6 +2718,8 @@ class PaperSignalProducer:
                     "action_type": validated["action_type"],
                     "effective_date": validated["effective_date"],
                     "quantity_factor": validated["quantity_factor"],
+                    "quantity_factor_numerator": validated["quantity_factor_numerator"],
+                    "quantity_factor_denominator": validated["quantity_factor_denominator"],
                     "price_factor": validated["price_factor"],
                     "reference_price": validated["reference_price"],
                 }
@@ -2719,7 +2732,9 @@ class PaperSignalProducer:
             "outcome": "convert",
             "original_quantity": original_qty_out,
             "converted_quantity": converted_qty,
-            "quantity_factor": cum_qf,
+            "quantity_factor": float(cum_qf_frac),
+            "quantity_factor_numerator": int(cum_qf_frac.numerator),
+            "quantity_factor_denominator": int(cum_qf_frac.denominator),
             "price_factor": cum_pf,
             "actions": applied_events,
         }

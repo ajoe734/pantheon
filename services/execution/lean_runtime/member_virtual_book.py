@@ -144,12 +144,24 @@ def _adjusted_book_marks(rows, actions):
             }
             for r in rows
         ], 1.0
+    from decimal import Decimal
+    from fractions import Fraction
+    from services.execution.lean_runtime.paper_runtime import validate_corporate_action_row
+
     marks = []
     first_session = mark_session(rows[0]["event_time"])
-    total_units_factor = 1.0
+    total_units_frac = Fraction(1, 1)
     for act in active:
         if first_session < str(act["effective_date"]):
-            total_units_factor *= float(act["quantity_factor"])
+            norm_act, _err = validate_corporate_action_row(act)
+            if norm_act is not None:
+                total_units_frac *= Fraction(
+                    int(norm_act["quantity_factor_numerator"]),
+                    int(norm_act["quantity_factor_denominator"]),
+                )
+            else:
+                total_units_frac *= Fraction(Decimal(str(float(act["quantity_factor"]))))
+    total_units_factor = float(total_units_frac)
     for row in rows:
         session = mark_session(row["event_time"])
         pf = 1.0
@@ -181,7 +193,10 @@ def gate_basis_metrics(books, order_quantity, *, periods_per_year=GATE_PERIODS_P
     if isinstance(order_quantity, bool) or not isinstance(order_quantity, (int, float)) \
             or not math.isfinite(order_quantity) or order_quantity <= 0:
         return None, "order_quantity_unavailable"
-    from services.execution.lean_runtime.paper_runtime import compute_corporate_action_quantity
+    from services.execution.lean_runtime.paper_runtime import (
+        compute_corporate_action_adjustment,
+        validate_corporate_action_row,
+    )
 
     sharpes, drawdowns, counts = [], [], []
     for book in books:
@@ -199,14 +214,11 @@ def gate_basis_metrics(books, order_quantity, *, periods_per_year=GATE_PERIODS_P
                 for act in actions:
                     eff = str(act.get("effective_date") or "")
                     if prev_session < eff <= cur_session:
-                        _exact, whole, rem = compute_corporate_action_quantity(
-                            shares, float(act["quantity_factor"])
-                        )
-                        cash += (
-                            rem * float(act["reference_price"])
-                            + shares * float(act.get("capital_return") or 0.0)
-                        )
-                        shares = whole
+                        norm_act, _err = validate_corporate_action_row(act)
+                        eff_act = norm_act if norm_act is not None else act
+                        calc = compute_corporate_action_adjustment(shares, 1.0, 1.0, eff_act)
+                        cash += calc["cash_delta"]
+                        shares = calc["quantity_after"]
             # The BUY/SELL decided at the previous close fills at this session's open.
             fill_price = usable_open(row.get("open"))
             price = row["price"]

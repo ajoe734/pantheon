@@ -27,6 +27,8 @@ log = logging.getLogger(__name__)
 
 RUNTIME_RETIRED_EVENT_TYPE = "runtime_retired"
 _MAX_PENDING_COST_FILLS = 64
+_MAX_BOOK_FILL_LOG = 5000
+_MAX_CORPORATE_ACTION_LOG = 256
 PERSONA_INSTRUMENT_COUNTERFACTUAL_EVENT_TYPE = "persona_instrument_counterfactual"
 _MAX_INSTRUMENT_COUNTERFACTUAL_ROWS = 512
 _COUNTERFACTUAL_ROW_FIELDS = (
@@ -88,6 +90,8 @@ _PAPER_ACCOUNT_BOOK_KEYS = (
     "_paper_account", "_paper_account_lineage", "_paper_account_replayed_event_ids",
     "_paper_account_fill_watermark", "_paper_account_pending_fill_counts",
     "_paper_account_recovery_error", "_applied_corporate_action_ids",
+    "_book_fill_log", "_book_fill_log_complete", "_corporate_action_log",
+    "_futures_settlement_log", "_corporate_action_order_error",
 )
 _LIFECYCLE_IDENTITY_FIELDS = (
     "event_id",
@@ -530,6 +534,405 @@ def _cost_is_available(current: dict[str, Any]) -> bool:
     return True
 
 
+def _apply_single_corporate_action_to_book(
+    *,
+    validated_ca: dict[str, Any],
+    sym_hint: Optional[str],
+    positions: dict[str, float],
+    cost_by_symbol: Optional[dict[str, dict[str, Any]]],
+    cost_active: bool,
+    instrument_by_key: dict[str, Any],
+    marks: Optional[dict[str, dict[str, Any]]],
+) -> tuple[bool, float]:
+    """Apply one validated corporate action to matching cash_share positions in-place.
+
+    Returns ``(applied, total_cash_delta)``.
+    """
+    from services.execution.lean_runtime.paper_runtime import (
+        compute_corporate_action_adjustment,
+        symbol_matches_corporate_action,
+    )
+
+    aid = validated_ca["action_id"]
+    matched_keys: list[str] = []
+    if (
+        sym_hint
+        and sym_hint in positions
+        and abs(float(positions.get(sym_hint) or 0.0)) > 1e-12
+        and not sym_hint.startswith("ssf:")
+        and (instrument_by_key.get(sym_hint) or {}).get("kind") != "stock_future"
+    ):
+        matched_keys.append(sym_hint)
+    else:
+        for p_key, p_qty in sorted(positions.items()):
+            if abs(float(p_qty or 0.0)) <= 1e-12:
+                continue
+            if str(p_key).startswith("ssf:"):
+                continue
+            desc = instrument_by_key.get(p_key)
+            if isinstance(desc, dict) and desc.get("kind") not in (None, "", "cash_share"):
+                continue
+            if symbol_matches_corporate_action(p_key, validated_ca):
+                matched_keys.append(p_key)
+    if not matched_keys:
+        return False, 0.0
+
+    total_cash_delta = 0.0
+    for p_key in matched_keys:
+        q0 = float(positions[p_key])
+        prior_cost = cost_by_symbol.get(p_key) if isinstance(cost_by_symbol, dict) else None
+        raw_old_avg = prior_cost.get("average_price") if isinstance(prior_cost, dict) else None
+        old_avg = (
+            float(raw_old_avg)
+            if isinstance(raw_old_avg, (int, float))
+            and not isinstance(raw_old_avg, bool)
+            and math.isfinite(float(raw_old_avg))
+            and float(raw_old_avg) > 0.0
+            else None
+        )
+        calc = compute_corporate_action_adjustment(
+            q0,
+            old_avg if old_avg is not None else 1.0,
+            old_avg if old_avg is not None else 1.0,
+            validated_ca,
+        )
+        q1 = calc["quantity_after"]
+        positions[p_key] = q1
+        total_cash_delta += calc["cash_delta"]
+        if cost_active and isinstance(cost_by_symbol, dict) and isinstance(prior_cost, dict):
+            new_avg = (
+                old_avg * validated_ca["price_factor"]
+                if old_avg is not None and abs(q1) > 1e-12
+                else None
+            )
+            realized_delta = (
+                calc["cash_delta"]
+                + (
+                    (q1 * new_avg if new_avg is not None else 0.0)
+                    - (q0 * old_avg if old_avg is not None else 0.0)
+                )
+                if old_avg is not None
+                else calc["cash_delta"]
+            )
+            cost_by_symbol[p_key] = {
+                **prior_cost,
+                "quantity": q1,
+                "average_price": new_avg,
+                "realized_pnl": float(prior_cost.get("realized_pnl") or 0.0) + realized_delta,
+            }
+        if isinstance(marks, dict) and isinstance(marks.get(p_key), dict):
+            m = dict(marks[p_key])
+            m_as_of = str(m.get("as_of") or "")[:10]
+            adj_marks = list(m.get("_adjusted_action_ids") or [])
+            if (
+                m_as_of
+                and m_as_of < validated_ca["effective_date"]
+                and aid not in adj_marks
+            ):
+                m["price"] = float(m["price"]) * validated_ca["price_factor"]
+                adj_marks.append(aid)
+                m["_adjusted_action_ids"] = adj_marks
+                marks[p_key] = m
+    return True, total_cash_delta
+
+
+def _recompute_book_with_corporate_actions(current: dict[str, Any]) -> None:
+    """Rebuild projected positions, cost basis, cash, and applied CAs in causal order.
+
+    Fills and corporate actions may arrive out of order (e.g. ``BUY, SELL, CA`` or
+    ``CA, BUY, SELL``) and across restarts. Rather than folding a corporate action
+    against an arbitrary current book, replay the persisted causal fill/CA log at
+    the committed ``ledger_fill_count`` / Taiwan ``effective_date`` boundary.
+    When a legacy summary lacks a complete fill log and cannot prove the CA sits
+    at the current causal frontier, fail closed with ``_corporate_action_order_error``.
+    """
+    ca_log = current.get("_corporate_action_log")
+    if not isinstance(ca_log, dict) or not ca_log:
+        current.pop("_corporate_action_order_error", None)
+        return
+
+    instrument_by_key = current.get("_instrument_by_key")
+    instrument_by_key = instrument_by_key if isinstance(instrument_by_key, dict) else {}
+    executed_fills = int(current.get("executed_trade_count") or 0)
+    fill_log_complete = current.get("_book_fill_log_complete") is True or (
+        executed_fills == 0 and not current.get("_book_fill_log")
+    )
+
+    if not fill_log_complete:
+        # Legacy persisted summary without a complete fill log: allow incremental
+        # fold ONLY when every unapplied CA is provably at the current causal frontier.
+        applied_ids = list(current.get("_applied_corporate_action_ids") or [])
+        unapplied = [
+            (aid, entry)
+            for aid, entry in sorted(
+                ca_log.items(),
+                key=lambda item: (
+                    str((item[1].get("validated") or {}).get("effective_date") or ""),
+                    item[0],
+                ),
+            )
+            if aid not in applied_ids
+        ]
+        if not unapplied:
+            current.pop("_corporate_action_order_error", None)
+            return
+        if current.get("_cost_pending_fills"):
+            current["_corporate_action_order_error"] = "corporate_action_causal_order_mismatch"
+            _withhold_cost(current)
+            return
+        last_fill = current.get("last_fill") if isinstance(current.get("last_fill"), dict) else None
+        last_fill_dt = _parse_rfc3339(last_fill.get("at")) if last_fill else None
+        for _aid, entry in unapplied:
+            ca_lfc = entry.get("lfc")
+            eff = str((entry.get("validated") or {}).get("effective_date") or "")
+            eff_dt = _parse_rfc3339(f"{eff}T00:00:00+08:00") if eff else None
+            if isinstance(ca_lfc, int):
+                if ca_lfc != executed_fills:
+                    current["_corporate_action_order_error"] = "corporate_action_causal_order_mismatch"
+                    _withhold_cost(current)
+                    return
+            elif last_fill_dt is None or eff_dt is None or last_fill_dt >= eff_dt:
+                current["_corporate_action_order_error"] = "corporate_action_causal_order_mismatch"
+                _withhold_cost(current)
+                return
+        positions = dict(current.get("_positions_by_symbol") or {})
+        cost_by_symbol = (
+            dict(current["_cost_by_symbol"])
+            if isinstance(current.get("_cost_by_symbol"), dict)
+            else None
+        )
+        cost_active = isinstance(cost_by_symbol, dict) and not current.get("_cost_withheld")
+        marks = (
+            dict(current["_marks_by_symbol"])
+            if isinstance(current.get("_marks_by_symbol"), dict)
+            else None
+        )
+        for aid, entry in unapplied:
+            validated_ca = entry["validated"]
+            applied, cash_delta = _apply_single_corporate_action_to_book(
+                validated_ca=validated_ca,
+                sym_hint=entry.get("symbol_hint"),
+                positions=positions,
+                cost_by_symbol=cost_by_symbol,
+                cost_active=cost_active,
+                instrument_by_key=instrument_by_key,
+                marks=marks,
+            )
+            if applied:
+                raw_cash = _finite_number(entry.get("ledger_cash"))
+                if raw_cash is not None:
+                    current["ledger_cash"] = float(raw_cash)
+                    current["ledger_cash_as_of"] = str(entry.get("created_at") or current.get("ledger_cash_as_of") or "")
+                elif _finite_number(current.get("ledger_cash")) is not None:
+                    current["ledger_cash"] = float(current["ledger_cash"]) + cash_delta
+                    current["ledger_cash_as_of"] = str(entry.get("created_at") or current.get("ledger_cash_as_of") or "")
+                applied_ids.append(aid)
+        current["_positions_by_symbol"] = positions
+        if isinstance(cost_by_symbol, dict):
+            current["_cost_by_symbol"] = cost_by_symbol
+        if isinstance(marks, dict):
+            current["_marks_by_symbol"] = marks
+        current["_applied_corporate_action_ids"] = applied_ids
+        current.pop("_corporate_action_order_error", None)
+        return
+
+    fill_log = [f for f in (current.get("_book_fill_log") or []) if isinstance(f, dict)]
+    fut_log = [fs for fs in (current.get("_futures_settlement_log") or []) if isinstance(fs, dict)]
+    present_lfcs = {
+        int(f["lfc"])
+        for f in fill_log
+        if isinstance(f.get("lfc"), int) and not isinstance(f.get("lfc"), bool) and int(f["lfc"]) >= 1
+    }
+    all_fills_have_lfc = all(
+        isinstance(f.get("lfc"), int) and not isinstance(f.get("lfc"), bool) and int(f["lfc"]) >= 1
+        for f in fill_log
+    )
+
+    # Ensure every CA fill boundary has all prerequisite fills present before folding.
+    for aid, entry in sorted(ca_log.items()):
+        ca_lfc = entry.get("lfc")
+        if isinstance(ca_lfc, int) and not isinstance(ca_lfc, bool) and ca_lfc > 0:
+            missing = [k for k in range(1, ca_lfc + 1) if k not in present_lfcs]
+            if missing:
+                current["_corporate_action_order_error"] = (
+                    f"corporate_action_fill_gap: action_id={aid} requires fills 1..{ca_lfc}"
+                )
+                return
+    if present_lfcs:
+        max_lfc = max(present_lfcs)
+        if any(k not in present_lfcs for k in range(1, max_lfc + 1)):
+            current["_corporate_action_order_error"] = (
+                "corporate_action_fill_gap: missing earlier ledger fill before corporate action replay"
+            )
+            return
+
+    use_lfc_order = all_fills_have_lfc and all(
+        isinstance(entry.get("lfc"), int) and not isinstance(entry.get("lfc"), bool)
+        for entry in ca_log.values()
+    )
+    epoch_min = datetime.min.replace(tzinfo=timezone.utc)
+    timeline: list[tuple[Any, str, dict[str, Any]]] = []
+    for idx, f in enumerate(fill_log):
+        f_dt = _parse_rfc3339(f.get("created_at")) or epoch_min
+        lfc_val = int(f["lfc"]) if isinstance(f.get("lfc"), int) and not isinstance(f.get("lfc"), bool) else 0
+        if use_lfc_order:
+            key = (lfc_val, 0, f_dt, str(f.get("event_id") or ""), idx)
+        else:
+            key = (f_dt, 1, lfc_val, str(f.get("event_id") or ""), idx)
+        timeline.append((key, "fill", f))
+    for aid, entry in ca_log.items():
+        validated_ca = entry["validated"]
+        eff = str(validated_ca.get("effective_date") or "")
+        eff_dt = _parse_rfc3339(f"{eff}T00:00:00+08:00") or _parse_rfc3339(entry.get("created_at")) or epoch_min
+        if use_lfc_order:
+            key = (int(entry["lfc"]), 1, eff_dt, aid, 0)
+        else:
+            key = (eff_dt, 0, 0, aid, 0)
+        timeline.append((key, "ca", entry))
+    for idx, fs in enumerate(fut_log):
+        fs_dt = _parse_rfc3339(fs.get("created_at")) or epoch_min
+        if use_lfc_order:
+            prior_lfc = max(
+                (
+                    int(f["lfc"])
+                    for f in fill_log
+                    if (_parse_rfc3339(f.get("created_at")) or epoch_min) <= fs_dt
+                ),
+                default=0,
+            )
+            key = (prior_lfc, 2, fs_dt, str(fs.get("event_id") or ""), idx)
+        else:
+            key = (fs_dt, 2, 0, str(fs.get("event_id") or ""), idx)
+        timeline.append((key, "futures_settled", fs))
+    timeline.sort(key=lambda item: item[0])
+
+    positions: dict[str, float] = {}
+    cost_by_symbol: dict[str, dict[str, Any]] = {}
+    cost_ok = True
+    applied_cost_lfc = 0
+    applied_ca_ids: list[str] = []
+    running_cash: Optional[float] = None
+    running_cash_lfc = 0
+    running_cash_as_of: Optional[str] = None
+    marks = (
+        dict(current["_marks_by_symbol"])
+        if isinstance(current.get("_marks_by_symbol"), dict)
+        else None
+    )
+
+    for _sort_key, item_kind, item in timeline:
+        if item_kind == "fill":
+            sym = item.get("symbol")
+            qty = _finite_number(item.get("quantity"))
+            px = _finite_positive(item.get("price"))
+            raw_lfc = item.get("lfc")
+            usable_lfc = isinstance(raw_lfc, int) and not isinstance(raw_lfc, bool) and raw_lfc >= 1
+            mult = _finite_positive(item.get("multiplier")) or 1.0
+            if sym is not None and qty is not None:
+                positions[sym] = float(positions.get(sym, 0.0)) + qty
+            if (
+                cost_ok
+                and usable_lfc
+                and raw_lfc == applied_cost_lfc + 1
+                and isinstance(sym, str)
+                and sym.strip()
+                and qty is not None
+                and qty != 0.0
+                and px is not None
+            ):
+                cost_by_symbol[sym] = _fold_symbol_cost(
+                    cost_by_symbol.get(sym),
+                    qty,
+                    px,
+                    mult,
+                    item.get("cost"),
+                    item.get("kind"),
+                )
+                applied_cost_lfc += 1
+            else:
+                cost_ok = False
+            fill_cash = _finite_number(item.get("cash"))
+            if fill_cash is not None and usable_lfc:
+                running_cash = fill_cash
+                running_cash_lfc = max(running_cash_lfc, raw_lfc)
+                if item.get("created_at"):
+                    running_cash_as_of = str(item["created_at"])
+        elif item_kind == "ca":
+            validated_ca = item["validated"]
+            aid = validated_ca["action_id"]
+            if aid in applied_ca_ids:
+                continue
+            applied, cash_delta = _apply_single_corporate_action_to_book(
+                validated_ca=validated_ca,
+                sym_hint=item.get("symbol_hint"),
+                positions=positions,
+                cost_by_symbol=cost_by_symbol if cost_ok else None,
+                cost_active=cost_ok,
+                instrument_by_key=instrument_by_key,
+                marks=marks,
+            )
+            if applied:
+                ca_cash = _finite_number(item.get("ledger_cash"))
+                if ca_cash is not None:
+                    running_cash = ca_cash
+                    if item.get("created_at"):
+                        running_cash_as_of = str(item["created_at"])
+                elif running_cash is not None:
+                    running_cash = running_cash + cash_delta
+                    if item.get("created_at"):
+                        running_cash_as_of = str(item["created_at"])
+                applied_ca_ids.append(aid)
+        elif item_kind == "futures_settled":
+            settled_key = str(item.get("instrument_id") or "").strip()
+            if settled_key and settled_key in positions:
+                positions[settled_key] = 0.0
+                realized_delta = _finite_number(item.get("realized_pnl"))
+                if cost_ok and realized_delta is not None:
+                    prior = cost_by_symbol.get(settled_key) or {}
+                    settle_cost = _finite_number(item.get("cost"))
+                    settle_known = (
+                        _entry_costs_known(prior, "stock_future")
+                        and settle_cost is not None
+                    )
+                    ev_id = str(item.get("event_id") or "")
+                    cost_by_symbol[settled_key] = {
+                        "quantity": 0.0,
+                        "average_price": None,
+                        "realized_pnl": float(prior.get("realized_pnl") or 0.0) + realized_delta,
+                        "costs": float(prior.get("costs") or 0.0)
+                        + (settle_cost if settle_known else 0.0),
+                        "costs_known": settle_known,
+                        "settled_event_ids": [
+                            *(prior.get("settled_event_ids") or []),
+                            *([ev_id] if ev_id else []),
+                        ],
+                    }
+                else:
+                    cost_ok = False
+
+    current["_positions_by_symbol"] = positions
+    if cost_ok and fill_log:
+        current.pop("_cost_withheld", None)
+        current.pop("_cost_pending_fills", None)
+        current["_cost_by_symbol"] = cost_by_symbol
+        current["_cost_applied_fill_count"] = applied_cost_lfc
+    elif not fill_log:
+        current.pop("_cost_pending_fills", None)
+    else:
+        _withhold_cost(current)
+    if isinstance(marks, dict):
+        current["_marks_by_symbol"] = marks
+    if running_cash is not None:
+        current["ledger_cash"] = running_cash
+        current["ledger_cash_fill_count"] = max(
+            int(current.get("ledger_cash_fill_count") or 0), running_cash_lfc
+        )
+        if running_cash_as_of:
+            current["ledger_cash_as_of"] = running_cash_as_of
+    current["_applied_corporate_action_ids"] = applied_ca_ids
+    current.pop("_corporate_action_order_error", None)
+
+
 def _rebuild_positions(
     current: dict[str, Any],
     *,
@@ -545,6 +948,11 @@ def _rebuild_positions(
     if current.get("_paper_account_recovery_error"):
         current.update(positions=[], position_count=None, positions_status="unavailable",
                        positions_unavailable_reason=current["_paper_account_recovery_error"])
+        current.pop("positions_by_underlying", None)
+        return
+    if current.get("_corporate_action_order_error"):
+        current.update(positions=[], position_count=None, positions_status="unavailable",
+                       positions_unavailable_reason=current["_corporate_action_order_error"])
         current.pop("positions_by_underlying", None)
         return
     if (
@@ -1207,6 +1615,8 @@ class RuntimeSummaryProjectionStore:
                 aid = str(act.get("action_id") or "").strip()
                 eff = str(act.get("effective_date") or "").strip()
                 if aid and eff and aid not in ca_events_by_id:
+                    ca_meta = dict(act)
+                    ca_meta.pop("ledger_fill_count", None)
                     ca_events_by_id[aid] = {
                         "event_id": f"replay-ca:{aid}",
                         "event_type": "paper_corporate_action_adjusted",
@@ -1218,7 +1628,7 @@ class RuntimeSummaryProjectionStore:
                         "runtime_binding_id": bid,
                         "deployment_stage": "paper",
                         "metrics": {"action": "corporate_action_adjusted"},
-                        "metadata": dict(act),
+                        "metadata": ca_meta,
                     }
             for row in rows:
                 if row.get("event_type") == "paper_corporate_action_adjusted":
@@ -1227,6 +1637,8 @@ class RuntimeSummaryProjectionStore:
                     if aid and aid not in ca_events_by_id:
                         normalized_ca = _clone_json_value(row)
                         normalized_ca.update(binding_id=bid, runtime_binding_id=bid)
+                        if isinstance(normalized_ca.get("metadata"), dict):
+                            normalized_ca["metadata"].pop("ledger_fill_count", None)
                         ca_events_by_id[aid] = normalized_ca
             timeline: list[tuple[datetime, int, str, str, dict[str, Any]]] = []
             for aid, ca_ev in ca_events_by_id.items():
@@ -1798,16 +2210,23 @@ class RuntimeSummaryProjectionStore:
                     and (raw_lfc <= applied_lfc or str(raw_lfc) in pending_fills)
                 )
                 if not is_duplicate_lfc:
+                    if "_book_fill_log" not in current:
+                        current["_book_fill_log_complete"] = int(
+                            current.get("executed_trade_count") or 0
+                        ) == 0
                     # The paper ledger's cash after this fill, kept so readers
                     # (the expression-layer inputs) can size against published
                     # truth. The highest ledger fill count wins, so a late or
                     # replayed fill cannot move cash backwards.
                     raw_cash = metadata.get("ledger_cash")
-                    if (
+                    usable_fill_cash = (
                         usable_lfc
                         and isinstance(raw_cash, (int, float))
                         and not isinstance(raw_cash, bool)
                         and math.isfinite(float(raw_cash))
+                    )
+                    if (
+                        usable_fill_cash
                         and raw_lfc >= int(current.get("ledger_cash_fill_count") or 0)
                     ):
                         current["ledger_cash"] = float(raw_cash)
@@ -1833,6 +2252,40 @@ class RuntimeSummaryProjectionStore:
                         and math.isfinite(float(fill_price))
                         and float(fill_price) > 0.0
                     )
+                    if current.get("_book_fill_log_complete") is True:
+                        fill_log = list(current.get("_book_fill_log") or [])
+                        if len(fill_log) >= _MAX_BOOK_FILL_LOG:
+                            current["_book_fill_log_complete"] = False
+                        else:
+                            fill_ev_id = str(event.get("event_id") or "")
+                            already_logged = any(
+                                (fill_ev_id and item.get("event_id") == fill_ev_id)
+                                or (usable_lfc and item.get("lfc") == raw_lfc)
+                                for item in fill_log
+                                if isinstance(item, dict)
+                            )
+                            if not already_logged:
+                                fill_log.append(
+                                    {
+                                        "event_id": fill_ev_id,
+                                        "created_at": event_time,
+                                        "symbol": pos_key,
+                                        "quantity": (
+                                            float(fill_qty)
+                                            if isinstance(fill_qty, (int, float))
+                                            and not isinstance(fill_qty, bool)
+                                            and math.isfinite(float(fill_qty))
+                                            else None
+                                        ),
+                                        "price": float(fill_price) if usable_price else None,
+                                        "multiplier": fill_multiplier,
+                                        "cost": fill_cost,
+                                        "kind": fill_descriptor.get("kind"),
+                                        "lfc": raw_lfc if usable_lfc else None,
+                                        "cash": float(raw_cash) if usable_fill_cash else None,
+                                    }
+                                )
+                            current["_book_fill_log"] = fill_log
                     if symbol is not None:
                         max_pending_lfc = max(
                             (int(k) for k in pending_fills if str(k).isdigit()),
@@ -1968,6 +2421,10 @@ class RuntimeSummaryProjectionStore:
                     else:
                         _withhold_cost(current)
 
+                    if current.get("_corporate_action_log"):
+                        _recompute_book_with_corporate_actions(current)
+                        rebuild_positions_needed = True
+
                     if symbol is not None:
                         rebuild_positions_needed = True
 
@@ -2051,146 +2508,76 @@ class RuntimeSummaryProjectionStore:
                                 current["_cost_by_symbol"] = cost_by_symbol
                             else:
                                 _withhold_cost(current)
+                            if current.get("_book_fill_log_complete") is True:
+                                fut_log = list(current.get("_futures_settlement_log") or [])
+                                if not any(
+                                    event_id and item.get("event_id") == event_id
+                                    for item in fut_log
+                                    if isinstance(item, dict)
+                                ):
+                                    fut_log.append(
+                                        {
+                                            "event_id": event_id,
+                                            "created_at": event_time,
+                                            "instrument_id": settled_key,
+                                            "realized_pnl": realized_delta,
+                                            "cost": _fill_recognized_cost(
+                                                metadata, kind="stock_future"
+                                            ),
+                                        }
+                                    )
+                                    current["_futures_settlement_log"] = fut_log
+                            if current.get("_corporate_action_log"):
+                                _recompute_book_with_corporate_actions(current)
                             rebuild_positions_needed = True
 
             # Corporate action adjustment rescales held cash_share quantities,
             # average cost, and pre-ex-date marks idempotently by action_id without
-            # incrementing the ledger fill count.
+            # incrementing the ledger fill count, strictly respecting the causal
+            # fill-count / ex-date boundary even under reordered or delayed delivery.
             if event_type == "paper_corporate_action_adjusted":
                 ca_kind = _clean_text(metadata.get("kind"))
                 if ca_kind in (None, "cash_share"):
                     from services.execution.lean_runtime.paper_runtime import (
-                        compute_corporate_action_adjustment,
-                        symbol_matches_corporate_action,
                         validate_corporate_action_row,
                     )
 
                     validated_ca, _ca_err = validate_corporate_action_row(metadata)
                     if validated_ca is not None:
                         aid = validated_ca["action_id"]
-                        applied_ids = list(current.get("_applied_corporate_action_ids") or [])
-                        if aid not in applied_ids:
-                            positions = current.get("_positions_by_symbol")
-                            instrument_by_key = current.get("_instrument_by_key")
-                            instrument_by_key = (
-                                instrument_by_key if isinstance(instrument_by_key, dict) else {}
+                        raw_ca_lfc = metadata.get("ledger_fill_count")
+                        ca_lfc = (
+                            raw_ca_lfc
+                            if isinstance(raw_ca_lfc, int)
+                            and not isinstance(raw_ca_lfc, bool)
+                            and raw_ca_lfc >= 0
+                            else None
+                        )
+                        ledger_committed = metadata.get("ledger_committed") is True
+                        if ledger_committed and ca_lfc is not None:
+                            current["ledger_fill_count"] = max(
+                                int(current.get("ledger_fill_count") or 0), ca_lfc
                             )
-                            if isinstance(positions, dict):
-                                sym_hint = _clean_text(metadata.get("symbol"))
-                                matched_keys: list[str] = []
-                                if (
-                                    sym_hint
-                                    and sym_hint in positions
-                                    and abs(float(positions.get(sym_hint) or 0.0)) > 1e-12
-                                    and not sym_hint.startswith("ssf:")
-                                    and (instrument_by_key.get(sym_hint) or {}).get("kind") != "stock_future"
-                                ):
-                                    matched_keys.append(sym_hint)
-                                else:
-                                    for p_key, p_qty in sorted(positions.items()):
-                                        if abs(float(p_qty or 0.0)) <= 1e-12:
-                                            continue
-                                        if str(p_key).startswith("ssf:"):
-                                            continue
-                                        desc = instrument_by_key.get(p_key)
-                                        if isinstance(desc, dict) and desc.get("kind") not in (None, "", "cash_share"):
-                                            continue
-                                        if symbol_matches_corporate_action(p_key, validated_ca):
-                                            matched_keys.append(p_key)
-                                if matched_keys:
-                                    positions = dict(positions)
-                                    cost_by_symbol = current.get("_cost_by_symbol")
-                                    cost_by_symbol = (
-                                        dict(cost_by_symbol)
-                                        if isinstance(cost_by_symbol, dict)
-                                        else None
-                                    )
-                                    marks = current.get("_marks_by_symbol")
-                                    marks = dict(marks) if isinstance(marks, dict) else None
-                                    total_cash_delta = 0.0
-                                    for p_key in matched_keys:
-                                        q0 = float(positions[p_key])
-                                        prior_cost = (
-                                            cost_by_symbol.get(p_key)
-                                            if isinstance(cost_by_symbol, dict)
-                                            else None
-                                        )
-                                        raw_old_avg = (
-                                            prior_cost.get("average_price")
-                                            if isinstance(prior_cost, dict)
-                                            else None
-                                        )
-                                        old_avg = (
-                                            float(raw_old_avg)
-                                            if isinstance(raw_old_avg, (int, float))
-                                            and not isinstance(raw_old_avg, bool)
-                                            and math.isfinite(float(raw_old_avg))
-                                            and float(raw_old_avg) > 0.0
-                                            else None
-                                        )
-                                        calc = compute_corporate_action_adjustment(
-                                            q0,
-                                            old_avg if old_avg is not None else 1.0,
-                                            old_avg if old_avg is not None else 1.0,
-                                            validated_ca,
-                                        )
-                                        q1 = calc["quantity_after"]
-                                        positions[p_key] = q1
-                                        total_cash_delta += calc["cash_delta"]
-                                        if (
-                                            isinstance(cost_by_symbol, dict)
-                                            and not current.get("_cost_withheld")
-                                            and isinstance(prior_cost, dict)
-                                        ):
-                                            new_avg = (
-                                                old_avg * validated_ca["price_factor"]
-                                                if old_avg is not None and abs(q1) > 1e-12
-                                                else None
-                                            )
-                                            realized_delta = (
-                                                calc["cash_delta"]
-                                                + (
-                                                    (q1 * new_avg if new_avg is not None else 0.0)
-                                                    - (q0 * old_avg if old_avg is not None else 0.0)
-                                                )
-                                                if old_avg is not None
-                                                else calc["cash_delta"]
-                                            )
-                                            cost_by_symbol[p_key] = {
-                                                **prior_cost,
-                                                "quantity": q1,
-                                                "average_price": new_avg,
-                                                "realized_pnl": float(prior_cost.get("realized_pnl") or 0.0)
-                                                + realized_delta,
-                                            }
-                                        if isinstance(marks, dict) and isinstance(marks.get(p_key), dict):
-                                            m = dict(marks[p_key])
-                                            m_as_of = str(m.get("as_of") or "")[:10]
-                                            adj_marks = list(m.get("_adjusted_action_ids") or [])
-                                            if (
-                                                m_as_of
-                                                and m_as_of < validated_ca["effective_date"]
-                                                and aid not in adj_marks
-                                            ):
-                                                m["price"] = float(m["price"]) * validated_ca["price_factor"]
-                                                adj_marks.append(aid)
-                                                m["_adjusted_action_ids"] = adj_marks
-                                                marks[p_key] = m
-                                    current["_positions_by_symbol"] = positions
-                                    if isinstance(cost_by_symbol, dict):
-                                        current["_cost_by_symbol"] = cost_by_symbol
-                                    if isinstance(marks, dict):
-                                        current["_marks_by_symbol"] = marks
-                                    raw_cash = _finite_number(metadata.get("ledger_cash"))
-                                    if raw_cash is not None:
-                                        current["ledger_cash"] = float(raw_cash)
-                                        current["ledger_cash_as_of"] = event_time
-                                    elif _finite_number(current.get("ledger_cash")) is not None:
-                                        current["ledger_cash"] = float(current["ledger_cash"]) + total_cash_delta
-                                        current["ledger_cash_as_of"] = event_time
-                                    applied_ids.append(aid)
-                                    current["_applied_corporate_action_ids"] = applied_ids
-                                    rebuild_positions_needed = True
+                        ca_log = dict(current.get("_corporate_action_log") or {})
+                        if aid not in ca_log:
+                            if len(ca_log) >= _MAX_CORPORATE_ACTION_LOG:
+                                current["_corporate_action_order_error"] = (
+                                    "corporate_action_log_limit_exceeded"
+                                )
+                            else:
+                                ca_log[aid] = {
+                                    "validated": validated_ca,
+                                    "event_id": str(event.get("event_id") or ""),
+                                    "created_at": event_time,
+                                    "symbol_hint": _clean_text(metadata.get("symbol")),
+                                    "lfc": ca_lfc,
+                                    "ledger_cash": _finite_number(metadata.get("ledger_cash")),
+                                    "ledger_committed": ledger_committed,
+                                }
+                                current["_corporate_action_log"] = ca_log
+                        if current.get("_corporate_action_order_error") != "corporate_action_log_limit_exceeded":
+                            _recompute_book_with_corporate_actions(current)
+                        rebuild_positions_needed = True
 
             # The producer reports a failed/expired valuation attempt through its
             # heartbeat performance_telemetry. Only its own attempt time orders
@@ -2414,6 +2801,39 @@ class RuntimeSummaryProjectionStore:
                         entry["calendar_evidence"] = calendar_obj
                     if has_malformed_prov:
                         entry["provenance_invalid"] = True
+                    ca_log_for_marks = current.get("_corporate_action_log")
+                    applied_for_marks = set(current.get("_applied_corporate_action_ids") or [])
+                    if (
+                        isinstance(ca_log_for_marks, dict)
+                        and applied_for_marks
+                        and not ref_symbol.startswith("ssf:")
+                    ):
+                        from services.execution.lean_runtime.paper_runtime import (
+                            symbol_matches_corporate_action,
+                        )
+
+                        mark_day = str(ref_as_of_text or "")[:10]
+                        adj_marks: list[str] = []
+                        for aid_m, ca_m in sorted(
+                            ca_log_for_marks.items(),
+                            key=lambda item: (
+                                str((item[1].get("validated") or {}).get("effective_date") or ""),
+                                item[0],
+                            ),
+                        ):
+                            if aid_m not in applied_for_marks:
+                                continue
+                            v_ca = ca_m.get("validated") if isinstance(ca_m, dict) else None
+                            if (
+                                isinstance(v_ca, dict)
+                                and mark_day
+                                and mark_day < str(v_ca.get("effective_date") or "")
+                                and symbol_matches_corporate_action(ref_symbol, v_ca)
+                            ):
+                                entry["price"] = float(entry["price"]) * float(v_ca["price_factor"])
+                                adj_marks.append(aid_m)
+                        if adj_marks:
+                            entry["_adjusted_action_ids"] = adj_marks
                     marks[ref_symbol] = entry
                     changed = True
                     valid_ref_seen = True

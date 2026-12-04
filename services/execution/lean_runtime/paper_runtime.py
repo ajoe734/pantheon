@@ -27,6 +27,8 @@ except Exception:  # pragma: no cover - fallback if package path differs at runt
         return ticker, {"TPEX": "OTC", "TWO": "OTC"}.get(suffix, "TSE")
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
@@ -283,6 +285,163 @@ def symbol_matches_corporate_action(symbol: Any, action: Mapping[str, Any]) -> b
     return mapped == action_symbol
 
 
+_PAR_ARROW_RATIO_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(?:->|→)\s*(\d+(?:\.\d+)?)\s*$")
+_PER_THOUSAND_SHARES_RE = re.compile(r"^\s*([0-9,]+(?:\.\d+)?)\s*(?:股)?\s*$")
+_PLAIN_DECIMAL_RE = re.compile(r"^\s*([0-9,]+(?:\.\d+)?)\s*$")
+
+
+def _taiwan_reference_tick(reference_price: float, *, symbol: str = "") -> float:
+    """Official Taiwan exchange price tick size used to confirm reference prices."""
+    clean_sym = str(symbol or "").strip().upper()
+    if clean_sym.startswith("00"):
+        return 0.01 if reference_price < 50.0 else 0.05
+    if reference_price < 10.0:
+        return 0.01
+    if reference_price < 50.0:
+        return 0.05
+    if reference_price < 100.0:
+        return 0.10
+    if reference_price < 500.0:
+        return 0.50
+    if reference_price < 1000.0:
+        return 1.0
+    return 5.0
+
+
+def _resolve_corporate_action_quantity_ratio(
+    action: Mapping[str, Any],
+    *,
+    action_type: str,
+    symbol: str,
+    qf: float,
+    pf: float,
+    ref_price: float,
+) -> tuple[Fraction | None, str | None]:
+    """Derive the exact rational ``quantity_factor`` with supporting evidence.
+
+    Reverse-split factors published by TWSE/TPEx can be truncated/rounded
+    decimals of exact unit ratios (e.g. ``00632R`` ``0.14285714`` for ``1/7``,
+    ``00676R`` ``0.16666667`` for ``1/6``). When a published decimal matches a
+    small rational ratio to within its publication ULP AND the official
+    reference price / price factor confirms it within one exchange tick, return
+    that exact ``Fraction`` so share counts like ``7000 * (1/7)`` stay exact
+    ``1000`` instead of flooring ``999.99998`` to ``999``.
+    """
+    raw_num = action.get("quantity_factor_numerator")
+    raw_den = action.get("quantity_factor_denominator")
+    if raw_num is not None or raw_den is not None:
+        if (
+            isinstance(raw_num, bool)
+            or isinstance(raw_den, bool)
+            or not isinstance(raw_num, int)
+            or not isinstance(raw_den, int)
+            or raw_num <= 0
+            or raw_den <= 0
+        ):
+            return None, "corporate_action_invalid_quantity_ratio"
+        cand = Fraction(raw_num, raw_den)
+        if abs(float(cand) - qf) > max(1e-6, 1e-6 * float(cand)):
+            return None, "corporate_action_conflicting_quantity_ratio"
+        return cand, None
+
+    ratio_text = str(action.get("ratio_as_published") or "").strip()
+
+    if action_type == "par_value_change":
+        old_par = action.get("old_par_value")
+        new_par = action.get("new_par_value")
+        if (
+            not isinstance(old_par, bool)
+            and not isinstance(new_par, bool)
+            and isinstance(old_par, (int, float))
+            and isinstance(new_par, (int, float))
+            and math.isfinite(float(old_par))
+            and math.isfinite(float(new_par))
+            and float(old_par) > 0.0
+            and float(new_par) > 0.0
+        ):
+            cand = Fraction(Decimal(str(old_par))) / Fraction(Decimal(str(new_par)))
+            if abs(float(cand) - qf) <= max(1e-6, 1e-6 * float(cand)):
+                return cand, None
+        arrow_m = _PAR_ARROW_RATIO_RE.match(ratio_text)
+        if arrow_m:
+            old_d, new_d = Decimal(arrow_m.group(1)), Decimal(arrow_m.group(2))
+            if old_d > 0 and new_d > 0:
+                cand = Fraction(old_d) / Fraction(new_d)
+                if abs(float(cand) - qf) <= max(1e-6, 1e-6 * float(cand)):
+                    return cand, None
+
+    if action_type in {"capital_reduction", "stock_dividend"} and ratio_text:
+        shares_m = _PER_THOUSAND_SHARES_RE.match(ratio_text)
+        if shares_m:
+            try:
+                shares_dec = Decimal(shares_m.group(1).replace(",", ""))
+            except InvalidOperation:
+                shares_dec = None
+            if shares_dec is not None and shares_dec >= 0:
+                cand = (
+                    (Fraction(shares_dec) / 1000)
+                    if action_type == "capital_reduction"
+                    else (1 + Fraction(shares_dec) / 1000)
+                )
+                if cand > 0 and abs(float(cand) - qf) <= 1e-12:
+                    return cand, None
+
+    dec: Decimal | None = None
+    if ratio_text:
+        plain_m = _PLAIN_DECIMAL_RE.match(ratio_text)
+        if plain_m:
+            try:
+                d_cand = Decimal(plain_m.group(1).replace(",", ""))
+                if d_cand > 0 and abs(float(d_cand) - qf) <= 1e-12:
+                    dec = d_cand
+            except InvalidOperation:
+                dec = None
+    if dec is None:
+        dec = Decimal(str(qf))
+
+    raw_frac = Fraction(dec)
+    scale = max(0, -dec.as_tuple().exponent)
+    if action_type in {"reverse_split", "split", "par_value_change"} and scale >= 4:
+        cand = raw_frac.limit_denominator(200)
+        if cand > 0 and cand != raw_frac:
+            pow10 = 10**scale
+            published_int = int(raw_frac * pow10)
+            scaled_cand = cand * pow10
+            trunc_match = (scaled_cand.numerator // scaled_cand.denominator) == published_int
+            round_match = abs(cand - raw_frac) <= Fraction(1, 2 * pow10)
+            if trunc_match or round_match:
+                raw_cd = action.get("cash_dividend")
+                cash_div = (
+                    float(raw_cd)
+                    if not isinstance(raw_cd, bool)
+                    and isinstance(raw_cd, (int, float))
+                    and math.isfinite(float(raw_cd))
+                    and float(raw_cd) > 0.0
+                    else 0.0
+                )
+                raw_prev = action.get("previous_close")
+                prev_close = (
+                    float(raw_prev)
+                    if not isinstance(raw_prev, bool)
+                    and isinstance(raw_prev, (int, float))
+                    and math.isfinite(float(raw_prev))
+                    and float(raw_prev) > 0.0
+                    else None
+                )
+                tick = _taiwan_reference_tick(ref_price, symbol=symbol)
+                if prev_close is not None:
+                    expected_ref = (prev_close - cash_div) / float(cand)
+                else:
+                    implied_prev = (
+                        ref_price + (cash_div / float(cand) if cash_div else 0.0)
+                    ) / pf
+                    expected_ref = (implied_prev - cash_div) / float(cand)
+                if abs(ref_price - expected_ref) <= tick + 1e-9:
+                    return cand, None
+
+    return raw_frac, None
+
+
 def validate_corporate_action_row(
     action: Mapping[str, Any],
 ) -> tuple[dict[str, Any] | None, str | None]:
@@ -332,6 +491,17 @@ def validate_corporate_action_row(
     if ref_price is None:
         return None, "corporate_action_missing_reference_price"
 
+    exact_ratio, ratio_err = _resolve_corporate_action_quantity_ratio(
+        action,
+        action_type=action_type,
+        symbol=symbol,
+        qf=qf,
+        pf=pf,
+        ref_price=ref_price,
+    )
+    if exact_ratio is None:
+        return None, ratio_err or "corporate_action_invalid_quantity_ratio"
+
     capital_return = 0.0
     if action_type == "capital_reduction":
         raw_ret = action.get("capital_return")
@@ -355,7 +525,9 @@ def validate_corporate_action_row(
         "symbol": symbol,
         "action_type": action_type,
         "effective_date": effective_date,
-        "quantity_factor": qf,
+        "quantity_factor": float(exact_ratio),
+        "quantity_factor_numerator": int(exact_ratio.numerator),
+        "quantity_factor_denominator": int(exact_ratio.denominator),
         "price_factor": pf,
         "reference_price": ref_price,
         "capital_return": capital_return,
@@ -365,18 +537,30 @@ def validate_corporate_action_row(
 
 
 def compute_corporate_action_quantity(
-    quantity: float, quantity_factor: float
+    quantity: float,
+    quantity_factor: float | Fraction,
+    *,
+    numerator: int | None = None,
+    denominator: int | None = None,
 ) -> tuple[float, float, float]:
     """Return ``(exact_qty, whole_qty, fractional_remainder)`` rounding down to whole shares."""
-    exact = float(quantity) * float(quantity_factor)
-    nearest = round(exact)
-    if abs(exact - nearest) <= 1e-9:
-        exact = float(nearest)
-    if exact >= 0.0:
-        whole = float(math.floor(exact))
+    if numerator is not None and denominator is not None:
+        ratio = Fraction(int(numerator), int(denominator))
+    elif isinstance(quantity_factor, Fraction):
+        ratio = quantity_factor
     else:
-        whole = -float(math.floor(abs(exact)))
-    remainder = exact - whole
+        ratio = Fraction(Decimal(str(float(quantity_factor))))
+    q_frac = Fraction(Decimal(str(float(quantity))))
+    exact_frac = q_frac * ratio
+    if exact_frac >= 0:
+        whole_int = exact_frac.numerator // exact_frac.denominator
+    else:
+        abs_frac = -exact_frac
+        whole_int = -(abs_frac.numerator // abs_frac.denominator)
+    rem_frac = exact_frac - whole_int
+    exact = float(exact_frac)
+    whole = float(whole_int)
+    remainder = float(rem_frac)
     if abs(remainder) <= 1e-12:
         remainder = 0.0
     return exact, whole, remainder
@@ -392,13 +576,38 @@ def compute_corporate_action_adjustment(
     q0 = float(quantity)
     c0 = float(average_entry_price)
     p0 = float(execution_price)
-    qf = float(validated["quantity_factor"])
+    raw_num = validated.get("quantity_factor_numerator")
+    raw_den = validated.get("quantity_factor_denominator")
+    if (
+        isinstance(raw_num, int)
+        and not isinstance(raw_num, bool)
+        and isinstance(raw_den, int)
+        and not isinstance(raw_den, bool)
+        and raw_num > 0
+        and raw_den > 0
+    ):
+        ratio = Fraction(raw_num, raw_den)
+    else:
+        ratio = Fraction(Decimal(str(float(validated["quantity_factor"]))))
     pf = float(validated["price_factor"])
     ref_price = float(validated["reference_price"])
     cap_return = float(validated.get("capital_return") or 0.0)
-    q_exact, q1, q_frac = compute_corporate_action_quantity(q0, qf)
-    cash_frac = q_frac * ref_price
-    cash_return = q0 * cap_return
+    q_frac_in = Fraction(Decimal(str(q0)))
+    exact_frac = q_frac_in * ratio
+    if exact_frac >= 0:
+        whole_int = exact_frac.numerator // exact_frac.denominator
+    else:
+        abs_frac = -exact_frac
+        whole_int = -(abs_frac.numerator // abs_frac.denominator)
+    rem_frac = exact_frac - whole_int
+    q_exact = float(exact_frac)
+    q1 = float(whole_int)
+    q_frac = float(rem_frac)
+    if abs(q_frac) <= 1e-12:
+        q_frac = 0.0
+        rem_frac = Fraction(0)
+    cash_frac = float(rem_frac * Fraction(Decimal(str(ref_price))))
+    cash_return = float(q_frac_in * Fraction(Decimal(str(cap_return))))
     cash_delta = cash_frac + cash_return
     c1 = (c0 * pf) if abs(q1) > 1e-12 else 0.0
     p1 = p0 * pf
@@ -5644,6 +5853,7 @@ class PaperExecutionAlgorithm:
 
         effective_session = self._taiwan_session_date(effective_date)
         account_first_session = self._taiwan_session_date(self._first_fill_at)
+        account_last_session = self._taiwan_session_date(self._last_fill_at)
 
         def _entitlement_state(pos: Mapping[str, Any] | None) -> str:
             if not effective_session:
@@ -5655,10 +5865,22 @@ class PaperExecutionAlgorithm:
                     return "not_entitled"
                 if last_fill is not None and last_fill >= effective_session:
                     return "post_ex_date_fill_preceded"
+                if last_fill is None:
+                    if account_last_session is not None and account_last_session < effective_session:
+                        return "entitled"
+                    return "entitlement_unknown"
                 return "entitled"
+            # Legacy position without per-symbol opened_session/last_fill_session:
+            # only account-wide bounds can prove entitlement without verified fills.
             if account_first_session is not None and account_first_session >= effective_session:
                 return "not_entitled"
-            return "entitled"
+            if (
+                account_first_session is not None
+                and account_last_session is not None
+                and account_last_session < effective_session
+            ):
+                return "entitled"
+            return "entitlement_unknown"
 
         # Locate open positions matching this corporate action's (symbol, venue).
         non_cash_matches: list[dict[str, Any]] = []
@@ -5680,6 +5902,7 @@ class PaperExecutionAlgorithm:
 
         cash_symbols: list[str] = []
         mixed_post_ex_refusals: list[dict[str, Any]] = []
+        entitlement_unknown_refusals: list[dict[str, Any]] = []
         seen_resolved: set[str] = set()
         for sym, holding in sorted(self.Portfolio.items()):
             if abs(float(holding.Quantity)) <= 1e-12:
@@ -5694,6 +5917,28 @@ class PaperExecutionAlgorithm:
             entitlement = _entitlement_state(eq_pos)
             if entitlement == "not_entitled":
                 not_entitled_count += 1
+                continue
+            if entitlement == "entitlement_unknown":
+                entitlement_unknown_refusals.append(
+                    {
+                        "action_id": action_id_val,
+                        "symbol": resolved,
+                        "instrument_id": str((eq_pos or {}).get("instrument_id") or f"eq:{self._normalise_underlying_symbol(resolved)}"),
+                        "kind": "cash_share",
+                        "action_type": action_type,
+                        "effective_date": effective_date,
+                        "opened_session": (eq_pos or {}).get("opened_session"),
+                        "last_fill_session": (eq_pos or {}).get("last_fill_session"),
+                        "account_first_session": account_first_session,
+                        "account_last_session": account_last_session,
+                        "reason": "corporate_action_legacy_position_entitlement_unknown",
+                        "detail": (
+                            f"Refused corporate action {action_id_val or '<missing>'} on {resolved}: "
+                            "legacy position lacks per-symbol opened_session/last_fill_session across ex-date; "
+                            "recover per-symbol entitlement from verified fills before adjusting"
+                        ),
+                    }
+                )
                 continue
             if entitlement == "post_ex_date_fill_preceded":
                 mixed_post_ex_refusals.append(
@@ -5716,7 +5961,12 @@ class PaperExecutionAlgorithm:
                 continue
             cash_symbols.append(resolved)
 
-        if not cash_symbols and not non_cash_matches and not mixed_post_ex_refusals:
+        if (
+            not cash_symbols
+            and not non_cash_matches
+            and not mixed_post_ex_refusals
+            and not entitlement_unknown_refusals
+        ):
             if not_entitled_count > 0:
                 return {
                     "status": "not_entitled",
@@ -5744,6 +5994,26 @@ class PaperExecutionAlgorithm:
             non_cash_refusals.append(refusal)
             if self._record_corporate_action_refusal(refusal):
                 refusal_mutated = True
+
+        if entitlement_unknown_refusals:
+            for refusal in entitlement_unknown_refusals:
+                if self._record_corporate_action_refusal(refusal):
+                    refusal_mutated = True
+            for refusal in mixed_post_ex_refusals:
+                if self._record_corporate_action_refusal(refusal):
+                    refusal_mutated = True
+            if refusal_mutated:
+                self._persist_state()
+            return {
+                "status": "refused",
+                "reason": "corporate_action_legacy_position_entitlement_unknown",
+                "action_id": action_id_val,
+                "refusals": [
+                    *entitlement_unknown_refusals,
+                    *mixed_post_ex_refusals,
+                    *non_cash_refusals,
+                ],
+            }
 
         if mixed_post_ex_refusals:
             for refusal in mixed_post_ex_refusals:
@@ -6778,12 +7048,26 @@ class PaperExecutionAlgorithm:
                     raise ValueError("paper_account_adoption_has_pending_performance_pair")
                 checkpoint = (self._paper_account, self._binding_lineage,
                               self._performance_binding_id, self._instrument_positions)
+                replay_sessions_by_inst = {
+                    (u_code, inst_id): (pos.get("opened_session"), pos.get("last_fill_session"))
+                    for (_rb, u_code, inst_id), pos in replay._instrument_positions.items()
+                    if abs(float(pos.get("quantity", 0.0))) > 1e-12
+                }
                 rekeyed = {}
                 for (_old, underlying, instrument), position in self._instrument_positions.items():
                     key = (ids[-1], underlying, instrument)
                     if key in rekeyed:
                         raise ValueError("paper_account_instrument_position_collision")
-                    rekeyed[key] = dict(position, persona_binding_id=ids[-1])
+                    pos_copy = dict(position, persona_binding_id=ids[-1])
+                    if abs(float(pos_copy.get("quantity", 0.0))) > 1e-12:
+                        rep_sessions = replay_sessions_by_inst.get((underlying, instrument))
+                        if rep_sessions is not None:
+                            rep_opened, rep_last = rep_sessions
+                            if not pos_copy.get("opened_session") and rep_opened:
+                                pos_copy["opened_session"] = rep_opened
+                            if not pos_copy.get("last_fill_session") and rep_last:
+                                pos_copy["last_fill_session"] = rep_last
+                    rekeyed[key] = pos_copy
                 self._paper_account = identity
                 self._binding_lineage = ids
                 self._performance_binding_id = ids[-1]
@@ -7571,7 +7855,9 @@ class PaperExecutionAlgorithm:
                 if prev_opened_session and fill_session:
                     next_opened_session = min(prev_opened_session, fill_session)
                 else:
-                    next_opened_session = prev_opened_session or fill_session
+                    # Preserve None when an existing open legacy position lacked opened_session
+                    # so a later fill never masquerades as the position's original opening date.
+                    next_opened_session = prev_opened_session
                 if prev_last_fill_session and fill_session:
                     next_last_fill_session = max(prev_last_fill_session, fill_session)
                 else:
