@@ -38,6 +38,35 @@ const DEFAULT_CALL_TIMEOUT_MS = 30_000;
 export const PERSONA_CACHE_TTL_MS = 60_000;
 const PERSONA_SESSION_CACHE_MAX = 500;
 
+const SINGLE_TOOL_DENIAL_REASONS = new Set([
+  "tool_outside_profile",
+  "tool_not_allowed_for_purpose",
+  "tool_not_authorized_by_owner",
+  "schema_digest_mismatch",
+  "server_identity_mismatch",
+  "invalid_parameters",
+  "invalid_cursor",
+  "expired_cursor",
+  "cursor_encoding_overflow",
+  "run_call_limit_exceeded",
+  "call_store_cap_reached",
+  "call_not_authorized_by_hook",
+  "unknown_tool",
+  "recall_required_before_proposal",
+  "body_not_object",
+  "identity_fields_required",
+  "memory_api_unconfigured",
+  "memory_credential_unavailable",
+  "memory_unreachable",
+  "memory_unavailable",
+  "persona_mismatch",
+]);
+
+const NON_PERSONA_AGENT_REASONS = new Set([
+  "not_a_persona_agent",
+  "unregistered_agent",
+]);
+
 export interface PluginConfig {
   brokerUrl: string;
   brokerToken: string;
@@ -372,10 +401,15 @@ export function createPlugin(deps: PluginDeps = {}) {
   const doFetch: FetchLike = deps.fetchImpl ?? ((url, init) => fetch(url, init) as ReturnType<FetchLike>);
   const now = deps.now ?? Date.now;
   const env = deps.env ?? process.env;
-  // Shared across register(api) calls on this plugin module (OpenClaw may invoke llm_input and
-  // before_tool_call across boot vs pre-warmed runtime registries), keyed by host plugin id+version
-  // plus (agentId, sessionKey, runId) so different versions, sessions, or runs never cross-contaminate.
+  // Shared across register(api) calls on this plugin module (OpenClaw may invoke llm_input,
+  // before_tool_call, and tool execute across boot vs pre-warmed runtime registries), keyed by
+  // host plugin id+version plus session/run identity so different versions, sessions, or runs
+  // never cross-contaminate while call-time revocations reach the active hook registry.
   const observedLlmTools = new Map<string, ObservedLlmRuntime>();
+  const personaSessions = new Map<
+    string,
+    { tools: Set<string>; purpose?: string; allowNativeRead: boolean; deniedReason?: string; at: number }
+  >();
 
   return {
     id: PLUGIN_ID,
@@ -405,17 +439,13 @@ export function createPlugin(deps: PluginDeps = {}) {
       const hostPluginId = typeof api.id === "string" && api.id.trim() !== "" ? api.id.trim() : undefined;
       const hostPluginVersion = typeof api.version === "string" && api.version.trim() !== "" ? api.version.trim() : undefined;
 
-      // (agentId|sessionKey) -> tools and purpose its broker run allows, learned from authorize responses.
+      // (hostPluginId|hostPluginVersion|agentId|sessionKey) -> tools and purpose its broker run
+      // allows, learned from /authorize and invalidated by session-wide /authorize or /call denials.
       // Scoped per session so a daily_cycle run's cache cannot widen a concurrent panel_interpretation
       // or research_readonly session for the same persona agent (V02).
-      const personaSessions = new Map<
-        string,
-        { tools: Set<string>; purpose?: string; allowNativeRead: boolean; deniedReason?: string; at: number }
-      >();
-
       function sessionCacheKey(agentId: string | undefined, sessionKey: string | undefined): string | null {
         if (!agentId || !sessionKey) return null;
-        return `${agentId}|${sessionKey}`;
+        return `${hostPluginId ?? ""}|${hostPluginVersion ?? ""}|${agentId}|${sessionKey}`;
       }
 
       function llmRunCacheKey(agentId: string | undefined, sessionKey: string | undefined, runId: string | undefined): string | null {
@@ -430,7 +460,8 @@ export function createPlugin(deps: PluginDeps = {}) {
         purpose?: string,
         allowNativeRead?: boolean,
       ): void {
-        const key = `${agentId}|${sessionKey}`;
+        const key = sessionCacheKey(agentId, sessionKey);
+        if (!key) return;
         const nativeReadAllowed =
           typeof allowNativeRead === "boolean" ? allowNativeRead : purpose !== "research_readonly";
         personaSessions.delete(key);
@@ -453,7 +484,8 @@ export function createPlugin(deps: PluginDeps = {}) {
         reason: string,
         purpose?: string,
       ): void {
-        const key = `${agentId}|${sessionKey}`;
+        const key = sessionCacheKey(agentId, sessionKey);
+        if (!key) return;
         personaSessions.delete(key);
         personaSessions.set(key, {
           tools: new Set(),
@@ -467,6 +499,29 @@ export function createPlugin(deps: PluginDeps = {}) {
           if (oldest === undefined) break;
           personaSessions.delete(oldest);
         }
+      }
+
+      function recordSessionDenialFromError(
+        agentId: string | undefined,
+        sessionKey: string | undefined,
+        error: unknown,
+      ): string {
+        const reason = error instanceof BrokerRefused ? error.reason : "broker_unreachable_or_timed_out";
+        const cacheKey = sessionCacheKey(agentId, sessionKey);
+        const existing = cacheKey ? personaSessions.get(cacheKey) : undefined;
+        const isKnownPersonaSession = Boolean(existing);
+        if (
+          cacheKey &&
+          agentId &&
+          sessionKey &&
+          !SINGLE_TOOL_DENIAL_REASONS.has(reason) &&
+          (isKnownPersonaSession || !NON_PERSONA_AGENT_REASONS.has(reason))
+        ) {
+          // Revocation, expiry, or owner/broker outage learned at /authorize or /call persists
+          // until trusted reauthorization, including after cache TTL expiry and on cold sessions.
+          rememberSessionDenied(agentId, sessionKey, reason, existing?.purpose);
+        }
+        return reason;
       }
 
       function rememberObservedLlmTools(
@@ -655,32 +710,7 @@ export function createPlugin(deps: PluginDeps = {}) {
             return undefined;
           } catch (error) {
             // Handler error, timeout, refusal and unreachable broker all block (fail closed).
-            const reason = error instanceof BrokerRefused ? error.reason : "broker_unreachable_or_timed_out";
-            const singleToolDenialReasons = new Set([
-              "tool_outside_profile",
-              "tool_not_allowed_for_purpose",
-              "tool_not_authorized_by_owner",
-              "schema_digest_mismatch",
-              "server_identity_mismatch",
-              "invalid_parameters",
-              "run_call_limit_exceeded",
-              "call_store_cap_reached",
-            ]);
-            const nonPersonaAgentReasons = new Set([
-              "not_a_persona_agent",
-              "unregistered_agent",
-            ]);
-            const cacheKey = sessionCacheKey(agentId, sessionKey);
-            const isKnownPersonaSession = Boolean(cacheKey && personaSessions.has(cacheKey));
-            if (
-              cacheKey &&
-              !singleToolDenialReasons.has(reason) &&
-              (isKnownPersonaSession || !nonPersonaAgentReasons.has(reason))
-            ) {
-              // Revocation, expiry, or owner/broker outage persists until trusted reauthorization,
-              // including after cache TTL expiry and on a cold session's first refused call.
-              rememberSessionDenied(agentId, sessionKey, reason, personaSessions.get(cacheKey)?.purpose);
-            }
+            const reason = recordSessionDenialFromError(agentId, sessionKey, error);
             return { block: true, blockReason: `persona tool blocked: ${reason}` };
           }
         },
@@ -739,11 +769,17 @@ export function createPlugin(deps: PluginDeps = {}) {
                   tools: sessionToolSummaries,
                 };
               }
-              const result = await post(
-                "call",
-                callBody,
-                config?.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS,
-              );
+              let result: Json;
+              try {
+                result = await post(
+                  "call",
+                  callBody,
+                  config?.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS,
+                );
+              } catch (error) {
+                recordSessionDenialFromError(ctx.agentId, ctx.sessionKey, error);
+                throw error;
+              }
               const body = result["result"] ?? {};
               return { content: [{ type: "text", text: JSON.stringify(body) }], details: body };
             },

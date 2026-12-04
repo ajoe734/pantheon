@@ -758,3 +758,182 @@ test("revocation, expiry, outage, and allow_native_read=false persist past cache
   assert.equal(await hook({ toolName: "read", params: { path: "README.md" }, toolCallId: "tc-main-r1" }, mainCtx), undefined);
   assert.equal(await hook({ toolName: "exec", params: {}, toolCallId: "tc-main-e1" }, mainCtx), undefined);
 });
+
+test("call-time revocation, expiry, and outage propagate to session denial past TTL while single-tool refusals stay scoped", async () => {
+  let clock = 1_700_000_000_000;
+  let callMode:
+    | "ok"
+    | "revoked"
+    | "expired"
+    | "owner_unavailable"
+    | "broker_down"
+    | "single_tool_owner"
+    | "single_tool_schema"
+    | "single_tool_server"
+    | "single_tool_hook"
+    | "single_tool_limit"
+    | "single_tool_memory" = "ok";
+
+  const { hook, factory, registerAgain } = harness({
+    apiId: PLUGIN_ID,
+    apiVersion: "1.0.1",
+    now: () => clock,
+    respond: (call) => {
+      if (call.body.agent_id === "main") {
+        return { status: 403, body: { error: "refused", reason: "not_a_persona_agent" } };
+      }
+      if (call.url.endsWith("/authorize")) {
+        return {
+          status: 200,
+          body: {
+            allowed: true,
+            persona_id: "persona-alpha",
+            purpose: "daily_cycle",
+            allowed_tools: [TOOL_RECALL, TOOL_CAPABILITY_SNAPSHOT],
+            allow_native_read: true,
+          },
+        };
+      }
+      if (callMode === "revoked") {
+        return { status: 403, body: { error: "refused", reason: "capability_access_revoked" } };
+      }
+      if (callMode === "expired") {
+        return { status: 403, body: { error: "refused", reason: "capability_expired" } };
+      }
+      if (callMode === "owner_unavailable") {
+        return { status: 503, body: { error: "refused", reason: "capability_owner_unavailable" } };
+      }
+      if (callMode === "broker_down") {
+        return Promise.reject(new Error("ECONNREFUSED"));
+      }
+      if (callMode === "single_tool_owner") {
+        return { status: 403, body: { error: "refused", reason: "tool_not_authorized_by_owner" } };
+      }
+      if (callMode === "single_tool_schema") {
+        return { status: 403, body: { error: "refused", reason: "schema_digest_mismatch" } };
+      }
+      if (callMode === "single_tool_server") {
+        return { status: 403, body: { error: "refused", reason: "server_identity_mismatch" } };
+      }
+      if (callMode === "single_tool_hook") {
+        return { status: 403, body: { error: "refused", reason: "call_not_authorized_by_hook" } };
+      }
+      if (callMode === "single_tool_limit") {
+        return { status: 429, body: { error: "refused", reason: "run_call_limit_exceeded" } };
+      }
+      if (callMode === "single_tool_memory") {
+        return { status: 503, body: { error: "unavailable", reason: "memory_unreachable" } };
+      }
+      return { status: 200, body: { status: "ok", result: { ok: true } } };
+    },
+  });
+
+  const ctx = {
+    agentId: "persona-alpha",
+    sessionKey: "agent:persona-alpha:openresponses-user:s-call-deny",
+    runId: "run-call-1",
+  };
+  const recallTool = factory({ agentId: ctx.agentId, sessionKey: ctx.sessionKey }).find(
+    (t: any) => t.name === TOOL_RECALL,
+  );
+
+  // 1. Chronological: authorize succeeds (allow_native_read=true) -> execute /call fails with
+  //    session-wide revocation/expiry/owner-or-broker outage -> native read denied immediately
+  //    and beyond 60001ms -> genuine trusted reauthorization restores permitted native read.
+  const sessionWideCases = [
+    { mode: "revoked" as const, pattern: /capability_access_revoked/ },
+    { mode: "expired" as const, pattern: /capability_expired/ },
+    { mode: "owner_unavailable" as const, pattern: /capability_owner_unavailable/ },
+    { mode: "broker_down" as const, pattern: /ECONNREFUSED/ },
+  ];
+  for (const tc of sessionWideCases) {
+    callMode = "ok";
+    assert.equal(
+      await hook({ toolName: TOOL_RECALL, params: { query: `warm-${tc.mode}` }, toolCallId: `tc-a-${tc.mode}` }, ctx),
+      undefined,
+    );
+    assert.equal(await hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: `tc-r0-${tc.mode}` }, ctx), undefined);
+
+    callMode = tc.mode;
+    await assert.rejects(recallTool.execute(`tc-a-${tc.mode}`, { query: `warm-${tc.mode}` }), tc.pattern);
+
+    const immediate = await hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: `tc-ri-${tc.mode}` }, ctx);
+    assert.equal(immediate?.block, true, `expected immediate native read block after call ${tc.mode}`);
+    clock += PERSONA_CACHE_TTL_MS + 1;
+    const afterTtl = await hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: `tc-rt-${tc.mode}` }, ctx);
+    assert.equal(afterTtl?.block, true, `expected post-60001ms native read block after call ${tc.mode}`);
+    const execAfterTtl = await hook({ toolName: "exec", params: {}, toolCallId: `tc-et-${tc.mode}` }, ctx);
+    assert.equal(execAfterTtl?.block, true, `expected post-60001ms exec block after call ${tc.mode}`);
+    clock += PERSONA_CACHE_TTL_MS * 10;
+    const longAfterTtl = await hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: `tc-rl-${tc.mode}` }, ctx);
+    assert.equal(longAfterTtl?.block, true, `expected long post-TTL native read block after call ${tc.mode}`);
+
+    // Genuine trusted reauthorization restores permitted native read (while exec stays blocked).
+    callMode = "ok";
+    assert.equal(
+      await hook({ toolName: TOOL_RECALL, params: { query: `reauth-${tc.mode}` }, toolCallId: `tc-ra-${tc.mode}` }, ctx),
+      undefined,
+    );
+    assert.equal(await hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: `tc-rr-${tc.mode}` }, ctx), undefined);
+    assert.equal((await hook({ toolName: "exec", params: {}, toolCallId: `tc-re-${tc.mode}` }, ctx))?.block, true);
+  }
+
+  // 2. Single-tool refusals at /call time stay scoped and do NOT revoke permitted native read.
+  const singleToolCases = [
+    { mode: "single_tool_owner" as const, pattern: /tool_not_authorized_by_owner/ },
+    { mode: "single_tool_schema" as const, pattern: /schema_digest_mismatch/ },
+    { mode: "single_tool_server" as const, pattern: /server_identity_mismatch/ },
+    { mode: "single_tool_hook" as const, pattern: /call_not_authorized_by_hook/ },
+    { mode: "single_tool_limit" as const, pattern: /run_call_limit_exceeded/ },
+    { mode: "single_tool_memory" as const, pattern: /memory_unreachable/ },
+  ];
+  for (const tc of singleToolCases) {
+    callMode = "ok";
+    assert.equal(
+      await hook({ toolName: TOOL_RECALL, params: { query: `scoped-${tc.mode}` }, toolCallId: `tc-s-${tc.mode}` }, ctx),
+      undefined,
+    );
+    callMode = tc.mode;
+    await assert.rejects(recallTool.execute(`tc-s-${tc.mode}`, { query: `scoped-${tc.mode}` }), tc.pattern);
+    assert.equal(
+      await hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: `tc-sr-${tc.mode}` }, ctx),
+      undefined,
+      `single-tool refusal ${tc.mode} must keep native read allowed`,
+    );
+    assert.equal((await hook({ toolName: "exec", params: {}, toolCallId: `tc-se-${tc.mode}` }, ctx))?.block, true);
+  }
+
+  // 3. Host registration/instance behavior: a second register() with the same api.id+api.version
+  //    propagates call-time revocation to the active hook, while a different api.version stays isolated.
+  const sameVer = registerAgain({ apiId: PLUGIN_ID, apiVersion: "1.0.1" });
+  const otherVer = registerAgain({ apiId: PLUGIN_ID, apiVersion: "1.0.2" });
+  const splitCtx = {
+    agentId: "persona-alpha",
+    sessionKey: "agent:persona-alpha:openresponses-user:s-call-split",
+    runId: "run-split-1",
+  };
+  callMode = "ok";
+  assert.equal(await hook({ toolName: TOOL_RECALL, params: { query: "split-warm" }, toolCallId: "tc-sp-1" }, splitCtx), undefined);
+  assert.equal(await otherVer.hook({ toolName: TOOL_RECALL, params: { query: "other-warm" }, toolCallId: "tc-sp-o1" }, splitCtx), undefined);
+  assert.equal(await hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: "tc-sp-r0" }, splitCtx), undefined);
+
+  callMode = "revoked";
+  const secondRecall = sameVer.factory({ agentId: splitCtx.agentId, sessionKey: splitCtx.sessionKey }).find(
+    (t: any) => t.name === TOOL_RECALL,
+  );
+  await assert.rejects(secondRecall.execute("tc-sp-1", { query: "split-warm" }), /capability_access_revoked/);
+  assert.equal((await hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: "tc-sp-r1" }, splitCtx))?.block, true);
+  clock += PERSONA_CACHE_TTL_MS + 1;
+  assert.equal((await hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: "tc-sp-r2" }, splitCtx))?.block, true);
+  // Different api.version registration remains isolated.
+  assert.equal(await otherVer.hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: "tc-sp-or1" }, splitCtx), undefined);
+
+  // 4. Non-persona agent calling execute() and receiving not_a_persona_agent is not poisoned.
+  const mainCtx = { agentId: "main", sessionKey: "agent:main:user:call-1", runId: "run-main-call" };
+  const mainRecall = factory({ agentId: mainCtx.agentId, sessionKey: mainCtx.sessionKey }).find(
+    (t: any) => t.name === TOOL_RECALL,
+  );
+  await assert.rejects(mainRecall.execute("tc-main-call", { query: "q" }), /not_a_persona_agent/);
+  assert.equal(await hook({ toolName: "read", params: { path: "README.md" }, toolCallId: "tc-main-cr" }, mainCtx), undefined);
+  assert.equal(await hook({ toolName: "exec", params: {}, toolCallId: "tc-main-ce" }, mainCtx), undefined);
+});
