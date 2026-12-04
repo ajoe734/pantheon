@@ -621,26 +621,103 @@ export function createPlugin(deps: PluginDeps = {}) {
             // tools.allow/deny stays the primary control, this only narrows further.
             const cacheKey = sessionCacheKey(ctx.agentId, ctx.sessionKey);
             const known = cacheKey ? personaSessions.get(cacheKey) : undefined;
-            if (!known) {
+            const runIdForObs = event.runId ?? ctx.runId;
+            const llmKey = llmRunCacheKey(ctx.agentId, ctx.sessionKey, runIdForObs);
+            const obs = llmKey ? observedLlmTools.get(llmKey) : undefined;
+            const isObservedPersonaRun = Boolean(
+              obs && obs.tools.length > 0 && now() - obs.observedAtMs <= PLUGIN_RUNTIME_TTL_MS,
+            );
+            if (!known && !(tool === "read" && isObservedPersonaRun)) {
               return undefined;
             }
             // Revocation, expiry, or owner/broker outage denials persist until trusted
             // reauthorization, including after PERSONA_CACHE_TTL_MS has elapsed.
-            if (known.deniedReason) {
+            if (known?.deniedReason) {
               return {
                 block: true,
                 blockReason: `persona session denied (${known.deniedReason}): tool ${tool} is blocked until reauthorized`,
               };
             }
-            // Explicit native-read restrictions (e.g. research_readonly or owner-narrowed read)
-            // also persist until trusted reauthorization rather than failing open on cache expiry.
+            // Native read on known (or llm_input-observed) persona runs must never trust an old
+            // allowNativeRead=true indefinitely: explicit restrictions stay blocked until trusted
+            // reauthorization, and otherwise current owner authority is verified through /authorize
+            // (failing closed when unverifiable).
             if (tool === "read") {
-              if (!known.allowNativeRead) {
+              if (known && !known.allowNativeRead) {
                 return { block: true, blockReason: `tool ${tool} is outside the persona tool profile` };
               }
-              return undefined;
+              const agentId = ctx.agentId;
+              const sessionKey = ctx.sessionKey;
+              const runId = event.runId ?? ctx.runId;
+              const missing = [
+                !agentId ? "agent_id" : "",
+                !sessionKey ? "session_key" : "",
+                !runId ? "run_id" : "",
+              ].filter(Boolean);
+              if (missing.length > 0 || !agentId || !sessionKey || !runId) {
+                api.logger?.warn?.(`${PLUGIN_ID}: ${tool} blocked, missing host identity: ${missing.join(",")}`);
+                return {
+                  block: true,
+                  blockReason: `persona_tools_blocked:missing_host_identity:${missing.join(",")} (missing host identity: agent, session or run id)`,
+                };
+              }
+              try {
+                const authBody: Json = {
+                  tool,
+                  params: event.params ?? {},
+                  agent_id: agentId,
+                  run_id: runId,
+                  session_key: sessionKey,
+                  ...(typeof event.toolCallId === "string" && event.toolCallId.trim()
+                    ? { tool_call_id: event.toolCallId.trim() }
+                    : {}),
+                };
+                const result = await post(
+                  "authorize",
+                  authBody,
+                  config?.authorizeTimeoutMs ?? DEFAULT_AUTHORIZE_TIMEOUT_MS,
+                );
+                if (result["allowed"] !== true) {
+                  rememberSessionDenied(agentId, sessionKey, "broker_not_allowed", known?.purpose);
+                  return { block: true, blockReason: "broker did not allow the call" };
+                }
+                const allowedTools = Array.isArray(result["allowed_tools"])
+                  ? (result["allowed_tools"] as unknown[]).map(String)
+                  : (known ? [...known.tools] : []);
+                const purpose =
+                  typeof result["purpose"] === "string" && result["purpose"].trim()
+                    ? result["purpose"].trim()
+                    : known?.purpose;
+                const allowNativeRead =
+                  typeof result["allow_native_read"] === "boolean"
+                    ? result["allow_native_read"]
+                    : purpose !== "research_readonly";
+                rememberSessionTools(agentId, sessionKey, allowedTools, purpose, allowNativeRead);
+                if (!allowNativeRead) {
+                  return { block: true, blockReason: `tool ${tool} is outside the persona tool profile` };
+                }
+                return undefined;
+              } catch (error) {
+                const reason = recordSessionDenialFromError(agentId, sessionKey, error);
+                if (!known && NON_PERSONA_AGENT_REASONS.has(reason)) {
+                  return undefined;
+                }
+                if (SINGLE_TOOL_DENIAL_REASONS.has(reason)) {
+                  // Narrowing or pin-conflict on native read disables allowNativeRead for this
+                  // session (persisting past cache TTL until trusted reauthorization) without
+                  // poisoning other still-authorized Pantheon tools.
+                  rememberSessionTools(
+                    agentId,
+                    sessionKey,
+                    known ? [...known.tools] : [],
+                    known?.purpose,
+                    false,
+                  );
+                }
+                return { block: true, blockReason: `persona tool blocked: ${reason}` };
+              }
             }
-            if (!known.tools.has(tool)) {
+            if (!known || !known.tools.has(tool)) {
               return { block: true, blockReason: `tool ${tool} is outside the persona tool profile` };
             }
             return undefined;

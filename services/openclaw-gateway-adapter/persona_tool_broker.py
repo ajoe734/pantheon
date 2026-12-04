@@ -1229,7 +1229,8 @@ class PersonaToolBroker:
         try:
             agent = self.resolve_agent(agent_id)
             persona_id = agent["persona_id"]
-            if tool not in PERSONA_BROKERED_TOOLS or not self._profile_allows(agent["profile"], tool):
+            is_native_read_auth = authorize_only and tool == "read"
+            if (tool not in PERSONA_BROKERED_TOOLS and not is_native_read_auth) or not self._profile_allows(agent["profile"], tool):
                 raise BrokerRefusal(403, "tool_outside_profile")
             run = self._store.find_for_session(persona_id, session_key, self._clock())
             if run is None:
@@ -1244,13 +1245,13 @@ class PersonaToolBroker:
                     raise BrokerRefusal(403, "tool_not_allowed_for_purpose")
             elif profile_scope == PURPOSE_RESEARCH_READONLY:
                 raise BrokerRefusal(403, "purpose_not_allowed_for_profile")
-            if run["purpose"] == PURPOSE_PANEL_INTERPRETATION and tool not in PANEL_ALLOWED_TOOLS:
+            if run["purpose"] == PURPOSE_PANEL_INTERPRETATION and not is_native_read_auth and tool not in PANEL_ALLOWED_TOOLS:
                 raise BrokerRefusal(403, "tool_not_allowed_for_purpose")
             if tool == PERSONA_CAPABILITY_SNAPSHOT_TOOL and run["purpose"] not in _CAPABILITY_SNAPSHOT_PURPOSES:
                 raise BrokerRefusal(403, "tool_not_allowed_for_purpose")
             prefetched_owner_data, owner_eff_tools = self._verify_live_run_tool_authority(persona_id, run, tool)
             if authorize_only:
-                if isinstance(tool_call_id, str) and tool_call_id.strip():
+                if not is_native_read_auth and isinstance(tool_call_id, str) and tool_call_id.strip():
                     runtime_meta = (
                         _serialize_plugin_runtime(body_plugin_runtime)
                         if tool == PERSONA_CAPABILITY_SNAPSHOT_TOOL

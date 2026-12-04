@@ -5204,3 +5204,379 @@ def test_p0b_chronological_current_authority_widening_narrowing_expiry_revocatio
     assert cap_owner.get("snap-chron-v2").metadata["profile_revision"] == "rev-2"
     assert cap_owner.get("snap-chron-v3").metadata["profile_revision"] == "rev-3"
     assert "persona_mental_model_read" in cap_owner.get("snap-chron-v2").effective_tools
+
+
+def test_p0b_native_read_direct_authority_bound_ceiling_and_compiled_plugin_roundtrip(tmp_path, monkeypatch):
+    """Chronological direct native read enforcement through broker + compiled plugin + genuine owner HTTP.
+
+    Proves without any intervening brokered refusal:
+    1. Bound historical ceiling (v0 without read stays denied even after v1 widens to add read).
+    2. Broker /authorize enforces current tenant/purpose/session owner authority for native `read`
+       (active allow, narrowing removal, pin conflict, expiry, owner outage, revocation), while
+       `/call` for `read` always fails closed and never stores an authorization row.
+    3. Real compiled `dist/src/index.js` -> real HTTP uvicorn Adapter -> real HTTP uvicorn Persona
+       owner enforces direct native `read` immediately and after +60001ms across revoke, expiry,
+       read removal, and owner outage while preserving active ordinary Persona and non-Persona behavior.
+    """
+    import main as adapter_main
+    from persona_tool_broker import http_capability_get
+
+    persona_client, _, _, upsert_snap, raw_cap_get, _ = _seed_persona_owner_app(tmp_path / "unit", monkeypatch)
+    owner_down = {"fail": False}
+    owner_read_log: List[tuple[str, str, str, Optional[str]]] = []
+
+    def tracked_cap_get(
+        persona_id: str,
+        *,
+        tenant_id: str,
+        run_purpose: str = "daily_cycle",
+        snapshot_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        owner_read_log.append((persona_id, tenant_id, run_purpose, snapshot_id))
+        if owner_down["fail"]:
+            raise CapabilityCallError(503, "persona_owner_unreachable")
+        return raw_cap_get(persona_id, tenant_id=tenant_id, run_purpose=run_purpose, snapshot_id=snapshot_id)
+
+    registry, memory = Registry(), Memory()
+    broker = PersonaToolBroker(
+        BrokerConfig(enabled=True, token=TOKEN, registry_ttl_seconds=0.0),
+        agent_lookup=registry,
+        memory_get=memory,
+        capability_get=tracked_cap_get,
+        gateway_catalog_get=_ok_gateway_catalog(),
+    )
+
+    # 1. Bound ceiling: v0 omits `read`; v1 adds `read`. Session bound to v0 must stay blocked on `read`.
+    upsert_snap(
+        snapshot_id="snap-nr-v0",
+        persona_id=ALPHA,
+        tenant_id="tenant-alpha",
+        generated_at="2026-12-04T01:00:00Z",
+        effective_tools=["persona_memory_recall", "persona_capability_snapshot", "persona_proposal_submit"],
+        metadata={"profile_revision": "rev-nr-0"},
+    )
+    reg_v0 = broker.register_run(ALPHA, "daily_cycle", "s-nr-v0", tenant_id="tenant-alpha")
+    assert reg_v0["snapshot_id"] == "snap-nr-v0"
+    sk0 = "agent:persona-alpha:openai-user:s-nr-v0"
+    v0_read = broker.handle(
+        authorization=f"Bearer {TOKEN}",
+        body={"tool": "read", "agent_id": ALPHA, "run_id": "r-nr-0", "session_key": sk0, "tool_call_id": "tc-nr-0", "params": {"path": "SOUL.md"}},
+        authorize_only=True,
+    )
+    assert v0_read.status_code == 403 and v0_read.body["reason"] == "tool_not_authorized_by_owner"
+
+    upsert_snap(
+        snapshot_id="snap-nr-v1",
+        persona_id=ALPHA,
+        tenant_id="tenant-alpha",
+        generated_at="2026-12-04T02:00:00Z",
+        effective_tools=["read", "persona_memory_recall", "persona_capability_snapshot", "persona_proposal_submit"],
+        metadata={"profile_revision": "rev-nr-1"},
+    )
+    # v0 session STILL stays capped without `read` even after v1 widened.
+    v0_read_after_v1 = broker.handle(
+        authorization=f"Bearer {TOKEN}",
+        body={"tool": "read", "agent_id": ALPHA, "run_id": "r-nr-0", "session_key": sk0, "tool_call_id": "tc-nr-0b", "params": {"path": "SOUL.md"}},
+        authorize_only=True,
+    )
+    assert v0_read_after_v1.status_code == 403 and v0_read_after_v1.body["reason"] == "tool_not_authorized_by_owner"
+
+    # New v1 session authorizes native `read` cleanly, but `/call` for `read` ALWAYS fails closed.
+    reg_v1 = broker.register_run(ALPHA, "daily_cycle", "s-nr-v1", tenant_id="tenant-alpha")
+    assert reg_v1["snapshot_id"] == "snap-nr-v1"
+    sk1 = "agent:persona-alpha:openai-user:s-nr-v1"
+    owner_read_log.clear()
+    v1_read_auth = broker.handle(
+        authorization=f"Bearer {TOKEN}",
+        body={"tool": "read", "agent_id": ALPHA, "run_id": "r-nr-1", "session_key": sk1, "tool_call_id": "tc-nr-1", "params": {"path": "SOUL.md"}},
+        authorize_only=True,
+    )
+    assert v1_read_auth.status_code == 200
+    assert v1_read_auth.body["allowed"] is True and v1_read_auth.body["allow_native_read"] is True
+    assert "read" not in v1_read_auth.body["allowed_tools"]
+    assert len(owner_read_log) == 1
+    v1_read_call = broker.handle(
+        authorization=f"Bearer {TOKEN}",
+        body={"tool": "read", "agent_id": ALPHA, "run_id": "r-nr-1", "session_key": sk1, "tool_call_id": "tc-nr-1", "params": {"path": "SOUL.md"}},
+    )
+    assert v1_read_call.status_code == 403 and v1_read_call.body["reason"] == "call_not_authorized_by_hook"
+
+    # Panel interpretation keeps native `read` authorization working.
+    broker.register_run(ALPHA, "panel_interpretation", "s-nr-panel")
+    panel_read_auth = broker.handle(
+        authorization=f"Bearer {TOKEN}",
+        body={"tool": "read", "agent_id": ALPHA, "run_id": "r-nr-p", "session_key": "agent:persona-alpha:openai-user:s-nr-panel", "params": {"path": "SOUL.md"}},
+        authorize_only=True,
+    )
+    assert panel_read_auth.status_code == 200 and panel_read_auth.body["allow_native_read"] is True
+
+    # Chronological on v1 session with NO intervening brokered call:
+    # narrowing (remove `read`) -> pin conflict -> expiry -> owner outage -> revocation.
+    upsert_snap(
+        snapshot_id="snap-nr-v2-narrow",
+        persona_id=ALPHA,
+        tenant_id="tenant-alpha",
+        generated_at="2026-12-04T03:00:00Z",
+        effective_tools=["persona_memory_recall", "persona_capability_snapshot", "persona_proposal_submit"],
+        metadata={"profile_revision": "rev-nr-2"},
+    )
+    narrow_read = broker.handle(
+        authorization=f"Bearer {TOKEN}",
+        body={"tool": "read", "agent_id": ALPHA, "run_id": "r-nr-1", "session_key": sk1, "params": {"path": "SOUL.md"}},
+        authorize_only=True,
+    )
+    assert narrow_read.status_code == 403 and narrow_read.body["reason"] == "tool_not_authorized_by_owner"
+    # Recall stays allowed on same session.
+    assert call(broker, "persona_memory_recall", {"query": "still-ok"}, agent=ALPHA, run_id="r-nr-1", session_key=sk1).status_code == 200
+
+    upsert_snap(
+        snapshot_id="snap-nr-v2b-pin",
+        persona_id=ALPHA,
+        tenant_id="tenant-alpha",
+        generated_at="2026-12-04T03:30:00Z",
+        effective_tools=["read", "persona_memory_recall", "persona_capability_snapshot", "persona_proposal_submit"],
+        metadata={
+            "profile_revision": "rev-nr-2b",
+            "tool_pins": {"read": {"schema_digest": "sha256:drifted", "server_id": "core", "pin_conflict": "schema_digest_mismatch"}},
+        },
+    )
+    pin_read = broker.handle(
+        authorization=f"Bearer {TOKEN}",
+        body={"tool": "read", "agent_id": ALPHA, "run_id": "r-nr-1", "session_key": sk1, "params": {"path": "SOUL.md"}},
+        authorize_only=True,
+    )
+    assert pin_read.status_code == 403 and pin_read.body["reason"] == "schema_digest_mismatch"
+
+    upsert_snap(
+        snapshot_id="snap-nr-v3-expired",
+        persona_id=ALPHA,
+        tenant_id="tenant-alpha",
+        generated_at="2026-12-04T04:00:00Z",
+        effective_tools=["read", "persona_memory_recall", "persona_capability_snapshot", "persona_proposal_submit"],
+        metadata={"profile_revision": "rev-nr-3", "expires_at": "2020-01-01T00:00:00Z"},
+    )
+    exp_read = broker.handle(
+        authorization=f"Bearer {TOKEN}",
+        body={"tool": "read", "agent_id": ALPHA, "run_id": "r-nr-1", "session_key": sk1, "params": {"path": "SOUL.md"}},
+        authorize_only=True,
+    )
+    assert exp_read.status_code == 403 and exp_read.body["reason"] == "capability_expired"
+
+    owner_down["fail"] = True
+    outage_read = broker.handle(
+        authorization=f"Bearer {TOKEN}",
+        body={"tool": "read", "agent_id": ALPHA, "run_id": "r-nr-1", "session_key": sk1, "params": {"path": "SOUL.md"}},
+        authorize_only=True,
+    )
+    assert outage_read.status_code == 503 and outage_read.body["reason"] == "capability_owner_unavailable"
+    owner_down["fail"] = False
+
+    upsert_snap(
+        snapshot_id="snap-nr-v4-revoked",
+        persona_id=ALPHA,
+        tenant_id="tenant-alpha",
+        generated_at="2026-12-04T05:00:00Z",
+        effective_tools=[],
+        metadata={"profile_revision": "rev-nr-4", "access_status": "revoked"},
+    )
+    rev_read = broker.handle(
+        authorization=f"Bearer {TOKEN}",
+        body={"tool": "read", "agent_id": ALPHA, "run_id": "r-nr-1", "session_key": sk1, "params": {"path": "SOUL.md"}},
+        authorize_only=True,
+    )
+    assert rev_read.status_code == 403 and rev_read.body["reason"] == "capability_access_revoked"
+
+    # 2. Real compiled Node.js plugin (dist/src/index.js) + real HTTP uvicorn Adapter + real HTTP uvicorn Persona owner.
+    import httpx
+
+    plugin_path = _build_plugin()
+    live_client, _, _, live_upsert_snap, _, _ = _seed_persona_owner_app(tmp_path / "live_nr", monkeypatch)
+    live_upsert_snap(
+        snapshot_id="cap-live-nr-v1",
+        persona_id=ALPHA,
+        tenant_id="tenant-alpha",
+        generated_at="2026-12-04T01:00:00Z",
+        effective_tools=["read", "persona_memory_recall", "persona_capability_snapshot", "persona_proposal_submit"],
+        metadata={"profile_revision": "live-rev-1"},
+    )
+    p_server, p_thread, p_port = _serve(live_client.app)
+
+    live_broker_tok = "live-nr-broker-tok"
+    live_adapter_tok = "live-nr-adapter-tok"
+    live_owner_down = {"fail": False}
+    live_broker_cfg = BrokerConfig(
+        enabled=True,
+        token=live_broker_tok,
+        persona_api_url=f"http://127.0.0.1:{p_port}",
+        persona_auth_token="p0b-persona-svc-token",
+        registry_ttl_seconds=0.0,
+    )
+    raw_http_cap = http_capability_get(live_broker_cfg)
+    live_owner_hits: List[str] = []
+
+    def gated_http_cap(persona_id: str, *, tenant_id: str, run_purpose: str = "daily_cycle", snapshot_id: Optional[str] = None):
+        live_owner_hits.append(f"{persona_id}:{run_purpose}:{snapshot_id}")
+        if live_owner_down["fail"]:
+            raise CapabilityCallError(503, "persona_owner_unreachable")
+        return raw_http_cap(persona_id, tenant_id=tenant_id, run_purpose=run_purpose, snapshot_id=snapshot_id)
+
+    live_broker = PersonaToolBroker(
+        live_broker_cfg,
+        agent_lookup=Registry(),
+        memory_get=Memory(),
+        capability_get=gated_http_cap,
+        gateway_catalog_get=_ok_gateway_catalog(),
+    )
+    monkeypatch.setattr(adapter_main, "_ASSISTANT_SERVICE_TOKEN", live_adapter_tok)
+    monkeypatch.setattr(adapter_main, "_ASSISTANT_SERVICE_AUTH_REQUIRED", True)
+    monkeypatch.setattr(adapter_main, "_PERSONA_TOOL_BROKER_CONFIG", live_broker_cfg)
+    monkeypatch.setattr(adapter_main, "_PERSONA_TOOL_BROKER", live_broker)
+    a_server, a_thread, a_port = _serve(adapter_main.app)
+
+    two_stage_driver = tmp_path / "live_nr_two_stage.mjs"
+    two_stage_driver.write_text(
+        """
+import { pathToFileURL } from "node:url";
+import { createInterface } from "node:readline";
+const { config, pluginPath } = JSON.parse(process.argv[2]);
+const mod = await import(pathToFileURL(pluginPath).href);
+let clock = 1_700_000_000_000;
+const plugin = mod.createPlugin({ now: () => clock, env: {} });
+let hook;
+plugin.register({
+  id: "pantheon-persona-tools",
+  version: "1.0.1",
+  pluginConfig: config,
+  registerTool() {},
+  on(name, h) { if (name === "before_tool_call") hook = h; },
+});
+const rl = createInterface({ input: process.stdin });
+for await (const line of rl) {
+  const cmd = JSON.parse(line);
+  if (cmd.advanceMs) clock += cmd.advanceMs;
+  const ctx = { agentId: cmd.agentId, sessionKey: cmd.sessionKey, runId: cmd.runId };
+  const verdict = await hook(
+    { toolName: cmd.tool, params: cmd.params ?? {}, runId: cmd.runId, toolCallId: cmd.toolCallId },
+    ctx,
+  );
+  process.stdout.write(JSON.stringify({ blocked: Boolean(verdict?.block), reason: verdict?.blockReason ?? null }) + "\\n");
+}
+""",
+        encoding="utf-8",
+    )
+
+    def register_live_run(session_user: str) -> str:
+        resp = httpx.post(
+            f"http://127.0.0.1:{a_port}/api/openclaw-adapter/agents/persona-tools/runs",
+            headers={"X-Pantheon-Service-Token": live_adapter_tok},
+            json={"persona_id": ALPHA, "purpose": "daily_cycle", "session_user": session_user, "tenant_id": "tenant-alpha"},
+        )
+        assert resp.status_code == 201, resp.text
+        return f"agent:{ALPHA}:openresponses-user:{session_user}"
+
+    proc = subprocess.Popen(
+        [
+            "node",
+            str(two_stage_driver),
+            json.dumps({
+                "config": {
+                    "brokerUrl": f"http://127.0.0.1:{a_port}/internal/persona-tools/v1",
+                    "brokerToken": live_broker_tok,
+                },
+                "pluginPath": str(plugin_path),
+            }),
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+    def step(cmd: Dict[str, Any]) -> Dict[str, Any]:
+        assert proc.stdin is not None and proc.stdout is not None
+        proc.stdin.write(json.dumps(cmd) + "\n")
+        proc.stdin.flush()
+        line = proc.stdout.readline()
+        assert line, f"driver exited unexpectedly: {proc.stderr.read() if proc.stderr else ''}"
+        return json.loads(line)
+
+    try:
+        # Register 4 active sessions while v1 is active, so each chronological transition tests direct
+        # native `read` without ANY intervening brokered refusal.
+        sk_active = register_live_run("s-live-nr-active")
+        sk_narrow = register_live_run("s-live-nr-narrow")
+        sk_outage = register_live_run("s-live-nr-outage")
+        sk_exp = register_live_run("s-live-nr-exp")
+        sk_rev = register_live_run("s-live-nr-rev")
+
+        # Warm all 5 sessions with recall (allow_native_read=true) and prove active native read works immediately & after +60001ms.
+        for idx, sk in enumerate((sk_active, sk_narrow, sk_outage, sk_exp, sk_rev), start=1):
+            assert step({"agentId": ALPHA, "sessionKey": sk, "runId": f"r-l-{idx}", "tool": "persona_memory_recall", "params": {"query": "warm"}, "toolCallId": f"tc-w-{idx}"})["blocked"] is False
+        live_owner_hits.clear()
+        assert step({"agentId": ALPHA, "sessionKey": sk_active, "runId": "r-l-1", "tool": "read", "params": {"path": "SOUL.md"}, "toolCallId": "tc-ra-1"})["blocked"] is False
+        assert step({"agentId": ALPHA, "sessionKey": sk_active, "runId": "r-l-1", "tool": "read", "params": {"path": "SOUL.md"}, "toolCallId": "tc-ra-2", "advanceMs": 60001})["blocked"] is False
+        assert step({"agentId": "main", "sessionKey": "agent:main:user:1", "runId": "r-main", "tool": "read", "params": {"path": "README.md"}, "toolCallId": "tc-m1"})["blocked"] is False
+        assert len(live_owner_hits) == 2  # 2 direct reads for persona-alpha, 0 for main
+
+        # Transition A: owner outage -> direct native read fails closed immediately & after +60001ms.
+        live_owner_down["fail"] = True
+        hits_before = len(live_owner_hits)
+        r_out = step({"agentId": ALPHA, "sessionKey": sk_outage, "runId": "r-l-3", "tool": "read", "params": {"path": "SOUL.md"}, "toolCallId": "tc-ro-1"})
+        assert r_out["blocked"] is True and "capability_owner_unavailable" in (r_out["reason"] or "")
+        assert len(live_owner_hits) == hits_before + 1
+        assert step({"agentId": ALPHA, "sessionKey": sk_outage, "runId": "r-l-3", "tool": "read", "params": {"path": "SOUL.md"}, "toolCallId": "tc-ro-2", "advanceMs": 60001})["blocked"] is True
+        live_owner_down["fail"] = False
+
+        # Transition B: narrowing removes `read` -> direct native read blocked immediately & after +60001ms, recall stays allowed.
+        live_upsert_snap(
+            snapshot_id="cap-live-nr-v2-narrow",
+            persona_id=ALPHA,
+            tenant_id="tenant-alpha",
+            generated_at="2026-12-04T02:00:00Z",
+            effective_tools=["persona_memory_recall", "persona_capability_snapshot", "persona_proposal_submit"],
+            metadata={"profile_revision": "live-rev-2"},
+        )
+        hits_before = len(live_owner_hits)
+        r_nar = step({"agentId": ALPHA, "sessionKey": sk_narrow, "runId": "r-l-2", "tool": "read", "params": {"path": "SOUL.md"}, "toolCallId": "tc-rn-1"})
+        assert r_nar["blocked"] is True and "tool_not_authorized_by_owner" in (r_nar["reason"] or "")
+        assert len(live_owner_hits) == hits_before + 1
+        assert step({"agentId": ALPHA, "sessionKey": sk_narrow, "runId": "r-l-2", "tool": "read", "params": {"path": "SOUL.md"}, "toolCallId": "tc-rn-2", "advanceMs": 60001})["blocked"] is True
+        assert step({"agentId": ALPHA, "sessionKey": sk_narrow, "runId": "r-l-2", "tool": "persona_memory_recall", "params": {"query": "still-ok"}, "toolCallId": "tc-rn-rec"})["blocked"] is False
+
+        # Transition C: expiry -> direct native read blocked immediately & after +60001ms.
+        live_upsert_snap(
+            snapshot_id="cap-live-nr-v3-expired",
+            persona_id=ALPHA,
+            tenant_id="tenant-alpha",
+            generated_at="2026-12-04T03:00:00Z",
+            effective_tools=["read", "persona_memory_recall", "persona_capability_snapshot", "persona_proposal_submit"],
+            metadata={"profile_revision": "live-rev-3", "expires_at": "2020-01-01T00:00:00Z"},
+        )
+        hits_before = len(live_owner_hits)
+        r_exp = step({"agentId": ALPHA, "sessionKey": sk_exp, "runId": "r-l-4", "tool": "read", "params": {"path": "SOUL.md"}, "toolCallId": "tc-re-1"})
+        assert r_exp["blocked"] is True and "capability_expired" in (r_exp["reason"] or "")
+        assert len(live_owner_hits) == hits_before + 1
+        assert step({"agentId": ALPHA, "sessionKey": sk_exp, "runId": "r-l-4", "tool": "read", "params": {"path": "SOUL.md"}, "toolCallId": "tc-re-2", "advanceMs": 60001})["blocked"] is True
+
+        # Transition D: revocation -> direct native read blocked immediately & after +60001ms.
+        live_upsert_snap(
+            snapshot_id="cap-live-nr-v4-revoked",
+            persona_id=ALPHA,
+            tenant_id="tenant-alpha",
+            generated_at="2026-12-04T04:00:00Z",
+            effective_tools=[],
+            metadata={"profile_revision": "live-rev-4", "access_status": "revoked"},
+        )
+        hits_before = len(live_owner_hits)
+        r_rev = step({"agentId": ALPHA, "sessionKey": sk_rev, "runId": "r-l-5", "tool": "read", "params": {"path": "SOUL.md"}, "toolCallId": "tc-rr-1"})
+        assert r_rev["blocked"] is True and "capability_access_revoked" in (r_rev["reason"] or "")
+        assert len(live_owner_hits) == hits_before + 1
+        assert step({"agentId": ALPHA, "sessionKey": sk_rev, "runId": "r-l-5", "tool": "read", "params": {"path": "SOUL.md"}, "toolCallId": "tc-rr-2", "advanceMs": 60001})["blocked"] is True
+    finally:
+        if proc.stdin:
+            proc.stdin.close()
+        proc.wait(timeout=15)
+        a_server.should_exit = True
+        p_server.should_exit = True
+        a_thread.join(timeout=10)
+        p_thread.join(timeout=10)

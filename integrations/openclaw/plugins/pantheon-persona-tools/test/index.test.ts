@@ -937,3 +937,227 @@ test("call-time revocation, expiry, and outage propagate to session denial past 
   assert.equal(await hook({ toolName: "read", params: { path: "README.md" }, toolCallId: "tc-main-cr" }, mainCtx), undefined);
   assert.equal(await hook({ toolName: "exec", params: {}, toolCallId: "tc-main-ce" }, mainCtx), undefined);
 });
+
+test("direct native read verifies current broker/owner authority without an intervening brokered refusal, including after 60001ms", async () => {
+  type AuthMode =
+    | "active"
+    | "revoked"
+    | "expired"
+    | "read_removed_403"
+    | "read_removed_200_flag"
+    | "read_pin_conflict"
+    | "owner_unavailable"
+    | "broker_down"
+    | "not_allowed";
+
+  let clock = 1_700_000_000_000;
+  let mode: AuthMode = "active";
+  const { calls, hook, llmInputHook } = harness({
+    apiId: PLUGIN_ID,
+    apiVersion: "1.0.1",
+    now: () => clock,
+    respond: (call) => {
+      if (call.body.agent_id === "main") {
+        return { status: 403, body: { error: "refused", reason: "not_a_persona_agent" } };
+      }
+      if (call.url.endsWith("/authorize")) {
+        if (mode === "revoked") {
+          return { status: 403, body: { error: "refused", reason: "capability_access_revoked" } };
+        }
+        if (mode === "expired") {
+          return { status: 403, body: { error: "refused", reason: "capability_expired" } };
+        }
+        if (mode === "owner_unavailable") {
+          return { status: 503, body: { error: "refused", reason: "capability_owner_unavailable" } };
+        }
+        if (mode === "broker_down") {
+          return Promise.reject(new Error("ECONNREFUSED"));
+        }
+        if (mode === "not_allowed") {
+          return { status: 200, body: { allowed: false } };
+        }
+        if (mode === "read_removed_403") {
+          if (call.body.tool === "read") {
+            return { status: 403, body: { error: "refused", reason: "tool_not_authorized_by_owner" } };
+          }
+          return {
+            status: 200,
+            body: {
+              allowed: true,
+              persona_id: "persona-alpha",
+              purpose: "daily_cycle",
+              allowed_tools: [TOOL_RECALL, TOOL_CAPABILITY_SNAPSHOT],
+              allow_native_read: false,
+            },
+          };
+        }
+        if (mode === "read_pin_conflict") {
+          if (call.body.tool === "read") {
+            return { status: 403, body: { error: "refused", reason: "schema_digest_mismatch" } };
+          }
+          return {
+            status: 200,
+            body: {
+              allowed: true,
+              persona_id: "persona-alpha",
+              purpose: "daily_cycle",
+              allowed_tools: [TOOL_RECALL, TOOL_CAPABILITY_SNAPSHOT],
+              allow_native_read: false,
+            },
+          };
+        }
+        if (mode === "read_removed_200_flag") {
+          return {
+            status: 200,
+            body: {
+              allowed: true,
+              persona_id: "persona-alpha",
+              purpose: "daily_cycle",
+              allowed_tools: [TOOL_RECALL, TOOL_CAPABILITY_SNAPSHOT],
+              allow_native_read: false,
+            },
+          };
+        }
+        return {
+          status: 200,
+          body: {
+            allowed: true,
+            persona_id: "persona-alpha",
+            purpose: "daily_cycle",
+            allowed_tools: [TOOL_RECALL, TOOL_CAPABILITY_SNAPSHOT],
+            allow_native_read: true,
+          },
+        };
+      }
+      return { status: 200, body: { status: "ok", result: {} } };
+    },
+  });
+
+  // 1. Chronological grant -> direct transition to revoke / expiry / read removal / pin conflict /
+  //    owner outage / broker outage / not_allowed -> direct native read with ZERO intervening
+  //    brokered calls, both immediately and when first invoked after +60001ms.
+  const cases: Array<{ mode: AuthMode; expectRecallStillAllowed?: boolean; reasonMatch: RegExp }> = [
+    { mode: "revoked", reasonMatch: /capability_access_revoked/ },
+    { mode: "expired", reasonMatch: /capability_expired/ },
+    { mode: "read_removed_403", expectRecallStillAllowed: true, reasonMatch: /tool_not_authorized_by_owner/ },
+    { mode: "read_removed_200_flag", expectRecallStillAllowed: true, reasonMatch: /outside the persona tool profile/ },
+    { mode: "read_pin_conflict", expectRecallStillAllowed: true, reasonMatch: /schema_digest_mismatch/ },
+    { mode: "owner_unavailable", reasonMatch: /capability_owner_unavailable/ },
+    { mode: "broker_down", reasonMatch: /broker_unreachable_or_timed_out/ },
+    { mode: "not_allowed", reasonMatch: /broker did not allow/ },
+  ];
+
+  for (const tc of cases) {
+    // 1a. Immediate direct native read after authority change (no intervening brokered call).
+    const ctxImmediate = {
+      agentId: "persona-alpha",
+      sessionKey: `agent:persona-alpha:openresponses-user:s-direct-imm-${tc.mode}`,
+      runId: `run-imm-${tc.mode}`,
+    };
+    mode = "active";
+    assert.equal(
+      await hook({ toolName: TOOL_RECALL, params: { query: "warm" }, toolCallId: `tc-w-${tc.mode}` }, ctxImmediate),
+      undefined,
+    );
+    const beforeActiveRead = calls.length;
+    assert.equal(await hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: `tc-ra-${tc.mode}` }, ctxImmediate), undefined);
+    assert.equal(calls.length, beforeActiveRead + 1);
+    assert.equal(calls[calls.length - 1]!.body.tool, "read");
+
+    // Flip owner/broker authority WITHOUT calling any Pantheon tool first.
+    mode = tc.mode;
+    const beforeDeniedRead = calls.length;
+    const immBlocked = await hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: `tc-ri-${tc.mode}` }, ctxImmediate);
+    assert.equal(immBlocked?.block, true, `immediate direct read must block for ${tc.mode}`);
+    assert.match(immBlocked?.blockReason ?? "", tc.reasonMatch);
+    assert.equal(calls.length, beforeDeniedRead + 1, `direct read must consult broker/owner for ${tc.mode}`);
+    assert.equal(calls[calls.length - 1]!.body.tool, "read");
+
+    // Must remain blocked after PERSONA_CACHE_TTL_MS + 1 (60001ms) and much later.
+    clock += PERSONA_CACHE_TTL_MS + 1;
+    const afterTtlBlocked = await hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: `tc-rt-${tc.mode}` }, ctxImmediate);
+    assert.equal(afterTtlBlocked?.block, true, `post-60001ms direct read must stay blocked for ${tc.mode}`);
+    clock += PERSONA_CACHE_TTL_MS * 10;
+    const longAfterTtlBlocked = await hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: `tc-rl-${tc.mode}` }, ctxImmediate);
+    assert.equal(longAfterTtlBlocked?.block, true, `long post-TTL direct read must stay blocked for ${tc.mode}`);
+
+    if (tc.expectRecallStillAllowed) {
+      assert.equal(
+        await hook({ toolName: TOOL_RECALL, params: { query: "still-ok" }, toolCallId: `tc-rec-${tc.mode}` }, ctxImmediate),
+        undefined,
+        `single-tool read denial (${tc.mode}) must keep still-authorized recall working`,
+      );
+      assert.equal((await hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: `tc-r-still-${tc.mode}` }, ctxImmediate))?.block, true);
+    }
+
+    // 1b. Delayed first direct native read AFTER +60001ms (no intervening brokered call at all).
+    const ctxDelayed = {
+      agentId: "persona-alpha",
+      sessionKey: `agent:persona-alpha:openresponses-user:s-direct-del-${tc.mode}`,
+      runId: `run-del-${tc.mode}`,
+    };
+    mode = "active";
+    assert.equal(
+      await hook({ toolName: TOOL_RECALL, params: { query: "warm-del" }, toolCallId: `tc-wd-${tc.mode}` }, ctxDelayed),
+      undefined,
+    );
+    mode = tc.mode;
+    clock += PERSONA_CACHE_TTL_MS + 1;
+    const beforeDelayedRead = calls.length;
+    const delayedBlocked = await hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: `tc-rd-${tc.mode}` }, ctxDelayed);
+    assert.equal(delayedBlocked?.block, true, `first direct read after 60001ms must block for ${tc.mode}`);
+    assert.match(delayedBlocked?.blockReason ?? "", tc.reasonMatch);
+    assert.equal(calls.length, beforeDelayedRead + 1);
+    assert.equal(calls[calls.length - 1]!.body.tool, "read");
+  }
+
+  // 2. Active ordinary Persona session: direct native read remains allowed immediately and after +60001ms,
+  //    re-checking broker authority each time; missing host runId fails closed.
+  const activeCtx = {
+    agentId: "persona-alpha",
+    sessionKey: "agent:persona-alpha:openresponses-user:s-direct-active",
+    runId: "run-direct-active",
+  };
+  mode = "active";
+  assert.equal(await hook({ toolName: TOOL_RECALL, params: { query: "warm-active" }, toolCallId: "tc-act-w" }, activeCtx), undefined);
+  assert.equal(await hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: "tc-act-r1" }, activeCtx), undefined);
+  clock += PERSONA_CACHE_TTL_MS + 1;
+  const beforePostTtlActiveRead = calls.length;
+  assert.equal(await hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: "tc-act-r2" }, activeCtx), undefined);
+  assert.equal(calls.length, beforePostTtlActiveRead + 1);
+  assert.equal(calls[calls.length - 1]!.body.tool, "read");
+  const missingRunIdRead = await hook(
+    { toolName: "read", params: { path: "SOUL.md" } },
+    { agentId: activeCtx.agentId, sessionKey: activeCtx.sessionKey },
+  );
+  assert.equal(missingRunIdRead?.block, true);
+  assert.match(missingRunIdRead?.blockReason ?? "", /missing_host_identity:run_id/);
+
+  // 3. Cold llm_input-observed Persona session calling native read as its VERY FIRST tool call
+  //    enforces live broker authority and blocks immediately & after +60001ms when revoked.
+  const coldObsCtx = {
+    agentId: "persona-alpha",
+    sessionKey: "agent:persona-alpha:openresponses-user:s-cold-obs-read",
+    runId: "run-cold-obs-1",
+  };
+  await llmInputHook(
+    {
+      runId: coldObsCtx.runId,
+      tools: [{ name: TOOL_RECALL, description: "Recall", parameters: TOOL_SPECS[0]!.parameters }],
+    },
+    coldObsCtx,
+  );
+  mode = "revoked";
+  const coldReadBlocked = await hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: "tc-cold-obs-r1" }, coldObsCtx);
+  assert.equal(coldReadBlocked?.block, true);
+  assert.match(coldReadBlocked?.blockReason ?? "", /capability_access_revoked/);
+  clock += PERSONA_CACHE_TTL_MS + 1;
+  assert.equal((await hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: "tc-cold-obs-r2" }, coldObsCtx))?.block, true);
+
+  // 4. Non-persona agent remains completely untouched with 0 broker calls.
+  const mainCtx = { agentId: "main", sessionKey: "agent:main:user:direct-1", runId: "run-main-direct" };
+  const callsBeforeMain = calls.length;
+  assert.equal(await hook({ toolName: "read", params: { path: "README.md" }, toolCallId: "tc-main-dr" }, mainCtx), undefined);
+  assert.equal(await hook({ toolName: "exec", params: {}, toolCallId: "tc-main-de" }, mainCtx), undefined);
+  assert.equal(calls.length, callsBeforeMain);
+});
