@@ -375,6 +375,58 @@ def _bound_prior_submission_excerpts(observe: Mapping[str, Any], max_excerpt_byt
     return {**observe, "meeting_actions": {**actions, "runnable": new_runnable}}
 
 
+def _project_observe_for_prompt(observe: Mapping[str, Any]) -> dict[str, Any]:
+    """Replace byte-identical nested Observe copies with anchors for prompt rendering only.
+
+    Persisted Observe bundles are never mutated. Telemetry rows repeat virtual
+    books already present under Observe.books and recent pool observations
+    already present under Observe.observations.
+    """
+    projected = dict(observe)
+    telemetry = observe.get("telemetry")
+    if not isinstance(telemetry, list) or not telemetry:
+        return projected
+    books = observe.get("books") if isinstance(observe.get("books"), Mapping) else {}
+    observations = observe.get("observations") if isinstance(observe.get("observations"), list) else []
+    changed = False
+    new_telemetry = []
+    for row in telemetry:
+        if not isinstance(row, Mapping):
+            new_telemetry.append(row)
+            continue
+        new_row = dict(row)
+        row_changed = False
+        if books and isinstance(row.get("member_virtual_books"), list):
+            new_books = []
+            books_changed = False
+            for book in row["member_virtual_books"]:
+                mid = (book.get("member_id") or book.get("artifact_id")) if isinstance(book, Mapping) else None
+                if isinstance(mid, str) and mid and mid in books and books[mid] == book:
+                    anchor = {"observe_ref": f"Observe.books[{mid}]"}
+                    if len(_prompt_json(anchor).encode("utf-8")) < len(_prompt_json(book).encode("utf-8")):
+                        new_books.append(anchor)
+                        books_changed = True
+                        continue
+                new_books.append(book)
+            if books_changed:
+                new_row["member_virtual_books"] = new_books
+                row_changed = True
+        if observations and row.get("pool_observations") == observations:
+            anchor = {"observe_ref": "Observe.observations"}
+            if len(_prompt_json(anchor).encode("utf-8")) < len(_prompt_json(row["pool_observations"]).encode("utf-8")):
+                new_row["pool_observations"] = anchor
+                row_changed = True
+        if row_changed:
+            changed = True
+            new_telemetry.append(new_row)
+        else:
+            new_telemetry.append(row)
+    if not changed:
+        return projected
+    projected["telemetry"] = new_telemetry
+    return projected
+
+
 def _bound_action_source_excerpts(observe: Mapping[str, Any], limit: int) -> dict:
     """Prompt previews only; every selectable snapshot identity and stored Observe survive."""
     result = copy.deepcopy(observe)
@@ -382,9 +434,10 @@ def _bound_action_source_excerpts(observe: Mapping[str, Any], limit: int) -> dic
         for row in (result.get("meeting_actions") or {}).get(lane, []):
             for ref in row.get("evidence_refs", []):
                 text = ref.get("excerpt")
-                if isinstance(text, str) and len(text.encode()) > limit:
-                    if limit:
-                        ref.update(excerpt=_truncate_utf8(text, limit), excerpt_truncated=True)
+                if isinstance(text, str) and len(text.encode("utf-8")) > limit:
+                    kept = _truncate_utf8(text, limit) if limit else ""
+                    if kept:
+                        ref.update(excerpt=kept, excerpt_truncated=True)
                     else:
                         ref.pop("excerpt", None)
                         ref.pop("excerpt_truncated", None)
@@ -393,28 +446,64 @@ def _bound_action_source_excerpts(observe: Mapping[str, Any], limit: int) -> dic
 
 
 def _compact_action_snapshot_fields(observe: Mapping[str, Any]) -> dict:
-    """Group repeated snapshot fields in a large prompt; keep exact digests on every reference.
+    """Group repeated meeting snapshot fields in an over-budget prompt without losing identity.
 
-    A checksum with multiple meeting identities stays expanded. Selection still
-    resolves against the full stored allowlist, never against a model lookup.
+    Each distinct (kind, checksum, meeting_id, case_file_id) tuple appearing two or more
+    times on a ticket gets a compact snapshot key in ``source_snapshots``; each grouped
+    reference retains ``snapshot`` and ``artifact_id`` (plus any bounded excerpt). Singleton
+    or non-meeting references stay expanded. Selection still resolves against the full
+    stored allowlist, never against a model lookup.
     """
     result = copy.deepcopy(observe)
     for lane in ("runnable", "verified_results"):
         for row in (result.get("meeting_actions") or {}).get(lane, []):
             refs = row.get("evidence_refs", [])
-            snapshots = {}
+            counts: dict[tuple[Any, ...], int] = {}
             for ref in refs:
-                if ref.get("kind") == "meeting_case_item":
-                    identity = {k: ref[k] for k in ("meeting_id", "case_file_id") if k in ref}
-                    snapshots.setdefault(ref["checksum"], []).append(identity)
-            grouped = {checksum: values[0] for checksum, values in snapshots.items()
-                       if all(v == values[0] for v in values)}
-            if grouped:
+                if (isinstance(ref, Mapping) and ref.get("kind") == "meeting_case_item"
+                        and "snapshot" not in ref
+                        and isinstance(ref.get("checksum"), str) and ref["checksum"]
+                        and isinstance(ref.get("artifact_id"), str) and ref["artifact_id"]):
+                    key = (ref["kind"], ref["checksum"], ref.get("meeting_id"), ref.get("case_file_id"))
+                    counts[key] = counts.get(key, 0) + 1
+            existing = row.get("source_snapshots")
+            grouped = dict(existing) if isinstance(existing, Mapping) else {}
+            key_to_sid: dict[tuple[Any, ...], str] = {}
+            next_idx = 1
+            for key, count in counts.items():
+                if count < 2:
+                    continue
+                while f"s{next_idx}" in grouped:
+                    next_idx += 1
+                sid = f"s{next_idx}"
+                next_idx += 1
+                kind, checksum, meeting_id, case_file_id = key
+                entry: dict[str, Any] = {"kind": kind, "checksum": checksum}
+                if meeting_id is not None:
+                    entry["meeting_id"] = meeting_id
+                if case_file_id is not None:
+                    entry["case_file_id"] = case_file_id
+                grouped[sid] = entry
+                key_to_sid[key] = sid
+            if key_to_sid:
                 row["source_snapshots"] = grouped
+                new_refs = []
                 for ref in refs:
-                    if ref.get("kind") == "meeting_case_item" and ref.get("checksum") in grouped:
-                        ref.pop("meeting_id", None)
-                        ref.pop("case_file_id", None)
+                    if (isinstance(ref, Mapping) and ref.get("kind") == "meeting_case_item"
+                            and "snapshot" not in ref
+                            and isinstance(ref.get("checksum"), str) and ref["checksum"]
+                            and isinstance(ref.get("artifact_id"), str) and ref["artifact_id"]):
+                        key = (ref["kind"], ref["checksum"], ref.get("meeting_id"), ref.get("case_file_id"))
+                        sid = key_to_sid.get(key)
+                        if sid is not None:
+                            compact_ref: dict[str, Any] = {"snapshot": sid}
+                            for field, val in ref.items():
+                                if field not in ("kind", "checksum", "meeting_id", "case_file_id"):
+                                    compact_ref[field] = val
+                            new_refs.append(compact_ref)
+                            continue
+                    new_refs.append(ref)
+                row["evidence_refs"] = new_refs
             prior = row.get("prior_submission") or {}
             for ref in prior.get("evidence_refs", []):
                 if ref.get("excerpt_truncated") and not ref.get("excerpt"):
@@ -474,9 +563,9 @@ def _render_case_file_prompt(persona: Mapping[str, Any], observe_for_prompt: Map
         "Use only the ticket's evidence_refs as supplied source support. Issuing sources retain their meeting_id; "
         "reviewer_sources describes the verified reviewing snapshot and unavailable items. Select whichever sources "
         "bear on the correction and copy their full reference objects, including checksum and meeting_id; an equal "
-        "artifact_id may describe different snapshots. source_snapshots, when present, groups the repeated "
-        "meeting_id/case_file_id by checksum; use that exact snapshot. Explicit omitted-preview flags mean "
-        "no content preview was supplied, never infer its contents.\n"
+        "artifact_id may describe different snapshots. source_snapshots, when present, maps each snapshot key to its "
+        "exact kind, checksum, meeting_id and case_file_id; expand snapshot with artifact_id when copying a reference. "
+        "Explicit omitted-preview flags mean no content preview was supplied, never infer its contents.\n"
         if any(r.get("state") == "returned" or r.get("prior_submission")
                for r in (observe_for_prompt.get("meeting_actions") or {}).get("runnable", []))
         else "")
@@ -497,9 +586,10 @@ def build_case_file_prompt(persona: Mapping[str, Any], observe: Mapping[str, Any
         return original
     bounded = bound_observe(observe)
     projected_case = _project_case_file_for_prompt(case_file, bounded)
+    projected_observe = _project_observe_for_prompt(bounded)
     return _fit_prompt_within_budget(
         lambda obs: _render_case_file_prompt(persona, obs, projected_case),
-        bounded,
+        projected_observe,
     )
 
 
@@ -580,10 +670,11 @@ def build_proposal_case_prompt(persona: Mapping[str, Any], observe: Mapping[str,
     bounded = bound_observe(observe)
     projected_cycle_case = _project_case_file_for_prompt(cycle_case, bounded)
     projected_cases = {str(i): _project_case_file_for_prompt(c, bounded) for i, c in proposal_cases.items()}
+    projected_observe = _project_observe_for_prompt(bounded)
     projected_suffix = _revision_prompt_suffix(output, projected_cases)
     return _fit_prompt_within_budget(
         lambda obs: _render_case_file_prompt(persona, obs, projected_cycle_case) + projected_suffix,
-        bounded,
+        projected_observe,
     )
 
 
