@@ -2,12 +2,17 @@
   "task_id": "RESEARCH-CANCELED-SEARCH-TYPED-REASON-20261203",
   "owner": "Antigravity",
   "reviewer": "Codex2",
-  "source_base": "abff386b6b8631c4731c6543380902ffb020c990",
+  "source_base": "507a02320725a7c1a32953293d68f39684a288a8",
   "delivery": {
     "state": "source_ready_for_review",
-    "review": "pending independent Codex2 review",
+    "review": "pending independent Codex2 re-review after resolving PR #8404 head da58d87e45a35ad1eacc595ff3ed2be0cfc289e4 P1 and P2 findings",
     "merge": "pending",
     "hosted": "pending deployment and coordinator read-only verification on rrun-20261203-051; no hosted write performed"
+  },
+  "review_revisions": {
+    "reopened_head": "da58d87e45a35ad1eacc595ff3ed2be0cfc289e4",
+    "p1_stale_write_durability": "Fixed in services/research/store.py (ResearchOrchestratorStore.put_run) and services/research/main.py (cancel_task, cancel_run, _execute_template_search, _create_retry_run). Fenced stale non-canceled put_run writes now preserve the persisted canceled record (status, cancellation_fence, completed_at, cancellation provenance, and embedded run_canceled events) without injecting stale worker fields, and canceled-status put_run writes preserve existing cancellation provenance and run_canceled events if omitted. _execute_template_search immediately returns if put_run returns a canceled/fenced record. Verified by deterministic regressions covering run/task cancel -> stale worker put_run -> Alpha Factory board -> discovery probe and the _execute_template_search read/put window.",
+    "p2_truthful_runtime_budget": "Replaced the inaccurate bounded-lifecycle claim with measured serialized byte sizes, truthful hosted-scale count/daily-growth analysis, explicit unbounded whole-store cap/cleanup disclosure (no invented retention evidence), and existing storage-manifest.json / RC3 WP3.1 & WP3.3 ownership references."
   },
   "changed_fields": {
     "research_run_record": {
@@ -25,9 +30,10 @@
         "completed_at"
       ],
       "write_paths": [
-        "POST /api/research-orchestrator/runs/{run_id}/cancel writes cancellation dict in addition to existing run_canceled event and exposes cancellation on GET /runs/{run_id}/status",
-        "POST /api/research-orchestrator/tasks/{task_id}/cancel writes the same cancellation dict and appends a run_canceled event on every active run it cancels",
-        "resume_queued_plan_stages startup recovery writes the same cancellation dict (actor='startup_recovery', reason naming 'startup recovery') and run_canceled event when turning a fenced queued or running run into canceled while preserving an existing cancellation_fence"
+        "POST /api/research-orchestrator/runs/{run_id}/cancel writes cancellation dict in addition to existing run_canceled event (re-checking canceled state under _plan_progress_lock) and exposes cancellation on GET /runs/{run_id}/status",
+        "POST /api/research-orchestrator/tasks/{task_id}/cancel writes the same cancellation dict on the task (cleared by retry_run) and on every active run it cancels, and appends a run_canceled event per canceled active run",
+        "resume_queued_plan_stages startup recovery writes the same cancellation dict (actor='startup_recovery', reason naming 'startup recovery') and run_canceled event when turning a fenced queued or running run into canceled while preserving an existing cancellation_fence",
+        "ResearchOrchestratorStore.put_run preserves status='canceled', cancellation_fence, completed_at, cancellation provenance (from existing run or canceled parent task), and embedded run_canceled events across stale non-canceled and partial canceled writes; _execute_template_search aborts immediately when put_run returns a canceled/fenced run"
       ]
     },
     "alpha_factory_board_projection": {
@@ -49,55 +55,65 @@
   "runtime_budget": {
     "new_writers_or_jobs": false,
     "hosted_writes": false,
-    "cadence": "Only on explicit run/task cancel or startup recovery of a fenced queued/running run; no recurring schedule or emitter",
-    "size_and_growth": "One small JSON dict (~150-300 bytes) per canceled run inside the existing research_runs.json record plus the existing run_canceled event",
-    "cap_and_cleanup": "Bounded by existing research_runs.json lifecycle; storage manifest check passed with 389 unchanged entries"
+    "existing_writers_touched": [
+      "research_runs.json (services/research/store.py:ResearchOrchestratorStore.runs_path)",
+      "research_tasks.json (services/research/store.py:ResearchOrchestratorStore.tasks_path)",
+      "research_events.jsonl (services/research/store.py:ResearchOrchestratorStore.events_path)",
+      "research_orchestrator.research_events (optional Postgres backend in services/research/store.py:PostgresResearchEventStore)"
+    ],
+    "cadence": "Event-driven only: fires on explicit POST /api/research-orchestrator/runs/{run_id}/cancel, explicit POST /api/research-orchestrator/tasks/{task_id}/cancel (once per active run under that task), or process-startup recovery (resume_queued_plan_stages) when a queued/running plan-stage run is already fenced or its parent task/plan is canceled. No recurring job, timer, or periodic emitter is added. Repeat cancel_run calls are idempotent (0 additional writes/events), and fenced stale put_run calls append 0 events.",
+    "size_and_count_at_hosted_scale": "Measured with the 2026-12-03 hosted rrun-20261203-051 cancel reason string ('Stop this Dev paper attempt after two confirmed 3 GiB Research memory kills'): one cancellation dict adds 173 bytes compact / 215 bytes indented inside research_runs.json (and ~215 bytes inside research_tasks.json on cancel_task); one run_canceled event adds 266 bytes as one JSONL line in research_events.jsonl (or 1 JSONB row in research_orchestrator.research_events) and 281 bytes indented in research_runs.json events[]. Whole-store hosted counts are unmeasured by this worker (RC3 WP3.3; no hosted read/write performed); docs/operations/problem-register.md records run sequence rrun-20261203-051 on 2026-12-03 and 3 enrolled dev paper personas with MAX_ACTIVE_RUNS default 4.",
+    "growth_per_day": "Whole-store daily growth is unmeasured on hosted (RC3 WP3.3). Incremental daily growth from this change is 0 B/day on steady-state days with 0 cancellations and 0 fenced startup recoveries; ~215 B per cancel_run (cancel_run already emitted the run_canceled event previously); ~762 B per active run newly canceled via cancel_task or startup recovery (215 B cancellation dict + 281 B embedded event + 266 B event-store line/row) plus ~215 B on the parent task for cancel_task. At hosted dev scale (0-10 manual/recovery cancellations/day), incremental growth is 0 B/day steady-state and ~0.2-10 KB/day on days with 1-10 cancellations.",
+    "cap": "UNBOUNDED: no record-count, byte-size, or age cap is enforced in code for research_runs.json, research_tasks.json, research_events.jsonl, or research_orchestrator.research_events. This task does not add a cap and does not claim whole-store boundedness.",
+    "cleanup": "None in code: historical records in research_runs.json and research_tasks.json are retained indefinitely, and research_events.jsonl / research_orchestrator.research_events are append-only with no pruning or archival mutator (archival/retention authority requires an explicit operator decision per docs/operations/bff-upstream-v2-20260911/decisions/research-jobs.md). Duplicate writes are only prevented for repeat cancel_run (idempotent) and fenced stale put_run writes.",
+    "storage_manifest_and_rc3_followup": "research_events.jsonl, services/research/store.py::{self.table}, and research_orchestrator.research_events are already registered in docs/operations/storage-manifest.json (owner research / schema:research_orchestrator, bound_status='unreviewed', cap='none verified in code', cleanup='none found by the static inventory', growth_per_day='unmeasured: no hosted measurement yet (RC3 WP3.3)', register_class='RC3', task='to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)'). research_runs.json and research_tasks.json are existing JSON maps under services/research/store.py (no new writer added; whole-store retention/bounding remains with RC3 WP3.1 / WP3.3 and operator policy). scripts/check_storage_manifest.py passed with 389 unchanged entries."
   },
   "validation": [
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_research_orchestrator_http_service.py",
       "exit_code": 0,
-      "result": "37 passed in 22.70s (covers run cancel, task cancel, startup recovery for queued and running fenced/parent-canceled runs, and existing HTTP service contracts)"
+      "result": "39 passed in 34.39s (includes run cancel, task cancel, startup recovery for queued/running fenced and parent-canceled runs, stale worker put_run provenance/event preservation for run/task/legacy cancels, and _execute_template_search read/put window cancel regression)"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_alpha_factory_contract.py",
       "exit_code": 0,
-      "result": "40 passed in 6.70s (covers _run_reason precedence, reason_code normalization, typed cancel board projection, legacy rrun-20261203-051 event-only projection, unrecorded reason, and end-to-end cancel_task -> board -> probe)"
+      "result": "42 passed in 10.33s (includes _run_reason precedence, reason_code normalization, typed cancel board projection, legacy rrun-20261203-051 event-only projection, unrecorded reason, and deterministic end-to-end run/task cancel -> stale worker put_run -> Alpha Factory board -> discovery probe regressions)"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_discovery_pipeline_day.py",
       "exit_code": 0,
-      "result": "83 passed in 25.13s (covers last_search_attempted_nothing:run_canceled for typed and legacy event-only runs, plus last_search_attempted_nothing:reason_not_recorded for unrecorded/blank reasons)"
+      "result": "83 passed in 29.62s (covers last_search_attempted_nothing:run_canceled for typed and legacy event-only runs, plus last_search_attempted_nothing:reason_not_recorded for unrecorded/blank reasons)"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_research_single_owner_routes.py -k 'cancel or resume'",
       "exit_code": 0,
-      "result": "8 passed, 50 deselected in 3.65s"
+      "result": "8 passed, 50 deselected in 6.40s"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_retrain_executor_real_auth.py -k 'cancel or repair'",
       "exit_code": 0,
-      "result": "2 passed, 20 deselected in 10.16s"
+      "result": "2 passed, 20 deselected in 10.28s"
     },
     {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_template_demand_search.py -k 'cancel'",
       "exit_code": 0,
-      "result": "3 passed, 79 deselected in 2.96s"
+      "result": "3 passed, 79 deselected in 2.86s"
     },
     {
-      "command": "python3 scripts/check_storage_manifest.py && git diff --check",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_research_postgres_event_store.py",
       "exit_code": 0,
-      "result": "passed=true, failures=[], 389 entries; no whitespace errors"
+      "result": "2 passed in 0.21s"
+    },
+    {
+      "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD && python3 scripts/check_storage_manifest.py && git diff --check origin/dev..HEAD",
+      "exit_code": 0,
+      "result": "diff_budget production +201/-21 (net +180), test +760/-0 (net +760); storage manifest passed=true (389 entries, failures=[]); git diff --check clean"
     }
   ],
   "residual_findings": [
     {
       "location": "services/control-plane/bff/research/routes/tasks.py:_run_reason_code",
-      "finding": "The Research tasks demand-join helper only reads rejection.detail and template_search.reason, so GET /bff/research/tasks last_reason_code does not yet fall back to run.cancellation or legacy run_canceled events (outside this task's scoped artifacts)."
-    },
-    {
-      "location": "services/research/store.py:ResearchOrchestratorStore.put_run",
-      "finding": "When fencing a stale non-canceled put_run over an already-canceled run, the merge block preserves status, cancellation_fence, and completed_at from existing, but does not copy existing['cancellation'] into the merged dict (outside this task's scoped artifacts)."
+      "finding": "The Research tasks demand-join helper only reads rejection.detail and template_search.reason, so GET /bff/research/tasks last_reason_code does not yet fall back to run.cancellation or legacy run_canceled events (outside this task's scoped artifacts; coordinator to attach to its problem-register owner)."
     }
   ]
 }
