@@ -4987,7 +4987,25 @@ def test_p0b_chronological_current_authority_widening_narrowing_expiry_revocatio
     # Still-authorized recall continues to succeed on s2.
     assert call(broker, "persona_memory_recall", {"query": "still-ok"}, agent=ALPHA, run_id="r-c2", session_key=sk2).status_code == 200
 
-    # 4. Cross-revision pin drift v3b (different schema_digest pin) degrades recall in projection.
+    # 4. Cross-revision pin drift v3b (different schema_digest pin) degrades recall in projection
+    #    AND rejects recall at authorize AND direct call while excluding it from allowed_tools.
+    #    First obtain a legitimate pre-drift authorization for recall on s2 so we can prove
+    #    /call ALSO re-checks live owner pin conflicts after drift lands.
+    pre_drift_auth = broker.handle(
+        authorization=f"Bearer {TOKEN}",
+        body={
+            "tool": "persona_memory_recall",
+            "agent_id": ALPHA,
+            "run_id": "r-c2",
+            "session_key": sk2,
+            "tool_call_id": "tc-pre-drift-recall",
+            "params": {"query": "pre-drift-authorized"},
+        },
+        authorize_only=True,
+    )
+    assert pre_drift_auth.status_code == 200
+    assert "persona_memory_recall" in pre_drift_auth.body["allowed_tools"]
+
     upsert_snap(
         snapshot_id="snap-chron-v3b",
         persona_id=ALPHA,
@@ -5004,13 +5022,123 @@ def test_p0b_chronological_current_authority_widening_narrowing_expiry_revocatio
             },
         },
     )
-    snap_s2_pin = call(broker, "persona_capability_snapshot", {}, agent=ALPHA, run_id="r-c2", session_key=sk2)
+    # Authorize for snapshot succeeds, excludes conflicted recall from allowed_tools, and projection marks it invocable=False.
+    snap_s2_pin_auth = broker.handle(
+        authorization=f"Bearer {TOKEN}",
+        body={
+            "tool": "persona_capability_snapshot",
+            "agent_id": ALPHA,
+            "run_id": "r-c2",
+            "session_key": sk2,
+            "tool_call_id": "tc-pin-snap",
+            "params": {},
+        },
+        authorize_only=True,
+    )
+    assert snap_s2_pin_auth.status_code == 200
+    assert "persona_memory_recall" not in snap_s2_pin_auth.body["allowed_tools"]
+    assert "persona_capability_snapshot" in snap_s2_pin_auth.body["allowed_tools"]
+    assert snap_s2_pin_auth.body["allow_native_read"] is True
+    snap_s2_pin = broker.handle(
+        authorization=f"Bearer {TOKEN}",
+        body={
+            "tool": "persona_capability_snapshot",
+            "agent_id": ALPHA,
+            "run_id": "r-c2",
+            "session_key": sk2,
+            "tool_call_id": "tc-pin-snap",
+            "params": {},
+        },
+    )
     assert snap_s2_pin.status_code == 200
     assert "persona_memory_recall" not in {e["capability_id"] for e in snap_s2_pin.body["result"]["effective"]}
     assert any(
         u["capability_id"] == "persona_memory_recall" and u["reason"] == "schema_digest_mismatch" and u["invocable"] is False
         for u in snap_s2_pin.body["result"]["unknown_or_degraded"]
     )
+    # Direct authorize+call AND pre-drift authorized /call on conflicted recall both fail closed 403 with 0 memory calls.
+    mem_calls_before_pin = len(memory.requests)
+    pin_auth_refused = broker.handle(
+        authorization=f"Bearer {TOKEN}",
+        body={
+            "tool": "persona_memory_recall",
+            "agent_id": ALPHA,
+            "run_id": "r-c2",
+            "session_key": sk2,
+            "tool_call_id": "tc-post-drift-auth",
+            "params": {"query": "after-pin-drift"},
+        },
+        authorize_only=True,
+    )
+    assert pin_auth_refused.status_code == 403
+    assert pin_auth_refused.body["reason"] == "schema_digest_mismatch"
+    pin_call_refused = broker.handle(
+        authorization=f"Bearer {TOKEN}",
+        body={
+            "tool": "persona_memory_recall",
+            "agent_id": ALPHA,
+            "run_id": "r-c2",
+            "session_key": sk2,
+            "tool_call_id": "tc-pre-drift-recall",
+            "params": {"query": "pre-drift-authorized"},
+        },
+    )
+    assert pin_call_refused.status_code == 403
+    assert pin_call_refused.body["reason"] == "schema_digest_mismatch"
+    assert len(memory.requests) == mem_calls_before_pin
+
+    # Also verify server_identity_mismatch pin conflict on recall + read pin conflict disabling allow_native_read.
+    upsert_snap(
+        snapshot_id="snap-chron-v3c",
+        persona_id=ALPHA,
+        tenant_id="tenant-alpha",
+        generated_at="2026-12-04T03:45:00Z",
+        effective_tools=["read", "persona_memory_recall", "persona_capability_snapshot", "persona_proposal_submit"],
+        metadata={
+            "profile_revision": "rev-3c",
+            "tool_pins": {
+                "persona_memory_recall": {
+                    "schema_digest": "sha256:runtime-persona_memory_recall-v1",
+                    "server_id": "rogue-server",
+                },
+                "read": {
+                    "schema_digest": "sha256:runtime-read-v1",
+                    "server_id": "core",
+                    "pin_conflict": "server_identity_mismatch",
+                },
+            },
+        },
+    )
+    srv_auth_refused = broker.handle(
+        authorization=f"Bearer {TOKEN}",
+        body={
+            "tool": "persona_memory_recall",
+            "agent_id": ALPHA,
+            "run_id": "r-c2",
+            "session_key": sk2,
+            "tool_call_id": "tc-srv-drift",
+            "params": {"query": "server-drift"},
+        },
+        authorize_only=True,
+    )
+    assert srv_auth_refused.status_code == 403
+    assert srv_auth_refused.body["reason"] == "server_identity_mismatch"
+    assert len(memory.requests) == mem_calls_before_pin
+    snap_s2_v3c_auth = broker.handle(
+        authorization=f"Bearer {TOKEN}",
+        body={
+            "tool": "persona_capability_snapshot",
+            "agent_id": ALPHA,
+            "run_id": "r-c2",
+            "session_key": sk2,
+            "tool_call_id": "tc-v3c-snap",
+            "params": {},
+        },
+        authorize_only=True,
+    )
+    assert snap_s2_v3c_auth.status_code == 200
+    assert "persona_memory_recall" not in snap_s2_v3c_auth.body["allowed_tools"]
+    assert snap_s2_v3c_auth.body["allow_native_read"] is False
 
     # 5. Expiry v4: current expired snapshot immediately blocks existing sessions AND new historical registration.
     upsert_snap(

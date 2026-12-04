@@ -889,6 +889,21 @@ class PersonaToolBroker:
         }
 
     @staticmethod
+    def _owner_pin_conflicts(payload: Mapping[str, Any]) -> Dict[str, str]:
+        raw_pins = payload.get("tool_pins")
+        if not isinstance(raw_pins, Mapping):
+            return {}
+        conflicts: Dict[str, str] = {}
+        for tool_name, pin in raw_pins.items():
+            if not isinstance(pin, Mapping):
+                continue
+            name = str(tool_name).strip()
+            conflict = str(pin.get("pin_conflict") or "").strip()
+            if name and conflict:
+                conflicts[name] = conflict
+        return conflicts
+
+    @staticmethod
     def _verify_research_readonly_owner_payload(
         persona_id: str,
         payload: Any,
@@ -922,8 +937,23 @@ class PersonaToolBroker:
         eff_tools = {str(t).strip() for t in (payload.get("effective_tools") or []) if str(t).strip()}
         if PERSONA_CAPABILITY_SNAPSHOT_TOOL not in eff_tools or not (eff_tools <= RESEARCH_READONLY_PURPOSE_ALLOWED):
             raise BrokerRefusal(403, "research_readonly_not_authorized", "owner_effective_tools_outside_readonly_scope")
-        if required_tool is not None and required_tool not in eff_tools:
-            raise BrokerRefusal(403, "tool_not_authorized_by_owner", f"tool {required_tool} is not authorized")
+        pin_conflicts = PersonaToolBroker._owner_pin_conflicts(payload)
+        if required_tool is not None:
+            if required_tool not in eff_tools:
+                raise BrokerRefusal(403, "tool_not_authorized_by_owner", f"tool {required_tool} is not authorized")
+            if required_tool in pin_conflicts:
+                raise BrokerRefusal(
+                    403,
+                    pin_conflicts[required_tool],
+                    f"tool {required_tool} has conflicting owner pin: {pin_conflicts[required_tool]}",
+                )
+        elif PERSONA_CAPABILITY_SNAPSHOT_TOOL in pin_conflicts:
+            raise BrokerRefusal(
+                403,
+                pin_conflicts[PERSONA_CAPABILITY_SNAPSHOT_TOOL],
+                f"tool {PERSONA_CAPABILITY_SNAPSHOT_TOOL} has conflicting owner pin: "
+                f"{pin_conflicts[PERSONA_CAPABILITY_SNAPSHOT_TOOL]}",
+            )
         return resolved_snapshot, str(payload.get("profile_revision") or "").strip()
 
     @staticmethod
@@ -956,13 +986,22 @@ class PersonaToolBroker:
         if payload.get("can_mutate_trading_state") is True:
             raise BrokerRefusal(403, "daily_cycle_not_authorized", "owner_trading_mutation_authority_present")
         eff_tools = {str(t).strip() for t in (payload.get("effective_tools") or []) if str(t).strip()}
-        if required_tool is not None and required_tool not in eff_tools:
-            raise BrokerRefusal(
-                403,
-                "tool_not_authorized_by_owner",
-                f"tool {required_tool} is not in current owner effective_tools",
-            )
-        return resolved_snapshot, str(payload.get("profile_revision") or "").strip(), eff_tools
+        pin_conflicts = PersonaToolBroker._owner_pin_conflicts(payload)
+        if required_tool is not None:
+            if required_tool not in eff_tools:
+                raise BrokerRefusal(
+                    403,
+                    "tool_not_authorized_by_owner",
+                    f"tool {required_tool} is not in current owner effective_tools",
+                )
+            if required_tool in pin_conflicts:
+                raise BrokerRefusal(
+                    403,
+                    pin_conflicts[required_tool],
+                    f"tool {required_tool} has conflicting owner pin: {pin_conflicts[required_tool]}",
+                )
+        callable_eff_tools = eff_tools - set(pin_conflicts)
+        return resolved_snapshot, str(payload.get("profile_revision") or "").strip(), callable_eff_tools
 
     def _fetch_owner_capability(
         self,
@@ -1019,7 +1058,12 @@ class PersonaToolBroker:
                 expected_snapshot_id=bound_snapshot,
                 required_tool=tool,
             )
-            eff_tools = {str(t).strip() for t in (raw_owner.get("effective_tools") or []) if str(t).strip()}
+            pin_conflicts = self._owner_pin_conflicts(raw_owner)
+            eff_tools = {
+                str(t).strip()
+                for t in (raw_owner.get("effective_tools") or [])
+                if str(t).strip() and str(t).strip() not in pin_conflicts
+            }
             return raw_owner, eff_tools
         if purpose == PURPOSE_DAILY_CYCLE and bound_tenant and self._capability_get is not None:
             raw_owner = self._fetch_owner_capability(
