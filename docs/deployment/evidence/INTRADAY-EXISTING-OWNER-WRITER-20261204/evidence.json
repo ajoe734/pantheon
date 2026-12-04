@@ -7,7 +7,7 @@
   "domain": "Market data and source storage (cb4f6795)",
   "branch": "task/INTRADAY-EXISTING-OWNER-WRITER-20261204",
   "base_ref": "origin/dev",
-  "base_sha": "e2d990657",
+  "base_sha": "7cf7e207fb22139c6da2741a476418b9af7e3e7d",
   "delivery_state": "open_source_review_pending",
   "delivery_truth": {
     "merged": false,
@@ -101,24 +101,39 @@
         ]
       }
     },
+    "baseline_refresh_pr_8450": {
+      "reason": "DEC04_8450_REBASE_ORIGINAL_DOC_CONFLICT",
+      "prior_approved_head": "cfd68990ec486282e5780a5e521a88f721c29071",
+      "prior_base_sha": "e2d9906576192eef522686bbf54d4e9bcbb915cb",
+      "merge_commit": "9696a2e1f5822446199ca7d82b7f5cdb02657bbd",
+      "new_base_sha": "7cf7e207fb22139c6da2741a476418b9af7e3e7d",
+      "conflict_resolved": "Resolved the single RC2 table append conflict in docs/operations/problem-register.md by preserving both origin/dev's DISCOVERY-W2-COMMUNITY-THEME-HANDOFF-20261204 row and INTRADAY-EXISTING-OWNER-WRITER-20261204's row verbatim; docs/operations/storage-manifest.json auto-merged cleanly (389 entries, 0 failures).",
+      "source_diff_preserved": "Zero diff vs independently approved head cfd68990ec486282e5780a5e521a88f721c29071 across all 8 scoped production and test files (production +949/-52 net +897, test +1276/-0) and storage-manifest.json (+28 lines); only this frozen evidence manifest was refreshed on the merged base."
+    },
     "pytest_runs": [
       {
         "batch": "focused_intraday_and_active_universe",
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_active_universe.py services/source_ingestion/tests/test_intraday_store.py services/source_ingestion/tests/test_intraday_backfill.py services/source_ingestion/tests/test_intraday_reconcile.py services/source_ingestion/tests/test_intraday_snapshot_projection.py services/source_ingestion/tests/test_finmind_kbar.py services/source_ingestion/tests/test_finmind_kbar_availability.py services/source_ingestion/tests/test_pipeline_snapshot_dataset_isolation.py",
         "exit_code": 0,
-        "result": "202 passed, 1 warning in 43.35s"
+        "result": "202 passed, 1 warning in 43.02s"
       },
       {
         "batch": "related_source_ingestion_regressions",
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_market_data_foundation.py services/source_ingestion/tests/test_refresh_connector_reregistration.py services/source_ingestion/tests/test_finmind_taiwan_connectors.py services/source_ingestion/tests/test_bounded_ingestion.py services/source_ingestion/tests/test_collector_outcome_truth.py services/source_ingestion/tests/test_latest_market_snapshot.py services/source_ingestion/tests/test_scheduler.py",
         "exit_code": 0,
-        "result": "281 passed, 1 warning in 61.55s"
+        "result": "281 passed, 1 warning in 68.78s"
       },
       {
         "batch": "storage_manifest_validator_and_tests",
         "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 -m pytest -q scripts/test_check_storage_manifest.py",
         "exit_code": 0,
-        "result": "passed=true, failures=[]; 11 passed in 4.15s"
+        "result": "entries=389, passed=true, failures=[]; 11 passed in 3.92s"
+      },
+      {
+        "batch": "git_trailers_diff_budget_and_whitespace",
+        "command": ".venv-pantheon/bin/python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD && .venv-pantheon/bin/python3 scripts/git/diff_budget.py --base origin/dev && git diff --check origin/dev..HEAD",
+        "exit_code": 0,
+        "result": "passed (production +949/-52 net +897, test +1276/-0, docs/evidence clean)"
       }
     ],
     "total_pytest_passed": 494,
