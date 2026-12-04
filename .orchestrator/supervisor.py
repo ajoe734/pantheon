@@ -18197,8 +18197,20 @@ def _run_reserved_worktree_prunes(
 ) -> bool:
     """Prune ordinary orphaned and inactive worker worktrees."""
 
-    changed = prune_orphan_worktrees(config, state, sweep_worker_temp=True)
-    return cleanup_inactive_worker_worktrees(config, state) or changed
+    changed = prune_orphan_worktrees(
+        config,
+        state,
+        sweep_worker_temp=True,
+        reclaim_codex_catalog=True,
+    )
+    return (
+        cleanup_inactive_worker_worktrees(
+            config,
+            state,
+            reclaim_codex_catalog=True,
+        )
+        or changed
+    )
 
 
 def _finalize_runtime_cycle_locked(

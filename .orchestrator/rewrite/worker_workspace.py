@@ -18,6 +18,7 @@ supervisor.py's top level without a circular import.
 """
 from __future__ import annotations
 
+import errno
 import json
 import hashlib
 import os
@@ -2435,10 +2436,24 @@ def _cleanup_registered_worker_worktrees(
     return changed
 
 
-def cleanup_inactive_worker_worktrees(config: dict[str, Any], state: dict[str, Any]) -> bool:
+def cleanup_inactive_worker_worktrees(
+    config: dict[str, Any],
+    state: dict[str, Any],
+    *,
+    reclaim_codex_catalog: bool = False,
+) -> bool:
     settings = worktree_cleanup_settings(config)
     if not settings["cleanup_inactive_leases"]:
         return False
+    if reclaim_codex_catalog:
+        try:
+            reclaim_codex_worker_catalogs(
+                config,
+                state,
+                include_unregistered=False,
+            )
+        except Exception:  # catalog cleanup must never block worktree cleanup
+            pass
     return _cleanup_registered_worker_worktrees(
         config,
         state,
@@ -2581,17 +2596,744 @@ def prune_orphan_worker_temp(
     return removed
 
 
+CODEX_WORKER_HOME_ROOT_ENV = "PANTHEON_CODEX_WORKER_HOME_ROOT"
+DEFAULT_CODEX_WORKER_HOME_SUBPATH = Path(".cache") / "pantheon" / "codex-workers"
+_CODEX_REMOTE_PLUGIN_CATALOG_FILENAME_RE = re.compile(r"^[0-9a-f]{16,64}\.json$")
+_SETTLED_WORKER_STATUSES = frozenset({"completed", "failed", "superseded"})
+_TERMINAL_RUNNER_RECEIPT_STATUSES = frozenset({"completed", "failed", "promotion_drained"})
+_TERMINAL_QUEUE_STATUSES = frozenset({"completed", "failed", "done", "cancelled", "superseded"})
+_SETTLED_RECOVERY_RECEIPT_STATUSES = frozenset(
+    {"materialized", "reassigned", "held", "settled", "superseded", "completed", "failed"}
+)
+_MAX_RUNNER_RECEIPT_BYTES = 2 * 1024 * 1024
+
+
+def codex_worker_home_root(config: Mapping[str, Any] | None = None) -> Path:
+    """Managed root holding per-run isolated Codex worker CLI homes."""
+    configured = os.environ.get(CODEX_WORKER_HOME_ROOT_ENV, "").strip()
+    if not configured and isinstance(config, Mapping):
+        raw = config.get("worker_worktree_cleanup")
+        if isinstance(raw, Mapping):
+            configured = str(raw.get("codex_worker_home_root") or "").strip()
+    if configured:
+        return Path(os.path.expanduser(configured))
+    return Path.home() / DEFAULT_CODEX_WORKER_HOME_SUBPATH
+
+
+def normalize_codex_worker_run_id(run_id: Any) -> str:
+    """Match .orchestrator/bin/codex run-id normalization, failing closed on traversal."""
+    raw = str(run_id or "")
+    if not raw:
+        return ""
+    replaced = re.sub(r"[^A-Za-z0-9_.-]", "-", raw)
+    squeezed = re.sub(r"-+", "-", replaced)
+    normalized = squeezed.strip("-")
+    if not normalized or normalized in {".", ".."} or "/" in normalized or "\\" in normalized:
+        return ""
+    return normalized
+
+
+def _protected_shared_codex_homes(config: Mapping[str, Any] | None) -> set[Path]:
+    protected: set[Path] = set()
+    home = Path.home()
+    candidates: list[Path] = [
+        home / ".codex",
+        home / ".codex2",
+        home / ".codex-lupin",
+    ]
+    if isinstance(config, Mapping):
+        providers = config.get("providers")
+        if isinstance(providers, Mapping):
+            for provider in providers.values():
+                if not isinstance(provider, Mapping):
+                    continue
+                codex_cfg = provider.get("codex")
+                if not isinstance(codex_cfg, Mapping):
+                    continue
+                raw_home = str(codex_cfg.get("codex_home") or "").strip()
+                if raw_home:
+                    candidates.append(Path(os.path.expanduser(raw_home)))
+    for candidate in candidates:
+        try:
+            protected.add(candidate.resolve())
+        except OSError:
+            continue
+    return protected
+
+
+def _validate_codex_worker_home_root(
+    base_root: Path,
+    config: Mapping[str, Any] | None,
+) -> Path | None:
+    raw = Path(os.path.expanduser(str(base_root)))
+    if not raw.is_absolute():
+        return None
+    try:
+        if first_symlink_component(raw) is not None or raw.is_symlink():
+            return None
+        if not raw.is_dir():
+            return None
+        resolved = raw.resolve()
+        home_resolved = Path.home().resolve()
+    except (RuntimeError, OSError):
+        return None
+    if resolved in {Path("/"), home_resolved}:
+        return None
+    for shared_home in _protected_shared_codex_homes(config):
+        if _paths_overlap(resolved, shared_home):
+            return None
+    env_home = os.environ.get("CODEX_HOME", "").strip()
+    if env_home:
+        try:
+            env_resolved = Path(os.path.expanduser(env_home)).resolve()
+            if resolved == env_resolved or _path_is_within(resolved, env_resolved):
+                return None
+        except OSError:
+            return None
+    return resolved
+
+
+def _codex_runner_status_dir(config: Mapping[str, Any]) -> Path | None:
+    if not isinstance(config, Mapping):
+        return None
+    paths = config.get("paths")
+    if not isinstance(paths, Mapping):
+        return None
+    status_dir: Path | None = None
+    if paths.get("state_file"):
+        try:
+            state_dir = config_path(dict(config), "state_file").parent
+            root = state_dir if state_dir.name == "worker-runtime" else state_dir / "worker-runtime"
+            status_dir = root / "status"
+        except (KeyError, OSError, ValueError):
+            return None
+    elif paths.get("status_file"):
+        try:
+            status_dir = (
+                config_path(dict(config), "status_file").parent
+                / ".orchestrator"
+                / "worker-runtime"
+                / "status"
+            )
+        except (KeyError, OSError, ValueError):
+            return None
+    else:
+        return None
+    try:
+        if first_symlink_component(status_dir) is not None or status_dir.is_symlink():
+            return None
+        if not status_dir.is_dir():
+            return None
+    except (RuntimeError, OSError):
+        return None
+    return status_dir
+
+
+def _is_codex_command(command: Any) -> bool:
+    if not isinstance(command, list) or not command:
+        return False
+    exe = str(command[0] or "").strip()
+    return bool(exe) and Path(exe).name == "codex"
+
+
+def _is_codex_worker_record(worker: Mapping[str, Any]) -> bool:
+    mode = str(worker.get("mode") or "").strip().lower()
+    provider = str(worker.get("provider") or "").strip().lower()
+    run_id = str(worker.get("run_id") or "").strip().lower()
+    return (
+        mode == "codex"
+        or provider.startswith("codex")
+        or _is_codex_command(worker.get("command"))
+        or run_id.startswith("codex-")
+    )
+
+
+def _open_no_follow_dir(
+    name: str | Path,
+    *,
+    dir_fd: int | None = None,
+) -> tuple[int | None, str | None]:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    try:
+        if dir_fd is None:
+            fd = os.open(str(name), flags)
+        else:
+            fd = os.open(str(name), flags, dir_fd=dir_fd)
+        return fd, None
+    except FileNotFoundError:
+        return None, "missing"
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None, "symlink_refused"
+        if exc.errno == errno.ENOTDIR:
+            try:
+                st = os.lstat(str(name), dir_fd=dir_fd)
+                if stat.S_ISLNK(st.st_mode):
+                    return None, "symlink_refused"
+            except OSError:
+                pass
+            return None, "not_a_directory"
+        return None, f"os_error:{exc.errno}"
+
+
+def _read_codex_runner_receipt(
+    status_dir: Path,
+    home_name: str,
+) -> tuple[dict[str, Any] | None, str | None]:
+    dir_fd, dir_err = _open_no_follow_dir(status_dir)
+    if dir_fd is None:
+        return None, dir_err or "status_dir_unavailable"
+    file_fd: int | None = None
+    try:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        try:
+            file_fd = os.open(f"{home_name}.json", flags, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return None, "unverified_missing_receipt"
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                return None, "receipt_symlink_refused"
+            return None, f"receipt_open_error:{exc.errno}"
+        st = os.fstat(file_fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, "receipt_not_regular_file"
+        if st.st_size > _MAX_RUNNER_RECEIPT_BYTES:
+            return None, "receipt_too_large"
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(file_fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_RUNNER_RECEIPT_BYTES:
+                return None, "receipt_too_large"
+            chunks.append(chunk)
+        raw_bytes = b"".join(chunks)
+    except OSError as exc:
+        return None, f"receipt_read_error:{exc.errno}"
+    finally:
+        if file_fd is not None:
+            try:
+                os.close(file_fd)
+            except OSError:
+                pass
+        try:
+            os.close(dir_fd)
+        except OSError:
+            pass
+    try:
+        payload = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None, "unverified_malformed_receipt"
+    if not isinstance(payload, dict):
+        return None, "unverified_malformed_receipt"
+    if normalize_codex_worker_run_id(payload.get("run_id")) != home_name:
+        return None, "receipt_run_id_mismatch"
+    if not _is_codex_command(payload.get("command")):
+        return None, "not_codex_worker_receipt"
+    return payload, None
+
+
+def _scan_live_codex_worker_homes(base_root: Path) -> set[str]:
+    """Return normalized Codex worker home names referenced by live /proc processes."""
+    referenced: set[str] = set()
+    try:
+        resolved_base = base_root.resolve()
+    except OSError:
+        return referenced
+    prefixes = tuple(
+        dict.fromkeys(
+            prefix.rstrip(os.sep) + os.sep
+            for prefix in (str(resolved_base), str(base_root))
+            if prefix
+        )
+    )
+
+    def _record_path_str(value: str) -> None:
+        if not value:
+            return
+        for prefix in prefixes:
+            if value.startswith(prefix):
+                remainder = value[len(prefix) :]
+                child = remainder.split(os.sep, 1)[0]
+                norm = normalize_codex_worker_run_id(child)
+                if norm:
+                    referenced.add(norm)
+                return
+
+    try:
+        entries = list(Path("/proc").iterdir())
+    except OSError:
+        return referenced
+    self_pid = os.getpid()
+    for entry in entries:
+        name = entry.name
+        if not name.isdigit() or int(name) == self_pid:
+            continue
+        try:
+            cwd = (entry / "cwd").resolve(strict=True)
+            if resolved_base in cwd.parents:
+                norm = normalize_codex_worker_run_id(cwd.relative_to(resolved_base).parts[0])
+                if norm:
+                    referenced.add(norm)
+        except OSError:
+            pass
+        try:
+            raw_cmd = (entry / "cmdline").read_bytes()
+        except OSError:
+            raw_cmd = b""
+        if raw_cmd:
+            for part in raw_cmd.split(b"\x00"):
+                if not part:
+                    continue
+                token = part.decode("utf-8", errors="ignore")
+                _record_path_str(token)
+                if token.startswith("CODEX_HOME="):
+                    _record_path_str(token[len("CODEX_HOME=") :])
+                elif token.startswith("ORCH_RUN_ID="):
+                    norm = normalize_codex_worker_run_id(token[len("ORCH_RUN_ID=") :])
+                    if norm:
+                        referenced.add(norm)
+        try:
+            raw_env = (entry / "environ").read_bytes()
+        except OSError:
+            raw_env = b""
+        if raw_env:
+            for item in raw_env.split(b"\x00"):
+                if item.startswith(b"CODEX_HOME="):
+                    val = item[len(b"CODEX_HOME=") :].decode("utf-8", errors="ignore")
+                    _record_path_str(val)
+                elif item.startswith(b"ORCH_RUN_ID="):
+                    val = item[len(b"ORCH_RUN_ID=") :].decode("utf-8", errors="ignore")
+                    norm = normalize_codex_worker_run_id(val)
+                    if norm:
+                        referenced.add(norm)
+    return referenced
+
+
+def _inspect_codex_catalog_dir(
+    base_fd: int,
+    home_name: str,
+) -> tuple[str, list[tuple[str, int]], int | None]:
+    """Open <home>/cache/remote_plugin_catalog without following any symlinks.
+
+    Returns (status, [(filename, size_bytes), ...], catalog_fd_or_none).
+    Caller owns closing the returned catalog_fd when status == "has_catalog".
+    """
+    home_fd, home_err = _open_no_follow_dir(home_name, dir_fd=base_fd)
+    if home_fd is None:
+        return ("no_catalog" if home_err == "missing" else (home_err or "os_error")), [], None
+    cache_fd: int | None = None
+    catalog_fd: int | None = None
+    try:
+        cache_fd, cache_err = _open_no_follow_dir("cache", dir_fd=home_fd)
+        if cache_fd is None:
+            return (
+                "no_catalog" if cache_err == "missing" else (cache_err or "os_error")
+            ), [], None
+        catalog_fd, cat_err = _open_no_follow_dir("remote_plugin_catalog", dir_fd=cache_fd)
+        if catalog_fd is None:
+            return (
+                "no_catalog" if cat_err == "missing" else (cat_err or "os_error")
+            ), [], None
+        try:
+            names = sorted(os.listdir(catalog_fd))
+        except OSError as exc:
+            os.close(catalog_fd)
+            catalog_fd = None
+            return f"os_error:{exc.errno}", [], None
+        files: list[tuple[str, int]] = []
+        for entry_name in names:
+            try:
+                st = os.lstat(entry_name, dir_fd=catalog_fd)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                os.close(catalog_fd)
+                catalog_fd = None
+                return f"os_error:{exc.errno}", [], None
+            if stat.S_ISLNK(st.st_mode):
+                os.close(catalog_fd)
+                catalog_fd = None
+                return "symlink_refused", [], None
+            if (
+                _CODEX_REMOTE_PLUGIN_CATALOG_FILENAME_RE.fullmatch(entry_name)
+                and stat.S_ISREG(st.st_mode)
+                and st.st_nlink == 1
+            ):
+                files.append((entry_name, int(st.st_size)))
+        if not files:
+            os.close(catalog_fd)
+            catalog_fd = None
+            return "no_catalog", [], None
+        handed_fd = catalog_fd
+        catalog_fd = None
+        return "has_catalog", files, handed_fd
+    finally:
+        if catalog_fd is not None:
+            try:
+                os.close(catalog_fd)
+            except OSError:
+                pass
+        if cache_fd is not None:
+            try:
+                os.close(cache_fd)
+            except OSError:
+                pass
+        try:
+            os.close(home_fd)
+        except OSError:
+            pass
+
+
+def reclaim_codex_worker_catalogs(
+    config: Mapping[str, Any],
+    state: Mapping[str, Any],
+    *,
+    root: Path | None = None,
+    include_unregistered: bool = False,
+    max_homes: int | None = None,
+    is_pid_alive: Callable[[int | None], bool] | None = None,
+    live_home_scanner: Callable[[Path], set[str]] | None = None,
+) -> dict[str, Any]:
+    """Reclaim generated cache/remote_plugin_catalog/*.json payloads from settled Codex worker homes.
+
+    Preserves the shared CLI home and each run's auth.json, config.toml,
+    models_cache.json, sessions, sqlite audit/state logs, and worktree.
+    Fails closed on active runs, pending same-home leases or retries,
+    unverified/missing receipts, path overlaps, or symlinks.
+    """
+    settings = worktree_cleanup_settings(dict(config) if isinstance(config, Mapping) else {})
+    cap = (
+        max(0, int(max_homes))
+        if max_homes is not None
+        else max(0, int(settings["max_removals_per_tick"]))
+    )
+    summary: dict[str, Any] = {
+        "enabled": bool(settings["enabled"]),
+        "root": "",
+        "include_unregistered": bool(include_unregistered),
+        "cap": cap,
+        "checked_homes": 0,
+        "reclaimed_homes": 0,
+        "removed_files": 0,
+        "reclaimed_bytes": 0,
+        "skipped": 0,
+        "failed": 0,
+        "symlink_refused": 0,
+        "details": [],
+    }
+    if not settings["enabled"] or cap <= 0:
+        return summary
+
+    status_dir = _codex_runner_status_dir(config)
+    if status_dir is None:
+        return summary
+
+    configured_root = Path(root) if root is not None else codex_worker_home_root(config)
+    resolved_root = _validate_codex_worker_home_root(configured_root, config)
+    if resolved_root is None:
+        return summary
+    summary["root"] = str(resolved_root)
+
+    workers_map = state.get("workers") if isinstance(state, Mapping) else {}
+    workers_by_home: dict[str, list[Any]] = {}
+    if isinstance(workers_map, Mapping):
+        for w_key, worker in workers_map.items():
+            names: set[str] = set()
+            norm_key = normalize_codex_worker_run_id(w_key)
+            if norm_key:
+                names.add(norm_key)
+            if isinstance(worker, Mapping):
+                norm_run = normalize_codex_worker_run_id(worker.get("run_id"))
+                if norm_run:
+                    names.add(norm_run)
+            for norm in names:
+                workers_by_home.setdefault(norm, []).append(worker)
+
+    reserved_homes: set[str] = set()
+    env_codex_home = os.environ.get("CODEX_HOME", "").strip()
+    if env_codex_home:
+        try:
+            env_codex_resolved = Path(os.path.expanduser(env_codex_home)).resolve()
+            if _path_is_within(env_codex_resolved, resolved_root) and env_codex_resolved != resolved_root:
+                norm_env = normalize_codex_worker_run_id(
+                    env_codex_resolved.relative_to(resolved_root).parts[0]
+                )
+                if norm_env:
+                    reserved_homes.add(norm_env)
+        except OSError:
+            pass
+    supervisor_state = state.get("supervisor") if isinstance(state, Mapping) else {}
+    reservations = (
+        supervisor_state.get("runtime_phase_reservations")
+        if isinstance(supervisor_state, Mapping)
+        else {}
+    )
+    if isinstance(reservations, Mapping):
+        for reservation in reservations.values():
+            if not isinstance(reservation, Mapping):
+                continue
+            receipt = reservation.get("launch_receipt")
+            worker = receipt.get("worker") if isinstance(receipt, Mapping) else None
+            if isinstance(worker, Mapping):
+                norm = normalize_codex_worker_run_id(worker.get("run_id"))
+                if norm:
+                    reserved_homes.add(norm)
+
+    unsettled_queue_homes: set[str] = set()
+    unsettled_queue_event_ids: set[str] = set()
+    queue_state = state.get("queue") if isinstance(state, Mapping) else {}
+    queue_events = queue_state.get("events") if isinstance(queue_state, Mapping) else {}
+    if isinstance(queue_events, Mapping):
+        for event_id, record in queue_events.items():
+            if not isinstance(record, Mapping):
+                continue
+            rec_status = str(record.get("status") or "").strip().lower()
+            if rec_status in _TERMINAL_QUEUE_STATUSES:
+                continue
+            if event_id:
+                unsettled_queue_event_ids.add(str(event_id).strip())
+            for field in ("run_id", "lease_owner", "retry_parent_run_id"):
+                norm = normalize_codex_worker_run_id(record.get(field))
+                if norm:
+                    unsettled_queue_homes.add(norm)
+
+    pending_recovery_homes: set[str] = set()
+    recovery_receipts = state.get("worker_recovery_receipts") if isinstance(state, Mapping) else {}
+    if isinstance(recovery_receipts, Mapping):
+        for rec in recovery_receipts.values():
+            if not isinstance(rec, Mapping):
+                continue
+            rec_status = str(rec.get("status") or "").strip().lower()
+            if rec_status in _SETTLED_RECOVERY_RECEIPT_STATUSES:
+                continue
+            for field in ("worker_run_id", "run_id"):
+                norm = normalize_codex_worker_run_id(rec.get(field))
+                if norm:
+                    pending_recovery_homes.add(norm)
+
+    if include_unregistered:
+        base_fd, base_err = _open_no_follow_dir(resolved_root)
+        if base_fd is None:
+            if base_err == "symlink_refused":
+                summary["symlink_refused"] += 1
+            return summary
+        try:
+            candidate_names = sorted(os.listdir(base_fd))
+        except OSError:
+            os.close(base_fd)
+            return summary
+    else:
+        candidate_names = sorted(
+            home_name
+            for home_name, bound in workers_by_home.items()
+            if bound
+            and all(
+                isinstance(w, Mapping)
+                and _is_codex_worker_record(w)
+                and str(w.get("status") or "").strip().lower() in _SETTLED_WORKER_STATUSES
+                for w in bound
+            )
+        )
+        if not candidate_names:
+            return summary
+        base_fd, base_err = _open_no_follow_dir(resolved_root)
+        if base_fd is None:
+            if base_err == "symlink_refused":
+                summary["symlink_refused"] += 1
+            return summary
+
+    alive_fn = is_pid_alive or pid_is_alive
+    scanner_fn = live_home_scanner or _scan_live_codex_worker_homes
+    live_homes: set[str] | None = None
+    processed_homes = 0
+    max_details = 100
+
+    def _record_detail(entry: dict[str, Any]) -> None:
+        if len(summary["details"]) < max_details:
+            summary["details"].append(entry)
+
+    try:
+        for home_name in candidate_names:
+            if processed_homes >= cap:
+                break
+            if home_name != normalize_codex_worker_run_id(home_name):
+                summary["skipped"] += 1
+                continue
+
+            inspect_status, catalog_files, catalog_fd = _inspect_codex_catalog_dir(
+                base_fd, home_name
+            )
+            if inspect_status == "no_catalog":
+                continue
+            summary["checked_homes"] += 1
+            if inspect_status == "symlink_refused":
+                summary["symlink_refused"] += 1
+                _record_detail({"home": home_name, "disposition": "symlink_refused"})
+                continue
+            if inspect_status != "has_catalog" or catalog_fd is None:
+                summary["failed"] += 1
+                _record_detail({"home": home_name, "disposition": inspect_status})
+                processed_homes += 1
+                continue
+
+            try:
+                if home_name in reserved_homes:
+                    summary["skipped"] += 1
+                    _record_detail({"home": home_name, "disposition": "active_reservation"})
+                    continue
+                if home_name in unsettled_queue_homes:
+                    summary["skipped"] += 1
+                    _record_detail(
+                        {"home": home_name, "disposition": "pending_queue_retry_or_lease"}
+                    )
+                    continue
+                if home_name in pending_recovery_homes:
+                    summary["skipped"] += 1
+                    _record_detail(
+                        {"home": home_name, "disposition": "pending_recovery_receipt"}
+                    )
+                    continue
+
+                bound_workers = workers_by_home.get(home_name, [])
+                skip_reason: str | None = None
+                if bound_workers:
+                    for worker in bound_workers:
+                        if not isinstance(worker, Mapping) or not _is_codex_worker_record(worker):
+                            skip_reason = "non_codex_worker_binding"
+                            break
+                        w_status = str(worker.get("status") or "").strip().lower()
+                        if w_status not in _SETTLED_WORKER_STATUSES:
+                            skip_reason = "active_or_pending_retry_worker"
+                            break
+                        if alive_fn(worker.get("pid")) or alive_fn(worker.get("child_pid")):
+                            skip_reason = "worker_pid_alive"
+                            break
+                        qid = str(worker.get("queue_event_id") or "").strip()
+                        if qid and qid in unsettled_queue_event_ids:
+                            skip_reason = "pending_queue_retry_or_lease"
+                            break
+                if skip_reason is not None:
+                    summary["skipped"] += 1
+                    _record_detail({"home": home_name, "disposition": skip_reason})
+                    continue
+
+                receipt, receipt_err = _read_codex_runner_receipt(status_dir, home_name)
+                if receipt is None:
+                    if receipt_err == "receipt_symlink_refused":
+                        summary["symlink_refused"] += 1
+                    else:
+                        summary["skipped"] += 1
+                    _record_detail(
+                        {"home": home_name, "disposition": receipt_err or "unverified_missing_receipt"}
+                    )
+                    continue
+
+                if alive_fn(receipt.get("pid")) or alive_fn(receipt.get("child_pid")):
+                    summary["skipped"] += 1
+                    _record_detail({"home": home_name, "disposition": "receipt_pid_alive"})
+                    continue
+
+                receipt_status = str(receipt.get("status") or "").strip().lower()
+                receipt_finished_at = str(receipt.get("finished_at") or "").strip()
+                receipt_terminal = (
+                    receipt_status in _TERMINAL_RUNNER_RECEIPT_STATUSES
+                    and bool(receipt_finished_at)
+                )
+                settled_recovery = bool(bound_workers) and all(
+                    str(w.get("status") or "").strip().lower() in {"failed", "superseded"}
+                    for w in bound_workers
+                )
+                if not receipt_terminal and not settled_recovery:
+                    summary["skipped"] += 1
+                    _record_detail({"home": home_name, "disposition": "receipt_not_terminal"})
+                    continue
+
+                if live_homes is None:
+                    live_homes = scanner_fn(resolved_root)
+                if home_name in live_homes:
+                    summary["skipped"] += 1
+                    _record_detail({"home": home_name, "disposition": "live_process_reference"})
+                    continue
+
+                home_removed = 0
+                home_bytes = 0
+                home_failed = False
+                home_symlink_refused = False
+                for filename, size_bytes in catalog_files:
+                    try:
+                        st = os.lstat(filename, dir_fd=catalog_fd)
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        home_failed = True
+                        continue
+                    if stat.S_ISLNK(st.st_mode):
+                        home_symlink_refused = True
+                        break
+                    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                        continue
+                    try:
+                        os.unlink(filename, dir_fd=catalog_fd)
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        home_failed = True
+                        continue
+                    home_removed += 1
+                    home_bytes += int(st.st_size) if st.st_size >= 0 else size_bytes
+
+                if home_symlink_refused:
+                    summary["symlink_refused"] += 1
+                    _record_detail({"home": home_name, "disposition": "symlink_refused"})
+                if home_removed > 0:
+                    summary["reclaimed_homes"] += 1
+                    summary["removed_files"] += home_removed
+                    summary["reclaimed_bytes"] += home_bytes
+                    _record_detail(
+                        {
+                            "home": home_name,
+                            "disposition": "reclaimed_partial_error" if home_failed else "reclaimed",
+                            "removed_files": home_removed,
+                            "reclaimed_bytes": home_bytes,
+                        }
+                    )
+                if home_failed:
+                    summary["failed"] += 1
+                    if home_removed == 0:
+                        _record_detail({"home": home_name, "disposition": "unlink_failed"})
+                if home_removed > 0 or home_failed:
+                    processed_homes += 1
+            finally:
+                try:
+                    os.close(catalog_fd)
+                except OSError:
+                    pass
+    finally:
+        try:
+            os.close(base_fd)
+        except OSError:
+            pass
+
+    return summary
+
+
 def prune_orphan_worktrees(
     config: dict[str, Any],
     state: dict[str, Any],
     *,
     sweep_worker_temp: bool = False,
+    reclaim_codex_catalog: bool = False,
 ) -> bool:
     """Remove finished worker worktrees whose branches are merged.
 
-    The host-PID worker temp sweep runs only when ``sweep_worker_temp`` is set;
-    only the host Supervisor maintenance call does so. Inside an isolated PID
-    namespace live runners are invisible, so any other caller must not sweep.
+    The host-PID worker temp sweep runs only when ``sweep_worker_temp`` is set,
+    and bounded Codex remote plugin catalog reclamation runs only when
+    ``reclaim_codex_catalog`` is set; only the host Supervisor maintenance call
+    passes them. Inside an isolated PID namespace live runners are invisible,
+    so any other caller must not sweep.
     """
     settings = worktree_cleanup_settings(config)
     interval = settings["orphan_prune_interval_seconds"]
@@ -2607,6 +3349,15 @@ def prune_orphan_worktrees(
         try:
             prune_orphan_worker_temp(worker_temp_root(config))
         except Exception:  # temp cleanup must never block worktree pruning
+            pass
+    if reclaim_codex_catalog:
+        try:
+            reclaim_codex_worker_catalogs(
+                config,
+                state,
+                include_unregistered=True,
+            )
+        except Exception:  # catalog cleanup must never block worktree pruning
             pass
     return _cleanup_registered_worker_worktrees(
         config,

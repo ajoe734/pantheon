@@ -15942,6 +15942,42 @@ class SupervisorCycleLatencyRecoveryTests(unittest.TestCase):
             supervisor._run_reserved_worktree_prunes(self.config, self.state)
             self.assertEqual(mock_cleanup.call_count, 1)
             self.assertEqual(mock_orphan.call_count, 1)
+            mock_orphan.assert_called_once_with(
+                self.config,
+                self.state,
+                sweep_worker_temp=True,
+                reclaim_codex_catalog=True,
+            )
+            mock_cleanup.assert_called_once_with(
+                self.config,
+                self.state,
+                reclaim_codex_catalog=True,
+            )
+
+    def test_reserved_worktree_prunes_preserve_worker_outcome_when_catalog_cleanup_fails(self) -> None:
+        """A catalog cleanup exception must not abort worktree cleanup or alter worker state."""
+        worker = {
+            "run_id": "codex-20261204T161324Z-aed26856",
+            "task_id": "TASK-1",
+            "agent_id": "codex",
+            "provider": "codex1-1",
+            "status": "completed",
+            "exit_code": 0,
+        }
+        self.state["workers"] = {worker["run_id"]: dict(worker)}
+        from rewrite import worker_workspace as _ww
+
+        with (
+            mock.patch.object(_ww, "prune_orphan_worker_temp", return_value=[]),
+            mock.patch.object(_ww, "reclaim_codex_worker_catalogs", side_effect=OSError("disk error")) as mock_reclaim,
+            mock.patch.object(_ww, "_cleanup_registered_worker_worktrees", return_value=True) as mock_wt,
+        ):
+            changed = supervisor._run_reserved_worktree_prunes(self.config, self.state)
+
+        self.assertTrue(changed)
+        self.assertEqual(mock_reclaim.call_count, 2)
+        self.assertEqual(mock_wt.call_count, 2)
+        self.assertEqual(self.state["workers"][worker["run_id"]], worker)
 
     def test_idle_delivery_health_refresh_targets_filters_by_status_snapshot(self) -> None:
         """Idle delivery health probes are restricted to active delivery lanes."""

@@ -2030,3 +2030,589 @@ class WorkerTempDirTests(unittest.TestCase):
         dead, live = self._prune_worktrees(sweep_worker_temp=True)
         self.assertFalse(dead.exists())
         self.assertTrue(live.exists())
+
+
+class CodexWorkerCatalogCleanupTests(unittest.TestCase):
+    def setUp(self) -> None:
+        import tempfile as _t
+
+        self._tmp = _t.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.coord_root = self.base / "coord"
+        self.status_dir = self.coord_root / ".orchestrator" / "worker-runtime" / "status"
+        self.status_dir.mkdir(parents=True)
+        self.shared_codex_home = self.base / "shared-codex"
+        (self.shared_codex_home / "cache" / "remote_plugin_catalog").mkdir(parents=True)
+        (self.shared_codex_home / "auth.json").write_text('{"shared":true}\n', encoding="utf-8")
+        (
+            self.shared_codex_home / "cache" / "remote_plugin_catalog" / "dd0cb9761b51f38e.json"
+        ).write_text('{"shared_catalog":true}\n', encoding="utf-8")
+        self.worker_root = self.base / "codex-workers"
+        self.worker_root.mkdir()
+        self.outside = self.base / "outside"
+        self.outside.mkdir()
+        (self.outside / "secret.json").write_text('{"keep":"outside"}\n', encoding="utf-8")
+        self.config: dict[str, Any] = {
+            "paths": {
+                "status_file": str(self.coord_root / "ai-status.json"),
+                "state_file": str(self.coord_root / ".orchestrator" / "worker-runtime" / "state.json"),
+            },
+            "providers": {
+                "codex1-1": {
+                    "delivery_mode": "codex",
+                    "codex": {
+                        "cli": ".orchestrator/bin/codex",
+                        "codex_home": str(self.shared_codex_home),
+                    },
+                }
+            },
+            "worker_worktree_cleanup": {
+                "enabled": True,
+                "cleanup_inactive_leases": True,
+                "max_removals_per_tick": 25,
+                "orphan_prune_interval_seconds": 600,
+                "codex_worker_home_root": str(self.worker_root),
+            },
+        }
+
+    def _make_codex_home(
+        self,
+        run_id: str,
+        *,
+        catalog_name: str | None = "dd0cb9761b51f38e.json",
+        catalog_bytes: bytes = b'{"plugins":["synthetic"]}\n',
+        extra_catalog_file: str | None = None,
+    ) -> Path:
+        norm = worker_workspace.normalize_codex_worker_run_id(run_id)
+        home = self.worker_root / norm
+        (home / "sessions").mkdir(parents=True)
+        (home / "cache" / "codex_apps_tools").mkdir(parents=True)
+        (home / "cache" / "codex_apps_server_info").mkdir(parents=True)
+        (home / "cache" / "remote_plugin_catalog").mkdir(parents=True)
+        (home / "auth.json").write_text('{"account":"worker"}\n', encoding="utf-8")
+        (home / "config.toml").write_text('model = "test"\n', encoding="utf-8")
+        (home / "models_cache.json").write_text('{"models":[]}\n', encoding="utf-8")
+        (home / "sessions" / "session.jsonl").write_text('{"event":"ok"}\n', encoding="utf-8")
+        (home / "state_5.sqlite").write_bytes(b"SQLite-synthetic")
+        (home / "cache" / "codex_apps_tools" / "a8e9fdfd87f5e986.json").write_text("{}", encoding="utf-8")
+        (home / "cache" / "codex_apps_server_info" / "a8e9fdfd87f5e986.json").write_text("{}", encoding="utf-8")
+        if catalog_name is not None:
+            (home / "cache" / "remote_plugin_catalog" / catalog_name).write_bytes(catalog_bytes)
+        if extra_catalog_file is not None:
+            (home / "cache" / "remote_plugin_catalog" / extra_catalog_file).write_text(
+                "keep-non-catalog", encoding="utf-8"
+            )
+        return home
+
+    def _write_receipt(
+        self,
+        run_id: str,
+        *,
+        status: str = "completed",
+        finished_at: str | None = "2026-12-04T16:16:49Z",
+        pid: int = 999991,
+        child_pid: int = 999992,
+        command: list[str] | None = None,
+        receipt_run_id: str | None = None,
+    ) -> Path:
+        norm = worker_workspace.normalize_codex_worker_run_id(run_id)
+        receipt_path = self.status_dir / f"{norm}.json"
+        payload = {
+            "run_id": receipt_run_id if receipt_run_id is not None else run_id,
+            "agent": "Codex",
+            "task_id": "TASK-1",
+            "status": status,
+            "pid": pid,
+            "child_pid": child_pid,
+            "command": command if command is not None else ["/opt/runtime/.orchestrator/bin/codex", "exec", "prompt"],
+            "started_at": "2026-12-04T16:13:24Z",
+            "finished_at": finished_at,
+            "exit_code": 0 if status == "completed" else 1,
+        }
+        receipt_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        return receipt_path
+
+    def _worker_record(
+        self,
+        run_id: str,
+        *,
+        status: str = "completed",
+        pid: int = 999991,
+        child_pid: int = 999992,
+        queue_event_id: str = "evt-1",
+        provider: str = "codex1-1",
+    ) -> dict[str, Any]:
+        return {
+            "run_id": run_id,
+            "provider": provider,
+            "mode": "codex",
+            "status": status,
+            "pid": pid,
+            "child_pid": child_pid,
+            "queue_event_id": queue_event_id,
+            "command": ["/opt/runtime/.orchestrator/bin/codex", "exec", "prompt"],
+        }
+
+    def test_completed_run_reclaims_only_owned_catalog_and_is_idempotent(self) -> None:
+        run_id = "codex-20261204T161324Z-aed26856"
+        home = self._make_codex_home(
+            run_id,
+            catalog_name="dd0cb9761b51f38e.json",
+            catalog_bytes=b"x" * 4096,
+            extra_catalog_file="notes.txt",
+        )
+        receipt_path = self._write_receipt(run_id, status="completed")
+        receipt_before = receipt_path.read_text(encoding="utf-8")
+        worktree = self.base / "worktree"
+        worktree.mkdir()
+        (worktree / "work.py").write_text("print('ok')\n", encoding="utf-8")
+        state = {
+            "workers": {run_id: self._worker_record(run_id, status="completed", queue_event_id="evt-1")},
+            "queue": {"events": {"evt-1": {"status": "completed", "lease_owner": run_id}}},
+        }
+
+        first = worker_workspace.reclaim_codex_worker_catalogs(
+            self.config,
+            state,
+            include_unregistered=False,
+            is_pid_alive=lambda _pid: False,
+            live_home_scanner=lambda _root: set(),
+        )
+        self.assertEqual(first["reclaimed_homes"], 1)
+        self.assertEqual(first["removed_files"], 1)
+        self.assertEqual(first["reclaimed_bytes"], 4096)
+        self.assertEqual(first["failed"], 0)
+        self.assertFalse((home / "cache" / "remote_plugin_catalog" / "dd0cb9761b51f38e.json").exists())
+        # Preserved files inside run home, shared CLI home, receipt, and worktree.
+        self.assertEqual((home / "auth.json").read_text(encoding="utf-8"), '{"account":"worker"}\n')
+        self.assertEqual((home / "config.toml").read_text(encoding="utf-8"), 'model = "test"\n')
+        self.assertEqual((home / "models_cache.json").read_text(encoding="utf-8"), '{"models":[]}\n')
+        self.assertEqual((home / "sessions" / "session.jsonl").read_text(encoding="utf-8"), '{"event":"ok"}\n')
+        self.assertEqual((home / "state_5.sqlite").read_bytes(), b"SQLite-synthetic")
+        self.assertTrue((home / "cache" / "codex_apps_tools" / "a8e9fdfd87f5e986.json").exists())
+        self.assertTrue((home / "cache" / "codex_apps_server_info" / "a8e9fdfd87f5e986.json").exists())
+        self.assertEqual(
+            (home / "cache" / "remote_plugin_catalog" / "notes.txt").read_text(encoding="utf-8"),
+            "keep-non-catalog",
+        )
+        self.assertTrue(
+            (self.shared_codex_home / "cache" / "remote_plugin_catalog" / "dd0cb9761b51f38e.json").exists()
+        )
+        self.assertEqual(receipt_path.read_text(encoding="utf-8"), receipt_before)
+        self.assertEqual((worktree / "work.py").read_text(encoding="utf-8"), "print('ok')\n")
+
+        # Repeated finalization is an idempotent no-op.
+        second = worker_workspace.reclaim_codex_worker_catalogs(
+            self.config,
+            state,
+            include_unregistered=True,
+            is_pid_alive=lambda _pid: False,
+            live_home_scanner=lambda _root: set(),
+        )
+        self.assertEqual(second["reclaimed_homes"], 0)
+        self.assertEqual(second["removed_files"], 0)
+        self.assertEqual(second["reclaimed_bytes"], 0)
+        self.assertEqual(second["failed"], 0)
+
+    def test_refuses_active_workers_live_pids_reservations_and_proc_references(self) -> None:
+        cases = [
+            ("codex-20261204T160001Z-00000001", "running"),
+            ("codex-20261204T160002Z-00000002", "starting"),
+            ("codex-20261204T160003Z-00000003", "waiting_approval"),
+            ("codex-20261204T160004Z-00000004", "suspended_approval"),
+            ("codex-20261204T160005Z-00000005", "stalled"),
+            ("codex-20261204T160006Z-00000006", "recovery_pending"),
+            ("codex-20261204T160007Z-00000007", "promotion_drained"),
+        ]
+        workers: dict[str, Any] = {}
+        homes: list[Path] = []
+        for run_id, st in cases:
+            homes.append(self._make_codex_home(run_id))
+            self._write_receipt(run_id, status="completed")
+            workers[run_id] = self._worker_record(run_id, status=st)
+
+        live_pid_run = "codex-20261204T160008Z-00000008"
+        homes.append(self._make_codex_home(live_pid_run))
+        self._write_receipt(live_pid_run, status="completed", pid=424242)
+        workers[live_pid_run] = self._worker_record(live_pid_run, status="completed", pid=424242)
+
+        proc_ref_run = "codex-20261204T160009Z-00000009"
+        homes.append(self._make_codex_home(proc_ref_run))
+        self._write_receipt(proc_ref_run, status="completed")
+        workers[proc_ref_run] = self._worker_record(proc_ref_run, status="completed")
+
+        reserved_run = "codex-20261204T160010Z-00000010"
+        homes.append(self._make_codex_home(reserved_run))
+        self._write_receipt(reserved_run, status="completed")
+
+        state = {
+            "workers": workers,
+            "supervisor": {
+                "runtime_phase_reservations": {
+                    "process_queue": {"launch_receipt": {"worker": {"run_id": reserved_run}}}
+                }
+            },
+        }
+        result = worker_workspace.reclaim_codex_worker_catalogs(
+            self.config,
+            state,
+            include_unregistered=True,
+            is_pid_alive=lambda pid: pid == 424242,
+            live_home_scanner=lambda _root: {proc_ref_run},
+        )
+        self.assertEqual(result["reclaimed_homes"], 0)
+        self.assertEqual(result["removed_files"], 0)
+        for home in homes:
+            self.assertTrue((home / "cache" / "remote_plugin_catalog" / "dd0cb9761b51f38e.json").exists())
+
+    def test_refuses_pending_same_home_retries_and_unsettled_queue_or_recovery(self) -> None:
+        backoff_run = "codex-20261204T161001Z-00000001"
+        queued_run = "codex-20261204T161002Z-00000002"
+        queue_bound_run = "codex-20261204T161003Z-00000003"
+        parent_retry_run = "codex-20261204T161004Z-00000004"
+        colliding_a = "codex-20261204T161005Z-00000005"
+        colliding_b = "codex--20261204T161005Z-00000005"
+        recovery_pending_run = "codex-20261204T161006Z-00000006"
+
+        homes = [
+            self._make_codex_home(backoff_run),
+            self._make_codex_home(queued_run),
+            self._make_codex_home(queue_bound_run),
+            self._make_codex_home(parent_retry_run),
+            self._make_codex_home(colliding_a),
+            self._make_codex_home(recovery_pending_run),
+        ]
+        for rid in (
+            backoff_run,
+            queued_run,
+            queue_bound_run,
+            parent_retry_run,
+            colliding_a,
+            recovery_pending_run,
+        ):
+            self._write_receipt(rid, status="failed")
+
+        state = {
+            "workers": {
+                backoff_run: self._worker_record(backoff_run, status="retry_backoff"),
+                queued_run: self._worker_record(queued_run, status="retry_queued"),
+                queue_bound_run: self._worker_record(
+                    queue_bound_run, status="failed", queue_event_id="evt-pending"
+                ),
+                colliding_a: self._worker_record(colliding_a, status="completed", queue_event_id="evt-done"),
+                colliding_b: self._worker_record(colliding_b, status="retry_backoff", queue_event_id="evt-col"),
+            },
+            "queue": {
+                "events": {
+                    "evt-pending": {"status": "queued"},
+                    "evt-parent": {"status": "queued", "retry_parent_run_id": parent_retry_run},
+                    "evt-done": {"status": "completed"},
+                    "evt-col": {"status": "retry_backoff"},
+                }
+            },
+            "worker_recovery_receipts": {
+                "rec-1": {"status": "pending", "worker_run_id": recovery_pending_run}
+            },
+        }
+        result = worker_workspace.reclaim_codex_worker_catalogs(
+            self.config,
+            state,
+            include_unregistered=True,
+            is_pid_alive=lambda _pid: False,
+            live_home_scanner=lambda _root: set(),
+        )
+        self.assertEqual(result["reclaimed_homes"], 0)
+        for home in homes:
+            self.assertTrue((home / "cache" / "remote_plugin_catalog" / "dd0cb9761b51f38e.json").exists())
+
+    def test_refuses_unverified_bindings_and_shared_home_overlap_allows_settled_recovery(self) -> None:
+        missing_receipt_run = "codex-20261204T162001Z-00000001"
+        malformed_run = "codex-20261204T162002Z-00000002"
+        mismatch_run = "codex-20261204T162003Z-00000003"
+        non_codex_run = "codex-20261204T162004Z-00000004"
+        unsettled_running_run = "codex-20261204T162005Z-00000005"
+        settled_sigkill_run = "codex-20261204T162006Z-00000006"
+
+        h_missing = self._make_codex_home(missing_receipt_run)
+        h_malformed = self._make_codex_home(malformed_run)
+        (self.status_dir / f"{malformed_run}.json").write_text("{not-json", encoding="utf-8")
+        h_mismatch = self._make_codex_home(mismatch_run)
+        self._write_receipt(mismatch_run, receipt_run_id="codex-other-run")
+        h_non_codex = self._make_codex_home(non_codex_run)
+        self._write_receipt(non_codex_run, command=["/opt/runtime/.orchestrator/bin/agy", "run"])
+        h_running = self._make_codex_home(unsettled_running_run)
+        self._write_receipt(unsettled_running_run, status="running", finished_at=None)
+        h_sigkill = self._make_codex_home(settled_sigkill_run)
+        self._write_receipt(settled_sigkill_run, status="running", finished_at=None)
+
+        state = {
+            "workers": {
+                settled_sigkill_run: self._worker_record(
+                    settled_sigkill_run, status="superseded", queue_event_id="evt-sigkill"
+                )
+            },
+            "queue": {"events": {"evt-sigkill": {"status": "completed"}}},
+        }
+        result = worker_workspace.reclaim_codex_worker_catalogs(
+            self.config,
+            state,
+            include_unregistered=True,
+            is_pid_alive=lambda _pid: False,
+            live_home_scanner=lambda _root: set(),
+        )
+        self.assertEqual(result["reclaimed_homes"], 1)
+        self.assertFalse((h_sigkill / "cache" / "remote_plugin_catalog" / "dd0cb9761b51f38e.json").exists())
+        for untouched in (h_missing, h_malformed, h_mismatch, h_non_codex, h_running):
+            self.assertTrue((untouched / "cache" / "remote_plugin_catalog" / "dd0cb9761b51f38e.json").exists())
+
+        # Shared CLI home path misconfiguration must fail closed.
+        shared_res = worker_workspace.reclaim_codex_worker_catalogs(
+            self.config,
+            {},
+            root=self.shared_codex_home,
+            include_unregistered=True,
+            is_pid_alive=lambda _pid: False,
+            live_home_scanner=lambda _root: set(),
+        )
+        self.assertEqual(shared_res["reclaimed_homes"], 0)
+        self.assertTrue(
+            (self.shared_codex_home / "cache" / "remote_plugin_catalog" / "dd0cb9761b51f38e.json").exists()
+        )
+
+    def test_refuses_symlinks_at_every_level_and_hardlinks(self) -> None:
+        # 1. Symlink worker home
+        sym_home_run = "codex-20261204T163001Z-00000001"
+        outside_home = self.outside / "linked-home"
+        (outside_home / "cache" / "remote_plugin_catalog").mkdir(parents=True)
+        (outside_home / "cache" / "remote_plugin_catalog" / "dd0cb9761b51f38e.json").write_text("keep")
+        (self.worker_root / sym_home_run).symlink_to(outside_home)
+        self._write_receipt(sym_home_run)
+
+        # 2. Symlink cache directory
+        sym_cache_run = "codex-20261204T163002Z-00000002"
+        outside_cache = self.outside / "linked-cache"
+        (outside_cache / "remote_plugin_catalog").mkdir(parents=True)
+        (outside_cache / "remote_plugin_catalog" / "dd0cb9761b51f38e.json").write_text("keep")
+        (self.worker_root / sym_cache_run).mkdir()
+        (self.worker_root / sym_cache_run / "cache").symlink_to(outside_cache)
+        self._write_receipt(sym_cache_run)
+
+        # 3. Symlink remote_plugin_catalog directory
+        sym_cat_run = "codex-20261204T163003Z-00000003"
+        outside_cat = self.outside / "linked-cat"
+        outside_cat.mkdir()
+        (outside_cat / "dd0cb9761b51f38e.json").write_text("keep")
+        (self.worker_root / sym_cat_run / "cache").mkdir(parents=True)
+        (self.worker_root / sym_cat_run / "cache" / "remote_plugin_catalog").symlink_to(outside_cat)
+        self._write_receipt(sym_cat_run)
+
+        # 4. Symlink catalog file inside remote_plugin_catalog
+        sym_file_run = "codex-20261204T163004Z-00000004"
+        h_sym_file = self._make_codex_home(sym_file_run, catalog_name=None)
+        sym_leaf = h_sym_file / "cache" / "remote_plugin_catalog" / "dd0cb9761b51f38e.json"
+        sym_leaf.symlink_to(self.outside / "secret.json")
+        self._write_receipt(sym_file_run)
+
+        # 5. Symlink runner receipt
+        sym_receipt_run = "codex-20261204T163005Z-00000005"
+        h_sym_receipt = self._make_codex_home(sym_receipt_run)
+        external_receipt = self.outside / "external-receipt.json"
+        external_receipt.write_text(
+            json.dumps(
+                {
+                    "run_id": sym_receipt_run,
+                    "status": "completed",
+                    "finished_at": "2026-12-04T16:16:49Z",
+                    "command": ["/opt/.orchestrator/bin/codex", "exec", "x"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (self.status_dir / f"{sym_receipt_run}.json").symlink_to(external_receipt)
+
+        # 6. Hardlinked catalog file
+        hardlink_run = "codex-20261204T163006Z-00000006"
+        h_hardlink = self._make_codex_home(hardlink_run, catalog_name=None)
+        os.link(
+            self.outside / "secret.json",
+            h_hardlink / "cache" / "remote_plugin_catalog" / "c2f4073f6ccb49dc.json",
+        )
+        self._write_receipt(hardlink_run)
+
+        result = worker_workspace.reclaim_codex_worker_catalogs(
+            self.config,
+            {},
+            include_unregistered=True,
+            is_pid_alive=lambda _pid: False,
+            live_home_scanner=lambda _root: set(),
+        )
+        self.assertEqual(result["reclaimed_homes"], 0)
+        self.assertEqual(result["removed_files"], 0)
+        self.assertGreaterEqual(result["symlink_refused"], 5)
+        self.assertTrue((outside_home / "cache" / "remote_plugin_catalog" / "dd0cb9761b51f38e.json").exists())
+        self.assertTrue((outside_cache / "remote_plugin_catalog" / "dd0cb9761b51f38e.json").exists())
+        self.assertTrue((outside_cat / "dd0cb9761b51f38e.json").exists())
+        self.assertTrue(os.path.lexists(sym_leaf))
+        self.assertTrue((self.outside / "secret.json").exists())
+        self.assertTrue((h_sym_receipt / "cache" / "remote_plugin_catalog" / "dd0cb9761b51f38e.json").exists())
+        self.assertTrue((h_hardlink / "cache" / "remote_plugin_catalog" / "c2f4073f6ccb49dc.json").exists())
+
+        # 7. Symlink base_root
+        sym_root = self.base / "sym-root"
+        sym_root.symlink_to(self.worker_root)
+        sym_root_res = worker_workspace.reclaim_codex_worker_catalogs(
+            self.config,
+            {},
+            root=sym_root,
+            include_unregistered=True,
+            is_pid_alive=lambda _pid: False,
+            live_home_scanner=lambda _root: set(),
+        )
+        self.assertEqual(sym_root_res["reclaimed_homes"], 0)
+
+    def test_capped_sweep_of_already_terminal_homes_ignores_empty_and_respects_cap(self) -> None:
+        # Two already-cleaned homes first so starvation would be exposed.
+        for idx in range(2):
+            rid = f"codex-20261204T15000{idx}Z-0000000{idx}"
+            self._make_codex_home(rid, catalog_name=None)
+            self._write_receipt(rid, status="completed")
+
+        dirty_homes: list[Path] = []
+        for idx in range(5):
+            rid = f"codex-20261204T16000{idx}Z-0000000{idx}"
+            dirty_homes.append(self._make_codex_home(rid))
+            self._write_receipt(rid, status="failed" if idx % 2 else "completed")
+
+        pass1 = worker_workspace.reclaim_codex_worker_catalogs(
+            self.config,
+            {},
+            include_unregistered=True,
+            max_homes=2,
+            is_pid_alive=lambda _pid: False,
+            live_home_scanner=lambda _root: set(),
+        )
+        self.assertEqual(pass1["reclaimed_homes"], 2)
+
+        pass2 = worker_workspace.reclaim_codex_worker_catalogs(
+            self.config,
+            {},
+            include_unregistered=True,
+            max_homes=2,
+            is_pid_alive=lambda _pid: False,
+            live_home_scanner=lambda _root: set(),
+        )
+        self.assertEqual(pass2["reclaimed_homes"], 2)
+
+        pass3 = worker_workspace.reclaim_codex_worker_catalogs(
+            self.config,
+            {},
+            include_unregistered=True,
+            max_homes=2,
+            is_pid_alive=lambda _pid: False,
+            live_home_scanner=lambda _root: set(),
+        )
+        self.assertEqual(pass3["reclaimed_homes"], 1)
+
+        pass4 = worker_workspace.reclaim_codex_worker_catalogs(
+            self.config,
+            {},
+            include_unregistered=True,
+            max_homes=2,
+            is_pid_alive=lambda _pid: False,
+            live_home_scanner=lambda _root: set(),
+        )
+        self.assertEqual(pass4["reclaimed_homes"], 0)
+        for home in dirty_homes:
+            self.assertFalse((home / "cache" / "remote_plugin_catalog" / "dd0cb9761b51f38e.json").exists())
+
+    def test_cleanup_failure_preserves_terminal_receipt_and_worker_state(self) -> None:
+        run_fail = "codex-20261204T164001Z-00000001"
+        run_ok = "codex-20261204T164002Z-00000002"
+        h_fail = self._make_codex_home(run_fail, catalog_name="aaaaaaaaaaaaaaaa.json")
+        h_ok = self._make_codex_home(run_ok, catalog_name="bbbbbbbbbbbbbbbb.json")
+        receipt_fail = self._write_receipt(run_fail, status="completed")
+        receipt_fail_before = receipt_fail.read_text(encoding="utf-8")
+        self._write_receipt(run_ok, status="completed")
+
+        state = {
+            "workers": {
+                run_fail: self._worker_record(run_fail, status="completed"),
+                run_ok: self._worker_record(run_ok, status="completed"),
+            }
+        }
+        state_before = json.loads(json.dumps(state))
+        real_unlink = os.unlink
+
+        def flaky_unlink(path: Any, *, dir_fd: int | None = None) -> None:
+            if str(path) == "aaaaaaaaaaaaaaaa.json":
+                raise PermissionError("simulated cleanup failure")
+            real_unlink(path, dir_fd=dir_fd)
+
+        with mock.patch.object(worker_workspace.os, "unlink", side_effect=flaky_unlink):
+            res = worker_workspace.reclaim_codex_worker_catalogs(
+                self.config,
+                state,
+                include_unregistered=False,
+                is_pid_alive=lambda _pid: False,
+                live_home_scanner=lambda _root: set(),
+            )
+        self.assertEqual(res["failed"], 1)
+        self.assertEqual(res["reclaimed_homes"], 1)
+        self.assertEqual(state, state_before)
+        self.assertEqual(receipt_fail.read_text(encoding="utf-8"), receipt_fail_before)
+        self.assertTrue((h_fail / "cache" / "remote_plugin_catalog" / "aaaaaaaaaaaaaaaa.json").exists())
+        self.assertFalse((h_ok / "cache" / "remote_plugin_catalog" / "bbbbbbbbbbbbbbbb.json").exists())
+
+        # Retrying once the transient OS error clears succeeds cleanly.
+        retry_res = worker_workspace.reclaim_codex_worker_catalogs(
+            self.config,
+            state,
+            include_unregistered=False,
+            is_pid_alive=lambda _pid: False,
+            live_home_scanner=lambda _root: set(),
+        )
+        self.assertEqual(retry_res["failed"], 0)
+        self.assertEqual(retry_res["reclaimed_homes"], 1)
+        self.assertFalse((h_fail / "cache" / "remote_plugin_catalog" / "aaaaaaaaaaaaaaaa.json").exists())
+
+    def test_lifecycle_entry_points_opt_in_only_and_reuse_existing_cadence(self) -> None:
+        reg_run = "codex-20261204T165001Z-00000001"
+        hist_run = "codex-20261204T165002Z-00000002"
+        h_reg = self._make_codex_home(reg_run)
+        h_hist = self._make_codex_home(hist_run)
+        self._write_receipt(reg_run, status="completed")
+        self._write_receipt(hist_run, status="completed")
+        state: dict[str, Any] = {
+            "workers": {reg_run: self._worker_record(reg_run, status="completed")},
+        }
+
+        with (
+            mock.patch.object(worker_workspace, "_cleanup_registered_worker_worktrees", return_value=False),
+            mock.patch.object(worker_workspace, "pid_is_alive", return_value=False),
+            mock.patch.object(worker_workspace, "_scan_live_codex_worker_homes", return_value=set()),
+        ):
+            # Default calls (isolated-PID tests) must not sweep Codex homes.
+            worker_workspace.cleanup_inactive_worker_worktrees(self.config, state)
+            worker_workspace.prune_orphan_worktrees(self.config, state)
+            self.assertTrue((h_reg / "cache" / "remote_plugin_catalog" / "dd0cb9761b51f38e.json").exists())
+            self.assertTrue((h_hist / "cache" / "remote_plugin_catalog" / "dd0cb9761b51f38e.json").exists())
+
+            # Registered lifecycle call reclaims settled worker in state, leaves historical for orphan cadence.
+            worker_workspace.cleanup_inactive_worker_worktrees(
+                self.config, state, reclaim_codex_catalog=True
+            )
+            self.assertFalse((h_reg / "cache" / "remote_plugin_catalog" / "dd0cb9761b51f38e.json").exists())
+            self.assertTrue((h_hist / "cache" / "remote_plugin_catalog" / "dd0cb9761b51f38e.json").exists())
+
+            # Orphan prune respects existing orphan_prune_interval_seconds cadence before sweeping historical.
+            worker_workspace.prune_orphan_worktrees(
+                self.config, state, reclaim_codex_catalog=True
+            )
+            self.assertTrue((h_hist / "cache" / "remote_plugin_catalog" / "dd0cb9761b51f38e.json").exists())
+
+            state["worker_worktree_cleanup"]["last_orphan_prune_at"] = "2026-12-04T15:00:00Z"
+            worker_workspace.prune_orphan_worktrees(
+                self.config, state, reclaim_codex_catalog=True
+            )
+            self.assertFalse((h_hist / "cache" / "remote_plugin_catalog" / "dd0cb9761b51f38e.json").exists())

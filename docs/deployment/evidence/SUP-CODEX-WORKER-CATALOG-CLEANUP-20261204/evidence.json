@@ -1,0 +1,126 @@
+{
+  "schema_version": "pantheon.review-evidence.v1",
+  "task_id": "SUP-CODEX-WORKER-CATALOG-CLEANUP-20261204",
+  "title": "Reclaim finished Codex worker catalog downloads through existing lifecycle",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "target_repo": "pantheon",
+  "base_branch": "dev",
+  "base_commit": "e2d990657",
+  "delivery_state": {
+    "merged": false,
+    "running_version": "5295302070e14599e8bd99c94aed03503884ded9",
+    "locally_accepted": false,
+    "summary": "source_ready_for_independent_exact_head_review"
+  },
+  "problem_register_class": {
+    "root_cause": "RC3",
+    "work_package": "WP3.1",
+    "register_path": "docs/operations/problem-register.md",
+    "work_package_scope": "RC3 WP3.1 local tooling storage (development-host temporary storage)",
+    "prior_temporary_cleanup_evidence": "Prior read-only dispatch-host inventory and ordinary batched temporary cleanup of already-finished runs confirmed disk space reclamation; recorded strictly as prior evidence and not as permanent acceptance.",
+    "preserved_isolation_commit": "b402feec77219a11d553e42b3841dcd63e284c35"
+  },
+  "observed_footprint": {
+    "measured_at_utc": "2026-12-04T16:27:00Z",
+    "trailing_24h_files": 166,
+    "trailing_24h_mib": 17565,
+    "per_run_size_mib_range": [103, 108],
+    "read_only_host_sample": {
+      "observed_at_utc": "2026-12-04T16:33:00Z",
+      "managed_root": "$HOME/.cache/pantheon/codex-workers",
+      "catalog_subpath": "cache/remote_plugin_catalog/<hex16>.json",
+      "catalog_files_observed": 207,
+      "catalog_bytes_observed": 22904807992,
+      "catalog_mib_observed": 21843.73,
+      "catalog_file_types": {
+        "regular_hex16_json": 207,
+        "other_files_or_symlinks": 0
+      },
+      "worker_homes_observed": 355,
+      "missing_runner_status_receipts": 0
+    }
+  },
+  "scope": {
+    "owned": [
+      ".orchestrator/rewrite/worker_workspace.py: codex_worker_home_root, normalize_codex_worker_run_id, reclaim_codex_worker_catalogs, and opt-in reclaim_codex_catalog parameter on cleanup_inactive_worker_worktrees and prune_orphan_worktrees",
+      ".orchestrator/supervisor.py: _run_reserved_worktree_prunes passes reclaim_codex_catalog=True alongside existing sweep_worker_temp=True",
+      ".orchestrator/rewrite/test_worker_workspace.py: CodexWorkerCatalogCleanupTests covering normal reclamation, preservation, idempotency, active/retry/unverified/shared-home refusal, symlink/hardlink refusal, capped sweep, cleanup failure isolation, and opt-in lifecycle cadence",
+      ".orchestrator/test_supervisor.py: verification that _run_reserved_worktree_prunes passes reclaim_codex_catalog=True and that cleanup failures preserve worker terminal state and worktree cleanup",
+      "docs/operations/problem-register.md: RC3 WP3.1 instance attachment, prior temporary cleanup record, and quantified runtime budget",
+      "docs/deployment/evidence/SUP-CODEX-WORKER-CATALOG-CLEANUP-20261204/evidence.json"
+    ],
+    "not_changing": [
+      ".orchestrator/bin/codex per-run CLI home isolation introduced at b402feec7",
+      ".orchestrator/worker_runner.py worker execution, sandboxing, and terminal receipt semantics",
+      "Shared CLI homes (~/.codex, ~/.codex2, ~/.codex-lupin, $CODEX_HOME) and each run's auth.json, config.toml, models_cache.json, sessions, sqlite logs, runner receipts, and git worktree",
+      "Product runtime, supervisor scheduling/dispatchers, review gate semantics, and ordinary runtime promotion workflow"
+    ],
+    "composes_with": [
+      "TOOLING-CODEX-WORKER-HOME-ISOLATION-20260828 (b402feec7) per-run CODEX_HOME layout",
+      "DEV-WORKER-TEMP-DIR-BOUND-20261117 (#7538) and DEV-WORKER-TEMP-HOST-SWEEP-20261130 (#8128) host-only maintenance opt-in in _run_reserved_worktree_prunes"
+    ]
+  },
+  "runtime_budget": {
+    "new_persistent_writers": 0,
+    "new_recurring_jobs": 0,
+    "new_emitters": 0,
+    "target_payload": {
+      "path_pattern": "${PANTHEON_CODEX_WORKER_HOME_ROOT:-$HOME/.cache/pantheon/codex-workers}/<safe_run_id>/cache/remote_plugin_catalog/<hex16_to_64>.json",
+      "per_run_size_mib": "103-108 MiB",
+      "observed_24h_growth": "166 files, 17,565 MiB (~17.15 GiB/day) at 2026-12-04 16:27 UTC",
+      "retention_cadence": {
+        "normal_exit_registered_workers": "Existing supervisor poll_interval_seconds (30 s) via _run_reserved_worktree_prunes -> cleanup_inactive_worker_worktrees(reclaim_codex_catalog=True, include_unregistered=False)",
+        "already_terminal_and_recovery_sweep": "Existing worker_worktree_cleanup.orphan_prune_interval_seconds (600 s) via _run_reserved_worktree_prunes -> prune_orphan_worktrees(sweep_worker_temp=True, reclaim_codex_catalog=True, include_unregistered=True)"
+      },
+      "work_per_pass": "Capped at worker_worktree_cleanup.max_removals_per_tick (default 25 terminal homes per pass); already-empty homes skip without consuming the cap; failing homes count toward the cap; summary details capped at 100 entries",
+      "retained_cap": "0 catalog files retained for settled runs after the next 30 s supervisor cycle (or bounded 600 s sweep draining historical backlog at <= 25 homes per 10 min, e.g. ~207 homes in ~9 passes / ~90 min); steady-state active retention bounded to concurrent Codex workers (<= 8 configured slots across codex1=7 + lupinchen=1, max <= 18 max_concurrent_workers, <= ~864 MiB at 8 x 108 MiB) plus unsettled retry/recovery runs",
+      "cleanup_on_normal_exit_or_recovery": "Normal completed/failed runs are reclaimed on the next 30 s supervisor cycle after canonical settlement in state['workers'] and terminal runner receipt verification; SIGKILL/lost-lease recoveries are reclaimed once settled to failed/superseded with dead PIDs and settled queue/recovery; trimmed historical already-terminal homes are reclaimed by the bounded 600 s orphan sweep once verified against durable terminal Codex runner receipts"
+    }
+  },
+  "safety_invariants": [
+    "Refuses cleanup for active workers (running, starting, waiting_approval, suspended_approval, stalled, recovery_pending, promotion_drained), live worker/receipt PIDs, active runtime_phase_reservations, and live /proc CODEX_HOME/ORCH_RUN_ID/cwd/cmdline references",
+    "Refuses cleanup for pending same-home retries (retry_backoff, retry_queued, non-terminal queue intents bound via run_id/lease_owner/retry_parent_run_id/queue_event_id, colliding normalized same-home leases, and pending worker_recovery_receipts)",
+    "Fails closed on missing/malformed/non-Codex/mismatched/non-terminal receipts and on managed root overlapping shared CLI homes or $CODEX_HOME",
+    "Uses O_NOFOLLOW | O_DIRECTORY dir_fd traversal across root, worker home, cache, and remote_plugin_catalog; refuses symlinks at every level (including receipts) and skips hardlinks (st_nlink != 1) and non-catalog file types",
+    "Isolates OSError/PermissionError during cleanup so worker terminal receipts, state['workers'], review verdicts, and worktree cleanup remain intact and retry naturally on subsequent lifecycle passes",
+    "Opt-in reclaim_codex_catalog=False default keeps isolated-PID unit tests from sweeping host worker homes"
+  ],
+  "verification": {
+    "status": "passed",
+    "commands": [
+      "python3 -m py_compile .orchestrator/rewrite/worker_workspace.py .orchestrator/rewrite/test_worker_workspace.py .orchestrator/supervisor.py .orchestrator/test_supervisor.py",
+      "bash -n .orchestrator/bin/codex",
+      "env -u ORCH_RUN_ID python3 .orchestrator/test_codex_worker_home_isolation.py -v",
+      "\"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q .orchestrator/rewrite/test_worker_workspace.py",
+      "\"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q .orchestrator/rewrite/test_worker_lifecycle.py",
+      "\"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q .orchestrator/test_worker_runner.py",
+      "\"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -v .orchestrator/test_supervisor.py -k \"test_poll_workers_skips_worktree_cleanup_on_dispatch_critical_path or test_reserved_worktree_prunes_preserve_worker_outcome_when_catalog_cleanup_fails or OrphanUnmergedWorktreeStalenessTests\"",
+      "git diff --check"
+    ],
+    "results": [
+      "py_compile and bash -n exited 0",
+      "test_codex_worker_home_isolation.py: 3 passed",
+      "test_worker_workspace.py: 78 passed, 15 subtests passed",
+      "test_worker_lifecycle.py: 18 passed",
+      "test_worker_runner.py: 3 passed, 2 subtests passed",
+      "test_supervisor.py focused reserved-prune and orphan-staleness suite: 6 passed",
+      "git diff --check exited 0 with no whitespace issues",
+      "No provider CLI invocation, new login, service restart, or live worker mutation performed during validation"
+    ]
+  },
+  "post_promotion_local_acceptance_plan": {
+    "status": "pending_merge_and_authorized_runtime_promotion",
+    "procedure": "After ordinary PR merge to dev and normal authorized supervisor/command-runtime promotion, observe one actual terminal Codex worker receipt under .orchestrator/worker-runtime/status/ and perform read-only path and size checks on its managed ~/.cache/pantheon/codex-workers/<safe_run_id>/ directory to verify cache/remote_plugin_catalog/*.json was reclaimed while auth.json, config.toml, models_cache.json, sessions, sqlite logs, shared ~/.codex*, and the terminal receipt remain intact, without manufacturing or restarting a worker."
+  },
+  "residual_findings": [],
+  "review_handoff": {
+    "status": "ready_for_independent_review",
+    "required_checks": [
+      "Confirm .orchestrator/bin/codex b402feec7 isolation is untouched and shared CLI homes cannot be touched by reclaim_codex_worker_catalogs",
+      "Confirm fail-closed guards block active workers, pending same-home retries, unsettled queue/recovery state, unverified/non-Codex receipts, and symlinks at every path level",
+      "Confirm cleanup reuses existing 30 s / 600 s lifecycle cadence and max_removals_per_tick cap with 0 new jobs/writers/emitters and preserves worker terminal receipts on cleanup errors",
+      "Confirm RC3 WP3.1 problem-register entry and runtime budget quantify observed per-run size, 166 files / 17,565 MiB over 24 hours, cadence, work per pass, retained cap, and prior temporary cleanup as prior evidence only"
+    ]
+  }
+}
