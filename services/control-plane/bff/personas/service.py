@@ -10875,6 +10875,19 @@ def _persona_health_status(
     return "healthy"
 
 
+# --- _PERSONA_FLEET_CONTEXT_METADATA_KEYS ---
+_PERSONA_FLEET_CONTEXT_METADATA_KEYS = (
+    "market_scope",
+    "asset_classes",
+    "data_source_status",
+    "data_sources",
+    "data_source_refs",
+    "research_status",
+    "research_refs",
+    "current_research_projects",
+)
+
+
 # --- _persona_fleet_context_missing ---
 def _persona_fleet_context_missing(value: Any) -> bool:
     if value is None:
