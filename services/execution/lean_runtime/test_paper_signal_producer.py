@@ -5635,6 +5635,210 @@ def test_retirement_hosted_probe_requires_accepted_event_and_real_replacement_se
     assert check([binding])["exit_code"] == 1
 
 
+def _standalone_retired_fixture(binding_id="rb-orphan-no-successor", decision_id="dec-orphan-1",
+                                retired_at="2026-11-26T23:00:00Z", run_producer=True):
+    from copy import deepcopy
+    from services.execution.lean_runtime.intraday_settlement import index_slot_id
+    raw, binding = recorded_parked_decision()
+    binding.update(binding_id=binding_id, status="retired", deployment_mode="paper",
+                   retired_at=retired_at, replacement_binding_id=None)
+    pending = deepcopy(raw["#intraday-pending"])
+    pending["decision_id"] = decision_id
+    pending["binding_id"] = binding_id
+    pending["decision_out"]["decision_id"] = decision_id
+    pending["decision_out"]["binding_id"] = binding_id
+    pending["decision_out"]["metadata"]["decision_id"] = decision_id
+    store = RetirementRecordingStore()
+    store.put_decision_record(index_slot_id(binding_id, pending["plan"]["decision_day"], 0), {"decision_id": decision_id})
+    store.put_decision_record(decision_id + "#intraday-pending", pending)
+    emitter = RecordedDecisionTelemetry(binding)
+    producer = _RealPaperSignalProducer(lambda _: store, lambda *_: [], daily_bar_reader=lambda *_: [],
+                                        telemetry_for=lambda _: emitter)
+    if run_producer:
+        producer.produce(binding, "2026-11-27T05:00:00Z")
+    return store, emitter, pending, binding
+
+
+def test_retirement_hosted_probe_accepts_valid_no_replacement_alongside_publication_but_not_alone():
+    import runpy
+    from services.execution.lean_runtime.intraday_settlement import index_slot_id
+    probe = runpy.run_path(str(Path(__file__).resolve().parents[3] / "acceptance/probes/paper-parked-decision-superseded"))
+    pub_producer, pub_store, pub_emitter, pub_raw, pub_binding = retirement_producer()
+    pub_producer.produce(pub_binding, "2026-11-27T05:00:00Z")
+    pub_did = pub_raw["#intraday-pending"]["decision_id"]
+    replacement_store = InMemoryPendingSignalStore()
+    replacement_store.put_decision_record(index_slot_id("rb-replacement", "2026-11-27", 0),
+                                          {"decision_id": "replacement-decision"})
+    replacement_store.put_decision_record("replacement-decision#intraday-pending",
+                                          {"plan": {"target_day": "2026-11-30"}})
+    orphan_store, orphan_emitter, orphan_pending, orphan_binding = _standalone_retired_fixture()
+    orphan_did = orphan_pending["decision_id"]
+    # A pre-cutover already-settled decision on the standalone binding stays exempt.
+    orphan_store.put_decision_record(index_slot_id(orphan_binding["binding_id"], "2026-11-25", 0),
+                                     {"decision_id": "dec-orphan-pre-settled"})
+    orphan_store.put_decision_record("dec-orphan-pre-settled#intraday-pending", {
+        "decision_id": "dec-orphan-pre-settled",
+        "plan": {"target_day": "2026-11-26", "execution_target_bar_start": "2026-11-26T01:00:00Z"},
+    })
+    orphan_store.put_decision_record("dec-orphan-pre-settled#intraday-settlement", {
+        "status": "settled", "fill": {"price": 215.0, "price_observed_at": "2026-11-26T08:00:00Z"},
+    })
+    stores = {
+        pub_binding["binding_id"]: pub_store,
+        "rb-replacement": replacement_store,
+        orphan_binding["binding_id"]: orphan_store,
+    }
+    events = {e["event_id"]: e for e in [*pub_emitter.events, *orphan_emitter.events]}
+
+    def store_for(bid):
+        assert bid is not None and bid in stores, f"unexpected store lookup: {bid!r}"
+        return stores[bid]
+
+    def run_check(bindings):
+        return probe["check"](bindings, store_for, events.get,
+                              now=_psp.parse_ts("2026-11-30T12:00:00Z"),
+                              since=_psp.parse_ts("2026-11-26T00:00:00Z"))
+
+    # Standalone no-replacement retirement alone is valid (no failures) but cannot satisfy exit 0.
+    alone = run_check([orphan_binding])
+    assert alone["exit_code"] == 77
+    assert alone["failures"] == []
+    assert alone["waiting"] == ["publication_retirement_pending"]
+    assert alone["replacement_settlements"] == []
+    assert [d["decision_id"] for d in alone["decisions"]] == [orphan_did]
+    assert alone["decisions"][0]["replacement_binding_id"] is None
+
+    # Alongside a publication retirement whose replacement has not settled yet -> still waits on successor.
+    pending_successor = run_check([orphan_binding, pub_binding])
+    assert pending_successor["exit_code"] == 77
+    assert pending_successor["failures"] == []
+    assert pending_successor["waiting"] == ["replacement_settlement_pending:rb-replacement"]
+
+    # Once the genuine publication successor settles normally, the mixed set passes with zero waits.
+    replacement_store.put_decision_record("replacement-decision#intraday-settlement",
+                                          {"status": "settled", "fill": {"price": 220}})
+    passed = run_check([orphan_binding, pub_binding])
+    assert passed["exit_code"] == 0
+    assert passed["failures"] == []
+    assert passed["waiting"] == []
+    assert passed["retired_bindings"] == [orphan_binding["binding_id"], pub_binding["binding_id"]]
+    by_did = {d["decision_id"]: d for d in passed["decisions"]}
+    assert by_did[orphan_did]["replacement_binding_id"] is None
+    assert by_did[pub_did]["replacement_binding_id"] == "rb-replacement"
+    assert passed["replacement_settlements"] == [
+        {"binding_id": "rb-replacement", "decision_id": "replacement-decision", "target_day": "2026-11-30"}
+    ]
+
+    # Standalone retirement cannot supply the superseded decision proof for an empty publication binding.
+    empty_pub = {**pub_binding, "binding_id": "rb-pub-empty"}
+    stores["rb-pub-empty"] = InMemoryPendingSignalStore()
+    empty_pub_report = run_check([orphan_binding, empty_pub])
+    assert empty_pub_report["exit_code"] == 77
+    assert empty_pub_report["failures"] == []
+    assert empty_pub_report["waiting"] == ["publication_supersession_pending"]
+
+
+def test_retirement_hosted_probe_fails_absent_or_malformed_no_replacement_evidence():
+    import runpy
+    from copy import deepcopy
+    from services.execution.lean_runtime.intraday_settlement import index_slot_id
+    probe = runpy.run_path(str(Path(__file__).resolve().parents[3] / "acceptance/probes/paper-parked-decision-superseded"))
+
+    def make_world():
+        pub_producer, pub_store, pub_emitter, _, pub_binding = retirement_producer()
+        pub_producer.produce(pub_binding, "2026-11-27T05:00:00Z")
+        replacement_store = InMemoryPendingSignalStore()
+        replacement_store.put_decision_record(index_slot_id("rb-replacement", "2026-11-27", 0),
+                                              {"decision_id": "replacement-decision"})
+        replacement_store.put_decision_record("replacement-decision#intraday-pending",
+                                              {"plan": {"target_day": "2026-11-30"}})
+        replacement_store.put_decision_record("replacement-decision#intraday-settlement",
+                                              {"status": "settled", "fill": {"price": 220}})
+        orphan_store, orphan_emitter, orphan_pending, orphan_binding = _standalone_retired_fixture()
+        orphan_did = orphan_pending["decision_id"]
+        stores = {
+            pub_binding["binding_id"]: pub_store,
+            "rb-replacement": replacement_store,
+            orphan_binding["binding_id"]: orphan_store,
+        }
+        events = {e["event_id"]: deepcopy(e) for e in [*pub_emitter.events, *orphan_emitter.events]}
+        expired_event_id = orphan_store.get_decision_record(orphan_did + "#lifecycle-sent:expired_no_price")["event_id"]
+
+        def run(bindings=None):
+            return probe["check"](
+                [orphan_binding, pub_binding] if bindings is None else bindings,
+                stores.__getitem__, events.get,
+                now=_psp.parse_ts("2026-11-30T12:00:00Z"),
+                since=_psp.parse_ts("2026-11-26T00:00:00Z"),
+            )
+
+        return run, orphan_store, orphan_binding, orphan_did, events, expired_event_id
+
+    # 1. Missing terminal settlement on standalone retirement fails even alongside valid publication.
+    run, store, binding, did, events, eid = make_world()
+    store._decision_records.pop(did + "#intraday-settlement")
+    res = run()
+    assert res["exit_code"] == 1 and f"settlement:{did}" in res["failures"]
+    assert run([binding])["exit_code"] == 1
+
+    # 2. Post-cutover fill on standalone retirement fails (no-fill required).
+    run, store, binding, did, events, eid = make_world()
+    store._decision_records[did + "#intraday-settlement"] = {
+        "status": "settled", "fill": {"price": 220.0, "price_observed_at": "2026-11-27T08:00:00Z"},
+    }
+    res = run()
+    assert res["exit_code"] == 1 and f"settlement:{did}" in res["failures"]
+
+    # 3. Missing replacement_binding_id key or unexpected non-null replacement_binding_id in settlement fails.
+    for mutate in (
+        lambda s: s.pop("replacement_binding_id"),
+        lambda s: s.__setitem__("replacement_binding_id", "rb-unexpected"),
+    ):
+        run, store, binding, did, events, eid = make_world()
+        mutate(store._decision_records[did + "#intraday-settlement"])
+        res = run()
+        assert res["exit_code"] == 1 and f"settlement:{did}" in res["failures"]
+
+    # 4. Enqueued marker on standalone retirement fails.
+    run, store, binding, did, events, eid = make_world()
+    store._decision_records[did + "#intraday-enqueued"] = {"decision_id": did}
+    res = run()
+    assert res["exit_code"] == 1 and f"retired_enqueued:{did}" in res["failures"]
+
+    # 5. Missing lifecycle marker or journey fails.
+    run, store, binding, did, events, eid = make_world()
+    store._decision_records.pop(did + "#lifecycle-sent:expired_no_price")
+    res = run()
+    assert res["exit_code"] == 1 and f"lifecycle_missing:{did}" in res["failures"]
+
+    # 6. Absent or malformed accepted lifecycle event on standalone retirement fails.
+    for mutate_event in (
+        lambda evs, k: evs.pop(k),
+        lambda evs, k: evs.__setitem__(k, "not-a-dict"),
+        lambda evs, k: evs[k]["metadata"].__setitem__("reason_code", "target_session_not_reconciled_by_expiry"),
+        lambda evs, k: evs[k]["metadata"].__setitem__("decision_status", "settled"),
+        lambda evs, k: evs[k]["metadata"]["reason_detail"].pop("replacement_binding_id"),
+        lambda evs, k: evs[k]["metadata"]["reason_detail"].__setitem__("replacement_binding_id", "rb-wrong"),
+    ):
+        run, store, binding, did, events, eid = make_world()
+        mutate_event(events, eid)
+        res = run()
+        assert res["exit_code"] == 1 and f"accepted_event:{did}" in res["failures"]
+
+    # 7. Malformed replacement_binding_id on a retired binding (empty string, whitespace, non-string) fails.
+    for bad_replacement in ("", "   ", " rb-space ", 123):
+        run, store, binding, did, events, eid = make_world()
+        binding["replacement_binding_id"] = bad_replacement
+        res = run()
+        assert res["exit_code"] == 1 and f"invalid_replacement_binding_id:{binding['binding_id']}" in res["failures"]
+
+    # 8. Malformed pending record fails closed.
+    run, store, binding, did, events, eid = make_world()
+    store._decision_records[did + "#intraday-pending"] = {"plan": {"target_day": "2026-11-27"}}
+    res = run()
+    assert res["exit_code"] == 1 and f"malformed_pending:{did}" in res["failures"]
+
+
 def test_retirement_expiry_passes_real_telemetry_binding_admission_at_cutover():
     from types import SimpleNamespace
     from services.telemetry.ingest_svc import TelemetryIngestService
