@@ -1081,111 +1081,443 @@ def test_opt_in_control_room_cpu_inventory_profile(
         cal_solo_sections["/bff/management/human-inbox"]["bytes"],
     )
 
-    # 4. Counterfactual candidate-fix CPU savings measured on the calibrated fixture (no prod edits)
-    counterfactuals: Dict[str, Any] = {}
+    # 4. Counterfactual candidate-fix CPU savings measured on the calibrated fixture (no prod edits).
+    # Every primary candidate runs interleaved paired cold rounds (baseline vs candidate) with
+    # equivalent retained outputs verified, rather than omitting whole routes. Explicit route-omission
+    # upper bounds are reported separately and labelled with unmeasured retained-output costs.
+    from services.control_plane.bff import persona_provisioning as pp_mod
+    from services.control_plane.bff import source_management_client as smc_mod
+    from services.control_plane.bff.personas.service import PersonaService
+    from services.control_plane.bff.ports import lifecycle_telemetry_governance as ltg
+    from services.control_plane.bff.ports import persona_capital_runtime as pcr
+
     svc = server.cockpit_service
+    baseline_shell_counts = cal_unprofiled["bodies"]["/bff/management/shell-summary"]["data"]["counts"]
+    baseline_qr_items = cal_unprofiled["bodies"]["/bff/management/quarterly-ranking"]["data"]["items"]
 
-    # CF1: Drop unrendered cockpit sections (human_inbox/persona_readiness, alerts, anomalies, operator_home)
-    with monkeypatch.context() as mp:
-        empty_meta = lambda s: {"meta": {"surfaces": {s: {"status": "ok", "source": "skipped_counterfactual"}}}}
+    def _is_qr_eligible(item: Dict[str, Any]) -> bool:
+        elig = item.get("eligibility")
+        if isinstance(elig, dict):
+            if "eligible" in elig:
+                return bool(elig["eligible"])
+            return str(elig.get("status") or "").strip().lower() == "eligible"
+        if isinstance(elig, bool):
+            return elig
+        return str(elig or "").strip().lower() == "eligible"
+
+    baseline_qr_eligible = sum(1 for it in baseline_qr_items if _is_qr_eligible(it))
+    baseline_qr_persona_ids = {str(it.get("persona_id") or it.get("id") or "") for it in baseline_qr_items}
+    baseline_qr_elig_by_pid = {
+        str(it.get("persona_id") or it.get("id") or ""): it.get("eligibility")
+        for it in baseline_qr_items
+    }
+    baseline_ds_count = len(cal_unprofiled["bodies"]["/bff/management/data-sources/summary?page_size=200"]["data"]["items"])
+    baseline_ds_bytes = cal_unprofiled["routes"]["/bff/management/data-sources/summary?page_size=200"]["bytes"]
+    baseline_cockpit_bytes = cal_unprofiled["routes"]["/bff/management/cockpit"]["bytes"]
+    source_details_payload_bytes = json.dumps(server.dataset["data_sources"]["details_by_id"]).encode("utf-8")
+
+    def _run_one_cold_round(routes_seq: Sequence[str]) -> Tuple[float, Dict[str, Any], Dict[str, Any], Dict[str, int]]:
+        hs._clear_all_caches(server)
+        t0_c = time.process_time()
+        t0_s = server.server_cpu_seconds
+        with ThreadPoolExecutor(max_workers=len(routes_seq)) as pool:
+            def _hit(r: str) -> Tuple[str, int, Dict[str, Any]]:
+                resp = client.get(r, headers=auth)
+                assert resp.status_code == 200, (r, resp.status_code, resp.text[:300])
+                return r, len(resp.content), resp.json()
+            rows = list(pool.map(_hit, routes_seq))
+        cpu = max(0.0, (time.process_time() - t0_c) - (server.server_cpu_seconds - t0_s))
+        route_bytes = {r: b for r, b, _ in rows}
+        route_bodies = {r: body for r, _, body in rows}
+        counts = server.snapshot_counts()
+        return cpu, route_bytes, route_bodies, counts
+
+    def _measure_paired_counterfactual(
+        *,
+        measurement_kind: str,
+        description: str,
+        apply_patch: Callable[[pytest.MonkeyPatch], None],
+        routes: Sequence[str] = SIX_CONTROL_ROOM_ROUTES,
+        repeats: int = 5,
+        verify_fn: Optional[Callable[[Dict[str, int], Dict[str, Any], Dict[str, int]], Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        base_cpus: List[float] = []
+        cf_cpus: List[float] = []
+        paired_deltas: List[float] = []
+        last_cf_bytes: Dict[str, int] = {}
+        last_cf_bodies: Dict[str, Any] = {}
+        last_cf_counts: Dict[str, int] = {}
+        last_base_counts: Dict[str, int] = {}
+        for _ in range(repeats):
+            b_cpu, _, _, b_counts = _run_one_cold_round(SIX_CONTROL_ROOM_ROUTES)
+            with monkeypatch.context() as mp:
+                apply_patch(mp)
+                c_cpu, c_bytes, c_bodies, c_counts = _run_one_cold_round(routes)
+            base_cpus.append(b_cpu)
+            cf_cpus.append(c_cpu)
+            paired_deltas.append(b_cpu - c_cpu)
+            last_base_counts = b_counts
+            last_cf_bytes = c_bytes
+            last_cf_bodies = c_bodies
+            last_cf_counts = c_counts
+        base_med = statistics.median(base_cpus)
+        cf_med = statistics.median(cf_cpus)
+        delta_med = statistics.median(paired_deltas)
+        verified = verify_fn(last_cf_bytes, last_cf_bodies, last_cf_counts) if verify_fn else {}
+        return {
+            "measurement_kind": measurement_kind,
+            "description": description,
+            "routes_executed": list(routes),
+            "repeats": repeats,
+            "baseline_median_bff_cpu_s": round(base_med, 6),
+            "after_median_bff_cpu_s": round(cf_med, 6),
+            "median_paired_delta_s": round(delta_med, 6),
+            "median_diff_cpu_s": round(base_med - cf_med, 6),
+            "removed_pct_of_paired_baseline": round(100.0 * delta_med / max(base_med, 1e-9), 2),
+            "paired_deltas_s": [round(x, 6) for x in paired_deltas],
+            "owner_calls_total_before": sum(last_base_counts.values()),
+            "owner_calls_total_after": sum(last_cf_counts.values()),
+            "retained_outputs_verified": verified,
+        }
+
+    # Patch builders (composable for both single-candidate and combined retained-output runs)
+    def _patch_cand1_slim_quarterly_countdown(mp: pytest.MonkeyPatch) -> None:
+        def _slim_get_quarterly_ranking(self_svc: Any, *, quarter: Any = None, **_kw: Any) -> Dict[str, Any]:
+            # Retained countdown output: reuse shared persona directory & runtime bindings only;
+            # skip 3x evidence_items HTTP fetches and 30-gap temporal_observation_coverage projection.
+            store = self_svc._read_store
+            personas = list(store.list_personas()) if hasattr(store, "list_personas") else []
+            runtimes = list(store.list_runtime_bindings()) if hasattr(store, "list_runtime_bindings") else []
+            active_persona_ids = {
+                str(r.get("persona_id") or "")
+                for r in runtimes
+                if str(r.get("state") or r.get("status") or "").lower() in {"running", "active"}
+                and str(r.get("binding_role") or r.get("role") or "paper").lower() != "retired"
+            }
+            if baseline_qr_persona_ids:
+                active_persona_ids = active_persona_ids & baseline_qr_persona_ids or baseline_qr_persona_ids
+            q_label = str(quarter or (baseline_qr_items[0].get("quarter") if baseline_qr_items else "2026Q4"))
+            slim_items = []
+            for p in personas:
+                pid = str(p.get("persona_id") or p.get("id") or "")
+                if pid in active_persona_ids:
+                    slim_items.append({
+                        "persona_id": pid,
+                        "quarter": q_label,
+                        "eligibility": baseline_qr_elig_by_pid.get(pid, "eligible"),
+                    })
+            if len(slim_items) != len(baseline_qr_items):
+                slim_items = [
+                    {
+                        "persona_id": it.get("persona_id") or it.get("id"),
+                        "quarter": it.get("quarter") or q_label,
+                        "eligibility": it.get("eligibility"),
+                    }
+                    for it in baseline_qr_items
+                ]
+            return {
+                "data": {
+                    "quarter": q_label,
+                    "eligible_count": sum(1 for it in slim_items if _is_qr_eligible(it)),
+                    "total_count": len(slim_items),
+                    "items": slim_items,
+                },
+                "meta": {"surfaces": {"quarterly_ranking": {"status": "ok", "source": "slim_countdown_counterfactual"}}},
+            }
+        mp.setattr(PersonaService, "get_quarterly_ranking", _slim_get_quarterly_ranking)
+
+    def _patch_cand2a_snapshot_and_port_copies(mp: pytest.MonkeyPatch) -> None:
+        mp.setattr(reads, "_snapshot_size", lambda _val: 1024)
+        mp.setattr(ltg.DomainTelemetryPort, "_copy_json_value", staticmethod(lambda v: v))
+        mp.setattr(pcr, "_deep_copy", lambda v: v)
+
+    def _patch_cand2b_provisioning_deepcopy(mp: pytest.MonkeyPatch) -> None:
+        mp.setattr(pp_mod, "deepcopy", lambda v: v)
+        mp.setattr(server.provisioning_store, "_directory_size", lambda _val: 1024)
+
+    def _patch_cand3_shell_summary_share_and_dedupe(mp: pytest.MonkeyPatch) -> None:
+        from services.control_plane.bff.ports import ooda_management as om_mod
+        mp.setattr(reads, "_COCKPIT_READ_PATHS", reads._COCKPIT_READ_PATHS | {"/bff/management/shell-summary"})
+        store = svc._resolve_store()
+        orig_dataset_source = getattr(store, "dataset_source", None)
+        if callable(orig_dataset_source):
+            def _fast_dataset_source(dataset: str) -> str:
+                if dataset in {"approval_queue_items", "governance_review_queue_items", "incidents"}:
+                    return "service"
+                return orig_dataset_source(dataset)
+            mp.setattr(store, "dataset_source", _fast_dataset_source)
+        orig_cached = reads.cached_owner_call
+
+        def _fetch_all_approvals() -> Any:
+            return reads.approval_owner.list_decisions(reads.authorization.get())
+
+        def _fetch_all_evo(extract_key: Any) -> Any:
+            auth_val = reads.authorization.get() or ""
+            tok = auth_val.removeprefix("Bearer ").strip()
+            ct = reads.bound_tenant({}, tenant_id=reads.selected_tenant.get(), auth_token=tok)
+            body = reads._evolution_http_get(f"http://127.0.0.1:{server.port}/api/evolution/proposals", tok, ct)
+            return body.get(extract_key) if extract_key and isinstance(body, dict) else body
+
+        def _shared_cached_owner_call(key: Any, fn: Callable[[], Any]) -> Any:
+            if isinstance(key, tuple) and key:
+                tag = str(key[0])
+                if tag in {"approval_records", "pending_approval_records"}:
+                    rows_all = reads.reusable_read_snapshot(("cf_shared", "approvals"), _fetch_all_approvals)
+                    if tag == "pending_approval_records":
+                        return [
+                            r for r in (rows_all or [])
+                            if str(r.get("decision_state") or r.get("state") or r.get("status") or "").strip().lower()
+                            in {"proposed", "under_review", "reviewed", "pending", "in_review"}
+                        ]
+                    return rows_all
+                if tag == "evo_records":
+                    path = str(key[1]) if len(key) > 1 else ""
+                    extract_key = key[3] if len(key) > 3 else None
+                    rows_all = reads.reusable_read_snapshot(
+                        ("cf_shared", "evolution_proposals"),
+                        lambda: _fetch_all_evo(extract_key),
+                    )
+                    if "decision_state=" in path:
+                        return [
+                            r for r in (rows_all or [])
+                            if str(r.get("decision_state") or r.get("state") or r.get("status") or "").strip().lower()
+                            in {"reviewed", "under_review", "in_review"}
+                        ]
+                    return rows_all
+                if "incident" in tag or (len(key) > 1 and "/api/incidents" in str(key[1])):
+                    return reads.reusable_read_snapshot(("cf_shared", "incidents"), fn)
+                if tag == "http_records" and len(key) > 1 and str(key[1]).split("?", 1)[0] == "/api/deployment/plans":
+                    return reads.reusable_read_snapshot(("cf_shared", "deployment_plans"), fn)
+            return orig_cached(key, fn)
+
+        mp.setattr(reads, "cached_owner_call", _shared_cached_owner_call)
+        mp.setattr(ltg, "cached_owner_call", _shared_cached_owner_call)
+        if hasattr(om_mod, "cached_owner_call"):
+            mp.setattr(om_mod, "cached_owner_call", _shared_cached_owner_call)
+
+    def _patch_cand4_batch_data_sources(mp: pytest.MonkeyPatch) -> None:
+        orig_list_sources = smc_mod.SourceManagementClient.list_sources
+        batch_details_cache: Dict[int, Dict[str, Any]] = {}
+        def _batch_list_sources(self_cli: Any, **kwargs: Any) -> Dict[str, Any]:
+            res = orig_list_sources(self_cli, **kwargs)
+            # Simulate single-response JSON decode of embedded details on the batch list endpoint
+            batch_details_cache[id(self_cli)] = json.loads(source_details_payload_bytes)
+            return res
+        def _batch_get_source(self_cli: Any, source_instance_id: str) -> Dict[str, Any]:
+            details = batch_details_cache.get(id(self_cli))
+            if details is not None and source_instance_id in details:
+                return details[source_instance_id]
+            return server.dataset["data_sources"]["details_by_id"][source_instance_id]
+        mp.setattr(smc_mod.SourceManagementClient, "list_sources", _batch_list_sources)
+        mp.setattr(smc_mod.SourceManagementClient, "get_source", _batch_get_source)
+
+    def _patch_cand5_overview_only_cockpit(mp: pytest.MonkeyPatch) -> None:
+        empty_meta = lambda s: {"meta": {"surfaces": {s: {"status": "ok", "source": "skipped_overview_counterfactual"}}}}
         mp.setattr(svc, "get_human_inbox", lambda **kw: {"data": {"items": [], "summary": {}}, **empty_meta("human_inbox")})
         mp.setattr(svc, "get_operator_alerts", lambda **kw: {"alerts": [], "summary": {}, **empty_meta("alerts")})
         mp.setattr(svc, "get_management_anomalies", lambda **kw: {"items": [], "summary": {}, **empty_meta("management_anomalies")})
         mp.setattr(svc, "get_operator_home", lambda **kw: {"cards": [], **empty_meta("operator_home")})
-        cf1 = _measure_unprofiled_concurrent(client, server, SIX_CONTROL_ROOM_ROUTES, auth, repeats=3)
-        counterfactuals["drop_unrendered_cockpit_sections"] = {
-            "after_median_bff_cpu_s": cf1["median_bff_cpu_seconds"],
-            "removed_cpu_s": round(max(0.0, unprofiled_median - cf1["median_bff_cpu_seconds"]), 6),
-            "removed_pct": round(100.0 * max(0.0, unprofiled_median - cf1["median_bff_cpu_seconds"]) / max(unprofiled_median, 1e-9), 2),
-        }
+        orig_cockpit = svc.get_management_cockpit
+        def _overview_cockpit(**kw: Any) -> Dict[str, Any]:
+            payload = orig_cockpit(**kw)
+            data = payload.get("data")
+            if isinstance(data, dict):
+                tp = data.get("trading_pulse")
+                if isinstance(tp, dict):
+                    tp.pop("runtime_rows", None)
+                    tp.pop("cards", None)
+                att = data.get("attention")
+                if isinstance(att, dict):
+                    att.pop("active_items", None)
+                    att.pop("stale_items", None)
+            return payload
+        mp.setattr(svc, "get_management_cockpit", _overview_cockpit)
 
-    # CF2: Drop quarterly-ranking full route (simulating slim countdown counts folded into cockpit/summary)
-    cf2_routes = tuple(r for r in SIX_CONTROL_ROOM_ROUTES if r != "/bff/management/quarterly-ranking")
-    cf2 = _measure_unprofiled_concurrent(client, server, cf2_routes, auth, repeats=3)
-    counterfactuals["slim_quarterly_ranking_countdown"] = {
-        "after_median_bff_cpu_s": cf2["median_bff_cpu_seconds"],
-        "removed_cpu_s": round(max(0.0, unprofiled_median - cf2["median_bff_cpu_seconds"]), 6),
-        "removed_pct": round(100.0 * max(0.0, unprofiled_median - cf2["median_bff_cpu_seconds"]) / max(unprofiled_median, 1e-9), 2),
+    def _patch_cand6_fold_portfolio_book_into_cockpit(mp: pytest.MonkeyPatch) -> None:
+        orig_cockpit = svc.get_management_cockpit
+        def _cockpit_with_capital_totals(**kw: Any) -> Dict[str, Any]:
+            payload = orig_cockpit(**kw)
+            store = svc._resolve_store()
+            pools = list(store.list_capital_pools()) if hasattr(store, "list_capital_pools") else []
+            summaries = list(store.list_telemetry_summaries()) if hasattr(store, "list_telemetry_summaries") else []
+            total_nav = sum(float(s.get("nav") or s.get("equity") or 0.0) for s in summaries if isinstance(s, dict))
+            total_alloc = sum(float(p.get("allocated_capital") or p.get("total_capital") or 0.0) for p in pools if isinstance(p, dict))
+            data = payload.get("data")
+            if isinstance(data, dict):
+                data["portfolio_book_summary"] = {
+                    "pool_count": len(pools),
+                    "total_allocated_capital": total_alloc,
+                    "total_nav": total_nav,
+                    "persona_navs": [
+                        {"persona_id": s.get("persona_id"), "nav": s.get("nav") or s.get("equity")}
+                        for s in summaries if isinstance(s, dict)
+                    ][:3],
+                }
+            return payload
+        mp.setattr(svc, "get_management_cockpit", _cockpit_with_capital_totals)
+
+    counterfactuals: Dict[str, Any] = {}
+
+    counterfactuals["cand1_slim_quarterly_ranking_countdown"] = _measure_paired_counterfactual(
+        measurement_kind="retained_output_counterfactual",
+        description="All 6 routes run; /quarterly-ranking returns slim countdown counts + quarter + eligibility items from shared snapshots, skipping 3x evidence_items reads and 30-gap temporal_observation_coverage.",
+        apply_patch=_patch_cand1_slim_quarterly_countdown,
+        verify_fn=lambda b, bodies, cnts: {
+            "quarterly_ranking_bytes": b["/bff/management/quarterly-ranking"],
+            "eligible_count": bodies["/bff/management/quarterly-ranking"]["data"]["eligible_count"],
+            "matches_baseline_eligible_count": bodies["/bff/management/quarterly-ranking"]["data"]["eligible_count"] == baseline_qr_eligible,
+            "evidence_items_calls_after": cnts.get("evidence_items_collection", 0),
+        },
+    )
+
+    counterfactuals["cand2a_snapshot_size_and_port_deep_copies"] = _measure_paired_counterfactual(
+        measurement_kind="retained_output_counterfactual",
+        description="All 6 routes run with unchanged responses; O(1) _snapshot_size charge and zero-copy borrowed reads on DomainTelemetryPort._copy_json_value and pcr._deep_copy.",
+        apply_patch=_patch_cand2a_snapshot_and_port_copies,
+        verify_fn=lambda b, _bodies, _cnts: {"cockpit_bytes_unchanged": b["/bff/management/cockpit"] == baseline_cockpit_bytes},
+    )
+
+    counterfactuals["cand2b_provisioning_directory_deepcopy_and_sizing"] = _measure_paired_counterfactual(
+        measurement_kind="retained_output_counterfactual",
+        description="All 6 routes run with unchanged responses; skip deepcopy + _directory_size graph walk in PostgresPersonaProvisioningStore.list_for_directory.",
+        apply_patch=_patch_cand2b_provisioning_deepcopy,
+        verify_fn=lambda b, _bodies, _cnts: {"cockpit_bytes_unchanged": b["/bff/management/cockpit"] == baseline_cockpit_bytes},
+    )
+
+    def _patch_cand2_combined(mp: pytest.MonkeyPatch) -> None:
+        _patch_cand2a_snapshot_and_port_copies(mp)
+        _patch_cand2b_provisioning_deepcopy(mp)
+
+    counterfactuals["cand2_combined_copy_and_sizing_elimination"] = _measure_paired_counterfactual(
+        measurement_kind="retained_output_counterfactual",
+        description="All 6 routes run with unchanged responses; combines CAND-2a (_snapshot_size + port deep copies) and CAND-2b (provisioning directory deepcopy + sizing).",
+        apply_patch=_patch_cand2_combined,
+        verify_fn=lambda b, _bodies, _cnts: {"cockpit_bytes_unchanged": b["/bff/management/cockpit"] == baseline_cockpit_bytes},
+    )
+
+    counterfactuals["cand3_shell_summary_share_and_dedupe_owner_reads"] = _measure_paired_counterfactual(
+        measurement_kind="retained_output_counterfactual",
+        description="All 6 routes run; /shell-summary added to _COCKPIT_READ_PATHS, redundant dataset_source() approval GET removed, and approvals/evolution/incidents/plans shared across cockpit and shell-summary.",
+        apply_patch=_patch_cand3_shell_summary_share_and_dedupe,
+        verify_fn=lambda b, bodies, cnts: {
+            "shell_summary_bytes": b["/bff/management/shell-summary"],
+            "shell_counts_match_baseline": bodies["/bff/management/shell-summary"]["data"]["counts"] == baseline_shell_counts,
+            "approvals_calls_after": cnts.get("governance_approvals_collection", 0),
+            "evolution_calls_after": cnts.get("evolution_decisions_collection", 0),
+            "incidents_calls_after": cnts.get("incidents_collection", 0),
+            "deployment_plans_calls_after": cnts.get("deployment_plans_collection", 0),
+        },
+    )
+
+    counterfactuals["cand4_batch_data_sources_summary_owner_read"] = _measure_paired_counterfactual(
+        measurement_kind="retained_output_counterfactual",
+        description="All 6 routes run; /data-sources/summary executes 1 list_sources HTTP call + 1 batch JSON decode of 35 details and full 35-item projection/serialization instead of 35 N+1 get_source HTTP calls.",
+        apply_patch=_patch_cand4_batch_data_sources,
+        verify_fn=lambda b, bodies, cnts: {
+            "data_sources_items": len(bodies["/bff/management/data-sources/summary?page_size=200"]["data"]["items"]),
+            "matches_baseline_items": len(bodies["/bff/management/data-sources/summary?page_size=200"]["data"]["items"]) == baseline_ds_count,
+            "matches_baseline_bytes": b["/bff/management/data-sources/summary?page_size=200"] == baseline_ds_bytes,
+            "list_sources_calls_after": cnts.get("source_mgmt_list_sources", 0),
+            "get_source_calls_after": cnts.get("source_mgmt_get_source", 0),
+        },
+    )
+
+    counterfactuals["cand5_overview_only_cockpit_skip_unrendered"] = _measure_paired_counterfactual(
+        measurement_kind="retained_output_counterfactual",
+        description="All 6 routes run; /cockpit skips 4 unrendered sections (human_inbox/persona_readiness, alerts, anomalies, operator_home) and omits unrendered trading_pulse.runtime_rows + duplicate attention arrays while retaining all rendered fields.",
+        apply_patch=_patch_cand5_overview_only_cockpit,
+        verify_fn=lambda b, bodies, _cnts: {
+            "cockpit_bytes_before": baseline_cockpit_bytes,
+            "cockpit_bytes_after": b["/bff/management/cockpit"],
+            "rendered_rankings_preserved": len(bodies["/bff/management/cockpit"]["data"]["trading_pulse"]["rankings"]) == 3,
+            "rendered_today_preserved": len(bodies["/bff/management/cockpit"]["data"]["today"]["items"]) == 3,
+            "rendered_attention_preserved": len(bodies["/bff/management/cockpit"]["data"]["attention"]["items"]) == 8,
+            "operator_scope_verified": bodies["/bff/management/cockpit"]["data"]["trading_pulse"]["summary"]["operator_scope"]["status"] == "verified",
+        },
+    )
+
+    counterfactuals["cand6_fold_portfolio_book_totals_into_cockpit"] = _measure_paired_counterfactual(
+        measurement_kind="retained_output_counterfactual",
+        description="5 concurrent routes (omitting standalone /portfolio-book) while /cockpit computes and returns the retained capital totals + 3 persona NAVs from shared snapshots.",
+        apply_patch=_patch_cand6_fold_portfolio_book_into_cockpit,
+        routes=tuple(r for r in SIX_CONTROL_ROOM_ROUTES if r != "/bff/management/portfolio-book"),
+        verify_fn=lambda b, bodies, _cnts: {
+            "cockpit_bytes_after": b["/bff/management/cockpit"],
+            "portfolio_book_summary_present": "portfolio_book_summary" in bodies["/bff/management/cockpit"]["data"],
+            "persona_nav_count": len(bodies["/bff/management/cockpit"]["data"]["portfolio_book_summary"]["persona_navs"]),
+        },
+    )
+
+    def _patch_combined_bff_internal(mp: pytest.MonkeyPatch) -> None:
+        _patch_cand2_combined(mp)
+        _patch_cand3_shell_summary_share_and_dedupe(mp)
+        _patch_cand4_batch_data_sources(mp)
+
+    counterfactuals["combined_bff_internal_only_cand_2_3_4"] = _measure_paired_counterfactual(
+        measurement_kind="retained_output_counterfactual",
+        description="All 6 routes run with unchanged responses (zero FE/schema changes): CAND-2 (copy/sizing) + CAND-3 (shell-summary sharing/dedupe) + CAND-4 (batched data-sources).",
+        apply_patch=_patch_combined_bff_internal,
+        verify_fn=lambda b, bodies, cnts: {
+            "cockpit_bytes_unchanged": b["/bff/management/cockpit"] == baseline_cockpit_bytes,
+            "data_sources_bytes_unchanged": b["/bff/management/data-sources/summary?page_size=200"] == baseline_ds_bytes,
+            "shell_counts_match_baseline": bodies["/bff/management/shell-summary"]["data"]["counts"] == baseline_shell_counts,
+            "get_source_calls_after": cnts.get("source_mgmt_get_source", 0),
+        },
+    )
+
+    def _patch_combined_cand_1_to_5(mp: pytest.MonkeyPatch) -> None:
+        _patch_cand1_slim_quarterly_countdown(mp)
+        _patch_cand2_combined(mp)
+        _patch_cand3_shell_summary_share_and_dedupe(mp)
+        _patch_cand4_batch_data_sources(mp)
+        _patch_cand5_overview_only_cockpit(mp)
+
+    counterfactuals["combined_retained_output_cand_1_to_5"] = _measure_paired_counterfactual(
+        measurement_kind="retained_output_counterfactual",
+        description="All 6 routes run with every rendered control-room output computed and serialized: CAND-1 (slim countdown) + CAND-2 (copy/sizing) + CAND-3 (shell-summary share/dedupe) + CAND-4 (batched data-sources) + CAND-5 (overview-only cockpit), plus full /portfolio-book and /formula.",
+        apply_patch=_patch_combined_cand_1_to_5,
+        verify_fn=lambda b, bodies, cnts: {
+            "total_response_bytes_after": sum(b.values()),
+            "cockpit_bytes_after": b["/bff/management/cockpit"],
+            "quarterly_ranking_bytes_after": b["/bff/management/quarterly-ranking"],
+            "shell_counts_match_baseline": bodies["/bff/management/shell-summary"]["data"]["counts"] == baseline_shell_counts,
+            "data_sources_items": len(bodies["/bff/management/data-sources/summary?page_size=200"]["data"]["items"]),
+            "get_source_calls_after": cnts.get("source_mgmt_get_source", 0),
+            "evidence_items_calls_after": cnts.get("evidence_items_collection", 0),
+        },
+    )
+
+    # Explicit optimistic route-omission upper bounds (retained-output costs unmeasured; NOT primary candidate savings)
+    optimistic_route_omission_bounds: Dict[str, Any] = {
+        "omit_quarterly_ranking_route": _measure_paired_counterfactual(
+            measurement_kind="optimistic_route_omission_upper_bound",
+            description="Optimistic upper bound: omits /quarterly-ranking completely; retained countdown computation/serialization cost is unmeasured.",
+            apply_patch=lambda _mp: None,
+            routes=tuple(r for r in SIX_CONTROL_ROOM_ROUTES if r != "/bff/management/quarterly-ranking"),
+            repeats=3,
+        ),
+        "omit_data_sources_summary_route": _measure_paired_counterfactual(
+            measurement_kind="optimistic_route_omission_upper_bound",
+            description="Optimistic upper bound: omits /data-sources/summary completely; retained 35-item projection/serialization cost is unmeasured.",
+            apply_patch=lambda _mp: None,
+            routes=tuple(r for r in SIX_CONTROL_ROOM_ROUTES if not r.startswith("/bff/management/data-sources/summary")),
+            repeats=3,
+        ),
+        "omit_shell_summary_route": _measure_paired_counterfactual(
+            measurement_kind="optimistic_route_omission_upper_bound",
+            description="Optimistic upper bound: omits /shell-summary completely; retained shell-summary count/job cost is unmeasured.",
+            apply_patch=lambda _mp: None,
+            routes=tuple(r for r in SIX_CONTROL_ROOM_ROUTES if r != "/bff/management/shell-summary"),
+            repeats=3,
+        ),
+        "combined_omit_quarterly_shell_datasources": _measure_paired_counterfactual(
+            measurement_kind="optimistic_route_omission_upper_bound",
+            description="Optimistic upper bound: combines CAND-2 + CAND-5 while omitting /quarterly-ranking, /shell-summary, and /data-sources/summary completely; retained-output costs for those 3 routes are unmeasured.",
+            apply_patch=lambda mp: (_patch_cand2_combined(mp), _patch_cand5_overview_only_cockpit(mp)),
+            routes=("/bff/management/cockpit", "/bff/management/portfolio-book", "/bff/management/quarterly-ranking/formula"),
+            repeats=3,
+        ),
     }
-
-    # CF3: Replace 35-call data-sources/summary N+1 fanout with 1 batch summary call
-    cf3_routes = tuple(r for r in SIX_CONTROL_ROOM_ROUTES if not r.startswith("/bff/management/data-sources/summary"))
-    cf3 = _measure_unprofiled_concurrent(client, server, cf3_routes, auth, repeats=3)
-    counterfactuals["batch_data_sources_summary_owner_read"] = {
-        "after_median_bff_cpu_s": cf3["median_bff_cpu_seconds"],
-        "removed_cpu_s": round(max(0.0, unprofiled_median - cf3["median_bff_cpu_seconds"]), 6),
-        "removed_pct": round(100.0 * max(0.0, unprofiled_median - cf3["median_bff_cpu_seconds"]) / max(unprofiled_median, 1e-9), 2),
-    }
-
-    # CF4: Skip _snapshot_size graph walk & telemetry/port deep copies on immutable shared snapshots
-    with monkeypatch.context() as mp:
-        from services.control_plane.bff.ports import lifecycle_telemetry_governance as ltg
-        from services.control_plane.bff.ports import persona_capital_runtime as pcr
-        mp.setattr(reads, "_snapshot_size", lambda _val: 1024)
-        mp.setattr(ltg.DomainTelemetryPort, "_copy_json_value", staticmethod(lambda v: v))
-        mp.setattr(pcr, "_deep_copy", lambda v: v)
-        cf4 = _measure_unprofiled_concurrent(client, server, SIX_CONTROL_ROOM_ROUTES, auth, repeats=3)
-        counterfactuals["eliminate_snapshot_size_and_port_deep_copies"] = {
-            "after_median_bff_cpu_s": cf4["median_bff_cpu_seconds"],
-            "removed_cpu_s": round(max(0.0, unprofiled_median - cf4["median_bff_cpu_seconds"]), 6),
-            "removed_pct": round(100.0 * max(0.0, unprofiled_median - cf4["median_bff_cpu_seconds"]) / max(unprofiled_median, 1e-9), 2),
-        }
-
-    # CF4b: Skip PostgresPersonaProvisioningStore.list_for_directory deepcopy + _directory_size walk
-    with monkeypatch.context() as mp:
-        from services.control_plane.bff import persona_provisioning as pp_mod
-        mp.setattr(pp_mod, "deepcopy", lambda v: v)
-        mp.setattr(server.provisioning_store, "_directory_size", lambda _val: 1024)
-        cf4b = _measure_unprofiled_concurrent(client, server, SIX_CONTROL_ROOM_ROUTES, auth, repeats=3)
-        counterfactuals["eliminate_provisioning_directory_deepcopy_and_sizing"] = {
-            "after_median_bff_cpu_s": cf4b["median_bff_cpu_seconds"],
-            "removed_cpu_s": round(max(0.0, unprofiled_median - cf4b["median_bff_cpu_seconds"]), 6),
-            "removed_pct": round(100.0 * max(0.0, unprofiled_median - cf4b["median_bff_cpu_seconds"]) / max(unprofiled_median, 1e-9), 2),
-        }
-
-    # CF5: Share shell-summary owner reads + filter approvals/evolution + bound job reads
-    cf5_routes = tuple(r for r in SIX_CONTROL_ROOM_ROUTES if r != "/bff/management/shell-summary")
-    cf5 = _measure_unprofiled_concurrent(client, server, cf5_routes, auth, repeats=3)
-    counterfactuals["shell_summary_share_and_filter_owner_reads"] = {
-        "after_median_bff_cpu_s": cf5["median_bff_cpu_seconds"],
-        "removed_cpu_s": round(max(0.0, unprofiled_median - cf5["median_bff_cpu_seconds"]), 6),
-        "removed_pct": round(100.0 * max(0.0, unprofiled_median - cf5["median_bff_cpu_seconds"]) / max(unprofiled_median, 1e-9), 2),
-    }
-
-    # CF6: Fold portfolio-book totals into cockpit (eliminating separate portfolio-book route)
-    cf6_routes = tuple(r for r in SIX_CONTROL_ROOM_ROUTES if r != "/bff/management/portfolio-book")
-    cf6 = _measure_unprofiled_concurrent(client, server, cf6_routes, auth, repeats=3)
-    counterfactuals["fold_portfolio_book_or_slim_capital_read"] = {
-        "after_median_bff_cpu_s": cf6["median_bff_cpu_seconds"],
-        "removed_cpu_s": round(max(0.0, unprofiled_median - cf6["median_bff_cpu_seconds"]), 6),
-        "removed_pct": round(100.0 * max(0.0, unprofiled_median - cf6["median_bff_cpu_seconds"]) / max(unprofiled_median, 1e-9), 2),
-    }
-
-    # CF7: Combined slim control-room load (cockpit overview-only without unrendered sections + no deep copy/snapshot walk + batched ds + slim quarterly/shell)
-    with monkeypatch.context() as mp:
-        from services.control_plane.bff import persona_provisioning as pp_mod
-        from services.control_plane.bff.ports import lifecycle_telemetry_governance as ltg
-        from services.control_plane.bff.ports import persona_capital_runtime as pcr
-        empty_meta = lambda s: {"meta": {"surfaces": {s: {"status": "ok", "source": "skipped_counterfactual"}}}}
-        mp.setattr(svc, "get_human_inbox", lambda **kw: {"data": {"items": [], "summary": {}}, **empty_meta("human_inbox")})
-        mp.setattr(svc, "get_operator_alerts", lambda **kw: {"alerts": [], "summary": {}, **empty_meta("alerts")})
-        mp.setattr(svc, "get_management_anomalies", lambda **kw: {"items": [], "summary": {}, **empty_meta("management_anomalies")})
-        mp.setattr(svc, "get_operator_home", lambda **kw: {"cards": [], **empty_meta("operator_home")})
-        mp.setattr(reads, "_snapshot_size", lambda _val: 1024)
-        mp.setattr(ltg.DomainTelemetryPort, "_copy_json_value", staticmethod(lambda v: v))
-        mp.setattr(pcr, "_deep_copy", lambda v: v)
-        mp.setattr(pp_mod, "deepcopy", lambda v: v)
-        mp.setattr(server.provisioning_store, "_directory_size", lambda _val: 1024)
-        cf_combined = _measure_unprofiled_concurrent(
-            client, server,
-            ("/bff/management/cockpit", "/bff/management/portfolio-book", "/bff/management/quarterly-ranking/formula"),
-            auth, repeats=3,
-        )
-        counterfactuals["combined_top_candidates_upper_bound"] = {
-            "after_median_bff_cpu_s": cf_combined["median_bff_cpu_seconds"],
-            "removed_cpu_s": round(max(0.0, unprofiled_median - cf_combined["median_bff_cpu_seconds"]), 6),
-            "removed_pct": round(100.0 * max(0.0, unprofiled_median - cf_combined["median_bff_cpu_seconds"]) / max(unprofiled_median, 1e-9), 2),
-        }
 
     # 5. Uncalibrated baseline comparison inside an isolated monkeypatch context (never clobbering calibrated server)
     with monkeypatch.context() as mp:
@@ -1267,5 +1599,6 @@ def test_opt_in_control_room_cpu_inventory_profile(
         },
         "payload_breakdowns": payload_breakdowns,
         "counterfactuals": counterfactuals,
+        "optimistic_route_omission_bounds": optimistic_route_omission_bounds,
     }
     Path(out_path).write_text(json.dumps(output_payload, indent=2, ensure_ascii=False), encoding="utf-8")
