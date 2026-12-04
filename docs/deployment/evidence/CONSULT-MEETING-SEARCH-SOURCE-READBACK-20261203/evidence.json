@@ -2,10 +2,17 @@
   "task_id": "CONSULT-MEETING-SEARCH-SOURCE-READBACK-20261203",
   "owner": "Antigravity",
   "reviewer": "Codex",
-  "recorded_utc": "2026-12-03",
+  "recorded_utc": "2026-12-04",
   "register_class": "RC2 WP2.3 (meeting action source readback + Search E2E citation exclusion + consolidated public/formal prompt screening)",
   "merge_target": "dev",
-  "base_sha": "3cac11bcfe3d9001c2c6bc5482081dcf276a1348",
+  "base_sha": "1ef7e957ac5489737a103ef44dc6312b6d23bec4",
+  "dev_sync": {
+    "reason": "DEC04_8397_EXACT_DOC_CONFLICT_ON_DEV",
+    "prior_approved_head_sha": "06b656f2c982a08e23d795843db8f08eb868aaa9",
+    "prior_green_ci_run": "https://github.com/ajoe734/pantheon/actions/runs/47230494086",
+    "merge_commit_sha": "960f1784d1c11719c5f18acd77d096fa3303b11b",
+    "conflict_resolved": "docs/operations/problem-register.md (preserved all origin/dev entries including SEARCH-E2E-ELIGIBILITY-BEFORE-RANK-20261203 and retained this task's WP2.3/RC2 instances; prior formal-search product scope unchanged)"
+  },
   "prior_merged_pr": {
     "pr_number": 8392,
     "reviewed_head_sha": "ebf6edb1c566a55dba52f6cdad51f94a3781bb19",
@@ -107,8 +114,8 @@
   },
   "register_attachments": {
     "file": "docs/operations/problem-register.md",
-    "wp23_row_line": 401,
-    "rc2_e2e_search_row_line": 509,
+    "wp23_row_line": 411,
+    "rc2_e2e_search_row_line": 519,
     "attached_tasks": [
       "CONSULT-MEETING-SEARCH-SOURCE-READBACK-20261203",
       "TRADE-LESSON-ORIGINAL-GOVERNANCE-REVIEW-20261203"
@@ -132,53 +139,59 @@
       "batch": "codex-late-prior-positions-reproducer",
       "command": "timeout 120 .venv-pantheon/bin/python3 -B -m pytest -q -p no:cacheprovider --tb=short /tmp/consult-search-review-8397-ebeb72c6-late-prior-positions/test_codex_8397_late_prior_positions.py -k opening_eligible_refs_late_denied_only",
       "exit_status": 0,
-      "result": "1 passed, 2 deselected, 0 failed in 6.75s (moved from 1 failed on ebeb72c6c to 1 passed)"
+      "result": "1 passed, 2 deselected, 0 failed in 7.65s on merged dev base 1ef7e957ac"
     },
     {
       "batch": "codex2-secondary-alias-reproducers",
       "command": "timeout 120 .venv-pantheon/bin/python3 -B -m pytest -q -p no:cacheprovider --tb=short /tmp/test_codex2_8397_alias.py /tmp/test_codex2_8397_alias_executor.py",
       "exit_status": 0,
-      "result": "2 passed, 0 failed in 5.29s"
+      "result": "2 passed, 0 failed in 4.92s on merged dev base 1ef7e957ac"
     },
     {
       "batch": "read-only-hosted-script-isolated-strict-search",
       "command": ".venv-pantheon/bin/python3 -m py_compile services/consultation/meetings.py services/consultation/meeting_outputs.py services/consultation/tests/test_persona_meeting_action_loop.py docs/deployment/evidence/CONSULT-MEETING-SEARCH-SOURCE-READBACK-20261203/read_hosted_search_readback.py && isolated main(--tenant-id tenant-a --reader consultation_chair --ordinary-source-id ko-ordinary-research --ordinary-bundle-id bundle-ordinary)",
       "exit_status": 0,
-      "result": "exit 0; passed=True, formal_prompt_screening.passed=True, archived_negative_count=6, ordinary_source.verified=True"
+      "result": "exit 0; passed=True, formal_prompt_screening.passed=True, archived_negative_count=6, ordinary_source.verified=True, search_index_snapshot_written=False"
     },
     {
       "batch": "consultation-formal-screening-and-parity-suite",
       "command": "timeout 240 .venv-pantheon/bin/python3 -B -m pytest -q -p no:cacheprovider --tb=short services/consultation/tests/test_persona_meeting_action_loop.py -k \"formal_\"",
       "exit_status": 0,
-      "result": "39 passed, 38 deselected, 0 failed in 86.27s (includes 3 new transient round-position projection + skipped-R3/mixed-late-evidence regressions, 5 secondary-alias regressions, and 13 opening/late-chair consolidated-policy parity tests)"
+      "result": "39 passed, 38 deselected, 0 failed in 92.27s on merged dev base 1ef7e957ac"
     },
     {
       "batch": "consultation-non-formal-action-loop",
       "command": "timeout 120 .venv-pantheon/bin/python3 -B -m pytest -q -p no:cacheprovider --tb=short services/consultation/tests/test_persona_meeting_action_loop.py -k \"not formal_\"",
       "exit_status": 0,
-      "result": "20 passed, 18 skipped (PG-only), 39 deselected, 0 failed in 11.54s"
+      "result": "20 passed, 18 skipped (PG-only, not counted as passes), 39 deselected, 0 failed in 13.16s"
     },
     {
       "batch": "consultation-meetings-routes-and-outputs",
       "command": "timeout 240 .venv-pantheon/bin/python3 -B -m pytest -q -p no:cacheprovider --tb=short services/consultation/tests/test_persona_meetings.py services/consultation/tests/test_persona_meeting_routes.py services/consultation/tests/test_meeting_outputs.py",
       "exit_status": 0,
-      "result": "239 passed, 0 failed in 115.25s"
+      "result": "239 passed, 0 failed in 105.33s"
     },
     {
       "batch": "consultation-panel-adapter-review-binding-recovery-and-executor",
       "command": "timeout 240 .venv-pantheon/bin/python3 -B -m pytest -q -p no:cacheprovider --tb=short services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py services/consultation/tests/test_panel_case_file.py services/consultation/test_workflow_executor.py services/consultation/tests/test_meeting_action_review_evidence_binding.py services/consultation/tests/test_meeting_action_review_recovery_http.py services/consultation/tests/test_meeting_list_conclusion.py",
       "exit_status": 0,
-      "result": "214 passed, 0 failed in 97.17s"
+      "result": "214 passed, 0 failed in 88.55s"
     },
     {
       "batch": "search-casefile-persona-and-acceptance",
       "command": "timeout 240 .venv-pantheon/bin/python3 -B -m pytest -q -p no:cacheprovider --tb=short services/search/tests/test_citation_resolve.py services/knowledge/test_case_file.py services/persona/test_meeting_action_execution.py acceptance/test_meeting_action_followthrough.py",
       "exit_status": 0,
-      "result": "344 passed, 1 skipped, 7 subtests passed, 0 failed in 154.24s"
+      "result": "346 passed, 1 skipped, 7 subtests passed, 0 failed in 138.07s (includes merged origin/dev #8395 case_file tests)"
+    },
+    {
+      "batch": "search-e2e-eligibility-before-rank",
+      "command": "timeout 180 .venv-pantheon/bin/python3 -B -m pytest -q -p no:cacheprovider --tb=short services/search/tests/test_e2e_eligibility_before_rank.py",
+      "exit_status": 0,
+      "result": "19 passed, 2 skipped (PG-only), 0 failed in 3.11s"
     },
     {
       "batch": "static-diff-and-trailer-guards",
-      "command": "git diff --check origin/dev...HEAD && python3 scripts/git/diff_budget.py --base origin/dev && python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --task-id CONSULT-MEETING-SEARCH-SOURCE-READBACK-20261203",
+      "command": "git diff --check origin/dev...HEAD && python3 scripts/git/diff_budget.py --base origin/dev && python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --task-id CONSULT-MEETING-SEARCH-SOURCE-READBACK-20261203 --delivery-class auto",
       "exit_status": 0,
       "result": "all exit 0"
     }
