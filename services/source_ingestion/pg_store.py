@@ -2003,35 +2003,46 @@ def read_source_records_for_tenant(
 
         # Seed/update eligibility even when admission is limited to one batch.
         # Dirty ids retain canceled or deadline-paused payload work independently
-        # of the scan cursor. Pre-fetch up to one batch of carried-over ready
-        # ids before draining dirty pages; ``available`` retains the lowest
-        # ``limit`` append_ids so any lower dirty revision still preempts them
-        # in strict append order.
+        # of the scan cursor. Only pre-fetch carried-over ready ids strictly
+        # below the next unresolved dirty id (``batch[0]``), and never admit any
+        # ready id at or above ``min(cache.dirty)``, preserving strict append
+        # order across deadline/cancel interruptions and resumes.
         dirty = sorted(cache.dirty)
         carried_ready = [i for i in sorted(cache.ready)[:limit] if i not in cache.dirty]
-        if carried_ready and not over_deadline():
-            fetch(carried_ready)
+        carried_idx = 0
         for start in range(0, len(dirty), limit):
+            batch = dirty[start:start + limit]
+            if carried_idx < len(carried_ready) and carried_ready[carried_idx] < batch[0]:
+                carried_before: list[int] = []
+                while carried_idx < len(carried_ready) and carried_ready[carried_idx] < batch[0]:
+                    append_id = carried_ready[carried_idx]
+                    carried_idx += 1
+                    if append_id in cache.ready and append_id not in available:
+                        carried_before.append(append_id)
+                if carried_before:
+                    if over_deadline() or not fetch(carried_before):
+                        break
             if over_deadline():
                 break
-            if not fetch(dirty[start:start + limit]):
+            if not fetch(batch):
                 break
-        selected = sorted(cache.ready)[:limit]
-        missing = [i for i in selected if i not in available and i not in cache.dirty]
+        lowest_dirty = min(cache.dirty) if cache.dirty else None
+        selected = [
+            i for i in sorted(cache.ready)[:limit]
+            if lowest_dirty is None or i < lowest_dirty
+        ]
+        missing = [i for i in selected if i not in available]
         if missing and not over_deadline():
             fetch(missing)
         for append_id in selected:
-            if append_id in cache.dirty:
+            if append_id not in cache.ready:
                 continue
             if append_id not in available:
-                if append_id in cache.ready:
-                    # Preserve append order if an earlier ready id could not be
-                    # fetched before cancellation or the shared tick deadline.
-                    break
-                continue
-            if append_id in cache.ready:
-                records.append(available[append_id])
-                cache.pending[append_id] = cache.ready[append_id]
+                # Preserve append order if an earlier ready id could not be
+                # fetched before cancellation or the shared tick deadline.
+                break
+            records.append(available[append_id])
+            cache.pending[append_id] = cache.ready[append_id]
         if summary is not None:
             summary.update(eligible_source_count=len(cache.eligible), source_read_limit=limit,
                            source_summary_origin="source-ingest.postgres.change_xid_memo",

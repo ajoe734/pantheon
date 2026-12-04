@@ -1577,3 +1577,193 @@ def test_change_reader_cold_deadline_resumes_near_hosted_volume_with_updates_and
     assert warm_summary["source_read_deadline_reached"] is False
     assert warm_summary["source_read_seconds"] < 0.5
     assert warm_summary["eligible_source_count"] == total_rows - 1
+
+
+def test_change_reader_deadline_preserves_lower_dirty_append_order_over_carried_ready(
+    admission_pg_fake, tmp_path
+):
+    """DEC04_8416_SOURCE_DEADLINE_ADMISSION_ORDER: under deadline or cancellation,
+    a lower unresolved dirty append_id is never bypassed by a higher carried-ready id."""
+    from services.source_ingestion.pg_store import SourceAdmissionCache, read_source_records_for_tenant
+
+    # Case 1: exact reproducer (append_ids 1-3, prior receipt for old s-1,
+    # tick 1 admits s-2 and retains s-3 ready, then s-1 gets a new eligible revision).
+    def run_case(mode: str) -> tuple[list[str], list[str], dict[str, object], list[int]]:
+        pg = admission_pg_fake
+        pg.rows = {
+            1: {"source_id": "s-1", "connector_id": "c", "source_type": "paper", "title": "Paper",
+                "content_ref": "ref://1", "status": "normalized", "metadata": {"tenant_id": "tenant-a"}},
+            2: {"source_id": "s-2", "connector_id": "c", "source_type": "paper", "title": "Paper",
+                "content_ref": "ref://2", "status": "normalized", "metadata": {"tenant_id": "tenant-a"}},
+            3: {"source_id": "s-3", "connector_id": "c", "source_type": "paper", "title": "Paper",
+                "content_ref": "ref://3", "status": "normalized", "metadata": {"tenant_id": "tenant-a"}},
+        }
+        pg.before_payload = None
+        pg.fail_payload = False
+        cache = SourceAdmissionCache()
+        clock = {"t": 0.0}
+        summary: dict[str, object] = {}
+
+        def read(deadline: float | None = None) -> list[str]:
+            return [
+                x.source_id
+                for x in read_source_records_for_tenant(
+                    jsonl_path=tmp_path / "unused",
+                    tenant_id="tenant-a",
+                    limit=1,
+                    admission_cache=cache,
+                    summary=summary,
+                    already_admitted=lambda r: r.source_id == "s-1" and r.title == "Paper",
+                    deadline=deadline,
+                    monotonic=lambda: clock["t"],
+                )
+            ]
+
+        assert read() == ["s-2"]
+        cache.confirm_admitted()
+        assert sorted(cache.ready) == [3]
+
+        # Lower append_id 1 receives a new eligible revision.
+        pg.rows[1]["title"] = "New revision of earlier eligible source"
+        deadline: float | None = None
+        if mode == "expire_on_first_payload":
+            pg.before_payload = lambda: clock.update(t=61.0)
+            deadline = 60.0
+        elif mode == "expired_before_payload":
+            # Incremental scan discovers dirty id 1, then deadline expires before any payload read.
+            orig_before = pg.before_payload
+            assert orig_before is None
+            deadline = 60.0
+            orig_connect = sys.modules["psycopg"].connect
+
+            def expire_after_change_scan(dsn, **kwargs):
+                conn = orig_connect(dsn, **kwargs)
+                orig_execute = conn.execute
+
+                def execute(sql, params=()):
+                    res = orig_execute(sql, params)
+                    if sql.startswith("SELECT append_id, change_xid::text"):
+                        clock["t"] = 61.0
+                    return res
+
+                conn.execute = execute
+                return conn
+
+            sys.modules["psycopg"].connect = expire_after_change_scan
+            try:
+                during = read(deadline=deadline)
+            finally:
+                sys.modules["psycopg"].connect = orig_connect
+            dirty_after = sorted(cache.dirty)
+            boundary_summary = dict(summary)
+            cache.confirm_admitted()
+            clock["t"] = 0.0
+            resumed1 = read()
+            cache.confirm_admitted()
+            resumed2 = read()
+            return during, resumed1 + resumed2, boundary_summary, dirty_after
+        elif mode == "cancel_dirty_payload":
+            class QueryCanceled(Exception):
+                sqlstate = "57014"
+
+            def raise_cancel():
+                raise QueryCanceled("canceling statement due to statement timeout")
+
+            pg.before_payload = raise_cancel
+
+        during = read(deadline=deadline)
+        dirty_after = sorted(cache.dirty)
+        boundary_summary = dict(summary)
+        cache.confirm_admitted()
+        pg.before_payload = None
+        pg.fail_payload = False
+        clock["t"] = 0.0
+        resumed = read()
+        cache.confirm_admitted()
+        if not during:
+            resumed += read()
+            cache.confirm_admitted()
+        return during, resumed, boundary_summary, dirty_after
+
+    normal_during, normal_resumed, _, normal_dirty = run_case("normal")
+    assert normal_during == ["s-1"] and normal_resumed == ["s-3"] and normal_dirty == []
+
+    # Crossing 60s on the first payload query fetches lower dirty s-1 (not s-3), matching normal order.
+    exp_during, exp_resumed, _, exp_dirty = run_case("expire_on_first_payload")
+    assert exp_during == ["s-1"] and exp_resumed == ["s-3"] and exp_dirty == []
+
+    # Expiring before payload fetch leaves dirty id 1 unresolved and refuses to skip ahead to s-3.
+    pre_during, pre_resumed, pre_summary, pre_dirty = run_case("expired_before_payload")
+    assert pre_during == []
+    assert pre_dirty == [1]
+    assert pre_summary["source_read_partial"] is True
+    assert pre_summary["source_read_deadline_reached"] is True
+    assert pre_resumed == ["s-1", "s-3"]
+
+    # Query cancellation on dirty id 1 also refuses to skip ahead to s-3.
+    can_during, can_resumed, can_summary, can_dirty = run_case("cancel_dirty_payload")
+    assert can_during == []
+    assert can_dirty == [1]
+    assert can_summary["source_read_partial"] is True
+    assert can_resumed == ["s-1", "s-3"]
+
+    # Case 2: interleaved carried-ready {2, 4} and dirty {3} with limit=2.
+    # Crossing 60s during carried-ready fetch for id 2 (< 3) returns strict prefix [s-2],
+    # holds id 4 behind unresolved dirty id 3, and resumes [s-3, s-4] on the next tick.
+    pg = admission_pg_fake
+    pg.rows = {
+        i: {"source_id": f"s-{i}", "connector_id": "c", "source_type": "paper", "title": "Paper",
+            "content_ref": f"ref://{i}", "status": "normalized", "metadata": {"tenant_id": "tenant-a"}}
+        for i in range(1, 5)
+    }
+    pg.before_payload = None
+    pg.fail_payload = False
+    cache2 = SourceAdmissionCache()
+    clock2 = {"t": 0.0}
+    summary2: dict[str, object] = {}
+
+    def read2(deadline: float | None = None) -> list[str]:
+        return [
+            x.source_id
+            for x in read_source_records_for_tenant(
+                jsonl_path=tmp_path / "unused",
+                tenant_id="tenant-a",
+                limit=2,
+                admission_cache=cache2,
+                summary=summary2,
+                already_admitted=lambda r: r.source_id == "s-3" and r.title == "Paper",
+                deadline=deadline,
+                monotonic=lambda: clock2["t"],
+            )
+        ]
+
+    # Baseline admits s-1 (limit=1) while s-3 is already admitted, leaving {2, 4} carried-ready.
+    first = [
+        x.source_id
+        for x in read_source_records_for_tenant(
+            jsonl_path=tmp_path / "unused",
+            tenant_id="tenant-a",
+            limit=1,
+            admission_cache=cache2,
+            summary=summary2,
+            already_admitted=lambda r: r.source_id == "s-3" and r.title == "Paper",
+            monotonic=lambda: clock2["t"],
+        )
+    ]
+    assert first == ["s-1"]
+    cache2.confirm_admitted()
+    assert sorted(cache2.ready) == [2, 4]
+
+    # Now s-3 gets a new eligible revision (dirty={3}, carried-ready={2, 4}).
+    pg.rows[3]["title"] = "Revised s-3"
+    pg.before_payload = lambda: clock2.update(t=61.0)
+    partial_batch = read2(deadline=60.0)
+    assert partial_batch == ["s-2"]
+    assert sorted(cache2.dirty) == [3]
+    assert summary2["source_read_partial"] is True
+    assert summary2["source_read_deadline_reached"] is True
+    cache2.confirm_admitted()
+
+    pg.before_payload = None
+    clock2["t"] = 0.0
+    assert read2() == ["s-3", "s-4"]

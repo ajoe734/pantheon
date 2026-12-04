@@ -1,10 +1,10 @@
 {
   "task_id": "DISTILLATION-COLD-TICK-BOUND-20261204",
   "owner": "Antigravity",
-  "reviewer": "Codex2",
+  "reviewer": "Antigravity2",
   "stage": "source_validated_pending_exact_head_review_and_hosted_proof",
   "delivery_state": "not_merged",
-  "recorded_at": "2026-12-04T02:29:00Z",
+  "recorded_at": "2026-12-04T02:54:00Z",
   "parent_chain": {
     "register_class": "RC2 distillation source-read and release-readiness work package (WP1.3 release instance)",
     "predecessor_task_id": "DISTILLATION-SOURCE-CHANGE-DETECT-WITHOUT-PAYLOAD-READ-20261202",
@@ -27,20 +27,43 @@
         "failed": 0,
         "extraction_retried": 2
       },
+      "second_independent_root57_observation": {
+        "restored_worker": "aa8311b5587a",
+        "cold_first_tick_wall_seconds": 451.0388920289697,
+        "cold_source_read_seconds": 176.52771728194784,
+        "cold_decoded_rows": 66458,
+        "next_six_warm_source_read_max_seconds": 0.30746492999605834,
+        "next_six_warm_wall_seconds_range": [249.18227090593427, 319.3022717999993],
+        "receipt_ref": "/tmp/pantheon-delivery-audit-20261201/root58-distillation-readback.yy7yuasT/distill-ticks.jsonl"
+      },
       "existing_health_max_age_seconds": 300,
       "audit_sources": [
         "https://github.com/ajoe734/pantheon/actions/runs/47239745390",
         ".orchestrator/assistant-dev-packets/sources/rc2-distillation-cold-tick-bound-20261204-r1/EXECUTION_TASKS.md",
         "/tmp/pantheon-delivery-audit-20261201/root57-formal-publisher.Dlh5a1nw/formal-unhealthy-vs-first-success.json",
-        "/tmp/pantheon-delivery-audit-20261201/root57-formal-publisher.Dlh5a1nw/distillation-first-tick-split.jsonl"
+        "/tmp/pantheon-delivery-audit-20261201/root57-formal-publisher.Dlh5a1nw/distillation-first-tick-split.jsonl",
+        "/tmp/pantheon-delivery-audit-20261201/root58-distillation-readback.yy7yuasT/distill-ticks.jsonl",
+        "/tmp/pantheon-delivery-audit-20261201/distillation-cold-bound.ZYSQEC4D/admission-order-regression.json"
       ]
+    }
+  },
+  "review_remediation_in_pr_8416": {
+    "source_deadline_admission_order": {
+      "finding_id": "DEC04_8416_SOURCE_DEADLINE_ADMISSION_ORDER",
+      "file": "services/source_ingestion/pg_store.py",
+      "fix": "Only pre-fetch carried-over ready append_ids strictly below the next unresolved dirty append_id (batch[0]) before each dirty batch, and filter final selection strictly by append_id < min(cache.dirty) whenever dirty ids remain. Eliminates reordering of carried-ready higher append_ids ahead of lower unresolved dirty revisions under deadline expiry or query cancellation while preserving O(1) per-batch cold-resume admission progress."
+    },
+    "health_window_interval_continuity": {
+      "finding_id": "supported_interval_discontinuity_240_to_241_at_health_300",
+      "file": "services/source_ingestion/distillation_controller.py",
+      "fix": "Removed the upward fallback branch (if available < margin -> health - margin) in _tick_budgets(). Whole-tick budget now tapers continuously as max(1.0, health - interval - margin) and source_read_budget stays bounded in [1.0, whole]. At health=300, interval 240 -> 241 transitions smoothly from (30.0, 10.5) to (29.0, 10.15) instead of jumping to (270.0, 60.0), and interval + whole <= health for every supported interval < health."
     }
   },
   "design": {
     "shared_whole_tick_budget": {
       "file": "services/source_ingestion/distillation_controller.py",
       "config_input": "DISTILLATION_CONTROLLER_HEALTH_MAX_AGE_SECONDS (existing default 300 s; unchanged in docker-compose.yml) and interval_seconds (existing default 60 s).",
-      "formula": "margin = min(30.0, health * 0.2); whole_tick_budget = health - interval - margin (210.0 s at default 300 s / 60 s); source_read_budget = max(1.0, min(60.0, whole_tick_budget * 0.35)) (60.0 s at defaults).",
+      "formula": "margin = min(30.0, health * 0.2); whole_tick_budget = max(1.0, health - interval - margin) (210.0 s at default 300 s / 60 s, continuous across all supported intervals including 240->241); source_read_budget = min(whole_tick_budget, max(1.0, min(60.0, whole_tick_budget * 0.35))) (60.0 s at defaults).",
       "controller_lease": "_controller_lease_seconds includes source_read_budget alongside lease_seconds and l2_extraction_tick_ceiling_seconds so loop truth stays fresh during cold reads even when L2 extraction is disabled.",
       "blocking_paths_bounded": [
         "Source change-xid baseline/incremental scan and dirty payload decode bounded by source_read_deadline = tick_started + source_read_budget (60 s default; at most one in-flight 4.5 s statement overshoot).",
@@ -52,11 +75,11 @@
     },
     "resumable_source_read": {
       "file": "services/source_ingestion/pg_store.py",
-      "changes": "read_source_records_for_tenant accepts optional deadline and monotonic clock without altering any SQL statement, schema, index, or single-writer invariant. Checks deadline before prune probe, high_bound snapshot, each baseline/incremental page, pre-fetched carried-ready prefix, each dirty payload batch, and final missing fetch. Preserves baseline_after, change_after, high_bound, low_bound, revisions, eligible, checked, ready, dirty, and prune_ids in the process-local SourceAdmissionCache across ticks. Marks source_read_partial=True and source_read_deadline_reached=True when paused on deadline. Pre-fetches up to one batch of carried-over ready ids before draining dirty batches so carried admissions advance in strict append order across cold ticks while lower dirty revisions still preempt them."
+      "changes": "read_source_records_for_tenant accepts optional deadline and monotonic clock without altering any SQL statement, schema, index, or single-writer invariant. Checks deadline before prune probe, high_bound snapshot, each baseline/incremental page, carried-ready prefix strictly below the next dirty id, each dirty payload batch, and final missing fetch. Preserves baseline_after, change_after, high_bound, low_bound, revisions, eligible, checked, ready, dirty, and prune_ids in the process-local SourceAdmissionCache across ticks. Marks source_read_partial=True and source_read_deadline_reached=True when paused on deadline. Guarantees strict append-order admission by never fetching carried-ready ids ahead of lower dirty ids and never admitting any ready id >= min(cache.dirty)."
     },
     "bounded_worker_reconcile": {
       "file": "services/source_ingestion/distillation_worker.py",
-      "changes": "catch_up and run_pending accept optional deadline and monotonic clock. Always enqueues the admitted source batch before confirm_admitted(). Uses claim_step=1 whenever hypothesis_extractor is set or deadline is active so stopping on deadline never leaves claimed-but-unstarted jobs leased. Skips optional DLQ superseded resolution and demand reading once deadline is reached. Checks both _tick_extraction_seconds >= _tick_extraction_budget and remaining_tick_seconds <= call_deadline_seconds before both extractor.extract() and hypothesis_compiler.compile(). Defers the single hit job via defer_budget(..., reason=DEFERRAL_EXTRACTION_TICK_BUDGET, next_window=False) (0 attempts burned; extracted card stays cached in ExtractionLedger) and breaks Phase 1 and Phase 2 immediately, eliminating the 96-job claim/begin/defer storm."
+      "changes": "catch_up and run_pending accept optional deadline and monotonic clock. Always enqueues the admitted source batch before confirm_admitted(). Uses claim_step=1 whenever hypothesis_extractor is set or deadline is active so stopping on deadline never leaves claimed-but-unstarted jobs leased. Skips optional DLQ superseded resolution and demand reading once deadline is reached. Checks both _tick_extraction_seconds >= _tick_extraction_budget and remaining_tick_seconds <= call_deadline_seconds before both extractor.extract() and hypothesis_compiler.compile(). Defers the single hit job via defer_budget(..., reason=DEFERRAL_EXTRACTION_TICK_BUDGET, next_window=False) (0 attempts burned; extracted card stays cached in ExtractionLedger) and breaks Phase 1 and Phase 2 immediately, eliminating the 91-96 job claim/begin/defer storm on both cold and warm ticks."
     }
   },
   "runtime_budget": {
@@ -102,14 +125,17 @@
   },
   "validation": {
     "new_targeted_tests": {
-      "command": ".venv-pantheon/bin/python -m pytest -v services/source_ingestion/test_postgres_store.py -k 'deadline_interruption_and_resume or near_hosted_volume_with_updates_and_deletes' && .venv-pantheon/bin/python -m pytest -v services/source_ingestion/tests/test_distillation_worker.py -k 'shared_deadline_bounds_extraction or defers_compiler_before_deadline or non_extraction_deadline' && .venv-pantheon/bin/python -m pytest -v services/source_ingestion/tests/test_distillation_controller.py -k '221s_read_plus_282s_rest or defense_in_depth_on_source_overrun'",
+      "command": ".venv-pantheon/bin/python -m pytest -v services/source_ingestion/test_postgres_store.py -k 'deadline_interruption_and_resume or near_hosted_volume_with_updates_and_deletes or preserves_lower_dirty_append_order_over_carried_ready' && .venv-pantheon/bin/python -m pytest -v services/source_ingestion/tests/test_distillation_worker.py -k 'shared_deadline_bounds_extraction or defers_compiler_before_deadline or non_extraction_deadline' && .venv-pantheon/bin/python -m pytest -v services/source_ingestion/tests/test_distillation_controller.py -k '221s_read_plus_282s_rest or defense_in_depth_on_source_overrun or continuous_across_supported_intervals or slow_downstream_319s'",
       "exit_code": 0,
-      "result": "7 passed across all three files (2 postgres_store in 2.75s, 3 distillation_worker in 2.79s, 2 distillation_controller in 6.26s).",
+      "result": "10 passed across all three files (3 postgres_store in 2.71s, 3 distillation_worker in 2.81s, 4 distillation_controller in 7.76s).",
       "coverage": [
+        "DEC04_8416_SOURCE_DEADLINE_ADMISSION_ORDER: exact append IDs 1-3 reproducer under deadline expiry on first payload query, deadline expiry before payload fetch, query cancellation on dirty append ID 1, and interleaved carried-ready {2, 4} with dirty {3} all preserve strict lower-append-id order.",
+        "Supported interval budget continuity: _tick_budgets transitions smoothly from (30.0, 10.5) to (29.0, 10.15) at 240 -> 241 with health=300 and remains monotonic with interval + whole <= health across health windows 10..600.",
         "Root 47239745390 exact 221.5272 s cold read (66,452 rows: 56,942 admitted + 36 new eligible + 9,474 ineligible) + 282.6923 s downstream work across 100 jobs bounded under 210 s whole-tick budget and 300 s health window on every cold slice and subsequent warm tick.",
+        "Root 57 restored worker aa8311b5587a warm tick (0.105 s source read + 319.3 s unbounded downstream across 100 pending jobs) bounded cleanly inside 210 s whole-tick budget and 300 s health window with deferred == 1 and leased == 0.",
         "Mid-baseline physical page interruption and resume (baseline_after=10000 -> 25,001 rows).",
         "Near-hosted 66,452-row cold read interruption/resume with mid-resume old-id revision, deletion pruning, carried-ready append-order preservation, and sub-second warm tick.",
-        "Shared deadline bounding extraction + eliminating 96-job defer storm (0 leased, 98 untouched pending, 1 clean defer with 0 attempts burned).",
+        "Shared deadline bounding extraction + eliminating 91-96 job defer storm (0 leased, untouched pending, 1 clean defer with 0 attempts burned).",
         "Compiler deferral before deadline preserving cached card in ExtractionLedger with zero duplicate model calls and terminal Registry ack on next tick.",
         "Non-extraction Registry sync deadline claiming 1-at-a-time with 0 orphaned leases and full Registry terminal acknowledgement on resume.",
         "Defense-in-depth when source read overruns to 221.5272 s (admits batch, confirms cache, defers downstream + maintenance, stays < 300 s) plus real health transitions stopping alive refresh on consecutive hard failures and recovering on real success."
@@ -118,17 +144,12 @@
     "full_focused_suite": {
       "command": ".venv-pantheon/bin/python -m pytest -q services/source_ingestion/tests/test_distillation_controller.py services/source_ingestion/tests/test_distillation_worker.py services/source_ingestion/test_postgres_store.py services/source_ingestion/tests/test_distillation_queue_lifetime.py services/source_ingestion/tests/test_pg_store_bootstrap_ddl.py services/source_ingestion/test_pg_store.py scripts/test_l2_extraction_deploy_switch_contract.py",
       "exit_code": 0,
-      "result": "262 passed, 25 skipped, 2 pre-existing jsonschema RefResolver deprecation warnings in 129.59s. The 25 skipped tests are opt-in/live-Postgres DSN tests (no PostgreSQL DSN configured in worker sandbox; zero SQL/DDL/index code was modified)."
+      "result": "265 passed, 25 skipped, 2 pre-existing jsonschema RefResolver deprecation warnings in 144.15s. The 25 skipped tests are opt-in/live-Postgres DSN tests (no PostgreSQL DSN configured in worker sandbox; zero SQL/DDL/index code was modified)."
     },
-    "complementary_l12_suites": {
-      "command": ".venv-pantheon/bin/python -m pytest -q services/source_ingestion/tests/test_l12_dist_001_transactional_distillation.py services/source_ingestion/tests/test_l12_mfc_r4_distill_001.py",
+    "complementary_l12_e2e_and_provenance": {
+      "command": ".venv-pantheon/bin/python -m pytest -q services/source_ingestion/tests/test_l12_dist_001_transactional_distillation.py services/source_ingestion/tests/test_l12_mfc_r4_distill_001.py services/source_ingestion/tests/test_e2e_source_ingest_distillation_acceptance.py services/source_ingestion/tests/test_collector_market_provenance_bound.py",
       "exit_code": 0,
-      "result": "35 passed, 2 pre-existing warnings in 15.34s."
-    },
-    "complementary_e2e_and_provenance": {
-      "command": ".venv-pantheon/bin/python -m pytest -q services/source_ingestion/tests/test_e2e_source_ingest_distillation_acceptance.py services/source_ingestion/tests/test_collector_market_provenance_bound.py",
-      "exit_code": 0,
-      "result": "10 passed, 3 skipped, 3 pre-existing warnings in 15.15s."
+      "result": "45 passed, 3 skipped, 3 pre-existing warnings in 32.08s."
     },
     "storage_manifest_check": {
       "command": "python3 scripts/check_storage_manifest.py --output /tmp/distillation-cold-tick-storage-check.json",

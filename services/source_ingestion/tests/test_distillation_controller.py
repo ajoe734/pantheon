@@ -2792,3 +2792,150 @@ def test_controller_tick_defense_in_depth_on_source_overrun_and_real_health_tran
     assert prune_calls == 1
     assert "working" in alive_path.read_text(encoding="utf-8")
     assert not alive_path.read_text(encoding="utf-8").startswith("marker-frozen-on-2nd-failure")
+
+
+def test_tick_budgets_continuous_across_supported_intervals_and_health_windows(tmp_path) -> None:
+    """DISTILLATION-COLD-TICK-BOUND-20261204: _tick_budgets must taper smoothly across
+    supported intervals (including 240 -> 241 at health=300) without any upward jump."""
+    from services.source_ingestion.distillation_controller import _tick_budgets
+
+    def make_cfg(health: int, interval: int) -> DistillationControllerConfig:
+        return DistillationControllerConfig(
+            database_url="postgresql://unused/test",
+            registry_url="http://mock-registry:8087",
+            interval_seconds=interval,
+            max_ticks=1,
+            state_path=tmp_path / "state.json",
+            alive_path=tmp_path / "alive",
+            job_queue_path=tmp_path / "queue.sqlite3",
+            seed_store_path=tmp_path / "seeds.jsonl",
+            evidence_store_path=tmp_path / "unused.jsonl",
+            source_dirs=[tmp_path],
+            health_max_age_seconds=health,
+        )
+
+    # Exact default budget and exact 240 -> 241 boundary with health=300.
+    assert _tick_budgets(make_cfg(300, 60)) == (210.0, 60.0)
+    w240, s240 = _tick_budgets(make_cfg(300, 240))
+    w241, s241 = _tick_budgets(make_cfg(300, 241))
+    assert (w240, s240) == (30.0, 10.5)
+    assert (w241, s241) == (29.0, pytest.approx(10.15))
+    assert w241 <= w240 and s241 <= s240
+    assert 241 + w241 <= 300.0
+
+    # Sweep across supported and over-window intervals for multiple health windows.
+    for health in (10, 30, 60, 120, 300, 600):
+        prev_whole = float("inf")
+        prev_source = float("inf")
+        for interval in range(1, health + 61):
+            whole, source = _tick_budgets(make_cfg(health, interval))
+            assert 1.0 <= source <= whole
+            assert whole <= prev_whole, f"discontinuity at health={health}, interval={interval}: {prev_whole} -> {whole}"
+            assert source <= prev_source, f"source jump at health={health}, interval={interval}: {prev_source} -> {source}"
+            if interval < health:
+                assert interval + whole <= health, f"interval+whole exceeded health at health={health}, interval={interval}"
+            prev_whole, prev_source = whole, source
+
+
+def test_controller_warm_tick_slow_downstream_319s_stays_within_health_window(
+    tmp_path, monkeypatch
+) -> None:
+    """DISTILLATION-COLD-TICK-BOUND-20261204: reproduce Root 57 restored worker aa8311b5587a's
+    warm tick (0.105 s source read + 319.3 s unbounded downstream across 100 pending jobs)
+    and verify the shared whole-tick deadline keeps warm ticks inside the 300 s health window."""
+    from services.source_ingestion import distillation_controller as ctl
+    from services.source_ingestion.distillation_worker import RegistrySyncResult
+    from services.source_ingestion.hypothesis_card import ExtractionOutcome
+
+    clock_state = {"now": 20_000.0}
+
+    def clock() -> float:
+        return clock_state["now"]
+
+    config = DistillationControllerConfig(
+        database_url="postgresql://unused/test",
+        registry_url="http://mock-registry:8087",
+        interval_seconds=60,
+        max_ticks=1,
+        state_path=tmp_path / "state.json",
+        alive_path=tmp_path / "alive",
+        job_queue_path=tmp_path / "queue.sqlite3",
+        seed_store_path=tmp_path / "seeds.jsonl",
+        evidence_store_path=tmp_path / "unused.jsonl",
+        source_dirs=[tmp_path],
+        health_max_age_seconds=300,
+    )
+    ctl._NORMAL_WORK_SEEN.clear()
+    ctl._HARD_FAILURES.clear()
+    queue = DistillationJobQueue(config.job_queue_path)
+    for idx in range(100):
+        queue.enqueue_source_record(
+            _normalized_source(f"warm-src-{idx:03d}", source_type="news", tenant_id="test"),
+        )
+
+    def warm_read(**kwargs):
+        clock_state["now"] += 0.105
+        kwargs["summary"].update(
+            source_read_partial=False,
+            source_read_deadline_reached=False,
+            source_scan_complete=True,
+            source_payloads_decoded=0,
+            source_read_seconds=0.105,
+            eligible_source_count=56_984,
+        )
+        return []
+
+    monkeypatch.setattr(ctl, "read_source_records_for_tenant", warm_read)
+
+    # Simulate aa8311b5587a tick 4: 7 abstentions (~10s each = 70s) + 90s timeout (= 160s),
+    # then a 2nd 90s timeout would overshoot 210s whole-tick budget (+ 91-job defer churn = 319s).
+    calls = {"n": 0}
+
+    class _WarmSlowExtractor:
+        call_deadline_seconds = 90.0
+
+        class ledger:  # noqa: N801
+            @staticmethod
+            def summary() -> dict[str, Any]:
+                return {}
+
+        def extract(self, source, *, digest="", reuse_answers=True):
+            calls["n"] += 1
+            if calls["n"] <= 7:
+                clock_state["now"] += 10.0
+                return ExtractionOutcome("no_hypothesis", detail="warm_abstained")
+            clock_state["now"] += 90.0
+            return ExtractionOutcome("unavailable", detail="timeout: OPENCLAW_RESPONSES_TIMEOUT")
+
+    orig_make_worker = ctl.make_distillation_worker
+
+    def make_worker(**kwargs):
+        kwargs["hypothesis_extractor"] = _WarmSlowExtractor()
+        kwargs["registry_sync"] = lambda req: RegistrySyncResult(
+            registry_id=f"reg-{req.source.source_id}", status="synced"
+        )
+        return orig_make_worker(**kwargs)
+
+    monkeypatch.setattr(ctl, "make_distillation_worker", make_worker)
+
+    state = ControllerState(
+        controller_id="c-warm", controller_name="strategy-distillation-controller",
+        environment="dev", tenant_id="test", deployment={"git_sha": "sha"},
+    )
+    store = ControllerStateStore(config.state_path)
+    store.save(state)
+    writer = DummyLoopWriter()
+
+    res = run_controller_tick(
+        config=config, state=state, store=store, writer=writer, queue=queue, monotonic=clock,
+    )
+    assert res["status"] == "success"
+    assert res["desired"]["source_read_seconds"] < 0.308
+    assert res["tick_wall_seconds"] < 210.0
+    assert res["tick_wall_seconds"] + config.interval_seconds < config.health_max_age_seconds
+    assert res["reconcile"]["skipped"] == 7
+    assert res["reconcile"]["extraction_retried"] == 1
+    assert res["reconcile"]["deferred"] == 1
+    assert res["reconcile"]["processed"] == 9  # Stopped immediately instead of 91-job defer churn
+    assert queue.metrics()["leased"] == 0
+    assert config.alive_path.exists()

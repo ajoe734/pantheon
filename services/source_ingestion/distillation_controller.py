@@ -717,23 +717,27 @@ TERMINAL_DRAFT_READBACK_LIMIT = 200
 def _tick_budgets(config: DistillationControllerConfig) -> tuple[float, float]:
     """Return ``(whole_tick_budget_seconds, source_read_budget_seconds)``.
 
-    Derived from the existing container health window
+    Derived continuously from the existing container health window
     (``DISTILLATION_CONTROLLER_HEALTH_MAX_AGE_SECONDS``, default 300 s) and
     controller sleep interval (``interval_seconds``, default 60 s):
     - Whole-tick budget leaves ``interval_seconds`` plus a freshness/tail margin
       so ``interval + tick_wall`` stays inside ``health_max_age_seconds``
-      (default: 300 - 60 - 30 = 210 s).
+      (default: 300 - 60 - 30 = 210 s), tapering smoothly down to 1.0 s without
+      any upward discontinuity as ``interval_seconds`` approaches the health
+      window.
     - Source-read budget caps one cold/heavy change-xid read to a bounded slice
-      (default: min(60 s, 35% of 210 s) = 60 s) so cold reconstruction completes
-      verifiable partial progress and leaves room for admission and downstream
-      work inside the same tick.
+      (default: min(60 s, 35% of 210 s) = 60 s, always ``<= whole``) so cold
+      reconstruction completes verifiable partial progress and leaves room for
+      admission and downstream work inside the same tick.
     """
     health = max(1.0, float(config.health_max_age_seconds))
     interval = max(0.0, float(config.interval_seconds))
     margin = min(TICK_HEALTH_SAFETY_MARGIN_SECONDS, health * 0.2)
-    available = health - interval - margin
-    whole = max(1.0, health - margin) if available < margin else available
-    source_budget = max(1.0, min(DEFAULT_SOURCE_READ_BUDGET_SECONDS, whole * SOURCE_READ_BUDGET_FRACTION))
+    whole = max(1.0, health - interval - margin)
+    source_budget = min(
+        whole,
+        max(1.0, min(DEFAULT_SOURCE_READ_BUDGET_SECONDS, whole * SOURCE_READ_BUDGET_FRACTION)),
+    )
     return whole, source_budget
 
 
