@@ -3477,3 +3477,215 @@ def test_research_readonly_pilot_stays_outside_daily_cycle_cohort_and_fails_clos
     assert ac_suspended.status_code == 200
     assert ac_suspended.json()["status"] == "suspended"
     assert ac_suspended.json()["executable"] is False
+
+
+def test_evaluate_participant_action_capability_consolidates_research_readonly_and_preserves_daily_boundaries():
+    """Single shared resolver evaluates research_readonly (including policy/data gates) without duplicate evaluator."""
+    from datetime import datetime, timezone
+    import services.persona.write_owner as write_owner_mod
+    from services.control_plane.persona.persona_policy_resolver import (
+        PersonaPolicyResolver,
+        ToolProfile,
+        evaluate_participant_action_capability,
+    )
+
+    assert not hasattr(write_owner_mod, "_evaluate_research_readonly_action_capability")
+
+    gated_source = {
+        "dataset": "tw_price_daily",
+        "source_class": "live_pull",
+        "connector_candidates": ["twse"],
+        "policy_gates": [
+            "no_live_capital",
+            "require_connector_approved",
+            "require_schedule_active",
+            "require_source_health_ok",
+        ],
+    }
+    ro_persona = {
+        "persona_id": "persona-ro-shared-eval",
+        "tenant_id": "pantheon-dev",
+        "status": "active",
+        "lifecycle_state": "research_only",
+        "required_data_sources": [gated_source],
+        "metadata": {
+            "research_readonly_enabled": True,
+            "execution_authority": "none",
+        },
+    }
+    ro_snapshot = {
+        "snapshot_id": "cap-ro-shared-1",
+        "persona_id": "persona-ro-shared-eval",
+        "capabilities": ["research_readonly"],
+        "allowed_capabilities": ["research_readonly"],
+        "effective_tools": ["persona_capability_snapshot"],
+        "effective_workflows": [],
+        "restrictions": ["read_only", "no_trading"],
+        "metadata": {
+            "canonical_write_authority": "persona_service",
+            "scope": "research_readonly",
+            "tenant_id": "pantheon-dev",
+            "accessible_data": ["tw_price_daily"],
+            "expires_at": "2026-12-05T00:00:00Z",
+        },
+    }
+    now = datetime(2026, 12, 4, 1, 0, tzinfo=timezone.utc)
+
+    # 1. Valid snapshot-only research_readonly with healthy gated dataset passes.
+    allowed = evaluate_participant_action_capability(
+        ro_persona,
+        ro_snapshot,
+        run_purpose="research_readonly",
+        requirements={"required_data": ["tw_price_daily"]},
+        now=now,
+    )
+    assert allowed["status"] == "allowed"
+    assert allowed["executable"] is True
+    assert allowed["can_execute_in_current_run"] is True
+    assert allowed["can_be_assigned"] is False
+    assert allowed["can_receive_persona_action"] is False
+    assert allowed["can_mutate_trading_state"] is False
+    assert allowed["effective_tools"] == ["persona_capability_snapshot"]
+    assert allowed["accessible_data"] == ["tw_price_daily"]
+    assert allowed["allowed_deliverables"] == []
+    assert allowed["scope"] == "research_readonly"
+
+    # 2. Shared owner health, receipt authority, tenant/scope, expiry, revocation, and ceiling gates fail closed.
+    unavailable = evaluate_participant_action_capability(
+        ro_persona, None, run_purpose="research_readonly", owner_available=False, now=now
+    )
+    assert unavailable["status"] == "owner_unavailable"
+    assert unavailable["run_purpose"] == "research_readonly"
+
+    assert evaluate_participant_action_capability(
+        ro_persona,
+        {**ro_snapshot, "metadata": {**ro_snapshot["metadata"], "canonical_write_authority": "bff"}},
+        run_purpose="research_readonly",
+        now=now,
+    )["reason"] == "unverified_capability_authority"
+
+    assert evaluate_participant_action_capability(
+        ro_persona,
+        {**ro_snapshot, "metadata": {**ro_snapshot["metadata"], "scope": "paper_advisory"}},
+        run_purpose="research_readonly",
+        now=now,
+    )["reason"] == "snapshot_scope_not_research_readonly"
+
+    assert evaluate_participant_action_capability(
+        ro_persona,
+        {**ro_snapshot, "metadata": {**ro_snapshot["metadata"], "tenant_id": "tenant-dev"}},
+        run_purpose="research_readonly",
+        now=now,
+    )["reason"] == "snapshot_tenant_binding_mismatch"
+
+    assert evaluate_participant_action_capability(
+        ro_persona,
+        {**ro_snapshot, "metadata": {**ro_snapshot["metadata"], "access_status": "revoked"}},
+        run_purpose="research_readonly",
+        now=now,
+    )["reason"] == "capability_access_revoked"
+
+    assert evaluate_participant_action_capability(
+        ro_persona,
+        {**ro_snapshot, "metadata": {**ro_snapshot["metadata"], "expires_at": "2026-12-04T00:59:59Z"}},
+        run_purpose="research_readonly",
+        now=now,
+    )["reason"] == "capability_expired"
+
+    for extra_tool in ("read", "persona_proposal_submit", "persona_memory_recall"):
+        over_ceiling = evaluate_participant_action_capability(
+            ro_persona,
+            {**ro_snapshot, "effective_tools": ["persona_capability_snapshot", extra_tool]},
+            run_purpose="research_readonly",
+            now=now,
+        )
+        assert over_ceiling["status"] == "downgraded_access"
+        assert over_ceiling["reason"] == "snapshot_exceeds_research_readonly_ceiling"
+
+    # 3. Shared referenced tool_profile_id resolution fails closed when unknown or excluding snapshot tool.
+    unknown_profile = evaluate_participant_action_capability(
+        {**ro_persona, "tool_profile_id": "tp-missing"},
+        ro_snapshot,
+        run_purpose="research_readonly",
+        resolver=PersonaPolicyResolver(),
+        now=now,
+    )
+    assert unknown_profile["status"] == "no_workflow"
+    assert unknown_profile["executable"] is False
+
+    narrow_profile = evaluate_participant_action_capability(
+        {**ro_persona, "tool_profile_id": "tp-empty"},
+        ro_snapshot,
+        run_purpose="research_readonly",
+        resolver=PersonaPolicyResolver(tool_profiles={"tp-empty": ToolProfile("tp-empty", [])}),
+        now=now,
+    )
+    assert narrow_profile["reason"] == "capability_snapshot_tool_unavailable"
+
+    # 4. Shared governed data health and failed_policy_gates fail closed on research_readonly too.
+    for bad_meta in (
+        {"unhealthy_data": ["tw_price_daily"]},
+        {"data_health": {"tw_price_daily": "degraded"}},
+        {"inactive_schedules": ["tw_price_daily"]},
+        {"unapproved_connectors": ["tw_price_daily"]},
+        {"revoked_data": ["tw_price_daily"]},
+        {"failed_policy_gates": {"tw_price_daily": ["require_source_health_ok"]}},
+    ):
+        denied_data = evaluate_participant_action_capability(
+            ro_persona,
+            {**ro_snapshot, "metadata": {**ro_snapshot["metadata"], **bad_meta}},
+            run_purpose="research_readonly",
+            requirements={"required_data": ["tw_price_daily"]},
+            now=now,
+        )
+        assert denied_data["status"] == "restricted_data"
+        assert denied_data["missing_data"] == ["tw_price_daily"]
+        assert denied_data["executable"] is False
+
+    seed_only_persona = {
+        **ro_persona,
+        "required_data_sources": [{**gated_source, "source_class": "seed_only"}],
+    }
+    assert evaluate_participant_action_capability(
+        seed_only_persona,
+        ro_snapshot,
+        run_purpose="research_readonly",
+        requirements={"required_data": ["tw_price_daily"]},
+        now=now,
+    )["status"] == "restricted_data"
+
+    # Explicit deliverable request on research_readonly fails closed (allowed_deliverables=[]).
+    assert evaluate_participant_action_capability(
+        ro_persona,
+        ro_snapshot,
+        run_purpose="research_readonly",
+        requirements={"deliverable_kind": "research_note"},
+        now=now,
+    )["reason"] == "deliverable_not_granted"
+
+    # 5. Strict purpose boundary: research_readonly persona cannot run daily_cycle/consultation,
+    # and ordinary paper_owner daily actor cannot run research_readonly.
+    for ordinary_purpose in ("daily_cycle", "consultation"):
+        daily_denied = evaluate_participant_action_capability(
+            ro_persona, ro_snapshot, run_purpose=ordinary_purpose, now=now
+        )
+        assert daily_denied["status"] == "advisory_only"
+        assert daily_denied["reason"] == "persona_not_enrolled_for_daily_execution"
+        assert daily_denied["executable"] is False
+
+    daily_persona = {
+        "persona_id": "persona-daily-ordinary",
+        "tenant_id": "tenant-dev",
+        "status": "active",
+        "lifecycle_state": "paper_owner",
+        "metadata": {"research_readonly_enabled": False},
+    }
+    ro_denied_for_daily = evaluate_participant_action_capability(
+        daily_persona,
+        {**ro_snapshot, "persona_id": "persona-daily-ordinary"},
+        run_purpose="research_readonly",
+        now=now,
+    )
+    assert ro_denied_for_daily["status"] == "advisory_only"
+    assert ro_denied_for_daily["reason"] == "persona_not_enrolled_for_research_readonly"
+    assert ro_denied_for_daily["executable"] is False

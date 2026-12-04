@@ -16,7 +16,6 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from dataclasses import dataclass
-from types import SimpleNamespace
 from typing import Any, Callable, Mapping, Protocol, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.request import Request as UrllibRequest, urlopen
@@ -32,7 +31,6 @@ from services.foundation.reliable_delivery import (
 from services.runtime_auth_inbound import AuthContext, AuthError, validate_request_auth
 from services.persona.harness import PersistentHarnessOwner, register_harness_routes
 from services.control_plane.persona.persona_policy_resolver import (
-    PersonaPolicyResolver,
     evaluate_participant_action_capability,
     non_trading_identity_source,
 )
@@ -868,9 +866,6 @@ def _filter_disclosable_requestable_capabilities(
 _RESEARCH_READONLY_PURPOSE = "research_readonly"
 _RESEARCH_READONLY_LIFECYCLE_STATES = frozenset({"draft", "research_only", "frozen", "retired"})
 _RESEARCH_READONLY_ALLOWED_TOOLS = frozenset({"persona_capability_snapshot"})
-_RESEARCH_READONLY_BLOCKING_RESTRICTIONS = frozenset(
-    {"advisory_only", "no_execution", "deny_all", "no_tools", "revoked", "suspended"}
-)
 
 
 def _validate_research_readonly_persona(
@@ -942,127 +937,6 @@ def _validate_research_readonly_snapshot_write(
         raise PersonaOwnerError(
             f"research_readonly capability snapshot exceeds read-only tool ceiling: {','.join(extra_tools)}"
         )
-
-
-def _evaluate_research_readonly_action_capability(
-    persona: Mapping[str, Any],
-    snapshot: Mapping[str, Any] | None,
-    *,
-    requirements: Mapping[str, Any] | None = None,
-    resolver: PersonaPolicyResolver | None = None,
-    owner_available: bool = True,
-    now: datetime | None = None,
-) -> dict[str, Any]:
-    """Fail-closed owner evaluation for an opted-in bounded research_readonly session."""
-    pid = persona.get("persona_id")
-    out: dict[str, Any] = {
-        "persona_id": pid,
-        "status": "owner_unavailable",
-        "executable": False,
-        "can_be_assigned": False,
-        "can_receive_persona_action": False,
-        "can_execute_in_current_run": False,
-        "can_mutate_trading_state": False,
-        "consultation_can_mutate_trading_state": False,
-        "run_purpose": _RESEARCH_READONLY_PURPOSE,
-        "effective_tools": [],
-        "effective_workflows": [],
-        "accessible_data": [],
-        "allowed_deliverables": [],
-        "denial_reasons": [],
-    }
-
-    def deny(status_val: str, reason: str) -> dict[str, Any]:
-        out.update(status=status_val, reason=reason, blocked_reason=reason, denial_reasons=[reason])
-        return out
-
-    if not owner_available:
-        return deny("owner_unavailable", "capability_owner_unavailable")
-    if persona.get("status") != "active" or persona.get("lifecycle_state") in {"frozen", "retired"}:
-        return deny("suspended", "persona_not_active")
-    if persona.get("lifecycle_state") != "research_only" or non_trading_identity_source(persona) is not None:
-        return deny("advisory_only", "persona_not_enrolled_for_research_readonly")
-    persona_meta = persona.get("metadata") if isinstance(persona.get("metadata"), Mapping) else {}
-    persona_tenant = str(persona.get("tenant_id") or "").strip()
-    if (
-        not persona_tenant
-        or persona_meta.get("research_readonly_enabled") is not True
-        or str(persona_meta.get("execution_authority") or "").strip() != "none"
-    ):
-        return deny("advisory_only", "research_readonly_not_enabled")
-    if not snapshot or snapshot.get("persona_id") != pid:
-        return deny("owner_unavailable", "capability_snapshot_missing")
-    meta = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
-    if meta.get("canonical_write_authority") != "persona_service":
-        return deny("downgraded_access", "unverified_capability_authority")
-    if meta.get("scope") != _RESEARCH_READONLY_PURPOSE:
-        return deny("advisory_only", "snapshot_scope_not_research_readonly")
-    snap_tenant = str(meta.get("tenant_id") or "").strip()
-    if snap_tenant != persona_tenant:
-        return deny("downgraded_access", "snapshot_tenant_binding_mismatch")
-    if meta.get("access_status") in {"expired", "downgraded", "revoked"}:
-        return deny(
-            "expired_access" if meta["access_status"] == "expired" else "downgraded_access",
-            "capability_access_" + str(meta["access_status"]),
-        )
-    if meta.get("expires_at"):
-        try:
-            expires = datetime.fromisoformat(str(meta["expires_at"]).replace("Z", "+00:00"))
-            if expires <= (now or datetime.now(timezone.utc)):
-                return deny("expired_access", "capability_expired")
-        except (ValueError, TypeError):
-            return deny("expired_access", "capability_expiry_invalid")
-    restrictions = {str(r).strip() for r in (snapshot.get("restrictions") or []) if str(r).strip()}
-    if restrictions & _RESEARCH_READONLY_BLOCKING_RESTRICTIONS:
-        return deny("advisory_only", "snapshot_advisory_only")
-    raw_tools = {str(t).strip() for t in (snapshot.get("effective_tools") or []) if str(t).strip()}
-    if raw_tools - _RESEARCH_READONLY_ALLOWED_TOOLS:
-        return deny("downgraded_access", "snapshot_exceeds_research_readonly_ceiling")
-    tools = raw_tools & _RESEARCH_READONLY_ALLOWED_TOOLS
-    workflows = {str(w).strip() for w in (snapshot.get("effective_workflows") or []) if str(w).strip()}
-    if persona.get("tool_profile_id") or persona.get("route_policy_id"):
-        resolved = (resolver or PersonaPolicyResolver()).resolve(SimpleNamespace(**persona))
-        if persona.get("tool_profile_id"):
-            tools &= set(resolved.effective_tools)
-        if persona.get("route_policy_id"):
-            workflows &= set(resolved.effective_workflows)
-        if resolved.denied:
-            return deny("no_workflow", "; ".join(resolved.denial_reasons))
-    if "persona_capability_snapshot" not in tools:
-        return deny("downgraded_access", "capability_snapshot_tool_unavailable")
-    allowed_caps = {
-        str(c).strip()
-        for c in (snapshot.get("allowed_capabilities") or snapshot.get("capabilities") or [])
-        if str(c).strip()
-    }
-    if _RESEARCH_READONLY_PURPOSE not in allowed_caps:
-        return deny("downgraded_access", "research_readonly_capability_not_granted")
-    req = dict(requirements or {})
-    accessible = {str(d).strip() for d in (meta.get("accessible_data") or []) if str(d).strip()}
-    revoked = restrictions | {str(d).strip() for d in (meta.get("revoked_data") or []) if str(d).strip()}
-    required = {str(d).strip() for d in (req.get("required_data") or []) if str(d).strip()}
-    missing = set(required - accessible) | (required & revoked)
-    if missing:
-        out["missing_data"] = sorted(missing)
-        return deny("restricted_data", "deliverable_data_not_accessible")
-    out.update(
-        status="allowed",
-        reason="owner_research_readonly_verified",
-        blocked_reason=None,
-        executable=True,
-        can_be_assigned=False,
-        can_receive_persona_action=False,
-        can_execute_in_current_run=True,
-        can_mutate_trading_state=False,
-        consultation_can_mutate_trading_state=False,
-        effective_tools=sorted(tools),
-        effective_workflows=sorted(workflows),
-        accessible_data=sorted(accessible - revoked),
-        allowed_deliverables=[],
-        snapshot_id=snapshot.get("snapshot_id"),
-        scope=_RESEARCH_READONLY_PURPOSE,
-    )
-    return out
 
 
 def _is_private_persona(record: Any) -> bool:
@@ -2188,20 +2062,12 @@ def create_app(
             except HTTPException:
                 raise
             except Exception:
-                if run_purpose == _RESEARCH_READONLY_PURPOSE:
-                    return _evaluate_research_readonly_action_capability(persona, None, owner_available=False)
-                return evaluate_participant_action_capability(persona, None, owner_available=False)
-            if run_purpose == _RESEARCH_READONLY_PURPOSE:
-                evaluated = _evaluate_research_readonly_action_capability(
-                    persona,
-                    snapshot,
-                    requirements={"required_data": required_data},
-                    resolver=action_policy_resolver,
+                return evaluate_participant_action_capability(
+                    persona, None, run_purpose=run_purpose, owner_available=False
                 )
-            else:
-                evaluated = evaluate_participant_action_capability(
-                    persona, snapshot, run_purpose=run_purpose,
-                    requirements={"required_data": required_data}, resolver=action_policy_resolver)
+            evaluated = evaluate_participant_action_capability(
+                persona, snapshot, run_purpose=run_purpose,
+                requirements={"required_data": required_data}, resolver=action_policy_resolver)
             if snapshot is not None:
                 snap_meta = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
                 persona_meta = persona.get("metadata") if isinstance(persona.get("metadata"), Mapping) else {}
