@@ -28,7 +28,7 @@
   "diff_budget": {
     "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
     "exit_code": 0,
-    "summary": "production +128/-17 net +111; test +235/-0 net +235; docs/evidence +35/-0 net +35 (cap 400)"
+    "summary": "production +128/-17 net +111; test +235/-0 net +235; docs/evidence +34/-0 net +34 (cap 400)"
   },
   "residual_findings": []
 }
