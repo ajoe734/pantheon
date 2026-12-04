@@ -484,7 +484,11 @@ HOSTED_PHASE_LOOPS = {
 }
 HOSTED_PHASE_STATUSES = ("completed", "paused", "failed")
 HOSTED_RECEIPT_SCHEMA = "pantheon.hosted_all12.stimulus_phase_receipt.v1"
+HOSTED_ACCEPTED_IDENTITY_ENV = "PANTHEON_L12_HOSTED_CHAIN_ACCEPTED_IDENTITY"
+HOSTED_PRIOR_ACCEPTED_IDENTITY_ENV = "PANTHEON_L12_HOSTED_CHAIN_PRIOR_ACCEPTED_IDENTITY"
 _CHAIN_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{7,63}$")
+_HEX_SHA40_PATTERN = re.compile(r"^[0-9a-f]{40}$")
+_ACCEPTED_DEPLOYMENT_STATES = frozenset({"accepted", "functional-accepted"})
 _WRAPPER_KEYS = ("entry", "binding", "pool", "plan", "approval", "capital_pool")
 
 
@@ -871,6 +875,140 @@ def _parse_iso_utc(value: Any) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
+def _parse_accepted_pair(identity: Any, *, label: str) -> dict[str, str]:
+    """Validate an accepted hosted FE/BFF identity mapping and return exact SHAs."""
+    if not isinstance(identity, Mapping):
+        raise StimulusProofError(f"{label}: accepted FE/BFF identity must be a JSON object")
+    if "_malformed_accepted_identity_error" in identity:
+        raise StimulusProofError(str(identity["_malformed_accepted_identity_error"]))
+    backend = identity.get("accepted_backend_sha")
+    frontend = identity.get("accepted_frontend_sha")
+    if not (isinstance(backend, str) and _HEX_SHA40_PATTERN.match(backend)):
+        raise StimulusProofError(
+            f"{label}: accepted_backend_sha must be a lowercase 40-character SHA"
+        )
+    if not (isinstance(frontend, str) and _HEX_SHA40_PATTERN.match(frontend)):
+        raise StimulusProofError(
+            f"{label}: accepted_frontend_sha must be a lowercase 40-character SHA"
+        )
+    reported = identity.get("bff_reported_source_commit_sha")
+    if reported is not None and reported != backend:
+        raise StimulusProofError(
+            f"{label}: bff_reported_source_commit_sha {reported!r} != accepted_backend_sha {backend!r}"
+        )
+    state = identity.get("deployment_state")
+    if state is not None and state not in _ACCEPTED_DEPLOYMENT_STATES:
+        raise StimulusProofError(
+            f"{label}: deployment_state {state!r} is not an accepted hosted state"
+        )
+    return {
+        "accepted_backend_sha": backend,
+        "accepted_frontend_sha": frontend,
+    }
+
+
+def _validate_prior_pair_identity(
+    *,
+    prior_receipt: Mapping[str, Any],
+    expected_backend_sha: str,
+    current_identity: Mapping[str, str] | None,
+    prior_accepted_identity: Any,
+    require_pair: bool,
+) -> tuple[bool | None, str | None]:
+    """Verify a prior receipt and its accepted-identity sidecar match the current FE/BFF pair."""
+    hosted = prior_receipt.get("hosted")
+    if hosted is not None and not isinstance(hosted, Mapping):
+        return False, "prior receipt hosted payload must be a JSON object"
+    hosted_map: Mapping[str, Any] = hosted if isinstance(hosted, Mapping) else {}
+
+    prior_expected_sha = prior_receipt.get("expected_sha")
+    if prior_expected_sha is not None:
+        if not (isinstance(prior_expected_sha, str) and _HEX_SHA40_PATTERN.match(prior_expected_sha)):
+            return False, f"prior receipt expected_sha {prior_expected_sha!r} is malformed"
+        if prior_expected_sha != expected_backend_sha:
+            return (
+                False,
+                f"prior receipt backend SHA {prior_expected_sha!r} does not match current backend SHA {expected_backend_sha!r}",
+            )
+
+    embedded_identity = hosted_map.get("accepted_identity")
+    raw_phases = hosted_map.get("phases")
+    phases: Mapping[str, Any] = raw_phases if isinstance(raw_phases, Mapping) else {}
+    phase_identities_present = any(
+        isinstance(val, Mapping) and "accepted_identity" in val for val in phases.values()
+    )
+    needs_pair_check = bool(
+        require_pair
+        or current_identity is not None
+        or prior_accepted_identity is not None
+        or embedded_identity is not None
+        or phase_identities_present
+    )
+    if not needs_pair_check:
+        return None, None
+
+    if current_identity is None:
+        return False, "current accepted FE/BFF identity is missing"
+
+    sidecar_pair: dict[str, str] | None = None
+    if prior_accepted_identity is not None:
+        try:
+            sidecar_pair = _parse_accepted_pair(prior_accepted_identity, label="prior accepted identity")
+        except StimulusProofError as exc:
+            return False, str(exc)
+
+    embedded_pair: dict[str, str] | None = None
+    if embedded_identity is not None:
+        try:
+            embedded_pair = _parse_accepted_pair(embedded_identity, label="prior receipt accepted_identity")
+        except StimulusProofError as exc:
+            return False, str(exc)
+
+    if sidecar_pair is None and embedded_pair is None:
+        return False, "prior receipt lacks accepted FE/BFF identity"
+    if sidecar_pair is not None and embedded_pair is not None and sidecar_pair != embedded_pair:
+        return (
+            False,
+            f"prior receipt accepted_identity {embedded_pair} disagrees with prior accepted-identity sidecar {sidecar_pair}",
+        )
+
+    prior_pair = sidecar_pair or embedded_pair
+    assert prior_pair is not None
+    if prior_expected_sha is not None and prior_pair["accepted_backend_sha"] != prior_expected_sha:
+        return (
+            False,
+            f"prior receipt expected_sha {prior_expected_sha!r} disagrees with prior accepted backend SHA {prior_pair['accepted_backend_sha']!r}",
+        )
+    if prior_pair["accepted_backend_sha"] != current_identity["accepted_backend_sha"]:
+        return (
+            False,
+            f"prior receipt backend SHA {prior_pair['accepted_backend_sha']!r} does not match current accepted backend SHA {current_identity['accepted_backend_sha']!r}",
+        )
+    if prior_pair["accepted_frontend_sha"] != current_identity["accepted_frontend_sha"]:
+        return (
+            False,
+            f"prior receipt frontend SHA {prior_pair['accepted_frontend_sha']!r} does not match current accepted frontend SHA {current_identity['accepted_frontend_sha']!r}",
+        )
+
+    for phase_name, phase_record in sorted(phases.items()):
+        if not isinstance(phase_record, Mapping) or "accepted_identity" not in phase_record:
+            continue
+        try:
+            phase_pair = _parse_accepted_pair(
+                phase_record.get("accepted_identity"),
+                label=f"prior phase {phase_name} accepted_identity",
+            )
+        except StimulusProofError as exc:
+            return False, str(exc)
+        if phase_pair != dict(current_identity):
+            return (
+                False,
+                f"prior phase {phase_name} FE/BFF pair {phase_pair} does not match current accepted pair {dict(current_identity)}",
+            )
+
+    return True, None
+
+
 class HostedChainRunner:
     """Run one requested phase, resuming from owner truth instead of receipts."""
 
@@ -886,6 +1024,9 @@ class HostedChainRunner:
         decision_refs: Mapping[str, str] | None = None,
         predecessors: Mapping[str, str] | None = None,
         operator_test_stimuli: Mapping[str, Any] | None = None,
+        accepted_identity: Mapping[str, Any] | None = None,
+        prior_accepted_identity: Mapping[str, Any] | None = None,
+        require_accepted_identity: bool = False,
     ) -> None:
         if not _CHAIN_ID_PATTERN.match(chain_id):
             raise StimulusProofError("chain id must be a stable lowercase nonsecret identifier")
@@ -893,14 +1034,82 @@ class HostedChainRunner:
             raise StimulusProofError(f"phase {phase!r} is not one of {HOSTED_PHASES}")
         if tenant_id in {"", "*"}:
             raise StimulusProofError("hosted chain requires a concrete tenant, never '*'")
-        hosted = (prior_receipt or {}).get("hosted") or {}
+        if prior_receipt is not None and not isinstance(prior_receipt, Mapping):
+            raise StimulusProofError("prior receipt must be a JSON object")
+        raw_hosted = (prior_receipt or {}).get("hosted")
+        if raw_hosted is not None and not isinstance(raw_hosted, Mapping):
+            raise StimulusProofError("prior receipt hosted payload must be a JSON object")
+        hosted: Mapping[str, Any] = raw_hosted if isinstance(raw_hosted, Mapping) else {}
         if hosted and hosted.get("chain_id") != chain_id:
             raise StimulusProofError("prior receipt belongs to a different chain id")
+
+        self.accepted_identity: dict[str, str] | None = None
+        current_identity_error: str | None = None
+        if accepted_identity is not None:
+            try:
+                parsed = _parse_accepted_pair(accepted_identity, label="current accepted identity")
+                if parsed["accepted_backend_sha"] != settings.expected_sha:
+                    raise StimulusProofError(
+                        f"current accepted backend SHA {parsed['accepted_backend_sha']!r} "
+                        f"does not match expected SHA {settings.expected_sha!r}"
+                    )
+                self.accepted_identity = parsed
+            except StimulusProofError as exc:
+                if phase != "E_close":
+                    raise
+                current_identity_error = str(exc)
+        elif require_accepted_identity:
+            msg = "current accepted FE/BFF identity is missing"
+            if phase != "E_close":
+                raise StimulusProofError(msg)
+            current_identity_error = msg
+
+        self.pair_identity_verified: bool | None = True if self.accepted_identity is not None else None
+        self.pair_identity_mismatch: str | None = current_identity_error
+        if current_identity_error is not None:
+            self.pair_identity_verified = False
+        elif prior_receipt is not None:
+            pair_ok, pair_err = _validate_prior_pair_identity(
+                prior_receipt=prior_receipt,
+                expected_backend_sha=settings.expected_sha,
+                current_identity=self.accepted_identity,
+                prior_accepted_identity=prior_accepted_identity,
+                require_pair=require_accepted_identity,
+            )
+            if pair_err is not None:
+                if phase != "E_close":
+                    raise StimulusProofError(pair_err)
+                self.pair_identity_verified = False
+                self.pair_identity_mismatch = pair_err
+            elif pair_ok is not None:
+                self.pair_identity_verified = pair_ok
+
         self.settings, self.chain_id, self.phase = settings, chain_id, phase
         self.tenant_id, self.owner = tenant_id, owner
-        self.phases: dict[str, dict[str, Any]] = {
-            name: dict(value) for name, value in (hosted.get("phases") or {}).items()
-        }
+        self._loop_receipt_errors: list[str] = []
+        admit_prior_progress = (
+            self.pair_identity_verified is not False and self.pair_identity_mismatch is None
+        )
+        if admit_prior_progress:
+            raw_phases = hosted.get("phases") or {}
+            if not isinstance(raw_phases, Mapping):
+                raise StimulusProofError("prior receipt hosted.phases must be an object")
+            self.phases: dict[str, dict[str, Any]] = {}
+            for name, value in raw_phases.items():
+                if not isinstance(value, Mapping):
+                    continue
+                phase_entry = dict(value)
+                if self.accepted_identity is not None and "accepted_identity" not in phase_entry:
+                    phase_entry["accepted_identity"] = dict(self.accepted_identity)
+                self.phases[str(name)] = phase_entry
+            self.loops: dict[str, dict[str, Any]] = self._load_prior_loops(hosted.get("loops"))
+            if self._loop_receipt_errors and self.phase != "E_close":
+                raise StimulusProofError("; ".join(self._loop_receipt_errors))
+        else:
+            # Safe cleanup on E_close retains resource_ids/decisions/baseline_fleet only;
+            # mismatched/missing/malformed prior phases and loops never count toward the new pair.
+            self.phases = {}
+            self.loops = {}
         self.resource_ids: dict[str, str] = {
             **dict(hosted.get("resource_ids") or {}),
             **{str(k): _typed_id(str(k), v) for k, v in (predecessors or {}).items() if str(v or "").strip()},
@@ -908,12 +1117,40 @@ class HostedChainRunner:
         self.decisions: dict[str, Any] = {**dict(hosted.get("decisions") or {}), **dict(decision_refs or {})}
         self.baseline_fleet: dict[str, Any] | None = hosted.get("baseline_fleet") or None
         self.operator_test_stimuli: dict[str, Any] = dict(operator_test_stimuli or {})
-        self.l10_trigger: str | None = hosted.get("l10_trigger") or None
-        self.loops: dict[str, dict[str, Any]] = {
-            item["loop_id"]: item for item in hosted.get("loops") or []
-        }
+        self.l10_trigger: str | None = (hosted.get("l10_trigger") or None) if admit_prior_progress else None
         self.gate = StimulusDrivenClosureGate(settings, run_id=chain_id)
         self.gate.evidence.hosted = {}
+
+    def _load_prior_loops(self, raw_loops: Any) -> dict[str, dict[str, Any]]:
+        if raw_loops is None:
+            return {}
+        if not isinstance(raw_loops, list):
+            self._loop_receipt_errors.append("prior receipt hosted.loops must be a list")
+            return {}
+        canonical = set(CANONICAL_LOOP_IDS)
+        loaded: dict[str, dict[str, Any]] = {}
+        for item in raw_loops:
+            if not isinstance(item, Mapping):
+                self._loop_receipt_errors.append("prior receipt hosted.loops contains a non-object entry")
+                continue
+            lid = item.get("loop_id")
+            if not isinstance(lid, str) or not lid or lid != lid.strip():
+                self._loop_receipt_errors.append(
+                    f"prior receipt hosted.loops contains invalid loop_id {lid!r}"
+                )
+                continue
+            if lid not in canonical:
+                self._loop_receipt_errors.append(
+                    f"prior receipt hosted.loops contains noncanonical loop_id {lid!r}"
+                )
+                continue
+            if lid in loaded:
+                self._loop_receipt_errors.append(
+                    f"prior receipt hosted.loops contains duplicate receipt for loop_id {lid!r}"
+                )
+                continue
+            loaded[lid] = dict(item)
+        return loaded
 
     # -- owner truth ------------------------------------------------------
     def _read(self, spec: OwnerRecordSpec, path: str) -> tuple[int, Mapping[str, Any]]:
@@ -1300,6 +1537,7 @@ class HostedChainRunner:
             "phase_status": status,
             "blocked_before": blocked_before,
             "updated_at": _utc_now(),
+            **({"accepted_identity": dict(self.accepted_identity)} if self.accepted_identity is not None else {}),
             **extra,
         }
         self.phases[self.phase] = record
@@ -1338,13 +1576,72 @@ class HostedChainRunner:
             evidence.hosted = self._receipt()
             evidence.write()
 
+    def _loop_set_problems(self) -> list[str]:
+        problems = list(self._loop_receipt_errors)
+        canonical = set(CANONICAL_LOOP_IDS)
+        if not isinstance(self.loops, Mapping):
+            problems.append("loops must be a mapping")
+            return problems
+        seen: set[str] = set()
+        for key, item in self.loops.items():
+            if not isinstance(key, str) or key not in canonical:
+                problems.append(f"noncanonical loop id {key!r}")
+                continue
+            if not isinstance(item, Mapping):
+                problems.append(f"loop {key!r} receipt must be an object")
+                continue
+            if item.get("loop_id") != key:
+                problems.append(f"loop {key!r} receipt loop_id {item.get('loop_id')!r} does not match key")
+                continue
+            seen.add(key)
+        missing = [lid for lid in CANONICAL_LOOP_IDS if lid not in seen]
+        if missing:
+            problems.append(f"missing canonical loops: {missing}")
+        return problems
+
+    def _phase_pair_problems(self) -> list[str]:
+        problems: list[str] = []
+        if self.pair_identity_mismatch is not None:
+            problems.append(self.pair_identity_mismatch)
+        if self.pair_identity_verified is False and not problems:
+            problems.append("FE/BFF accepted pair identity is not verified")
+        for p in HOSTED_PHASES:
+            record = self.phases.get(p)
+            if not isinstance(record, Mapping):
+                continue
+            if self.accepted_identity is not None:
+                raw_phase_id = record.get("accepted_identity")
+                if raw_phase_id is None:
+                    problems.append(f"phase {p} lacks accepted_identity")
+                else:
+                    try:
+                        parsed = _parse_accepted_pair(raw_phase_id, label=f"phase {p} accepted_identity")
+                    except StimulusProofError as exc:
+                        problems.append(str(exc))
+                    else:
+                        if parsed != self.accepted_identity:
+                            problems.append(
+                                f"phase {p} FE/BFF pair {parsed} != current accepted pair {self.accepted_identity}"
+                            )
+            elif "accepted_identity" in record:
+                problems.append(f"phase {p} carries accepted_identity without a verified current pair")
+        return problems
+
     def _receipt(self) -> dict[str, Any]:
         current = self.phases.get(self.phase, {})
         all_done = all(self.phases.get(p, {}).get("phase_status") == "completed" for p in HOSTED_PHASES)
         # The parent cannot read the baseline fleet count; without it the chain is not proven closed.
         all_done = all_done and self.phases.get("E_close", {}).get("baseline_fleet_check") == "verified"
-        all12 = bool(all_done and len(self.loops) == len(CANONICAL_LOOP_IDS))
-        return {
+        loop_problems = self._loop_set_problems()
+        pair_problems = self._phase_pair_problems()
+        emitted_loops = [self.loops[k] for k in CANONICAL_LOOP_IDS if k in self.loops]
+        exact_canonical_loops = (
+            not loop_problems
+            and len(emitted_loops) == len(CANONICAL_LOOP_IDS)
+            and tuple(item.get("loop_id") for item in emitted_loops) == CANONICAL_LOOP_IDS
+        )
+        all12 = bool(all_done and exact_canonical_loops and not pair_problems)
+        payload: dict[str, Any] = {
             "all12_passed": all12,
             # An all-12 that used the labelled operator stimulus is operator-induced, never natural.
             "all12_natural": bool(all12 and self.l10_trigger == "natural"),
@@ -1353,7 +1650,7 @@ class HostedChainRunner:
             "chain_id": self.chain_id,
             "decisions": self.decisions,
             "l10_trigger": self.l10_trigger,
-            "loops": [self.loops[k] for k in CANONICAL_LOOP_IDS if k in self.loops],
+            "loops": emitted_loops,
             "phase": self.phase,
             "phase_status": current.get("phase_status"),
             "phases": self.phases,
@@ -1361,6 +1658,15 @@ class HostedChainRunner:
             "schema_version": HOSTED_RECEIPT_SCHEMA,
             "tenant_id": self.tenant_id,
         }
+        if self.accepted_identity is not None:
+            payload["accepted_identity"] = dict(self.accepted_identity)
+        if self.pair_identity_verified is not None:
+            payload["pair_identity_verified"] = self.pair_identity_verified
+        if self.pair_identity_mismatch is not None:
+            payload["pair_identity_mismatch"] = self.pair_identity_mismatch
+        if loop_problems and self.phase == "E_close":
+            payload["loop_set_errors"] = loop_problems
+        return payload
 
     def _capture_baseline(self) -> str | None:
         """Record the fleet before the first relevant mutation; return a pause cause if unreadable."""
@@ -2151,7 +2457,71 @@ def _load_prior_receipt() -> Mapping[str, Any] | None:
     raw = os.getenv("PANTHEON_L12_HOSTED_CHAIN_PRIOR_RECEIPT", "").strip()
     if not raw:
         return None
-    return json.loads(Path(raw).read_text(encoding="utf-8"))
+    try:
+        loaded = json.loads(Path(raw).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise StimulusProofError(f"prior receipt {raw!r} is unreadable or invalid JSON") from exc
+    if not isinstance(loaded, Mapping):
+        raise StimulusProofError("prior receipt must be a JSON object")
+    return loaded
+
+
+def _load_json_sidecar(path: Path, *, label: str, allow_malformed_marker: bool) -> Mapping[str, Any]:
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        msg = f"{label} ({path}) is missing or invalid JSON: {exc}"
+        if allow_malformed_marker:
+            return {"_malformed_accepted_identity_error": msg}
+        raise StimulusProofError(msg) from exc
+    if not isinstance(loaded, Mapping):
+        msg = f"{label} ({path}) must be a JSON object"
+        if allow_malformed_marker:
+            return {"_malformed_accepted_identity_error": msg}
+        raise StimulusProofError(msg)
+    return loaded
+
+
+def _load_accepted_identity_from_env(*, phase: str) -> Mapping[str, Any] | None:
+    raw = os.getenv(HOSTED_ACCEPTED_IDENTITY_ENV, "").strip()
+    if not raw:
+        return None
+    return _load_json_sidecar(
+        Path(raw),
+        label="current accepted identity",
+        allow_malformed_marker=(phase == "E_close"),
+    )
+
+
+def _load_prior_accepted_identity_from_env(*, phase: str) -> Mapping[str, Any] | None:
+    raw_prior_id = os.getenv(HOSTED_PRIOR_ACCEPTED_IDENTITY_ENV, "").strip()
+    if raw_prior_id:
+        return _load_json_sidecar(
+            Path(raw_prior_id),
+            label="prior accepted identity",
+            allow_malformed_marker=(phase == "E_close"),
+        )
+    raw_prior_receipt = os.getenv("PANTHEON_L12_HOSTED_CHAIN_PRIOR_RECEIPT", "").strip()
+    if not raw_prior_receipt:
+        return None
+    receipt_path = Path(raw_prior_receipt)
+    current_raw = os.getenv(HOSTED_ACCEPTED_IDENTITY_ENV, "").strip()
+    current_resolved = Path(current_raw).resolve() if current_raw else None
+    if receipt_path.name == "receipt.json":
+        candidate = receipt_path.parent / "accepted-identity.json"
+    elif receipt_path.name == "prior-receipt.json":
+        candidate = receipt_path.parent / "prior-accepted-identity.json"
+    else:
+        return None
+    if not candidate.is_file():
+        return None
+    if current_resolved is not None and candidate.resolve() == current_resolved:
+        return None
+    return _load_json_sidecar(
+        candidate,
+        label="prior accepted identity",
+        allow_malformed_marker=(phase == "E_close"),
+    )
 
 
 def _load_chain_input(chain_id: str, phase: str) -> Mapping[str, Any]:
@@ -2175,16 +2545,27 @@ def run_hosted_phase_from_env() -> Evidence:
     packet = _load_chain_input(chain_id, phase)
     refs = os.getenv("PANTHEON_L12_HOSTED_CHAIN_DECISION_REFS", "").strip()
     decisions = {**(json.loads(refs) if refs else {}), **dict(packet.get("decisions") or {})}
+    prior_receipt = _load_prior_receipt()
+    accepted_identity = _load_accepted_identity_from_env(phase=phase)
+    prior_accepted_identity = _load_prior_accepted_identity_from_env(phase=phase)
+    require_identity = bool(
+        prior_receipt is not None
+        or accepted_identity is not None
+        or prior_accepted_identity is not None
+    )
     runner = HostedChainRunner(
         Settings.from_env(),
         chain_id=chain_id,
         phase=phase,
         tenant_id=_required_env("PANTHEON_L12_TENANT_ID"),
         owner=UrllibOwnerClient.from_env(),
-        prior_receipt=_load_prior_receipt(),
+        prior_receipt=prior_receipt,
         decision_refs=decisions,
         predecessors=packet.get("predecessors") or None,
         operator_test_stimuli=packet.get("operator_test_stimuli") or None,
+        accepted_identity=accepted_identity,
+        prior_accepted_identity=prior_accepted_identity,
+        require_accepted_identity=require_identity,
     )
     return runner.run()
 
@@ -2284,3 +2665,809 @@ def test_hosted_chain_phase() -> None:
     # paused is normal incomplete progress, not a failure and never all12 success
     evidence = run_hosted_phase_from_env()
     assert evidence.status in {"passed", "paused"}
+
+
+# --------------------------------------------------------------------------
+# Focused regressions: exact FE/BFF pair and canonical 12-loop set
+# (DEV-HOSTED-ALL12-RECEIPT-PAIR-20261204)
+# --------------------------------------------------------------------------
+
+_PAIR_CURRENT_BE = "1ef7e957ac5489737a103ef44dc6312b6d23bec4"
+_PAIR_CURRENT_FE = "8f1ad63466512afbe73f6aa7e398a76e11a9e3e0"
+_PAIR_OLD_BE = "8090f759484aee1559fc1ffd09168edc09dbe10d"
+_PAIR_OLD_FE = "c3e036c5a1b462a501679b81a518a51c3c15dd82"
+_PAIR_CHAIN_ID = "hosted-all12-pair-20261204"
+_PAIR_TENANT_ID = "tenant-dev"
+
+
+def _synthetic_accepted_identity(
+    backend_sha: str = _PAIR_CURRENT_BE,
+    frontend_sha: str = _PAIR_CURRENT_FE,
+    **overrides: Any,
+) -> dict[str, Any]:
+    return {
+        "accepted_backend_sha": backend_sha,
+        "accepted_frontend_sha": frontend_sha,
+        "bff_reported_source_commit_sha": backend_sha,
+        "deployment_state": "accepted",
+        "workflow_run_id": "47248920073",
+        "workflow_source_sha": backend_sha,
+        **overrides,
+    }
+
+
+def _synthetic_canonical_loops(loop_ids: tuple[str, ...] | list[str] = CANONICAL_LOOP_IDS) -> list[dict[str, Any]]:
+    return [
+        {
+            "authority_readback": {"id": f"auth-{idx}"},
+            "domain": "runtime",
+            "loop_id": lid,
+            "next_receipt": {"id": f"next-{idx}"},
+            "owner_observation": {"service": "owner"},
+            "terminal_output": {"id": f"term-{idx}"},
+            "trigger": {"id": f"trg-{idx}"},
+        }
+        for idx, lid in enumerate(loop_ids)
+    ]
+
+
+class _SyntheticCloseOwner:
+    actor_id = "operator-close-1"
+    roles = ("persona.admin", "capital.admin", "risk_owner")
+
+    def __init__(self, *, fleet_active: bool = True) -> None:
+        self.fleet_active = fleet_active
+        self.records: dict[tuple[str, str], dict[str, Any]] = {
+            ("capital", "/api/bindings/cb-1"): {
+                "binding": {"tenant_id": _PAIR_TENANT_ID, "metadata": {"chain_id": _PAIR_CHAIN_ID}, "status": "active"}
+            },
+            ("capital", "/api/capital-pools/cp-1"): {
+                "pool": {"tenant_id": _PAIR_TENANT_ID, "metadata": {"chain_id": _PAIR_CHAIN_ID}, "status": "active"}
+            },
+            ("runtime", "/api/runtime-bindings/rb-1"): {
+                "binding": {"tenant_id": _PAIR_TENANT_ID, "metadata": {"chain_id": _PAIR_CHAIN_ID}, "status": "active"}
+            },
+        }
+        self.writes: list[tuple[str, str, str]] = []
+
+    def request(
+        self,
+        service: str,
+        method: str,
+        path: str,
+        body: Mapping[str, Any] | None = None,
+        idempotency_key: str | None = None,
+    ) -> tuple[int, Any]:
+        if method == "GET":
+            if service == "runtime" and path == FLEET_PATH:
+                if not self.fleet_active:
+                    return 503, {}
+                return 200, {"active_count": 1, "bindings": [{"binding_id": "rb-baseline-1"}]}
+            if service == "runtime" and path == "/api/runtime-bindings/rb-baseline-1":
+                return 404, {}
+            rec = self.records.get((service, path))
+            return (200, copy.deepcopy(rec)) if rec is not None else (404, {})
+        self.writes.append((service, method, path))
+        base = path.rsplit("/", 1)[0]
+        rec = self.records.get((service, base))
+        if rec is not None:
+            inner = next((v for v in rec.values() if isinstance(v, dict)), rec)
+            if body and "status" in body:
+                inner["status"] = body["status"]
+            elif path.endswith("/retire"):
+                inner["status"] = "retired"
+        return 200, {}
+
+
+def _synthetic_prior_receipt(
+    *,
+    backend_sha: str = _PAIR_CURRENT_BE,
+    frontend_sha: str | None = _PAIR_CURRENT_FE,
+    completed_phases: tuple[str, ...] = HOSTED_PHASES[:4],
+    loops: list[dict[str, Any]] | None = None,
+    include_embedded_identity: bool = True,
+    include_baseline: bool = True,
+    l10_trigger: str | None = "natural",
+    phase_identity_override: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    phases: dict[str, dict[str, Any]] = {}
+    for p in completed_phases:
+        entry: dict[str, Any] = {"phase": p, "phase_status": "completed"}
+        if include_embedded_identity and frontend_sha is not None:
+            entry["accepted_identity"] = {
+                "accepted_backend_sha": backend_sha,
+                "accepted_frontend_sha": frontend_sha,
+            }
+        phases[p] = entry
+    if phase_identity_override:
+        for pname, pid in phase_identity_override.items():
+            phases.setdefault(pname, {"phase": pname, "phase_status": "completed"})["accepted_identity"] = pid
+    hosted: dict[str, Any] = {
+        "chain_id": _PAIR_CHAIN_ID,
+        "decisions": {},
+        "l10_trigger": l10_trigger,
+        "loops": _synthetic_canonical_loops() if loops is None else loops,
+        "phase": completed_phases[-1] if completed_phases else "A_research",
+        "phase_status": "completed",
+        "phases": phases,
+        "resource_ids": {
+            "capital_binding_id": "cb-1",
+            "capital_pool_id": "cp-1",
+            "runtime_binding_id": "rb-1",
+        },
+        "schema_version": HOSTED_RECEIPT_SCHEMA,
+        "tenant_id": _PAIR_TENANT_ID,
+    }
+    if include_baseline:
+        hosted["baseline_fleet"] = {
+            "active_count": 1,
+            "binding_ids": ["rb-baseline-1"],
+            "recorded_at": "2026-12-04T01:00:00Z",
+        }
+    if include_embedded_identity and frontend_sha is not None:
+        hosted["accepted_identity"] = {
+            "accepted_backend_sha": backend_sha,
+            "accepted_frontend_sha": frontend_sha,
+        }
+    return {
+        "expected_sha": backend_sha,
+        "hosted": hosted,
+        "run_id": _PAIR_CHAIN_ID,
+        "status": "passed",
+    }
+
+
+def test_hosted_pair_predecessor_load_and_order_reject_cross_pair_missing_and_malformed(
+    tmp_path: Path,
+) -> None:
+    settings = Settings(
+        expected_sha=_PAIR_CURRENT_BE,
+        evidence_output=tmp_path / "out.json",
+        timeout_seconds=60,
+    )
+    current_id = _synthetic_accepted_identity(_PAIR_CURRENT_BE, _PAIR_CURRENT_FE)
+    owner = _SyntheticCloseOwner()
+
+    # Exact same-pair predecessor passes load and phase-order classification.
+    same_prior = _synthetic_prior_receipt(
+        backend_sha=_PAIR_CURRENT_BE,
+        frontend_sha=_PAIR_CURRENT_FE,
+        completed_phases=("A_research",),
+        loops=_synthetic_canonical_loops(CANONICAL_LOOP_IDS[:4]),
+    )
+    runner = HostedChainRunner(
+        settings,
+        chain_id=_PAIR_CHAIN_ID,
+        phase="B_learning",
+        tenant_id=_PAIR_TENANT_ID,
+        owner=owner,
+        prior_receipt=same_prior,
+        accepted_identity=current_id,
+        prior_accepted_identity=_synthetic_accepted_identity(_PAIR_CURRENT_BE, _PAIR_CURRENT_FE),
+        require_accepted_identity=True,
+    )
+    runner._check_order()
+    assert runner.pair_identity_verified is True
+    assert runner.accepted_identity == {
+        "accepted_backend_sha": _PAIR_CURRENT_BE,
+        "accepted_frontend_sha": _PAIR_CURRENT_FE,
+    }
+
+    # Pre-fix same-pair receipt (no embedded hosted.accepted_identity) with exact matching sidecar also passes.
+    legacy_same_prior = _synthetic_prior_receipt(
+        backend_sha=_PAIR_CURRENT_BE,
+        frontend_sha=None,
+        completed_phases=("A_research",),
+        loops=_synthetic_canonical_loops(CANONICAL_LOOP_IDS[:4]),
+        include_embedded_identity=False,
+    )
+    runner_sidecar = HostedChainRunner(
+        settings,
+        chain_id=_PAIR_CHAIN_ID,
+        phase="B_learning",
+        tenant_id=_PAIR_TENANT_ID,
+        owner=owner,
+        prior_receipt=legacy_same_prior,
+        accepted_identity=current_id,
+        prior_accepted_identity=_synthetic_accepted_identity(_PAIR_CURRENT_BE, _PAIR_CURRENT_FE),
+        require_accepted_identity=True,
+    )
+    runner_sidecar._check_order()
+    assert runner_sidecar.pair_identity_verified is True
+
+    # Old backend with the same chain (both with and without sidecar) is rejected before progression.
+    old_be_prior = _synthetic_prior_receipt(
+        backend_sha=_PAIR_OLD_BE,
+        frontend_sha=_PAIR_CURRENT_FE,
+        completed_phases=("A_research",),
+        loops=_synthetic_canonical_loops(CANONICAL_LOOP_IDS[:4]),
+    )
+    with pytest.raises(StimulusProofError, match="backend SHA"):
+        HostedChainRunner(
+            settings,
+            chain_id=_PAIR_CHAIN_ID,
+            phase="B_learning",
+            tenant_id=_PAIR_TENANT_ID,
+            owner=owner,
+            prior_receipt=old_be_prior,
+            accepted_identity=current_id,
+            prior_accepted_identity=_synthetic_accepted_identity(_PAIR_OLD_BE, _PAIR_CURRENT_FE),
+            require_accepted_identity=True,
+        )
+    with pytest.raises(StimulusProofError, match="backend SHA"):
+        HostedChainRunner(
+            settings,
+            chain_id=_PAIR_CHAIN_ID,
+            phase="B_learning",
+            tenant_id=_PAIR_TENANT_ID,
+            owner=owner,
+            prior_receipt=_synthetic_prior_receipt(
+                backend_sha=_PAIR_OLD_BE,
+                frontend_sha=None,
+                completed_phases=("A_research",),
+                loops=_synthetic_canonical_loops(CANONICAL_LOOP_IDS[:4]),
+                include_embedded_identity=False,
+            ),
+        )
+
+    # Old frontend with the same backend and same chain is rejected before progression.
+    old_fe_prior = _synthetic_prior_receipt(
+        backend_sha=_PAIR_CURRENT_BE,
+        frontend_sha=_PAIR_OLD_FE,
+        completed_phases=("A_research",),
+        loops=_synthetic_canonical_loops(CANONICAL_LOOP_IDS[:4]),
+    )
+    with pytest.raises(StimulusProofError, match="frontend SHA"):
+        HostedChainRunner(
+            settings,
+            chain_id=_PAIR_CHAIN_ID,
+            phase="B_learning",
+            tenant_id=_PAIR_TENANT_ID,
+            owner=owner,
+            prior_receipt=old_fe_prior,
+            accepted_identity=current_id,
+            prior_accepted_identity=_synthetic_accepted_identity(_PAIR_CURRENT_BE, _PAIR_OLD_FE),
+            require_accepted_identity=True,
+        )
+
+    # Missing prior identity (neither sidecar nor embedded) is rejected.
+    with pytest.raises(StimulusProofError, match="lacks accepted FE/BFF identity"):
+        HostedChainRunner(
+            settings,
+            chain_id=_PAIR_CHAIN_ID,
+            phase="B_learning",
+            tenant_id=_PAIR_TENANT_ID,
+            owner=owner,
+            prior_receipt=legacy_same_prior,
+            accepted_identity=current_id,
+            prior_accepted_identity=None,
+            require_accepted_identity=True,
+        )
+
+    # Missing current identity is rejected.
+    with pytest.raises(StimulusProofError, match="current accepted FE/BFF identity is missing"):
+        HostedChainRunner(
+            settings,
+            chain_id=_PAIR_CHAIN_ID,
+            phase="B_learning",
+            tenant_id=_PAIR_TENANT_ID,
+            owner=owner,
+            prior_receipt=same_prior,
+            accepted_identity=None,
+            prior_accepted_identity=_synthetic_accepted_identity(_PAIR_CURRENT_BE, _PAIR_CURRENT_FE),
+            require_accepted_identity=True,
+        )
+
+    # Malformed prior identities are rejected.
+    for bad_sidecar in (
+        {},
+        {"accepted_backend_sha": "short", "accepted_frontend_sha": _PAIR_CURRENT_FE},
+        {"accepted_backend_sha": _PAIR_CURRENT_BE, "accepted_frontend_sha": "Z" * 40},
+        _synthetic_accepted_identity(
+            _PAIR_CURRENT_BE, _PAIR_CURRENT_FE, bff_reported_source_commit_sha=_PAIR_OLD_BE
+        ),
+        _synthetic_accepted_identity(
+            _PAIR_CURRENT_BE, _PAIR_CURRENT_FE, deployment_state="deployed_not_accepted"
+        ),
+    ):
+        with pytest.raises(StimulusProofError):
+            HostedChainRunner(
+                settings,
+                chain_id=_PAIR_CHAIN_ID,
+                phase="B_learning",
+                tenant_id=_PAIR_TENANT_ID,
+                owner=owner,
+                prior_receipt=same_prior,
+                accepted_identity=current_id,
+                prior_accepted_identity=bad_sidecar,
+                require_accepted_identity=True,
+            )
+
+    # Mixed per-phase identity in prior receipt is rejected even when top-level identity matches.
+    mixed_phase_prior = _synthetic_prior_receipt(
+        backend_sha=_PAIR_CURRENT_BE,
+        frontend_sha=_PAIR_CURRENT_FE,
+        completed_phases=("A_research", "B_learning"),
+        loops=_synthetic_canonical_loops(CANONICAL_LOOP_IDS[:7]),
+        phase_identity_override={
+            "A_research": {"accepted_backend_sha": _PAIR_CURRENT_BE, "accepted_frontend_sha": _PAIR_OLD_FE}
+        },
+    )
+    with pytest.raises(StimulusProofError, match="prior phase A_research"):
+        HostedChainRunner(
+            settings,
+            chain_id=_PAIR_CHAIN_ID,
+            phase="C_promote",
+            tenant_id=_PAIR_TENANT_ID,
+            owner=owner,
+            prior_receipt=mixed_phase_prior,
+            accepted_identity=current_id,
+            prior_accepted_identity=_synthetic_accepted_identity(_PAIR_CURRENT_BE, _PAIR_CURRENT_FE),
+            require_accepted_identity=True,
+        )
+
+
+def test_hosted_same_pair_pause_resumption_and_env_sidecar_isolation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    current_id = _synthetic_accepted_identity(_PAIR_CURRENT_BE, _PAIR_CURRENT_FE)
+    a_keys = [case[2] for case in LOOP_CASES[:4]]
+    pause_report = {
+        "git_sha": _PAIR_CURRENT_BE,
+        "status": "paused",
+        "chain_id": _PAIR_CHAIN_ID,
+        "phase": "A_research",
+        "phase_status": "paused",
+        "blocked_before": "alpha_admission",
+        "resource_ids": {"source_id": f"hosted-all12-{_PAIR_CHAIN_ID}-src"},
+        "cases": [
+            {
+                "loop_id": k,
+                "trigger": {"id": f"t-{k}"},
+                "terminal_output": {"id": f"o-{k}"},
+                "authority_readback": {"id": k},
+                "next_consumer": {"id": f"n-{k}"},
+                "owner": {"svc": "research"},
+            }
+            for k in a_keys[:2]
+        ],
+    }
+    complete_report = {
+        **pause_report,
+        "status": "passed",
+        "phase_status": "completed",
+        "blocked_before": None,
+        "cases": [
+            {
+                "loop_id": k,
+                "trigger": {"id": f"t-{k}"},
+                "terminal_output": {"id": f"o-{k}"},
+                "authority_readback": {"id": k},
+                "next_consumer": {"id": f"n-{k}"},
+                "owner": {"svc": "research"},
+            }
+            for k in a_keys
+        ],
+    }
+    reports = [pause_report, complete_report]
+
+    def fake_run(*_args: Any, **kwargs: Any) -> SimpleNamespace:
+        env = kwargs["env"]
+        Path(env["PANTHEON_L12_REPORT_PATH"]).write_text(json.dumps(reports.pop(0)), encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    owner = _SyntheticCloseOwner()
+    first_out = tmp_path / "a-paused.json"
+    resumed_out = tmp_path / "a-resumed.json"
+
+    ev1 = HostedChainRunner(
+        Settings(expected_sha=_PAIR_CURRENT_BE, evidence_output=first_out, timeout_seconds=60),
+        chain_id=_PAIR_CHAIN_ID,
+        phase="A_research",
+        tenant_id=_PAIR_TENANT_ID,
+        owner=owner,
+        accepted_identity=current_id,
+        require_accepted_identity=True,
+    ).run()
+    assert ev1.status == "paused"
+    paused_receipt = json.loads(first_out.read_text(encoding="utf-8"))
+    assert paused_receipt["hosted"]["accepted_identity"] == {
+        "accepted_backend_sha": _PAIR_CURRENT_BE,
+        "accepted_frontend_sha": _PAIR_CURRENT_FE,
+    }
+    assert paused_receipt["hosted"]["all12_passed"] is False
+
+    ev2 = HostedChainRunner(
+        Settings(expected_sha=_PAIR_CURRENT_BE, evidence_output=resumed_out, timeout_seconds=60),
+        chain_id=_PAIR_CHAIN_ID,
+        phase="A_research",
+        tenant_id=_PAIR_TENANT_ID,
+        owner=owner,
+        prior_receipt=paused_receipt,
+        accepted_identity=current_id,
+        prior_accepted_identity=current_id,
+        require_accepted_identity=True,
+    ).run()
+    assert ev2.status == "passed"
+    resumed_receipt = json.loads(resumed_out.read_text(encoding="utf-8"))
+    assert resumed_receipt["hosted"]["phases"]["A_research"]["phase_status"] == "completed"
+    assert resumed_receipt["hosted"]["phases"]["A_research"]["accepted_identity"] == {
+        "accepted_backend_sha": _PAIR_CURRENT_BE,
+        "accepted_frontend_sha": _PAIR_CURRENT_FE,
+    }
+    assert [item["loop_id"] for item in resumed_receipt["hosted"]["loops"]] == list(CANONICAL_LOOP_IDS[:4])
+
+    # Shared scratch dir: prior-receipt.json without prior-accepted-identity.json must NEVER alias
+    # the current run's accepted-identity.json sitting in the same directory.
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    (scratch / "accepted-identity.json").write_text(json.dumps(current_id), encoding="utf-8")
+    (scratch / "prior-receipt.json").write_text(
+        json.dumps(
+            _synthetic_prior_receipt(
+                backend_sha=_PAIR_CURRENT_BE,
+                frontend_sha=None,
+                completed_phases=("A_research",),
+                loops=_synthetic_canonical_loops(CANONICAL_LOOP_IDS[:4]),
+                include_embedded_identity=False,
+            )
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(HOSTED_ACCEPTED_IDENTITY_ENV, str(scratch / "accepted-identity.json"))
+    monkeypatch.setenv("PANTHEON_L12_HOSTED_CHAIN_PRIOR_RECEIPT", str(scratch / "prior-receipt.json"))
+    monkeypatch.delenv(HOSTED_PRIOR_ACCEPTED_IDENTITY_ENV, raising=False)
+    assert _load_prior_accepted_identity_from_env(phase="B_learning") is None
+
+
+def test_e_close_classification_requires_exact_canonical_12_and_exact_pair(tmp_path: Path) -> None:
+    current_id = _synthetic_accepted_identity(_PAIR_CURRENT_BE, _PAIR_CURRENT_FE)
+
+    def run_close(
+        name: str,
+        prior: Mapping[str, Any],
+        *,
+        prior_sidecar: Any = None,
+        fleet_active: bool = True,
+        current_identity: Any = current_id,
+    ) -> tuple[_SyntheticCloseOwner, dict[str, Any]]:
+        out = tmp_path / f"{name}.json"
+        owner = _SyntheticCloseOwner(fleet_active=fleet_active)
+        HostedChainRunner(
+            Settings(expected_sha=_PAIR_CURRENT_BE, evidence_output=out, timeout_seconds=60),
+            chain_id=_PAIR_CHAIN_ID,
+            phase="E_close",
+            tenant_id=_PAIR_TENANT_ID,
+            owner=owner,
+            prior_receipt=prior,
+            accepted_identity=current_identity,
+            prior_accepted_identity=prior_sidecar,
+            require_accepted_identity=True,
+        ).run()
+        return owner, json.loads(out.read_text(encoding="utf-8"))["hosted"]
+
+    # 1. Exact positive control (natural): passes all12_passed and all12_natural.
+    _, natural_hosted = run_close(
+        "positive_natural",
+        _synthetic_prior_receipt(l10_trigger="natural"),
+        prior_sidecar=current_id,
+    )
+    assert natural_hosted["phase_status"] == "completed"
+    assert natural_hosted["pair_identity_verified"] is True
+    assert natural_hosted["all12_passed"] is True
+    assert natural_hosted["all12_natural"] is True
+    assert [item["loop_id"] for item in natural_hosted["loops"]] == list(CANONICAL_LOOP_IDS)
+
+    # 2. Labelled operator-stimulated pass stays non-natural.
+    _, stim_hosted = run_close(
+        "positive_operator_stimulus",
+        _synthetic_prior_receipt(l10_trigger="operator_test_stimulus"),
+        prior_sidecar=current_id,
+    )
+    assert stim_hosted["all12_passed"] is True
+    assert stim_hosted["all12_natural"] is False
+    assert stim_hosted["l10_trigger"] == "operator_test_stimulus"
+
+    # 3. 11 canonical loops + 1 unknown/noncanonical substitution cannot pass.
+    noncanonical_loops = _synthetic_canonical_loops(list(CANONICAL_LOOP_IDS[:11]) + ["noncanonical_loop_x"])
+    _, noncanon_hosted = run_close(
+        "eleven_plus_unknown",
+        _synthetic_prior_receipt(loops=noncanonical_loops),
+        prior_sidecar=current_id,
+    )
+    assert noncanon_hosted["all12_passed"] is False
+    assert noncanon_hosted["all12_natural"] is False
+    assert len(noncanon_hosted["loops"]) == 11
+    assert any("noncanonical" in err for err in noncanon_hosted.get("loop_set_errors", []))
+
+    # Direct mutation of runner.loops with 11 canonical + 1 noncanonical also fails _receipt().
+    direct_runner = HostedChainRunner(
+        Settings(expected_sha=_PAIR_CURRENT_BE, evidence_output=tmp_path / "direct.json", timeout_seconds=60),
+        chain_id=_PAIR_CHAIN_ID,
+        phase="E_close",
+        tenant_id=_PAIR_TENANT_ID,
+        owner=_SyntheticCloseOwner(),
+        prior_receipt=_synthetic_prior_receipt(),
+        accepted_identity=current_id,
+        prior_accepted_identity=current_id,
+        require_accepted_identity=True,
+    )
+    direct_runner.run()
+    direct_runner.loops.pop(CANONICAL_LOOP_IDS[-1])
+    direct_runner.loops["unknown_loop_99"] = {"loop_id": "unknown_loop_99"}
+    direct_rec = direct_runner._receipt()
+    assert direct_rec["all12_passed"] is False and direct_rec["all12_natural"] is False
+
+    # 4. Duplicate receipt (both 11 canonical + 1 duplicate = 12 entries AND 12 canonical + 1 duplicate = 13 entries) cannot pass.
+    dup12_loops = _synthetic_canonical_loops(list(CANONICAL_LOOP_IDS[:11]) + [CANONICAL_LOOP_IDS[0]])
+    _, dup12_hosted = run_close(
+        "dup_12_entries",
+        _synthetic_prior_receipt(loops=dup12_loops),
+        prior_sidecar=current_id,
+    )
+    assert dup12_hosted["all12_passed"] is False
+    assert dup12_hosted["all12_natural"] is False
+    assert any("duplicate receipt" in err for err in dup12_hosted.get("loop_set_errors", []))
+
+    dup13_loops = _synthetic_canonical_loops(list(CANONICAL_LOOP_IDS) + [CANONICAL_LOOP_IDS[0]])
+    _, dup13_hosted = run_close(
+        "dup_13_entries",
+        _synthetic_prior_receipt(loops=dup13_loops),
+        prior_sidecar=current_id,
+    )
+    assert dup13_hosted["all12_passed"] is False
+    assert dup13_hosted["all12_natural"] is False
+    assert any("duplicate receipt" in err for err in dup13_hosted.get("loop_set_errors", []))
+
+    # 5. Missing E_close verified baseline cannot pass.
+    _, no_base_hosted = run_close(
+        "missing_baseline",
+        _synthetic_prior_receipt(include_baseline=False),
+        prior_sidecar=current_id,
+    )
+    assert no_base_hosted["phases"]["E_close"]["baseline_fleet_check"] == "baseline_not_recorded"
+    assert no_base_hosted["all12_passed"] is False
+    assert no_base_hosted["all12_natural"] is False
+
+    # 6. Mismatched pairs (old backend, old frontend, missing identity, malformed identity) still allow
+    # safe owner-verified cleanup on E_close, but NEVER claim all12_passed or all12_natural.
+    mismatch_cases = (
+        (
+            "old_pair_both",
+            _synthetic_prior_receipt(backend_sha=_PAIR_OLD_BE, frontend_sha=_PAIR_OLD_FE),
+            _synthetic_accepted_identity(_PAIR_OLD_BE, _PAIR_OLD_FE),
+        ),
+        (
+            "old_frontend_same_backend",
+            _synthetic_prior_receipt(backend_sha=_PAIR_CURRENT_BE, frontend_sha=_PAIR_OLD_FE),
+            _synthetic_accepted_identity(_PAIR_CURRENT_BE, _PAIR_OLD_FE),
+        ),
+        (
+            "missing_prior_identity",
+            _synthetic_prior_receipt(
+                backend_sha=_PAIR_CURRENT_BE, frontend_sha=None, include_embedded_identity=False
+            ),
+            None,
+        ),
+        (
+            "malformed_prior_identity",
+            _synthetic_prior_receipt(),
+            {"accepted_backend_sha": "not-a-sha", "accepted_frontend_sha": _PAIR_CURRENT_FE},
+        ),
+    )
+    for case_name, prior, prior_sidecar in mismatch_cases:
+        owner, hosted = run_close(case_name, prior, prior_sidecar=prior_sidecar)
+        assert owner.writes, f"{case_name}: safe cleanup of verified earlier chain resources should still run"
+        assert hosted["pair_identity_verified"] is False
+        assert hosted["pair_identity_mismatch"]
+        assert hosted["all12_passed"] is False
+        assert hosted["all12_natural"] is False
+        assert hosted["loops"] == []
+
+
+def test_workflow_hosted_prior_hint_and_segment_result_enforce_exact_pair_and_loops(
+    tmp_path: Path,
+) -> None:
+    wf_text = (REPO_ROOT / ".github/workflows/nonprod-deploy.yml").read_text(encoding="utf-8")
+
+    def extract_heredoc(anchor: str) -> str:
+        idx = wf_text.index(anchor)
+        start = wf_text.index("<<'PY'\n", idx) + len("<<'PY'\n")
+        end = wf_text.index("\n          PY\n", start)
+        lines = wf_text[start:end].splitlines()
+        return "\n".join(line[10:] if line.startswith("          ") else line for line in lines) + "\n"
+
+    fetch_py = extract_heredoc("- name: Fetch prior segment receipt hint")
+    run_phase_py = extract_heredoc('cat > "${WHEELS_DIR}/run_phase.py"')
+    result_py = extract_heredoc('# 4. Preserve whatever the segment produced, success, pause or failure.')
+    assert 'environment["PANTHEON_L12_HOSTED_CHAIN_ACCEPTED_IDENTITY"] = accepted_id' in run_phase_py
+    assert 'environment["PANTHEON_L12_HOSTED_CHAIN_PRIOR_ACCEPTED_IDENTITY"] = prior_accepted_id' in run_phase_py
+    assert 'cp "${EVIDENCE_DIR}/accepted-identity.json" "${WHEELS_DIR}/accepted-identity.json"' in wf_text
+    assert 'cp "${EVIDENCE_DIR}/prior-accepted-identity.json" "${WHEELS_DIR}/prior-accepted-identity.json"' in wf_text
+
+    curr_id = _synthetic_accepted_identity(_PAIR_CURRENT_BE, _PAIR_CURRENT_FE)
+    curr_id_path = tmp_path / "accepted-identity.json"
+    curr_id_path.write_text(json.dumps(curr_id), encoding="utf-8")
+
+    def run_fetch(
+        case_dir: Path,
+        *,
+        phase: str,
+        prior_receipt: Mapping[str, Any],
+        prior_sidecar: Any = "SAME",
+    ) -> subprocess.CompletedProcess[str]:
+        dl = case_dir / "dl" / "art"
+        dl.mkdir(parents=True)
+        (dl / "receipt.json").write_text(json.dumps(prior_receipt), encoding="utf-8")
+        if prior_sidecar == "SAME":
+            (dl / "accepted-identity.json").write_text(json.dumps(curr_id), encoding="utf-8")
+        elif prior_sidecar is not None:
+            raw = prior_sidecar if isinstance(prior_sidecar, str) else json.dumps(prior_sidecar)
+            (dl / "accepted-identity.json").write_text(raw, encoding="utf-8")
+        return subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                fetch_py,
+                str(case_dir / "dl"),
+                str(case_dir / "prior-receipt.json"),
+                str(curr_id_path),
+                str(case_dir / "prior-accepted-identity.json"),
+            ],
+            env={**os.environ, "CHAIN_ID": _PAIR_CHAIN_ID, "CHAIN_PHASE": phase},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # Progression accepts exact same FE/BFF pair and copies prior-accepted-identity.json.
+    ok_dir = tmp_path / "fetch_ok"
+    res_ok = run_fetch(ok_dir, phase="B_learning", prior_receipt=_synthetic_prior_receipt())
+    assert res_ok.returncode == 0, res_ok.stderr
+    assert (ok_dir / "prior-receipt.json").is_file()
+    assert (ok_dir / "prior-accepted-identity.json").is_file()
+
+    # Progression rejects old backend, old frontend, missing sidecar, malformed sidecar.
+    for name, prior, sidecar in (
+        ("old_be", _synthetic_prior_receipt(backend_sha=_PAIR_OLD_BE, frontend_sha=_PAIR_CURRENT_FE), _synthetic_accepted_identity(_PAIR_OLD_BE, _PAIR_CURRENT_FE)),
+        ("old_fe", _synthetic_prior_receipt(backend_sha=_PAIR_CURRENT_BE, frontend_sha=_PAIR_OLD_FE), _synthetic_accepted_identity(_PAIR_CURRENT_BE, _PAIR_OLD_FE)),
+        ("missing_sidecar", _synthetic_prior_receipt(), None),
+        ("malformed_sidecar", _synthetic_prior_receipt(), "{bad-json"),
+    ):
+        res_bad = run_fetch(tmp_path / f"fetch_{name}", phase="C_promote", prior_receipt=prior, prior_sidecar=sidecar)
+        assert res_bad.returncode != 0, f"{name} should fail closed before progression"
+
+    # E_close still passes prior receipt + prior sidecar through for safe cleanup (runner denies all-12 claim).
+    close_dir = tmp_path / "fetch_e_close_old"
+    res_close = run_fetch(
+        close_dir,
+        phase="E_close",
+        prior_receipt=_synthetic_prior_receipt(backend_sha=_PAIR_OLD_BE, frontend_sha=_PAIR_OLD_FE),
+        prior_sidecar=_synthetic_accepted_identity(_PAIR_OLD_BE, _PAIR_OLD_FE),
+    )
+    assert res_close.returncode == 0, res_close.stderr
+    assert (close_dir / "prior-accepted-identity.json").is_file()
+
+    # segment-result.json classification checks exact pair + canonical 12 loops + verified baseline.
+    def run_result(case_name: str, hosted_payload: Mapping[str, Any]) -> dict[str, Any]:
+        ev_dir = tmp_path / f"res_{case_name}"
+        ev_dir.mkdir()
+        (ev_dir / "accepted-identity.json").write_text(json.dumps(curr_id), encoding="utf-8")
+        (ev_dir / "segment-meta.json").write_text(json.dumps({"harness_source": {"sha": _PAIR_CURRENT_BE}}), encoding="utf-8")
+        (ev_dir / "receipt.json").write_text(
+            json.dumps({"expected_sha": _PAIR_CURRENT_BE, "hosted": hosted_payload}), encoding="utf-8"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", result_py, str(ev_dir), "0", "E_close"],
+            env={
+                **os.environ,
+                "ACCEPTED_BACKEND_SHA": _PAIR_CURRENT_BE,
+                "CHAIN_ID": _PAIR_CHAIN_ID,
+                "GITHUB_RUN_ID": "123",
+                "GITHUB_RUN_ATTEMPT": "1",
+                "GITHUB_SHA": _PAIR_CURRENT_BE,
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert proc.returncode == 0
+        return json.loads((ev_dir / "segment-result.json").read_text(encoding="utf-8"))
+
+    valid_hosted = {
+        "accepted_identity": {"accepted_backend_sha": _PAIR_CURRENT_BE, "accepted_frontend_sha": _PAIR_CURRENT_FE},
+        "all12_natural": True,
+        "all12_passed": True,
+        "l10_trigger": "natural",
+        "loops": _synthetic_canonical_loops(),
+        "pair_identity_mismatch": None,
+        "pair_identity_verified": True,
+        "phase_status": "completed",
+        "phases": {"E_close": {"baseline_fleet_check": "verified", "phase_status": "completed"}},
+    }
+    pos = run_result("valid", valid_hosted)
+    assert pos["all12_claim_allowed"] is True and pos["all12_natural"] is True
+
+    stim = run_result("stim", {**valid_hosted, "all12_natural": False, "l10_trigger": "operator_test_stimulus"})
+    assert stim["all12_claim_allowed"] is True and stim["all12_natural"] is False
+
+    bad_pair = run_result("bad_pair", {**valid_hosted, "pair_identity_verified": False, "pair_identity_mismatch": "old frontend"})
+    assert bad_pair["all12_claim_allowed"] is False and bad_pair["all12_natural"] is False
+
+    bad_loops = run_result(
+        "bad_loops",
+        {**valid_hosted, "loops": _synthetic_canonical_loops(list(CANONICAL_LOOP_IDS[:11]) + ["extra_unknown"])},
+    )
+    assert bad_loops["all12_claim_allowed"] is False and bad_loops["all12_natural"] is False
+
+    no_base = run_result(
+        "no_base",
+        {**valid_hosted, "phases": {"E_close": {"baseline_fleet_check": "baseline_not_recorded", "phase_status": "completed"}}},
+    )
+    assert no_base["all12_claim_allowed"] is False and no_base["all12_natural"] is False
+
+
+def test_run_hosted_phase_from_env_enforces_sidecar_pair_on_progression_and_e_close(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    curr_id = _synthetic_accepted_identity(_PAIR_CURRENT_BE, _PAIR_CURRENT_FE)
+    old_fe_id = _synthetic_accepted_identity(_PAIR_CURRENT_BE, _PAIR_OLD_FE)
+    curr_id_file = tmp_path / "current-accepted-identity.json"
+    curr_id_file.write_text(json.dumps(curr_id), encoding="utf-8")
+
+    # Artifact directory layout: receipt.json + sibling accepted-identity.json.
+    art_dir = tmp_path / "prior-artifact"
+    art_dir.mkdir()
+    (art_dir / "receipt.json").write_text(
+        json.dumps(
+            _synthetic_prior_receipt(
+                backend_sha=_PAIR_CURRENT_BE,
+                frontend_sha=_PAIR_OLD_FE,
+                completed_phases=("A_research",),
+                loops=_synthetic_canonical_loops(CANONICAL_LOOP_IDS[:4]),
+            )
+        ),
+        encoding="utf-8",
+    )
+    (art_dir / "accepted-identity.json").write_text(json.dumps(old_fe_id), encoding="utf-8")
+
+    out_path = tmp_path / "env-out.json"
+    for k, v in {
+        "PANTHEON_L12_CROSS_LOOP_RUN_ID": _PAIR_CHAIN_ID,
+        "PANTHEON_L12_HOSTED_CHAIN_PHASE": "B_learning",
+        "PANTHEON_L12_TENANT_ID": _PAIR_TENANT_ID,
+        "PANTHEON_L12_STIMULUS_EXPECTED_SHA": _PAIR_CURRENT_BE,
+        "PANTHEON_L12_STIMULUS_EVIDENCE_OUTPUT": str(out_path),
+        "PANTHEON_L12_HOSTED_CHAIN_PRIOR_RECEIPT": str(art_dir / "receipt.json"),
+        HOSTED_ACCEPTED_IDENTITY_ENV: str(curr_id_file),
+    }.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.delenv(HOSTED_PRIOR_ACCEPTED_IDENTITY_ENV, raising=False)
+    monkeypatch.delenv("PANTHEON_L12_HOSTED_CHAIN_INPUT", raising=False)
+    monkeypatch.delenv("PANTHEON_L12_HOSTED_CHAIN_DECISION_REFS", raising=False)
+    monkeypatch.setattr(UrllibOwnerClient, "from_env", classmethod(lambda cls: _SyntheticCloseOwner()))
+
+    # Old frontend with same backend & chain rejected at real env entry point before progression.
+    with pytest.raises(StimulusProofError, match="frontend SHA"):
+        run_hosted_phase_from_env()
+
+    # Exact same pair in artifact dir + E_close produces verified all12_passed=True.
+    (art_dir / "receipt.json").write_text(
+        json.dumps(_synthetic_prior_receipt(l10_trigger="natural")), encoding="utf-8"
+    )
+    (art_dir / "accepted-identity.json").write_text(json.dumps(curr_id), encoding="utf-8")
+    monkeypatch.setenv("PANTHEON_L12_HOSTED_CHAIN_PHASE", "E_close")
+    ev = run_hosted_phase_from_env()
+    assert ev.status == "passed"
+    receipt = json.loads(out_path.read_text(encoding="utf-8"))["hosted"]
+    assert receipt["pair_identity_verified"] is True
+    assert receipt["all12_passed"] is True and receipt["all12_natural"] is True
+
+    # Malformed prior sidecar on E_close: safe cleanup runs, all12_passed stays False.
+    (art_dir / "accepted-identity.json").write_text("{not-json", encoding="utf-8")
+    ev_bad = run_hosted_phase_from_env()
+    assert ev_bad.status == "passed"
+    bad_receipt = json.loads(out_path.read_text(encoding="utf-8"))["hosted"]
+    assert bad_receipt["pair_identity_verified"] is False
+    assert bad_receipt["all12_passed"] is False and bad_receipt["all12_natural"] is False
