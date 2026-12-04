@@ -108,6 +108,78 @@ GATE_INIT_CASH = 100_000.0  # vectorbt adapter BacktestConfig.init_cash default
 GATE_PERIODS_PER_YEAR = 365
 
 
+def _ordered_book_corporate_actions(book):
+    raw = book.get("corporate_actions")
+    if isinstance(raw, dict):
+        items = list(raw.values())
+    elif isinstance(raw, list):
+        items = list(raw)
+    else:
+        return []
+    return sorted(
+        [dict(item) for item in items if isinstance(item, dict) and item.get("effective_date")],
+        key=lambda item: (str(item.get("effective_date") or ""), str(item.get("action_id") or "")),
+    )
+
+
+def _adjusted_book_marks(rows, actions):
+    """Apply official corporate-action ``price_factor`` to pre-ex-date marks.
+
+    Pre-ex-date marks (``session < effective_date``) are multiplied by the
+    product of ``price_factor`` of all corporate actions effective after that
+    session and on/before the latest observation session, while preserving
+    raw stored observations for ``_same_mark`` and ``complete_official_opens``.
+    """
+    if not rows:
+        return [], 1.0
+    last_session = mark_session(rows[-1]["event_time"])
+    active = [a for a in actions if str(a.get("effective_date") or "") <= last_session]
+    if not active:
+        return [
+            {
+                "exposure": r["exposure"],
+                "open": r.get("open"),
+                "close": r["price"],
+                "date": r["event_time"],
+            }
+            for r in rows
+        ], 1.0
+    from decimal import Decimal
+    from fractions import Fraction
+    from services.execution.lean_runtime.paper_runtime import validate_corporate_action_row
+
+    marks = []
+    first_session = mark_session(rows[0]["event_time"])
+    total_units_frac = Fraction(1, 1)
+    for act in active:
+        if first_session < str(act["effective_date"]):
+            norm_act, _err = validate_corporate_action_row(act)
+            if norm_act is not None:
+                total_units_frac *= Fraction(
+                    int(norm_act["quantity_factor_numerator"]),
+                    int(norm_act["quantity_factor_denominator"]),
+                )
+            else:
+                total_units_frac *= Fraction(Decimal(str(float(act["quantity_factor"]))))
+    total_units_factor = float(total_units_frac)
+    for row in rows:
+        session = mark_session(row["event_time"])
+        pf = 1.0
+        for act in active:
+            if session < str(act["effective_date"]):
+                pf *= float(act["price_factor"])
+        opened = usable_open(row.get("open"))
+        marks.append(
+            {
+                "exposure": row["exposure"],
+                "open": (opened * pf) if opened is not None else None,
+                "close": float(row["price"]) * pf,
+                "date": row["event_time"],
+            }
+        )
+    return marks, total_units_factor
+
+
 def gate_basis_metrics(books, order_quantity, *, periods_per_year=GATE_PERIODS_PER_YEAR):
     """Replay the gate's share-sized cash portfolio from the recorded directions.
 
@@ -121,15 +193,32 @@ def gate_basis_metrics(books, order_quantity, *, periods_per_year=GATE_PERIODS_P
     if isinstance(order_quantity, bool) or not isinstance(order_quantity, (int, float)) \
             or not math.isfinite(order_quantity) or order_quantity <= 0:
         return None, "order_quantity_unavailable"
+    from services.execution.lean_runtime.paper_runtime import (
+        compute_corporate_action_adjustment,
+        validate_corporate_action_row,
+    )
+
     sharpes, drawdowns, counts = [], [], []
     for book in books:
         rows = book["observations"]
         if any("direction" not in row for row in rows):
             return None, "direction_not_recorded"
+        actions = _ordered_book_corporate_actions(book)
         tax = _ETF_TAX_RATE if str(book["symbol"]).split(".")[0].startswith("00") else _EQUITY_TAX_RATE
         cash, shares, previous, peak, drawdown = GATE_INIT_CASH, 0.0, GATE_INIT_CASH, None, 0.0
         returns = []
         for index, row in enumerate(rows):
+            if index and actions and abs(shares) > 1e-12:
+                prev_session = mark_session(rows[index - 1]["event_time"])
+                cur_session = mark_session(row["event_time"])
+                for act in actions:
+                    eff = str(act.get("effective_date") or "")
+                    if prev_session < eff <= cur_session:
+                        norm_act, _err = validate_corporate_action_row(act)
+                        eff_act = norm_act if norm_act is not None else act
+                        calc = compute_corporate_action_adjustment(shares, 1.0, 1.0, eff_act)
+                        cash += calc["cash_delta"]
+                        shares = calc["quantity_after"]
             # The BUY/SELL decided at the previous close fills at this session's open.
             fill_price = usable_open(row.get("open"))
             price = row["price"]
@@ -538,6 +627,37 @@ def governed_official_open_source(*, root=None, env=None):
     return source
 
 
+def governed_corporate_action_source(*, root=None, env=None, reader=None):
+    """Read-only official Taiwan corporate actions for member virtual book adjustments."""
+    def source(symbol, start_session, end_session):
+        from services.execution.lean_runtime.paper_runtime import (
+            read_governed_corporate_actions,
+            resolve_corporate_action_store_root,
+        )
+        from services.source_ingestion.corporate_action_reader import (
+            CorporateActionUnavailable,
+            _path as _ca_db_path,
+        )
+
+        if reader is None:
+            store_root = resolve_corporate_action_store_root(root, env=env)
+            if not _ca_db_path(store_root).is_file():
+                return []
+        try:
+            res = read_governed_corporate_actions(
+                [symbol],
+                start_session,
+                end_session,
+                root=root,
+                reader=reader,
+            )
+        except CorporateActionUnavailable:
+            return []
+        return list(res.get("actions") or [])
+
+    return source
+
+
 def _official_open_summary(books):
     """Member-level view of the books' official open records (empty when none was ever completed).
 
@@ -593,18 +713,20 @@ def _same_mark(prior, observation, book):
 
 class MemberVirtualBooks:
     def __init__(self, path=None, *, legacy_paths=(), history_source=None, trading_day=None,
-                 official_open_source=None):
+                 official_open_source=None, corporate_action_source=None):
         """``legacy_paths``: earlier per-binding book files of this persona, read once to carry a member's
         recorded marks into this store.  ``history_source(member_id, member, symbol, sessions)`` returns
         ``{"source_ref", "rows": {session: {"exposure", "direction", "open", "close"}}, "gaps": {session:
         reason}}`` for the admission fill (or raises with the reason); without one no session is filled.
         ``official_open_source(symbol, sessions)`` (see ``governed_official_open_source``) completes null
-        opens; without one no open is completed."""
+        opens; without one no open is completed.  ``corporate_action_source(symbol, start_session,
+        end_session)`` returns governed ``tw_corporate_action`` rows for unit and mark adjustment."""
         self.path = Path(path) if path else None
         self.legacy_paths = [Path(p) for p in legacy_paths]
         self.history_source = history_source
         self.trading_day = trading_day or _default_trading_day
         self.official_open_source = official_open_source
+        self.corporate_action_source = corporate_action_source
         self._legacy_books = None
         self._fill_attempted = set()
         # (book identity, event_time) of recorded (non-null) opens already compared with the official open
@@ -654,6 +776,7 @@ class MemberVirtualBooks:
         candidate = copy.deepcopy(self.books)
         current_keys = set()
         official_cache = {}
+        ca_cache = {}
         open_checked = set()
         for member_id, member in members.items():
             key = json.dumps([binding_id, envelope_checksum, member_id, symbol])
@@ -729,6 +852,7 @@ class MemberVirtualBooks:
             # A mark observed after its official bar was stored (a late or replayed decision) is
             # completed in the same pass; otherwise it is retried on a later one.
             self._complete_books([book], official_cache, open_checked)
+            self._sync_corporate_actions([book], ca_cache)
         # This is a persona store: publication moves the current member/symbol book,
         # rather than retaining a second envelope-scoped copy in unfiltered reads.
         candidate = {key: book for key, book in candidate.items()
@@ -893,6 +1017,96 @@ class MemberVirtualBooks:
             book["official_open"] = record
         return completed
 
+    def apply_corporate_actions(self, actions=None):
+        """Record validated corporate actions on matching member books idempotently.
+
+        When ``actions`` is omitted, queries ``self.corporate_action_source`` once
+        per held symbol across its observed session span.  Returns the number of
+        newly applied (book, action_id) records.
+        """
+        if actions is None and self.corporate_action_source is None:
+            return 0
+        if self.path is None:
+            candidate = copy.deepcopy(self.books)
+            applied = self._sync_corporate_actions(candidate.values(), {}, explicit_actions=actions)
+            self.books = candidate
+            return applied
+        import fcntl
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with Path(str(self.path) + ".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                if self.path.exists():
+                    self.books = MemberVirtualBooks(self.path).books
+                candidate = copy.deepcopy(self.books)
+                applied = self._sync_corporate_actions(candidate.values(), {}, explicit_actions=actions)
+                if candidate != self.books:
+                    atomic_write_text(self.path, json.dumps(
+                        {"schema_version": "member_virtual_books.v1", "books": candidate}, allow_nan=False))
+                    self.books = candidate
+                return applied
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+
+    def _sync_corporate_actions(self, books, cache, *, explicit_actions=None):
+        if explicit_actions is None and self.corporate_action_source is None:
+            return 0
+        from services.execution.lean_runtime.paper_runtime import (
+            symbol_matches_corporate_action,
+            validate_corporate_action_row,
+        )
+        from services.source_ingestion.corporate_action_reader import MAX_SPAN_DAYS
+        from datetime import date as _date, timedelta
+
+        applied = 0
+        for book in books:
+            rows = book.get("observations") or []
+            if not rows:
+                continue
+            symbol = book.get("symbol")
+            first_day = mark_session(rows[0]["event_time"])
+            last_day = mark_session(rows[-1]["event_time"])
+            if explicit_actions is not None:
+                raw_actions = list(explicit_actions)
+            else:
+                start_d = _date.fromisoformat(first_day)
+                end_d = _date.fromisoformat(last_day)
+                if (end_d - start_d).days > MAX_SPAN_DAYS:
+                    start_d = end_d - timedelta(days=MAX_SPAN_DAYS)
+                cache_key = (symbol, start_d.isoformat(), end_d.isoformat())
+                if cache_key not in cache:
+                    try:
+                        cache[cache_key] = list(
+                            self.corporate_action_source(symbol, start_d.isoformat(), end_d.isoformat()) or []
+                        )
+                    except Exception as exc:  # noqa: BLE001 - unreadable source leaves book unchanged
+                        import logging
+                        logging.getLogger(__name__).warning(
+                            "corporate action source unavailable for %s: %s", symbol, type(exc).__name__
+                        )
+                        cache[cache_key] = []
+                raw_actions = cache[cache_key]
+            if not raw_actions:
+                continue
+            recorded = dict(book.get("corporate_actions") or {})
+            for action in raw_actions:
+                if not isinstance(action, dict) or not symbol_matches_corporate_action(symbol, action):
+                    continue
+                validated, err = validate_corporate_action_row(action)
+                if validated is None:
+                    continue
+                if validated["action_id"] in recorded:
+                    continue
+                # Only record actions that occur strictly after the first mark (or on/after first mark
+                # if applied explicitly before the ex-date bar arrives).
+                if explicit_actions is None and not (first_day < validated["effective_date"] <= last_day):
+                    continue
+                recorded[validated["action_id"]] = validated
+                applied += 1
+            if recorded and recorded != (book.get("corporate_actions") or {}):
+                book["corporate_actions"] = recorded
+        return applied
+
     def _fill_admission(self, key, book, member_id, member, symbol):
         """Complete the book from admission to its first live mark once (see the module notes above)."""
         fill = book.get("admission_fill")
@@ -964,8 +1178,8 @@ class MemberVirtualBooks:
             if envelope_checksum and book["envelope_checksum"] != envelope_checksum:
                 continue
             rows = book["observations"]
-            marks = [{"exposure": r["exposure"], "open": r.get("open"), "close": r["price"],
-                      "date": r["event_time"]} for r in rows]
+            actions = _ordered_book_corporate_actions(book)
+            marks, units_factor = _adjusted_book_marks(rows, actions)
             # Decisions of mark D are filled at the open of mark D+1 (shared convention); a mark
             # without a recorded open gives no fill and is listed in ``fill_gaps``.
             gross_series, fills = next_open_net_returns(book["symbol"], marks, with_costs=False)
@@ -982,7 +1196,7 @@ class MemberVirtualBooks:
                 if not fill["filled"] and fill["fill_time"] in no_official:
                     fill["no_official_open_reason"] = no_official[fill["fill_time"]]["reason"]
             key = (book["binding_id"], book["envelope_checksum"], book["member_id"])
-            groups.setdefault(key, []).append((book, returns, net, book_fills))
+            groups.setdefault(key, []).append((book, returns, net, book_fills, actions, units_factor))
         result = []
         for group in groups.values():
             book = group[0][0]
@@ -990,32 +1204,44 @@ class MemberVirtualBooks:
             if isinstance(count, bool) or not isinstance(count, int) or count < 1:
                 raise ValueError("invalid virtual book underlying count")
             all_underlyings = len(group) == count
-            complete = all_underlyings and len({b["observations"][-1]["event_time"] for b, _, _, _ in group}) == 1
+            complete = all_underlyings and len({b["observations"][-1]["event_time"] for b, *_ in group}) == 1
             # Only common, observed return intervals enter member metrics. A
             # missing underlying mark never becomes a fabricated zero return.
-            dates = set.intersection(*(set(returns) for _, returns, _, _ in group)) if all_underlyings else set()
+            dates = set.intersection(*(set(returns) for _, returns, *_ in group)) if all_underlyings else set()
             dates = sorted(dates)
-            returns = [math.fsum(series[day] for _, series, _, _ in group) / count for day in dates]
-            net_returns = [math.fsum(series[day] for _, _, series, _ in group) / count for day in dates]
-            underlyings = [{"symbol": subbook["symbol"], **virtual_book_metrics(list(series.values())),
-                            "as_of": subbook["observations"][-1]["event_time"]}
-                           for subbook, series, _, _ in group]
+            returns = [math.fsum(series[day] for _, series, *_ in group) / count for day in dates]
+            net_returns = [math.fsum(series[day] for _, _, series, *_ in group) / count for day in dates]
+            underlyings = [
+                {
+                    "symbol": subbook["symbol"],
+                    **virtual_book_metrics(list(series.values())),
+                    "as_of": subbook["observations"][-1]["event_time"],
+                    **(
+                        {"units_factor": u_factor, "corporate_actions": list(sub_actions)}
+                        if sub_actions
+                        else {}
+                    ),
+                }
+                for subbook, series, _, _, sub_actions, u_factor in group
+            ]
+            all_actions = [a for *_, sub_actions, _ in group for a in sub_actions]
             result.append({**{k: v for k, v in book.items()
-                              if k not in {"observations", "symbol", "underlying_count", "official_open"}},
-                           **_official_open_summary(b for b, _, _, _ in group),
+                              if k not in {"observations", "symbol", "underlying_count", "official_open", "corporate_actions"}},
+                           **_official_open_summary(b for b, *_ in group),
+                           **({"corporate_actions": all_actions} if all_actions else {}),
                            **virtual_book_metrics(returns), "underlyings": underlyings,
-                           "since_inception": all(_since_inception(b) for b, _, _, _ in group),
+                           "since_inception": all(_since_inception(b) for b, *_ in group),
                            "since_inception_reason": next((r for r in (_since_inception_reason(b)
-                                                                        for b, _, _, _ in group) if r), None),
+                                                                        for b, *_ in group) if r), None),
                            "dates": [end[:10] for _, end in dates],
                            "returns": returns,
-                           "source_ref": sorted({r["source_ref"] for b, _, _, _ in group for r in b["observations"]}),
+                           "source_ref": sorted({r["source_ref"] for b, *_ in group for r in b["observations"]}),
                            "net_of_costs": {**virtual_book_metrics(net_returns, basis=NET_BASIS),
                                "returns": net_returns},
                            "aggregation": "equal_notional_per_underlying",
                            "fill_convention": FILL_CONVENTION,
-                           "fills": [f for *_, group_fills in group for f in group_fills],
-                           "fill_gaps": [f for *_, group_fills in group for f in group_fills if not f["filled"]],
+                           "fills": [f for _, _, _, group_fills, _, _ in group for f in group_fills],
+                           "fill_gaps": [f for _, _, _, group_fills, _, _ in group for f in group_fills if not f["filled"]],
                            "marks_complete": complete,
                            "as_of": dates[-1][1] if dates else None})
             if baseline_resolver is not None:
@@ -1027,14 +1253,14 @@ class MemberVirtualBooks:
                 if isinstance(baseline, dict) and baseline.get("status") == "approved":
                     # The gate scores one common window; replay only when every
                     # underlying is observed and all share the same bar times.
-                    times = {tuple(row["event_time"] for row in b["observations"]) for b, _, _, _ in group}
+                    times = {tuple(row["event_time"] for row in b["observations"]) for b, *_ in group}
                     if not all_underlyings:
                         gate_book, reason = None, "underlying_marks_missing"
                     elif not complete or len(times) != 1:
                         gate_book, reason = None, "histories_not_aligned_to_common_window"
                     else:
                         gate_book, reason = gate_basis_metrics(
-                            [b for b, _, _, _ in group], baseline.get("order_quantity"))
+                            [b for b, *_ in group], baseline.get("order_quantity"))
                     member["gate_basis"] = gate_book if gate_book else {"unavailable_reason": reason}
                 member["baseline_comparison"] = compare_member_book(baseline, member)
         return result

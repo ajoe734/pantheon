@@ -276,6 +276,141 @@ class CompletePaperAccountHistoryTest(unittest.TestCase):
         self.assertIsNone(unfunded['initial_cash'])
         self.assertEqual(unfunded['events'], [])
 
+    def test_corporate_action_event_preserved_replayed_and_returned_for_split_then_sell_zero(self):
+        from services.execution.lean_runtime.paper_runtime import (
+            PaperExecutionAlgorithm, paper_account_identity,
+        )
+        identity = paper_account_identity(self.bindings[-1])
+        buy = self.fixture.fill('old:buy', 'old', 1, 1000, 188.65, 1)
+        buy['created_at'] = '2025-06-17T01:05:00Z'
+        buy['metadata'].update({
+            'symbol': '0050.TW',
+            'kind': 'cash_share',
+            'ledger_initial_cash': 1_000_000.0,
+            'paper_account': identity,
+        })
+        ca_event = {
+            'event_id': 'old:ca:split',
+            'event_type': 'paper_corporate_action_adjusted',
+            'created_at': '2025-06-18T01:00:00Z',
+            'tenant_id': 'tenant-a',
+            'runtime_id': 'runtime-a',
+            'capital_pool_id': 'pool-a',
+            'binding_id': 'old',
+            'runtime_binding_id': 'old',
+            'deployment_stage': 'paper',
+            'metrics': {
+                'action': 'corporate_action_adjusted',
+                'quantity_before': 1000.0,
+                'quantity_after': 4000.0,
+                'quantity_factor': 4.0,
+                'price_factor': 0.25,
+                'cash_delta': 0.0,
+            },
+            'metadata': {
+                'symbol': '0050',
+                'venue': 'TWSE',
+                'kind': 'cash_share',
+                'action_id': 'twse:2025-06-18:0050:split',
+                'action_type': 'split',
+                'effective_date': '2025-06-18',
+                'quantity_factor': 4.0,
+                'price_factor': 0.25,
+                'reference_price': 47.57,
+                'capital_return': 0.0,
+                'ledger_committed': True,
+                'ledger_initial_cash': 1_000_000.0,
+                'paper_account': identity,
+            },
+        }
+        sell = self.fixture.fill('new:sell', 'new', 2, -4000, 47.57, 2)
+        sell['created_at'] = '2025-06-19T01:05:00Z'
+        sell['metadata'].update({
+            'symbol': '0050.TW',
+            'kind': 'cash_share',
+            'ledger_initial_cash': 1_000_000.0,
+            'paper_account': identity,
+        })
+        history = self.reader([sell, ca_event, buy]).complete_paper_account_history(
+            self.bindings[-1], self.bindings,
+        )
+        self.assertTrue(history['complete'], history)
+        self.assertEqual([e['event_id'] for e in history['events']], ['old:buy', 'new:sell'])
+        self.assertEqual(len(history['corporate_actions']), 1)
+        self.assertEqual(history['corporate_actions'][0]['action_id'], 'twse:2025-06-18:0050:split')
+        replay = PaperExecutionAlgorithm._replay_account_fills(
+            identity,
+            history['binding_lineage'],
+            history['events'],
+            history['initial_cash'],
+            pnl_snapshots=history.get('pnl_snapshots'),
+            corporate_actions=history.get('corporate_actions'),
+        )
+        self.assertEqual(replay.Portfolio['0050.TW'].Quantity, 0.0)
+        self.assertEqual(replay._applied_corporate_action_ids, ['twse:2025-06-18:0050:split'])
+        self.assertAlmostEqual(
+            replay._cash,
+            1_000_000.0 - 1000.0 * 188.65 + 4000.0 * 47.57,
+            places=6,
+        )
+
+    def test_corporate_action_invalid_uncommitted_or_conflicting_refuses(self):
+        import copy
+        identity = {
+            'tenant_id': 'tenant-a',
+            'runtime_id': 'runtime-a',
+            'capital_pool_id': 'pool-a',
+            'deployment_mode': 'paper',
+        }
+        buy = self.fixture.fill('old:buy', 'old', 1, 1000, 188.65, 1)
+        buy['created_at'] = '2025-06-17T01:05:00Z'
+        buy['metadata'].update({'symbol': '0050.TW', 'ledger_initial_cash': 1_000_000.0})
+        base_ca = {
+            'event_id': 'old:ca:1',
+            'event_type': 'paper_corporate_action_adjusted',
+            'created_at': '2025-06-18T01:00:00Z',
+            'tenant_id': 'tenant-a',
+            'runtime_id': 'runtime-a',
+            'capital_pool_id': 'pool-a',
+            'binding_id': 'old',
+            'runtime_binding_id': 'old',
+            'deployment_stage': 'paper',
+            'metrics': {'action': 'corporate_action_adjusted'},
+            'metadata': {
+                'symbol': '0050',
+                'venue': 'TWSE',
+                'kind': 'cash_share',
+                'action_id': 'twse:2025-06-18:0050:split',
+                'action_type': 'split',
+                'effective_date': '2025-06-18',
+                'quantity_factor': 4.0,
+                'price_factor': 0.25,
+                'reference_price': 47.57,
+                'capital_return': 0.0,
+                'ledger_committed': True,
+                'ledger_initial_cash': 1_000_000.0,
+                'paper_account': identity,
+            },
+        }
+        uncommitted = copy.deepcopy(base_ca)
+        uncommitted['metadata']['ledger_committed'] = False
+        non_cash = copy.deepcopy(base_ca)
+        non_cash['metadata']['kind'] = 'stock_future'
+        missing_factor = copy.deepcopy(base_ca)
+        missing_factor['metadata']['quantity_factor'] = None
+        conflict_dup = copy.deepcopy(base_ca)
+        conflict_dup['event_id'] = 'old:ca:2'
+        conflict_dup['metadata']['quantity_factor'] = 2.0
+        for rows, expected_reason in (
+            ([buy, uncommitted], 'paper_account_corporate_action_uncommitted'),
+            ([buy, non_cash], 'paper_account_corporate_action_kind_unsupported'),
+            ([buy, missing_factor], 'paper_account_corporate_action_missing_quantity_factor'),
+            ([buy, base_ca, conflict_dup], 'paper_account_corporate_action_conflict'),
+        ):
+            with self.subTest(expected_reason=expected_reason):
+                res = self.reader(rows).complete_paper_account_history(self.bindings[-1], self.bindings)
+                self.assertEqual(res, {'complete': False, 'reason': expected_reason})
+
 
 class AccountCursorFailureTest(unittest.TestCase):
     def test_timeout_on_second_batch_returns_no_partial_book_and_can_recover(self):
@@ -320,6 +455,7 @@ class AccountCursorFailureTest(unittest.TestCase):
         self.assertEqual(captured[0], {'isolation': 'repeatable_read', 'readonly': True})
         sql, args, timeout = captured[1]
         self.assertNotIn('OFFSET', sql)
+        self.assertIn("'paper_corporate_action_adjusted'", sql)
         self.assertEqual(args, (['old', 'new'], 'tenant-a'))
         self.assertEqual(timeout, 5.0)
 

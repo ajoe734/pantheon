@@ -9908,3 +9908,1953 @@ def test_runtime_completes_recorded_null_opens_from_the_official_bar_on_its_firs
     assert (summary["fills"][0]["filled"], summary["fills"][0]["price"]) == (True, 95.35)
     assert sorted(p.name for p in tmp_path.rglob("*.json")) == sorted(
         p.name for p in (books.path,))  # no new file: the store is the only one written
+
+
+# --- PAPER-QUANTITY-CORPORATE-ACTION-ADJUST-20261202 -------------------------
+
+
+def _ca_row(
+    *,
+    venue: str = "TWSE",
+    symbol: str = "0050",
+    action_type: str = "split",
+    effective_date: str = "2025-06-18",
+    previous_close: float = 188.65,
+    reference_price: float = 47.16,
+    quantity_factor: float | None = 4.0,
+    price_factor: float | None = 47.16 / 188.65,
+    capital_return: float | None = None,
+    cash_dividend: float | None = None,
+    halt_start: str | None = "2025-06-11",
+    resume_date: str | None = "2025-06-18",
+    adjustment_eligible: bool = True,
+    available_time: str = "2025-06-10T10:00:00Z",
+    raw_fields: dict | None = None,
+) -> dict:
+    from services.source_ingestion.corporate_action_reader import DATASET, action_id
+
+    aid = action_id(venue, symbol, action_type, effective_date)
+    row = {
+        "dataset": DATASET,
+        "action_id": aid,
+        "venue": venue,
+        "symbol": symbol,
+        "action_type": action_type,
+        "effective_date": effective_date,
+        "previous_close": previous_close,
+        "reference_price": reference_price,
+        "quantity_factor": quantity_factor,
+        "price_factor": price_factor,
+        "capital_return": capital_return,
+        "cash_dividend": cash_dividend,
+        "halt_start": halt_start,
+        "resume_date": resume_date,
+        "adjustment_eligible": adjustment_eligible,
+        "available_time": available_time,
+    }
+    if raw_fields is not None:
+        row["raw_fields"] = raw_fields
+    return row
+
+
+class TestPaperCorporateActionQuantityAdjustment(unittest.TestCase):
+    """AC1-AC3, AC7-AC10 for PAPER-QUANTITY-CORPORATE-ACTION-ADJUST-20261202."""
+
+    def _account_binding(self, binding_id="rb-ca-1", runtime_id="rt-ca-1", persona_id="persona-2448c7053e33ea48da47"):
+        return {
+            "binding_id": binding_id,
+            "runtime_binding_id": binding_id,
+            "runtime_id": runtime_id,
+            "capital_pool_id": "pool-ca-1",
+            "tenant_id": "default",
+            "deployment_mode": "paper",
+            "deployment_stage": "paper",
+            "status": "active",
+            "persona_id": persona_id,
+            "metadata": {
+                "tenant_id": "default",
+                "runtime_id": runtime_id,
+                "capital_pool_id": "pool-ca-1",
+                "deployment_mode": "paper",
+                "persona_id": persona_id,
+            },
+        }
+
+    def _fill_event(
+        self,
+        *,
+        event_id: str,
+        binding_id: str,
+        runtime_id: str,
+        symbol: str,
+        fill_qty: float,
+        fill_price: float,
+        created_at: str,
+        ledger_fill_count: int,
+        fee: float = 0.0,
+        tax: float = 0.0,
+        paper_account: dict | None = None,
+    ) -> dict:
+        return {
+            "event_id": event_id,
+            "event_type": "paper_fill_simulated",
+            "created_at": created_at,
+            "tenant_id": "default",
+            "runtime_id": runtime_id,
+            "capital_pool_id": "pool-ca-1",
+            "binding_id": binding_id,
+            "runtime_binding_id": binding_id,
+            "deployment_stage": "paper",
+            "metrics": {
+                "fill_quantity": fill_qty,
+                "fill_price": fill_price,
+                "action": "BUY" if fill_qty > 0 else "SELL",
+                "submitted_to_broker": False,
+            },
+            "metadata": {
+                "symbol": symbol,
+                "kind": "cash_share",
+                "ledger_committed": True,
+                "ledger_fill_count": ledger_fill_count,
+                "fee": fee,
+                "tax": tax,
+                **({"paper_account": paper_account} if paper_account else {}),
+            },
+        }
+
+    def test_0050_one_for_four_split_held_long_idempotency_and_replay_equality(self):
+        from services.execution.lean_runtime.paper_runtime import (
+            CORPORATE_ACTION_ADJUSTED_EVENT_TYPE,
+            paper_account_identity,
+            paper_account_state_filename,
+        )
+        from services.source_ingestion.corporate_action_reader import (
+            persist_verified_actions,
+            read_corporate_actions,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ca_root = tmp_path / "market_data_store"
+            split_0050 = _ca_row()
+            persist_verified_actions(ca_root, [split_0050])
+
+            binding = self._account_binding()
+            identity = paper_account_identity(binding)
+            ledger_path = tmp_path / "ledgers" / paper_account_state_filename(binding)
+            ledger_path.parent.mkdir(parents=True, exist_ok=True)
+
+            emitted: list[OrderEvent] = []
+            algo = PaperExecutionAlgorithm(
+                initial_cash=1_000_000.0,
+                state_path=str(ledger_path),
+                event_sink=emitted.append,
+            )
+            algo._paper_account = identity
+            algo._binding_lineage = [binding["binding_id"]]
+            algo.BindPerformanceBinding(binding["binding_id"])
+            algo._commit_fill(
+                "0050.TW",
+                next_quantity=1000.0,
+                next_cash=1_000_000.0 - 1000.0 * 188.65,
+                cost_delta=0.0,
+                execution_price=188.65,
+                price_as_of="2025-06-10T01:05:00Z",
+                price_source="paper_fill",
+            )
+            algo._ledger_started_at = "2025-06-10T01:00:00Z"
+            algo._first_fill_at = "2025-06-10T01:05:00Z"
+            algo._last_fill_at = "2025-06-10T01:05:00Z"
+            algo._persist_state()
+
+            # Read via governed tw_corporate_action reader and apply before ex-date open.
+            read_res = read_corporate_actions(ca_root, ["0050.TWSE"], "2025-06-10", "2025-06-18")
+            self.assertEqual(len(read_res["actions"]), 1)
+            outcomes = algo.ApplyCorporateActions(
+                read_res["actions"],
+                as_of_session="2025-06-18",
+                applied_at="2025-06-18T01:00:00Z",
+            )
+            self.assertEqual(len(outcomes), 1)
+            self.assertEqual(outcomes[0]["status"], "applied")
+            self.assertEqual(algo.Portfolio["0050.TW"].Quantity, 4000.0)
+            self.assertAlmostEqual(algo.Securities["0050.TW"].Price, 47.16, places=6)
+            pos = next(p for p in algo.instrument_positions.values() if p["symbol"] == "0050.TW")
+            self.assertAlmostEqual(pos["average_entry_price"], 47.16, places=6)
+            self.assertEqual(algo.performance_ledger()["applied_corporate_action_ids"], [split_0050["action_id"]])
+
+            ca_events = [e for e in emitted if e.event_type == CORPORATE_ACTION_ADJUSTED_EVENT_TYPE]
+            self.assertEqual(len(ca_events), 1)
+            self.assertEqual(ca_events[0].metadata["quantity_before"], 1000.0)
+            self.assertEqual(ca_events[0].metadata["quantity_after"], 4000.0)
+
+            # Second application is a strict no-op.
+            second = algo.ApplyCorporateAction(
+                read_res["actions"][0],
+                as_of_session="2025-06-18",
+                applied_at="2025-06-18T01:05:00Z",
+            )
+            self.assertEqual(second["status"], "already_applied")
+            self.assertEqual(algo.Portfolio["0050.TW"].Quantity, 4000.0)
+            self.assertEqual(
+                len([e for e in emitted if e.event_type == CORPORATE_ACTION_ADJUSTED_EVENT_TYPE]),
+                1,
+            )
+
+            # Execute ex-date SELL of the converted 4000 shares at 47.57.
+            algo._commit_fill(
+                "0050.TW",
+                next_quantity=0.0,
+                next_cash=algo._cash + 4000.0 * 47.57,
+                cost_delta=0.0,
+                execution_price=47.57,
+                price_as_of="2025-06-18T01:10:00Z",
+                price_source="paper_fill",
+            )
+            algo._last_fill_at = "2025-06-18T01:10:00Z"
+            algo._persist_state()
+            live = algo.performance_ledger()
+
+            # Replay fills + corporate actions in ex-date order -> exact equality with live ledger.
+            fills = [
+                self._fill_event(
+                    event_id="fill-pre-split",
+                    binding_id=binding["binding_id"],
+                    runtime_id=binding["runtime_id"],
+                    symbol="0050.TW",
+                    fill_qty=1000.0,
+                    fill_price=188.65,
+                    created_at="2025-06-10T01:05:00Z",
+                    ledger_fill_count=1,
+                    paper_account=identity,
+                ),
+                self._fill_event(
+                    event_id="fill-post-split",
+                    binding_id=binding["binding_id"],
+                    runtime_id=binding["runtime_id"],
+                    symbol="0050.TW",
+                    fill_qty=-4000.0,
+                    fill_price=47.57,
+                    created_at="2025-06-18T01:10:00Z",
+                    ledger_fill_count=2,
+                    paper_account=identity,
+                ),
+            ]
+            replay = PaperExecutionAlgorithm._replay_account_fills(
+                identity,
+                [binding["binding_id"]],
+                fills,
+                1_000_000.0,
+                corporate_actions=read_res["actions"],
+            )
+            rep = replay.performance_ledger()
+            self.assertAlmostEqual(rep["cash"], live["cash"], places=8)
+            self.assertAlmostEqual(rep["realized_pnl"], live["realized_pnl"], places=8)
+            self.assertEqual(rep["fill_count"], live["fill_count"])
+            self.assertEqual(rep["positions"], live["positions"])
+            self.assertEqual(rep["applied_corporate_action_ids"], live["applied_corporate_action_ids"])
+
+            # Reloading persisted ledger retains applied_corporate_action_ids cleanly.
+            reloaded = PaperExecutionAlgorithm(state_path=str(ledger_path))
+            self.assertIsNone(reloaded.performance_ledger()["state_load_error"])
+            self.assertEqual(
+                reloaded.performance_ledger()["applied_corporate_action_ids"],
+                [split_0050["action_id"]],
+            )
+
+    def test_four_for_one_reverse_split_with_fractional_remainder(self):
+        rev = _ca_row(
+            symbol="00632R",
+            action_type="reverse_split",
+            effective_date="2025-12-11",
+            previous_close=12.0,
+            reference_price=48.0,
+            quantity_factor=0.25,
+            price_factor=4.0,
+            halt_start="2025-12-04",
+            resume_date="2025-12-11",
+        )
+        algo = PaperExecutionAlgorithm(initial_cash=1_000_000.0)
+        algo.BindPerformanceBinding("rb-rev")
+        algo._commit_fill(
+            "00632R.TW",
+            next_quantity=1003.0,
+            next_cash=1_000_000.0 - 1003.0 * 10.0,
+            execution_price=10.0,
+            price_as_of="2025-12-03T01:05:00Z",
+        )
+        res = algo.ApplyCorporateAction(rev, as_of_session="2025-12-11", applied_at="2025-12-11T01:00:00Z")
+        self.assertEqual(res["status"], "applied")
+        adj = res["adjustments"][0]
+        self.assertEqual(adj["quantity_after"], 250.0)
+        self.assertAlmostEqual(adj["fractional_remainder"], 0.75, places=10)
+        self.assertAlmostEqual(adj["fractional_cash_credit"], 36.0, places=8)
+        self.assertEqual(algo.Portfolio["00632R.TW"].Quantity, 250.0)
+        self.assertAlmostEqual(algo._cash, 1_000_000.0 - 10_030.0 + 36.0, places=8)
+        self.assertAlmostEqual(algo._realized_pnl, 6.0, places=8)
+        self.assertAlmostEqual(algo.Securities["00632R.TW"].Price, 40.0, places=8)
+        pos = next(p for p in algo.instrument_positions.values() if p["symbol"] == "00632R.TW")
+        self.assertAlmostEqual(pos["average_entry_price"], 40.0, places=8)
+        algo.assert_ledger_reconciliation()
+
+    def test_capital_reduction_with_cash_return_and_missing_amount_refused(self):
+        cap_red = _ca_row(
+            symbol="2371",
+            action_type="capital_reduction",
+            effective_date="2025-06-23",
+            previous_close=100.0,
+            reference_price=122.5,
+            quantity_factor=0.8,
+            price_factor=1.225,
+            capital_return=2.0,
+            halt_start="2025-06-11",
+            resume_date="2025-06-23",
+            raw_fields={"減資原因": "退還股款"},
+        )
+        algo = PaperExecutionAlgorithm(initial_cash=1_000_000.0)
+        algo.BindPerformanceBinding("rb-cap")
+        algo._commit_fill(
+            "2371.TW",
+            next_quantity=1000.0,
+            next_cash=1_000_000.0 - 80_000.0,
+            execution_price=80.0,
+            price_as_of="2025-06-10T01:05:00Z",
+        )
+        # Missing capital_return is refused and leaves the account completely unchanged.
+        missing = dict(cap_red, capital_return=None)
+        refused = algo.ApplyCorporateAction(missing, as_of_session="2025-06-23")
+        self.assertEqual(refused["status"], "refused")
+        self.assertEqual(refused["reason"], "corporate_action_missing_capital_return")
+        self.assertEqual(algo.Portfolio["2371.TW"].Quantity, 1000.0)
+        self.assertAlmostEqual(algo._cash, 920_000.0, places=8)
+        self.assertEqual(algo.performance_ledger()["applied_corporate_action_ids"], [])
+
+        # Valid capital reduction credits official cash_per_share (1000 * 2.0 = 2000).
+        res = algo.ApplyCorporateAction(cap_red, as_of_session="2025-06-23")
+        self.assertEqual(res["status"], "applied")
+        self.assertEqual(algo.Portfolio["2371.TW"].Quantity, 800.0)
+        self.assertAlmostEqual(algo._cash, 922_000.0, places=8)
+        self.assertAlmostEqual(algo._realized_pnl, 400.0, places=8)
+        pos = next(p for p in algo.instrument_positions.values() if p["symbol"] == "2371.TW")
+        self.assertAlmostEqual(pos["average_entry_price"], 98.0, places=8)
+        algo.assert_ledger_reconciliation()
+
+    def test_stock_dividend_par_value_change_and_cash_dividend_unadjusted(self):
+        stock_div = _ca_row(
+            symbol="6669",
+            action_type="stock_dividend",
+            effective_date="2026-09-02",
+            previous_close=7800.0,
+            reference_price=2614.99,
+            quantity_factor=2.9828,
+            price_factor=2614.99 / 7800.0,
+            halt_start=None,
+            resume_date=None,
+        )
+        par_change = _ca_row(
+            symbol="2327",
+            action_type="par_value_change",
+            effective_date="2025-08-25",
+            previous_close=546.0,
+            reference_price=136.5,
+            quantity_factor=4.0,
+            price_factor=0.25,
+            halt_start="2025-08-14",
+            resume_date="2025-08-25",
+        )
+        cash_div = _ca_row(
+            symbol="2317",
+            action_type="cash_dividend",
+            effective_date="2025-07-30",
+            previous_close=200.0,
+            reference_price=195.0,
+            quantity_factor=1.0,
+            price_factor=1.0,
+            cash_dividend=5.0,
+            halt_start=None,
+            resume_date=None,
+            adjustment_eligible=False,
+        )
+        algo = PaperExecutionAlgorithm(initial_cash=20_000_000.0)
+        algo.BindPerformanceBinding("rb-multi")
+        algo._commit_fill(
+            "6669.TW",
+            next_quantity=1000.0,
+            next_cash=algo._cash - 7_800_000.0,
+            execution_price=7800.0,
+            price_as_of="2026-09-01T01:05:00Z",
+        )
+        algo._commit_fill(
+            "2327.TW",
+            next_quantity=1000.0,
+            next_cash=algo._cash - 546_000.0,
+            execution_price=546.0,
+            price_as_of="2025-08-13T01:05:00Z",
+        )
+        algo._commit_fill(
+            "2317.TW",
+            next_quantity=1000.0,
+            next_cash=algo._cash - 200_000.0,
+            execution_price=200.0,
+            price_as_of="2025-07-29T01:05:00Z",
+        )
+        cash_before = algo._cash
+
+        res_div = algo.ApplyCorporateAction(stock_div, as_of_session="2026-09-02")
+        self.assertEqual(res_div["status"], "applied")
+        self.assertEqual(algo.Portfolio["6669.TW"].Quantity, 2982.0)
+        self.assertAlmostEqual(algo._cash - cash_before, 0.8 * 2614.99, places=6)
+
+        res_par = algo.ApplyCorporateAction(par_change, as_of_session="2025-08-25")
+        self.assertEqual(res_par["status"], "applied")
+        self.assertEqual(algo.Portfolio["2327.TW"].Quantity, 4000.0)
+        self.assertAlmostEqual(algo.Securities["2327.TW"].Price, 136.5, places=6)
+
+        cash_pre_cd = algo._cash
+        res_cd = algo.ApplyCorporateAction(cash_div, as_of_session="2025-07-30")
+        self.assertEqual(res_cd["status"], "skipped")
+        self.assertEqual(res_cd["reason"], "cash_dividend_not_adjusted")
+        self.assertEqual(algo.Portfolio["2317.TW"].Quantity, 1000.0)
+        self.assertAlmostEqual(algo._cash, cash_pre_cd, places=8)
+        algo.assert_ledger_reconciliation()
+
+    def test_stock_future_and_missing_factors_refused_with_named_reasons(self):
+        algo = PaperExecutionAlgorithm(initial_cash=1_000_000.0)
+        algo.BindPerformanceBinding("rb-fut")
+        # Inject an open stock_future position on 0050 (SRF).
+        fut_key = ("rb-fut", "0050", "ssf:SRF:202506")
+        algo._instrument_positions[fut_key] = {
+            "persona_binding_id": "rb-fut",
+            "normalised_underlying": "0050",
+            "instrument_id": "ssf:SRF:202506",
+            "symbol": "0050.TW",
+            "kind": "stock_future",
+            "contract": "SRF",
+            "contract_month": "202506",
+            "quantity": 2.0,
+            "multiplier": 1000.0,
+            "average_entry_price": 188.65,
+            "mark_price": 188.65,
+            "initial_margin_reserved": 17400.0,
+            "maintenance_margin_required": 13400.0,
+            "unrealized_pnl": 0.0,
+            "realized_pnl": 0.0,
+            "costs": 0.0,
+            "status": "open",
+        }
+        split_0050 = _ca_row()
+        res_fut = algo.ApplyCorporateAction(split_0050, as_of_session="2025-06-18")
+        self.assertEqual(res_fut["status"], "refused")
+        self.assertEqual(res_fut["reason"], "corporate_action_non_cash_share_unsupported")
+        self.assertEqual(algo._instrument_positions[fut_key]["quantity"], 2.0)
+        self.assertEqual(
+            algo.performance_ledger()["corporate_action_refusals"][0]["reason"],
+            "corporate_action_non_cash_share_unsupported",
+        )
+
+        # Missing quantity_factor / price_factor / reference_price on held cash_share.
+        algo2 = PaperExecutionAlgorithm(initial_cash=1_000_000.0)
+        algo2.BindPerformanceBinding("rb-bad")
+        algo2._commit_fill(
+            "0050.TW",
+            next_quantity=100.0,
+            next_cash=1_000_000.0 - 18_865.0,
+            execution_price=188.65,
+            price_as_of="2025-06-10T01:05:00Z",
+        )
+        for field_name, expected_reason in (
+            ("quantity_factor", "corporate_action_missing_quantity_factor"),
+            ("price_factor", "corporate_action_missing_price_factor"),
+            ("reference_price", "corporate_action_missing_reference_price"),
+        ):
+            bad = dict(split_0050, **{field_name: None})
+            out = algo2.ApplyCorporateAction(bad, as_of_session="2025-06-18")
+            self.assertEqual(out["status"], "refused")
+            self.assertEqual(out["reason"], expected_reason)
+            self.assertEqual(algo2.Portfolio["0050.TW"].Quantity, 100.0)
+
+    def test_runtime_service_drain_queries_reader_once_per_tick_for_held_symbols_only(self):
+        from services.source_ingestion.corporate_action_reader import (
+            persist_verified_actions,
+            read_corporate_actions,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ca_root = tmp_path / "market_data_store"
+            split_0050 = _ca_row()
+            persist_verified_actions(ca_root, [split_0050])
+
+            calls: list[tuple[list[str], str, str]] = []
+
+            def spy_reader(symbols, start_session, end_session, *, as_of=None):
+                calls.append((list(symbols), start_session, end_session))
+                return read_corporate_actions(ca_root, symbols, start_session, end_session, as_of=as_of)
+
+            binding = self._account_binding()
+            identity = RuntimeIdentity.from_env(
+                {
+                    "PANTHEON_RUNTIME_ROLE": "pantheon-paper-execution-runtime",
+                    "PANTHEON_RUNTIME_MODE": "paper",
+                    "PANTHEON_RUNTIME_ID": binding["runtime_id"],
+                    "PANTHEON_RUNTIME_BINDING_ID": binding["binding_id"],
+                    "PANTHEON_CAPITAL_POOL_ID": binding["capital_pool_id"],
+                    "PANTHEON_PERSONA_ID": binding["persona_id"],
+                }
+            )
+            emitter = _FakeTelemetryEmitter()
+            service = PaperRuntimeService(
+                store=InMemoryPendingSignalStore(),
+                identity=identity,
+                runtime_manager_client=_FakeRuntimeManagerClient([binding]),
+                telemetry_emitter=emitter,
+                lifecycle_outbox_path=tmp_path / "lifecycle.json",
+                corporate_action_reader=spy_reader,
+            )
+            service._valuation_now = lambda: datetime(2025, 6, 18, 1, 0, tzinfo=timezone.utc)
+            service._algo._initial_cash = 1_000_000.0
+            service._algo._cash = 1_000_000.0
+            service._algo._starting_cash_resolved = True
+
+            # No held symbols -> zero reader queries!
+            service.drain_once()
+            self.assertEqual(calls, [])
+
+            # Buy 1000 0050.TW pre-split, then drain on ex-date -> 1 query, adjusted to 4000.
+            service._algo._commit_fill(
+                "0050.TW",
+                next_quantity=1000.0,
+                next_cash=1_000_000.0 - 188_650.0,
+                execution_price=188.65,
+                price_as_of="2025-06-10T01:05:00Z",
+            )
+            service.drain_once()
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][0], ["0050.TWSE"])
+            self.assertEqual(service._algo.Portfolio["0050.TW"].Quantity, 4000.0)
+            self.assertEqual(
+                service._algo.performance_ledger()["applied_corporate_action_ids"],
+                [split_0050["action_id"]],
+            )
+
+    def test_hosted_probe_exits_77_without_event_0_with_event_1_on_mismatch(self):
+        import importlib.machinery
+        import importlib.util
+        from services.execution.lean_runtime.paper_runtime import (
+            paper_account_identity,
+            paper_account_state_filename,
+        )
+        from services.source_ingestion.corporate_action_reader import persist_verified_actions
+
+        probe_path = Path(__file__).resolve().parents[3] / "acceptance" / "probes" / "paper-corporate-action-quantity"
+        loader = importlib.machinery.SourceFileLoader("paper_ca_probe", str(probe_path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        probe = importlib.util.module_from_spec(spec)
+        loader.exec_module(probe)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ca_root = tmp_path / "market_data_store"
+            state_root = tmp_path / "ledgers"
+            state_root.mkdir(parents=True, exist_ok=True)
+            binding = self._account_binding(persona_id="persona-2448c7053e33ea48da47")
+            identity = paper_account_identity(binding)
+            ledger_path = state_root / paper_account_state_filename(binding)
+
+            algo = PaperExecutionAlgorithm(initial_cash=1_000_000.0, state_path=str(ledger_path))
+            algo._paper_account = identity
+            algo._binding_lineage = [binding["binding_id"]]
+            algo.BindPerformanceBinding(binding["binding_id"])
+            algo._commit_fill(
+                "0050.TW",
+                next_quantity=1000.0,
+                next_cash=1_000_000.0 - 188_650.0,
+                execution_price=188.65,
+                price_as_of="2025-06-10T01:05:00Z",
+            )
+            algo._ledger_started_at = "2025-06-10T01:00:00Z"
+            algo._first_fill_at = "2025-06-10T01:05:00Z"
+            algo._last_fill_at = "2025-06-10T01:05:00Z"
+            algo._persist_state()
+
+            fill_ev = self._fill_event(
+                event_id="f1",
+                binding_id=binding["binding_id"],
+                runtime_id=binding["runtime_id"],
+                symbol="0050.TW",
+                fill_qty=1000.0,
+                fill_price=188.65,
+                created_at="2025-06-10T01:05:00Z",
+                ledger_fill_count=1,
+                paper_account=identity,
+            )
+            snapshot = {
+                "bindings": [binding],
+                "histories": {
+                    binding["runtime_id"]: {
+                        "complete": True,
+                        "initial_cash": 1_000_000.0,
+                        "events": [fill_ev],
+                    }
+                },
+            }
+
+            # Store not ingested yet -> exit 77.
+            code, payload = probe.audit(snapshot, state_root, ca_root, as_of_session="2025-06-10")
+            self.assertEqual(code, 77)
+            self.assertEqual(payload["code"], "corporate_action_store_unavailable")
+
+            # Store ingested, before ex-date -> exit 77 (no event yet on held symbol).
+            split_0050 = _ca_row()
+            persist_verified_actions(ca_root, [split_0050])
+            code_pre, payload_pre = probe.audit(snapshot, state_root, ca_root, as_of_session="2025-06-10")
+            self.assertEqual(code_pre, 77)
+            self.assertEqual(payload_pre["code"], "no_held_or_parked_corporate_action_event_yet")
+
+            # On ex-date before live ledger adjusted -> exit 1 (mismatch caught!).
+            code_bad, _ = probe.audit(snapshot, state_root, ca_root, as_of_session="2025-06-18")
+            self.assertEqual(code_bad, 1)
+
+            # After live ledger applies the split -> exit 0!
+            algo.ApplyCorporateAction(split_0050, as_of_session="2025-06-18", applied_at="2025-06-18T01:00:00Z")
+            code_ok, payload_ok = probe.audit(snapshot, state_root, ca_root, as_of_session="2025-06-18")
+            self.assertEqual(code_ok, 0, payload_ok)
+            self.assertEqual(payload_ok["status"], "passed")
+            self.assertEqual(payload_ok["accounts"][0]["applied_corporate_action_ids"], [split_0050["action_id"]])
+
+    def test_post_event_first_buy_and_same_day_ex_date_buy_are_not_split_and_match_replay(self):
+        """Regression for PR #8401 P1: post-event acquisitions must never receive past splits."""
+        from services.execution.lean_runtime.paper_runtime import paper_account_identity
+        from services.execution.lean_runtime.signal_producer import build_decision_signals
+        from services.source_ingestion.corporate_action_reader import persist_verified_actions
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ca_root = tmp_path / "market_data_store"
+            split_0050 = _ca_row()
+            persist_verified_actions(ca_root, [split_0050])
+
+            binding = self._account_binding(binding_id="rb-post-buy")
+            identity = paper_account_identity(binding)
+            runtime_id = RuntimeIdentity.from_env(
+                {
+                    "PANTHEON_RUNTIME_ROLE": "pantheon-paper-execution-runtime",
+                    "PANTHEON_RUNTIME_MODE": "paper",
+                    "PANTHEON_RUNTIME_ID": binding["runtime_id"],
+                    "PANTHEON_RUNTIME_BINDING_ID": binding["binding_id"],
+                    "PANTHEON_CAPITAL_POOL_ID": binding["capital_pool_id"],
+                    "PANTHEON_PERSONA_ID": binding["persona_id"],
+                }
+            )
+            [buy_signal] = build_decision_signals(
+                {
+                    "decision_id": "dec-post-buy-0050",
+                    "signal_id": "sig-post-buy-0050",
+                    "strategy_id": "strategy-paper",
+                    "timestamp": "2025-06-19T01:05:00Z",
+                    "tenant_id": binding["tenant_id"],
+                    "environment": "paper",
+                    "symbol": "0050.TW",
+                    "action": "BUY",
+                    "direction": "LONG",
+                    "quantity": 1000,
+                    "quantity_type": "SHARES",
+                    "capital_pool_id": binding["capital_pool_id"],
+                    "metadata": {
+                        "market_data": {
+                            "market_price": 47.57,
+                            "as_of": "2025-06-19T01:05:00Z",
+                            "source_ref": "source-ingest://twse/0050",
+                        },
+                    },
+                },
+                binding_id=binding["binding_id"],
+                runtime_id=binding["runtime_id"],
+            )
+            buy_signal.pop("run_id", None)
+            emitter = _FakeTelemetryEmitter()
+            service = PaperRuntimeService(
+                store=InMemoryPendingSignalStore([buy_signal]),
+                identity=runtime_id,
+                runtime_manager_client=_FakeRuntimeManagerClient([binding]),
+                telemetry_emitter=emitter,
+                lifecycle_outbox_path=tmp_path / "lifecycle.json",
+                corporate_action_root=ca_root,
+                capital_pool_reader=lambda _pid: {
+                    **TEST_POOL_RECORD,
+                    "pool_id": binding["capital_pool_id"],
+                    "budget": 1_000_000.0,
+                },
+            )
+            service._algo._in_process_broker = True
+            current_now = [datetime(2025, 6, 19, 1, 5, tzinfo=timezone.utc)]
+            service._valuation_now = lambda: current_now[0]
+            service._algo.Time = current_now[0]
+            service._algo._initial_cash = 1_000_000.0
+            service._algo._cash = 1_000_000.0
+            service._algo._starting_cash_resolved = True
+            service._algo.SetSecurityPrice(
+                "0050.TW",
+                47.57,
+                as_of="2025-06-19T01:05:00Z",
+                source="test_post_split_open",
+                authoritative=True,
+            )
+
+            # Drain 1: buys 1000 shares on 2025-06-19 (after 2025-06-18 split).
+            service.drain_once()
+            self.assertEqual(service._algo.Portfolio["0050.TW"].Quantity, 1000.0)
+            self.assertAlmostEqual(service._algo.Securities["0050.TW"].Price, 47.57, places=6)
+            self.assertEqual(service._algo.performance_ledger()["applied_corporate_action_ids"], [])
+
+            # Drain 2 on 2025-06-19 and Drain 3 on 2025-06-20 must leave 1000 shares untouched!
+            service.drain_once()
+            current_now[0] = datetime(2025, 6, 20, 1, 5, tzinfo=timezone.utc)
+            service._algo.Time = current_now[0]
+            service.drain_once()
+            self.assertEqual(service._algo.Portfolio["0050.TW"].Quantity, 1000.0)
+            self.assertAlmostEqual(service._algo.Securities["0050.TW"].Price, 47.57, places=6)
+            self.assertEqual(service._algo.performance_ledger()["applied_corporate_action_ids"], [])
+
+            # Direct ApplyCorporateAction with the historical split must also be not_entitled.
+            direct_res = service._algo.ApplyCorporateAction(
+                split_0050,
+                as_of_session="2025-06-20",
+                applied_at="2025-06-20T01:05:00Z",
+                emit_event=False,
+            )
+            self.assertEqual(direct_res["status"], "not_entitled")
+            self.assertEqual(service._algo.Portfolio["0050.TW"].Quantity, 1000.0)
+            self.assertEqual(service._algo.performance_ledger()["applied_corporate_action_ids"], [])
+
+            # Live == ordered replay equality (using the real emitted fee/tax).
+            emitted_fill = next(
+                ev for ev in emitter.events if ev.get("event_type") == "paper_fill_simulated"
+            )
+            fill_ev = self._fill_event(
+                event_id="f-post-buy-1",
+                binding_id=binding["binding_id"],
+                runtime_id=binding["runtime_id"],
+                symbol="0050.TW",
+                fill_qty=1000.0,
+                fill_price=47.57,
+                created_at="2025-06-19T01:05:00Z",
+                ledger_fill_count=1,
+                paper_account=identity,
+                fee=float(emitted_fill["metadata"].get("fee", 0.0)),
+                tax=float(emitted_fill["metadata"].get("tax", 0.0)),
+            )
+            replay = PaperExecutionAlgorithm._replay_account_fills(
+                identity,
+                [binding["binding_id"]],
+                [fill_ev],
+                1_000_000.0,
+                corporate_actions=[split_0050],
+                as_of_session="2025-06-20",
+            )
+            self.assertEqual(replay.Portfolio["0050.TW"].Quantity, service._algo.Portfolio["0050.TW"].Quantity)
+            self.assertAlmostEqual(replay._cash, service._algo._cash, places=6)
+            self.assertEqual(
+                replay.performance_ledger()["applied_corporate_action_ids"],
+                service._algo.performance_ledger()["applied_corporate_action_ids"],
+            )
+
+            # Same-day ex-date first buy (2025-06-18 09:05 TST = 01:05Z) is also post-split.
+            algo_same_day = PaperExecutionAlgorithm(initial_cash=1_000_000.0)
+            algo_same_day.BindPerformanceBinding("rb-same-day")
+            algo_same_day._commit_fill(
+                "0050.TW",
+                next_quantity=1000.0,
+                next_cash=1_000_000.0 - 47_570.0,
+                execution_price=47.57,
+                price_as_of="2025-06-18T01:05:00Z",
+                filled_at="2025-06-18T01:05:00Z",
+            )
+            same_day_res = algo_same_day.ApplyCorporateAction(
+                split_0050, as_of_session="2025-06-18", applied_at="2025-06-18T01:10:00Z"
+            )
+            self.assertEqual(same_day_res["status"], "not_entitled")
+            self.assertEqual(algo_same_day.Portfolio["0050.TW"].Quantity, 1000.0)
+            self.assertEqual(algo_same_day.performance_ledger()["applied_corporate_action_ids"], [])
+
+            # Pre-event BUY -> pre-event SELL to flat -> post-event re-BUY must not be split!
+            algo_flat = PaperExecutionAlgorithm(initial_cash=1_000_000.0)
+            algo_flat.BindPerformanceBinding("rb-flat-rebuy")
+            algo_flat._commit_fill(
+                "0050.TW",
+                next_quantity=1000.0,
+                next_cash=1_000_000.0 - 188_650.0,
+                execution_price=188.65,
+                filled_at="2025-06-10T01:05:00Z",
+            )
+            algo_flat._commit_fill(
+                "0050.TW",
+                next_quantity=0.0,
+                next_cash=1_000_000.0 - 188_650.0 + 190_000.0,
+                execution_price=190.0,
+                filled_at="2025-06-11T01:05:00Z",
+            )
+            algo_flat._commit_fill(
+                "0050.TW",
+                next_quantity=1000.0,
+                next_cash=1_000_000.0 - 188_650.0 + 190_000.0 - 47_570.0,
+                execution_price=47.57,
+                filled_at="2025-06-19T01:05:00Z",
+            )
+            flat_res = algo_flat.ApplyCorporateAction(
+                split_0050, as_of_session="2025-06-19", applied_at="2025-06-19T01:10:00Z"
+            )
+            self.assertEqual(flat_res["status"], "not_entitled")
+            self.assertEqual(algo_flat.Portfolio["0050.TW"].Quantity, 1000.0)
+            self.assertEqual(algo_flat.performance_ledger()["applied_corporate_action_ids"], [])
+
+            replay_flat = PaperExecutionAlgorithm._replay_account_fills(
+                identity,
+                [binding["binding_id"]],
+                [
+                    self._fill_event(
+                        event_id="rf1",
+                        binding_id=binding["binding_id"],
+                        runtime_id=binding["runtime_id"],
+                        symbol="0050.TW",
+                        fill_qty=1000.0,
+                        fill_price=188.65,
+                        created_at="2025-06-10T01:05:00Z",
+                        ledger_fill_count=1,
+                        paper_account=identity,
+                    ),
+                    self._fill_event(
+                        event_id="rf2",
+                        binding_id=binding["binding_id"],
+                        runtime_id=binding["runtime_id"],
+                        symbol="0050.TW",
+                        fill_qty=-1000.0,
+                        fill_price=190.0,
+                        created_at="2025-06-11T01:05:00Z",
+                        ledger_fill_count=2,
+                        paper_account=identity,
+                    ),
+                    self._fill_event(
+                        event_id="rf3",
+                        binding_id=binding["binding_id"],
+                        runtime_id=binding["runtime_id"],
+                        symbol="0050.TW",
+                        fill_qty=1000.0,
+                        fill_price=47.57,
+                        created_at="2025-06-19T01:05:00Z",
+                        ledger_fill_count=3,
+                        paper_account=identity,
+                    ),
+                ],
+                1_000_000.0,
+                corporate_actions=[split_0050],
+                as_of_session="2025-06-19",
+            )
+            self.assertEqual(replay_flat.Portfolio["0050.TW"].Quantity, 1000.0)
+            self.assertAlmostEqual(replay_flat._cash, algo_flat._cash, places=6)
+            self.assertEqual(replay_flat.performance_ledger()["applied_corporate_action_ids"], [])
+
+    def test_delayed_pre_event_fill_is_entitled_and_mixed_post_ex_date_fill_refused(self):
+        from services.execution.lean_runtime.paper_runtime import paper_account_identity
+        from services.source_ingestion.corporate_action_reader import persist_verified_actions
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ca_root = tmp_path / "market_data_store"
+            split_0050 = _ca_row()
+            persist_verified_actions(ca_root, [split_0050])
+
+            binding = self._account_binding(binding_id="rb-delayed-pre")
+            identity = paper_account_identity(binding)
+            runtime_id = RuntimeIdentity.from_env(
+                {
+                    "PANTHEON_RUNTIME_ROLE": "pantheon-paper-execution-runtime",
+                    "PANTHEON_RUNTIME_MODE": "paper",
+                    "PANTHEON_RUNTIME_ID": binding["runtime_id"],
+                    "PANTHEON_RUNTIME_BINDING_ID": binding["binding_id"],
+                    "PANTHEON_CAPITAL_POOL_ID": binding["capital_pool_id"],
+                    "PANTHEON_PERSONA_ID": binding["persona_id"],
+                }
+            )
+            emitter = _FakeTelemetryEmitter()
+            service = PaperRuntimeService(
+                store=InMemoryPendingSignalStore(),
+                identity=runtime_id,
+                runtime_manager_client=_FakeRuntimeManagerClient([binding]),
+                telemetry_emitter=emitter,
+                lifecycle_outbox_path=tmp_path / "lifecycle.json",
+                corporate_action_root=ca_root,
+            )
+            service._valuation_now = lambda: datetime(2025, 6, 19, 1, 5, tzinfo=timezone.utc)
+            service._algo._initial_cash = 1_000_000.0
+            service._algo._cash = 1_000_000.0
+            service._algo._starting_cash_resolved = True
+
+            # Flat drain on 2025-06-19 -> no position, split not recorded.
+            service.drain_once()
+            self.assertEqual(service._algo.performance_ledger()["applied_corporate_action_ids"], [])
+
+            # Delayed pre-event fill (filled_at 2025-06-17 < 2025-06-18) arrives -> next drain splits 1000 -> 4000!
+            service._algo._commit_fill(
+                "0050.TW",
+                next_quantity=1000.0,
+                next_cash=1_000_000.0 - 188_650.0,
+                execution_price=188.65,
+                price_as_of="2025-06-17T01:05:00Z",
+                filled_at="2025-06-17T01:05:00Z",
+            )
+            service.drain_once()
+            self.assertEqual(service._algo.Portfolio["0050.TW"].Quantity, 4000.0)
+            self.assertEqual(
+                service._algo.performance_ledger()["applied_corporate_action_ids"],
+                [split_0050["action_id"]],
+            )
+            replay = PaperExecutionAlgorithm._replay_account_fills(
+                identity,
+                [binding["binding_id"]],
+                [
+                    self._fill_event(
+                        event_id="f-delayed-1",
+                        binding_id=binding["binding_id"],
+                        runtime_id=binding["runtime_id"],
+                        symbol="0050.TW",
+                        fill_qty=1000.0,
+                        fill_price=188.65,
+                        created_at="2025-06-17T01:05:00Z",
+                        ledger_fill_count=1,
+                        paper_account=identity,
+                    ),
+                ],
+                1_000_000.0,
+                corporate_actions=[split_0050],
+                as_of_session="2025-06-19",
+            )
+            self.assertEqual(replay.Portfolio["0050.TW"].Quantity, service._algo.Portfolio["0050.TW"].Quantity)
+            self.assertAlmostEqual(replay._cash, service._algo._cash, places=6)
+            self.assertEqual(
+                replay.performance_ledger()["applied_corporate_action_ids"],
+                service._algo.performance_ledger()["applied_corporate_action_ids"],
+            )
+
+            # Mixed pre-event + post-event fill BEFORE delayed split arrives -> refused without mutating holdings!
+            algo_mixed = PaperExecutionAlgorithm(initial_cash=1_000_000.0)
+            algo_mixed.BindPerformanceBinding("rb-mixed")
+            algo_mixed._commit_fill(
+                "0050.TW",
+                next_quantity=1000.0,
+                next_cash=1_000_000.0 - 188_650.0,
+                execution_price=188.65,
+                filled_at="2025-06-10T01:05:00Z",
+            )
+            algo_mixed._commit_fill(
+                "0050.TW",
+                next_quantity=1500.0,
+                next_cash=1_000_000.0 - 188_650.0 - 500.0 * 47.57,
+                execution_price=47.57,
+                filled_at="2025-06-19T01:05:00Z",
+            )
+            mixed_res = algo_mixed.ApplyCorporateAction(
+                split_0050, as_of_session="2025-06-20", applied_at="2025-06-20T01:00:00Z"
+            )
+            self.assertEqual(mixed_res["status"], "refused")
+            self.assertEqual(
+                mixed_res["reason"], "corporate_action_post_ex_date_fill_preceded_adjustment"
+            )
+            self.assertEqual(algo_mixed.Portfolio["0050.TW"].Quantity, 1500.0)
+            self.assertEqual(algo_mixed.performance_ledger()["applied_corporate_action_ids"], [])
+
+    def test_truncated_reverse_split_factors_00632r_00676r_and_genuine_remainders(self):
+        from services.execution.lean_runtime.paper_runtime import (
+            paper_account_identity,
+            validate_corporate_action_row,
+        )
+
+        # Exact published 00632R 2024-12-11 row (7:1 reverse split published as 0.14285714).
+        row_00632r = _ca_row(
+            symbol="00632R",
+            action_type="reverse_split",
+            effective_date="2024-12-11",
+            previous_close=3.28,
+            reference_price=22.96,
+            quantity_factor=0.14285714,
+            price_factor=22.96 / 3.28,
+            halt_start="2024-12-04",
+            resume_date="2024-12-11",
+        )
+        row_00632r["ratio_as_published"] = "0.14285714"
+        validated_00632r, err_00632r = validate_corporate_action_row(row_00632r)
+        self.assertIsNone(err_00632r)
+        self.assertIsNotNone(validated_00632r)
+        self.assertEqual(validated_00632r["quantity_factor_numerator"], 1)
+        self.assertEqual(validated_00632r["quantity_factor_denominator"], 7)
+
+        # Exact published 00676R 2025-02-19 row (6:1 reverse split published as 0.16666667).
+        row_00676r = _ca_row(
+            symbol="00676R",
+            action_type="reverse_split",
+            effective_date="2025-02-19",
+            previous_close=2.04,
+            reference_price=12.23,
+            quantity_factor=0.16666667,
+            price_factor=12.23 / 2.04,
+            halt_start="2025-02-12",
+            resume_date="2025-02-19",
+        )
+        row_00676r["ratio_as_published"] = "0.16666667"
+        validated_00676r, err_00676r = validate_corporate_action_row(row_00676r)
+        self.assertIsNone(err_00676r)
+        self.assertEqual(validated_00676r["quantity_factor_numerator"], 1)
+        self.assertEqual(validated_00676r["quantity_factor_denominator"], 6)
+
+        # 7000 shares of 00632R -> exact 1000 shares, zero fractional remainder, zero spurious cash credit.
+        algo = PaperExecutionAlgorithm(initial_cash=1_000_000.0)
+        algo.BindPerformanceBinding("rb-00632r-exact")
+        algo._commit_fill(
+            "00632R.TW",
+            next_quantity=7000.0,
+            next_cash=1_000_000.0 - 7000.0 * 3.28,
+            execution_price=3.28,
+            price_as_of="2024-12-03T01:05:00Z",
+            filled_at="2024-12-03T01:05:00Z",
+        )
+        res = algo.ApplyCorporateAction(
+            row_00632r, as_of_session="2024-12-11", applied_at="2024-12-11T01:00:00Z"
+        )
+        self.assertEqual(res["status"], "applied")
+        adj = res["adjustments"][0]
+        self.assertEqual(adj["quantity_after"], 1000.0)
+        self.assertEqual(adj["fractional_remainder"], 0.0)
+        self.assertEqual(adj["fractional_cash_credit"], 0.0)
+        self.assertEqual(algo.Portfolio["00632R.TW"].Quantity, 1000.0)
+        self.assertAlmostEqual(algo._cash, 1_000_000.0 - 7000.0 * 3.28, places=8)
+        algo.assert_ledger_reconciliation()
+
+        # Replay equality for 00632R 7000 shares.
+        identity = {
+            "tenant_id": "default",
+            "runtime_id": "rt-00632r",
+            "capital_pool_id": "pool-00632r",
+            "deployment_mode": "paper",
+        }
+        fill_00632r = self._fill_event(
+            event_id="f-00632r-1",
+            binding_id="rb-00632r-exact",
+            runtime_id="rt-00632r",
+            symbol="00632R.TW",
+            fill_qty=7000.0,
+            fill_price=3.28,
+            created_at="2024-12-03T01:05:00Z",
+            ledger_fill_count=1,
+            paper_account=identity,
+        )
+        fill_00632r["capital_pool_id"] = "pool-00632r"
+        replay = PaperExecutionAlgorithm._replay_account_fills(
+            identity,
+            ["rb-00632r-exact"],
+            [fill_00632r],
+            1_000_000.0,
+            corporate_actions=[row_00632r],
+            as_of_session="2024-12-11",
+        )
+        self.assertEqual(replay.Portfolio["00632R.TW"].Quantity, 1000.0)
+        self.assertAlmostEqual(replay._cash, algo._cash, places=8)
+
+        # Genuine fractional remainders on 00632R (7001 -> 1000 + 1/7; 1000 -> 142 + 6/7).
+        for qty_in, expected_whole, expected_cash in (
+            (7001.0, 1000.0, 22.96 / 7.0),
+            (1000.0, 142.0, 6.0 * 22.96 / 7.0),
+        ):
+            with self.subTest(qty_in=qty_in):
+                algo_f = PaperExecutionAlgorithm(initial_cash=1_000_000.0)
+                algo_f.BindPerformanceBinding("rb-00632r-frac")
+                algo_f._commit_fill(
+                    "00632R.TW",
+                    next_quantity=qty_in,
+                    next_cash=1_000_000.0 - qty_in * 3.28,
+                    execution_price=3.28,
+                    price_as_of="2024-12-03T01:05:00Z",
+                    filled_at="2024-12-03T01:05:00Z",
+                )
+                out = algo_f.ApplyCorporateAction(
+                    row_00632r, as_of_session="2024-12-11", applied_at="2024-12-11T01:00:00Z"
+                )
+                self.assertEqual(out["status"], "applied")
+                self.assertEqual(algo_f.Portfolio["00632R.TW"].Quantity, expected_whole)
+                self.assertAlmostEqual(out["adjustments"][0]["fractional_cash_credit"], expected_cash, places=8)
+                self.assertAlmostEqual(
+                    algo_f._cash, 1_000_000.0 - qty_in * 3.28 + expected_cash, places=8
+                )
+                algo_f.assert_ledger_reconciliation()
+
+        # 6000 shares of 00676R -> exact 1000 shares, zero fractional cash; 6005 -> 1000 + 5/6.
+        for qty_in, expected_whole, expected_cash in (
+            (6000.0, 1000.0, 0.0),
+            (6005.0, 1000.0, 5.0 * 12.23 / 6.0),
+        ):
+            with self.subTest(sym="00676R", qty_in=qty_in):
+                algo_6 = PaperExecutionAlgorithm(initial_cash=1_000_000.0)
+                algo_6.BindPerformanceBinding("rb-00676r")
+                algo_6._commit_fill(
+                    "00676R.TW",
+                    next_quantity=qty_in,
+                    next_cash=1_000_000.0 - qty_in * 2.04,
+                    execution_price=2.04,
+                    price_as_of="2025-02-11T01:05:00Z",
+                    filled_at="2025-02-11T01:05:00Z",
+                )
+                out_6 = algo_6.ApplyCorporateAction(
+                    row_00676r, as_of_session="2025-02-19", applied_at="2025-02-19T01:00:00Z"
+                )
+                self.assertEqual(out_6["status"], "applied")
+                self.assertEqual(algo_6.Portfolio["00676R.TW"].Quantity, expected_whole)
+                self.assertAlmostEqual(out_6["adjustments"][0]["fractional_cash_credit"], expected_cash, places=8)
+                algo_6.assert_ledger_reconciliation()
+
+        # Contradictory price evidence does NOT normalize to 1/7; conflicting explicit ratio fails closed.
+        unconfirmed = dict(row_00632r, previous_close=None, price_factor=5.0)
+        val_unconf, err_unconf = validate_corporate_action_row(unconfirmed)
+        self.assertIsNone(err_unconf)
+        self.assertNotEqual(val_unconf["quantity_factor_denominator"], 7)
+
+        conflicting = dict(row_00632r, quantity_factor_numerator=1, quantity_factor_denominator=5)
+        val_conf, err_conf = validate_corporate_action_row(conflicting)
+        self.assertIsNone(val_conf)
+        self.assertEqual(err_conf, "corporate_action_conflicting_quantity_ratio")
+
+        # Genuine per-1000 capital reduction decimal (e.g. 600.09275/1000) is preserved, never snapped to 3/5.
+        cap_genuine = _ca_row(
+            symbol="8059",
+            action_type="capital_reduction",
+            effective_date="2025-08-18",
+            previous_close=13.4,
+            reference_price=22.33,
+            quantity_factor=0.6000927500000001,
+            price_factor=22.33 / 13.4,
+            capital_return=0.0,
+        )
+        cap_genuine["ratio_as_published"] = "600.09275000 股"
+        val_cap, err_cap = validate_corporate_action_row(cap_genuine)
+        self.assertIsNone(err_cap)
+        self.assertNotEqual((val_cap["quantity_factor_numerator"], val_cap["quantity_factor_denominator"]), (3, 5))
+        self.assertAlmostEqual(val_cap["quantity_factor"], 0.60009275, places=12)
+
+        # Hosted read-only probe verifies 00632R 7000 -> 1000 exact ratio on account & parked SELL.
+        import importlib.machinery
+        import importlib.util
+        from services.execution.lean_runtime.paper_runtime import paper_account_state_filename
+        from services.source_ingestion.corporate_action_reader import persist_verified_actions
+
+        probe_path = Path(__file__).resolve().parents[3] / "acceptance" / "probes" / "paper-corporate-action-quantity"
+        loader = importlib.machinery.SourceFileLoader("ca_probe_00632r", str(probe_path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        probe_mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(probe_mod)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ca_root = tmp_path / "market_data_store"
+            state_root = tmp_path / "ledgers"
+            state_root.mkdir(parents=True, exist_ok=True)
+            persist_verified_actions(ca_root, [row_00632r])
+            binding_p = self._account_binding(
+                binding_id="rb-qinghe-00632r",
+                persona_id="persona-2448c7053e33ea48da47",
+            )
+            id_p = paper_account_identity(binding_p)
+            ledger_p = state_root / paper_account_state_filename(binding_p)
+            algo_p = PaperExecutionAlgorithm(initial_cash=1_000_000.0, state_path=str(ledger_p))
+            algo_p._paper_account = id_p
+            algo_p._binding_lineage = [binding_p["binding_id"]]
+            algo_p.BindPerformanceBinding(binding_p["binding_id"])
+            algo_p._commit_fill(
+                "00632R.TW",
+                next_quantity=7000.0,
+                next_cash=1_000_000.0 - 7000.0 * 3.28,
+                execution_price=3.28,
+                price_as_of="2024-12-03T01:05:00Z",
+                filled_at="2024-12-03T01:05:00Z",
+            )
+            algo_p._ledger_started_at = "2024-12-03T01:00:00Z"
+            algo_p._first_fill_at = "2024-12-03T01:05:00Z"
+            algo_p._last_fill_at = "2024-12-03T01:05:00Z"
+            algo_p._persist_state()
+            res_p = algo_p.ApplyCorporateAction(
+                row_00632r, as_of_session="2024-12-11", applied_at="2024-12-11T01:00:00Z"
+            )
+            self.assertEqual(res_p["status"], "applied")
+            self.assertEqual(algo_p.Portfolio["00632R.TW"].Quantity, 1000.0)
+            fill_p = self._fill_event(
+                event_id="f-probe-00632r",
+                binding_id=binding_p["binding_id"],
+                runtime_id=binding_p["runtime_id"],
+                symbol="00632R.TW",
+                fill_qty=7000.0,
+                fill_price=3.28,
+                created_at="2024-12-03T01:05:00Z",
+                ledger_fill_count=1,
+                paper_account=id_p,
+            )
+            snapshot = {
+                "bindings": [binding_p],
+                "histories": {
+                    binding_p["runtime_id"]: {
+                        "complete": True,
+                        "initial_cash": 1_000_000.0,
+                        "events": [fill_p],
+                    }
+                },
+                "parked_decisions": {
+                    binding_p["binding_id"]: [
+                        {
+                            "decision_id": "dec-00632r-7000",
+                            "pending": {
+                                "symbol": "00632R.TW",
+                                "plan": {"decision_day": "2024-12-03", "target_day": "2024-12-11"},
+                                "decision_out": {"action": "SELL", "quantity": 7000},
+                            },
+                            "settled": {
+                                "status": "released",
+                                "original_quantity": 7000,
+                                "converted_quantity": 1000,
+                            },
+                        }
+                    ]
+                },
+            }
+            code, report = probe_mod.audit(snapshot, state_root, ca_root, as_of_session="2024-12-11")
+            self.assertEqual(code, 0, report)
+            self.assertEqual(report["status"], "passed")
+
+    def test_legacy_position_without_sessions_refuses_until_verified_fill_recovery(self):
+        from services.execution.lean_runtime.paper_runtime import paper_account_identity
+
+        split_0050 = _ca_row()
+        binding = {
+            "binding_id": "rb-legacy-ent",
+            "runtime_id": "rt-legacy-ent",
+            "capital_pool_id": "pool-legacy-ent",
+            "deployment_mode": "paper",
+            "status": "active",
+            "metadata": {"tenant_id": "default", "persona_id": "persona-legacy-ent"},
+        }
+        identity = paper_account_identity(binding)
+
+        # Case 1 (exact review reproduction): legacy state bought 2317 on 2025-06-10 and 0050 on 2025-06-19
+        # (after 2025-06-18 split); serialized instrument_positions omit opened_session/last_fill_session.
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_path = Path(tmp) / "legacy_post_split.json"
+            algo = PaperExecutionAlgorithm(initial_cash=1_000_000.0, state_path=str(ledger_path))
+            algo.BindPerformanceBinding(binding["binding_id"])
+            algo._commit_fill(
+                "2317.TW",
+                next_quantity=1000.0,
+                next_cash=1_000_000.0 - 150_000.0,
+                execution_price=150.0,
+                price_as_of="2025-06-10T01:05:00Z",
+                filled_at="2025-06-10T01:05:00Z",
+            )
+            algo._commit_fill(
+                "0050.TW",
+                next_quantity=1000.0,
+                next_cash=850_000.0 - 47_570.0,
+                execution_price=47.57,
+                price_as_of="2025-06-19T01:05:00Z",
+                filled_at="2025-06-19T01:05:00Z",
+            )
+            # Strip opened_session/last_fill_session to simulate valid pre-upgrade state file.
+            raw_state = json.loads(ledger_path.read_text(encoding="utf-8"))
+            raw_state["ledger_started_at"] = "2025-06-01T00:00:00Z"
+            for pos in raw_state.get("instrument_positions") or []:
+                pos.pop("opened_session", None)
+                pos.pop("last_fill_session", None)
+            ledger_path.write_text(json.dumps(raw_state), encoding="utf-8")
+
+            reloaded = PaperExecutionAlgorithm(state_path=str(ledger_path))
+            self.assertIsNone(reloaded.performance_ledger()["state_load_error"])
+            # Without verified fill recovery, ApplyCorporateAction MUST refuse fail-closed (never split 0050 to 4000).
+            refused = reloaded.ApplyCorporateAction(
+                split_0050, as_of_session="2025-06-20", applied_at="2025-06-20T01:00:00Z"
+            )
+            self.assertEqual(refused["status"], "refused")
+            self.assertEqual(refused["reason"], "corporate_action_legacy_position_entitlement_unknown")
+            self.assertEqual(reloaded.Portfolio["0050.TW"].Quantity, 1000.0)
+            self.assertEqual(reloaded.performance_ledger()["applied_corporate_action_ids"], [])
+
+            # Adding a later fill to a legacy position with opened_session=None must NOT forge opened_session.
+            reloaded_add = PaperExecutionAlgorithm(state_path=str(ledger_path))
+            reloaded_add._commit_fill(
+                "0050.TW",
+                next_quantity=1200.0,
+                next_cash=reloaded_add._cash - 200.0 * 48.0,
+                execution_price=48.0,
+                price_as_of="2025-06-20T01:05:00Z",
+                filled_at="2025-06-20T01:05:00Z",
+            )
+            pos_add = next(p for p in reloaded_add._instrument_positions.values() if p["symbol"] == "0050.TW")
+            self.assertIsNone(pos_add.get("opened_session"))
+            self.assertEqual(pos_add.get("last_fill_session"), "2025-06-20")
+
+            # Recover per-symbol entitlement via BindPerformanceAccount from verified fills.
+            fills = [
+                self._fill_event(
+                    event_id="f-leg-1",
+                    binding_id=binding["binding_id"],
+                    runtime_id=binding["runtime_id"],
+                    symbol="2317.TW",
+                    fill_qty=1000.0,
+                    fill_price=150.0,
+                    created_at="2025-06-10T01:05:00Z",
+                    ledger_fill_count=1,
+                    paper_account=identity,
+                ),
+                self._fill_event(
+                    event_id="f-leg-2",
+                    binding_id=binding["binding_id"],
+                    runtime_id=binding["runtime_id"],
+                    symbol="0050.TW",
+                    fill_qty=1000.0,
+                    fill_price=47.57,
+                    created_at="2025-06-19T01:05:00Z",
+                    ledger_fill_count=2,
+                    paper_account=identity,
+                ),
+            ]
+            for f in fills:
+                f["capital_pool_id"] = binding["capital_pool_id"]
+            ok = reloaded.BindPerformanceAccount(
+                binding,
+                [binding],
+                history={
+                    "complete": True,
+                    "initial_cash": 1_000_000.0,
+                    "paper_account": identity,
+                    "binding_lineage": [binding["binding_id"]],
+                    "events": fills,
+                    "corporate_actions": [split_0050],
+                },
+            )
+            self.assertTrue(ok, reloaded.performance_ledger())
+            pos_0050 = next(p for p in reloaded._instrument_positions.values() if p["symbol"] == "0050.TW")
+            self.assertEqual(pos_0050["opened_session"], "2025-06-19")
+            self.assertEqual(pos_0050["last_fill_session"], "2025-06-19")
+
+            after_rec = reloaded.ApplyCorporateAction(
+                split_0050, as_of_session="2025-06-20", applied_at="2025-06-20T01:00:00Z"
+            )
+            self.assertEqual(after_rec["status"], "not_entitled")
+            self.assertEqual(reloaded.Portfolio["0050.TW"].Quantity, 1000.0)
+
+            # Live/replay equality and restart persistence.
+            replay = PaperExecutionAlgorithm._replay_account_fills(
+                identity,
+                [binding["binding_id"]],
+                fills,
+                1_000_000.0,
+                corporate_actions=[split_0050],
+                as_of_session="2025-06-20",
+            )
+            self.assertEqual(replay.Portfolio["0050.TW"].Quantity, reloaded.Portfolio["0050.TW"].Quantity)
+            self.assertAlmostEqual(replay._cash, reloaded._cash, places=6)
+            self.assertEqual(
+                replay.performance_ledger()["applied_corporate_action_ids"],
+                reloaded.performance_ledger()["applied_corporate_action_ids"],
+            )
+            restarted = PaperExecutionAlgorithm(state_path=str(ledger_path))
+            pos_restarted = next(p for p in restarted._instrument_positions.values() if p["symbol"] == "0050.TW")
+            self.assertEqual(pos_restarted["opened_session"], "2025-06-19")
+
+        # Case 2 (converse): legacy state bought 0050 BEFORE split (2025-06-10) and 2317 AFTER (2025-06-19).
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger_path = Path(tmp) / "legacy_pre_split.json"
+            algo2 = PaperExecutionAlgorithm(initial_cash=1_000_000.0, state_path=str(ledger_path))
+            algo2.BindPerformanceBinding(binding["binding_id"])
+            algo2._commit_fill(
+                "0050.TW",
+                next_quantity=1000.0,
+                next_cash=1_000_000.0 - 188_650.0,
+                execution_price=188.65,
+                price_as_of="2025-06-10T01:05:00Z",
+                filled_at="2025-06-10T01:05:00Z",
+            )
+            algo2._commit_fill(
+                "2317.TW",
+                next_quantity=1000.0,
+                next_cash=811_350.0 - 150_000.0,
+                execution_price=150.0,
+                price_as_of="2025-06-19T01:05:00Z",
+                filled_at="2025-06-19T01:05:00Z",
+            )
+            raw_state2 = json.loads(ledger_path.read_text(encoding="utf-8"))
+            raw_state2["ledger_started_at"] = "2025-06-01T00:00:00Z"
+            for pos in raw_state2.get("instrument_positions") or []:
+                pos.pop("opened_session", None)
+                pos.pop("last_fill_session", None)
+            ledger_path.write_text(json.dumps(raw_state2), encoding="utf-8")
+
+            reloaded2 = PaperExecutionAlgorithm(state_path=str(ledger_path))
+            refused2 = reloaded2.ApplyCorporateAction(
+                split_0050, as_of_session="2025-06-20", applied_at="2025-06-20T01:00:00Z"
+            )
+            self.assertEqual(refused2["status"], "refused")
+            self.assertEqual(refused2["reason"], "corporate_action_legacy_position_entitlement_unknown")
+
+            fills2 = [
+                self._fill_event(
+                    event_id="f-leg2-1",
+                    binding_id=binding["binding_id"],
+                    runtime_id=binding["runtime_id"],
+                    symbol="0050.TW",
+                    fill_qty=1000.0,
+                    fill_price=188.65,
+                    created_at="2025-06-10T01:05:00Z",
+                    ledger_fill_count=1,
+                    paper_account=identity,
+                ),
+                self._fill_event(
+                    event_id="f-leg2-2",
+                    binding_id=binding["binding_id"],
+                    runtime_id=binding["runtime_id"],
+                    symbol="2317.TW",
+                    fill_qty=1000.0,
+                    fill_price=150.0,
+                    created_at="2025-06-19T01:05:00Z",
+                    ledger_fill_count=2,
+                    paper_account=identity,
+                ),
+            ]
+            for f in fills2:
+                f["capital_pool_id"] = binding["capital_pool_id"]
+            ok2 = reloaded2.BindPerformanceAccount(
+                binding,
+                [binding],
+                history={
+                    "complete": True,
+                    "initial_cash": 1_000_000.0,
+                    "paper_account": identity,
+                    "binding_lineage": [binding["binding_id"]],
+                    "events": fills2,
+                    "corporate_actions": [split_0050],
+                },
+            )
+            self.assertTrue(ok2)
+            applied2 = reloaded2.ApplyCorporateAction(
+                split_0050, as_of_session="2025-06-20", applied_at="2025-06-20T01:00:00Z"
+            )
+            self.assertEqual(applied2["status"], "applied")
+            self.assertEqual(reloaded2.Portfolio["0050.TW"].Quantity, 4000.0)
+            replay2 = PaperExecutionAlgorithm._replay_account_fills(
+                identity,
+                [binding["binding_id"]],
+                fills2,
+                1_000_000.0,
+                corporate_actions=[split_0050],
+                as_of_session="2025-06-20",
+            )
+            self.assertEqual(replay2.Portfolio["0050.TW"].Quantity, reloaded2.Portfolio["0050.TW"].Quantity)
+            self.assertAlmostEqual(replay2._cash, reloaded2._cash, places=6)
+            self.assertEqual(
+                replay2.performance_ledger()["applied_corporate_action_ids"],
+                reloaded2.performance_ledger()["applied_corporate_action_ids"],
+            )
+
+    def test_corporate_action_crash_at_publish_entry_recovers_pending_event_and_matches_replay_projection(self):
+        from services.execution.lean_runtime.paper_runtime import (
+            CORPORATE_ACTION_ADJUSTED_EVENT_TYPE,
+            RuntimeTelemetryEmitter,
+            paper_account_identity,
+            paper_account_state_filename,
+        )
+        from services.source_ingestion.corporate_action_reader import persist_verified_actions
+        from services.telemetry.runtime_summary import RuntimeSummaryProjectionStore
+
+        schema_path = Path(__file__).resolve().parents[2] / "telemetry" / "telemetry_event.schema.json"
+        telemetry_schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        import jsonschema
+
+        split_0050 = _ca_row()
+        binding = {
+            **self._account_binding(
+                binding_id="rb-ca-crash-publish",
+                runtime_id="rt-ca-crash-publish",
+                persona_id="persona-ca-crash-publish",
+            ),
+            "artifact_id": "art-ca-crash",
+            "artifact_version": "1.0.0",
+            "plan_id": "plan-ca-crash",
+            "persona_capital_binding_id": "pcb-ca-crash",
+        }
+        identity = paper_account_identity(binding)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ca_root = tmp_path / "market_data_store"
+            persist_verified_actions(ca_root, [split_0050])
+            ledger_path = tmp_path / "ledgers" / paper_account_state_filename(binding)
+            ledger_path.parent.mkdir(parents=True, exist_ok=True)
+
+            # Persist a valid pre-ex-date BUY 1000 0050.TW @ 188.65 with durable_fill_publication=True.
+            seed = PaperExecutionAlgorithm(
+                initial_cash=1_000_000.0,
+                state_path=str(ledger_path),
+                durable_fill_publication=True,
+            )
+            seed._paper_account = identity
+            seed._binding_lineage = [binding["binding_id"]]
+            seed.BindPerformanceBinding(binding["binding_id"])
+            seed._commit_fill(
+                "0050.TW",
+                next_quantity=1000.0,
+                next_cash=1_000_000.0 - 1000.0 * 188.65,
+                cost_delta=0.0,
+                execution_price=188.65,
+                price_as_of="2025-06-10T01:05:00Z",
+                filled_at="2025-06-10T01:05:00Z",
+            )
+            seed._ledger_started_at = "2025-06-10T01:00:00Z"
+            seed._first_fill_at = "2025-06-10T01:05:00Z"
+            seed._last_fill_at = "2025-06-10T01:05:00Z"
+            seed._persist_state()
+
+            delivered_payloads = []
+            projection_store = RuntimeSummaryProjectionStore(
+                path=tmp_path / "runtime_summary.json",
+            )
+
+            # Seed canonical BUY fill into RuntimeSummaryProjectionStore.
+            buy_fill_payload = {
+                "event_id": "11111111-1111-4111-8111-111111111111",
+                "event_type": "paper_fill_simulated",
+                "created_at": "2025-06-10T01:05:00Z",
+                "execution_mode": "paper",
+                "environment": "paper",
+                "deployment_stage": "paper",
+                "binding_id": binding["binding_id"],
+                "runtime_id": binding["runtime_id"],
+                "capital_pool_id": binding["capital_pool_id"],
+                "artifact_id": binding["artifact_id"],
+                "artifact_version": binding["artifact_version"],
+                "plan_id": binding["plan_id"],
+                "persona_capital_binding_id": binding["persona_capital_binding_id"],
+                "tenant_id": "default",
+                "authority_refs": {"persona_id": "persona-ca-crash-publish"},
+                "target": {
+                    "registry_id": binding["artifact_id"],
+                    "strategy_id": "strat-ca-crash",
+                    "artifact_version": binding["artifact_version"],
+                    "artifact_type": "execution_bundle",
+                    "promotion_state": "paper",
+                },
+                "metrics": {
+                    "fill_quantity": 1000.0,
+                    "fill_price": 188.65,
+                    "action": "market_order",
+                    "submitted_to_broker": False,
+                },
+                "metadata": {
+                    "symbol": "0050.TW",
+                    "side": "BUY",
+                    "ledger_committed": True,
+                    "ledger_fill_count": 1,
+                    "fee": 0.0,
+                    "tax": 0.0,
+                    "ledger_cash": 1_000_000.0 - 1000.0 * 188.65,
+                    "ledger_initial_cash": 1_000_000.0,
+                    "position_quantity": 1000.0,
+                    "paper_account": dict(identity),
+                },
+            }
+            jsonschema.validate(buy_fill_payload, telemetry_schema)
+            projection_store.project_event(buy_fill_payload)
+
+            def _make_service(deliver_ok: bool = True) -> PaperRuntimeService:
+                runtime_ident = RuntimeIdentity.from_env(
+                    {
+                        "PANTHEON_RUNTIME_ROLE": "pantheon-paper-execution-runtime",
+                        "PANTHEON_RUNTIME_MODE": "paper",
+                        "PANTHEON_RUNTIME_ID": binding["runtime_id"],
+                        "PANTHEON_RUNTIME_BINDING_ID": binding["binding_id"],
+                        "PANTHEON_CAPITAL_POOL_ID": binding["capital_pool_id"],
+                        "PANTHEON_PERSONA_ID": "persona-ca-crash-publish",
+                        "PANTHEON_TELEMETRY_URL": "http://telemetry.local",
+                    }
+                )
+                rm_client = _FakeRuntimeManagerClient([binding])
+                resolver = RuntimeBindingResolver(
+                    rm_client,
+                    binding["runtime_id"],
+                    runtime_binding_id=binding["binding_id"],
+                )
+                emitter = RuntimeTelemetryEmitter(runtime_ident, resolver)
+
+                def _fake_emit_payload(payload) -> bool:
+                    if not deliver_ok:
+                        return False
+                    copied = json.loads(json.dumps(dict(payload)))
+                    copied.setdefault("tenant_id", "default")
+                    delivered_payloads.append(copied)
+                    if copied.get("event_type") == CORPORATE_ACTION_ADJUSTED_EVENT_TYPE:
+                        jsonschema.validate(copied, telemetry_schema)
+                        projection_store.project_event(copied)
+                    return True
+
+                emitter.emit_payload = _fake_emit_payload  # type: ignore[method-assign]
+                with patch.dict(
+                    os.environ,
+                    {
+                        "PANTHEON_PERFORMANCE_STATE_PATH": str(ledger_path),
+                        "PANTHEON_PAPER_ACCOUNT_LEDGER": "false",
+                    },
+                    clear=False,
+                ):
+                    svc = PaperRuntimeService(
+                        store=InMemoryPendingSignalStore([]),
+                        identity=runtime_ident,
+                        runtime_manager_client=rm_client,
+                        telemetry_emitter=emitter,
+                        lifecycle_outbox_path=tmp_path / "lifecycle.json",
+                        corporate_action_root=ca_root,
+                        capital_pool_reader=lambda _pid: {
+                            **TEST_POOL_RECORD,
+                            "pool_id": binding["capital_pool_id"],
+                            "budget": 1_000_000.0,
+                        },
+                    )
+                ex_now = datetime(2025, 6, 18, 1, 0, tzinfo=timezone.utc)
+                svc._valuation_now = lambda: ex_now
+                svc._algo.Time = ex_now
+                return svc
+
+            # Fault injection: KeyboardInterrupt at entry to _publish after atomic adjustment commit.
+            crashed = _make_service(deliver_ok=True)
+            with patch.object(crashed._algo, "_publish", side_effect=KeyboardInterrupt("simulated crash")):
+                with self.assertRaises(KeyboardInterrupt):
+                    crashed._algo.ApplyCorporateAction(
+                        split_0050,
+                        as_of_session="2025-06-18",
+                        applied_at="2025-06-18T01:00:00Z",
+                    )
+
+            # Verify disk state atomically holds adjusted holdings, applied_id, AND pending publication.
+            disk_after_crash = json.loads(ledger_path.read_text(encoding="utf-8"))
+            self.assertEqual(disk_after_crash["holdings"]["0050.TW"], 4000.0)
+            self.assertEqual(
+                disk_after_crash["applied_corporate_action_ids"],
+                [split_0050["action_id"]],
+            )
+            self.assertEqual(len(disk_after_crash["pending_fill_publications"]), 1)
+            staged_record = disk_after_crash["pending_fill_publications"][0]
+            self.assertEqual(staged_record["event_type"], CORPORATE_ACTION_ADJUSTED_EVENT_TYPE)
+            self.assertEqual(staged_record["metadata"]["action_id"], split_0050["action_id"])
+            self.assertEqual(staged_record["metadata"]["quantity_before"], 1000.0)
+            self.assertEqual(staged_record["metadata"]["quantity_after"], 4000.0)
+            self.assertEqual(
+                [p for p in delivered_payloads if p.get("event_type") == CORPORATE_ACTION_ADJUSTED_EVENT_TYPE],
+                [],
+            )
+
+            # Restart: ledger reloads cleanly with pending CA publication intact; retry returns already_applied.
+            restarted = _make_service(deliver_ok=True)
+            self.assertIsNone(restarted._algo.performance_ledger()["state_load_error"])
+            self.assertEqual(restarted._algo.Portfolio["0050.TW"].Quantity, 4000.0)
+            self.assertEqual(len(restarted._algo.pending_fill_publications()), 1)
+            retry_res = restarted._algo.ApplyCorporateAction(
+                split_0050,
+                as_of_session="2025-06-18",
+                applied_at="2025-06-18T01:00:00Z",
+            )
+            self.assertEqual(retry_res["status"], "already_applied")
+            self.assertEqual(len(restarted._algo.pending_fill_publications()), 1)
+
+            # Drain replays pending CA publication once and acks; second drain is a no-op.
+            restarted.drain_once()
+            restarted.drain_once()
+            self.assertEqual(restarted.snapshot()["pending_fill_publication_count"], 0)
+            self.assertEqual(restarted._algo.Portfolio["0050.TW"].Quantity, 4000.0)
+            ca_delivered = [
+                p for p in delivered_payloads
+                if p.get("event_type") == CORPORATE_ACTION_ADJUSTED_EVENT_TYPE
+            ]
+            self.assertEqual(len(ca_delivered), 1)
+            self.assertEqual(ca_delivered[0]["event_id"], staged_record["event_id"])
+            disk_after_replay = json.loads(ledger_path.read_text(encoding="utf-8"))
+            self.assertEqual(disk_after_replay["pending_fill_publications"], [])
+
+            # Replay from delivered canonical events (buy fill + recovered CA event) equals live ledger.
+            live = restarted._algo.performance_ledger()
+            replay = PaperExecutionAlgorithm._replay_account_fills(
+                identity,
+                [binding["binding_id"]],
+                [buy_fill_payload, ca_delivered[0]],
+                1_000_000.0,
+                as_of_session="2025-06-18",
+            )
+            self.assertEqual(replay.Portfolio["0050.TW"].Quantity, 4000.0)
+            self.assertAlmostEqual(replay._cash, live["cash"], places=6)
+            self.assertEqual(
+                replay.performance_ledger()["applied_corporate_action_ids"],
+                live["applied_corporate_action_ids"],
+            )
+            summary = projection_store.get(binding["runtime_id"], tenant_id="default")
+            self.assertIsNotNone(summary)
+            self.assertEqual(len(summary["positions"]), 1)
+            self.assertEqual(summary["positions"][0]["symbol"], "0050.TW")
+            self.assertEqual(summary["positions"][0]["quantity"], 4000.0)
+            self.assertAlmostEqual(summary["positions"][0]["average_price"], 47.16, places=4)
+            self.assertAlmostEqual(summary["ledger_cash"], live["cash"], places=6)
+            projection_store.close()
+
+    def test_corporate_action_staging_persistence_failure_rolls_back_and_recovers_on_restart(self):
+        from services.execution.lean_runtime.paper_runtime import (
+            CORPORATE_ACTION_ADJUSTED_EVENT_TYPE,
+            RuntimeTelemetryEmitter,
+            paper_account_identity,
+            paper_account_state_filename,
+        )
+        from services.source_ingestion.corporate_action_reader import persist_verified_actions
+        from services.telemetry.runtime_summary import RuntimeSummaryProjectionStore
+
+        schema_path = Path(__file__).resolve().parents[2] / "telemetry" / "telemetry_event.schema.json"
+        telemetry_schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        import jsonschema
+
+        split_0050 = _ca_row()
+        binding = {
+            **self._account_binding(
+                binding_id="rb-ca-stage-fail",
+                runtime_id="rt-ca-stage-fail",
+                persona_id="persona-ca-stage-fail",
+            ),
+            "artifact_id": "art-ca-stage",
+            "artifact_version": "1.0.0",
+            "plan_id": "plan-ca-stage",
+            "persona_capital_binding_id": "pcb-ca-stage",
+        }
+        identity = paper_account_identity(binding)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ca_root = tmp_path / "market_data_store"
+            persist_verified_actions(ca_root, [split_0050])
+            ledger_path = tmp_path / "ledgers" / paper_account_state_filename(binding)
+            ledger_path.parent.mkdir(parents=True, exist_ok=True)
+
+            seed = PaperExecutionAlgorithm(
+                initial_cash=1_000_000.0,
+                state_path=str(ledger_path),
+                durable_fill_publication=True,
+            )
+            seed._paper_account = identity
+            seed._binding_lineage = [binding["binding_id"]]
+            seed.BindPerformanceBinding(binding["binding_id"])
+            seed._commit_fill(
+                "0050.TW",
+                next_quantity=1000.0,
+                next_cash=1_000_000.0 - 1000.0 * 188.65,
+                cost_delta=0.0,
+                execution_price=188.65,
+                price_as_of="2025-06-10T01:05:00Z",
+                filled_at="2025-06-10T01:05:00Z",
+            )
+            seed._ledger_started_at = "2025-06-10T01:00:00Z"
+            seed._first_fill_at = "2025-06-10T01:05:00Z"
+            seed._last_fill_at = "2025-06-10T01:05:00Z"
+            seed._persist_state()
+
+            delivered_payloads = []
+            projection_store = RuntimeSummaryProjectionStore(
+                path=tmp_path / "runtime_summary.json",
+            )
+            buy_fill_payload = {
+                "event_id": "22222222-2222-4222-8222-222222222222",
+                "event_type": "paper_fill_simulated",
+                "created_at": "2025-06-10T01:05:00Z",
+                "execution_mode": "paper",
+                "environment": "paper",
+                "deployment_stage": "paper",
+                "binding_id": binding["binding_id"],
+                "runtime_id": binding["runtime_id"],
+                "capital_pool_id": binding["capital_pool_id"],
+                "artifact_id": binding["artifact_id"],
+                "artifact_version": binding["artifact_version"],
+                "plan_id": binding["plan_id"],
+                "persona_capital_binding_id": binding["persona_capital_binding_id"],
+                "tenant_id": "default",
+                "authority_refs": {"persona_id": "persona-ca-stage-fail"},
+                "target": {
+                    "registry_id": binding["artifact_id"],
+                    "strategy_id": "strat-ca-stage",
+                    "artifact_version": binding["artifact_version"],
+                    "artifact_type": "execution_bundle",
+                    "promotion_state": "paper",
+                },
+                "metrics": {
+                    "fill_quantity": 1000.0,
+                    "fill_price": 188.65,
+                    "action": "market_order",
+                    "submitted_to_broker": False,
+                },
+                "metadata": {
+                    "symbol": "0050.TW",
+                    "side": "BUY",
+                    "ledger_committed": True,
+                    "ledger_fill_count": 1,
+                    "fee": 0.0,
+                    "tax": 0.0,
+                    "ledger_cash": 1_000_000.0 - 1000.0 * 188.65,
+                    "ledger_initial_cash": 1_000_000.0,
+                    "position_quantity": 1000.0,
+                    "paper_account": dict(identity),
+                },
+            }
+            jsonschema.validate(buy_fill_payload, telemetry_schema)
+            projection_store.project_event(buy_fill_payload)
+
+            def _make_service(deliver_ok: bool = True) -> PaperRuntimeService:
+                runtime_ident = RuntimeIdentity.from_env(
+                    {
+                        "PANTHEON_RUNTIME_ROLE": "pantheon-paper-execution-runtime",
+                        "PANTHEON_RUNTIME_MODE": "paper",
+                        "PANTHEON_RUNTIME_ID": binding["runtime_id"],
+                        "PANTHEON_RUNTIME_BINDING_ID": binding["binding_id"],
+                        "PANTHEON_CAPITAL_POOL_ID": binding["capital_pool_id"],
+                        "PANTHEON_PERSONA_ID": "persona-ca-stage-fail",
+                        "PANTHEON_TELEMETRY_URL": "http://telemetry.local",
+                    }
+                )
+                rm_client = _FakeRuntimeManagerClient([binding])
+                resolver = RuntimeBindingResolver(
+                    rm_client,
+                    binding["runtime_id"],
+                    runtime_binding_id=binding["binding_id"],
+                )
+                emitter = RuntimeTelemetryEmitter(runtime_ident, resolver)
+
+                def _fake_emit_payload(payload) -> bool:
+                    if not deliver_ok:
+                        return False
+                    copied = json.loads(json.dumps(dict(payload)))
+                    copied.setdefault("tenant_id", "default")
+                    delivered_payloads.append(copied)
+                    if copied.get("event_type") == CORPORATE_ACTION_ADJUSTED_EVENT_TYPE:
+                        jsonschema.validate(copied, telemetry_schema)
+                        projection_store.project_event(copied)
+                    return True
+
+                emitter.emit_payload = _fake_emit_payload  # type: ignore[method-assign]
+                with patch.dict(
+                    os.environ,
+                    {
+                        "PANTHEON_PERFORMANCE_STATE_PATH": str(ledger_path),
+                        "PANTHEON_PAPER_ACCOUNT_LEDGER": "false",
+                    },
+                    clear=False,
+                ):
+                    svc = PaperRuntimeService(
+                        store=InMemoryPendingSignalStore([]),
+                        identity=runtime_ident,
+                        runtime_manager_client=rm_client,
+                        telemetry_emitter=emitter,
+                        lifecycle_outbox_path=tmp_path / "lifecycle.json",
+                        corporate_action_root=ca_root,
+                        capital_pool_reader=lambda _pid: {
+                            **TEST_POOL_RECORD,
+                            "pool_id": binding["capital_pool_id"],
+                            "budget": 1_000_000.0,
+                        },
+                    )
+                ex_now = datetime(2025, 6, 18, 1, 0, tzinfo=timezone.utc)
+                svc._valuation_now = lambda: ex_now
+                svc._algo.Time = ex_now
+                return svc
+
+            # Phase 1: Fault-inject staging/commit persistence failure on the account ledger write.
+            from services.execution.lean_runtime.paper_runtime import atomic_write_text as _real_atomic_write_text
+
+            def _fail_ledger_write(path, content):
+                if Path(path) == ledger_path:
+                    raise OSError("ENOSPC: simulated staging persistence failure")
+                return _real_atomic_write_text(path, content)
+
+            svc_disk_fail = _make_service(deliver_ok=True)
+            with patch(
+                "services.execution.lean_runtime.paper_runtime.atomic_write_text",
+                side_effect=_fail_ledger_write,
+            ):
+                svc_disk_fail.drain_once()
+
+            self.assertEqual(svc_disk_fail.snapshot()["status"], "degraded")
+            self.assertIn("paper corporate action persistence failed", svc_disk_fail._last_error or "")
+            # Full rollback in memory AND untouched disk state: no partial adjustment, no applied_id, no event.
+            self.assertEqual(svc_disk_fail._algo.Portfolio["0050.TW"].Quantity, 1000.0)
+            self.assertEqual(svc_disk_fail._algo.performance_ledger()["applied_corporate_action_ids"], [])
+            self.assertEqual(svc_disk_fail._algo.pending_fill_publications(), [])
+            disk_after_stage_fail = json.loads(ledger_path.read_text(encoding="utf-8"))
+            self.assertEqual(disk_after_stage_fail["holdings"]["0050.TW"], 1000.0)
+            self.assertEqual(disk_after_stage_fail.get("applied_corporate_action_ids", []), [])
+            self.assertEqual(disk_after_stage_fail["pending_fill_publications"], [])
+            self.assertEqual(
+                [p for p in delivered_payloads if p.get("event_type") == CORPORATE_ACTION_ADJUSTED_EVENT_TYPE],
+                [],
+            )
+
+            # Phase 2: Restart with writable disk, but telemetry delivery fails (event stays durably pending).
+            svc_telem_down = _make_service(deliver_ok=False)
+            svc_telem_down.drain_once()
+            self.assertEqual(svc_telem_down._algo.Portfolio["0050.TW"].Quantity, 4000.0)
+            self.assertEqual(
+                svc_telem_down._algo.performance_ledger()["applied_corporate_action_ids"],
+                [split_0050["action_id"]],
+            )
+            self.assertEqual(svc_telem_down.snapshot()["pending_fill_publication_count"], 1)
+            self.assertIsNotNone(svc_telem_down.snapshot()["fill_publication_error"])
+            self.assertEqual(
+                [p for p in delivered_payloads if p.get("event_type") == CORPORATE_ACTION_ADJUSTED_EVENT_TYPE],
+                [],
+            )
+
+            # Phase 3: Restart with telemetry build failure -> still retains pending event (never silently acked).
+            svc_build_fail = _make_service(deliver_ok=True)
+            self.assertIsNone(svc_build_fail._algo.performance_ledger()["state_load_error"])
+            self.assertEqual(len(svc_build_fail._algo.pending_fill_publications()), 1)
+            with patch.object(svc_build_fail._telemetry, "build_event", return_value=None):
+                svc_build_fail.drain_once()
+            self.assertEqual(svc_build_fail.snapshot()["pending_fill_publication_count"], 1)
+            self.assertIn("payload build failed", svc_build_fail.snapshot()["fill_publication_error"] or "")
+
+            # Phase 4: Restart with healthy telemetry; replays exactly one event, never double-adjusts.
+            svc_recovered = _make_service(deliver_ok=True)
+            self.assertIsNone(svc_recovered._algo.performance_ledger()["state_load_error"])
+            self.assertEqual(len(svc_recovered._algo.pending_fill_publications()), 1)
+            svc_recovered.drain_once()
+            svc_recovered.drain_once()
+            self.assertEqual(svc_recovered.snapshot()["pending_fill_publication_count"], 0)
+            self.assertIsNone(svc_recovered.snapshot()["fill_publication_error"])
+            self.assertEqual(svc_recovered._algo.Portfolio["0050.TW"].Quantity, 4000.0)
+            ca_delivered = [
+                p for p in delivered_payloads
+                if p.get("event_type") == CORPORATE_ACTION_ADJUSTED_EVENT_TYPE
+            ]
+            self.assertEqual(len(ca_delivered), 1)
+
+            # Replay from delivered canonical events (buy fill + recovered CA event) equals live ledger.
+            live = svc_recovered._algo.performance_ledger()
+            replay = PaperExecutionAlgorithm._replay_account_fills(
+                identity,
+                [binding["binding_id"]],
+                [buy_fill_payload, ca_delivered[0]],
+                1_000_000.0,
+                as_of_session="2025-06-18",
+            )
+            self.assertEqual(replay.Portfolio["0050.TW"].Quantity, 4000.0)
+            self.assertAlmostEqual(replay._cash, live["cash"], places=6)
+            summary = projection_store.get(binding["runtime_id"], tenant_id="default")
+            self.assertIsNotNone(summary)
+            self.assertEqual(len(summary["positions"]), 1)
+            self.assertEqual(summary["positions"][0]["symbol"], "0050.TW")
+            self.assertEqual(summary["positions"][0]["quantity"], 4000.0)
+            self.assertAlmostEqual(summary["positions"][0]["average_price"], 47.16, places=4)
+            self.assertAlmostEqual(summary["ledger_cash"], live["cash"], places=6)
+            projection_store.close()
+
+
+
+

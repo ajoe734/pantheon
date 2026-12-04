@@ -1147,7 +1147,7 @@ def build_postgres_event_reader(
             branches.append(
                 f"SELECT probe.* FROM unnest($1::text[]) AS ids(bid) CROSS JOIN LATERAL "
                 f"(SELECT {columns} FROM {table} WHERE {predicate} AND {tenant} "
-                "AND event_type IN ('paper_fill_simulated', 'paper_futures_settled') LIMIT 5000) probe")
+                "AND event_type IN ('paper_fill_simulated', 'paper_futures_settled', 'paper_corporate_action_adjusted') LIMIT 5000) probe")
         sql = ("WITH history AS (" + " UNION ".join(branches) + "), anchors AS ("
                f"SELECT probe.* FROM unnest($1::text[]) AS ids(bid) CROSS JOIN LATERAL "
                f"(SELECT {columns} FROM {table} WHERE payload->>'binding_id' = bid "
@@ -1310,7 +1310,7 @@ class CanonicalFillHistoryReader:
         This mode reuses its durable owner but refuses an incomplete book.
         """
         from services.execution.lean_runtime.paper_runtime import (
-            paper_account_identity, verified_paper_account_lineage,
+            paper_account_identity, validate_corporate_action_row, verified_paper_account_lineage,
         )
         def incomplete(reason: str) -> dict[str, Any]:
             return {'complete': False, 'reason': reason}
@@ -1344,6 +1344,7 @@ class CanonicalFillHistoryReader:
                 return {'complete': True, 'initial_cash': None, 'unfunded': True, 'events': [],
                         'paper_account': identity, 'binding_lineage': ids, 'bindings': lineage}
             seen, cash_values, fills, checkpoints, pnl_snapshots = set(), set(), [], {}, {}
+            corporate_actions_by_id: dict[str, dict[str, Any]] = {}
             pnl_snapshot_keys: dict[str, tuple[datetime, str]] = {}
             for event in rows:
                 meta = event.get('metadata') or {}
@@ -1372,6 +1373,32 @@ class CanonicalFillHistoryReader:
                     # Fill-only cash replay cannot recreate daily margin/session
                     # settlement state. Presence of rows alone is insufficient.
                     return incomplete('paper_account_futures_recovery_requires_settlement_history')
+                elif kind == 'paper_corporate_action_adjusted':
+                    if meta.get('paper_account') not in (None, identity):
+                        return incomplete('paper_account_history_identity_mismatch')
+                    if meta.get('ledger_committed') is not True:
+                        return incomplete('paper_account_corporate_action_uncommitted')
+                    ca_kind = meta.get('kind')
+                    if ca_kind not in (None, 'cash_share'):
+                        return incomplete('paper_account_corporate_action_kind_unsupported')
+                    validated_ca, ca_err = validate_corporate_action_row(meta)
+                    if validated_ca is None:
+                        return incomplete(
+                            f'paper_account_{ca_err}'
+                            if ca_err and not ca_err.startswith('paper_account_')
+                            else (ca_err or 'paper_account_corporate_action_invalid')
+                        )
+                    created_at = event.get('created_at')
+                    if not isinstance(created_at, str) or not created_at.strip():
+                        return incomplete('paper_account_corporate_action_invalid')
+                    parsed_ca_at = datetime.fromisoformat(created_at.strip().replace('Z', '+00:00'))
+                    if parsed_ca_at.tzinfo is None or parsed_ca_at.utcoffset() is None:
+                        return incomplete('paper_account_corporate_action_invalid')
+                    aid = validated_ca['action_id']
+                    existing_ca = corporate_actions_by_id.get(aid)
+                    if existing_ca is not None and existing_ca != validated_ca:
+                        return incomplete('paper_account_corporate_action_conflict')
+                    corporate_actions_by_id[aid] = validated_ca
                 elif kind == 'pnl_snapshot':
                     metrics = event.get('metrics') or {}
                     if meta.get('paper_account') not in (None, identity):
@@ -1399,10 +1426,19 @@ class CanonicalFillHistoryReader:
                 return incomplete('paper_account_recorded_starting_cash_unavailable')
             # Validate each committed counter as well as the retained latest
             # checkpoint: missing terminal fills cannot look like a new account.
+            ordered_corporate_actions = [
+                corporate_actions_by_id[aid]
+                for aid in sorted(
+                    corporate_actions_by_id,
+                    key=lambda k: (corporate_actions_by_id[k]['effective_date'], k),
+                )
+            ]
             from services.execution.lean_runtime.paper_runtime import PaperExecutionAlgorithm
             initial_cash = next(iter(cash_values))
             replay = PaperExecutionAlgorithm._replay_account_fills(
-                identity, ids, fills, initial_cash, pnl_snapshots=pnl_snapshots,
+                identity, ids, fills, initial_cash,
+                pnl_snapshots=pnl_snapshots,
+                corporate_actions=ordered_corporate_actions or None,
             )
             for bid, (count, global_count) in checkpoints.items():
                 available = len(fills) if global_count else sum(
@@ -1422,6 +1458,8 @@ class CanonicalFillHistoryReader:
             }
             if pnl_snapshots:
                 result['pnl_snapshots'] = pnl_snapshots
+            if ordered_corporate_actions:
+                result['corporate_actions'] = ordered_corporate_actions
             return result
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
             reason = str(exc) if str(exc).startswith('paper_account_') else 'paper_account_history_unreadable'
