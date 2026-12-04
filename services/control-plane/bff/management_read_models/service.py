@@ -1896,6 +1896,11 @@ def _pulse_operator_scope(store: Any, bindings: List[Dict[str, Any]], directory:
             directory = shared_persona_directory_list(store, lambda: store.list_personas())
         if not isinstance(directory, list):
             raise ValueError("invalid persona directory")
+        # Narrow persona ports can return [] after an owner failure. Bindings
+        # that still reference personas make that empty directory unverifiable,
+        # rather than evidence of an empty trading roster.
+        if not directory and any(isinstance(b, dict) and b.get("persona_id") for b in bindings):
+            raise ValueError("persona directory missing for runtime bindings")
     except Exception:
         return [], {}, {"status": "unavailable", "persona_count": None, "runtime_count": None,
                         "by_stage": {}, "reason": "persona_directory_unavailable", "tenant_id": tenant}
@@ -2575,6 +2580,9 @@ def _pulse_comparison_scope(item: Dict[str, Any], metric: str) -> Optional[Dict[
         ):
             scope["period"] = {"basis": "return_on_capital"}
             scope["basis"] = "return_on_capital"
+            # The ratio is dimensionless; retain currency as a cohort key.
+            scope["currency"] = ctx["pnl_currency"]
+            scope["unit"] = "fraction"
     elif metric == "fill_rate":
         details = ctx.get("fill_rate_details") or {}
         window = details.get("window") or {}
@@ -4121,6 +4129,7 @@ class ManagementService:
             )
             admitted_health_bindings: List[Dict[str, Any]] = []
             health_personas_by_id: Dict[str, Dict[str, Any]] = {}
+            persona_directory_unavailable = False
             if has_persona_runtime_scope:
                 try:
                     fetched = shared_persona_directory_list(store, lambda: store.list_personas())
@@ -4157,9 +4166,15 @@ class ManagementService:
                     admitted_health_bindings = scope_res["admitted_bindings"]
                     health_personas_by_id = scope_res["personas_by_id"]
                 else:
-                    has_persona_runtime_scope = False
+                    # Do not substitute all-population bindings for an unknown
+                    # trading roster when the directory timed out or failed.
+                    persona_directory_unavailable = True
+                    group_surfaces["runtime"] = {
+                        "status": "degraded", "source": "persona_directory",
+                        "reason": "persona_directory_unavailable",
+                    }
 
-            if runtime_failed:
+            if runtime_failed or persona_directory_unavailable:
                 runtime_group = {
                     "group_id": "runtime",
                     "label": _HEALTH_GROUP_LABELS["runtime"],
@@ -5336,9 +5351,19 @@ class ManagementService:
                     wf.cancel()
             scope.__exit__(None, None, None)
 
+        completed_snapshot = dict(completed)
+        if (failures.get("meetings", {}).get("reason") == "read_timeout"
+                and not hasattr(store, "list_meetings")):
+            from services.control_plane.bff.meetings.client import cached_human_inbox_meeting_items
+            cached_items, cached_surface = cached_human_inbox_meeting_items(
+                snap, identity=identity, reason=failures["meetings"]["reason"],
+            )
+            if cached_surface.get("staleness", {}).get("served_from") == "cache":
+                completed_snapshot["meetings"] = cached_items, cached_surface
+
         return self.compose_human_inbox(
             snap,
-            completed=dict(completed),
+            completed=completed_snapshot,
             failures=failures,
             source_type=source_type,
             status=status,
@@ -5361,7 +5386,8 @@ class ManagementService:
                 else f"{key} was not read: {reason}; completed contributors are returned as a partial result."
             ),
             "snapshot_at": snap,
-            "staleness": {"served_from": "timeout_degraded", "last_known_at": snap},
+            "staleness": ({"served_from": "unavailable", "last_known_at": None} if key == "meetings"
+                          else {"served_from": "timeout_degraded", "last_known_at": snap}),
         }
 
     def _human_inbox_contributor_readers(
@@ -6087,6 +6113,10 @@ class ManagementService:
                 },
                 "latest_decision": latest_decision,
             })
+
+        if operator_scope.get("status") in {"unavailable", "partial"}:
+            cycle_surface_status = "unavailable" if operator_scope["status"] == "unavailable" else "degraded"
+            cycle_surface_reason = operator_scope.get("reason") or "operator_scope_unverified"
 
         surface: Dict[str, Any] = {
             "status": cycle_surface_status,

@@ -1,0 +1,328 @@
+{
+  "task_id": "TRADE-JOURNEY-CREATED-SORT-INDEX-20261202",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "problem_class": "RC6 / WP6.3",
+  "delivery_state": "source candidate; independent review, merge, deploy and hosted acceptance pending",
+  "scope": {
+    "migration": "services/trade_journey/migrations/005_add_journeys_first_occurred_indexes.sql",
+    "unchanged": [
+      "BFF list SQL",
+      "sort names and parameters",
+      "keyset cursors",
+      "migration runner",
+      "deploy workflows",
+      "existing indexes",
+      "problem register"
+    ]
+  },
+  "functional_evidence": {
+    "environment": "local disposable PostgreSQL 16-alpine; no VM/SSH/hosted access",
+    "row_count": 158131,
+    "scope": {
+      "tenant_id": "tenant-dev",
+      "environment": "paper"
+    },
+    "fixture": "acceptance/fixtures/hosted_trade_journeys_list_order_20261201.json",
+    "fixture_sha256": "5cec3b971c6bdd0703328a8abf929d21d818d895f7064dbc97235255d881d8bb",
+    "captured_rows": 30,
+    "synthetic_rows": 158101,
+    "synthetic_shape": "Preserves captured stage_coverage and current_identity_summary JSON structure, with separate capacity-only identifiers, older first/last event timestamps, and schema-default evidence/diagnostic summaries. Captured rows remain unmodified.",
+    "status_counts": {
+      "unreconciled": 111014,
+      "no_order": 36171,
+      "completed_with_variance": 6943,
+      "completed": 3774,
+      "failed": 202,
+      "expired": 16,
+      "open": 11
+    },
+    "distribution_note": "Coordinator hosted counts total 158142; reduce unreconciled by 11 for the specified 158131-row baseline, subtract the 30 captured rows from generated populations.",
+    "timings_ms": {
+      "default": 0.438,
+      "status": 0.361,
+      "status_open": 0.191,
+      "persona": 12.522,
+      "pulse": 8.935,
+      "created_desc": 0.293,
+      "created_asc": 0.309,
+      "created_status": 0.2,
+      "created_unreconciled": 0.277
+    },
+    "timing_policy": "Measured locally, never asserted; these are not hosted latency claims.",
+    "index_assertions": "created desc/asc and completed/unreconciled desc use the two 005 indexes, without Sort or any journeys Seq Scan; existing updated_at assertions preserved.",
+    "assertion_changes": [
+      "No existing assertion removed. Seq Scan guard strengthened to include Parallel Seq Scan.",
+      "Extended index identity test with both 005 definitions; retained checks on all old indexes.",
+      "Concurrent-wait validity helper additionally requires both 005 indexes; original 004 cases unchanged.",
+      "New upgrade test observes IF NOT EXISTS SQL on valid older indexes as expected no-ops. All preexisting index OIDs/relfilenodes remain unchanged, exactly two new index identities appear, and a second bootstrap preserves the complete identity map. Initial new-test assumption that runner skips IF NOT EXISTS statements was corrected to match the unchanged runner."
+    ],
+    "result": "87 distinct PostgreSQL regression cases passed across completed file-isolated batches: BFF 11, projection store 46, concurrent wait 26, bootstrap/no-churn 4. Reader inventory guard, storage manifest check and read-only probe also passed.",
+    "migration_sha256": "70b74b303588bcef7c321c511e23221eecb1b99a92dbe5044926df98ec2ded21",
+    "plan_summary": {
+      "default": {
+        "plan_nodes_preorder": "Limit > Index Scan",
+        "indexes": "idx_journeys_tenant_env_last_occurred_journey",
+        "scan_directions": "Forward",
+        "sort_nodes": 0,
+        "journeys_seq_scan_nodes": 0,
+        "actual_rows": 26
+      },
+      "status": {
+        "plan_nodes_preorder": "Limit > Index Scan",
+        "indexes": "idx_journeys_tenant_env_status_last_occurred_journey",
+        "scan_directions": "Forward",
+        "sort_nodes": 0,
+        "journeys_seq_scan_nodes": 0,
+        "actual_rows": 26
+      },
+      "status_open": {
+        "plan_nodes_preorder": "Limit > Index Scan",
+        "indexes": "idx_journeys_tenant_env_status_last_occurred_journey",
+        "scan_directions": "Forward",
+        "sort_nodes": 0,
+        "journeys_seq_scan_nodes": 0,
+        "actual_rows": 11
+      },
+      "persona": {
+        "plan_nodes_preorder": "Limit > Index Scan > Sort > Bitmap Heap Scan > BitmapOr > Bitmap Index Scan > Bitmap Index Scan > Bitmap Index Scan",
+        "indexes": "idx_identity_links_tenant_env_value_journey, idx_journeys_summary_gin, journeys_pkey",
+        "scan_directions": "Forward",
+        "sort_nodes": 1,
+        "journeys_seq_scan_nodes": 0,
+        "actual_rows": 8
+      },
+      "pulse": {
+        "plan_nodes_preorder": "Limit > Index Scan > Index Scan > Index Scan > Sort > Bitmap Heap Scan > BitmapOr > Bitmap Index Scan > Bitmap Index Scan > Bitmap Index Scan",
+        "indexes": "idx_identity_links_tenant_env_value_journey, idx_journeys_summary_gin, journeys_pkey",
+        "scan_directions": "Forward",
+        "sort_nodes": 1,
+        "journeys_seq_scan_nodes": 0,
+        "actual_rows": 2
+      },
+      "created_desc": {
+        "plan_nodes_preorder": "Limit > Index Scan",
+        "indexes": "idx_journeys_tenant_env_first_occurred_journey",
+        "scan_directions": "Forward",
+        "sort_nodes": 0,
+        "journeys_seq_scan_nodes": 0,
+        "actual_rows": 51
+      },
+      "created_asc": {
+        "plan_nodes_preorder": "Limit > Index Scan",
+        "indexes": "idx_journeys_tenant_env_first_occurred_journey",
+        "scan_directions": "Backward",
+        "sort_nodes": 0,
+        "journeys_seq_scan_nodes": 0,
+        "actual_rows": 51
+      },
+      "created_status": {
+        "plan_nodes_preorder": "Limit > Index Scan",
+        "indexes": "idx_journeys_tenant_env_status_first_occurred_journey",
+        "scan_directions": "Forward",
+        "sort_nodes": 0,
+        "journeys_seq_scan_nodes": 0,
+        "actual_rows": 51
+      },
+      "created_unreconciled": {
+        "plan_nodes_preorder": "Limit > Index Scan",
+        "indexes": "idx_journeys_tenant_env_status_first_occurred_journey",
+        "scan_directions": "Forward",
+        "sort_nodes": 0,
+        "journeys_seq_scan_nodes": 0,
+        "actual_rows": 51
+      }
+    }
+  },
+  "runtime_budget": {
+    "task": "TRADE-JOURNEY-CREATED-SORT-INDEX-20261202",
+    "migration": "services/trade_journey/migrations/005_add_journeys_first_occurred_indexes.sql",
+    "cadence": "two one-time concurrent index builds; maintained on every journey insert/update",
+    "count_at_hosted_scale": "2 indexes, each one entry per journey; hosted 158142 journeys in tenant-dev/paper",
+    "size": "estimated 14 MiB + 16 MiB at 158142 journeys, using the hosted 004 last_occurred_at indexes as analogues; new hosted sizes pending release",
+    "growth_per_day": "0-16 new journeys/day; about 0-3.2 KiB/day combined at the 30 MiB / 158142 row estimate, excluding page splits/bloat",
+    "cap": "one entry per journey per index; bounded by journeys row count; no separate retention cap",
+    "cleanup": "entries removed with journey deletion; indexes removed with table; no new cleanup job"
+  },
+  "validation": [
+    {
+      "command": "TRADE_JOURNEY_PLAN_EVIDENCE=/tmp/tj-created-plans.json timeout 120 /tmp/tj-created-sort-venv/bin/python -m pytest -q -x services/control-plane/bff/tests/test_trade_journey_list_event_order.py",
+      "exit_status": 0,
+      "result": "11 passed, 2 jsonschema deprecation warnings in 50.51s"
+    },
+    {
+      "command": "timeout 120 /tmp/tj-created-sort-venv/bin/python -m pytest -q -ra services/trade_journey/test_projection_store.py",
+      "exit_status": 0,
+      "result": "46 passed in 17.81s; includes 004/005 index identity and definition checks"
+    },
+    {
+      "command": "timeout 600 /tmp/tj-created-sort-venv/bin/python -m pytest -q -ra services/trade_journey/tests/test_projection_concurrent_index_wait.py",
+      "exit_status": 0,
+      "result": "26 passed in 317.34s; original bounds and all assertions retained"
+    },
+    {
+      "command": "timeout 180 /tmp/tj-created-sort-venv/bin/python -m pytest -q services/trade_journey/tests/test_projection_bootstrap_no_index_churn.py services/trade_journey/tests/test_projection_concurrent_index_wait.py::test_005_build_and_repair_wait_out_old_transaction",
+      "exit_status": 0,
+      "result": "6 passed in 38.51s"
+    },
+    {
+      "command": "python3 scripts/check_storage_manifest.py --output /tmp/tj-created-storage-check.json",
+      "exit_status": 0,
+      "result": {
+        "bound_status": {
+          "bounded": 36,
+          "unbounded": 19,
+          "unreviewed": 331
+        },
+        "discovered": {
+          "compose_path": 83,
+          "jsonl": 89,
+          "schema_table": 64,
+          "sqlite": 14,
+          "sqlite_connect": 15,
+          "table": 125
+        },
+        "entries": 386,
+        "failures": [],
+        "passed": true,
+        "schema_version": "storage_manifest_check.v1",
+        "waivers": 4
+      }
+    },
+    {
+      "command": "timeout 90 /tmp/tj-created-sort-venv/bin/python -m pytest -q scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory",
+      "exit_status": 0,
+      "result": "1 passed in 76.32s; no inventory changes required"
+    },
+    {
+      "command": "PYTHONPATH=\"$PWD\" timeout 120 /tmp/tj-created-sort-venv/bin/python /tmp/tj-created-probe-check.py",
+      "exit_status": 0,
+      "result": "Read-only probe passed against the same 158131-row capacity setup; all four required plans pass, 27 valid projection indexes, no invalid/_ccnew indexes"
+    },
+    {
+      "command": "git diff --check; python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --task-id TRADE-JOURNEY-CREATED-SORT-INDEX-20261202",
+      "exit_status": 0,
+      "result": "passed"
+    }
+  ],
+  "residual_findings": [
+    {
+      "id": "legacy-created-column-index",
+      "class": "RC6 / WP6.3",
+      "index": "idx_journeys_tenant_env_created_journey",
+      "finding": "No runtime journey query found ordering or filtering by the physical journeys.created_at column. No created_at-specific reader remains; retained index is not dropped.",
+      "reader_audit": [
+        {
+          "path": "services/control-plane/bff/trade_journey_projection_store.py:35",
+          "behavior": "_SORTS maps created_at names to first_occurred_at; page_journeys cursor tuple uses the same field; date filters use last_occurred_at."
+        },
+        {
+          "path": "services/control-plane/bff/trade_journey_projection_store.py:408",
+          "behavior": "_journey_page_query SELECTs the physical created_at column but orders/filters on event fields. _projection_from_journey at line 573 exposes first_occurred_at as snapshot.created_at."
+        },
+        {
+          "path": "services/control-plane/bff/trade_journey_projection_store.py:459",
+          "behavior": "get_journey SELECTs created_at, filters only tenant/environment/journey_id; no created_at predicate or order."
+        },
+        {
+          "path": "services/control-plane/bff/trade_journey_projection_store.py:433",
+          "behavior": "page_journeys COUNT(*) filters tenant/environment plus active filters; any suitable tenant/env prefix index, including the old created_at index, remains a possible planner-selected covering index. No query requires that old index specifically."
+        },
+        {
+          "path": "services/trade_journey/projection_store.py:2052",
+          "behavior": "execute_batch_transaction INSERTs journeys.created_at, preserves it on conflict; no order/filter reader."
+        },
+        {
+          "path": "services/trade_journey/migrations/001_create_trade_journey_projection_schema.sql:125",
+          "behavior": "Bootstrap retains CREATE INDEX IF NOT EXISTS for the old index; this is maintenance, not a query reader."
+        },
+        {
+          "path": "scripts/backfill_trade_journeys_from_telemetry.py:43",
+          "behavior": "ORDER BY created_at reads public.telemetry_events, not journeys; not a reader of the old index."
+        },
+        {
+          "path": "services/trade_journey/materializer.py:255",
+          "behavior": "Legacy in-memory snapshot.created_at is the minimum occurred_at; it is not the physical journeys.created_at column."
+        }
+      ],
+      "search_method": "rg on journeys/created_at/ORDER BY throughout services, scripts and acceptance; AST inspection of non-test SQL strings containing journeys; repository SQL/shell search. Runtime projection reader/writer, capacity, migration/reclassification, repair and hosted probe query paths inspected.",
+      "hosted_observation_source": "Task brief only: 29 MB, idx_scan=2, last scan 2026-12-01 06:26Z; not independently rechecked by this worker.",
+      "disposition": "Retain as required. Coordinator must attach the residual to RC6/WP6.3; any removal requires a separate read-usage and generic-prefix planner audit after rollout."
+    },
+    {
+      "id": "concurrent-regression-resource-headroom",
+      "class": "RC6 / WP6.3; existing PROJECTION-CONCURRENT-INDEX-WAIT-R2-20261201 validation",
+      "finding": "The unchanged 8-second two-index regression has only about 1.5 seconds left after its 6.5-second snapshot blocker. It failed once on the second 004 index while independent local capacity/upgrade batches ran; the same deadline case passed in the isolated concurrent suite. No runtime defect inferred from this transient local failure.",
+      "disposition": "Keep the original bound/assertions. Coordinator/reviewer should retain this test-resource sensitivity in the existing concurrent-index work package; use isolated PostgreSQL batches for reproduction. No out-of-scope runtime or test-budget change made."
+    }
+  ],
+  "build_input_inventory": {
+    "status": "unchanged; existing reader guard passed",
+    "reason": "Only runtime addition is a migration SQL file discovered by the existing MIGRATIONS_DIR glob. No runtime reader source or candidate test/evidence reader added; tests already read the same hosted fixture. New temporary migration copies exist only inside pytest tmp_path."
+  },
+  "hosted_acceptance": {
+    "status": "pending operator acceptance task after release",
+    "prerequisite": "Coordinator binds the exact hosted release containing this migration and confirms that release projection_bootstrap passed. No deployment or acceptance is claimed here.",
+    "read_only_probe_python": "import json\nimport os\nimport psycopg\nfrom services.control_plane.bff.trade_journey_projection_store import TradeJourneyProjectionStore\n\nschema = os.environ.get('PROJECTION_ACCEPTANCE_SCHEMA', 'trade_journey_projection')\ndsn = os.environ['LIFECYCLE_PROJECTION_DSN']\nreader = TradeJourneyProjectionStore(dsn, schema=schema, token_secret='read-only-plan-probe')\nexpected = {\n    'idx_journeys_tenant_env_first_occurred_journey': '(tenant_id, environment, first_occurred_at DESC, journey_id DESC)',\n    'idx_journeys_tenant_env_status_first_occurred_journey': '(tenant_id, environment, status, first_occurred_at DESC, journey_id DESC)',\n}\ndef walk(plan):\n    yield plan\n    for child in plan.get('Plans', []):\n        yield from walk(child)\nreports = {}\nwith psycopg.connect(dsn, autocommit=True, options='-c default_transaction_read_only=on -c statement_timeout=15000') as conn:\n    rows = conn.execute(\n        'SELECT c.relname, i.indisvalid, pg_get_indexdef(i.indexrelid) FROM pg_index i '\n        'JOIN pg_class c ON c.oid=i.indexrelid JOIN pg_namespace n ON n.oid=c.relnamespace '\n        'WHERE n.nspname=%s', (schema,)).fetchall()\n    indexes = {name: (valid, definition) for name, valid, definition in rows}\n    assert indexes and all(valid and '_ccnew' not in name for name, (valid, _) in indexes.items()), indexes\n    for name, columns in expected.items():\n        assert name in indexes and columns in indexes[name][1], (name, indexes)\n    for sort, status in [('created_at_desc', None), ('created_at_asc', None),\n                         ('created_at_desc', 'completed'), ('created_at_desc', 'unreconciled')]:\n        clauses, params = reader._journey_where(tenant_id='tenant-dev', environment='paper',\n                                               filters={'status': status} if status else {})\n        query, params = reader._journey_page_query(clauses, params, sort=sort, page_size=50)\n        report = conn.execute('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ' + query, params).fetchone()[0][0]\n        nodes = list(walk(report['Plan']))\n        index = list(expected)[1 if status else 0]\n        assert index in {node.get('Index Name') for node in nodes}, report\n        assert not any('Sort' in node['Node Type'] or\n                       ('Seq Scan' in node['Node Type'] and node.get('Relation Name') == 'journeys')\n                       for node in nodes), report\n        reports[sort + ':' + (status or 'all')] = report\nprint(json.dumps({'passed': True, 'indexes': indexes, 'plans': reports}, indent=2))\n",
+    "command": "python3 -c 'import json; exec(json.load(open(\"docs/deployment/evidence/TRADE-JOURNEY-CREATED-SORT-INDEX-20261202/evidence.json\"))[\"hosted_acceptance\"][\"read_only_probe_python\"])'",
+    "environment": "Use existing authorized read-only LIFECYCLE_PROJECTION_DSN; default schema trade_journey_projection, tenant-dev/paper. Do not print credentials. Worker only tests the probe against disposable local PostgreSQL.",
+    "assertions": [
+      "both 005 indexes valid with exact column ordering",
+      "no invalid or _ccnew indexes in projection schema",
+      "EXPLAIN ANALYZE for created desc/asc, completed desc and unreconciled desc uses expected new index with no Sort or journeys Seq Scan"
+    ],
+    "read_only": "Connection enforces default_transaction_read_only=on, autocommit, and a 15s per-statement timeout. Probe only reads catalogs and runs EXPLAIN ANALYZE SELECT; output goes to stdout.",
+    "local_probe_validation": "passed; four plans checked against the same PostgreSQL regression setup; this is functional proof only"
+  },
+  "source_base": "c7c9df1229839dad9694552d40681d3b249a7c7f",
+  "verification_history": [
+    {
+      "batch": "initial combined 87-test run",
+      "exit_status": 1,
+      "result": "83 passed, 4 failed in 390.48s; not counted as passed",
+      "failures": [
+        "New capacity test initially referenced uncaptured evidence_summary/diagnostic_summary keys; removed those references and retained schema defaults, as the existing fixture did. Final BFF file passed.",
+        "Local venv lacked asyncpg required by the unchanged receipt-prune async test; installed the declared BFF dependency. Final complete projection-store file passed.",
+        "Existing 004 test_blocker_released_after_sql_cutoff_but_inside_total_bound_succeeds reached its 8s bound on the second index while other capacity batches ran. No bound/assertion changed; full isolated concurrent-suite result recorded separately.",
+        "New upgrade spy initially assumed valid index CREATE IF NOT EXISTS statements were omitted. Corrected the new assertion to accept no-op statements and rely on complete before/after OID+relfilenode identity maps; final upgrade file passed."
+      ]
+    }
+  ],
+  "verification_environment": {
+    "python": "3.12",
+    "database": "disposable postgres:16-alpine Docker containers removed by fixture teardown",
+    "packages": [
+      "pytest",
+      "psycopg[binary]>=3.1,<4",
+      "fastapi",
+      "httpx",
+      "jsonschema",
+      "cryptography",
+      "python-multipart",
+      "PyYAML",
+      "asyncpg>=0.29,<1"
+    ]
+  },
+  "raw_evidence": {
+    "original_manifest": "e935cf20b71a12a695260de00984cd7298385863:docs/deployment/evidence/TRADE-JOURNEY-CREATED-SORT-INDEX-20261202/evidence.json",
+    "original_manifest_sha256": "e21e89f14a0841a54f0c4c5eac59bcf210bcd4f3aae1a7699f4a1aebfa21596a",
+    "plans_json_sha256": "044b590f23c7c98d29d17ab8718d2e26dfda96b801daab1b75e74f6d8d21e1c0",
+    "plans_digest_encoding": "UTF-8 json.dumps(original_manifest.functional_evidence.plans, sort_keys=True, separators=(comma, colon)); no trailing newline",
+    "recovery": "git show the original_manifest git object; full EXPLAIN reports remain in its functional_evidence.plans. Summary and timings are derived from those reports without rerunning queries.",
+    "local_probe_output": "/tmp/tj-created-probe-result.json",
+    "local_probe_output_sha256": "3aaf741ecd8c310a3cc2a6478881b7d535de8ad5949c1b21ed9ff3d95a6e0d05",
+    "local_probe_availability": "Ephemeral prior-dispatch output; re-run hosted_acceptance.command for a fresh report. No hosted result claimed."
+  },
+  "revision_validation": {
+    "scope": "Reviewer-requested evidence summarization only; runtime, migrations and tests unchanged from the previous task delivery. Reviewer corrected from stale Claude2 to canonical Claude.",
+    "base_refresh": "Merged origin/dev at 1f099df3c34cea08be785ba9b0d860f6798730ba before re-handoff.",
+    "checks": [
+      "python3 /tmp/tj-created-check-evidence.py: exact summary/digests/timings, retained probe and records, unchanged runtime/test diff, evidence <=400 lines",
+      "python3 scripts/check_storage_manifest.py --output /tmp/tj-created-revision-storage-check.json",
+      "git diff --check",
+      "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+      "python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --task-id TRADE-JOURNEY-CREATED-SORT-INDEX-20261202"
+    ],
+    "result": "Run results recorded in the review handoff; earlier PostgreSQL results above are preserved prior-dispatch evidence, not rerun claims."
+  }
+}

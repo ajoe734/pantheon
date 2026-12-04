@@ -7,6 +7,7 @@ Uses the stage's BFF URL and viewer client ID/secret, verifies its tenant via
 Daily storage growth zero; the stage owns its existing bounded stdout verdict.
 PnL currency comes from each runtime's ledger/position facts in the raw telemetry
 summary (the #7872 rule), never from the pulse; it adds no request.
+Return rankings use initial cash from that same exact ledger sample, in fractions.
 """
 from __future__ import annotations
 
@@ -25,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from services.control_plane.bff.persona_paper_enrollment import is_probe_or_test_persona
 from runpy import run_path
 from acceptance.trading_pulse_facts import (
-    number, ledger_currency, pnl_scope, source_stale, pnl_groups,
+    number, ledger_currency, pnl_scope, source_stale, pnl_groups, capital_return,
 )
 
 # The same stdlib-only owner rule used by persona_day under isolated Python.
@@ -169,7 +170,9 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
             continue
         raw = raws[key]
         bid = raw.get("binding_id") or raw.get("runtime_binding_id")
-        if raw.get("tenant_id") != tenant or bid != key[1]:
+        if (raw.get("tenant_id") != tenant or bid != key[1]
+                or raw.get("runtime_id") != key[0]
+                or (raw.get("pnl_binding_id") or bid) != key[1]):
             raise Unverifiable("independent_telemetry_scope_changed")
         ctx = row.get("performance_context") or {}
         raw_by_key[key] = raw
@@ -283,7 +286,7 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
         eligible_keys = set()
         for key, raw in raw_by_key.items():
             value = ((by_key.get(key, {}).get("telemetry_summary") or {}).get("metrics") or {}).get(metric)
-            stale_source = source_stale(raw)
+            stale_source = source_stale(raw, binding_id=key[1])
             comparable = pnl_scope(raw, expected[key].get("deployment_stage") or expected[key].get("deployment_mode"), key[1]) is not None if metric == "pnl" else bool(raw.get(metric + "_at") and (raw.get("window") or raw.get(metric + "_period_start_at") or (raw.get("pnl_period_start_at") if metric == "drawdown" else None)))
             if metric == "fill_rate":
                 window = (raw.get("fill_rate_details") or {}).get("window") or {}
@@ -302,9 +305,40 @@ def check(fetch, tenant, attempts=MAX_READ_ATTEMPTS, clock=time.monotonic, budge
             if key not in expected:
                 failures.append("ranked_identity_outside_scope")
                 continue
+            if key not in raw_by_key:
+                failures.append("ranked_identity_missing_from_pulse")
+                continue
             row = by_key.get(key) or {}
             metric = block.get("metric")
             value = ((row.get("telemetry_summary") or {}).get("metrics") or {}).get(metric)
+            if metric == "pnl":
+                raw = raw_by_key[key]
+                stage = expected[key].get("deployment_stage") or expected[key].get("deployment_mode")
+                economic_scope = pnl_scope(raw, stage, key[1])
+                rank_scope = item.get("comparison_scope") or {}
+                ctx = item.get("performance_context") or {}
+                if ctx.get("pnl_at") != raw.get("pnl_at"):
+                    raise Unverifiable("ranking_sample_changed_during_read")
+                if source_stale(raw, binding_id=key[1]):
+                    failures.append("ranked_comparison_scope_mismatch")
+                    continue
+                ratio = capital_return(raw, stage, key[1])
+                uses_return = rank_scope.get("basis") == "return_on_capital"
+                if uses_return and ratio is None:
+                    raise Unverifiable("independent_capital_evidence_missing")
+                unit = "fraction" if ratio is not None else currency[key]
+                if ratio is not None:
+                    value = ratio
+                else:
+                    value = raw.get("pnl")
+                if item.get("ranking_unit") != unit or rank_scope.get("unit") != unit:
+                    failures.append("ranked_unit_mismatch")
+                if economic_scope is None or (ratio is not None and (
+                        not uses_return or rank_scope.get("currency") != currency[key]
+                        or rank_scope.get("stage") != stage
+                        or rank_scope.get("definition") != economic_scope[4]
+                        or rank_scope.get("period") != {"basis": "return_on_capital"})):
+                    failures.append("ranked_comparison_scope_mismatch")
             if number(value) is None or not same(item.get("ranking_metric_value"), value):
                 failures.append("ranked_metric_mismatch")
             # Rankings deliberately avoid journey hydration; stable Persona

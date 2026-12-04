@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import contextvars
 import copy
 import asyncio
 import hashlib
@@ -19,7 +20,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel, Field
@@ -3271,20 +3272,116 @@ research_demand_store = ResearchDemandStore(store.data_dir / "research_demands.j
 query_plan_store = QueryPlanStore(store.data_dir / "collector_query_plans.json")
 
 
-def _load_template_search_governed_dataset(demand: Dict[str, Any]) -> Dict[str, Any]:
+_ACTIVE_TEMPLATE_SEARCH_AS_OF: contextvars.ContextVar[Optional[datetime]] = contextvars.ContextVar(
+    "template_search_as_of", default=None
+)
+
+
+def _normalize_utc(value: datetime) -> datetime:
+    return value.astimezone(timezone.utc) if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+def _parse_run_as_of(raw: Any) -> Optional[datetime]:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    return _normalize_utc(datetime.fromisoformat(raw.strip().replace("Z", "+00:00")))
+
+
+def _template_search_as_of(run: Optional[Mapping[str, Any]] = None) -> datetime:
+    """The run's own clock as the as-of time of a template search's governed dataset.
+
+    Preserves the persisted Research run timestamp (``run['created_at']``) whenever a run record is
+    available so restarting the same ``rrun-*`` across UTC midnight re-derives the identical settled
+    end day and PIT cutoff; falls back to ``utc_now()`` only when no run timestamp exists."""
+    if isinstance(run, Mapping):
+        persisted = _parse_run_as_of(run.get("created_at"))
+        if persisted is not None:
+            return persisted
+    return _normalize_utc(datetime.fromisoformat(utc_now().replace("Z", "+00:00")))
+
+
+def _active_template_search_run_for_demand(demand: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    demand_id = demand.get("demand_id")
+    if not demand_id:
+        return None
+    tenant_id = demand.get("tenant_id")
+    matching = [
+        r for r in get_store().list_runs()
+        if _is_template_search_run(r)
+        and not r.get("cancellation_fence")
+        and str(r.get("status") or "").lower() in ACTIVE_STATUSES
+        and (r.get("parameters") or {}).get("demand_id") == demand_id
+        and (tenant_id is None or r.get("tenant_id") == tenant_id)
+    ]
+    if not matching:
+        return None
+    matching.sort(key=_run_page_key)
+    return matching[0]
+
+
+def _template_search_market_policy():
+    """Replication-gate PIT history thresholds applied to template search only.
+
+    TEMPLATE-SEARCH-PIT-HISTORY-ELIGIBILITY-20261203: applies the existing replication gate minimums
+    (480 observed PIT bars and 730 calendar days) before liquidity ranking so newly listed high-liquidity
+    securities do not enter the 60-symbol dataset and fail every candidate before numerical evaluation.
+    Other governed-dataset consumers retain the default ``MarketPolicy()``."""
+    from services.research import governed_market_dataset as _governed
+    from services.research.replication.gate_config import GateConfig
+
+    return _governed.MarketPolicy(
+        min_history_days=GateConfig.DEFAULT_MIN_PIT_HISTORY_BARS,
+        min_history_calendar_days=GateConfig.DEFAULT_MIN_PIT_HISTORY_DAYS,
+    )
+
+
+def _load_template_search_governed_dataset(
+    demand: Dict[str, Any],
+    *,
+    as_of: Optional[datetime] = None,
+    run: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
     """Governed market dataset for template search, from the stored daily bars (read-only), or fail closed.
 
     TEMPLATE-SEARCH-MARKET-BOUNDARY-20261125: the symbol boundary is the governed market boundary
     (``governed_market_dataset.build_market_boundary``), not a persona list. The result carries
     ``market_boundary`` (counts and exclusion reasons) and ``boundary_exclusions`` (symbol -> reason).
     Readable ``<code>: <detail>`` reasons of ``GovernedMarketDatasetError`` are re-raised as ValueError.
-    This runs in the run's worker thread, never on an API event loop."""
+    This runs in the run's worker thread, never on an API event loop.
+
+    TEMPLATE-SEARCH-WINDOW-ENDS-PREVIOUS-DAY-20261203: the window ends at the settled end day of the run's own
+    clock (``governed_market_dataset.settled_end_day``, the rule card bindings use), preserving the run's
+    persisted ``created_at`` across restarts so a search never shifts window across UTC midnight or screens a
+    session whose suspension coverage has not landed yet; ``market_boundary.end_day`` records it. A store whose
+    newest session is too old for that end day is still refused with ``daily_bars_store_stale``.
+
+    TEMPLATE-SEARCH-PIT-HISTORY-ELIGIBILITY-20261203: enforces the replication gate minimums (480 bars and
+    730 calendar days) before liquidity ranking within the existing 60-symbol full-bar read cap, and verifies
+    each selected symbol's harvested PIT bars after the ``available_time`` filter before any trial is spent."""
     if _RETRAIN_DATASET_LOADER in (None, _default_retrain_dataset_loader):
         from services.research import governed_market_dataset as _governed
 
         try:
-            boundary = _governed.build_market_boundary()
-            dataset = _governed.dataset_for(boundary, strategy_id=str(demand["demand_id"]))
+            if as_of is not None:
+                resolved_as_of = _normalize_utc(as_of)
+            elif run is not None:
+                resolved_as_of = _template_search_as_of(run)
+            else:
+                active_as_of = _ACTIVE_TEMPLATE_SEARCH_AS_OF.get()
+                if active_as_of is not None:
+                    resolved_as_of = _normalize_utc(active_as_of)
+                else:
+                    resolved_as_of = _template_search_as_of(_active_template_search_run_for_demand(demand))
+            end_day = _governed.settled_end_day(resolved_as_of)
+            policy = _template_search_market_policy()
+            boundary = _governed.build_market_boundary(end_date=end_day, now=resolved_as_of, policy=policy)
+            _governed.refuse_stale_boundary(boundary, end_day)
+            dataset = _governed.dataset_for(
+                boundary,
+                strategy_id=str(demand["demand_id"]),
+                verify_pit_history=True,
+            )
+            dataset["market_boundary"]["end_day"] = end_day
             dataset["boundary_exclusions"] = dict(boundary.exclusions)
             return dataset
         except _governed.GovernedMarketDatasetError as exc:
@@ -3295,7 +3392,9 @@ def _load_template_search_governed_dataset(demand: Dict[str, Any]) -> Dict[str, 
     return dataset
 
 
-def _template_search_context(demand: Dict[str, Any]) -> Dict[str, Any]:
+def _template_search_context(
+    demand: Dict[str, Any], *, as_of: Optional[datetime] = None
+) -> Dict[str, Any]:
     """Read the persona identity, the governed market boundary and the registered templates from their owners.
 
     The persona owner read only proves the tenant and persona identity; ``market_scope`` and
@@ -3308,13 +3407,20 @@ def _template_search_context(demand: Dict[str, Any]) -> Dict[str, Any]:
         url=f"{persona_url}/api/personas/{urllib.parse.quote(demand['persona_id'], safe='')}")
     if persona.get("tenant_id") != tenant_id or persona.get("persona_id") != demand["persona_id"]:
         raise ValueError("template_mandate_owner_mismatch")
-    dataset = _load_template_search_governed_dataset(demand)
+    dataset = (
+        _load_template_search_governed_dataset(demand, as_of=as_of)
+        if as_of is not None
+        else _load_template_search_governed_dataset(demand)
+    )
     universe = sorted({str(r["instrument"]) for r in dataset.get("records") or []})
     registry_url = os.getenv("PANTHEON_REGISTRY_URL", "http://registry:8087").rstrip("/")
     templates = _retrain_call(
         step="template_registry", service="registry", method="GET", tenant_id=tenant_id,
         token_variable="RESEARCH_REGISTRY_SERVICE_TOKEN", url=f"{registry_url}/api/registry/alpha-templates?scope=time_series")
     return {"universe": universe, "dataset": dataset, "templates": templates}
+
+
+_default_template_search_context = _template_search_context
 
 
 def _is_template_search_run(run: Dict[str, Any]) -> bool:
@@ -3333,6 +3439,9 @@ def _execute_template_search(run_id: str, params: Dict[str, Any]) -> None:
                    if row["demand_id"] == params["demand_id"]), None)
     if not demand:
         raise _RetrainFailure("template_search", "research_demand_missing")
+    if _parse_run_as_of(run.get("created_at")) is None:
+        run["created_at"] = utc_now()
+    run_as_of = _template_search_as_of(run)
     run.update(status="running", updated_at=utc_now())
     store.put_run(run)
     from services.research.candidate_registration import TemplateCandidateRegistrar
@@ -3360,10 +3469,36 @@ def _execute_template_search(run_id: str, params: Dict[str, Any]) -> None:
         queue_store=q_store,
         backtest_run_store=backtest_store,
     )
-    search = TemplateDemandSearch(store=research_demand_store, gate=gate,
-                                  context_loader=_template_search_context, lock_path=data_dir / "template_search.lock",
+    captured_end_day: List[Optional[str]] = [None]
+
+    def _context_loader(target_demand: Dict[str, Any]) -> Dict[str, Any]:
+        if _template_search_context is _default_template_search_context:
+            context = _template_search_context(target_demand, as_of=run_as_of)
+        else:
+            context = _template_search_context(target_demand)
+        captured_end_day[0] = ((context.get("dataset") or {}).get("market_boundary") or {}).get("end_day")
+        return context
+
+    class _EndDayDemandStore:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(research_demand_store, name)
+
+        def record_template_search(
+            self, tenant_id: str, demand_id: str, record: Dict[str, Any], **kwargs: Any
+        ) -> Dict[str, Any]:
+            end_day = captured_end_day[0]
+            if end_day is not None and isinstance(record.get("survivorship"), dict):
+                record = {**record, "survivorship": {"end_day": end_day, **record["survivorship"]}}
+            return research_demand_store.record_template_search(tenant_id, demand_id, record, **kwargs)
+
+    search = TemplateDemandSearch(store=_EndDayDemandStore(), gate=gate,
+                                  context_loader=_context_loader, lock_path=data_dir / "template_search.lock",
                                   registrar=registrar, run_budget=1)
-    row = search.run(demand)
+    as_of_token = _ACTIVE_TEMPLATE_SEARCH_AS_OF.set(run_as_of)
+    try:
+        row = search.run(demand)
+    finally:
+        _ACTIVE_TEMPLATE_SEARCH_AS_OF.reset(as_of_token)
     result = (row.get("discovery") or {}).get("template_search") or {}
     run = get_run(run_id)
     if run.get("cancellation_fence"):

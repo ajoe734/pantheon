@@ -144,14 +144,38 @@ def test_repo_probes_dir_has_no_daily_state_probe():
 
 def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
     # identity passed; the persona-day daily probe is not a release probe, so it is not run at all.
+    repo_root = Path(__file__).resolve().parent.parent
+    stripped_env = {
+        k: v for k, v in os.environ.items()
+        if not k.startswith("ACCEPTANCE_") and k not in {
+            "PANTHEON_PERFORMANCE_STATE_ROOT", "PANTHEON_RUNTIME_MANAGER_URL",
+            "PANTHEON_TELEMETRY_URL", "PANTHEON_TELEMETRY_API_URL",
+            "PANTHEON_TELEMETRY_SERVICE_TOKEN", "SIGNAL_STORE_URL",
+            "SOURCE_INGEST_API_URL",
+        }
+    }
+    container_services_seen = []
+
+    def local_container_transport(remote_command, *, stdin_text, env, timeout):
+        for svc in ("source-ingest-scheduler", "paper-fleet-reconciler", "paper-signal-producer"):
+            if f"com.docker.compose.service={svc}" in remote_command:
+                container_services_seen.append(svc)
+                break
+        done = subprocess.run(
+            [sys.executable, "-c", stage.CONTAINER_PYTHON_BOOTSTRAP],
+            input=stdin_text, env=stripped_env, cwd=repo_root,
+            capture_output=True, text=True, timeout=timeout, check=False,
+        )
+        return done.returncode, done.stdout, done.stderr
+
     results = stage.run_stage(checks=[], probes=stage.discover_probes(
-        Path(__file__).resolve().parent.parent / "acceptance" / "probes"), identity=IDENT,
-        base_env={k: v for k, v in os.environ.items() if not k.startswith("ACCEPTANCE_") and k not in {
-            "PANTHEON_PERFORMANCE_STATE_ROOT", "PANTHEON_RUNTIME_MANAGER_URL", "PANTHEON_TELEMETRY_URL"}},
-        lease_held=False, identity_fn=OK)
+        repo_root / "acceptance" / "probes"), identity=IDENT,
+        base_env=stripped_env, lease_held=False,
+        container_transport=local_container_transport, identity_fn=OK)
     # Feature probes shipped in acceptance/probes skip without viewer credentials (exit 77).
     assert [r["id"] for r in results] == [
         "check:deployed-pair-identity",
+        "probe:cockpit-roster-under-concurrent-reads",
         "probe:daily-bars-volume",
         "probe:discovery-pipeline",
         "probe:meeting-action-followthrough",
@@ -161,6 +185,7 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
         "probe:mgmt-strategy-meeting-research-readable",
         "probe:paper-ledger-carry-across-bindings",
         "probe:paper-parked-decision-superseded",
+        "probe:paper-parked-operator-pause",
         "probe:paper-producer-functional",
         "probe:paper-risk-journey",
         "probe:paper-risk-policy-binding",
@@ -173,8 +198,15 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
         "probe:trade-journey-readable",
         "probe:trading-pulse-operator",
     ]
-    for probe_id in ("probe:paper-ledger-carry-across-bindings",
-                     "probe:paper-parked-decision-superseded", "probe:paper-producer-functional",
+    assert container_services_seen == [
+        "source-ingest-scheduler",
+        "paper-fleet-reconciler",
+        "paper-signal-producer",
+        "paper-signal-producer",
+    ]
+    for probe_id in ("probe:cockpit-roster-under-concurrent-reads",
+                     "probe:paper-ledger-carry-across-bindings",
+                     "probe:paper-parked-decision-superseded", "probe:paper-parked-operator-pause", "probe:paper-producer-functional",
                      "probe:paper-risk-journey", "probe:paper-risk-policy-binding",
                      "probe:persona-member-book-official-open",
                      "probe:persona-risk-profile-change", "probe:trade-journey-parked-expired",
@@ -183,6 +215,8 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
         assert risk_probe["status"] == "skipped" and risk_probe["exit_code"] == 77
     ledger_probe = next(r for r in results if r["id"] == "probe:paper-ledger-carry-across-bindings")
     assert ledger_probe["owner"] == "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202"
+    pause_probe = next(r for r in results if r["id"] == "probe:paper-parked-operator-pause")
+    assert pause_probe["owner"] == "PAPER-PAUSED-PARKED-RETENTION-20261203"
     assert "paper_account_read_only_inputs_unavailable" in ledger_probe["detail"]
     assert "probe:persona-day" not in {r["id"] for r in results}
     assert stage.verdict_status(results) == "passed"
@@ -1035,3 +1069,607 @@ def test_official_open_probe_without_credentials_exits_77():
     env = {k: v for k, v in os.environ.items() if not k.startswith("ACCEPTANCE_")}
     done = subprocess.run([sys.executable, str(_OO_PATH)], env=env, capture_output=True, text=True, timeout=30)
     assert done.returncode == 77 and "skipped" in done.stdout
+
+
+# --- hosted-container probe dispatch (DEV-ACCEPT-HOSTED-INPUT-PROBES-20261203) ---------------------
+
+_SSH_ENV = {
+    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+    "HOME": "/home/runner",
+    "DEV_DEPLOY_SSH_HOST": "203.0.113.10",
+    "DEV_DEPLOY_SSH_USER": "deploy",
+    "DEV_DEPLOY_SSH_KEY_FILE": "/tmp/fake/deploy_key",
+    "DEV_DEPLOY_SSH_KNOWN_HOSTS_FILE": "/tmp/fake/known_hosts",
+    "ACCEPTANCE_VIEWER_CLIENT_ID": "pantheon-dev-viewer-v1",
+    "ACCEPTANCE_VIEWER_CLIENT_SECRET": "runner-viewer-secret-xyz",
+    "EXTRA_TOKEN": "runner-extra-token-999",
+}
+
+
+def test_compose_service_header_parsing_and_repo_declarations(tmp_path):
+    """First of the two head-regression tests: parses # and // headers within 20 lines and rejects bad values."""
+    probe(tmp_path, "p_hash", "#!/usr/bin/env python3\n# acceptance-owner: OWN-1\n# acceptance-compose-service: paper-fleet-reconciler\n")
+    probe(tmp_path, "p_slash", "#!/usr/bin/env python3\n// acceptance-owner: OWN-2\n// acceptance-compose-service: source-ingest-scheduler\n")
+    probe(tmp_path, "p_runner", "#!/usr/bin/env python3\n# acceptance-owner: OWN-3\nprint('runner')\n")
+    probe(tmp_path, "p_late", "#!/usr/bin/env python3\n# acceptance-owner: OWN-4\n" + ("\n" * 20) + "# acceptance-compose-service: late-svc\n")
+    probe(tmp_path, "p_bad", "#!/usr/bin/env python3\n# acceptance-owner: OWN-5\n# acceptance-compose-service: ../bad;rm\n")
+    probe(tmp_path, "p_conflict", "#!/usr/bin/env python3\n# acceptance-owner: OWN-6\n"
+          "# acceptance-compose-service: svc-a\n# acceptance-compose-service: svc-b\n")
+
+    found = {p["id"]: p for p in stage.discover_probes(tmp_path)}
+    assert found["probe:p_hash"]["compose_service"] == "paper-fleet-reconciler"
+    assert found["probe:p_slash"]["compose_service"] == "source-ingest-scheduler"
+    assert found["probe:p_runner"]["compose_service"] is None
+    assert found["probe:p_late"]["compose_service"] is None
+    assert found["probe:p_bad"]["compose_service"] is None and found["probe:p_bad"]["compose_service_error"]
+    assert found["probe:p_conflict"]["compose_service"] is None and found["probe:p_conflict"]["compose_service_error"]
+    assert stage.read_compose_service(tmp_path / "p_hash") == "paper-fleet-reconciler"
+
+    # Invalid/conflicting compose headers fail closed and never silently fall back to the runner.
+    runner_calls = []
+    results = stage.run_stage(
+        checks=[], probes=[found["probe:p_bad"], found["probe:p_conflict"]],
+        identity=IDENT, base_env=_SSH_ENV, lease_held=False,
+        runner=lambda argv, env, timeout: runner_calls.append(argv) or (0, ""),
+        identity_fn=OK,
+    )
+    assert runner_calls == []
+    assert all(r["status"] == "failed" for r in results[1:])
+
+    # The four hosted-input probes in the repository declare their exact compose services; all others stay runner-side.
+    repo_probes = {p["id"]: p for p in stage.discover_probes(Path(__file__).resolve().parent.parent / "acceptance" / "probes")}
+    expected_container = {
+        "probe:paper-ledger-carry-across-bindings": "paper-fleet-reconciler",
+        "probe:paper-parked-decision-superseded": "paper-signal-producer",
+        "probe:paper-parked-operator-pause": "paper-signal-producer",
+        "probe:daily-bars-volume": "source-ingest-scheduler",
+    }
+    assert {pid: p["compose_service"] for pid, p in repo_probes.items() if p["compose_service"]} == expected_container
+    assert stage.plan([], list(repo_probes.values()))["container_probes"] == 4
+
+
+def test_runner_versus_container_dispatch_streams_probe_and_acceptance_helpers_without_secrets(tmp_path):
+    """Second of the two head-regression tests: runner probes stay local; container probes stream over fake transport."""
+    acc_dir = tmp_path / "acceptance"
+    probes_dir = acc_dir / "probes"
+    probes_dir.mkdir(parents=True)
+    (acc_dir / "sample_helper.py").write_text(
+        "import os\n"
+        "def helper_value():\n"
+        "    return os.environ.get('CONTAINER_ONLY_INPUT', 'missing')\n",
+        encoding="utf-8",
+    )
+    probe(probes_dir, "local_probe", "#!/bin/sh\n# acceptance-owner: OWN-LOCAL\necho local-ok\n")
+    probe(probes_dir, "container_probe", (
+        "#!/usr/bin/env python3\n"
+        "# acceptance-owner: OWN-CONT\n"
+        "# acceptance-compose-service: source-ingest-scheduler\n"
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "sys.path.insert(0, str(Path(__file__).resolve().parents[2]))\n"
+        "from acceptance.sample_helper import helper_value\n"
+        "from services.service_token_file import configured_service_token\n"
+        "assert 'ACCEPTANCE_VIEWER_CLIENT_SECRET' not in os.environ\n"
+        "assert 'EXTRA_TOKEN' not in os.environ\n"
+        "print(f'ok:{helper_value()}:{configured_service_token(\"CONTAINER_SVC_TOKEN\")}')\n"
+    ))
+
+    runner_calls = []
+    transport_calls = []
+
+    # Simulated container filesystem: ONLY services/ exists (no acceptance/ directory on disk),
+    # proving acceptance.* comes from stdin while services.* comes from the deployed image, with zero writes.
+    fake_container_fs = tmp_path / "container_workspace"
+    fake_container_fs.mkdir()
+    os.symlink(Path(__file__).resolve().parent.parent / "services", fake_container_fs / "services")
+    before_entries = sorted(p.name for p in fake_container_fs.iterdir())
+
+    def fake_runner(argv, env, timeout):
+        runner_calls.append(argv)
+        return 0, "local-ok"
+
+    def fake_transport(remote_command, *, stdin_text, env, timeout):
+        transport_calls.append({"cmd": remote_command, "stdin": stdin_text, "env": dict(env), "timeout": timeout})
+        container_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "CONTAINER_ONLY_INPUT": "from-container",
+            "CONTAINER_SVC_TOKEN": "in-container-secret-777",
+        }
+        done = subprocess.run(
+            [sys.executable, "-c", stage.CONTAINER_PYTHON_BOOTSTRAP],
+            input=stdin_text, env=container_env, cwd=fake_container_fs,
+            capture_output=True, text=True, timeout=timeout, check=False,
+        )
+        return done.returncode, done.stdout, done.stderr
+
+    results = stage.run_stage(
+        checks=[], probes=stage.discover_probes(probes_dir), identity=IDENT,
+        base_env=_SSH_ENV, lease_held=False,
+        runner=fake_runner, container_transport=fake_transport, identity_fn=OK,
+    )
+    by_id = {r["id"]: r for r in results}
+    assert len(runner_calls) == 1 and runner_calls[0][0].endswith("local_probe")
+    assert len(transport_calls) == 1
+
+    call = transport_calls[0]
+    assert "com.docker.compose.project=pantheon" in call["cmd"]
+    assert "com.docker.compose.service=source-ingest-scheduler" in call["cmd"]
+    assert "docker exec -i" in call["cmd"]
+    assert " -e " not in call["cmd"]
+    assert "runner-viewer-secret-xyz" not in call["cmd"] and "runner-extra-token-999" not in call["cmd"]
+    assert "ACCEPTANCE_VIEWER_CLIENT_SECRET" not in call["env"]
+    assert "ACCEPTANCE_VIEWER_CLIENT_ID" not in call["env"]
+    assert "EXTRA_TOKEN" not in call["env"]
+    assert call["env"]["DEV_DEPLOY_SSH_HOST"] == "203.0.113.10"
+
+    streamed = json.loads(call["stdin"])
+    assert set(streamed["modules"]) == {"acceptance.sample_helper"}
+    assert "services" not in " ".join(streamed["modules"])
+    assert sorted(p.name for p in fake_container_fs.iterdir()) == before_entries  # nothing written to container disk
+
+    assert by_id["probe:local_probe"]["status"] == "passed"
+    assert by_id["probe:container_probe"]["status"] == "passed"
+    # Container-side secret was redacted before leaving the container while non-secret output stayed intact.
+    assert by_id["probe:container_probe"]["detail"] == "ok:from-container:[redacted]"
+    assert "in-container-secret-777" not in json.dumps(results)
+
+
+def test_container_probe_exit_mapping_timeout_and_verdict(tmp_path):
+    probes_dir = tmp_path / "probes"
+    probes_dir.mkdir()
+    for name in ("p_ok", "p_skip", "p_fail", "p_timeout"):
+        probe(probes_dir, name, f"#!/usr/bin/env python3\n# acceptance-owner: OWN-{name}\n# acceptance-compose-service: paper-signal-producer\n")
+
+    outcomes = {
+        "p_ok": (0, '{"status": "passed"}\n', ""),
+        "p_skip": (77, '{"exit_code": 77, "waiting": ["natural_sample_pending"]}\n', ""),
+        "p_fail": (3, "", "assertion failed\n"),
+        "p_timeout": (124, "", ""),
+    }
+
+    def fake_transport(remote_command, *, stdin_text, env, timeout):
+        payload = json.loads(stdin_text)
+        name = Path(payload["probe_rel_path"]).name
+        return outcomes[name]
+
+    results = stage.run_stage(
+        checks=[], probes=stage.discover_probes(probes_dir), identity=IDENT,
+        base_env=_SSH_ENV, lease_held=False, container_transport=fake_transport, identity_fn=OK,
+    )
+    by_id = {r["id"]: r for r in results}
+    assert by_id["probe:p_ok"]["status"] == "passed" and by_id["probe:p_ok"]["exit_code"] == 0
+    assert by_id["probe:p_skip"]["status"] == "skipped" and by_id["probe:p_skip"]["exit_code"] == 77
+    assert by_id["probe:p_fail"]["status"] == "failed" and by_id["probe:p_fail"]["exit_code"] == 3
+    assert by_id["probe:p_timeout"]["status"] == "failed" and by_id["probe:p_timeout"]["exit_code"] == 124
+    assert "timed out after" in by_id["probe:p_timeout"]["detail"]
+
+    verdict = stage.build_verdict(status=stage.verdict_status(results), results=results, identity=IDENT, run={})
+    assert verdict["acceptance"] == "failed"
+    assert {(f["id"], f["owner"]) for f in verdict["failed"]} == {("probe:p_fail", "OWN-p_fail"), ("probe:p_timeout", "OWN-p_timeout")}
+
+
+@pytest.mark.parametrize("case, transport_result, expected_reason", [
+    ("missing_container_marker",
+     (253, "", "__PANTHEON_STAGE_CONTAINER_UNAVAILABLE__:paper-signal-producer\n"),
+     "probe_container_unavailable"),
+    ("docker_exec_not_running",
+     (125, "", "Error response from daemon: Container deadbeef is not running\n"),
+     "probe_container_unavailable"),
+    ("docker_ps_failed",
+     (254, "", "__PANTHEON_STAGE_TRANSPORT_FAILED__:docker_ps_failed\n"),
+     "probe_transport_failed"),
+    ("ssh_helper_error",
+     (2, "", "[dev-vm-ssh] ERROR: DEV_DEPLOY_SSH_KEY_FILE is required\n"),
+     "probe_transport_failed"),
+    ("ssh_exit_255",
+     (255, "", "ssh: connect to host 203.0.113.10 port 22: Connection timed out\n"),
+     "probe_transport_failed"),
+    ("docker_exec_daemon_error",
+     (125, "", "Cannot connect to the Docker daemon\n"),
+     "probe_transport_failed"),
+])
+def test_container_unavailable_and_transport_failures_are_failed_never_skipped(tmp_path, case, transport_result, expected_reason):
+    probes_dir = tmp_path / "probes"
+    probes_dir.mkdir()
+    probe(probes_dir, "p", "#!/usr/bin/env python3\n# acceptance-owner: OWN-P\n# acceptance-compose-service: paper-signal-producer\n")
+
+    results = stage.run_stage(
+        checks=[], probes=stage.discover_probes(probes_dir), identity=IDENT,
+        base_env=_SSH_ENV, lease_held=False,
+        container_transport=lambda *a, **k: transport_result, identity_fn=OK,
+    )
+    entry = results[-1]
+    assert entry["status"] == "failed", case
+    assert entry["reason"] == expected_reason, case
+    assert expected_reason in entry["detail"], case
+    assert stage.verdict_status(results) == "failed", case
+
+
+def test_container_probe_without_configured_ssh_transport_fails_closed_never_skips(tmp_path):
+    probes_dir = tmp_path / "probes"
+    probes_dir.mkdir()
+    probe(probes_dir, "p", "#!/usr/bin/env python3\n# acceptance-owner: OWN-P\n# acceptance-compose-service: paper-fleet-reconciler\n")
+
+    results = stage.run_stage(
+        checks=[], probes=stage.discover_probes(probes_dir), identity=IDENT,
+        base_env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")}, lease_held=False, identity_fn=OK,
+    )
+    entry = results[-1]
+    assert entry["status"] == "failed"
+    assert entry["reason"] == "probe_transport_failed"
+    assert "DEV_DEPLOY_SSH_HOST" in entry["detail"]
+    assert stage.verdict_status(results) == "failed"
+
+
+def test_container_probe_output_is_redacted_and_clipped(tmp_path):
+    probes_dir = tmp_path / "probes"
+    probes_dir.mkdir()
+    probe(probes_dir, "p", "#!/usr/bin/env python3\n# acceptance-owner: OWN-P\n# acceptance-compose-service: paper-fleet-reconciler\n")
+
+    huge = ("a" * 2500) + " leak runner-viewer-secret-xyz and runner-extra-token-999"
+    results = stage.run_stage(
+        checks=[], probes=stage.discover_probes(probes_dir), identity=IDENT,
+        base_env=_SSH_ENV, lease_held=False,
+        container_transport=lambda *a, **k: (1, huge, ""), identity_fn=OK,
+    )
+    verdict = stage.build_verdict(status=stage.verdict_status(results), results=results, identity=IDENT, run={})
+    text = json.dumps(verdict)
+    assert "runner-viewer-secret-xyz" not in text
+    assert "runner-extra-token-999" not in text
+    assert "[redacted]" in results[-1]["detail"]
+    assert len(results[-1]["detail"]) == stage.DETAIL_LIMIT
+
+
+def test_remote_shell_command_skips_oneoff_and_reports_unavailable_and_docker_error(tmp_path):
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    docker_shim = fake_bin / "docker"
+    docker_shim.write_text(
+        "#!/bin/sh\n"
+        "if [ \"$1\" = ps ]; then\n"
+        "  case \"$FAKE_DOCKER_MODE\" in\n"
+        "    steady) printf 'oneoff111|True\\nsteady222|False\\n'; exit 0 ;;\n"
+        "    oneoff_only) printf 'oneoff111|True\\n'; exit 0 ;;\n"
+        "    empty) exit 0 ;;\n"
+        "    error) echo 'daemon unreachable' >&2; exit 1 ;;\n"
+        "  esac\n"
+        "fi\n"
+        "if [ \"$1\" = exec ]; then\n"
+        "  shift\n"
+        "  [ \"$1\" = -i ] && shift\n"
+        "  cid=\"$1\"; shift\n"
+        "  printf 'cid=%s ' \"$cid\"\n"
+        "  exec \"$@\"\n"
+        "fi\n"
+        "exit 99\n",
+        encoding="utf-8",
+    )
+    docker_shim.chmod(0o755)
+    cmd = stage.build_container_remote_command(
+        "paper-signal-producer", exec_argv=[sys.executable, "-c", "import sys; print('stdin=' + sys.stdin.read().strip())"], timeout=15,
+    )
+    base = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}"}
+
+    steady = subprocess.run(["/bin/sh", "-c", cmd], input="hello\n", env={**base, "FAKE_DOCKER_MODE": "steady"},
+                            capture_output=True, text=True, timeout=15, check=False)
+    assert steady.returncode == 0 and steady.stdout.strip() == "cid=steady222 stdin=hello"
+
+    for mode in ("oneoff_only", "empty"):
+        unavail = subprocess.run(["/bin/sh", "-c", cmd], input="", env={**base, "FAKE_DOCKER_MODE": mode},
+                                 capture_output=True, text=True, timeout=15, check=False)
+        assert unavail.returncode == stage.CONTAINER_UNAVAILABLE_EXIT
+        assert f"{stage.CONTAINER_UNAVAILABLE_MARKER}paper-signal-producer" in unavail.stderr
+
+    err = subprocess.run(["/bin/sh", "-c", cmd], input="", env={**base, "FAKE_DOCKER_MODE": "error"},
+                         capture_output=True, text=True, timeout=15, check=False)
+    assert err.returncode == stage.CONTAINER_TRANSPORT_EXIT
+    assert f"{stage.CONTAINER_TRANSPORT_MARKER}docker_ps_failed" in err.stderr
+
+
+def _assert_pid_gone(pid: int, *, wait_seconds: float = 1.0) -> None:
+    import time as _time
+    deadline = _time.monotonic() + wait_seconds
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        if _time.monotonic() >= deadline:
+            pytest.fail(f"in-container probe process {pid} survived timeout")
+        _time.sleep(0.05)
+
+
+def test_container_timeout_terminates_in_container_probe_and_children_without_disk_writes(tmp_path):
+    """Regression for PR #8381 P2: timeout must terminate the probe and its process group inside the container
+    (not only the VM docker exec client), leave no timer process behind, and write nothing to container disk."""
+    import signal as _signal
+    import time as _time
+
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    container_dir = tmp_path / "container_fs"
+    container_dir.mkdir()
+    docker_shim = fake_bin / "docker"
+    docker_shim.write_text(
+        f"#!{sys.executable}\n"
+        "import os, signal, subprocess, sys\n"
+        "if len(sys.argv) > 1 and sys.argv[1] == 'ps':\n"
+        "    sys.stdout.write('steady222|False\\n')\n"
+        "    sys.exit(0)\n"
+        "if len(sys.argv) > 1 and sys.argv[1] == 'exec':\n"
+        "    args = sys.argv[2:]\n"
+        "    if args and args[0] == '-i':\n"
+        "        args = args[1:]\n"
+        "    _cid, cmd = args[0], args[1:]\n"
+        "    # Real docker exec does not forward client signals into the container.\n"
+        "    signal.signal(signal.SIGTERM, lambda *_: os._exit(143))\n"
+        "    signal.signal(signal.SIGINT, lambda *_: os._exit(130))\n"
+        "    proc = subprocess.Popen(cmd, start_new_session=True, cwd=os.environ['FAKE_CONTAINER_DIR'])\n"
+        "    sys.exit(proc.wait())\n"
+        "sys.exit(99)\n",
+        encoding="utf-8",
+    )
+    docker_shim.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+        "FAKE_CONTAINER_DIR": str(container_dir),
+        "TMPDIR": str(container_dir),
+    }
+    tracked_pids: list[int] = []
+    try:
+        # 1. Hanging probe (same shape as real-Docker repro): must exit 124 and kill the probe process.
+        cmd_hang = stage.build_container_remote_command(
+            "paper-signal-producer",
+            exec_argv=["sh", "-c", "echo probe_pid=$$; exec sleep 20 >/dev/null 2>&1"],
+            timeout=1,
+        )
+        res_hang = subprocess.run(["/bin/sh", "-c", cmd_hang], input="", env=env,
+                                  capture_output=True, text=True, timeout=12, check=False)
+        assert res_hang.returncode == 124, res_hang.stderr
+        probe_pid = int(res_hang.stdout.strip().split("probe_pid=", 1)[1].splitlines()[0])
+        tracked_pids.append(probe_pid)
+        _assert_pid_gone(probe_pid)
+
+        # 2. SIGTERM-ignoring grandchild: grace expires and SIGKILL terminates the entire process group.
+        cmd_stubborn = stage.build_container_remote_command(
+            "paper-signal-producer",
+            exec_argv=["sh", "-c", "(trap '' TERM; exec sleep 20 >/dev/null 2>&1) & echo child_pid=$!; wait"],
+            timeout=1,
+        )
+        res_stubborn = subprocess.run(["/bin/sh", "-c", cmd_stubborn], input="", env=env,
+                                      capture_output=True, text=True, timeout=12, check=False)
+        assert res_stubborn.returncode == 124, res_stubborn.stderr
+        child_pid = int(res_stubborn.stdout.strip().split("child_pid=", 1)[1].splitlines()[0])
+        tracked_pids.append(child_pid)
+        _assert_pid_gone(child_pid)
+
+        # 3. Streamed Python probe (CONTAINER_PYTHON_BOOTSTRAP) hanging past timeout: killed, mapped to
+        # failed/124, and partial output is redacted before reaching the verdict.
+        probes_dir = tmp_path / "probes"
+        probes_dir.mkdir()
+        py_probe = probe(probes_dir, "hang_py", (
+            "#!/usr/bin/env python3\n"
+            "# acceptance-owner: OWN-HANG\n"
+            "# acceptance-compose-service: paper-signal-producer\n"
+            "import os, time\n"
+            "os.write(1, f'py_pid={os.getpid()} leak=runner-viewer-secret-xyz\\n'.encode())\n"
+            "time.sleep(20)\n"
+        ))
+        py_stdout_holder: list[str] = []
+
+        def detached_transport(remote_command, *, stdin_text, env, timeout):
+            done = subprocess.run(["/bin/sh", "-c", remote_command], input=stdin_text, env={**env, **transport_base},
+                                  capture_output=True, text=True, timeout=timeout + 15, check=False)
+            py_stdout_holder.append(done.stdout)
+            return done.returncode, done.stdout, done.stderr
+
+        transport_base = env
+        status, code, detail, reason = stage._run_container_probe(
+            {"id": "probe:hang_py", "kind": "probe", "path": py_probe, "owner": "OWN-HANG",
+             "executable": True, "compose_service": "paper-signal-producer"},
+            base_env=_SSH_ENV, probe_env=_SSH_ENV, timeout=1, transport=detached_transport,
+        )
+        assert status == "failed" and code == 124 and reason == ""
+        assert "timed out after 1s" in detail
+        assert "runner-viewer-secret-xyz" not in detail and "[redacted]" in detail
+        py_pid = int(py_stdout_holder[0].strip().split("py_pid=", 1)[1].split()[0])
+        tracked_pids.append(py_pid)
+        _assert_pid_gone(py_pid)
+
+        # 4. Fast exit with stdin streaming + long timeout: preserves exit code/stdin, exits quickly,
+        # kills its timer immediately, and writes nothing to the container filesystem.
+        cmd_fast = stage.build_container_remote_command(
+            "paper-signal-producer", exec_argv=["sh", "-c", "cat; exit 77"], timeout=47,
+        )
+        started = _time.monotonic()
+        res_fast = subprocess.run(["/bin/sh", "-c", cmd_fast], input="stream-ok\n", env=env,
+                                  capture_output=True, text=True, timeout=10, check=False)
+        elapsed = _time.monotonic() - started
+        assert res_fast.returncode == 77 and res_fast.stdout == "stream-ok\n" and elapsed < 5.0
+        # Verify no lingering 'sleep 47' timer process owned by our uid survived.
+        proc_root = Path("/proc")
+        if proc_root.is_dir():
+            my_uid = os.getuid()
+            for entry in proc_root.iterdir():
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    if entry.stat().st_uid != my_uid:
+                        continue
+                    cmdline = (entry / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip()
+                except OSError:
+                    continue
+                assert cmdline != "sleep 47", f"watchdog timer survived fast exit: pid={entry.name}"
+
+        assert list(container_dir.iterdir()) == []
+    finally:
+        for pid in tracked_pids:
+            try:
+                os.kill(pid, _signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+def test_real_hosted_input_probes_execute_via_stdin_bootstrap_with_compose_env_names(tmp_path):
+    """End-to-end proof that daily-bars-volume and paper-parked-decision-superseded work with their real
+    compose container env names (SOURCE_INGEST_API_URL; PANTHEON_TELEMETRY_API_URL + PANTHEON_TELEMETRY_SERVICE_TOKEN
+    + PANTHEON_TENANT_ID) when streamed on stdin into a workspace without acceptance/ on disk."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+
+    repo_root = Path(__file__).resolve().parent.parent
+    fake_ws = tmp_path / "ws"
+    fake_ws.mkdir()
+    os.symlink(repo_root / "services", fake_ws / "services")
+
+    seen_requests = []
+
+    class FixtureHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen_requests.append((self.path, self.headers.get("Authorization"), self.headers.get("X-Tenant-Id")))
+            if self.path == "/api/source-ingest/health":
+                body = json.dumps({
+                    "daily_bars": {
+                        "volume": {
+                            "days_over_threshold": 0, "days": [],
+                            "examined_days": 60, "stored_days": 484,
+                            "unretained_days": 0, "completion_failed": False,
+                        }
+                    }
+                }).encode("utf-8")
+            elif self.path.startswith("/api/runtime-fleet/desired-state"):
+                body = json.dumps({"bindings": [], "excluded": []}).encode("utf-8")
+            elif self.path == "/api/runtime-bindings":
+                body = json.dumps({"bindings": []}).encode("utf-8")
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_):
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), FixtureHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{server.server_port}"
+    try:
+        # 1. daily-bars-volume streamed on stdin with source-ingest-scheduler's SOURCE_INGEST_API_URL
+        dbv_path = repo_root / "acceptance" / "probes" / "daily-bars-volume"
+        _, dbv_stdin = stage._probe_exec_plan(dbv_path, dbv_path.read_text(encoding="utf-8"))
+        dbv_run = subprocess.run(
+            [sys.executable, "-c", stage.CONTAINER_PYTHON_BOOTSTRAP],
+            input=dbv_stdin, cwd=fake_ws,
+            env={"PATH": os.environ.get("PATH", ""), "SOURCE_INGEST_API_URL": base_url},
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert dbv_run.returncode == 0, dbv_run.stdout + dbv_run.stderr
+        assert "passed: days over 5% null traded value: 0" in dbv_run.stdout
+
+        # 2. paper-parked-decision-superseded streamed on stdin with paper-signal-producer's env vars
+        sup_path = repo_root / "acceptance" / "probes" / "paper-parked-decision-superseded"
+        _, sup_stdin = stage._probe_exec_plan(sup_path, sup_path.read_text(encoding="utf-8"))
+        sup_run = subprocess.run(
+            [sys.executable, "-c", stage.CONTAINER_PYTHON_BOOTSTRAP],
+            input=sup_stdin, cwd=fake_ws,
+            env={
+                "PATH": os.environ.get("PATH", ""),
+                "SIGNAL_STORE_URL": "redis://signal-store:6379",
+                "PANTHEON_RUNTIME_MANAGER_URL": base_url,
+                "PANTHEON_RUNTIME_MANAGER_TOKEN": "runtime-control-internal",
+                "PANTHEON_TELEMETRY_API_URL": base_url,
+                "PANTHEON_TELEMETRY_SERVICE_TOKEN": "telemetry-service-internal",
+                "PANTHEON_TENANT_ID": "tenant-dev",
+            },
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert sup_run.returncode == 77, sup_run.stdout + sup_run.stderr
+        sup_report = json.loads(sup_run.stdout)
+        # Natural wait (no retired bindings), NOT "missing read-only probe configuration".
+        assert sup_report["retired_bindings"] == [] and sup_report["waiting"] == []
+        assert "missing read-only probe configuration" not in sup_run.stdout
+
+        # 3. paper-parked-operator-pause streamed on stdin with paper-signal-producer's env vars
+        pause_path = repo_root / "acceptance" / "probes" / "paper-parked-operator-pause"
+        _, pause_stdin = stage._probe_exec_plan(pause_path, pause_path.read_text(encoding="utf-8"))
+        pause_run = subprocess.run(
+            [sys.executable, "-c", stage.CONTAINER_PYTHON_BOOTSTRAP],
+            input=pause_stdin, cwd=fake_ws,
+            env={
+                "PATH": os.environ.get("PATH", ""),
+                "SIGNAL_STORE_URL": "redis://signal-store:6379",
+                "PANTHEON_RUNTIME_MANAGER_URL": base_url,
+                "PANTHEON_RUNTIME_MANAGER_TOKEN": "runtime-control-internal",
+                "PANTHEON_TENANT_ID": "tenant-dev",
+            },
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert pause_run.returncode == 77, pause_run.stdout + pause_run.stderr
+        pause_report = json.loads(pause_run.stdout)
+        assert pause_report["decisions"] == [] and pause_report["waiting"] == []
+        assert "missing read-only probe configuration" not in pause_run.stdout
+
+        # 4. paper-ledger-carry-across-bindings streamed on stdin with paper-fleet-reconciler's env vars:
+        # verifies stdin streaming preserves len(sys.argv)==1 and reads PANTHEON_PERFORMANCE_STATE_ROOT / URLs.
+        led_path = repo_root / "acceptance" / "probes" / "paper-ledger-carry-across-bindings"
+        _, led_stdin = stage._probe_exec_plan(led_path, led_path.read_text(encoding="utf-8"))
+        led_run = subprocess.run(
+            [sys.executable, "-c", stage.CONTAINER_PYTHON_BOOTSTRAP],
+            input=led_stdin, cwd=fake_ws,
+            env={
+                "PATH": os.environ.get("PATH", ""),
+                "PANTHEON_PERFORMANCE_STATE_ROOT": str(tmp_path),
+                "PANTHEON_RUNTIME_MANAGER_URL": base_url,
+                "PANTHEON_RUNTIME_MANAGER_TOKEN": "runtime-control-internal",
+                "PANTHEON_TELEMETRY_URL": base_url,
+                "PANTHEON_TELEMETRY_SERVICE_TOKEN": "telemetry-service-internal",
+                "PANTHEON_TENANT_ID": "tenant-dev",
+            },
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        # With empty bindings catalog, the probe reaches owner_snapshot() and fails audit cleanly (exit 1),
+        # NOT exit 77 "paper_account_read_only_inputs_unavailable".
+        assert led_run.returncode == 1, led_run.stdout + led_run.stderr
+        assert json.loads(led_run.stdout) == {"status": "failed", "code": "paper_account_ledger_audit_failed"}
+        assert any(path == "/api/runtime-bindings" and auth == "Bearer runtime-control-internal" and tid == "tenant-dev"
+                   for path, auth, tid in seen_requests)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_superseded_probe_resolves_producer_telemetry_env_and_sends_tenant_header(monkeypatch):
+    from importlib.machinery import SourceFileLoader
+    from importlib.util import module_from_spec, spec_from_loader
+
+    probe_path = Path(__file__).resolve().parent.parent / "acceptance" / "probes" / "paper-parked-decision-superseded"
+    loader = SourceFileLoader("paper_parked_decision_superseded_probe", str(probe_path))
+    mod = module_from_spec(spec_from_loader(loader.name, loader))
+    loader.exec_module(mod)
+
+    # Exact paper-signal-producer env vars from docker-compose.yml (lines 3096, 3099, 3111):
+    monkeypatch.delenv("PANTHEON_TELEMETRY_URL", raising=False)
+    monkeypatch.delenv("ACCEPTANCE_TELEMETRY_READ_TOKEN", raising=False)
+    monkeypatch.delenv("PANTHEON_TELEMETRY_SERVICE_TOKEN_FILE", raising=False)
+    monkeypatch.setenv("PANTHEON_TELEMETRY_API_URL", "http://telemetry:8083")
+    monkeypatch.setenv("PANTHEON_TELEMETRY_SERVICE_TOKEN", "svc-tok-1")
+    monkeypatch.setenv("PANTHEON_TENANT_ID", "tenant-dev")
+    assert mod._telemetry_config() == ("http://telemetry:8083", "svc-tok-1", "tenant-dev")
+
+    # Explicit acceptance overrides take precedence when supplied.
+    monkeypatch.setenv("PANTHEON_TELEMETRY_URL", "http://override:8083")
+    monkeypatch.setenv("ACCEPTANCE_TELEMETRY_READ_TOKEN", "acc-tok-2")
+    assert mod._telemetry_config() == ("http://override:8083", "acc-tok-2", "tenant-dev")
+
+    # Missing telemetry inputs still yield empty values so main() skips cleanly with its own reason.
+    for key in ("PANTHEON_TELEMETRY_URL", "PANTHEON_TELEMETRY_API_URL",
+                "ACCEPTANCE_TELEMETRY_READ_TOKEN", "PANTHEON_TELEMETRY_SERVICE_TOKEN"):
+        monkeypatch.delenv(key, raising=False)
+    url, token, _ = mod._telemetry_config()
+    assert url == "" and token == ""

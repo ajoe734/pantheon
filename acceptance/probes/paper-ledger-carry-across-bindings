@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # acceptance-owner: PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202
+# acceptance-compose-service: paper-fleet-reconciler
 """Read-only ledger audit against a complete telemetry-owner history export.
 
 Run inside the hosted reconciler (or against read-only copies):
@@ -7,7 +8,7 @@ Run inside the hosted reconciler (or against read-only copies):
     --state-root /data/runtime/paper-performance
 
 The export has bindings (the complete runtime-manager catalog), histories
-(runtime_id -> {complete, initial_cash, events}) and must come from owner reads.
+(runtime_id -> {complete, initial_cash, events, pnl_snapshots?}) and must come from owner reads.
 This checks account ledger invariants only. Next-replacement continuity and
 BFF trading-pulse/portfolio-book acceptance still require their hosted reads.
 No ledger is instantiated with a state_path: even temp-file sweeping is avoided.
@@ -93,6 +94,7 @@ def audit(snapshot, state_root, runtime_ids):
             raise ValueError("paper_account_probe_history_incomplete")
         replay = PaperExecutionAlgorithm._replay_account_fills(
             identity, ids, history["events"], history["initial_cash"],
+            pnl_snapshots=history.get("pnl_snapshots"),
         )
         expected = replay.performance_ledger()
         for field in ("cash", "initial_cash", "realized_pnl", "total_costs"):
@@ -101,7 +103,23 @@ def audit(snapshot, state_root, runtime_ids):
                 actual, expected[field], rel_tol=1e-12, abs_tol=1e-8,
             ):
                 raise ValueError(f"paper_account_probe_{field}_mismatch")
-        if ledger.get("fill_count") != len(history["events"]):
+        recorded_costs = 0.0
+        for event in history["events"]:
+            meta = event.get("metadata")
+            if not isinstance(meta, dict):
+                raise ValueError("paper_account_probe_total_costs_mismatch")
+            for key in ("fee", "tax"):
+                if key in meta:
+                    raw = meta[key]
+                    if raw is None or isinstance(raw, bool):
+                        raise ValueError("paper_account_probe_total_costs_mismatch")
+                    val = float(raw)
+                    if not math.isfinite(val) or val < 0:
+                        raise ValueError("paper_account_probe_total_costs_mismatch")
+                    recorded_costs += val
+        if not math.isclose(ledger["total_costs"], recorded_costs, rel_tol=1e-12, abs_tol=1e-8):
+            raise ValueError("paper_account_probe_total_costs_mismatch")
+        if ledger.get("fill_count") != expected["fill_count"] or ledger.get("fill_count") != len(history["events"]):
             raise ValueError("paper_account_probe_fill_count_mismatch")
         positions = {item["symbol"]: item["quantity"] for item in expected["positions"]}
         if ledger.get("holdings") != positions:

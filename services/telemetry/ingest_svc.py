@@ -1128,30 +1128,45 @@ def build_postgres_event_reader(
         return _sync(sql, clean_bid, tid, page, off)
 
     async def _account_snapshot(binding_ids: list[str], tenant_id: str) -> dict[str, Any]:
-        """One repeatable-read snapshot, bounded across the entire account.
+        """Execute history once; fetch bounded batches from one read-only cursor.
 
-        Keep the existing pool and decoder. Offset pages are safe only inside
-        this transaction; concurrent ingestion cannot shift their boundaries.
-        Snapshot anchors prove recorded starting cash and trailing fill counts.
+        Separate binding expressions so the primary key expression uses its
+        btree and legacy aliases use payload GIN. Per-binding limits also keep
+        the planner from flattening the lateral probes into an event-type scan.
+        UNION preserves conflicting aliases for validation without duplicate rows.
         """
-        sql = (f"WITH history AS (SELECT event_id, payload, ingested_seq, created_at FROM {table}"
-               " WHERE event_type IN ('paper_fill_simulated', 'paper_futures_settled')"
-               " AND (payload->>'tenant_id' = $2 OR payload->'metadata'->>'tenant_id' = $2)"
-               " AND (payload->>'binding_id' = ANY($1::text[]) OR payload->>'runtime_binding_id' = ANY($1::text[])"
-               " OR payload->'metadata'->>'binding_id' = ANY($1::text[]))),"
-               f" anchors AS (SELECT DISTINCT ON (payload->>'binding_id') event_id, payload, ingested_seq, created_at FROM {table}"
-               " WHERE event_type = 'pnl_snapshot'"
-               " AND (payload->>'tenant_id' = $2 OR payload->'metadata'->>'tenant_id' = $2)"
-               " AND payload->>'binding_id' = ANY($1::text[])"
-               " ORDER BY payload->>'binding_id', created_at DESC, ingested_seq DESC)"
-               " SELECT * FROM (SELECT * FROM history UNION ALL SELECT * FROM anchors) account_events"
-               " ORDER BY created_at, event_id LIMIT $3 OFFSET $4")
+        tenant = "(payload->>'tenant_id' = $2 OR payload->'metadata'->>'tenant_id' = $2)"
+        columns = "event_id, payload, ingested_seq, created_at"
+        branches = []
+        for predicate in (
+            "payload->>'binding_id' = bid",
+            "payload @> jsonb_build_object('runtime_binding_id', bid)",
+            "payload @> jsonb_build_object('metadata', jsonb_build_object('binding_id', bid))",
+        ):
+            branches.append(
+                f"SELECT probe.* FROM unnest($1::text[]) AS ids(bid) CROSS JOIN LATERAL "
+                f"(SELECT {columns} FROM {table} WHERE {predicate} AND {tenant} "
+                "AND event_type IN ('paper_fill_simulated', 'paper_futures_settled') LIMIT 5000) probe")
+        sql = ("WITH history AS (" + " UNION ".join(branches) + "), anchors AS ("
+               f"SELECT probe.* FROM unnest($1::text[]) AS ids(bid) CROSS JOIN LATERAL "
+               f"(SELECT {columns} FROM {table} WHERE payload->>'binding_id' = bid "
+               f"AND event_type = 'pnl_snapshot' AND {tenant} "
+               "ORDER BY created_at DESC, ingested_seq DESC LIMIT 1) probe) "
+               "SELECT * FROM (SELECT * FROM history UNION SELECT * FROM anchors) account_events "
+               "ORDER BY created_at, event_id LIMIT 5000")
         pool = await _get_pool(5.0)
         out, size = [], 0
         async with pool.acquire(timeout=5.0) as conn:
             async with conn.transaction(isolation='repeatable_read', readonly=True):
-                for page_no in range(50):
-                    records = await conn.fetch(sql, binding_ids, tenant_id, 100, page_no * 100, timeout=5.0)
+                try:
+                    cursor = await conn.cursor(sql, binding_ids, tenant_id, timeout=5.0)
+                except asyncio.TimeoutError:
+                    return {'complete': False, 'reason': 'paper_account_history_page_timeout'}
+                for _ in range(50):
+                    try:
+                        records = await cursor.fetch(100, timeout=5.0)
+                    except asyncio.TimeoutError:
+                        return {'complete': False, 'reason': 'paper_account_history_page_timeout'}
                     for row in records:
                         payload = row['payload']
                         raw = payload if isinstance(payload, str) else _json.dumps(dict(payload))
@@ -1228,7 +1243,8 @@ class CanonicalFillHistoryReader:
             if not rows and len(lineage) == 1:
                 return {'complete': True, 'initial_cash': None, 'unfunded': True, 'events': [],
                         'paper_account': identity, 'binding_lineage': ids, 'bindings': lineage}
-            seen, cash_values, fills, checkpoints = set(), set(), [], {}
+            seen, cash_values, fills, checkpoints, pnl_snapshots = set(), set(), [], {}, {}
+            pnl_snapshot_keys: dict[str, tuple[datetime, str]] = {}
             for event in rows:
                 meta = event.get('metadata') or {}
                 bid = event.get('binding_id') or event.get('runtime_binding_id')
@@ -1251,8 +1267,6 @@ class CanonicalFillHistoryReader:
                     cash_values.add(float(meta['ledger_initial_cash']))
                 kind = event.get('event_type')
                 if kind == 'paper_fill_simulated':
-                    if meta.get('kind') == 'stock_future':
-                        return incomplete('paper_account_futures_recovery_requires_settlement_history')
                     fills.append(event)
                 elif kind == 'paper_futures_settled':
                     # Fill-only cash replay cannot recreate daily margin/session
@@ -1268,7 +1282,17 @@ class CanonicalFillHistoryReader:
                     count = metrics.get('fill_count')
                     if isinstance(count, bool) or not isinstance(count, int) or count < 0:
                         return incomplete('paper_account_history_checkpoint_invalid')
-                    checkpoints[bid] = (count, bool(meta.get('paper_account')))
+                    created_at = event.get('created_at')
+                    if not isinstance(created_at, str) or not created_at.strip():
+                        return incomplete('paper_account_history_checkpoint_invalid')
+                    parsed_snap_at = datetime.fromisoformat(created_at.strip().replace('Z', '+00:00'))
+                    if parsed_snap_at.tzinfo is None or parsed_snap_at.utcoffset() is None:
+                        return incomplete('paper_account_history_checkpoint_invalid')
+                    snap_key = (parsed_snap_at.astimezone(timezone.utc), eid)
+                    if bid not in pnl_snapshot_keys or snap_key > pnl_snapshot_keys[bid]:
+                        pnl_snapshot_keys[bid] = snap_key
+                        pnl_snapshots[bid] = event
+                        checkpoints[bid] = (count, bool(meta.get('paper_account')))
                 else:
                     return incomplete('paper_account_history_event_type_unavailable')
             if len(cash_values) != 1:
@@ -1277,18 +1301,33 @@ class CanonicalFillHistoryReader:
             # checkpoint: missing terminal fills cannot look like a new account.
             from services.execution.lean_runtime.paper_runtime import PaperExecutionAlgorithm
             initial_cash = next(iter(cash_values))
-            replay = PaperExecutionAlgorithm._replay_account_fills(identity, ids, fills, initial_cash)
+            replay = PaperExecutionAlgorithm._replay_account_fills(
+                identity, ids, fills, initial_cash, pnl_snapshots=pnl_snapshots,
+            )
             for bid, (count, global_count) in checkpoints.items():
-                available = len(fills) if global_count else sum(e.get('binding_id') == bid for e in fills)
+                available = len(fills) if global_count else sum(
+                    (e.get('binding_id') or e.get('runtime_binding_id')) == bid for e in fills
+                )
                 if count > available:
                     return incomplete('paper_account_committed_fill_history_gap')
             ordered = sorted(fills, key=lambda e: (
-                datetime.fromisoformat(e['created_at'].replace('Z', '+00:00')), e['event_id']))
-            return {'complete': True, 'initial_cash': replay._initial_cash, 'events': ordered,
-                    'paper_account': identity, 'binding_lineage': ids, 'bindings': lineage}
+                datetime.fromisoformat(e['created_at'].replace('Z', '+00:00')).astimezone(timezone.utc), e['event_id']))
+            result = {
+                'complete': True,
+                'initial_cash': replay._initial_cash,
+                'events': ordered,
+                'paper_account': identity,
+                'binding_lineage': ids,
+                'bindings': lineage,
+            }
+            if pnl_snapshots:
+                result['pnl_snapshots'] = pnl_snapshots
+            return result
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
             reason = str(exc) if str(exc).startswith('paper_account_') else 'paper_account_history_unreadable'
             return incomplete(reason)
+        except TimeoutError:
+            return incomplete('paper_account_history_deadline')
         except Exception:  # durable source failure must not fall back to retained rows
             return incomplete('paper_account_durable_history_read_failed')
 

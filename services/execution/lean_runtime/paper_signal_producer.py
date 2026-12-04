@@ -58,6 +58,7 @@ from services.execution.lean_runtime.intraday_settlement import (
     PENDING_RECORD_SUFFIX,
     advance_decision,
     supersede_pending_decision,
+    operator_pause_covers_target,
     PENDING_DISCOVERY_DAYS,
     index_slot_id,
     parse_ts,
@@ -2695,7 +2696,11 @@ class PaperSignalProducer:
                     )
             if payload is None or not emitter.emit_payload(payload):
                 raise ValueError("telemetry did not accept " + state)
-            store.put_decision_record(marker, {"event_id": payload["event_id"]})
+            receipt = {"event_id": payload["event_id"]}
+            if settled is not None:
+                receipt.update(reason_code=(payload.get("metadata") or {}).get("reason_code"),
+                               target_day=(payload.get("metadata") or {}).get("target_day"))
+            store.put_decision_record(marker, receipt)
         except Exception as exc:
             self._set_binding_failure(binding_id, f"decision_lifecycle_unavailable: {exc}")
 
@@ -2838,6 +2843,11 @@ class PaperSignalProducer:
             return 0
         now = parse_ts(now_iso, field="now")
         released = 0
+        destination_dict = _binding_dict_from_obj(replacement_binding or binding)
+        if destination_dict.get("status") == "paused":
+            self._hold_paused(b_dict, destination_dict, now, store, decision_ids)
+            return 0
+        operator_window = (destination_dict.get("metadata") or {}).get("operator_pause_window")
 
         def reader(symbol: str, session_date: str, frequency: str) -> Sequence[Any]:
             if frequency == DAILY_FREQUENCY:
@@ -2870,7 +2880,8 @@ class PaperSignalProducer:
                             "target_open_before_retirement": True,
                             "release_binding": self._lifecycle_binding(replacement_binding),
                             } if retired else None)
-                advance_decision(store, decision_id, reader, now=now, settlement_context=context)
+                advance_decision(store, decision_id, reader, now=now, settlement_context=context,
+                                 operator_pause_window=operator_window)
             except Exception as exc:  # noqa: BLE001 - a reader fault leaves the decision pending
                 self._set_binding_failure(binding_id, f"intraday_settlement_unavailable: {exc}")
                 continue
@@ -2899,14 +2910,15 @@ class PaperSignalProducer:
                     self._set_binding_failure(binding_id, f"decision_lifecycle_unavailable: {exc}")
             self._drop_already_graded_rows(store, release_out)
             destination = replacement_binding or binding
-            if retired:
+            if retired or (operator_window and operator_window.get("resumed_at") and
+                           parse_ts(pending["plan"]["execution_target_bar_start"]) < parse_ts(operator_window["resumed_at"])):
                 metadata = release_out.setdefault("metadata", {})
                 metadata["decision_origin"] = {
                     "binding_id": binding_id,
                     "artifact_id": b_dict.get("artifact_id"),
                     "artifact_version": b_dict.get("artifact_version"),
                     "artifact_checksum": metadata.get("artifact_checksum"),
-                    "retired_at": b_dict["retired_at"],
+                    "retired_at": b_dict.get("retired_at"),
                     "decision_time": release_out.get("timestamp"),
                     "replacement_binding_id": destination["binding_id"],
                 }
@@ -2928,7 +2940,9 @@ class PaperSignalProducer:
             store.put_decision_record(
                 decision_id + ENQUEUED_RECORD_SUFFIX,
                 {"decision_id": decision_id, "enqueued": count,
-                 "released_to_binding_id": _binding_dict_from_obj(destination)["binding_id"]}
+                 "released_to_binding_id": _binding_dict_from_obj(destination)["binding_id"],
+                 "released_at": now_iso,
+                 "decision_origin": (release_out.get("metadata") or {}).get("decision_origin")}
             )
             released += count
         return released
@@ -2960,6 +2974,9 @@ class PaperSignalProducer:
         self._degraded_by_binding.pop(binding_id, None)
         if _is_trader_servant_paper_book_binding(binding):
             return 0
+        if b_dict.get("status") == "paused":
+            self._hold_paused(b_dict, b_dict, parse_ts(now_iso), self._store_for(binding))
+            return 0
         if b_dict.get("status") == "retired":
             return self.supersede_retired_pending(b_dict, now_iso)
         try:
@@ -2970,6 +2987,8 @@ class PaperSignalProducer:
         return released + self._produce_current(binding, binding_id, now_iso)
 
     def _produce_current(self, binding: Any, binding_id: str, now_iso: str) -> int:
+        if _binding_dict_from_obj(binding).get("status") == "paused":
+            return 0
         if _is_trader_servant_paper_book_binding(binding):
             self._degraded_by_binding.pop(binding_id, None)
             return 0
@@ -3276,7 +3295,79 @@ class PaperSignalProducer:
                 return None
             seen.add(successor["binding_id"])
             binding = successor
-        return binding if binding.get("status") == "active" else None
+        return binding if binding.get("status") in {"active", "paused"} else None
+
+    @staticmethod
+    def _operator_paused_source(source):
+        metadata = source.get("metadata") or {}
+        window = metadata.get("operator_pause_window") or {}
+        admission_reason = (metadata.get("session_admission") or {}).get("reason_code")
+        return (source.get("status") == "paused" and source.get("deployment_mode") == "paper"
+                and not source.get("replacement_binding_id")
+                and not _is_trader_servant_paper_book_binding(source)
+                and window.get("reason_code") == "operator_requested_pause"
+                and bool(window.get("paused_at")) and not window.get("resumed_at")
+                and admission_reason in {None, "operator_requested_pause"})
+
+    @staticmethod
+    def _hold_deadline_reached(source, pending, now):
+        retired = source.get("status") == "retired"
+        if not retired and not PaperSignalProducer._operator_paused_source(source):
+            return False
+        plan = pending["plan"]
+        # The index uses the source bar day; records use the later decision
+        # clock. Either bound can win after late data or a long market holiday.
+        return (now >= parse_ts(plan["decision_time"]) + timedelta(days=29)
+                or (now.astimezone(TAIPEI_TZ).date() - date.fromisoformat(plan["decision_day"])).days >= PENDING_DISCOVERY_DAYS - 1
+                or (retired and now >= parse_ts(source["retired_at"]) + timedelta(days=PENDING_DISCOVERY_DAYS - 1)))
+
+    def _hold_paused(self, source, destination, now, store, decision_ids=None):
+        """Hold without settlement writes, except the explicit bounded-retention close.
+
+        Close one day before either discovery or the existing 30-day record TTL
+        ends. This uses frozen decision/index clocks, never the first observation.
+        """
+        for did in (decision_ids if decision_ids is not None else self._pending_ids(source, now, store)):
+            pending = store.get_decision_record(did + PENDING_RECORD_SUFFIX)
+            if not isinstance(pending, Mapping):
+                continue
+            existing = store.get_decision_record(did + SETTLEMENT_RECORD_SUFFIX)
+            if existing:
+                if (existing.get("hold_reason") == "operator_paused_hold"
+                        and existing.get("status") == STATUS_EXPIRED
+                        and isinstance(pending.get("decision_out"), Mapping)):
+                    journey = self._decision_journey(store, source, pending)
+                    self._emit_decision_state(store, did, journey)
+                    self._emit_decision_state(store, did, journey, existing)
+                continue
+            standalone = source.get("status") != "retired" and self._operator_paused_source(source)
+            self.settlement_waits.append({"binding_id": source["binding_id"], "decision_id": did,
+                "target_open": pending["plan"]["execution_target_bar_start"],
+                "reason": "operator_paused_hold" if standalone else "successor_paused"})
+            if not self._hold_deadline_reached(source, pending, now):
+                continue
+            if standalone:
+                window = (source.get("metadata") or {})["operator_pause_window"]
+                covered = (operator_pause_covers_target(pending, window)
+                           and parse_ts(pending["plan"]["execution_target_bar_start"]) <= now)
+                context = {"reason": "operator_paused" if covered else "held_past_retention",
+                           "hold_reason": "operator_paused_hold",
+                           "operator_pause_window": dict(window)}
+            else:
+                context = {"reason": "held_past_discovery_window",
+                    "retired_at": source["retired_at"], "retired_binding_id": source["binding_id"],
+                    "replacement_binding_id": destination["binding_id"],
+                    "release_binding": self._lifecycle_binding(destination)}
+            settled = store.put_decision_record(did + SETTLEMENT_RECORD_SUFFIX, {
+                **pending, "status": STATUS_EXPIRED, "fill": None,
+                "expired_at": now.isoformat(),
+                "target_day": pending["plan"]["target_day"],
+                **context,
+            })
+            if isinstance(pending.get("decision_out"), Mapping):
+                journey = self._decision_journey(store, source, pending)
+                self._emit_decision_state(store, did, journey)
+                self._emit_decision_state(store, did, journey, settled)
 
     def tick(self, bindings: Sequence[Any], now_iso: str) -> dict[str, int]:
         """Settle shared queues in target-open order, then create current decisions."""
@@ -3301,7 +3392,13 @@ class PaperSignalProducer:
             for source in sources:
                 counts[source["binding_id"]] = 0
                 self._degraded_by_binding.pop(source["binding_id"], None)
+            bid = destination_id
             try:
+                if destination.get("status") == "paused":
+                    for source in sources:
+                        self._hold_paused(source, destination, now, self._store_for(source))
+                    self.unfinished_bindings.difference_update(source["binding_id"] for source in sources)
+                    continue
                 schedule = []
                 for source in sources:
                     bid = source["binding_id"]
@@ -3309,7 +3406,14 @@ class PaperSignalProducer:
                     for did in self._pending_ids(source, now):
                         pending = store.get_decision_record(did + PENDING_RECORD_SUFFIX)
                         if isinstance(pending, Mapping):
-                            schedule.append((parse_ts(pending["plan"]["execution_target_bar_start"]), bid, did))
+                            target_open = parse_ts(pending["plan"]["execution_target_bar_start"])
+                            if source.get("status") == "retired" and target_open >= parse_ts(source["retired_at"]):
+                                # This terminal outcome needs no price or ordered mark.
+                                # Close/retry it before a missing official open can hold
+                                # the shared release schedule, regardless of binding id.
+                                self._supersede_one(store, source, did)
+                                continue
+                            schedule.append((target_open, bid, did))
                 schedule.sort()
                 for target_open, bid, did in schedule:
                     source = by_id[bid]
@@ -3357,8 +3461,9 @@ def fetch_eligible_paper_bindings(
     now_iso: str | None = None,
     require_retired_complete: bool = False,
     discovery_snapshot: list[Any] | None = None,
+    include_paused_for_acceptance: bool = False,
 ) -> list[dict[str, Any]]:
-    """Fetch active paper bindings plus recent retired ones for pending expiry only.
+    """Fetch active paper bindings, retirees, paused successors and operator holds.
 
     Production isolates retired read failures. Read-only acceptance may require
     complete retirement discovery so a partial read cannot become a false pass.
@@ -3429,29 +3534,97 @@ def fetch_eligible_paper_bindings(
 
     # Retirement is independent of active production. A stale or unreadable
     # retired record must never discard the successfully admitted active set.
+    summaries = {b["binding_id"]: b for b in [*payload["bindings"], *payload.get("excluded", [])]}
+    children = {(b.get("metadata") or {}).get("replacement_parent_binding_id"): b["binding_id"]
+                for b in summaries.values() if (b.get("metadata") or {}).get("replacement_kind") == "forward"}
+    details = {b["binding_id"]: b for b in hydrated}
+    lineage_ids = set()
+
+    def hydrate_lineage(summary, seen):
+        bid = summary["binding_id"]
+        lineage_ids.add(bid)
+        if bid in seen:
+            raise ValueError("cyclic forward binding lineage")
+        if bid not in details:
+            details[bid] = _hydrate(summary)
+        detail = details[bid]
+        if detail.get("status") == "retired":
+            detail["replacement_binding_id"] = children.get(bid)
+            child = summaries.get(children.get(bid))
+            if child and child.get("status") in {"active", "paused", "retired"}:
+                hydrate_lineage(child, seen | {bid})
+        return detail
+
     for binding in payload.get("excluded", []):
         try:
             if _is_trader_servant_paper_book_binding(binding) or not _recently_retired_paper_binding(binding, now):
                 continue
             # The summary must expose retired_at before any detail request;
             # missing/invalid timestamps are skipped, never probed unboundedly.
-            detail = _hydrate(binding)
+            detail = hydrate_lineage(binding, set())
             if _is_trader_servant_paper_book_binding(detail) or not _recently_retired_paper_binding(detail, now):
                 continue
-            # Use explicit forward lineage from this desired-state snapshot.
-            # Never infer by pool id or read a successor's records.
-            detail["replacement_binding_id"] = next((
-                successor["binding_id"]
-                for successor in [*payload.get("bindings", []), *payload.get("excluded", [])]
-                if (successor.get("metadata") or {}).get("replacement_kind") == "forward"
-                and (successor.get("metadata") or {}).get("replacement_parent_binding_id") == detail["binding_id"]
-            ), None)
-            hydrated.append(detail)
+            successor = PaperSignalProducer._shared_successor(detail, details)
+            if successor and successor.get("status") == "paused" and successor not in hydrated:
+                hydrated.append(successor)
+                if discovery_snapshot is not None:
+                    discovery_snapshot.append(successor)
+            if detail not in hydrated:
+                hydrated.append(detail)
         except Exception as exc:
             log.warning("Skipping retired paper binding %s: %s", binding.get("binding_id"), exc)
             if require_retired_complete:
                 raise ValueError("retired paper binding discovery incomplete") from exc
+    for binding in summaries.values():
+        standalone_hold = (binding["binding_id"] not in lineage_ids
+                           and PaperSignalProducer._operator_paused_source(binding)
+                           and not children.get(binding["binding_id"]))
+        if standalone_hold or (include_paused_for_acceptance and
+                binding.get("status") == "paused" and binding.get("deployment_mode") == "paper"):
+            try:
+                detail = details.get(binding["binding_id"]) or _hydrate(binding)
+                if detail not in hydrated and (include_paused_for_acceptance or
+                        PaperSignalProducer._operator_paused_source(detail)):
+                    hydrated.append(detail)
+                    if discovery_snapshot is not None:
+                        discovery_snapshot.append(detail)
+            except Exception:
+                # A missing hold must not silently lose its records to the TTL.
+                if raise_on_error or include_paused_for_acceptance:
+                    raise
+                log.warning("Failed to fetch operator-paused paper binding %s", binding["binding_id"])
     return hydrated
+
+
+_ACCEPTED_SUBMISSION_NO_TRADE_REASONS = frozenset({
+    "position_already_closed",
+    "already_at_target",
+    "no_trade_at_submission",
+})
+
+
+def _submission_no_trade_reason(event, metadata):
+    if event.get("event_type") != "paper_order_simulated":
+        return None
+    qty = event.get("quantity")
+    if isinstance(qty, bool) or not isinstance(qty, (int, float)) or qty != 0:
+        return None
+    if event.get("submitted_to_broker") is True:
+        return None
+    order_status = metadata.get("order_status") if "order_status" in metadata else event.get("order_status")
+    if order_status != "not_submitted":
+        return None
+    for candidate in (
+        metadata.get("noop_reason"),
+        metadata.get("reason_code"),
+        metadata.get("reason"),
+        event.get("broker_submission_status"),
+        metadata.get("broker_submission_status"),
+    ):
+        if isinstance(candidate, str) and candidate.strip():
+            reason = candidate.strip()
+            return reason if reason in _ACCEPTED_SUBMISSION_NO_TRADE_REASONS else None
+    return None
 
 
 def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since):
@@ -3497,20 +3670,28 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
                        "reason": (settled or {}).get("reason")}
                 rows.append(row)
                 if not settled:
-                    waiting.append("settlement_pending:" + did)
+                    waiting.append(("successor_paused:" if destination and destination.get("status") == "paused"
+                                    else "settlement_pending:") + did)
                     continue
                 if not pre or destination is None:
                     if settled.get("reason") != "superseded_by_publication" or settled.get("fill") is not None or marker is not None:
                         failures.append("supersession:" + did)
                     continue
                 if settled.get("status") == STATUS_EXPIRED:
-                    if settled.get("reason") != "target_session_not_reconciled_by_expiry" or marker is not None:
+                    window = (destination.get("metadata") or {}).get("operator_pause_window")
+                    allowed = {"target_session_not_reconciled_by_expiry", "held_past_discovery_window"}
+                    if operator_pause_covers_target(pending, window):
+                        allowed.add("operator_paused")
+                    if settled.get("reason") not in allowed or marker is not None:
                         failures.append("expiry:" + did)
                     else:
                         waiting.append("eligible_decision_expired_without_execution:" + did)
                     continue
                 if settled.get("status") != STATUS_SETTLED or not settled.get("fill"):
                     failures.append("settlement:" + did)
+                    continue
+                if destination.get("status") == "paused":
+                    failures.append("released_while_successor_paused:" + did)
                     continue
                 dest_id = destination["binding_id"]
                 if not marker or marker.get("released_to_binding_id") != dest_id:
@@ -3537,7 +3718,10 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
                     continue
                 event = outcomes[0]
                 metadata = event.get("metadata") or {}
-                zero_resize = event.get("quantity") == 0 and metadata.get("resized_quantity") == 0 and metadata.get("resized_at_submission") is True
+                qty = event.get("quantity")
+                zero_qty = isinstance(qty, (int, float)) and not isinstance(qty, bool) and qty == 0
+                zero_resize = zero_qty and metadata.get("resized_quantity") == 0 and metadata.get("resized_at_submission") is True
+                no_trade_reason = _submission_no_trade_reason(event, metadata)
                 journey = store.get_decision_record(did + DECISION_JOURNEY_SUFFIX) or {}
                 fill = settled["fill"]
                 if (len(outcomes) != 1 or not store_for(dest_id).is_processed(sid)
@@ -3547,12 +3731,14 @@ def retirement_acceptance_report(bindings, store_for, runtime_for, *, now, since
                         or (metadata.get("journey_id") or (metadata.get("correlation_envelope") or {}).get("journey_id")) != journey.get("journey_id")
                         or parse_ts(fill["bar_start"]) != parse_ts(pending["plan"]["execution_target_bar_start"])
                         or parse_ts(fill["price_observed_at"]) > parse_ts(pending["plan"]["expires_at"])
-                        or (event.get("event_type") != "paper_fill_simulated" and not zero_resize)):
+                        or (event.get("event_type") != "paper_fill_simulated" and not zero_resize and not no_trade_reason)):
                     failures.append("runtime_outcome:" + did)
                     continue
                 row.update(signal_id=sid, journey_id=journey.get("journey_id"), runtime_id=runtime_id,
                            retired_artifact_version=binding.get("artifact_version"),
-                           released_to_binding_id=dest_id, price=fill["price"], quantity=event.get("quantity"))
+                           released_to_binding_id=dest_id, price=fill["price"], quantity=qty)
+                if no_trade_reason is not None:
+                    row["no_trade_reason"] = no_trade_reason
                 proven += 1
     code = 1 if failures else 77 if not retired or not proven or waiting else 0
     return {"exit_code": code, "status": "failed" if code == 1 else "skipped" if code == 77 else "passed",

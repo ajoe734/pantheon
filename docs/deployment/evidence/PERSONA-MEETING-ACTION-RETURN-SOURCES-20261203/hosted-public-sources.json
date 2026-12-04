@@ -1,0 +1,392 @@
+{
+  "read_at": "2026-12-03T16:31:31.222948+00:00",
+  "scope": "GET-only public source projection; no model, submit, edit or return",
+  "ticket": {
+    "ticket_id": "rt-action-978778a2e816de5292558b64c31fb79e",
+    "action_id": "rt-action-978778a2e816de5292558b64c31fb79e",
+    "tenant_id": "tenant-dev",
+    "owner": "persona-2448c7053e33ea48da47",
+    "revision": 2,
+    "action_state": "returned",
+    "required_actor": "persona-2448c7053e33ea48da47",
+    "meeting_action": {
+      "meeting_id": "mtg-dab680d691cfab61",
+      "deliverable": "research_note",
+      "next_review": "Next MT-1 pool evolution review for persona-2448c7053e33ea48da47 after the 2026-W48 review.",
+      "reviewer_id": "consultation-svc",
+      "source_refs": [
+        "facts:registry_entry:artifact-persona-paper-06d4775a9b6a8f63b311",
+        "facts:strategy_pool:persona-2448c7053e33ea48da47@8",
+        "facts:member_virtual_book:artifact-persona-paper-06d4775a9b6a8f63b311"
+      ],
+      "subject_ref": "pool:persona-2448c7053e33ea48da47",
+      "meeting_type": "MT-1",
+      "assignee_kind": "persona",
+      "source_action_id": "mtg-dab680d691cfab61:pool-v8:baseline-health-research-note",
+      "acceptance_criterion": "Submit a read-only note for artifact-persona-paper-06d4775a9b6a8f63b311. Cite a verifiable existing backtest run and show that its artifact ID, configuration digest, and parameters match the registered artifact, or document what was checked and why no match could be verified. Separately cite the source of observed virtual-book high-water history, report its date range and observation count or explain why these are unavailable, and compare coverage with the required pool-health window. State which health inputs remain missing, invalid, or unknown and whether pool health can be reproduced. Do not substitute backtest data for observed history or change trading state."
+    },
+    "review_decision": {
+      "reason": "The note identifies the registry and baseline checks behind its inability to verify a matching run. Its observed-history section reports five observations, whereas the December 2 snapshot reports six. Older pool references do not establish the applicable version 14 window or a current shortfall, and flat returns alone do not show that a series is unusable. The note lists health-input gaps but does not substantiate the required coverage comparison for version 14. Amend the same ticket.",
+      "decision": "return",
+      "reviewed_at": "2026-12-03T10:08:57Z",
+      "reviewed_by": "consultation-svc",
+      "review_source": "mtg-1c19d48e07b2e695",
+      "submission_revision": 1
+    },
+    "evidence_refs": [
+      {
+        "kind": "research_note",
+        "checksum": "50708b40b44925176cfbe69b0b679f8f924db51785b55be74d4fce5003d958bd",
+        "tenant_id": "tenant-dev",
+        "artifact_id": "note-action-ad644ba5841d1d375347c42864cc1125"
+      }
+    ]
+  },
+  "meetings": [
+    {
+      "meeting_id": "mtg-dab680d691cfab61",
+      "tenant_id": "tenant-dev",
+      "status": "closed",
+      "meeting_type": "MT-1",
+      "meeting_series": {
+        "meeting_type": "MT-1",
+        "subject_ref": "pool:persona-2448c7053e33ea48da47"
+      },
+      "test_only": null,
+      "is_test": null,
+      "case_file": {
+        "case_file_id": "casefile-3f8d9feb572c1a0954430309",
+        "digest": "3f8d9feb572c1a09544303095edda81e10cccb8116d0fbe141a1162e412b9185",
+        "subject": {
+          "backtest_run_refs": [],
+          "decision_type": "consult",
+          "instrument_class": "",
+          "meeting_type": "MT-1",
+          "member_artifact_refs": [
+            "artifact-persona-paper-06d4775a9b6a8f63b311"
+          ],
+          "persona_id": "persona-2448c7053e33ea48da47",
+          "regime_tag": "",
+          "strategy_family": "strategy-persona-06d4775a9b6a8f63b311",
+          "subject_ref": "persona:persona-2448c7053e33ea48da47",
+          "tenant_id": "tenant-dev",
+          "underlyings": [
+            "2330"
+          ]
+        },
+        "groups": {
+          "facts": {
+            "items": [
+              {
+                "excerpt": "{\"strategy_id\":\"strategy-persona-06d4775a9b6a8f63b311\",\"strategy_family\":\"close_to_close_momentum\",\"approved_scope\":\"paper\",\"artifact_state\":\"approved\",\"parameters\":{\"bar_frequency\":\"1d\",\"lookback_bars\":2,\"market\":\"TW\",\"momentum_threshold\":0.0,\"order_quantity\":1,\"strength_floor_momentum\":0.01,\"strength_scale_k\":1.0,\"symbols\":[\"2330.TWSE\"],\"zero_momentum_action\":\"SELL\"},\"evaluation_summary\":{\"admi…",
+                "group": "facts",
+                "item_id": "facts:registry_entry:artifact-persona-paper-06d4775a9b6a8f63b311",
+                "kind": "registry_entry",
+                "retrieval_mode": "owner_read",
+                "retrieval_score": null,
+                "source_id": "artifact-persona-paper-06d4775a9b6a8f63b311",
+                "source_owner": "registry",
+                "subject_fields": {
+                  "approved_scope": "paper",
+                  "parameters": {
+                    "bar_frequency": "1d",
+                    "lookback_bars": 2,
+                    "market": "TW",
+                    "momentum_threshold": 0.0,
+                    "order_quantity": 1,
+                    "strength_floor_momentum": 0.01,
+                    "strength_scale_k": 1.0,
+                    "symbols": [
+                      "2330.TWSE"
+                    ],
+                    "zero_momentum_action": "SELL"
+                  },
+                  "strategy_family": "close_to_close_momentum",
+                  "strategy_id": "strategy-persona-06d4775a9b6a8f63b311"
+                }
+              },
+              {
+                "excerpt": "{\"pool_version\":8,\"members\":[{\"artifact_ref\":\"artifact-persona-paper-06d4775a9b6a8f63b311\",\"stage\":\"active\",\"risk_weight\":1.0}],\"pool_health\":{\"status\":\"unavailable\",\"unavailable_reason\":\"health_inputs_unknown; virtual_book_high_water_history_missing; health_window_missing_or_invalid\"},\"change_reason\":\"paper pool reweight: refused; virtual_book_high_water_history_missing\"}",
+                "group": "facts",
+                "item_id": "facts:strategy_pool:persona-2448c7053e33ea48da47@8",
+                "kind": "strategy_pool",
+                "retrieval_mode": "owner_read",
+                "retrieval_score": null,
+                "source_id": "persona-2448c7053e33ea48da47@8",
+                "source_owner": "persona",
+                "subject_fields": {
+                  "members": [
+                    {
+                      "artifact_ref": "artifact-persona-paper-06d4775a9b6a8f63b311",
+                      "risk_weight": 1.0,
+                      "stage": "active"
+                    }
+                  ],
+                  "pool_version": 8,
+                  "unavailable_reason": "health_inputs_unknown; virtual_book_high_water_history_missing; health_window_missing_or_invalid"
+                }
+              },
+              {
+                "excerpt": "{\"admitted_at\":null,\"aggregation\":\"equal_notional_per_underlying\",\"artifact_id\":\"artifact-persona-paper-06d4775a9b6a8f63b311\",\"as_of\":\"2026-11-24T09:00:00+08:00\",\"baseline\":{\"baseline_key\":\"tenant-dev/persona-2448c7053e33ea48da47/artifact-persona-paper-06d4775a9b6a8f63b311/sha256:d200b793c694b9c12bb59b744b531a5a643d3d6ccb31e92a0dc552db05a710b6\",\"reason\":\"backtest_run_missing\",\"status\":\"no_approve…",
+                "group": "facts",
+                "item_id": "facts:member_virtual_book:artifact-persona-paper-06d4775a9b6a8f63b311",
+                "kind": "member_virtual_book",
+                "retrieval_mode": "owner_read",
+                "retrieval_score": null,
+                "source_id": "artifact-persona-paper-06d4775a9b6a8f63b311",
+                "source_owner": "telemetry",
+                "subject_fields": {
+                  "member_id": "artifact-persona-paper-06d4775a9b6a8f63b311",
+                  "observation_count": 3
+                }
+              }
+            ]
+          }
+        }
+      },
+      "prior_actions": [],
+      "synthesis": {
+        "action_reviews": []
+      }
+    },
+    {
+      "meeting_id": "mtg-1c19d48e07b2e695",
+      "tenant_id": "tenant-dev",
+      "status": "closed",
+      "meeting_type": "MT-1",
+      "meeting_series": {
+        "meeting_type": "MT-1",
+        "subject_ref": "pool:persona-2448c7053e33ea48da47"
+      },
+      "test_only": null,
+      "is_test": null,
+      "case_file": {
+        "case_file_id": "casefile-38082a7f327d824583366043",
+        "digest": "38082a7f327d824583366043e79c414bf420953d88dbf5c6e123c9542ed57b51",
+        "subject": {
+          "backtest_run_refs": [],
+          "decision_type": "consult",
+          "instrument_class": "",
+          "meeting_type": "MT-1",
+          "member_artifact_refs": [
+            "artifact-persona-paper-06d4775a9b6a8f63b311"
+          ],
+          "persona_id": "persona-2448c7053e33ea48da47",
+          "regime_tag": "",
+          "strategy_family": "strategy-persona-06d4775a9b6a8f63b311",
+          "subject_ref": "persona:persona-2448c7053e33ea48da47",
+          "tenant_id": "tenant-dev",
+          "underlyings": [
+            "2330"
+          ]
+        },
+        "groups": {
+          "facts": {
+            "items": [
+              {
+                "citations": [
+                  "artifact-persona-paper-06d4775a9b6a8f63b311"
+                ],
+                "cited_refs": [
+                  "artifact-persona-paper-06d4775a9b6a8f63b311"
+                ],
+                "excerpt": "{\"strategy_id\":\"strategy-persona-06d4775a9b6a8f63b311\",\"strategy_family\":\"close_to_close_momentum\",\"approved_scope\":\"paper\",\"artifact_state\":\"approved\",\"parameters\":{\"bar_frequency\":\"1d\",\"lookback_bars\":2,\"market\":\"TW\",\"momentum_threshold\":0.0,\"order_quantity\":1,\"strength_floor_momentum\":0.01,\"strength_scale_k\":1.0,\"symbols\":[\"2330.TWSE\"],\"zero_momentum_action\":\"SELL\"},\"evaluation_summary\":{\"admi…",
+                "group": "facts",
+                "item_id": "facts:registry_entry:artifact-persona-paper-06d4775a9b6a8f63b311",
+                "kind": "registry_entry",
+                "retrieval_mode": "owner_read",
+                "retrieval_score": null,
+                "source_id": "artifact-persona-paper-06d4775a9b6a8f63b311",
+                "source_owner": "registry",
+                "subject_fields": {
+                  "approved_scope": "paper",
+                  "parameters": {
+                    "bar_frequency": "1d",
+                    "lookback_bars": 2,
+                    "market": "TW",
+                    "momentum_threshold": 0.0,
+                    "order_quantity": 1,
+                    "strength_floor_momentum": 0.01,
+                    "strength_scale_k": 1.0,
+                    "symbols": [
+                      "2330.TWSE"
+                    ],
+                    "zero_momentum_action": "SELL"
+                  },
+                  "strategy_family": "close_to_close_momentum",
+                  "strategy_id": "strategy-persona-06d4775a9b6a8f63b311"
+                }
+              },
+              {
+                "excerpt": "{\"pool_version\":14,\"members\":[{\"artifact_ref\":\"artifact-persona-paper-06d4775a9b6a8f63b311\",\"stage\":\"active\",\"risk_weight\":1.0}],\"pool_health\":{\"status\":\"unavailable\",\"unavailable_reason\":\"health_inputs_unknown; virtual_book_high_water_history_missing; health_window_missing_or_invalid\"},\"change_reason\":\"paper pool reweight: refused; virtual_book_high_water_history_missing\"}",
+                "group": "facts",
+                "item_id": "facts:strategy_pool:persona-2448c7053e33ea48da47@14",
+                "kind": "strategy_pool",
+                "retrieval_mode": "owner_read",
+                "retrieval_score": null,
+                "source_id": "persona-2448c7053e33ea48da47@14",
+                "source_owner": "persona",
+                "subject_fields": {
+                  "members": [
+                    {
+                      "artifact_ref": "artifact-persona-paper-06d4775a9b6a8f63b311",
+                      "risk_weight": 1.0,
+                      "stage": "active"
+                    }
+                  ],
+                  "pool_version": 14,
+                  "unavailable_reason": "health_inputs_unknown; virtual_book_high_water_history_missing; health_window_missing_or_invalid"
+                }
+              },
+              {
+                "excerpt": "{\"admitted_at\":null,\"aggregation\":\"equal_notional_per_underlying\",\"artifact_id\":\"artifact-persona-paper-06d4775a9b6a8f63b311\",\"as_of\":\"2026-12-02T09:00:00+08:00\",\"baseline\":{\"baseline_key\":\"tenant-dev/persona-2448c7053e33ea48da47/artifact-persona-paper-06d4775a9b6a8f63b311/sha256:d200b793c694b9c12bb59b744b531a5a643d3d6ccb31e92a0dc552db05a710b6\",\"reason\":\"backtest_run_missing\",\"status\":\"no_approve…",
+                "group": "facts",
+                "item_id": "facts:member_virtual_book:artifact-persona-paper-06d4775a9b6a8f63b311",
+                "kind": "member_virtual_book",
+                "retrieval_mode": "owner_read",
+                "retrieval_score": null,
+                "source_id": "artifact-persona-paper-06d4775a9b6a8f63b311",
+                "source_owner": "telemetry",
+                "subject_fields": {
+                  "member_id": "artifact-persona-paper-06d4775a9b6a8f63b311",
+                  "observation_count": 6
+                }
+              }
+            ]
+          }
+        }
+      },
+      "prior_actions": [
+        {
+          "acceptance_criterion": "Submit a read-only note for artifact-persona-paper-06d4775a9b6a8f63b311. Cite a verifiable existing backtest run and show that its artifact ID, configuration digest, and parameters match the registered artifact, or document what was checked and why no match could be verified. Separately cite the source of observed virtual-book high-water history, report its date range and observation count or explain why these are unavailable, and compare coverage with the required pool-health window. State which health inputs remain missing, invalid, or unknown and whether pool health can be reproduced. Do not substitute backtest data for observed history or change trading state.",
+          "action_id": "rt-action-978778a2e816de5292558b64c31fb79e",
+          "assignee": "persona-2448c7053e33ea48da47",
+          "assignee_kind": "persona",
+          "deliverable": "research_note",
+          "downstream": {
+            "href": "/api/v1/research/tickets/rt-action-978778a2e816de5292558b64c31fb79e",
+            "id": "rt-action-978778a2e816de5292558b64c31fb79e",
+            "target": "research_tickets"
+          },
+          "due_at": null,
+          "evidence_available": true,
+          "evidence_refs": [
+            {
+              "artifact_id": "note-action-ad644ba5841d1d375347c42864cc1125",
+              "checksum": "50708b40b44925176cfbe69b0b679f8f924db51785b55be74d4fce5003d958bd",
+              "kind": "research_note",
+              "tenant_id": "tenant-dev"
+            }
+          ],
+          "input_request": null,
+          "meeting_id": "mtg-dab680d691cfab61",
+          "next_review": "Next MT-1 pool evolution review for persona-2448c7053e33ea48da47 after the 2026-W48 review.",
+          "overdue": false,
+          "owner": "persona-2448c7053e33ea48da47",
+          "required_actor": "consultation-svc",
+          "review_decision": null,
+          "reviewed_at": null,
+          "revision": 1,
+          "state": "submitted",
+          "submitted_at": "2026-12-01T10:03:20Z",
+          "ticket_id": "rt-action-978778a2e816de5292558b64c31fb79e",
+          "updated_at": "2026-12-01T10:03:20Z",
+          "live_owner_status": {
+            "status": "ok",
+            "ticket": {
+              "action_id": "rt-action-978778a2e816de5292558b64c31fb79e",
+              "ticket_id": "rt-action-978778a2e816de5292558b64c31fb79e",
+              "meeting_id": "mtg-dab680d691cfab61",
+              "owner": "persona-2448c7053e33ea48da47",
+              "assignee": "persona-2448c7053e33ea48da47",
+              "assignee_kind": "persona",
+              "deliverable": "research_note",
+              "acceptance_criterion": "Submit a read-only note for artifact-persona-paper-06d4775a9b6a8f63b311. Cite a verifiable existing backtest run and show that its artifact ID, configuration digest, and parameters match the registered artifact, or document what was checked and why no match could be verified. Separately cite the source of observed virtual-book high-water history, report its date range and observation count or explain why these are unavailable, and compare coverage with the required pool-health window. State which health inputs remain missing, invalid, or unknown and whether pool health can be reproduced. Do not substitute backtest data for observed history or change trading state.",
+              "due_at": null,
+              "next_review": "Next MT-1 pool evolution review for persona-2448c7053e33ea48da47 after the 2026-W48 review.",
+              "state": "returned",
+              "revision": 2,
+              "required_actor": "persona-2448c7053e33ea48da47",
+              "updated_at": "2026-12-03T10:08:57Z",
+              "submitted_at": "2026-12-01T10:03:20Z",
+              "reviewed_at": "2026-12-03T10:08:57Z",
+              "evidence_refs": [
+                {
+                  "kind": "research_note",
+                  "checksum": "50708b40b44925176cfbe69b0b679f8f924db51785b55be74d4fce5003d958bd",
+                  "tenant_id": "tenant-dev",
+                  "artifact_id": "note-action-ad644ba5841d1d375347c42864cc1125"
+                }
+              ],
+              "review_decision": {
+                "reason": "The note identifies the registry and baseline checks behind its inability to verify a matching run. Its observed-history section reports five observations, whereas the December 2 snapshot reports six. Older pool references do not establish the applicable version 14 window or a current shortfall, and flat returns alone do not show that a series is unusable. The note lists health-input gaps but does not substantiate the required coverage comparison for version 14. Amend the same ticket.",
+                "decision": "return",
+                "reviewed_at": "2026-12-03T10:08:57Z",
+                "reviewed_by": "consultation-svc",
+                "review_source": "mtg-1c19d48e07b2e695",
+                "submission_revision": 1
+              },
+              "input_request": null,
+              "downstream": {
+                "target": "research_tickets",
+                "id": "rt-action-978778a2e816de5292558b64c31fb79e",
+                "href": "/api/v1/research/tickets/rt-action-978778a2e816de5292558b64c31fb79e"
+              },
+              "overdue": false
+            }
+          }
+        }
+      ],
+      "synthesis": {
+        "action_reviews": [
+          {
+            "acceptance_criterion": "Submit a read-only note for artifact-persona-paper-06d4775a9b6a8f63b311. Cite a verifiable existing backtest run and show that its artifact ID, configuration digest, and parameters match the registered artifact, or document what was checked and why no match could be verified. Separately cite the source of observed virtual-book high-water history, report its date range and observation count or explain why these are unavailable, and compare coverage with the required pool-health window. State which health inputs remain missing, invalid, or unknown and whether pool health can be reproduced. Do not substitute backtest data for observed history or change trading state.",
+            "action_id": "rt-action-978778a2e816de5292558b64c31fb79e",
+            "decision": "return",
+            "evidence_refs": [
+              {
+                "artifact_id": "note-action-ad644ba5841d1d375347c42864cc1125",
+                "checksum": "50708b40b44925176cfbe69b0b679f8f924db51785b55be74d4fce5003d958bd",
+                "kind": "research_note",
+                "tenant_id": "tenant-dev"
+              }
+            ],
+            "reason": "The note identifies the registry and baseline checks behind its inability to verify a matching run. Its observed-history section reports five observations, whereas the December 2 snapshot reports six. Older pool references do not establish the applicable version 14 window or a current shortfall, and flat returns alone do not show that a series is unusable. The note lists health-input gaps but does not substantiate the required coverage comparison for version 14. Amend the same ticket.",
+            "submitted_revision": 1
+          }
+        ]
+      }
+    }
+  ],
+  "prior_notes": [
+    {
+      "id": "note-action-ad644ba5841d1d375347c42864cc1125",
+      "body": "Scope: read-only note per acceptance criterion; no trading-state change; backtest data NOT substituted for observed history.\n\n1) Backtest run vs registered artifact. The registry entry facts:registry_entry:artifact-persona-paper-06d4775a9b6a8f63b311 shows strategy_id=strategy-persona-06d4775a9b6a8f63b311, strategy_family=close_to_close_momentum, approved_scope=paper, artifact_state=approved, params{bar_frequency=1d, lookback_bars=2, market=TW, momentum_threshold=0.0, order_quantity=1, strength_floor_momentum=0.01, strength_scale_k=1.0, symbols=[2330.TWSE], zero_momentum_action=SELL}. NO verifiable backtest run can be cited: subject.backtest_run_refs=[] is empty, and the member virtual book baseline resolves status=no_approved_baseline with reason=backtest_run_missing (baseline_key sha256:d200b793...). Therefore artifact-ID/config-digest/parameter equivalence against a backtest run CANNOT be verified; what was checked = registry params + baseline status; why no match = no backtest run exists/registered to compare.\n\n2) Observed virtual-book high-water history. Source: facts:member_virtual_book:artifact-persona-paper-06d4775a9b6a8f63b311 (telemetry owner_read). Reported coverage: dates=[2026-11-20,2026-11-23,2026-11-24,2026-11-27,2026-11-30], observation_count=5, return_series all 0.0, max_drawdown 0.0, sharpe=null (insufficient_or_constant_returns). All 5 fills are filled=false (reason=no_open_price), so the virtual book carries NO realized exposure returns and thus NO usable high-water/peak-equity series. High-water history is effectively unavailable: no non-zero equity path from which a running peak can be derived.\n\n3) Coverage vs required pool-health window. Pool policy health_window_days=20 / window_trading_days=20. Observed usable observations=5 trading days (and zero-variance), well short of the 20-day window; pool_health reports window_start=null/window_end=null (health_window_missing_or_invalid). Coverage gap >= 15 trading days plus the zero-return degeneracy.\n\n4) Health inputs still missing/invalid/unknown. Per facts:strategy_pool:persona-2448c7053e33ea48da47@12: health_inputs_unknown; virtual_book_high_water_history_missing; health_window_missing_or_invalid. gross_utilisation, drawdown_utilisation, idle_day_share, effective_bets all status=unknown. Can pool health be reproduced? NO — not from current inputs: there is no approved baseline/backtest run, no filled virtual-book exposure, and <20 valid window days. Reproduction requires (a) a registered/approved backtest run or baseline for the artifact, and (b) a filled virtual-book series yielding a non-degenerate high-water path across >=20 trading days.\n\nSeparately noted (not a strategy change): paper runtime telemetry is degraded with valuation_failure code=missing_market_marks for 2330.TWSE as of 2026-12-01 and staleness ~16262s; regime evaluate is refused (409 session_data_incomplete). These are read/availability gaps, not evidence of strategy performance. Conclusion: hold current trading state and weight (1.0) unchanged; health inputs are not reproducible from available data.\n\nExecution: persona:persona-2448c7053e33ea48da47;packet:ooda-persona-5a4f312b372a844dad1134b68a043bdcfae89b2004657fb5d64e32b2e662895e;run:resp_71ac631e-24b2-4023-aaf6-085e96bd2639",
+      "title": "Read-only health-input reproducibility note for artifact-persona-paper-06d4775a9b6a8f63b311",
+      "note_id": "note-action-ad644ba5841d1d375347c42864cc1125",
+      "created_at": "2026-12-01T10:03:20Z",
+      "updated_at": "2026-12-01T10:03:20Z",
+      "source_refs": [
+        {
+          "kind": "meeting_case_item",
+          "artifact_id": "facts:registry_entry:artifact-persona-paper-06d4775a9b6a8f63b311"
+        },
+        {
+          "kind": "meeting_case_item",
+          "artifact_id": "facts:strategy_pool:persona-2448c7053e33ea48da47@8"
+        },
+        {
+          "kind": "meeting_case_item",
+          "artifact_id": "facts:member_virtual_book:artifact-persona-paper-06d4775a9b6a8f63b311"
+        },
+        "persona:persona-2448c7053e33ea48da47;packet:ooda-persona-5a4f312b372a844dad1134b68a043bdcfae89b2004657fb5d64e32b2e662895e;run:resp_71ac631e-24b2-4023-aaf6-085e96bd2639"
+      ],
+      "_meeting_digest": "50708b40b44925176cfbe69b0b679f8f924db51785b55be74d4fce5003d958bd",
+      "_meeting_binding": {
+        "actor_id": "persona-pool-cycle",
+        "tenant_id": "tenant-dev",
+        "ticket_id": "rt-action-978778a2e816de5292558b64c31fb79e"
+      }
+    }
+  ]
+}

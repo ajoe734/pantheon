@@ -2,7 +2,7 @@
   "task_id": "BFF-TEST-ARCH-001",
   "version": "2.0",
   "description": "BFF test architecture inventory. imports_main / disposition are derived from a live AST scan of the tests on disk (see test_bff_test_architecture.py), not self-reported. live_scan_non_whitelisted_main_importer_ceiling is the process-controlled cap on non-whitelisted BFF main importers; it may only be lowered in a PR.",
-  "total_test_files": 408,
+  "total_test_files": 419,
   "migrated_in_task_count": 33,
   "composition_allowlist": [
     "auth/test_composition_root_smoke.py",
@@ -99,7 +99,7 @@
   ],
   "layer_summary": {
     "adapter": 53,
-    "application": 191,
+    "application": 192,
     "composition": 19,
     "hosted": 12,
     "router": 129
@@ -110,7 +110,7 @@
     "hosted": 1
   },
   "disposition_summary": {
-    "DECOUPLED": 339,
+    "DECOUPLED": 340,
     "MIGRATED": 45,
     "ALLOWLIST": 21
   },
@@ -2069,6 +2069,13 @@
       "rationale": "Registered persona HTTP routes exercise v2 return-on-capital scoring, unknown provenance, allocation adaptation and historical snapshot identity using owner-read adapters; no main composition globals"
     },
     {
+      "file": "tests/test_quarterly_rank_ledger_gaps.py",
+      "layer": "application",
+      "imports_main": false,
+      "disposition": "DECOUPLED",
+      "rationale": "Registered persona HTTP routes exercise quarterly ranking from the paper ledger across valuation gaps, lineage bindings and summary counts using owner-read adapters; no main composition globals"
+    },
+    {
       "file": "tests/test_bff_rebalance_proposals.py",
       "layer": "composition",
       "imports_main": true,
@@ -3033,6 +3040,20 @@
       "imports_main": false,
       "disposition": "DECOUPLED",
       "rationale": "Hosted-shape Management Cockpit, trading-scope rankings, portfolio-book totals, and attention/session contract tests using real domain routers."
+    },
+    {
+      "file": "tests/test_cockpit_data_sources_exclude_test_connectors.py",
+      "layer": "router",
+      "imports_main": false,
+      "disposition": "DECOUPLED",
+      "rationale": "Data-sources summary marker-only test-connector exclusion, full-route preservation, cache invalidation, and read-only acceptance probe tests mounted directly on create_datasources_router with zero main.py imports."
+    },
+    {
+      "file": "tests/test_cockpit_directory_timeout_roster.py",
+      "layer": "application",
+      "imports_main": false,
+      "disposition": "DECOUPLED",
+      "rationale": "Event-controlled fake-owner directory failures through the real narrow port and concurrent cockpit sections; no main imports."
     }
   ],
   "live_scan_non_whitelisted_main_importer_ceiling": 0,

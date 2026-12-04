@@ -646,7 +646,7 @@ when the backing store is unconfigured or unreachable (§7.2).
 | Route | Composes | Response Envelope | Degraded Behavior | Min Role |
 |---|---|---|---|---|
 | `GET /bff/management/data-sources` | source-ingest `/api/source-ingest/registry` (or compact summary when `?view=summary`) | `DataSourcesEnvelope`; `data: { id, items, summary, status, source }`; typed `page_info`; typed `meta.surfaces.data_sources`; no top-level `items` | When source-ingest URL is unconfigured (`source:missing`) or unreachable (`source:unavailable`): empty `data.items`, `meta.status:unavailable`, `data.status:unavailable`, and surface `staleness` — never a bare `[]` | `operator` |
-| `GET /bff/management/data-sources/summary` | source-ingest v2 `/api/source-ingest/management/sources` (+ bounded concurrent `get_source`) or legacy registry; bounded 30 s in-process single-flight cache | Compact `DataSourcesEnvelope`; each item contains only `{ id, name, status, observed_at, freshness, reason }` plus `data.summary` (`total_items`, `returned_items`, `degraded_items`, `observed_at`, `status`, `source`) | Same unavailable/missing envelope as `/bff/management/data-sources`; unavailable reads are never cached; cache invalidated on source write commands | `operator` |
+| `GET /bff/management/data-sources/summary` | source-ingest v2 `/api/source-ingest/management/sources` (+ bounded concurrent `get_source`) or legacy registry; bounded 30 s in-process single-flight cache | Compact `DataSourcesEnvelope`; each item contains only `{ id, name, status, observed_at, freshness, reason }` plus `data.summary` (`total_items`, `returned_items`, `degraded_items`, `excluded_test_items`, `observed_at`, `status`, `source`); excludes connectors whose stored connector metadata marks `is_real: false` or a non-empty `fixture` value (marker-only; no provider-name or ID matching) | Same unavailable/missing envelope as `/bff/management/data-sources`; unavailable reads are never cached; cache invalidated on source write commands | `operator` |
 | `GET /bff/management/permissions` | governance permission read surface (`governance_permissions`) | `ManagementRecordsEnvelope`; `data: { id, items, summary }`; typed `page_info`; typed `meta.surfaces.governance_permissions`; no top-level `items` | When the dataset is missing: empty `data.items`, `meta.status:unavailable`, surface `source:missing`, and `meta.degradation.reason` | `operator` |
 | `GET /bff/management/memory-governance` | memory governance read surface (`memory_governance_rules`) | `ManagementRecordsEnvelope`; `data: { id, items, summary }`; typed `page_info`; typed `meta.surfaces.memory_governance_rules`; no top-level `items` | When the dataset is missing: empty `data.items`, `meta.status:unavailable`, surface `source:missing`, and `meta.degradation.reason` | `operator` |
 | `GET /bff/management/consult-rules` | consult rule read surface (`consult_rules`) | `ManagementRecordsEnvelope`; `data: { id, items, summary }`; typed `page_info`; typed `meta.surfaces.consult_rules`; no top-level `items` | When the dataset is missing: empty `data.items`, `meta.status:unavailable`, surface `source:missing`, and `meta.degradation.reason` | `operator` |
@@ -1224,6 +1224,43 @@ resumed in place at startup, so the same item reaches a terminal state.
 
 Read-only; no new route. These fields extend the existing `GET /bff/management/portfolio-book/holdings` items and the performance-attribution facts and `summary` from the telemetry runtime summary `positions` rows. A cash share row is unchanged apart from the new fields reading `null` / `1.0`.
 
+### Unavailable positions (BFF-PM12-POSITIONS-UNAVAILABLE-20261203)
+
+`GET /bff/management/portfolio-book/holdings` preserves a coverage placeholder
+when a runtime's telemetry summary reports `positions_status: "unavailable"`.
+Its `source_issues` contains `code: "POSITIONS_UNAVAILABLE"`, `reason` equal to
+`positions_unavailable_reason` before its first colon, and `detail` equal to the
+full original reason. For example, `fill_event_gap: runtime ledger fill_count=12
+but 7 fill event(s) projected` becomes reason `fill_event_gap` without discarding
+the counts in `detail`. Account recovery codes such as
+`paper_account_fill_costs_missing` remain intact. The issue is also carried in
+`meta.incidents[].source_issues`. `MISSING_HOLDING_ROW` applies only to a summary
+with neither a position row nor `positions_status`; absent telemetry continues
+to report `MISSING_TELEMETRY`. An explicitly flat book remains coverage only.
+
+Each item adds nullable `positions_status` and `positions_unavailable_reason`
+(the reason code, without the detail suffix). An unavailable placeholder keeps
+`symbol: ""`, `instrument_id: null`, `quantity: null`, and null prices, values,
+notional and PnL; runtime totals are never substituted for a withheld holding.
+It remains visible in `data.items` and source incidents.
+
+`data.summary.holding_count`, `page_info.total` and `meta.total` count only
+filtered rows identifying an instrument (`symbol` or `instrument_id`), including
+legacy telemetry's top-level symbol. The new
+`data.summary.positions_unavailable_runtime_count` counts distinct runtimes with
+instrument-less placeholders, including missing-row and missing-telemetry
+placeholders. Explicit-flat coverage is excluded from both counts. Summary and
+incident counts cover the full filtered set before pagination. Page tokens
+continue to page over all visible items, including placeholders; consequently
+`items.length` can exceed `page_info.total`, and a zero holding total can still
+have a next page token.
+
+`meta.surfaces.portfolio_book_holdings.status` is `unavailable` when telemetry
+is unreachable (missing/unavailable telemetry source or no summaries), otherwise
+`degraded` if any filtered coverage row, including an explicit-flat runtime,
+has degraded or stale source status, and `ok` otherwise. Quote availability
+continues to use the separate mark fields below.
+
 ### Holdings item fields
 
 | Field | Meaning |
@@ -1451,4 +1488,4 @@ By operator decision 2026-12-02, `ResumePaperRuntime` on a paper runtime whose c
 ## Control Room hosted-scale read shapes (BFF-COCKPIT-HOSTED-SCALE-ROUTES-20261201)
 
 - **Cockpit embedded `human_inbox` (`GET /bff/management/cockpit` -> `data.human_inbox`)**: embeds `data.summary` (counts by type/severity) and compact per-item objects containing **only** `{id, kind, title, severity, status, created_at, href, evidence_count}`. It never embeds `details`, `evidence_refs`, `reconciliation_ids`, `telemetry_event_ids`, or `reconciliation_summary`. Full item details remain unchanged field by field on `GET /bff/management/human-inbox` and `GET /bff/management/human-inbox/{item_id}` (and `_mgmt_nl_collect_context` continues to call `get_human_inbox` directly rather than `get_management_cockpit`).
-- **Control Room data-sources summary (`GET /bff/management/data-sources/summary` and `GET /bff/management/data-sources?view=summary`)**: returns per source **only** `{id, name, status, observed_at, freshness, reason}` plus `data.summary` (`total_items`, `returned_items`, `degraded_items`, `observed_at`, `status`, `source`) and `meta.surfaces.data_sources`. Backed by a bounded in-process single-flight cache (`_DATA_SOURCES_SUMMARY_CACHE`: 16 entries / 2 MiB cap, 30 s TTL, partitioned by caller/tenant/source-ingest URL, invalidated on write commands, unavailable results never cached). Full `GET /bff/management/data-sources`, `/catalog`, `/{source_instance_id}`, `/{source_instance_id}/runs`, and `/{source_instance_id}/receipts` remain unchanged field by field.
+- **Control Room data-sources summary (`GET /bff/management/data-sources/summary` and `GET /bff/management/data-sources?view=summary`)**: returns per source **only** `{id, name, status, observed_at, freshness, reason}` plus `data.summary` (`total_items`, `returned_items`, `degraded_items`, `excluded_test_items`, `observed_at`, `status`, `source`) and `meta.surfaces.data_sources`. Leaves out every connector whose stored connector metadata marks `is_real: false` or carries a non-empty `fixture` value (reads `desired.connector_config.public.connector_metadata` from the existing per-source read on v2 or connector `metadata` on legacy registry with zero extra per-source network reads; never matches on provider name or connector ID), excluding them from `items`, `total_items`, `returned_items`, `degraded_items`, and `page_info` while reporting the count in `data.summary.excluded_test_items` (`BFF-COCKPIT-DATA-SOURCES-EXCLUDE-TEST-CONNECTORS-20261202`). Backed by a bounded in-process single-flight cache (`_DATA_SOURCES_SUMMARY_CACHE`: 16 entries / 2 MiB cap, 30 s TTL, partitioned by caller/tenant/source-ingest URL, invalidated on write commands, unavailable results never cached). Full `GET /bff/management/data-sources`, `/catalog`, `/{source_instance_id}`, `/{source_instance_id}/runs`, and `/{source_instance_id}/receipts` remain unchanged field by field and continue to list all connectors including marked test connectors.

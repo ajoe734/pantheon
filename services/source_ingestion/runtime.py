@@ -68,6 +68,7 @@ from .connectors import (
 )
 from .chip_publication_schedule import (
     CHIP_PUBLICATION_SCHEDULES,
+    collector_publication_due_at,
     evaluate_chip_record_session,
     FINMIND_FUNDAMENTAL_PUBLICATION_DATASETS,
     finmind_fundamental_publication_fresh,
@@ -1407,14 +1408,33 @@ class SourceIngestionRuntime:
         if not _preordered_receipts:
             receipts = _ordered_run_receipts(receipts, runs)
         latest_receipt = receipts[-1] if receipts else None
-        latest_success_receipt = next(
-            (receipt for receipt in reversed(receipts) if receipt.status == "completed"),
-            None,
+        latest_success_receipt = None
+        last_failed_receipt = None
+        newest_source_receipt = None
+        newest_source_dt = None
+        future_limit = now + timedelta(seconds=self.SOURCE_TIMESTAMP_FUTURE_TOLERANCE_SECONDS)
+        # Publication-based connectors keep their existing latest-receipt contract.
+        publication_based = (
+            connector_id in CHIP_PUBLICATION_SCHEDULES
+            or connector_id in FINMIND_FUNDAMENTAL_PUBLICATION_DATASETS
         )
-        last_failed_receipt = next(
-            (receipt for receipt in reversed(receipts) if receipt.typed_failure is not None),
-            None,
-        )
+        # Completion order describes job health, not data recency: a backfill
+        # can finish after today's collection. Select both in one receipt pass.
+        for receipt in reversed(receipts):
+            if last_failed_receipt is None and receipt.typed_failure is not None:
+                last_failed_receipt = receipt
+            if receipt.status != "completed":
+                continue
+            if latest_success_receipt is None:
+                latest_success_receipt = receipt
+            if publication_based:
+                continue
+            candidate_dt = _parse_utc_datetime(receipt.source_timestamp)
+            if candidate_dt is not None and candidate_dt <= future_limit and (
+                newest_source_dt is None or candidate_dt > newest_source_dt
+            ):
+                newest_source_receipt = receipt
+                newest_source_dt = candidate_dt
 
         schedule_enabled = bool(schedule and schedule.enabled and schedule.interval_seconds > 0)
         last_success_at = (
@@ -1423,11 +1443,13 @@ class SourceIngestionRuntime:
             else (watermark.updated_at if watermark is not None and not receipts else None)
         )
         last_success_dt = _parse_utc_datetime(last_success_at)
-        source_timestamp = latest_success_receipt.source_timestamp if latest_success_receipt is not None else None
+        # Retain the latest completed receipt's diagnostics if none is valid.
+        source_receipt = newest_source_receipt or latest_success_receipt
+        source_timestamp = source_receipt.source_timestamp if source_receipt is not None else None
         source_timestamp_dt = _parse_utc_datetime(source_timestamp)
         source_timestamp_status = (
-            latest_success_receipt.source_timestamp_status
-            if latest_success_receipt is not None
+            source_receipt.source_timestamp_status
+            if source_receipt is not None
             else "missing"
         )
         if source_timestamp:
@@ -1437,6 +1459,10 @@ class SourceIngestionRuntime:
                 source_timestamp_status = "future"
             elif source_timestamp_status in {"unknown", "missing", "invalid", "future"}:
                 source_timestamp_status = "valid"
+        elif not publication_based and source_timestamp_status == "valid":
+            # Missing values cannot prove freshness; retain upstream failure
+            # diagnostics (e.g. an invalid provider value normalized to None).
+            source_timestamp_status = "missing"
         latest_run_at = self._run_effective_at(latest_run) if latest_run else None
         latest_run_status = self._run_status_value(latest_run) if latest_run else None
         next_due_at: str | None = None
@@ -1514,6 +1540,10 @@ class SourceIngestionRuntime:
             is_due = True
         else:
             due_at = last_success_dt + timedelta(seconds=schedule.interval_seconds)
+            # SOURCE-TW-SUSPENSION-SAME-DAY-COVERAGE: a publication slot may only make a pull earlier.
+            publication_due = collector_publication_due_at(connector_id, last_success_at=last_success_dt)
+            if publication_due is not None and publication_due < due_at:
+                due_at = publication_due
             next_due_at = due_at.replace(microsecond=0).isoformat().replace("+00:00", "Z")
             staleness_seconds = max(0, int((now - last_success_dt).total_seconds()))
             seconds_until_due = int((due_at - now).total_seconds())
@@ -2707,7 +2737,43 @@ class SourceIngestionRuntime:
             return result
         return {cid: rec for cid, rec in result.items() if cid in target_cids}
 
-    def _collector_offerings(self, configs: Sequence[ConfiguredConnector]) -> dict[str, dict[str, Any]]:
+    @staticmethod
+    def _collector_has_consumed(
+        config: ConfiguredConnector,
+        *,
+        watermark: Any,
+        receipts: Sequence[IngestReceipt],
+        fetch_state: Mapping[str, Any] | None,
+    ) -> bool:
+        """True once the connector has any cursor/watermark or completed ingest receipt."""
+        if watermark is not None and str(getattr(watermark, "value", None) or "").strip():
+            return True
+        if any(getattr(receipt, "status", None) == "completed" for receipt in receipts):
+            return True
+        fetch = getattr(config, "fetch", None)
+        if isinstance(fetch, Mapping):
+            if str(fetch.get("next_watermark") or "").strip():
+                return True
+            request = fetch.get("request")
+            if isinstance(request, Mapping) and (
+                str(request.get("cursor") or "").strip()
+                or str(request.get("watermark") or "").strip()
+            ):
+                return True
+        if isinstance(fetch_state, Mapping):
+            outcome = fetch_state.get("collector_outcome")
+            if isinstance(outcome, Mapping) and str(outcome.get("next_cursor") or "").strip():
+                return True
+        return False
+
+    def _collector_offerings(
+        self,
+        configs: Sequence[ConfiguredConnector],
+        *,
+        watermarks: Mapping[str, Any] | None = None,
+        receipts_by_connector: Mapping[str, Sequence[IngestReceipt]] | None = None,
+        fetch_states: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> dict[str, dict[str, Any]]:
         from .connectors.collector_bundle import (
             COLLECTOR_BUNDLE_ADAPTER_TOKEN, CollectorBundleAdapter, HttpBundleTransport,
             collector_host, operation_deadline, source_offering,
@@ -2715,6 +2781,9 @@ class SourceIngestionRuntime:
         documents: dict[str, Any] = {}
         offerings = {}
         reconciler = self._source_provisioning_reconciler()
+        resolved_watermarks = watermarks
+        resolved_receipts = receipts_by_connector
+        resolved_fetch_states = fetch_states
         for config in configs:
             undefined = reconciler.undefined_reason(config)
             if undefined is not None:
@@ -2740,12 +2809,41 @@ class SourceIngestionRuntime:
                         ).read_status()
                     except SourceEvidenceError:
                         documents[host] = None  # unavailable/malformed capability is never invented
-            offerings[config.connector.connector_id] = source_offering(documents[host], str(spec.get("source_id") or ""))
+            if resolved_watermarks is None or resolved_receipts is None:
+                grouped = self._grouped_freshness_snapshot()
+                if resolved_watermarks is None:
+                    resolved_watermarks = grouped["watermarks"]
+                if resolved_receipts is None:
+                    resolved_receipts = grouped["ordered_receipts_by_connector"]
+            if resolved_fetch_states is None:
+                if hasattr(self.connector_store, "read_snapshot"):
+                    _, resolved_fetch_states = self.connector_store.read_snapshot()
+                else:
+                    resolved_fetch_states = {}
+            connector_id = config.connector.connector_id
+            fetch_state = resolved_fetch_states.get(connector_id)
+            if (
+                fetch_state is None
+                and fetch_states is None
+                and not hasattr(self.connector_store, "read_snapshot")
+                and hasattr(self.connector_store, "get_fetch_state")
+            ):
+                fetch_state = self.connector_store.get_fetch_state(connector_id)
+            has_consumed = self._collector_has_consumed(
+                config,
+                watermark=resolved_watermarks.get(connector_id),
+                receipts=resolved_receipts.get(connector_id, ()),
+                fetch_state=fetch_state,
+            )
+            offerings[connector_id] = source_offering(
+                documents[host],
+                str(spec.get("source_id") or ""),
+                has_consumed=has_consumed,
+            )
         return offerings
 
     def _controller_connector_readbacks(self) -> list[dict[str, Any]]:
         configs, fetch_states = self.connector_store.read_snapshot()
-        offerings = self._collector_offerings(configs)
         schedules = {
             schedule.connector_id: schedule
             for schedule in self.schedule_config_store.list_schedules()
@@ -2755,6 +2853,12 @@ class SourceIngestionRuntime:
         receipts_by_connector = grouped["ordered_receipts_by_connector"]
         latest_run_by_connector = grouped["latest_run_by_connector"]
         watermarks = grouped["watermarks"]
+        offerings = self._collector_offerings(
+            configs,
+            watermarks=watermarks,
+            receipts_by_connector=receipts_by_connector,
+            fetch_states=fetch_states,
+        )
         observed_at = datetime.now(timezone.utc)
         latest_by_connector = self._latest_source_record_by_connector(
             receipts_by_connector=receipts_by_connector,
