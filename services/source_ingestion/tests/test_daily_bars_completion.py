@@ -1111,3 +1111,87 @@ def test_positive_max_days_bounds_reexamination_across_legacy_final_statuses_new
     assert refreshed["examined_days"] == 1 and refreshed["stopped"] is None and refreshed["pending_days"] == 0
     assert store_a.volume_health()["null_available_time_rows"] == 1
     assert store_a.volume_health()["null_available_time_days"] == [dates_a[0]]
+
+
+# -- SOURCE-SURVIVORSHIP-EVIDENCE-AT-WRITE-20261204 --------------------------------------------------------
+
+def test_bounded_completion_fills_existing_daily_bars_survivorship_summaries_in_place(tmp_path):
+    """Acceptance 5 & 7: existing stored daily_bars days receive their survivorship_evidence summaries
+    in place inside existing daily_bars/_manifest/date=YYYY-MM-DD.json through DailyBarsCompleter's
+    existing per-call bounds without rewriting Parquet, without changing manifest generation or
+    content_digest, and without creating any new file family under normalized/."""
+    from services.source_ingestion.candidate_pool_market_feed import HOLIDAY_DATASET, SUSPENSION_DATASET
+
+    store = DailyBarsStore(tmp_path)
+    dates = ["2026-11-18", "2026-11-19", "2026-11-20"]
+    gens: dict[str, int] = {}
+    digests: dict[str, str] = {}
+    for d in dates:
+        store.write_records(
+            [collector("2330", d, 1000.0, 1000.0, 1_000_000.0, available_time=f"{d}T06:40:31Z")],
+            ingest_run_id=f"r-{d}", default_market="TW",
+        )
+        mp = tmp_path / "daily_bars" / "_manifest" / f"date={d}.json"
+        m = json.loads(mp.read_text(encoding="utf-8"))
+        gens[d], digests[d] = m["generation"], m["content_digest"]
+        # Simulate pre-existing manifest written before write-time survivorship summaries existed
+        m.pop("survivorship_evidence", None)
+        mp.write_text(json.dumps(m), encoding="utf-8")
+
+    # Seed pre-existing auxiliary run files to prove completer never creates any new file family there.
+    for ds, part_date, nrow in (
+        (SUSPENSION_DATASET, "2026-11-18", {
+            "dataset": SUSPENSION_DATASET, "venue": "TWSE", "symbol": "2314", "suspended_date": "2026-11-18",
+            "api_endpoint": "https://www.twse.com.tw/rwd/zh/afterTrading/TWTAWU?startDate=20260101&endDate=20261120&response=json",
+        }),
+        (HOLIDAY_DATASET, "2026-11-19", {
+            "dataset": HOLIDAY_DATASET, "venue": "TWSE", "date": "2026-11-19", "closed": True,
+            "api_endpoint": "https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?date=20260101",
+        }),
+    ):
+        p = tmp_path / "normalized" / ds / f"date={part_date}" / "legacy-run.jsonl"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps({"metadata": {"normalized_row": nrow}}) + "\n", encoding="utf-8")
+    norm_before = sorted(p.relative_to(tmp_path).as_posix() for p in (tmp_path / "normalized").rglob("*") if p.is_file())
+
+    # Mark daily_bars value/available_time completion already complete so only survivorship fill is pending.
+    (tmp_path / "daily_bars_completion_state.json").write_text(json.dumps({
+        "schema_version": "daily_bars_completion_state.v1",
+        "indexed": {}, "files_by_date": {},
+        "days": {
+            d: {"status": "complete", "digest": digests[d], "traded_rows": 1,
+                "no_volume": 0, "no_value": 0, "no_available_time": 0}
+            for d in dates
+        },
+    }), encoding="utf-8")
+
+    completer = DailyBarsCompleter(store)
+    # Bounded to 2 days per call: 3 stored daily_bars days -> 2 calls.
+    r1 = completer.run(max_survivorship_days=2, capture_repair=False)
+    assert r1["stopped"] == "days"
+    assert r1["survivorship_daily_bars_summarized"] == ["2026-11-20", "2026-11-19"]
+    assert r1["survivorship_daily_bars_pending"] == 1
+    assert r1["survivorship_pending_total"] == 1
+
+    r2 = completer.run(max_survivorship_days=2, capture_repair=False)
+    assert r2["stopped"] is None
+    assert r2["survivorship_daily_bars_summarized"] == ["2026-11-18"]
+    assert r2["survivorship_daily_bars_pending"] == 0
+    assert r2["survivorship_pending_total"] == 0
+
+    # Verify generation and content_digest stayed identical and existing file layout under normalized/ is untouched.
+    for d in dates:
+        m = store.read_manifest(d)
+        assert m["generation"] == gens[d] and m["content_digest"] == digests[d]
+        assert store.has_fresh_survivorship_evidence(d) is True
+    norm_after = sorted(p.relative_to(tmp_path).as_posix() for p in (tmp_path / "normalized").rglob("*") if p.is_file())
+    assert norm_after == norm_before
+
+    # Persisted in completion state last_run for read-only coordinator inspection.
+    last_run = completer.load_state()["last_run"]
+    assert last_run["survivorship_daily_bars_pending"] == 0
+    assert last_run["survivorship_pending_total"] == 0
+
+    # Second pass is a complete no-op.
+    r3 = completer.run(max_survivorship_days=2, capture_repair=False)
+    assert r3["stopped"] is None and r3["progress"] == 0 and r3["survivorship_pending_total"] == 0

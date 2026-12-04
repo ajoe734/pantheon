@@ -78,6 +78,7 @@ MAX_SECONDS = float(os.getenv("SOURCE_INGEST_DAILY_BARS_COMPLETION_MAX_SECONDS",
 MAX_GROWTH_MB = float(os.getenv("SOURCE_INGEST_DAILY_BARS_COMPLETION_MAX_GROWTH_MB", "768"))
 MAX_RSS_MB = float(os.getenv("SOURCE_INGEST_DAILY_BARS_COMPLETION_MAX_RSS_MB", "5120"))
 MAX_PARTITIONS = int(os.getenv("SOURCE_INGEST_DAILY_BARS_COMPLETION_MAX_PARTITIONS", "40"))
+MAX_SURVIVORSHIP_DAYS = int(os.getenv("SOURCE_INGEST_SURVIVORSHIP_SUMMARY_MAX_DAYS", "20"))
 UNRETAINED_LIST_LIMIT = 500
 # SOURCE-DAILY-BARS-LINEAGE-TWSE-CAPTURE-GAP-20261129: venue capture repair (see ``run``). Off unless the operator sets
 # SOURCE_INGEST_DAILY_BARS_CAPTURE_REPAIR=on (hosted: after the 2026-11-30 full-day acceptance).
@@ -266,6 +267,7 @@ class DailyBarsCompleter:
     # -- one bounded call ----------------------------------------------------------------------
     def run(self, *, max_days: int = MAX_DAYS, max_seconds: float = MAX_SECONDS, max_rss_mb: float = MAX_RSS_MB,
             max_growth_mb: float = MAX_GROWTH_MB, max_partitions: int = MAX_PARTITIONS,
+            max_survivorship_days: int | None = None,
             capture_repair: bool | None = None) -> dict[str, Any]:
         if capture_repair is None:
             capture_repair = self.capture_repair_enabled()
@@ -278,7 +280,9 @@ class DailyBarsCompleter:
             "staged_files": 0, "examined_days": 0, "progress": 0, "filled_rows": 0,
             "conflicts": 0, "rejected": {}, "stopped": None, "peak_rss_mb": 0.0,
             "capture_repaired_days": [], "capture_complete_days": 0, "capture_rows_added": 0,
-            "capture_partial_days": {}}
+            "capture_partial_days": {},
+            "survivorship_daily_bars_summarized": [],
+        }
 
         def out_of_budget() -> str | None:
             report["peak_rss_mb"] = max(report["peak_rss_mb"], round(self._rss(), 1))
@@ -376,6 +380,17 @@ class DailyBarsCompleter:
             report["progress"] += 1
             self._save(state)  # resumable after every day
         self._save(state)
+        if not report["stopped"]:
+            effective_summary_limit = (
+                max_survivorship_days
+                if max_survivorship_days is not None
+                else (MAX_SURVIVORSHIP_DAYS if max_days == MAX_DAYS else min(max_days, MAX_SURVIVORSHIP_DAYS))
+            )
+            daily_pending = self._fill_survivorship_summaries(
+                stored, report, out_of_budget, effective_summary_limit,
+            )
+        else:
+            daily_pending = sum(1 for d in stored if not self.store.has_fresh_survivorship_evidence(d))
         if capture_repair and not report["stopped"]:
             self._repair_captures(state, root_parts, set(stored), report, out_of_budget, max_days, max_partitions)
             self._save(state)
@@ -392,6 +407,8 @@ class DailyBarsCompleter:
             or not (digest := self.store._manifest_digest(d))
             or days[d].get("digest") != digest
         )
+        report["survivorship_daily_bars_pending"] = daily_pending
+        report["survivorship_pending_total"] = daily_pending
         report["capture_pending_days"] = (
             sum(1 for d in set(stored) | set(state["files_by_date"]) if (state["captures"].get(d) or {}).get("status") is None)
             if capture_repair else None)
@@ -413,9 +430,52 @@ class DailyBarsCompleter:
         state["last_run"]["capture_repaired_days"] = len(report["capture_repaired_days"])
         state["last_run"]["capture_partial_total"] = report["capture_partial_total"]
         state["last_run"]["completed_days"] = len(report["completed_days"])
+        state["last_run"]["survivorship_daily_bars_summarized"] = len(report["survivorship_daily_bars_summarized"])
+        state["last_run"]["survivorship_daily_bars_pending"] = report["survivorship_daily_bars_pending"]
+        state["last_run"]["survivorship_pending_total"] = report["survivorship_pending_total"]
         state["last_run"]["finished_at"] = time.time()
         self._save(state)
         return report
+
+    # -- survivorship evidence summary fill (SOURCE-SURVIVORSHIP-EVIDENCE-AT-WRITE-20261204) --
+    def _fill_survivorship_summaries(
+        self,
+        stored: list[str],
+        report: dict[str, Any],
+        out_of_budget,
+        max_summary_days: int,
+    ) -> int:
+        """Bounded, newest-first fill of missing/stale per-day daily_bars manifest survivorship summaries.
+
+        Updates only existing ``daily_bars/_manifest/date=YYYY-MM-DD.json`` files in place (zero new
+        file families), never rewrites Parquet, and never changes manifest generation or ``content_digest``.
+        Returns the remaining unsummarized ``daily_bars`` day count in one pass.
+        """
+        done = 0
+        daily_pending = 0
+        for trade_date in stored:
+            if self.store.has_fresh_survivorship_evidence(trade_date):
+                continue
+            if report["stopped"]:
+                daily_pending += 1
+                continue
+            if done >= max_summary_days:
+                report["stopped"] = "days"
+                daily_pending += 1
+                continue
+            reason = out_of_budget()
+            if reason:
+                report["stopped"] = reason
+                daily_pending += 1
+                continue
+            res = self.store.summarize_day_survivorship(trade_date)
+            if res.get("written"):
+                report["survivorship_daily_bars_summarized"].append(trade_date)
+                done += 1
+                report["progress"] += 1
+            elif not self.store.has_fresh_survivorship_evidence(trade_date):
+                daily_pending += 1
+        return daily_pending
 
     # -- venue capture repair ------------------------------------------------------------------
     def capture_repair_enabled(self) -> bool:

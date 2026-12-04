@@ -1,0 +1,240 @@
+{
+  "task_id": "SOURCE-SURVIVORSHIP-EVIDENCE-AT-WRITE-20261204",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "register_classes": [
+    "RC2",
+    "RC3"
+  ],
+  "register_row": "Discovery has no source-owned evidence-only read for its exact daily_bars trading-session window (market data owner cb4f6795; discovery consumer owner 2dc972b7)",
+  "delivery_state": "source_ready_for_review_ac2_ac7_limitation_reported",
+  "base_commit": "9a93a991e",
+  "rework_resolution_for_pr_8445": {
+    "previous_head": "4f1af108e5a90b6ecd4c9b26d41900a29917777b",
+    "verified_ac7_gap_fixed": "Removed normalized/<dataset>/date=*/_survivorship_summary.json and normalized/<dataset>/.summary.lock across MarketDataStorageWriter, candidate_pool_market_feed, survivorship_attestation, and daily_bars_completion. MarketDataStorageWriter (services/source_ingestion/market_data_storage.py) is restored to origin/dev so the existing file layout is preserved with zero new persistent file families.",
+    "preserved_capabilities": [
+      "AC1 write-time per-day daily_bars survivorship_evidence inside existing daily_bars/_manifest/date=YYYY-MM-DD.json bound to content_digest and binding_digest (files, lineage_captures, lineage_refs, plus legacy lineage file signature).",
+      "AC3 per-day fail-closed fallback on missing/stale daily_bars manifest summaries, exact schema/flags/gaps/reasons/projection/evidence_digest/race refusal, and single-pass sharing of tw_market_status_capture observations between _read_captures_from_daily_bars and _read_closed_days.",
+      "AC4 hosted-shaped equivalence tests across legacy + recollection lineage, both venues, full-market and projected symbols, holidays + status captures, spanning suspension intervals, known halts, omitted stored session, stale manifest/lineage rewrites, and zero-new-file-family layout assertions.",
+      "AC5 bounded existing-data backfill of the 502 stored daily_bars manifests through existing DailyBarsCompleter.run (MAX_SURVIVORSHIP_DAYS=20, max_seconds=20, max_growth_mb=768, max_rss_mb=5120) without rewriting Parquet or changing manifest generation/content_digest.",
+      "AC6 read-only CLI probe (--compare-full, --cold-budget-seconds, --cold-disk-budget-mb, --no-warm, --omit-attestation, cold_disk_read_mb via ru_inblock)."
+    ]
+  },
+  "ac2_ac7_measured_limitation_report": {
+    "reported_to": "Source coordinator (market-data domain owner cb4f6795) and independent reviewer (Codex)",
+    "summary": "Under AC2 ('If no existing writer can hold it without a new process, job, cadence or cache, stop and report with measured numbers in the handoff instead of adding one') and AC7 ('No new writer process, job, cadence, file family or cache'), the existing file layout has no metadata or manifest file for tw_trading_suspension, tw_trading_holidays, or tw_market_status_capture. AC1 eliminates the 719 MB daily_bars lineage read cleanly inside existing daily_bars/_manifest/date=YYYY-MM-DD.json, but the remaining unkeyed auxiliary normalized run files total ~518 MB across ~12,893 files (~26-28 s on hosted), preventing hosted AC6 (<= 10 s and <= 100 MB cold disk read) until the coordinator authorizes a storage authority decision for those auxiliary datasets.",
+    "verified_existing_authority_facts": {
+      "not_in_keyed_datasets": "Checked services/source_ingestion/daily_bars_store.py:1685-1720 (KEYED_DATASETS declares 13 datasets: tw_index_daily, tw_index_ohlc_daily, tw_market_breadth_daily, tw_institutional_flow, tw_margin_short_balance, tw_broker_top, tw_broker_branch_detail, taifex_ssf_contracts, taifex_tx_daily, tw_macro_series, tw_community_daily, collector_news, collector_social_posts). None of tw_trading_suspension, tw_trading_holidays, or tw_market_status_capture are keyed.",
+      "normalized_writer_has_no_metadata_or_manifest": "MarketDataStorageWriter.write_run (services/source_ingestion/market_data_storage.py:593-768) writes only append-only raw/<source>/<dataset>/date=*/<ingest_run_id>.jsonl[.gz] and normalized/<dataset>/date=*/<ingest_run_id>.jsonl. MarketDataStorageManifest is in-memory only; scheduler.py compacts receipt storage_refs into ingest_schedule.jsonl (<= 16 KB/line, outside market_data_store). retention.py (STORES = daily_bars, lineage, snapshot_current, keyed) does not sweep normalized/.",
+      "why_other_existing_files_cannot_hold_auxiliary_summaries": [
+        "daily_bars/_manifest/date=YYYY-MM-DD.json only exists for stored trading sessions starting 2024-11-11. tw_trading_suspension partitions are keyed by suspended_date back to 2024-01-01 (TWSE TWTAWU startDate=20240101, TPEx sprcHis 2024-2026), so ~200+ pre-2024-11-11 and non-trading date partitions (~4,000 files / ~160+ MB) have no daily_bars manifest yet still contribute active spanning intervals and endpoint range proofs. 100% of tw_trading_holidays partitions (1,925 files / 31 MB) and closed-weekday tw_market_status_capture partitions are closed days with no daily_bars manifest. Embedding tw_market_status_capture (~19-55 KB/day of non_traded codes) into daily_bars manifests would also bloat every DailyBarsReader manifest read by 25-50x.",
+        "daily_bars_completion_state.json is a lockless single-file completion cursor owned by DailyBarsCompleter, parsed in full on every DailyBarsStore.volume_health() call, rewritten in full on every completer step, and never swept by retention.py. Using it to store 2-29 MB of auxiliary dataset summaries would turn an unrelated repair cursor into an unretained monolithic cache (violating AC2/AC7) and race with concurrent writes.",
+        "Adding tw_trading_suspension / tw_trading_holidays / tw_market_status_capture to KEYED_DATASETS creates a new keyed/<dataset>/ store tree (_manifest/date=*.json + part-g*.jsonl.gz), changes the existing file layout, requires migrating existing run files, and is not read by default (PANTHEON_KEYED_DATASET_READER defaults to run_files)."
+      ]
+    },
+    "hosted_budget_impact": {
+      "baseline_cold_read_20261204": {
+        "elapsed_seconds": 51.84,
+        "disk_read_mb": 1330
+      },
+      "eliminated_by_ac1_in_existing_layout": {
+        "daily_bars_lineage_and_status_parquet_mb": 749,
+        "estimated_seconds_saved": "18-20 s (plus eliminates the second scan of 81 MB tw_market_status_capture via single-pass sharing)"
+      },
+      "remaining_unkeyed_auxiliary_run_files": {
+        "tw_trading_suspension": {
+          "run_files": 9965,
+          "raw_mb": 406,
+          "measured_hosted_phase_seconds": 21.95
+        },
+        "tw_market_status_capture": {
+          "run_files": 1003,
+          "raw_mb": 81,
+          "measured_hosted_phase_seconds": "1-2 s (single-pass)"
+        },
+        "tw_trading_holidays": {
+          "run_files": 1925,
+          "raw_mb": 31,
+          "measured_hosted_phase_seconds": 3.97
+        },
+        "total_remaining_auxiliary_files": 12893,
+        "total_remaining_auxiliary_raw_mb": 518,
+        "projected_cold_read_with_ac1_only_mb": "~520 MB (exceeds AC6 100 MB ceiling by ~420 MB)",
+        "projected_cold_read_with_ac1_only_seconds": "~29-31 s idle (exceeds AC6 10 s ceiling by ~19-21 s)"
+      }
+    },
+    "coordinator_decision_options": [
+      {
+        "option": "A_keyed_6a_migration",
+        "description": "Declare tw_trading_suspension, tw_trading_holidays, and tw_market_status_capture in KEYED_DATASETS (per SD_MARKET_DATA_ONE_WRITE_PER_DAY section 6A), deduplicating the 12,893 repeated run files into 1 compact gzip partition + 1 _manifest/date=*.json per date with embedded per-date survivorship summaries, retention.py coverage, and day_budget_bytes enforcement. Solves both RC3 run-file bloat (406 MB -> ~2 MB) and RC2 AC6 cold read (<= 10 s, <= 100 MB)."
+      },
+      {
+        "option": "B_authorized_auxiliary_per_date_manifest",
+        "description": "Explicitly authorize 1 bounded replaced per-date manifest/summary file family under normalized/<dataset>/date=*/ registered in storage-manifest.json with retention cleanup (~1.97 MB across 500 suspension dates + ~63 KB across 38 holiday dates + ~9-27 MB across 485 status_capture dates = ~29.5 MB total vs 518 MB raw)."
+      }
+    ]
+  },
+  "hosted_baseline_20261204": {
+    "source": "~/claude-evidence/survivorship-cold-read-hosted-20261204/ (read-only measurement on served research image 070a11a04563, --memory 1536m --cpus 2 --network none --read-only, volume mounted ro, host idle)",
+    "window": {
+      "first": "2024-11-11",
+      "last": "2026-12-03",
+      "sessions": 502
+    },
+    "call_1_cold": {
+      "elapsed_seconds": 51.84,
+      "disk_read_gb_approx": 1.33,
+      "inblock": 2606152,
+      "utime_seconds": 36.8,
+      "stime_seconds": 4.4,
+      "maxrss_mb": 619.0,
+      "cgroup_peak_bytes": 1610612736,
+      "includes_delisted": true,
+      "includes_suspended": true
+    },
+    "phase_profile": {
+      "window_evidence_signatures_and_manifests": "0.8 s, 0 MB from disk",
+      "read_captures_from_daily_bars": "21.57 s, 830 MB from disk (719 MB lineage + 81 MB tw_market_status_capture + ~30 MB manifests/status parquet), 18.2 s CPU",
+      "suspension_captures": "21.95 s, 415 MB from disk (9,965 run files, 406 MB), 15.0 s CPU",
+      "read_closed_days": "3.97 s, 34 MB from disk (1,925 tw_trading_holidays files / 31 MB; 1,003 tw_market_status_capture files / 81 MB re-read from page cache)",
+      "attest_survivorship": "0.79 s"
+    },
+    "production_incident": "rrun-20261204-053 hit 90.0024 s timeout during Root 47297470715 (host load ~8.6), failing rd-796 natural template search with template_search_unavailable:survivorship_unattested"
+  },
+  "implementation": {
+    "services/source_ingestion/daily_bars_store.py": [
+      "Added SURVIVORSHIP_EVIDENCE_SCHEMA_VERSION = 'daily_bars_survivorship_evidence.v1', survivorship_manifest_binding, build_day_survivorship_evidence, and valid_day_survivorship_evidence.",
+      "Every day-mutating write path in DailyBarsStore (_publish_day covering write_day/write_records/complete_day_values/repair_venue_captures, remove_rows for retention, and _upgrade_manifest) computes per-session capture evidence (venue refs, status_known, full non_traded symbol sets) under the existing store lock and persists it inside daily_bars/_manifest/date=YYYY-MM-DD.json bound to content_digest and binding_digest (content_digest, files, lineage_captures, lineage_refs, plus lineage file signature on legacy manifests lacking lineage_captures). Zero new file families are created.",
+      "Added DailyBarsStore.has_fresh_survivorship_evidence and DailyBarsStore.summarize_day_survivorship to backfill existing day manifests atomically under the store lock without changing generation, files, or content_digest and without rewriting Parquet."
+    ],
+    "services/source_ingestion/market_data_storage.py": [
+      "No file-layout change relative to origin/dev: tw_trading_suspension, tw_trading_holidays, and tw_market_status_capture remain on the existing normalized/<dataset>/date=*/<ingest_run_id>.jsonl writer without creating any new persistent file family or lock file (see ac2_ac7_measured_limitation_report)."
+    ],
+    "services/source_ingestion/candidate_pool_market_feed.py": [
+      "Updated _read_captures_from_daily_bars to read each day manifest's digest-bound survivorship_evidence summary (checking status_only file existence/size via stat only, zero lineage JSON or Parquet reads), falling back per-session only when a summary is missing or stale.",
+      "Added _apply_status_observations and optional status_observations sharing on _read_captures_from_daily_bars and _read_closed_days so attest_daily_bars_window scans tw_market_status_capture once instead of twice with zero new persistent files."
+    ],
+    "services/source_ingestion/survivorship_attestation.py": [
+      "Updated _window_evidence to optionally expose already-parsed manifests without altering its return tuple or evidence_digest formula.",
+      "Updated attest_daily_bars_window to reuse parsed manifests and read status_observations once (shared between _read_captures_from_daily_bars and _read_closed_days), preserving all existing schema, flags, gaps, reasons, symbol projection, omitted-session gaps, evidence_digest invalidation, race refusal, and bounded 8-entry / 8 MiB in-process memo.",
+      "Added read-only attest_daily_bars_window_full (use_summaries=False) and extended the CLI probe with --compare-full, --cold-budget-seconds, --cold-disk-budget-mb, --no-warm, --omit-attestation, and ru_inblock cold_disk_read_mb reporting."
+    ],
+    "services/source_ingestion/daily_bars_completion.py": [
+      "Added bounded _fill_survivorship_summaries inside DailyBarsCompleter.run (MAX_SURVIVORSHIP_DAYS=20 per default call, respecting max_days, max_seconds=20, max_growth_mb=768, max_rss_mb=5120, single-pass pending count) to fill existing stored daily_bars manifests in place newest-first with no manual hosted write and zero new files under normalized/.",
+      "Persisted survivorship_daily_bars_summarized, survivorship_daily_bars_pending, and survivorship_pending_total in daily_bars_completion_state.json last_run for read-only coordinator verification."
+    ],
+    "docs/operations/storage-manifest.json": [
+      "Registered the bounded in-place daily_bars manifest survivorship_evidence runtime budget under {result.run.ingest_run_id}.jsonl scoped_budgets (zero new file families)."
+    ]
+  },
+  "runtime_budget": {
+    "new_writer_process_job_cadence_file_family_cache": "none (existing DailyBarsStore and DailyBarsCompleter writing in place to existing daily_bars/_manifest/date=YYYY-MM-DD.json only; zero files added under normalized/)",
+    "hosted_scale_benchmark": {
+      "fixture": {
+        "stored_days": 502,
+        "legacy_preintake_days": 485,
+        "modern_status_days": 17,
+        "normalized_non_jsonl_files": []
+      },
+      "summary_sizes_bytes": {
+        "daily_bars_legacy_day": 494,
+        "daily_bars_modern_day_30_not_traded": 882,
+        "daily_bars_all_502_manifests_total": 623171,
+        "hosted_daily_bars_lineage_avoided_mb": 719
+      },
+      "count": "1 survivorship_evidence object inside each stored daily_bars/_manifest/date=YYYY-MM-DD.json (502 days); 0 new files created anywhere",
+      "growth_per_day": "~0.9 KB/trading day inside existing daily_bars/_manifest/date=YYYY-MM-DD.json (~225 KB/year at 250 trading days/year)",
+      "cap_and_cleanup": "Bounded 1-to-1 by stored daily_bars days (DAILY_BARS_RETENTION_DAYS=2555); replaced atomically in place and removed automatically with the day manifest by DailyBarsStore.delete_day / retention.py",
+      "write_time_overhead_ms": {
+        "daily_bars_build_survivorship_evidence_ms": 1.35,
+        "daily_bars_write_day_2000_rows_total_ms": 531.27
+      },
+      "existing_data_completion_fill": {
+        "mechanism": "existing DailyBarsCompleter bounded loop (MAX_SURVIVORSHIP_DAYS=20, max_seconds=20, max_growth_mb=768, max_rss_mb=5120, COMPLETION_MAX_CALLS=400, COMPLETION_CALL_PAUSE_SECONDS=5.0); no manual hosted write",
+        "calls_to_drain_502_daily_bars_days": 26,
+        "first_call_elapsed_seconds": 0.181,
+        "first_call_stopped": "days",
+        "total_elapsed_seconds_no_sleep": 4.567,
+        "estimated_wall_seconds_with_5s_pause_local_fixture": 129.6,
+        "estimated_hosted_fill_502_days_719mb_lineage": "26-35 bounded calls (~40-50 s disk I/O at 15-20 MB/s + ~130-170 s inter-call pause = ~3-3.5 min total, well inside COMPLETION_MAX_CALLS=400)",
+        "rss_before_mb": 125.7,
+        "rss_after_mb": 127.1,
+        "rss_growth_mb": 1.3,
+        "final_pending_total": 0
+      },
+      "read_comparison_502_sessions": {
+        "full_path_seconds": 0.223,
+        "summary_path_full_market_seconds": 0.092,
+        "summary_path_projected_60_seconds": 0.099,
+        "full_market_exact_match": true,
+        "projected_60_exact_match": true
+      }
+    }
+  },
+  "hosted_proof_pending": {
+    "status": "pending_first_serving_root_and_coordinator_ac2_decision",
+    "precondition": "Read-only check of /data/source-ingest/market_data_store/daily_bars_completion_state.json confirms last_run.survivorship_daily_bars_pending == 0 (all 502 daily_bars days summarized in place). Note: AC6 cold budget (<= 10 s, <= 100 MB) additionally requires the Source coordinator's AC2/AC7 storage decision for the ~518 MB of unkeyed auxiliary normalized run files; AC1 alone reduces hosted cold read from ~1.33 GB / 51.84 s to ~520 MB / ~29-31 s.",
+    "read_only_probe_command": "docker run --rm --memory 1536m --cpus 2 --network none --read-only -v pantheon_source-ingest-data:/data/source-ingest:ro <served-research-image> python3 -m services.source_ingestion.survivorship_attestation /data/source-ingest/market_data_store --first-session 2024-11-11 --cold-budget-seconds 10 --cold-disk-budget-mb 100 --compare-full --require-complete --no-warm --omit-attestation",
+    "acceptance_criteria": [
+      "cold_seconds <= 10.0 and cold_disk_read_mb <= 100.0 in a fresh process with --memory 1536m, --network none, --read-only, volume mounted ro (blocked on coordinator AC2/AC7 decision for ~518 MB unkeyed auxiliary run files; AC1 alone proves parity and eliminates 719 MB lineage)",
+      "full_comparison.flags_gaps_match == true and full_comparison.exact_match == true",
+      "includes_delisted == true and includes_suspended == true",
+      "Next natural template search after a Root restart attests within the 90 s limit"
+    ]
+  },
+  "tests": {
+    "commands": [
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_survivorship_attestation.py services/source_ingestion/tests/test_candidate_pool_market_feed.py services/source_ingestion/tests/test_tw_suspension_holidays_intake.py services/source_ingestion/tests/test_market_data_storage.py",
+        "exit_code": 0,
+        "result": "110 passed, 1 warning in 59.36s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_daily_bars_store.py services/source_ingestion/tests/test_daily_bars_completion.py",
+        "exit_code": 0,
+        "result": "101 passed in 87.86s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_daily_bars_reader.py services/source_ingestion/tests/test_datasets_keyed_write.py",
+        "exit_code": 0,
+        "result": "57 passed in 52.12s"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/check_storage_manifest.py",
+        "exit_code": 0,
+        "result": "11 passed in 4.02s; check_storage_manifest passed=true, failures=[]"
+      }
+    ],
+    "new_focused_tests": [
+      "test_survivorship_attestation.py::test_hosted_shaped_summary_read_equals_full_computation_without_lineage_or_parquet_reads (full-market and projected): legacy + recollection lineage, both venues, holidays + status captures, spanning suspension intervals, known halts; exact match to full computation with zero lineage/Parquet opens, single-pass status_capture reads, and zero non-.jsonl files under normalized/",
+      "test_survivorship_attestation.py::test_omitted_stored_session_and_stale_summaries_match_full_and_fallback_per_day_only: omitted stored session gap, stale modern manifest digest fallback for single day only, modified legacy lineage fallback for single legacy day only, and evidence_digest invalidation on auxiliary run-file changes",
+      "test_survivorship_attestation.py::test_executable_probe_compare_full_and_budgets_without_writes: verifies read-only CLI probe --cold-budget-seconds 10 --cold-disk-budget-mb 100 --compare-full --require-complete --no-warm",
+      "test_candidate_pool_market_feed.py::test_auxiliary_writers_keep_existing_file_layout_without_new_file_family: verifies MarketDataStorageWriter creates zero sidecar/lock files under normalized/ for tw_trading_suspension and tw_trading_holidays while preserving exact reads",
+      "test_daily_bars_store.py::test_survivorship_evidence_stays_consistent_across_all_write_paths_and_detects_stale_digests: verifies write_day, complete_day_values, repair_venue_captures, remove_rows, stale digest refusal, and idempotent summarize_day_survivorship preserving generation/digest",
+      "test_daily_bars_completion.py::test_bounded_completion_fills_existing_daily_bars_survivorship_summaries_in_place: verifies newest-first bounded backfill of daily_bars manifests in place, unchanged manifest generation/digest, zero new files under normalized/, state last_run persistence, and no-op second pass"
+    ]
+  },
+  "residual_findings": [
+    {
+      "id": "RESIDUAL-AUXILIARY-UNKEYED-AC2-AC7-LIMITATION",
+      "owner_domain": "market-data (owner cb4f6795)",
+      "location": "services/source_ingestion/market_data_storage.py:write_run and services/source_ingestion/daily_bars_store.py:KEYED_DATASETS",
+      "finding": "tw_trading_suspension (9,965 run files / 406 MB / 21.95 s), tw_market_status_capture (1,003 run files / 81 MB), and tw_trading_holidays (1,925 run files / 31 MB / 3.97 s) are not in KEYED_DATASETS and MarketDataStorageWriter has no per-date metadata/manifest file in normalized/<dataset>/date=*/. Within AC2/AC7's existing-file-layout / no-new-file-family / no-new-cache constraints, ~518 MB across 12,893 auxiliary run files remains unread-by-summary on cold start (~29-31 s / ~520 MB projected hosted cold read vs AC6's <= 10 s / <= 100 MB target).",
+      "action": "Reported to Source coordinator (cb4f6795) with measured numbers and two concrete options (Option A: Keyed 6A migration; Option B: explicitly authorized bounded auxiliary per-date manifest file family with retention cleanup)."
+    },
+    {
+      "id": "RESIDUAL-RESEARCH-SURVIVORSHIP-SLOT-BUSY-REASON",
+      "owner_domain": "discovery consumer (owner 2dc972b7)",
+      "location": "services/research/template_demand_search.py:_read_survivorship (lines 152-166)",
+      "finding": "Verified in source: when _SURVIVORSHIP_READ_SLOT.acquire(blocking=False) returns False (line 165-166), _read_survivorship returns _survivorship_failure(sessions, 'survivorship_read_timeout') — the exact same reason string as a real worker.join(timeout_seconds) timeout on line 162, so only read.elapsed_seconds distinguishes slot-busy from a real 90 s timeout.",
+      "action": "Recorded as residual finding for coordinator/register disposition; intentionally not modified in this task."
+    },
+    {
+      "id": "RESIDUAL-DAILY-BARS-COMPLETION-THROTTLE-SKIP",
+      "owner_domain": "market-data (owner cb4f6795)",
+      "location": "services/source_ingestion/market_data_storage.py:_start_daily_bars_completion (lines 541-565)",
+      "finding": "Verified in source: _start_daily_bars_completion enforces single-flight and COMPLETION_MIN_INTERVAL_SECONDS = 30.0 (line 561) by returning immediately without recording a pending rerun flag when a second daily bars batch lands while completion is running or within 30 s of _completion_last. The final batch of a burst can therefore remain unexamined by DailyBarsCompleter until the next batch triggers a new run (note: write-time survivorship_evidence is already written inline by DailyBarsStore.write_day regardless of completion throttling).",
+      "action": "Recorded as residual finding for coordinator/register disposition; intentionally not modified in this task."
+    }
+  ]
+}
