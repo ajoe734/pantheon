@@ -815,307 +815,31 @@ class PaperAccountDurableHistoryReadFailureDiagnosticTest(unittest.TestCase):
         finally:
             logger.removeHandler(handler)
 
-    def test_durable_read_failure_masks_quoted_headers_mappings_and_standalone_headers(self):
-        import json as _json
-        import logging
-
-        cases = [
-            (
-                "json_headers_mapping",
-                _json.dumps(
-                    {
-                        "headers": {
-                            "Ocp-Apim-Subscription-Key": "SYNTHETIC_SUBSCRIPTION_CREDENTIAL_987",
-                            "X-Service-Cred": "SYNTHETIC_SERVICE_CREDENTIAL_123",
-                        },
-                        "detail": "upstream 503",
-                    }
-                ),
-                ["SYNTHETIC_SUBSCRIPTION_CREDENTIAL_987", "SYNTHETIC_SERVICE_CREDENTIAL_123", "Ocp-Apim-Subscription-Key", "X-Service-Cred"],
-                "upstream 503",
-            ),
-            (
-                "python_repr_headers_mapping",
-                repr(
-                    {
-                        "headers": {
-                            "Ocp-Apim-Subscription-Key": "SYNTHETIC_SUBSCRIPTION_CREDENTIAL_987",
-                            "X-Service-Cred": "SYNTHETIC_SERVICE_CREDENTIAL_123",
-                        },
-                        "status": 502,
-                    }
-                ),
-                ["SYNTHETIC_SUBSCRIPTION_CREDENTIAL_987", "SYNTHETIC_SERVICE_CREDENTIAL_123"],
-                "502",
-            ),
-            (
-                "wrapped_and_list_headers_and_braces_in_value",
-                "RequestError(headers=Headers({'X-Weird': 'val}SYNTHETIC_BRACE_1', 'Ocp-Apim-Subscription-Key': 'SYNTHETIC_WRAP_2'}), "
-                "request_headers=[('Authorization', 'Bearer SYNTHETIC_TUPLE_3')], status=504)",
-                ["SYNTHETIC_BRACE_1", "SYNTHETIC_WRAP_2", "SYNTHETIC_TUPLE_3"],
-                "status=504",
-            ),
-            (
-                "escaped_json_headers_and_unclosed_headers",
-                'wrapper "{\\"headers\\": {\\"Ocp-Apim-Subscription-Key\\": \\"SYNTHETIC_ESC_1\\"}}" '
-                'tail {"headers": {"X-Service-Cred": "SYNTHETIC_UNCLOSED_2',
-                ["SYNTHETIC_ESC_1", "SYNTHETIC_UNCLOSED_2"],
-                "wrapper",
-            ),
-            (
-                "standalone_json_and_python_quoted_headers",
-                _json.dumps(
-                    {
-                        "Ocp-Apim-Subscription-Key": "SYNTHETIC_SUBSCRIPTION_CREDENTIAL_987",
-                        "X-Service-Cred": "SYNTHETIC_SERVICE_CREDENTIAL_123",
-                        "status": 503,
-                    }
-                )
-                + " "
-                + repr({"Authorization": "Bearer SYNTHETIC_BEARER_456", "X-Custom-Auth": "SYNTHETIC_PY_789"}),
-                [
-                    "SYNTHETIC_SUBSCRIPTION_CREDENTIAL_987",
-                    "SYNTHETIC_SERVICE_CREDENTIAL_123",
-                    "SYNTHETIC_BEARER_456",
-                    "SYNTHETIC_PY_789",
-                ],
-                "503",
-            ),
-            (
-                "standalone_unquoted_name_quoted_value_tuple_and_cookies",
-                'X-Service-Cred: "SYNTHETIC_QUOTED_VAL_1", Ocp-Apim-Subscription-Key=\'SYNTHETIC_QUOTED_VAL_2\', '
-                "('X-Service-Cred', 'SYNTHETIC_STANDALONE_TUPLE_3'), Cookie: sid=SYNTHETIC_C1; other=SYNTHETIC_C2",
-                [
-                    "SYNTHETIC_QUOTED_VAL_1",
-                    "SYNTHETIC_QUOTED_VAL_2",
-                    "SYNTHETIC_STANDALONE_TUPLE_3",
-                    "SYNTHETIC_C1",
-                    "SYNTHETIC_C2",
-                ],
-                "X-Service-Cred: [redacted]",
-            ),
-        ]
-
-        for label, payload, forbidden, expected_fragment in cases:
-            with self.subTest(case=label):
-                def _failing_snapshot(_ids, _tenant, _msg=payload):
-                    raise OSError(_msg)
-
-                reader = self._make_reader(_failing_snapshot)
-                with self.assertLogs("services.telemetry.ingest_svc", level=logging.WARNING) as cm:
-                    result = reader.complete_paper_account_history(self.bindings[-1], self.bindings)
-                self.assertEqual(
-                    result,
-                    {
-                        "complete": False,
-                        "reason": "paper_account_durable_history_read_failed",
-                        "error_class": "OSError",
-                    },
-                )
-                self.assertEqual(len(cm.output), 1, cm.output)
-                line = cm.output[0]
-                for secret in forbidden:
-                    self.assertNotIn(secret, line, f"secret {secret!r} leaked in {line!r}")
-                self.assertIn(expected_fragment, line)
-                logged_message = line.split("message=", 1)[1]
-                self.assertLessEqual(len(logged_message), 300)
-
-        # Verify long diagnostic messages are truncated to <= 300 characters with ellipsis.
-        long_reader = self._make_reader(lambda *_: (_ for _ in ()).throw(OSError("pg error " + ("x" * 400))))
-        with self.assertLogs("services.telemetry.ingest_svc", level=logging.WARNING) as cm:
-            long_reader.complete_paper_account_history(self.bindings[-1], self.bindings)
-        logged_message = cm.output[0].split("message=", 1)[1]
-        self.assertEqual(len(logged_message), 300)
-        self.assertTrue(logged_message.endswith("..."))
-
-    def test_durable_read_failure_redacts_escaped_brace_headers_and_unclosed_quoted_values(self):
+    def test_durable_read_failure_never_emits_secrets_or_opaque_exception_text(self):
+        import errno as _errno
         import json as _json
         import logging
         from unittest.mock import patch
 
-        cases = [
-            (
-                "double_json_escaped_headers_with_brace_in_value",
-                _json.dumps(
-                    _json.dumps(
-                        {
-                            "headers": {
-                                "Ocp-Apim-Subscription-Key": "prefix}SYNTHETIC_CREDENTIAL_987",
-                            },
-                            "detail": "503",
-                        }
-                    )
-                ),
-                ["SYNTHETIC_CREDENTIAL_987", "Ocp-Apim-Subscription-Key"],
-                "503",
-            ),
-            (
-                "unclosed_double_quoted_password",
-                'connection error password="SYNTHETIC_LEAK_C',
-                ["SYNTHETIC_LEAK_C"],
-                "connection error password=[redacted]",
-            ),
-            (
-                "unclosed_double_quoted_headers_string",
-                'request failed headers="Custom: SYNTHETIC_LEAK_D',
-                ["SYNTHETIC_LEAK_D", "Custom:"],
-                "request failed headers=[redacted]",
-            ),
-            (
-                "triple_json_and_repr_escaped_headers_with_inner_quotes_and_braces",
-                _json.dumps(
-                    _json.dumps(
-                        _json.dumps(
-                            {
-                                "headers": {
-                                    "Ocp-Apim-Subscription-Key": 'a"}b}SYNTHETIC_TRIPLE_1',
-                                },
-                                "detail": "502",
-                            }
-                        )
-                    )
-                )
-                + " "
-                + repr(_json.dumps({"headers": {"X-Auth": 'v"x}SYNTHETIC_REPR_2'}, "status": 504})),
-                ["SYNTHETIC_TRIPLE_1", "SYNTHETIC_REPR_2", "Ocp-Apim-Subscription-Key", "X-Auth"],
-                "504",
-            ),
-            (
-                "escaped_and_unclosed_secret_kv_headers_and_tuples",
-                _json.dumps(_json.dumps({"password": 'prefix"SYNTHETIC_ESC_PW_1', "detail": "503"}))
-                + " "
-                + _json.dumps('connection error password="SYNTHETIC_ESC_UNCLOSED_2'),
-                ["SYNTHETIC_ESC_PW_1", "SYNTHETIC_ESC_UNCLOSED_2"],
-                "503",
-            ),
-            (
-                "unclosed_single_quoted_headers_and_standalone_header_comma_and_tuple",
-                "X-Custom: \"prefix, SYNTHETIC_COMMA_3\" "
-                "('X-Service-Cred', 'prefix)SYNTHETIC_TUPLE_4') "
-                "headers='Custom: SYNTHETIC_SINGLE_HDR_5",
-                ["SYNTHETIC_COMMA_3", "SYNTHETIC_TUPLE_4", "SYNTHETIC_SINGLE_HDR_5"],
-                "headers=[redacted]",
-            ),
-            (
-                "unclosed_standalone_header_with_comma",
-                'X-Custom: "prefix, SYNTHETIC_UNCLOSED_COMMA',
-                ["SYNTHETIC_UNCLOSED_COMMA"],
-                "X-Custom: [redacted]",
-            ),
-            (
-                "unclosed_header_tuple_with_paren",
-                "('X-Service-Cred', 'prefix)SYNTHETIC_UNCLOSED_TUPLE",
-                ["SYNTHETIC_UNCLOSED_TUPLE"],
-                "(X-Service-Cred: [redacted])",
-            ),
-            (
-                "repr_double_json_password_even_escapes",
-                repr(_json.dumps(_json.dumps({"password": "SYNTHETIC_SECRET_987", "detail": "503"}))),
-                ["SYNTHETIC_SECRET_987"],
-                "503",
-            ),
-            (
-                "repr_double_json_headers_string_even_escapes",
-                repr(
-                    _json.dumps(
-                        _json.dumps(
-                            {"headers": "Custom: prefix, SYNTHETIC_SECRET_987", "detail": "503"}
-                        )
-                    )
-                ),
-                ["SYNTHETIC_SECRET_987", "Custom:"],
-                "503",
-            ),
-            (
-                "unquoted_colon_delimited_headers_string",
-                "request failed headers: Custom: SYNTHETIC_SECRET_987",
-                ["SYNTHETIC_SECRET_987", "Custom:"],
-                "request failed headers=[redacted]",
-            ),
-            (
-                "unquoted_colon_delimited_headers_with_comma_and_multiline",
-                "request failed headers: Custom: prefix, SYNTHETIC_SECRET_987\nOther: SYNTHETIC_SECRET_988",
-                ["SYNTHETIC_SECRET_987", "SYNTHETIC_SECRET_988", "Custom:"],
-                "request failed headers=[redacted]",
-            ),
-            (
-                "truncated_even_escape_password_and_headers_strings",
-                repr(_json.dumps(_json.dumps({"password": "SYNTHETIC_SECRET_987", "detail": "503"})))[:-20],
-                ["SYNTHETIC_SECRET_987"],
-                "password",
-            ),
-            (
-                "truncated_even_escape_headers_string",
-                repr(
-                    _json.dumps(
-                        _json.dumps(
-                            {"headers": "Custom: prefix, SYNTHETIC_SECRET_987", "detail": "503"}
-                        )
-                    )
-                )[:-20],
-                ["SYNTHETIC_SECRET_987", "Custom:"],
-                "headers=[redacted]",
-            ),
-            (
-                "repr_single_json_inner_quote_password_and_headers_mapping",
-                repr(_json.dumps({"password": 'a"bSYNTHETIC_SECRET_987', "detail": "503"}))
-                + " "
-                + repr(
-                    _json.dumps(
-                        {"headers": {"X-Auth": 'a"}bSYNTHETIC_SECRET_988'}, "status": 504}
-                    )
-                ),
-                ["SYNTHETIC_SECRET_987", "SYNTHETIC_SECRET_988", "X-Auth"],
-                "504",
-            ),
-            (
-                "repr_escaped_newline_secret_and_truncated_url_credentials",
-                repr("err\npassword=SYNTHETIC_SECRET_987")
-                + " "
-                + 'connect failed https://dbuser:SYNTHETIC_SECRET_988',
-                ["SYNTHETIC_SECRET_987", "SYNTHETIC_SECRET_988"],
-                "https://[redacted]",
-            ),
-        ]
+        class OperationalError(Exception):
+            pass
 
-        for label, payload, forbidden, expected_fragment in cases:
-            with self.subTest(case=label):
-                def _failing_snapshot(_ids, _tenant, _msg=payload):
-                    raise OSError(_msg)
-
-                reader = self._make_reader(_failing_snapshot)
-                clock = [2000.0]
-                with patch("services.telemetry.ingest_svc.time.monotonic", side_effect=lambda: clock[0]):
-                    with self.assertLogs("services.telemetry.ingest_svc", level=logging.WARNING) as cm:
-                        first = reader.complete_paper_account_history(self.bindings[-1], self.bindings)
-                        clock[0] = 2100.0
-                        second = reader.complete_paper_account_history(self.bindings[-1], self.bindings)
-                        clock[0] = 2300.0
-                        third = reader.complete_paper_account_history(self.bindings[-1], self.bindings)
-
-                expected = {
-                    "complete": False,
-                    "reason": "paper_account_durable_history_read_failed",
-                    "error_class": "OSError",
-                }
-                for result in (first, second, third):
-                    self.assertEqual(result, expected)
-                # Rate limit retained: 1 log inside 300s window, 2nd after window elapses.
-                self.assertEqual(len(cm.output), 2, cm.output)
-                for line in cm.output:
-                    for secret in forbidden:
-                        self.assertNotIn(secret, line, f"secret {secret!r} leaked in {line!r}")
-                    self.assertIn(expected_fragment, line)
-                    logged_message = line.split("message=", 1)[1]
-                    self.assertLessEqual(len(logged_message), 300)
-
-    def test_durable_read_failure_redacts_conninfo_punctuation_bytes_repr_and_escaped_queries(self):
-        import json as _json
-        import logging
-        from unittest.mock import patch
-
-        marker = "SYNTHETIC_CREDENTIAL_987"
+        marker = "SYNTHETIC_REVIEW_CREDENTIAL_987"
         marker2 = "SYNTHETIC_SECOND_654"
+        opaque = "UNLABELLED_OPAQUE_FIXTURE_TOKEN_4321"
+
+        escaped_tab_conninfo = (
+            f"host=pg.internal user=reader password=prefix\\\t{marker} dbname=telemetry"
+        )
+        escaped_nl_conninfo = (
+            f"host=pg.internal user=reader password=prefix\\\n{marker} dbname=telemetry"
+        )
+        escaped_cr_conninfo = (
+            f"host=pg.internal user=reader password=prefix\\\r{marker} dbname=telemetry"
+        )
+        escaped_vt_ff_conninfo = (
+            f"host=pg.internal user=reader password=prefix\\\v{marker}\\\f{marker2} dbname=telemetry"
+        )
         comma_conninfo = f"host=pg.internal user=reader password=prefix,{marker} dbname=telemetry"
         semi_conninfo = f"host=pg.internal user=reader password=prefix;{marker} dbname=telemetry"
 
@@ -1124,138 +848,236 @@ class PaperAccountDurableHistoryReadFailureDiagnosticTest(unittest.TestCase):
         except ImportError:
             _conninfo = None
         if _conninfo is not None:
-            self.assertEqual(_conninfo.conninfo_to_dict(comma_conninfo)["password"], f"prefix,{marker}")
-            self.assertEqual(_conninfo.conninfo_to_dict(semi_conninfo)["password"], f"prefix;{marker}")
+            self.assertIn(marker, _conninfo.conninfo_to_dict(escaped_tab_conninfo)["password"])
+            self.assertIn(marker, _conninfo.conninfo_to_dict(escaped_nl_conninfo)["password"])
+            self.assertIn(marker, _conninfo.conninfo_to_dict(comma_conninfo)["password"])
+            self.assertIn(marker, _conninfo.conninfo_to_dict(semi_conninfo)["password"])
 
         cases = [
+            ("libpq_conninfo_escaped_tab", escaped_tab_conninfo, [marker, "password=", "pg.internal"]),
+            ("libpq_conninfo_escaped_newline", escaped_nl_conninfo, [marker, "password=", "pg.internal"]),
+            ("libpq_conninfo_escaped_cr", escaped_cr_conninfo, [marker, "password="]),
+            ("libpq_conninfo_escaped_vt_ff", escaped_vt_ff_conninfo, [marker, marker2, "password="]),
+            ("libpq_conninfo_comma", comma_conninfo, [marker, "prefix,"]),
+            ("libpq_conninfo_semicolon", semi_conninfo, [marker, "prefix;"]),
+            ("unlabelled_opaque_secret", f"backend failure {opaque}", [opaque]),
             (
-                "libpq_conninfo_comma_password",
-                comma_conninfo,
-                [marker, "prefix,"],
-                "host=pg.internal user=reader password=[redacted] dbname=telemetry",
+                "json_headers_mapping",
+                _json.dumps(
+                    {
+                        "headers": {
+                            "Ocp-Apim-Subscription-Key": marker,
+                            "X-Service-Cred": marker2,
+                        },
+                        "detail": "upstream 503",
+                    }
+                ),
+                [marker, marker2, "Ocp-Apim-Subscription-Key", "X-Service-Cred"],
             ),
             (
-                "libpq_conninfo_semicolon_password",
-                semi_conninfo,
-                [marker, "prefix;"],
-                "host=pg.internal user=reader password=[redacted] dbname=telemetry",
-            ),
-            (
-                "libpq_conninfo_brackets_quotes_angles_and_escaped_space_passwords",
-                f"host=pg.internal password=prefix){marker} dbname=telemetry "
-                f"token=prefix>{marker2} secret=prefix\\ {marker} auth=[redacted],{marker2} status=503",
-                [marker, marker2],
-                "status=503",
-            ),
-            (
-                "bytes_repr_single_and_double_quoted_passwords",
-                f"host=pg.internal user=reader password=b'{marker}' token=b\"{marker2}\" dbname=telemetry",
-                [marker, marker2],
-                "host=pg.internal user=reader password=[redacted] token=[redacted] dbname=telemetry",
-            ),
-            (
-                "bytes_repr_nested_json_repr_inner_quote_and_truncated",
-                repr(_json.dumps(_json.dumps({"msg": f'host=pg password=b"{marker}"', "detail": "503"})))
-                + " "
-                + f"password=b'prefix\\'{marker2}' token=b'{marker}",
-                [marker, marker2],
-                "503",
-            ),
-            (
-                "bytes_keys_header_tuples_and_bytearray_wrapper",
-                f"{{b'password': b'{marker}', b'detail': b'503'}} "
-                f"[(b'x-service-cred', b'{marker2}')] "
-                f"Error(secret=bytearray(b'{marker}'), code=504)",
-                [marker, marker2],
-                "code=504",
-            ),
-            (
-                "escaped_url_query_u0026_plain",
-                f"request failed https://host/path?api_key=prefix\\u0026{marker}",
-                [marker, "\\u0026", "api_key"],
-                "request failed https://host/path",
-            ),
-            (
-                "escaped_url_query_u003f_and_standalone_relative_query",
-                f"request failed https://host/path\\u003fapi_key=prefix\\u0026{marker} "
-                f"GET /v1/events?api_key=prefix\\u0026{marker2} status=503",
-                [marker, marker2, "\\u0026", "\\u003f", "api_key"],
-                "https://host/path GET /v1/events status=503",
-            ),
-            (
-                "escaped_url_query_nested_json_and_repr",
-                repr(
+                "double_json_escaped_headers_with_brace",
+                _json.dumps(
                     _json.dumps(
-                        _json.dumps(
-                            {
-                                "msg": f"request failed https://host/path?api_key=prefix\\u0026{marker}",
-                                "url": f'https://host/v2?api_key=prefix"{marker2}',
-                                "detail": "503",
-                            }
-                        )
+                        {
+                            "headers": {"Ocp-Apim-Subscription-Key": f"prefix}}{marker}"},
+                            "detail": "503",
+                        }
                     )
                 ),
-                [marker, marker2, "u0026", "api_key"],
-                "503",
+                [marker, "Ocp-Apim-Subscription-Key"],
             ),
             (
-                "escaped_url_query_truncated_inputs_and_escaped_userinfo",
-                repr(_json.dumps({"url": f"https://host/path?api_key=prefix\\u0026{marker}", "detail": "503"}))[:-20]
-                + " "
-                + f"https://user\\u003a{marker2}",
-                [marker, marker2, "u0026", "api_key"],
-                "https://host/path",
+                "unclosed_quoted_password_and_headers",
+                f'connection error password="{marker} headers="Custom: {marker2}',
+                [marker, marker2, "Custom:"],
             ),
             (
-                "escaped_url_query_raw_truncated",
-                f"request failed https://host/path?api_key=prefix\\u0026{marker}"[:-3],
-                [marker[:-3], "\\u0026", "api_key"],
-                "request failed https://host/path",
+                "bytes_repr_and_bytearray",
+                f"host=pg.internal password=b'{marker}' secret=bytearray(b'{marker2}')",
+                [marker, marker2],
             ),
             (
-                "compact_json_and_multiline_adjacent_secrets",
-                f'{{"msg":"failed https://host/path?api_key=prefix\\u0026{marker}","password":"{marker2} spaced"}} '
-                + repr(f"GET https://host/ok?k=1\\u0026{marker}\nX-Api-Key: {marker2}"),
-                [marker, marker2, "api_key"],
-                "X-Api-Key: [redacted]",
+                "escaped_url_query_and_userinfo",
+                f"request failed https://dbuser:{marker}@host/path?api_key=prefix\\u0026{marker2}",
+                [marker, marker2, "api_key", "u0026", "?"],
             ),
             (
-                "trailing_backslash_headers_mapping",
-                f"headers={{'X-A': 'abc\\\\', 'X-B': 'val}}{marker}'}} status=502",
-                [marker, "X-A", "X-B"],
-                "headers=[redacted] status=502",
+                "long_freeform_payload",
+                f"{opaque} " + ("x" * 500),
+                [opaque, "xxxx"],
             ),
         ]
 
-        for label, payload, forbidden, expected_fragment in cases:
-            with self.subTest(case=label):
-                def _failing_snapshot(_ids, _tenant, _msg=payload):
-                    raise OSError(_msg)
+        for exc_cls in (OSError, OperationalError):
+            for label, payload, forbidden in cases:
+                with self.subTest(exc_cls=exc_cls.__name__, case=label):
+                    def _failing_snapshot(_ids, _tenant, _cls=exc_cls, _msg=payload):
+                        raise _cls(_msg)
 
-                reader = self._make_reader(_failing_snapshot)
-                clock = [3000.0]
-                with patch("services.telemetry.ingest_svc.time.monotonic", side_effect=lambda: clock[0]):
-                    with self.assertLogs("services.telemetry.ingest_svc", level=logging.WARNING) as cm:
-                        first = reader.complete_paper_account_history(self.bindings[-1], self.bindings)
-                        clock[0] = 3100.0
-                        second = reader.complete_paper_account_history(self.bindings[-1], self.bindings)
-                        clock[0] = 3300.0
-                        third = reader.complete_paper_account_history(self.bindings[-1], self.bindings)
+                    reader = self._make_reader(_failing_snapshot)
+                    clock = [3000.0]
+                    with patch("services.telemetry.ingest_svc.time.monotonic", side_effect=lambda: clock[0]):
+                        with self.assertLogs("services.telemetry.ingest_svc", level=logging.WARNING) as cm:
+                            first = reader.complete_paper_account_history(self.bindings[-1], self.bindings)
+                            clock[0] = 3150.0
+                            second = reader.complete_paper_account_history(self.bindings[-1], self.bindings)
+                            clock[0] = 3300.0
+                            third = reader.complete_paper_account_history(self.bindings[-1], self.bindings)
 
-                expected = {
-                    "complete": False,
-                    "reason": "paper_account_durable_history_read_failed",
-                    "error_class": "OSError",
-                }
-                for result in (first, second, third):
-                    self.assertEqual(result, expected)
-                self.assertEqual(len(cm.output), 2, cm.output)
-                for line in cm.output:
-                    for secret in forbidden:
-                        self.assertNotIn(secret, line, f"secret {secret!r} leaked in {line!r}")
-                    self.assertIn(expected_fragment, line)
-                    logged_message = line.split("message=", 1)[1]
-                    self.assertLessEqual(len(logged_message), 300)
+                    expected = {
+                        "complete": False,
+                        "reason": "paper_account_durable_history_read_failed",
+                        "error_class": exc_cls.__name__,
+                    }
+                    for result in (first, second, third):
+                        self.assertEqual(result, expected)
+                    # Rate limit preserved: 1 warning inside 300s window, 2nd after window elapses.
+                    self.assertEqual(len(cm.output), 2, cm.output)
+                    for line in cm.output:
+                        self.assertNotIn("\n", line)
+                        self.assertIn("tenant=tenant-a", line)
+                        self.assertIn("binding_id=new", line)
+                        self.assertIn("lineage_length=2", line)
+                        self.assertIn(f"error_class={exc_cls.__name__}", line)
+                        self.assertIn("message=", line)
+                        for secret in forbidden:
+                            self.assertNotIn(secret, line, f"secret {secret!r} leaked in {line!r}")
+                        logged_message = line.split("message=", 1)[1]
+                        self.assertLessEqual(len(logged_message), 300)
+                        self.assertIn("raw exception text omitted", logged_message)
+
+        # OSError with errno and filename: allowlisted errno is logged, raw message and filename are not.
+        for err_no, expected_cls, expected_sym in (
+            (_errno.ECONNREFUSED, "ConnectionRefusedError", "ECONNREFUSED"),
+            (_errno.EIO, "OSError", "EIO"),
+        ):
+            with self.subTest(errno=expected_sym):
+                os_err = OSError(err_no, opaque, f"/secret/path/{marker}")
+                os_reader = self._make_reader(lambda *_, _e=os_err: (_ for _ in ()).throw(_e))
+                with self.assertLogs("services.telemetry.ingest_svc", level=logging.WARNING) as cm:
+                    res = os_reader.complete_paper_account_history(self.bindings[-1], self.bindings)
+                self.assertEqual(
+                    res,
+                    {
+                        "complete": False,
+                        "reason": "paper_account_durable_history_read_failed",
+                        "error_class": expected_cls,
+                    },
+                )
+                self.assertEqual(len(cm.output), 1)
+                self.assertIn(f"errno={err_no}({expected_sym})", cm.output[0])
+                self.assertNotIn(opaque, cm.output[0])
+                self.assertNotIn(marker, cm.output[0])
+
+    def test_durable_read_failure_logs_allowlisted_structured_codes_and_rejects_spoofed_values(self):
+        import errno as _errno
+        import logging
+        from services.telemetry.ingest_svc import _format_read_failure_diagnostic_message
+
+        class _Diag:
+            def __init__(self, sqlstate=None, severity_nonlocalized=None, message_primary=None):
+                self.sqlstate = sqlstate
+                self.severity_nonlocalized = severity_nonlocalized
+                self.message_primary = message_primary
+
+        class OperationalError(Exception):
+            def __init__(self, msg, *, sqlstate=None, pgcode=None, diag=None, status_code=None):
+                super().__init__(msg)
+                self.sqlstate = sqlstate
+                self.pgcode = pgcode
+                self.diag = diag
+                self.status_code = status_code
+
+        # 1. Valid PostgreSQL sqlstate + severity + status_code logged; raw message & diag text omitted.
+        pg_err = OperationalError(
+            "password=SYNTHETIC_PG_SECRET_1",
+            diag=_Diag(
+                sqlstate="53300",
+                severity_nonlocalized="FATAL",
+                message_primary="SYNTHETIC_DIAG_PRIMARY_2",
+            ),
+            status_code=503,
+        )
+        reader = self._make_reader(lambda *_: (_ for _ in ()).throw(pg_err))
+        with self.assertLogs("services.telemetry.ingest_svc", level=logging.WARNING) as cm:
+            res = reader.complete_paper_account_history(self.bindings[-1], self.bindings)
+        self.assertEqual(
+            res,
+            {
+                "complete": False,
+                "reason": "paper_account_durable_history_read_failed",
+                "error_class": "OperationalError",
+            },
+        )
+        line = cm.output[0]
+        self.assertIn("sqlstate=53300", line)
+        self.assertIn("severity=FATAL", line)
+        self.assertIn("status=503", line)
+        self.assertNotIn("SYNTHETIC_PG_SECRET_1", line)
+        self.assertNotIn("SYNTHETIC_DIAG_PRIMARY_2", line)
+
+        # 2. Chained exception logs allowlisted cause_class and cause errno/sqlstate without raw text.
+        def _raise_chained(_ids, _tenant):
+            try:
+                raise ConnectionRefusedError(_errno.ECONNREFUSED, "SYNTHETIC_INNER_SECRET_3")
+            except OSError as inner:
+                raise RuntimeError("SYNTHETIC_OUTER_SECRET_4") from inner
+
+        chained_reader = self._make_reader(_raise_chained)
+        with self.assertLogs("services.telemetry.ingest_svc", level=logging.WARNING) as cm:
+            res = chained_reader.complete_paper_account_history(self.bindings[-1], self.bindings)
+        self.assertEqual(res["error_class"], "RuntimeError")
+        line = cm.output[0]
+        self.assertIn("cause_class=ConnectionRefusedError", line)
+        self.assertIn(f"errno={_errno.ECONNREFUSED}(ECONNREFUSED)", line)
+        self.assertNotIn("SYNTHETIC_INNER_SECRET_3", line)
+        self.assertNotIn("SYNTHETIC_OUTER_SECRET_4", line)
+
+        # 3. Spoofed / non-allowlisted attribute values are rejected cleanly.
+        spoofed = OperationalError(
+            "SYNTHETIC_SPOOF_SECRET_5",
+            sqlstate="99ABC",
+            diag=_Diag(sqlstate="NOT_A_CODE", severity_nonlocalized="SYNTHETIC_SEV"),
+            status_code=999,
+        )
+        spoofed.errno = 999999
+        spoofed_msg = _format_read_failure_diagnostic_message(spoofed)
+        self.assertEqual(
+            spoofed_msg,
+            "durable paper account history read failed (raw exception text omitted)",
+        )
+
+        # 4. Hostile exception whose __str__ and properties raise still fails closed without raising.
+        class HostileError(Exception):
+            def __str__(self):
+                raise RuntimeError("boom in __str__")
+
+            @property
+            def sqlstate(self):
+                raise RuntimeError("boom in sqlstate")
+
+            @property
+            def errno(self):
+                raise RuntimeError("boom in errno")
+
+        hostile_reader = self._make_reader(lambda *_: (_ for _ in ()).throw(HostileError()))
+        with self.assertLogs("services.telemetry.ingest_svc", level=logging.WARNING) as cm:
+            res = hostile_reader.complete_paper_account_history(self.bindings[-1], self.bindings)
+        self.assertEqual(
+            res,
+            {
+                "complete": False,
+                "reason": "paper_account_durable_history_read_failed",
+                "error_class": "HostileError",
+            },
+        )
+        self.assertIn("error_class=HostileError", cm.output[0])
+
+        # 5. Truncation bound is strictly enforced.
+        truncated = _format_read_failure_diagnostic_message(pg_err, max_len=40)
+        self.assertEqual(len(truncated), 40)
+        self.assertTrue(truncated.endswith("..."))
+        self.assertLessEqual(len(_format_read_failure_diagnostic_message(pg_err, max_len=300)), 300)
 
 
 if __name__ == "__main__":

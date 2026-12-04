@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import errno
 import hashlib
 import json
 import logging
@@ -1196,617 +1197,128 @@ def build_postgres_event_reader(
     return _fetch_event, _fetch_binding_events
 
 
-_READ_FAILURE_URL_SCHEME_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://")
-_READ_FAILURE_STANDALONE_QUERY_START_RE = re.compile(r"\?|\\+(?:u003[fF]|x3[fF])")
-_READ_FAILURE_URL_QUERY_OR_FRAGMENT_SEP_RE = re.compile(r"[?#]|\\+(?:u003[fF]|x3[fF]|u0023|x23)")
-_READ_FAILURE_URL_ESCAPED_AT_RE = re.compile(r"\\+(?:u0040|x40)")
-_READ_FAILURE_URL_ESCAPED_COLON_RE = re.compile(r"\\+(?:u003[aA]|x3[aA])")
-_READ_FAILURE_PY_STR_PREFIXES = frozenset({"b", "r", "u", "f", "rb", "br", "rf", "fr"})
-_READ_FAILURE_HEADERS_START_RE = re.compile(
-    r"(?i)(?:(?<![A-Za-z0-9_\\-])|(?<=\\[nrt]))(?:(?:[bBrRuUfF]{1,2})?\\*['\"])?(?:[A-Za-z0-9]+[_-])*headers?(?:\\*['\"])?"
-    r"(?:\s*[:=]\s*(?:[{\[(]|[A-Za-z_][A-Za-z0-9_.]*\()|\()"
-)
-_READ_FAILURE_HEADERS_PREFIX_RE = re.compile(
-    r"(?i)(?:(?<![A-Za-z0-9_\\-])|(?<=\\[nrt]))(?:(?:[bBrRuUfF]{1,2})?\\*['\"])?(?:[A-Za-z0-9]+[_-])*headers?(?:\\*['\"])?[ \t]*(?P<sep>[:=])[ \t]*"
-)
-_READ_FAILURE_HEADER_NAMES = (
-    r"authorization|proxy-authorization|www-authenticate|proxy-authenticate|"
-    r"set-cookie|cookie|x-[a-z0-9-]+|"
-    r"[a-z0-9]+(?:-[a-z0-9]+)*-(?:key|token|secret|auth|cred|credential|credentials|password|passwd|signature|session)"
-)
-_READ_FAILURE_HEADER_TUPLE_PREFIX_RE = re.compile(
-    rf"(?i)(?P<open>[\(\[])\s*(?:(?:[bBrRuUfF]{{1,2}})?\\*['\"])(?P<name>{_READ_FAILURE_HEADER_NAMES})(?:\\*['\"])\s*,\s*"
-)
-_READ_FAILURE_HEADER_PREFIX_RE = re.compile(
-    rf"(?i)(?:(?<![A-Za-z0-9_\\-])|(?<=\\[nrt]))(?:(?:[bBrRuUfF]{{1,2}})?\\*['\"])?(?P<name>{_READ_FAILURE_HEADER_NAMES})(?:\\*['\"])?[ \t]*[:=][ \t]*"
-)
-_READ_FAILURE_AUTH_SCHEME_START_RE = re.compile(
-    r"(?i)(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))(?P<scheme>bearer|basic|token|apikey)[ \t]+"
-)
-_READ_FAILURE_AUTH_TOKEN_FIRST_CHARS = frozenset(
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~+/=-"
-)
-_READ_FAILURE_JWT_RE = re.compile(
-    r"(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)?"
-)
-_READ_FAILURE_PROVIDER_SECRET_RE = re.compile(
-    r"(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))(?:sk|pk|ghp|gho|ghs|ghu|github_pat|xox[baprs]|AKIA)[A-Za-z0-9_-]{8,}\b"
-)
-_READ_FAILURE_SECRET_KV_PREFIX_RE = re.compile(
-    r"(?i)(?:(?<![A-Za-z0-9\\])|(?<=\\[nrt]))(?:(?:(?<![A-Za-z0-9_])[bBrRuUfF]{1,2})?\\*['\"])?(?:"
-    r"password|passwd|pwd|secret|token|access[_-]?token|refresh[_-]?token|id[_-]?token|"
-    r"api[_-]?key|apikey|subscription[_-]?key|access[_-]?key|secret[_-]?key|signing[_-]?key|"
-    r"oauth|auth|authorization|cred|credential|credentials|private[_-]?key|"
-    r"client[_-]?secret|session[_-]?id|session|cookie|dsn|connection[_-]?string"
-    r")(?:\\*['\"])?[ \t]*[:=][ \t]*"
-)
-_READ_FAILURE_CONSTRUCTOR_PREFIX_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*\(")
-_READ_FAILURE_UNQUOTED_HEADER_RE = re.compile(r"[^\r\n]+")
-_READ_FAILURE_NULL_VALUE_RE = re.compile(r"(?i)(?:none|null)(?=$|[\s,;)\]}])")
+_READ_FAILURE_PG_SQLSTATE_RE = re.compile(r"^[0-9A-Z]{5}$")
+_READ_FAILURE_PG_SQLSTATE_CLASSES = frozenset({
+    "00", "01", "02", "03", "08", "09", "0A", "0B", "0F", "0L", "0P", "0Z",
+    "20", "21", "22", "23", "24", "25", "26", "27", "28", "2B", "2D", "2F",
+    "34", "38", "39", "3B", "3D", "3F", "40", "42", "44", "53", "54", "55",
+    "57", "58", "72", "F0", "HV", "P0", "XX",
+})
+_READ_FAILURE_PG_SEVERITIES = frozenset({
+    "ERROR", "FATAL", "PANIC", "WARNING", "NOTICE", "DEBUG", "INFO", "LOG",
+})
+_READ_FAILURE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_READ_FAILURE_CTRL_RE = re.compile(r"[\r\n\t\x00-\x1f\x7f]+")
 
 
-def _count_leading_backslashes(text: str, idx: int) -> int:
-    end = idx
-    length = len(text)
-    while end < length and text[end] == "\\":
-        end += 1
-    return end - idx
+def _safe_getattr(obj: Any, attr: str) -> Any:
+    try:
+        return getattr(obj, attr, None)
+    except Exception:
+        return None
 
 
-def _starts_sensitive_field(text: str, idx: int) -> bool:
-    if idx >= len(text):
-        return False
-    return bool(
-        _READ_FAILURE_SECRET_KV_PREFIX_RE.match(text, idx)
-        or _READ_FAILURE_HEADER_PREFIX_RE.match(text, idx)
-        or _READ_FAILURE_HEADERS_START_RE.match(text, idx)
-        or _READ_FAILURE_HEADERS_PREFIX_RE.match(text, idx)
-        or _READ_FAILURE_AUTH_SCHEME_START_RE.match(text, idx)
+def _sanitize_log_token(raw: Any, *, default: str = "unknown", max_len: int = 128) -> str:
+    text = _READ_FAILURE_CTRL_RE.sub(" ", str(raw or "")).strip()
+    if not text:
+        return default
+    if len(text) > max_len:
+        return text[: max_len - 3] + "..."
+    return text
+
+
+def _extract_allowlisted_sqlstate(exc: BaseException) -> Optional[str]:
+    diag = _safe_getattr(exc, "diag")
+    candidates = (
+        _safe_getattr(exc, "sqlstate"),
+        _safe_getattr(exc, "pgcode"),
+        _safe_getattr(diag, "sqlstate") if diag is not None else None,
     )
+    for raw in candidates:
+        if type(raw) is str:
+            code = raw.upper()
+            if _READ_FAILURE_PG_SQLSTATE_RE.fullmatch(code) and code[:2] in _READ_FAILURE_PG_SQLSTATE_CLASSES:
+                return code
+    return None
 
 
-def _is_closing_quote_at(text: str, idx: int) -> bool:
-    """Return True when text[idx:] starts with a plain or backslash-escaped
-    closing quote immediately followed by a structural delimiter or EOF."""
-    length = len(text)
-    cur = idx
-    matched_any = False
-    while cur < length:
-        bs = _count_leading_backslashes(text, cur)
-        q_pos = cur + bs
-        if q_pos >= length or text[q_pos] not in ('"', "'"):
-            return False
-        matched_any = True
-        nxt = q_pos + 1
-        if nxt == length or text[nxt].isspace() or text[nxt] in ")]}>":
-            return True
-        if text[nxt] in ",;":
-            after_sep = nxt + 1
-            return (
-                after_sep == length
-                or text[after_sep].isspace()
-                or text[after_sep] in ")]}>'\"\\"
-                or _starts_sensitive_field(text, after_sep)
-            )
-        if text[nxt] in ('"', "'", "\\"):
-            cur = nxt
-            continue
-        return False
-    return matched_any
-
-
-def _is_delimiter_boundary(text: str, end: int) -> bool:
-    """Return True when text[end:] begins a genuine structural boundary
-    (whitespace, EOF, closing brackets/quotes, escaped newline/tab, or a
-    comma/semicolon delimiter) rather than unredacted credential text."""
-    length = len(text)
-    cur = end
-    while cur < length and text[cur] in ")]}>":
-        cur += 1
-    if cur >= length or text[cur].isspace():
-        return True
-    if text[cur] in ",;":
-        after_sep = cur + 1
-        return (
-            after_sep == length
-            or text[after_sep].isspace()
-            or text[after_sep] in ")]}>'\"\\"
-            or _starts_sensitive_field(text, after_sep)
-        )
-    if text[cur] == "\\":
-        bs = _count_leading_backslashes(text, cur)
-        if cur + bs < length and text[cur + bs] in ("n", "r", "t"):
-            return True
-        return _is_closing_quote_at(text, cur)
-    if text[cur] in ('"', "'"):
-        return _is_closing_quote_at(text, cur)
-    return False
-
-
-def _trim_trailing_closers(text: str, start: int, end: int) -> int:
-    """Trim structural closing delimiters from the right edge of an unquoted
-    token without leaving any credential suffix behind."""
-    while end > start:
-        ch = text[end - 1]
-        if ch in ",;)]}>":
-            end -= 1
-            continue
-        if ch in ('"', "'"):
-            q_end = end - 1
-            while q_end > start and text[q_end - 1] == "\\":
-                q_end -= 1
-            end = q_end
-            continue
-        break
-    return end
-
-
-def _detect_preceding_quote(text: str, idx: int) -> Optional[tuple[int, str]]:
-    if idx <= 0 or text[idx - 1] not in ('"', "'"):
+def _extract_allowlisted_pg_severity(exc: BaseException) -> Optional[str]:
+    diag = _safe_getattr(exc, "diag")
+    if diag is None:
         return None
-    q_open = text[idx - 1]
-    bs = 0
-    pos = idx - 2
-    while pos >= 0 and text[pos] == "\\":
-        bs += 1
-        pos -= 1
-    return (bs, q_open)
+    raw = _safe_getattr(diag, "severity_nonlocalized")
+    if type(raw) is str:
+        sev = raw.upper()
+        if sev in _READ_FAILURE_PG_SEVERITIES:
+            return sev
+    return None
 
 
-def _scan_url_token_end(
-    text: str,
-    start: int,
-    *,
-    quote_open: Optional[tuple[int, str]],
-) -> int:
-    """Scan a URL or standalone query body conservatively across backslash
-    escapes (e.g. ``\\u0026``, ``\\u003d``, nested JSON/repr escapes) and
-    punctuation, stopping only on whitespace, angle brackets, escaped newlines
-    preceding a sensitive field, or the enclosing closing quote."""
-    length = len(text)
-    pos = start
-    closed_by_opening_quote = False
-    while pos < length:
-        ch = text[pos]
-        if ch.isspace():
-            break
-        if ch == "\\":
-            run_bs = _count_leading_backslashes(text, pos)
-            after = pos + run_bs
-            if after < length and text[after] in ("n", "r", "t") and _starts_sensitive_field(text, after + 1):
-                break
-            if quote_open is not None:
-                bs_open, q_open = quote_open
-                if after < length and text[after] == q_open:
-                    if run_bs == bs_open:
-                        closed_by_opening_quote = True
-                        break
-                    pos = after + 1
-                    continue
-            elif after < length and text[after] in ('"', "'"):
-                if _is_closing_quote_at(text, pos):
-                    break
-                pos = after + 1
-                continue
-            pos = after
-            continue
-        if quote_open is not None:
-            bs_open, q_open = quote_open
-            if ch == q_open and bs_open == 0:
-                closed_by_opening_quote = True
-                break
-        elif ch in ('"', "'") and _is_closing_quote_at(text, pos):
-            break
-        pos += 1
-    if closed_by_opening_quote:
-        return pos
-    return _trim_trailing_closers(text, start, pos)
+def _extract_allowlisted_errno(exc: BaseException) -> Optional[str]:
+    raw = _safe_getattr(exc, "errno")
+    if type(raw) is int and raw in errno.errorcode:
+        return f"{raw}({errno.errorcode[raw]})"
+    return None
 
 
-def _strip_url_credentials_and_query(scheme: str, rest: str) -> str:
-    sep_match = _READ_FAILURE_URL_QUERY_OR_FRAGMENT_SEP_RE.search(rest)
-    if sep_match is not None:
-        rest = rest[: sep_match.start()]
-    slash_idx = rest.find("/")
-    authority = rest if slash_idx == -1 else rest[:slash_idx]
-    path = "" if slash_idx == -1 else rest[slash_idx:]
-    norm_authority = _READ_FAILURE_URL_ESCAPED_COLON_RE.sub(
-        ":",
-        _READ_FAILURE_URL_ESCAPED_AT_RE.sub("@", authority),
-    )
-    if "@" in norm_authority:
-        authority = "[redacted]@" + norm_authority.rsplit("@", 1)[1]
-    elif ":" in norm_authority and not norm_authority.startswith("["):
-        _, after_colon = norm_authority.split(":", 1)
-        if not (after_colon.isdigit() and 1 <= len(after_colon) <= 5 and int(after_colon) <= 65535):
-            authority = "[redacted]"
-    return f"{scheme}{authority}{path}"
+def _extract_allowlisted_http_status(exc: BaseException) -> Optional[int]:
+    for attr in ("status_code", "status"):
+        raw = _safe_getattr(exc, attr)
+        if type(raw) is int and 100 <= raw <= 599:
+            return raw
+    return None
 
 
-def _strip_urls(text: str) -> str:
-    out: list[str] = []
-    pos = 0
-    length = len(text)
-    while pos < length:
-        match = _READ_FAILURE_URL_SCHEME_RE.search(text, pos)
-        if match is None:
-            out.append(text[pos:])
-            break
-        scheme = match.group(0)
-        rest_start = match.end()
-        quote_open = _detect_preceding_quote(text, match.start())
-        end = _scan_url_token_end(text, rest_start, quote_open=quote_open)
-        if end <= rest_start:
-            out.append(text[pos:rest_start])
-            pos = rest_start
-            continue
-        out.append(text[pos:match.start()])
-        out.append(_strip_url_credentials_and_query(scheme, text[rest_start:end]))
-        pos = end
-    return "".join(out)
+def _format_read_failure_diagnostic_message(exc: BaseException, *, max_len: int = 300) -> str:
+    """Build a bounded, fail-closed diagnostic message from allowlisted
+    structured exception attributes only.
 
-
-def _strip_standalone_queries(text: str) -> str:
-    out: list[str] = []
-    pos = 0
-    length = len(text)
-    while pos < length:
-        match = _READ_FAILURE_STANDALONE_QUERY_START_RE.search(text, pos)
-        if match is None:
-            out.append(text[pos:])
-            break
-        body_start = match.end()
-        if (
-            body_start >= length
-            or text[body_start].isspace()
-            or text[body_start] in "<>)]},;"
-            or _is_closing_quote_at(text, body_start)
-        ):
-            out.append(text[pos:body_start])
-            pos = body_start
-            continue
-        end = _scan_url_token_end(text, body_start, quote_open=None)
-        if end <= body_start:
-            out.append(text[pos:body_start])
-            pos = body_start
-            continue
-        out.append(text[pos:match.start()])
-        pos = end
-    return "".join(out)
-
-
-def _match_quoted_open(text: str, idx: int) -> Optional[tuple[int, int, str]]:
-    """If text[idx:] opens a plain, backslash-escaped, or Python-prefixed
-    (e.g. ``b'...'``, ``rb\"...\"``) quoted string, return
-    ``(bs_open, q_pos, q_open)``."""
-    length = len(text)
-    if idx >= length:
-        return None
-    if idx == 0 or not (text[idx - 1].isalnum() or text[idx - 1] == "_"):
-        for plen in (2, 1):
-            if idx + plen < length and text[idx : idx + plen].lower() in _READ_FAILURE_PY_STR_PREFIXES:
-                after_p = idx + plen
-                bs = _count_leading_backslashes(text, after_p)
-                if after_p + bs < length and text[after_p + bs] in ('"', "'"):
-                    return (bs, after_p + bs, text[after_p + bs])
-    bs_open = _count_leading_backslashes(text, idx)
-    q_pos = idx + bs_open
-    if q_pos >= length or text[q_pos] not in ('"', "'"):
-        return None
-    return (bs_open, q_pos, text[q_pos])
-
-
-def _scan_quoted_string(text: str, idx: int) -> Optional[int]:
-    """Scan an unescaped, backslash-escaped, or Python-prefixed (e.g. bytes
-    repr ``b'...'``) quoted string starting at idx.
-
-    Supports arbitrary JSON/repr escaping depths (0, odd, or positive even
-    leading backslash runs). Conservatively closes only on a matching quote
-    preceded by the exact opening backslash depth so inner escaped quotes
-    (which carry strictly more backslashes, including repr-doubled escapes
-    such as ``\\"`` inside ``"..."``) never terminate scanning early.
-    Returns the index immediately after its matching closing quote, len(text)
-    if unclosed/truncated (conservative redaction), or None if idx does not
-    start a quoted string.
+    Raw exception text (``str(exc)``, ``exc.args``, driver message payloads,
+    filenames) is intentionally never serialized so URL query strings, headers,
+    conninfo credentials, tokens, and unlabelled opaque secrets cannot leak.
     """
-    opened = _match_quoted_open(text, idx)
-    if opened is None:
-        return None
-    bs_open, q_pos, q_open = opened
-    length = len(text)
-    pos = q_pos + 1
-    while pos < length:
-        ch = text[pos]
-        if ch == "\\":
-            run_bs = _count_leading_backslashes(text, pos)
-            after = pos + run_bs
-            if after < length and text[after] == q_open:
-                if run_bs == bs_open:
-                    return after + 1
-                if bs_open == 0 and run_bs % 2 == 0 and _is_delimiter_boundary(text, after + 1):
-                    return after + 1
-                pos = after + 1
-            else:
-                pos = after
-        elif ch == q_open and bs_open == 0:
-            return pos + 1
-        else:
-            pos += 1
-    return length
+    cause = _safe_getattr(exc, "__cause__")
+    if cause is None and not bool(_safe_getattr(exc, "__suppress_context__")):
+        cause = _safe_getattr(exc, "__context__")
+    if not isinstance(cause, BaseException) or cause is exc:
+        cause = None
 
+    chain = (exc, cause) if cause is not None else (exc,)
+    details: list[str] = []
 
-def _scan_container(text: str, idx: int) -> int:
-    """Scan a balanced {}, [], or () container starting at idx, respecting
-    unescaped, escaped, and Python-prefixed quoted strings; returns len(text)
-    if unclosed.
-    """
-    length = len(text)
-    open_ch = text[idx]
-    close_ch = {"{": "}", "[": "]", "(": ")"}[open_ch]
-    depth = 0
-    while idx < length:
-        q_end = _scan_quoted_string(text, idx)
-        if q_end is not None:
-            idx = q_end
-            continue
-        ch = text[idx]
-        if ch == "\\":
-            idx += _count_leading_backslashes(text, idx)
-            continue
-        if ch == open_ch:
-            depth += 1
-        elif ch == close_ch:
-            depth -= 1
-            if depth == 0:
-                return idx + 1
-        idx += 1
-    return length
+    sqlstate = next((v for obj in chain if (v := _extract_allowlisted_sqlstate(obj)) is not None), None)
+    if sqlstate is not None:
+        details.append(f"sqlstate={sqlstate}")
 
+    severity = next((v for obj in chain if (v := _extract_allowlisted_pg_severity(obj)) is not None), None)
+    if severity is not None:
+        details.append(f"severity={severity}")
 
-def _scan_unquoted_secret_value(text: str, val_start: int) -> Optional[int]:
-    """Scan an unquoted secret value conservatively across embedded punctuation
-    (such as libpq conninfo values containing ``,``, ``;``, ``)``, ``]``, ``}``,
-    quotes, or escaped spaces), stopping only at real whitespace, angle
-    brackets, closing quotes of an enclosing serialized string, or delimiters
-    immediately preceding another sensitive field."""
-    length = len(text)
-    pos = val_start
-    while pos < length:
-        ch = text[pos]
-        if ch.isspace():
-            break
-        if ch in ",;" and _starts_sensitive_field(text, pos + 1):
-            break
-        if ch == "\\":
-            run_bs = _count_leading_backslashes(text, pos)
-            after = pos + run_bs
-            if after < length and text[after] in ("n", "r", "t") and _starts_sensitive_field(text, after + 1):
-                break
-            if run_bs % 2 == 1 and after < length and text[after] == " ":
-                pos = after + 1
-                continue
-            if after < length and text[after] in ('"', "'"):
-                if _is_closing_quote_at(text, pos):
-                    break
-                pos = after + 1
-                continue
-            pos = after
-            continue
-        if ch in ('"', "'") and _is_closing_quote_at(text, pos):
-            break
-        pos += 1
-    end = _trim_trailing_closers(text, val_start, pos)
-    return end if end > val_start else None
+    errno_code = next((v for obj in chain if (v := _extract_allowlisted_errno(obj)) is not None), None)
+    if errno_code is not None:
+        details.append(f"errno={errno_code}")
 
+    http_status = next((v for obj in chain if (v := _extract_allowlisted_http_status(obj)) is not None), None)
+    if http_status is not None:
+        details.append(f"status={http_status}")
 
-def _scan_unquoted_header_value(text: str, val_start: int) -> Optional[int]:
-    tok = _READ_FAILURE_UNQUOTED_HEADER_RE.match(text, val_start)
-    return tok.end() if tok is not None else None
+    if cause is not None:
+        cause_name = type(cause).__name__
+        if type(cause_name) is str and _READ_FAILURE_IDENT_RE.fullmatch(cause_name):
+            details.append(f"cause_class={cause_name}")
 
+    if details:
+        msg = f"durable paper account history read failed ({'; '.join(details)}; raw exception text omitted)"
+    else:
+        msg = "durable paper account history read failed (raw exception text omitted)"
 
-def _redact_headers_mappings(text: str) -> str:
-    out: list[str] = []
-    pos = 0
-    length = len(text)
-    while pos < length:
-        match = _READ_FAILURE_HEADERS_START_RE.search(text, pos)
-        if match is None:
-            out.append(text[pos:])
-            break
-        out.append(text[pos:match.start()])
-        out.append("headers=[redacted]")
-        pos = _scan_container(text, match.end() - 1)
-    return "".join(out)
-
-
-def _redact_headers_string_values(text: str) -> str:
-    out: list[str] = []
-    pos = 0
-    length = len(text)
-    while pos < length:
-        match = _READ_FAILURE_HEADERS_PREFIX_RE.search(text, pos)
-        if match is None:
-            out.append(text[pos:])
-            break
-        val_start = match.end()
-        if text.startswith("[redacted]", val_start):
-            end = val_start + len("[redacted]")
-            if _is_delimiter_boundary(text, end):
-                out.append(text[pos:end])
-                pos = end
-                continue
-        q_end = _scan_quoted_string(text, val_start)
-        if q_end is not None:
-            out.append(text[pos:match.start()])
-            out.append("headers=[redacted]")
-            pos = q_end
-            continue
-        null_match = _READ_FAILURE_NULL_VALUE_RE.match(text, val_start)
-        if null_match is not None:
-            out.append(text[pos:null_match.end()])
-            pos = null_match.end()
-            continue
-        if text[val_start:].strip():
-            out.append(text[pos:match.start()])
-            out.append("headers=[redacted]")
-            pos = length
-            break
-        out.append(text[pos:val_start])
-        pos = val_start
-    return "".join(out)
-
-
-def _redact_header_tuples(text: str) -> str:
-    out: list[str] = []
-    pos = 0
-    length = len(text)
-    while pos < length:
-        match = _READ_FAILURE_HEADER_TUPLE_PREFIX_RE.search(text, pos)
-        if match is None:
-            out.append(text[pos:])
-            break
-        open_ch = match.group("open")
-        close_ch = ")" if open_ch == "(" else "]"
-        val_start = match.end()
-        q_end = _scan_quoted_string(text, val_start)
-        if q_end is not None:
-            end = q_end
-            while end < length and text[end].isspace():
-                end += 1
-            if end < length and text[end] == close_ch:
-                end += 1
-        else:
-            end = val_start
-            while end < length and text[end] not in (close_ch, "\r", "\n"):
-                end += 1
-            if end < length and text[end] == close_ch:
-                end += 1
-        out.append(text[pos:match.start()])
-        out.append(f"{open_ch}{match.group('name')}: [redacted]{close_ch}")
-        pos = end
-    return "".join(out)
-
-
-def _redact_auth_schemes(text: str) -> str:
-    out: list[str] = []
-    pos = 0
-    length = len(text)
-    while pos < length:
-        match = _READ_FAILURE_AUTH_SCHEME_START_RE.search(text, pos)
-        if match is None:
-            out.append(text[pos:])
-            break
-        val_start = match.end()
-        if text.startswith("[redacted]", val_start):
-            end = val_start + len("[redacted]")
-            if _is_delimiter_boundary(text, end):
-                out.append(text[pos:end])
-                pos = end
-                continue
-        q_end = _scan_quoted_string(text, val_start)
-        if q_end is not None:
-            end = q_end
-            if not _is_delimiter_boundary(text, end):
-                ext = _scan_unquoted_secret_value(text, end)
-                if ext is not None:
-                    end = ext
-            out.append(text[pos:match.start()])
-            out.append(f"{match.group('scheme')} [redacted]")
-            pos = end
-            continue
-        if val_start < length and text[val_start] in _READ_FAILURE_AUTH_TOKEN_FIRST_CHARS:
-            end = _scan_unquoted_secret_value(text, val_start)
-            if end is not None and (end - val_start) >= 4:
-                out.append(text[pos:match.start()])
-                out.append(f"{match.group('scheme')} [redacted]")
-                pos = end
-                continue
-        out.append(text[pos:val_start])
-        pos = val_start
-    return "".join(out)
-
-
-def _redact_keyed_values(
-    text: str,
-    prefix_re: re.Pattern[str],
-    unquoted_scanner: Callable[[str, int], Optional[int]],
-    *,
-    format_replacement: Callable[[re.Match[str]], str],
-) -> str:
-    out: list[str] = []
-    pos = 0
-    length = len(text)
-    while pos < length:
-        match = prefix_re.search(text, pos)
-        if match is None:
-            out.append(text[pos:])
-            break
-        val_start = match.end()
-        if text.startswith("[redacted]", val_start):
-            end = val_start + len("[redacted]")
-            if _is_delimiter_boundary(text, end):
-                out.append(text[pos:end])
-                pos = end
-                continue
-        q_end = _scan_quoted_string(text, val_start)
-        if q_end is not None:
-            end = q_end
-            if not _is_delimiter_boundary(text, end):
-                ext = unquoted_scanner(text, end)
-                if ext is not None:
-                    end = ext
-        elif val_start < length and text[val_start] in ("{", "[", "("):
-            end = _scan_container(text, val_start)
-            if not _is_delimiter_boundary(text, end):
-                ext = unquoted_scanner(text, end)
-                if ext is not None:
-                    end = ext
-        else:
-            ctor = _READ_FAILURE_CONSTRUCTOR_PREFIX_RE.match(text, val_start)
-            if ctor is not None:
-                end = _scan_container(text, ctor.end() - 1)
-                if not _is_delimiter_boundary(text, end):
-                    ext = unquoted_scanner(text, end)
-                    if ext is not None:
-                        end = ext
-            else:
-                end = unquoted_scanner(text, val_start)
-                if end is None:
-                    out.append(text[pos:val_start])
-                    pos = val_start
-                    continue
-        out.append(text[pos:match.start()])
-        out.append(format_replacement(match))
-        pos = end
-    return "".join(out)
-
-
-def _sanitize_read_failure_message(raw: Any, *, max_len: int = 300) -> str:
-    text = str(raw or "")
-    text = _strip_urls(text)
-    text = _strip_standalone_queries(text)
-    text = _redact_headers_mappings(text)
-    text = _redact_headers_string_values(text)
-    text = _redact_header_tuples(text)
-    text = _redact_keyed_values(
-        text,
-        _READ_FAILURE_HEADER_PREFIX_RE,
-        _scan_unquoted_header_value,
-        format_replacement=lambda m: f"{m.group('name')}: [redacted]",
-    )
-    text = _redact_auth_schemes(text)
-    text = _READ_FAILURE_JWT_RE.sub("[redacted]", text)
-    text = _READ_FAILURE_PROVIDER_SECRET_RE.sub("[redacted]", text)
-    text = _redact_keyed_values(
-        text,
-        _READ_FAILURE_SECRET_KV_PREFIX_RE,
-        _scan_unquoted_secret_value,
-        format_replacement=lambda m: f"{m.group(0)}[redacted]",
-    )
-    cleaned = re.sub(r"\s+", " ", text).strip()
-    if len(cleaned) > max_len:
-        cleaned = cleaned[: max_len - 3] + "..."
-    return cleaned
+    if max_len <= 0:
+        return ""
+    if len(msg) > max_len:
+        if max_len <= 3:
+            return msg[:max_len]
+        return msg[: max_len - 3] + "..."
+    return msg
 
 
 class CanonicalFillHistoryReader:
@@ -1856,18 +1368,17 @@ class CanonicalFillHistoryReader:
                 oldest = min(self._read_failure_log_last_at, key=self._read_failure_log_last_at.__getitem__)
                 del self._read_failure_log_last_at[oldest]
             self._read_failure_log_last_at[key] = now
-        try:
-            raw_msg = str(exc)
-        except Exception:
-            raw_msg = ""
-        sanitized = _sanitize_read_failure_message(raw_msg, max_len=self._READ_FAILURE_MESSAGE_MAX_CHARS)
+        message = _format_read_failure_diagnostic_message(
+            exc,
+            max_len=self._READ_FAILURE_MESSAGE_MAX_CHARS,
+        )
         log.warning(
             "paper_account_durable_history_read_failed tenant=%s binding_id=%s lineage_length=%d error_class=%s message=%s",
-            tenant_id,
-            binding_id,
+            _sanitize_log_token(tenant_id),
+            _sanitize_log_token(binding_id),
             lineage_length,
-            error_class,
-            sanitized,
+            _sanitize_log_token(error_class),
+            message,
         )
 
     def complete_paper_account_history(self, binding: dict[str, Any], bindings: list[dict[str, Any]]) -> dict[str, Any]:

@@ -2,7 +2,7 @@
   "task_id": "TELEMETRY-PAPER-ACCOUNT-HISTORY-READ-FAILURE-DIAGNOSABLE-20261204",
   "owner": "Antigravity2",
   "reviewer": "Codex",
-  "recorded_utc": "2026-12-04T04:49:30Z",
+  "recorded_utc": "2026-12-04T05:05:30Z",
   "register_class": "RC2 binding-replacement / paper account zero-reset row (owner 77b586b6; registered in PR #8403)",
   "chain": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
   "merge_target": "dev",
@@ -13,11 +13,11 @@
     "deployed": "not_yet_deployed",
     "accepted": "pending_post_deploy_hosted_check"
   },
-  "independent_review": "Addressed Codex P1 reopen on PR #8410 exact head 875b90ec4d1d02e86b3c10b6d69c19504cbde599 (libpq conninfo punctuation-containing passwords with commas/semicolons/brackets/quotes/angles/escaped spaces, bytes-repr sensitive values such as password=b'...' and bytes-keyed/tuple/constructor wrappers, and backslash-escaped URL/query tails such as \\u0026/\\u003f across plain, nested JSON/repr, inner-quoted, and truncated inputs), merged current origin/dev 9ff0e0d0664549f6f4098bbfcf06da77c72385e9, re-verified all test suites, and prepared fresh exact head for independent Codex review.",
+  "independent_review": "Addressed Codex P1 reopen on PR #8410 exact head d937ba6a780ad976a80167154a5302586f48980a (libpq conninfo password with backslash-escaped tab/newline) and DEC04_8410_D937_OPAQUE_MESSAGE_REPRO (unlabelled opaque secrets in arbitrary exception text) by replacing best-effort raw exception text redaction with a fail-closed allowlist diagnostic formatter (_format_read_failure_diagnostic_message) that never serializes raw str(exc), exc.args, driver message text, or filenames. Re-verified all test suites on base 9ff0e0d0664549f6f4098bbfcf06da77c72385e9 and prepared fresh exact head for independent Codex review.",
   "scope_summary": {
-    "ingest_svc": "services/telemetry/ingest_svc.py: in CanonicalFillHistoryReader.complete_paper_account_history final except Exception branch, preserve reason='paper_account_durable_history_read_failed', include error_class=type(exc).__name__ in the returned dict, and emit one rate-limited WARNING log naming tenant, current binding_id, lineage_length, error_class, and a sanitized message truncated to <=300 characters. Sanitization uses conservative format-aware scanners: _strip_urls and _strip_standalone_queries strip URL userinfo (including escaped @/: and truncated credentials) and full URL/relative query strings across backslash escapes (\\u0026, \\u003d, \\u003f, nested JSON/repr escapes, inner escaped quotes, and truncated inputs); _scan_quoted_string and _scan_container handle arbitrary 0, odd, and positive even backslash depths plus Python string/bytes literal prefixes (b'...', b\"...\", rb'...', etc.) and trailing-backslash quote parity; _scan_unquoted_secret_value redacts full unquoted sensitive values across embedded punctuation (commas, semicolons, brackets, angle brackets, quotes, escaped spaces) while stopping at real whitespace, closing quotes of enclosing serialized strings, or delimiters before another sensitive field and trimming trailing structural closers; headers mappings/strings/tuples, standalone headers, auth schemes, JWTs, and provider secrets remain masked. Rate-limited per (current binding_id, error_class) to at most 1 line per 300s via time.monotonic() with bounded expiry pruning. TimeoutError, ValueError/TypeError/KeyError/AttributeError, all other incomplete reasons, and the complete path are unchanged.",
+    "ingest_svc": "services/telemetry/ingest_svc.py: in CanonicalFillHistoryReader.complete_paper_account_history final except Exception branch, preserve reason='paper_account_durable_history_read_failed', include error_class=type(exc).__name__ in the returned dict, and emit one rate-limited WARNING log naming tenant, current binding_id, lineage_length, error_class, and a bounded fail-closed diagnostic message (<=300 characters) built strictly from allowlisted structured exception attributes only (PostgreSQL 5-char SQLSTATE validated against standard PG classes, non-localized PG severity from closed set, POSIX errno mapped via stdlib errno.errorcode, HTTP status 100..599, and chained cause_class matching strict ASCII identifier). Raw exception text (str(exc), repr(exc), exc.args, filenames, driver message payloads) is never serialized, guaranteeing zero URL query string, header, conninfo credential, token, or unlabelled opaque secret leakage. Control characters in logged scope tokens are normalized to keep single-line log output. Rate-limited per (current binding_id, error_class) to at most 1 line per 300s via time.monotonic() with bounded expiry pruning (max 256 keys). TimeoutError, ValueError/TypeError/KeyError/AttributeError, all other incomplete reasons, and the complete path are unchanged.",
     "runtime_summary": "services/telemetry/runtime_summary.py: propagate error_class from incomplete complete_paper_account_history results through _paper_account_recovery_error_class into one additional diagnostic field positions_unavailable_error_class next to unchanged positions_status='unavailable' and positions_unavailable_reason. Cleared on binding rollover, complete recovery, and non-error_class unavailability (including _corporate_action_order_error). Every other incomplete reason, the complete path, ledger replay, lineage verification, and rebuilt book values remain unchanged.",
-    "review_p1_remediation": "Independently reproduced all four Codex P1 leaks on head 875b90ec4d1d02e86b3c10b6d69c19504cbde599: (1) host=pg.internal user=reader password=prefix,SYNTHETIC_CREDENTIAL_987 dbname=telemetry, (2) semicolon variant host=pg.internal user=reader password=prefix;SYNTHETIC_CREDENTIAL_987 dbname=telemetry (both confirmed valid by psycopg.conninfo.conninfo_to_dict), (3) bytes-repr password=b'SYNTHETIC_CREDENTIAL_987', and (4) request failed https://host/path?api_key=prefix\\u0026SYNTHETIC_CREDENTIAL_987. Replaced comma/semicolon-splitting _READ_FAILURE_UNQUOTED_SECRET_RE with format-aware _scan_unquoted_secret_value and unified _is_delimiter_boundary checks; extended _scan_quoted_string, header/key regexes, and _redact_keyed_values for Python bytes/string literal prefixes (b'...', b\"...\", rb'...', etc.), constructor wrappers (bytearray(b'...')), and trailing-backslash quote parity; replaced backslash-stopping URL/query regexes with _strip_urls and _strip_standalone_queries; and added end-to-end complete_paper_account_history regressions (preserving error_class, reason, and 300s rate limiting) in services/telemetry/test_ingest_svc_canonical_cost_recovery.py."
+    "review_p1_remediation": "Eliminated the entire 611-line blocklist/regex/lexer sanitization surface in services/telemetry/ingest_svc.py and replaced it with fail-closed allowlist formatting (_format_read_failure_diagnostic_message, net production delta reduced from +699 to +191 lines across ingest_svc.py and runtime_summary.py). Verified end-to-end through complete_paper_account_history for both OSError and OperationalError stand-in against: (1) Codex P1 libpq conninfo passwords with backslash-escaped tab, newline, CR, VT, FF, comma, and semicolon (confirmed valid via psycopg.conninfo.conninfo_to_dict), (2) unlabelled opaque secrets and OSError filenames, (3) URLs/queries/escaped \\u0026, quoted/nested/unclosed headers, and bytes repr payloads, and (4) allowlisted structured diagnostic codes (sqlstate, severity, errno, HTTP status, chained cause_class), spoofed-attribute rejection, hostile __str__/property resilience, truncation bound, and 300s rate limiting."
   },
   "runtime_budget": {
     "new_writers": [
@@ -25,7 +25,7 @@
         "writer": "CanonicalFillHistoryReader._log_durable_history_read_failure (log.warning to container stdout/stderr)",
         "cadence": "At most 1 WARNING line per (current binding_id, error_class) per 300 seconds (<= 12 lines/hour per binding and error class); 0 lines while reads succeed",
         "hosted_scale_count": "At 4 hosted paper bindings, at most 48 lines/hour worst case for a single persistent error class (0 lines under normal healthy reads)",
-        "size_per_record_bytes": "~400 bytes per line (fixed key-value fields plus sanitized message truncated to <= 300 characters)",
+        "size_per_record_bytes": "~210 bytes typical, <= ~400 bytes worst case (fixed key-value fields plus bounded allowlisted diagnostic message <= 300 characters)",
         "growth_per_day": "0 bytes/day while reads succeed; <= ~460 KB/day across 4 bindings in a continuous 24h persistent single-error outage",
         "cap_and_cleanup": "Capped and rotated by existing Docker json-file log rotation; in-memory rate-limit timestamps are expired on write and capped at 256 keys",
         "new_files_tables_queues_caches": "none"
@@ -42,19 +42,25 @@
       "batch": "focused-telemetry-ledger-and-runtime-summary",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_ingest_svc_canonical_cost_recovery.py services/telemetry/test_runtime_summary_projection.py",
       "exit_status": 0,
-      "result": "184 passed, 112 subtests passed in 11.07s"
+      "result": "183 passed, 105 subtests passed in 10.63s"
     },
     {
       "batch": "related-paper-account-carry-and-bff-positions-unavailable",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_main_routes.py services/telemetry/test_paper_runtime_ingest_contract.py services/control-plane/bff/test_bff_pm12_positions_unavailable.py services/execution/lean_runtime/test_paper_runtime.py -k 'paper_account or PaperAccount or positions_unavailable or complete_paper'",
       "exit_status": 0,
-      "result": "31 passed, 246 deselected, 3 warnings, 47 subtests passed in 14.21s"
+      "result": "31 passed, 246 deselected, 3 warnings, 47 subtests passed in 13.99s"
     },
     {
       "batch": "telemetry-persist-cost-and-ingest-contract",
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/telemetry/test_runtime_summary_persist_cost.py services/telemetry/test_paper_runtime_ingest_contract.py",
       "exit_status": 0,
-      "result": "27 passed, 1 skipped (requires local Postgres) in 25.34s"
+      "result": "27 passed, 1 skipped (requires local Postgres) in 24.88s"
+    },
+    {
+      "batch": "standalone-secret-leak-repro-check",
+      "command": ".venv-pantheon/bin/python3 inline repro checking libpq conninfo escaped tab/newline (verified via psycopg.conninfo.conninfo_to_dict) and unlabelled opaque secret for OSError and OperationalError stand-in through complete_paper_account_history",
+      "exit_status": 0,
+      "result": "6/6 PASS (zero secret emission; reason, error_class, 300s rate window, and <=300-char message bound verified)"
     }
   ],
   "artifacts": [
