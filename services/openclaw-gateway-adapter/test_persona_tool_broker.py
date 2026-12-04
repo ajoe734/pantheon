@@ -5388,9 +5388,11 @@ def test_p0b_native_read_direct_authority_bound_ceiling_and_compiled_plugin_roun
 
     # 2. Real compiled Node.js plugin (dist/src/index.js) + real HTTP uvicorn Adapter + real HTTP uvicorn Persona owner.
     import httpx
+    from integrations.openclaw.persona_agent_sync import PERSONA_RESEARCH_READONLY_TOOL_PROFILE
 
     plugin_path = _build_plugin()
-    live_client, _, _, live_upsert_snap, _, _ = _seed_persona_owner_app(tmp_path / "live_nr", monkeypatch)
+    RO_COLD = "persona-beta-ro-cold"
+    live_client, _, _, live_upsert_snap, _, live_svc_headers = _seed_persona_owner_app(tmp_path / "live_nr", monkeypatch)
     live_upsert_snap(
         snapshot_id="cap-live-nr-v1",
         persona_id=ALPHA,
@@ -5399,6 +5401,46 @@ def test_p0b_native_read_direct_authority_bound_ceiling_and_compiled_plugin_roun
         effective_tools=["read", "persona_memory_recall", "persona_capability_snapshot", "persona_proposal_submit"],
         metadata={"profile_revision": "live-rev-1"},
     )
+    beta_hdr = live_svc_headers("tenant-beta")
+    assert live_client.post(
+        "/api/personas",
+        headers=beta_hdr,
+        json={
+            "actor_id": "operator-bff",
+            "persona_id": RO_COLD,
+            "name": "Beta Cold Research Readonly",
+            "mandate": "Bounded read-only capability acceptance",
+            "lifecycle_state": "draft",
+            "tenant_id": "tenant-beta",
+            "metadata": {"research_readonly_enabled": True, "execution_authority": "none"},
+        },
+    ).status_code == 201
+    assert live_client.patch(
+        f"/api/personas/{RO_COLD}/lifecycle",
+        headers=beta_hdr,
+        json={"actor_id": "operator-bff", "target_state": "research_only"},
+    ).status_code == 200
+    assert live_client.put(
+        f"/api/personas/{RO_COLD}/capability-snapshots/cap-live-ro-cold-v1",
+        headers=beta_hdr,
+        json={
+            "actor_id": "operator-bff",
+            "snapshot_id": "cap-live-ro-cold-v1",
+            "persona_id": RO_COLD,
+            "capabilities": ["research_readonly"],
+            "effective_tools": ["persona_capability_snapshot"],
+            "effective_workflows": ["research_readonly"],
+            "restrictions": ["read_only", "no_trading", "no_proposal_submit", "no_shared_memory"],
+            "generated_at": "2026-12-04T01:00:00Z",
+            "source_refs": ["persona-owner://cap-live-ro-cold-v1"],
+            "metadata": {
+                "scope": "research_readonly",
+                "tenant_id": "tenant-beta",
+                "access_status": "active",
+                "profile_revision": "live-ro-rev-1",
+            },
+        },
+    ).status_code == 200
     p_server, p_thread, p_port = _serve(live_client.app)
 
     live_broker_tok = "live-nr-broker-tok"
@@ -5420,9 +5462,11 @@ def test_p0b_native_read_direct_authority_bound_ceiling_and_compiled_plugin_roun
             raise CapabilityCallError(503, "persona_owner_unreachable")
         return raw_http_cap(persona_id, tenant_id=tenant_id, run_purpose=run_purpose, snapshot_id=snapshot_id)
 
+    live_registry = Registry()
+    live_registry.agents[RO_COLD] = {"id": RO_COLD, "tools": copy.deepcopy(PERSONA_RESEARCH_READONLY_TOOL_PROFILE)}
     live_broker = PersonaToolBroker(
         live_broker_cfg,
-        agent_lookup=Registry(),
+        agent_lookup=live_registry,
         memory_get=Memory(),
         capability_get=gated_http_cap,
         gateway_catalog_get=_ok_gateway_catalog(),
@@ -5443,36 +5487,69 @@ const mod = await import(pathToFileURL(pluginPath).href);
 let clock = 1_700_000_000_000;
 const plugin = mod.createPlugin({ now: () => clock, env: {} });
 let hook;
+let llmInputHook;
 plugin.register({
   id: "pantheon-persona-tools",
   version: "1.0.1",
   pluginConfig: config,
   registerTool() {},
-  on(name, h) { if (name === "before_tool_call") hook = h; },
+  on(name, h) {
+    if (name === "llm_input") llmInputHook = h;
+    else if (name === "before_tool_call") hook = h;
+  },
 });
 const rl = createInterface({ input: process.stdin });
 for await (const line of rl) {
   const cmd = JSON.parse(line);
   if (cmd.advanceMs) clock += cmd.advanceMs;
-  const ctx = { agentId: cmd.agentId, sessionKey: cmd.sessionKey, runId: cmd.runId };
-  const verdict = await hook(
-    { toolName: cmd.tool, params: cmd.params ?? {}, runId: cmd.runId, toolCallId: cmd.toolCallId },
-    ctx,
-  );
+  if (cmd.kind === "llm_input") {
+    const ctx = {
+      ...(cmd.agentId !== undefined ? { agentId: cmd.agentId } : {}),
+      ...(cmd.sessionKey !== undefined ? { sessionKey: cmd.sessionKey } : {}),
+      ...(cmd.runId !== undefined ? { runId: cmd.runId } : {}),
+    };
+    const tools = (cmd.toolNames ?? []).map((name) => {
+      const spec = mod.TOOL_SPECS.find((s) => s.name === name);
+      return spec
+        ? { name: spec.name, description: spec.description, parameters: spec.parameters }
+        : { name, description: name, parameters: { type: "object", properties: {} } };
+    });
+    await llmInputHook({ ...(cmd.runId !== undefined ? { runId: cmd.runId } : {}), tools }, ctx);
+    process.stdout.write(JSON.stringify({ ok: true }) + "\\n");
+    continue;
+  }
+  const ctx = {
+    ...(cmd.agentId !== undefined ? { agentId: cmd.agentId } : {}),
+    ...(cmd.sessionKey !== undefined ? { sessionKey: cmd.sessionKey } : {}),
+    ...(cmd.runId !== undefined ? { runId: cmd.runId } : {}),
+  };
+  const event = {
+    toolName: cmd.tool,
+    params: cmd.params ?? {},
+    ...(cmd.runId !== undefined ? { runId: cmd.runId } : {}),
+    ...(cmd.toolCallId !== undefined ? { toolCallId: cmd.toolCallId } : {}),
+  };
+  const verdict = await hook(event, ctx);
   process.stdout.write(JSON.stringify({ blocked: Boolean(verdict?.block), reason: verdict?.blockReason ?? null }) + "\\n");
 }
 """,
         encoding="utf-8",
     )
 
-    def register_live_run(session_user: str) -> str:
+    def register_live_run(
+        session_user: str,
+        *,
+        persona_id: str = ALPHA,
+        purpose: str = "daily_cycle",
+        tenant_id: str = "tenant-alpha",
+    ) -> str:
         resp = httpx.post(
             f"http://127.0.0.1:{a_port}/api/openclaw-adapter/agents/persona-tools/runs",
             headers={"X-Pantheon-Service-Token": live_adapter_tok},
-            json={"persona_id": ALPHA, "purpose": "daily_cycle", "session_user": session_user, "tenant_id": "tenant-alpha"},
+            json={"persona_id": persona_id, "purpose": purpose, "session_user": session_user, "tenant_id": tenant_id},
         )
         assert resp.status_code == 201, resp.text
-        return f"agent:{ALPHA}:openresponses-user:{session_user}"
+        return f"agent:{persona_id}:openresponses-user:{session_user}"
 
     proc = subprocess.Popen(
         [
@@ -5501,30 +5578,63 @@ for await (const line of rl) {
         return json.loads(line)
 
     try:
-        # Register 4 active sessions while v1 is active, so each chronological transition tests direct
-        # native `read` without ANY intervening brokered refusal.
+        # Register warm sessions AND cold (no prior Pantheon authorization) sessions while v1 is active,
+        # so each chronological transition tests direct native `read` without ANY intervening brokered refusal.
         sk_active = register_live_run("s-live-nr-active")
         sk_narrow = register_live_run("s-live-nr-narrow")
         sk_outage = register_live_run("s-live-nr-outage")
         sk_exp = register_live_run("s-live-nr-exp")
         sk_rev = register_live_run("s-live-nr-rev")
 
-        # Warm all 5 sessions with recall (allow_native_read=true) and prove active native read works immediately & after +60001ms.
+        sk_cold_active = register_live_run("s-live-cold-active")
+        sk_cold_outage = register_live_run("s-live-cold-outage")
+        sk_cold_rev = register_live_run("s-live-cold-rev")
+        sk_cold_ro = register_live_run(
+            "s-live-cold-ro",
+            persona_id=RO_COLD,
+            purpose="research_readonly",
+            tenant_id="tenant-beta",
+        )
+
+        # Warm the 5 warm sessions with recall (allow_native_read=true); leave cold sessions un-authorized
+        # with ONLY llm_input observations (plus a non-Persona main llm_input with core tools only).
         for idx, sk in enumerate((sk_active, sk_narrow, sk_outage, sk_exp, sk_rev), start=1):
             assert step({"agentId": ALPHA, "sessionKey": sk, "runId": f"r-l-{idx}", "tool": "persona_memory_recall", "params": {"query": "warm"}, "toolCallId": f"tc-w-{idx}"})["blocked"] is False
+        for sk, rid in ((sk_cold_active, "r-cold-act"), (sk_cold_outage, "r-cold-out"), (sk_cold_rev, "r-cold-rev")):
+            assert step({"kind": "llm_input", "agentId": ALPHA, "sessionKey": sk, "runId": rid, "toolNames": ["persona_memory_recall"]})["ok"] is True
+        assert step({"kind": "llm_input", "agentId": RO_COLD, "sessionKey": sk_cold_ro, "runId": "r-cold-ro", "toolNames": ["persona_capability_snapshot"]})["ok"] is True
+        assert step({"kind": "llm_input", "agentId": "main", "sessionKey": "agent:main:user:1", "runId": "r-main", "toolNames": ["read", "exec"]})["ok"] is True
+
         live_owner_hits.clear()
         assert step({"agentId": ALPHA, "sessionKey": sk_active, "runId": "r-l-1", "tool": "read", "params": {"path": "SOUL.md"}, "toolCallId": "tc-ra-1"})["blocked"] is False
         assert step({"agentId": ALPHA, "sessionKey": sk_active, "runId": "r-l-1", "tool": "read", "params": {"path": "SOUL.md"}, "toolCallId": "tc-ra-2", "advanceMs": 60001})["blocked"] is False
+        # Cold llm_input-observed Persona session missing runId fails closed BEFORE calling broker/owner (both fresh and after +300001ms).
+        r_cold_norun_fresh = step({"agentId": ALPHA, "sessionKey": sk_cold_active, "tool": "read", "params": {"path": "SOUL.md"}})
+        assert r_cold_norun_fresh["blocked"] is True and "missing_host_identity:run_id" in (r_cold_norun_fresh["reason"] or "")
+        # Advance clock past PLUGIN_RUNTIME_TTL_MS (+300001ms): missing runId still fails closed, active cold control succeeds via live owner, research_readonly cold blocks, main stays untouched.
+        r_cold_norun_stale = step({"agentId": ALPHA, "sessionKey": sk_cold_active, "tool": "read", "params": {"path": "SOUL.md"}, "advanceMs": 300001})
+        assert r_cold_norun_stale["blocked"] is True and "missing_host_identity:run_id" in (r_cold_norun_stale["reason"] or "")
+        assert step({"agentId": ALPHA, "sessionKey": sk_cold_active, "runId": "r-cold-act", "tool": "read", "params": {"path": "SOUL.md"}, "toolCallId": "tc-cold-act-r1"})["blocked"] is False
+        r_cold_ro = step({"agentId": RO_COLD, "sessionKey": sk_cold_ro, "runId": "r-cold-ro", "tool": "read", "params": {"path": "SOUL.md"}, "toolCallId": "tc-cold-ro-r1"})
+        assert r_cold_ro["blocked"] is True and "tool_outside_profile" in (r_cold_ro["reason"] or "")
+        assert step({"agentId": RO_COLD, "sessionKey": sk_cold_ro, "runId": "r-cold-ro", "tool": "read", "params": {"path": "SOUL.md"}, "toolCallId": "tc-cold-ro-r2", "advanceMs": 60001})["blocked"] is True
+        assert step({"agentId": "main", "sessionKey": "agent:main:user:1", "tool": "read", "params": {"path": "README.md"}})["blocked"] is False
         assert step({"agentId": "main", "sessionKey": "agent:main:user:1", "runId": "r-main", "tool": "read", "params": {"path": "README.md"}, "toolCallId": "tc-m1"})["blocked"] is False
-        assert len(live_owner_hits) == 2  # 2 direct reads for persona-alpha, 0 for main
+        assert len(live_owner_hits) == 3  # 2 warm active reads + 1 cold active read, 0 for main / missing-runId / RO profile deny
 
-        # Transition A: owner outage -> direct native read fails closed immediately & after +60001ms.
+        # Transition A: owner outage -> warm AND stale cold (+300001ms) direct native read fail closed immediately & after +60001ms.
         live_owner_down["fail"] = True
         hits_before = len(live_owner_hits)
         r_out = step({"agentId": ALPHA, "sessionKey": sk_outage, "runId": "r-l-3", "tool": "read", "params": {"path": "SOUL.md"}, "toolCallId": "tc-ro-1"})
         assert r_out["blocked"] is True and "capability_owner_unavailable" in (r_out["reason"] or "")
         assert len(live_owner_hits) == hits_before + 1
         assert step({"agentId": ALPHA, "sessionKey": sk_outage, "runId": "r-l-3", "tool": "read", "params": {"path": "SOUL.md"}, "toolCallId": "tc-ro-2", "advanceMs": 60001})["blocked"] is True
+        hits_before_cold_out = len(live_owner_hits)
+        r_cold_out = step({"agentId": ALPHA, "sessionKey": sk_cold_outage, "runId": "r-cold-out", "tool": "read", "params": {"path": "SOUL.md"}, "toolCallId": "tc-cold-out-1", "advanceMs": 300001})
+        assert r_cold_out["blocked"] is True and "capability_owner_unavailable" in (r_cold_out["reason"] or "")
+        assert len(live_owner_hits) == hits_before_cold_out + 1
+        assert step({"agentId": ALPHA, "sessionKey": sk_cold_outage, "runId": "r-cold-out", "tool": "read", "params": {"path": "SOUL.md"}, "toolCallId": "tc-cold-out-2", "advanceMs": 60001})["blocked"] is True
+        assert len(live_owner_hits) == hits_before_cold_out + 1
         live_owner_down["fail"] = False
 
         # Transition B: narrowing removes `read` -> direct native read blocked immediately & after +60001ms, recall stays allowed.
@@ -5558,7 +5668,7 @@ for await (const line of rl) {
         assert len(live_owner_hits) == hits_before + 1
         assert step({"agentId": ALPHA, "sessionKey": sk_exp, "runId": "r-l-4", "tool": "read", "params": {"path": "SOUL.md"}, "toolCallId": "tc-re-2", "advanceMs": 60001})["blocked"] is True
 
-        # Transition D: revocation -> direct native read blocked immediately & after +60001ms.
+        # Transition D: revocation -> warm AND stale cold (+300001ms, plus missing-runId) direct native read blocked immediately & after +60001ms.
         live_upsert_snap(
             snapshot_id="cap-live-nr-v4-revoked",
             persona_id=ALPHA,
@@ -5572,6 +5682,14 @@ for await (const line of rl) {
         assert r_rev["blocked"] is True and "capability_access_revoked" in (r_rev["reason"] or "")
         assert len(live_owner_hits) == hits_before + 1
         assert step({"agentId": ALPHA, "sessionKey": sk_rev, "runId": "r-l-5", "tool": "read", "params": {"path": "SOUL.md"}, "toolCallId": "tc-rr-2", "advanceMs": 60001})["blocked"] is True
+        r_cold_rev_norun = step({"agentId": ALPHA, "sessionKey": sk_cold_rev, "tool": "read", "params": {"path": "SOUL.md"}})
+        assert r_cold_rev_norun["blocked"] is True and "missing_host_identity:run_id" in (r_cold_rev_norun["reason"] or "")
+        hits_before_cold_rev = len(live_owner_hits)
+        r_cold_rev = step({"agentId": ALPHA, "sessionKey": sk_cold_rev, "runId": "r-cold-rev", "tool": "read", "params": {"path": "SOUL.md"}, "toolCallId": "tc-cold-rev-1", "advanceMs": 300001})
+        assert r_cold_rev["blocked"] is True and "capability_access_revoked" in (r_cold_rev["reason"] or "")
+        assert len(live_owner_hits) == hits_before_cold_rev + 1
+        assert step({"agentId": ALPHA, "sessionKey": sk_cold_rev, "runId": "r-cold-rev", "tool": "read", "params": {"path": "SOUL.md"}, "toolCallId": "tc-cold-rev-2", "advanceMs": 60001})["blocked"] is True
+        assert len(live_owner_hits) == hits_before_cold_rev + 1
     finally:
         if proc.stdin:
             proc.stdin.close()

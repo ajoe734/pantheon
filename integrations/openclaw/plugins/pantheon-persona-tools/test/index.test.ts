@@ -1161,3 +1161,233 @@ test("direct native read verifies current broker/owner authority without an inte
   assert.equal(await hook({ toolName: "exec", params: {}, toolCallId: "tc-main-de" }, mainCtx), undefined);
   assert.equal(calls.length, callsBeforeMain);
 });
+
+test("cold llm_input-observed Persona session enforces native read identity and live authority after PLUGIN_RUNTIME_TTL_MS without prior Pantheon authorization", async () => {
+  type ColdMode =
+    | "active"
+    | "revoked"
+    | "expired"
+    | "research_readonly"
+    | "owner_unavailable"
+    | "broker_down";
+
+  let clock = 1_700_000_000_000;
+  let mode: ColdMode = "revoked";
+  const { calls, hook, llmInputHook, registerAgain } = harness({
+    apiId: PLUGIN_ID,
+    apiVersion: "1.0.1",
+    now: () => clock,
+    respond: (call) => {
+      if (call.body.agent_id === "main") {
+        return { status: 403, body: { error: "refused", reason: "not_a_persona_agent" } };
+      }
+      if (call.url.endsWith("/authorize")) {
+        if (mode === "revoked") {
+          return { status: 403, body: { error: "refused", reason: "capability_access_revoked" } };
+        }
+        if (mode === "expired") {
+          return { status: 403, body: { error: "refused", reason: "capability_expired" } };
+        }
+        if (mode === "research_readonly") {
+          if (call.body.tool === TOOL_CAPABILITY_SNAPSHOT) {
+            return {
+              status: 200,
+              body: {
+                allowed: true,
+                persona_id: "persona-ro",
+                purpose: "research_readonly",
+                allowed_tools: [TOOL_CAPABILITY_SNAPSHOT],
+                allow_native_read: false,
+              },
+            };
+          }
+          return { status: 403, body: { error: "refused", reason: "tool_not_allowed_for_purpose" } };
+        }
+        if (mode === "owner_unavailable") {
+          return { status: 503, body: { error: "refused", reason: "capability_owner_unavailable" } };
+        }
+        if (mode === "broker_down") {
+          return Promise.reject(new Error("ECONNREFUSED"));
+        }
+        return {
+          status: 200,
+          body: {
+            allowed: true,
+            persona_id: "persona-alpha",
+            purpose: "daily_cycle",
+            allowed_tools: [TOOL_RECALL, TOOL_CAPABILITY_SNAPSHOT],
+            allow_native_read: true,
+          },
+        };
+      }
+      return { status: 200, body: { status: "ok", result: {} } };
+    },
+  });
+
+  const recallEntry = { name: TOOL_RECALL, description: "Recall", parameters: TOOL_SPECS[0]!.parameters };
+  const snapEntry = { name: TOOL_CAPABILITY_SNAPSHOT, description: "Snapshot", parameters: TOOL_SPECS[2]!.parameters };
+
+  // 1. Cold Persona session: emit llm_input, NO prior Pantheon authorization -> invoke native read
+  //    without runId (fresh & after PLUGIN_RUNTIME_TTL_MS + 1) AND without sessionKey/agentId.
+  //    Must fail closed with missing_host_identity and 0 broker calls.
+  const missingIdCtx = {
+    agentId: "persona-alpha",
+    sessionKey: "agent:persona-alpha:openresponses-user:s-cold-missing-id",
+    runId: "run-cold-missing-1",
+  };
+  await llmInputHook({ runId: missingIdCtx.runId, tools: [recallEntry] }, missingIdCtx);
+  mode = "revoked";
+  const beforeMissing = calls.length;
+  const noRunFresh = await hook(
+    { toolName: "read", params: { path: "SOUL.md" }, toolCallId: "tc-no-run-1" },
+    { agentId: missingIdCtx.agentId, sessionKey: missingIdCtx.sessionKey },
+  );
+  assert.equal(noRunFresh?.block, true);
+  assert.match(noRunFresh?.blockReason ?? "", /missing_host_identity:run_id/);
+
+  clock += PLUGIN_RUNTIME_TTL_MS + 1;
+  const noRunStale = await hook(
+    { toolName: "read", params: { path: "SOUL.md" }, toolCallId: "tc-no-run-2" },
+    { agentId: missingIdCtx.agentId, sessionKey: missingIdCtx.sessionKey },
+  );
+  assert.equal(noRunStale?.block, true);
+  assert.match(noRunStale?.blockReason ?? "", /missing_host_identity:run_id/);
+
+  const noSession = await hook(
+    { toolName: "read", params: { path: "SOUL.md" }, runId: "r-x" },
+    { agentId: missingIdCtx.agentId },
+  );
+  assert.equal(noSession?.block, true);
+  assert.match(noSession?.blockReason ?? "", /missing_host_identity:session_key/);
+
+  const noAgent = await hook(
+    { toolName: "read", params: { path: "SOUL.md" }, runId: "r-x" },
+    { sessionKey: missingIdCtx.sessionKey },
+  );
+  assert.equal(noAgent?.block, true);
+  assert.match(noAgent?.blockReason ?? "", /missing_host_identity:agent_id/);
+  assert.equal(calls.length, beforeMissing, "missing host identity must fail closed before calling broker");
+
+  // 2. Cold Persona session observed by llm_input WITHOUT a runId still classifies the session:
+  //    missing runId fails closed; complete identity enforces live broker revocation.
+  const llmNoRunCtx = {
+    agentId: "persona-alpha",
+    sessionKey: "agent:persona-alpha:openresponses-user:s-cold-llm-norun",
+  };
+  await llmInputHook({ tools: [recallEntry] }, llmNoRunCtx);
+  assert.match(
+    (await hook({ toolName: "read", params: { path: "SOUL.md" } }, llmNoRunCtx))?.blockReason ?? "",
+    /missing_host_identity:run_id/,
+  );
+  const beforeLlmNoRunAuth = calls.length;
+  const llmNoRunRevoked = await hook(
+    { toolName: "read", params: { path: "SOUL.md" }, toolCallId: "tc-lnr-1" },
+    { ...llmNoRunCtx, runId: "run-lnr-1" },
+  );
+  assert.equal(llmNoRunRevoked?.block, true);
+  assert.match(llmNoRunRevoked?.blockReason ?? "", /capability_access_revoked/);
+  assert.equal(calls.length, beforeLlmNoRunAuth + 1);
+
+  // 3. Stale observation (+PLUGIN_RUNTIME_TTL_MS + 1 = +300001ms) with complete identity and NO
+  //    prior Pantheon authorization enforces current broker/owner authority across revoked,
+  //    expired, research_readonly, owner_unavailable, and broker_down, and persists denials.
+  const deniedModes: Array<{ mode: ColdMode; reasonMatch: RegExp; isResearchReadonly?: boolean }> = [
+    { mode: "revoked", reasonMatch: /capability_access_revoked/ },
+    { mode: "expired", reasonMatch: /capability_expired/ },
+    { mode: "research_readonly", reasonMatch: /tool_not_allowed_for_purpose/, isResearchReadonly: true },
+    { mode: "owner_unavailable", reasonMatch: /capability_owner_unavailable/ },
+    { mode: "broker_down", reasonMatch: /broker_unreachable_or_timed_out/ },
+  ];
+
+  for (const tc of deniedModes) {
+    const agentId = tc.isResearchReadonly ? "persona-ro" : "persona-alpha";
+    const ctx = {
+      agentId,
+      sessionKey: `agent:${agentId}:openresponses-user:s-cold-stale-${tc.mode}`,
+      runId: `run-stale-${tc.mode}`,
+    };
+    await llmInputHook({ runId: ctx.runId, tools: [tc.isResearchReadonly ? snapEntry : recallEntry] }, ctx);
+    mode = tc.mode;
+    clock += PLUGIN_RUNTIME_TTL_MS + 1;
+
+    const beforeCall = calls.length;
+    const blocked = await hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: `tc-cs-${tc.mode}` }, ctx);
+    assert.equal(blocked?.block, true, `stale cold native read must block for ${tc.mode}`);
+    assert.match(blocked?.blockReason ?? "", tc.reasonMatch);
+    assert.equal(calls.length, beforeCall + 1, `stale cold native read must consult broker for ${tc.mode}`);
+    assert.equal(calls[calls.length - 1]!.body.tool, "read");
+
+    // Denial persists past both PERSONA_CACHE_TTL_MS and PLUGIN_RUNTIME_TTL_MS with 0 extra broker calls.
+    clock += PLUGIN_RUNTIME_TTL_MS + 1;
+    const beforeRepeat = calls.length;
+    const blockedRepeat = await hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: `tc-csr-${tc.mode}` }, ctx);
+    assert.equal(blockedRepeat?.block, true);
+    assert.equal(calls.length, beforeRepeat);
+
+    if (tc.isResearchReadonly) {
+      // Active research_readonly still permits its authorized capability_snapshot call.
+      assert.equal(await hook({ toolName: TOOL_CAPABILITY_SNAPSHOT, params: {}, toolCallId: "tc-cs-ro-snap" }, ctx), undefined);
+      assert.equal((await hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: "tc-cs-ro-r2" }, ctx))?.block, true);
+    }
+  }
+
+  // 4. Active control after +300001ms: cold Persona session first native read consults broker and
+  //    is allowed, while stale llm_input schema observation is STILL dropped on snapshot calls.
+  const activeColdCtx = {
+    agentId: "persona-alpha",
+    sessionKey: "agent:persona-alpha:openresponses-user:s-cold-stale-active",
+    runId: "run-stale-active",
+  };
+  await llmInputHook({ runId: activeColdCtx.runId, tools: [recallEntry, snapEntry] }, activeColdCtx);
+  mode = "active";
+  clock += PLUGIN_RUNTIME_TTL_MS + 1;
+  const beforeActiveCold = calls.length;
+  assert.equal(await hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: "tc-csa-r1" }, activeColdCtx), undefined);
+  assert.equal(calls.length, beforeActiveCold + 1);
+  assert.equal(calls[calls.length - 1]!.body.tool, "read");
+  // Stale schema observation must still NOT be attached to snapshot /authorize.
+  assert.equal(await hook({ toolName: TOOL_CAPABILITY_SNAPSHOT, params: {}, toolCallId: "tc-csa-s1" }, activeColdCtx), undefined);
+  assert.equal(calls[calls.length - 1]!.body.plugin_runtime, undefined);
+
+  // 5. Split register() with matching api.id+api.version shares cold Persona classification;
+  //    different api.version remains isolated.
+  const sameVer = registerAgain({ apiId: PLUGIN_ID, apiVersion: "1.0.1" });
+  const otherVer = registerAgain({ apiId: PLUGIN_ID, apiVersion: "1.0.2" });
+  const splitColdCtx = {
+    agentId: "persona-alpha",
+    sessionKey: "agent:persona-alpha:openresponses-user:s-cold-split",
+    runId: "run-cold-split",
+  };
+  await llmInputHook({ runId: splitColdCtx.runId, tools: [recallEntry] }, splitColdCtx);
+  mode = "revoked";
+  clock += PLUGIN_RUNTIME_TTL_MS + 1;
+  assert.equal(
+    (await sameVer.hook({ toolName: "read", params: { path: "SOUL.md" } }, { agentId: splitColdCtx.agentId, sessionKey: splitColdCtx.sessionKey }))?.block,
+    true,
+  );
+  const splitBlocked = await sameVer.hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: "tc-csp-1" }, splitColdCtx);
+  assert.equal(splitBlocked?.block, true);
+  assert.match(splitBlocked?.blockReason ?? "", /capability_access_revoked/);
+  assert.equal(await otherVer.hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: "tc-csp-other" }, splitColdCtx), undefined);
+
+  // 6. Non-persona agent (main) remains completely untouched even after llm_input with core tools,
+  //    missing runId/sessionKey, and +300001ms clock advance (0 broker calls).
+  const mainCtx = { agentId: "main", sessionKey: "agent:main:user:cold-obs-1", runId: "run-main-cold" };
+  await llmInputHook(
+    {
+      runId: mainCtx.runId,
+      tools: [
+        { name: "read", description: "core read", parameters: { type: "object", properties: { path: { type: "string" } } } },
+        { name: "exec", description: "core exec", parameters: { type: "object", properties: {} } },
+      ],
+    },
+    mainCtx,
+  );
+  clock += PLUGIN_RUNTIME_TTL_MS + 1;
+  const callsBeforeMain = calls.length;
+  assert.equal(await hook({ toolName: "read", params: { path: "README.md" } }, { agentId: mainCtx.agentId, sessionKey: mainCtx.sessionKey }), undefined);
+  assert.equal(await hook({ toolName: "read", params: { path: "README.md" } }, { agentId: mainCtx.agentId }), undefined);
+  assert.equal(await hook({ toolName: "read", params: { path: "README.md" }, toolCallId: "tc-main-c1" }, mainCtx), undefined);
+  assert.equal(await hook({ toolName: "exec", params: {}, toolCallId: "tc-main-c2" }, mainCtx), undefined);
+  assert.equal(calls.length, callsBeforeMain);
+});

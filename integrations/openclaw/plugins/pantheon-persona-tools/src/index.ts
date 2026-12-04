@@ -397,6 +397,17 @@ class BrokerRefused extends Error {
   }
 }
 
+function addBoundedKey(target: Set<string>, key: string | null): void {
+  if (!key) return;
+  target.delete(key);
+  target.add(key);
+  while (target.size > PERSONA_SESSION_CACHE_MAX) {
+    const oldest = target.values().next().value;
+    if (oldest === undefined) break;
+    target.delete(oldest);
+  }
+}
+
 export function createPlugin(deps: PluginDeps = {}) {
   const doFetch: FetchLike = deps.fetchImpl ?? ((url, init) => fetch(url, init) as ReturnType<FetchLike>);
   const now = deps.now ?? Date.now;
@@ -406,6 +417,12 @@ export function createPlugin(deps: PluginDeps = {}) {
   // host plugin id+version plus session/run identity so different versions, sessions, or runs
   // never cross-contaminate while call-time revocations reach the active hook registry.
   const observedLlmTools = new Map<string, ObservedLlmRuntime>();
+  // Session/identity Persona classification kept strictly separate from schema-observation TTL
+  // (PLUGIN_RUNTIME_TTL_MS) and run-specific lookup so cold llm_input-observed Persona sessions
+  // never become "unknown" on missing run_id or after observation expiry.
+  const observedPersonaSessions = new Set<string>();
+  const observedPersonaAgents = new Set<string>();
+  const observedPersonaSessionKeys = new Set<string>();
   const personaSessions = new Map<
     string,
     { tools: Set<string>; purpose?: string; allowNativeRead: boolean; deniedReason?: string; at: number }
@@ -443,14 +460,64 @@ export function createPlugin(deps: PluginDeps = {}) {
       // allows, learned from /authorize and invalidated by session-wide /authorize or /call denials.
       // Scoped per session so a daily_cycle run's cache cannot widen a concurrent panel_interpretation
       // or research_readonly session for the same persona agent (V02).
+      function agentScopeKey(agentId: string | undefined): string | null {
+        const clean = typeof agentId === "string" ? agentId.trim() : "";
+        if (!clean) return null;
+        return `${hostPluginId ?? ""}|${hostPluginVersion ?? ""}|${clean}`;
+      }
+
+      function sessionOnlyScopeKey(sessionKey: string | undefined): string | null {
+        const clean = typeof sessionKey === "string" ? sessionKey.trim() : "";
+        if (!clean) return null;
+        return `${hostPluginId ?? ""}|${hostPluginVersion ?? ""}|${clean}`;
+      }
+
       function sessionCacheKey(agentId: string | undefined, sessionKey: string | undefined): string | null {
-        if (!agentId || !sessionKey) return null;
-        return `${hostPluginId ?? ""}|${hostPluginVersion ?? ""}|${agentId}|${sessionKey}`;
+        const cleanAgent = typeof agentId === "string" ? agentId.trim() : "";
+        const cleanSession = typeof sessionKey === "string" ? sessionKey.trim() : "";
+        if (!cleanAgent || !cleanSession) return null;
+        return `${hostPluginId ?? ""}|${hostPluginVersion ?? ""}|${cleanAgent}|${cleanSession}`;
       }
 
       function llmRunCacheKey(agentId: string | undefined, sessionKey: string | undefined, runId: string | undefined): string | null {
-        if (!agentId || !sessionKey || !runId) return null;
-        return `${hostPluginId ?? ""}|${hostPluginVersion ?? ""}|${agentId}|${sessionKey}|${runId}`;
+        const cleanAgent = typeof agentId === "string" ? agentId.trim() : "";
+        const cleanSession = typeof sessionKey === "string" ? sessionKey.trim() : "";
+        const cleanRun = typeof runId === "string" ? runId.trim() : "";
+        if (!cleanAgent || !cleanSession || !cleanRun) return null;
+        return `${hostPluginId ?? ""}|${hostPluginVersion ?? ""}|${cleanAgent}|${cleanSession}|${cleanRun}`;
+      }
+
+      function rememberObservedPersona(agentId: string | undefined, sessionKey: string | undefined): void {
+        addBoundedKey(observedPersonaSessions, sessionCacheKey(agentId, sessionKey));
+        addBoundedKey(observedPersonaAgents, agentScopeKey(agentId));
+        addBoundedKey(observedPersonaSessionKeys, sessionOnlyScopeKey(sessionKey));
+      }
+
+      function clearObservedNonPersona(agentId: string | undefined, sessionKey: string | undefined): void {
+        const cacheKey = sessionCacheKey(agentId, sessionKey);
+        if (cacheKey) observedPersonaSessions.delete(cacheKey);
+        const sessionOnlyKey = sessionOnlyScopeKey(sessionKey);
+        if (sessionOnlyKey) observedPersonaSessionKeys.delete(sessionOnlyKey);
+        const aKey = agentScopeKey(agentId);
+        if (aKey) {
+          const prefix = `${aKey}|`;
+          let hasOtherSession = false;
+          for (const k of personaSessions.keys()) {
+            if (k.startsWith(prefix)) {
+              hasOtherSession = true;
+              break;
+            }
+          }
+          if (!hasOtherSession) {
+            for (const k of observedPersonaSessions) {
+              if (k.startsWith(prefix)) {
+                hasOtherSession = true;
+                break;
+              }
+            }
+          }
+          if (!hasOtherSession) observedPersonaAgents.delete(aKey);
+        }
       }
 
       function rememberSessionTools(
@@ -462,6 +529,7 @@ export function createPlugin(deps: PluginDeps = {}) {
       ): void {
         const key = sessionCacheKey(agentId, sessionKey);
         if (!key) return;
+        rememberObservedPersona(agentId, sessionKey);
         const nativeReadAllowed =
           typeof allowNativeRead === "boolean" ? allowNativeRead : purpose !== "research_readonly";
         personaSessions.delete(key);
@@ -486,6 +554,7 @@ export function createPlugin(deps: PluginDeps = {}) {
       ): void {
         const key = sessionCacheKey(agentId, sessionKey);
         if (!key) return;
+        rememberObservedPersona(agentId, sessionKey);
         personaSessions.delete(key);
         personaSessions.set(key, {
           tools: new Set(),
@@ -571,17 +640,19 @@ export function createPlugin(deps: PluginDeps = {}) {
           const runId = typeof event?.runId === "string" && event.runId.trim()
             ? event.runId.trim()
             : (typeof ctx?.runId === "string" ? ctx.runId.trim() : "");
-          if (!agentId || !sessionKey || !runId || !Array.isArray(event?.tools)) {
+          if (!Array.isArray(event?.tools)) {
             return;
           }
           const observedTools: ObservedToolRuntime[] = [];
           const seen = new Set<string>();
+          let sawPantheonTool = false;
           for (const rawTool of event.tools) {
             if (!rawTool || typeof rawTool !== "object" || Array.isArray(rawTool)) continue;
             const rec = rawTool as Record<string, unknown>;
             const name = typeof rec["name"] === "string" ? rec["name"].trim() : "";
             // Strictly attest only tools owned by this plugin; core/MCP/foreign tools stay unknown.
             if (!name || seen.has(name) || !(PANTHEON_TOOLS as readonly string[]).includes(name)) continue;
+            sawPantheonTool = true;
             const parameters = sanitizeSchemaObject(rec["parameters"]);
             if (!parameters) continue;
             seen.add(name);
@@ -598,6 +669,15 @@ export function createPlugin(deps: PluginDeps = {}) {
               schema_digest: digest,
               schema_transformed: registeredDigest !== undefined && digest !== registeredDigest,
             });
+          }
+          if (sawPantheonTool) {
+            // Session Persona classification stays separate from schema-observation freshness and
+            // run-specific lookup so cold Persona sessions still fail closed on missing host
+            // identity and enforce live native-read authority after PLUGIN_RUNTIME_TTL_MS elapses.
+            rememberObservedPersona(agentId, sessionKey);
+          }
+          if (!agentId || !sessionKey || !runId) {
+            return;
           }
           const provider = typeof event.provider === "string" && event.provider.trim() ? event.provider.trim() : undefined;
           const model = typeof event.model === "string" && event.model.trim() ? event.model.trim() : undefined;
@@ -616,18 +696,24 @@ export function createPlugin(deps: PluginDeps = {}) {
         async (event, ctx) => {
           const tool = event.toolName;
           const isPantheon = (PANTHEON_TOOLS as readonly string[]).includes(tool);
+          const agentId = typeof ctx?.agentId === "string" ? ctx.agentId.trim() : "";
+          const sessionKey = typeof ctx?.sessionKey === "string" ? ctx.sessionKey.trim() : "";
+          const runId = typeof event?.runId === "string" && event.runId.trim()
+            ? event.runId.trim()
+            : (typeof ctx?.runId === "string" ? ctx.runId.trim() : "");
           if (!isPantheon) {
             // Defense in depth for sessions already known as persona runs: the agent's own
             // tools.allow/deny stays the primary control, this only narrows further.
-            const cacheKey = sessionCacheKey(ctx.agentId, ctx.sessionKey);
+            const cacheKey = sessionCacheKey(agentId, sessionKey);
             const known = cacheKey ? personaSessions.get(cacheKey) : undefined;
-            const runIdForObs = event.runId ?? ctx.runId;
-            const llmKey = llmRunCacheKey(ctx.agentId, ctx.sessionKey, runIdForObs);
-            const obs = llmKey ? observedLlmTools.get(llmKey) : undefined;
-            const isObservedPersonaRun = Boolean(
-              obs && obs.tools.length > 0 && now() - obs.observedAtMs <= PLUGIN_RUNTIME_TTL_MS,
+            const isObservedPersonaSession = Boolean(cacheKey && observedPersonaSessions.has(cacheKey));
+            const aKey = agentScopeKey(agentId);
+            const sKey = sessionOnlyScopeKey(sessionKey);
+            const isMissingIdentityForObservedPersona = Boolean(
+              (!sessionKey && aKey && observedPersonaAgents.has(aKey)) ||
+                (!agentId && sKey && observedPersonaSessionKeys.has(sKey)),
             );
-            if (!known && !(tool === "read" && isObservedPersonaRun)) {
+            if (!known && !(tool === "read" && (isObservedPersonaSession || isMissingIdentityForObservedPersona))) {
               return undefined;
             }
             // Revocation, expiry, or owner/broker outage denials persist until trusted
@@ -641,14 +727,11 @@ export function createPlugin(deps: PluginDeps = {}) {
             // Native read on known (or llm_input-observed) persona runs must never trust an old
             // allowNativeRead=true indefinitely: explicit restrictions stay blocked until trusted
             // reauthorization, and otherwise current owner authority is verified through /authorize
-            // (failing closed when unverifiable).
+            // (failing closed when host identity is missing or authority is unverifiable).
             if (tool === "read") {
               if (known && !known.allowNativeRead) {
                 return { block: true, blockReason: `tool ${tool} is outside the persona tool profile` };
               }
-              const agentId = ctx.agentId;
-              const sessionKey = ctx.sessionKey;
-              const runId = event.runId ?? ctx.runId;
               const missing = [
                 !agentId ? "agent_id" : "",
                 !sessionKey ? "session_key" : "",
@@ -700,6 +783,7 @@ export function createPlugin(deps: PluginDeps = {}) {
               } catch (error) {
                 const reason = recordSessionDenialFromError(agentId, sessionKey, error);
                 if (!known && NON_PERSONA_AGENT_REASONS.has(reason)) {
+                  clearObservedNonPersona(agentId, sessionKey);
                   return undefined;
                 }
                 if (SINGLE_TOOL_DENIAL_REASONS.has(reason)) {
@@ -722,10 +806,7 @@ export function createPlugin(deps: PluginDeps = {}) {
             }
             return undefined;
           }
-          const agentId = ctx.agentId;
-          const sessionKey = ctx.sessionKey;
-          const runId = event.runId ?? ctx.runId;
-          const toolCallId = event.toolCallId;
+          const toolCallId = typeof event?.toolCallId === "string" ? event.toolCallId.trim() : "";
           const missing = [
             !agentId ? "agent_id" : "",
             !sessionKey ? "session_key" : "",
