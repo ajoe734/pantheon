@@ -7,8 +7,11 @@ Run in the deployed paper producer environment with SIGNAL_STORE_URL,
 PANTHEON_RUNTIME_MANAGER_URL (+ its existing auth), PANTHEON_TELEMETRY_URL,
 and ACCEPTANCE_TELEMETRY_READ_TOKEN (existing tenant-scoped read authority).
 No token mint, producer tick, Redis write, queue read or enqueue is performed.
-Defaults to publication retirements from 2026-12-01. Exit 77 waits for a
-retirement, pending sample or replacement settlement; 0 passes; 1 fails.
+Defaults to publication retirements from 2026-12-01. Standalone retirements
+without a named replacement still validate no-fill terminal/accepted expiry
+without requiring a successor, but cannot by themselves satisfy exit 0. Exit
+77 waits for a publication retirement, pending sample or replacement
+settlement; 0 passes; 1 fails.
 At most 45 day indexes and 2000 indexed decisions per binding; excess fails.
 """
 from datetime import datetime, timedelta, timezone
@@ -42,77 +45,165 @@ def indexed(store, binding_id, now):
             yield str(row["decision_id"])
 
 
+def _parse_replacement_binding_id(binding):
+    raw = binding.get("replacement_binding_id")
+    if raw is None:
+        return None, True
+    if isinstance(raw, str) and raw.strip() and raw == raw.strip():
+        return raw, True
+    return None, False
+
+
+def _timestamp_before(value, cutoff, *, allow_equal=False):
+    if not isinstance(value, str) or not value.strip():
+        return False
+    try:
+        parsed = parse_ts(value)
+    except ValueError:
+        return False
+    return parsed <= cutoff if allow_equal else parsed < cutoff
+
+
 def check(bindings, store_for, event_for, *, now, since):
     by_id = {b["binding_id"]: b for b in bindings}
     retired = [b for b in bindings if b.get("status") == "retired" and parse_ts(b["retired_at"]) >= since]
-    rows, replacement_rows, failures, waits = [], [], [], []
+    rows, replacement_rows, failures, waits, publication_retired = [], [], [], [], []
+    publication_superseded = 0
     for binding in retired:
         bid = binding["binding_id"]
+        retired_at_ts = parse_ts(binding["retired_at"])
+        successor, successor_valid = _parse_replacement_binding_id(binding)
+        if not successor_valid:
+            failures.append("invalid_replacement_binding_id:" + bid)
+            continue
         store = store_for(bid)
-        destination = PaperSignalProducer._shared_successor(binding, by_id)
+        destination = PaperSignalProducer._shared_successor(binding, by_id) if successor else None
         for did in indexed(store, bid, now):
             pending = store.get_decision_record(did + "#intraday-pending")
             if pending is None:
                 continue
+            if not isinstance(pending, dict):
+                failures.append("malformed_pending:" + did)
+                continue
+            plan = pending.get("plan")
+            target_day = plan.get("target_day") if isinstance(plan, dict) else None
+            target_open_raw = plan.get("execution_target_bar_start") if isinstance(plan, dict) else None
+            if not isinstance(target_day, str) or not target_day.strip() or not isinstance(target_open_raw, str):
+                failures.append("malformed_pending:" + did)
+                continue
+            try:
+                target_open = parse_ts(target_open_raw)
+            except ValueError:
+                failures.append("malformed_pending:" + did)
+                continue
             settled = store.get_decision_record(did + "#intraday-settlement")
-            pre = parse_ts(pending["plan"]["execution_target_bar_start"]) < parse_ts(binding["retired_at"])
+            pre = target_open < retired_at_ts
             if pre and destination:
                 rows.append({"decision_id": did, "retired_binding_id": bid,
                              "target_open_before_retirement": True})
-                if settled and settled.get("reason") == "superseded_by_publication":
+                if isinstance(settled, dict) and settled.get("reason") == "superseded_by_publication":
                     failures.append("pre_retirement_superseded:" + did)
                 elif not settled:
                     waits.append(("successor_paused:" if destination.get("status") == "paused"
                                   else "settlement_pending:") + did)
+                elif not isinstance(settled, dict):
+                    failures.append("settlement:" + did)
                 elif settled.get("status") == "expired_no_price":
                     if settled.get("fill") is not None or store.get_decision_record(did + "#intraday-enqueued"):
                         failures.append("expired_enqueued:" + did)
                 elif settled.get("status") != "settled" or not settled.get("fill"):
                     failures.append("settlement:" + did)
                 continue
-            if settled and settled.get("reason") != "superseded_by_publication":
+            if isinstance(settled, dict) and settled.get("reason") != "superseded_by_publication":
                 # A terminal settlement already present at cutover is exempt.
-                if settled.get("status") == "settled" or (
-                    settled.get("expired_at") and parse_ts(settled["expired_at"]) < parse_ts(binding["retired_at"])
-                ):
+                fill = settled.get("fill")
+                obs = fill.get("price_observed_at") if isinstance(fill, dict) else None
+                pre_cutover_fill = (
+                    settled.get("status") == "settled"
+                    and isinstance(fill, dict)
+                    and pre
+                    and not settled.get("retired_binding_id")
+                    and (obs is None or _timestamp_before(obs, retired_at_ts, allow_equal=True))
+                )
+                pre_cutover_expiry = (
+                    settled.get("status") == "expired_no_price"
+                    and settled.get("fill") is None
+                    and _timestamp_before(settled.get("expired_at"), retired_at_ts)
+                )
+                if pre_cutover_fill or pre_cutover_expiry:
                     continue
             expected = {"retired_at": binding["retired_at"], "retired_binding_id": bid,
-                        "replacement_binding_id": binding.get("replacement_binding_id"),
-                        "target_day": pending["plan"]["target_day"]}
+                        "replacement_binding_id": successor,
+                        "target_day": target_day}
             rows.append({"decision_id": did, **expected})
-            if not settled or settled.get("status") != "expired_no_price" or settled.get("fill") is not None or settled.get("reason") != "superseded_by_publication" or any(settled.get(k) != v for k, v in expected.items()):
+            if (
+                not isinstance(settled, dict)
+                or settled.get("status") != "expired_no_price"
+                or settled.get("fill") is not None
+                or settled.get("reason") != "superseded_by_publication"
+                or any(k not in settled or settled[k] != v for k, v in expected.items())
+            ):
                 failures.append("settlement:" + did)
                 continue
-            if store.get_decision_record(did + "#intraday-enqueued") is not None:
+            enqueued = store.get_decision_record(did + "#intraday-enqueued") is not None
+            if enqueued:
                 failures.append("retired_enqueued:" + did)
             journey = store.get_decision_record(did + "#journey")
             marker = store.get_decision_record(did + "#lifecycle-sent:expired_no_price")
-            if not journey or not marker:
+            if (
+                not isinstance(journey, dict) or not journey.get("journey_id")
+                or not isinstance(marker, dict) or not marker.get("event_id")
+            ):
                 failures.append("lifecycle_missing:" + did)
                 continue
             event = event_for(marker["event_id"])
-            metadata = event.get("metadata") or {}
-            detail = metadata.get("reason_detail") or {}
-            if event.get("binding_id") != bid or event.get("journey_id") != journey["journey_id"] or metadata.get("decision_id") != did or metadata.get("reason_code") != "superseded_by_publication" or event.get("created_at") != binding["retired_at"] or any(detail.get(k) != v for k, v in expected.items()):
+            metadata = event.get("metadata") if isinstance(event, dict) else None
+            detail = metadata.get("reason_detail") if isinstance(metadata, dict) else None
+            if (
+                not isinstance(event, dict)
+                or not isinstance(metadata, dict)
+                or not isinstance(detail, dict)
+                or event.get("binding_id") != bid
+                or event.get("journey_id") != journey["journey_id"]
+                or metadata.get("decision_id") != did
+                or metadata.get("decision_status") != "expired_no_price"
+                or metadata.get("reason_code") != "superseded_by_publication"
+                or event.get("created_at") != binding["retired_at"]
+                or any(k not in detail or detail[k] != v for k, v in expected.items())
+            ):
                 failures.append("accepted_event:" + did)
-        successor = binding.get("replacement_binding_id")
-        if not successor:
-            waits.append("replacement_not_named:" + bid)
+                continue
+            if not enqueued and successor is not None:
+                publication_superseded += 1
+        if successor is None:
             continue
+        publication_retired.append(bid)
         successor_store = store_for(successor)
         settled_count = 0
         for did in indexed(successor_store, successor, now):
             pending = successor_store.get_decision_record(did + "#intraday-pending")
             settled = successor_store.get_decision_record(did + "#intraday-settlement")
-            if settled and settled.get("reason") == "superseded_by_publication":
+            if isinstance(settled, dict) and settled.get("reason") == "superseded_by_publication":
                 failures.append("replacement_superseded:" + did)
-            if pending and settled and settled.get("status") == "settled" and settled.get("fill"):
+            if (
+                isinstance(pending, dict) and isinstance(pending.get("plan"), dict)
+                and pending["plan"].get("target_day")
+                and isinstance(settled, dict) and settled.get("status") == "settled" and settled.get("fill")
+            ):
                 settled_count += 1
                 replacement_rows.append({"binding_id": successor, "decision_id": did,
                                          "target_day": pending["plan"]["target_day"]})
         if not settled_count:
             waits.append("replacement_settlement_pending:" + successor)
-    code = 1 if failures else 77 if not retired or not rows or waits else 0
+    if retired and not publication_retired:
+        waits.append("publication_retirement_pending")
+    elif publication_retired and not publication_superseded:
+        waits.append("publication_supersession_pending")
+    code = (
+        1 if failures
+        else 77 if not retired or not publication_retired or not publication_superseded or not replacement_rows or waits
+        else 0
+    )
     return {"exit_code": code, "retired_bindings": [b["binding_id"] for b in retired],
             "decisions": rows, "replacement_settlements": replacement_rows,
             "failures": failures, "waiting": waits}

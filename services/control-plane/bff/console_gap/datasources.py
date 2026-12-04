@@ -71,6 +71,7 @@ _DATA_SOURCES_SUMMARY_CACHE = ReadSnapshots(
     ttl=_DATA_SOURCES_SUMMARY_CACHE_TTL_SECONDS,
 )
 _DEGRADED_HEALTH_RE = re.compile(r"degrad|fail|unavail|error|stale|unhealthy|down|offline", re.IGNORECASE)
+_SOURCE_OBSERVATION_UNAVAILABLE_REASON = "source_observation_unavailable"
 
 
 def clear_data_sources_summary_cache() -> None:
@@ -157,6 +158,142 @@ def _is_excluded_test_connector(*containers: Optional[Mapping[str, Any]]) -> boo
     return any(is_test_connector_metadata(meta) for meta in _iter_connector_metadata_maps(*containers))
 
 
+def _has_authoritative_observed(raw: Any) -> bool:
+    """Return True iff ``raw`` is an owner-supplied observed state mapping with a real health_state."""
+    if not isinstance(raw, Mapping) or not raw:
+        return False
+    health_state = raw.get("health_state")
+    if isinstance(health_state, str):
+        cleaned = health_state.strip()
+        return bool(cleaned) and cleaned.lower() != "unavailable"
+    return False
+
+
+def _unavailable_observed_state() -> Dict[str, Any]:
+    """Explicit unavailable observation when the owner detail read fails or omits observed state."""
+    return {
+        "effective_lifecycle": None,
+        "health_state": "unavailable",
+        "freshness": None,
+        "reasons": [_SOURCE_OBSERVATION_UNAVAILABLE_REASON],
+        "observed_at": None,
+    }
+
+
+def _unavailable_allowed_actions() -> Dict[str, Any]:
+    """Fail-closed action matrix when authoritative observed state is unavailable."""
+    return {
+        "canValidate": False,
+        "canCanary": False,
+        "canEnable": False,
+        "canDisable": False,
+        "canDegrade": False,
+        "canResume": False,
+        "canChangeSchedule": False,
+        "canReplace": False,
+        "canRetire": False,
+        "blockedReasons": [_SOURCE_OBSERVATION_UNAVAILABLE_REASON],
+    }
+
+
+def _partial_observation_unavailable_reason(unavailable_count: int, total_count: int) -> str:
+    return (
+        f"Source observation unavailable for {unavailable_count} of {total_count} "
+        f"data source(s)."
+    )
+
+
+def _extract_collector_pause_reasons(observed: Mapping[str, Any]) -> List[str]:
+    """Extract real upstream Collector pause reasons supplied by the Source owner."""
+    if not isinstance(observed, Mapping):
+        return []
+    found: List[str] = []
+
+    def _add(val: Any) -> None:
+        if val in (None, ""):
+            return
+        text = str(val).strip()
+        if text and text not in found:
+            found.append(text)
+
+    raw_reasons = observed.get("reasons")
+    if isinstance(raw_reasons, (list, tuple)):
+        for entry in raw_reasons:
+            if isinstance(entry, Mapping):
+                msg = entry.get("reason") or entry.get("message") or entry.get("code")
+                if msg not in (None, ""):
+                    text = str(msg).strip()
+                    lower = text.lower()
+                    if "collector_source_paused" in lower or "collector_bundle_paused" in lower:
+                        _add(text)
+            elif entry not in (None, ""):
+                text = str(entry).strip()
+                lower = text.lower()
+                if lower.startswith("collector_source_paused") or lower.startswith("collector_bundle_paused"):
+                    _add(text)
+
+    for key in ("paused_reason", "pause_reason"):
+        raw = observed.get(key)
+        if raw not in (None, ""):
+            text = str(raw).strip()
+            if text and not any(text in existing for existing in found):
+                _add(f"collector_source_paused:{text}" if not text.lower().startswith("collector_") else text)
+
+    raw_pause_list = observed.get("pause_reasons")
+    if isinstance(raw_pause_list, (list, tuple)):
+        for entry in raw_pause_list:
+            if entry not in (None, ""):
+                text = str(entry).strip()
+                if text and not any(text in existing for existing in found):
+                    _add(text)
+
+    last_run = observed.get("last_run")
+    if isinstance(last_run, Mapping):
+        lr_reason = last_run.get("paused_reason") or last_run.get("pause_reason")
+        if lr_reason not in (None, ""):
+            text = str(lr_reason).strip()
+            if text and not any(text in existing for existing in found):
+                _add(f"collector_source_paused:{text}" if not text.lower().startswith("collector_") else text)
+        elif str(last_run.get("collector_status") or "").strip().lower() == "paused" and not found:
+            _add("collector_source_paused")
+
+    return found
+
+
+def _project_source_health(
+    desired: Mapping[str, Any],
+    observed: Mapping[str, Any],
+    *,
+    observation_unavailable: bool = False,
+) -> Dict[str, Any]:
+    """Shared health projection reusing ``discovery_projection.project_source_health``.
+
+    Keeps unavailable owner observations distinct from observed health, surfaces
+    owner-supplied Collector pause reasons, and preserves operator desired lifecycle.
+    """
+    base = discovery_projection.project_source_health(desired, observed)
+    if observation_unavailable:
+        base["health_state"] = "unavailable"
+        base["effective_lifecycle"] = None
+        base["paused"] = False
+        base["pause_reasons"] = None
+        base["freshness"] = None
+        base["last_run"] = None
+        base["dlq_unresolved_count"] = None
+        return base
+
+    collector_pause_reasons = _extract_collector_pause_reasons(observed)
+    if collector_pause_reasons:
+        base["paused"] = True
+        existing_pause = list(base.get("pause_reasons") or [])
+        merged = list(collector_pause_reasons)
+        for reason in existing_pause:
+            if reason not in merged:
+                merged.append(reason)
+        base["pause_reasons"] = merged
+    return base
+
+
 def _extract_freshness_label(raw: Any) -> Optional[str]:
     if raw is None:
         return None
@@ -165,18 +302,23 @@ def _extract_freshness_label(raw: Any) -> Optional[str]:
             val = raw.get(key)
             if val not in (None, ""):
                 return str(val)
+        if raw.get("stale") is True:
+            return "stale"
         return None
     text = str(raw).strip()
     return text or None
 
 
 def _extract_reason_label(observed: Mapping[str, Any], inst: Mapping[str, Any]) -> Optional[str]:
+    collector_pause_reasons = _extract_collector_pause_reasons(observed)
+    if collector_pause_reasons:
+        return collector_pause_reasons[0]
     for source_map in (observed, inst):
         raw_reason = source_map.get("reason")
         if raw_reason not in (None, ""):
             return str(raw_reason)
         raw_reasons = source_map.get("reasons")
-        if isinstance(raw_reasons, list):
+        if isinstance(raw_reasons, (list, tuple)):
             for entry in raw_reasons:
                 if isinstance(entry, Mapping):
                     msg = entry.get("reason") or entry.get("message") or entry.get("code")
@@ -190,6 +332,9 @@ def _extract_reason_label(observed: Mapping[str, Any], inst: Mapping[str, Any]) 
 def _project_v2_source_summary_item(
     inst: Mapping[str, Any],
     observed: Mapping[str, Any],
+    *,
+    desired: Optional[Mapping[str, Any]] = None,
+    observation_unavailable: bool = False,
 ) -> Dict[str, Any]:
     inst_id = str(inst.get("data_source_id") or inst.get("source_instance_id") or inst.get("connector_id") or "")
     name = str(
@@ -199,26 +344,48 @@ def _project_v2_source_summary_item(
         or inst.get("provider")
         or inst_id
     )
+    if observation_unavailable:
+        return {
+            "id": inst_id,
+            "name": name,
+            "status": "unavailable",
+            "observed_at": None,
+            "freshness": None,
+            "reason": _SOURCE_OBSERVATION_UNAVAILABLE_REASON,
+        }
+    health = _project_source_health(desired or {}, observed, observation_unavailable=False)
     status_val = str(
-        observed.get("health_state")
-        or inst.get("health_state")
-        or inst.get("status")
+        health.get("health_state")
+        or observed.get("health_state")
         or observed.get("effective_lifecycle")
-        or inst.get("lifecycle_state")
         or "unknown"
+    )
+    last_run = health.get("last_run")
+    last_run_at = (
+        last_run.get("completed_at") or last_run.get("started_at")
+        if isinstance(last_run, Mapping)
+        else None
     )
     observed_at_raw = (
         observed.get("observed_at")
         or observed.get("last_run_at")
+        or last_run_at
         or inst.get("observed_at")
         or inst.get("last_heartbeat_at")
         or inst.get("updated_at")
     )
     observed_at = str(observed_at_raw) if observed_at_raw not in (None, "") else None
     freshness = _extract_freshness_label(
-        observed.get("freshness") if observed.get("freshness") is not None else inst.get("freshness")
+        health.get("freshness") if health.get("freshness") is not None else inst.get("freshness")
     )
-    reason = _extract_reason_label(observed, inst)
+    pause_reasons = health.get("pause_reasons")
+    collector_pause_reasons = _extract_collector_pause_reasons(observed)
+    if collector_pause_reasons:
+        reason: Optional[str] = collector_pause_reasons[0]
+    elif isinstance(pause_reasons, list) and pause_reasons:
+        reason = str(pause_reasons[0])
+    else:
+        reason = _extract_reason_label(observed, inst)
     return {
         "id": inst_id,
         "name": name,
@@ -477,13 +644,15 @@ def create_datasources_router(
             if len(v2_sources) == 0:
                 return ("empty_v2", {})
 
-            def _read_one(inst: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            def _read_one(inst: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], bool]:
                 if _is_excluded_test_connector(inst):
-                    return None
+                    return (None, False)
                 inst_id = str(inst.get("data_source_id") or inst.get("source_instance_id") or "")
                 embedded_obs = inst.get("observed")
                 embedded_desired = inst.get("desired")
-                if isinstance(embedded_obs, Mapping) and (
+                has_embedded_obs = _has_authoritative_observed(embedded_obs)
+                observation_unavailable = False
+                if has_embedded_obs and (
                     isinstance(embedded_desired, Mapping)
                     or _has_embedded_connector_metadata(inst)
                 ):
@@ -493,11 +662,14 @@ def create_datasources_router(
                 else:
                     try:
                         detail_resp = client.get_source(inst_id)
-                        observed = (
-                            embedded_obs
-                            if isinstance(embedded_obs, Mapping)
-                            else (detail_resp.get("observed") or {})
-                        )
+                        detail_obs = detail_resp.get("observed")
+                        if has_embedded_obs:
+                            observed = embedded_obs
+                        elif _has_authoritative_observed(detail_obs):
+                            observed = detail_obs
+                        else:
+                            observed = _unavailable_observed_state()
+                            observation_unavailable = True
                         desired = (
                             embedded_desired
                             if isinstance(embedded_desired, Mapping)
@@ -509,27 +681,51 @@ def create_datasources_router(
                             else inst
                         )
                     except Exception:
-                        observed = (
-                            embedded_obs
-                            if isinstance(embedded_obs, Mapping)
-                            else {
-                                "effective_lifecycle": inst.get("lifecycle_state", "configured_disabled"),
-                                "health_state": inst.get("status") or "healthy",
-                            }
-                        )
+                        if has_embedded_obs:
+                            observed = embedded_obs
+                        else:
+                            observed = _unavailable_observed_state()
+                            observation_unavailable = True
                         desired = embedded_desired if isinstance(embedded_desired, Mapping) else {}
                         source_detail = inst
                 if _is_excluded_test_connector(inst, desired, source_detail):
-                    return None
-                return _project_v2_source_summary_item(inst, observed)
+                    return (None, False)
+                return (
+                    _project_v2_source_summary_item(
+                        inst,
+                        observed,
+                        desired=desired,
+                        observation_unavailable=observation_unavailable,
+                    ),
+                    observation_unavailable,
+                )
 
             if len(v2_sources) > 1:
                 with ThreadPoolExecutor(max_workers=min(6, len(v2_sources))) as pool:
-                    projected_items = list(pool.map(_read_one, v2_sources))
+                    projected_results = list(pool.map(_read_one, v2_sources))
             else:
-                projected_items = [_read_one(inst) for inst in v2_sources]
-            summary_items = [item for item in projected_items if item is not None]
+                projected_results = [_read_one(inst) for inst in v2_sources]
+            summary_items = [item for item, _ in projected_results if item is not None]
+            unavailable_observations = sum(
+                1 for item, unavail in projected_results if item is not None and unavail
+            )
             excluded_test_items = len(v2_sources) - len(summary_items)
+            if unavailable_observations > 0:
+                partial_reason = _partial_observation_unavailable_reason(
+                    unavailable_observations,
+                    len(summary_items),
+                )
+                return (
+                    "unavailable",
+                    {
+                        "items": summary_items,
+                        "excluded_test_items": excluded_test_items,
+                        "status": "degraded",
+                        "source": "service_client",
+                        "reason": partial_reason,
+                        "snapshot_at": snapshot_at,
+                    },
+                )
             return (
                 "ok",
                 {
@@ -545,6 +741,12 @@ def create_datasources_router(
         def _load_summary_sync() -> Tuple[str, Dict[str, Any]]:
             v2_result = _fetch_v2_summary_sync()
             if v2_result is not None and v2_result[0] == "ok":
+                return v2_result
+            if (
+                v2_result is not None
+                and v2_result[0] == "unavailable"
+                and v2_result[1].get("items") is not None
+            ):
                 return v2_result
             v2_store_empty = v2_result is not None and v2_result[0] == "empty_v2"
             if read_source_connector_registry is None:
@@ -784,6 +986,7 @@ def create_datasources_router(
         # If v2 sources are available and non-empty
         if v2_sources is not None and len(v2_sources) > 0:
             composed_items: List[Dict[str, Any]] = []
+            unavailable_observations = 0
             for inst in v2_sources:
                 inst_id = str(inst.get("data_source_id") or inst.get("source_instance_id") or "")
                 def_id = str(inst.get("definition_id") or "")
@@ -795,15 +998,46 @@ def create_datasources_router(
                 })
 
                 # Fetch desired & observed for this instance
+                embedded_obs = inst.get("observed")
+                has_embedded_obs = _has_authoritative_observed(embedded_obs)
+                observation_unavailable = False
                 try:
                     detail_resp = client.get_source(inst_id)
-                    desired = detail_resp.get("desired") or {}
-                    observed = detail_resp.get("observed") or {}
+                    desired = (
+                        detail_resp.get("desired")
+                        if isinstance(detail_resp.get("desired"), Mapping)
+                        else (inst.get("desired") if isinstance(inst.get("desired"), Mapping) else {})
+                    )
+                    detail_obs = detail_resp.get("observed")
+                    if _has_authoritative_observed(detail_obs):
+                        observed = dict(detail_obs)
+                    elif has_embedded_obs:
+                        observed = dict(embedded_obs)
+                    else:
+                        observed = _unavailable_observed_state()
+                        observation_unavailable = True
                 except Exception:
-                    desired = {"desired_lifecycle": inst.get("lifecycle_state", "configured_disabled"), "revision": inst.get("revision", 1)}
-                    observed = {"effective_lifecycle": inst.get("lifecycle_state", "configured_disabled"), "validation_state": "pending", "canary_state": "not_run", "health_state": "healthy"}
+                    desired = (
+                        dict(inst["desired"])
+                        if isinstance(inst.get("desired"), Mapping) and inst.get("desired")
+                        else {
+                            "desired_lifecycle": inst.get("lifecycle_state", "configured_disabled"),
+                            "revision": inst.get("revision", 1),
+                        }
+                    )
+                    if has_embedded_obs:
+                        observed = dict(embedded_obs)
+                    else:
+                        observed = _unavailable_observed_state()
+                        observation_unavailable = True
 
-                allowed_actions = _apply_commands_disabled_to_actions(calculate_source_allowed_actions(defn, inst, desired, observed))
+                if observation_unavailable:
+                    unavailable_observations += 1
+                    allowed_actions = _apply_commands_disabled_to_actions(_unavailable_allowed_actions())
+                else:
+                    allowed_actions = _apply_commands_disabled_to_actions(
+                        calculate_source_allowed_actions(defn, inst, desired, observed)
+                    )
                 dto = {
                     "schema_version": "management_data_source.v2",
                     "source_instance_id": inst_id,
@@ -819,7 +1053,11 @@ def create_datasources_router(
                     "lineage_summary": {
                         "datasets": inst.get("datasets") or [],
                         "markets": inst.get("markets") or [],
-                        "health": discovery_projection.project_source_health(desired, observed),
+                        "health": _project_source_health(
+                            desired,
+                            observed,
+                            observation_unavailable=observation_unavailable,
+                        ),
                         "attribution": discovery_projection.attribution_block(
                             inst.get("provider"), defn.get("provider"), inst.get("datasets")
                         ),
@@ -836,32 +1074,53 @@ def create_datasources_router(
             page_items = composed_items[start : start + page_size]
             next_page_token = str(start + page_size) if start + page_size < len(composed_items) else None
 
-            surface = {
-                "status": "ok",
+            if unavailable_observations > 0:
+                surface_state = "degraded"
+                partial_reason = _partial_observation_unavailable_reason(
+                    unavailable_observations,
+                    len(composed_items),
+                )
+            else:
+                surface_state = "ok"
+                partial_reason = None
+
+            surface: Dict[str, Any] = {
+                "status": surface_state,
                 "source": "service_client",
             }
+            if partial_reason:
+                surface["reason"] = partial_reason
+                surface["message"] = partial_reason
             meta: Dict[str, Any] = {
                 **snapshot_meta(snapshot_at),
                 "source_commands_enabled": bff_source_commands_enabled(),
-                "status": "ok",
+                "status": surface_state,
                 "source": "service_client",
                 "surfaces": {
                     "data_sources": surface,
                 },
             }
+            if partial_reason:
+                meta["reason"] = partial_reason
+                meta["degradation"] = {"reason": partial_reason}
+            summary_payload: Dict[str, Any] = {
+                "total_items": len(composed_items),
+                "returned_items": len(page_items),
+                "status": surface_state,
+                "source": "service_client",
+            }
+            data_payload: Dict[str, Any] = {
+                "id": "management-data-sources",
+                "items": page_items,
+                "summary": summary_payload,
+                "status": surface_state,
+                "source": "service_client",
+            }
+            if partial_reason:
+                summary_payload["reason"] = partial_reason
+                data_payload["reason"] = partial_reason
             return {
-                "data": {
-                    "id": "management-data-sources",
-                    "items": page_items,
-                    "summary": {
-                        "total_items": len(composed_items),
-                        "returned_items": len(page_items),
-                        "status": "ok",
-                        "source": "service_client",
-                    },
-                    "status": "ok",
-                    "source": "service_client",
-                },
+                "data": data_payload,
                 "page_info": {
                     "next_page_token": next_page_token,
                     "total": len(composed_items),
@@ -1102,7 +1361,9 @@ def create_datasources_router(
 
         instance = source_resp.get("source") or {}
         desired = source_resp.get("desired") or {}
-        observed = source_resp.get("observed") or {}
+        raw_observed = source_resp.get("observed")
+        observation_unavailable = not _has_authoritative_observed(raw_observed)
+        observed = dict(raw_observed) if not observation_unavailable else _unavailable_observed_state()
 
         def_id = str(desired.get("definition_id") or instance.get("definition_id") or "")
         defn: Dict[str, Any] = {}
@@ -1118,8 +1379,31 @@ def create_datasources_router(
                     "deployment_sha": "sha256-current",
                 }
 
-        allowed_actions = _apply_commands_disabled_to_actions(calculate_source_allowed_actions(defn, instance, desired, observed))
-        data = {
+        if observation_unavailable:
+            allowed_actions = _apply_commands_disabled_to_actions(_unavailable_allowed_actions())
+            detail_status = "degraded"
+            detail_reason: Optional[str] = _SOURCE_OBSERVATION_UNAVAILABLE_REASON
+        else:
+            allowed_actions = _apply_commands_disabled_to_actions(
+                calculate_source_allowed_actions(defn, instance, desired, observed)
+            )
+            detail_status = "ok"
+            detail_reason = None
+
+        lineage_summary = redact_sensitive_values({
+            "datasets": instance.get("datasets") or [],
+            "markets": instance.get("markets") or [],
+            "universe_policy_ref": desired.get("universe_policy_ref") or instance.get("universe_policy_ref"),
+            "health": _project_source_health(
+                desired,
+                observed,
+                observation_unavailable=observation_unavailable,
+            ),
+            "attribution": discovery_projection.attribution_block(
+                instance.get("provider"), defn.get("provider"), instance.get("datasets")
+            ),
+        })
+        data: Dict[str, Any] = {
             "id": f"source-detail-{source_instance_id}",
             "source_instance_id": source_instance_id,
             "definition": redact_sensitive_values(defn),
@@ -1128,26 +1412,30 @@ def create_datasources_router(
             "observed": redact_sensitive_values(observed),
             "allowed_actions": allowed_actions,
             "allowedActions": allowed_actions,
-            "lineage_summary": {
-                "datasets": instance.get("datasets") or [],
-                "markets": instance.get("markets") or [],
-                "universe_policy_ref": desired.get("universe_policy_ref") or instance.get("universe_policy_ref"),
-            },
-            "status": "ok",
+            "lineage_summary": lineage_summary,
+            "status": detail_status,
             "source": "service_client",
         }
+        detail_surface: Dict[str, Any] = {
+            "status": detail_status,
+            "source": "service_client",
+        }
+        if detail_reason:
+            data["reason"] = detail_reason
+            detail_surface["reason"] = detail_reason
+            detail_surface["message"] = detail_reason
 
-        meta = {
+        meta: Dict[str, Any] = {
             **snapshot_meta(snapshot_at),
-            "status": "ok",
+            "status": detail_status,
             "source": "service_client",
             "surfaces": {
-                "data_source_detail": {
-                    "status": "ok",
-                    "source": "service_client",
-                }
+                "data_source_detail": detail_surface,
             },
         }
+        if detail_reason:
+            meta["reason"] = detail_reason
+            meta["degradation"] = {"reason": detail_reason}
         return {"data": data, "meta": meta}
 
     @router.get(
