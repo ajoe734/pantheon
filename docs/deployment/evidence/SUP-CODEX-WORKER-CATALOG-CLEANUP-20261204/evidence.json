@@ -3,7 +3,7 @@
   "task_id": "SUP-CODEX-WORKER-CATALOG-CLEANUP-20261204",
   "title": "Reclaim finished Codex worker catalog downloads through existing lifecycle",
   "owner": "Antigravity",
-  "reviewer": "Codex",
+  "reviewer": "Codex2",
   "target_repo": "pantheon",
   "base_branch": "dev",
   "base_commit": "e2d990657",
@@ -81,31 +81,37 @@
   "safety_invariants": [
     "Refuses cleanup for active workers (running, starting, waiting_approval, suspended_approval, stalled, recovery_pending, promotion_drained), live worker/receipt PIDs, active runtime_phase_reservations, and live /proc CODEX_HOME/ORCH_RUN_ID/cwd/cmdline references",
     "Refuses cleanup for pending same-home retries (retry_backoff, retry_queued, non-terminal queue intents bound via run_id/lease_owner/retry_parent_run_id/queue_event_id, colliding normalized same-home leases, and pending worker_recovery_receipts)",
-    "Fails closed on missing/malformed/non-Codex/mismatched/non-terminal receipts and on managed root overlapping shared CLI homes or $CODEX_HOME",
-    "Uses O_NOFOLLOW | O_DIRECTORY dir_fd traversal across root, worker home, cache, and remote_plugin_catalog; refuses symlinks at every level (including receipts) and skips hardlinks (st_nlink != 1) and non-catalog file types",
+    "Fails closed on missing/malformed/non-Codex/mismatched/non-terminal/non-regular/FIFO receipts (opened with O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC plus fstat/lstat identity checks) and on managed root overlapping shared CLI homes or $CODEX_HOME",
+    "Walks absolute managed root and status_dir component-by-component from '/' with O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, binding every ancestor (st_dev, st_ino) and parent link ('..') plus /proc/self/fd live path without retaining catalog fds across eligibility checks or live_home_scanner",
+    "Re-walks from '/' and re-verifies unchanged ancestor/root/home/cache/catalog directory identities, target file (st_dev, st_ino) identity, S_ISREG, and st_nlink == 1 immediately before each os.unlink; fails closed on any symlink, path swap, rename, or file replacement",
     "Isolates OSError/PermissionError during cleanup so worker terminal receipts, state['workers'], review verdicts, and worktree cleanup remain intact and retry naturally on subsequent lifecycle passes",
     "Opt-in reclaim_codex_catalog=False default keeps isolated-PID unit tests from sweeping host worker homes"
   ],
+  "reopen_remediation": {
+    "prior_head": "515c7e3df4a6277837ecd152a2523f5f64982cc4",
+    "reviewer": "Codex2",
+    "addressed_findings": [
+      "P1: Replaced absolute-path os.open and retained catalog_fd with component-by-component '/' O_NOFOLLOW traversal (_open_no_follow_abs_dir) binding every ancestor (st_dev, st_ino), parent ('..'), and /proc/self/fd live path, plus pre-unlink re-verification (_unlink_verified_codex_catalog_file) of unchanged root/home/cache/catalog/file identities; added deterministic root-ancestor symlink swap, root-ancestor directory swap, status-dir ancestor swap, moved/replaced catalog dir, and swapped catalog file regression tests.",
+      "P2: Opened runner receipts with O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC plus fstat S_ISREG and before/after lstat identity verification; added SIGALRM-bounded FIFO and directory receipt regression tests verifying non-blocking fail-closed behavior and uninterrupted bounded maintenance."
+    ]
+  },
   "verification": {
     "status": "passed",
     "commands": [
       "python3 -m py_compile .orchestrator/rewrite/worker_workspace.py .orchestrator/rewrite/test_worker_workspace.py .orchestrator/supervisor.py .orchestrator/test_supervisor.py",
       "bash -n .orchestrator/bin/codex",
       "env -u ORCH_RUN_ID python3 .orchestrator/test_codex_worker_home_isolation.py -v",
-      "\"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q .orchestrator/rewrite/test_worker_workspace.py",
-      "\"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q .orchestrator/rewrite/test_worker_lifecycle.py",
-      "\"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q .orchestrator/test_worker_runner.py",
+      "\"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -q .orchestrator/rewrite/test_worker_workspace.py .orchestrator/rewrite/test_worker_lifecycle.py .orchestrator/test_worker_runner.py",
       "\"$PANTHEON_DEPENDENCY_PYTHON\" -m pytest -v .orchestrator/test_supervisor.py -k \"test_poll_workers_skips_worktree_cleanup_on_dispatch_critical_path or test_reserved_worktree_prunes_preserve_worker_outcome_when_catalog_cleanup_fails or OrphanUnmergedWorktreeStalenessTests\"",
-      "git diff --check"
+      "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+      "git diff --check origin/dev...HEAD"
     ],
     "results": [
       "py_compile and bash -n exited 0",
       "test_codex_worker_home_isolation.py: 3 passed",
-      "test_worker_workspace.py: 78 passed, 15 subtests passed",
-      "test_worker_lifecycle.py: 18 passed",
-      "test_worker_runner.py: 3 passed, 2 subtests passed",
+      "test_worker_workspace.py + test_worker_lifecycle.py + test_worker_runner.py: 102 passed, 17 subtests passed (81 workspace including swap/rename/FIFO regressions, 18 lifecycle, 3 runner)",
       "test_supervisor.py focused reserved-prune and orphan-staleness suite: 6 passed",
-      "git diff --check exited 0 with no whitespace issues",
+      "diff_budget.py and git diff --check exited 0 with no whitespace or evidence-cap issues",
       "No provider CLI invocation, new login, service restart, or live worker mutation performed during validation"
     ]
   },

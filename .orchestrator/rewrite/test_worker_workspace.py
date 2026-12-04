@@ -2616,3 +2616,266 @@ class CodexWorkerCatalogCleanupTests(unittest.TestCase):
                 self.config, state, reclaim_codex_catalog=True
             )
             self.assertFalse((h_hist / "cache" / "remote_plugin_catalog" / "dd0cb9761b51f38e.json").exists())
+
+    def test_refuses_ancestor_symlink_or_directory_swap_for_root_and_status_dir(self) -> None:
+        # A. Root ancestor is already a symlink before call.
+        outside_parent = self.outside / "alt-parent"
+        outside_root = outside_parent / "codex-workers"
+        run_pre = "codex-20261204T170001Z-00000001"
+        outside_cat = outside_root / run_pre / "cache" / "remote_plugin_catalog" / "dd0cb9761b51f38e.json"
+        outside_cat.parent.mkdir(parents=True)
+        outside_cat.write_text("keep-outside-pre", encoding="utf-8")
+        self._write_receipt(run_pre)
+        sym_parent = self.base / "sym-parent"
+        sym_parent.symlink_to(outside_parent)
+        pre_res = worker_workspace.reclaim_codex_worker_catalogs(
+            self.config,
+            {},
+            root=sym_parent / "codex-workers",
+            include_unregistered=True,
+            is_pid_alive=lambda _pid: False,
+            live_home_scanner=lambda _root: set(),
+        )
+        self.assertEqual(pre_res["removed_files"], 0)
+        self.assertGreaterEqual(pre_res["symlink_refused"], 1)
+        self.assertTrue(outside_cat.exists())
+
+        # B. Root ancestor replaced with a symlink to outside between inspection and unlink.
+        swap_parent = self.base / "swap-parent"
+        swap_root = swap_parent / "codex-workers"
+        run_swap = "codex-20261204T170002Z-00000002"
+        orig_cat = swap_root / run_swap / "cache" / "remote_plugin_catalog" / "dd0cb9761b51f38e.json"
+        orig_cat.parent.mkdir(parents=True)
+        orig_cat.write_text("keep-orig", encoding="utf-8")
+        decoy_parent = self.outside / "decoy-parent"
+        decoy_cat = decoy_parent / "codex-workers" / run_swap / "cache" / "remote_plugin_catalog" / "dd0cb9761b51f38e.json"
+        decoy_cat.parent.mkdir(parents=True)
+        decoy_cat.write_text("keep-decoy", encoding="utf-8")
+        self._write_receipt(run_swap)
+        parked_parent = self.base / "parked-swap-parent"
+
+        def swap_ancestor_to_symlink(_root: Path) -> set[str]:
+            os.rename(swap_parent, parked_parent)
+            swap_parent.symlink_to(decoy_parent)
+            return set()
+
+        swap_res = worker_workspace.reclaim_codex_worker_catalogs(
+            self.config,
+            {},
+            root=swap_root,
+            include_unregistered=True,
+            is_pid_alive=lambda _pid: False,
+            live_home_scanner=swap_ancestor_to_symlink,
+        )
+        self.assertEqual(swap_res["removed_files"], 0)
+        self.assertGreaterEqual(swap_res["symlink_refused"], 1)
+        self.assertTrue(decoy_cat.exists())
+        self.assertTrue(
+            (parked_parent / "codex-workers" / run_swap / "cache" / "remote_plugin_catalog" / "dd0cb9761b51f38e.json").exists()
+        )
+
+        # C. Root ancestor swapped with a different real directory (inode change) before unlink.
+        dir_parent = self.base / "dir-swap-parent"
+        dir_root = dir_parent / "codex-workers"
+        run_dir_swap = "codex-20261204T170003Z-00000003"
+        dir_orig_cat = dir_root / run_dir_swap / "cache" / "remote_plugin_catalog" / "dd0cb9761b51f38e.json"
+        dir_orig_cat.parent.mkdir(parents=True)
+        dir_orig_cat.write_text("keep-dir-orig", encoding="utf-8")
+        alt_real_parent = self.outside / "alt-real-parent"
+        alt_real_cat = alt_real_parent / "codex-workers" / run_dir_swap / "cache" / "remote_plugin_catalog" / "dd0cb9761b51f38e.json"
+        alt_real_cat.parent.mkdir(parents=True)
+        alt_real_cat.write_text("keep-alt-real", encoding="utf-8")
+        self._write_receipt(run_dir_swap)
+        parked_dir_parent = self.base / "parked-dir-parent"
+
+        def swap_ancestor_to_real_dir(_root: Path) -> set[str]:
+            os.rename(dir_parent, parked_dir_parent)
+            os.rename(alt_real_parent, dir_parent)
+            return set()
+
+        dir_swap_res = worker_workspace.reclaim_codex_worker_catalogs(
+            self.config,
+            {},
+            root=dir_root,
+            include_unregistered=True,
+            is_pid_alive=lambda _pid: False,
+            live_home_scanner=swap_ancestor_to_real_dir,
+        )
+        self.assertEqual(dir_swap_res["removed_files"], 0)
+        self.assertTrue(
+            any(d.get("disposition") == "path_changed" for d in dir_swap_res["details"])
+        )
+        self.assertTrue(dir_orig_cat.exists())
+        self.assertTrue(
+            (parked_dir_parent / "codex-workers" / run_dir_swap / "cache" / "remote_plugin_catalog" / "dd0cb9761b51f38e.json").exists()
+        )
+
+        # D. Status-dir ancestor replaced with a symlink before receipt read.
+        run_status_swap = "codex-20261204T170004Z-00000004"
+        h_status = self._make_codex_home(run_status_swap)
+        alt_coord = self.outside / "alt-coord"
+        alt_status_dir = alt_coord / ".orchestrator" / "worker-runtime" / "status"
+        alt_status_dir.mkdir(parents=True)
+        forged_receipt = alt_status_dir / f"{run_status_swap}.json"
+        forged_receipt.write_text(
+            json.dumps(
+                {
+                    "run_id": run_status_swap,
+                    "status": "completed",
+                    "finished_at": "2026-12-04T17:00:00Z",
+                    "command": ["/opt/.orchestrator/bin/codex", "exec", "x"],
+                }
+            ),
+            encoding="utf-8",
+        )
+        status_coord = self.base / "status-coord"
+        real_status_dir = status_coord / ".orchestrator" / "worker-runtime" / "status"
+        real_status_dir.mkdir(parents=True)
+        cfg_status = json.loads(json.dumps(self.config))
+        cfg_status["paths"]["state_file"] = str(
+            status_coord / ".orchestrator" / "worker-runtime" / "state.json"
+        )
+        parked_status_coord = self.base / "parked-status-coord"
+        swapped_once = {"done": False}
+
+        def swap_status_ancestor(_pid: int | None) -> bool:
+            if not swapped_once["done"]:
+                swapped_once["done"] = True
+                os.rename(status_coord, parked_status_coord)
+                status_coord.symlink_to(alt_coord)
+            return False
+
+        status_swap_res = worker_workspace.reclaim_codex_worker_catalogs(
+            cfg_status,
+            {"workers": {run_status_swap: self._worker_record(run_status_swap, status="completed")}},
+            include_unregistered=False,
+            is_pid_alive=swap_status_ancestor,
+            live_home_scanner=lambda _root: set(),
+        )
+        self.assertEqual(status_swap_res["removed_files"], 0)
+        self.assertGreaterEqual(status_swap_res["symlink_refused"], 1)
+        self.assertTrue((h_status / "cache" / "remote_plugin_catalog" / "dd0cb9761b51f38e.json").exists())
+
+    def test_refuses_renamed_catalog_dir_and_swapped_catalog_file(self) -> None:
+        # 1. Catalog dir renamed outside managed home during live_home_scanner.
+        run_move = "codex-20261204T170501Z-00000001"
+        h_move = self._make_codex_home(run_move)
+        self._write_receipt(run_move)
+        moved_cat = self.outside / "moved-catalog"
+
+        def rename_catalog_outside(_root: Path) -> set[str]:
+            os.rename(h_move / "cache" / "remote_plugin_catalog", moved_cat)
+            return set()
+
+        res_move = worker_workspace.reclaim_codex_worker_catalogs(
+            self.config,
+            {"workers": {run_move: self._worker_record(run_move, status="completed")}},
+            include_unregistered=False,
+            is_pid_alive=lambda _pid: False,
+            live_home_scanner=rename_catalog_outside,
+        )
+        self.assertEqual(res_move["removed_files"], 0)
+        self.assertTrue(any(d.get("disposition") == "path_changed" for d in res_move["details"]))
+        self.assertTrue((moved_cat / "dd0cb9761b51f38e.json").exists())
+
+        # 2. Catalog dir renamed outside AND replaced with a new dir containing a same-named file.
+        run_replace_dir = "codex-20261204T170502Z-00000002"
+        h_replace_dir = self._make_codex_home(run_replace_dir)
+        self._write_receipt(run_replace_dir)
+        moved_cat2 = self.outside / "moved-catalog-2"
+
+        def replace_catalog_dir(_root: Path) -> set[str]:
+            cat_path = h_replace_dir / "cache" / "remote_plugin_catalog"
+            os.rename(cat_path, moved_cat2)
+            cat_path.mkdir()
+            (cat_path / "dd0cb9761b51f38e.json").write_text("new-dir-file", encoding="utf-8")
+            return set()
+
+        res_replace_dir = worker_workspace.reclaim_codex_worker_catalogs(
+            self.config,
+            {"workers": {run_replace_dir: self._worker_record(run_replace_dir, status="completed")}},
+            include_unregistered=False,
+            is_pid_alive=lambda _pid: False,
+            live_home_scanner=replace_catalog_dir,
+        )
+        self.assertEqual(res_replace_dir["removed_files"], 0)
+        self.assertTrue(any(d.get("disposition") == "path_changed" for d in res_replace_dir["details"]))
+        self.assertTrue((moved_cat2 / "dd0cb9761b51f38e.json").exists())
+        self.assertTrue((h_replace_dir / "cache" / "remote_plugin_catalog" / "dd0cb9761b51f38e.json").exists())
+
+        # 3. Catalog file swapped in place with a different regular file (new inode) before unlink.
+        run_swap_file = "codex-20261204T170503Z-00000003"
+        h_swap_file = self._make_codex_home(run_swap_file)
+        self._write_receipt(run_swap_file)
+        replacement_src = self.outside / "replacement-catalog.json"
+        replacement_src.write_text("keep-swapped-file", encoding="utf-8")
+
+        def swap_catalog_file(_root: Path) -> set[str]:
+            target = h_swap_file / "cache" / "remote_plugin_catalog" / "dd0cb9761b51f38e.json"
+            os.replace(replacement_src, target)
+            return set()
+
+        res_swap_file = worker_workspace.reclaim_codex_worker_catalogs(
+            self.config,
+            {"workers": {run_swap_file: self._worker_record(run_swap_file, status="completed")}},
+            include_unregistered=False,
+            is_pid_alive=lambda _pid: False,
+            live_home_scanner=swap_catalog_file,
+        )
+        self.assertEqual(res_swap_file["removed_files"], 0)
+        self.assertTrue(any(d.get("disposition") == "path_changed" for d in res_swap_file["details"]))
+        self.assertEqual(
+            (h_swap_file / "cache" / "remote_plugin_catalog" / "dd0cb9761b51f38e.json").read_text(encoding="utf-8"),
+            "keep-swapped-file",
+        )
+
+    def test_fifo_and_nonregular_receipt_fail_closed_without_blocking(self) -> None:
+        import signal
+
+        fifo_run = "codex-20261204T171001Z-00000001"
+        dir_run = "codex-20261204T171002Z-00000002"
+        ok_run = "codex-20261204T171003Z-00000003"
+        h_fifo = self._make_codex_home(fifo_run)
+        h_dir = self._make_codex_home(dir_run)
+        h_ok = self._make_codex_home(ok_run)
+        os.mkfifo(self.status_dir / f"{fifo_run}.json")
+        (self.status_dir / f"{dir_run}.json").mkdir()
+        self._write_receipt(ok_run, status="completed")
+
+        state = {
+            "workers": {
+                fifo_run: self._worker_record(fifo_run, status="completed"),
+                dir_run: self._worker_record(dir_run, status="completed"),
+                ok_run: self._worker_record(ok_run, status="completed"),
+            }
+        }
+        state_before = json.loads(json.dumps(state))
+
+        def _on_alarm(_signum: int, _frame: Any) -> None:
+            raise TimeoutError("reclaim_codex_worker_catalogs blocked on FIFO receipt")
+
+        prev_handler = signal.signal(signal.SIGALRM, _on_alarm)
+        signal.alarm(2)
+        try:
+            res = worker_workspace.reclaim_codex_worker_catalogs(
+                self.config,
+                state,
+                include_unregistered=True,
+                is_pid_alive=lambda _pid: False,
+                live_home_scanner=lambda _root: set(),
+            )
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, prev_handler)
+
+        self.assertEqual(res["reclaimed_homes"], 1)
+        self.assertEqual(res["removed_files"], 1)
+        self.assertEqual(res["failed"], 0)
+        self.assertEqual(state, state_before)
+        dispositions = {d["home"]: d["disposition"] for d in res["details"]}
+        self.assertEqual(dispositions.get(fifo_run), "receipt_not_regular_file")
+        self.assertEqual(dispositions.get(dir_run), "receipt_not_regular_file")
+        self.assertEqual(dispositions.get(ok_run), "reclaimed")
+        self.assertTrue((h_fifo / "cache" / "remote_plugin_catalog" / "dd0cb9761b51f38e.json").exists())
+        self.assertTrue((h_dir / "cache" / "remote_plugin_catalog" / "dd0cb9761b51f38e.json").exists())
+        self.assertFalse((h_ok / "cache" / "remote_plugin_catalog" / "dd0cb9761b51f38e.json").exists())
