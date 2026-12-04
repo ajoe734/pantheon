@@ -2,12 +2,22 @@
   "task_id": "RESEARCH-TASK-REASON-AND-RETRY-IDENTITY-20261204",
   "owner": "Antigravity",
   "reviewer": "Codex",
-  "source_base": "9a93a991e35404be1baeb18b7304736506ed10e5",
+  "source_base": "3e3795c610c0f691399ecfef6e462b2076b4b4ae",
+  "base_refresh": {
+    "reason": "DEC04_8443_RESUME_AFTER_AGORA_CI_FIX",
+    "prior_reviewed_head": "6cefe2b87ac31127cebbbcec70f3e5703c685a5d",
+    "prior_source_base": "9a93a991e35404be1baeb18b7304736506ed10e5",
+    "dev_merge_commit": "3e13ff2b7f204a7e150c7b2d56d08bc18329337b",
+    "incorporated_dev_head": "3e3795c610c0f691399ecfef6e462b2076b4b4ae",
+    "incorporated_fix": "PR #8444 (CI-AGORA-TRADER-REPORT-FIXTURE-CLOCK-20261204) pinned the Agora trader-report fixture clock on protected dev.",
+    "scope_and_acceptance_retained": "All 15 canonical scoped artifacts, request identity, auth acceptance, runtime budget, credential audit, and residual findings are retained unchanged relative to 6cefe2b87ac31127cebbbcec70f3e5703c685a5d; only this evidence manifest is updated after merging current dev.",
+    "no_provider_or_hosted_claims": "No provider or hosted acceptance claims derive from these local/CI tests."
+  },
   "delivery": {
     "state": "source_ready_for_review",
     "review": "pending independent Codex review",
     "merge": "pending",
-    "hosted": "pending deployment and coordinator read-only verification on GET /bff/research-tasks for rd-796e24e24bf2055d3c42 and rd-975bb89106f1c696a680; retry identity is accepted on hosted only when a real later retry record shows the verified actor and reason; no hosted write performed"
+    "hosted": "pending deployment and coordinator read-only verification on GET /bff/research/tasks for rd-796e24e24bf2055d3c42 and rd-975bb89106f1c696a680; retry identity is accepted on hosted only when a real later retry record shows the verified actor and reason; no hosted write performed"
   },
   "credential_audit": {
     "new_secret_or_token_minted": false,
@@ -72,54 +82,49 @@
   },
   "validation": [
     {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_research_tasks_reason.py services/control-plane/bff/tests/test_research_commands_retry_identity.py services/control-plane/bff/tests/test_research_tasks_read.py services/control-plane/bff/tests/test_bff_alpha_factory_contract.py services/control-plane/bff/tests/test_research_jobs_action_receipts.py services/control-plane/bff/tests/test_receipt_research_routes.py",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_agora_servant_revisions_and_report.py",
       "exit_code": 0,
-      "result": "104 passed in 17.93s (re-run after JOB_ACTION caller-attribution hardening)"
+      "result": "13 passed in 26.38s (verifies PR #8444 Agora fixture clock fix after merging 3e3795c610c0f691399ecfef6e462b2076b4b4ae)"
     },
     {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_research_orchestrator_http_service.py",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_bff_research_tasks_reason.py services/control-plane/bff/tests/test_research_commands_retry_identity.py services/control-plane/bff/tests/test_research_tasks_read.py services/control-plane/bff/tests/test_bff_alpha_factory_contract.py services/control-plane/bff/tests/test_research_jobs_action_receipts.py services/control-plane/bff/tests/test_receipt_research_routes.py",
       "exit_code": 0,
-      "result": "43 passed in 21.08s"
+      "result": "104 passed in 36.88s"
     },
     {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_research_single_owner_routes.py services/research/tests/test_template_demand_search.py",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/research/tests/test_research_orchestrator_http_service.py services/research/tests/test_retrain_executor_real_auth.py -k \"not slow_never_skip\"",
       "exit_code": 0,
-      "result": "140 passed in 313.63s (unchanged since commit 7202d1ddc)"
+      "result": "65 passed in 108.14s (43 research HTTP + 22 retrain executor real auth)"
     },
     {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/research/tests/test_retrain_executor_real_auth.py -k retry",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_jobs_source_owner_contract.py services/control-plane/bff/tests/test_command_target_binding_entry_points.py services/control-plane/bff/tests/test_tenant_fallback_audit.py",
       "exit_code": 0,
-      "result": "1 passed, 21 deselected in 9.96s"
+      "result": "188 passed, 1 skipped in 99.30s"
     },
     {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_test_architecture.py",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/research/tests/test_research_single_owner_routes.py services/research/tests/test_template_demand_search.py services/control-plane/bff/tests/test_bff_main_composition.py -k \"retry or midnight or mutation or job\"",
       "exit_code": 0,
-      "result": "39 passed in 89.00s (unchanged since commit 7202d1ddc)"
+      "result": "7 passed, 190 deselected in 47.07s (full 140 passed on unchanged test_research_single_owner_routes.py + test_template_demand_search.py at 7202d1ddc)"
     },
     {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_jobs_source_owner_contract.py services/control-plane/bff/tests/test_command_target_binding_entry_points.py services/control-plane/bff/tests/test_tenant_fallback_audit.py",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_bff_test_architecture.py",
       "exit_code": 0,
-      "result": "188 passed, 1 skipped in 66.59s (re-run after JOB_ACTION caller-attribution hardening)"
+      "result": "39 passed in 51.31s"
     },
     {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q acceptance/test_discovery_pipeline_day.py",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider acceptance/test_discovery_pipeline_day.py",
       "exit_code": 0,
-      "result": "83 passed in 29.21s (unchanged since commit 7202d1ddc)"
+      "result": "83 passed in 22.11s"
     },
     {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_main_composition.py -k 'mutation or retry or job'",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/research/test_router.py services/research/tests/test_research_postgres_event_store.py services/research/alpha_replication/test_replication_entries_read.py",
       "exit_code": 0,
-      "result": "2 passed, 55 deselected in 6.93s"
+      "result": "14 passed in 5.76s"
     },
     {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/research/test_router.py services/research/tests/test_research_postgres_event_store.py services/research/alpha_replication/test_replication_entries_read.py",
+      "command": "python3 scripts/check_storage_manifest.py && git diff --check origin/dev..HEAD && python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
       "exit_code": 0,
-      "result": "9 passed (4.99s) + 2 passed (0.32s) + 3 passed (11.30s) (unchanged since commit 7202d1ddc)"
-    },
-    {
-      "command": "python3 scripts/check_storage_manifest.py && git diff --check",
-      "exit_code": 0,
-      "result": "passed=true (389 entries, failures=[]), git diff --check clean"
+      "result": "storage_manifest passed=true (389 entries, failures=[], waivers=4); git diff --check clean; diff_budget exit 0 (production +278/-45 net +233, test +1014/-19 net +995)"
     }
   ],
   "residual_findings": [
