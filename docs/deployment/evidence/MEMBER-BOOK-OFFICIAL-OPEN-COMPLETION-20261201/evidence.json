@@ -434,5 +434,57 @@
         "exit_code": 0
       }
     ]
+  },
+  "ci_red_classify_docs_only_retry": {
+    "owner": "Antigravity",
+    "reviewer": "Codex",
+    "prior_approved_head": "fb8e54eecf3dd8f1a4127c86f8c3af621d77194f",
+    "base_ref": "1ef7e957ac5489737a103ef44dc6312b6d23bec4",
+    "pr": 8406,
+    "ci_return_provenance": {
+      "returned_at": "2026-12-04T01:15:29Z",
+      "workflow_run_id": 47239936743,
+      "job_id": 144728614449,
+      "job_name": "Classify docs-only change",
+      "runner_name": "GitHub Actions 1000614467",
+      "started_at": "2026-12-04T01:01:32Z",
+      "completed_at": "2026-12-04T01:10:08Z",
+      "conclusion": "cancelled",
+      "steps_count": 0,
+      "cause": "Transient GitHub Actions runner/API degradation stalled job startup (steps: [], 8m36s against timeout-minutes: 5) while Commit trailers, Runtime mirror guard, Service suites (runtime), and Pantheon canonical review gate all succeeded. Sibling PR runs experienced concurrent HTTP 502 responses on the Actions jobs API and startup stalls; newer PR run 47241286599 completed Classify docs-only change with success in 37s."
+    },
+    "action_taken": "Preserved the Codex-approved probe and test diff (acceptance/probes/persona-member-book-official-open and scripts/test_dev_acceptance_stage.py unchanged), re-verified all local tests and CI guards, recorded the runner-timeout provenance and out-of-scope residual finding here, and pushed a fresh head on PR #8406 to trigger a clean Branch CI Gate run and fresh exact-head Codex review.",
+    "not_changed": "acceptance/probes/persona-member-book-official-open, scripts/test_dev_acceptance_stage.py, runtime writers, .github/workflows/branch-ci.yml, scripts/git/auto_integrator.py, storage-manifest.json, build-input-inventory.json, and AC9 hosted acceptance obligations are unchanged.",
+    "runtime_budget": "Unchanged: evidence record update only; 0 new writers, rows, files, or recurring jobs.",
+    "hosted_acceptance": "Still external_wait (unchanged): AC9 requires a Dev Root serving this probe plus hosted post-switch read-only verification of persona-2448c7053e33ea48da47, persona-ee7112a829d38b9135ac, and persona-6507750312870d03a241.",
+    "residual_findings": [
+      {
+        "class": "CI / auto-integrator",
+        "owner": "CI workflow / auto-integrator owners (outside MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201 scope)",
+        "detail": "In Branch CI Gate (.github/workflows/branch-ci.yml), optional job 'Classify docs-only change' has timeout-minutes: 5 and can cancel before step 1 (steps: []) under transient GitHub Actions runner startup latency; scripts/git/auto_integrator.py treats that optional cancellation as source-owned ci-red and reopens already-approved product tasks instead of retrying or ignoring transient optional classifier cancellation."
+      }
+    ],
+    "verification": [
+      {
+        "cmd": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py services/execution/lean_runtime/test_member_virtual_book.py",
+        "result": "118 passed, 1 warning, 6 subtests passed in 56.64s",
+        "exit_code": 0
+      },
+      {
+        "cmd": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_ci_docs_only_change.py",
+        "result": "41 passed in 4.25s",
+        "exit_code": 0
+      },
+      {
+        "cmd": "python3 scripts/check_storage_manifest.py && python3 -m unittest scripts.test_check_storage_manifest",
+        "result": "passed true, failures []; Ran 11 tests in 3.596s OK",
+        "exit_code": 0
+      },
+      {
+        "cmd": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD && python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --skip-merge --delivery-class auto && git diff --name-status origin/dev HEAD | python3 scripts/check_staged_generated_files.py --diff-name-status && python3 -m py_compile acceptance/probes/persona-member-book-official-open scripts/test_dev_acceptance_stage.py && git diff --check origin/dev...HEAD",
+        "result": "all clean",
+        "exit_code": 0
+      }
+    ]
   }
 }
