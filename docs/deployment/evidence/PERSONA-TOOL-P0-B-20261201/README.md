@@ -1,13 +1,45 @@
 # PERSONA-TOOL-P0-B-20261201 — Session-Bound Persona Capability Snapshot
 
-- **Task ID**: `PERSONA-TOOL-P0-B-20261201` (Generation 3)
-- **Owner / Reviewer**: `Antigravity` / `Codex` (cross-family independent review)
+- **Task ID**: `PERSONA-TOOL-P0-B-20261201` (PR #8407, Task Generation 8 / Gen 4 revision; supersedes rejected heads `4d1127137` and `8398e54ca`)
+- **Owner / Reviewer**: `Antigravity2` / `Codex2` (cross-family independent review)
 - **Design PRs**: [#8196](https://github.com/ajoe734/pantheon/pull/8196) · Design v2 [#8268](https://github.com/ajoe734/pantheon/pull/8268) (`03_PROMPT_SPECIFICATIONS.md §§2–6`)
-- **Gen 3 Base `dev` SHA**: `37fbc57b1` (includes Gen 2 PR [#8242](https://github.com/ajoe734/pantheon/pull/8242) merge `fd75a83a2`, schema prerequisite PR [#8300](https://github.com/ajoe734/pantheon/pull/8300) merge `9fb826f8d`, and `BFF-RISK-RUNTIME-CAPABILITY-20261201` [#8169](https://github.com/ajoe734/pantheon/pull/8169) `efd3bd5ee`)
+- **Base `dev` SHA**: `1ef7e957a` (includes Gen 2 PR [#8242](https://github.com/ajoe734/pantheon/pull/8242) `fd75a83a2`, schema prerequisite PR [#8300](https://github.com/ajoe734/pantheon/pull/8300) `9fb826f8d`, Gen 3 PR [#8336](https://github.com/ajoe734/pantheon/pull/8336) `9956b6032`, and `BFF-RISK-RUNTIME-CAPABILITY-20261201` [#8169](https://github.com/ajoe734/pantheon/pull/8169) `efd3bd5ee`)
 - **Requirements / Cases**: `REQ-002`, `REQ-014`, `REQ-016` | `V02`, `V04`, `S01`, `T01`
-- **Delivery States**: Gen 3 PR head `merged=false` | `deployed=false` | `accepted=false` (Gen 2 `#8242` merged & deployed on Root `47025250067`; hosted two-tenant positive/revision/revocation/model-issued proof remains tracked in `completion_tracks.hosted`)
+- **Delivery States**: PR #8407 head `merged=false` | `deployed=false` | `accepted=false` (Prior Gen 2 `#8242`, PREREQ `#8300`, and Gen 3 `#8336` merged & deployed on Dev Root `47182018543`; hosted two-tenant positive/revision/revocation/model-issued proof remains tracked in `completion_tracks.hosted=external_wait`)
 
-## Generation 3 — Ordinary Daily Prompt Correction (`DEC03_ORDINARY_PROMPT_FOR_EXISTING_CAPABILITY_TOOL`)
+## Generation 4 — Bounded Snapshot-Only Owner-Verified `research_readonly` Path (`P0B_REPAIR_EXISTING_OWNER_READONLY_SESSION_TO_FINISH_ORIGINAL_AC` + `DEC04_P0B_EXISTING_RESOLVER_SCOPE_ADMITTED` + `DEC04_P0B_ORIGINAL_ORDINARY_FIXTURE_RESUME`)
+
+Factual hosted preflight on Dev Root `47182018543` proved a configuration-only second-tenant `research_readonly` session path did not exist across `persona-svc`, `openclaw-gateway-adapter`, and `PersonaToolBroker`. Following Codex's PR #8407 reopen at `4d1127137` (`P0B_PR8407_WORKSPACE_REVIEW_FINDING`), Human/Ops admitting `services/control-plane/persona/persona_policy_resolver.py` (`DEC04_P0B_EXISTING_RESOLVER_SCOPE_ADMITTED`), and Codex2's PR #8407 reject at `8398e54ca` (P1 fail-open memory materialization on registry outage/malformed profile) plus Human/Ops admitting `services/openclaw-gateway-adapter/test_persona_memory_materialize_query.py` (`DEC04_P0B_ORIGINAL_ORDINARY_FIXTURE_RESUME`), this head delivers the snapshot-only pilot and fail-closed memory authority check through one shared policy evaluator without introducing new credentials, services, storage writers, recurring jobs, duplicate evaluators, or broad toggles:
+
+1. **Single Shared Policy Evaluator (`services/control-plane/persona/persona_policy_resolver.py`)**:
+   - Consolidated `research_readonly` evaluation directly into `evaluate_participant_action_capability` (sharing output envelope, owner health, active/lifecycle checks, receipt authority, expiry/revocation, referenced `PersonaPolicyResolver` policy resolution, and governed data health / `failed_policy_gates`), deriving the readonly tool ceiling from `PERSONA_RESEARCH_READONLY_TOOL_PROFILE["allow"]` via local import so top-level module loading remains stdlib-only.
+   - Removed the duplicate `_evaluate_research_readonly_action_capability` from `services/persona/write_owner.py`; ordinary `daily_cycle`, `consultation`, and `panel_interpretation` behavior stays unchanged.
+2. **Snapshot-Only Tool Profile & SOUL (`integrations/openclaw/persona_agent_sync.py`)**:
+   - Removed native `read` from `PERSONA_RESEARCH_READONLY_TOOL_PROFILE` (`allow=["persona_capability_snapshot"]`; explicit `deny` includes `"read"` alongside `persona_proposal_submit`, `persona_memory_recall`, `persona_mental_model_read`, and all exec/write/web/browser tools; `exec.security="deny"`), validator `assert_persona_research_readonly_tool_profile`, deterministic revision, and `build_research_readonly_persona_soul`. Ordinary trading and legacy profiles/validators remain untouched.
+3. **Persona Owner (`services/persona/write_owner.py`)**:
+   - Enforced fail-closed opt-in invariants on Persona creation/patching (`metadata.research_readonly_enabled=True`, `execution_authority="none"`, explicit `tenant_id`, `lifecycle_state in {draft, research_only, frozen, retired}`, outside `consult_panel`/`agora_servant`, forbidden from advancing to `consultable`/`paper_owner`/`live_owner`) and on `scope="research_readonly"` snapshot writes (matching `tenant_id`, `"research_readonly"` capability, tool ceiling `<= {"persona_capability_snapshot"}`).
+   - Kept snapshot persistence, scope-separated `PersistentCapabilitySnapshotOwner.get_for_persona`, and binding in `write_owner.py`, routing all `GET /api/personas/{id}/action-capability` evaluations (including `owner_available=False`) through `evaluate_participant_action_capability`.
+4. **Gateway Provisioning, Fail-Closed Memory Materialization, Broker & Plugin (`services/openclaw-gateway-adapter/main.py`, `persona_tool_broker.py`, `plugins/pantheon-persona-tools/src/index.ts`)**:
+   - Extended `POST /api/openclaw-adapter/agents/persona/ensure` with `profile_scope: Literal["ordinary", "research_readonly"] = "ordinary"`: verifies live Persona owner authorization before stamping snapshot-only `PERSONA_RESEARCH_READONLY_TOOL_PROFILE` with zero memory materialization and refuses ordinary ensure on `research_readonly` personas.
+   - Hardened `POST /api/openclaw-adapter/agents/persona/memory/materialize` via `_assert_ordinary_persona_memory_authority` (closing Codex2 P1 on `8398e54ca`, commits `9d627c94b` and `d694eb4e6`): positively establishes ordinary persona authority from the Gateway registry before calling Memory API or writing workspace files (`503 PERSONA_MEMORY_MATERIALIZATION_FAILED` on registry lookup outage or non-zero CLI exit; `400 AGENT_MEMORY_POLICY_DENIED` on missing, mismatched, `research_readonly`, non-dict/non-list allow/deny, invalid, glob-denied, wildcard-denied, or `read`-denied profiles; zero Memory calls and zero workspace writes), while preserving authorized ordinary v2 and legacy v1 profiles and updating `test_persona_memory_materialize_query.py` to register a normal ordinary persona identity.
+   - Added `PURPOSE_RESEARCH_READONLY = "research_readonly"` in `PersonaToolBroker` with bidirectional profile/purpose isolation, snapshot-only `RESEARCH_READONLY_PURPOSE_ALLOWED = {"persona_capability_snapshot"}`, mandatory live Persona owner verification at `register_run` and `_capability_snapshot`, and defense-in-depth refusals for native `read`, proposal submission, shared/private Memory recall, mental-model read, consultation, and forbidden tools even on direct broker calls.
+   - Updated `plugins/pantheon-persona-tools/src/index.ts` `before_tool_call` session cache to track `purpose` and block native `read` on `research_readonly` sessions with 0 extra broker calls while preserving ordinary `daily_cycle` native `read` behavior.
+
+### Generation 4 Verification Summary (Refreshed on `origin/dev` `1ef7e957a`)
+
+- **Standalone stdlib resolver unittest (`services/control-plane/persona/test_persona_policy_resolver.py`)**: **33 tests OK** (`0.002s`, exit 0).
+- **Focused adapter, materialize query, sync & broker suite**: **100 passed, 4 skipped, 0 failed** (`21.54s`, exit 0).
+- **Batch 1 (sync, trading adapter, OODA, broker, memory materialize query, probe, `test_main`, BFF risk/catalog/router, owner roles/health)**: **379 passed, 4 skipped, 35 subtests passed, 0 failed** (`90.31s`, exit 0).
+- **Batch 2 (bridge, compose, consult provisioning/rounds, memory credential, plugin rollback, control-plane persona bootstrap/`test_main`/resolver)**: **199 passed, 4 skipped, 3 subtests passed, 0 failed** (`24.06s`, exit 0).
+- **Consultation & fleet consumers (`test_persona_meetings.py -k capability`, `test_panel_deployed_config.py`, `test_persona_panel_integration.py`, `test_fleet_classification.py`)**: **9 passed (`2.93s`) + 49 passed (`28.98s`)**, exit 0.
+- **Real compiled Node.js plugin + real HTTP `uvicorn` Adapter + real HTTP `uvicorn` Persona owner round-trip (`test_persona_tool_broker.py -k research_readonly`)**: **2 passed, 0 failed** (`6.04s`, exit 0).
+- **Focused controller regressions (`test_persona_cycle_controller.py`)**: **5 passed, 0 failed** (`5.35s`, exit 0; unchanged full controller suite on `8398e54ca`: 134 passed in `125.84s`).
+- **TypeScript plugin**: `npm run typecheck && npm test` -> **25 passed, 0 failed**, `tsc --noEmit` clean (exit 0).
+- **Guards**: `check_storage_manifest.py` (389 entries, 0 failures), `ci_test_inventory.py check` (OK), `git diff --check` (exit 0), `scripts/git/diff_budget.py --base origin/dev` (production `+616/-78` net `+538`, test `+1542/-4` net `+1538`, exit 0).
+
+---
+
+## Generation 3 — Ordinary Daily Prompt Correction (`DEC03_ORDINARY_PROMPT_FOR_EXISTING_CAPABILITY_TOOL`, Merged in PR #8336)
 
 Gen 2 (`#8242`) delivered `persona_capability_snapshot` and `#8300` delivered live runtime schema observation, but the ordinary daily prompt rendered by `build_case_file_prompt` (`integrations/openclaw/persona_ooda_runtime.py::build_brokered_cycle_prompt`) still only instructed the legacy three-tool memory/submit routine (`p0b-ordinary-prompt-original-open-work.json`).
 
