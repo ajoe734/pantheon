@@ -910,14 +910,7 @@ class HostedScaleOwnerServer(source.CountingOwnerServer):
                     outer._record(f"other:{path}", self.path)
                     self.send_raw_json(200, b'{"items":[]}')
 
-        class OwnerServer(ThreadingHTTPServer):
-            # All hosted owners share this one test socket. Threading the
-            # handlers does not enlarge TCPServer's default five-slot listen
-            # backlog; cold concurrent section reads otherwise time out while
-            # connecting, before any fake owner has handled the request.
-            request_queue_size = 128
-
-        self._server = OwnerServer(("127.0.0.1", 0), Handler)
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self._server.daemon_threads = True
         self.port = self._server.server_address[1]
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
@@ -976,10 +969,7 @@ def hosted_scale_client(monkeypatch, tmp_path, _saved_evaluator_result_stub):
     def compose(**kwargs):
         def resolve(name, deps):
             if name == "_build_management_cockpit_payload":
-                server.cockpit_service = ManagementService(read_store=deps.read_surface)
-                # Bind this fixture's instance, allowing a reference composer
-                # without patching a production domain class globally.
-                return lambda **kwargs: server.cockpit_service.get_management_cockpit(**kwargs)
+                return ManagementService(read_store=deps.read_surface).get_management_cockpit
             return source.resolve_with_stand_ins(name, deps)
         return original(dependency_resolver=resolve)
 
@@ -1573,3 +1563,44 @@ def test_control_room_routes_parity_against_uncached_full_projections(hosted_sca
     ref_cockpit_no_hi = {k: v for k, v in ref_cockpit["data"].items() if k != "human_inbox"}
     assert opt_cockpit_no_hi == ref_cockpit_no_hi
     assert optimized["/bff/management/cockpit"]["meta"] == ref_cockpit["meta"]
+
+
+def test_reverted_cockpit_keeps_hosted_roster_under_six_concurrent_reads(hosted_scale_client):
+    """Revert #8287: validate row identities, not just 200s or response sizes."""
+    client, server = hosted_scale_client
+    auth = {"Authorization": source._make_auth_header()}
+    routes = (
+        "/bff/management/cockpit",
+        "/bff/management/portfolio-book",
+        "/bff/management/quarterly-ranking",
+        "/bff/management/quarterly-ranking/formula",
+        "/bff/management/data-sources/summary?page_size=200",
+        "/bff/management/shell-summary",
+    )
+    expected = {trader["runtime_id"] for trader in TRADERS}
+    observations = []
+    for round_number in range(1, 11):
+        _clear_all_caches(server)
+        with ThreadPoolExecutor(max_workers=len(routes)) as pool:
+            responses = dict(zip(routes, pool.map(lambda route: client.get(route, headers=auth), routes)))
+        assert all(response.status_code == 200 for response in responses.values())
+        standalone = client.get("/bff/management/trading-pulse", headers=auth)
+        assert standalone.status_code == 200
+        standalone_pulse = standalone.json()["data"]
+        assert standalone_pulse["summary"]["operator_scope"]["status"] == "verified"
+        assert {row["runtime_id"] for row in standalone_pulse["runtime_rows"]} == expected
+
+        cockpit = responses[routes[0]].json()
+        surfaces = cockpit["meta"]["surfaces"]
+        assert not any(surface.get("reason") == "read_timeout" for surface in surfaces.values())
+        pulse = cockpit["data"]["trading_pulse"]
+        scope = pulse["summary"]["operator_scope"]
+        assert scope["status"] == "verified", scope
+        assert scope["persona_count"] == 3
+        assert scope["verified_runtime_count"] == standalone_pulse["summary"]["operator_scope"]["verified_runtime_count"] == 3
+        assert {row["runtime_id"] for row in pulse["runtime_rows"]} == expected
+        assert len(cockpit["data"]["today"]["items"]) == 3
+        observations.append({"round": round_number, "verified_runtime_count": scope["verified_runtime_count"],
+                             "today_items": len(cockpit["data"]["today"]["items"]),
+                             "cockpit_bytes": len(responses[routes[0]].content)})
+    print(json.dumps({"local_six_read_rounds": observations}, sort_keys=True))
