@@ -115,7 +115,7 @@
           "python3 -m pytest services/control-plane/bff/tests/test_auth_jwks_strict.py -q",
           "python3 -m pytest services/control-plane/bff/test_command_executor.py services/control-plane/bff/test_read_store_deployment.py services/control-plane/bff/test_read_store_incident.py services/control-plane/bff/test_persona_management.py services/control-plane/bff/test_w3_surfaces.py services/control-plane/bff/test_w4_remaining_catalog.py -q",
           "python3 -m services.control_plane.bff.smoke_test",
-          "python3 services/control-plane/bff/smoke_test_incident.py"
+          "python3 -m services.control_plane.bff.smoke_test_incident"
         ]
       }
     },
