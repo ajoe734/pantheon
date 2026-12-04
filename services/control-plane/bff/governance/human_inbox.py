@@ -1308,11 +1308,18 @@ def _human_inbox_incident_contributor(
     return (available, records), surface
 
 
+_HUMAN_INBOX_NON_ACTIONABLE_RECOMMENDATIONS = frozenset({"", "none", "no_change"})
+
+
+def _human_inbox_actionable_recommendation(value: Any) -> bool:
+    return str(value or "").strip().lower() not in _HUMAN_INBOX_NON_ACTIONABLE_RECOMMENDATIONS
+
+
 def _build_persona_readiness_items(
     snapshot_at: str,
     *,
     read_store: Any = None,
-    only_human_needed: bool = False,
+    only_human_needed: bool = True,
 ) -> List[Dict[str, Any]]:
     """Build only the persona fields consumed by Human Inbox readiness rows."""
     if read_store is None:
@@ -1325,7 +1332,11 @@ def _build_persona_readiness_items(
     if not read_store:
         return []
 
-    from ..core.owner_reads import shared_persona_directory_list
+    from ..core.owner_reads import (
+        cached_owner_call,
+        selected_tenant,
+        shared_persona_directory_list,
+    )
     personas = list(
         shared_persona_directory_list(
             read_store,
@@ -1333,16 +1344,9 @@ def _build_persona_readiness_items(
         )
         or []
     )
-    league_by_persona = {
-        str(item.get("persona_id") or item.get("id") or "").strip(): item
-        for item in (
-            read_store.list_persona_league(
-                include_market_persona_defaults=True,
-            )
-            or []
-        )
-        if str(item.get("persona_id") or item.get("id") or "").strip()
-    }
+    if not personas:
+        return []
+
     # Imported from their canonical home (personas/service.py), not via a
     # lazy `from ..main import ...`: main.py only re-exports these, and a
     # lazy main-module import here would force a full, first-touch import
@@ -1365,36 +1369,88 @@ def _build_persona_readiness_items(
             _persona_fleet_context_overlay,
             _persona_id,
         )
-    context_defaults = _persona_fleet_context_defaults_by_market(personas)
-    rows: List[Dict[str, Any]] = []
+
+    indexed_personas: List[tuple[str, Dict[str, Any], Dict[str, Any]]] = []
+    persona_ids_present: set[str] = set()
+    meta_actionable_ids: set[str] = set()
     for persona in personas:
+        if not isinstance(persona, dict):
+            continue
         persona_id = _persona_id(persona)
         if not persona_id:
             continue
         metadata = persona.get("metadata") if isinstance(persona.get("metadata"), dict) else {}
+        indexed_personas.append((persona_id, persona, metadata))
+        persona_ids_present.add(persona_id)
+        if _human_inbox_actionable_recommendation(metadata.get("recommended_governance_action")):
+            meta_actionable_ids.add(persona_id)
+
+    if not indexed_personas:
+        return []
+
+    raw_league = cached_owner_call(
+        ("persona_readiness_league_list", id(read_store), selected_tenant.get()),
+        lambda: list(
+            read_store.list_persona_league(include_market_persona_defaults=True) or []
+        ),
+    )
+    league_by_persona: Dict[str, Dict[str, Any]] = {}
+    if only_human_needed:
+        for item in raw_league:
+            if not isinstance(item, dict):
+                continue
+            pid = str(item.get("persona_id") or item.get("id") or "").strip()
+            if not pid or pid not in persona_ids_present:
+                continue
+            if pid in meta_actionable_ids:
+                league_by_persona[pid] = item
+            elif _human_inbox_actionable_recommendation(item.get("recommendation")) and (
+                "governance_required" not in item or bool(item.get("governance_required"))
+            ):
+                league_by_persona[pid] = item
+            elif pid in league_by_persona:
+                league_by_persona.pop(pid, None)
+        candidate_ids: Optional[set[str]] = meta_actionable_ids | set(league_by_persona.keys())
+        if not candidate_ids:
+            return []
+    else:
+        for item in raw_league:
+            if not isinstance(item, dict):
+                continue
+            pid = str(item.get("persona_id") or item.get("id") or "").strip()
+            if pid:
+                league_by_persona[pid] = item
+        candidate_ids = None
+
+    context_defaults: Optional[Dict[str, Dict[str, Any]]] = None
+    rows: List[Dict[str, Any]] = []
+    for persona_id, persona, metadata in indexed_personas:
+        if candidate_ids is not None and persona_id not in candidate_ids:
+            continue
+        league_entry = league_by_persona.get(persona_id, {})
+        # _persona_fleet_context_overlay only fills _PERSONA_FLEET_CONTEXT_METADATA_KEYS
+        # and never touches governance_required or recommended_governance_action, so
+        # human_needed can be decided before computing defaults or overlaying metadata.
+        governance_required = bool(
+            league_entry.get("governance_required")
+            if "governance_required" in league_entry
+            else metadata.get("governance_required", True)
+        )
+        recommendation = (
+            league_entry.get("recommendation")
+            or metadata.get("recommended_governance_action")
+            or ""
+        )
+        human_needed = governance_required and _human_inbox_actionable_recommendation(recommendation)
+        if only_human_needed and not human_needed:
+            continue
+        if context_defaults is None:
+            context_defaults = _persona_fleet_context_defaults_by_market(personas)
         context_metadata, _context_persona = _persona_fleet_context_overlay(
             persona,
             metadata,
             context_defaults,
         )
-        league_entry = league_by_persona.get(persona_id, {})
-        governance_required = bool(
-            league_entry.get("governance_required")
-            if "governance_required" in league_entry
-            else context_metadata.get("governance_required", True)
-        )
-        recommendation = (
-            league_entry.get("recommendation")
-            or context_metadata.get("recommended_governance_action")
-            or ""
-        )
-        human_needed = governance_required and str(recommendation).strip().lower() not in {
-            "",
-            "none",
-            "no_change",
-        }
-        if only_human_needed and not human_needed:
-            continue
         research_status = (
             context_metadata.get("research_status")
             if isinstance(context_metadata.get("research_status"), dict)
