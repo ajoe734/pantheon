@@ -7,10 +7,17 @@
     "DISTILLATION-SAME-ARTICLE-REPAID-PER-REFETCH-20261127"
   ],
   "owner": "Antigravity",
-  "reviewer": "Codex",
+  "reviewer": "Codex2",
   "source_status": "ready_for_independent_review",
   "hosted_status": "pending_after_deploy",
-  "base_dev_sha": "7cf7e207fb22139c6da2741a476418b9af7e3e7d",
+  "base_dev_sha": "316d5135913de32c0bdb2f4cc2b990ef34741f49",
+  "dev_sync": {
+    "previous_reviewed_head": "e1874dc55280783b763343444e27f9884305f90d",
+    "previous_ci_run_id": 47385098916,
+    "previous_ci_failure_cause": "Isolated shared CI failure from opentelemetry-api 1.46.0 (FastAPI get_logger signature mismatch), cleared by RC1 WP1.4 PR #8459 merged as 316d5135913de32c0bdb2f4cc2b990ef34741f49 on dev.",
+    "merge_commit": "1a4e194c2d06818be982ca56a9a4e462b25f6890",
+    "pr_number": 8454
+  },
   "code_commits": [
     "d5a1556c1b3e2dab99bb9db575ea21630035beed",
     "f64aa63832e1dd9e376fb7de6868ef911c6d6447"
@@ -78,34 +85,20 @@
     "no_historical_replay": true
   },
   "tests": {
-    "interpreter": ".venv-pantheon/bin/python3 provisioned via scripts/dev/provision_python_distribution.py (exit 0)",
+    "interpreter": ".venv-pantheon/bin/python3 provisioned via scripts/dev/provision_python_distribution.py (--check-only exit 0)",
     "scoped_source_ingestion_suite": {
       "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_hypothesis_extraction.py services/source_ingestion/tests/test_hypothesis_compiler.py services/source_ingestion/tests/test_distillation_worker.py",
       "exit": 0,
       "passed": 399,
       "failed": 0,
-      "duration_seconds": 96.04
+      "duration_seconds": 125.9
     },
-    "related_contract_and_acceptance_suite": {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_hypothesis_compiler_wiring.py services/source_ingestion/tests/test_discovery_summary.py acceptance/test_discovery_pipeline_day.py services/control-plane/bff/tests/test_bff_alpha_factory_contract.py",
+    "related_contract_acceptance_and_semantic_suite": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_hypothesis_compiler_wiring.py services/source_ingestion/tests/test_discovery_summary.py acceptance/test_discovery_pipeline_day.py services/control-plane/bff/tests/test_bff_alpha_factory_contract.py services/source_ingestion/tests/test_semantic_extraction.py scripts/test_l2_extraction_deploy_switch_contract.py",
       "exit": 0,
-      "passed": 154,
+      "passed": 201,
       "failed": 0,
-      "duration_seconds": 58.13
-    },
-    "semantic_extraction_suite": {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_semantic_extraction.py",
-      "exit": 0,
-      "passed": 40,
-      "failed": 0,
-      "duration_seconds": 4.99
-    },
-    "deploy_switch_contract": {
-      "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_l2_extraction_deploy_switch_contract.py",
-      "exit": 0,
-      "passed": 7,
-      "failed": 0,
-      "duration_seconds": 1.24
+      "duration_seconds": 95.28
     },
     "storage_manifest": {
       "command": "python3 scripts/check_storage_manifest.py",
@@ -113,6 +106,16 @@
       "passed": true,
       "entries": 389,
       "failures": []
+    },
+    "commit_trailers": {
+      "command": "python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --delivery-class auto",
+      "exit": 0
+    },
+    "diff_budget": {
+      "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+      "exit": 0,
+      "production": "+95/-25 (net +70)",
+      "test": "+434/-0 (net +434)"
     },
     "diff_check": {
       "command": "git diff --check origin/dev...HEAD",
