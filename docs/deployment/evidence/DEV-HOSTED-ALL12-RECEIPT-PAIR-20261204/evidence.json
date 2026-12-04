@@ -4,7 +4,7 @@
   "register_class": "RC1",
   "work_package": "WP1.2",
   "owner": "Antigravity",
-  "reviewer": "Codex2",
+  "reviewer": "Codex",
   "delivery_state": "source_ready_for_review",
   "hosted_acceptance_note": "Source fix and synthetic regressions only. Real exact-pair 12-loop hosted chain execution remains with the deployment coordinator; this worker executed zero hosted phases, VM/SSH actions, provider calls, credentials, approvals, releases, cleanups, or capital actions.",
   "follow_up_of": [
@@ -14,10 +14,10 @@
   ],
   "source_baseline": {
     "target_branch": "origin/dev",
-    "base_commit_sha": "b2fec3c7f55cce1a735fbc0f11c4f173a8ea77a8",
-    "merge_commit_sha": "2ac87a87f54cc0f85924e6af77fbcba9f5a71aa1",
-    "prior_approved_head_sha": "09d3d4c32360153a5dbe38af660110b6320c166e",
-    "prior_approved_base_sha": "a5df7cc136bdc0180a6113a5b60b0b5f90caa169",
+    "base_commit_sha": "9a93a991e35404be1baeb18b7304736506ed10e5",
+    "merge_commit_sha": "a00a1cc0693f880e341374d96d189207ecbf7046",
+    "prior_approved_head_sha": "188b316e33aaa630eff2e37b7c01514bf8422613",
+    "prior_approved_base_sha": "b2fec3c7f55cce1a735fbc0f11c4f173a8ea77a8",
     "prior_harness_blob": "bb25fa2b11a4f8e73a289eae70dc32a4766f5c1a",
     "updated_harness_blob": "debcd6acdb3e6ca3ed5c01ecf5e38cd722397a90",
     "updated_workflow_blob": "37f9f5b7ce64d9dc24f08682104aa12ba5a47bd1",
@@ -25,17 +25,27 @@
   },
   "review": {
     "status": "pending",
-    "manifest_role": "owner evidence for independent exact-head review by Codex2 on PR #8425 after merging current protected origin/dev (b2fec3c7f55cce1a735fbc0f11c4f173a8ea77a8) into published task branch task/DEV-HOSTED-ALL12-RECEIPT-PAIR-20261204 (merge commit 2ac87a87f54cc0f85924e6af77fbcba9f5a71aa1) and resolving only the confirmed docs/operations/storage-manifest.json runtime_budgets conflict while retaining both existing rows with their original IDs and preserving the exact previously approved code, workflow, and problem-register diff",
+    "manifest_role": "owner evidence for independent exact-head review by Codex on PR #8425 after auto-integrator ci-red return on head 188b316e33aaa630eff2e37b7c01514bf8422613 (unrelated Service suites (misc) registry CPU benchmark flake in run 47298984907 job 144930119666), clean normal merge of current origin/dev (9a93a991e35404be1baeb18b7304736506ed10e5) via merge commit a00a1cc0693f880e341374d96d189207ecbf7046, and full bounded revalidation while preserving byte-identical harness, workflow, storage-manifest, and problem-register scope",
     "prior_exact_approval_history": {
-      "reviewer": "Codex2",
-      "pr_number": 8425,
-      "approved_head_sha": "09d3d4c32360153a5dbe38af660110b6320c166e",
-      "frozen_base_sha": "a5df7cc136bdc0180a6113a5b60b0b5f90caa169",
-      "evidence_blob_sha": "fef06691009f384f49501d15af4fc85e96779647",
-      "conflict_reopen_marker": "DEC04_8425_STORAGE_MANIFEST_MERGE_CONFLICT",
-      "owner_resume_marker": "DEC04_8425_MANIFEST_CONFLICT_OWNER_RESUME",
-      "resolution": "Merged current protected origin/dev (b2fec3c7f55cce1a735fbc0f11c4f173a8ea77a8) normally into published branch without rewriting published history; resolved only docs/operations/storage-manifest.json runtime_budgets by retaining both 'Telemetry durable paper account history read-failure diagnostic emitter & rate-limit state' (TELEMETRY-PAPER-ACCOUNT-HISTORY-READ-FAILURE-DIAGNOSABLE-20261204) and 'Hosted all-12 causal-chain segment artifacts, runner temp, and VM scratch (hosted-all12-chain-phase)' (DEV-HOSTED-ALL12-RECEIPT-PAIR-20261204) under their original IDs. docs/operations/problem-register.md merged cleanly; harness and workflow blobs are byte-identical to 09d3d4c32360153a5dbe38af660110b6320c166e.",
-      "historical_note": "Retained as historical record only; this new merged head requires fresh independent Codex2 approval and ordinary CI."
+      "latest_prior_approval": {
+        "reviewer": "Codex",
+        "pr_number": 8425,
+        "approved_head_sha": "188b316e33aaa630eff2e37b7c01514bf8422613",
+        "frozen_base_sha": "b2fec3c7f55cce1a735fbc0f11c4f173a8ea77a8",
+        "evidence_blob_sha": "be6196db9e940a710bd6e0a4adc0a26a56a2c5c6",
+        "return_reason": "Auto-integrator source-owned return (ci-red): PR #8425 CI run 47298984907 job 144930119666 (Service suites (misc)) failed unchanged registry benchmark services/registry/test_strategy_summary_page_bounded.py::test_strategy_summary_page_cpu_reduction_over_3400_real_shape_strategy_families (63.9% vs >=70% CPU reduction; PR touches zero registry files). Merged current origin/dev (9a93a991e35404be1baeb18b7304736506ed10e5) cleanly (a00a1cc0693f880e341374d96d189207ecbf7046) to publish a fresh head and trigger a new CI run; harness, workflow, and storage-manifest blobs remain byte-identical.",
+        "historical_note": "Retained as historical record only; prior approval does not carry to a changed head, so this new head requires fresh independent Codex approval and green required CI."
+      },
+      "earlier_codex2_approval": {
+        "reviewer": "Codex2",
+        "pr_number": 8425,
+        "approved_head_sha": "09d3d4c32360153a5dbe38af660110b6320c166e",
+        "frozen_base_sha": "a5df7cc136bdc0180a6113a5b60b0b5f90caa169",
+        "evidence_blob_sha": "fef06691009f384f49501d15af4fc85e96779647",
+        "conflict_reopen_marker": "DEC04_8425_STORAGE_MANIFEST_MERGE_CONFLICT",
+        "owner_resume_marker": "DEC04_8425_MANIFEST_CONFLICT_OWNER_RESUME",
+        "resolution": "Merged current protected origin/dev (b2fec3c7f55cce1a735fbc0f11c4f173a8ea77a8) normally into published branch without rewriting published history; resolved only docs/operations/storage-manifest.json runtime_budgets by retaining both 'Telemetry durable paper account history read-failure diagnostic emitter & rate-limit state' (TELEMETRY-PAPER-ACCOUNT-HISTORY-READ-FAILURE-DIAGNOSABLE-20261204) and 'Hosted all-12 causal-chain segment artifacts, runner temp, and VM scratch (hosted-all12-chain-phase)' (DEV-HOSTED-ALL12-RECEIPT-PAIR-20261204) under their original IDs. docs/operations/problem-register.md merged cleanly; harness and workflow blobs are byte-identical to 09d3d4c32360153a5dbe38af660110b6320c166e."
+      }
     },
     "addressed_review_findings": {
       "prior_reopened_head_round1": "0a6e548a7a5c2029d2667363929aab93f4f63561",
@@ -259,10 +269,35 @@
         "command": "timeout 60 .venv-pantheon/bin/python3 -m unittest scripts.test_check_storage_manifest && timeout 60 .venv-pantheon/bin/python3 scripts/check_storage_manifest.py --output /tmp/storage-manifest-report-all12-b2f.json && bare /usr/bin/python3 stdlib+manifest-rows check && YAML/input-limit + single-authority workflow check && git diff --check origin/dev..HEAD && python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --delivery-class auto && python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
         "exit_code": 0,
         "result": "11 storage-manifest unit tests OK (3.444s); check_storage_manifest.py passed (389 entries, 0 failures); both preserved runtime_budgets rows verified with passing bound_proof (45 runtime_budgets entries total); bare /usr/bin/python3 stdlib import OK (12 canonical loops, 5 hosted phases); YAML OK (workflow_dispatch inputs=25); single-authority workflow check OK; git diff --check clean; all branch commits pass check_commit_trailers.py; merged diff_budget identical to approved 09d3d4c32 prior to evidence refresh (production +210/-12 net +198, test +1853/-17 net +1836, docs/evidence +278/-0 net +278)"
+      },
+      {
+        "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q tests/integration/l12/test_stimulus_cross_loop_deployed_e2e.py tests/unit/l12/test_hosted_stimulus_contract.py tests/unit/l12/test_hosted_domain_contract.py scripts/test_acceptance_workflows_truthful.py scripts/test_nonprod_restore_accepted_baseline.py scripts/test_ci_docs_only_change.py scripts/test_measure_hosted_storage.py",
+        "exit_code": 0,
+        "result": "272 passed, 2 skipped in 39.48s on merged head a00a1cc0693f880e341374d96d189207ecbf7046 against current origin/dev 9a93a991e35404be1baeb18b7304736506ed10e5 (the 2 skipped tests are the opt-in live-hosted gates)"
+      },
+      {
+        "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q scripts/test_isolated_l12_provider_workflow.py -k 'not (test_tempgit_multipayload_fetch_and_mismatch_guard or test_hosted_mode_is_explicit_and_mutually_exclusive or test_hosted_validation_guard_script)'",
+        "exit_code": 0,
+        "result": "22 passed, 3 deselected in 1.19s on merged head a00a1cc0693f880e341374d96d189207ecbf7046"
+      },
+      {
+        "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/registry/test_strategy_summary_page_bounded.py -k test_strategy_summary_page_cpu_reduction_over_3400_real_shape_strategy_families",
+        "exit_code": 0,
+        "result": "1 passed, 30 deselected in 11.36s locally (confirming the CI run 47298984907 job 144930119666 failure at 63.9% vs >=70% CPU reduction was runner timing noise on an unchanged registry test; Service suites (misc) also passed on origin/dev CI run 47352967328)"
+      },
+      {
+        "command": "timeout 60 .venv-pantheon/bin/python3 -m unittest scripts.test_check_storage_manifest && timeout 60 .venv-pantheon/bin/python3 scripts/check_storage_manifest.py --output /tmp/storage-manifest-report-all12-9a9.json && bare /usr/bin/python3 stdlib+manifest check && YAML/input-limit check && git diff --check origin/dev..HEAD && python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --delivery-class auto && python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+        "exit_code": 0,
+        "result": "11 storage-manifest unit tests OK (3.421s); check_storage_manifest.py passed (389 entries, 0 failures); bare /usr/bin/python3 stdlib import OK (12 canonical loops, 5 hosted phases, 45 runtime_budgets); YAML OK (workflow_dispatch inputs=25); git diff --check clean; all 11 branch commits pass check_commit_trailers.py; harness/workflow/storage-manifest blobs byte-identical to prior Codex-approved head 188b316e33aaa630eff2e37b7c01514bf8422613; diff_budget prior to evidence refresh: production +210/-12 net +198, test +1853/-17 net +1836, docs/evidence +308/-0 net +308"
       }
     ]
   },
   "residual_findings": [
+    {
+      "surface": "services/registry/test_strategy_summary_page_bounded.py::test_strategy_summary_page_cpu_reduction_over_3400_real_shape_strategy_families",
+      "register_class": "RC1 / RC3",
+      "description": "CI run 47298984907 Service suites (misc), job 144930119666, failed this unchanged registry CPU-timing benchmark at 63.9% CPU reduction vs >=70% threshold (legacy=491.10ms, bounded=177.33ms) on PR #8425 head 188b316e33aaa630eff2e37b7c01514bf8422613. PR #8425 touches zero registry files; the test passed locally (11.36s) and Service suites (misc) passed on origin/dev run 47352967328. Recorded for coordinator RC1/RC3 disposition."
+    },
     {
       "surface": "scripts/test_isolated_l12_provider_workflow.py",
       "register_class": "RC1",
