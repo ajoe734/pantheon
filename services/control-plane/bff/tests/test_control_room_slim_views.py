@@ -120,7 +120,7 @@ def test_overview_keeps_rendered_sections_and_capital_without_unused_reads(calib
     for name, surface in payload["meta"]["surfaces"].items():
         if name in OMITTED | {"management_anomalies"}:
             assert surface["status"] == "not_requested"
-        elif name not in {"management_cockpit", "capital_snapshot"}:
+        elif name != "capital_snapshot":
             assert stable(surface) == stable(full["meta"]["surfaces"][name])
     capital = data["portfolio_book_summary"]
     assert {key: capital[key] for key in CAPITAL_FIELDS} == {key: book[key] for key in CAPITAL_FIELDS}
@@ -189,6 +189,11 @@ def test_opt_in_paired_six_to_four_reads(calibrated_control_room_client):
         for route in FOUR_READS[2:]:
             assert stable(before["bodies"][route]) == stable(after["bodies"][route])
         for measurement in (before, after):
+            measurement["read_timeout_surfaces"] = {
+                route: [name for name, surface in body.get("meta", {}).get("surfaces", {}).items()
+                        if isinstance(surface, dict) and surface.get("reason") == "read_timeout"]
+                for route, body in measurement["bodies"].items()
+            }
             measurement.pop("bodies")
         rounds.append({"before": before, "after": after})
     Path(os.environ["CONTROL_ROOM_SLIM_VIEWS_OUTPUT"]).write_text(json.dumps({"rounds": rounds}, indent=2) + "\n")

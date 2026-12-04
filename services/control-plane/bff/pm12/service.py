@@ -1966,8 +1966,14 @@ def _management_portfolio_book_pool_sources(
 
 
 def _management_trading_capital_snapshot(
-    raw_personas, all_runtimes, telemetry_summaries, telemetry_by_runtime_id, *, caller_tenant, snapshot_at,
-):
+    raw_personas: List[Dict[str, Any]],
+    all_runtimes: List[Dict[str, Any]],
+    telemetry_summaries: List[Dict[str, Any]],
+    telemetry_by_runtime_id: Dict[str, Dict[str, Any]],
+    *,
+    caller_tenant: Optional[str],
+    snapshot_at: str,
+) -> Tuple[Dict[str, Any], Dict[str, Any], List[Dict[str, Any]]]:
     """Shared portfolio-book/control-room trading scope and ledger valuation."""
     from ..management_read_models.trading_performance import (
         admit_trading_scope as _admit_trading_scope,
