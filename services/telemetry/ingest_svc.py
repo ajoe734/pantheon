@@ -1127,6 +1127,70 @@ def build_postgres_event_reader(
                " ORDER BY created_at DESC, ingested_seq DESC LIMIT $3 OFFSET $4")
         return _sync(sql, clean_bid, tid, page, off)
 
+    async def _account_snapshot(binding_ids: list[str], tenant_id: str) -> dict[str, Any]:
+        """Execute history once; fetch bounded batches from one read-only cursor.
+
+        Separate binding expressions so the primary key expression uses its
+        btree and legacy aliases use payload GIN. Per-binding limits also keep
+        the planner from flattening the lateral probes into an event-type scan.
+        UNION preserves conflicting aliases for validation without duplicate rows.
+        """
+        tenant = "(payload->>'tenant_id' = $2 OR payload->'metadata'->>'tenant_id' = $2)"
+        columns = "event_id, payload, ingested_seq, created_at"
+        branches = []
+        for predicate in (
+            "payload->>'binding_id' = bid",
+            "payload @> jsonb_build_object('runtime_binding_id', bid)",
+            "payload @> jsonb_build_object('metadata', jsonb_build_object('binding_id', bid))",
+        ):
+            branches.append(
+                f"SELECT probe.* FROM unnest($1::text[]) AS ids(bid) CROSS JOIN LATERAL "
+                f"(SELECT {columns} FROM {table} WHERE {predicate} AND {tenant} "
+                "AND event_type IN ('paper_fill_simulated', 'paper_futures_settled', 'paper_corporate_action_adjusted') LIMIT 5000) probe")
+        sql = ("WITH history AS (" + " UNION ".join(branches) + "), anchors AS ("
+               f"SELECT probe.* FROM unnest($1::text[]) AS ids(bid) CROSS JOIN LATERAL "
+               f"(SELECT {columns} FROM {table} WHERE payload->>'binding_id' = bid "
+               f"AND event_type = 'pnl_snapshot' AND {tenant} "
+               "ORDER BY created_at DESC, ingested_seq DESC LIMIT 1) probe) "
+               "SELECT * FROM (SELECT * FROM history UNION SELECT * FROM anchors) account_events "
+               "ORDER BY created_at, event_id LIMIT 5000")
+        pool = await _get_pool(5.0)
+        out, size = [], 0
+        async with pool.acquire(timeout=5.0) as conn:
+            async with conn.transaction(isolation='repeatable_read', readonly=True):
+                try:
+                    cursor = await conn.cursor(sql, binding_ids, tenant_id, timeout=5.0)
+                except asyncio.TimeoutError:
+                    return {'complete': False, 'reason': 'paper_account_history_page_timeout'}
+                for _ in range(50):
+                    try:
+                        records = await cursor.fetch(100, timeout=5.0)
+                    except asyncio.TimeoutError:
+                        return {'complete': False, 'reason': 'paper_account_history_page_timeout'}
+                    for row in records:
+                        payload = row['payload']
+                        raw = payload if isinstance(payload, str) else _json.dumps(dict(payload))
+                        size += len(raw.encode('utf-8'))
+                        if size > 32 * 1024 * 1024:
+                            return {'complete': False, 'reason': 'paper_account_history_byte_limit'}
+                        event = _json.loads(raw)
+                        if event.get('event_id') != row['event_id']:
+                            return {'complete': False, 'reason': 'paper_account_history_event_id_conflict'}
+                        out.append(event)
+                    if len(records) < 100:
+                        return {'complete': True, 'events': out}
+        return {'complete': False, 'reason': 'paper_account_history_page_limit'}
+
+    def _fetch_account_snapshot(binding_ids: list[str], tenant_id: str) -> dict[str, Any]:
+        future = asyncio.run_coroutine_threadsafe(
+            asyncio.wait_for(_account_snapshot(binding_ids, tenant_id), 30.0), _ensure_loop())
+        try:
+            return future.result(timeout=30.5)
+        except concurrent.futures.TimeoutError:
+            future.cancel()
+            raise TimeoutError('paper_account_history_deadline') from None
+
+    _fetch_binding_events.paper_account_snapshot = _fetch_account_snapshot  # type: ignore[attr-defined]
     _fetch_binding_events.paper_fills = _fetch_binding_paper_fills  # type: ignore[attr-defined]
     return _fetch_event, _fetch_binding_events
 
@@ -1149,6 +1213,161 @@ class CanonicalFillHistoryReader:
     def __init__(self, retained_store: Any, binding_events: Optional[Callable[..., Any]]) -> None:
         self._retained_store = retained_store
         self._binding_events = binding_events
+
+    def complete_paper_account_history(self, binding: dict[str, Any], bindings: list[dict[str, Any]]) -> dict[str, Any]:
+        """Strict recovery read; retained-only data never asserts completeness.
+
+        The legacy cost-backfill method below retains its existing semantics.
+        This mode reuses its durable owner but refuses an incomplete book.
+        """
+        from services.execution.lean_runtime.paper_runtime import (
+            paper_account_identity, validate_corporate_action_row, verified_paper_account_lineage,
+        )
+        def incomplete(reason: str) -> dict[str, Any]:
+            return {'complete': False, 'reason': reason}
+        try:
+            identity = paper_account_identity(binding)
+            if identity['tenant_id'] == 'tenant-capacity':
+                return incomplete('paper_account_history_retention_not_guaranteed')
+            lineage = verified_paper_account_lineage(binding, bindings)
+            ids = [item['binding_id'] for item in lineage]
+            source = getattr(self._binding_events, 'paper_account_snapshot', None)
+            if not callable(source):
+                return incomplete('paper_account_durable_history_unavailable')
+            snapshot = source(ids, identity['tenant_id'])
+            if snapshot.get('complete') is not True:
+                return incomplete(snapshot.get('reason') or 'paper_account_history_incomplete')
+            rows = snapshot.get('events')
+            if not isinstance(rows, list) or len(rows) >= 5000:
+                return incomplete('paper_account_history_page_limit')
+            if not rows and len(lineage) == 1:
+                return {'complete': True, 'initial_cash': None, 'unfunded': True, 'events': [],
+                        'paper_account': identity, 'binding_lineage': ids, 'bindings': lineage}
+            seen, cash_values, fills, checkpoints, pnl_snapshots = set(), set(), [], {}, {}
+            corporate_actions_by_id: dict[str, dict[str, Any]] = {}
+            pnl_snapshot_keys: dict[str, tuple[datetime, str]] = {}
+            for event in rows:
+                meta = event.get('metadata') or {}
+                bid = event.get('binding_id') or event.get('runtime_binding_id')
+                if bid not in ids or event.get('deployment_stage') != 'paper':
+                    return incomplete('paper_account_history_identity_mismatch')
+                for key in ('tenant_id', 'runtime_id', 'capital_pool_id'):
+                    if (event.get(key) != identity[key]
+                            or meta.get(key, identity[key]) != identity[key]):
+                        return incomplete('paper_account_history_identity_mismatch')
+                if (event.get('runtime_binding_id', bid) != bid
+                        or meta.get('binding_id', bid) != bid):
+                    return incomplete('paper_account_history_identity_mismatch')
+                eid = event.get('event_id')
+                if not isinstance(eid, str) or not eid or eid in seen:
+                    return incomplete('paper_account_history_duplicate_event_id')
+                seen.add(eid)
+                if meta.get('ledger_initial_cash') is not None:
+                    if isinstance(meta['ledger_initial_cash'], bool):
+                        return incomplete('paper_account_recorded_starting_cash_invalid')
+                    cash_values.add(float(meta['ledger_initial_cash']))
+                kind = event.get('event_type')
+                if kind == 'paper_fill_simulated':
+                    fills.append(event)
+                elif kind == 'paper_futures_settled':
+                    # Fill-only cash replay cannot recreate daily margin/session
+                    # settlement state. Presence of rows alone is insufficient.
+                    return incomplete('paper_account_futures_recovery_requires_settlement_history')
+                elif kind == 'paper_corporate_action_adjusted':
+                    if meta.get('paper_account') not in (None, identity):
+                        return incomplete('paper_account_history_identity_mismatch')
+                    if meta.get('ledger_committed') is not True:
+                        return incomplete('paper_account_corporate_action_uncommitted')
+                    ca_kind = meta.get('kind')
+                    if ca_kind not in (None, 'cash_share'):
+                        return incomplete('paper_account_corporate_action_kind_unsupported')
+                    validated_ca, ca_err = validate_corporate_action_row(meta)
+                    if validated_ca is None:
+                        return incomplete(
+                            f'paper_account_{ca_err}'
+                            if ca_err and not ca_err.startswith('paper_account_')
+                            else (ca_err or 'paper_account_corporate_action_invalid')
+                        )
+                    created_at = event.get('created_at')
+                    if not isinstance(created_at, str) or not created_at.strip():
+                        return incomplete('paper_account_corporate_action_invalid')
+                    parsed_ca_at = datetime.fromisoformat(created_at.strip().replace('Z', '+00:00'))
+                    if parsed_ca_at.tzinfo is None or parsed_ca_at.utcoffset() is None:
+                        return incomplete('paper_account_corporate_action_invalid')
+                    aid = validated_ca['action_id']
+                    existing_ca = corporate_actions_by_id.get(aid)
+                    if existing_ca is not None and existing_ca != validated_ca:
+                        return incomplete('paper_account_corporate_action_conflict')
+                    corporate_actions_by_id[aid] = validated_ca
+                elif kind == 'pnl_snapshot':
+                    metrics = event.get('metrics') or {}
+                    if meta.get('paper_account') not in (None, identity):
+                        return incomplete('paper_account_history_identity_mismatch')
+                    if isinstance(metrics.get('initial_cash'), bool):
+                        return incomplete('paper_account_recorded_starting_cash_invalid')
+                    cash_values.add(float(metrics['initial_cash']))
+                    count = metrics.get('fill_count')
+                    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+                        return incomplete('paper_account_history_checkpoint_invalid')
+                    created_at = event.get('created_at')
+                    if not isinstance(created_at, str) or not created_at.strip():
+                        return incomplete('paper_account_history_checkpoint_invalid')
+                    parsed_snap_at = datetime.fromisoformat(created_at.strip().replace('Z', '+00:00'))
+                    if parsed_snap_at.tzinfo is None or parsed_snap_at.utcoffset() is None:
+                        return incomplete('paper_account_history_checkpoint_invalid')
+                    snap_key = (parsed_snap_at.astimezone(timezone.utc), eid)
+                    if bid not in pnl_snapshot_keys or snap_key > pnl_snapshot_keys[bid]:
+                        pnl_snapshot_keys[bid] = snap_key
+                        pnl_snapshots[bid] = event
+                        checkpoints[bid] = (count, bool(meta.get('paper_account')))
+                else:
+                    return incomplete('paper_account_history_event_type_unavailable')
+            if len(cash_values) != 1:
+                return incomplete('paper_account_recorded_starting_cash_unavailable')
+            # Validate each committed counter as well as the retained latest
+            # checkpoint: missing terminal fills cannot look like a new account.
+            ordered_corporate_actions = [
+                corporate_actions_by_id[aid]
+                for aid in sorted(
+                    corporate_actions_by_id,
+                    key=lambda k: (corporate_actions_by_id[k]['effective_date'], k),
+                )
+            ]
+            from services.execution.lean_runtime.paper_runtime import PaperExecutionAlgorithm
+            initial_cash = next(iter(cash_values))
+            replay = PaperExecutionAlgorithm._replay_account_fills(
+                identity, ids, fills, initial_cash,
+                pnl_snapshots=pnl_snapshots,
+                corporate_actions=ordered_corporate_actions or None,
+            )
+            for bid, (count, global_count) in checkpoints.items():
+                available = len(fills) if global_count else sum(
+                    (e.get('binding_id') or e.get('runtime_binding_id')) == bid for e in fills
+                )
+                if count > available:
+                    return incomplete('paper_account_committed_fill_history_gap')
+            ordered = sorted(fills, key=lambda e: (
+                datetime.fromisoformat(e['created_at'].replace('Z', '+00:00')).astimezone(timezone.utc), e['event_id']))
+            result = {
+                'complete': True,
+                'initial_cash': replay._initial_cash,
+                'events': ordered,
+                'paper_account': identity,
+                'binding_lineage': ids,
+                'bindings': lineage,
+            }
+            if pnl_snapshots:
+                result['pnl_snapshots'] = pnl_snapshots
+            if ordered_corporate_actions:
+                result['corporate_actions'] = ordered_corporate_actions
+            return result
+        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+            reason = str(exc) if str(exc).startswith('paper_account_') else 'paper_account_history_unreadable'
+            return incomplete(reason)
+        except TimeoutError:
+            return incomplete('paper_account_history_deadline')
+        except Exception:  # durable source failure must not fall back to retained rows
+            return incomplete('paper_account_durable_history_read_failed')
 
     def retained_paper_fill_events(
         self,

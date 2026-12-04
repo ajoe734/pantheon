@@ -56,9 +56,11 @@ def test_capability_catalog_import_order_in_fresh_process(entrypoint):
         [sys.executable, "-c", (
             f"import services.control_plane.bff.{entrypoint}; "
             "from services.control_plane.bff.tools_integrations import capability_catalog; "
+            "from integrations.openclaw.persona_agent_sync import PERSONA_AGENT_TOOL_PROFILE; "
             "assert capability_catalog.uses_persona_agent_profile("
             "{'persona_class': 'trading', 'lifecycle_state': 'paper_owner'}); "
-            "assert len(capability_catalog.tool_records()) == 4"
+            "records = capability_catalog.tool_records(); "
+            "assert [r['id'] for r in records] == list(PERSONA_AGENT_TOOL_PROFILE['allow'])"
         )],
         cwd=ROOT, capture_output=True, text=True, timeout=30,
     )

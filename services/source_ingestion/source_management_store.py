@@ -45,7 +45,86 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def _parse_iso_utc(value: Any) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+_RUNTIME_OBSERVED_REASON_SET = frozenset({"source:run_derived", "source:collector_offering"})
+
+
+def observed_snapshot_regresses(
+    existing: SourceObservedState,
+    candidate: SourceObservedState,
+) -> bool:
+    """Return True when replacing ``existing`` with ``candidate`` at the same revision would regress state.
+
+    Enforces monotonic non-regression for desired_revision, non-runtime command revisions,
+    completed receipt last_success_at, latest run completed_at, source_timestamp, and
+    collector-offering writes attempting to swap an already runtime-observed ingest_run_id
+    without strictly advancing timestamps.
+    """
+    if int(candidate.desired_revision) < int(existing.desired_revision):
+        return True
+
+    ex_reasons = set(existing.reasons or ())
+    ca_reasons = set(candidate.reasons or ())
+    if bool(_RUNTIME_OBSERVED_REASON_SET.intersection(ca_reasons)) and not bool(
+        _RUNTIME_OBSERVED_REASON_SET.intersection(ex_reasons)
+    ):
+        return True
+
+    ex_fresh = existing.freshness if isinstance(existing.freshness, Mapping) else {}
+    ca_fresh = candidate.freshness if isinstance(candidate.freshness, Mapping) else {}
+    ex_last_run = existing.last_run if isinstance(existing.last_run, Mapping) else {}
+    ca_last_run = candidate.last_run if isinstance(candidate.last_run, Mapping) else {}
+
+    ex_success = _parse_iso_utc(ex_fresh.get("last_success_at"))
+    ca_success = _parse_iso_utc(ca_fresh.get("last_success_at"))
+    if ex_success is not None and (ca_success is None or ca_success < ex_success):
+        return True
+
+    ex_run_ts = _parse_iso_utc(ex_last_run.get("completed_at"))
+    ca_run_ts = _parse_iso_utc(ca_last_run.get("completed_at"))
+    if ex_run_ts is not None and (ca_run_ts is None or ca_run_ts < ex_run_ts):
+        return True
+
+    success_advanced = ex_success is not None and ca_success is not None and ca_success > ex_success
+    ex_src_ts = _parse_iso_utc(ex_fresh.get("source_timestamp"))
+    ca_src_ts = _parse_iso_utc(ca_fresh.get("source_timestamp"))
+    if ex_src_ts is not None and not success_advanced and (ca_src_ts is None or ca_src_ts < ex_src_ts):
+        return True
+
+    ex_run_id = str(ex_last_run.get("ingest_run_id") or "").strip()
+    ca_run_id = str(ca_last_run.get("ingest_run_id") or "").strip()
+    if (
+        "source:collector_offering" in ca_reasons
+        and bool(_RUNTIME_OBSERVED_REASON_SET.intersection(ex_reasons))
+        and ex_run_id
+        and ca_run_id != ex_run_id
+    ):
+        run_advanced = ex_run_ts is not None and ca_run_ts is not None and ca_run_ts > ex_run_ts
+        if not run_advanced and not success_advanced:
+            return True
+
+    return False
+
+
 DEFAULT_MAX_OBSERVED_SNAPSHOTS_PER_INSTANCE = 100
+# Run-derived observed writes append one line each; compact the JSONL file after this many.
+OBSERVED_FILE_COMPACT_AFTER_APPENDS = 500
 
 
 def _resolve_max_observed_snapshots_per_instance(value: int | None = None) -> int:
@@ -180,6 +259,14 @@ class SourceManagementStore(ABC):
     def save_observed_snapshot(self, observed: SourceObservedState) -> None:
         """Save a source observed state snapshot."""
 
+    def save_run_observed_snapshot(self, observed: SourceObservedState) -> None:
+        """Bounded O(1) write of a run-derived observed record.
+
+        The caller reuses the instance's latest run-derived observed_revision, so this replaces
+        that one record instead of adding a revision. Backends override to avoid file rewrites.
+        """
+        self.save_observed_snapshot(observed)
+
     @abstractmethod
     def get_latest_observed_snapshot(self, source_instance_id: str) -> SourceObservedState | None:
         """Get most recent observed state snapshot for an instance."""
@@ -231,6 +318,7 @@ class JsonlSourceManagementStore(SourceManagementStore):
         self._canaries: dict[str, SourceCanaryResult] = {}  # canary_id -> canary
         self._canaries_by_instance: dict[str, list[str]] = {}  # instance_id -> [canary_id]
         self._observed: dict[str, dict[int, SourceObservedState]] = {}  # instance_id -> {obs_rev: state}
+        self._observed_appended_lines = 0
 
         self.reload()
 
@@ -293,20 +381,39 @@ class JsonlSourceManagementStore(SourceManagementStore):
                     self._canaries[can.canary_id] = can
                     self._canaries_by_instance.setdefault(can.source_instance_id, []).append(can.canary_id)
 
+            self._observed_appended_lines = 0
             if self._observed_path.exists():
+                disk_lines = 0
                 for line in self._observed_path.read_text(encoding="utf-8").splitlines():
                     if not line.strip():
                         continue
+                    disk_lines += 1
                     row = json.loads(line)
                     obs = SourceObservedState.from_dict(row["payload"])
-                    self._observed.setdefault(obs.source_instance_id, {})[obs.observed_revision] = obs
-                self._prune_observed_in_memory_unlocked()
+                    rev_map = self._observed.setdefault(obs.source_instance_id, {})
+                    existing = rev_map.get(obs.observed_revision)
+                    if existing is not None and observed_snapshot_regresses(existing, obs):
+                        continue
+                    rev_map[obs.observed_revision] = obs
+                pruned = self._prune_observed_in_memory_unlocked()
+                live = sum(len(m) for m in self._observed.values())
+                # Restore the persisted stale-line count so the disk bound survives restarts.
+                stale = disk_lines - live
+                if pruned or stale > OBSERVED_FILE_COMPACT_AFTER_APPENDS:
+                    self._rewrite_observed_file_unlocked()
+                else:
+                    self._observed_appended_lines = max(0, stale)
 
-    def _prune_observed_in_memory_unlocked(self) -> bool:
+    def _prune_observed_in_memory_unlocked(self, source_instance_id: str | None = None) -> bool:
+        """Prune to the per-instance cap; with an instance id only that instance is touched."""
         pruned_any = False
         cap = self.max_observed_snapshots_per_instance
-        for inst_id, rev_map in list(self._observed.items()):
-            if len(rev_map) > cap:
+        if source_instance_id is not None:
+            targets = [(source_instance_id, self._observed.get(source_instance_id))]
+        else:
+            targets = list(self._observed.items())
+        for _inst_id, rev_map in targets:
+            if rev_map and len(rev_map) > cap:
                 keep_revs = set(sorted(rev_map.keys())[-cap:])
                 for rev in list(rev_map.keys()):
                     if rev not in keep_revs:
@@ -613,6 +720,41 @@ class JsonlSourceManagementStore(SourceManagementStore):
                     f"{observed.source_instance_id}::{observed.observed_revision}",
                     observed.to_dict(),
                 )
+
+    def save_run_observed_snapshot(self, observed: SourceObservedState) -> None:
+        """Append-only replace of one (instance, revision) record; the loader keeps the last line.
+
+        The file is compacted once appended lines exceed a fixed bound, so a run never rewrites it.
+        Guarded against stale out-of-order writes: never overwrites a newer desired revision,
+        a newer observed revision, a non-runtime command revision, or a newer completed receipt /
+        run / source timestamp.
+        """
+        with self._thread_lock:
+            des_map = self._desired.get(observed.source_instance_id)
+            if des_map and max(des_map.keys()) > observed.desired_revision:
+                return
+            rev_map = self._observed.setdefault(observed.source_instance_id, {})
+            if rev_map:
+                max_rev = max(rev_map.keys())
+                if observed.observed_revision < max_rev:
+                    return
+                existing = rev_map.get(observed.observed_revision)
+                if existing is not None and observed_snapshot_regresses(existing, observed):
+                    return
+            rev_map[observed.observed_revision] = observed
+            # Instance-scoped prune: no fleet iteration on the ingest write path.
+            pruned = self._prune_observed_in_memory_unlocked(observed.source_instance_id)
+            self._append_line(
+                self._observed_path,
+                "source_observed_snapshot",
+                f"{observed.source_instance_id}::{observed.observed_revision}",
+                observed.to_dict(),
+            )
+            # A pruned revision (or a replaced one) leaves one stale line on disk.
+            self._observed_appended_lines += 1 + (1 if pruned else 0)
+            if self._observed_appended_lines > OBSERVED_FILE_COMPACT_AFTER_APPENDS:
+                self._rewrite_observed_file_unlocked()
+                self._observed_appended_lines = 0
 
     def get_latest_observed_snapshot(self, source_instance_id: str) -> SourceObservedState | None:
         with self._thread_lock:
@@ -1150,6 +1292,134 @@ class PostgresSourceManagementStore(SourceManagementStore):
                     observed.effective_lifecycle.value if hasattr(observed.effective_lifecycle, "value") else str(observed.effective_lifecycle),
                     json.dumps(observed.to_dict(), sort_keys=True),
                     observed.observed_at,
+                ),
+            )
+            conn.execute(
+                """
+                DELETE FROM source_ingest.source_observed_snapshots
+                WHERE source_instance_id = %s
+                  AND observed_revision NOT IN (
+                      SELECT observed_revision
+                      FROM source_ingest.source_observed_snapshots
+                      WHERE source_instance_id = %s
+                      ORDER BY observed_revision DESC
+                      LIMIT %s
+                  )
+                """,
+                (
+                    observed.source_instance_id,
+                    observed.source_instance_id,
+                    self.max_observed_snapshots_per_instance,
+                ),
+            )
+
+    def save_run_observed_snapshot(self, observed: SourceObservedState) -> None:
+        """O(1) bounded upsert + capped prune guarded against stale out-of-order writes.
+
+        Preserves the exact 2-statement bound (one guarded INSERT..ON CONFLICT DO UPDATE,
+        one instance-scoped capped DELETE). Refuses to overwrite a newer desired_revision,
+        a newer observed_revision, a non-runtime command revision, or a newer completed
+        receipt / run / source timestamp.
+        """
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO source_ingest.source_observed_snapshots
+                (source_instance_id, observed_revision, desired_revision, reconciliation_status, effective_lifecycle, payload, observed_at)
+                SELECT %s::text, %s::integer, %s::integer, %s::text, %s::text, %s::jsonb, %s::timestamptz
+                WHERE NOT EXISTS (
+                    SELECT 1
+                    FROM source_ingest.source_desired_states d
+                    WHERE d.source_instance_id = %s::text
+                      AND d.revision > %s::integer
+                )
+                  AND NOT EXISTS (
+                    SELECT 1
+                    FROM source_ingest.source_observed_snapshots newer
+                    WHERE newer.source_instance_id = %s::text
+                      AND newer.observed_revision > %s::integer
+                )
+                ON CONFLICT (source_instance_id, observed_revision) DO UPDATE SET
+                    desired_revision = EXCLUDED.desired_revision,
+                    reconciliation_status = EXCLUDED.reconciliation_status,
+                    effective_lifecycle = EXCLUDED.effective_lifecycle,
+                    payload = EXCLUDED.payload,
+                    observed_at = EXCLUDED.observed_at
+                WHERE
+                    EXCLUDED.desired_revision >= source_ingest.source_observed_snapshots.desired_revision
+                    AND (
+                        NOT (
+                            COALESCE(EXCLUDED.payload -> 'reasons', '[]'::jsonb) @> '["source:run_derived"]'::jsonb
+                            OR COALESCE(EXCLUDED.payload -> 'reasons', '[]'::jsonb) @> '["source:collector_offering"]'::jsonb
+                        )
+                        OR COALESCE(source_ingest.source_observed_snapshots.payload -> 'reasons', '[]'::jsonb) @> '["source:run_derived"]'::jsonb
+                        OR COALESCE(source_ingest.source_observed_snapshots.payload -> 'reasons', '[]'::jsonb) @> '["source:collector_offering"]'::jsonb
+                    )
+                    AND (
+                        NULLIF(source_ingest.source_observed_snapshots.payload -> 'freshness' ->> 'last_success_at', '') IS NULL
+                        OR (
+                            NULLIF(EXCLUDED.payload -> 'freshness' ->> 'last_success_at', '') IS NOT NULL
+                            AND NULLIF(EXCLUDED.payload -> 'freshness' ->> 'last_success_at', '')::timestamptz
+                                >= NULLIF(source_ingest.source_observed_snapshots.payload -> 'freshness' ->> 'last_success_at', '')::timestamptz
+                        )
+                    )
+                    AND (
+                        NULLIF(source_ingest.source_observed_snapshots.payload -> 'last_run' ->> 'completed_at', '') IS NULL
+                        OR (
+                            NULLIF(EXCLUDED.payload -> 'last_run' ->> 'completed_at', '') IS NOT NULL
+                            AND NULLIF(EXCLUDED.payload -> 'last_run' ->> 'completed_at', '')::timestamptz
+                                >= NULLIF(source_ingest.source_observed_snapshots.payload -> 'last_run' ->> 'completed_at', '')::timestamptz
+                        )
+                    )
+                    AND (
+                        NULLIF(source_ingest.source_observed_snapshots.payload -> 'freshness' ->> 'source_timestamp', '') IS NULL
+                        OR (
+                            NULLIF(EXCLUDED.payload -> 'freshness' ->> 'last_success_at', '') IS NOT NULL
+                            AND NULLIF(source_ingest.source_observed_snapshots.payload -> 'freshness' ->> 'last_success_at', '') IS NOT NULL
+                            AND NULLIF(EXCLUDED.payload -> 'freshness' ->> 'last_success_at', '')::timestamptz
+                                > NULLIF(source_ingest.source_observed_snapshots.payload -> 'freshness' ->> 'last_success_at', '')::timestamptz
+                        )
+                        OR (
+                            NULLIF(EXCLUDED.payload -> 'freshness' ->> 'source_timestamp', '') IS NOT NULL
+                            AND NULLIF(EXCLUDED.payload -> 'freshness' ->> 'source_timestamp', '')::timestamptz
+                                >= NULLIF(source_ingest.source_observed_snapshots.payload -> 'freshness' ->> 'source_timestamp', '')::timestamptz
+                        )
+                    )
+                    AND NOT (
+                        COALESCE(EXCLUDED.payload -> 'reasons', '[]'::jsonb) @> '["source:collector_offering"]'::jsonb
+                        AND (
+                            COALESCE(source_ingest.source_observed_snapshots.payload -> 'reasons', '[]'::jsonb) @> '["source:run_derived"]'::jsonb
+                            OR COALESCE(source_ingest.source_observed_snapshots.payload -> 'reasons', '[]'::jsonb) @> '["source:collector_offering"]'::jsonb
+                        )
+                        AND NULLIF(source_ingest.source_observed_snapshots.payload -> 'last_run' ->> 'ingest_run_id', '') IS NOT NULL
+                        AND NULLIF(EXCLUDED.payload -> 'last_run' ->> 'ingest_run_id', '') IS DISTINCT FROM
+                            NULLIF(source_ingest.source_observed_snapshots.payload -> 'last_run' ->> 'ingest_run_id', '')
+                        AND NOT (
+                            NULLIF(EXCLUDED.payload -> 'last_run' ->> 'completed_at', '') IS NOT NULL
+                            AND NULLIF(source_ingest.source_observed_snapshots.payload -> 'last_run' ->> 'completed_at', '') IS NOT NULL
+                            AND NULLIF(EXCLUDED.payload -> 'last_run' ->> 'completed_at', '')::timestamptz
+                                > NULLIF(source_ingest.source_observed_snapshots.payload -> 'last_run' ->> 'completed_at', '')::timestamptz
+                        )
+                        AND NOT (
+                            NULLIF(EXCLUDED.payload -> 'freshness' ->> 'last_success_at', '') IS NOT NULL
+                            AND NULLIF(source_ingest.source_observed_snapshots.payload -> 'freshness' ->> 'last_success_at', '') IS NOT NULL
+                            AND NULLIF(EXCLUDED.payload -> 'freshness' ->> 'last_success_at', '')::timestamptz
+                                > NULLIF(source_ingest.source_observed_snapshots.payload -> 'freshness' ->> 'last_success_at', '')::timestamptz
+                        )
+                    )
+                """,
+                (
+                    observed.source_instance_id,
+                    observed.observed_revision,
+                    observed.desired_revision,
+                    observed.reconciliation_status.value if hasattr(observed.reconciliation_status, "value") else str(observed.reconciliation_status),
+                    observed.effective_lifecycle.value if hasattr(observed.effective_lifecycle, "value") else str(observed.effective_lifecycle),
+                    json.dumps(observed.to_dict(), sort_keys=True),
+                    observed.observed_at,
+                    observed.source_instance_id,
+                    observed.desired_revision,
+                    observed.source_instance_id,
+                    observed.observed_revision,
                 ),
             )
             conn.execute(

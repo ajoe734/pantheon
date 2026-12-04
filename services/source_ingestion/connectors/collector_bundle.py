@@ -32,6 +32,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import tempfile
 import time
 import urllib.request
@@ -97,6 +98,20 @@ class MarketTimeEvidenceError(SourceEvidenceError):
         self.reason = reason
         self.item_id = item_id
         super().__init__(f"{reason}: collector item {item_id} {detail}")
+
+class NonMarketItemRejected(SourceEvidenceError):
+    """One non-market item fails the record/PIT contract; the rest of its bundle is still valid."""
+
+    def __init__(self, item_id: str, detail: str) -> None:
+        self.item_id = item_id
+        self.reason = "non_market_item_rejected"
+        super().__init__(f"collector item {item_id} rejected: {detail}")
+
+
+# Per-pull bound on non-market item rejections. Nothing is truncated: a pull stops before
+# a bundle whose rejections would exceed it and that bundle continues on the next pull
+# (one bundle's own rejections are always recorded whole, so progress never stalls).
+NON_MARKET_REJECTED_ITEMS_PER_PULL = 50
 
 # Configured ingestion owns persistence; tuple adapter callers retain their
 # existing eager acknowledgement contract. ContextVar isolates concurrent pulls.
@@ -384,6 +399,9 @@ class VerifiedBundle:
     # Why a producer-partial/paused bundle can be traversed without rows
     # ("superseded:<run_id>" or "market_closure:<date>"); empty = unresolved.
     resolution: str = ""
+    # Non-market item ids rejected individually (published_at after fetched_at): their raw
+    # is hash-verified in manifest order like any row but never stored or turned into a record.
+    rejected_ids: frozenset[str] = frozenset()
 
     @property
     def status(self) -> str:
@@ -425,6 +443,17 @@ REGIME_INDEX_BREADTH_DATASETS = frozenset({TW_INDEX_DATASET, TW_INDEX_OHLC_COLLE
 TW_TRADING_HOLIDAYS_DATASET = "tw_trading_holidays"
 TW_TRADING_SUSPENSION_DATASET = "tw_trading_suspension"
 SURVIVORSHIP_EVIDENCE_DATASETS = frozenset({TW_TRADING_HOLIDAYS_DATASET, TW_TRADING_SUSPENSION_DATASET})
+CORPORATE_ACTION_DATASET = "tw_corporate_action"
+CORPORATE_ACTION_RAW_CACHE_MAX_BYTES = 128 * 1024 * 1024
+CORPORATE_ACTION_RAW_CACHE_MAX_BUNDLES = 120
+CORPORATE_ACTION_RAW_CACHE_RETENTION_DAYS = 90
+CORPORATE_ACTION_KEYS = (
+    "action_id", "venue", "action_type", "effective_date", "halt_start", "halt_end_inclusive", "resume_date",
+    "previous_close", "reference_price", "ratio_as_published", "price_factor", "quantity_factor",
+    "old_par_value", "new_par_value", "official_notice_id", "official_notice_no", "official_notice_date",
+    "cash_dividend", "capital_return", "adjustment_eligible", "api_endpoint", "response_sha256", "provenance",
+    "coverage_start", "coverage_end", "report",
+)
 # Raw source values of the two datasets, kept as the official pages state them; nothing is derived.
 SURVIVORSHIP_EVIDENCE_KEYS = (
     "venue", "api_endpoint", "official_publication_ref", "holiday_name", "description", "is_closed",
@@ -445,6 +474,15 @@ MARKET_CLOSURES_FILE = "market_closures.jsonl"
 def _run_trade_date(run_id: str) -> str | None:
     match = _BUNDLE_TRADE_DATE_RE.match(run_id)
     return match.group(1) if match else None
+
+
+def _is_market_fetch_or_parse_failure(reason: Any) -> bool:
+    """True when a partial market manifest records a fetch or parse failure."""
+    text = str(reason or "").strip()
+    return (
+        text in {"fetch_failed", "parse_failed", "parse_zero"}
+        or text.startswith(("fetch_failed:", "parse_failed:"))
+    )
 
 
 def read_market_closures(state_dir: str | Path) -> list[dict[str, Any]]:
@@ -690,6 +728,15 @@ def _verify_raw_window(transport: BundleTransport, bundle: VerifiedBundle, *,
     return replace(bundle, raw_bytes=raw_bytes, verified_through=verified_through)
 
 
+def _without_rejected_raw(bundle: VerifiedBundle) -> VerifiedBundle:
+    """Drop verified raw bytes that only rejected items reference (rejected raw is never stored)."""
+    def sha(item_id: str) -> str:
+        return str(bundle.manifest_items[item_id].get("content_sha256") or "").strip().lower()
+    kept = {sha(str(row["id"]).strip()) for row in bundle.items if str(row["id"]).strip() not in bundle.rejected_ids}
+    dropped = {sha(item_id) for item_id in bundle.rejected_ids} - kept
+    return replace(bundle, raw_bytes={k: v for k, v in bundle.raw_bytes.items() if k not in dropped})
+
+
 def _read_window(transport, read_verified, wanted_ids, width, deadline, window_start, raw_bytes):
     verified_through = None
     # A separate context per worker preserves the *same* operation deadline and
@@ -815,13 +862,44 @@ def observed_from_collector_status(
     }
 
 
-def source_offering(status_doc: Mapping[str, Any] | None, source_id: str) -> dict[str, Any]:
-    """Additive host admission. Legacy status without offered retains its old behaviour."""
-    sources = (status_doc or {}).get("sources", {})
+_MISSING_SOURCE_ENTRY = object()
+
+
+def source_offering(
+    status_doc: Mapping[str, Any] | None,
+    source_id: str,
+    *,
+    has_consumed: bool = True,
+) -> dict[str, Any]:
+    """Additive host admission. Legacy status without offered retains its old behaviour.
+
+    When ``status_doc`` was read successfully (a mapping with a valid ``sources``
+    collection), has no entry for ``source_id``, and the connector has never
+    consumed a collector bundle (``has_consumed=False``), return ``offered: False``
+    with reason ``collector_source_not_installed`` so the scheduler skips it
+    without minting failed runs or DLQ rows before the host installs the source.
+    Unreadable/malformed status documents, previously consumed connectors, and
+    present entries without a boolean ``offered`` field stay fail-closed.
+    """
+    if not isinstance(status_doc, Mapping) or "sources" not in status_doc:
+        return {"offered": None, "reason": "collector_offering_unverified"}
+    sources = status_doc.get("sources")
+    source_key = str(source_id or "").strip()
     if isinstance(sources, list):
-        entry = next((s for s in sources if isinstance(s, Mapping) and s.get("source_id") == source_id), {})
+        entry: Any = next(
+            (s for s in sources if isinstance(s, Mapping) and s.get("source_id") == source_key),
+            _MISSING_SOURCE_ENTRY,
+        )
+        valid_sources = all(isinstance(s, Mapping) for s in sources)
+    elif isinstance(sources, Mapping):
+        entry = sources.get(source_key, _MISSING_SOURCE_ENTRY)
+        valid_sources = all(isinstance(v, Mapping) for v in sources.values())
     else:
-        entry = sources.get(source_id, {}) if isinstance(sources, Mapping) else {}
+        return {"offered": None, "reason": "collector_offering_unverified"}
+    if entry is _MISSING_SOURCE_ENTRY:
+        if source_key and valid_sources and not has_consumed:
+            return {"offered": False, "reason": "collector_source_not_installed"}
+        return {"offered": None, "reason": "collector_offering_unverified"}
     if not isinstance(entry, Mapping) or not isinstance(entry.get("offered"), bool):
         return {"offered": None, "reason": "collector_offering_unverified"}
     state = str(entry.get("status") or "")
@@ -1558,6 +1636,8 @@ class CollectorBundleAdapter:
         rejected: list[Mapping[str, Any]] = []
         rejected_keys: set[str] = set()
         rejected_items: list[Mapping[str, Any]] = []
+        rejection_bound_hit = False
+        pending_rejections = 0
         window_stops: dict[str, int] = {}
         remaining = max(total_cap, 1)
         unverified_pending = False
@@ -1638,8 +1718,10 @@ class CollectorBundleAdapter:
                             window_stops[key] = 0
                             continue
                 if (self.source_type == "market" and self.dataset not in PRIORITY_LATEST_DATASETS
-                        and self.dataset not in SURVIVORSHIP_EVIDENCE_DATASETS):
+                        and self.dataset not in SURVIVORSHIP_EVIDENCE_DATASETS
+                        and self.dataset != CORPORATE_ACTION_DATASET):
                     candidate = self._verified_metadata(transport, entry)
+                    metadata_bundle = candidate
                     if candidate.status == "complete":
                         kept_rows = []
                         for row in candidate.items:
@@ -1659,6 +1741,22 @@ class CollectorBundleAdapter:
                             kept_rows.append(row)
                         if len(kept_rows) != len(candidate.items):
                             metadata_bundle = replace(candidate, items=tuple(kept_rows))
+                if self.source_type != "market" and metadata_bundle is None:
+                    # An item whose published_at is after its fetched_at is rejected alone with its
+                    # reason; it is never stored. Rejected rows keep their manifest position and their
+                    # raw is hash-verified in the same ordered window as kept rows, so the existing
+                    # partial cursor (``|items=n``) carries per-item progress across read budgets.
+                    candidate = self._verified_metadata(transport, entry)
+                    rejected_ids = self._nonmarket_rejected_ids(candidate)
+                    if rejected_ids:
+                        window_rows = candidate.items[skip:skip + remaining]
+                        new = sum(1 for row in window_rows if str(row["id"]).strip() in rejected_ids)
+                        if pending_rejections and pending_rejections + new > NON_MARKET_REJECTED_ITEMS_PER_PULL:
+                            # Every rejection is recorded: this bundle waits for the next pull.
+                            rejection_bound_hit = unverified_pending = True
+                            break
+                        pending_rejections += new
+                        metadata_bundle = replace(candidate, rejected_ids=rejected_ids)
                 if self._priority_latest_enabled() and priority_state.get("items") and key <= str(priority_state.get("key") or ""):
                     metadata_bundle = metadata_bundle or self._verify_ordered_bundle(
                         transport, expected_source_id=self.source_id, entry=entry, item_window=(0, 0))
@@ -1670,10 +1768,13 @@ class CollectorBundleAdapter:
                         acknowledged_only_keys.add(key)
                         window_stops[key] = 0
                         continue
-                if self.source_id in _PRICE_HISTORY_PEERS and self.source_type == "market":
+                partial_checked = False
+                if self.source_type == "market":
                     # Resolve a producer-partial bundle from verified metadata before any raw read.
-                    metadata_bundle = metadata_bundle or self._verified_metadata(transport, entry)
-                    if metadata_bundle.status == "partial":
+                    if metadata_bundle is None and entry.get("status") in (None, "partial"):
+                        metadata_bundle = self._verified_metadata(transport, entry)
+                    if metadata_bundle is not None and metadata_bundle.status == "partial":
+                        partial_checked = True
                         early = self._resolve_partial_bundle(transport, metadata_bundle, source_entries, deadline)
                         if early is not None:
                             verified.append(replace(metadata_bundle, items=(), resolution=early[0]))
@@ -1690,7 +1791,10 @@ class CollectorBundleAdapter:
                 if metadata_bundle is not None:
                     bundle = _verify_raw_window(
                         transport, metadata_bundle, item_window=(skip, skip + remaining), deadline=deadline,
-                        raw_read_concurrency=self.history_raw_read_concurrency)
+                        raw_read_concurrency=(self.history_raw_read_concurrency
+                                              if self.source_type == "market" else 1))
+                    if bundle.rejected_ids:
+                        bundle = _without_rejected_raw(bundle)
                 else:
                     bundle = self._verify_ordered_bundle(
                         transport, expected_source_id=self.source_id, entry=entry, item_window=(skip, skip + remaining),
@@ -1707,7 +1811,11 @@ class CollectorBundleAdapter:
                 raise
             verified.append(bundle)
             window_stops[bundle.cursor] = skip + remaining
-            if bundle.status in {"partial", "paused"}:
+            if bundle.rejected_ids and all(str(row["id"]).strip() in bundle.rejected_ids
+                                           for row in bundle.items[skip:]):
+                # No deliverable row remains: traversal only, never retried forever.
+                acknowledged_only_keys.add(bundle.cursor)
+            if bundle.status in {"partial", "paused"} and not partial_checked:
                 resolution = self._resolve_partial_bundle(transport, bundle, source_entries, deadline)
                 if resolution is not None:
                     # Acknowledged without delivering its rows (traversal only, like a rejected bundle).
@@ -1739,6 +1847,8 @@ class CollectorBundleAdapter:
             if bundle.verified_through is not None:
                 stop = min(stop, bundle.verified_through)
             for row in bundle.items[skip:stop]:
+                if bundle.rejected_ids and str(row["id"]).strip() in bundle.rejected_ids:
+                    continue
                 all_records.append(self._record(bundle, row, trace_id=trace_id))
 
         # The caller's output cap covers raw + derived feature records together. Shrink the
@@ -1747,7 +1857,8 @@ class CollectorBundleAdapter:
         budget = total_cap
         while True:
             records, next_cursor, raw_plan = self._select_raw(
-                verified, all_records, cursor, budget, skips={base_cursor: partial_skip} if partial_skip else {}
+                verified, all_records, cursor, budget, skips={base_cursor: partial_skip} if partial_skip else {},
+                stops=window_stops,
             )
             cut = verified[-1] if verified and verified[-1].verified_through is not None else None
             if cut is not None and len(records) == len(all_records):
@@ -1806,12 +1917,26 @@ class CollectorBundleAdapter:
             observed = {**observed, "resolved_partial_bundles": resolved}
         if closures and not _DEFER_ACK.get():
             self._record_market_closures(closures)
+        rejected_items.extend(self._consumed_rejections(verified, next_cursor, base_cursor, partial_skip))
         if rejected_items:
             observed = {**observed, "rejected_items": rejected_items, "rejected_item_count": len(rejected_items)}
         no_new_data = bool(verified and boundary is not None
                            and all(b.cursor in acknowledged_only_keys | rejected_keys for b in verified) and complete
                            and not records and not feature_records and not feature_rejected
                            and observed["health_state"] == "healthy")
+        if ((unverified_pending or not complete) and verified and any(b.rejected_ids for b in verified)
+                and not records and not feature_records and not feature_rejected
+                and all(b.cursor in acknowledged_only_keys or b.rejected_ids for b in verified)
+                and next_cursor != cursor and _split_cursor(next_cursor)[0] == verified[-1].cursor):
+            # A verified prefix (whole bundles or the manifest-ordered rows of one) holding only
+            # rejected items was consumed before the per-pull rejection bound, the read deadline
+            # or the output cap (max_records) stopped the pull: it holds no deliverable data, so
+            # it is acknowledged and the rest continues next pull. Health stays as observed.
+            no_new_data = True
+            reason = ("collector_rejection_bound_continuation" if rejection_bound_hit
+                      else "collector_rejection_deadline_continuation" if unverified_pending
+                      else "collector_rejection_output_cap_continuation")
+            observed = {**observed, "continuation_pending": True, "reasons": (*observed["reasons"], reason)}
         if not records and not feature_records and not verified and source_entries and cursor and not partial_cursor:
             # Revalidate the exact consumed boundary over the guarded transport. No raw
             # rows are fetched here: the acknowledged cursor represents their previous
@@ -1833,9 +1958,12 @@ class CollectorBundleAdapter:
             observed = {**observed, "health_state": "degraded",
                         "reasons": (*observed["reasons"], *(f"collector_bundle_paused:{r}" for r in paused))}
         if (self.source_type == "market" and records and not complete and not paused
-                and all(b.status == "complete" for b in verified)):
+                and all(b.status == "complete"
+                        or (b.status == "partial" and bool(b.resolution) and not b.items)
+                        for b in verified)):
             # A verified prefix cut by the output/deadline budget is ready to continue.
-            # Producer partial/paused bundles wait for cadence rather than retrying hot.
+            # Resolved empty partials acknowledged by _resolve_partial_bundle count as
+            # traversed; unresolved partial/paused bundles still wait for cadence.
             observed = {**observed, "continuation_pending": True}
         result = CollectorPullResult(
             records=(*feature_records, *records),
@@ -1866,8 +1994,12 @@ class CollectorBundleAdapter:
         """Independent evidence that permits traversal of an incomplete bundle.
 
         Empty reasoned nonmarket failures need a verified later complete run.
-        Price-history partials need a later complete run for the same trade date
-        or an unscheduled closure confirmed by both venues. Other bundles wait.
+        Market empty fetch/parse-failure partials need a later verified complete
+        nonempty run of the same source (carrying rows for ``D`` when the partial
+        names ``close-D`` or ``backfill-D``); ``no_data_for_date`` partials use a
+        both-venue confirmed unscheduled closure (directly for price history, or
+        already recorded in ``market_closures.jsonl`` for Taiwan market sources).
+        Nonempty partials, paused holds, and the current incomplete boundary wait.
         """
         if (self.source_type == "social"
                 and self.source_id in {"collector-tw-threads", "collector-tw-ptt-stock"}
@@ -1905,25 +2037,122 @@ class CollectorBundleAdapter:
                 if later.status == "complete":
                     return f"superseded:{later.run_id}", None
             return None
-        if self.source_id not in _PRICE_HISTORY_PEERS:
+        if bundle.status != "partial":
             return None
         trade_day = _run_trade_date(bundle.run_id)
-        if trade_day is None:
-            return None
-        try:
-            for key, entry in source_entries:
+        reason = bundle.manifest.get("reason")
+        ordered_entries = sorted(source_entries, key=lambda pair: pair[0])
+
+        # Nonempty partials stay barriers, except the existing price-history
+        # same-trade-date late-data superseding rule (PR #7663).
+        if bundle.items:
+            if self.source_id not in _PRICE_HISTORY_PEERS or trade_day is None or reason != "late_data":
+                return None
+            for key, entry in ordered_entries:
                 if key <= bundle.cursor or _run_trade_date(str(entry.get("run_id") or "")) != trade_day:
                     continue
-                later = self._verify_ordered_bundle(
-                    transport, expected_source_id=self.source_id, entry=entry, item_window=(0, 0), deadline=deadline)
+                if entry.get("status", "complete") != "complete":
+                    continue
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("collector partial recovery exceeded the operation deadline")
+                later = self._verified_metadata(transport, entry)
                 if (later.status == "complete" and later.items
                         and {str(r.get("trade_date") or "") for r in later.items} == {trade_day}):
                     return f"superseded:{later.run_id}", None
-            if bundle.items or bundle.manifest.get("reason") != "no_data_for_date":
-                return None
-            return self._confirm_market_closure(transport, bundle, trade_day, source_entries, deadline)
-        except (SourceEvidenceError, ValueError, OSError):
             return None
+
+        # Empty partial with a fetch or parse failure: traverse only after a
+        # later verified complete nonempty bundle of the same source (carrying
+        # rows for D when the partial names a trade date close-D or backfill-D).
+        if _is_market_fetch_or_parse_failure(reason):
+            for key, entry in ordered_entries:
+                if key <= bundle.cursor or entry.get("status", "complete") != "complete":
+                    continue
+                if trade_day is not None:
+                    entry_day = _run_trade_date(str(entry.get("run_id") or ""))
+                    if entry_day is not None and entry_day != trade_day:
+                        continue
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("collector partial recovery exceeded the operation deadline")
+                later = self._verified_metadata(transport, entry)
+                if later.status != "complete" or not later.items:
+                    continue
+                if trade_day is not None:
+                    if trade_day in {str(r.get("trade_date") or "") for r in later.items}:
+                        return f"superseded:{later.run_id}", None
+                    continue
+                return f"recovered_empty_attempt:{later.run_id}", None
+            return None
+
+        if reason != "no_data_for_date" or trade_day is None:
+            return None
+        for key, entry in ordered_entries:
+            if key <= bundle.cursor or entry.get("status", "complete") != "complete":
+                continue
+            if _run_trade_date(str(entry.get("run_id") or "")) != trade_day:
+                continue
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("collector partial recovery exceeded the operation deadline")
+            later = self._verified_metadata(transport, entry)
+            if (later.status == "complete" and later.items
+                    and trade_day in {str(r.get("trade_date") or "") for r in later.items}):
+                return f"superseded:{later.run_id}", None
+        if self.source_id in _PRICE_HISTORY_PEERS:
+            try:
+                closure = self._confirm_market_closure(transport, bundle, trade_day, source_entries, deadline)
+            except TimeoutError:
+                raise
+            except (SourceEvidenceError, ValueError, OSError):
+                closure = None
+            if closure is not None:
+                return closure
+        elif self.source_id.startswith("collector-tw-") and self._has_recorded_market_closure(trade_day):
+            has_same_day_data = False
+            for _, entry in ordered_entries:
+                if _run_trade_date(str(entry.get("run_id") or "")) == trade_day and entry.get("run_id") != bundle.run_id:
+                    other = self._verified_metadata(transport, entry)
+                    if other.status == "complete" or other.items:
+                        has_same_day_data = True
+                        break
+            if not has_same_day_data:
+                for key, entry in ordered_entries:
+                    if key <= bundle.cursor or entry.get("status", "complete") != "complete":
+                        continue
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError("collector partial recovery exceeded the operation deadline")
+                    later = self._verified_metadata(transport, entry)
+                    if later.status == "complete" and later.items:
+                        return f"market_closure:{trade_day}", None
+        for key, entry in ordered_entries:
+            if key <= bundle.cursor or entry.get("status", "complete") != "complete":
+                continue
+            if _run_trade_date(str(entry.get("run_id") or "")) is not None:
+                continue
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("collector partial recovery exceeded the operation deadline")
+            later = self._verified_metadata(transport, entry)
+            if (later.status == "complete" and later.items
+                    and trade_day in {str(r.get("trade_date") or "") for r in later.items}):
+                return f"superseded:{later.run_id}", None
+        return None
+
+    def _has_recorded_market_closure(self, trade_day: str) -> bool:
+        """True when ``market_closures.jsonl`` records a both-venue closure for ``trade_day``."""
+        required_venues = set(_PRICE_HISTORY_PEERS)
+        for rec in read_market_closures(self._market_closures_path().parent):
+            if (
+                isinstance(rec, Mapping)
+                and rec.get("trade_date") == trade_day
+                and rec.get("kind") == "unscheduled_market_closure"
+                and rec.get("evidence") == "both_venues_no_data_for_date_on_scheduled_session"
+            ):
+                bundles = rec.get("bundles")
+                if isinstance(bundles, list) and all(
+                    any(isinstance(b, str) and b.startswith(f"{venue}:") for b in bundles)
+                    for venue in required_venues
+                ):
+                    return True
+        return False
 
     def _confirm_market_closure(
         self, transport: BundleTransport, bundle: VerifiedBundle, trade_day: str,
@@ -2034,6 +2263,58 @@ class CollectorBundleAdapter:
         tmp.write_text(json.dumps({"source_id": self.source_id, "cursor": result.next_cursor}), encoding="utf-8")
         os.replace(tmp, path)
 
+    def _nonmarket_pit_rejection(self, row: Mapping[str, Any]) -> NonMarketItemRejected | None:
+        """The one per-item rejection: a non-market published_at later than its fetched_at.
+
+        Times are parsed exactly as ``_record`` parses them. Every other record, connector,
+        entitlement or allowed-use fault is not a per-item rejection and still fails the pull.
+        """
+        if self.source_type == "market":
+            return None
+        item_id = str(row["id"]).strip()
+        fetched_at = _utc(row.get("fetched_at"), f"item {item_id} fetched_at")
+        published_raw = row.get("published_at")
+        published_at = _utc(published_raw, f"item {item_id} published_at", allow_rfc2822=True) if published_raw else fetched_at
+        if published_at <= fetched_at:
+            return None
+        return NonMarketItemRejected(item_id, (
+            f"available_time must be >= event_time (published_at {_iso(published_at)} "
+            f"is after fetched_at {_iso(fetched_at)})"))
+
+    def _consumed_rejections(
+        self, verified: Sequence[VerifiedBundle], next_cursor: str | None,
+        base_cursor: str | None, partial_skip: int,
+    ) -> list[dict[str, Any]]:
+        """Rejections of the rows this pull's cursor moves past, each recorded exactly once.
+
+        Bounded by NON_MARKET_REJECTED_ITEMS_PER_PULL (one bundle's verified window always
+        records whole); rows behind the cursor are re-examined and recorded by a later pull.
+        """
+        if not next_cursor:
+            return []
+        reached, reached_skip = _split_cursor(next_cursor)
+        partial = _PARTIAL_CURSOR_MARK in next_cursor
+        out: list[dict[str, Any]] = []
+        for bundle in verified:
+            if not bundle.rejected_ids or reached is None or reached < bundle.cursor:
+                continue
+            start = partial_skip if bundle.cursor == base_cursor else 0
+            end = reached_skip if (partial and reached == bundle.cursor) else len(bundle.items)
+            for row in bundle.items[start:end]:
+                exc = (self._nonmarket_pit_rejection(row)
+                       if str(row["id"]).strip() in bundle.rejected_ids else None)
+                if exc is not None:
+                    out.append({
+                        "source_id": self.source_id, "run_id": bundle.run_id, "cursor": bundle.cursor,
+                        "item_id": exc.item_id, "reason": exc.reason,
+                        "fetched_at": str(row.get("fetched_at")), "published_at": str(row.get("published_at")),
+                        "detail": str(exc)[:300]})
+        return out
+
+    def _nonmarket_rejected_ids(self, bundle: VerifiedBundle) -> frozenset[str]:
+        return frozenset(str(row["id"]).strip() for row in bundle.items
+                         if self._nonmarket_pit_rejection(row) is not None)
+
     # -- mapping ---------------------------------------------------------------
     def _record(self, bundle: VerifiedBundle, row: Mapping[str, Any], *, trace_id: str) -> SourceRecord:
         item_id = str(row["id"]).strip()
@@ -2048,6 +2329,9 @@ class CollectorBundleAdapter:
         published_at = _utc(published_raw, f"item {item_id} published_at", allow_rfc2822=True) if published_raw else fetched_at
         if self.source_type == "market" and row.get("trade_date"):
             published_at = self._market_event_time(item_id, row, published_raw, published_at, fetched_at)
+        rejection = self._nonmarket_pit_rejection(row)
+        if rejection is not None:
+            raise rejection
         text = row.get("text")
         title = str(row.get("title") or (str(text).strip()[:80] if text else "") or item_id)
         raw_ref = f"raw/{_slug(self.connector_id)}/{_slug(self.dataset)}/date={bundle.date}/bundle-{bundle.run_id}/{PurePosixPath(manifest_item['raw_path']).name}"
@@ -2133,6 +2417,11 @@ class CollectorBundleAdapter:
                 if row.get(optional) not in (None, "", [], {}):
                     metadata[optional] = row[optional]
 
+        if self.dataset == CORPORATE_ACTION_DATASET:
+            for key in CORPORATE_ACTION_KEYS:
+                if key in row:
+                    metadata[key] = row[key]
+
         if self.source_type in {"macro", "social"}:
             # Provider item labels cannot turn raw evidence into a governed row.
             metadata["dataset"] = (self.dataset if self.dataset not in {
@@ -2184,6 +2473,33 @@ class CollectorBundleAdapter:
                     market_row.setdefault(market_key, metadata[market_key])
             if self.dataset in SURVIVORSHIP_EVIDENCE_DATASETS:
                 market_row = self._survivorship_evidence_row(item_id, market_row, metadata)
+            if self.dataset == CORPORATE_ACTION_DATASET:
+                from ..corporate_action_reader import SOURCE_ID, action_id
+                from urllib.parse import urlsplit
+
+                endpoint = urlsplit(url)
+                valid_endpoint = (endpoint.scheme == "https" and endpoint.hostname in {"www.twse.com.tw", "www.tpex.org.tw"}
+                                  and endpoint.port in (None, 443) and not endpoint.username and not endpoint.password)
+                if (self.source_id != SOURCE_ID or not valid_endpoint or manifest_item.get("http_status") != 200
+                        or row.get("response_sha256") != sha):
+                    raise SourceEvidenceError("invalid official corporate-action provenance")
+                market_row.update({k: metadata[k] for k in CORPORATE_ACTION_KEYS if k in metadata})
+                market_row.update(available_time=_iso(fetched_at), bundle_run_id=bundle.run_id)
+                if row.get("dataset") == "tw_corporate_action_capture":
+                    market_row["dataset"] = metadata["dataset"] = "tw_corporate_action_capture"
+                else:
+                    expected = action_id(str(row.get("venue", "")), str(row.get("symbol", "")),
+                                         str(row.get("action_type", "")), str(row.get("effective_date", "")))
+                    if row.get("action_id") != expected:
+                        raise SourceEvidenceError("invalid official corporate-action identity")
+                    for key in ("price_factor", "quantity_factor", "previous_close", "reference_price", "old_par_value", "new_par_value"):
+                        value = row.get(key)
+                        if value is not None and (isinstance(value, bool) or not isinstance(value, (float,int))
+                                                  or not 0 < value < float("inf")):
+                            raise SourceEvidenceError("invalid corporate-action factor/price")
+                    market_row["date"] = row["effective_date"]
+                    if row.get("action_type") in {"cash_dividend", "rights_issue", "unclassified"} and row.get("adjustment_eligible"):
+                        raise SourceEvidenceError("unsupported corporate action cannot be adjustment eligible")
             exchange = str(market_row.get("exchange") or "").upper()
             if self.dataset in PRIORITY_LATEST_DATASETS and market_row.get("symbol") and exchange in {"TWSE", "TPEX"}:
                 # Same canonical identity as the official OpenAPI row, so a session's collector and
@@ -2339,7 +2655,7 @@ class CollectorBundleAdapter:
             trade_date = date.fromisoformat(str(row["trade_date"]).strip())
         except ValueError as exc:
             raise SourceEvidenceError(f"collector item {item_id} has an invalid trade_date") from exc
-        if self.dataset in SURVIVORSHIP_EVIDENCE_DATASETS:
+        if self.dataset in SURVIVORSHIP_EVIDENCE_DATASETS or self.dataset == CORPORATE_ACTION_DATASET:
             if published_at > fetched_at:
                 raise SourceEvidenceError(f"collector item {item_id} published_at is after its fetch time")
             return published_at
@@ -2415,8 +2731,21 @@ class CollectorBundleAdapter:
         cursor: str | None,
         budget: int,
         skips: Mapping[str, int] | None = None,
+        stops: Mapping[str, int] | None = None,
     ) -> tuple[list[SourceRecord], str | None, list[tuple[VerifiedBundle, Mapping[str, Any]]]]:
         skips = skips or {}
+        stops = stops or {}
+
+        def stop_of(bundle: VerifiedBundle) -> int:
+            stop = min(len(bundle.items), stops.get(bundle.cursor, len(bundle.items)))
+            return stop if bundle.verified_through is None else min(stop, bundle.verified_through)
+
+        def kept_between(bundle: VerifiedBundle, lo: int, hi: int) -> int:
+            return sum(1 for row in bundle.items[lo:hi] if str(row["id"]).strip() not in bundle.rejected_ids)
+
+        def deliverable(bundle: VerifiedBundle) -> int:
+            skip = skips.get(bundle.cursor, 0)
+            return kept_between(bundle, skip, len(bundle.items)) if bundle.rejected_ids else max(len(bundle.items) - skip, 0)
         raw_plan = [(b, {}) for b in verified if b.status != "paused"]
         next_cursor = cursor
         for bundle in verified:
@@ -2430,8 +2759,8 @@ class CollectorBundleAdapter:
         # budget is consumed partially (``<key>|items=<n>``) so a bundle bigger than the
         # public cap still makes bounded progress instead of starving every later pull.
         if len(records) < len(all_records) or len(records) < sum(
-            max(len(b.items) - skips.get(b.cursor, 0), 0) for b in verified if b.status != "paused"
-        ):
+            deliverable(b) for b in verified if b.status != "paused"
+        ) or any(b.rejected_ids and stop_of(b) < len(b.items) for b in verified if b.status != "paused"):
             kept = len(records)
             next_cursor = cursor
             running = 0
@@ -2439,6 +2768,27 @@ class CollectorBundleAdapter:
             for bundle in verified:
                 if bundle.status == "paused" and not bundle.resolution:
                     break
+                if bundle.rejected_ids:
+                    # Offsets stay in manifest order; verified rejected rows are consumed
+                    # with the kept rows around them (never past the verified window).
+                    skip_b, stop_b = skips.get(bundle.cursor, 0), stop_of(bundle)
+                    n = kept_between(bundle, skip_b, stop_b)
+                    take = min(n, kept - running)
+                    offset, seen = skip_b, 0
+                    while offset < stop_b:
+                        is_kept = str(bundle.items[offset]["id"]).strip() not in bundle.rejected_ids
+                        if is_kept and seen == take:
+                            break
+                        seen += int(is_kept)
+                        offset += 1
+                    if offset > skip_b:
+                        consumed_bundles.append(bundle)
+                        running += take
+                        next_cursor = (f"{bundle.cursor}{_PARTIAL_CURSOR_MARK}{offset}"
+                                       if offset < len(bundle.items) or bundle.unresolved_partial else bundle.cursor)
+                    if offset < len(bundle.items):
+                        break
+                    continue
                 n = max(len(bundle.items) - skips.get(bundle.cursor, 0), 0)
                 if running + n > kept:
                     take = kept - running
@@ -2586,12 +2936,195 @@ class CollectorBundleAdapter:
         tmp.write_text(json.dumps(self._boundary_ack(bundle), sort_keys=True), encoding="utf-8")
         os.replace(tmp, path)
 
+    @staticmethod
+    def _verify_local_raw_file(path: Path, *, expected_sha: str, expected_bytes: int | None) -> bytes | None:
+        try:
+            st = path.stat()
+            if not stat.S_ISREG(st.st_mode):
+                return None
+            size = st.st_size
+            if size > MAX_RAW_BYTES or (expected_bytes is not None and size != expected_bytes):
+                return None
+            data = path.read_bytes()
+        except OSError:
+            return None
+        if len(data) != size or _sha256(data) != expected_sha:
+            return None
+        return data
+
+    @staticmethod
+    def _raw_record_trade_date(data: bytes) -> str | None:
+        if not data.lstrip().startswith(b"{"):
+            return None
+        try:
+            doc = json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return None
+        if not isinstance(doc, Mapping):
+            return None
+        record = doc.get("record")
+        raw_day = record.get("trade_date") if isinstance(record, Mapping) else doc.get("trade_date")
+        text = str(raw_day or "").strip()
+        if not text:
+            compact = str(doc.get("date") or "").strip()
+            if re.fullmatch(r"\d{8}", compact):
+                text = f"{compact[:4]}-{compact[4:6]}-{compact[6:8]}"
+        return text or None
+
+    def _verify_priority_latest_inherited_raw_files(
+        self,
+        bundle: VerifiedBundle,
+        *,
+        root: Path,
+        missing: Mapping[str, tuple[str, str, int | None]],
+    ) -> bool:
+        bundle_trade_date = _bundle_trade_date(bundle.manifest, bundle.items)
+        date.fromisoformat(bundle.date)
+        raw_base = self._raw_root() / "raw" / _slug(self.connector_id) / _slug(self.dataset)
+        if not raw_base.is_dir():
+            return False
+        missing_names = {raw_name for raw_name, _, _ in missing.values()}
+        missing_shas = {sha for _, sha, _ in missing.values()}
+        candidates: list[tuple[str, Path, Mapping[str, Mapping[str, Any]], set[str], bool]] = []
+        for date_entry in os.scandir(raw_base):
+            if not date_entry.is_dir() or not date_entry.name.startswith("date="):
+                continue
+            dir_date = date_entry.name[len("date="):]
+            try:
+                date.fromisoformat(dir_date)
+            except ValueError:
+                continue
+            if dir_date < bundle_trade_date or dir_date > bundle.date:
+                continue
+            for bundle_entry in os.scandir(date_entry.path):
+                if not bundle_entry.is_dir() or not bundle_entry.name.startswith("bundle-"):
+                    continue
+                candidate_dir = Path(bundle_entry.path)
+                if candidate_dir == root:
+                    continue
+                dir_run_id = bundle_entry.name[len("bundle-"):]
+                if dir_run_id.startswith("status-recollect-"):
+                    continue
+                dir_run_day = _run_trade_date(dir_run_id)
+                if dir_run_day is not None and dir_run_day != bundle_trade_date:
+                    continue
+                try:
+                    present_files = {
+                        f.name
+                        for f in os.scandir(candidate_dir)
+                        if not f.name.startswith(".") and f.name not in ("manifest.json", "persisted_boundary.json")
+                    }
+                except OSError:
+                    continue
+                if not present_files or (
+                    not (present_files & missing_names)
+                    and not any(name.partition(".")[0].lower() in missing_shas for name in present_files)
+                ):
+                    continue
+                manifest_path = candidate_dir / "manifest.json"
+                try:
+                    mst = manifest_path.stat()
+                    if not stat.S_ISREG(mst.st_mode) or mst.st_size > MAX_MANIFEST_BYTES:
+                        continue
+                    other_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(other_manifest, dict):
+                    continue
+                if (
+                    str(other_manifest.get("source_id") or "") != self.source_id
+                    or str(other_manifest.get("status") or "") != "complete"
+                    or str(other_manifest.get("schema_version") or "") not in SUPPORTED_BUNDLE_SCHEMA_VERSIONS
+                ):
+                    continue
+                other_run_id = str(other_manifest.get("run_id") or "").strip()
+                if not other_run_id or bundle_entry.name != f"bundle-{other_run_id}":
+                    continue
+                try:
+                    other_finished = _utc(other_manifest.get("finished_at"), "finished_at")
+                    _utc(other_manifest.get("started_at"), "started_at")
+                except SourceEvidenceError:
+                    continue
+                other_cursor = _cursor_key(other_finished, other_run_id)
+                if other_cursor >= bundle.cursor:
+                    continue
+                manifest_day = str(other_manifest.get("trade_date") or "").strip()
+                if manifest_day and manifest_day != bundle_trade_date:
+                    continue
+                other_run_day = _run_trade_date(other_run_id)
+                if other_run_day is not None and other_run_day != bundle_trade_date:
+                    continue
+                other_items_raw = other_manifest.get("items")
+                if not isinstance(other_items_raw, list) or not other_items_raw:
+                    continue
+                other_items: dict[str, Mapping[str, Any]] = {}
+                shas: list[str] = []
+                valid_manifest = True
+                for raw_item in other_items_raw:
+                    if not isinstance(raw_item, Mapping):
+                        valid_manifest = False
+                        break
+                    oid = str(raw_item.get("item_id") or "").strip()
+                    osha = str(raw_item.get("content_sha256") or "").strip().lower()
+                    if not oid or oid in other_items or not re.fullmatch(r"[0-9a-f]{64}", osha):
+                        valid_manifest = False
+                        break
+                    other_items[oid] = raw_item
+                    shas.append(osha)
+                if not valid_manifest:
+                    continue
+                if compute_bundle_sha256(shas) != str(other_manifest.get("bundle_sha256") or "").lower():
+                    continue
+                day_proven_by_header = bool(manifest_day == bundle_trade_date or other_run_day == bundle_trade_date)
+                candidates.append((other_cursor, candidate_dir, other_items, present_files, day_proven_by_header))
+
+        candidates.sort(key=lambda c: c[0], reverse=True)
+        remaining = dict(missing)
+        for _, candidate_dir, other_items, present_files, day_proven_by_header in candidates:
+            if not remaining:
+                break
+            resolved_ids: list[str] = []
+            for item_id, (_, expected_sha, expected_bytes) in remaining.items():
+                other_item = other_items.get(item_id)
+                if other_item is None:
+                    continue
+                if str(other_item.get("content_sha256") or "").strip().lower() != expected_sha:
+                    continue
+                try:
+                    other_bytes = int(other_item["bytes"]) if "bytes" in other_item else None
+                    other_raw_name = PurePosixPath(_safe_raw_path(str(other_item.get("raw_path") or ""))).name
+                except (ValueError, TypeError, SourceEvidenceError):
+                    continue
+                if other_bytes is not None and expected_bytes is not None and other_bytes != expected_bytes:
+                    continue
+                if other_raw_name not in present_files:
+                    continue
+                check_bytes = expected_bytes if expected_bytes is not None else other_bytes
+                data = self._verify_local_raw_file(
+                    candidate_dir / other_raw_name,
+                    expected_sha=expected_sha,
+                    expected_bytes=check_bytes,
+                )
+                if data is None:
+                    return False
+                if not day_proven_by_header:
+                    raw_day = self._raw_record_trade_date(data)
+                    if raw_day is not None and raw_day != bundle_trade_date:
+                        continue
+                resolved_ids.append(item_id)
+            for item_id in resolved_ids:
+                del remaining[item_id]
+        return not remaining
+
     def _has_verified_boundary(self, bundle: VerifiedBundle, *, persisted_only: bool = False) -> bool:
         """A supplied cursor alone cannot prove that this exact bundle was consumed.
 
         Reuse the raw evidence written only after verification. The manifest and
         local raw hashes must still match. Configured ingestion also requires
-        the native persistence acknowledgement. No network raw reads are made.
+        the native persistence acknowledgement. For priority-latest bundles, items
+        whose content was unchanged from an earlier verified bundle of this
+        connector for the same trade date are matched by content_sha256 and size
+        against that earlier bundle's local raw file. No network raw reads are made.
         """
         root = self._raw_bundle_path(bundle)
         try:
@@ -2599,15 +3132,28 @@ class CollectorBundleAdapter:
                 return False
             if json.loads((root / "manifest.json").read_text(encoding="utf-8")) != bundle.manifest:
                 return False
-            for item in bundle.manifest_items.values():
-                path = root / PurePosixPath(_safe_raw_path(str(item["raw_path"]))).name
-                size = path.stat().st_size
-                if size > MAX_RAW_BYTES or ("bytes" in item and size != int(item["bytes"])):
-                    return False
-                if _sha256(path.read_bytes()) != str(item["content_sha256"]).lower():
-                    return False
-            return True
-        except (OSError, ValueError):
+            allow_earlier = self._priority_latest_enabled()
+            own_names = {entry.name for entry in os.scandir(root)} if allow_earlier else None
+            missing: dict[str, tuple[str, str, int | None]] = {}
+            # Individually rejected non-market items were hash-verified but never stored.
+            rejected_ids = self._nonmarket_rejected_ids(bundle)
+            for item_id, item in bundle.manifest_items.items():
+                if item_id in rejected_ids:
+                    continue
+                raw_name = PurePosixPath(_safe_raw_path(str(item["raw_path"]))).name
+                expected_sha = str(item["content_sha256"]).lower()
+                expected_bytes = int(item["bytes"]) if "bytes" in item else None
+                if own_names is None or raw_name in own_names:
+                    if self._verify_local_raw_file(
+                        root / raw_name, expected_sha=expected_sha, expected_bytes=expected_bytes
+                    ) is None:
+                        return False
+                else:
+                    missing[item_id] = (raw_name, expected_sha, expected_bytes)
+            if not missing:
+                return True
+            return self._verify_priority_latest_inherited_raw_files(bundle, root=root, missing=missing)
+        except (OSError, ValueError, TypeError, KeyError, SourceEvidenceError):
             return False
 
     def _raw_root(self) -> Path:
@@ -2641,6 +3187,188 @@ class CollectorBundleAdapter:
                 tmp = manifest_path.with_name(f".manifest.{os.getpid()}.tmp")
                 tmp.write_text(json.dumps(bundle.manifest, sort_keys=True), encoding="utf-8")
                 os.replace(tmp, manifest_path)
+        # Verification/raw caching is not accepted-ingest authority. In
+        # particular, do not publish corporate actions here or from the delivery
+        # acknowledgement: the pipeline publishes the consumer index only after
+        # the authoritative committed source receipt in pipeline.py.
+        if self.dataset == CORPORATE_ACTION_DATASET:
+            protected = {self._raw_bundle_path(bundle).resolve() for bundle, _ in plan}
+            self._prune_corporate_action_raw_bundles(protected)
+
+    @staticmethod
+    def _measure_raw_bundle_dir(bundle_dir: Path) -> tuple[int, int, bool]:
+        """Return (size_bytes, latest_mtime_ns, unreadable) for a raw bundle directory."""
+        size = 0
+        mtime_ns = 0
+        unreadable = False
+
+        def _on_walk_error(_exc: OSError) -> None:
+            nonlocal unreadable
+            unreadable = True
+
+        for dirpath, _dirnames, filenames in os.walk(bundle_dir, onerror=_on_walk_error):
+            parent = Path(dirpath)
+            for name in filenames:
+                path = parent / name
+                try:
+                    st = path.lstat()
+                except OSError:
+                    unreadable = True
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    size += st.st_size
+                    mtime_ns = max(mtime_ns, st.st_mtime_ns)
+        if mtime_ns == 0:
+            try:
+                mtime_ns = bundle_dir.lstat().st_mtime_ns
+            except OSError:
+                unreadable = True
+        return size, mtime_ns, unreadable
+
+    def _scan_corporate_action_raw_bundles(
+        self,
+        base: Path,
+        *,
+        prior_sizes: Mapping[Path, int] | None = None,
+    ) -> tuple[list[tuple[int, int, str, Path, bool]], bool]:
+        bundles: list[tuple[int, int, str, Path, bool]] = []
+        any_unreadable = False
+        try:
+            with os.scandir(base) as it:
+                date_entries = sorted(it, key=lambda entry: entry.name)
+        except FileNotFoundError:
+            return bundles, False
+        except OSError:
+            return bundles, True
+
+        for date_entry in date_entries:
+            if not date_entry.name.startswith("date="):
+                continue
+            try:
+                is_date_dir = date_entry.is_dir(follow_symlinks=True)
+            except OSError:
+                any_unreadable = True
+                continue
+            if not is_date_dir:
+                continue
+            date_dir = Path(date_entry.path)
+            try:
+                with os.scandir(date_dir) as bundle_it:
+                    bundle_entries = sorted(bundle_it, key=lambda entry: entry.name)
+            except OSError:
+                any_unreadable = True
+                continue
+            for bundle_entry in bundle_entries:
+                if not bundle_entry.name.startswith("bundle-"):
+                    continue
+                try:
+                    is_bundle_dir = bundle_entry.is_dir(follow_symlinks=True)
+                except OSError:
+                    any_unreadable = True
+                    continue
+                if not is_bundle_dir:
+                    continue
+                bundle_dir = Path(bundle_entry.path)
+                size, mtime_ns, unreadable = self._measure_raw_bundle_dir(bundle_dir)
+                if unreadable:
+                    any_unreadable = True
+                    if prior_sizes is not None:
+                        size = max(size, prior_sizes.get(bundle_dir, 0))
+                try:
+                    has_boundary = (bundle_dir / "persisted_boundary.json").is_file()
+                except OSError:
+                    has_boundary = False
+                    any_unreadable = True
+                bundles.append((mtime_ns, size, date_entry.name, bundle_dir, has_boundary))
+        return bundles, any_unreadable
+
+    def _remove_corporate_action_raw_bundle(self, bundle_dir: Path, prior_size: int) -> tuple[bool, int]:
+        """Remove a raw bundle directory and report (fully_removed, actual_remaining_bytes)."""
+        shutil.rmtree(bundle_dir, ignore_errors=True)
+        try:
+            bundle_dir.lstat()
+        except FileNotFoundError:
+            return True, 0
+        except OSError:
+            return False, prior_size
+        remaining_size, _mtime_ns, unreadable = self._measure_raw_bundle_dir(bundle_dir)
+        if unreadable:
+            remaining_size = max(remaining_size, prior_size)
+        return False, remaining_size
+
+    def _prune_corporate_action_raw_bundles(self, protected: set[Path]) -> None:
+        """Bound and clean cached corporate-action raw bundle directories only.
+
+        Keeps every bundle in the active pull plus the newest persisted boundary
+        bundle so verified no-new-data boundary checks remain intact. Only bytes
+        and bundle directories actually removed from disk are counted as reclaimed;
+        failed, partial, or unreadable scans/deletions fail closed if caps remain
+        exceeded or unverifiable.
+        """
+        base = self._raw_root() / "raw" / _slug(self.connector_id) / _slug(self.dataset)
+        bundles, initial_unreadable = self._scan_corporate_action_raw_bundles(base)
+        if initial_unreadable:
+            raise SourceEvidenceError(
+                "corporate-action raw bundle cache cap unverifiable: unreadable raw bundle cache directory"
+            )
+        if not bundles:
+            return
+        prior_sizes = {bundle_dir: size for _mtime_ns, size, _date_name, bundle_dir, _has_boundary in bundles}
+        protected_resolved = {Path(p).resolve() for p in protected}
+        persisted = [b for b in bundles if b[4]]
+        if persisted:
+            newest_persisted = max(persisted, key=lambda b: (b[2], b[0], b[3].name))
+            protected_resolved.add(newest_persisted[3].resolve())
+        total_bytes = sum(b[1] for b in bundles)
+        total_bundles = len(bundles)
+        touched_dates: set[Path] = set()
+        cutoff_ns = (
+            int((time.time() - CORPORATE_ACTION_RAW_CACHE_RETENTION_DAYS * 86400) * 1_000_000_000)
+            if CORPORATE_ACTION_RAW_CACHE_RETENTION_DAYS > 0
+            else None
+        )
+        unprotected: list[tuple[int, int, Path]] = []
+        for mtime_ns, size, _date_name, bundle_dir, _has_boundary in bundles:
+            if bundle_dir.resolve() in protected_resolved:
+                continue
+            if cutoff_ns is not None and mtime_ns < cutoff_ns:
+                removed, remaining_size = self._remove_corporate_action_raw_bundle(bundle_dir, size)
+                total_bytes = total_bytes - size + remaining_size
+                if removed:
+                    total_bundles -= 1
+                touched_dates.add(bundle_dir.parent)
+            else:
+                unprotected.append((mtime_ns, size, bundle_dir))
+        unprotected.sort(key=lambda b: (b[0], b[2].as_posix()))
+        for _mtime_ns, size, bundle_dir in unprotected:
+            if (total_bytes <= CORPORATE_ACTION_RAW_CACHE_MAX_BYTES
+                    and total_bundles <= CORPORATE_ACTION_RAW_CACHE_MAX_BUNDLES):
+                break
+            removed, remaining_size = self._remove_corporate_action_raw_bundle(bundle_dir, size)
+            total_bytes = total_bytes - size + remaining_size
+            if removed:
+                total_bundles -= 1
+            touched_dates.add(bundle_dir.parent)
+        for date_dir in touched_dates:
+            try:
+                if date_dir.is_dir() and not any(date_dir.iterdir()):
+                    date_dir.rmdir()
+            except OSError:
+                pass
+        retained, any_unreadable = self._scan_corporate_action_raw_bundles(base, prior_sizes=prior_sizes)
+        retained_bytes = sum(b[1] for b in retained)
+        retained_bundles = len(retained)
+        if (retained_bytes > CORPORATE_ACTION_RAW_CACHE_MAX_BYTES
+                or retained_bundles > CORPORATE_ACTION_RAW_CACHE_MAX_BUNDLES):
+            raise SourceEvidenceError(
+                f"corporate-action raw bundle cache cap exceeded: "
+                f"bytes={retained_bytes}/{CORPORATE_ACTION_RAW_CACHE_MAX_BYTES} "
+                f"bundles={retained_bundles}/{CORPORATE_ACTION_RAW_CACHE_MAX_BUNDLES}"
+            )
+        if any_unreadable:
+            raise SourceEvidenceError(
+                "corporate-action raw bundle cache cap unverifiable: unreadable retained bundle directory"
+            )
 
 
 @dataclass(frozen=True)

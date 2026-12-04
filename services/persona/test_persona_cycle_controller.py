@@ -1094,6 +1094,75 @@ def test_the_run_is_registered_as_a_daily_cycle_before_dispatch_and_text_proposa
     assert "decisions" not in text_only["persona_cycle"] and state["turns"] == 2
 
 
+@pytest.mark.parametrize("elapsed", [20.0, 91.0])
+def test_slow_broker_registration_records_elapsed_and_keeps_timeout_reason(system, monkeypatch, elapsed):
+    from integrations.openclaw import persona_ooda_runtime as runtime
+    controller, state, owner, _ = system
+    original = controller._broker()
+    clock = [0.0]
+    monkeypatch.setattr(regime_consumer, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    budgets = []
+
+    def post(url, body, headers, timeout):
+        budgets.append(timeout)
+        clock[0] += min(elapsed, timeout)
+        if elapsed > timeout:
+            raise TimeoutError("SECRET registration detail")
+        payload = json.loads(body)
+        registered = original.register_run(**payload)
+        return json.dumps({"run": registered}).encode()
+
+    controller.tool_broker = runtime.AdapterToolBrokerClient(
+        controller.owners.env["PANTHEON_OPENCLAW_GATEWAY_ADAPTER_URL"], "fixture-adapter-token", post=post)
+    persona = owner.list_json()[0]
+    packet = controller.consume_run(persona, "job-1", run(1))
+    cycle = packet["persona_cycle"]
+    assert budgets == [runtime.BROKER_REGISTER_TIMEOUT_SECONDS]
+    assert cycle["broker_register_elapsed_ms"] == int(min(elapsed, budgets[0]) * 1000)
+    assert "revision_broker_register_elapsed_ms" not in cycle
+    if elapsed < budgets[0]:
+        assert cycle["failure_reason"] is None
+        assert cycle["turn"]["status"] == "completed" and state["turns"] == 1
+    else:
+        assert cycle["failure_reason"] == "tool_broker_unavailable:broker_unreachable:TimeoutError"
+        assert state["turns"] == 0 and state["broker_runs"] == {}
+        assert "turn" not in cycle and cycle["tool_use"] == {}
+        assert not cycle.get("decisions")
+    assert "SECRET" not in json.dumps(packet)
+    assert read_packets(controller.path)[packet["packet_id"]]["persona_cycle"] == cycle
+    assert controller.consume_run(persona, "job-1", run(1)) == packet
+    assert len(budgets) == 1  # no registration retry for an already-consumed run
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_revision_broker_registration_keeps_separate_elapsed_even_on_failure(system, monkeypatch, fails):
+    from integrations.openclaw.persona_ooda_runtime import ToolBrokerUnavailable
+    controller, state, owner, _ = system
+    broker = controller._broker()
+    original = broker.register_run
+    clock = [0.0]
+    monkeypatch.setattr(regime_consumer, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    def register(*args, **kwargs):
+        clock[0] += 24
+        if fails:
+            raise ToolBrokerUnavailable("broker_unreachable:TimeoutError")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(broker, "register_run", register)
+    cycle = {"broker_register_elapsed_ms": 20000}
+    if fails:
+        with pytest.raises(ToolBrokerUnavailable, match="^broker_unreachable:TimeoutError$"):
+            controller._brokered_turn(owner.list_json()[0], "revision", cycle=cycle, revision=True)
+        assert state["turns"] == 0
+    else:
+        controller._brokered_turn(owner.list_json()[0], 'revision {"harness_version": 1}',
+                                 cycle=cycle, revision=True)
+        assert state["turns"] == 1
+    assert cycle["broker_register_elapsed_ms"] == 20000
+    assert cycle["revision_broker_register_elapsed_ms"] == 24000
+
+
 def test_blocked_tools_and_auth_failure_are_named_with_the_backend_used(system):
     controller, state, owner, _ = system
     from types import SimpleNamespace as NS
@@ -1201,6 +1270,9 @@ def test_proposal_case_content_is_shown_before_finalising_and_citations_bind_to_
     cycle = packet["persona_cycle"]
     assert cycle["failure_reason"] is None and packet["status"] == "closed"
     assert len(prompts) == 2 and "REMOVAL-ONLY" in prompts[1]
+    for key in ("broker_register_elapsed_ms", "revision_broker_register_elapsed_ms"):
+        assert type(cycle[key]) is int and cycle[key] >= 0
+    assert read_packets(controller.path)[packet["packet_id"]]["persona_cycle"] == cycle
     decision = cycle["decisions"][0]
     attached = cycle["case_files"][decision["case_file_id"]]
     assert attached["subject"]["decision_type"] == "member_removal"
@@ -1416,6 +1488,80 @@ process.stdout.write(JSON.stringify(out));
 """
 
 
+_NPM_TAIL_CHARS = 4000
+
+
+def _npm_attempt_report(label, cmd, result):
+    return (
+        f"[{label}] command={cmd!r} exit_code={result.returncode}\n"
+        f"--- stdout (last {_NPM_TAIL_CHARS} chars) ---\n{(result.stdout or '')[-_NPM_TAIL_CHARS:]}\n"
+        f"--- stderr (last {_NPM_TAIL_CHARS} chars) ---\n{(result.stderr or '')[-_NPM_TAIL_CHARS:]}"
+    )
+
+
+def _prepare_plugin_build(plugin_dir, run):
+    """Run npm ci (retried once after removing a partial node_modules) and npm run build.
+
+    Failures surface command, exit code and the output tails in the pytest failure message.
+    """
+    import shutil
+
+    def attempt(label, cmd):
+        result = run(cmd, cwd=plugin_dir, capture_output=True, text=True)
+        return result, _npm_attempt_report(label, cmd, result)
+
+    if not (plugin_dir / "node_modules" / ".bin" / "tsc").exists():
+        ci = ["npm", "ci", "--no-audit", "--no-fund"]
+        result, report = attempt("npm ci attempt 1", ci)
+        if result.returncode != 0:
+            shutil.rmtree(plugin_dir / "node_modules", ignore_errors=True)
+            result2, report2 = attempt("npm ci attempt 2", ci)
+            if result2.returncode != 0:
+                pytest.fail("npm ci failed twice\n" + report + "\n" + report2)
+    build = ["npm", "run", "build"]
+    result, report = attempt("npm run build", build)
+    if result.returncode != 0:
+        pytest.fail("npm run build failed\n" + report)
+
+
+def test_prepare_plugin_build_retries_npm_ci_once(tmp_path):
+    calls = []
+
+    def fake(cmd, **kw):
+        calls.append(cmd)
+        rc = 1 if len(calls) == 1 else 0
+        return SimpleNamespace(returncode=rc, stdout="out", stderr="boom" if rc else "")
+
+    (tmp_path / "node_modules").mkdir()
+    _prepare_plugin_build(tmp_path, fake)
+    assert [c[1] for c in calls] == ["ci", "ci", "run"]
+    assert not (tmp_path / "node_modules").exists()
+
+
+def test_prepare_plugin_build_fails_after_second_npm_ci_failure(tmp_path):
+    def fake(cmd, **kw):
+        return SimpleNamespace(returncode=7, stdout="", stderr="ENOTFOUND registry")
+
+    with pytest.raises(pytest.fail.Exception) as exc:
+        _prepare_plugin_build(tmp_path, fake)
+    msg = str(exc.value)
+    assert "ENOTFOUND registry" in msg and "attempt 1" in msg and "attempt 2" in msg and "exit_code=7" in msg
+
+
+def test_prepare_plugin_build_does_not_retry_build(tmp_path):
+    calls = []
+    (tmp_path / "node_modules" / ".bin").mkdir(parents=True)
+    (tmp_path / "node_modules" / ".bin" / "tsc").write_text("")
+
+    def fake(cmd, **kw):
+        calls.append(cmd)
+        return SimpleNamespace(returncode=2, stdout="", stderr="TS2322")
+
+    with pytest.raises(pytest.fail.Exception) as exc:
+        _prepare_plugin_build(tmp_path, fake)
+    assert len(calls) == 1 and "TS2322" in str(exc.value)
+
+
 @pytest.fixture
 def brokered(system, memory_service, monkeypatch, tmp_path):
     import shutil
@@ -1426,9 +1572,7 @@ def brokered(system, memory_service, monkeypatch, tmp_path):
     import uvicorn
     if not shutil.which("node") or not shutil.which("npm"):
         pytest.fail("node and npm are required for the plugin leg of this integration test")
-    if not (_PLUGIN_DIR / "node_modules" / ".bin" / "tsc").exists():
-        subprocess.run(["npm", "ci", "--no-audit", "--no-fund"], cwd=_PLUGIN_DIR, check=True, capture_output=True, text=True)
-    subprocess.run(["npm", "run", "build"], cwd=_PLUGIN_DIR, check=True, capture_output=True, text=True)
+    _prepare_plugin_build(_PLUGIN_DIR, subprocess.run)
     monkeypatch.syspath_prepend(str(_ADAPTER_DIR))
     monkeypatch.setenv("PANTHEON_OPENCLAW_AGENT_REGISTRY_LOCK", str(tmp_path / "registry.lock"))
     import main as adapter
@@ -2409,3 +2553,1139 @@ def test_revision_prompt_deduplicates_proposal_case_files_and_fits_budget():
         assert item["subject_fields"]["prior_submission"] == {
             "observe_ref": f"Observe.meeting_actions.runnable[ticket_id={tid}].prior_submission"
         }
+
+
+def test_daily_brokered_turn_wires_owner_tenant_and_original_snapshot_through_real_client_and_broker(
+    system, tmp_path, monkeypatch
+):
+    """P0-B: actual daily caller wires owner-authenticated tenant & original snapshot_id/profile_revision."""
+    from fastapi.testclient import TestClient
+    from integrations.openclaw.persona_agent_sync import (
+        PERSONA_AGENT_TOOL_PROFILE,
+        PERSONA_TOOL_PROFILE_REVISION,
+        persona_agent_runtime_policy,
+    )
+    from integrations.openclaw.persona_ooda_runtime import AdapterToolBrokerClient
+    from services.persona.write_owner import (
+        PersistentCapabilitySnapshotOwner,
+        UpsertCapabilitySnapshotRequest,
+        create_app as create_persona_app,
+    )
+
+    controller, state, owner, _ = system
+    cap_owner = PersistentCapabilitySnapshotOwner.from_json_path(tmp_path / "cap_snapshots.json")
+    cap_owner.upsert(
+        UpsertCapabilitySnapshotRequest(
+            actor_id="operator",
+            snapshot_id="snap-daily-v1",
+            persona_id="persona-cycle-test",
+            capabilities=["research_note"],
+            effective_tools=list(PERSONA_AGENT_TOOL_PROFILE["allow"]),
+            effective_workflows=["persona_daily_cycle"],
+            generated_at="2026-12-01T00:00:00Z",
+            metadata={
+                "tenant_id": TENANT_A,
+                "canonical_write_authority": "persona_service",
+                "profile_revision": PERSONA_TOOL_PROFILE_REVISION,
+            },
+        )
+    )
+    controller.owners._action_capability_owner = cap_owner
+
+    # Wire real Persona write_owner HTTP app + real PersonaToolBroker + real AdapterToolBrokerClient.
+    monkeypatch.setenv("PERSONA_SERVICE_TOKEN", "daily-persona-svc-token")
+    persona_app = create_persona_app(owner=owner, capability_owner=cap_owner)
+    persona_client = TestClient(persona_app)
+    owner_reads = []
+
+    def capability_get(persona_id: str, *, tenant_id: str, run_purpose: str, snapshot_id: str | None = None):
+        params = {"run_purpose": run_purpose}
+        if snapshot_id:
+            params["snapshot_id"] = snapshot_id
+        owner_reads.append((persona_id, tenant_id, run_purpose, snapshot_id))
+        resp = persona_client.get(
+            f"/api/personas/{persona_id}/action-capability",
+            params=params,
+            headers={"Authorization": "Bearer daily-persona-svc-token", "X-Tenant-Id": tenant_id},
+        )
+        assert resp.status_code == 200, resp.text
+        return resp.json()
+
+    def gateway_catalog_get(agent_id: str, *, session_key: str = ""):
+        return {
+            "status": "ok",
+            "runner": "anthropic/claude-sonnet-4-6",
+            "deployed_version": "2026.7.1",
+            "gateway_digest": "sha256:gw-daily-test",
+            "tools": [
+                {
+                    "name": t,
+                    "server_id": "openclaw-gateway-core" if t == "read" else "pantheon-persona-tools",
+                    "version": "2026.7.1" if t == "read" else "0.2.0",
+                    "schema_digest": f"sha256:{t}",
+                }
+                for t in PERSONA_AGENT_TOOL_PROFILE["allow"]
+            ],
+        }
+
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "openclaw-gateway-adapter"))
+    from persona_tool_broker import BrokerConfig, PersonaToolBroker
+
+    broker = PersonaToolBroker(
+        BrokerConfig(
+            enabled=True,
+            token="daily-broker-tok",
+            registry_ttl_seconds=0.0,
+            state_path=str(tmp_path / "daily_broker.sqlite3"),
+        ),
+        agent_lookup=lambda aid: (
+            {"id": aid, "tools": persona_agent_runtime_policy()["tools"]}
+            if aid == "persona-cycle-test"
+            else None
+        ),
+        memory_get=lambda *a, **kw: {"hits": []},
+        capability_get=capability_get,
+        gateway_catalog_get=gateway_catalog_get,
+    )
+
+    registered_payloads = []
+
+    def real_client_post(url: str, body: bytes, headers: dict, timeout: float) -> bytes:
+        payload = json.loads(body.decode("utf-8"))
+        registered_payloads.append(payload)
+        reg = broker.register_run(
+            payload["persona_id"],
+            payload["purpose"],
+            payload["session_user"],
+            tenant_id=payload.get("tenant_id"),
+            snapshot_id=payload.get("snapshot_id"),
+            profile_revision=payload.get("profile_revision"),
+        )
+        return json.dumps({"status": "ok", "run": reg}).encode("utf-8")
+
+    client = AdapterToolBrokerClient("http://adapter.local", "fixture-adapter-token", post=real_client_post)
+    client.run_record = broker.run_record  # type: ignore[method-assign]
+    controller.tool_broker = client
+
+    captured_snapshot = {}
+
+    def runner(persona_id: str, prompt: str, *, session_user: str):
+        # Advance the owner to snap-daily-v2 AFTER run registration to prove the session stays bound to snap-daily-v1.
+        cap_owner.upsert(
+            UpsertCapabilitySnapshotRequest(
+                actor_id="operator",
+                snapshot_id="snap-daily-v2",
+                persona_id="persona-cycle-test",
+                capabilities=["research_note"],
+                effective_tools=["read"],
+                effective_workflows=["persona_daily_cycle"],
+                generated_at="2026-12-02T00:00:00Z",
+                metadata={
+                    "tenant_id": TENANT_A,
+                    "canonical_write_authority": "persona_service",
+                    "profile_revision": "persona-tool-profile-v3",
+                },
+            )
+        )
+        session_key = f"agent:{persona_id}:openresponses-user:{session_user}"
+        auth_headers = "Bearer daily-broker-tok"
+        # Authorize and call persona_capability_snapshot through the broker.
+        auth = broker.handle(
+            authorization=auth_headers,
+            body={
+                "tool": "persona_capability_snapshot",
+                "agent_id": persona_id,
+                "run_id": "gw-daily-1",
+                "session_key": session_key,
+                "tool_call_id": "tc-snap-1",
+                "params": {},
+            },
+            authorize_only=True,
+        )
+        assert auth.status_code == 200
+        snap_resp = broker.handle(
+            authorization=auth_headers,
+            body={
+                "tool": "persona_capability_snapshot",
+                "agent_id": persona_id,
+                "run_id": "gw-daily-1",
+                "session_key": session_key,
+                "tool_call_id": "tc-snap-1",
+                "params": {},
+            },
+        )
+        assert snap_resp.status_code == 200
+        captured_snapshot["result"] = snap_resp.body["result"]
+        # Record a valid proposal so _brokered_turn completes cleanly.
+        for tc_id, tool_name, params in (
+            ("tc-mem-1", "persona_memory_recall", {"query": "daily", "bank": "own"}),
+            (
+                "tc-prop-1",
+                "persona_proposal_submit",
+                {
+                    "kind": "no_action",
+                    "reason": "Hold",
+                    "evidence_refs": [],
+                    "none_applicable_reason": "Nothing to change.",
+                },
+            ),
+        ):
+            a = broker.handle(
+                authorization=auth_headers,
+                body={
+                    "tool": tool_name,
+                    "agent_id": persona_id,
+                    "run_id": "gw-daily-1",
+                    "session_key": session_key,
+                    "tool_call_id": tc_id,
+                    "params": params,
+                },
+                authorize_only=True,
+            )
+            assert a.status_code == 200
+            c = broker.handle(
+                authorization=auth_headers,
+                body={
+                    "tool": tool_name,
+                    "agent_id": persona_id,
+                    "run_id": "gw-daily-1",
+                    "session_key": session_key,
+                    "tool_call_id": tc_id,
+                    "params": params,
+                },
+            )
+            assert c.status_code == 200
+        return SimpleNamespace(
+            status="completed",
+            persona_id=persona_id,
+            decision="done",
+            response_id="gw-daily-1",
+            to_dict=lambda: {"status": "completed"},
+        )
+
+    controller.turn_runner = runner
+    persona = owner.get("persona-cycle-test").model_dump(mode="json")
+    _, output, _ = controller._brokered_turn(persona, "daily prompt")
+    assert len(output.proposals) == 1
+    assert registered_payloads == [
+        {
+            "persona_id": "persona-cycle-test",
+            "purpose": "daily_cycle",
+            "session_user": registered_payloads[0]["session_user"],
+            "tenant_id": TENANT_A,
+            "snapshot_id": "snap-daily-v1",
+            "profile_revision": PERSONA_TOOL_PROFILE_REVISION,
+        }
+    ]
+    assert owner_reads == [("persona-cycle-test", TENANT_A, "daily_cycle", "snap-daily-v1")]
+    res = captured_snapshot["result"]
+    assert res["catalog_status"] == "verified", res
+    assert res["snapshot_id"] == "snap-daily-v1"
+    assert res["tenant_id"] == TENANT_A
+    assert res["profile_revision"] == PERSONA_TOOL_PROFILE_REVISION
+    assert res["degraded_reasons"] == []
+    assert {e["capability_id"] for e in res["effective"]} == set(PERSONA_AGENT_TOOL_PROFILE["allow"])
+
+
+def test_daily_run_capability_binding_fails_closed_on_mismatched_tenant_or_cross_tenant_snapshot(
+    system, tmp_path
+):
+    """Forged/mismatched tenant or cross-tenant snapshot never binds; missing owner evidence stays unknown."""
+    from services.persona.write_owner import (
+        PersistentCapabilitySnapshotOwner,
+        UpsertCapabilitySnapshotRequest,
+    )
+
+    controller, _, owner, _ = system
+    cap_owner = PersistentCapabilitySnapshotOwner.from_json_path(tmp_path / "cap_neg.json")
+    cap_owner.upsert(
+        UpsertCapabilitySnapshotRequest(
+            actor_id="operator",
+            snapshot_id="snap-other-tenant",
+            persona_id="persona-cycle-test",
+            capabilities=["research_note"],
+            effective_tools=["read"],
+            effective_workflows=["persona_daily_cycle"],
+            generated_at="2026-12-01T00:00:00Z",
+            metadata={
+                "tenant_id": "tenant-b",
+                "canonical_write_authority": "persona_service",
+                "profile_revision": "rev-other",
+            },
+        )
+    )
+    controller.owners._action_capability_owner = cap_owner
+    persona = owner.get("persona-cycle-test").model_dump(mode="json")
+
+    # 1. Cross-tenant snapshot is rejected while owner-authenticated tenant remains bound.
+    assert controller.owners.run_capability_binding(persona) == {"tenant_id": TENANT_A}
+
+    # 2. Forged/mismatched caller tenant_id fails closed completely (returns empty binding).
+    forged = {**persona, "tenant_id": "tenant-forged"}
+    assert controller.owners.run_capability_binding(forged) == {}
+
+    # 3. Missing/unknown persona fails closed completely.
+    assert controller.owners.run_capability_binding({"persona_id": "ghost", "tenant_id": TENANT_A}) == {}
+
+
+def test_ordinary_case_file_prompt_and_owner_entry_support_snapshot_schema_ref_and_legacy_unavailable(
+    system, tmp_path, monkeypatch
+):
+    """Gen 3 P0-B: normal build_case_file_prompt + real controller/broker/owner entry.
+
+    Proves:
+    1. No host-generated persona_capability_snapshot invocation occurs before the model runs.
+    2. Normal build_case_file_prompt guides snapshot + include_schema_ref inspection and completes
+       cleanly when the session calls snapshot -> include_schema_ref -> own recall -> proposal submit.
+    3. Legacy 3-tool sessions (no snapshot offered/called) and degraded/unavailable Gateway sessions
+       (unknown_or_degraded, effective=[]) remain operable through the same ordinary entry.
+    """
+    from integrations.openclaw.persona_agent_sync import (
+        LEGACY_PERSONA_BROKERED_TOOLS,
+        PERSONA_AGENT_TOOL_PROFILE,
+        PERSONA_TOOL_PROFILE_REVISION,
+        persona_agent_runtime_policy,
+    )
+    from integrations.openclaw.persona_ooda_runtime import AdapterToolBrokerClient
+    from services.persona.persona_cycle_controller import build_case_file_prompt
+    from services.persona.write_owner import (
+        PersistentCapabilitySnapshotOwner,
+        UpsertCapabilitySnapshotRequest,
+        create_app,
+    )
+    from fastapi.testclient import TestClient
+
+    controller, _, owner, _ = system
+    cap_owner = PersistentCapabilitySnapshotOwner.from_json_path(tmp_path / "cap_gen3.json")
+    cap_owner.upsert(
+        UpsertCapabilitySnapshotRequest(
+            actor_id="operator",
+            snapshot_id="snap-gen3-v1",
+            persona_id="persona-cycle-test",
+            capabilities=["daily_cycle", "persona_capability_snapshot", "research_note"],
+            effective_tools=list(PERSONA_AGENT_TOOL_PROFILE["allow"]),
+            effective_workflows=["persona_daily_cycle"],
+            generated_at="2026-12-03T00:00:00Z",
+            metadata={
+                "tenant_id": TENANT_A,
+                "canonical_write_authority": "persona_service",
+                "profile_revision": PERSONA_TOOL_PROFILE_REVISION,
+                "requestable_capabilities": [
+                    {
+                        "capability_id": "cap-tenant-alpha-research-query",
+                        "name": "tenant_alpha_research_query",
+                        "applicable_questions": "Governed research dataset lookup",
+                        "disclosable": True,
+                        "tenant_ids": [TENANT_A],
+                    }
+                ],
+            },
+        )
+    )
+    controller.owners._action_capability_owner = cap_owner
+    monkeypatch.setenv("PERSONA_SERVICE_TOKEN", "gen3-persona-svc-token")
+    app = create_app(owner=owner, capability_owner=cap_owner)
+    owner_http = TestClient(app)
+
+    def capability_get(persona_id: str, *, tenant_id: str, run_purpose: str, snapshot_id: str | None = None):
+        params = {"run_purpose": run_purpose}
+        if snapshot_id:
+            params["snapshot_id"] = snapshot_id
+        resp = owner_http.get(
+            f"/api/personas/{persona_id}/action-capability",
+            params=params,
+            headers={"Authorization": "Bearer gen3-persona-svc-token", "X-Tenant-Id": tenant_id},
+        )
+        assert resp.status_code == 200, resp.text
+        return resp.json()
+
+    gw_mode = {"state": "verified"}
+
+    def gateway_catalog_get(agent_id: str, *, session_key: str = ""):
+        if gw_mode["state"] == "unavailable":
+            return {
+                "status": "unavailable",
+                "reason": "gateway_rpc_unavailable",
+                "deployed_version": "unknown",
+                "gateway_digest": "unknown",
+                "tools": [],
+            }
+        return {
+            "status": "ok",
+            "runner": "anthropic/claude-sonnet-4-6",
+            "deployed_version": "2026.7.1",
+            "gateway_digest": "sha256:gw-gen3",
+            "tools": [
+                {
+                    "name": t,
+                    "server_id": "openclaw-gateway-core" if t == "read" else "pantheon-persona-tools",
+                    "version": "2026.7.1" if t == "read" else "0.2.0",
+                    "schema_digest": f"sha256:{t}",
+                    "parameters": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {"query": {"type": "string"}},
+                    },
+                }
+                for t in PERSONA_AGENT_TOOL_PROFILE["allow"]
+            ],
+        }
+
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "openclaw-gateway-adapter"))
+    from persona_tool_broker import BrokerConfig, PersonaToolBroker
+
+    agent_profile_mode = {"legacy": False}
+
+    def agent_lookup(aid: str):
+        if aid != "persona-cycle-test":
+            return None
+        if agent_profile_mode["legacy"]:
+            legacy_policy = persona_agent_runtime_policy()["tools"]
+            legacy_policy = {**legacy_policy, "allow": ["read", *LEGACY_PERSONA_BROKERED_TOOLS]}
+            return {"id": aid, "tools": legacy_policy}
+        return {"id": aid, "tools": persona_agent_runtime_policy()["tools"]}
+
+    broker = PersonaToolBroker(
+        BrokerConfig(
+            enabled=True,
+            token="gen3-broker-tok",
+            registry_ttl_seconds=0.0,
+            state_path=str(tmp_path / "gen3_broker.sqlite3"),
+        ),
+        agent_lookup=agent_lookup,
+        memory_get=lambda *a, **kw: {"hits": []},
+        capability_get=capability_get,
+        gateway_catalog_get=gateway_catalog_get,
+    )
+
+    registered_runs = []
+
+    def real_client_post(url: str, body: bytes, headers: dict, timeout: float) -> bytes:
+        payload = json.loads(body.decode("utf-8"))
+        reg = broker.register_run(
+            payload["persona_id"],
+            payload["purpose"],
+            payload["session_user"],
+            tenant_id=payload.get("tenant_id"),
+            snapshot_id=payload.get("snapshot_id"),
+            profile_revision=payload.get("profile_revision"),
+        )
+        registered_runs.append(reg)
+        return json.dumps({"status": "ok", "run": reg}).encode("utf-8")
+
+    client = AdapterToolBrokerClient("http://adapter.local", "fixture-adapter-token", post=real_client_post)
+    client.run_record = broker.run_record  # type: ignore[method-assign]
+    controller.tool_broker = client
+
+    persona = owner.get("persona-cycle-test").model_dump(mode="json")
+    open_ticket_id = "rt-action-2bebc64659c5aa1913b5e06bea047e92"
+    observe = {
+        "pool": {"digest": "d-gen3"},
+        "meeting_actions": {
+            "runnable": [
+                {
+                    "ticket_id": open_ticket_id,
+                    "meeting_id": "mtg-59471efd53feb455",
+                    "state": "open",
+                    "deliverable": "Investigate hypothesis with session-available tools",
+                    "evidence_refs": [{"ref_id": f"facts:meeting_action_ticket:{open_ticket_id}"}],
+                }
+            ]
+        },
+    }
+    case_file = {
+        "case_file_id": "cf-gen3",
+        "groups": {
+            "facts": {
+                "status": "ok",
+                "items": [{"item_id": f"facts:meeting_action_ticket:{open_ticket_id}"}],
+            }
+        },
+    }
+    prompt = build_case_file_prompt(persona, observe, case_file)
+    assert "persona_capability_snapshot" in prompt and "include_schema_ref" in prompt
+    assert open_ticket_id in prompt
+
+    def invoke_broker(persona_id: str, session_key: str, run_id: str, tc_id: str, tool_name: str, params: dict):
+        auth = broker.handle(
+            authorization="Bearer gen3-broker-tok",
+            body={
+                "tool": tool_name,
+                "agent_id": persona_id,
+                "run_id": run_id,
+                "session_key": session_key,
+                "tool_call_id": tc_id,
+                "params": params,
+            },
+            authorize_only=True,
+        )
+        assert auth.status_code == 200, auth.body
+        resp = broker.handle(
+            authorization="Bearer gen3-broker-tok",
+            body={
+                "tool": tool_name,
+                "agent_id": persona_id,
+                "run_id": run_id,
+                "session_key": session_key,
+                "tool_call_id": tc_id,
+                "params": params,
+            },
+        )
+        assert resp.status_code == 200, resp.body
+        return resp.body["result"]
+
+    # Scenario 1: Verified session uses snapshot + include_schema_ref, then own recall + proposal submit.
+    seen_schema_lookup = {}
+
+    def verified_runner(persona_id: str, received_prompt: str, *, session_user: str):
+        assert received_prompt == prompt
+        session_key = f"agent:{persona_id}:openresponses-user:{session_user}"
+        # Prove no host-generated snapshot call happened prior to model turn execution.
+        pre_record = broker.run_record(registered_runs[-1]["run_ref"])
+        assert pre_record is not None and pre_record["calls"] == []
+        snap = invoke_broker(persona_id, session_key, "gw-gen3-1", "tc-snap-1", "persona_capability_snapshot", {})
+        assert snap["snapshot_id"] == "snap-gen3-v1" and snap["catalog_status"] == "verified"
+        recall_entry = next(e for e in snap["effective"] if e["capability_id"] == "persona_memory_recall")
+        assert snap["requestable"] and snap["requestable"][0]["capability_id"] == "cap-tenant-alpha-research-query"
+        detail = invoke_broker(
+            persona_id,
+            session_key,
+            "gw-gen3-1",
+            "tc-snap-2",
+            "persona_capability_snapshot",
+            {"include_schema_ref": recall_entry["schema_ref"]},
+        )
+        seen_schema_lookup.update(detail["schema_lookup"])
+        invoke_broker(persona_id, session_key, "gw-gen3-1", "tc-mem-1", "persona_memory_recall", {"query": "open work", "bank": "own"})
+        invoke_broker(
+            persona_id,
+            session_key,
+            "gw-gen3-1",
+            "tc-prop-1",
+            "persona_proposal_submit",
+            {
+                "kind": "no_action",
+                "reason": "Checked session capability snapshot and candidate schema.",
+                "evidence_refs": [],
+                "case_file_item_ids": [f"facts:meeting_action_ticket:{open_ticket_id}"],
+            },
+        )
+        return SimpleNamespace(
+            status="completed", persona_id=persona_id, decision="done", response_id="gw-gen3-1",
+            to_dict=lambda: {"status": "completed"},
+        )
+
+    controller.turn_runner = verified_runner
+    tool_use_verified: dict = {}
+    _, out1, _ = controller._brokered_turn(persona, prompt, tool_use_verified)
+    assert len(out1.proposals) == 1
+    assert seen_schema_lookup["status"] == "found"
+    assert seen_schema_lookup["capability_id"] == "persona_memory_recall"
+    rec1 = broker.run_record(tool_use_verified["run_ref"])
+    assert [c["tool"] for c in rec1["calls"]] == [
+        "persona_capability_snapshot",
+        "persona_capability_snapshot",
+        "persona_memory_recall",
+        "persona_proposal_submit",
+    ]
+
+    # Scenario 2: Legacy 3-tool session (snapshot not offered / not called) remains completely operable.
+    agent_profile_mode["legacy"] = True
+
+    def legacy_runner(persona_id: str, received_prompt: str, *, session_user: str):
+        session_key = f"agent:{persona_id}:openresponses-user:{session_user}"
+        invoke_broker(persona_id, session_key, "gw-gen3-2", "tc-mem-legacy", "persona_memory_recall", {"query": "legacy", "bank": "own"})
+        invoke_broker(
+            persona_id,
+            session_key,
+            "gw-gen3-2",
+            "tc-prop-legacy",
+            "persona_proposal_submit",
+            {
+                "kind": "no_action",
+                "reason": "Legacy 3-tool session; persona_capability_snapshot not offered.",
+                "evidence_refs": [],
+                "none_applicable_reason": "Legacy session remains operable without dummy snapshot call.",
+            },
+        )
+        return SimpleNamespace(
+            status="completed", persona_id=persona_id, decision="done", response_id="gw-gen3-2",
+            to_dict=lambda: {"status": "completed"},
+        )
+
+    controller.turn_runner = legacy_runner
+    tool_use_legacy: dict = {}
+    _, out2, _ = controller._brokered_turn(persona, prompt, tool_use_legacy)
+    assert len(out2.proposals) == 1
+    rec2 = broker.run_record(tool_use_legacy["run_ref"])
+    assert [c["tool"] for c in rec2["calls"]] == ["persona_memory_recall", "persona_proposal_submit"]
+
+    # Scenario 3: Degraded/unavailable Gateway catalog leaves session operable with explicit unknown_or_degraded.
+    agent_profile_mode["legacy"] = False
+    gw_mode["state"] = "unavailable"
+    degraded_seen = {}
+
+    def degraded_runner(persona_id: str, received_prompt: str, *, session_user: str):
+        session_key = f"agent:{persona_id}:openresponses-user:{session_user}"
+        snap = invoke_broker(persona_id, session_key, "gw-gen3-3", "tc-snap-deg", "persona_capability_snapshot", {})
+        degraded_seen.update(snap)
+        invoke_broker(persona_id, session_key, "gw-gen3-3", "tc-mem-deg", "persona_memory_recall", {"query": "degraded", "bank": "own"})
+        invoke_broker(
+            persona_id,
+            session_key,
+            "gw-gen3-3",
+            "tc-prop-deg",
+            "persona_proposal_submit",
+            {
+                "kind": "no_action",
+                "reason": "Gateway capability catalog unavailable; reporting unverified capability state.",
+                "evidence_refs": [],
+                "none_applicable_reason": "Proceeded with offered tools while capability snapshot was degraded.",
+            },
+        )
+        return SimpleNamespace(
+            status="completed", persona_id=persona_id, decision="done", response_id="gw-gen3-3",
+            to_dict=lambda: {"status": "completed"},
+        )
+
+    controller.turn_runner = degraded_runner
+    tool_use_deg: dict = {}
+    _, out3, _ = controller._brokered_turn(persona, prompt, tool_use_deg)
+    assert len(out3.proposals) == 1
+    assert degraded_seen["catalog_status"] == "degraded"
+    assert degraded_seen["gateway_status"] == "unavailable"
+    assert degraded_seen["effective"] == []
+    assert degraded_seen["unknown_or_degraded"]
+
+
+def test_prior_governed_lessons_are_a_bounded_id_only_readback_with_a_human_next_action():
+    from services.persona import persona_cycle_controller as c
+    results = [{"lesson_candidate_id": f"lc-{i}", "status": "skipped", "reason": "human_endorsement_required"}
+               for i in range(12)]
+    results.append({"lesson_candidate_id": "lc-x", "status": "skipped", "reason": "foreign_candidate"})
+    results.append({"lesson_candidate_id": "lc-done", "status": "merged"})
+    waiting = c.lesson_endorsement_waiting({"status": "completed", "results": results}, "p-prior")
+    assert waiting["pending_count"] == 12 and waiting["human_endorsement_required_count"] == 12
+    assert waiting["non_human_pending_count"] == 0 and waiting["truncated"] is True
+    assert len(waiting["candidate_ids"]) == c.MAX_WAITING_LESSON_IDS and "lc-x" not in waiting["candidate_ids"]
+    assert len(waiting["candidates"]) == c.MAX_WAITING_LESSON_IDS
+    assert all(set(row) == {"lesson_candidate_id", "status", "reason"} for row in waiting["candidates"])
+    assert "Trade Journal review" in waiting["next_action"]
+    assert "never use meeting_action.request_input" in waiting["next_action"]
+    assert waiting["source_packet_id"] == "p-prior"
+    assert c.lesson_endorsement_waiting({"status": "unavailable", "results": []}, "p") is None
+    assert c.lesson_endorsement_waiting({"status": "completed", "results": [{"lesson_candidate_id": "a", "status": "merged"}]}, "p") is None
+    observe = {}
+    persona = {"tenant_id": "t1", "persona_id": "persona-a"}
+    snaps = {"p-prior": {"packet_id": "p-prior", "tenant_id": "t1", "persona_ids": ["persona-a"], "created_at": "2026-12-02",
+                         "persona_cycle": {"lesson_governance": {"status": "completed", "results": results[:2]}}}}
+    c.PersonaCycleController._observe_prior_lessons(persona, observe, snaps)
+    assert observe["lesson_endorsement_waiting"]["candidate_ids"] == ["lc-0", "lc-1"]
+    assert observe["lesson_endorsement_waiting"]["source_recorded_at"] == "2026-12-02"
+    other = {}
+    c.PersonaCycleController._observe_prior_lessons({"tenant_id": "t2", "persona_id": "persona-a"}, other, snaps)
+    assert other == {}
+
+
+def test_prior_governed_lessons_handles_mixed_identical_absent_and_stale_unavailable_faithfully():
+    from services.persona import persona_cycle_controller as c
+    persona = {"tenant_id": "t1", "persona_id": "persona-a"}
+
+    # Absent prior governance -> omitted, nothing fabricated.
+    obs_absent = {}
+    c.PersonaCycleController._observe_prior_lessons(persona, obs_absent, {})
+    assert obs_absent == {}
+
+    # Mixed backlog (human-only + researchable/non-human) surfaces both counts, reasons and Trade Journal guidance.
+    mixed_results = [
+        {"lesson_candidate_id": "lc-h1", "status": "skipped", "reason": "human_endorsement_required"},
+        {"lesson_candidate_id": "lc-h2", "status": "skipped", "reason": "human_endorsement_required"},
+        {"lesson_candidate_id": "lc-r1", "status": "deferred", "reason": "insufficient_supporting_episodes"},
+    ]
+    snap1 = {"packet_id": "p-day1", "tenant_id": "t1", "persona_ids": ["persona-a"], "created_at": "2026-12-01T10:00:00Z",
+             "persona_cycle": {"phase": "terminal", "lesson_governance": {"status": "completed", "results": mixed_results}}}
+    snap2 = {"packet_id": "p-day2", "tenant_id": "t1", "persona_ids": ["persona-a"], "created_at": "2026-12-02T10:00:00Z",
+             "persona_cycle": {"phase": "terminal", "lesson_governance": {"status": "completed", "results": mixed_results}}}
+    obs_mixed = {}
+    c.PersonaCycleController._observe_prior_lessons(persona, obs_mixed, {"p-day1": snap1, "p-day2": snap2})
+    w = obs_mixed["lesson_endorsement_waiting"]
+    assert w["pending_count"] == 3 and w["human_endorsement_required_count"] == 2 and w["non_human_pending_count"] == 1
+    assert w["human_endorsement_candidate_ids"] == ["lc-h1", "lc-h2"]
+    assert w["identical_to_previous"] is True and w["source_packet_id"] == "p-day2"
+    assert "Trade Journal" in w["next_action"] and "mixed:" in w["next_action"]
+
+    # CaseFile anchors expose IDs/reasons/routes without private content, plus submitted-vs-adopted work fields.
+    obs_mixed["meeting_actions"] = {
+        "runnable": [],
+        "verified_results": [{
+            "ticket_id": "rt-action-ac71eba28b4007b1941a4c4adceab910",
+            "revision": 1,
+            "state": "submitted",
+            "review_status": "submitted",
+            "accepted": False,
+            "owner": "persona-a",
+            "assignee": "persona-a",
+            "assignee_kind": "persona",
+            "meeting_id": "mtg-e585f6a827ede4d4",
+            "meeting_type": "MT-2",
+            "subject_ref": "persona:persona-a",
+            "deliverable": "Baseline lookup note",
+            "next_review": "Next MT-2 optimisation review for persona-a",
+            "evidence_refs": [{"kind": "research_note", "artifact_id": "note-1", "checksum": "c1", "excerpt": "Measured window"}],
+        }],
+    }
+    case = c._action_case_file({"groups": {"facts": {"items": [], "status": "empty"}}, "budgets": {}}, obs_mixed)
+    items = {i["item_id"]: i for i in case["groups"]["facts"]["items"]}
+    assert "facts:lesson_candidate_status:lc-h1" in items
+    assert items["facts:lesson_candidate_status:lc-h1"]["subject_fields"]["next_owner_route"] == "operator_trade_journal_review"
+    assert items["facts:lesson_candidate_status:lc-r1"]["subject_fields"]["next_owner_route"] == "persona_research_or_owner_followup"
+    assert "private content not shared" in items["facts:lesson_candidate_status:lc-h1"]["excerpt"]
+    work_item = items["facts:meeting_action_result:rt-action-ac71eba28b4007b1941a4c4adceab910"]
+    assert work_item["subject_fields"]["meeting_type"] == "MT-2"
+    assert work_item["subject_fields"]["subject_ref"] == "persona:persona-a"
+    assert work_item["subject_fields"]["awaiting_chair_review"] is True
+    assert "[awaiting_chair_review; not_adopted]" in work_item["excerpt"]
+
+    # Latest unavailable governance does NOT silently serve stale older candidates or fabricate IDs.
+    snap3_unavail = {"packet_id": "p-day3", "tenant_id": "t1", "persona_ids": ["persona-a"], "created_at": "2026-12-03T10:00:00Z",
+                     "persona_cycle": {"phase": "terminal", "lesson_governance": {"status": "unavailable", "reason": "memory_timeout", "results": []}}}
+    obs_stale = {}
+    c.PersonaCycleController._observe_prior_lessons(persona, obs_stale, {"p-day2": snap2, "p-day3": snap3_unavail})
+    assert obs_stale["lesson_endorsement_waiting"]["status"] == "unavailable"
+    assert obs_stale["lesson_endorsement_waiting"]["source_packet_id"] == "p-day3"
+    assert "candidate_ids" not in obs_stale["lesson_endorsement_waiting"]
+
+
+def test_lesson_candidate_cannot_use_meeting_action_request_input_and_today_govern_reaches_next_turn(system):
+    from services.persona.meeting_triggers import MeetingTriggerConfig, MeetingTriggers
+    controller, state, owner, _ = system
+    persona = next(p for p in owner.list_json() if p["persona_id"] == "persona-cycle-test")
+    opened = []
+
+    class _FourHumanLessons:
+        def stage(self, *_a, **_kw):
+            return {"status": "completed", "staged": []}
+
+        def convert(self, *_a, **_kw):
+            return []
+
+        def govern(self, *_a, **_kw):
+            return {
+                "status": "completed",
+                "results": [
+                    {"lesson_candidate_id": f"lc-human-{i}", "status": "skipped", "reason": "human_endorsement_required"}
+                    for i in range(4)
+                ],
+            }
+
+    controller.lesson_cycle = _FourHumanLessons()
+    controller.meeting_triggers = MeetingTriggers(
+        config=MeetingTriggerConfig(),
+        opener=lambda **kw: opened.append(kw) or {"meeting_id": f"m-{len(opened)}", "status": "convened"},
+        now=lambda: datetime(2026, 11, 22, 10, tzinfo=timezone.utc),  # Sunday: no MT-1/MT-3
+    )
+    # Day 1: post-turn govern produces 4 human-only pending lessons -> NO MT-2 auto-opened today.
+    p1 = controller.consume_run(persona, "job-1", run(101))
+    assert p1["persona_cycle"]["failure_reason"] is None
+    assert not [c for c in opened if c.get("meeting_type") == "MT-2"]
+    assert any(n.get("meeting_type") == "MT-2" and n.get("reason") == "lesson_backlog_for_persona_prompt"
+               for n in p1["persona_cycle"]["meetings"]["not_fired"])
+
+    # Day 2: yesterday's govern result reaches today's Observe/CaseFile prompt before the model turn.
+    # Also prove a bogus meeting_action.request_input targeting a lesson candidate ID is REJECTED (Research tickets only).
+    state["answer"] = {
+        "orient": "Four human-only lesson candidates await review.",
+        "proposals": [{
+            "kind": "meeting_action",
+            "reason": "Ask human to endorse lesson lc-human-0",
+            "evidence_refs": [],
+            "case_file_item_ids": ["facts:lesson_candidate_status:lc-human-0"],
+            "parameters": {"ticket_id": "lc-human-0", "action": "request_input", "missing_requirement": "Endorse lesson"},
+        }],
+    }
+    p2 = controller.consume_run(persona, "job-1", run(102))
+    prompt2 = state["prompts"][persona["persona_id"]]
+    assert "lesson_endorsement_waiting" in prompt2 and "lc-human-0" in prompt2
+    assert "facts:lesson_candidate_status:lc-human-0" in prompt2
+    assert p2["persona_cycle"]["decisions"][0]["status"] == "rejected"
+    assert p2["persona_cycle"]["decisions"][0]["reason"] == "assigned_ticket_and_citation_required"
+    assert not [c for c in opened if c.get("meeting_type") == "MT-2"]
+
+
+def test_research_readonly_pilot_stays_outside_daily_cycle_cohort_and_fails_closed_on_escalation(
+    tmp_path, monkeypatch
+):
+    """An opted-in research_readonly pilot stays out of daily trading cohorts and schedules, and revokes fail-closed."""
+    from fastapi.testclient import TestClient
+    from services.persona.persona_cycle_controller import is_daily_cycle_persona
+    from services.persona.write_owner import (
+        PersistentCapabilitySnapshotOwner,
+        PersistentPersonaOwner,
+        create_app,
+    )
+
+    monkeypatch.setenv("PANTHEON_PERSONA_SERVICE_TOKEN", "test-persona-svc-tok")
+    monkeypatch.setenv("PANTHEON_PERSONA_READ_AUTH_REQUIRED", "true")
+    monkeypatch.setenv("PANTHEON_PERSONA_MUTATION_AUTH_REQUIRED", "true")
+    persona_owner = PersistentPersonaOwner.from_json_path(tmp_path / "personas.json")
+    cap_owner = PersistentCapabilitySnapshotOwner.from_json_path(tmp_path / "caps.json")
+    client = TestClient(create_app(persona_owner, capability_owner=cap_owner))
+    svc_hdr = {"Authorization": "Bearer test-persona-svc-tok"}
+
+    # 1. Create opted-in research_readonly pilot in separate tenant (draft -> research_only).
+    created = client.post(
+        "/api/personas",
+        headers=svc_hdr,
+        json={
+            "actor_id": "operator-bff",
+            "persona_id": "persona-p0b-ro-pilot",
+            "name": "P0-B Research Readonly Pilot",
+            "mandate": "Read-only capability snapshot acceptance",
+            "lifecycle_state": "draft",
+            "tenant_id": "pantheon-dev",
+            "metadata": {
+                "research_readonly_enabled": True,
+                "execution_authority": "none",
+            },
+        },
+    )
+    assert created.status_code == 201, created.text
+    adv = client.patch(
+        "/api/personas/persona-p0b-ro-pilot/lifecycle",
+        headers=svc_hdr,
+        json={"actor_id": "operator-bff", "target_state": "research_only"},
+    )
+    assert adv.status_code == 200, adv.text
+    pilot = adv.json()
+
+    # Pilot MUST stay outside trading cohorts / daily-cycle schedules.
+    assert is_daily_cycle_persona(pilot) is False
+
+    # Advancing a research_readonly persona beyond research_only (e.g. consultable) is refused.
+    escalate = client.patch(
+        "/api/personas/persona-p0b-ro-pilot/lifecycle",
+        headers=svc_hdr,
+        json={"actor_id": "operator-bff", "target_state": "consultable"},
+    )
+    assert escalate.status_code in (403, 422)
+
+    # Upserting a research_readonly snapshot with native read, proposal_submit, or memory_recall is refused 422.
+    for bad_snap_id, bad_tools in (
+        ("cap-ro-bad-proposal", ["persona_capability_snapshot", "persona_proposal_submit"]),
+        ("cap-ro-bad-read", ["read", "persona_capability_snapshot"]),
+    ):
+        bad_snap = client.put(
+            f"/api/personas/persona-p0b-ro-pilot/capability-snapshots/{bad_snap_id}",
+            headers=svc_hdr,
+            json={
+                "actor_id": "operator-bff",
+                "snapshot_id": bad_snap_id,
+                "persona_id": "persona-p0b-ro-pilot",
+                "capabilities": ["research_readonly"],
+                "effective_tools": bad_tools,
+                "restrictions": ["read_only"],
+                "generated_at": "2026-12-04T00:00:00Z",
+                "metadata": {"scope": "research_readonly", "tenant_id": "pantheon-dev"},
+            },
+        )
+        assert bad_snap.status_code == 422
+
+    # Valid bounded snapshot-only research_readonly snapshot succeeds.
+    good_snap = client.put(
+        "/api/personas/persona-p0b-ro-pilot/capability-snapshots/cap-ro-v1",
+        headers=svc_hdr,
+        json={
+            "actor_id": "operator-bff",
+            "snapshot_id": "cap-ro-v1",
+            "persona_id": "persona-p0b-ro-pilot",
+            "capabilities": ["research_readonly"],
+            "effective_tools": ["persona_capability_snapshot"],
+            "restrictions": ["read_only", "no_trading", "no_proposal_submit"],
+            "generated_at": "2026-12-04T00:00:00Z",
+            "metadata": {"scope": "research_readonly", "tenant_id": "pantheon-dev"},
+        },
+    )
+    assert good_snap.status_code == 200, good_snap.text
+
+    # daily_cycle action-capability STILL fails closed (advisory_only / not enrolled).
+    ac_daily = client.get(
+        "/api/personas/persona-p0b-ro-pilot/action-capability",
+        params={"run_purpose": "daily_cycle"},
+        headers={**svc_hdr, "X-Tenant-Id": "pantheon-dev"},
+    )
+    assert ac_daily.status_code == 200
+    assert ac_daily.json()["status"] == "advisory_only"
+    assert ac_daily.json()["executable"] is False
+    assert ac_daily.json()["effective_tools"] == []
+
+    # research_readonly action-capability succeeds strictly within bounded snapshot-only scope.
+    ac_ro = client.get(
+        "/api/personas/persona-p0b-ro-pilot/action-capability",
+        params={"run_purpose": "research_readonly", "snapshot_id": "cap-ro-v1"},
+        headers={**svc_hdr, "X-Tenant-Id": "pantheon-dev"},
+    )
+    assert ac_ro.status_code == 200
+    body = ac_ro.json()
+    assert body["status"] == "allowed"
+    assert body["executable"] is True
+    assert body["can_mutate_trading_state"] is False
+    assert body["can_be_assigned"] is False
+    assert body["can_receive_persona_action"] is False
+    assert body["effective_tools"] == ["persona_capability_snapshot"]
+
+    # Cross-tenant read returns 404.
+    assert client.get(
+        "/api/personas/persona-p0b-ro-pilot/action-capability",
+        params={"run_purpose": "research_readonly", "snapshot_id": "cap-ro-v1"},
+        headers={**svc_hdr, "X-Tenant-Id": "tenant-dev"},
+    ).status_code == 404
+
+    # Disabling research_readonly_enabled immediately fails closed.
+    disable = client.patch(
+        "/api/personas/persona-p0b-ro-pilot",
+        headers=svc_hdr,
+        json={"actor_id": "operator-bff", "metadata": {"research_readonly_enabled": False}},
+    )
+    assert disable.status_code == 200
+    ac_disabled = client.get(
+        "/api/personas/persona-p0b-ro-pilot/action-capability",
+        params={"run_purpose": "research_readonly", "snapshot_id": "cap-ro-v1"},
+        headers={**svc_hdr, "X-Tenant-Id": "pantheon-dev"},
+    )
+    assert ac_disabled.status_code == 200
+    assert ac_disabled.json()["status"] == "advisory_only"
+    assert ac_disabled.json()["reason"] == "research_readonly_not_enabled"
+    assert ac_disabled.json()["executable"] is False
+
+    # Re-enabling then suspending the persona immediately revokes research_readonly.
+    assert client.patch(
+        "/api/personas/persona-p0b-ro-pilot",
+        headers=svc_hdr,
+        json={"actor_id": "operator-bff", "metadata": {"research_readonly_enabled": True}},
+    ).status_code == 200
+    suspend = client.patch(
+        "/api/personas/persona-p0b-ro-pilot",
+        headers=svc_hdr,
+        json={"actor_id": "operator-bff", "status": "suspended"},
+    )
+    assert suspend.status_code == 200
+    ac_suspended = client.get(
+        "/api/personas/persona-p0b-ro-pilot/action-capability",
+        params={"run_purpose": "research_readonly", "snapshot_id": "cap-ro-v1"},
+        headers={**svc_hdr, "X-Tenant-Id": "pantheon-dev"},
+    )
+    assert ac_suspended.status_code == 200
+    assert ac_suspended.json()["status"] == "suspended"
+    assert ac_suspended.json()["executable"] is False
+
+
+def test_evaluate_participant_action_capability_consolidates_research_readonly_and_preserves_daily_boundaries():
+    """Single shared resolver evaluates research_readonly (including policy/data gates) without duplicate evaluator."""
+    from datetime import datetime, timezone
+    import services.persona.write_owner as write_owner_mod
+    from services.control_plane.persona.persona_policy_resolver import (
+        PersonaPolicyResolver,
+        ToolProfile,
+        evaluate_participant_action_capability,
+    )
+
+    assert not hasattr(write_owner_mod, "_evaluate_research_readonly_action_capability")
+
+    gated_source = {
+        "dataset": "tw_price_daily",
+        "source_class": "live_pull",
+        "connector_candidates": ["twse"],
+        "policy_gates": [
+            "no_live_capital",
+            "require_connector_approved",
+            "require_schedule_active",
+            "require_source_health_ok",
+        ],
+    }
+    ro_persona = {
+        "persona_id": "persona-ro-shared-eval",
+        "tenant_id": "pantheon-dev",
+        "status": "active",
+        "lifecycle_state": "research_only",
+        "required_data_sources": [gated_source],
+        "metadata": {
+            "research_readonly_enabled": True,
+            "execution_authority": "none",
+        },
+    }
+    ro_snapshot = {
+        "snapshot_id": "cap-ro-shared-1",
+        "persona_id": "persona-ro-shared-eval",
+        "capabilities": ["research_readonly"],
+        "allowed_capabilities": ["research_readonly"],
+        "effective_tools": ["persona_capability_snapshot"],
+        "effective_workflows": [],
+        "restrictions": ["read_only", "no_trading"],
+        "metadata": {
+            "canonical_write_authority": "persona_service",
+            "scope": "research_readonly",
+            "tenant_id": "pantheon-dev",
+            "accessible_data": ["tw_price_daily"],
+            "expires_at": "2026-12-05T00:00:00Z",
+        },
+    }
+    now = datetime(2026, 12, 4, 1, 0, tzinfo=timezone.utc)
+
+    # 1. Valid snapshot-only research_readonly with healthy gated dataset passes.
+    allowed = evaluate_participant_action_capability(
+        ro_persona,
+        ro_snapshot,
+        run_purpose="research_readonly",
+        requirements={"required_data": ["tw_price_daily"]},
+        now=now,
+    )
+    assert allowed["status"] == "allowed"
+    assert allowed["executable"] is True
+    assert allowed["can_execute_in_current_run"] is True
+    assert allowed["can_be_assigned"] is False
+    assert allowed["can_receive_persona_action"] is False
+    assert allowed["can_mutate_trading_state"] is False
+    assert allowed["effective_tools"] == ["persona_capability_snapshot"]
+    assert allowed["accessible_data"] == ["tw_price_daily"]
+    assert allowed["allowed_deliverables"] == []
+    assert allowed["scope"] == "research_readonly"
+
+    # 2. Shared owner health, receipt authority, tenant/scope, expiry, revocation, and ceiling gates fail closed.
+    unavailable = evaluate_participant_action_capability(
+        ro_persona, None, run_purpose="research_readonly", owner_available=False, now=now
+    )
+    assert unavailable["status"] == "owner_unavailable"
+    assert unavailable["run_purpose"] == "research_readonly"
+
+    assert evaluate_participant_action_capability(
+        ro_persona,
+        {**ro_snapshot, "metadata": {**ro_snapshot["metadata"], "canonical_write_authority": "bff"}},
+        run_purpose="research_readonly",
+        now=now,
+    )["reason"] == "unverified_capability_authority"
+
+    assert evaluate_participant_action_capability(
+        ro_persona,
+        {**ro_snapshot, "metadata": {**ro_snapshot["metadata"], "scope": "paper_advisory"}},
+        run_purpose="research_readonly",
+        now=now,
+    )["reason"] == "snapshot_scope_not_research_readonly"
+
+    assert evaluate_participant_action_capability(
+        ro_persona,
+        {**ro_snapshot, "metadata": {**ro_snapshot["metadata"], "tenant_id": "tenant-dev"}},
+        run_purpose="research_readonly",
+        now=now,
+    )["reason"] == "snapshot_tenant_binding_mismatch"
+
+    assert evaluate_participant_action_capability(
+        ro_persona,
+        {**ro_snapshot, "metadata": {**ro_snapshot["metadata"], "access_status": "revoked"}},
+        run_purpose="research_readonly",
+        now=now,
+    )["reason"] == "capability_access_revoked"
+
+    assert evaluate_participant_action_capability(
+        ro_persona,
+        {**ro_snapshot, "metadata": {**ro_snapshot["metadata"], "expires_at": "2026-12-04T00:59:59Z"}},
+        run_purpose="research_readonly",
+        now=now,
+    )["reason"] == "capability_expired"
+
+    for extra_tool in ("read", "persona_proposal_submit", "persona_memory_recall"):
+        over_ceiling = evaluate_participant_action_capability(
+            ro_persona,
+            {**ro_snapshot, "effective_tools": ["persona_capability_snapshot", extra_tool]},
+            run_purpose="research_readonly",
+            now=now,
+        )
+        assert over_ceiling["status"] == "downgraded_access"
+        assert over_ceiling["reason"] == "snapshot_exceeds_research_readonly_ceiling"
+
+    # 3. Shared referenced tool_profile_id resolution fails closed when unknown or excluding snapshot tool.
+    unknown_profile = evaluate_participant_action_capability(
+        {**ro_persona, "tool_profile_id": "tp-missing"},
+        ro_snapshot,
+        run_purpose="research_readonly",
+        resolver=PersonaPolicyResolver(),
+        now=now,
+    )
+    assert unknown_profile["status"] == "no_workflow"
+    assert unknown_profile["executable"] is False
+
+    narrow_profile = evaluate_participant_action_capability(
+        {**ro_persona, "tool_profile_id": "tp-empty"},
+        ro_snapshot,
+        run_purpose="research_readonly",
+        resolver=PersonaPolicyResolver(tool_profiles={"tp-empty": ToolProfile("tp-empty", [])}),
+        now=now,
+    )
+    assert narrow_profile["reason"] == "capability_snapshot_tool_unavailable"
+
+    # 4. Shared governed data health and failed_policy_gates fail closed on research_readonly too.
+    for bad_meta in (
+        {"unhealthy_data": ["tw_price_daily"]},
+        {"data_health": {"tw_price_daily": "degraded"}},
+        {"inactive_schedules": ["tw_price_daily"]},
+        {"unapproved_connectors": ["tw_price_daily"]},
+        {"revoked_data": ["tw_price_daily"]},
+        {"failed_policy_gates": {"tw_price_daily": ["require_source_health_ok"]}},
+    ):
+        denied_data = evaluate_participant_action_capability(
+            ro_persona,
+            {**ro_snapshot, "metadata": {**ro_snapshot["metadata"], **bad_meta}},
+            run_purpose="research_readonly",
+            requirements={"required_data": ["tw_price_daily"]},
+            now=now,
+        )
+        assert denied_data["status"] == "restricted_data"
+        assert denied_data["missing_data"] == ["tw_price_daily"]
+        assert denied_data["executable"] is False
+
+    seed_only_persona = {
+        **ro_persona,
+        "required_data_sources": [{**gated_source, "source_class": "seed_only"}],
+    }
+    assert evaluate_participant_action_capability(
+        seed_only_persona,
+        ro_snapshot,
+        run_purpose="research_readonly",
+        requirements={"required_data": ["tw_price_daily"]},
+        now=now,
+    )["status"] == "restricted_data"
+
+    # Explicit deliverable request on research_readonly fails closed (allowed_deliverables=[]).
+    assert evaluate_participant_action_capability(
+        ro_persona,
+        ro_snapshot,
+        run_purpose="research_readonly",
+        requirements={"deliverable_kind": "research_note"},
+        now=now,
+    )["reason"] == "deliverable_not_granted"
+
+    # 5. Strict purpose boundary: research_readonly persona cannot run daily_cycle/consultation,
+    # and ordinary paper_owner daily actor cannot run research_readonly.
+    for ordinary_purpose in ("daily_cycle", "consultation"):
+        daily_denied = evaluate_participant_action_capability(
+            ro_persona, ro_snapshot, run_purpose=ordinary_purpose, now=now
+        )
+        assert daily_denied["status"] == "advisory_only"
+        assert daily_denied["reason"] == "persona_not_enrolled_for_daily_execution"
+        assert daily_denied["executable"] is False
+
+    daily_persona = {
+        "persona_id": "persona-daily-ordinary",
+        "tenant_id": "tenant-dev",
+        "status": "active",
+        "lifecycle_state": "paper_owner",
+        "metadata": {"research_readonly_enabled": False},
+    }
+    ro_denied_for_daily = evaluate_participant_action_capability(
+        daily_persona,
+        {**ro_snapshot, "persona_id": "persona-daily-ordinary"},
+        run_purpose="research_readonly",
+        now=now,
+    )
+    assert ro_denied_for_daily["status"] == "advisory_only"
+    assert ro_denied_for_daily["reason"] == "persona_not_enrolled_for_research_readonly"
+    assert ro_denied_for_daily["executable"] is False

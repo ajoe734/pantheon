@@ -1165,9 +1165,10 @@ def test_rss_rfc2822_replay_is_stable_and_hash_mismatch_still_rejected(tmp_path)
 def test_rss_published_after_fetch_time_keeps_pit_failure(tmp_path):
     # the exact retained literal is later than this bundle's fetched_at: no time substitution
     adapter = _news_with_published(tmp_path, "Wed, 11 Nov 2026 04:37:00 GMT")
-    with pytest.raises(SourceEvidenceError, match="available_time must be >= event_time"):
-        adapter.pull()
-    assert raw_files(tmp_path) == []
+    result = adapter.pull()  # rejected per item, never stored, no time substitution
+    assert all("available_time must be >= event_time" in r["detail"] for r in result.observed["rejected_items"])
+    assert result.observed["rejected_item_count"] >= 1
+    assert not [r for r in result.records if r.metadata["event_time"] > r.metadata["available_time"]]
 
 
 _BAD_RFC2822 = ["Tue, 10 Nov 2026 01:00:00 +080", "Tue, 10 Nov 2026 01:00:00 +1260",
@@ -1225,8 +1226,9 @@ def test_recorded_rss_bundle_exact_literal_and_equivalent_iso_yield_same_instant
 
 
 def test_recorded_rss_bundle_negatives_future_time_order_and_hash(tmp_path):
-    with pytest.raises(SourceEvidenceError, match="available_time must be >= event_time"):
-        _pull_rss(tmp_path / "f", "Wed, 11 Nov 2026 04:37:00 GMT", fetched="2026-11-11T04:00:00Z")
+    future = _pull_rss(tmp_path / "f", "Wed, 11 Nov 2026 04:37:00 GMT", fetched="2026-11-11T04:00:00Z")
+    assert future.observed["rejected_item_count"] >= 1
+    assert all("available_time must be >= event_time" in r["detail"] for r in future.observed["rejected_items"])
     with pytest.raises(SourceEvidenceError, match="ISO-8601"):
         _pull_rss(tmp_path / "n", "Wed, 11 Nov 2026 04:37:00")
     with pytest.raises(SourceEvidenceError):
@@ -2871,3 +2873,272 @@ def test_configured_provider_entry_accepts_status_bundle(tmp_path, monkeypatch):
     files, _ = _real_status_bundle(tmp_path, monkeypatch)
     _, records = pull_regime_records(files, tmp_path, monkeypatch, 'collector-tw-twse-price-history')
     assert len(records) == 1 and records[0].metadata['dataset'] == 'tw_market_status_capture'
+
+
+def _gdelt_bundle(published_a="2026-11-13T15:15:00Z", fetched="2026-11-13T15:11:21Z"):
+    files, entry, _ = make_bundle(source_id="collector-gdelt", run_id="run-g", date="2026-11-13",
+                                  finished="2026-11-13T15:20:00Z", fetched=fetched)
+    base = "bundles/collector-gdelt/2026-11-13/run-g"
+    rows = [json.loads(x) for x in files[f"{base}/items.jsonl"].decode().splitlines()]
+    rows[0]["published_at"] = published_a  # GDELT batch label after fetched_at
+    files[f"{base}/items.jsonl"] = "\n".join(json.dumps(r) for r in rows).encode()
+    return files, entry
+
+
+def test_nonmarket_pit_violating_item_is_rejected_alone_and_cursor_advances(tmp_path):
+    files, entry = _gdelt_bundle()
+    adapter = adapter_for(files, [entry], tmp_path, source_id="collector-gdelt", source_type="news",
+                          platform=None, publisher="gdelt")
+    result = adapter.pull()
+    assert [r.source_id.split(":")[2] for r in result.records] == ["b"]
+    assert result.observed["rejected_item_count"] == 1
+    rej = result.observed["rejected_items"][0]
+    assert rej["item_id"] == "a" and rej["run_id"] == "run-g" and "available_time" in rej["detail"]
+    assert result.next_cursor.endswith("#run-g")
+    # repeated pulls from the advanced cursor neither fail nor redeliver
+    assert len(adapter.pull(cursor=result.next_cursor).records) == 0
+
+
+def test_nonmarket_bundle_with_all_items_rejected_is_acknowledged(tmp_path):
+    files, entry = _gdelt_bundle()
+    base = "bundles/collector-gdelt/2026-11-13/run-g"
+    rows = [json.loads(x) for x in files[f"{base}/items.jsonl"].decode().splitlines()]
+    for r in rows:
+        r["published_at"] = "2026-11-13T15:15:00Z"
+    files[f"{base}/items.jsonl"] = "\n".join(json.dumps(r) for r in rows).encode()
+    adapter = adapter_for(files, [entry], tmp_path, source_id="collector-gdelt", source_type="news",
+                          platform=None, publisher="gdelt")
+    result = adapter.pull()
+    assert result.records == () and result.observed["rejected_item_count"] == 2
+    assert result.next_cursor.endswith("#run-g")
+
+
+def _all_rejected(files):
+    base = "bundles/collector-gdelt/2026-11-13/run-g"
+    rows = [json.loads(x) for x in files[f"{base}/items.jsonl"].splitlines()]
+    for r in rows:
+        r["published_at"] = "2026-11-13T15:15:00Z"
+    files[f"{base}/items.jsonl"] = "\n".join(json.dumps(r) for r in rows).encode()
+    return files
+
+
+def _gdelt_scheduled(tmp_path, monkeypatch, *, all_rejected=False, max_records=100):
+    # Real provider adapter -> ConfiguredConnectorFetcher -> scheduler, as deployed.
+    import services.source_ingestion.connectors.collector_bundle as module
+    from services.source_ingestion.connectors.collector_bundle import CollectorBundleAdapter
+    files, entry = _gdelt_bundle()
+    if all_rejected:
+        _all_rejected(files)
+    files["status.json"] = json.dumps({"sources": {"collector-gdelt": {
+        "status": "ok", "last_run_at": entry["finished_at"], "last_run_id": entry["run_id"]}}}).encode()
+    adapter = replace(adapter_for(files, [entry], tmp_path, source_id="collector-gdelt", source_type="news",
+                                  platform=None, publisher="gdelt"), connector_id="conn-truth")
+    real = module.observed_from_collector_status
+    monkeypatch.setattr(module, "observed_from_collector_status", lambda *a, **kw: real(
+        *a, **{**kw, "now": datetime(2026, 11, 13, 15, 21, tzinfo=timezone.utc)}))
+    monkeypatch.setenv("SOURCE_INGEST_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(CollectorBundleAdapter, "_transport", lambda self: adapter.transport)
+    store = JsonlConfiguredConnectorStore(tmp_path / "configured.jsonl")
+    store.upsert_config(adapter.connector(), {
+        "mode": "provider_owned_adapter", "adapter": COLLECTOR_BUNDLE_ADAPTER_TOKEN,
+        "adapter_config": {"source_id": "collector-gdelt", "source_type": "news", "publisher": "gdelt",
+                           "host": adapter.host, "raw_root": adapter.raw_root}, "max_records": max_records})
+    return adapter, store
+
+
+@pytest.mark.parametrize("all_rejected", [False, True])
+def test_nonmarket_rejection_scheduler_ticks_never_dead_letter(tmp_path, monkeypatch, all_rejected):
+    from services.source_ingestion.tests.test_collector_outcome_truth import run_scheduler
+    _, store = _gdelt_scheduled(tmp_path, monkeypatch, all_rejected=all_rejected)
+    for tick in range(3):
+        result = run_scheduler(tmp_path, store)
+        assert result.run.status.value == "completed" and not result.dlq_entries, tick
+        assert result.watermark.value.endswith("#run-g")
+        outcome = JsonlConfiguredConnectorStore(store.path).get_fetch_state("conn-truth")["collector_outcome"]
+        if tick == 0:
+            assert [r["item_id"] for r in outcome["observed"]["rejected_items"]] == (
+                ["a", "b"] if all_rejected else ["a"])
+            assert outcome["no_new_data"] is all_rejected
+        else:
+            assert outcome["no_new_data"] is True and outcome["observed"]["health_state"] == "healthy"
+
+
+@pytest.mark.parametrize("all_rejected", [False, True])
+def test_nonmarket_rejection_prefix_cut_by_output_cap_progresses_across_ticks(tmp_path, monkeypatch, all_rejected):
+    # Review P1: max_records=1 cuts the complete bundle after rejected "a" (no deadline, no
+    # rejection bound). The rejected prefix is acknowledged; each rejection is recorded once.
+    from services.source_ingestion.tests.test_collector_outcome_truth import run_scheduler
+    _, store = _gdelt_scheduled(tmp_path, monkeypatch, all_rejected=all_rejected, max_records=1)
+    seen, delivered = [], []
+    for _ in range(3):
+        run = run_scheduler(tmp_path, store)
+        assert run.run.status.value == "completed" and not run.dlq_entries
+        outcome = JsonlConfiguredConnectorStore(store.path).get_fetch_state("conn-truth")["collector_outcome"]
+        seen.extend(r["item_id"] for r in outcome["observed"].get("rejected_items", ()))
+        delivered.extend(r.source_id.split(":")[2] for r in run.records)
+    assert seen == (["a", "b"] if all_rejected else ["a"])
+    assert delivered == ([] if all_rejected else ["b"])
+    assert run.watermark.value.endswith("#run-g")
+    assert outcome["no_new_data"] is True
+
+
+def test_nonmarket_rejected_item_raw_is_still_hash_verified_and_never_stored(tmp_path):
+    files, entry = _gdelt_bundle()
+    raw_a = next(k for k, v in files.items() if v == b"<html>post a</html>")
+    good = adapter_for(dict(files), [entry], tmp_path / "ok", source_id="collector-gdelt", source_type="news",
+                       platform=None, publisher="gdelt")
+    good.pull()
+    stored = {p.read_bytes() for p in Path(good.raw_root).rglob("*.html")}
+    assert stored == {b"<html>post b</html>"}  # rejected raw is never stored
+    files[raw_a] = b"tampered"
+    bad = adapter_for(files, [entry], tmp_path / "bad", source_id="collector-gdelt", source_type="news",
+                      platform=None, publisher="gdelt")
+    with pytest.raises(SourceEvidenceError, match="hash mismatch"):
+        bad.pull()
+
+
+def test_nonmarket_rejection_overflow_records_every_rejection_across_pulls(tmp_path):
+    files, entries = {}, []
+    for n in range(26):
+        part, entry = _gdelt_bundle()
+        run = f"run-g-{n:02d}"
+        entries.append({**entry, "run_id": run})
+        for name, data in _all_rejected(part).items():
+            if name.endswith("/manifest.json"):
+                data = json.dumps({**json.loads(data), "run_id": run}).encode()
+            files[name.replace("/run-g/", f"/{run}/")] = data
+    adapter = adapter_for(files, entries, tmp_path, source_id="collector-gdelt", source_type="news",
+                          platform=None, publisher="gdelt")
+    first = adapter.pull()
+    assert first.observed["rejected_item_count"] == len(first.observed["rejected_items"]) == 50
+    assert first.next_cursor.endswith("#run-g-24") and first.no_new_data and not first.complete
+    second = adapter.pull(cursor=first.next_cursor)
+    assert [(r["run_id"], r["item_id"]) for r in second.observed["rejected_items"]] == [
+        ("run-g-25", "a"), ("run-g-25", "b")]
+    assert second.next_cursor.endswith("#run-g-25") and second.complete
+
+
+def _read_pressure(monkeypatch, adapter, after):
+    # Advance the monotonic clock past the read budget right after a chosen raw read.
+    import types
+    import time as real_time
+    import services.source_ingestion.connectors.collector_bundle as module
+    clock = [real_time.monotonic()]
+    monkeypatch.setattr(module, "time", types.SimpleNamespace(monotonic=lambda: clock[0]))
+    real_read = adapter.transport.read
+
+    def read(path, **kwargs):
+        data = real_read(path, **kwargs)
+        if "/raw/" in path and after(path):
+            clock[0] += 10_000.0
+        return data
+
+    monkeypatch.setattr(adapter.transport, "read", read)
+
+
+@pytest.mark.parametrize("cut", ["between_bundles", "inside_next_bundle"])
+def test_nonmarket_rejection_only_prefix_survives_deadline_across_scheduler_ticks(tmp_path, monkeypatch, cut):
+    # All-rejected run-g, then a later complete run-g2 (also all rejected when the cut is inside it:
+    # the deadline stops its ordered raw check after the first row).
+    from services.source_ingestion.tests.test_collector_outcome_truth import run_scheduler
+    adapter, store = _gdelt_scheduled(tmp_path, monkeypatch, all_rejected=True)
+    files, entry2, _ = make_bundle(source_id="collector-gdelt", run_id="run-g2", date="2026-11-13",
+                                   finished="2026-11-13T15:40:00Z", fetched="2026-11-13T15:35:00Z")
+    base = "bundles/collector-gdelt/2026-11-13/run-g2"
+    if cut == "inside_next_bundle":
+        rows = [json.loads(x) for x in files[f"{base}/items.jsonl"].decode().splitlines()]
+        for r in rows:
+            r["published_at"] = "2026-11-13T15:45:00Z"
+        files[f"{base}/items.jsonl"] = "\n".join(json.dumps(r) for r in rows).encode()
+    index = json.loads(adapter.transport.files["bundles/index.json"])
+    adapter.transport.files.update(files)
+    adapter.transport.files["bundles/index.json"] = json.dumps({"bundles": [*index["bundles"], entry2]}).encode()
+    adapter.transport.files["status.json"] = json.dumps({"sources": {"collector-gdelt": {
+        "status": "ok", "last_run_at": entry2["finished_at"], "last_run_id": entry2["run_id"]}}}).encode()
+    reads: list[str] = []
+
+    def after(path):
+        reads.append(path)
+        if cut == "between_bundles":  # deadline spent right after run-g's last rejected raw verified
+            return "/run-g/" in path and sum("/run-g/" in p for p in reads) == 2
+        return "/run-g2/" in path and sum("/run-g2/" in p for p in reads) == 1
+
+    _read_pressure(monkeypatch, adapter, after)
+    first = run_scheduler(tmp_path, store)
+    assert first.run.status.value == "completed" and not first.dlq_entries and first.records == ()
+    outcome = JsonlConfiguredConnectorStore(store.path).get_fetch_state("conn-truth")["collector_outcome"]
+    assert outcome["no_new_data"] is True and outcome["complete"] is False
+    assert outcome["observed"]["continuation_pending"] is True
+    assert "collector_rejection_deadline_continuation" in outcome["observed"]["reasons"]
+    if cut == "between_bundles":
+        assert first.watermark.value.endswith("#run-g")
+        assert [(r["run_id"], r["item_id"]) for r in outcome["observed"]["rejected_items"]] == [
+            ("run-g", "a"), ("run-g", "b")]
+    else:  # verified per-item progress inside the second bundle is kept
+        assert first.watermark.value.endswith("#run-g2|items=1")
+        assert [(r["run_id"], r["item_id"]) for r in outcome["observed"]["rejected_items"]] == [
+            ("run-g", "a"), ("run-g", "b"), ("run-g2", "a")]
+    later = run_scheduler(tmp_path, store)  # continues from the acknowledged prefix
+    assert later.run.status.value == "completed" and not later.dlq_entries
+    assert later.watermark.value.endswith("#run-g2")
+    outcome = JsonlConfiguredConnectorStore(store.path).get_fetch_state("conn-truth")["collector_outcome"]
+    if cut == "inside_next_bundle":
+        assert later.records == ()
+        assert [(r["run_id"], r["item_id"]) for r in outcome["observed"]["rejected_items"]] == [("run-g2", "b")]
+    else:
+        assert sorted(r.source_id.split(":")[2] for r in later.records) == ["a", "b"]
+    steady = run_scheduler(tmp_path, store)
+    assert steady.run.status.value == "completed" and not steady.dlq_entries and steady.records == ()
+    assert JsonlConfiguredConnectorStore(store.path).get_fetch_state("conn-truth")["collector_outcome"]["no_new_data"]
+
+
+def test_first_rejected_bundle_progresses_per_item_under_read_budget(tmp_path, monkeypatch):
+    # Review P1: the first pending bundle holds two rejected items and every raw read spends
+    # the whole budget. Each scheduler tick keeps its hash-verified rejection progress.
+    from services.source_ingestion.tests.test_collector_outcome_truth import run_scheduler
+    adapter, store = _gdelt_scheduled(tmp_path, monkeypatch, all_rejected=True)
+    _read_pressure(monkeypatch, adapter, lambda path: True)
+    seen = []
+    for _ in range(3):
+        run = run_scheduler(tmp_path, store)
+        assert run.run.status.value == "completed" and not run.dlq_entries and run.records == ()
+        outcome = JsonlConfiguredConnectorStore(store.path).get_fetch_state("conn-truth")["collector_outcome"]
+        seen.extend(r["item_id"] for r in outcome["observed"].get("rejected_items", ()))
+        assert outcome["no_new_data"] is True
+    assert seen == ["a", "b"]  # each rejection recorded exactly once
+    assert run.watermark.value.endswith("#run-g")
+
+
+def test_first_bundle_mixed_rows_keep_manifest_order_under_read_budget(tmp_path, monkeypatch):
+    # Rejected "a" before kept "b": the cut after "a" acknowledges only "a"; "b" lands next tick.
+    from services.source_ingestion.tests.test_collector_outcome_truth import run_scheduler
+    adapter, store = _gdelt_scheduled(tmp_path, monkeypatch)
+    _read_pressure(monkeypatch, adapter, lambda path: True)
+    first = run_scheduler(tmp_path, store)
+    assert first.run.status.value == "completed" and not first.dlq_entries and first.records == ()
+    assert first.watermark.value.endswith("#run-g|items=1")
+    second = run_scheduler(tmp_path, store)
+    assert not second.dlq_entries and [r.source_id.split(":")[2] for r in second.records] == ["b"]
+    assert second.watermark.value.endswith("#run-g")
+    stored = {p.read_bytes() for p in tmp_path.rglob("*") if p.is_file() and p.read_bytes().startswith(b"<html>")}
+    assert stored == {b"<html>post b</html>"}  # rejected raw is never stored
+
+
+def test_nonmarket_connector_fault_still_fails_the_pull(tmp_path, monkeypatch):
+    # Owner B1: a connector allowed-use fault is not a per-item rejection. It fails the pull
+    # with no cursor advance and nothing acknowledged, even on a bundle with a PIT-late item.
+    from services.source_ingestion.connectors.collector_bundle import CollectorBundleAdapter
+    files, entry = _gdelt_bundle()
+    adapter = adapter_for(files, [entry], tmp_path, source_id="collector-gdelt", source_type="news",
+                          platform=None, publisher="gdelt")
+    real = CollectorBundleAdapter.connector
+
+    def unsafe(self):
+        c = real(self)
+        return replace(c, license_policy=replace(c.license_policy, allowed_use=("research", "broker_execution")))
+
+    monkeypatch.setattr(CollectorBundleAdapter, "connector", unsafe)
+    with pytest.raises(SourceEvidenceError, match="allowed_use"):
+        adapter.pull()
+    assert not list(Path(adapter.raw_root).rglob("*.html"))
+    assert not list(Path(adapter.raw_root).rglob("resume_cursor*"))

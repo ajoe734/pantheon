@@ -1599,13 +1599,25 @@ def test_missing_runtime_fails_closed_even_with_live_binding_and_observations() 
                 params={"quarter": "2026-Q3", "page_size": 200},
             )
             assert response.status_code == 200, response.text
-            row = _item_by_persona(response.json()["data"]["items"], persona_id)
+            assert all(
+                item.get("persona_id") != persona_id
+                for item in response.json()["data"]["items"]
+            )
+
+            league_response = client.get(
+                "/bff/management/persona-league",
+                headers=HEADERS,
+                params={"page_size": 200},
+            )
+            assert league_response.status_code == 200, league_response.text
+            row = _item_by_persona(league_response.json()["data"]["items"], persona_id)
             assert row["stage"] == "not_running"
             assert row["deployment_stage"] == "none"
             assert row["runtime_resolution"] == "missing"
             assert row["current_weight"] is None
+            assert row["trading_scope_admitted"] is False
             assert row["eligible"] is False
-            assert "missing_runtime" in row["exclusion_codes"]
+            assert "outside_trading_scope" in row["exclusion_codes"]
         finally:
             _active.read_surface = original_store
 
@@ -2219,19 +2231,37 @@ def test_binding_runtime_and_stage_mismatches_fail_closed() -> None:
                 params={"quarter": "2026-Q3", "page_size": 200},
             )
             assert response.status_code == 200, response.text
-            rows = response.json()["data"]["items"]
+            quarterly_persona_ids = {
+                item.get("persona_id") for item in response.json()["data"]["items"]
+            }
+            assert "persona-stage-mismatch" not in quarterly_persona_ids
+            assert "persona-inactive-binding" not in quarterly_persona_ids
+
+            league_response = client.get(
+                "/bff/management/persona-league",
+                headers=HEADERS,
+                params={"page_size": 200},
+            )
+            assert league_response.status_code == 200, league_response.text
+            rows = league_response.json()["data"]["items"]
             stage_mismatch = _item_by_persona(rows, "persona-stage-mismatch")
             assert stage_mismatch["stage"] == "not_running"
             assert stage_mismatch["current_weight"] is None
             assert stage_mismatch["capital_scope"] == "unbound"
-            assert "missing_runtime" in stage_mismatch["exclusion_codes"]
+            assert stage_mismatch["runtime_resolution"] == "missing"
+            assert stage_mismatch["trading_scope_admitted"] is False
+            assert stage_mismatch["eligible"] is False
+            assert "outside_trading_scope" in stage_mismatch["exclusion_codes"]
 
             inactive = _item_by_persona(rows, "persona-inactive-binding")
             assert inactive["stage"] == "not_running"
             assert inactive["current_weight"] is None
             assert inactive["capital_scope"] == "unbound"
             assert inactive["binding_resolution"] == "inactive"
+            assert inactive["runtime_resolution"] == "missing"
+            assert inactive["trading_scope_admitted"] is False
             assert inactive["eligible"] is False
+            assert "outside_trading_scope" in inactive["exclusion_codes"]
         finally:
             _active.read_surface = original_store
 

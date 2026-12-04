@@ -1,0 +1,138 @@
+{
+  "task_id": "COLLECTOR-INTAKE-MARKET-EMPTY-PARTIAL-TRAVERSAL-20261202",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "delivery_state": "source and tests ready for independent review; not merged, deployed or accepted",
+  "problem_register_row": "Collector intake for TWSE price history fails every second scheduled run (RC2 collector intake; market-data owner cb4f6795; docs/operations/problem-register.md)",
+  "reproduction": {
+    "hosted_facts_20261202": {
+      "source": "Read-only collector host bundles/index.json and hosted volume pantheon_source-ingest-data (source_health.jsonl, source_ingest_dlq.jsonl) recorded in the task brief; worker did not access hosted or the collector host.",
+      "stuck_sources": [
+        {
+          "source_id": "collector-tw-twse-index-breadth",
+          "stuck_run_id": "run-20261118T121743Z",
+          "status": "partial",
+          "items": 0,
+          "reason": "parse_failed: invalid numeric value '--'",
+          "waiting_behind": "38 complete and 16 partial bundles (all partial 0 items with '--' or Expecting value)"
+        },
+        {
+          "source_id": "collector-tw-twse-t86",
+          "stuck_run_id": "backfill-2026-07-10",
+          "status": "partial",
+          "items": 0,
+          "reason": "no_data_for_date",
+          "waiting_behind": "165 complete bundles and 1 partial backfill-2026-10-23 (no_data_for_date, 0 items)"
+        },
+        {
+          "source_id": "collector-tw-twse-price-history",
+          "stuck_run_id": "run-20261201T061937Z",
+          "status": "partial",
+          "items": 0,
+          "reason": "parse_failed",
+          "waiting_behind": "close-2026-12-01-1440 to -1650 (all partial parse_failed 0 items) and complete run-20261201T121944Z, run-20261201T181954Z, run-20261202T001610Z (1397 items)"
+        },
+        {
+          "source_id": "collector-tw-trading-suspension",
+          "stuck_run_id": "run-20261130T061532Z",
+          "status": "partial",
+          "items": 0,
+          "reason": "parse_failed: The read operation timed out",
+          "waiting_behind": "6 complete and 1 partial bundles"
+        }
+      ],
+      "hosted_symptom": "All four connectors sit at those partial cursors with rising failure_count and source_error 'collector empty outcome is not verified no-new-data (collector_complete_boundary_unverified; cursor_lag_over_7_days)' raised in services/source_ingestion/configured.py:591; source_ingest_dlq.jsonl had 11892 lines (21.7 MB)."
+    },
+    "code_cause": "CollectorBundleAdapter._resolve_partial_bundle returned None for every market source outside _PRICE_HISTORY_PEERS; for price history, _run_trade_date matched only close- and backfill- run ids on both the partial and later candidate entries, so scheduled run-* partials never resolved and close-D partials never matched a later complete run-* bundle carrying rows for trade date D."
+  },
+  "resolution_contract": {
+    "files_changed": [
+      "services/source_ingestion/connectors/collector_bundle.py",
+      "services/source_ingestion/tests/test_collector_partial_bundle_resolution.py",
+      "docs/operations/problem-register.md",
+      "docs/deployment/evidence/COLLECTOR-INTAKE-MARKET-EMPTY-PARTIAL-TRAVERSAL-20261202/evidence.json"
+    ],
+    "configured_py_unchanged": true,
+    "market_empty_fetch_or_parse_rule": "One rule for every collector source with source_type == 'market' in _resolve_partial_bundle (and early metadata-only partial resolution in _pull_ordered before raw reads): an empty partial (0 items) whose manifest reason is a fetch or parse failure (fetch_failed, parse_failed, parse_zero, or prefixed fetch_failed:/parse_failed:) is traversed only after a later verified complete nonempty bundle of the same source. When the partial names a trade date (close-D or backfill-D), the later complete bundle must carry rows for trade_date D (including scheduled run-* complete bundles). The resolution records the later run_id in observed.resolved_partial_bundles.",
+    "taiwan_market_closure_rule": "An empty no_data_for_date partial on a named trade date for any Taiwan market daily source (source_id starting with collector-tw-) is traversed as market_closure:<D> when D is already recorded in <raw_root>/state/market_closures.jsonl as an unscheduled_market_closure confirmed by both price-history venues (collector-tw-twse-price-history and collector-tw-tpex-price-history), the source has no complete/nonempty bundle for D, and a later verified complete nonempty bundle exists (checked in O(1) without scanning trailing run-* bundles). The existing both-venue confirmation path (_confirm_market_closure) for _PRICE_HISTORY_PEERS is preserved unchanged.",
+    "preserved_barriers": [
+      "Nonempty partials remain barriers across all market sources (only the existing PR #7663 price-history late_data same-trade-date close-D superseding rule is preserved).",
+      "Partials with no later verified complete nonempty bundle (including the current incomplete boundary and partials followed only by empty complete bundles) remain barriers and are never acknowledged.",
+      "Paused bundles and empty partials with unknown/operator reasons (e.g. operator_hold, no_targets) remain barriers.",
+      "Corrupt/tampered later complete bundles raise SourceEvidenceError and never acknowledge the cursor.",
+      "No-new-data verification in services/source_ingestion/configured.py is unchanged.",
+      "Social (Threads/PTT) and nonmarket (GDELT/paper) recovery contracts and tests are unchanged."
+    ]
+  },
+  "validation": {
+    "baseline_on_origin_dev": {
+      "head": "a73f32fa5 (origin/dev before implementation)",
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_partial_bundle_resolution.py",
+      "exit_status": 1,
+      "result": "11 failed, 29 passed in 2.77s (index-breadth parse_failed, trading-suspension read-timeout/parse_failed/fetch_failed, price-history run-* partial at cadence None and 600, close-D partials covered by run-* at cadence None and 600, T86 no_data on recorded closures, corrupt recovery bundle fail-closed, and configured.py fetcher recovery all failed on origin/dev; barrier tests passed)."
+    },
+    "focused_partial_resolution": {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_partial_bundle_resolution.py",
+      "exit_status": 0,
+      "result": "41 passed in 3.03s"
+    },
+    "focused_recovery_and_market_suites": {
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_partial_bundle_resolution.py services/source_ingestion/tests/test_collector_empty_attempt_recovery.py services/source_ingestion/tests/test_collector_paused_recovery.py services/source_ingestion/tests/test_collector_index_row_event_time.py services/source_ingestion/tests/test_tw_suspension_holidays_intake.py",
+      "exit_status": 0,
+      "result": "125 passed in 37.62s"
+    },
+    "collector_outcome_and_connector_suites": {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_outcome_truth.py services/source_ingestion/tests/test_collector_bundle_connector.py",
+      "exit_status": 0,
+      "result": "233 passed, 1 skipped in 95.06s"
+    },
+    "collector_metadata_alignment_and_pit_suites": {
+      "command": "timeout 60 .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_priority_metadata_reads.py services/source_ingestion/tests/test_collector_source_alignment_contract.py services/source_ingestion/tests/test_collector_market_early_fetch_pit.py",
+      "exit_status": 0,
+      "result": "20 passed in 31.71s"
+    },
+    "storage_manifest": {
+      "command": "python3 scripts/check_storage_manifest.py",
+      "exit_status": 0,
+      "result": "passed; 382 entries, 0 failures, 4 waivers; 0 new writers"
+    },
+    "whitespace": {
+      "command": "git diff --check",
+      "exit_status": 0,
+      "result": "clean"
+    }
+  },
+  "runtime_budget": {
+    "new_writers": 0,
+    "new_jobs": 0,
+    "new_emitters": 0,
+    "cadence": "Unchanged existing connector schedules (collector-tw-twse-price-history: 600 s; collector-tw-twse-index-breadth, collector-tw-twse-t86, collector-tw-trading-suspension: 86400 s). Partial resolution runs only when _pull_ordered encounters a verified partial bundle.",
+    "hosted_before_change": "Per 2026-12-02 early UTC hosted read in task brief: the four stuck connectors fail on every scheduled sweep with configured.py:591 empty-outcome error and append to source_ingest_dlq.jsonl (11892 lines, 21.7 MB total on volume pantheon_source-ingest-data). Exact per-connector 24 h failed-run and DLQ-line counts before deploy and pending DLQ counts before/after deploy are to be recorded read-only on hosted by the market-data or release/hosted-ops owner (workers never touch hosted).",
+    "hosted_steady_state_target": "0 failed ingest runs per day and 0 new DLQ lines per day from these four connectors in the 24 h after deploy in steady state; already pending DLQ entries are resolved by the existing completed-frontier path (services/source_ingestion/pipeline.py resolve_pending_dlq_for_completed_frontiers) once each connector completes a sweep.",
+    "cap_and_cleanup": "No new file, table, queue, cache, or temporary directory added. Lookahead reuses the existing process-local _METADATA_CACHE LRU (16 entries, 71,680,000 file bytes) and reads existing <raw_root>/state/market_closures.jsonl read-only without writing duplicates. The DLQ file cap remains owned by the RC3 WP3.1 writer review."
+  },
+  "hosted_acceptance": {
+    "status": "pending independent review, merge, and first Root serving the change",
+    "owner": "market-data owner cb4f6795 or release and hosted operations owner (read-only; worker never touches hosted or the collector host)",
+    "criteria": [
+      "For collector-tw-twse-index-breadth, collector-tw-twse-t86, collector-tw-twse-price-history, and collector-tw-trading-suspension, the cursor passes the stuck partial bundle and reaches the newest complete bundle within normal sweeps.",
+      "failure_count returns to 0 for all four connectors.",
+      "index-breadth rows dated after 2026-11-17 appear in hosted.",
+      "0 DLQ lines and 0 failed ingest runs per day from these four connectors in the 24 h after deploy in steady state; quote pre-deploy per-day rate and pending DLQ count before and after resolve_pending_dlq_for_completed_frontiers."
+    ]
+  },
+  "residual_findings": [
+    {
+      "finding": "collector-tw-twse-index-breadth collector parser fails on '--' numeric values (producing empty parse_failed partials).",
+      "disposition": "Out of scope and already held by market-data owner cb4f6795 in the paused-sources entry."
+    },
+    {
+      "finding": "source_ingest_dlq.jsonl reached 11,892 lines (21.7 MB) with no file size cap/rotation.",
+      "disposition": "Out of scope and already owned by RC3 WP3.1 writer review."
+    },
+    {
+      "finding": "Confirmed unscheduled closures in state/market_closures.jsonl are now read by Taiwan market daily partial traversal, while the pinned governed holiday calendar still does not read state/market_closures.jsonl directly.",
+      "disposition": "Existing residual in docs/operations/problem-register.md row 371 (class: governed calendar coverage, TW-GOVERNED-CALENDAR-2026-COVERAGE-20261008)."
+    }
+  ]
+}

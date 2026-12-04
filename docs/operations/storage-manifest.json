@@ -314,10 +314,10 @@
     "file": "services/consultation/store.py"
    },
    "bound_status": "unreviewed",
-   "cap": "none verified in code for whole-writer historical row/byte retention (append-only JSONL journal of full record snapshots tracked under RC3 WP3.1); incremental operator_review field on persona_meeting (MEETING-REVIEW-DISPOSITION-20261121, RC2) is bounded per record (note <= 2000 Unicode chars via MEETING_OPERATOR_REVIEW_NOTE_MAX_CHARS = 2000, operator_review object <= 16384 UTF-8 bytes via MEETING_OPERATOR_REVIEW_MAX_BYTES = 16384 in _validate_meeting_operator_review_write), immutable once status=reviewed, and bounded to at most 1 full-snapshot persona_meeting upsert per closed REVIEW meeting",
-   "cleanup": "none in this task: startup replay into in-memory map and duplicate suppression do not delete or compact historical JSONL lines (whole-writer compaction/retention remains open under RC3 WP3.1); unchanged put_meeting calls and idempotent operator_review retries write 0 new lifecycle events",
-   "growth_driver": "append-only consultation lifecycle full-record upserts (persona_meeting convene, rounds, close, plus at most 1 full-snapshot upsert when operator_review is recorded on a closed REVIEW meeting; no recurring background emitter)",
-   "growth_per_day": "whole-writer total unmeasured on hosted (RC3 WP3.3); at hosted scale (3 enrolled trading personas, <= 3 meetings/persona/ISO week = <= 9 meetings/week, ~1.3 meetings/day), each persona_meeting upsert writes a full meeting snapshot (~15-40 KB base snapshot, up to ~45-56 KB with a max 2000-char Unicode operator_review <= 16 KB): base meeting lifecycle is ~4-6 full-snapshot upserts/meeting (~90-320 KB/day) and incremental operator_review disposition adds at most 1 full-snapshot upsert per closed REVIEW meeting (~20-75 KB/day worst case)",
+   "cap": "none verified in code for whole-writer historical row/byte retention (append-only JSONL journal of full record snapshots tracked under RC3 WP3.1); incremental operator_review field on persona_meeting (MEETING-REVIEW-DISPOSITION-20261121, RC2) is bounded per record (note <= 2000 Unicode chars via MEETING_OPERATOR_REVIEW_NOTE_MAX_CHARS = 2000, operator_review object <= 16384 UTF-8 bytes via MEETING_OPERATOR_REVIEW_MAX_BYTES = 16384 in _validate_meeting_operator_review_write), immutable once status=reviewed, and bounded to at most 1 full-snapshot persona_meeting upsert per closed REVIEW meeting; CONSULT-CHAIR-EVIDENCE-DURING-ROUNDS-20261203 adds one full-snapshot upsert per accepted chair evidence POST (replays/refusals write 0) and one evidence_cutoff freeze upsert per meeting at the round-2 boundary; a chair POST carries <= the existing request body cap and new_evidence/case_file copies stay inside the same record (~1-8 KB per item)",
+   "cleanup": "none in this task: startup replay into in-memory map and duplicate suppression do not delete or compact historical JSONL lines (whole-writer compaction/retention remains open under RC3 WP3.1); unchanged put_meeting calls, idempotent operator_review retries and replayed chair evidence write 0 new lifecycle events; no cleanup added for chair evidence upserts (same RC3 WP3.1 compaction applies)",
+   "growth_driver": "append-only consultation lifecycle full-record upserts (persona_meeting convene, rounds, close, plus at most 1 full-snapshot upsert when operator_review is recorded on a closed REVIEW meeting; no recurring background emitter; chair evidence POST and freeze upserts are event-driven only, no new cadence)",
+   "growth_per_day": "whole-writer total unmeasured on hosted (RC3 WP3.3); at hosted scale (3 enrolled trading personas, <= 3 meetings/persona/ISO week = <= 9 meetings/week, ~1.3 meetings/day), each persona_meeting upsert writes a full meeting snapshot (~15-40 KB base snapshot, up to ~45-56 KB with a max 2000-char Unicode operator_review <= 16 KB): base meeting lifecycle is ~4-6 full-snapshot upserts/meeting (~90-320 KB/day) and incremental operator_review disposition adds at most 1 full-snapshot upsert per closed REVIEW meeting (~20-75 KB/day worst case); chair in-round evidence adds <= (1 freeze + N accepted POSTs) upserts per meeting, N usually 0-2 (<= ~3 x 40-56 KB per meeting, <= ~160 KB/day at ~1.3 meetings/day); growth is bounded by meeting count and 1 frozen cutoff per meeting",
    "kind": "jsonl",
    "name": "consult_lifecycle_events.jsonl",
    "owner": "consultation",
@@ -1075,19 +1075,26 @@
    "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
   },
   {
-   "bound_status": "unreviewed",
-   "cap": "none verified in code",
-   "cleanup": "none found by the static inventory",
-   "growth_driver": "append-only JSONL log or journal (inferred from the .jsonl name)",
-   "growth_per_day": "unmeasured: no hosted measurement yet (RC3 WP3.3)",
+   "bound_proof": {
+    "contains": "OBSERVED_FILE_COMPACT_AFTER_APPENDS",
+    "file": "services/source_ingestion/source_management_store.py"
+   },
+   "bound_status": "bounded",
+   "cadence": "one write per completed run (~947 scheduled runs/day across 39 instances on the hosted-shape fixture schedules), plus change-only writes on reconcile/scheduler-skip when an enabled Collector connector transitions into or changes an offered=false state (0 writes on unchanged ticks)",
+   "cap": "max 100 revisions per instance (SOURCE_MANAGEMENT_MAX_OBSERVED_SNAPSHOTS_PER_INSTANCE, pruned in memory and file rewrite); runtime-observed updates (run-derived and offered=false Collector offering) reuse the instance's latest runtime-observed revision, so steady updates add 0 revisions; the file gets one appended line per write and is compacted (rewritten from memory) after 500 appended lines",
+   "cleanup": "JsonlSourceManagementStore.save_run_observed_snapshot prunes only the written instance (no fleet iteration), compacts the file (amortized) after OBSERVED_FILE_COMPACT_AFTER_APPENDS=500 stale lines; reload restores the persisted stale-line count from disk and compacts when it exceeds the bound, so the disk bound holds across restarts; loader keeps the last line per (instance, revision)",
+   "count_at_hosted_scale": "39 instances x (1 legacy/command revision + 1 runtime-observed revision) = ~78 live records",
+   "growth_driver": "one appended line per completed ingest run of a registered instance (pipeline.run_job -> runtime.record_run_observed_state), change-only offered=false Collector offering updates (runtime._reconcile_unoffered_collector_observations / pipeline.run_scheduled_connectors), plus command writes",
+   "growth_per_day": "about 947 lines/day x ~1305 bytes = ~1206 KB/day written (0 steady-state lines/day for unchanged paused/unoffered Collector connectors), and file size stays <= (39 instances x <=100 revisions + 500 lines) x ~1305 bytes (<~ 8 MB) because of compaction",
    "kind": "jsonl",
    "name": "source_observed_snapshots.jsonl",
    "owner": "source_ingestion",
    "readers": [
     "services/source_ingestion/source_management_store.py"
    ],
-   "register_class": "RC3",
-   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+   "register_class": "RC2",
+   "size": "~1305 bytes per record",
+   "task": "SRC-OBSERVED-STATE-FROM-RUNS-R2-20261201"
   },
   {
    "bound_status": "unreviewed",
@@ -1678,19 +1685,22 @@
    "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
   },
   {
-   "bound_status": "unreviewed",
-   "cap": "none verified in code",
-   "cleanup": "none found by the static inventory",
-   "growth_driver": "opens a SQLite database with sqlite3.connect",
-   "growth_per_day": "unmeasured: no hosted measurement yet (RC3 WP3.3)",
+   "bound_proof": {
+    "contains": "MAX_RUNS = 500",
+    "file": "services/openclaw-gateway-adapter/persona_tool_broker.py"
+   },
+   "bound_status": "bounded",
+   "cap": "runs: MAX_RUNS = 500 (TTL run_ttl_seconds = 3600s, min 60s); calls: MAX_CALLS = 10000 (<=44 calls/run); authorizations: MAX_AUTHORIZATIONS = 2000 (TTL AUTHORIZATION_TTL_SECONDS = 600s); whole oldest runs evicted atomically and active runs refuse fail-closed at MAX_CALLS",
+   "cleanup": "expired runs (expires_at <= now) and their calls deleted by _Store._prune_locked on register, find_for_session, and run_record; orphan calls deleted and oldest runs over MAX_RUNS or MAX_CALLS evicted atomically (runs + calls together, never deleting individual rows from a still-live run); active runs refuse fail-closed (call_store_cap_reached) if no older run can be evicted; authorizations deleted on first use and on TTL/cap at add_authorization",
+   "growth_driver": "registered persona daily_cycle and panel_interpretation runs, per-run tool calls, and one-time hook authorizations in SQLite",
+   "growth_per_day": "about 3-10 runs/day (<=440 calls/day, <=45 authorizations/day) at hosted scale; <=5 KB/day incremental for 3 capability binding columns before 3600s TTL pruning; steady state capped by TTL and MAX_RUNS/MAX_CALLS/MAX_AUTHORIZATIONS",
    "kind": "sqlite_connect",
    "name": "services/openclaw-gateway-adapter/persona_tool_broker.py",
    "owner": "openclaw-gateway-adapter",
    "readers": [
     "services/openclaw-gateway-adapter/persona_tool_broker.py"
    ],
-   "register_class": "RC3",
-   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+   "task": "PERSONA-TOOL-P0-B-20261201"
   },
   {
    "bound_status": "unreviewed",
@@ -3065,10 +3075,10 @@
   },
   {
    "bound_status": "unreviewed",
-   "cap": "none verified in code",
-   "cleanup": "none found by the static inventory",
-   "growth_driver": "rows inserted by the owner service (CREATE TABLE)",
-   "growth_per_day": "unmeasured: no hosted measurement yet (RC3 WP3.3)",
+   "cap": "persona_tool_broker.py bounded by MAX_CALLS = 10000 and run TTL/MAX_RUNS cascade (PERSONA-TOOL-P0-B-20261201); memory_llm_bridge.py and hypothesis_card.py daily counter tables remain unreviewed under RC3 WP3.1",
+   "cleanup": "persona_tool_broker.py deletes calls when their run expires (run_ttl_seconds = 3600s) or is atomically evicted by MAX_RUNS = 500 / MAX_CALLS = 10000 (never deleting individual rows from a still-live run) and refuses fail-closed when active runs fill MAX_CALLS; memory_llm_bridge.py and hypothesis_card.py cleanup tracked under RC3 WP3.1",
+   "growth_driver": "rows inserted by persona_tool_broker.py (per-run tool calls, <=44/run) plus daily counter rows in memory_llm_bridge.py and hypothesis_card.py",
+   "growth_per_day": "persona_tool_broker.py: ~3-10 runs/day (<=440 calls/day) pruned within 3600s TTL and capped at MAX_CALLS = 10000; other shared-name tables unmeasured (RC3 WP3.3)",
    "kind": "table",
    "name": "calls",
    "owner": "openclaw-gateway-adapter",
@@ -3078,7 +3088,7 @@
     "services/source_ingestion/hypothesis_card.py"
    ],
    "register_class": "RC3",
-   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+   "task": "to_be_opened: RC3 WP3.1 remaining writers (persona_tool_broker.py bounded by PERSONA-TOOL-P0-B-20261201 with MAX_CALLS = 10000; memory_llm_bridge.py and hypothesis_card.py remain under RC3 WP3.1)"
   },
   {
    "bound_status": "unreviewed",
@@ -3791,19 +3801,22 @@
    "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
   },
   {
-   "bound_status": "unreviewed",
-   "cap": "none verified in code",
-   "cleanup": "none found by the static inventory",
-   "growth_driver": "rows inserted by the owner service (CREATE TABLE)",
-   "growth_per_day": "unmeasured: no hosted measurement yet (RC3 WP3.3)",
+   "bound_proof": {
+    "contains": "MAX_RUNS = 500",
+    "file": "services/openclaw-gateway-adapter/persona_tool_broker.py"
+   },
+   "bound_status": "bounded",
+   "cap": "MAX_RUNS = 500 rows, oldest evicted first on register/lookup/readback; TTL run_ttl_seconds = 3600s (default, min 60s)",
+   "cleanup": "expired runs (expires_at <= now) and rows over MAX_RUNS deleted together with their calls by _Store._prune_locked on register, find_for_session, and run_record",
+   "growth_driver": "one row per registered persona daily_cycle or panel_interpretation run (including tenant_id, snapshot_id, profile_revision binding columns)",
+   "growth_per_day": "about 3-10 runs/day at hosted scale (<=440 bytes/row incremental for binding columns, <=5 KB/day before 3600s TTL pruning)",
    "kind": "table",
    "name": "runs",
    "owner": "openclaw-gateway-adapter",
    "readers": [
     "services/openclaw-gateway-adapter/persona_tool_broker.py"
    ],
-   "register_class": "RC3",
-   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+   "task": "PERSONA-TOOL-P0-B-20261201"
   },
   {
    "bound_status": "unreviewed",
@@ -4735,11 +4748,17 @@
    "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
   },
   {
-   "bound_status": "unreviewed",
-   "cap": "none verified in code",
-   "cleanup": "none found by the static inventory",
-   "growth_driver": "rows inserted by the owner service (CREATE TABLE)",
-   "growth_per_day": "unmeasured: no hosted measurement yet (RC3 WP3.3)",
+   "bound_proof": {
+    "contains": "LIMIT %s",
+    "file": "services/source_ingestion/source_management_store.py"
+   },
+   "bound_status": "bounded",
+   "cadence": "one INSERT..ON CONFLICT UPDATE plus one capped DELETE per completed run (~947 runs/day at 39 instances), plus change-only upserts when an enabled Collector connector transitions into or changes an offered=false state (0 writes on unchanged ticks)",
+   "cap": "max 100 revisions per instance (max_observed_snapshots_per_instance), enforced by DELETE ... NOT IN (newest N) in the same transaction as every write; runtime-observed updates (run-derived and offered=false Collector offering) upsert the instance's latest runtime-observed revision, so steady updates add 0 rows after the first",
+   "cleanup": "PostgresSourceManagementStore.save_observed_snapshot deletes revisions beyond the cap per instance on every write (bounded to one instance's rows)",
+   "count_at_hosted_scale": "39 instances x ~2 rows = ~78 rows (hard ceiling 3900)",
+   "growth_driver": "one upsert per completed ingest run of a registered instance (same row rewritten), change-only offered=false Collector offering upserts (same row rewritten), plus one row per management command",
+   "growth_per_day": "0 net rows/day from runs or unoffered Collector updates (in-place upsert, ~947 upserts/day + 0 steady-state writes while unchanged); ~1206 KB/day of write churn",
    "kind": "table",
    "name": "source_ingest.source_observed_snapshots",
    "owner": "source_ingestion",
@@ -4747,8 +4766,9 @@
     "scripts/db_migrate.sh",
     "services/source_ingestion/source_management_store.py"
    ],
-   "register_class": "RC3",
-   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+   "register_class": "RC2",
+   "size": "~1305 bytes per row (jsonb payload)",
+   "task": "SRC-OBSERVED-STATE-FROM-RUNS-R2-20261201"
   },
   {
    "bound_proof": {
@@ -4756,12 +4776,12 @@
     "file": "services/telemetry/heartbeat_retention.py"
    },
    "bound_status": "bounded",
-   "cap": "5 GB / <= 100 MB/day steady-state table budget (scripts/measure_hosted_storage.py BUDGETS): heartbeat rows deleted after hourly summary (raw 3 days, PANTHEON_TELEMETRY_HEARTBEAT_RAW_RETENTION_DAYS); runtime_state_snapshot rows deleted after 3 days except newest/oldest per runtime and unknown-valuation history (PANTHEON_TELEMETRY_STATE_SNAPSHOT_RETENTION_DAYS, emitted at <= 1 start + structural changes + 4 MTM/hour via PANTHEON_RUNTIME_STATE_SNAPSHOT_MTM_MAX_PER_HOUR); unreferenced infrastructure_health rows deleted after 7 days (PANTHEON_TELEMETRY_INFRA_HEALTH_RETENTION_DAYS); all other unreferenced non-permanent telemetry_events rows deleted after 14 days (PANTHEON_TELEMETRY_EVENTS_RETENTION_DAYS=14 per 2026-11-25 operator decision) while preserving ingested_seq consumer watermarks, incident/postmortem references, latest per-runtime snapshot/valuation anchors, and permanent canonical fill/governance/deploy/decision/episode rows (< 15 KB/day = < 0.5 MB/month); paper sizing evidence bounded per event to metadata.pre_trade_sizing <= 384 B and metadata.submission_sizing_evidence <= 320 B (PAPER-SIZING-BOUND-RISK-POLICY-20261121)",
+   "cap": "target steady-state budget 5 GB / <= 100 MB/day (scripts/measure_hosted_storage.py BUDGETS; NOT yet met on hosted as of 2026-12-02: measured 5.84 GB / ~1.29M rows pending deploy and backlog drain under TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202): heartbeat rows deleted after hourly summary (raw 3 days, PANTHEON_TELEMETRY_HEARTBEAT_RAW_RETENTION_DAYS); runtime_state_snapshot rows deleted after 3 days except newest/oldest per runtime and unknown-valuation history (PANTHEON_TELEMETRY_STATE_SNAPSHOT_RETENTION_DAYS, emitted at <= 1 start + structural changes + 4 MTM/hour via PANTHEON_RUNTIME_STATE_SNAPSHOT_MTM_MAX_PER_HOUR); unreferenced infrastructure_health rows deleted after 7 days (PANTHEON_TELEMETRY_INFRA_HEALTH_RETENTION_DAYS); all other unreferenced non-permanent telemetry_events rows deleted after 14 days (PANTHEON_TELEMETRY_EVENTS_RETENTION_DAYS=14 per 2026-11-25 operator decision) using a 14-day phase that is bounded per statement (TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202: incremental 5000-row ingested_seq keep-set sync into telemetry_retention_14d_anchors plus windowed 5000-row ingested_seq candidate select and PK delete tracked by telemetry_retention_14d_state inside the 15s statement timeout) while preserving ingested_seq consumer watermarks, incident/postmortem references, latest per-runtime snapshot/valuation anchors, and permanent canonical fill/governance/deploy/decision/episode rows (< 15 KB/day = < 0.5 MB/month); paper sizing evidence bounded per event to metadata.pre_trade_sizing <= 384 B and metadata.submission_sizing_evidence <= 320 B (PAPER-SIZING-BOUND-RISK-POLICY-20261121)",
    "changed_fields": {
     "cadence": "HeartbeatRetentionJob runs every 300s (<= 20 batches x 5000 rows per event class per run, 15s statement timeout, no second background scheduler); 0 extra rows emitted by sizing evidence (attached only to existing paper trade_decision, paper_fill_simulated, paper_order_simulated, and order_rejection events across 3 enrolled dev paper personas)",
-    "cap": "14-day retention window (PANTHEON_TELEMETRY_EVENTS_RETENTION_DAYS = 14.0 in services/telemetry/heartbeat_retention.py) for unreferenced non-permanent rows alongside 3d heartbeat, 3d runtime_state_snapshot, and 7d infrastructure_health windows; steady-state public.telemetry_events bounded within 5 GB and <= 100 MB/day (exempt permanent audit/fill/decision/episode rows grow at < 15 KB/day = < 0.5 MB/month); metadata.pre_trade_sizing <= 384 UTF-8 bytes and metadata.submission_sizing_evidence <= 320 UTF-8 bytes",
-    "cleanup": "services/telemetry/heartbeat_retention.py HeartbeatRetentionJob and scripts/telemetry_heartbeat_reclaim.py prune >3d heartbeat, >3d runtime_state_snapshot, >7d unreferenced infrastructure_health, and >14d unreferenced non-permanent telemetry_events rows in bounded 5000-row batches under safe_ingested_seq watermark and incident/postmortem/anchor/canonical-fill protection",
-    "count_at_hosted_scale": "4 dev paper runtimes / 3 enrolled dev paper personas (~20-40 MB/day total raw telemetry after heartbeat & snapshot cadence bounds; <= 0.5 GB steady-state across the 3d/7d/14d windows; permanent canonical fill/governance/deploy/decision/episode rows ~5-25 rows/day = < 15 KB/day)",
+    "cap": "14-day retention window (PANTHEON_TELEMETRY_EVENTS_RETENTION_DAYS = 14.0 in services/telemetry/heartbeat_retention.py) with per-statement bounded 14-day keep-set sync and windowed candidate selection/deletion (TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202) alongside 3d heartbeat, 3d runtime_state_snapshot, and 7d infrastructure_health windows; target steady-state budget 5 GB and <= 100 MB/day (NOT yet met on hosted as of 2026-12-02: 5.84 GB pending deploy and backlog drain); metadata.pre_trade_sizing <= 384 UTF-8 bytes and metadata.submission_sizing_evidence <= 320 UTF-8 bytes",
+    "cleanup": "services/telemetry/heartbeat_retention.py HeartbeatRetentionJob and scripts/telemetry_heartbeat_reclaim.py prune >3d heartbeat, >3d runtime_state_snapshot, >7d unreferenced infrastructure_health, and >14d unreferenced non-permanent telemetry_events rows in bounded 5000-row ingested_seq windows under safe_ingested_seq watermark and incremental anchor/incident/postmortem/canonical-fill protection (TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202)",
+    "count_at_hosted_scale": "hosted 2026-12-02 measured ~1.29M rows (1,214,759 non-dedicated rows across 172 binding keys, 1,213,577 older than 14 days, ~926,230 prunable before keep-set, 22-98 new non-dedicated rows/day); 4 dev paper runtimes / 3 enrolled dev paper personas",
     "fields": [
      "metadata.pre_trade_sizing",
      "metadata.submission_sizing_evidence",
@@ -4769,21 +4789,21 @@
      "metadata.risk_policy_version",
      "metadata.risk_policy_digest"
     ],
-    "growth_per_day": "<= 100 MB/day gross (~20-40 MB/day measured after heartbeat and runtime_state_snapshot cadence fixes, bounded at steady state by 3d/7d/14d retention); permanent exempt canonical audit/fill/decision/episode rows < 15 KB/day (< 0.5 MB/month)",
-    "size": "steady-state <= 0.5 GB (cap 5 GB in scripts/measure_hosted_storage.py); 266 B measured (<= 384 B cap) for compact metadata.pre_trade_sizing and 215 B measured (<= 320 B cap) for compact metadata.submission_sizing_evidence",
-    "task": "TELEMETRY-EVENTS-RETENTION-14D-20261125"
+    "growth_per_day": "<= 100 MB/day gross budget (22-98 new non-dedicated rows/day on hosted 2026-11-24..12-02; permanent exempt canonical audit/fill/decision/episode rows < 15 KB/day = < 0.5 MB/month)",
+    "size": "5.84 GB on hosted 2026-12-02 (5 GB target budget in scripts/measure_hosted_storage.py is NOT yet met on hosted; backlog drain and hosted acceptance pending after deploy of TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202); 266 B measured (<= 384 B cap) for compact metadata.pre_trade_sizing and 215 B measured (<= 320 B cap) for compact metadata.submission_sizing_evidence",
+    "task": "TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202"
    },
-   "cleanup": "services/telemetry/heartbeat_retention.py HeartbeatRetentionJob (every 300s, <= 20 batches x 5000 rows per run, 15s statement_timeout) and scripts/telemetry_heartbeat_reclaim.py: heartbeat rows > 3d summarized into telemetry_heartbeat_hourly_summaries and deleted (TELEMETRY-HEARTBEAT-RETENTION-20261117); runtime_state_snapshot rows > 3d deleted except newest/oldest per runtime and unknown-valuation history (PAPER-RUNTIME-STATE-SNAPSHOT-CHANGE-DETECTION-20261118); unreferenced infrastructure_health rows > 7d deleted (TELEMETRY-INFRA-HEALTH-RETENTION-20261117); unreferenced non-permanent telemetry_events rows > 14d (PANTHEON_TELEMETRY_EVENTS_RETENTION_DAYS=14) deleted while preserving consumer watermarks, incident/postmortem references, latest per-runtime snapshot/valuation anchors, and canonical fill/governance/deploy/decision/episode rows (TELEMETRY-EVENTS-RETENTION-14D-20261125)",
-   "growth_driver": "rows inserted by the owner service (CREATE TABLE); high-volume transient rows bounded by 3d/7d/14d retention windows while exempt canonical audit/fill/decision/episode rows grow at < 15 KB/day (< 0.5 MB/month)",
-   "growth_per_day": "<= 100 MB/day gross (~20-40 MB/day after heartbeat/snapshot cadence fixes, capped at steady state by 3d/7d/14d retention; permanent exempt canonical audit/fill/decision/episode rows < 15 KB/day = < 0.5 MB/month; was ~0.75 GB/day on 2026-11-17 before heartbeat cadence fix)",
+   "cleanup": "services/telemetry/heartbeat_retention.py HeartbeatRetentionJob (every 300s, <= 20 batches x 5000 rows per run, 15s statement_timeout) and scripts/telemetry_heartbeat_reclaim.py: heartbeat rows > 3d summarized into telemetry_heartbeat_hourly_summaries and deleted (TELEMETRY-HEARTBEAT-RETENTION-20261117); runtime_state_snapshot rows > 3d deleted except newest/oldest per runtime and unknown-valuation history (PAPER-RUNTIME-STATE-SNAPSHOT-CHANGE-DETECTION-20261118); unreferenced infrastructure_health rows > 7d deleted (TELEMETRY-INFRA-HEALTH-RETENTION-20261117); unreferenced non-permanent telemetry_events rows > 14d (PANTHEON_TELEMETRY_EVENTS_RETENTION_DAYS=14) deleted via a per-statement bounded 14-day phase (TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202: incremental keep-set anchors in telemetry_retention_14d_anchors and windowed ingested_seq cursor in telemetry_retention_14d_state) while preserving consumer watermarks, incident/postmortem references, latest per-runtime snapshot/valuation anchors, and canonical fill/governance/deploy/decision/episode rows (TELEMETRY-EVENTS-RETENTION-14D-20261125)",
+   "growth_driver": "rows inserted by the owner service (CREATE TABLE); high-volume transient rows bounded in code by 3d/7d/14d retention windows while exempt canonical audit/fill/decision/episode rows grow at < 15 KB/day (< 0.5 MB/month)",
+   "growth_per_day": "<= 100 MB/day gross budget (22-98 new non-dedicated rows/day on hosted 2026-11-24..12-02; permanent exempt canonical audit/fill/decision/episode rows < 15 KB/day = < 0.5 MB/month; was ~0.75 GB/day on 2026-11-17 before heartbeat cadence fix)",
    "kind": "table",
    "measured": {
-    "growth": "about 0.75 GB/day before the heartbeat fix; ~20-40 MB/day after cadence fixes (< 15 KB/day permanent canonical rows)",
-    "size": "29 GB, 13.7M rows (9.7M heartbeat, 2.75M infrastructure_health) on 2026-11-17; 5.55 GB, 1.58M rows on 2026-11-21 before 14-day non-permanent row pruning",
-    "source": "2026-11-17 audit (docs/operations/remediation-plan-20261117.md section 2) and 2026-11-21 reclaim measurement"
+    "growth": "about 0.75 GB/day before the heartbeat fix; 22-98 non-dedicated rows/day on 2026-11-24..12-02 (< 15 KB/day permanent canonical rows)",
+    "size": "29 GB, 13.7M rows (9.7M heartbeat, 2.75M infrastructure_health) on 2026-11-17; 5.55 GB, 1.58M rows on 2026-11-21; 5.84 GB, ~1.29M rows on 2026-12-02 (5 GB bound NOT yet met on hosted before TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202 deploy and backlog drain)",
+    "source": "2026-11-17 audit (docs/operations/remediation-plan-20261117.md section 2), 2026-11-21 reclaim measurement, and 2026-12-02 read-only hosted dev inspection"
    },
    "name": "telemetry_events",
-   "note": "bounded by 3d heartbeat, 3d runtime_state_snapshot, 7d infrastructure_health, and 14d PANTHEON_TELEMETRY_EVENTS_RETENTION_DAYS retention in services/telemetry/heartbeat_retention.py (2026-11-25 operator decision)",
+   "note": "code enforces 3d heartbeat, 3d runtime_state_snapshot, 7d infrastructure_health, and per-statement bounded 14d PANTHEON_TELEMETRY_EVENTS_RETENTION_DAYS retention in services/telemetry/heartbeat_retention.py (TELEMETRY-EVENTS-RETENTION-14D-20261125, TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202); 5 GB bound is NOT yet met on hosted (5.84 GB on 2026-12-02) until deployed and accepted after backlog drain",
    "owner": "telemetry",
    "readers": [
     "scripts/db_migrate.sh",
@@ -4809,6 +4829,47 @@
    ],
    "register_class": "RC3",
    "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+  },
+  {
+   "bound_proof": {
+    "contains": "ON CONFLICT (rule_name, group_key) DO UPDATE",
+    "file": "services/telemetry/heartbeat_retention.py"
+   },
+   "bound_status": "bounded",
+   "cap": "at most 1 row per (rule_name, group_key) across the 8 keep-set anchor rules: <= 172 rows each for 5 per-binding rules + <= 860 rows each for 2 per-(binding, snapshot_type) rules + 1 row per distinct permanently-retained pnl_snapshot observation (~5,160 rows / ~4.81 MB measured on 1.29M-row hosted-shape fixture; strict worst-case upper bound <= 56,100 rows / <= 24 MB if all 53,511 historical pnl_snapshots were distinct)",
+   "cleanup": "updated in place via ON CONFLICT (rule_name, group_key) DO UPDATE so superseded anchors never accumulate; automatically cleared and rebuilt in bounded 5000-row ingested_seq chunks by sync_protected_telemetry_anchors if missing, truncated, or stale",
+   "growth_driver": "bounded incremental 14-day retention anchor cache maintained by sync_protected_telemetry_anchors in services/telemetry/heartbeat_retention.py (one row per active anchor key; overwrites in place when newer rows arrive)",
+   "growth_per_day": "<= 10 rows/day (<= 4.5 KB/day) at hosted ingest rate of 22-98 non-dedicated rows/day; 0 rows/day for existing binding keys except genuinely new distinct pnl_snapshot observations (1-to-1 with permanently kept pnl_snapshot rows)",
+   "kind": "table",
+   "name": "telemetry_retention_14d_anchors",
+   "note": "persisted incremental keep-set anchor cache for the 14-day telemetry_events prune phase (TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202)",
+   "owner": "telemetry",
+   "readers": [
+    "services/telemetry/heartbeat_retention.py",
+    "scripts/telemetry_heartbeat_reclaim.py"
+   ],
+   "register_class": "RC3",
+   "task": "TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202"
+  },
+  {
+   "bound_proof": {
+    "contains": "CHECK (state_id = 'default')",
+    "file": "services/telemetry/heartbeat_retention.py"
+   },
+   "bound_status": "bounded",
+   "cap": "strictly 1 row enforced by CHECK (state_id = 'default') and PRIMARY KEY (state_id); ~32 KB total relation size (1 heap page + 1 PK index page); pending_recheck_event_ids drained each 14-day pass",
+   "cleanup": "single row updated in place by sync_protected_telemetry_anchors and run_heartbeat_retention_on_connection; pending_recheck_event_ids drained every pass and reset on anchor rebuild",
+   "growth_driver": "single-row checkpoint and prune cursor state updated in place by the 14-day phase of HeartbeatRetentionJob",
+   "growth_per_day": "0 rows/day, 0 bytes/day steady-state (single row updated in place)",
+   "kind": "table",
+   "name": "telemetry_retention_14d_state",
+   "note": "single-row anchor sync checkpoint and bounded prune cursor state for the 14-day telemetry_events prune phase (TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202)",
+   "owner": "telemetry",
+   "readers": [
+    "services/telemetry/heartbeat_retention.py"
+   ],
+   "register_class": "RC3",
+   "task": "TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202"
   },
   {
    "bound_status": "unreviewed",
@@ -4937,6 +4998,16 @@
     "count_at_hosted_scale": "2 indexes, each one entry per journey; hosted 158131 journeys in tenant-dev/paper",
     "size": "estimated 64 MiB + 75 MiB, from hosted updated_at index analogues; new hosted sizes pending release",
     "growth_per_day": "0-16 new journeys/day observed over 14 days; about 0-14.4 KiB/day combined at the 139 MiB / 158131 row estimate, excluding page splits/bloat",
+    "cap": "one entry per journey per index; bounded by journeys row count; no separate retention cap",
+    "cleanup": "entries removed with journey deletion; indexes removed with table; no new cleanup job"
+   },
+   "created_event_order_indexes": {
+    "task": "TRADE-JOURNEY-CREATED-SORT-INDEX-20261202",
+    "migration": "services/trade_journey/migrations/005_add_journeys_first_occurred_indexes.sql",
+    "cadence": "two one-time concurrent index builds; maintained on every journey insert/update",
+    "count_at_hosted_scale": "2 indexes, each one entry per journey; hosted 158142 journeys in tenant-dev/paper",
+    "size": "estimated 14 MiB + 16 MiB at 158142 journeys, using the hosted 004 last_occurred_at indexes as analogues; new hosted sizes pending release",
+    "growth_per_day": "0-16 new journeys/day; about 0-3.2 KiB/day combined at the 30 MiB / 158142 row estimate, excluding page splits/bloat",
     "cap": "one entry per journey per index; bounded by journeys row count; no separate retention cap",
     "cleanup": "entries removed with journey deletion; indexes removed with table; no new cleanup job"
    }
@@ -5629,12 +5700,12 @@
     "file": "services/telemetry/heartbeat_retention.py"
    },
    "bound_status": "bounded",
-   "cap": "5 GB / <= 100 MB/day steady-state table budget (scripts/measure_hosted_storage.py BUDGETS): heartbeat rows deleted after hourly summary (raw 3 days, PANTHEON_TELEMETRY_HEARTBEAT_RAW_RETENTION_DAYS); runtime_state_snapshot rows deleted after 3 days except newest/oldest per runtime and unknown-valuation history (PANTHEON_TELEMETRY_STATE_SNAPSHOT_RETENTION_DAYS, emitted at <= 1 start + structural changes + 4 MTM/hour via PANTHEON_RUNTIME_STATE_SNAPSHOT_MTM_MAX_PER_HOUR); unreferenced infrastructure_health rows deleted after 7 days (PANTHEON_TELEMETRY_INFRA_HEALTH_RETENTION_DAYS); all other unreferenced non-permanent public.telemetry_events rows deleted after 14 days (PANTHEON_TELEMETRY_EVENTS_RETENTION_DAYS=14 per 2026-11-25 operator decision) while preserving ingested_seq consumer watermarks, incident/postmortem references, latest per-runtime snapshot/valuation anchors, and permanent canonical fill/governance/deploy/decision/episode rows (< 15 KB/day = < 0.5 MB/month); paper sizing evidence bounded per event to metadata.pre_trade_sizing <= 384 B and metadata.submission_sizing_evidence <= 320 B (PAPER-SIZING-BOUND-RISK-POLICY-20261121)",
+   "cap": "target steady-state budget 5 GB / <= 100 MB/day (scripts/measure_hosted_storage.py BUDGETS; NOT yet met on hosted as of 2026-12-02: measured 5.84 GB / ~1.29M rows pending deploy and backlog drain under TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202): heartbeat rows deleted after hourly summary (raw 3 days, PANTHEON_TELEMETRY_HEARTBEAT_RAW_RETENTION_DAYS); runtime_state_snapshot rows deleted after 3 days except newest/oldest per runtime and unknown-valuation history (PANTHEON_TELEMETRY_STATE_SNAPSHOT_RETENTION_DAYS, emitted at <= 1 start + structural changes + 4 MTM/hour via PANTHEON_RUNTIME_STATE_SNAPSHOT_MTM_MAX_PER_HOUR); unreferenced infrastructure_health rows deleted after 7 days (PANTHEON_TELEMETRY_INFRA_HEALTH_RETENTION_DAYS); all other unreferenced non-permanent public.telemetry_events rows deleted after 14 days (PANTHEON_TELEMETRY_EVENTS_RETENTION_DAYS=14 per 2026-11-25 operator decision) using a 14-day phase that is bounded per statement (TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202: incremental 5000-row ingested_seq keep-set sync into public.telemetry_retention_14d_anchors plus windowed 5000-row ingested_seq candidate select and PK delete tracked by public.telemetry_retention_14d_state inside the 15s statement timeout) while preserving ingested_seq consumer watermarks, incident/postmortem references, latest per-runtime snapshot/valuation anchors, and permanent canonical fill/governance/deploy/decision/episode rows (< 15 KB/day = < 0.5 MB/month); paper sizing evidence bounded per event to metadata.pre_trade_sizing <= 384 B and metadata.submission_sizing_evidence <= 320 B (PAPER-SIZING-BOUND-RISK-POLICY-20261121)",
    "changed_fields": {
     "cadence": "HeartbeatRetentionJob runs every 300s (<= 20 batches x 5000 rows per event class per run, 15s statement timeout, no second background scheduler); 0 extra rows emitted by sizing evidence (attached only to existing paper trade_decision, paper_fill_simulated, paper_order_simulated, and order_rejection events across 3 enrolled dev paper personas)",
-    "cap": "14-day retention window (PANTHEON_TELEMETRY_EVENTS_RETENTION_DAYS = 14.0 in services/telemetry/heartbeat_retention.py) for unreferenced non-permanent rows alongside 3d heartbeat, 3d runtime_state_snapshot, and 7d infrastructure_health windows; steady-state public.telemetry_events bounded within 5 GB and <= 100 MB/day (exempt permanent audit/fill/decision/episode rows grow at < 15 KB/day = < 0.5 MB/month); metadata.pre_trade_sizing <= 384 UTF-8 bytes and metadata.submission_sizing_evidence <= 320 UTF-8 bytes",
-    "cleanup": "services/telemetry/heartbeat_retention.py HeartbeatRetentionJob and scripts/telemetry_heartbeat_reclaim.py prune >3d heartbeat, >3d runtime_state_snapshot, >7d unreferenced infrastructure_health, and >14d unreferenced non-permanent public.telemetry_events rows in bounded 5000-row batches under safe_ingested_seq watermark and incident/postmortem/anchor/canonical-fill protection",
-    "count_at_hosted_scale": "4 dev paper runtimes / 3 enrolled dev paper personas (~20-40 MB/day total raw telemetry after heartbeat & snapshot cadence bounds; <= 0.5 GB steady-state across the 3d/7d/14d windows; permanent canonical fill/governance/deploy/decision/episode rows ~5-25 rows/day = < 15 KB/day)",
+    "cap": "14-day retention window (PANTHEON_TELEMETRY_EVENTS_RETENTION_DAYS = 14.0 in services/telemetry/heartbeat_retention.py) with per-statement bounded 14-day keep-set sync and windowed candidate selection/deletion (TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202) alongside 3d heartbeat, 3d runtime_state_snapshot, and 7d infrastructure_health windows; target steady-state budget 5 GB and <= 100 MB/day (NOT yet met on hosted as of 2026-12-02: 5.84 GB pending deploy and backlog drain); metadata.pre_trade_sizing <= 384 UTF-8 bytes and metadata.submission_sizing_evidence <= 320 UTF-8 bytes",
+    "cleanup": "services/telemetry/heartbeat_retention.py HeartbeatRetentionJob and scripts/telemetry_heartbeat_reclaim.py prune >3d heartbeat, >3d runtime_state_snapshot, >7d unreferenced infrastructure_health, and >14d unreferenced non-permanent public.telemetry_events rows in bounded 5000-row ingested_seq windows under safe_ingested_seq watermark and incremental anchor/incident/postmortem/canonical-fill protection (TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202)",
+    "count_at_hosted_scale": "hosted 2026-12-02 measured ~1.29M rows (1,214,759 non-dedicated rows across 172 binding keys, 1,213,577 older than 14 days, ~926,230 prunable before keep-set, 22-98 new non-dedicated rows/day); 4 dev paper runtimes / 3 enrolled dev paper personas",
     "fields": [
      "metadata.pre_trade_sizing",
      "metadata.submission_sizing_evidence",
@@ -5642,21 +5713,21 @@
      "metadata.risk_policy_version",
      "metadata.risk_policy_digest"
     ],
-    "growth_per_day": "<= 100 MB/day gross (~20-40 MB/day measured after heartbeat and runtime_state_snapshot cadence fixes, bounded at steady state by 3d/7d/14d retention); permanent exempt canonical audit/fill/decision/episode rows < 15 KB/day (< 0.5 MB/month)",
-    "size": "steady-state <= 0.5 GB (cap 5 GB in scripts/measure_hosted_storage.py); 266 B measured (<= 384 B cap) for compact metadata.pre_trade_sizing and 215 B measured (<= 320 B cap) for compact metadata.submission_sizing_evidence",
-    "task": "TELEMETRY-EVENTS-RETENTION-14D-20261125"
+    "growth_per_day": "<= 100 MB/day gross budget (22-98 new non-dedicated rows/day on hosted 2026-11-24..12-02; permanent exempt canonical audit/fill/decision/episode rows < 15 KB/day = < 0.5 MB/month)",
+    "size": "5.84 GB on hosted 2026-12-02 (5 GB target budget in scripts/measure_hosted_storage.py is NOT yet met on hosted; backlog drain and hosted acceptance pending after deploy of TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202); 266 B measured (<= 384 B cap) for compact metadata.pre_trade_sizing and 215 B measured (<= 320 B cap) for compact metadata.submission_sizing_evidence",
+    "task": "TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202"
    },
-   "cleanup": "services/telemetry/heartbeat_retention.py HeartbeatRetentionJob (every 300s, <= 20 batches x 5000 rows per run, 15s statement_timeout) and scripts/telemetry_heartbeat_reclaim.py: heartbeat rows > 3d summarized into telemetry_heartbeat_hourly_summaries and deleted (TELEMETRY-HEARTBEAT-RETENTION-20261117); runtime_state_snapshot rows > 3d deleted except newest/oldest per runtime and unknown-valuation history (PAPER-RUNTIME-STATE-SNAPSHOT-CHANGE-DETECTION-20261118); unreferenced infrastructure_health rows > 7d deleted (TELEMETRY-INFRA-HEALTH-RETENTION-20261117); unreferenced non-permanent public.telemetry_events rows > 14d (PANTHEON_TELEMETRY_EVENTS_RETENTION_DAYS=14) deleted while preserving consumer watermarks, incident/postmortem references, latest per-runtime snapshot/valuation anchors, and canonical fill/governance/deploy/decision/episode rows (TELEMETRY-EVENTS-RETENTION-14D-20261125)",
-   "growth_driver": "owner-store or SQL table rows written by the owner service; high-volume transient rows bounded by 3d/7d/14d retention windows while exempt canonical audit/fill/decision/episode rows grow at < 15 KB/day (< 0.5 MB/month)",
-   "growth_per_day": "<= 100 MB/day gross (~20-40 MB/day after heartbeat/snapshot cadence fixes, capped at steady state by 3d/7d/14d retention; permanent exempt canonical audit/fill/decision/episode rows < 15 KB/day = < 0.5 MB/month; was ~0.75 GB/day on 2026-11-17 before heartbeat cadence fix)",
+   "cleanup": "services/telemetry/heartbeat_retention.py HeartbeatRetentionJob (every 300s, <= 20 batches x 5000 rows per run, 15s statement_timeout) and scripts/telemetry_heartbeat_reclaim.py: heartbeat rows > 3d summarized into telemetry_heartbeat_hourly_summaries and deleted (TELEMETRY-HEARTBEAT-RETENTION-20261117); runtime_state_snapshot rows > 3d deleted except newest/oldest per runtime and unknown-valuation history (PAPER-RUNTIME-STATE-SNAPSHOT-CHANGE-DETECTION-20261118); unreferenced infrastructure_health rows > 7d deleted (TELEMETRY-INFRA-HEALTH-RETENTION-20261117); unreferenced non-permanent public.telemetry_events rows > 14d (PANTHEON_TELEMETRY_EVENTS_RETENTION_DAYS=14) deleted via a per-statement bounded 14-day phase (TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202: incremental keep-set anchors in public.telemetry_retention_14d_anchors and windowed ingested_seq cursor in public.telemetry_retention_14d_state) while preserving consumer watermarks, incident/postmortem references, latest per-runtime snapshot/valuation anchors, and canonical fill/governance/deploy/decision/episode rows (TELEMETRY-EVENTS-RETENTION-14D-20261125)",
+   "growth_driver": "owner-store or SQL table rows written by the owner service; high-volume transient rows bounded in code by 3d/7d/14d retention windows while exempt canonical audit/fill/decision/episode rows grow at < 15 KB/day (< 0.5 MB/month)",
+   "growth_per_day": "<= 100 MB/day gross budget (22-98 new non-dedicated rows/day on hosted 2026-11-24..12-02; permanent exempt canonical audit/fill/decision/episode rows < 15 KB/day = < 0.5 MB/month; was ~0.75 GB/day on 2026-11-17 before heartbeat cadence fix)",
    "kind": "schema_table",
    "measured": {
-    "growth": "about 0.75 GB/day before the heartbeat fix; ~20-40 MB/day after cadence fixes (< 15 KB/day permanent canonical rows)",
-    "size": "29 GB, 13.7M rows (9.7M heartbeat, 2.75M infrastructure_health) on 2026-11-17; 5.55 GB, 1.58M rows on 2026-11-21 before 14-day non-permanent row pruning",
-    "source": "2026-11-17 audit (docs/operations/remediation-plan-20261117.md section 2) and 2026-11-21 reclaim measurement"
+    "growth": "about 0.75 GB/day before the heartbeat fix; 22-98 non-dedicated rows/day on 2026-11-24..12-02 (< 15 KB/day permanent canonical rows)",
+    "size": "29 GB, 13.7M rows (9.7M heartbeat, 2.75M infrastructure_health) on 2026-11-17; 5.55 GB, 1.58M rows on 2026-11-21; 5.84 GB, ~1.29M rows on 2026-12-02 (5 GB bound NOT yet met on hosted before TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202 deploy and backlog drain)",
+    "source": "2026-11-17 audit (docs/operations/remediation-plan-20261117.md section 2), 2026-11-21 reclaim measurement, and 2026-12-02 read-only hosted dev inspection"
    },
    "name": "public.telemetry_events",
-   "note": "bounded by 3d heartbeat, 3d runtime_state_snapshot, 7d infrastructure_health, and 14d PANTHEON_TELEMETRY_EVENTS_RETENTION_DAYS retention in services/telemetry/heartbeat_retention.py (2026-11-25 operator decision)",
+   "note": "code enforces 3d heartbeat, 3d runtime_state_snapshot, 7d infrastructure_health, and per-statement bounded 14d PANTHEON_TELEMETRY_EVENTS_RETENTION_DAYS retention in services/telemetry/heartbeat_retention.py (TELEMETRY-EVENTS-RETENTION-14D-20261125, TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202); 5 GB bound is NOT yet met on hosted (5.84 GB on 2026-12-02) until deployed and accepted after backlog drain",
    "owner": "schema:public",
    "readers": [
     "services/telemetry/heartbeat_retention.py",
@@ -5680,6 +5751,47 @@
    ],
    "register_class": "RC3",
    "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+  },
+  {
+   "bound_proof": {
+    "contains": "ON CONFLICT (rule_name, group_key) DO UPDATE",
+    "file": "services/telemetry/heartbeat_retention.py"
+   },
+   "bound_status": "bounded",
+   "cap": "at most 1 row per (rule_name, group_key) across the 8 keep-set anchor rules: <= 172 rows each for 5 per-binding rules + <= 860 rows each for 2 per-(binding, snapshot_type) rules + 1 row per distinct permanently-retained pnl_snapshot observation (~5,160 rows / ~4.81 MB measured on 1.29M-row hosted-shape fixture; strict worst-case upper bound <= 56,100 rows / <= 24 MB if all 53,511 historical pnl_snapshots were distinct)",
+   "cleanup": "updated in place via ON CONFLICT (rule_name, group_key) DO UPDATE so superseded anchors never accumulate; automatically cleared and rebuilt in bounded 5000-row ingested_seq chunks by sync_protected_telemetry_anchors if missing, truncated, or stale",
+   "growth_driver": "owner-store incremental 14-day retention anchor cache maintained by sync_protected_telemetry_anchors in services/telemetry/heartbeat_retention.py (one row per active anchor key; overwrites in place when newer rows arrive)",
+   "growth_per_day": "<= 10 rows/day (<= 4.5 KB/day) at hosted ingest rate of 22-98 non-dedicated rows/day; 0 rows/day for existing binding keys except genuinely new distinct pnl_snapshot observations (1-to-1 with permanently kept pnl_snapshot rows)",
+   "kind": "schema_table",
+   "name": "public.telemetry_retention_14d_anchors",
+   "note": "persisted incremental keep-set anchor cache for the 14-day telemetry_events prune phase (TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202)",
+   "owner": "schema:public",
+   "readers": [
+    "services/telemetry/heartbeat_retention.py",
+    "scripts/telemetry_heartbeat_reclaim.py"
+   ],
+   "register_class": "RC3",
+   "task": "TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202"
+  },
+  {
+   "bound_proof": {
+    "contains": "CHECK (state_id = 'default')",
+    "file": "services/telemetry/heartbeat_retention.py"
+   },
+   "bound_status": "bounded",
+   "cap": "strictly 1 row enforced by CHECK (state_id = 'default') and PRIMARY KEY (state_id); ~32 KB total relation size (1 heap page + 1 PK index page); pending_recheck_event_ids drained each 14-day pass",
+   "cleanup": "single row updated in place by sync_protected_telemetry_anchors and run_heartbeat_retention_on_connection; pending_recheck_event_ids drained every pass and reset on anchor rebuild",
+   "growth_driver": "owner-store single-row checkpoint and prune cursor state updated in place by the 14-day phase of HeartbeatRetentionJob",
+   "growth_per_day": "0 rows/day, 0 bytes/day steady-state (single row updated in place)",
+   "kind": "schema_table",
+   "name": "public.telemetry_retention_14d_state",
+   "note": "single-row anchor sync checkpoint and bounded prune cursor state for the 14-day telemetry_events prune phase (TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202)",
+   "owner": "schema:public",
+   "readers": [
+    "services/telemetry/heartbeat_retention.py"
+   ],
+   "register_class": "RC3",
+   "task": "TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202"
   },
   {
    "bound_status": "unreviewed",
@@ -5906,8 +6018,8 @@
    "bound_status": "unreviewed",
    "cap": "none verified in code",
    "cleanup": "none found by the static inventory",
-   "growth_driver": "owner-store or SQL table rows written by the owner service; BFF-EVIDENCE-DETAIL-AND-PAGING-20261125 adds partial index source_evidence_page_idx (evidence_tenant_id, append_id DESC) WHERE record_type='evidence_item': ~3.0 MB for 43000 rows (table total ~41 MB in the local measurement), built in ~0.08 s, one extra index entry per evidence write",
-   "growth_per_day": "unmeasured: no hosted measurement yet (RC3 WP3.3)",
+   "growth_driver": "owner-store or SQL table rows written by the owner service; BFF-EVIDENCE-DETAIL-AND-PAGING-20261125 adds partial index source_evidence_page_idx (evidence_tenant_id, append_id DESC) WHERE record_type='evidence_item': ~3.0 MB for 43000 rows (table total ~41 MB in the local measurement), built in ~0.08 s, one extra index entry per evidence write; SOURCE-INGEST-COLD-START-CONSTRUCTION-STAGES-20261201 adds two concurrent lookup indexes that lazy write dedupe reads instead of replaying the table at start. (1) source_evidence_dedupe_pystr_tenant_lookup_idx (record_type, Python str(key).strip(), Python str(tenant).strip(), append_id DESC) over every row: cadence one index entry per owner write (maintained by PostgreSQL in the same statement, no job), hosted-scale count one entry per row (158,968 rows in the 2026-11-30 hosted mix), size 12.0 MB measured locally for those rows (~79 B per row), growth ~0.47 MB a day at ~6,000 rows a day, first build once over the whole table on the first start after deploy by CREATE INDEX CONCURRENTLY IF NOT EXISTS (0.59 s locally at hosted scale, SHARE UPDATE EXCLUSIVE, writers not blocked), later starts only read pg_index. (2) source_evidence_dedupe_nontext_lookup_idx (record_type, append_id DESC) partial WHERE the stored key or tenant is a float or an object/array: 0 rows locally and expected 0 hosted (writers emit string keys), 8 KB empty, 0.61 s first build (one table scan), growth only with such rows. Cap and cleanup: both indexes are derived from and bounded by the table rows; an index entry is removed by PostgreSQL when its row is deleted or updated (vacuum reclaims), so they follow the table's cap and retention, which stay with this entry's RC3 WP3.1 owner (bound_status unchanged); DROP INDEX CONCURRENTLY removes either without data loss, and an invalid build is dropped and rebuilt on the next start; DISTILLATION-SOURCE-CHANGE-DETECT-WITHOUT-PAYLOAD-READ-20261202 adds nullable change_xid xid8 (no default/backfill, 8 data B per newly written row plus tuple overhead) in every existing _upsert, and concurrent partial source_evidence_change_xid_idx (evidence_tenant_id, change_xid) WHERE record_type=source_record. One entry/source row, maintained in the owner statement, no job or new cadence. Legacy NULL shape 434176 B/58422 rows (~7.43 B/row); all-distinct markers 2392064 B/58422 rows (~40.94 B/source row), 23748608 B/584220 at 10x. First full-owner concurrent build locally 0.094s at 201858 total/58422 source rows; 2241-byte upsert payload, 200 timed no-op writes after 20 warmups, p50/p95 before 2.756/3.725ms and after 3.631/4.810ms. Index shares table retention: deleted/updated tuples reclaimed by PostgreSQL vacuum, invalid build concurrently dropped/rebuilt at next start. The table remains uncapped and RC3 WP3.1 status is unchanged. Details and first/warm startup comparison in task evidence.",
+   "growth_per_day": "Coordinator-supplied 2026-12-02 hosted inflow: about 16000 total rows/day, including 4900 source_record/day. Marker data up to 128000 B/day (8 B/written row, excluding tuple overhead); partial index about 200628 B/day at the measured distinct-marker 40.94 B/source row. Whole table/payload growth remains unmeasured/unbounded; these increments do not close RC3 WP3.1.",
    "kind": "schema_table",
    "name": "source_ingest.source_evidence",
    "owner": "schema:source_ingest",
@@ -6140,10 +6252,10 @@
     "services/research/write_owner.py",
     "services/research/main.py"
    ],
-   "growth_driver": "Existing RW-01 JSONB row; meeting assignment insert plus explicit owner CAS actions. No cron or new store. At most 8 adopted actions per tenant/origin meeting; exact retries write 0 rows/events.",
+   "growth_driver": "Existing RW-01 JSONB row; meeting assignment insert plus explicit owner CAS actions. No cron or new store. At most 8 adopted actions per tenant/origin meeting; exact retries write 0 rows/events. Historical duplicate retirement locks duplicate and returned original, changes only the duplicate, and adds at most one bounded lifecycle event plus its original-ticket reference; no submission/review/human event is fabricated. One qualified row per explicit human-operator request, zero recurring writes and zero new rows; repeat writes zero events.",
    "growth_per_day": "3 enrolled personas x <=3 meetings/persona/week = <=9 meetings/week. Up to 72 new tickets/week (~10.29/day); each separately human-convened meeting adds <=8 tickets. Local Postgres16 fixture: 1 accepted ticket 3203 JSONB-text bytes including 1665 bytes/3 history events; baseline 1 ticket/meeting -> ~4.12 KB/day, max 8 -> ~32.95 KB/day. Lifetime payload ceiling 256 KiB/ticket -> <=2.58 MiB/day for scheduled origins at 8 actions/meeting. Updates rewrite existing rows; WAL, MVCC bloat and hosted bytes require RC3 measurement.",
    "cap": "Meeting ticket <=262144 encoded JSON bytes and <=256 history entries; assignment/command <=16384 bytes; source/evidence arrays <=8 refs and <=4096 bytes; optional required_data <=8 unique identifiers <=256 chars each and <=4096 encoded array bytes, within the same assignment/row caps (<=~42.4 KB/day extra field allocation at 72 tickets/week, no additional writes/history copies); <=8 tickets/tenant/origin. No global ticket-count/time retention cap; do not evict unfinished obligations. Legacy ordinary RW-01 rows keep their existing behavior.",
-   "cleanup": "No deletion or historical backfill. Open, returned, waiting and submitted obligations remain available by tenant/owner/series across periods. Accepted audit history retained; full-table retention/DB maintenance remains RC3 WP3.1. Capacity rejects new writes visibly, preserves existing work and idempotent retries.",
+   "cleanup": "No deletion or historical backfill. Open, returned, waiting and submitted obligations remain available by tenant/owner/series across periods. Accepted and superseded duplicate audit history and original references retained; full-table retention/DB maintenance remains RC3 WP3.1. Capacity rejects new writes visibly, preserves existing work and idempotent retries.",
    "bound_status": "unbounded",
    "register_class": "RC3",
    "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)",
@@ -6217,6 +6329,64 @@
     "measurement_ref": "docs/deployment/evidence/BFF-PERSONA-LEDGER-SLIM-DIRECTORY-20261128/evidence.json"
    },
    "measurement_ref": "docs/deployment/evidence/BFF-PERSONA-LEDGER-READ-REUSE-20261127/evidence.json"
+  },
+  {
+   "bound_proof": {
+    "contains": "MAX_REVISIONS = 100_000",
+    "file": "services/source_ingestion/corporate_action_reader.py"
+   },
+   "bound_status": "bounded",
+   "cap": "128 MiB database (PRAGMA max_page_count=32768 x 4096-byte pages), 100000 revisions (MAX_REVISIONS = 100_000), 16 KiB/row (MAX_ROW_BYTES = 16 * 1024); capacity refusal fails closed atomically and rolls back watermark/receipt",
+   "cleanup": "SQLite removes rollback journal on commit; history is never silently evicted (capacity requires owner-approved archive/rebuild preserving prior revisions as evidence)",
+   "growth_driver": "official Taiwan corporate-action revision rows published by IngestPipelineService._publish_corporate_action_index after committed source receipt (identical/older replays add zero revisions)",
+   "growth_per_day": "about 33 KiB/calendar day at 6000 events/year and ~2 KiB/event including indexes; offline measurement 6,561,792 B for 5,621 base reference rows (1,167.37 B/row)",
+   "kind": "sqlite",
+   "name": "actions.sqlite3",
+   "owner": "source_ingestion",
+   "readers": [
+    "services/source_ingestion/corporate_action_reader.py"
+   ],
+   "register_class": "RC2 / RC3",
+   "task": "SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202"
+  },
+  {
+   "bound_proof": {
+    "contains": "MAX_REVISIONS = 100_000",
+    "file": "services/source_ingestion/corporate_action_reader.py"
+   },
+   "bound_status": "bounded",
+   "cap": "opens normalized/tw_corporate_action/actions.sqlite3 with PRAGMA max_page_count=32768 (128 MiB), MAX_REVISIONS = 100_000, MAX_ROW_BYTES = 16 KiB; readers open URI mode=ro and never create files or journals",
+   "cleanup": "SQLite rollback journal removed on transaction completion; history preserved without silent eviction",
+   "growth_driver": "in-process SQLite revision index writer invoked only after authoritative committed source receipt in services/source_ingestion/pipeline.py",
+   "growth_per_day": "about 33 KiB/calendar day steady-state (6000 events/year); 0 bytes on duplicate or older replays",
+   "kind": "sqlite_connect",
+   "name": "services/source_ingestion/corporate_action_reader.py",
+   "owner": "source_ingestion",
+   "readers": [
+    "services/source_ingestion/corporate_action_reader.py",
+    "services/source_ingestion/pipeline.py"
+   ],
+   "register_class": "RC2 / RC3",
+   "task": "SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202"
+  },
+  {
+   "bound_proof": {
+    "contains": "MAX_REVISIONS = 100_000",
+    "file": "services/source_ingestion/corporate_action_reader.py"
+   },
+   "bound_status": "bounded",
+   "cap": "MAX_REVISIONS = 100_000 rows, MAX_ROW_BYTES = 16 KiB/row, 128 MiB SQLite database (PRAGMA max_page_count=32768)",
+   "cleanup": "no silent history eviction; capacity refuses atomically so owner archives/rebuilds while preserving audit history",
+   "growth_driver": "append-only business revisions keyed by (venue, symbol, action_type, effective_date) with supersession links; duplicate or older-timestamp replays add zero rows",
+   "growth_per_day": "about 16.4 rows/calendar day at 6000 events/year (~33 KiB/day including indexes); 5,621 base rows offline = 6,561,792 B",
+   "kind": "table",
+   "name": "revisions",
+   "owner": "source_ingestion",
+   "readers": [
+    "services/source_ingestion/corporate_action_reader.py"
+   ],
+   "register_class": "RC2 / RC3",
+   "task": "SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202"
   }
  ],
  "generated_from": "scripts/check_storage_manifest.py discover() at origin/dev 922594b2d",
@@ -6677,6 +6847,26 @@
    }
   },
   {
+   "name": "Agora decision-projection writer (POST /bff/agora/decision-projection/events -> agora.trading_room_store_state decision events)",
+   "owner": "Agora decision-projection router (services/control-plane/bff/agora/decision_projection/router.py); storage owned by the Agora trading-room store (services/control-plane/bff/agora/trading_room/store.py)",
+   "writer": "TradingRoomStore.create_decision_event_if_absent via DecisionEventProducer.project_to_trading_room(create_only=True), one create-if-absent per projected POST inside the PostgresTradingRoomStore FOR UPDATE transaction; no new table, no recurring job",
+   "task": "AGORA-DECISION-PROJECTION-TRADING-ROOM-WIRE-20261203",
+   "register_class": "RC4",
+   "cadence": "caller-driven by POST /bff/agora/decision-projection/events; no scheduler and no rate limit in this lane (idempotent per decision_event_id, invalidated/stale records are rejected and not written)",
+   "count": "hosted Dev: 0 decision events before this task; not re-measured post-deploy. pending_review part capped at 200; decided/terminal part has no cap",
+   "size": "about 2 KB per decision event JSONB entry (estimate, not measured on hosted)",
+   "cap": "pending_review events: MAX_PENDING_REVIEW_EVENTS = 200 (about 400 KB), enforced in the same locked transaction, evicting oldest by persisted triggered_at (tie-break decision_event_id). Decided/terminal events (decided, rejected, deferred, approved-but-never-executed) are NOT capped; the paper-execution daily cap of 50 does not bound them",
+   "growth_per_day": "pending part: 0 beyond the cap. Terminal part: one ~2 KB entry per trader decision on a projected event plus its decision record; bounded only by trader decision rate, not by any enforced limit (RC4 residual)",
+   "cleanup": "pending_review: oldest evicted on overflow, no job. Decided/terminal events and trader decision records: no retention or cleanup today; recorded as an RC4 residual for the trading-room store owner (disposition: retention/archival of terminal events to be opened by the RC4 coordinator; not implemented here because evicting decided events would orphan TradingIntents and handoffs)",
+   "readers": [
+    "services/control-plane/bff/agora/trading_room/routes (GET /bff/agora/trading-room/decision-events)"
+   ],
+   "bound_proof": {
+    "file": "services/control-plane/bff/agora/trading_room/store.py",
+    "contains": "MAX_PENDING_REVIEW_EVENTS = 200"
+   }
+  },
+  {
    "task": "TRADE-JOURNEY-DECISION-PARK-EXPIRE-EVENTS-20261127",
    "owner": "execution.paper-signal-producer",
    "writers": [
@@ -6746,6 +6936,30 @@
    }
   },
   {
+   "name": "BFF inbox meeting last-good owner snapshots (process memory)",
+   "kind": "in_process_cache",
+   "owner": "control-plane BFF human inbox",
+   "task": "BFF-INBOX-MEETINGS-LAST-GOOD-20261202",
+   "register_class": "RC1 / WP1.2 crawl-load instance",
+   "bound_status": "bounded",
+   "writer": "meetings.client._inbox_owner_last_good uses existing core.owner_reads.ReadSnapshots.remember; retains projected read DTOs only",
+   "cadence": "Once per successful complete owner read on an inbox GET; no timer or recurring job. Fresh owner reads always run; failures and cache hits never refresh the snapshot.",
+   "count_at_hosted_scale": "One entry per tenant/owner/visibility scope, <=64 total per BFF process. Consultation is tenant scoped; Research also partitions by bearer digest, operator id and roles. Existing owner calls request <=100 meetings and <=100 tickets; no new owner calls.",
+   "size": "Functional real-row fixture: 100 incident-shaped projected meeting rows serialize to 169949 B and charge 135297 B; 100 full owner-contract projected ticket rows serialize to 214749 B and charge 218312 B (key and snapshot timestamp included). Functional Python graph charges, not hosted RSS; repeated retained subtrees are conservatively charged by the existing helper.",
+   "growth_driver": "Successful reads replace a scope entry; additional tenant/caller scopes consume bounded entries and bytes.",
+   "growth_per_day": "0 persistent bytes/records per day. In-memory net growth stops at 64 entries or 8 MiB charged key/value bytes, whichever comes first.",
+   "cap": "64 entries and 8 MiB per process; oldest successful write evicted first. Inbox-only TTL 600 s from successful snapshot completion; hits never extend it. Existing ReadSnapshots users retain 10 s defaults and 30 s TTL ceiling. Oversized snapshots are not retained. Existing unpaged proposal/catalogue auxiliary rows share the same byte cap.",
+   "cleanup": "Expired entries are unusable and pruned on lookup/write; overflow evicts oldest writes; successful empty reads replace old pending rows; denied reads discard the scope; BFF restart releases all entries. No file, table, queue, image or temporary-directory writer.",
+   "readers": [
+    "services/control-plane/bff/meetings/client.py",
+    "services/control-plane/bff/management_read_models/service.py"
+   ],
+   "bound_proof": {
+    "file": "services/control-plane/bff/meetings/client.py",
+    "contains": "_INBOX_MEETING_SNAPSHOTS = ReadSnapshots("
+   }
+  },
+  {
    "name": "BFF cockpit read snapshots (process memory)",
    "kind": "in_process_cache",
    "owner": "control-plane BFF read path",
@@ -6758,7 +6972,7 @@
    "growth_driver": "Caller/tenant, owner source collection, service projection, query/filter/page/viewer scope; bounded independently of request count.",
    "growth_per_day": "0 persistent bytes and records/day; net retained memory cannot exceed the entry and byte caps.",
    "cap": "Cockpit 128 entries / 64 MiB, league 16 / 16 MiB, fleet 32 / 8 MiB, each with at most its entry cap in-flight keys; retained value+key bytes <= 88 MiB total, plus bounded map/event metadata. 10 s TTL from computation start (hard ceiling 30 s); auth+tenant+scope partition; failures not retained; oversized values not retained.",
-   "validity": "BFF-PULSE-SNAPSHOT-TELEMETRY-FRESH-20261130 replaces whole trading-pulse and rankings DTO keys with a nontelemetry source projection keyed by caller, tenant, service and include_outcomes. Roster/admitted persona metadata, monitoring, strategy and journey/rollback inputs do not derive from telemetry summaries. Every pulse/rankings request reads the telemetry owner once (request-local dedupe only), bypassing cross-request telemetry HTTP snapshots, then rebuilds all telemetry-derived rows, health, freshness, cards, coverage, PnL groups and ranking blocks. Other seven cockpit GETs retain their existing source/DTO reuse. Caps, 10 s TTL and cleanup are unchanged. BFF-COCKPIT-CPU-IDLE-AND-ROUTES-20261130 keeps the directory wrapper and nested pcr_* HTTP reads request-local, since the port source already retains the same data. Transport calls outside such a source keep ordinary scoped reuse. No new cache, writer or job; failure, caller/tenant partition and pulse freshness semantics remain unchanged. Review repair reuses conservative charges of retained subtree roots across the three existing pools. A weak registry has three production pool references; the call-local root map holds at most 176 existing entry references and is released after sizing. No independent index survives a call or extends value TTL. Fleet HTTP encodes a borrowed read-only DTO; other callers still clone. SQL background state filtering adds no cache or writer.",
+   "validity": "BFF-PULSE-SNAPSHOT-TELEMETRY-FRESH-20261130 replaces whole trading-pulse and rankings DTO keys with a nontelemetry source projection keyed by caller, tenant, service and include_outcomes. Roster/admitted persona metadata, monitoring, strategy and journey/rollback inputs do not derive from telemetry summaries. Every pulse/rankings request reads the telemetry owner once (request-local dedupe only), bypassing cross-request telemetry HTTP snapshots, then rebuilds all telemetry-derived rows, health, freshness, cards, coverage, PnL groups and ranking blocks. Other seven cockpit GETs retain their existing source/DTO reuse. Caps, 10 s TTL and cleanup are unchanged. BFF-COCKPIT-CPU-IDLE-AND-ROUTES-20261130 keeps the directory wrapper and nested pcr_* HTTP reads request-local, since the port source already retains the same data. Transport calls outside such a source keep ordinary scoped reuse. No new cache, writer or job; failure, caller/tenant partition and pulse freshness semantics remain unchanged. Review repair reuses conservative charges of retained subtree roots across the three existing pools. Cockpit/league/fleet contribute three production pool references and at most 176 existing entry references to the weak registry; the separately registered inbox last-good pool adds at most one reference and 64 entries. The call-local root map is released after sizing. No independent index survives a call or extends value TTL. Fleet HTTP encodes a borrowed read-only DTO; other callers still clone. SQL background state filtering adds no cache or writer.",
    "cleanup": "Expired entries are unusable immediately and pruned on the next access; LRU overflow eviction by entries and bytes. Process restart releases all memory. No disk/table/queue/image/temp-directory state.",
    "readers": [
     "services/control-plane/bff/core/owner_reads.py",
@@ -6875,60 +7089,224 @@
     "contains": "PENDING_DISCOVERY_DAYS = 45"
    }
   },
- {
-  "task": "PAPER-PRODUCER-HEALTH-LIVENESS-ONLY-20261201",
-  "register_class": "RC1 / WP1.3",
-  "owner": "paper execution / persona-loop",
-  "writer": "Existing services.worker_health.write_health atomic replacement of PAPER_PRODUCER_HEALTH_FILE; existing producer operational logger",
-  "cadence": "Unchanged 60 s sleep after each completed iteration; whole tick budget 60 s at hosted interval, <=120 s between health writes plus local write/scheduling overhead; existing health TTL 180 s. No new recurring job, emitter, queue, cache or file family.",
-  "count_at_hosted_scale": "One health file, atomically replaced; at most one functional reason per active binding plus one tick/startup reason (4 + 1 at observed hosted scale). Existing retired_binding_issues/settlement_waits retained. One transient atomic-write temp file, removed in finally.",
-  "size": "New functional fields about 0.5-1 KiB for four typical binding reasons; reason strings have no hard byte limit. Count bound, not a hard byte cap. Existing diagnostics are unchanged in cardinality.",
-  "growth_per_day": "0 retained health-history bytes/day: replacement, not append, <=1440 writes/day at 60 s sleep. No log on unchanged reason; one warning per newly observed binding/reason, one info per recovered binding, tick warning/info only on change. At 114 discovered bindings a typical outage onset/recovery adds <=228 lines; distinct reasons and flapping add transitions.",
-  "cap": "One current health JSON and at most one temp file; functional_reasons <= discovered non-retired bindings + 1 (timeout records unfinished active bindings). Existing operational log retention/byte cap is not changed or newly imposed; lack of a repository-declared producer log cap is an RC3 residual for the coordinator.",
-  "cleanup": "Atomic replace drops prior snapshot; write_health finally removes temp files. Successful functional recovery clears functional_degraded_since/reasons; binding logging state is replaced on completed ticks, with no durable history.",
-  "readers": [
-   "services/execution/lean_runtime/paper_signal_producer.py:healthcheck",
-   "services/control-plane/bff/downstream_health_monitor.py:_probe_file_health",
-   "acceptance/probes/paper-producer-functional"
-  ],
-  "bound_proof": {
-   "file": "services/execution/lean_runtime/paper_signal_producer.py",
-   "contains": "def _tick_budget(interval: float) -> float:"
-  }
- },
   {
-    "name": "Collector host request gates",
-    "task": "COLLECTOR-TW-CLOSE-VENUE-GATE-AND-LATE-RETRY-20261201",
-    "register_class": "RC2 / RC3",
-    "owner": "collector / market-data",
-    "writer": "collector_stack.fetchers.host_request_gate; state/request-gates/<sha256(host)>.gate",
-    "cadence": "Each configured TWSE/TPEx or export.arxiv.org request; website >=5 s and arXiv >=3 s after previous completion; OpenAPI own host policy 1 s; no new timer",
-    "count_at_hosted_scale": "Five configured gated hosts (www.twse.com.tw, www.tpex.org.tw, isin.twse.com.tw, openapi.twse.com.tw, export.arxiv.org); one inode per host",
-    "size": "50 bytes per gate, <=250 bytes total; two fixed-width timestamp/interval fields, overwrite/truncate on same flocked inode",
-    "growth_per_day": "0 retained bytes/day after first creation; existing request log line includes gate host/interval with no added log lines",
-    "cap": "One gate per configured gated request hostname; constant 50-byte data size for deployed intervals",
-    "cleanup": "Keep while collectors run; never unlink active flock inode. Obsolete gates and legacy arxiv-api.lock may be removed while collectors are stopped.",
+   "task": "PAPER-PRODUCER-HEALTH-LIVENESS-ONLY-20261201",
+   "register_class": "RC1 / WP1.3",
+   "owner": "paper execution / persona-loop",
+   "writer": "Existing services.worker_health.write_health atomic replacement of PAPER_PRODUCER_HEALTH_FILE; existing producer operational logger",
+   "cadence": "Unchanged 60 s sleep after each completed iteration; whole tick budget 60 s at hosted interval, <=120 s between health writes plus local write/scheduling overhead; existing health TTL 180 s. No new recurring job, emitter, queue, cache or file family.",
+   "count_at_hosted_scale": "One health file, atomically replaced; at most one functional reason per active binding plus one tick/startup reason (4 + 1 at observed hosted scale). Existing retired_binding_issues/settlement_waits retained. One transient atomic-write temp file, removed in finally.",
+   "size": "New functional fields about 0.5-1 KiB for four typical binding reasons; reason strings have no hard byte limit. Count bound, not a hard byte cap. Existing diagnostics are unchanged in cardinality.",
+   "growth_per_day": "0 retained health-history bytes/day: replacement, not append, <=1440 writes/day at 60 s sleep. No log on unchanged reason; one warning per newly observed binding/reason, one info per recovered binding, tick warning/info only on change. At 114 discovered bindings a typical outage onset/recovery adds <=228 lines; distinct reasons and flapping add transitions.",
+   "cap": "One current health JSON and at most one temp file; functional_reasons <= discovered non-retired bindings + 1 (timeout records unfinished active bindings). Existing operational log retention/byte cap is not changed or newly imposed; lack of a repository-declared producer log cap is an RC3 residual for the coordinator.",
+   "cleanup": "Atomic replace drops prior snapshot; write_health finally removes temp files. Successful functional recovery clears functional_degraded_since/reasons; binding logging state is replaced on completed ticks, with no durable history.",
+   "readers": [
+    "services/execution/lean_runtime/paper_signal_producer.py:healthcheck",
+    "services/control-plane/bff/downstream_health_monitor.py:_probe_file_health",
+    "acceptance/probes/paper-producer-functional"
+   ],
+   "bound_proof": {
+    "file": "services/execution/lean_runtime/paper_signal_producer.py",
+    "contains": "def _tick_budget(interval: float) -> float:"
+   }
+  },
+  {
+   "task": "MEMBER-BOOK-OFFICIAL-OPEN-COMPLETION-20261201",
+   "register_class": "RC2",
+   "owner": "paper execution / persona-loop",
+   "writers": [
+    "existing persona-scoped MemberVirtualBooks JSON atomic replacement (member-books/<scope>.json): null open -> official open and the book-level official_open record"
+   ],
+   "cadence": "Existing MemberVirtualBooks.observe on each pool member mark, plus one complete_official_opens() pass at paper runtime start-up. No new job, loop, file or key family.",
+   "count_at_hosted_scale": "Three trading members plus deploy probe members; at most one completed row per member per trading day. One-off first pass after deploy: about 30 existing null-open rows.",
+   "size": "Measured with the real store over 11 sessions and the hosted source_ref shape: 175 B for a book's first completion, then 104 B per completed member-session; a second pass adds 0 B. 0 rows and 0 files added.",
+   "growth_per_day": "About 312 B/day for the three hosted trading members (+104 B per marking probe member); about 3.2 KB once for the first pass; about 26 KB per member per year.",
+   "cap": "None. One official_open entry per completed, no-official-open or mismatched session, bounded only by the book's observation count, which itself has no retention or count cap (RC3 residual recorded in the R2 member-book budget, not introduced here). Not claimed bounded.",
+   "cleanup": "None new. Existing atomic replacement and temp cleanup; the record lives and is removed with its book.",
+   "readers": [
+    "services/execution/lean_runtime/member_virtual_book.py",
+    "services/execution/lean_runtime/paper_runtime.py",
+    "services/control-plane/bff/ports/persona_pool.py"
+   ],
+   "bound_proof": {
+    "file": "services/execution/lean_runtime/member_virtual_book.py",
+    "contains": "_OFFICIAL_OPEN_KEYS = (\"completed\", \"no_official_open\", \"open_mismatch\")"
+   }
+  },
+  {
+   "name": "Collector host request gates",
+   "task": "COLLECTOR-TW-CLOSE-VENUE-GATE-AND-LATE-RETRY-20261201",
+   "register_class": "RC2 / RC3",
+   "owner": "collector / market-data",
+   "writer": "collector_stack.fetchers.host_request_gate; state/request-gates/<sha256(host)>.gate",
+   "cadence": "Each configured TWSE/TPEx or export.arxiv.org request; website >=5 s and arXiv >=3 s after previous completion; OpenAPI own host policy 1 s; no new timer",
+   "count_at_hosted_scale": "Five configured gated hosts (www.twse.com.tw, www.tpex.org.tw, isin.twse.com.tw, openapi.twse.com.tw, export.arxiv.org); one inode per host",
+   "size": "50 bytes per gate, <=250 bytes total; two fixed-width timestamp/interval fields, overwrite/truncate on same flocked inode",
+   "growth_per_day": "0 retained bytes/day after first creation; existing request log line includes gate host/interval with no added log lines",
+   "cap": "One gate per configured gated request hostname; constant 50-byte data size for deployed intervals",
+   "cleanup": "Keep while collectors run; never unlink active flock inode. Obsolete gates and legacy arxiv-api.lock may be removed while collectors are stopped.",
+   "bound_proof": {
+    "file": "deploy/collector/collector_stack/fetchers.py",
+    "contains": "lock.write(f\"{time.time():024.6f} {interval:024.6f}\\n\")"
+   }
+  },
+  {
+   "name": "Collector same-day-close ledgers and existing close status snapshots",
+   "task": "COLLECTOR-TW-CLOSE-VENUE-GATE-AND-LATE-RETRY-20261201",
+   "register_class": "RC2 / RC3",
+   "owner": "collector / market-data",
+   "writer": "collector_stack.runner._mark and CollectorStateStore.record_close_capture; state/same-day-close/<source>.json plus existing collector-state/status snapshots",
+   "cadence": "At most 33 close ticks per trading day: 14:40..17:00 every 10 min, 17:20..23:00 every 20 min; a captured venue never requests again",
+   "count_at_hosted_scale": "Two ledger files, one entry per successful venue/trade date, <=400 dates each; two latest-date close snapshots in each existing state/status file",
+   "size": "Ledger measured 67 B/date, 26824 B/venue at 400 with standard close run ids; two current status entries about 1 KB/copy; existing source-state lock reused",
+   "growth_per_day": "About 134 B total per captured trading day until cap, then 0 net dated-entry growth; close snapshots replace with 0 history growth. <=18 extra empty partial bundles/venue/day (753/787 B measured offline = 13554/14166 B/day), plus existing index updates; successful bundle volume unchanged.",
+   "cap": "CLOSE_LEDGER_LIMIT = 400 per venue; snapshots retain only latest evaluated trade date. Existing daily 90-day bundle pruner: <=2970 close runs/venue, <=1620 added late runs; no aggregate byte/index cap (existing RC3 residual).",
+   "cleanup": "Ledger prunes oldest sorted ISO dates on every successful write; atomic JSON replacement cleans temp file in finally. Existing bundle pruner removes old runs; snapshots overwrite in place.",
+   "bound_proof": {
+    "file": "deploy/collector/collector_stack/runner.py",
+    "contains": "CLOSE_LEDGER_LIMIT = 400"
+   }
+  },
+  {
+   "name": "BFF data-sources summary cache (process memory)",
+   "kind": "in_process_cache",
+   "owner": "control-plane BFF read path",
+   "task": "BFF-COCKPIT-HOSTED-SCALE-ROUTES-20261201",
+   "register_class": "RC3",
+   "bound_status": "bounded",
+   "cadence": "On-demand GET /bff/management/data-sources/summary and GET /bff/management/data-sources?view=summary reads only; no timer, recurring job, emitter, workflow input, or persistent writer.",
+   "count_at_hosted_scale": "1 entry per active caller/tenant/source-ingest URL combination (39 compact 6-field source summaries per entry).",
+   "size": "Measured 23,411 B accounted Python graph size (6,389 B serialized JSON response) per entry for 39 hosted-shape sources, well under the 2 MiB byte cap.",
+   "growth_driver": "Caller identity hash, tenant, and source-ingest base URL; bounded independently of request count.",
+   "growth_per_day": "0 persistent bytes and records/day; net retained memory cannot exceed 16 entries and 2 MiB.",
+   "cap": "16 entries / 2 MiB byte cap via ReadSnapshots(entries=16, bytes_limit=2 * 1024 * 1024, ttl=30.0) with single-flight coalescing; TTL 30 s from computation start; unavailable results never retained; invalidated on successful source write commands.",
+   "cleanup": "Expired entries are unusable immediately after 30 s and pruned on the next access; LRU overflow eviction by entries and bytes; write commands call clear_data_sources_summary_cache(); process restart releases all memory. No disk/table/queue/image/temp-directory state.",
+   "readers": [
+    "services/control-plane/bff/console_gap/datasources.py"
+   ],
+   "bound_proof": {
+    "file": "services/control-plane/bff/console_gap/datasources.py",
+    "contains": "_DATA_SOURCES_SUMMARY_CACHE = ReadSnapshots(entries=16, bytes_limit=2 * 1024 * 1024, ttl=30.0)"
+   }
+  },
+  {
+   "name": "Paper account performance ledger across forward bindings",
+   "task": "PAPER-LEDGER-CARRY-ACROSS-BINDINGS-20261202",
+   "register_class": "RC2 / RC3",
+   "owner": "paper execution / persona-loop",
+   "writer": "PaperExecutionAlgorithm._persist_state atomic replacement at paper-performance/paper-account-<sha256(tenant,runtime,pool,paper)>.json; existing temporary sibling only",
+   "cadence": "Existing committed fills and publication checkpoints; no new job or emitter. One bounded recovery read per worker boot/adoption; successful adoption and semantic refusals cached per binding. Transient durable-read failures retry on drain ticks after 5, 10, 20, 40, 80, 160 then at most every 300 seconds (single in-memory retry tuple per worker, four hosted workers today; 0 persistent retry bytes/day; cleared on success, final refusal or restart). One warning per actual failed attempt to the existing runtime logger, never per skipped tick; no new log sink. A continuous one-day outage across four workers produces at most 4*(7+288)=1180 short warnings including initial backoff; existing runtime log rotation/retention owns cleanup.",
+   "count_at_hosted_scale": "One ledger per paper account, three named trading accounts today, plus one transient sibling per active atomic write. Legacy per-binding ledgers remain until adoption proof; per-binding lifecycle outboxes remain independent.",
+   "size": "Offline measurement: 1495 B for one symbol, two bindings, three fills, zero pending publications; three equivalent hosted-shape books about 4485 B. Pending entries and positions share an enforced 8 MiB serialized ledger cap. This is an offline measurement, not a hosted measurement.",
+   "growth_per_day": "0 new ledger files/day without new accounts. Rewrites replace prior bytes. Binding lineage adds one binding id per natural replacement, bounded at 4096; position/pending contents may grow until the 8 MiB cap. No append-only replay log. Account additions/retirements change retained file count.",
+   "cap": "8 MiB/account (24 MiB for three account books, plus at most another 24 MiB transient atomic siblings). Forward lineage <=4096 bindings. Durable recovery uses one indexed server cursor, <=49 full 100-row batches plus one short batch (<5000 rows), 5 s per cursor operation, <=32 MiB payload, 30 s overall DB deadline (35 s HTTP timeout); limits refuse without partial history. No deployment-wide account-count cap is introduced.",
+   "cleanup": "Atomic replacement removes prior snapshot and existing atomic helper cleans temporary siblings. Drained retired per-binding lifecycle outboxes/temp files keep existing cleanup. A legacy ledger is deleted only after account metadata proves adoption. Binding retirement never removes the shared account file; final account removal requires separately verified whole-runtime retirement and operator/storage-owner cleanup. Retired account files are retained safely, not automatically pruned by binding churn.",
+   "readers": [
+    "services/execution/lean_runtime/paper_runtime.py",
+    "acceptance/probes/paper-ledger-carry-across-bindings",
+    "services/telemetry/runtime_summary.py"
+   ],
+   "bound_proof": {
+    "file": "services/execution/lean_runtime/paper_runtime.py",
+    "contains": "raise ValueError('paper_account_ledger_byte_limit')"
+   },
+   "summary_projection": {
+    "writer": "Existing RuntimeSummaryProjectionStore snapshot/delta writer only; no new file, table, queue, emitter or recurring job.",
+    "cadence": "One catalog lookup and at most one complete durable account snapshot per encountered paper binding per Telemetry process after boot/rollover; attempts including failures are cached in memory. No reads on summary GETs. Existing per-event summary persistence and 60 s full-snapshot compaction cadence unchanged.",
+    "hosted_count": "One account book embedded in each existing paper runtime summary; 3 trading accounts today. One in-memory attempt marker per encountered runtime summary. Other active paper bindings retain the same finite-per-binding lookup rule; no deployment-wide account count cap is introduced.",
+    "size": "Offline: 797 B account facts, 4782 B whole summary for one symbol, two bindings and one fill. Three equivalent added account books about 2391 B; not hosted measurements.",
+    "growth_per_day": "No new files/day. Account state replaces previous summary fields. Recovery IDs are replaced at recovery, never appended per poll or fill; <=4999 IDs and <=4096 lineage IDs. Live out-of-order count storage <=64 integers; the contiguous watermark is one integer.",
+    "cap": "Each recovered account projection candidate <=8 MiB serialized, history <5000 rows and <=32 MiB with existing 30 s DB deadline; lineage <=4096. Three recovery books <=24 MiB of existing summary content. Failures withhold positions. Existing position/mark summary storage and compaction bounds are unchanged.",
+    "cleanup": "Replacing a binding replaces its recovered account metadata; existing snapshot/delta compaction reclaims obsolete bytes. Process restart releases attempt markers. No replay log is added."
+   }
+  },
+  {
+    "name": "Weekly OSS inventory CI artifact (oss-weekly-inventory-<ISO week>)",
+    "kind": "ci_artifact",
+    "owner": "security / dependency owners (OSS_INTEGRATION_CHECKLIST.md)",
+    "task": "PERSONA-TOOL-OSS-A-20261201",
+    "register_class": "RC3",
+    "bound_status": "bounded",
+    "writer": ".github/workflows/dependency-alert-reachability.yml job weekly-oss-inventory (scripts/security/oss_weekly_inventory.py)",
+    "cadence": "Tuesday 01:00 UTC (09:00 Asia/Taipei) schedule plus workflow_dispatch; dev ref only; concurrency group oss-weekly-inventory serializes runs; at most 3 manual dispatches per UTC day (step 'Bound manual reruns per day' fails the 4th before upload)",
+    "size": "one JSON file, at most 10485760 bytes measured on the exact written bytes (enforce_cap/serialize); measured 2026-12-03 with every lock/runner row evaluated (304 distinct PyPI lookups, default budget 400): 816706 bytes online (the hosted mode, deterministic injected fetch), 610041 bytes offline",
+    "count_at_hosted_scale": "one artifact per ISO week after supersession; at most 5 weeks live (MAX_LIVE_WEEKS); transiently one extra same-week artifact between upload and the supersede step of the same run",
+    "growth_per_day": "0 net after the first 5 weeks (one new week in, one week expired or deleted); about 0.82 MB/week before that",
+    "cap": "<= 5 live artifacts x <= 10 MiB = <= 50 MiB, plus one transient <= 10 MiB",
+    "cleanup": "step 'Supersede same-week and over-count artifacts' deletes older same-week artifacts, artifacts from non-dev branches and weeks beyond 5 via the artifacts API (plan_artifacts); 30-day retention-days expiry as backstop",
+    "readers": [
+      ".github/workflows/dependency-alert-reachability.yml steps 'Select previous weekly report' and 'Fail on missing or stale previous report' (staleness, > 8 days or missing/unreadable fails the job)"
+    ],
     "bound_proof": {
-      "file": "deploy/collector/collector_stack/fetchers.py",
-      "contains": "lock.write(f\"{time.time():024.6f} {interval:024.6f}\\n\")"
+      "file": "scripts/security/oss_weekly_inventory.py",
+      "contains": "def plan_artifacts("
     }
   },
   {
-    "name": "Collector same-day-close ledgers and existing close status snapshots",
-    "task": "COLLECTOR-TW-CLOSE-VENUE-GATE-AND-LATE-RETRY-20261201",
-    "register_class": "RC2 / RC3",
-    "owner": "collector / market-data",
-    "writer": "collector_stack.runner._mark and CollectorStateStore.record_close_capture; state/same-day-close/<source>.json plus existing collector-state/status snapshots",
-    "cadence": "At most 33 close ticks per trading day: 14:40..17:00 every 10 min, 17:20..23:00 every 20 min; a captured venue never requests again",
-    "count_at_hosted_scale": "Two ledger files, one entry per successful venue/trade date, <=400 dates each; two latest-date close snapshots in each existing state/status file",
-    "size": "Ledger measured 67 B/date, 26824 B/venue at 400 with standard close run ids; two current status entries about 1 KB/copy; existing source-state lock reused",
-    "growth_per_day": "About 134 B total per captured trading day until cap, then 0 net dated-entry growth; close snapshots replace with 0 history growth. <=18 extra empty partial bundles/venue/day (753/787 B measured offline = 13554/14166 B/day), plus existing index updates; successful bundle volume unchanged.",
-    "cap": "CLOSE_LEDGER_LIMIT = 400 per venue; snapshots retain only latest evaluated trade date. Existing daily 90-day bundle pruner: <=2970 close runs/venue, <=1620 added late runs; no aggregate byte/index cap (existing RC3 residual).",
-    "cleanup": "Ledger prunes oldest sorted ISO dates on every successful write; atomic JSON replacement cleans temp file in finally. Existing bundle pruner removes old runs; snapshots overwrite in place.",
-    "bound_proof": {
-      "file": "deploy/collector/collector_stack/runner.py",
-      "contains": "CLOSE_LEDGER_LIMIT = 400"
-    }
+   "name": "Official Taiwan corporate-action revision index",
+   "task": "SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202",
+   "owner": "source_ingestion / cb4f6795",
+   "kind": "sqlite",
+   "register_class": "RC2 / RC3",
+   "bound_status": "bounded",
+   "writer": "IngestPipelineService._publish_corporate_action_index -> corporate_action_reader.persist_verified_actions; invoked only after authoritative committed source receipt, delivery ack, watermark, and observed-state write in services/source_ingestion/pipeline.py",
+   "cadence": "Per committed collector-tw-corporate-actions ingest run (intended once daily after 18:30 Asia/Taipei once enabled); source remains disabled pending B1 and operator install/backfill approval; no new timer, queue, or second commit authority.",
+   "count_at_hosted_scale": "One database; <=100000 distinct revisions. Budget 6000 new events/year, 12000/fixed-start two-year recovery; recorded base inventory 5621 events.",
+   "size": "Offline base-only: 6561792 B / 5621 rows = 1167.37 B/input row including indexes; median base JSON 719 B, max 779 B; 500-event collector pull SQLite 774144 B. Detail/provenance expansion excluded. Plan <=24 MiB/two-year index; no hosted measurement.",
+   "growth_per_day": "At 6000 events/year and 2 KiB/event including indexes: about 33 KiB/calendar day plus corrections. Identical/old replays add zero revisions.",
+   "cap": "128 MiB database (32768 x 4096-byte pages), 100000 revisions, 16 KiB/row; failure rolls back watermark/receipt atomically and leaves no partial reader visibility. Rollback journal may transiently add another 128 MiB; no WAL.",
+   "cleanup": "SQLite removes the transaction journal. History never silently expires: capacity requires owner-approved archive/rebuild preserving the old database as evidence. No archive writer is added.",
+   "readers": [
+    "services/source_ingestion/corporate_action_reader.py",
+    "services/source_ingestion/pipeline.py"
+   ],
+   "bound_proof": {
+    "file": "services/source_ingestion/corporate_action_reader.py",
+    "contains": "MAX_REVISIONS = 100_000"
+   }
+  },
+  {
+   "name": "Official Taiwan corporate-action collector bundles",
+   "task": "SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202",
+   "owner": "collector / cb4f6795",
+   "kind": "collector_bundle.v1",
+   "register_class": "RC2 / RC3",
+   "bound_status": "bounded",
+   "writer": "TwCorporateActionSpider -> existing BundleWriter; existing index/status and venue gates reused",
+   "cadence": "Proposed once daily after 18:30 Asia/Taipei with seven-day lookback; no timer installed. One operator-approved recovery from 2024-11-11 through run date, <=800 calendar days.",
+   "count_at_hosted_scale": "At intended cadence <=90 daily bundle directories plus approved recovery within existing 90-day retention; <=1024 captures and <=12000 event items/run; one connection, >=5 s spacing shared per venue.",
+   "size": "Recorded full dividend responses: TWSE 564041 B/2888 rows, TPEx 536252 B/2633 rows. ETF archive page about 31 KiB. B1 TWSE par-value public letters (7 historical rows, 14 responses): 3868 B search + 11118 B detail = 14986 B total (14 requests, ~70 s at >=5 s spacing; worst-case <=6 req/unresolved par-value row = 1 search + <=5 candidate details). <=64 MiB aggregate responses/run, <=8 MiB/response; bundle metadata additional.",
+   "growth_per_day": "One bundle/day; raw target <=2 MiB/day (0 extra steady-state requests when no new unresolved par-value row occurs), hard response bound <=64 MiB/run plus bounded item metadata. Recovery <=64 MiB raw plus metadata. Request ceiling 1024, minimum spacing time about 85.3 min.",
+   "cap": "1024 requests/run, 400 ETF archive pages, <=6 requests/unresolved TWSE par-value row (60-day lookback, <=5 candidate detail fetches), 64 MiB responses, 12000 action rows; existing 90-day pruner. No new aggregate bundle/index byte cap (existing RC3 residual).",
+   "cleanup": "Existing daily pruner removes expired bundle directories; no new resume ledger/temp tree. Existing atomic index/status replacement and bounded venue gate files reused.",
+   "bound_proof": {
+    "file": "deploy/collector/collector_stack/spiders.py",
+    "contains": "MAX_RESPONSE_BYTES_PER_RUN = 64 * 1024 * 1024"
+   }
+  },
+  {
+   "name": "Corporate-action hosted raw cache and JSONL run files",
+   "task": "SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202",
+   "owner": "source_ingestion / cb4f6795",
+   "kind": "raw cache and JSONL",
+   "register_class": "RC2 / RC3",
+   "bound_status": "bounded",
+   "writer": "MarketDataStorageWriter raw/normalized JSONL run files (tw_corporate_action, tw_corporate_action_capture) plus CollectorBundleAdapter._write_raw bundle cache",
+   "cadence": "Per collector-tw-corporate-actions ingest run (intended once daily after 18:30 Asia/Taipei; 1000-record prefixes). Source remains disabled pending independent Codex2 review, consumer contract receipts, explicit operator install/backfill approval, and hosted proof.",
+   "count_at_hosted_scale": "Offline base recovery (5,621 events, 450 effective dates): 450 raw + 450 normalized = 900 JSONL run files; 500-event collector pull: 140 raw + 140 normalized = 280 run files + 5 raw bundle cache files. Capped at <=4,096 run files and <=120 cached bundle directories.",
+   "size": "Offline measurements (not hosted): 5,621 base rows = 21,366,297 B raw + 20,871,649 B normalized = 42,237,946 B combined (7,514.31 B/row); 500-event collector pull = 2,067,961 B raw + 2,020,461 B normalized = 4,088,422 B combined (8,176.84 B/row) plus 2,678,331 B raw bundle cache.",
+   "growth_per_day": "Steady-state ~16.4 new events/calendar day (~115 events/run with 7-day lookback) = ~0.94 MiB/day combined raw+normalized JSONL before write-time retention/cap pruning; net retained size capped at <=128 MiB JSONL run files and <=128 MiB raw bundle cache.",
+   "cap": "Run files (market_data_storage.py): CORPORATE_ACTION_RUN_FILES_MAX_BYTES = 128 MiB, CORPORATE_ACTION_RUN_FILES_MAX_FILES = 4096, CORPORATE_ACTION_RUN_FILES_RETENTION_DAYS = 90; oversized single batch fails closed before write. Raw bundle cache (collector_bundle.py): CORPORATE_ACTION_RAW_CACHE_MAX_BYTES = 128 MiB, CORPORATE_ACTION_RAW_CACHE_MAX_BUNDLES = 120, CORPORATE_ACTION_RAW_CACHE_RETENTION_DAYS = 90.",
+   "cleanup": "Write-time oldest-first pruning in MarketDataStorageWriter._cleanup_corporate_action_run_files removes corporate-action run files older than 90 days or above byte/file caps and cleans empty date=* dirs, protecting current-run files, actions.sqlite3, and all other datasets, using error-reporting os.scandir traversal and failing closed on unreadable parents/entries or cap excess after recount. CollectorBundleAdapter._prune_corporate_action_raw_bundles prunes expired/oldest bundle-* dirs while protecting active pull bundles and newest persisted_boundary.json, enumerating dataset/date parents via error-reporting os.scandir (distinguishing absent cache from enumeration/stat failures), accounting only actually removed bytes/directories, and failing closed on any incomplete scan (initial empty/partial scan or final recount) or cap excess.",
+   "readers": [
+    "services/source_ingestion/market_data_storage.py",
+    "services/source_ingestion/connectors/collector_bundle.py",
+    "services/source_ingestion/pipeline.py"
+   ],
+   "bound_proof": {
+    "file": "services/source_ingestion/market_data_storage.py",
+    "contains": "CORPORATE_ACTION_RUN_FILES_MAX_BYTES = 128 * 1024 * 1024"
+   }
   }
  ]
 }

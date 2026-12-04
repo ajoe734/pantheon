@@ -252,6 +252,16 @@ def _available_time(sources: Sequence[Mapping[str, Any]]) -> datetime | None:
         return None
 
 
+def _coerce_available_time(value: Any) -> datetime | None:
+    """Normalize a source row's ``available_time`` without inventing one: UTC-aware ``datetime`` stays as UTC,
+    string/date text uses ``_available_time``'s own rule, absent/naive/unparseable returns None."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc) if value.tzinfo is not None else None
+    return _available_time(({"available_time": value},))
+
+
 def _utc_text(value: datetime | None) -> str | None:
     return None if value is None else value.astimezone(timezone.utc).isoformat()
 
@@ -733,12 +743,14 @@ class DailyBarsStore:
                 fcntl.flock(lock_handle, fcntl.LOCK_UN)
 
     def complete_day_values(self, trade_date: str, sources: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
-        """Fill the null ``volume`` / ``traded_value`` of a stored date from source rows (``extract_rows`` output).
+        """Fill the null ``volume``, ``traded_value`` and ``available_time`` of priced rows of a stored date from
+        source rows (``extract_rows`` output).
 
         A non-null stored value is never overwritten; a source whose open, high, low or close differs from the
-        stored row, or whose non-null value differs from the stored non-null one, is refused and counted
-        (``conflicts``); a source for a key the date does not hold is not added (``unknown_keys``). One new
-        generation and digest when anything was filled, none otherwise."""
+        stored row, or whose non-null volume/traded_value differs from the stored non-null one, is refused and
+        counted (``conflicts``); a non-null stored ``available_time`` is left untouched without conflicting; a
+        source for a key the date does not hold is not added (``unknown_keys``). One new generation and digest
+        when anything was filled, none otherwise."""
         pa, pq = _require_pyarrow()
         out = {"trade_date": trade_date, "filled_rows": 0, "conflicts": 0, "unknown_keys": 0, "written": False}
         self.manifest_dir.mkdir(parents=True, exist_ok=True)
@@ -757,10 +769,14 @@ class DailyBarsStore:
                     if held is None:
                         out["unknown_keys"] += 1
                         continue
-                    if held["close"] is not None and any(held.get(f) != src.get(f) for f in ("open", "high", "low", "close")):
+                    if held.get("close") is None or held.get("trading_status") == "not_traded":
+                        if src.get("close") is not None:
+                            out["conflicts"] += 1
+                        continue
+                    if any(held.get(f) != src.get(f) for f in ("open", "high", "low", "close")):
                         out["conflicts"] += 1
                         continue
-                    fills = {}
+                    fills: dict[str, Any] = {}
                     clash = False
                     for field in ("volume", "traded_value"):
                         if src.get(field) is None:
@@ -772,6 +788,10 @@ class DailyBarsStore:
                     if clash:
                         out["conflicts"] += 1
                         continue
+                    if held.get("available_time") is None:
+                        src_time = _coerce_available_time(src.get("available_time"))
+                        if src_time is not None:
+                            fills["available_time"] = src_time
                     if fills:
                         held.update(fills)
                         held["content_hash"] = _row_hash(held)
@@ -1345,24 +1365,58 @@ class DailyBarsStore:
 
     VOLUME_NULL_SHARE = 0.05
 
+    def _manifest_digest(self, trade_date: str) -> str | None:
+        try:
+            manifest = self.read_manifest(trade_date)
+        except (OSError, DailyBarsCorrupt):
+            return None
+        digest = manifest.get("content_digest") if isinstance(manifest, Mapping) else None
+        return digest if isinstance(digest, str) and digest else None
+
     def volume_health(self) -> dict[str, Any]:
-        """Read-only: stored days whose traded rows lack a traded value on more than 5 % of them, from the completion
-        state (no parquet is read here); ``unexamined_days`` have not been looked at by the completion yet.
-        DAILY-BARS-COLLECTOR-VOLUME-VALUE-20261125."""
+        """Read-only: stored days whose traded rows lack a traded value on more than 5 % of them, and stored rows
+        with null ``available_time``, from the completion state (no parquet is read here); ``unexamined_days`` have
+        not been looked at by the completion yet, and ``available_time_unexamined_days`` have not been examined for
+        ``available_time`` against the current manifest yet. DAILY-BARS-COLLECTOR-VOLUME-VALUE-20261125 /
+        SOURCE-DAILY-BARS-NULL-AVAILABLE-TIME-COMPLETION-20261204."""
         try:
             state = json.loads((self.root / "daily_bars_completion_state.json").read_text(encoding="utf-8"))
-            days = state.get("days") or {}
-            last_run = state.get("last_run")
+            days = state.get("days") if isinstance(state, Mapping) and isinstance(state.get("days"), Mapping) else {}
+            last_run = state.get("last_run") if isinstance(state, Mapping) else None
         except (OSError, ValueError):
             days, last_run = {}, None
         stored = self.read_manifest_dates()
+        stored_set = set(stored)
         over = [
             {"trade_date": d, "traded_rows": v.get("traded_rows"), "no_value": v.get("no_value"), "status": v.get("status")}
             for d, v in sorted(days.items(), reverse=True)
-            if d in set(stored) and v.get("traded_rows") and (v.get("no_value") or 0) / v["traded_rows"] > self.VOLUME_NULL_SHARE]
+            if d in stored_set and v.get("traded_rows") and (v.get("no_value") or 0) / v["traded_rows"] > self.VOLUME_NULL_SHARE]
+        null_at_days: list[str] = []
+        null_at_rows = 0
+        at_unexamined = 0
+        for d in sorted(stored, reverse=True):
+            entry = days.get(d)
+            digest = self._manifest_digest(d)
+            no_at = entry.get("no_available_time") if isinstance(entry, Mapping) else None
+            if (
+                not isinstance(entry, Mapping)
+                or not digest
+                or entry.get("digest") != digest
+                or not isinstance(no_at, int)
+                or isinstance(no_at, bool)
+                or no_at < 0
+            ):
+                at_unexamined += 1
+                continue
+            null_at_rows += no_at
+            if no_at > 0:
+                null_at_days.append(d)
         return {"stored_days": len(stored), "examined_days": sum(1 for d in stored if d in days),
                 "unexamined_days": sum(1 for d in stored if d not in days), "days_over_threshold": len(over),
                 "unretained_days": sum(1 for d in stored if (days.get(d) or {}).get("status") == "unretained"),
+                "null_available_time_rows": null_at_rows,
+                "null_available_time_days": null_at_days[:500],
+                "available_time_unexamined_days": at_unexamined,
                 "last_run": last_run, "completion_failed": bool((last_run or {}).get("failed")),
                 "days": over[:500]}
 
