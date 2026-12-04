@@ -140,6 +140,7 @@ from .source_management_commands import (
     CommandPreconditionError,
     AdapterNotSupportedError,
     record_run_observed_state,
+    record_unoffered_collector_observed_state,
 )
 from .api_models import (
     ConfigureConnectorRequest,
@@ -1870,6 +1871,89 @@ class SourceIngestionRuntime:
             )
             return False
 
+    def _connector_latest_freshness_summary(self, connector_id: str) -> Mapping[str, Any] | None:
+        """Compute connector-scoped freshness via O(1) maintained facts without full-store scans."""
+        store = self.store
+        if not hasattr(store, "read_connector_latest_freshness_facts"):
+            return None
+        snapshot = store.read_connector_latest_freshness_facts(connector_id)
+        runs = snapshot["runs"]
+        receipts = tuple(snapshot["receipts"])
+        latest_run = max(reversed(runs), key=self._run_effective_at) if runs else None
+        config = self.connector_store.get_config(connector_id)
+        return self._connector_freshness_summary_from_snapshot(
+            connector_id,
+            connector_metadata=(config.connector.metadata if config is not None else {}),
+            schedule=self.schedule_config_store.get_schedule(connector_id),
+            watermark=snapshot["watermarks"].get(connector_id),
+            runs=runs,
+            receipts=receipts,
+            now=datetime.now(timezone.utc),
+            latest_record=None,
+            _preordered_receipts=True,
+            _precomputed_latest_run=latest_run,
+        )
+
+    def record_unoffered_collector_observed_state(
+        self,
+        connector_id: str,
+        *,
+        offering: Mapping[str, Any],
+        freshness: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """Bounded change-only observed-state update for a Collector connector skipped with offered=False.
+
+        Reuses the caller's precomputed freshness summary when supplied (reconcile post-readback),
+        or computes connector-scoped freshness via O(1) maintained facts inside the store lock after
+        reading management prior. Stale readback never replaces a newer completed receipt, lineage,
+        watermark, or desired scope.
+        Best effort: never fails reconciliation or scheduling and never manufactures an ingest run.
+        """
+        if not isinstance(offering, Mapping) or offering.get("offered") is not False:
+            return False
+        try:
+            supplied_freshness = freshness if isinstance(freshness, Mapping) else None
+            return (
+                record_unoffered_collector_observed_state(
+                    self.source_management_store,
+                    connector_id=connector_id,
+                    offering=offering,
+                    freshness=supplied_freshness,
+                    freshness_provider=(
+                        None
+                        if supplied_freshness is not None
+                        else lambda: self._connector_latest_freshness_summary(connector_id)
+                    ),
+                )
+                is not None
+            )
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "unoffered collector observed state update failed for %s", connector_id, exc_info=True
+            )
+            return False
+
+    def _reconcile_unoffered_collector_observations(self, readback: Mapping[str, Any]) -> int:
+        """Project offered=False Collector statuses already present in reconcile post-readback."""
+        updated = 0
+        for item in readback.get("connectors") or ():
+            if not isinstance(item, Mapping):
+                continue
+            offering = item.get("collector_offering")
+            if not isinstance(offering, Mapping) or offering.get("offered") is not False:
+                continue
+            connector_id = str(item.get("connector_id") or "").strip()
+            if not connector_id:
+                continue
+            freshness = item.get("freshness") if isinstance(item.get("freshness"), Mapping) else None
+            if self.record_unoffered_collector_observed_state(
+                connector_id,
+                offering=offering,
+                freshness=freshness,
+            ):
+                updated += 1
+        return updated
+
     def _warm_snapshot_lookup(self) -> None:
         """Run the first due universe sweep once, before readiness, instead of inside the first lookup.
 
@@ -3063,6 +3147,9 @@ class SourceIngestionRuntime:
         skipped_items = self._dedupe_skipped(
             [*self._skipped_requirements(results), *skipped_items, *self._undefined_stored_records(reconciler)]
         )
+        post_readback = self._controller_readback_payload()
+        if not request.dry_run and not summary["conflicts"] and not summary["unsupported"]:
+            self._reconcile_unoffered_collector_observations(post_readback)
         return {
             "schema_version": "persona_source_provisioning_response.v1",
             "controller": "persona_source_provisioning_reconciler",
@@ -3078,7 +3165,7 @@ class SourceIngestionRuntime:
             "skipped_count": len(skipped_items),
             "accepted_requirement_snapshot": accepted_snapshot.to_dict() if accepted_snapshot is not None else None,
             "pre_readback": pre_readback,
-            "post_readback": self._controller_readback_payload(),
+            "post_readback": post_readback,
         }
 
     def _connector_for_job(self, request: TriggerIngestJobRequest) -> SourceConnector:

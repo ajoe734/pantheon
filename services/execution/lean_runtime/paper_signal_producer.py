@@ -2525,6 +2525,8 @@ class PaperSignalProducer:
         intraday_bar_reader: Callable[[str, str, str, datetime], Sequence[Any]] | None = None,
         daily_bar_reader: Callable[[str, str, datetime], Sequence[Any]] | None = None,
         telemetry_for: Callable[[Mapping[str, Any]], Any] | None = None,
+        corporate_action_reader: Callable[..., Mapping[str, Any]] | None = None,
+        corporate_action_root: str | os.PathLike[str] | None = None,
     ) -> None:
         self._store_for = store_for
         self._strategy = strategy
@@ -2538,6 +2540,204 @@ class PaperSignalProducer:
         # (symbol, session_date, now) -> the official daily bar of that session (with its open).
         self._daily_bar_reader = daily_bar_reader or official_daily_open_reader
         self._telemetry_for = telemetry_for or _decision_telemetry
+        self._corporate_action_reader = corporate_action_reader
+        self._corporate_action_root = corporate_action_root
+        self._tick_corporate_action_data: dict[str, Any] | None = None
+
+    def _corporate_action_store_available(self) -> bool:
+        if self._corporate_action_reader is not None:
+            return True
+        from services.execution.lean_runtime.paper_runtime import (
+            resolve_corporate_action_store_root,
+        )
+        from services.source_ingestion.corporate_action_reader import _path as _ca_db_path
+
+        root = resolve_corporate_action_store_root(self._corporate_action_root)
+        return _ca_db_path(root).is_file()
+
+    def _query_corporate_actions_for_pending(
+        self, pending_records: Sequence[Mapping[str, Any]], now: datetime
+    ) -> dict[str, Any]:
+        """Query governed ``tw_corporate_action`` once for parked Taiwan symbols only."""
+        if not pending_records or not self._corporate_action_store_available():
+            return {"actions": [], "halt_windows": []}
+        from services.execution.lean_runtime.paper_runtime import (
+            read_governed_corporate_actions,
+            taiwan_corporate_action_symbol,
+        )
+        from services.source_ingestion.corporate_action_reader import (
+            CorporateActionUnavailable,
+            MAX_SPAN_DAYS,
+        )
+
+        symbols: set[str] = set()
+        start_dates: list[date] = []
+        end_dates: list[date] = []
+        for rec in pending_records:
+            if not isinstance(rec, Mapping):
+                continue
+            mapped = taiwan_corporate_action_symbol(rec.get("symbol"))
+            if not mapped:
+                continue
+            plan = rec.get("plan")
+            if not isinstance(plan, Mapping):
+                continue
+            try:
+                d_day = date.fromisoformat(str(plan.get("decision_day") or "")[:10])
+                t_day = date.fromisoformat(str(plan.get("target_day") or "")[:10])
+            except ValueError:
+                continue
+            symbols.add(mapped)
+            start_dates.append(d_day)
+            end_dates.append(t_day)
+        if not symbols or not start_dates or not end_dates:
+            return {"actions": [], "halt_windows": []}
+        start_day = min(start_dates)
+        end_day = max(end_dates)
+        if end_day < start_day:
+            start_day = end_day
+        if (end_day - start_day).days > MAX_SPAN_DAYS:
+            start_day = end_day - timedelta(days=MAX_SPAN_DAYS)
+        as_of_iso = now.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        try:
+            return read_governed_corporate_actions(
+                sorted(symbols),
+                start_day.isoformat(),
+                end_day.isoformat(),
+                root=self._corporate_action_root,
+                as_of=as_of_iso,
+                reader=self._corporate_action_reader,
+            )
+        except CorporateActionUnavailable as exc:
+            log.warning("corporate action reader unavailable for parked decisions: %s", exc)
+            return {"actions": [], "halt_windows": []}
+
+    @staticmethod
+    def _evaluate_parked_corporate_action(
+        pending: Mapping[str, Any], ca_data: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Determine whether a parked decision hits an official halt window or needs factor conversion."""
+        from services.execution.lean_runtime.paper_runtime import (
+            compute_corporate_action_quantity,
+            symbol_matches_corporate_action,
+            validate_corporate_action_row,
+        )
+
+        symbol = str(pending.get("symbol") or "")
+        plan = pending.get("plan") or {}
+        decision_day = str(plan.get("decision_day") or "")[:10]
+        target_day = str(plan.get("target_day") or "")[:10]
+        if not symbol or not decision_day or not target_day:
+            return {"outcome": "none"}
+
+        # Check official halt windows [halt_start, resume_date).
+        halt_candidates: list[Mapping[str, Any]] = list(ca_data.get("halt_windows") or [])
+        for act in ca_data.get("actions") or []:
+            if isinstance(act, Mapping) and act.get("halt_start") and act.get("resume_date"):
+                halt_candidates.append(act)
+        for hw in halt_candidates:
+            if not isinstance(hw, Mapping):
+                continue
+            if not symbol_matches_corporate_action(symbol, hw):
+                continue
+            h_start = str(hw.get("halt_start") or "")[:10]
+            r_date = str(hw.get("resume_date") or "")[:10]
+            if h_start and r_date and h_start <= target_day < r_date:
+                return {
+                    "outcome": "halt",
+                    "halt_window": {
+                        "action_id": hw.get("action_id"),
+                        "symbol": hw.get("symbol"),
+                        "venue": hw.get("venue"),
+                        "halt_start": h_start,
+                        "resume_date": r_date,
+                    },
+                }
+
+        # Find corporate actions effective strictly after decision_day and on/before target_day.
+        matching = sorted(
+            [
+                act
+                for act in (ca_data.get("actions") or [])
+                if isinstance(act, Mapping)
+                and symbol_matches_corporate_action(symbol, act)
+                and str(act.get("action_type") or "").strip() != "cash_dividend"
+                and decision_day < str(act.get("effective_date") or "")[:10] <= target_day
+            ],
+            key=lambda row: (str(row.get("effective_date") or ""), str(row.get("action_id") or "")),
+        )
+        if not matching:
+            return {"outcome": "none"}
+
+        decision_out = pending.get("decision_out") if isinstance(pending.get("decision_out"), Mapping) else {}
+        out_meta = decision_out.get("metadata") if isinstance(decision_out.get("metadata"), Mapping) else {}
+        kind = str(out_meta.get("kind") or "").strip()
+        inst_id = str(out_meta.get("instrument_id") or "").strip()
+        if (kind and kind != "cash_share") or inst_id.startswith("ssf:"):
+            return {
+                "outcome": "refuse_non_cash_share",
+                "reason": "corporate_action_non_cash_share_unsupported",
+                "actions": [str(a.get("action_id") or "") for a in matching],
+            }
+
+        raw_qty = decision_out.get("quantity")
+        if isinstance(raw_qty, bool) or not isinstance(raw_qty, (int, float)) or not math.isfinite(float(raw_qty)):
+            return {"outcome": "none"}
+        from fractions import Fraction
+
+        orig_qty = float(raw_qty)
+        qty = orig_qty
+        cum_qf_frac = Fraction(1, 1)
+        cum_pf = 1.0
+        applied_events: list[dict[str, Any]] = []
+        for act in matching:
+            validated, err_reason = validate_corporate_action_row(act)
+            if validated is None:
+                if err_reason == "cash_dividend_not_adjusted":
+                    continue
+                return {
+                    "outcome": "refuse_invalid",
+                    "reason": err_reason or "corporate_action_invalid_identity",
+                    "action_id": str(act.get("action_id") or ""),
+                }
+            _exact, qty, _rem = compute_corporate_action_quantity(
+                qty,
+                validated["quantity_factor"],
+                numerator=validated.get("quantity_factor_numerator"),
+                denominator=validated.get("quantity_factor_denominator"),
+            )
+            act_ratio = Fraction(
+                int(validated["quantity_factor_numerator"]),
+                int(validated["quantity_factor_denominator"]),
+            )
+            cum_qf_frac *= act_ratio
+            cum_pf *= validated["price_factor"]
+            applied_events.append(
+                {
+                    "action_id": validated["action_id"],
+                    "action_type": validated["action_type"],
+                    "effective_date": validated["effective_date"],
+                    "quantity_factor": validated["quantity_factor"],
+                    "quantity_factor_numerator": validated["quantity_factor_numerator"],
+                    "quantity_factor_denominator": validated["quantity_factor_denominator"],
+                    "price_factor": validated["price_factor"],
+                    "reference_price": validated["reference_price"],
+                }
+            )
+        if not applied_events:
+            return {"outcome": "none"}
+        converted_qty: int | float = int(qty) if float(qty).is_integer() else float(qty)
+        original_qty_out: int | float = int(orig_qty) if float(orig_qty).is_integer() else float(orig_qty)
+        return {
+            "outcome": "convert",
+            "original_quantity": original_qty_out,
+            "converted_quantity": converted_qty,
+            "quantity_factor": float(cum_qf_frac),
+            "quantity_factor_numerator": int(cum_qf_frac.numerator),
+            "quantity_factor_denominator": int(cum_qf_frac.denominator),
+            "price_factor": cum_pf,
+            "actions": applied_events,
+        }
 
     def _set_binding_failure(self, binding_id: str, reason: str) -> None:
         self._degraded_by_binding[binding_id] = reason
@@ -2857,7 +3057,22 @@ class PaperSignalProducer:
         # Discover every outstanding decision over the whole record-retention window (not a
         # calendar-age guess): a decision whose D+1 is after a long holiday stays discoverable
         # until settlement/grading is terminal or the store itself retires the record.
-        for decision_id in (decision_ids if decision_ids is not None else self._pending_ids(b_dict, now)):
+        candidate_ids = list(decision_ids if decision_ids is not None else self._pending_ids(b_dict, now))
+        if self._tick_corporate_action_data is not None:
+            ca_data = self._tick_corporate_action_data
+        else:
+            unsettled_pending = []
+            for did in candidate_ids:
+                if getter(did + ENQUEUED_RECORD_SUFFIX) is not None:
+                    continue
+                if getter(did + SETTLEMENT_RECORD_SUFFIX) is not None:
+                    continue
+                rec = getter(did + PENDING_RECORD_SUFFIX)
+                if isinstance(rec, Mapping):
+                    unsettled_pending.append(rec)
+            ca_data = self._query_corporate_actions_for_pending(unsettled_pending, now)
+
+        for decision_id in candidate_ids:
             already_enqueued = getter(decision_id + ENQUEUED_RECORD_SUFFIX) is not None
             pending = getter(decision_id + PENDING_RECORD_SUFFIX)
             if retired and (not isinstance(pending, Mapping) or
@@ -2874,13 +3089,96 @@ class PaperSignalProducer:
             if should_observe and isinstance(pending, Mapping) and isinstance(pending.get("decision_out"), Mapping):
                 journey = self._decision_journey(store, b_dict, pending)
                 self._emit_decision_state(store, decision_id, journey)
+            context: dict[str, Any] = (
+                {
+                    "retired_binding_id": binding_id,
+                    "retired_at": b_dict["retired_at"],
+                    "replacement_binding_id": replacement_binding["binding_id"],
+                    "target_open_before_retirement": True,
+                    "release_binding": self._lifecycle_binding(replacement_binding),
+                }
+                if retired
+                else {}
+            )
+            ca_eval: dict[str, Any] = {"outcome": "none"}
+            if existing is None and isinstance(pending, Mapping) and (ca_data.get("actions") or ca_data.get("halt_windows")):
+                ca_eval = self._evaluate_parked_corporate_action(pending, ca_data)
+                if ca_eval["outcome"] == "halt":
+                    settled = store.put_decision_record(
+                        decision_id + SETTLEMENT_RECORD_SUFFIX,
+                        {
+                            **pending,
+                            "status": STATUS_EXPIRED,
+                            "fill": None,
+                            "reason": "corporate_action_halt",
+                            "expired_at": now.astimezone(TAIPEI_TZ).isoformat(),
+                            "target_day": pending["plan"]["target_day"],
+                            "corporate_action_halt": ca_eval["halt_window"],
+                            **context,
+                        },
+                    )
+                    if journey:
+                        self._emit_decision_state(store, decision_id, journey, settled)
+                    continue
+                if ca_eval["outcome"] == "refuse_non_cash_share":
+                    settled = store.put_decision_record(
+                        decision_id + SETTLEMENT_RECORD_SUFFIX,
+                        {
+                            **pending,
+                            "status": STATUS_EXPIRED,
+                            "fill": None,
+                            "reason": ca_eval["reason"],
+                            "expired_at": now.astimezone(TAIPEI_TZ).isoformat(),
+                            "target_day": pending["plan"]["target_day"],
+                            "corporate_action_refusal": {
+                                "reason": ca_eval["reason"],
+                                "actions": ca_eval["actions"],
+                                "detail": "Only cash_share positions are adjusted; TAIFEX adjusted contracts are out of scope",
+                            },
+                            **context,
+                        },
+                    )
+                    if journey:
+                        self._emit_decision_state(store, decision_id, journey, settled)
+                    continue
+                if ca_eval["outcome"] == "refuse_invalid":
+                    self._set_binding_failure(binding_id, str(ca_eval["reason"]))
+                    continue
+                if ca_eval["outcome"] == "convert":
+                    adjustment_payload = {
+                        "original_quantity": ca_eval["original_quantity"],
+                        "converted_quantity": ca_eval["converted_quantity"],
+                        "quantity_factor": ca_eval["quantity_factor"],
+                        "price_factor": ca_eval["price_factor"],
+                        "actions": ca_eval["actions"],
+                    }
+                    if ca_eval["converted_quantity"] == 0:
+                        settled = store.put_decision_record(
+                            decision_id + SETTLEMENT_RECORD_SUFFIX,
+                            {
+                                **pending,
+                                "status": STATUS_EXPIRED,
+                                "fill": None,
+                                "reason": "corporate_action_converted_to_zero",
+                                "expired_at": now.astimezone(TAIPEI_TZ).isoformat(),
+                                "target_day": pending["plan"]["target_day"],
+                                "original_quantity": ca_eval["original_quantity"],
+                                "converted_quantity": 0,
+                                "corporate_action_adjustment": adjustment_payload,
+                                **context,
+                            },
+                        )
+                        if journey:
+                            self._emit_decision_state(store, decision_id, journey, settled)
+                        continue
+                    context.update(
+                        original_quantity=ca_eval["original_quantity"],
+                        converted_quantity=ca_eval["converted_quantity"],
+                        corporate_action_adjustment=adjustment_payload,
+                    )
             try:
-                context = ({"retired_binding_id": binding_id, "retired_at": b_dict["retired_at"],
-                            "replacement_binding_id": replacement_binding["binding_id"],
-                            "target_open_before_retirement": True,
-                            "release_binding": self._lifecycle_binding(replacement_binding),
-                            } if retired else None)
-                advance_decision(store, decision_id, reader, now=now, settlement_context=context,
+                advance_decision(store, decision_id, reader, now=now,
+                                 settlement_context=context or None,
                                  operator_pause_window=operator_window)
             except Exception as exc:  # noqa: BLE001 - a reader fault leaves the decision pending
                 self._set_binding_failure(binding_id, f"intraday_settlement_unavailable: {exc}")
@@ -2898,6 +3196,18 @@ class PaperSignalProducer:
             if not isinstance(decision_out, Mapping):
                 continue
             release_out = json.loads(json.dumps(decision_out))
+            ca_adjustment = settled.get("corporate_action_adjustment")
+            if isinstance(ca_adjustment, Mapping) and "converted_quantity" in ca_adjustment:
+                converted_qty = ca_adjustment["converted_quantity"]
+                release_out["quantity"] = converted_qty
+                release_meta = release_out.setdefault("metadata", {})
+                release_meta["original_quantity"] = ca_adjustment.get("original_quantity")
+                release_meta["converted_quantity"] = converted_qty
+                release_meta["corporate_action_adjustment"] = json.loads(json.dumps(ca_adjustment))
+                if "units" in release_meta:
+                    release_meta["units"] = converted_qty
+                if isinstance(release_meta.get("expression_decision"), dict) and "units" in release_meta["expression_decision"]:
+                    release_meta["expression_decision"]["units"] = converted_qty
             if journey:
                 release_out["journey_id"] = journey["journey_id"]
                 release_out["correlation_envelope"] = journey["correlation_envelope"]
@@ -3377,75 +3687,101 @@ class PaperSignalProducer:
         self.unfinished_bindings = set(by_id)
         self.settlement_waits = []
         now = parse_ts(now_iso)
-        groups = {}
-        for binding in by_id.values():
-            if (binding.get("status") != "retired" or _is_trader_servant_paper_book_binding(binding)
-                    or not _recently_retired_paper_binding(binding, now)):
-                continue
-            successor = self._shared_successor(binding, by_id)
-            if successor:
-                groups.setdefault(successor["binding_id"], []).append(binding)
-        counts = {}
-        for destination_id, origins in groups.items():
-            destination = by_id[destination_id]
-            sources = [*origins, destination]
-            for source in sources:
-                counts[source["binding_id"]] = 0
-                self._degraded_by_binding.pop(source["binding_id"], None)
-            bid = destination_id
-            try:
-                if destination.get("status") == "paused":
-                    for source in sources:
-                        self._hold_paused(source, destination, now, self._store_for(source))
-                    self.unfinished_bindings.difference_update(source["binding_id"] for source in sources)
+        # Query governed tw_corporate_action at most once per tick across all parked symbols.
+        all_unsettled_pending: list[Mapping[str, Any]] = []
+        if self._corporate_action_store_available():
+            for binding in by_id.values():
+                if _is_trader_servant_paper_book_binding(binding):
                     continue
-                schedule = []
+                if binding.get("status") == "retired" and not _recently_retired_paper_binding(binding, now):
+                    continue
+                store = self._store_for(binding)
+                getter = getattr(store, "get_decision_record", None)
+                if not callable(getter):
+                    continue
+                for did in self._pending_ids(binding, now, store):
+                    if getter(did + ENQUEUED_RECORD_SUFFIX) is not None:
+                        continue
+                    if getter(did + SETTLEMENT_RECORD_SUFFIX) is not None:
+                        continue
+                    rec = getter(did + PENDING_RECORD_SUFFIX)
+                    if isinstance(rec, Mapping):
+                        all_unsettled_pending.append(rec)
+        self._tick_corporate_action_data = self._query_corporate_actions_for_pending(
+            all_unsettled_pending, now
+        )
+        try:
+            groups = {}
+            for binding in by_id.values():
+                if (binding.get("status") != "retired" or _is_trader_servant_paper_book_binding(binding)
+                        or not _recently_retired_paper_binding(binding, now)):
+                    continue
+                successor = self._shared_successor(binding, by_id)
+                if successor:
+                    groups.setdefault(successor["binding_id"], []).append(binding)
+            counts = {}
+            for destination_id, origins in groups.items():
+                destination = by_id[destination_id]
+                sources = [*origins, destination]
                 for source in sources:
-                    bid = source["binding_id"]
-                    store = self._store_for(source)
-                    for did in self._pending_ids(source, now):
-                        pending = store.get_decision_record(did + PENDING_RECORD_SUFFIX)
-                        if isinstance(pending, Mapping):
-                            target_open = parse_ts(pending["plan"]["execution_target_bar_start"])
-                            if source.get("status") == "retired" and target_open >= parse_ts(source["retired_at"]):
-                                # This terminal outcome needs no price or ordered mark.
-                                # Close/retry it before a missing official open can hold
-                                # the shared release schedule, regardless of binding id.
-                                self._supersede_one(store, source, did)
-                                continue
-                            schedule.append((target_open, bid, did))
-                schedule.sort()
-                for target_open, bid, did in schedule:
-                    source = by_id[bid]
-                    counts[bid] += self.settle_pending_intraday(
-                        source, now_iso, replacement_binding=destination if bid != destination_id else None,
-                        decision_ids=[did],
-                    )
-                    store = self._store_for(source)
-                    if store.get_decision_record(did + SETTLEMENT_RECORD_SUFFIX) is None:
-                        # Do not let a newer mark overtake an earlier missing official open.
-                        # A future target, or a pending target with no later mark to hold,
-                        # is ordinary pending settlement and does not degrade health.
-                        if target_open <= now and schedule[-1][0] > target_open:
-                            self.settlement_waits.append({
-                                "binding_id": bid, "decision_id": did,
-                                "target_open": target_open.isoformat(),
-                                "reason": "earlier_target_settlement_pending",
-                            })
-                        break
-            except Exception as exc:
-                # A failed old index/release holds this shared queue's later marks,
-                # while current decision production and unrelated queues continue.
-                self._set_binding_failure(bid, "intraday_settlement_unavailable: " + type(exc).__name__)
-            counts[destination_id] += self._produce_current(destination, destination_id, now_iso)
-            self.unfinished_bindings.difference_update(source["binding_id"] for source in sources)
-        for binding in bindings:
-            bid = _binding_dict_from_obj(binding)["binding_id"]
-            if bid not in counts:
-                counts[bid] = self.produce(binding, now_iso)
-            self.unfinished_bindings.discard(bid)
-        self._log_binding_recoveries()
-        return counts
+                    counts[source["binding_id"]] = 0
+                    self._degraded_by_binding.pop(source["binding_id"], None)
+                bid = destination_id
+                try:
+                    if destination.get("status") == "paused":
+                        for source in sources:
+                            self._hold_paused(source, destination, now, self._store_for(source))
+                        self.unfinished_bindings.difference_update(source["binding_id"] for source in sources)
+                        continue
+                    schedule = []
+                    for source in sources:
+                        bid = source["binding_id"]
+                        store = self._store_for(source)
+                        for did in self._pending_ids(source, now):
+                            pending = store.get_decision_record(did + PENDING_RECORD_SUFFIX)
+                            if isinstance(pending, Mapping):
+                                target_open = parse_ts(pending["plan"]["execution_target_bar_start"])
+                                if source.get("status") == "retired" and target_open >= parse_ts(source["retired_at"]):
+                                    # This terminal outcome needs no price or ordered mark.
+                                    # Close/retry it before a missing official open can hold
+                                    # the shared release schedule, regardless of binding id.
+                                    self._supersede_one(store, source, did)
+                                    continue
+                                schedule.append((target_open, bid, did))
+                    schedule.sort()
+                    for target_open, bid, did in schedule:
+                        source = by_id[bid]
+                        counts[bid] += self.settle_pending_intraday(
+                            source, now_iso, replacement_binding=destination if bid != destination_id else None,
+                            decision_ids=[did],
+                        )
+                        store = self._store_for(source)
+                        if store.get_decision_record(did + SETTLEMENT_RECORD_SUFFIX) is None:
+                            # Do not let a newer mark overtake an earlier missing official open.
+                            # A future target, or a pending target with no later mark to hold,
+                            # is ordinary pending settlement and does not degrade health.
+                            if target_open <= now and schedule[-1][0] > target_open:
+                                self.settlement_waits.append({
+                                    "binding_id": bid, "decision_id": did,
+                                    "target_open": target_open.isoformat(),
+                                    "reason": "earlier_target_settlement_pending",
+                                })
+                            break
+                except Exception as exc:
+                    # A failed old index/release holds this shared queue's later marks,
+                    # while current decision production and unrelated queues continue.
+                    self._set_binding_failure(bid, "intraday_settlement_unavailable: " + type(exc).__name__)
+                counts[destination_id] += self._produce_current(destination, destination_id, now_iso)
+                self.unfinished_bindings.difference_update(source["binding_id"] for source in sources)
+            for binding in bindings:
+                bid = _binding_dict_from_obj(binding)["binding_id"]
+                if bid not in counts:
+                    counts[bid] = self.produce(binding, now_iso)
+                self.unfinished_bindings.discard(bid)
+            self._log_binding_recoveries()
+            return counts
+        finally:
+            self._tick_corporate_action_data = None
 
 
 # ---------------------------------------------------------------------------
