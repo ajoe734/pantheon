@@ -48,6 +48,15 @@ CONTROL_ROOM_ROUTES_SUMMARY_DS = (
     "/bff/management/data-sources/summary",
 )
 
+CONTROL_ROOM_SIX_ROUTES = (
+    "/bff/management/cockpit",
+    "/bff/management/portfolio-book",
+    "/bff/management/quarterly-ranking",
+    "/bff/management/quarterly-ranking/formula",
+    "/bff/management/shell-summary",
+    "/bff/management/data-sources/summary?page_size=200",
+)
+
 APP_SHELL_ROUTES = (
     "/bff/assistant/providers",
     "/bff/assistant/providers/usage-summary?auth_probe=false&window_hours=168&limit=500",
@@ -714,8 +723,9 @@ class HostedScaleOwnerServer(source.CountingOwnerServer):
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
         ds = outer.dataset.get("data_sources") or {}
-        meetings_body = json.dumps({
-            "meetings": [
+        meetings_list = outer.dataset.get("meetings")
+        if meetings_list is None:
+            meetings_list = [
                 {
                     "meeting_id": f"mtg-20261201-{i:02d}",
                     "tenant_id": "tenant-dev",
@@ -729,9 +739,14 @@ class HostedScaleOwnerServer(source.CountingOwnerServer):
                     "summary": "Closed weekly review meeting summary. " * 25,
                 }
                 for i in range(9)
-            ],
+            ]
+        meetings_body = json.dumps({
+            "meetings": meetings_list,
+            "items": meetings_list,
             "next_cursor": None,
         }).encode("utf-8")
+        ev_total = int(outer.dataset.get("evidence_inbox_total", 0))
+        jobs_by_source = outer.dataset.get("jobs_by_source") or {}
         encoded: Dict[str, bytes] = {
             "/api/personas": json.dumps(outer.dataset["personas"]).encode("utf-8"),
             "/api/sessions": json.dumps(outer.dataset["sessions"]).encode("utf-8"),
@@ -750,18 +765,27 @@ class HostedScaleOwnerServer(source.CountingOwnerServer):
             "/api/incidents": json.dumps(outer.dataset.get("incidents", [])).encode("utf-8"),
             "/api/deployment/plans": json.dumps(outer.dataset.get("deployment_plans", [])).encode("utf-8"),
             "/api/consult/meetings": meetings_body,
-            "/api/consult/proposals": b'{"proposals":[]}',
+            "/api/consult/proposals": b'{"proposals":[],"items":[]}',
+            "/api/consult/meetings/proposals": b'{"proposals":[],"items":[]}',
+            "/api/consult/meetings/catalogue": b'{"items":[],"catalogue":{}}',
             "/api/consultation/meetings": meetings_body,
             "/api/v1/meetings": meetings_body,
             "/api/meetings": meetings_body,
             "/api/source-ingest/management/sources": json.dumps({"sources": ds.get("sources") or [], "count": len(ds.get("sources") or [])}).encode("utf-8"),
             "/api/source-ingest/management/connector-definitions": json.dumps({"definitions": ds.get("definitions") or [], "count": len(ds.get("definitions") or [])}).encode("utf-8"),
             "/api/source-ingest/evidence/items": json.dumps({
-                "items": [], "total": 0,
-                "summary": {"total": 0, "verified_count": 0, "verified_evidence": 0, "by_source_type": {}, "by_link_type": {}, "by_credibility_tier": {}},
+                "items": [], "total": ev_total,
+                "summary": {"total": ev_total, "verified_count": ev_total, "verified_evidence": ev_total, "by_source_type": {}, "by_link_type": {}, "by_credibility_tier": {}},
             }).encode("utf-8"),
             "/api/source-ingest/connectors/registry": b'{"connectors":[]}',
             "/api/source-ingest/health-usage-snapshot": b'{"sources":[]}',
+            "/api/governance/rollbacks": json.dumps(outer.dataset.get("rollbacks", [])).encode("utf-8"),
+            "/api/research-worker-gateway/jobs": json.dumps({"jobs": jobs_by_source.get("research_worker_gateway", [])}).encode("utf-8"),
+            "/api/research-orchestrator/runs": json.dumps({"runs": jobs_by_source.get("research_orchestrator", [])}).encode("utf-8"),
+            "/api/training/preview-jobs": json.dumps({"jobs": jobs_by_source.get("training_session", [])}).encode("utf-8"),
+            "/api/policy-learning/jobs": json.dumps({"jobs": jobs_by_source.get("policy_learning", [])}).encode("utf-8"),
+            "/api/source-ingest/jobs": json.dumps({"jobs": jobs_by_source.get("source_ingestion", []), "page_info": {"total": len(jobs_by_source.get("source_ingestion", [])), "next_page_token": None}}).encode("utf-8"),
+            "/api/research/tickets": json.dumps({"items": outer.dataset.get("research_tickets", []), "page_info": {"total": len(outer.dataset.get("research_tickets", [])), "next_page_token": None}}).encode("utf-8"),
         }
         encoded_source_details: Dict[str, bytes] = {
             src_id: json.dumps(detail).encode("utf-8")
@@ -855,13 +879,35 @@ class HostedScaleOwnerServer(source.CountingOwnerServer):
                     self.send_raw_json(200, b"{}" if "view=persona_binding_counts" in self.path else b"[]")
                 elif path in ("/api/evolution/proposals", "/api/evolution/decisions"):
                     outer._record("evolution_decisions_collection", self.path)
-                    self.send_raw_json(200, encoded[path]) if tenant in (None, "tenant-dev") else self.send_json(200, _by_tenant(outer.dataset.get("evolution_decisions", [])))
+                    states_raw = query.get("decision_state") or query.get("status")
+                    if states_raw:
+                        wanted = {s.strip().lower() for part in states_raw for s in part.split(",") if s.strip()}
+                        rows = [
+                            item for item in _by_tenant(outer.dataset.get("evolution_decisions", []))
+                            if str(item.get("decision_state") or item.get("status") or "").strip().lower() in wanted
+                        ]
+                        self.send_json(200, rows)
+                    elif tenant in (None, "tenant-dev"):
+                        self.send_raw_json(200, encoded[path])
+                    else:
+                        self.send_json(200, _by_tenant(outer.dataset.get("evolution_decisions", [])))
                 elif path == "/api/evolution/programs":
                     outer._record("evolution_programs_collection", self.path)
                     self.send_raw_json(200, b"[]")
                 elif path == "/api/governance/approvals":
                     outer._record("governance_approvals_collection", self.path)
-                    self.send_raw_json(200, encoded[path]) if tenant in (None, "tenant-dev") else self.send_json(200, _by_tenant(outer.dataset.get("approvals", [])))
+                    states_raw = query.get("decision_state") or query.get("status")
+                    if states_raw:
+                        wanted = {s.strip().lower() for part in states_raw for s in part.split(",") if s.strip()}
+                        rows = [
+                            item for item in _by_tenant(outer.dataset.get("approvals", []))
+                            if str(item.get("decision_state") or item.get("status") or "").strip().lower() in wanted
+                        ]
+                        self.send_json(200, rows)
+                    elif tenant in (None, "tenant-dev"):
+                        self.send_raw_json(200, encoded[path])
+                    else:
+                        self.send_json(200, _by_tenant(outer.dataset.get("approvals", [])))
                 elif path == "/api/incidents":
                     outer._record("incidents_collection", self.path)
                     self.send_raw_json(200, encoded[path]) if tenant in (None, "tenant-dev") else self.send_json(200, _by_tenant(outer.dataset.get("incidents", [])))
@@ -1012,12 +1058,825 @@ _profile_route = ContextVar("hosted_scale_profile_route", default=None)
 
 
 def _clear_all_caches(server: Any) -> None:
+    from services.control_plane.bff.management_read_models import service as msvc
+
     reads.cockpit_snapshots.clear()
     ps._pm12_league_rows_cache_clear()
     ps._persona_fleet_shared_cache_clear()
     ds_mod.clear_data_sources_summary_cache()
+    with msvc._SHELL_SUMMARY_COUNT_CACHE_LOCK:
+        msvc._SHELL_SUMMARY_COUNT_CACHE.clear()
+    prov_store = getattr(server, "provisioning_store", None)
+    if prov_store is not None and hasattr(prov_store, "_directory_cache"):
+        with prov_store._directory_lock:
+            prov_store._directory_cache.clear()
+            prov_store._directory_cache_bytes = 0
+            prov_store._directory_oversized_stamp = None
     server.reset_counts()
-    server.ledger.calls = 0
+    if hasattr(server, "ledger") and server.ledger is not None:
+        server.ledger.calls = 0
+    if hasattr(server, "journey_reader") and server.journey_reader is not None:
+        server.journey_reader.calls = 0
+
+
+def _hosted_mark_calendar_evidence() -> Dict[str, Any]:
+    """Hosted ~4.2 KB mark_calendar_evidence (213 trading_days + 15 holidays, ~298 nodes)."""
+    trading_days = [
+        f"2026-{(m % 12) + 1:02d}-{(d % 28) + 1:02d}"
+        for m in range(12)
+        for d in range(18)
+    ][:213]
+    holidays = {
+        f"2026-{(i % 12) + 1:02d}-0{(i % 9) + 1}": {
+            "name": f"TW Exchange Holiday {i:02d}",
+            "market": "TW",
+        }
+        for i in range(15)
+    }
+    return {
+        "authority": "TWSE official trading calendar 2026 verified mirror",
+        "checksum": "sha256:" + "a1b2c3d4" * 8,
+        "coverage_start": "2026-01-01",
+        "coverage_end": "2026-12-31",
+        "fetched_at": "2026-12-04T00:15:00Z",
+        "holidays": holidays,
+        "market": "TW",
+        "source_url": "https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule",
+        "timezone": "Asia/Taipei",
+        "trading_days": trading_days,
+        "venue": "TWSE",
+        "version": "twse-calendar-2026.12",
+    }
+
+
+def _hosted_mark_lineage(symbol: str) -> Dict[str, Any]:
+    """Hosted ~8.7 KB mark_lineage (60 content_refs, 60 source_ids, 23 ingest_run_ids, ~165 nodes)."""
+    return {
+        "collector_close": [{
+            "collector": "collector-tw-twse-daily-close",
+            "symbol": f"{symbol}.TWSE",
+            "trade_date": "2026-12-03",
+            "run_id": f"ing-{symbol}-20261203-close",
+            "verified": True,
+        }],
+        "connector_ids": ["collector-tw-twse-daily-close", "collector-tw-finmind-equity"],
+        "content_refs": [
+            f"s3://pantheon-dev-market-data/twse/daily/{symbol}/2026-11-{(i % 28) + 1:02d}/part-{i:04d}.parquet"
+            for i in range(60)
+        ],
+        "ingest_run_ids": [f"ing-run-twse-202611{(i % 28) + 1:02d}-{i:03d}" for i in range(23)],
+        "source_ids": [
+            f"twse:daily_close:{symbol}:2026-11-{(i % 28) + 1:02d}:row-{i:04d}-verified"
+            for i in range(60)
+        ],
+    }
+
+
+def _hosted_calibrated_position(trader: Dict[str, Any]) -> Dict[str, Any]:
+    """Hosted ~13.5 KB position matching cockpit_r6 runtime_rows[].positions[0] schema."""
+    symbol = trader["symbol"]
+    mark_price = round((trader["portfolio_value"] - trader["cash"]) / trader["qty"], 4)
+    return {
+        "symbol": f"{symbol}.TWSE",
+        "instrument_id": f"TWSE:{symbol}",
+        "kind": "equity",
+        "broker_id": "paper-twse-sim",
+        "decision_id": f"dec-{trader['runtime_id']}-20261128",
+        "currency": "TWD",
+        "multiplier": 1.0,
+        "quantity": trader["qty"],
+        "average_price": trader["avg_price"],
+        "mark_price": mark_price,
+        "market_value": round(trader["qty"] * mark_price, 2),
+        "costs": 42.5,
+        "gross_realized_pnl": 0.0,
+        "realized_pnl": 0.0,
+        "unrealized_pnl": trader["pnl"],
+        "mark_as_of": "2026-12-03T05:30:00Z",
+        "mark_observed_at": "2026-12-04T07:30:00Z",
+        "mark_source_ref": f"twse-official-close:{symbol}:2026-12-03",
+        "reason_code": None,
+        "mark_lineage": _hosted_mark_lineage(symbol),
+        "mark_calendar_evidence": _hosted_mark_calendar_evidence(),
+    }
+
+
+def _hosted_quarter_equity_observations(trader: Dict[str, Any], mark_price: float) -> List[Dict[str, Any]]:
+    """Hosted 2-quarter observation series including ~36 post-close marks_unavailable gaps.
+
+    Produces quarterly-ranking temporal_observation_coverage (~4.7 KB/item) and ~39.6 KB total.
+    """
+    rt_id = trader["runtime_id"]
+    rb_id = trader["binding_id"]
+    sym = trader["symbol"]
+    obs: List[Dict[str, Any]] = []
+    for d in range(1, 22):
+        eq = round(trader["initial_cash"] + trader["pnl"] * (d / 21.0), 2)
+        pnl = round(eq - trader["initial_cash"], 2)
+        obs.append({
+            "schema_version": "quarter_equity.v1",
+            "status": "known",
+            "reason": None,
+            "runtime_id": rt_id,
+            "binding_id": rb_id,
+            "event_id": f"evt-qe-{rt_id}-202611{d:02d}",
+            "as_of": f"2026-11-{d:02d}T05:30:00Z",
+            "period_start_at": trader["started_at"],
+            "pnl": pnl,
+            "equity": eq,
+            "initial_cash": trader["initial_cash"],
+            "cash": trader["cash"],
+            "currency": "TWD",
+            "fill_count": trader["fill_count"],
+            "valuation_method": "fill_cash_ledger_mark_to_market",
+            "mark_refs": [{
+                "symbol": f"{sym}.TWSE",
+                "price": mark_price,
+                "as_of": f"2026-11-{d:02d}T05:30:00Z",
+                "source_ref": f"twse-close:{sym}:2026-11-{d:02d}",
+                "quote_currency": "TWD",
+            }],
+        })
+    for g in range(30):
+        day = (g % 28) + 1
+        hr = 13 + (g // 28)
+        obs.append({
+            "schema_version": "quarter_equity.v1",
+            "status": "unknown",
+            "reason": "marks_unavailable",
+            "runtime_id": rt_id,
+            "binding_id": rb_id,
+            "event_id": f"evt-qgap-{rt_id}-{g:03d}",
+            "as_of": f"2026-11-{day:02d}T{hr:02d}:45:00Z",
+        })
+    return obs
+
+
+def _hosted_calibrated_incident(index: int, trader: Dict[str, Any], *, stale: bool = False) -> Dict[str, Any]:
+    """Open incident matching hosted ~71 KB incident size (standalone human-inbox 215 KB / 3 items)."""
+    inc_id = f"inc-drift-20261204-{index:02d}"
+    binding_id = f"retired-runtime-persona-retired-{index:03d}" if stale else trader["binding_id"]
+    runtime_id = f"retired-runtime-persona-retired-{index:03d}" if stale else trader["runtime_id"]
+    persona_id = f"persona-retired-{index:03d}" if stale else trader["persona_id"]
+    evidence_refs = [
+        f"evidence://tenant-dev/reconciliation/{runtime_id}/ref-{index:02d}-{i:04d}-verified"
+        for i in range(340)
+    ]
+    reconciliation_ids = [
+        f"recon-run-{runtime_id}-20261204-{index:02d}-{i:04d}-chk"
+        for i in range(240)
+    ]
+    telemetry_event_ids = [
+        f"tel-evt-{runtime_id}-20261204-{index:02d}-{i:04d}-seq"
+        for i in range(140)
+    ]
+    return {
+        "id": inc_id,
+        "incident_id": inc_id,
+        "tenant_id": "tenant-dev",
+        "status": "open",
+        "severity": "high" if not stale else "medium",
+        "priority": "high" if not stale else "medium",
+        "kind": "reconciliation_drift",
+        "title": f"Reconciliation drift detected on {trader['name']} ({runtime_id})",
+        "summary": f"Observed ledger mismatch across {len(reconciliation_ids)} reconciliation checks.",
+        "persona_id": persona_id,
+        "runtime_id": runtime_id,
+        "binding_id": binding_id,
+        "strategy_id": trader["strategy_id"],
+        "metric": "position_delta_notional",
+        "observed": 1250.0 + index * 10,
+        "threshold": 500.0,
+        "comparator": ">",
+        "occurrence_count": 140,
+        "created_at": f"2026-12-03T0{(index % 9) + 1}:15:00Z",
+        "updated_at": "2026-12-04T07:30:00Z",
+        "first_seen_at": f"2026-11-28T0{(index % 9) + 1}:15:00Z",
+        "last_seen_at": "2026-12-04T07:30:00Z",
+        "evidence_refs": evidence_refs,
+        "reconciliation_ids": reconciliation_ids,
+        "telemetry_event_ids": telemetry_event_ids,
+        "reconciliation_summary": {
+            "drift_checks": [
+                {
+                    "check_id": f"drift-{index:02d}-{j:02d}",
+                    "runtime_id": runtime_id,
+                    "symbol": f"{trader['symbol']}.TWSE",
+                    "expected_qty": trader["qty"],
+                    "observed_qty": trader["qty"],
+                    "notional_delta": 1250.0,
+                    "source": "reconciliation_drift_detector",
+                }
+                for j in range(42)
+            ]
+        },
+    }
+
+
+def _structured_persona_metadata(
+    pid: str,
+    tenant_id: str,
+    *,
+    retired: bool,
+    base_meta: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Structured nested persona metadata matching hosted JSON node density (~8 KB/row)."""
+    meta = dict(base_meta)
+    meta["traits"] = {
+        "style": "tw_equity_daily_momentum",
+        "risk_tier": "paper_conservative",
+        "constraints": [
+            {"code": f"constraint-{j:02d}", "limit": 0.05 * (j + 1), "enforced": True, "scope": "paper"}
+            for j in range(18)
+        ],
+        "notes": [f"Recorded research constraint note {j:02d} for {pid}." for j in range(24)],
+    }
+    meta["provisioning_authoritative_readback"] = {
+        "persona_id": pid,
+        "tenant_id": tenant_id,
+        "runtime_binding_id": meta.get("runtime_binding_id"),
+        "status": "retired" if retired else "succeeded",
+        "first_evaluation_schedule": {
+            "status": "registered",
+            "cadence": "daily",
+            "timezone": "Asia/Taipei",
+            "job_id": f"cron-daily-{pid}",
+        },
+        "owner_receipts": [
+            {"step": step, "status": "ok", "receipt_id": f"rcpt-{step}-{pid}", "verified": True}
+            for step in ("persona", "capital_pool", "binding", "deployment_plan", "runtime_binding", "cron")
+        ],
+    }
+    return meta
+
+
+def calibrated_control_room_dataset() -> Dict[str, Any]:
+    """Calibrated hosted-dev dataset (2026-12-04 0f3c8acc0) extending hosted_scale_dataset().
+
+    Matches hosted table counts and payload shapes:
+    - persona.personas: 175 visible in directory (3 trading + 1 servant + 171 retired; 178 DB rows)
+    - bff.persona_provisioning: 170 rows totaling ~9.7 MB (~57 KB/row raw) via Postgres directory path
+    - runtime_bindings / capital_pools / bindings / deployment_plans: 175 rows (4 active + 171 retired)
+    - telemetry_summaries: 3 active runtimes (2 with 13.5 KB positions carrying mark_lineage +
+      mark_calendar_evidence, 1 with 0 positions), quarter_equity_observations with 36 valuation_gaps,
+      order_execution_observations, 512 recent_lifecycle_event_ids, committed_position_snapshot
+    - trade_journey_projection: 158,105 journeys / 1,074,997 stages via real ProjectionPage reader
+    - incidents: 8 open (4 active + 4 stale -> ~15.4-16.1 KB attention, ~71 KB/incident -> ~215 KB / 3 items)
+    - meetings: 9 meetings including 2 REVIEW + 2 insufficient_participants refusals (4 inbox items)
+    - governance approvals (180 historical, 0 pending) + evolution decisions (120 historical, 0 decidable)
+    - data_sources: 35 items (~7.5 KB summary)
+    - governance.rollbacks: 0; agora.agora_evidence_inbox: 274
+    - 5 list-supporting job sources for shell-summary
+    """
+    base = hosted_scale_dataset(retired=171)
+    tenant_id = "tenant-dev"
+
+    # Enrich personas with structured nested metadata (replacing flat repeated string)
+    for row in base["personas"]:
+        retired = row.get("state") == "retired"
+        row["metadata"] = _structured_persona_metadata(
+            row["persona_id"],
+            tenant_id,
+            retired=retired,
+            base_meta=row.get("metadata") or {},
+        )
+
+    # Add 1 active non-trading servant runtime binding + pool/binding/plan so total = 175 (4 active + 171 retired)
+    servant_pid = "agora-servant-799a3ce8c021b91cbb54"
+    base["capital_pools"].append({
+        "id": "pool-agora-servant",
+        "capital_pool_id": "pool-agora-servant",
+        "pool_id": "pool-agora-servant",
+        "persona_id": servant_pid,
+        "tenant_id": tenant_id,
+        "name": "Agora Servant Non-Trading Pool",
+        "status": "active",
+        "mode": "paper",
+        "currency": "TWD",
+        "nav": 0.0,
+        "cash": 0.0,
+        "budget": 0.0,
+    })
+    base["bindings"].append({
+        "id": "bind-agora-servant",
+        "binding_id": "bind-agora-servant",
+        "persona_id": servant_pid,
+        "capital_pool_id": "pool-agora-servant",
+        "tenant_id": tenant_id,
+        "status": "active",
+        "validity": "active",
+        "deployment_stage": "paper",
+    })
+    base["deployment_plans"].append({
+        "id": "plan-agora-servant",
+        "plan_id": "plan-agora-servant",
+        "persona_id": servant_pid,
+        "capital_pool_id": "pool-agora-servant",
+        "tenant_id": tenant_id,
+        "status": "active",
+        "deployment_stage": "paper",
+    })
+    base["runtime_bindings"].append({
+        "id": "rb-agora-servant",
+        "runtime_binding_id": "rb-agora-servant",
+        "binding_id": "rb-agora-servant",
+        "plan_id": "plan-agora-servant",
+        "runtime_id": "rt-agora-servant",
+        "persona_id": servant_pid,
+        "capital_pool_id": "pool-agora-servant",
+        "tenant_id": tenant_id,
+        "status": "running",
+        "state": "running",
+        "deployment_mode": "paper",
+        "deployment_stage": "paper",
+        "updated_at": "2026-12-04T07:30:00Z",
+    })
+
+    # Add 24 ended monitoring sessions matching paper_fleet_reconciler.snapshot(include_ended=True)
+    for idx in range(24):
+        ended_sess = {
+            "id": f"sess-ended-{idx:03d}",
+            "session_id": f"sess-ended-{idx:03d}",
+            "persona_id": f"persona-retired-{idx:03d}",
+            "runtime_id": f"retired-runtime-persona-retired-{idx:03d}",
+            "runtime_binding_id": f"retired-runtime-persona-retired-{idx:03d}",
+            "tenant_id": tenant_id,
+            "status": "ended",
+            "state": "ended",
+            "active": False,
+            "session_type": "paper_runtime_monitoring",
+            "deployment_stage": "paper",
+            "started_at": "2026-11-15T01:00:00Z",
+            "ended_at": "2026-11-20T05:30:00Z",
+            "ended_reason": "binding_retired",
+            "last_heartbeat_at": "2026-11-20T05:30:00Z",
+        }
+        base["paper_sessions"].append(ended_sess)
+
+    # Calibrated telemetry_summaries: 2 runtimes with 13.5 KB positions (mark_lineage + mark_calendar_evidence),
+    # 1 runtime with 0 positions (matching cockpit_r6 runtime_rows[0] = 7.3 KB, [1]/[2] = ~34 KB each),
+    # plus full 2-quarter quarter_equity_observations (36 valuation gaps), order_execution_observations,
+    # 512 recent_lifecycle_event_ids, and committed_position_snapshot.
+    calibrated_summaries: List[Dict[str, Any]] = []
+    for idx, trader in enumerate(TRADERS):
+        rt_id = trader["runtime_id"]
+        rb_id = trader["binding_id"]
+        pid = trader["persona_id"]
+        mark_price = round((trader["portfolio_value"] - trader["cash"]) / trader["qty"], 4)
+        positions = [_hosted_calibrated_position(trader)] if idx in (0, 1) else []
+        q_obs = _hosted_quarter_equity_observations(trader, mark_price)
+        latest_q = next(item for item in reversed(q_obs) if item.get("status") == "known")
+        order_obs = [
+            {
+                "runtime_id": rt_id,
+                "binding_id": rb_id,
+                "order_id": f"ord-{rt_id}-{j:03d}",
+                "event_id": f"evt-ord-{rt_id}-{j:03d}",
+                "event_type": "paper_fill_simulated" if j % 2 == 0 else "order_submitted",
+                "as_of": f"2026-11-{(j % 20) + 5:02d}T02:15:00Z",
+                "symbol": f"{trader['symbol']}.TWSE",
+                "quantity": max(1, trader["qty"] // 3),
+                "price": trader["avg_price"],
+            }
+            for j in range(15)
+        ]
+        summary_row = dict(base["telemetry_summaries"][idx])
+        summary_row.update({
+            "position_count": len(positions),
+            "positions": positions,
+            "committed_position_snapshot": {
+                "as_of": "2026-12-03T05:30:00Z",
+                "position_count": len(positions),
+                "positions": copy.deepcopy(positions),
+            },
+            "quarter_equity_observation": latest_q,
+            "quarter_equity_observations": q_obs,
+            "order_execution_observations": order_obs,
+            "recent_lifecycle_event_ids": [f"evt-lc-{rt_id}-{j:04d}" for j in range(512)],
+            "paper_account_lineage_binding_ids": [rb_id],
+            "performance_context": {
+                "quarter_equity_observation": latest_q,
+                "latest_quarter_equity": latest_q,
+            },
+            "collected_at": "2026-12-04T07:30:00Z",
+            "updated_at": "2026-12-04T07:30:00Z",
+        })
+        calibrated_summaries.append(summary_row)
+    base["telemetry_summaries"] = calibrated_summaries
+
+    # 8 open incidents (4 active on current trading bindings + 4 stale on retired bindings)
+    base["incidents"] = [
+        _hosted_calibrated_incident(i, TRADERS[i % len(TRADERS)], stale=(i >= 4))
+        for i in range(8)
+    ]
+
+    # 9 meetings including 2 REVIEW + 2 insufficient_participants refusals (= 4 inbox items, matching cockpit_r6)
+    meetings: List[Dict[str, Any]] = []
+    for i in range(9):
+        trader = TRADERS[i % len(TRADERS)]
+        m: Dict[str, Any] = {
+            "meeting_id": f"mtg-20261204-{i:02d}",
+            "tenant_id": tenant_id,
+            "meeting_type": "weekly_review",
+            "status": "closed",
+            "outcome": "APPROVE",
+            "chair_persona_id": trader["persona_id"],
+            "persona_id": trader["persona_id"],
+            "title": f"Weekly review {trader['name']} #{i:02d}",
+            "created_at": f"2026-12-03T0{i + 1}:00:00Z",
+            "closed_at": f"2026-12-03T0{i + 1}:30:00Z",
+            "updated_at": f"2026-12-04T0{min(i + 1, 7)}:00:00Z",
+            "summary": "Weekly review meeting synthesis record. " * 20,
+        }
+        if i in (0, 1):
+            m["outcome"] = "REVIEW"
+            m["status"] = "REVIEW"
+            m["requires_human_review"] = True
+        elif i in (2, 3):
+            m["status"] = "refused"
+            m["outcome"] = "REFUSED"
+            m["reason"] = "insufficient_participants"
+            m["refusal_reason"] = "insufficient_participants"
+        meetings.append(m)
+    base["meetings"] = meetings
+
+    # 180 historical terminal approvals (0 pending) + 120 historical terminal evolution decisions (0 decidable)
+    base["approvals"] = [
+        {
+            "id": f"apv-hist-{i:04d}",
+            "decision_id": f"apv-hist-{i:04d}",
+            "tenant_id": tenant_id,
+            "decision_type": "risk_policy_change" if i % 2 == 0 else "paper_enrollment",
+            "decision_state": "approved" if i % 3 != 0 else "rejected",
+            "status": "approved" if i % 3 != 0 else "rejected",
+            "outcome": "approved" if i % 3 != 0 else "rejected",
+            "title": f"Historical governance approval #{i:04d}",
+            "rationale": f"Completed governance approval record #{i:04d} with audit context. " * 4,
+            "risk_level": "medium",
+            "priority": "medium",
+            "submitted_by": "persona-controller",
+            "submitted_at": f"2026-11-{(i % 28) + 1:02d}T03:00:00Z",
+            "updated_at": f"2026-11-{(i % 28) + 1:02d}T04:00:00Z",
+            "governance_chain": {"target_type": "CapitalPool", "target_id": TRADERS[i % 3]["pool_id"]},
+            "evidence_refs": [f"ev://gov/hist-{i:04d}-{k}" for k in range(4)],
+        }
+        for i in range(180)
+    ]
+    base["evolution_decisions"] = [
+        {
+            "id": f"evo-hist-{i:04d}",
+            "decision_id": f"evo-hist-{i:04d}",
+            "item_id": f"evo-hist-{i:04d}",
+            "tenant_id": tenant_id,
+            "item_type": "EvolutionDecision",
+            "decision_state": "approved" if i % 2 == 0 else "rejected",
+            "status": "approved" if i % 2 == 0 else "rejected",
+            "title": f"Historical evolution decision #{i:04d}",
+            "summary": f"Archived evolution decision #{i:04d} summary. " * 4,
+            "risk_level": "medium",
+            "priority": "medium",
+            "persona_id": TRADERS[i % 3]["persona_id"],
+            "submitted_at": f"2026-11-{(i % 28) + 1:02d}T06:00:00Z",
+            "updated_at": f"2026-11-{(i % 28) + 1:02d}T07:00:00Z",
+        }
+        for i in range(120)
+    ]
+
+    # 35 data sources matching hosted data-sources/summary?page_size=200 (~7.5 KB, 35 items)
+    base["data_sources"] = _hosted_data_sources(35)
+    base["rollbacks"] = []
+    base["evidence_inbox_total"] = 274
+
+    # 5 list-supporting job sources for shell-summary (4 unbounded + 1 bounded)
+    def _make_jobs(prefix: str, id_field: str, count: int) -> List[Dict[str, Any]]:
+        return [
+            {
+                id_field: f"{prefix}-{j:04d}",
+                "tenant_id": tenant_id,
+                "status": "running" if j == 0 else "completed",
+                "title": f"{prefix} job #{j:04d}",
+                "created_at": f"2026-12-03T{(j % 24):02d}:00:00Z",
+                "updated_at": f"2026-12-04T0{(j % 7) + 1}:00:00Z",
+                "metadata": {"source": prefix, "attempt": 1, "symbol": TRADERS[j % 3]["symbol"]},
+            }
+            for j in range(count)
+        ]
+
+    base["jobs_by_source"] = {
+        "research_orchestrator": _make_jobs("orch-run", "run_id", 120),
+        "research_worker_gateway": _make_jobs("worker-job", "job_id", 80),
+        "training_session": _make_jobs("train-job", "job_id", 40),
+        "policy_learning": _make_jobs("policy-job", "job_id", 30),
+        "source_ingestion": _make_jobs("ingest-run", "ingest_run_id", 25),
+    }
+    base["research_tickets"] = []
+    return base
+
+
+class HostedScalePostgresProvisioningLedger:
+    """In-memory cursor adapter driving real PostgresPersonaProvisioningStore.list_for_directory().
+
+    Holds 170 rows totaling ~9.7 MB (~57 KB/row raw in bff.persona_provisioning) and applies
+    the SQL _DIRECTORY_COLUMNS projection so BFF exercises real _directory_record, _directory_size,
+    cache retention, and deepcopy(cached[1]).
+    """
+
+    def __init__(self, personas: List[Dict[str, Any]], *, row_count: int = 170) -> None:
+        from services.control_plane.bff.persona_provisioning import PostgresPersonaProvisioningStore
+
+        self.calls = 0
+        self.revision = 1
+        self.raw_total_bytes = 0
+        self._projected_rows: List[tuple[Any, ...]] = []
+        raw_filler = "x" * 52_000  # models ~57 KB/row raw JSONB receipts dropped in SQL
+        for row in personas[:row_count]:
+            meta = row.get("metadata") or {}
+            state = str(meta.get("provisioning_status") or ("retired" if row.get("state") == "retired" else "succeeded"))
+            req_payload = {
+                "name": row["name"],
+                "requested_by": "pantheon-paper-ops",
+                "archetype": meta.get("archetype", "momentum"),
+                "risk_level": "low",
+                "budget": 100000,
+                "traits": meta.get("traits") or {},
+            }
+            full_refs = {
+                "runtime_binding_id": meta.get("runtime_binding_id"),
+                "runtime_id": meta.get("runtime_id"),
+                "authoritative_readback": meta.get("provisioning_authoritative_readback") or {},
+                "provisioning_readback_started_at": "2026-11-18T01:00:00Z",
+                "requested_risk_profile_provenance": {"source": "default_paper", "profile": "conservative"},
+                "capital_pool_risk_policy_resolution": {"status": "resolved", "policy_ref": "policy://risk/paper-default-v1"},
+                "owner_step_receipts_archive": raw_filler,
+            }
+            full_result = {
+                "paper_running": state == "succeeded",
+                "status": "paper_running" if state == "succeeded" else state,
+                "audit_blob": raw_filler[:4000],
+            }
+            self.raw_total_bytes += (
+                len(json.dumps(req_payload))
+                + len(json.dumps(full_refs))
+                + len(json.dumps(full_result))
+            )
+            # SQL _DIRECTORY_COLUMNS projection keeps only _DIRECTORY_REFERENCE_KEYS & _FLEET_RESULT_KEYS
+            proj_refs = {
+                k: ({} if k == "authoritative_readback" and isinstance(v, dict) else v)
+                for k, v in full_refs.items()
+                if k in PostgresPersonaProvisioningStore._DIRECTORY_REFERENCE_KEYS
+            }
+            proj_result = {
+                k: v for k, v in full_result.items()
+                if k in PostgresPersonaProvisioningStore._FLEET_RESULT_KEYS
+            }
+            self._projected_rows.append((
+                row.get("tenant_id", "tenant-dev"),
+                "create-" + row["persona_id"],
+                "hash-" + row["persona_id"],
+                row["name"],
+                row["persona_id"],
+                json.dumps(req_payload),
+                state,
+                state,
+                json.dumps(proj_refs),
+                json.dumps(proj_result),
+                None,
+                None,
+                "2026-10-20T09:00:00Z",
+            ))
+
+        outer = self
+
+        class _Cursor:
+            def __init__(self) -> None:
+                self._one: Any = None
+                self._all: List[Any] = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return None
+
+            def execute(self, sql: str, params: Any = ()) -> None:
+                if "SELECT revision FROM" in sql:
+                    self._one = (outer.revision,)
+                elif "SELECT " in sql and "FROM " in sql:
+                    outer.calls += 1
+                    tenant = params[0] if params else None
+                    self._all = [
+                        r for r in outer._projected_rows
+                        if tenant is None or r[0] == tenant
+                    ]
+
+            def fetchone(self) -> Any:
+                return self._one
+
+            def fetchall(self) -> List[Any]:
+                return list(self._all)
+
+        class _Conn:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return None
+
+            def cursor(self) -> _Cursor:
+                return _Cursor()
+
+        from collections import OrderedDict
+        store = object.__new__(PostgresPersonaProvisioningStore)
+        store.dsn = "fixture://bff.persona_provisioning"
+        store.schema = "bff"
+        store._connect = lambda _dsn: _Conn()
+        store._directory_lock = threading.Lock()
+        store._directory_cache = OrderedDict()
+        store._directory_cache_bytes = 0
+        store._directory_oversized_stamp = None
+        self.store = store
+
+
+class HostedScaleJourneyProjectionReader:
+    """Read-only Trade Journey projection reader modeling 158,105 journeys / 1,074,997 stages."""
+
+    def __init__(self) -> None:
+        from services.trade_journey.materializer import JourneyProjection
+
+        self.calls = 0
+        self.total_journeys = 158_105
+        self.total_stages = 1_074_997
+        self._by_runtime: Dict[str, Any] = {}
+        for idx, trader in enumerate(TRADERS):
+            rt_id = trader["runtime_id"]
+            rb_id = trader["binding_id"]
+            pid = trader["persona_id"]
+            sym = f"{trader['symbol']}.TWSE"
+            jid = f"jrn-{rt_id}-20261204-0001"
+            evt_id = f"evt-fill-{rt_id}-20261204-0001"
+            timeline = [
+                {
+                    "source_event_id": f"evt-sig-{rt_id}-001",
+                    "stage_name": "signal_generation",
+                    "stage_status": "completed",
+                    "stage_ordinal": 7,
+                    "occurred_at": "2026-12-04T01:05:00Z",
+                    "recorded_at": "2026-12-04T01:05:01Z",
+                    "contract_fields": {"symbol": sym, "action": "buy", "side": "buy", "quantity": trader["qty"]},
+                    "evidence_references": [],
+                },
+                {
+                    "source_event_id": f"evt-dec-{rt_id}-001",
+                    "stage_name": "trade_decision",
+                    "stage_status": "completed",
+                    "stage_ordinal": 8,
+                    "occurred_at": "2026-12-04T01:05:05Z",
+                    "recorded_at": "2026-12-04T01:05:06Z",
+                    "contract_fields": {"symbol": sym, "action": "buy", "side": "buy", "quantity": trader["qty"]},
+                    "evidence_references": [],
+                },
+                {
+                    "source_event_id": evt_id,
+                    "stage_name": "fill_management",
+                    "stage_status": "completed",
+                    "stage_ordinal": 12,
+                    "occurred_at": "2026-12-04T01:06:00Z",
+                    "recorded_at": "2026-12-04T01:06:01Z",
+                    "contract_fields": {
+                        "symbol": sym,
+                        "side": "buy",
+                        "action": "buy",
+                        "quantity": trader["qty"],
+                        "requested_quantity": trader["qty"],
+                        "price": trader["avg_price"],
+                        "currency": "TWD",
+                        "submitted_to_broker": True,
+                    },
+                    "evidence_references": [],
+                },
+            ]
+            self._by_runtime[rt_id] = JourneyProjection(
+                journey_id=jid,
+                tenant_id="tenant-dev",
+                environment="paper",
+                timeline=timeline,
+                snapshot={
+                    "status": "completed",
+                    "current_stage": "fill_management",
+                    "symbol": sym,
+                    "side": "buy",
+                    "quantity": trader["qty"],
+                    "first_occurred_at": "2026-12-04T01:05:00Z",
+                    "last_occurred_at": "2026-12-04T01:06:00Z",
+                    "identifiers": {
+                        "tenant_id": ["tenant-dev"],
+                        "runtime_id": [rt_id],
+                        "binding_id": [rb_id],
+                        "persona_id": [pid],
+                        "strategy_id": [trader["strategy_id"]],
+                    },
+                    "outcome": {
+                        "status": "completed",
+                        "reason_code": None,
+                        "source_event_id": evt_id,
+                        "submitted_to_broker": True,
+                        "reason_detail": {
+                            "requested_quantity": trader["qty"],
+                            "currency": "TWD",
+                            "side": "buy",
+                        },
+                    },
+                },
+            )
+
+    def page_journeys(
+        self,
+        *,
+        tenant_id: str,
+        environment: str,
+        filters: Optional[Dict[str, Any]] = None,
+        page_size: int = 50,
+        sort: str = "updated_at_desc",
+        page_token: Optional[str] = None,
+    ) -> Any:
+        from services.control_plane.bff.trade_journey_projection_store import ProjectionPage
+
+        self.calls += 1
+        rt_id = str((filters or {}).get("runtime_id") or "")
+        proj = self._by_runtime.get(rt_id)
+        if proj is None or tenant_id != "tenant-dev" or environment != "paper":
+            return ProjectionPage(items=[], next_page_token=None, total=0)
+        return ProjectionPage(items=[proj], next_page_token=None, total=self.total_journeys // 3)
+
+
+@pytest.fixture
+def calibrated_control_room_client(monkeypatch, tmp_path, _saved_evaluator_result_stub):
+    """Calibrated hosted-scale TestClient exercising all six control-room reads & real owner paths."""
+    source._setup_env.__wrapped__(monkeypatch)
+    dataset = calibrated_control_room_dataset()
+    prov_ledger = HostedScalePostgresProvisioningLedger(dataset["personas"], row_count=170)
+    journey_reader = HostedScaleJourneyProjectionReader()
+    monkeypatch.setattr(ps, "_persona_provisioning_store", lambda: prov_ledger.store)
+    ooda_file = tmp_path / "ooda_packets.json"
+    _write_hosted_ooda_packets(ooda_file)
+    monkeypatch.setenv("PANTHEON_BFF_OODA_PACKET_STORE", str(ooda_file))
+
+    server = HostedScaleOwnerServer(dataset)
+    server.ledger = prov_ledger
+    server.provisioning_store = prov_ledger.store
+    server.journey_reader = journey_reader
+    server.start()
+    base_url = f"http://127.0.0.1:{server.port}"
+    for env_key in (
+        "PANTHEON_SOURCE_INGEST_URL",
+        "PANTHEON_SOURCE_INGEST_API_URL",
+        "SOURCE_INGEST_SERVICE_URL",
+        "PANTHEON_INCIDENTS_API_URL",
+        "PANTHEON_GOVERNANCE_API_URL",
+        "PANTHEON_EVOLUTION_API_URL",
+        "PANTHEON_CONSULTATION_API_URL",
+        "PANTHEON_RESEARCH_WORKER_GATEWAY_API_URL",
+        "PANTHEON_RESEARCH_ORCHESTRATOR_API_URL",
+        "PANTHEON_TRAINING_SESSION_API_URL",
+        "PANTHEON_POLICY_LEARNING_API_URL",
+    ):
+        monkeypatch.setenv(env_key, base_url)
+    monkeypatch.setenv("EVOLUTION_AUTH_TOKEN", "local-fixture-evolution-token")
+
+    original = source.compose_bff_app
+
+    def compose(**kwargs):
+        def resolve(name, deps):
+            if hasattr(deps.read_surface, "_trade_journey_projection_reader_override"):
+                pass
+            deps.read_surface._trade_journey_projection_reader_override = journey_reader
+            if name == "_build_management_cockpit_payload":
+                server.cockpit_service = ManagementService(read_store=deps.read_surface)
+                return lambda **kw: server.cockpit_service.get_management_cockpit(**kw)
+            if name == "_build_operator_alerts_payload":
+                if not hasattr(server, "cockpit_service"):
+                    server.cockpit_service = ManagementService(read_store=deps.read_surface)
+                return lambda snap=None, **_kw: server.cockpit_service.get_operator_alerts(snapshot_at=snap)
+            return source.resolve_with_stand_ins(name, deps)
+
+        return original(dependency_resolver=resolve)
+
+    monkeypatch.setattr(source, "compose_bff_app", compose)
+    client = source._build_client(server, monkeypatch)
+
+    # Seed evaluator saved results once, then restore production _pm12_attach_ranking_snapshot
+    wrapper = ps._pm12_attach_ranking_snapshot
+    if hasattr(wrapper, "__closure__") and wrapper.__closure__:
+        closure_vars = inspect.getclosurevars(wrapper).nonlocals
+        if "attach" in closure_vars:
+            for route in CONTROL_ROOM_SIX_ROUTES:
+                assert client.get(route, headers={"Authorization": source._make_auth_header()}).status_code == 200
+            monkeypatch.setattr(ps, "_pm12_attach_ranking_snapshot", closure_vars["attach"])
+
+    _clear_all_caches(server)
+    yield client, server
+    server.stop()
+    _clear_all_caches(server)
 
 
 def test_hosted_scale_fixture_solo_and_concurrent_profile(hosted_scale_client):
