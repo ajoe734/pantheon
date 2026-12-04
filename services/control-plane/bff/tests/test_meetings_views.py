@@ -1122,6 +1122,32 @@ def test_historical_chair_reason_passes_through_bff_with_review_cause(meetings_s
     assert all(call[0] == 'GET' for call in calls)
 
 
+@pytest.mark.parametrize("outcome", ["hit", "empty", "unavailable"])
+def test_operator_detail_keeps_actual_search_query_and_request_ref(meetings_stack, outcome):
+    client, calls, state = meetings_stack
+    raw = state['details']['mtg-002']
+    item = {"item_id": "ev-1", "source_type": "research_finding", "excerpt": "public finding"}
+    group = {"status": "ok" if outcome == "hit" else outcome, "items": [item] if outcome == "hit" else [],
+             "truncated": False, "unavailable": [],
+             "search_query": "momentum breakout after earnings", "search_request_id": "case-file-sess-1"}
+    if outcome == "unavailable":
+        group["unavailable"] = [{"owner": "search_gateway", "reason": "timeout"}]
+    raw["case_file"] = {"groups": {"evidence": group}, "private_note": "RAW-CASE-MUST-NOT-LEAK"}
+    for path in ('/bff/management/meetings/mtg-002', '/bff/meetings/mtg-002'):
+        response = client.get(path, headers=make_headers("op-alice", roles=["operator"]))
+        assert response.status_code == 200, response.text
+        data = response.json()['data']
+        search = data['evidence_search']
+        assert search['query'] == "momentum breakout after earnings"
+        assert search['request_ref'] == "case-file-sess-1"
+        assert search['status'] == group['status']
+        assert search['result_count'] == (1 if outcome == "hit" else 0)
+        assert bool(search['unavailable']) == (outcome == "unavailable")
+        assert "case_file" not in data and "RAW-CASE-MUST-NOT-LEAK" not in response.text
+        assert all(row.get("item_id") != "ev-1" for row in data['case_file_items']) or outcome == "hit"
+    assert all(call[0] == 'GET' for call in calls)
+
+
 W48_PERSONA = "persona-6507750312870d03a241"
 W48_NAME = "澄川｜2317 台股 Paper 學習 R2"
 

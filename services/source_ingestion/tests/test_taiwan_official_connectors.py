@@ -1042,11 +1042,11 @@ def test_tdcc_and_taifex_evidence_and_search_canary_readback(tmp_path, monkeypat
     refresh_resp = search_client.post("/api/search/index/refresh", json={"triggered_by": "canary_test"})
     assert refresh_resp.status_code == 200
 
-    # Query TDCC
-    tdcc_query = search_client.post(
+    # Query TDCC (denied without entitlement, permitted with Source-defined official_reference right)
+    tdcc_denied = search_client.post(
         "/api/search/query",
         json={
-            "request_id": "req-tdcc-canary",
+            "request_id": "req-tdcc-canary-denied",
             "query": "TDCC shareholding top shareholders",
             "persona_id": "operator-workbench",
             "workspace_id": "research-workbench",
@@ -1061,13 +1061,58 @@ def test_tdcc_and_taifex_evidence_and_search_canary_readback(tmp_path, monkeypat
             "top_k": 5,
         },
     )
+    assert tdcc_denied.status_code == 200
+    assert tdcc_denied.json()["results"] == []
+    assert tdcc_denied.json()["rejected_by_reason"].get("entitlement", 0) >= 1
+
+    tdcc_query = search_client.post(
+        "/api/search/query",
+        json={
+            "request_id": "req-tdcc-canary",
+            "query": "TDCC shareholding top shareholders",
+            "persona_id": "operator-workbench",
+            "workspace_id": "research-workbench",
+            "source_types": ["market"],
+            "access_context": {
+                "persona_id": "operator-workbench",
+                "workspace_id": "research-workbench",
+                "environment": "paper",
+                "access_scopes": ["research"],
+                "license_scopes": ["official_reference"],
+                "entitlements": ["official_reference"],
+            },
+            "top_k": 5,
+        },
+    )
     assert tdcc_query.status_code == 200
     tdcc_res = tdcc_query.json()
     assert tdcc_res["index_adapter"]["adapter_state"] == "durable"
     assert len(tdcc_res["results"]) >= 1
     assert any("2330" in str(r.get("citations", [])) or "TDCC" in str(r.get("citations", [])) for r in tdcc_res["results"])
 
-    # Query TAIFEX
+    # Query TAIFEX (denied without entitlement, permitted with Source-defined official_reference right)
+    taifex_denied = search_client.post(
+        "/api/search/query",
+        json={
+            "request_id": "req-taifex-canary-denied",
+            "query": "TAIFEX foreign investors open interest",
+            "persona_id": "operator-workbench",
+            "workspace_id": "research-workbench",
+            "source_types": ["market"],
+            "access_context": {
+                "persona_id": "operator-workbench",
+                "workspace_id": "research-workbench",
+                "environment": "paper",
+                "access_scopes": ["research"],
+                "license_scopes": ["official_reference"],
+            },
+            "top_k": 5,
+        },
+    )
+    assert taifex_denied.status_code == 200
+    assert taifex_denied.json()["results"] == []
+    assert taifex_denied.json()["rejected_by_reason"].get("entitlement", 0) >= 1
+
     taifex_query = search_client.post(
         "/api/search/query",
         json={
@@ -1082,6 +1127,7 @@ def test_tdcc_and_taifex_evidence_and_search_canary_readback(tmp_path, monkeypat
                 "environment": "paper",
                 "access_scopes": ["research"],
                 "license_scopes": ["official_reference"],
+                "entitlements": ["official_reference"],
             },
             "top_k": 5,
         },

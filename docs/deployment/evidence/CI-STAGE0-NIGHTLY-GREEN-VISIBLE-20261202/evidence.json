@@ -1,0 +1,249 @@
+{
+  "schema_version": "pantheon.ci-stage0-nightly-green-visible.evidence.v1",
+  "task_id": "CI-STAGE0-NIGHTLY-GREEN-VISIBLE-20261202",
+  "recorded_at_utc": "2026-12-04T03:55:30Z",
+  "delivery_state": "ready_for_review_pending_merge_and_two_scheduled_nights",
+  "base_commit": "c858d8998d4dd435670503cf36fa335af608f5c1",
+  "anchor_commit": "1e8d7f327dbb1819d951ef2aade55566884a3937",
+  "prior_validated_commit": "fe4a3035a1ab5b65a1374fd16352b8384fade271",
+  "tested_workflow_dispatch_commit": "2dfa731dc4807a7b4ca7bdc6d0260eec10527245",
+  "comment_budget_fix_commit": "659b2ededde4450808fda965daa3f65881cfdb2b",
+  "cross_issue_dedupe_fix_commit": "37830e8b1ab46e50bcddac457a49503a3f9e6d4f",
+  "superseded_uncondensed_evidence_sha256": "1078aa661159b3dc21a675fc8565f13320066c41b6b98e371050654b0d1603e2",
+  "baseline_failing_run": {
+    "database_id": 46747642442,
+    "url": "https://github.com/ajoe734/pantheon/actions/runs/46747642442",
+    "created_at": "2026-12-01T21:19:57Z",
+    "head_sha": "e5cdd342124bcc2928c28eba8b0b8d94007c5204",
+    "job_counts": {"passed": 66, "skipped": 4, "failed": 5},
+    "failed_jobs": [
+      {"job_id": 143018097827, "name": "Verify changed services (persona)", "root_cause": "unittest discover failed to import 4 pytest modules with ModuleNotFoundError: pytest"},
+      {"job_id": 143018097838, "name": "Docker build dry run (research-base)", "root_cause": "build context services/research omitted repo-root dependencies/locks/services-research.txt"},
+      {"job_id": 143018097925, "name": "Verify changed services (cron)", "root_cause": "unittest lacked pydantic/pytest; smoke_test.py used bare imports while service.py uses relative package imports"},
+      {"job_id": 143018097942, "name": "Verify changed services (bff)", "root_cause": "py_compile referenced deleted read_store.py (4cd637d0d); setup lacked pytest lock; direct script invocation omitted repo root from sys.path"},
+      {"job_id": 143018098015, "name": "Verify changed services (governance-api)", "root_cause": "unpinned pytest lacked jsonschema; smoke_test_approval_decision.py lacked sys.path/ownership fields; smoke_test_evolution_decision.py used non-terminal SUBMITTED"}
+    ]
+  },
+  "verify_targets": {
+    "persona": {
+      "locks": [
+        "dependencies/locks/services-control-plane-persona.txt",
+        "dependencies/locks/root-tests.txt",
+        "dependencies/locks/services-research-vectorbt.txt"
+      ],
+      "lock_justification": "test_persona_strategy_discovery.py exercises ReplicationGate / VectorbtBackend without injection; services-research-vectorbt.txt is installed in a separate --require-hashes pip step (64/64 hashes present, 0 version conflicts across 100 unique packages).",
+      "before": {"runner": "unittest discover", "collected": 131, "passed": 127, "errors": 4, "status": "failed"},
+      "after": {
+        "runner": "python3 -m pytest -q services/control-plane/persona",
+        "collected": 225,
+        "passed": 225,
+        "subtests_passed": 3,
+        "errors": 0,
+        "smoke": "python3 services/control-plane/persona/smoke_test_persona_registry.py -> 60/60 passed",
+        "dropped_test_modules": [],
+        "status": "passed"
+      }
+    },
+    "bff": {
+      "locks": ["dependencies/locks/services-control-plane-bff.txt", "dependencies/locks/root-tests.txt"],
+      "before": {"runner": "py_compile (missing read_store.py) + unpinned pytest + direct scripts", "collected": 0, "passed": 0, "errors": 1, "status": "failed"},
+      "after": {
+        "runner": "py_compile (without deleted read_store.py) + pytest (9 modules) + -m smoke_test + -m smoke_test_incident",
+        "collected": 66,
+        "passed": 66,
+        "errors": 0,
+        "breakdown": {"audit_and_guardrail": "7/7", "test_auth_jwks_strict": "25/25", "six_bff_modules": "34/34", "smoke_test": "26/26", "smoke_test_incident": "21/21"},
+        "justifications": [
+          "services/control-plane/bff/read_store.py was deleted 2026-09-01 in 4cd637d0dd8c21f5ff1c7d4a44d1b72b08dfb0ed (OPGAP-BFF-MAIN-ASSEMBLY-V3-20260901).",
+          "Invoked smoke_test_incident via python3 -m services.control_plane.bff.smoke_test_incident (matching smoke_test) so repo root is on sys.path on fresh CI runners without editable install."
+        ],
+        "dropped_test_modules": [],
+        "status": "passed"
+      }
+    },
+    "cron": {
+      "locks": ["dependencies/locks/root-tests.txt", "dependencies/locks/services-openclaw-gateway-adapter.txt"],
+      "before": {"runner": "unittest discover", "collected": 67, "passed": 65, "errors": 2, "status": "failed"},
+      "after": {
+        "runner": "python3 -m pytest -q services/control-plane/cron/{test_cron,test_exact_run_wait,test_persona_cron_registrar,test_service}.py",
+        "collected": 102,
+        "passed": 102,
+        "subtests_passed": 20,
+        "errors": 0,
+        "smoke": "python3 services/control-plane/cron/smoke_test.py -> 4/4 passed (ingest, review, retrain, deploy)",
+        "fixture_fix_justification": "Inserted REPO_ROOT on sys.path before package imports and replaced bare sibling imports with canonical services.control_plane.cron.* imports so relative imports in service.py resolve; all 4 smoke checks and assertions retained unchanged.",
+        "dropped_test_modules": [],
+        "status": "passed"
+      }
+    },
+    "governance-api": {
+      "locks": ["dependencies/locks/root-tests.txt", "dependencies/locks/services-governance.txt"],
+      "before": {
+        "runner": "pytest (2 modules) + unittest discover (5 modules; stopped on test_deployment_plan.py)",
+        "collected": 164,
+        "passed": 160,
+        "skipped": 3,
+        "errors": 1,
+        "unreached_modules": ["test_deployment_saga.py", "test_evolution_decision.py", "test_evolution_controller.py"],
+        "status": "failed"
+      },
+      "after": {
+        "runner": "python3 -m pytest across all 7 listed governance test modules + all 6 smoke scripts",
+        "collected": 222,
+        "passed": 222,
+        "subtests_passed": 3,
+        "errors": 0,
+        "smoke_results": {
+          "smoke_test_approval_decision.py": "29/29 passed",
+          "smoke_test_capital_pool.py": "passed",
+          "smoke_test_deployment_plan.py": "passed",
+          "smoke_test_deployment_saga.py": "passed",
+          "smoke_test_evolution_decision.py": "16/16 passed",
+          "smoke_test_evolution_controller.py": "passed"
+        },
+        "fixture_fix_justifications": [
+          "smoke_test_approval_decision.py: inserted REPO_ROOT on sys.path (matching smoke_test_evolution_decision.py) so services.governance.write_authority imports without editable install, and added required ownership fields tenant_id='pantheon-test' and owner_user_id='test-user' to valid_data JSON fixture; all 29 assertions retained.",
+          "smoke_test_evolution_decision.py: updated ExecutionResult fixture from non-terminal ExecutionStatus.SUBMITTED to terminal ExecutionStatus.SUCCEEDED matching test_evolution_decision.py; terminal-receipt guard and all 16 assertions preserved."
+        ],
+        "dropped_test_modules": [],
+        "status": "passed"
+      }
+    }
+  },
+  "research_base_build": {
+    "target_id": "research-base",
+    "dockerfile": "services/research/Dockerfile",
+    "context_before": "services/research",
+    "context_after": ".",
+    "deploy_path_reference": ["docker-compose.yml:605 (alpha-replication-worker)", "docker-compose.yml:1002 (research-orchestrator-svc)"],
+    "other_build_targets_changed": false
+  },
+  "nightly_issue_visibility": {
+    "workflow": ".github/workflows/stage-0-ci.yml",
+    "job_id": "nightly-status",
+    "job_name": "Report nightly stage-0 status",
+    "trigger_guard": "always() && github.event_name == 'schedule' && github.ref == 'refs/heads/dev'",
+    "label": "ci:nightly-stage0",
+    "logic_module": "scripts/ci_stage0.py",
+    "tests_module": "scripts/test_ci_stage0.py",
+    "runtime_budget": {
+      "writer": "GitHub Issues REST API via workflow GITHUB_TOKEN",
+      "cadence": "At most once per scheduled Stage 0 run on refs/heads/dev (1/day under cron 17 3 * * *)",
+      "size_and_count_at_hosted_scale": "At most 1 open issue labelled ci:nightly-stage0 and 1 comment per scheduled run (~0.5-2 KB markdown), enforced across retries/reruns, duplicate open issues, and closed-to-new issue lifecycles via paginated GET /issues?state=all&labels=ci:nightly-stage0 and per-issue comment marker lookup",
+      "growth_per_day": "At most 1 comment per failing scheduled day; retries/reruns of the same run_id reuse/update the existing run-marker comment or issue body even after issue rollover (0 duplicate comment POSTs, 0 reopened/duplicate issues); passing reruns of runs already recorded on closed issues noop without touching newer open issues; 0 writes on consecutive passing days",
+      "cap": "1 open issue (existing open ci:nightly-stage0 issue is reused) and <=1 comment per scheduled run_id across all open and closed ci:nightly-stage0 issues (marker <!-- pantheon-stage0-run-id:<run_id> -->; recovery closes duplicate open issues while emitting at most 1 comment; green runs with no open issue skip comment fetches; issues with comments==0 skip comment fetches)",
+      "cleanup": "Closed with state_reason=completed and at most one recovery comment (reusing an existing run_id comment on an open issue when a failing run passes on retry) on the next passing scheduled run on dev",
+      "permissions": "issues: write on nightly-status job only (with contents: read, actions: read); top-level workflow remains contents: read; nothing else written",
+      "label_provisioning": {
+        "repository": "ajoe734/pantheon",
+        "label": "ci:nightly-stage0",
+        "label_id": 13336116244,
+        "color": "b60205",
+        "verified_via_get_status": 200,
+        "issues_created_during_provisioning": 0,
+        "runtime_fallback": "ensure_nightly_issue_label in scripts/ci_stage0.py runs on action==open only (GET /labels/{label}; POST /labels on 404 under issues: write; tolerates 422 race)"
+      }
+    }
+  },
+  "scheduler_lateness_investigation": {
+    "configured_cron_utc": "17 3 * * *",
+    "checked_at_utc": "2026-12-04T00:41:16Z",
+    "workflow_active_on_default_dev": true,
+    "run_url_prefix": "https://github.com/ajoe734/pantheon/actions/runs/",
+    "raw_14_runs_snapshot_sha256": "06d1b086a3479b576dce84b8cb061d2cc6056998cd43598fefbbaab7711d5d0d",
+    "summary": "All 14 latest scheduled runs (47020296518 newest on 2026-12-03T02:30:47Z through 44517945334 on 2026-11-19T11:47:28Z) concluded failure with created_at == run_started_at. Configured 03:17Z cron is unchanged; no external trigger, timer, or fallback scheduler was added.",
+    "operator_decision": {
+      "directive": "DEC04_STAGE0_KEEP_NATIVE_SCHEDULE_AND_PROVE_SOURCE",
+      "selected_option": "B_accept_github_best_effort_schedule",
+      "summary": "Retain GitHub's active 17 3 * * * (03:17Z) native schedule on dev with zero new recurring jobs, timers, credentials, or writers; keep historical run timestamps and GitHub documentation limits recorded."
+    },
+    "last_14_scheduled_runs": [
+      {"id": 47020296518, "created_at": "2026-12-03T02:30:47Z", "run_started_at": "2026-12-03T02:30:47Z", "conclusion": "failure", "head_sha": "9fb826f8d36d7053ecb231cfc105302968d70823"},
+      {"id": 46747642442, "created_at": "2026-12-01T21:19:57Z", "run_started_at": "2026-12-01T21:19:57Z", "conclusion": "failure", "head_sha": "e5cdd342124bcc2928c28eba8b0b8d94007c5204"},
+      {"id": 46432761062, "created_at": "2026-11-30T13:52:00Z", "run_started_at": "2026-11-30T13:52:00Z", "conclusion": "failure", "head_sha": "177fbf5bf26e56847e5ac0cc7420e5da61fceefd"},
+      {"id": 46260317267, "created_at": "2026-11-29T12:03:54Z", "run_started_at": "2026-11-29T12:03:54Z", "conclusion": "failure", "head_sha": "0ebe37dac5e30567455a9d7e406c83d994b16a46"},
+      {"id": 46142083737, "created_at": "2026-11-28T11:54:43Z", "run_started_at": "2026-11-28T11:54:43Z", "conclusion": "failure", "head_sha": "1ae1c6af9f48376b3449fd69690b92c6b7eb8d63"},
+      {"id": 45999942964, "created_at": "2026-11-27T12:35:40Z", "run_started_at": "2026-11-27T12:35:40Z", "conclusion": "failure", "head_sha": "d8dd4db14a47a688b6737fe1b582e57721d7151d"},
+      {"id": 45822483903, "created_at": "2026-11-26T12:44:30Z", "run_started_at": "2026-11-26T12:44:30Z", "conclusion": "failure", "head_sha": "b0eb2c259e9597af80d5a344d020f0fa057d815e"},
+      {"id": 45619772165, "created_at": "2026-11-25T13:03:44Z", "run_started_at": "2026-11-25T13:03:44Z", "conclusion": "failure", "head_sha": "fed055997355c1067bb6b6eb757dd3564bbba7bc"},
+      {"id": 45407679013, "created_at": "2026-11-24T13:50:56Z", "run_started_at": "2026-11-24T13:50:56Z", "conclusion": "failure", "head_sha": "88146ff17b728f09f381934f514d3b19047beb2f"},
+      {"id": 45179388855, "created_at": "2026-11-23T12:58:48Z", "run_started_at": "2026-11-23T12:58:48Z", "conclusion": "failure", "head_sha": "33f7357fc0419eced42a98c893b15a6dce17c287"},
+      {"id": 45017966568, "created_at": "2026-11-22T11:34:10Z", "run_started_at": "2026-11-22T11:34:10Z", "conclusion": "failure", "head_sha": "bac80d756dec67b19c9af5183eae7a9869835015"},
+      {"id": 44898200283, "created_at": "2026-11-21T11:15:06Z", "run_started_at": "2026-11-21T11:15:06Z", "conclusion": "failure", "head_sha": "ca54c80d5a9e158c66b4dffd5767ca4e70e4360d"},
+      {"id": 44730642335, "created_at": "2026-11-20T11:48:55Z", "run_started_at": "2026-11-20T11:48:55Z", "conclusion": "failure", "head_sha": "e0bfab44c4055b13032f8dfbca2523e75864bbd3"},
+      {"id": 44517945334, "created_at": "2026-11-19T11:47:28Z", "run_started_at": "2026-11-19T11:47:28Z", "conclusion": "failure", "head_sha": "f146fd196d41eb047eb55d985ab28fc6d09c34f9"}
+    ],
+    "corroborating_sibling_workflows": [
+      {"workflow": ".github/workflows/dev-storage-budget.yml", "cron": "17 3 * * *", "recent_created_at": ["2026-12-01T21:02:14Z", "2026-11-30T13:38:20Z", "2026-11-29T11:55:07Z"]},
+      {"workflow": ".github/workflows/dependency-alert-reachability.yml", "cron": "17 4 * * *", "recent_created_at": ["2026-12-01T22:46:41Z", "2026-11-30T15:39:42Z", "2026-11-29T13:29:51Z"]},
+      {"workflow": ".github/workflows/publish-snapshot-prune.yml", "cron": "30 5 * * *", "recent_created_at": ["2026-12-02T00:10:54Z", "2026-11-30T17:18:33Z", "2026-11-29T14:28:50Z"]}
+    ],
+    "github_documentation": {
+      "urls": [
+        "https://docs.github.com/en/actions/writing-workflows/choosing-when-your-workflow-runs/events-that-trigger-workflows#schedule",
+        "https://docs.github.com/en/actions/how-tos/troubleshoot-workflows#scheduled-workflows-running-at-unexpected-times"
+      ],
+      "documented_behavior": "GitHub documents that scheduled workflows can be delayed or have queued jobs dropped during high GitHub Actions load, with no delivery SLA. GitHub run records show created_at == run_started_at well past 03:17Z, but do not identify each intended scheduled-day slot or prove the individual provider-side cause."
+    },
+    "recurring_job_or_timer_added": false
+  },
+  "workflow_dispatch_proof": {
+    "status": "passed",
+    "counts_toward_ac9_scheduled_nights": false,
+    "delta_since_dispatch_proof": "Commits 659b2eded and 37830e8b1 modify only nightly-status reporting functions in scripts/ci_stage0.py (skipped during workflow_dispatch) and mocked unit tests in scripts/test_ci_stage0.py; .github/workflows/stage-0-ci.yml, .github/pantheon-stage0-matrix.json, all verify/build/import-smoke paths, and smoke fixtures are unchanged from tested_workflow_dispatch_commit 2dfa731dc4807a7b4ca7bdc6d0260eec10527245.",
+    "prior_attempt_run": {
+      "database_id": 47239330902,
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/47239330902",
+      "head_sha": "897b033ecf61a9eceefe239ba51ebeab0503eac2",
+      "conclusion": "failure",
+      "summary": "70 succeeded, 5 skipped (including Report nightly stage-0 status), 1 failed: Verify changed services (persona) job 144736868370 failed 1/225 tests (vectorbt backend unavailable). Fixed in 2dfa731dc4807a7b4ca7bdc6d0260eec10527245 by adding services-research-vectorbt.txt (--require-hashes)."
+    },
+    "passing_run": {
+      "database_id": 47245876029,
+      "url": "https://github.com/ajoe734/pantheon/actions/runs/47245876029",
+      "ref": "task/CI-STAGE0-NIGHTLY-GREEN-VISIBLE-20261202",
+      "mode": "stage0",
+      "head_sha": "2dfa731dc4807a7b4ca7bdc6d0260eec10527245",
+      "created_at": "2026-12-04T01:43:27Z",
+      "run_started_at": "2026-12-04T01:43:27Z",
+      "updated_at": "2026-12-04T02:28:46Z",
+      "conclusion": "success",
+      "job_counts": {"succeeded": 71, "skipped": 5, "failed": 0, "total": 76},
+      "nightly_status_job": {"check_run_id": 144769409484, "name": "Report nightly stage-0 status", "conclusion": "skipped"},
+      "ci_nightly_stage0_issues_count_after_run": 0,
+      "key_check_runs": {
+        "discover_targets": {"check_run_id": 144748911322, "conclusion": "success"},
+        "plan_in_image_import_smoke": {"check_run_id": 144748911002, "conclusion": "success"},
+        "baseline_stage0_gate": {"check_run_id": 144750195946, "conclusion": "success"},
+        "verify_persona": {"check_run_id": 144768187451, "conclusion": "success"},
+        "verify_bff": {"check_run_id": 144768187505, "conclusion": "success"},
+        "verify_cron": {"check_run_id": 144768187550, "conclusion": "success"},
+        "verify_governance_api": {"check_run_id": 144768187673, "conclusion": "success"},
+        "docker_build_research_base": {"check_run_id": 144768187442, "conclusion": "success"},
+        "docker_build_persona": {"check_run_id": 144768187429, "conclusion": "success"}
+      }
+    }
+  },
+  "acceptance_9_scheduled_nights": {
+    "status": "pending_merge_and_two_green_scheduled_nights",
+    "summary": "Manual workflow_dispatch proof satisfies AC3 only and does not count toward AC9. After merge to dev, the chain remains reported as merged until the first two scheduled nightly runs on refs/heads/dev pass every job."
+  },
+  "local_validation": {
+    "commands": [
+      "/usr/bin/python3 -m py_compile scripts/ci_stage0.py scripts/test_ci_stage0.py services/control-plane/cron/smoke_test.py services/control-plane/governance/smoke_test_approval_decision.py services/control-plane/governance/smoke_test_evolution_decision.py -> exit 0",
+      "/usr/bin/python3 scripts/ci_stage0.py validate -> exit 0",
+      "/usr/bin/python3 -m unittest scripts.test_ci_stage0 -q -> 44 tests OK (incl. mocked full CLI issue-rollover deduplication across closed/new issues, duplicate-open-issue comment reuse, retry/rerun comment cap, fail-then-pass retry reuse, and 404/422 label provisioning; 0 real network writes)",
+      ".venv-pantheon/bin/python3 scripts/ci_test_inventory.py check -> test inventory ok",
+      ".venv-pantheon/bin/python3 -m unittest scripts.test_branch_ci_gate_selection -> 28 tests OK",
+      ".venv-pantheon/bin/python3 -m pytest -q scripts/test_ci_docs_only_change.py scripts/test_dev_direct_ssh_workflow_contract.py scripts/test_dev_deploy_worktree_isolation_contract.py scripts/test_verify_hosted_scenarios.py scripts/test_check_service_lock_shared_deps.py -> 76 passed",
+      "env -u PYTHONPATH $PANTHEON_DEPENDENCY_PYTHON persona pytest + smoke -> 225 passed (3 subtests), 60/60 smoke passed",
+      "env -u PYTHONPATH $PANTHEON_DEPENDENCY_PYTHON bff py_compile + audit + pytest + -m smoke_test + -m smoke_test_incident -> 66 passed (7+25+34), 26/26 & 21/21 smoke passed",
+      "env -u PYTHONPATH $PANTHEON_DEPENDENCY_PYTHON cron pytest + smoke_test.py -> 102 passed (20 subtests), 4/4 smoke passed",
+      "env -u PYTHONPATH $PANTHEON_DEPENDENCY_PYTHON governance-api pytest (7 modules) + all 6 smoke scripts -> 222 passed (3 subtests), approval 29/29, evolution 16/16, 4/4 other smoke passed",
+      "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD -> exit 0 (docs/evidence <= 400 lines)",
+      "$PANTHEON_DEPENDENCY_PYTHON scripts/git/check_commit_trailers.py --range origin/dev..HEAD --skip-merge --delivery-class auto -> exit 0",
+      "git diff --name-status origin/dev HEAD | python3 scripts/check_staged_generated_files.py --diff-name-status -> exit 0"
+    ],
+    "existing_tests_weakened_or_deleted": false
+  }
+}

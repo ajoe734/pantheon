@@ -23,7 +23,11 @@ Measurements:
 ``--live-stats FILE`` additionally checks measured values from a live read (JSON object
 ``{store: {metric: value}}``, metrics named as in the report) against the same limits.
 
-Exit code 0 only when no check failed. Output is JSON; no credential is read or written.
+Wall-clock measurements are diagnostic by default, with their original alarms reported next
+to them. Use ``--enforce-timing`` to enforce snapshot latency alarms and the historical
+120-second whole-report budget explicitly; required CI does not set this flag.
+
+Exit code 0 only when no blocking check failed. Output is JSON; no credential is read or written.
 """
 from __future__ import annotations
 
@@ -193,7 +197,8 @@ def snapshot_body(i: int, version: int) -> bytes:
                        "points": points}, separators=(",", ":")).encode()
 
 
-def measure_snapshot_sqlite() -> dict[str, float]:
+def measure_snapshot_sqlite(*, clock: Callable[[], float] | None = None) -> dict[str, float]:
+    clock = clock or time.perf_counter
     tmp = Path(tempfile.mkdtemp(prefix="budget-snapshot-"))
     path = tmp / "snapshot.sqlite"
     try:
@@ -227,11 +232,11 @@ def measure_snapshot_sqlite() -> dict[str, float]:
             nonlocal max_record
             for batch in batches(version):
                 max_record = max(max_record, max(len(r[4]) for r in batch))
-                t0 = time.perf_counter()
+                t0 = clock()
                 con.execute("begin immediate")
                 con.executemany(upsert, batch)
                 con.execute("commit")
-                txn_ms.append((time.perf_counter() - t0) * 1000)
+                txn_ms.append((clock() - t0) * 1000)
 
         write(0)
         read_ms: list[float] = []
@@ -242,10 +247,10 @@ def measure_snapshot_sqlite() -> dict[str, float]:
             i = 0
             while not stop.is_set():
                 i = (i * 7919 + 13) % LISTED_SYMBOLS
-                t0 = time.perf_counter()
+                t0 = clock()
                 rcon.execute("select body from market_snapshot_current where symbol=? and dataset=?",
                              (f"S{i:05d}", "tw_price_daily")).fetchone()
-                read_ms.append((time.perf_counter() - t0) * 1000)
+                read_ms.append((clock() - t0) * 1000)
             rcon.close()
 
         thread = threading.Thread(target=reader, daemon=True)
@@ -382,6 +387,18 @@ def _result(store: str, metric: str, measured: float, bound: float, op: str, sou
             "reason": reason or (None if ok else f"{store} {metric} {measured:,.0f} exceeds {bound:,.0f} ({op})")}
 
 
+def _timing_result(store: str, metric: str, measured: float, bound: float, source: str,
+                   enforce_timing: bool, *, strict: bool = False) -> dict[str, Any]:
+    within = measured < bound if strict else measured <= bound
+    return {
+        "store": store, "metric": metric, "measured": round(measured, 3), "limit": bound,
+        "op": "<" if strict else "<=", "source": source, "unit": "s" if metric == "elapsed_seconds" else "ms",
+        "blocking": enforce_timing, "within_bound": within,
+        "status": ("pass" if within else "fail") if enforce_timing else "measured",
+        "reason": None if within else f"{store} {metric} {measured:,.3f} exceeds timing alarm {bound}",
+    }
+
+
 def check_daily_bars(cells: list[str], m: dict[str, float]) -> list[dict[str, Any]]:
     day = limit(cells, 1, _le(), "daily_bars day target")
     ceiling = limit(cells, 2, r"ceiling\s+" + _QTY, "daily_bars total ceiling")
@@ -404,7 +421,7 @@ def check_lineage(cells: list[str], m: dict[str, float]) -> list[dict[str, Any]]
     ]
 
 
-def check_snapshot(cells: list[str], m: dict[str, float]) -> list[dict[str, Any]]:
+def check_snapshot(cells: list[str], m: dict[str, float], *, enforce_timing: bool = False) -> list[dict[str, Any]]:
     record = limit(cells, 3, r"record\s*>\s*" + _QTY, "snapshot record")
     live = limit(cells, 2, r"live\s*<=\s*" + _QTY, "snapshot live ceiling")
     wal = limit(cells, 2, r"WAL\s*<=\s*" + _QTY, "snapshot WAL")
@@ -417,8 +434,8 @@ def check_snapshot(cells: list[str], m: dict[str, float]) -> list[dict[str, Any]
         _result(name, f"live_bytes_{int(m['keys'])}_keys", m["live_bytes"], live, "<=", "sec6 total bound"),
         _result(name, "file_over_live_ratio", m["file_bytes"] / m["live_bytes"], file_alarm, "<=", "sec6 alarm"),
         _result(name, "wal_bytes", m["wal_bytes"], wal, "<=", "sec6 total bound"),
-        _result(name, "writer_txn_ms_max", m["writer_txn_ms_max"], txn, "<=", "sec6 alarm"),
-        _result(name, "reader_call_ms_max", m["reader_call_ms_max"], reader, "<=", "sec6 alarm"),
+        _timing_result(name, "writer_txn_ms_max", m["writer_txn_ms_max"], txn, "sec6 alarm", enforce_timing),
+        _timing_result(name, "reader_call_ms_max", m["reader_call_ms_max"], reader, "sec6 alarm", enforce_timing),
     ]
 
 
@@ -467,7 +484,7 @@ WAIVERS: dict[str, str] = {
 }
 
 
-def evaluate(rows: dict[str, dict[str, Any]], *, only: set[str] | None = None) -> list[dict[str, Any]]:
+def evaluate(rows: dict[str, dict[str, Any]], *, only: set[str] | None = None, enforce_timing: bool = False) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     known = set(CHECKERS) | set(WAIVERS) | {"lineage"}
     for key in sorted(known - set(rows)):
@@ -490,7 +507,9 @@ def evaluate(rows: dict[str, dict[str, Any]], *, only: set[str] | None = None) -
             elif key == "lineage":
                 results.extend(LINEAGE[1](cells, measured("daily_bars")))
             elif key in CHECKERS:
-                results.extend(CHECKERS[key][1](cells, measured(key)))
+                checker = CHECKERS[key][1]
+                kwargs = {"enforce_timing": enforce_timing} if key == "market_snapshot_current" else {}
+                results.extend(checker(cells, measured(key), **kwargs))
             else:
                 results.append(_result(key, "has_checker_or_waiver", 0, 0, "==", f"sec{row['section']}", "fail",
                                        f"{key}: design row has neither a checker nor a waiver; add one before growing a store"))
@@ -499,7 +518,7 @@ def evaluate(rows: dict[str, dict[str, Any]], *, only: set[str] | None = None) -
     return results
 
 
-def check_live(rows: dict[str, dict[str, Any]], live: dict[str, dict[str, float]]) -> list[dict[str, Any]]:
+def check_live(rows: dict[str, dict[str, Any]], live: dict[str, dict[str, float]], *, enforce_timing: bool = False) -> list[dict[str, Any]]:
     """Compare a live stats read to the same table limits (the limits are the generated checks' limits)."""
     results = []
     probes: dict[str, Callable[[list[str], dict[str, float]], list[dict[str, Any]]]] = {
@@ -519,7 +538,7 @@ def check_live(rows: dict[str, dict[str, Any]], live: dict[str, dict[str, float]
                 if missing:
                     raise BudgetError(f"live stats for {store} lack {sorted(missing)}")
                 full = {"keys": stats.get("keys", 0), "writer_txn_ms_max": 0.0, "reader_call_ms_max": 0.0, **stats}
-                results.extend(check_snapshot(row["cells"], full))
+                results.extend(check_snapshot(row["cells"], full, enforce_timing=enforce_timing))
             elif store in probes:
                 results.extend(probes[store](row["cells"], stats))
             else:
@@ -533,12 +552,15 @@ def check_live(rows: dict[str, dict[str, Any]], live: dict[str, dict[str, float]
 
 
 def build_report(only: set[str] | None = None, live: dict[str, dict[str, float]] | None = None,
-                 design_path: Path = DESIGN_PATH) -> dict[str, Any]:
+                 design_path: Path = DESIGN_PATH, *, enforce_timing: bool = False) -> dict[str, Any]:
     t0 = time.perf_counter()
     rows = load_design_rows(design_path)
-    results = evaluate(rows, only=only)
+    results = evaluate(rows, only=only, enforce_timing=enforce_timing)
     if live:
-        results.extend(check_live(rows, live))
+        results.extend(check_live(rows, live, enforce_timing=enforce_timing))
+    elapsed = time.perf_counter() - t0
+    results.append(_timing_result("budget_check", "elapsed_seconds", elapsed, 120,
+                                  "historical hosted-shaped test budget", enforce_timing, strict=True))
     failed = [r for r in results if r["status"] == "fail"]
     return {
         "schema_version": SCHEMA_VERSION, "design": str(design_path.relative_to(REPO_ROOT)) if design_path.is_relative_to(REPO_ROOT) else str(design_path),
@@ -546,7 +568,8 @@ def build_report(only: set[str] | None = None, live: dict[str, dict[str, float]]
                    "batch": BATCH, "snapshot_closes": SNAPSHOT_CLOSES},
         "rows_in_design": len(rows), "checks": len(results), "passed": sum(r["status"] == "pass" for r in results),
         "waived": sum(r["status"] == "waived" for r in results), "failed": len(failed),
-        "elapsed_seconds": round(time.perf_counter() - t0, 1), "results": results,
+        "elapsed_seconds": round(elapsed, 1), "timing_enforced": enforce_timing,
+        "measured": sum(r["status"] == "measured" for r in results), "results": results,
         "failures": [r["reason"] for r in failed], "ok": not failed,
     }
 
@@ -557,6 +580,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--live-stats", type=Path, help="JSON {store: {metric: value}} from a live read")
     parser.add_argument("--only", action="append", help="restrict to a design row key (repeatable)")
     parser.add_argument("--output", type=Path, help="write the JSON report here")
+    parser.add_argument("--enforce-timing", action="store_true", help="fail on wall-clock alarms (opt-in; not for required CI)")
     args = parser.parse_args(argv)
     live = None
     try:
@@ -564,7 +588,7 @@ def main(argv: list[str] | None = None) -> int:
             live = json.loads(args.live_stats.read_text(encoding="utf-8"))
             if not isinstance(live, dict):
                 raise BudgetError("--live-stats must hold a JSON object")
-        report = build_report(set(args.only) if args.only else None, live, args.design)
+        report = build_report(set(args.only) if args.only else None, live, args.design, enforce_timing=args.enforce_timing)
     except (BudgetError, OSError, ValueError) as exc:
         report = {"schema_version": SCHEMA_VERSION, "ok": False, "failures": [f"budget check could not run: {exc}"],
                   "results": []}

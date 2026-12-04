@@ -3902,34 +3902,11 @@ else:
     if list(adapter_cfg.get("contracts") or []) != contracts:
         raise SystemExit(f"Adapter fetch_config contracts mismatch: {adapter_cfg.get('contracts')!r} != {contracts!r}")
 
-desired_requirement = {
-    "connector_id": connector_id,
-    "provider": "FinMind" if is_finmind else "TAIFEX",
-    "dataset": dataset,
-    "source_class": "live_pull" if is_fund else "taiwan_chip" if is_finmind else "derivatives_chip",
-    "cadence": "daily",
-    "schedule_interval_seconds": interval_seconds,
-    "priority": priority,
-    "enabled": True,
-}
-if not is_fund:
-    conn_meta = dict(conn_dict.get("metadata") or {})
-    if is_finmind:
-        # Code-reviewed FinMind Sponsor Pro connector: mark it approved through the same connector
-        # metadata marker the persona reconciler's require_connector_approved gate reads for
-        # registered custom connectors (TAIFEX precedent). The gate stays enforced.
-        conn_meta["approval_status"] = "approved"
-        conn_meta["approval_authority"] = "code_reviewed_finmind_sponsorpro_connector"
-    conn_meta["persona_source_reconciliation"] = {
-        "managed_by": "persona_source_provisioning_reconciler",
-        "desired_state": desired_requirement,
-    }
-    conn_dict["metadata"] = conn_meta
-# FinMind fundamentals connectors (monthly revenue, quarterly statements, valuation) are provider
-# allowlisted in the persona source reconciler, which is the single writer of their
-# persona_source_reconciliation marker and decides require_connector_approved from that allowlist.
-# The refresh registers the bare adapter contract so a repeated run can never differ from what the
-# reconciler stored (RC2: "Connector already registered with different contract").
+# All bounded refresh connectors (FinMind fundamentals, FinMind broker, and TAIFEX SSF) are
+# allowlisted by exact connector id in the persona source reconciler, which is the single writer
+# of persona_source_reconciliation and decides require_connector_approved from that allowlist.
+# The refresh registers the bare adapter contract (no marker and no injected approval metadata)
+# so a repeated run matches the reconciler-owned persisted contract (RC2).
 
 
 def request_json(url: str, *, method: str = "GET", payload: dict | None = None, timeout: float = 30.0) -> dict:
@@ -3951,6 +3928,77 @@ def request_json(url: str, *, method: str = "GET", payload: dict | None = None, 
     except Exception as exc:
         raise SystemExit(f"Request {method} {url} failed: {exc}") from exc
 
+
+default_desired_path = (
+    Path(os.environ.get("PANTHEON_REMOTE_DIR") or os.getcwd())
+    / "services"
+    / "source_ingestion"
+    / "default_desired_state.json"
+)
+if default_desired_path.is_file():
+    desired_payload = json.loads(default_desired_path.read_text(encoding="utf-8"))
+else:
+    desired_payload = {
+        "authority": "deployment://source-ingest/default-public-market-requirement",
+        "personas": [
+            {
+                "created_at": "2026-07-14T00:00:00Z",
+                "lifecycle_state": "research_only",
+                "mandate": "Maintain a credential-free official Taiwan market reference feed for governed research.",
+                "name": "Source Ingest Public Market Baseline",
+                "persona_id": "persona-source-ingest-public-market",
+                "required_data_sources": [],
+            }
+        ],
+        "schema_version": "source_ingest_desired_state.v1",
+    }
+target_requirement = {
+    "cadence": "daily",
+    "connector_candidates": [connector_id],
+    "dataset": dataset,
+    "market": "TW",
+    "policy_gates": [
+        "require_connector_approved",
+        "require_schedule_active",
+        "require_source_health_ok",
+        "no_live_capital",
+    ],
+    "source_class": "live_pull",
+}
+personas = list(desired_payload.get("personas") or [])
+reconcile_persona = None
+if personas and isinstance(personas[0], dict):
+    req_sources = [
+        r
+        for r in (personas[0].get("required_data_sources") or [])
+        if isinstance(r, dict) and connector_id not in (r.get("connector_candidates") or [])
+    ]
+    req_sources.append(target_requirement)
+    personas[0]["required_data_sources"] = req_sources
+    desired_payload["personas"] = personas
+    reconcile_persona = {
+        **personas[0],
+        "required_data_sources": [target_requirement],
+    }
+
+if not is_fund and reconcile_persona is not None:
+    # TAIFEX SSF and FinMind broker are not in default_desired_state.json, so the steady
+    # authoritative snapshot retires them (status=disabled + retired_by_authoritative_snapshot)
+    # between runs, and a fresh store does not yet hold them. Reconcile the single target
+    # requirement through the reconciler first so it writes/restores its own marker and enabled
+    # status before the bare adapter contract registration binds the run-scoped fetch config.
+    reconcile_resp = request_json(
+        f"{api_url}/api/source-ingest/persona-source-provisioning/reconcile",
+        method="POST",
+        payload={"persona": reconcile_persona, "dry_run": False, "authoritative_snapshot": False},
+    )
+    reconcile_summary = reconcile_resp.get("summary") if isinstance(reconcile_resp, dict) else None
+    if isinstance(reconcile_summary, dict) and (
+        int(reconcile_summary.get("conflicts") or 0) > 0
+        or int(reconcile_summary.get("unsupported") or 0) > 0
+        or int(reconcile_summary.get("skipped") or 0) > 0
+    ):
+        raise SystemExit(f"Persona source reconciliation did not converge for {connector_id}: {reconcile_resp}")
 
 request_json(
     f"{api_url}/api/source-ingest/connectors",
@@ -4017,53 +4065,6 @@ if enqueued_items:
                 f"Active-universe schedule did not cover full FinMind universe; missing={uncovered}"
             )
 
-default_desired_path = (
-    Path(os.environ.get("PANTHEON_REMOTE_DIR") or os.getcwd())
-    / "services"
-    / "source_ingestion"
-    / "default_desired_state.json"
-)
-if default_desired_path.is_file():
-    desired_payload = json.loads(default_desired_path.read_text(encoding="utf-8"))
-else:
-    desired_payload = {
-        "authority": "deployment://source-ingest/default-public-market-requirement",
-        "personas": [
-            {
-                "created_at": "2026-07-14T00:00:00Z",
-                "lifecycle_state": "research_only",
-                "mandate": "Maintain a credential-free official Taiwan market reference feed for governed research.",
-                "name": "Source Ingest Public Market Baseline",
-                "persona_id": "persona-source-ingest-public-market",
-                "required_data_sources": [],
-            }
-        ],
-        "schema_version": "source_ingest_desired_state.v1",
-    }
-personas = list(desired_payload.get("personas") or [])
-if personas and isinstance(personas[0], dict):
-    req_sources = [
-        r
-        for r in (personas[0].get("required_data_sources") or [])
-        if isinstance(r, dict) and connector_id not in (r.get("connector_candidates") or [])
-    ]
-    req_sources.append(
-        {
-            "cadence": "daily",
-            "connector_candidates": [connector_id],
-            "dataset": dataset,
-            "market": "TW",
-            "policy_gates": [
-                "require_connector_approved",
-                "require_schedule_active",
-                "require_source_health_ok",
-                "no_live_capital",
-            ],
-            "source_class": "live_pull",
-        }
-    )
-    personas[0]["required_data_sources"] = req_sources
-    desired_payload["personas"] = personas
 print(json.dumps(desired_payload))
 PREPARE_DATASET_PY
   )" || error "failed to prepare bounded source refresh dataset ${dataset} for ${connector_id}"
@@ -6491,12 +6492,56 @@ REMOTE_DB
   docker_storage_diagnostics "after dev Postgres telemetry prune"
 }
 
+dump_named_component_failure_diagnostics() {
+  # Populated in memory by this invocation of the exact component check. Do
+  # not read an older receipt: a pre-check failure must not name stale services.
+  local service container_id count=0
+  for service in "${DEV_FAILED_COMPONENTS[@]}"; do
+    if (( count >= 8 )); then
+      info "component failure diagnostics limit reached; name only: ${service}" || true
+      continue
+    fi
+    count=$((count + 1))
+    # Its fixed-list path below deliberately exports structure only. Neither
+    # raw tick logs nor health output may bypass that business-payload filter.
+    [[ "$service" != search-index-scheduler ]] || continue
+    container_id="$(docker compose -p pantheon -f docker-compose.yml ps -a -q "$service" 2>/dev/null | head -n1 || true)"
+    if [[ -z "$container_id" ]]; then
+      info "named component ${service}: no container" || true
+      continue
+    fi
+    info "named component ${service}: container state after failure (redacted)" || true
+    docker inspect --format \
+      'status={{.State.Status}} restart_count={{.RestartCount}} health={{if .State.Health}}{{.State.Health.Status}}{{else}}not_configured{{end}} exit_code={{.State.ExitCode}} oom_killed={{.State.OOMKilled}} started_at={{.State.StartedAt}} finished_at={{.State.FinishedAt}}' \
+      "$container_id" 2>/dev/null | redact_bounded_refresh_log || true
+    info "named component ${service}: last five health results (redacted; output max 300 characters)" || true
+    # Select only Health.Log, never State, Config or Env. Redact before cutting
+    # output so truncation cannot expose a partial bearer value or JWT.
+    docker inspect --format '{{if .State.Health}}{{json .State.Health.Log}}{{else}}[]{{end}}' \
+      "$container_id" 2>/dev/null | redact_bounded_refresh_log | python3 -c '
+import json
+import sys
+
+for result in (json.load(sys.stdin) or [])[-5:]:
+    print(json.dumps({
+        "start": result.get("Start"), "end": result.get("End"),
+        "exit_code": result.get("ExitCode"),
+        "output": str(result.get("Output", ""))[:300],
+    }, sort_keys=True))
+' 2>/dev/null || true
+    info "named component ${service}: last 200 log lines (redacted)" || true
+    { docker logs --tail 200 "$container_id" 2>&1 || true; } | redact_bounded_refresh_log || true
+  done
+  return 0
+}
+
 dump_dev_root_failure_diagnostics() {
   local source_ingest_container_id=""
   local search_container_id=""
   local search_scheduler_container_id=""
   local paper_signal_producer_container_id=""
 
+  dump_named_component_failure_diagnostics || true
   info "dev root compose ps after failure"
   docker compose -p pantheon -f docker-compose.yml ps || true
   info "source-ingest service logs after failure"
@@ -6809,6 +6854,7 @@ for name in sorted(services):
 }
 
 verify_exact_component_deployment() {
+  DEV_FAILED_COMPONENTS=()
   local target_services=("$@")
   local expected_sha="${GIT_SHA:-${PANTHEON_DEPLOY_SHA:-${DEPLOY_SHA:-}}}"
   local expected_frontend_sha="${PANTHEON_DEV_FRONTEND_SHA:-${PANTHEON_FE_SHA:-}}"
@@ -6824,6 +6870,7 @@ verify_exact_component_deployment() {
     return 1
   fi
   local missing=() restarting=() unhealthy=() wrong_sha=() duplicates=() identity_errors=()
+  local still_starting=()
   local now deploy_checkout_sha
   now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
@@ -6891,6 +6938,7 @@ verify_exact_component_deployment() {
     wrong_sha=()
     identity_errors=()
     receipt_entries=()
+    still_starting=()
     local has_starting=false
 
     for service in "${target_services[@]}"; do
@@ -6965,6 +7013,7 @@ verify_exact_component_deployment() {
       fi
       if [[ "$health" == "starting" ]]; then
         has_starting=true
+        still_starting+=("$service")
       elif [[ "$health" != "healthy" && "$health" != "not_configured" ]]; then
         service_bad_health["$service"]=1
         stability_errors+=("${service}: health is ${health:-unknown}")
@@ -7089,6 +7138,20 @@ print(json.dumps({
   if (( ${#missing[@]} > 0 || ${#duplicates[@]} > 0 || ${#restarting[@]} > 0 || ${#unhealthy[@]} > 0 || ${#wrong_sha[@]} > 0 || ${#identity_errors[@]} > 0 )); then
     verification_status="failed"
   fi
+
+  # Preserve just the service names from this check before receipt I/O can
+  # fail or compensation can replace containers. Iterate the requested set to
+  # deduplicate names across failure categories and keep deterministic order.
+  local failure
+  for service in "${target_services[@]}"; do
+    for failure in "${missing[@]}" "${duplicates[@]}" "${restarting[@]}" \
+      "${unhealthy[@]}" "${wrong_sha[@]}" "${identity_errors[@]}" "${still_starting[@]}"; do
+      if [[ "$failure" == "$service" || "$failure" == "$service:"* || "$failure" == "$service ("* ]]; then
+        DEV_FAILED_COMPONENTS+=("$service")
+        break
+      fi
+    done
+  done
 
   local required_services_json receipt_entries_json failures_json
   required_services_json="$(printf '%s\n' "${target_services[@]}" | python3 -c 'import json,sys; print(json.dumps([line.rstrip("\n") for line in sys.stdin if line.rstrip("\n")]))')" \
@@ -7224,16 +7287,41 @@ docker_storage_diagnostics() {
   info "docker storage diagnostics (${label}): filesystem usage"
   df -h . /var/lib/docker /var/lib/containerd 2>/dev/null || df -h . || true
   info "docker storage diagnostics (${label}): docker system df"
+  if [[ "${PANTHEON_DEPLOY_ENV:-}" == "dev" ]]; then
+    local raw_timeout="${PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS:-45}"
+    local timeout_seconds=""
+    if [[ "${raw_timeout}" =~ ^0*([1-9]|[1-9][0-9]|1[01][0-9]|120)$ ]]; then
+      timeout_seconds="${BASH_REMATCH[1]}"
+    else
+      info "warning: invalid PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS=${raw_timeout}; skipping docker storage diagnostics (${label}): docker system df"
+      return 0
+    fi
+    if ! command -v timeout >/dev/null 2>&1; then
+      info "warning: timeout utility unavailable; skipping docker storage diagnostics (${label}): docker system df"
+      return 0
+    fi
+    local status=0
+    timeout --signal=TERM --kill-after=10s "${timeout_seconds}s" docker system df || status=$?
+    if (( status == 124 || status == 137 )); then
+      info "warning: docker storage diagnostics (${label}): docker system df timed out after ${timeout_seconds}s (status ${status}); continuing deployment"
+    elif (( status != 0 )); then
+      info "warning: docker storage diagnostics (${label}): docker system df exited with status ${status}; continuing deployment"
+    fi
+    return 0
+  fi
   docker system df || true
 }
 
 run_bounded_docker_prune() {
   local label="$1"
   shift
-  local timeout_seconds="${PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS:-45}"
+  local raw_timeout="${PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS:-45}"
+  local timeout_seconds=""
 
-  if ! [[ "${timeout_seconds}" =~ ^[0-9]+$ ]] || (( timeout_seconds < 1 || timeout_seconds > 120 )); then
-    info "warning: invalid PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS=${timeout_seconds}; skipping ${label}"
+  if [[ "${raw_timeout}" =~ ^0*([1-9]|[1-9][0-9]|1[01][0-9]|120)$ ]]; then
+    timeout_seconds="${BASH_REMATCH[1]}"
+  else
+    info "warning: invalid PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS=${raw_timeout}; skipping ${label}"
     return 0
   fi
   if ! command -v timeout >/dev/null 2>&1; then
@@ -7260,14 +7348,20 @@ run_bounded_docker_prune() {
 # parent images. Tagged images (including pantheon-protect/*) are never
 # candidates. Each removal is persistent, so a budget cut keeps earlier progress.
 remove_dev_untagged_unreferenced_images_for_build() {
-  local budget="${PANTHEON_DEV_DOCKER_UNTAGGED_IMAGE_BUDGET_SECONDS:-900}"
-  if ! [[ "${budget}" =~ ^[0-9]+$ ]] || (( budget < 1 || budget > 3600 )); then
-    info "warning: invalid PANTHEON_DEV_DOCKER_UNTAGGED_IMAGE_BUDGET_SECONDS=${budget}; skipping untagged image removal"
+  local raw_budget="${PANTHEON_DEV_DOCKER_UNTAGGED_IMAGE_BUDGET_SECONDS:-900}"
+  local budget=""
+  if [[ "${raw_budget}" =~ ^0*([1-9]|[1-9][0-9]{1,2}|[12][0-9]{3}|3[0-5][0-9]{2}|3600)$ ]]; then
+    budget="${BASH_REMATCH[1]}"
+  else
+    info "warning: invalid PANTHEON_DEV_DOCKER_UNTAGGED_IMAGE_BUDGET_SECONDS=${raw_budget}; skipping untagged image removal"
     return 0
   fi
   local deadline_total="${DEV_DEPLOY_DEADLINE_SECONDS:-}"
-  if [[ "${deadline_total}" =~ ^[0-9]+$ ]] && (( deadline_total >= 4 && budget > deadline_total / 4 )); then
-    budget=$((deadline_total / 4))
+  if [[ "${deadline_total}" =~ ^0*([1-9][0-9]{0,6})$ ]]; then
+    local deadline_num="${BASH_REMATCH[1]}"
+    if (( 10#${deadline_num} >= 4 && 10#${budget} > 10#${deadline_num} / 4 )); then
+      budget=$(( 10#${deadline_num} / 4 ))
+    fi
   fi
   if ! command -v timeout >/dev/null 2>&1; then
     info "warning: timeout utility unavailable; skipping untagged image removal"
@@ -7520,6 +7614,7 @@ prune_dev_docker_storage_for_build() {
   docker_storage_diagnostics "before prune"
   local builder_prune="${PANTHEON_DEV_DOCKER_BUILDER_PRUNE:-true}"
   local dangling_prune="${PANTHEON_DEV_DOCKER_DANGLING_IMAGE_PRUNE:-true}"
+  local prune_ran=false
   if [[ "${builder_prune}" == "false" ]]; then
     info "dev Docker builder cache prune disabled before root build"
   fi
@@ -7531,6 +7626,7 @@ prune_dev_docker_storage_for_build() {
       if [[ "${builder_prune}" != "false" ]]; then
         info "bounding dev Docker build cache before root build (keep-storage=${builder_keep_storage})"
         run_bounded_docker_prune "builder cache" docker builder prune -f --keep-storage "${builder_keep_storage}"
+        prune_ran=true
       fi
       if [[ "${dangling_prune}" != "false" ]]; then
         # Every root build moves the :latest tags, so the previous build's
@@ -7539,6 +7635,7 @@ prune_dev_docker_storage_for_build() {
         # rollback restores from release-artifacts tars, not from these images.
         info "removing dangling dev Docker images before root build"
         run_bounded_docker_prune "dangling images" docker image prune -f
+        prune_ran=true
         if [[ "${PANTHEON_DEV_DOCKER_UNTAGGED_IMAGE_REMOVE:-true}" != "false" ]]; then
           # Guarded so harnesses that source only the older prune helpers keep working.
           if declare -F remove_dev_untagged_unreferenced_images_for_build >/dev/null; then
@@ -7553,7 +7650,9 @@ prune_dev_docker_storage_for_build() {
 
   if [[ "${PANTHEON_DEV_DOCKER_PRUNE:-false}" != "true" ]]; then
     info "dev Docker unused-image prune disabled before root build (PANTHEON_DEV_DOCKER_PRUNE=false)"
-    docker_storage_diagnostics "after prune"
+    if [[ "${prune_ran}" == "true" ]]; then
+      docker_storage_diagnostics "after prune"
+    fi
     return
   fi
 
@@ -7569,9 +7668,28 @@ prune_dev_docker_storage_for_build() {
 # Build cache size in bytes from `docker system df` ("Build Cache" row), or
 # "unknown". Docker prints decimal units (kB/MB/GB); the cap is parsed the way
 # Docker parses --reserved-space (binary), so the comparison errs permissive.
+# Bounded by PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS (default 45s, 1..120s)
+# so a slow or stalled daemon metadata walk cannot hold a Dev deploy.
 dev_docker_builder_cache_bytes() {
-  local row
-  row="$(docker system df --format '{{.Type}}|{{.Size}}' 2>/dev/null | grep -i '^Build Cache|' | head -n1 || true)"
+  local raw_timeout="${PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS:-45}"
+  if (( $# > 0 )); then
+    raw_timeout="$1"
+  fi
+  local timeout_seconds=""
+  if [[ "${raw_timeout}" =~ ^0*([1-9]|[1-9][0-9]|1[01][0-9]|120)$ ]]; then
+    timeout_seconds="${BASH_REMATCH[1]}"
+  else
+    return 1
+  fi
+  if ! command -v timeout >/dev/null 2>&1; then
+    return 127
+  fi
+  local df_out="" rc=0 row=""
+  df_out="$(timeout --signal=TERM --kill-after=10s "${timeout_seconds}s" docker system df --format '{{.Type}}|{{.Size}}' 2>/dev/null)" || rc=$?
+  if (( rc != 0 )); then
+    return "${rc}"
+  fi
+  row="$(printf '%s\n' "${df_out}" | grep -i '^Build Cache|' | head -n1 || true)"
   python3 -c '
 import re, sys
 m = re.match(r"^[^|]*\|\s*([0-9.]+)\s*([kKmMgGtTpP]?)[bB]?\s*$", sys.argv[1])
@@ -7605,20 +7723,35 @@ cap_dev_docker_builder_cache_after_build() {
     return 0
   fi
   local keep="${PANTHEON_DEV_DOCKER_BUILDER_KEEP_STORAGE:-20GB}"
-  local timeout_seconds="${PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS:-45}"
+  local raw_timeout="${PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS:-45}"
+  local timeout_seconds="" timeout_valid=false
   local status="" reason="" flag="" before="unknown" after="unknown" cap_bytes="unknown" rc=0
+  local before_rc=0 after_rc=0
+
+  if [[ "${raw_timeout}" =~ ^0*([1-9]|[1-9][0-9]|1[01][0-9]|120)$ ]]; then
+    timeout_seconds="${BASH_REMATCH[1]}"
+    timeout_valid=true
+  fi
 
   if [[ ! "${keep}" =~ ^[0-9]+([.][0-9]+)?([bBkKmMgGtT][bB]?|[kKmMgGtT][iI][bB])?$ ]] || [[ "${keep}" =~ ^0+([.][0]+)?([bBkKmMgGtT][bB]?|[kKmMgGtT][iI][bB])?$ ]]; then
     status="not_done"; reason="invalid_keep_storage"
   elif [[ "${PANTHEON_DEV_DOCKER_BUILDER_PRUNE:-true}" == "false" ]]; then
     status="not_done"; reason="builder_prune_disabled"
-  elif ! [[ "${timeout_seconds}" =~ ^[0-9]+$ ]] || (( timeout_seconds < 1 || timeout_seconds > 120 )); then
+  elif [[ "${timeout_valid}" != "true" ]]; then
     status="not_done"; reason="invalid_timeout"
   elif ! command -v timeout >/dev/null 2>&1; then
     status="not_done"; reason="timeout_utility_unavailable"
   fi
   cap_bytes="$(dev_docker_size_to_bytes "${keep}" 2>/dev/null || echo unknown)"
-  before="$(dev_docker_builder_cache_bytes 2>/dev/null || echo unknown)"
+  if [[ "${timeout_valid}" == "true" ]] && command -v timeout >/dev/null 2>&1; then
+    before="$(dev_docker_builder_cache_bytes "${timeout_seconds}" 2>/dev/null)" || before_rc=$?
+    [[ -n "${before}" ]] || before="unknown"
+    if (( before_rc == 124 || before_rc == 137 )); then
+      info "warning: dev_builder_cache_cap ${phase} before_read (docker system df) timed out after ${timeout_seconds}s (status ${before_rc}); continuing with before_bytes=unknown"
+    elif (( before_rc != 0 )); then
+      info "warning: dev_builder_cache_cap ${phase} before_read (docker system df) exited with status ${before_rc}; continuing with before_bytes=unknown"
+    fi
+  fi
 
   if [[ -z "${status}" ]]; then
     local help_text
@@ -7639,7 +7772,18 @@ cap_dev_docker_builder_cache_after_build() {
   if [[ -z "${status}" ]]; then
     info "capping dev Docker build cache ${phase} (${flag}=${keep}, timeout=${timeout_seconds}s, before=${before}B)"
     timeout --signal=TERM --kill-after=10s "${timeout_seconds}s" docker builder prune -f "${flag}" "${keep}" || rc=$?
-    after="$(dev_docker_builder_cache_bytes 2>/dev/null || echo unknown)"
+    if (( (before_rc == 124 || before_rc == 137) && (rc == 124 || rc == 137) )); then
+      after="unknown"
+      info "warning: dev_builder_cache_cap ${phase} skipping after_read after before_read and prune both timed out; reporting after_bytes=unknown"
+    else
+      after="$(dev_docker_builder_cache_bytes "${timeout_seconds}" 2>/dev/null)" || after_rc=$?
+      [[ -n "${after}" ]] || after="unknown"
+      if (( after_rc == 124 || after_rc == 137 )); then
+        info "warning: dev_builder_cache_cap ${phase} after_read (docker system df) timed out after ${timeout_seconds}s (status ${after_rc}); reporting after_bytes=unknown"
+      elif (( after_rc != 0 )); then
+        info "warning: dev_builder_cache_cap ${phase} after_read (docker system df) exited with status ${after_rc}; reporting after_bytes=unknown"
+      fi
+    fi
     if (( rc == 124 || rc == 137 )); then
       status="not_done"; reason="prune_timeout_${timeout_seconds}s"
     elif (( rc != 0 )); then
@@ -7652,7 +7796,7 @@ cap_dev_docker_builder_cache_after_build() {
       status="done"
     fi
   else
-    after="$(dev_docker_builder_cache_bytes 2>/dev/null || echo unknown)"
+    after="${before}"
   fi
 
   DEV_BUILDER_CACHE_CAP_STATUS="${status}"
