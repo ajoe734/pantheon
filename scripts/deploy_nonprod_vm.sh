@@ -7288,9 +7288,12 @@ docker_storage_diagnostics() {
   df -h . /var/lib/docker /var/lib/containerd 2>/dev/null || df -h . || true
   info "docker storage diagnostics (${label}): docker system df"
   if [[ "${PANTHEON_DEPLOY_ENV:-}" == "dev" ]]; then
-    local timeout_seconds="${PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS:-45}"
-    if ! [[ "${timeout_seconds}" =~ ^[0-9]+$ ]] || (( timeout_seconds < 1 || timeout_seconds > 120 )); then
-      info "warning: invalid PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS=${timeout_seconds}; skipping docker storage diagnostics (${label}): docker system df"
+    local raw_timeout="${PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS:-45}"
+    local timeout_seconds=""
+    if [[ "${raw_timeout}" =~ ^0*([1-9]|[1-9][0-9]|1[01][0-9]|120)$ ]]; then
+      timeout_seconds="${BASH_REMATCH[1]}"
+    else
+      info "warning: invalid PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS=${raw_timeout}; skipping docker storage diagnostics (${label}): docker system df"
       return 0
     fi
     if ! command -v timeout >/dev/null 2>&1; then
@@ -7312,10 +7315,13 @@ docker_storage_diagnostics() {
 run_bounded_docker_prune() {
   local label="$1"
   shift
-  local timeout_seconds="${PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS:-45}"
+  local raw_timeout="${PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS:-45}"
+  local timeout_seconds=""
 
-  if ! [[ "${timeout_seconds}" =~ ^[0-9]+$ ]] || (( timeout_seconds < 1 || timeout_seconds > 120 )); then
-    info "warning: invalid PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS=${timeout_seconds}; skipping ${label}"
+  if [[ "${raw_timeout}" =~ ^0*([1-9]|[1-9][0-9]|1[01][0-9]|120)$ ]]; then
+    timeout_seconds="${BASH_REMATCH[1]}"
+  else
+    info "warning: invalid PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS=${raw_timeout}; skipping ${label}"
     return 0
   fi
   if ! command -v timeout >/dev/null 2>&1; then
@@ -7342,14 +7348,20 @@ run_bounded_docker_prune() {
 # parent images. Tagged images (including pantheon-protect/*) are never
 # candidates. Each removal is persistent, so a budget cut keeps earlier progress.
 remove_dev_untagged_unreferenced_images_for_build() {
-  local budget="${PANTHEON_DEV_DOCKER_UNTAGGED_IMAGE_BUDGET_SECONDS:-900}"
-  if ! [[ "${budget}" =~ ^[0-9]+$ ]] || (( budget < 1 || budget > 3600 )); then
-    info "warning: invalid PANTHEON_DEV_DOCKER_UNTAGGED_IMAGE_BUDGET_SECONDS=${budget}; skipping untagged image removal"
+  local raw_budget="${PANTHEON_DEV_DOCKER_UNTAGGED_IMAGE_BUDGET_SECONDS:-900}"
+  local budget=""
+  if [[ "${raw_budget}" =~ ^0*([1-9]|[1-9][0-9]{1,2}|[12][0-9]{3}|3[0-5][0-9]{2}|3600)$ ]]; then
+    budget="${BASH_REMATCH[1]}"
+  else
+    info "warning: invalid PANTHEON_DEV_DOCKER_UNTAGGED_IMAGE_BUDGET_SECONDS=${raw_budget}; skipping untagged image removal"
     return 0
   fi
   local deadline_total="${DEV_DEPLOY_DEADLINE_SECONDS:-}"
-  if [[ "${deadline_total}" =~ ^[0-9]+$ ]] && (( deadline_total >= 4 && budget > deadline_total / 4 )); then
-    budget=$((deadline_total / 4))
+  if [[ "${deadline_total}" =~ ^0*([1-9][0-9]{0,6})$ ]]; then
+    local deadline_num="${BASH_REMATCH[1]}"
+    if (( 10#${deadline_num} >= 4 && 10#${budget} > 10#${deadline_num} / 4 )); then
+      budget=$(( 10#${deadline_num} / 4 ))
+    fi
   fi
   if ! command -v timeout >/dev/null 2>&1; then
     info "warning: timeout utility unavailable; skipping untagged image removal"
@@ -7659,8 +7671,14 @@ prune_dev_docker_storage_for_build() {
 # Bounded by PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS (default 45s, 1..120s)
 # so a slow or stalled daemon metadata walk cannot hold a Dev deploy.
 dev_docker_builder_cache_bytes() {
-  local timeout_seconds="${1:-${PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS:-45}}"
-  if ! [[ "${timeout_seconds}" =~ ^[0-9]+$ ]] || (( timeout_seconds < 1 || timeout_seconds > 120 )); then
+  local raw_timeout="${PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS:-45}"
+  if (( $# > 0 )); then
+    raw_timeout="$1"
+  fi
+  local timeout_seconds=""
+  if [[ "${raw_timeout}" =~ ^0*([1-9]|[1-9][0-9]|1[01][0-9]|120)$ ]]; then
+    timeout_seconds="${BASH_REMATCH[1]}"
+  else
     return 1
   fi
   if ! command -v timeout >/dev/null 2>&1; then
@@ -7705,21 +7723,27 @@ cap_dev_docker_builder_cache_after_build() {
     return 0
   fi
   local keep="${PANTHEON_DEV_DOCKER_BUILDER_KEEP_STORAGE:-20GB}"
-  local timeout_seconds="${PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS:-45}"
+  local raw_timeout="${PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS:-45}"
+  local timeout_seconds="" timeout_valid=false
   local status="" reason="" flag="" before="unknown" after="unknown" cap_bytes="unknown" rc=0
   local before_rc=0 after_rc=0
+
+  if [[ "${raw_timeout}" =~ ^0*([1-9]|[1-9][0-9]|1[01][0-9]|120)$ ]]; then
+    timeout_seconds="${BASH_REMATCH[1]}"
+    timeout_valid=true
+  fi
 
   if [[ ! "${keep}" =~ ^[0-9]+([.][0-9]+)?([bBkKmMgGtT][bB]?|[kKmMgGtT][iI][bB])?$ ]] || [[ "${keep}" =~ ^0+([.][0]+)?([bBkKmMgGtT][bB]?|[kKmMgGtT][iI][bB])?$ ]]; then
     status="not_done"; reason="invalid_keep_storage"
   elif [[ "${PANTHEON_DEV_DOCKER_BUILDER_PRUNE:-true}" == "false" ]]; then
     status="not_done"; reason="builder_prune_disabled"
-  elif ! [[ "${timeout_seconds}" =~ ^[0-9]+$ ]] || (( timeout_seconds < 1 || timeout_seconds > 120 )); then
+  elif [[ "${timeout_valid}" != "true" ]]; then
     status="not_done"; reason="invalid_timeout"
   elif ! command -v timeout >/dev/null 2>&1; then
     status="not_done"; reason="timeout_utility_unavailable"
   fi
   cap_bytes="$(dev_docker_size_to_bytes "${keep}" 2>/dev/null || echo unknown)"
-  if [[ "${timeout_seconds}" =~ ^[0-9]+$ ]] && (( timeout_seconds >= 1 && timeout_seconds <= 120 )) && command -v timeout >/dev/null 2>&1; then
+  if [[ "${timeout_valid}" == "true" ]] && command -v timeout >/dev/null 2>&1; then
     before="$(dev_docker_builder_cache_bytes "${timeout_seconds}" 2>/dev/null)" || before_rc=$?
     [[ -n "${before}" ]] || before="unknown"
     if (( before_rc == 124 || before_rc == 137 )); then

@@ -4710,6 +4710,235 @@ def test_dev_docker_diagnostics_bound_preserves_existing_gates_and_reuses_timeou
     assert 'timeout --signal=TERM --kill-after=10s "${timeout_seconds}s" docker system df' in diag_src
 
 
+def test_dev_docker_timeout_validation_and_normalization_across_all_consumers(tmp_path: Path) -> None:
+    timeout_calls = tmp_path / "timeout_calls.jsonl"
+    docker_calls = tmp_path / "docker_calls.jsonl"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    mock_timeout = bin_dir / "timeout"
+    mock_timeout.write_text(
+        f"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+with Path({str(timeout_calls)!r}).open("a") as h:
+    h.write(json.dumps(args) + "\\n")
+idx = 0
+while idx < len(args) and args[idx].startswith("-"):
+    idx += 1
+cmd = args[idx + 1:]
+os.execvp(cmd[0], cmd)
+""",
+        encoding="utf-8",
+    )
+    mock_timeout.chmod(0o755)
+    mock_docker = bin_dir / "docker"
+    mock_docker.write_text(
+        f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+with Path({str(docker_calls)!r}).open("a") as h:
+    h.write(json.dumps(args) + "\\n")
+if args[:2] == ["system", "df"]:
+    print("Images|3GB"); print("Build Cache|19.9GB"); sys.exit(0)
+if args[:3] == ["builder", "prune", "--help"]:
+    print("      --reserved-space bytes   keep"); sys.exit(0)
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    mock_docker.chmod(0o755)
+
+    def _run_consumer(name: str, body: str, env_val: str | None) -> tuple[subprocess.CompletedProcess, list, list]:
+        timeout_calls.unlink(missing_ok=True)
+        docker_calls.unlink(missing_ok=True)
+        script = tmp_path / f"{name}.sh"
+        script.write_text('set -euo pipefail\ninfo() { echo "[info] $*"; }\n' + body, encoding="utf-8")
+        env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "PANTHEON_DEPLOY_ENV": "dev"}
+        if env_val is None:
+            env.pop("PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS", None)
+        else:
+            env["PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS"] = env_val
+        res = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True, check=False, timeout=20)
+        t_rec = [json.loads(x) for x in timeout_calls.read_text().splitlines()] if timeout_calls.exists() else []
+        d_rec = [json.loads(x) for x in docker_calls.read_text().splitlines()] if docker_calls.exists() else []
+        return res, t_rec, d_rec
+
+    consumers = [
+        (
+            "diag",
+            _prune_shell_function("docker_storage_diagnostics") + '\ndocker_storage_diagnostics "before prune"\n',
+        ),
+        (
+            "prune",
+            _prune_shell_function("run_bounded_docker_prune") + '\nrun_bounded_docker_prune "dangling images" docker image prune -f\n',
+        ),
+        (
+            "bytes_env",
+            _prune_shell_function("dev_docker_builder_cache_bytes") + "\ndev_docker_builder_cache_bytes\n",
+        ),
+        (
+            "cap",
+            "protect_dev_compose_container_images_for_builder_prune() { return 0; }\n"
+            + _prune_shell_function("dev_docker_builder_cache_bytes")
+            + _prune_shell_function("dev_docker_size_to_bytes")
+            + _prune_shell_function("cap_dev_docker_builder_cache_after_build")
+            + '\ncap_dev_docker_builder_cache_after_build "after_build"\n',
+        ),
+    ]
+
+    valid_cases = [
+        (None, "45"),
+        ("45", "45"),
+        ("1", "1"),
+        ("120", "120"),
+        ("045", "45"),
+        ("0120", "120"),
+    ]
+    for raw, norm in valid_cases:
+        for name, body in consumers:
+            res, t_rec, d_rec = _run_consumer(name, body, raw)
+            assert res.returncode == 0, (name, raw, res.stderr)
+            assert res.stderr == "", (name, raw, res.stderr)
+            assert t_rec and all(call[:3] == ["--signal=TERM", "--kill-after=10s", f"{norm}s"] for call in t_rec), (name, raw, t_rec)
+            assert d_rec, (name, raw)
+            if name == "bytes_env":
+                assert res.stdout.strip() == "19900000000"
+            elif name == "cap":
+                assert "status=done reason=none" in res.stdout
+                assert f"timeout={norm}s" in res.stdout
+        if raw is not None:
+            res_arg, t_arg, d_arg = _run_consumer(
+                "bytes_arg",
+                _prune_shell_function("dev_docker_builder_cache_bytes") + f'\ndev_docker_builder_cache_bytes "{raw}"\n',
+                "999",
+            )
+            assert res_arg.returncode == 0 and res_arg.stderr == "" and res_arg.stdout.strip() == "19900000000"
+            assert t_arg == [["--signal=TERM", "--kill-after=10s", f"{norm}s", "docker", "system", "df", "--format", "{{.Type}}|{{.Size}}"]]
+            assert d_arg
+
+    invalid_cases = [
+        "0",
+        "000",
+        "121",
+        "0121",
+        "09999",
+        "abc",
+        "-1",
+        "+45",
+        "45s",
+        "45.0",
+        " 45",
+        "18446744073709551661",
+        "99999999999999999999999999",
+    ]
+    for raw in invalid_cases:
+        for name, body in consumers:
+            res, t_rec, d_rec = _run_consumer(name, body, raw)
+            assert res.stderr == "", (name, raw, res.stderr)
+            assert t_rec == [], f"{name} invoked timeout for invalid value {raw!r}: {t_rec}"
+            assert d_rec == [], f"{name} invoked docker for invalid value {raw!r}: {d_rec}"
+            if name in ("diag", "prune"):
+                assert res.returncode == 0
+                assert f"invalid PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS={raw};" in res.stdout
+            elif name == "bytes_env":
+                assert res.returncode == 1 and res.stdout == ""
+            elif name == "cap":
+                assert res.returncode == 0
+                assert "status=not_done reason=invalid_timeout" in res.stdout
+                assert "before_bytes=unknown after_bytes=unknown" in res.stdout
+                assert _parse_advisory_result(res.stdout)["status"] == "failed"
+        res_arg, t_arg, d_arg = _run_consumer(
+            "bytes_arg",
+            _prune_shell_function("dev_docker_builder_cache_bytes") + f'\ndev_docker_builder_cache_bytes "{raw}"\n',
+            "45",
+        )
+        assert res_arg.returncode == 1 and res_arg.stdout == "" and res_arg.stderr == ""
+        assert t_arg == [] and d_arg == []
+    # Explicit empty positional argument is also rejected rather than falling back.
+    res_empty, t_empty, d_empty = _run_consumer(
+        "bytes_arg_empty",
+        _prune_shell_function("dev_docker_builder_cache_bytes") + '\ndev_docker_builder_cache_bytes ""\n',
+        "45",
+    )
+    assert res_empty.returncode == 1 and res_empty.stdout == "" and res_empty.stderr == ""
+    assert t_empty == [] and d_empty == []
+
+
+def test_untagged_image_removal_budget_validation_is_overflow_and_octal_safe(tmp_path: Path) -> None:
+    timeout_calls = tmp_path / "timeout_calls.jsonl"
+    docker_calls = tmp_path / "docker_calls.jsonl"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    mock_timeout = bin_dir / "timeout"
+    mock_timeout.write_text(
+        f"""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+with Path({str(timeout_calls)!r}).open("a") as h:
+    h.write(json.dumps(args) + "\\n")
+idx = 0
+while idx < len(args) and args[idx].startswith("-"):
+    idx += 1
+cmd = args[idx + 1:]
+os.execvp(cmd[0], cmd)
+""",
+        encoding="utf-8",
+    )
+    mock_timeout.chmod(0o755)
+    mock_docker = bin_dir / "docker"
+    mock_docker.write_text(
+        f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+with Path({str(docker_calls)!r}).open("a") as h:
+    h.write(json.dumps(sys.argv[1:]) + "\\n")
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    mock_docker.chmod(0o755)
+    runner = tmp_path / "untagged.sh"
+    runner.write_text(
+        'set -euo pipefail\ninfo() { echo "[info] $*"; }\n'
+        + _prune_shell_function("remove_dev_untagged_unreferenced_images_for_build")
+        + "\nremove_dev_untagged_unreferenced_images_for_build\n",
+        encoding="utf-8",
+    )
+
+    def _run(budget: str, deadline: str | None = None):
+        timeout_calls.unlink(missing_ok=True)
+        docker_calls.unlink(missing_ok=True)
+        env = {
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "PANTHEON_DEV_DOCKER_UNTAGGED_IMAGE_BUDGET_SECONDS": budget,
+        }
+        if deadline is None:
+            env.pop("DEV_DEPLOY_DEADLINE_SECONDS", None)
+        else:
+            env["DEV_DEPLOY_DEADLINE_SECONDS"] = deadline
+        res = subprocess.run(["bash", str(runner)], env=env, capture_output=True, text=True, check=False, timeout=20)
+        t_rec = [json.loads(x) for x in timeout_calls.read_text().splitlines()] if timeout_calls.exists() else []
+        d_rec = [json.loads(x) for x in docker_calls.read_text().splitlines()] if docker_calls.exists() else []
+        return res, t_rec, d_rec
+
+    res_norm, t_norm, _ = _run("060")
+    assert res_norm.returncode == 0 and res_norm.stderr == "" and "budget=60s" in res_norm.stdout and t_norm
+    res_oct_dl, _, _ = _run("3600", deadline="040")
+    assert res_oct_dl.returncode == 0 and res_oct_dl.stderr == "" and "budget=10s" in res_oct_dl.stdout
+    res_big_dl, _, _ = _run("3600", deadline="18446744073709551656")
+    assert res_big_dl.returncode == 0 and res_big_dl.stderr == "" and "budget=3600s" in res_big_dl.stdout
+
+    for bad in ("0", "3601", "03601", "09999", "18446744073709552516", "abc"):
+        res_bad, t_bad, d_bad = _run(bad)
+        assert res_bad.returncode == 0 and res_bad.stderr == "", (bad, res_bad.stderr)
+        assert f"invalid PANTHEON_DEV_DOCKER_UNTAGGED_IMAGE_BUDGET_SECONDS={bad};" in res_bad.stdout
+        assert t_bad == [] and d_bad == []
+
+
 def test_unselected_one_shot_service_containers_removed_but_never_running(tmp_path: Path) -> None:
     calls = tmp_path / "calls.jsonl"
     bin_dir = tmp_path / "bin"
