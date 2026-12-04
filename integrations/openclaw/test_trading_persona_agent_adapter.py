@@ -415,6 +415,61 @@ def test_research_readonly_ensure_requires_owner_verification_and_denies_memory_
     assert read_denied.json()["error_code"] == "AGENT_SYNC_POLICY_DENIED"
     assert not cli.agents
 
+    # 3c. Revoked current authority refuses ensure even when caller supplies a historical snapshot_id;
+    #     owner_unavailable payload fails closed 503.
+    def _owner_revoked_current(pid, *, tenant_id, run_purpose, snapshot_id=None):
+        return {
+            "persona_id": pid,
+            "status": "downgraded_access",
+            "reason": "capability_access_revoked",
+            "access_status": "revoked",
+            "executable": False,
+            "run_purpose": "research_readonly",
+            "snapshot_id": snapshot_id or "cap-ro-v1",
+            "current_snapshot_id": "cap-ro-revoked",
+            "effective_tools": [],
+        }
+
+    with patch.object(adapter_main._PERSONA_TOOL_BROKER, "_capability_get", side_effect=_owner_revoked_current):
+        rev_denied = client.post(
+            "/api/openclaw-adapter/agents/persona/ensure",
+            headers=HEADERS,
+            json={
+                "persona": ro_persona,
+                "workspace_ref": str(root / "persona-ro-pilot"),
+                "profile_scope": "research_readonly",
+                "snapshot_id": "cap-ro-v1",
+            },
+        )
+    assert rev_denied.status_code == 400
+    assert rev_denied.json()["error_code"] == "AGENT_SYNC_POLICY_DENIED"
+    assert "capability_access_revoked" in rev_denied.json()["message"]
+    assert not cli.agents
+
+    def _owner_unavailable_body(pid, *, tenant_id, run_purpose, snapshot_id=None):
+        return {
+            "persona_id": pid,
+            "status": "owner_unavailable",
+            "reason": "capability_owner_unavailable",
+            "executable": False,
+            "run_purpose": "research_readonly",
+            "effective_tools": [],
+        }
+
+    with patch.object(adapter_main._PERSONA_TOOL_BROKER, "_capability_get", side_effect=_owner_unavailable_body):
+        unavail_body = client.post(
+            "/api/openclaw-adapter/agents/persona/ensure",
+            headers=HEADERS,
+            json={
+                "persona": ro_persona,
+                "workspace_ref": str(root / "persona-ro-pilot"),
+                "profile_scope": "research_readonly",
+                "snapshot_id": "cap-ro-v1",
+            },
+        )
+    assert unavail_body.status_code == 503
+    assert not cli.agents
+
     # 4. Owner-verified research_readonly ensure stamps snapshot-only profile and performs ZERO memory materialization.
     def _owner_ok(pid, *, tenant_id, run_purpose, snapshot_id=None):
         assert pid == "persona-ro-pilot"

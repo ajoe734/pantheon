@@ -408,7 +408,10 @@ export function createPlugin(deps: PluginDeps = {}) {
       // (agentId|sessionKey) -> tools and purpose its broker run allows, learned from authorize responses.
       // Scoped per session so a daily_cycle run's cache cannot widen a concurrent panel_interpretation
       // or research_readonly session for the same persona agent (V02).
-      const personaSessions = new Map<string, { tools: Set<string>; purpose?: string; at: number }>();
+      const personaSessions = new Map<
+        string,
+        { tools: Set<string>; purpose?: string; allowNativeRead: boolean; at: number }
+      >();
 
       function sessionCacheKey(agentId: string | undefined, sessionKey: string | undefined): string | null {
         if (!agentId || !sessionKey) return null;
@@ -420,10 +423,23 @@ export function createPlugin(deps: PluginDeps = {}) {
         return `${hostPluginId ?? ""}|${hostPluginVersion ?? ""}|${agentId}|${sessionKey}|${runId}`;
       }
 
-      function rememberSessionTools(agentId: string, sessionKey: string, tools: string[], purpose?: string): void {
+      function rememberSessionTools(
+        agentId: string,
+        sessionKey: string,
+        tools: string[],
+        purpose?: string,
+        allowNativeRead?: boolean,
+      ): void {
         const key = `${agentId}|${sessionKey}`;
+        const nativeReadAllowed =
+          typeof allowNativeRead === "boolean" ? allowNativeRead : purpose !== "research_readonly";
         personaSessions.delete(key);
-        personaSessions.set(key, { tools: new Set(tools), ...(purpose ? { purpose } : {}), at: now() });
+        personaSessions.set(key, {
+          tools: new Set(tools),
+          ...(purpose ? { purpose } : {}),
+          allowNativeRead: nativeReadAllowed,
+          at: now(),
+        });
         while (personaSessions.size > PERSONA_SESSION_CACHE_MAX) {
           const oldest = personaSessions.keys().next().value;
           if (oldest === undefined) break;
@@ -528,7 +544,7 @@ export function createPlugin(deps: PluginDeps = {}) {
             // tools.allow/deny stays the primary control, this only narrows further.
             const cacheKey = sessionCacheKey(ctx.agentId, ctx.sessionKey);
             const known = cacheKey ? personaSessions.get(cacheKey) : undefined;
-            const allowNativeRead = known?.purpose !== "research_readonly";
+            const allowNativeRead = known ? known.allowNativeRead : true;
             if (
               known &&
               now() - known.at <= PERSONA_CACHE_TTL_MS &&
@@ -594,11 +610,26 @@ export function createPlugin(deps: PluginDeps = {}) {
             }
             const allowedTools = Array.isArray(result["allowed_tools"]) ? (result["allowed_tools"] as unknown[]).map(String) : [];
             const purpose = typeof result["purpose"] === "string" && result["purpose"].trim() ? result["purpose"].trim() : undefined;
-            rememberSessionTools(agentId, sessionKey, allowedTools, purpose);
+            const allowNativeRead =
+              typeof result["allow_native_read"] === "boolean" ? result["allow_native_read"] : undefined;
+            rememberSessionTools(agentId, sessionKey, allowedTools, purpose, allowNativeRead);
             return undefined;
           } catch (error) {
             // Handler error, timeout, refusal and unreachable broker all block (fail closed).
             const reason = error instanceof BrokerRefused ? error.reason : "broker_unreachable_or_timed_out";
+            const singleToolDenialReasons = new Set([
+              "tool_outside_profile",
+              "tool_not_allowed_for_purpose",
+              "tool_not_authorized_by_owner",
+              "invalid_parameters",
+              "run_call_limit_exceeded",
+              "call_store_cap_reached",
+            ]);
+            const cacheKey = sessionCacheKey(agentId, sessionKey);
+            if (cacheKey && personaSessions.has(cacheKey) && !singleToolDenialReasons.has(reason)) {
+              // Revocation, expiry, or owner outage immediately clears cached session authority.
+              rememberSessionTools(agentId, sessionKey, [], personaSessions.get(cacheKey)?.purpose, false);
+            }
             return { block: true, blockReason: `persona tool blocked: ${reason}` };
           }
         },

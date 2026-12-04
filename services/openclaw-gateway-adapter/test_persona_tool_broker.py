@@ -1064,7 +1064,7 @@ def _seed_persona_owner_app(tmp_path: Path, monkeypatch):
     svc_headers = lambda tenant: {"Authorization": "Bearer p0b-persona-svc-token", "X-Tenant-Id": tenant}
 
     def capability_get(persona_id: str, *, tenant_id: str, run_purpose: str = "daily_cycle", snapshot_id: str | None = None):
-        from persona_tool_broker import CapabilityCallError
+        from persona_tool_broker import CapabilityCallError, DEFAULT_RUN_LIMITS, PERSONA_CAPABILITY_SNAPSHOT_TOOL
 
         params = {"run_purpose": run_purpose}
         if snapshot_id:
@@ -1285,13 +1285,14 @@ def test_p0b_historical_session_reads_original_snapshot_after_revision_switch(tm
 
 
 def test_p0b_degraded_owner_gateway_revocation_and_pin_drift_fail_closed(tmp_path, monkeypatch):
-    from persona_tool_broker import CapabilityCallError, GatewayCatalogError
+    from persona_tool_broker import CapabilityCallError, DEFAULT_RUN_LIMITS, PERSONA_CAPABILITY_SNAPSHOT_TOOL, GatewayCatalogError
 
-    _, _, _, upsert_snap, capability_get, _ = _seed_persona_owner_app(tmp_path, monkeypatch)
+    _, _, cap_owner, upsert_snap, capability_get, _ = _seed_persona_owner_app(tmp_path, monkeypatch)
     upsert_snap(
         snapshot_id="snap-pinned",
         persona_id=ALPHA,
         tenant_id="tenant-alpha",
+        generated_at="2026-12-01T01:00:00Z",
         metadata={
             "profile_revision": "rev-1",
             "tool_pins": {
@@ -1301,12 +1302,6 @@ def test_p0b_degraded_owner_gateway_revocation_and_pin_drift_fail_closed(tmp_pat
                 }
             },
         },
-    )
-    upsert_snap(
-        snapshot_id="snap-revoked",
-        persona_id=ALPHA,
-        tenant_id="tenant-alpha",
-        metadata={"profile_revision": "rev-1", "access_status": "revoked"},
     )
 
     registry, memory = Registry(), Memory()
@@ -1331,41 +1326,7 @@ def test_p0b_degraded_owner_gateway_revocation_and_pin_drift_fail_closed(tmp_pat
     assert gw_down.body["result"]["unknown_or_degraded"]
     assert all(item["invocable"] is False for item in gw_down.body["result"]["unknown_or_degraded"])
 
-    # 2. Persona owner unavailable -> zero effective tools, never marks cached profile as effective.
-    def failing_owner(persona_id: str, *, tenant_id: str, run_purpose: str = "daily_cycle", snapshot_id: str | None = None):
-        raise CapabilityCallError(503, "persona_owner_unreachable")
-
-    broker_owner_down = PersonaToolBroker(
-        BrokerConfig(enabled=True, token=TOKEN, registry_ttl_seconds=0.0),
-        agent_lookup=registry,
-        memory_get=memory,
-        capability_get=failing_owner,
-        gateway_catalog_get=_ok_gateway_catalog(),
-    )
-    broker_owner_down.register_run(ALPHA, "daily_cycle", "s-own-down", tenant_id="tenant-alpha", snapshot_id="snap-pinned")
-    own_down = call(broker_owner_down, "persona_capability_snapshot", {}, agent=ALPHA, run_id="r-own",
-                    session_key="agent:persona-alpha:openai-user:s-own-down")
-    assert own_down.status_code == 200
-    assert own_down.body["result"]["effective"] == []
-    assert own_down.body["result"]["owner_status"] == "unavailable"
-
-    # 3. Revoked receipt -> zero effective tools, owner_status == revoked.
-    broker_revoked = PersonaToolBroker(
-        BrokerConfig(enabled=True, token=TOKEN, registry_ttl_seconds=0.0),
-        agent_lookup=registry,
-        memory_get=memory,
-        capability_get=capability_get,
-        gateway_catalog_get=_ok_gateway_catalog(),
-    )
-    broker_revoked.register_run(ALPHA, "daily_cycle", "s-revoked", tenant_id="tenant-alpha", snapshot_id="snap-revoked")
-    rev = call(broker_revoked, "persona_capability_snapshot", {}, agent=ALPHA, run_id="r-rev",
-               session_key="agent:persona-alpha:openai-user:s-revoked")
-    assert rev.status_code == 200
-    assert rev.body["result"]["effective"] == []
-    assert rev.body["result"]["owner_status"] == "revoked"
-    assert rev.body["result"]["catalog_status"] == "unavailable"
-
-    # 4. V04: Gateway reports drifted schema_digest -> that tool is downgraded to unknown_or_degraded.
+    # 2. V04: Gateway reports drifted schema_digest -> that tool is downgraded to unknown_or_degraded.
     drifted_tools = [
         _runtime_tool_descriptor(
             t,
@@ -1374,11 +1335,18 @@ def test_p0b_degraded_owner_gateway_revocation_and_pin_drift_fail_closed(tmp_pat
         )
         for t in PERSONA_AGENT_TOOL_PROFILE["allow"]
     ]
+    owner_toggle = {"fail": False}
+
+    def toggleable_owner(persona_id: str, *, tenant_id: str, run_purpose: str = "daily_cycle", snapshot_id: str | None = None):
+        if owner_toggle["fail"]:
+            raise CapabilityCallError(503, "persona_owner_unreachable")
+        return capability_get(persona_id, tenant_id=tenant_id, run_purpose=run_purpose, snapshot_id=snapshot_id)
+
     broker_drift = PersonaToolBroker(
         BrokerConfig(enabled=True, token=TOKEN, registry_ttl_seconds=0.0),
         agent_lookup=registry,
         memory_get=memory,
-        capability_get=capability_get,
+        capability_get=toggleable_owner,
         gateway_catalog_get=_ok_gateway_catalog(tools=drifted_tools),
     )
     broker_drift.register_run(ALPHA, "daily_cycle", "s-drift", tenant_id="tenant-alpha", snapshot_id="snap-pinned")
@@ -1389,6 +1357,44 @@ def test_p0b_degraded_owner_gateway_revocation_and_pin_drift_fail_closed(tmp_pat
     assert "persona_memory_recall" not in {e["capability_id"] for e in drift.body["result"]["effective"]}
     drifted_entry = next(u for u in drift.body["result"]["unknown_or_degraded"] if u["capability_id"] == "persona_memory_recall")
     assert drifted_entry["invocable"] is False and drifted_entry["reason"] == "schema_digest_mismatch"
+
+    # 3. Persona owner unavailable -> new registration AND existing session tool entry fail closed 503.
+    owner_toggle["fail"] = True
+    with pytest.raises(BrokerRefusal) as down_reg_exc:
+        broker_drift.register_run(ALPHA, "daily_cycle", "s-own-down", tenant_id="tenant-alpha", snapshot_id="snap-pinned")
+    assert down_reg_exc.value.status_code == 503 and down_reg_exc.value.reason == "capability_owner_unavailable"
+    own_down = call(broker_drift, "persona_capability_snapshot", {}, agent=ALPHA, run_id="r-drift",
+                    session_key="agent:persona-alpha:openai-user:s-drift")
+    assert own_down.status_code == 503 and own_down.body["reason"] == "capability_owner_unavailable"
+    own_down_mem = call(broker_drift, "persona_memory_recall", {"query": "x"}, agent=ALPHA, run_id="r-drift",
+                        session_key="agent:persona-alpha:openai-user:s-drift")
+    assert own_down_mem.status_code == 503 and own_down_mem.body["reason"] == "capability_owner_unavailable"
+    owner_toggle["fail"] = False
+
+    # 4. Chronological revocation (newer snapshot revokes access) -> new registrations (including
+    #    historical snapshot_id="snap-pinned") AND existing sessions immediately refuse 403.
+    upsert_snap(
+        snapshot_id="snap-revoked",
+        persona_id=ALPHA,
+        tenant_id="tenant-alpha",
+        generated_at="2026-12-01T02:00:00Z",
+        metadata={"profile_revision": "rev-2", "access_status": "revoked"},
+    )
+    for bad_snap in (None, "snap-pinned", "snap-revoked"):
+        with pytest.raises(BrokerRefusal) as rev_reg_exc:
+            broker_drift.register_run(
+                ALPHA, "daily_cycle", f"s-rev-reg-{bad_snap}", tenant_id="tenant-alpha", snapshot_id=bad_snap
+            )
+        assert rev_reg_exc.value.status_code == 403 and rev_reg_exc.value.reason == "capability_access_revoked"
+    rev_snap_call = call(broker_drift, "persona_capability_snapshot", {}, agent=ALPHA, run_id="r-drift",
+                         session_key="agent:persona-alpha:openai-user:s-drift")
+    assert rev_snap_call.status_code == 403 and rev_snap_call.body["reason"] == "capability_access_revoked"
+    rev_mem_call = call(broker_drift, "persona_memory_recall", {"query": "x"}, agent=ALPHA, run_id="r-drift",
+                        session_key="agent:persona-alpha:openai-user:s-drift")
+    assert rev_mem_call.status_code == 403 and rev_mem_call.body["reason"] == "capability_access_revoked"
+    # Historical receipt remains immutable in Persona owner.
+    assert cap_owner.get("snap-pinned").generated_at == "2026-12-01T01:00:00Z"
+    assert cap_owner.get("snap-pinned").metadata["profile_revision"] == "rev-1"
 
 
 def test_p0b_forged_identity_purpose_guard_legacy_profile_and_pagination_cursor(tmp_path, monkeypatch):
@@ -1924,21 +1930,39 @@ def test_http_adapter_entry_genuine_persona_owner_readback_and_gateway_catalog(t
         )
         gateway_state["plugin_enabled"] = True
 
-        # 5. Persona owner unavailable -> fails closed with owner_status=unavailable and effective=[].
+        # 5. Persona owner unavailable -> fails closed at tool entry and new registration (503).
         owner_down["fail"] = True
         own_down = _invoke_snapshot(ALPHA, "agent:persona-alpha:openai-user:s-alpha-rev1", "run-a1", "tc-own-down", {})
-        assert own_down.status_code == 200
-        assert own_down.json()["result"]["owner_status"] == "unavailable"
-        assert own_down.json()["result"]["effective"] == []
+        assert own_down.status_code == 503
+        assert own_down.json()["reason"] == "capability_owner_unavailable"
+        r_down_reg = adapter_client.post(
+            "/api/openclaw-adapter/agents/persona-tools/runs",
+            headers=svc_headers,
+            json={"persona_id": ALPHA, "purpose": "daily_cycle", "session_user": "s-down-reg", "tenant_id": "tenant-alpha", "snapshot_id": "snap-alpha-v1"},
+        )
+        assert r_down_reg.status_code == 503 and r_down_reg.json()["reason"] == "capability_owner_unavailable"
         owner_down["fail"] = False
 
-        # 6. Persona suspended / revoked in Persona owner -> effective=[] and owner_status=revoked.
+        # 6. Persona suspended / revoked in Persona owner -> tool entry and new registration fail closed (403);
+        #    owner action-capability readback preserves frozen snapshot_id/revision/source_refs with executable=False.
         rec = persona_owner._records.get(ALPHA)
         persona_owner._records.compare_and_set(ALPHA, rec, dict(rec, status="suspended"))
         revoked = _invoke_snapshot(ALPHA, "agent:persona-alpha:openai-user:s-alpha-rev1", "run-a1", "tc-revoked", {})
-        assert revoked.status_code == 200
-        assert revoked.json()["result"]["owner_status"] == "revoked"
-        assert revoked.json()["result"]["effective"] == []
+        assert revoked.status_code == 403
+        assert revoked.json()["reason"] == "daily_cycle_not_authorized"
+        assert revoked.json()["message"] == "persona_not_active"
+        owner_readback_suspended = persona_client.get(
+            f"/api/personas/{ALPHA}/action-capability",
+            params={"run_purpose": "daily_cycle", "snapshot_id": "snap-alpha-v1"},
+            headers={"Authorization": "Bearer persona-svc-secret", "X-Tenant-Id": "tenant-alpha"},
+        )
+        assert owner_readback_suspended.status_code == 200
+        susp_body = owner_readback_suspended.json()
+        assert susp_body["status"] == "suspended" and susp_body["executable"] is False
+        assert susp_body["effective_tools"] == [] and susp_body["requestable_capabilities"] == []
+        assert susp_body["snapshot_id"] == "snap-alpha-v1"
+        assert susp_body["profile_revision"] == "persona-tool-profile-v2:rev1"
+        assert susp_body["source_refs"] == ["owner:persona:snap-alpha-v1"]
 
 
 def test_p0b_production_gateway_reader_enforces_full_policy_and_runtime_evidence(tmp_path, monkeypatch):
@@ -2346,18 +2370,21 @@ def test_p0b_store_prunes_expired_runs_and_calls_and_enforces_hard_caps(tmp_path
     assert _counts() == (0, 0)
     assert broker.run_record(reg1["run_ref"]) is None
 
-    # 2b. Expiry followed directly by next registration (without prior readback/lookup) also prunes.
+    # 2b. Revocation immediately refuses existing session calls (and new registration);
+    #     TTL expiry followed directly by next active registration prunes the expired run & refusal row.
     reg_rev = broker.register_run(ALPHA, "daily_cycle", "s-rev", tenant_id="tenant-a", snapshot_id="snap-bound-1")
     cap_state.update(access_status="revoked", status="downgraded_access", executable=False,
                      denial_reasons=["capability_access_revoked"])
     rev_resp = call(broker, "persona_capability_snapshot", {}, agent=ALPHA, run_id="r-rev",
                     session_key="agent:persona-alpha:openai-user:s-rev")
-    assert rev_resp.status_code == 200
-    assert rev_resp.body["result"]["owner_status"] == "revoked"
-    assert rev_resp.body["result"]["effective"] == []
-    assert all(u["invocable"] is False for u in rev_resp.body["result"]["unknown_or_degraded"])
+    assert rev_resp.status_code == 403
+    assert rev_resp.body["reason"] == "capability_access_revoked"
+    with pytest.raises(BrokerRefusal) as rev_reg_exc:
+        broker.register_run(ALPHA, "daily_cycle", "s-rev-blocked", tenant_id="tenant-a", snapshot_id="snap-bound-1")
+    assert rev_reg_exc.value.status_code == 403 and rev_reg_exc.value.reason == "capability_access_revoked"
     assert _counts() == (1, 1)
 
+    cap_state.update(access_status="active", status="allowed", executable=True, denial_reasons=[])
     now[0] += 61.0
     reg2 = broker.register_run(ALPHA, "daily_cycle", "s-ttl-2", tenant_id="tenant-a", snapshot_id="snap-bound-1")
     assert _counts() == (1, 0)
@@ -3339,13 +3366,13 @@ def test_prereq_p0b_fail_closed_negatives_stale_missing_split_version_revocation
         assert r_gw.body["result"]["effective"] == []
         gw_down["fail"] = False
 
-        # 12. Persona revoked -> fails closed even with valid plugin_runtime.
+        # 12. Persona revoked -> fails closed at tool entry even with valid plugin_runtime.
         rec = persona_owner._records.get(ALPHA)
         persona_owner._records.compare_and_set(ALPHA, rec, dict(rec, status="suspended"))
         r_rev = _snap("tc-revoked", hook_rt=_valid_hook(), call_rt=_valid_call())
-        assert r_rev.status_code == 200
-        assert r_rev.body["result"]["owner_status"] == "revoked"
-        assert r_rev.body["result"]["effective"] == []
+        assert r_rev.status_code == 403
+        assert r_rev.body["reason"] == "daily_cycle_not_authorized"
+        assert r_rev.body["message"] == "persona_not_active"
 
 
 def test_p0b_research_readonly_second_tenant_end_to_end_owner_adapter_broker_and_direct_refusals(
@@ -3417,8 +3444,15 @@ def test_p0b_research_readonly_second_tenant_end_to_end_owner_adapter_broker_and
         json={"actor_id": "operator-bff", "target_state": "research_only"},
     ).status_code == 200
 
-    # Upsert two revisions (v1 and v2) for BETA_RO with tenant-scoped requestable items + hidden leaks.
-    def _put_ro_snap(snap_id: str, *, requestable: List[Dict[str, Any]], access_status: str = "active", rev: str = "ro-rev-1"):
+    # Upsert revisions in chronological order (v1 -> v2; revoked is written later after v1/v2 sessions are verified).
+    def _put_ro_snap(
+        snap_id: str,
+        *,
+        requestable: List[Dict[str, Any]],
+        access_status: str = "active",
+        rev: str = "ro-rev-1",
+        generated_at: str = "2026-12-04T00:00:00Z",
+    ):
         resp = persona_client.put(
             f"/api/personas/{BETA_RO}/capability-snapshots/{snap_id}",
             headers=svc_hdr,
@@ -3430,7 +3464,7 @@ def test_p0b_research_readonly_second_tenant_end_to_end_owner_adapter_broker_and
                 "effective_tools": [PERSONA_CAPABILITY_SNAPSHOT_TOOL],
                 "effective_workflows": ["research_readonly"],
                 "restrictions": ["read_only", "no_trading", "no_proposal_submit", "no_shared_memory"],
-                "generated_at": "2026-12-04T00:00:00Z",
+                "generated_at": generated_at,
                 "source_refs": [f"persona-owner://{snap_id}"],
                 "metadata": {
                     "scope": "research_readonly",
@@ -3468,6 +3502,7 @@ def test_p0b_research_readonly_second_tenant_end_to_end_owner_adapter_broker_and
             },
         ],
         rev="ro-rev-1",
+        generated_at="2026-12-04T00:00:00Z",
     )
     _put_ro_snap(
         "cap-beta-ro-v2",
@@ -3490,8 +3525,8 @@ def test_p0b_research_readonly_second_tenant_end_to_end_owner_adapter_broker_and
             },
         ],
         rev="ro-rev-2",
+        generated_at="2026-12-04T01:00:00Z",
     )
-    _put_ro_snap("cap-beta-ro-revoked", requestable=[], access_status="revoked", rev="ro-rev-3")
 
     ro_profile = persona_research_readonly_runtime_policy()["tools"]
     agents_by_id = {
@@ -3616,13 +3651,6 @@ def test_p0b_research_readonly_second_tenant_end_to_end_owner_adapter_broker_and
             json={"persona_id": BETA_RO, "purpose": PURPOSE_RESEARCH_READONLY, "session_user": "s-xt", "tenant_id": "tenant-alpha", "snapshot_id": "cap-beta-ro-v1"},
         )
         assert r_xtenant.status_code == 404 and r_xtenant.json()["reason"] == "capability_snapshot_not_found"
-        # Revoked snapshot cannot register.
-        r_rev_reg = client.post(
-            "/api/openclaw-adapter/agents/persona-tools/runs",
-            headers=svc_adapter_hdrs,
-            json={"persona_id": BETA_RO, "purpose": PURPOSE_RESEARCH_READONLY, "session_user": "s-rev-reg", "tenant_id": "tenant-beta", "snapshot_id": "cap-beta-ro-revoked"},
-        )
-        assert r_rev_reg.status_code == 403 and r_rev_reg.json()["reason"] == "research_readonly_not_authorized"
 
         # 2. Register two-tenant sessions: tenant-alpha ordinary daily_cycle + tenant-beta research_readonly v1 & v2.
         reg_alpha = client.post(
@@ -3806,7 +3834,8 @@ def test_p0b_research_readonly_second_tenant_end_to_end_owner_adapter_broker_and
         c_forged = _invoke_ro("s-beta-1", "r-beta-1", "tc-b1-forged", {"tenant_id": "tenant-alpha"})
         assert c_forged.status_code == 422 and c_forged.json()["reason"] == "invalid_parameters"
 
-        # 6. Gateway outage fails closed; persona suspension immediately revokes active session & blocks new registration.
+        # 6. Gateway outage fails closed; chronological snapshot revocation and persona suspension
+        #    immediately revoke existing v1/v2 sessions and block new registration even by historical snapshot_id.
         gw_down["fail"] = True
         c_gw_down = _invoke_ro("s-beta-2", "r-beta-2", "tc-b2-gwdown", {})
         assert c_gw_down.status_code == 200
@@ -3814,18 +3843,97 @@ def test_p0b_research_readonly_second_tenant_end_to_end_owner_adapter_broker_and
         assert c_gw_down.json()["result"]["effective"] == []
         gw_down["fail"] = False
 
+        # Chronological revocation via newer revoked snapshot (reproduces live two-tenant finding).
+        _put_ro_snap(
+            "cap-beta-ro-revoked",
+            requestable=[],
+            access_status="revoked",
+            rev="ro-rev-3",
+            generated_at="2026-12-04T02:00:00Z",
+        )
+        # Owner action-capability readback for historical v1 & v2 preserves bound snapshot_id/revision/source_refs
+        # while enforcing current revocation (executable=False, effective_tools=[], requestable=[]).
+        for hist_id, hist_rev in (("cap-beta-ro-v1", "ro-rev-1"), ("cap-beta-ro-v2", "ro-rev-2")):
+            rb = persona_client.get(
+                f"/api/personas/{BETA_RO}/action-capability",
+                params={"run_purpose": PURPOSE_RESEARCH_READONLY, "snapshot_id": hist_id},
+                headers=persona_svc_headers("tenant-beta"),
+            )
+            assert rb.status_code == 200
+            rb_body = rb.json()
+            assert rb_body["status"] == "downgraded_access"
+            assert rb_body["reason"] == "capability_access_revoked"
+            assert rb_body["access_status"] == "revoked"
+            assert rb_body["executable"] is False
+            assert rb_body["effective_tools"] == []
+            assert rb_body["requestable_capabilities"] == []
+            assert rb_body["snapshot_id"] == hist_id
+            assert rb_body["profile_revision"] == hist_rev
+            assert rb_body["source_refs"] == [f"persona-owner://{hist_id}"]
+            assert rb_body["snapshot_binding"] == "explicit_snapshot_id"
+            assert rb_body["current_snapshot_id"] == "cap-beta-ro-revoked"
+            # Raw immutable historical snapshot record remains untouched for audit readback.
+            raw_hist = persona_client.get(
+                f"/api/capability-snapshots/{hist_id}",
+                headers=persona_svc_headers("tenant-beta"),
+            )
+            assert raw_hist.status_code == 200
+            assert raw_hist.json()["effective_tools"] == [PERSONA_CAPABILITY_SNAPSHOT_TOOL]
+            assert raw_hist.json()["metadata"]["profile_revision"] == hist_rev
+
+        # Existing active sessions s-beta-1 (v1) and s-beta-2 (v2) are immediately refused at /authorize.
+        for su, rid, tc in (("s-beta-1", "r-beta-1", "tc-b1-revoked"), ("s-beta-2", "r-beta-2", "tc-b2-revoked")):
+            sk = f"agent:{BETA_RO}:openresponses-user:{su}"
+            ar_rev = client.post(
+                "/internal/persona-tools/v1/authorize",
+                headers=broker_hdrs,
+                json={
+                    "tool": PERSONA_CAPABILITY_SNAPSHOT_TOOL,
+                    "agent_id": BETA_RO,
+                    "run_id": rid,
+                    "session_key": sk,
+                    "tool_call_id": tc,
+                    "params": {},
+                },
+            )
+            assert ar_rev.status_code == 403
+            assert ar_rev.json()["reason"] == "research_readonly_not_authorized"
+            assert ar_rev.json()["message"] == "capability_access_revoked"
+
+        # New registration refuses latest AND explicit historical v1/v2/revoked snapshot_ids.
+        for idx, snap_req in enumerate((None, "cap-beta-ro-v1", "cap-beta-ro-v2", "cap-beta-ro-revoked")):
+            body_reg: Dict[str, Any] = {
+                "persona_id": BETA_RO,
+                "purpose": PURPOSE_RESEARCH_READONLY,
+                "session_user": f"s-beta-rev-reg-{idx}",
+                "tenant_id": "tenant-beta",
+            }
+            if snap_req is not None:
+                body_reg["snapshot_id"] = snap_req
+            r_rev_reg = client.post(
+                "/api/openclaw-adapter/agents/persona-tools/runs",
+                headers=svc_adapter_hdrs,
+                json=body_reg,
+            )
+            assert r_rev_reg.status_code == 403
+            assert r_rev_reg.json()["reason"] == "research_readonly_not_authorized"
+            assert r_rev_reg.json()["message"] == "capability_access_revoked"
+
+        # Persona suspension also stays refused fail-closed while Tenant A ordinary persona stays unaffected.
         rec_ro = persona_owner._records.get(BETA_RO)
         persona_owner._records.compare_and_set(BETA_RO, rec_ro, dict(rec_ro, status="suspended"))
-        c_rev = _invoke_ro("s-beta-2", "r-beta-2", "tc-b2-revoked", {})
-        assert c_rev.status_code == 200
-        assert c_rev.json()["result"]["owner_status"] == "revoked"
-        assert c_rev.json()["result"]["effective"] == []
-        r_after_rev = client.post(
+        r_after_susp = client.post(
             "/api/openclaw-adapter/agents/persona-tools/runs",
             headers=svc_adapter_hdrs,
             json={"persona_id": BETA_RO, "purpose": PURPOSE_RESEARCH_READONLY, "session_user": "s-beta-3", "tenant_id": "tenant-beta", "snapshot_id": "cap-beta-ro-v2"},
         )
-        assert r_after_rev.status_code == 403 and r_after_rev.json()["reason"] == "research_readonly_not_authorized"
+        assert r_after_susp.status_code == 403 and r_after_susp.json()["reason"] == "research_readonly_not_authorized"
+        alpha_still_ok = persona_client.get(
+            f"/api/personas/{ALPHA}/action-capability",
+            params={"run_purpose": "daily_cycle", "snapshot_id": "snap-alpha-daily-v1"},
+            headers=persona_svc_headers("tenant-alpha"),
+        )
+        assert alpha_still_ok.status_code == 200 and alpha_still_ok.json()["status"] == "allowed"
         assert PERSONA_RESEARCH_READONLY_TOOL_PROFILE["allow"] == [PERSONA_CAPABILITY_SNAPSHOT_TOOL]
         assert "read" in PERSONA_RESEARCH_READONLY_TOOL_PROFILE["deny"]
         with pytest.raises(BrokerRefusal) as read_exc:
@@ -4703,3 +4811,268 @@ def test_p0b_single_ws_gateway_catalog_multiplexes_rpcs_with_real_ed25519_and_la
         stop_evt.set()
         srv.close()
         thread.join(timeout=3)
+
+
+def test_p0b_chronological_current_authority_widening_narrowing_expiry_revocation_outage_and_frozen_history(
+    tmp_path, monkeypatch
+):
+    """Chronological P0-B proof aligning 04_CAPABILITY_AND_TOOL_CONTRACTS §4 and 05_SECURITY_AND_GOVERNANCE §3.
+
+    Proves across real Persona write_owner + PersonaPolicyResolver + PersonaToolBroker:
+    1. Grant (v1): session s1 bound to v1 (4 tools, no mental_model_read) succeeds on granted tools and
+       refuses ungranted mental_model_read at tool entry (403 tool_not_authorized_by_owner).
+    2. Revision widening (v2): adds mental_model_read + req-v2. Session s2 (v2) gets mental_model_read + req-v2;
+       session s1 (v1) remains capped at v1 (still no mental_model_read in projection OR tool entry, no req-v2).
+    3. Revision narrowing (v3): drops mental_model_read + req-v2. Session s2 (bound to v2) immediately loses
+       mental_model_read in BOTH capability projection (unknown_or_degraded/revoked) AND tool entry (403),
+       while keeping snapshot_id=v2, profile_revision=rev-2, and still-authorized recall.
+    4. Revision pin drift (v3b): conflicting tool_pin digest across revisions marks recall degraded (invocable=False).
+    5. Expiry (v4): expired current snapshot immediately refuses existing sessions AND new registration (even
+       with explicit historical snapshot_id=v1/v2) with 403 capability_expired.
+    6. Owner outage: refuses new registration AND existing session tool entry with 503 capability_owner_unavailable.
+    7. Revocation (v5): revoked current snapshot refuses existing sessions, new registrations by historical ID,
+       and consultation action-capability; raw historical snapshots remain immutable; snapshot /call makes 1 owner read.
+    """
+    from persona_tool_broker import CapabilityCallError, DEFAULT_RUN_LIMITS, PERSONA_CAPABILITY_SNAPSHOT_TOOL
+
+    persona_client, _, cap_owner, upsert_snap, raw_cap_get, persona_svc_headers = _seed_persona_owner_app(
+        tmp_path, monkeypatch
+    )
+    owner_down = {"fail": False}
+    owner_read_log: List[tuple[str, str, str, Optional[str]]] = []
+
+    def tracked_cap_get(
+        persona_id: str,
+        *,
+        tenant_id: str,
+        run_purpose: str = "daily_cycle",
+        snapshot_id: str | None = None,
+    ) -> Dict[str, Any]:
+        owner_read_log.append((persona_id, tenant_id, run_purpose, snapshot_id))
+        if owner_down["fail"]:
+            raise CapabilityCallError(503, "persona_owner_unreachable")
+        return raw_cap_get(persona_id, tenant_id=tenant_id, run_purpose=run_purpose, snapshot_id=snapshot_id)
+
+    registry, memory = Registry(), Memory()
+    broker = PersonaToolBroker(
+        BrokerConfig(
+            enabled=True,
+            token=TOKEN,
+            registry_ttl_seconds=0.0,
+            limits={**DEFAULT_RUN_LIMITS, PERSONA_CAPABILITY_SNAPSHOT_TOOL: 30, "persona_memory_recall": 30},
+        ),
+        agent_lookup=registry,
+        memory_get=memory,
+        capability_get=tracked_cap_get,
+        gateway_catalog_get=_ok_gateway_catalog(),
+    )
+
+    # 1. Grant v1 (4 tools: no persona_mental_model_read; requestable=[req-v1]).
+    upsert_snap(
+        snapshot_id="snap-chron-v1",
+        persona_id=ALPHA,
+        tenant_id="tenant-alpha",
+        generated_at="2026-12-04T01:00:00Z",
+        effective_tools=["read", "persona_memory_recall", "persona_capability_snapshot", "persona_proposal_submit"],
+        metadata={
+            "profile_revision": "rev-1",
+            "tool_pins": {
+                "persona_memory_recall": {
+                    "schema_digest": "sha256:runtime-persona_memory_recall-v1",
+                    "server_id": "pantheon-persona-tools",
+                }
+            },
+            "requestable_capabilities": [
+                {"capability_id": "req-v1", "name": "Req V1", "disclosable": True, "tenant_id": "tenant-alpha"},
+            ],
+        },
+    )
+    reg_s1 = broker.register_run(ALPHA, "daily_cycle", "s-chron-1", tenant_id="tenant-alpha")
+    assert reg_s1["snapshot_id"] == "snap-chron-v1"
+    sk1 = "agent:persona-alpha:openai-user:s-chron-1"
+    # Verify snapshot call makes exactly 1 owner HTTP read during /call (reusing prefetched owner payload).
+    owner_read_log.clear()
+    a_s1 = broker.handle(
+        authorization=f"Bearer {TOKEN}",
+        body={"tool": "persona_capability_snapshot", "agent_id": ALPHA, "run_id": "r-c1", "session_key": sk1, "tool_call_id": "tc-c1-1", "params": {}},
+        authorize_only=True,
+    )
+    assert a_s1.status_code == 200
+    assert "persona_mental_model_read" not in a_s1.body["allowed_tools"]
+    assert a_s1.body["allow_native_read"] is True
+    assert len(owner_read_log) == 1
+    owner_read_log.clear()
+    c_s1 = broker.handle(
+        authorization=f"Bearer {TOKEN}",
+        body={"tool": "persona_capability_snapshot", "agent_id": ALPHA, "run_id": "r-c1", "session_key": sk1, "tool_call_id": "tc-c1-1", "params": {}},
+    )
+    assert c_s1.status_code == 200
+    assert len(owner_read_log) == 1  # single owner HTTP read, no duplicate call inside _capability_snapshot
+    assert "persona_mental_model_read" not in {e["capability_id"] for e in c_s1.body["result"]["effective"]}
+    # Tool entry also enforces v1 ceiling: mental_model_read is refused 403.
+    mm_s1 = call(broker, "persona_mental_model_read", {}, agent=ALPHA, run_id="r-c1", session_key=sk1)
+    assert mm_s1.status_code == 403 and mm_s1.body["reason"] == "tool_not_authorized_by_owner"
+
+    # 2. Revision widening v2 (adds persona_mental_model_read + req-v2).
+    upsert_snap(
+        snapshot_id="snap-chron-v2",
+        persona_id=ALPHA,
+        tenant_id="tenant-alpha",
+        generated_at="2026-12-04T02:00:00Z",
+        effective_tools=list(PERSONA_AGENT_TOOL_PROFILE["allow"]),
+        metadata={
+            "profile_revision": "rev-2",
+            "tool_pins": {
+                "persona_memory_recall": {
+                    "schema_digest": "sha256:runtime-persona_memory_recall-v1",
+                    "server_id": "pantheon-persona-tools",
+                }
+            },
+            "requestable_capabilities": [
+                {"capability_id": "req-v1", "name": "Req V1", "disclosable": True, "tenant_id": "tenant-alpha"},
+                {"capability_id": "req-v2", "name": "Req V2", "disclosable": True, "tenant_id": "tenant-alpha"},
+            ],
+        },
+    )
+    reg_s2 = broker.register_run(ALPHA, "daily_cycle", "s-chron-2", tenant_id="tenant-alpha")
+    assert reg_s2["snapshot_id"] == "snap-chron-v2"
+    sk2 = "agent:persona-alpha:openai-user:s-chron-2"
+    # Session s2 (v2) can call mental_model_read and sees req-v2.
+    assert call(broker, "persona_mental_model_read", {}, agent=ALPHA, run_id="r-c2", session_key=sk2).status_code == 200
+    snap_s2_v2 = call(broker, "persona_capability_snapshot", {}, agent=ALPHA, run_id="r-c2", session_key=sk2)
+    assert snap_s2_v2.status_code == 200
+    assert [r["capability_id"] for r in snap_s2_v2.body["result"]["requestable"]] == ["req-v1", "req-v2"]
+    # Session s1 (v1) STILL stays capped at v1 (does NOT gain mental_model_read or req-v2).
+    snap_s1_after_v2 = call(broker, "persona_capability_snapshot", {}, agent=ALPHA, run_id="r-c1", session_key=sk1)
+    assert snap_s1_after_v2.status_code == 200
+    assert snap_s1_after_v2.body["result"]["snapshot_id"] == "snap-chron-v1"
+    assert snap_s1_after_v2.body["result"]["profile_revision"] == "rev-1"
+    assert "persona_mental_model_read" not in {e["capability_id"] for e in snap_s1_after_v2.body["result"]["effective"]}
+    assert [r["capability_id"] for r in snap_s1_after_v2.body["result"]["requestable"]] == ["req-v1"]
+    assert call(broker, "persona_mental_model_read", {}, agent=ALPHA, run_id="r-c1", session_key=sk1).status_code == 403
+
+    # 3. Revision narrowing v3 (drops persona_mental_model_read and req-v2).
+    upsert_snap(
+        snapshot_id="snap-chron-v3",
+        persona_id=ALPHA,
+        tenant_id="tenant-alpha",
+        generated_at="2026-12-04T03:00:00Z",
+        effective_tools=["read", "persona_memory_recall", "persona_capability_snapshot", "persona_proposal_submit"],
+        metadata={
+            "profile_revision": "rev-3",
+            "tool_pins": {
+                "persona_memory_recall": {
+                    "schema_digest": "sha256:runtime-persona_memory_recall-v1",
+                    "server_id": "pantheon-persona-tools",
+                }
+            },
+            "requestable_capabilities": [
+                {"capability_id": "req-v1", "name": "Req V1", "disclosable": True, "tenant_id": "tenant-alpha"},
+            ],
+        },
+    )
+    # Session s2 (bound to v2) immediately loses mental_model_read in projection AND tool entry.
+    snap_s2_narrow = call(broker, "persona_capability_snapshot", {}, agent=ALPHA, run_id="r-c2", session_key=sk2)
+    assert snap_s2_narrow.status_code == 200
+    narrow_res = snap_s2_narrow.body["result"]
+    assert narrow_res["snapshot_id"] == "snap-chron-v2" and narrow_res["profile_revision"] == "rev-2"
+    assert narrow_res["catalog_status"] == "partial"
+    assert "persona_mental_model_read" not in {e["capability_id"] for e in narrow_res["effective"]}
+    narrowed_item = next(u for u in narrow_res["unknown_or_degraded"] if u["capability_id"] == "persona_mental_model_read")
+    assert narrowed_item["invocable"] is False and narrowed_item["availability_status"] == "revoked"
+    assert narrowed_item["reason"] == "capability_narrowed_by_current_owner"
+    assert [r["capability_id"] for r in narrow_res["requestable"]] == ["req-v1"]
+    mm_s2_narrow = call(broker, "persona_mental_model_read", {}, agent=ALPHA, run_id="r-c2", session_key=sk2)
+    assert mm_s2_narrow.status_code == 403 and mm_s2_narrow.body["reason"] == "tool_not_authorized_by_owner"
+    # Still-authorized recall continues to succeed on s2.
+    assert call(broker, "persona_memory_recall", {"query": "still-ok"}, agent=ALPHA, run_id="r-c2", session_key=sk2).status_code == 200
+
+    # 4. Cross-revision pin drift v3b (different schema_digest pin) degrades recall in projection.
+    upsert_snap(
+        snapshot_id="snap-chron-v3b",
+        persona_id=ALPHA,
+        tenant_id="tenant-alpha",
+        generated_at="2026-12-04T03:30:00Z",
+        effective_tools=["read", "persona_memory_recall", "persona_capability_snapshot", "persona_proposal_submit"],
+        metadata={
+            "profile_revision": "rev-3b",
+            "tool_pins": {
+                "persona_memory_recall": {
+                    "schema_digest": "sha256:drifted-in-v3b",
+                    "server_id": "pantheon-persona-tools",
+                }
+            },
+        },
+    )
+    snap_s2_pin = call(broker, "persona_capability_snapshot", {}, agent=ALPHA, run_id="r-c2", session_key=sk2)
+    assert snap_s2_pin.status_code == 200
+    assert "persona_memory_recall" not in {e["capability_id"] for e in snap_s2_pin.body["result"]["effective"]}
+    assert any(
+        u["capability_id"] == "persona_memory_recall" and u["reason"] == "schema_digest_mismatch" and u["invocable"] is False
+        for u in snap_s2_pin.body["result"]["unknown_or_degraded"]
+    )
+
+    # 5. Expiry v4: current expired snapshot immediately blocks existing sessions AND new historical registration.
+    upsert_snap(
+        snapshot_id="snap-chron-v4-expired",
+        persona_id=ALPHA,
+        tenant_id="tenant-alpha",
+        generated_at="2026-12-04T04:00:00Z",
+        effective_tools=list(PERSONA_AGENT_TOOL_PROFILE["allow"]),
+        metadata={"profile_revision": "rev-4", "expires_at": "2020-01-01T00:00:00Z"},
+    )
+    exp_owner = persona_client.get(
+        f"/api/personas/{ALPHA}/action-capability",
+        params={"run_purpose": "daily_cycle", "snapshot_id": "snap-chron-v1"},
+        headers=persona_svc_headers("tenant-alpha"),
+    ).json()
+    assert exp_owner["status"] == "expired_access" and exp_owner["reason"] == "capability_expired"
+    assert exp_owner["executable"] is False and exp_owner["effective_tools"] == []
+    assert exp_owner["snapshot_id"] == "snap-chron-v1" and exp_owner["current_snapshot_id"] == "snap-chron-v4-expired"
+    assert call(broker, "persona_memory_recall", {"query": "expired"}, agent=ALPHA, run_id="r-c1", session_key=sk1).status_code == 403
+    with pytest.raises(BrokerRefusal) as exp_reg:
+        broker.register_run(ALPHA, "daily_cycle", "s-exp-reg", tenant_id="tenant-alpha", snapshot_id="snap-chron-v1")
+    assert exp_reg.value.status_code == 403 and exp_reg.value.reason == "capability_expired"
+
+    # 6. Owner outage -> 503 on both existing sessions and new registration.
+    owner_down["fail"] = True
+    outage_call = call(broker, "persona_memory_recall", {"query": "outage"}, agent=ALPHA, run_id="r-c1", session_key=sk1)
+    assert outage_call.status_code == 503 and outage_call.body["reason"] == "capability_owner_unavailable"
+    with pytest.raises(BrokerRefusal) as outage_reg:
+        broker.register_run(ALPHA, "daily_cycle", "s-outage-reg", tenant_id="tenant-alpha", snapshot_id="snap-chron-v1")
+    assert outage_reg.value.status_code == 503 and outage_reg.value.reason == "capability_owner_unavailable"
+    owner_down["fail"] = False
+
+    # 7. Revocation v5: blocks existing sessions, new historical registrations, and consultation readback;
+    #    raw historical records v1/v2/v3 remain untouched.
+    upsert_snap(
+        snapshot_id="snap-chron-v5-revoked",
+        persona_id=ALPHA,
+        tenant_id="tenant-alpha",
+        generated_at="2026-12-04T05:00:00Z",
+        effective_tools=[],
+        metadata={"profile_revision": "rev-5", "access_status": "revoked"},
+    )
+    for sk_live, rid_live in ((sk1, "r-c1"), (sk2, "r-c2")):
+        for tool_name, tparams in (
+            ("persona_capability_snapshot", {}),
+            ("persona_memory_recall", {"query": "after-revoke"}),
+        ):
+            refused = call(broker, tool_name, tparams, agent=ALPHA, run_id=rid_live, session_key=sk_live)
+            assert refused.status_code == 403 and refused.body["reason"] == "capability_access_revoked"
+    with pytest.raises(BrokerRefusal) as rev_reg:
+        broker.register_run(ALPHA, "daily_cycle", "s-rev-hist", tenant_id="tenant-alpha", snapshot_id="snap-chron-v2")
+    assert rev_reg.value.status_code == 403 and rev_reg.value.reason == "capability_access_revoked"
+    consult_after_rev = persona_client.get(
+        f"/api/personas/{ALPHA}/action-capability",
+        params={"run_purpose": "consultation", "snapshot_id": "snap-chron-v1"},
+        headers=persona_svc_headers("tenant-alpha"),
+    ).json()
+    assert consult_after_rev["status"] == "downgraded_access"
+    assert consult_after_rev["reason"] == "capability_access_revoked"
+    assert consult_after_rev["can_be_assigned"] is False and consult_after_rev["executable"] is False
+    # Immutable historical records untouched.
+    assert cap_owner.get("snap-chron-v1").metadata["profile_revision"] == "rev-1"
+    assert cap_owner.get("snap-chron-v2").metadata["profile_revision"] == "rev-2"
+    assert cap_owner.get("snap-chron-v3").metadata["profile_revision"] == "rev-3"
+    assert "persona_mental_model_read" in cap_owner.get("snap-chron-v2").effective_tools

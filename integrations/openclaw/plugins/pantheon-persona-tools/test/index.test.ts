@@ -607,3 +607,49 @@ test("research_readonly session allows capability_snapshot with observed schema 
   assert.equal(blockedWorkspaceRead?.block, true);
   assert.equal(calls.length, callsBeforeNative);
 });
+
+test("revocation or allow_native_read=false immediately clears cached session authority including native read", async () => {
+  let mode: "active" | "no_native_read" | "revoked" = "active";
+  const { hook } = harness({
+    respond: (call) => {
+      if (call.url.endsWith("/authorize")) {
+        if (mode === "revoked") {
+          return { status: 403, body: { error: "refused", reason: "capability_access_revoked" } };
+        }
+        return {
+          status: 200,
+          body: {
+            allowed: true,
+            persona_id: "persona-alpha",
+            purpose: "daily_cycle",
+            allowed_tools: [TOOL_RECALL, TOOL_CAPABILITY_SNAPSHOT],
+            allow_native_read: mode === "active",
+          },
+        };
+      }
+      return { status: 200, body: { status: "ok", result: {} } };
+    },
+  });
+  const ctx = { agentId: "persona-alpha", sessionKey: "agent:persona-alpha:openresponses-user:s-rev-cache", runId: "run-1" };
+
+  // Active daily_cycle warms cache and permits native read.
+  assert.equal(await hook({ toolName: TOOL_RECALL, params: { query: "q" }, toolCallId: "tc-1" }, ctx), undefined);
+  assert.equal(await hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: "tc-r1" }, ctx), undefined);
+
+  // Narrowed allow_native_read=false blocks native read while recall still works.
+  mode = "no_native_read";
+  assert.equal(await hook({ toolName: TOOL_RECALL, params: { query: "q2" }, toolCallId: "tc-2" }, ctx), undefined);
+  const blockedNarrowRead = await hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: "tc-r2" }, ctx);
+  assert.equal(blockedNarrowRead?.block, true);
+
+  // Re-warm active then revoke: refusal clears cached authority so native read is immediately blocked too.
+  mode = "active";
+  assert.equal(await hook({ toolName: TOOL_RECALL, params: { query: "q3" }, toolCallId: "tc-3" }, ctx), undefined);
+  assert.equal(await hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: "tc-r3" }, ctx), undefined);
+  mode = "revoked";
+  const blockedRev = await hook({ toolName: TOOL_CAPABILITY_SNAPSHOT, params: {}, toolCallId: "tc-4" }, ctx);
+  assert.equal(blockedRev?.block, true);
+  assert.match(blockedRev?.blockReason ?? "", /capability_access_revoked/);
+  const blockedAfterRevRead = await hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: "tc-r4" }, ctx);
+  assert.equal(blockedAfterRevRead?.block, true);
+});
