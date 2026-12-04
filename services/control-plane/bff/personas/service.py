@@ -16253,6 +16253,81 @@ def _pm12_lineage_normalized_records(records: List[Dict[str, Any]]) -> List[Dict
     return out
 
 
+def _pm12_parse_aware_datetime(raw: Any) -> Optional[datetime]:
+    if not isinstance(raw, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed.astimezone(timezone.utc) if parsed.tzinfo is not None else None
+
+
+def _pm12_mark_valuation_identity(raw_marks: Any) -> Any:
+    """Reduce mark_refs to a provenance-free valuation set of (symbol, price, as_of)."""
+    if raw_marks is None:
+        return None
+    if not isinstance(raw_marks, list):
+        return ("raw", type(raw_marks).__name__, json.dumps(raw_marks, sort_keys=True, default=str))
+    normalized: Set[Any] = set()
+    for mark in raw_marks:
+        if not isinstance(mark, dict):
+            normalized.add((1, type(mark).__name__, json.dumps(mark, sort_keys=True, default=str)))
+            continue
+        raw_symbol = mark.get("symbol")
+        symbol_key = (0, raw_symbol) if isinstance(raw_symbol, str) else (1, type(raw_symbol).__name__, repr(raw_symbol))
+        raw_price = mark.get("price")
+        price_num = _pm12_finite_number(raw_price)
+        price_key = (0, float(price_num)) if price_num is not None else (1, type(raw_price).__name__, repr(raw_price))
+        raw_as_of = mark.get("as_of")
+        as_of_dt = _pm12_parse_aware_datetime(raw_as_of)
+        as_of_key = (0, _pm12_iso_z(as_of_dt)) if as_of_dt is not None else (1, type(raw_as_of).__name__, repr(raw_as_of))
+        normalized.add((0, symbol_key, price_key, as_of_key))
+    return tuple(sorted(normalized))
+
+
+def _pm12_quarter_sample_valuation_identity(sample: Dict[str, Any]) -> Dict[str, Any]:
+    """Compare quarter observations by valuation identity, not mark provenance."""
+    identity: Dict[str, Any] = {}
+    for key, value in sample.items():
+        if key in ("event_id", "mark_refs"):
+            continue
+        if key in ("pnl", "equity", "initial_cash"):
+            num = _pm12_finite_number(value)
+            identity[key] = (0, float(num)) if num is not None else (1, type(value).__name__, repr(value))
+        elif key == "period_start_at":
+            dt = _pm12_parse_aware_datetime(value)
+            identity[key] = (0, _pm12_iso_z(dt)) if dt is not None else (1, type(value).__name__, repr(value))
+        elif key == "fill_count":
+            identity[key] = (isinstance(value, bool), value)
+        else:
+            identity[key] = value
+    if "mark_refs" in sample:
+        identity["mark_refs"] = _pm12_mark_valuation_identity(sample.get("mark_refs"))
+    return identity
+
+
+def _pm12_sample_mark_source_refs(sample: Dict[str, Any]) -> List[str]:
+    raw_marks = sample.get("mark_refs")
+    if not isinstance(raw_marks, list):
+        return []
+    refs: Set[str] = set()
+    for mark in raw_marks:
+        if isinstance(mark, dict):
+            source_ref = str(mark.get("source_ref") or "").strip()
+            if source_ref:
+                refs.add(source_ref)
+    return sorted(refs)
+
+
+def _pm12_quarter_sample_sort_key(sample: Dict[str, Any]) -> tuple[tuple[str, ...], str, str]:
+    return (
+        tuple(_pm12_sample_mark_source_refs(sample)),
+        str(sample.get("event_id") or ""),
+        json.dumps(sample, sort_keys=True, separators=(",", ":"), default=str),
+    )
+
+
 def _pm12_quarter_metrics(
     runtime_ids: List[str], records: List[Dict[str, Any]], window: Dict[str, Any],
 ) -> Dict[str, Any]:
@@ -16267,6 +16342,8 @@ def _pm12_quarter_metrics(
     end = _audit_datetime(window["end_exclusive_at"])
     days = (end - start).days
     by_runtime: Dict[str, Dict[datetime, Dict[str, Any]]] = {rid: {} for rid in runtime_ids}
+    identity_by_point: Dict[str, Dict[datetime, Dict[str, Any]]] = {rid: {} for rid in runtime_ids}
+    mark_source_refs_by_point: Dict[str, Dict[datetime, Set[str]]] = {rid: {} for rid in runtime_ids}
     reasons: List[str] = []
     post_close_failures: List[str] = []
     evidence: List[Dict[str, Any]] = []
@@ -16284,12 +16361,7 @@ def _pm12_quarter_metrics(
             if not isinstance(sample, dict):
                 reasons.append("malformed_quarter_observation")
                 continue
-            raw_at = sample.get("as_of")
-            try:
-                parsed = datetime.fromisoformat(str(raw_at).replace("Z", "+00:00"))
-                at = parsed.astimezone(timezone.utc) if parsed.tzinfo else None
-            except ValueError:
-                at = None
+            at = _pm12_parse_aware_datetime(sample.get("as_of"))
             if at is None:
                 reasons.append("invalid_observation_timezone")
                 continue
@@ -16316,17 +16388,37 @@ def _pm12_quarter_metrics(
                     or not math.isclose(equity, capital + pnl, rel_tol=1e-9, abs_tol=1e-6)):
                 reasons.append(str(sample.get("reason") or "invalid_quarter_equity"))
                 continue
-            normalized = {**sample, "as_of": _pm12_iso_z(at)}
+            period_start_dt = _pm12_parse_aware_datetime(sample.get("period_start_at"))
+            normalized = {
+                **sample,
+                "as_of": _pm12_iso_z(at),
+                **(
+                    {"period_start_at": _pm12_iso_z(period_start_dt)}
+                    if period_start_dt is not None
+                    else {}
+                ),
+            }
+            valuation_identity = _pm12_quarter_sample_valuation_identity(normalized)
             previous = by_runtime[runtime_id].get(at)
-            # Event retries may have a new id. Conflicting values, provenance,
-            # or binding generations at one boundary never pick a winner.
-            if previous and (
-                {k: v for k, v in previous.items() if k != "event_id"}
-                != {k: v for k, v in normalized.items() if k != "event_id"}
-            ):
-                reasons.append("ambiguous_quarter_observation")
-            elif previous is None:
+            # Equal valuations at one boundary (same values and same mark
+            # symbol/price/as_of, differing only in event_id or mark provenance)
+            # collapse deterministically while keeping every mark source_ref.
+            # Any real valuation or binding conflict still fails closed.
+            if previous is not None:
+                if identity_by_point[runtime_id][at] != valuation_identity:
+                    reasons.append("ambiguous_quarter_observation")
+                else:
+                    mark_source_refs_by_point[runtime_id][at].update(
+                        _pm12_sample_mark_source_refs(normalized)
+                    )
+                    if _pm12_quarter_sample_sort_key(normalized) < _pm12_quarter_sample_sort_key(previous):
+                        by_runtime[runtime_id][at] = normalized
+            else:
                 by_runtime[runtime_id][at] = normalized
+                identity_by_point[runtime_id][at] = valuation_identity
+                mark_source_refs_by_point[runtime_id][at] = set(
+                    _pm12_sample_mark_source_refs(normalized)
+                )
     observed = sum(bool(samples) for samples in by_runtime.values())
     count = sum(len(samples) for samples in by_runtime.values())
     result: Dict[str, Any] = {
@@ -16407,8 +16499,27 @@ def _pm12_quarter_metrics(
                         "as_of": last["as_of"], "total_trades": fills[-1] - opening_fills,
                         "capital_source": "owner_quarter_opening_equity",
                         "event_id": last.get("event_id")})
-        evidence.extend({"ref_id": f"telemetry-event:{p.get('event_id')}", "source_type": "quarter_equity",
-                         "runtime_id": runtime_id, "observed_at": p["as_of"]} for _, p in ordered)
+        seen_mark_refs: Set[str] = set()
+        for at, p in ordered:
+            mark_refs = sorted(mark_source_refs_by_point[runtime_id].get(at) or ())
+            ev: Dict[str, Any] = {
+                "ref_id": f"telemetry-event:{p.get('event_id')}",
+                "source_type": "quarter_equity",
+                "runtime_id": runtime_id,
+                "observed_at": p["as_of"],
+            }
+            if mark_refs:
+                ev["mark_source_refs"] = mark_refs
+            evidence.append(ev)
+            for mark_source_ref in mark_refs:
+                if mark_source_ref not in seen_mark_refs:
+                    seen_mark_refs.add(mark_source_ref)
+                    evidence.append({
+                        "ref_id": mark_source_ref,
+                        "source_type": "quarter_equity_mark",
+                        "runtime_id": runtime_id,
+                        "observed_at": p["as_of"],
+                    })
     if len(series) > 1 and (
         len({tuple(at for at, _ in points) for points in series}) != 1
         or len({s["currency"] for s in sources}) != 1 or not sources[0]["currency"]

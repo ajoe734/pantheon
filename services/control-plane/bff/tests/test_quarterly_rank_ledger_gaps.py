@@ -238,3 +238,238 @@ def test_lineage_fill_rate_reads_facts_across_bindings():
     assert personas_service._pm12_quarter_metrics(["r"], [record], window)["fill_rate"] == 0.5
     stranger = {**record, "paper_account_lineage_binding_ids": ["bind-2"]}
     assert personas_service._pm12_quarter_metrics(["r"], [stranger], window)["fill_rate"] is None
+
+
+def _marked_observation(
+    runtime_id: str,
+    *,
+    binding_id: str,
+    pnl: float,
+    as_of: str,
+    event_id: str,
+    mark_refs: List[Dict[str, Any]],
+    period_start_at: str = "2026-11-10T07:01:46Z",
+    fill_count: int = 2,
+    currency: str = "TWD",
+) -> Dict[str, Any]:
+    initial_cash = 100000.0
+    return {
+        "schema_version": "quarter_equity.v1",
+        "status": "known",
+        "reason": None,
+        "as_of": as_of,
+        "pnl": pnl,
+        "equity": initial_cash + pnl,
+        "initial_cash": initial_cash,
+        "period_start_at": period_start_at,
+        "currency": currency,
+        "fill_count": fill_count,
+        "valuation_method": "fill_cash_ledger_mark_to_market",
+        "mark_refs": mark_refs,
+        "runtime_id": runtime_id,
+        "binding_id": binding_id,
+        "event_id": event_id,
+    }
+
+
+def _provenance_pair(
+    runtime_id: str,
+    binding_id: str,
+    pnl: float,
+    symbol: str,
+    price: float,
+    *,
+    as_of: str = "2026-12-03T00:00:00Z",
+) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    restart_mark = {
+        "symbol": symbol,
+        "price": price,
+        "as_of": as_of,
+        "source_ref": f"source-ingest://snapshots/mss-{runtime_id}-restart",
+        "observed_at": "2026-12-03T12:21:52Z",
+        "lineage": {
+            "connector_ids": ["twse-rest"],
+            "content_refs": ["content-restart"],
+            "ingest_run_ids": ["run-restart"],
+            "source_ids": ["twse"],
+            "collector_close": False,
+        },
+    }
+    settlement_mark = {
+        "symbol": symbol,
+        "price": price,
+        "as_of": as_of,
+        "source_ref": f"source-ingest://snapshots/mss-{runtime_id}-close",
+        "observed_at": "2026-12-03T23:35:25Z",
+        "lineage": {
+            "connector_ids": ["twse-collector"],
+            "content_refs": ["content-close"],
+            "ingest_run_ids": ["run-close"],
+            "source_ids": ["twse-close"],
+            "collector_close": True,
+        },
+    }
+    restart = _marked_observation(
+        runtime_id, binding_id=binding_id, pnl=pnl, as_of=as_of,
+        event_id=f"evt-{runtime_id}-restart", mark_refs=[restart_mark],
+    )
+    settlement = _marked_observation(
+        runtime_id, binding_id=binding_id, pnl=pnl, as_of=as_of,
+        event_id=f"evt-{runtime_id}-settlement", mark_refs=[settlement_mark],
+    )
+    return restart, settlement
+
+
+def _league_items_by_id(client) -> Dict[str, Dict[str, Any]]:
+    response = client.get("/bff/management/persona-league/rankings", headers=HEADERS)
+    assert response.status_code == 200, response.text
+    block = next(b for b in response.json()["data"]["items"] if b["criteria"] == "overall")
+    return {item["persona_id"]: item for item in block["items"]}
+
+
+def test_equal_valuation_with_different_mark_provenance_ranks_like_league(monkeypatch, tmp_path):
+    # Hosted 2026-12-04 01:45Z shape: restart (12:32Z) and settlement (23:35Z)
+    # both value 2026-12-03T00:00:00Z identically with different mark_refs provenance.
+    inception = "2026-11-10T07:01:46Z"
+    hy_restart, hy_settlement = _provenance_pair("gap-runtime-0", "rb-d2ad01c5", 16957.41, "2330.TW", 1050.0)
+    hy_latest_mark = {
+        "symbol": "2330.TW", "price": 1045.0, "as_of": "2026-12-03T23:36:20Z",
+        "source_ref": "source-ingest://snapshots/mss-hy-latest", "observed_at": "2026-12-03T23:36:20Z",
+    }
+    hy_latest = _marked_observation(
+        "gap-runtime-0", binding_id="rb-d2ad01c5", pnl=16455.28,
+        as_of="2026-12-03T23:36:20Z", event_id="evt-hy-latest", mark_refs=[hy_latest_mark],
+    )
+    qh_restart, qh_settlement = _provenance_pair("gap-runtime-1", "rb-4da67abc", 2564.09, "2317.TW", 200.0)
+    cc_restart, cc_settlement = _provenance_pair("gap-runtime-2", "rb-8d0d3156", -184.95, "2454.TW", 1300.0)
+
+    def summary(binding_id, pnl, pnl_at, obs):
+        return {
+            "collected_at": "2026-12-04T01:45:00Z", "binding_id": binding_id,
+            "drawdown": None, "fill_rate": None, "pnl_currency": "TWD",
+            "pnl": pnl, "initial_cash": 100000.0, "pnl_period_start_at": inception,
+            "pnl_at": pnl_at, "quarter_equity_observations": obs,
+        }
+
+    records = [
+        ("衡岳", summary("rb-d2ad01c5", 16455.28, "2026-12-03T23:36:20Z", [hy_restart, hy_settlement, hy_latest])),
+        ("青禾", summary("rb-4da67abc", 2564.09, "2026-12-03T00:00:00Z", [qh_restart, qh_settlement])),
+        ("澄川", summary("rb-8d0d3156", -184.95, "2026-12-03T00:00:00Z", [cc_restart, cc_settlement])),
+    ]
+    with _client(monkeypatch, tmp_path, records) as client:
+        data = _quarterly(client)
+        league = _league_items_by_id(client)
+
+    items = {item["persona_id"]: item for item in data["items"]}
+    assert [item["persona_id"] for item in data["items"]] == ["衡岳", "青禾", "澄川"]
+    assert {name: items[name]["rank"] for name in items} == {"衡岳": 1, "青禾": 2, "澄川": 3}
+    assert {name: league[name]["rank"] for name in items} == {"衡岳": 1, "青禾": 2, "澄川": 3}
+    assert data["summary"]["ranked_count"] == 3 and data["summary"]["top_persona_id"] == "衡岳"
+    for name in ("衡岳", "青禾", "澄川"):
+        assert items[name]["eligible"] is True and not items[name]["exclusion_codes"]
+        assert items[name]["return_on_capital"] == pytest.approx(league[name]["return_on_capital"])
+    assert items["衡岳"]["return_on_capital"] == pytest.approx(0.1645528)
+    assert items["衡岳"]["metrics"]["drawdown"] == pytest.approx((116957.41 - 116455.28) / 116957.41)
+    assert items["衡岳"]["metrics"]["telemetry_coverage_count"] == 2
+    assert items["青禾"]["metrics"]["telemetry_coverage_count"] == 1
+    assert items["澄川"]["metrics"]["telemetry_coverage_count"] == 1
+
+    # Quarter evidence keeps every distinct mark source_ref of the merged samples.
+    hy_ev_refs = items["衡岳"]["metrics"]["telemetry_evidence_refs"]
+    merged_boundary_ev = next(
+        ref for ref in hy_ev_refs
+        if ref["source_type"] == "quarter_equity" and ref["observed_at"] == "2026-12-03T00:00:00Z"
+    )
+    expected_merged_refs = [
+        "source-ingest://snapshots/mss-gap-runtime-0-close",
+        "source-ingest://snapshots/mss-gap-runtime-0-restart",
+    ]
+    assert merged_boundary_ev["mark_source_refs"] == expected_merged_refs
+    assert set(expected_merged_refs) <= set(items["衡岳"]["evidence_ref_ids"])
+    assert "source-ingest://snapshots/mss-hy-latest" in items["衡岳"]["evidence_ref_ids"]
+
+
+def test_equal_valuation_arrival_order_is_deterministic_for_result_and_evidence(monkeypatch, tmp_path):
+    restart, settlement = _provenance_pair("gap-runtime-0", "rb-d2ad01c5", 16957.41, "2330.TW", 1050.0)
+    # Add a second symbol in reversed order inside mark_refs to confirm set-based mark equality.
+    extra_a = {"symbol": "2317.TW", "price": 200.0, "as_of": "2026-12-03T00:00:00Z",
+               "source_ref": "source-ingest://snapshots/mss-extra-2", "observed_at": "2026-12-03T12:21:52Z"}
+    extra_b = {"symbol": "2317.TW", "price": 200.0, "as_of": "2026-12-03T00:00:00+00:00",
+               "source_ref": "source-ingest://snapshots/mss-extra-1", "observed_at": "2026-12-03T23:35:25Z"}
+    restart = {**restart, "mark_refs": [restart["mark_refs"][0], extra_a]}
+    settlement = {**settlement, "mark_refs": [extra_b, settlement["mark_refs"][0]]}
+
+    def run_order(obs_list):
+        rec = {
+            "collected_at": "2026-12-04T01:45:00Z", "binding_id": "rb-d2ad01c5",
+            "drawdown": None, "fill_rate": None, "pnl_currency": "TWD",
+            "pnl": 16957.41, "initial_cash": 100000.0,
+            "pnl_period_start_at": "2026-11-10T07:01:46Z",
+            "pnl_at": "2026-12-03T00:00:00Z",
+            "quarter_equity_observations": obs_list,
+        }
+        with _client(monkeypatch, tmp_path, [("衡岳", rec)]) as client:
+            return _quarterly(client)["items"][0]
+
+    forward = run_order([restart, settlement])
+    reverse = run_order([settlement, restart])
+    assert forward["rank"] == reverse["rank"] == 1
+    assert forward["return_on_capital"] == reverse["return_on_capital"] == pytest.approx(0.1695741)
+    assert forward["metrics"]["pnl_sources"] == reverse["metrics"]["pnl_sources"]
+    assert forward["metrics"]["pnl_sources"][0]["event_id"] == "evt-gap-runtime-0-settlement"
+    assert forward["metrics"]["telemetry_evidence_refs"] == reverse["metrics"]["telemetry_evidence_refs"]
+    assert forward["evidence_refs"] == reverse["evidence_refs"]
+    assert forward["evidence_ref_ids"] == reverse["evidence_ref_ids"]
+    assert forward["ranking_snapshot_id"] == reverse["ranking_snapshot_id"]
+    expected_sources = {
+        "source-ingest://snapshots/mss-gap-runtime-0-close",
+        "source-ingest://snapshots/mss-gap-runtime-0-restart",
+        "source-ingest://snapshots/mss-extra-1",
+        "source-ingest://snapshots/mss-extra-2",
+    }
+    assert expected_sources <= set(forward["evidence_ref_ids"])
+
+
+@pytest.mark.parametrize("mutation", [
+    "mark_price",
+    "mark_symbol",
+    "mark_as_of",
+    "fill_count",
+    "binding_id",
+])
+def test_conflicting_mark_or_valuation_field_still_fails_closed_as_ambiguous(monkeypatch, tmp_path, mutation):
+    restart, settlement = _provenance_pair("gap-runtime-0", "rb-d2ad01c5", 16957.41, "2330.TW", 1050.0)
+    mutated_mark = dict(settlement["mark_refs"][0])
+    mutated = {**settlement, "mark_refs": [mutated_mark]}
+    extra_rec: Dict[str, Any] = {}
+    if mutation == "mark_price":
+        mutated_mark["price"] = 1051.0
+    elif mutation == "mark_symbol":
+        mutated_mark["symbol"] = "2317.TW"
+    elif mutation == "mark_as_of":
+        mutated_mark["as_of"] = "2026-12-02T00:00:00Z"
+    elif mutation == "fill_count":
+        mutated["fill_count"] = restart["fill_count"] + 1
+    elif mutation == "binding_id":
+        mutated["binding_id"] = "rb-prev-lineage"
+        extra_rec["paper_account_lineage_binding_ids"] = ["rb-prev-lineage", "rb-d2ad01c5"]
+
+    rec = {
+        "collected_at": "2026-12-04T01:45:00Z", "binding_id": "rb-d2ad01c5",
+        "drawdown": None, "fill_rate": None, "pnl_currency": "TWD",
+        "pnl": 16957.41, "initial_cash": 100000.0,
+        "pnl_period_start_at": "2026-11-10T07:01:46Z",
+        "pnl_at": "2026-12-03T00:00:00Z",
+        "quarter_equity_observations": [restart, mutated],
+        **extra_rec,
+    }
+    with _client(monkeypatch, tmp_path, [("衡岳", rec)]) as client:
+        data = _quarterly(client)
+    item = data["items"][0]
+    assert item["rank"] is None and item["eligible"] is False
+    assert "unknown_pnl_return" in item["exclusion_codes"]
+    assert "unknown_quarter_drawdown" in item["exclusion_codes"]
+    assert "ambiguous_quarter_observation" in item["metrics"]["pnl_return_reason"]
+    assert "ambiguous_quarter_observation" in item["metrics"]["drawdown_reason"]
+    assert item["metrics"].get("pnl_return_basis") != "latest_ledger_valuation"
+    assert data["summary"]["ranked_count"] == 0
