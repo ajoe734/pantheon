@@ -3827,3 +3827,159 @@ def test_weekly_community_theme_deferred_empty_input_ack_prunes_expired_preserve
     empty2.delivery.validate(empty2.records)
     empty2.delivery.acknowledge()
     assert [json.loads(line) for line in ledger2.read_text(encoding="utf-8").splitlines() if line.strip()] == [daily]
+
+
+def test_weekly_community_theme_late_arrival_once_per_week_preserves_daily_pit_and_ack(tmp_path, monkeypatch):
+    from services.source_ingestion.connectors import collector_bundle as cb
+
+    monkeypatch.setattr(cb, "stored_instrument_authority", lambda *a: pytest.fail("unexpected price scan"))
+    w47_post1 = [
+        {
+            "id": "ptt-w47-nov18",
+            "title": "台積電月營收動能觀察",
+            "text": "台積電月營收創高，外資連續買超帶動半導體族群走強。",
+            "published_at": "2026-11-18T08:00:00Z",
+            "fetched_at": "2026-11-18T09:00:00Z",
+            "symbols": ["2330.TW"],
+            "metrics": {"push_count": 60, "sentiment": "bullish"},
+        }
+    ]
+    files1, entry1, _ = _make_social_theme_bundle(
+        w47_post1, run_id="run-w47-1", date="2026-11-18", finished="2026-11-18T09:05:00Z",
+    )
+    t1 = datetime(2026, 11, 24, 1, 0, tzinfo=timezone.utc)
+    adapter1 = adapter_for(
+        files1, [entry1], tmp_path,
+        source_id="collector-tw-ptt-stock", source_type="social", platform="ptt",
+        dataset="collector_social_posts", max_records=50, clock=lambda: t1,
+    )
+    with cb.deferred_collector_acknowledgement():
+        first = adapter1.pull()
+    first_themes = [r for r in first.records if r.metadata.get("record_kind") == "community_theme"]
+    assert len(first_themes) == 1
+    assert first_themes[0].source_id == "collector-theme:collector-tw-ptt-stock:ptt:2026-W47"
+    first.delivery.validate(first.records)
+    first.delivery.acknowledge()
+
+    ledger_path = adapter1._community_ledger_path()
+    emitted_path = ledger_path.with_name("community_emitted.jsonl")
+    markers_after_first = [
+        json.loads(line) for line in emitted_path.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
+    theme_markers_1 = [m for m in markers_after_first if m.get("kind") == cb.COMMUNITY_THEME_KIND]
+    assert len(theme_markers_1) == 1
+    assert theme_markers_1[0]["symbol"] == "__theme__:ptt"
+    assert theme_markers_1[0]["day"] == "2026-W47"
+    assert theme_markers_1[0]["persisted"] is True
+    ledger_before_late = ledger_path.read_text(encoding="utf-8")
+    emitted_before_late = emitted_path.read_text(encoding="utf-8")
+
+    # Late arrival fetched on Nov 25 with a post published Nov 19 (still ISO week 2026-W47):
+    # must NOT re-emit 2026-W47 or add a second community_theme marker, while preserving
+    # raw social intake, PIT daily features, and sole deferred acknowledgement authority.
+    late_w47_post = [
+        {
+            "id": "ptt-w47-nov19-late",
+            "title": "鴻海與台積電AI伺服器法說追蹤",
+            "text": "鴻海與台積電受惠AI伺服器出貨，外資回補帶動營收年增率上修。",
+            "published_at": "2026-11-19T08:00:00Z",
+            "fetched_at": "2026-11-25T09:00:00Z",
+            "symbols": ["2330.TW", "2317.TW"],
+            "metrics": {"push_count": 95, "sentiment": "bullish"},
+        }
+    ]
+    files2, entry2, _ = _make_social_theme_bundle(
+        late_w47_post, run_id="run-w47-late", date="2026-11-25", finished="2026-11-25T09:05:00Z",
+    )
+    t2 = datetime(2026, 11, 25, 10, 0, tzinfo=timezone.utc)
+    adapter2 = adapter_for(
+        {**files1, **files2}, [entry1, entry2], tmp_path,
+        source_id="collector-tw-ptt-stock", source_type="social", platform="ptt",
+        dataset="collector_social_posts", max_records=50, clock=lambda: t2,
+    )
+    with cb.deferred_collector_acknowledgement():
+        second = adapter2.pull(cursor=first.next_cursor)
+    # Sole ack authority: nothing written before acknowledge().
+    assert ledger_path.read_text(encoding="utf-8") == ledger_before_late
+    assert emitted_path.read_text(encoding="utf-8") == emitted_before_late
+
+    second_themes = [r for r in second.records if r.metadata.get("record_kind") == "community_theme"]
+    second_daily = [r for r in second.records if r.metadata.get("dataset") == "tw_community_daily"]
+    second_raw = [r for r in second.records if r.source_type.value == "social" and not r.metadata.get("record_kind")]
+    assert second_themes == []
+    assert len(second_raw) == 1
+    assert {r.metadata["symbol"] for r in second_daily} == {"2330.TWSE", "2317.TWSE"}
+    assert all(r.metadata["event_time"] == "2026-11-19" for r in second_daily)
+    assert all(r.metadata["available_time"] == "2026-11-25T10:00:00Z" for r in second_daily)
+
+    second.delivery.validate(second.records)
+    second.delivery.acknowledge()
+
+    markers_after_second = [
+        json.loads(line) for line in emitted_path.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
+    theme_markers_2 = [m for m in markers_after_second if m.get("kind") == cb.COMMUNITY_THEME_KIND]
+    daily_markers_2 = [m for m in markers_after_second if m.get("kind") != cb.COMMUNITY_THEME_KIND]
+    assert theme_markers_2 == theme_markers_1  # strictly 1 persisted marker for 2026-W47
+    assert {(m["symbol"], m["day"], m["step"]) for m in daily_markers_2} >= {
+        ("2330.TWSE", "2026-11-18", "2026-11-24T01:00:00Z"),
+        ("2330.TWSE", "2026-11-19", "2026-11-25T10:00:00Z"),
+        ("2317.TWSE", "2026-11-19", "2026-11-25T10:00:00Z"),
+    }
+    ledger_docs_2 = [json.loads(line) for line in ledger_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    theme_posts_2 = [d for d in ledger_docs_2 if d.get("kind") == cb.COMMUNITY_THEME_LEDGER_KIND]
+    assert [d["post_id"] for d in theme_posts_2] == ["ptt-w47-nov18"]  # dead text not retained for already-emitted week
+
+    # Next closed ISO week (2026-W48) still emits normally once after week close.
+    w48_post = [
+        {
+            "id": "ptt-w48-nov26",
+            "title": "半導體設備廠資本支出觀察",
+            "text": "台積電供應鏈營收與毛利率展望正向，法人維持加碼看法。",
+            "published_at": "2026-11-26T08:00:00Z",
+            "fetched_at": "2026-11-26T09:00:00Z",
+            "symbols": ["2330.TW"],
+            "metrics": {"push_count": 40, "sentiment": "bullish"},
+        }
+    ]
+    files3, entry3, _ = _make_social_theme_bundle(
+        w48_post, run_id="run-w48-1", date="2026-11-26", finished="2026-11-26T09:05:00Z",
+    )
+    t3 = datetime(2026, 11, 30, 1, 0, tzinfo=timezone.utc)
+    adapter3 = adapter_for(
+        {**files1, **files2, **files3}, [entry1, entry2, entry3], tmp_path,
+        source_id="collector-tw-ptt-stock", source_type="social", platform="ptt",
+        dataset="collector_social_posts", max_records=50, clock=lambda: t3,
+    )
+    with cb.deferred_collector_acknowledgement():
+        third = adapter3.pull(cursor=second.next_cursor)
+    third_themes = [r for r in third.records if r.metadata.get("record_kind") == "community_theme"]
+    assert [r.source_id for r in third_themes] == ["collector-theme:collector-tw-ptt-stock:ptt:2026-W48"]
+    third.delivery.validate(third.records)
+    third.delivery.acknowledge()
+    markers_after_third = [
+        json.loads(line) for line in emitted_path.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
+    theme_markers_3 = [m for m in markers_after_third if m.get("kind") == cb.COMMUNITY_THEME_KIND]
+    assert [(m["symbol"], m["day"], m["persisted"]) for m in theme_markers_3] == [
+        ("__theme__:ptt", "2026-W47", True),
+        ("__theme__:ptt", "2026-W48", True),
+    ]
+
+    # Compaction also collapses legacy/duplicate (symbol, day) markers (preferring persisted=True)
+    # without touching daily markers.
+    dup_emitted = tmp_path / "dup_emitted.jsonl"
+    daily_m = {"symbol": "2330.TWSE", "day": "2026-11-18", "step": "2026-11-18T16:00:00Z", "persisted": True}
+    dup_rows = [
+        daily_m,
+        {"kind": cb.COMMUNITY_THEME_KIND, "symbol": "__theme__:ptt", "day": "2026-W47", "step": "2026-11-22T16:00:00Z", "content_hash": "sha256:a", "persisted": False},
+        {"kind": cb.COMMUNITY_THEME_KIND, "symbol": "__theme__:ptt", "day": "2026-W47", "step": "2026-11-22T16:00:00Z", "content_hash": "sha256:a", "persisted": True},
+        {"kind": cb.COMMUNITY_THEME_KIND, "symbol": "__theme__:ptt", "day": "2026-W47", "step": "2026-11-25T09:00:00Z", "content_hash": "sha256:b", "persisted": True},
+    ]
+    dup_emitted.write_text("\n".join(json.dumps(x, sort_keys=True) for x in dup_rows) + "\n", encoding="utf-8")
+    cb._compact_community_theme_emitted(dup_emitted)
+    compacted = [json.loads(line) for line in dup_emitted.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert compacted[0] == daily_m
+    assert compacted[1:] == [
+        {"kind": cb.COMMUNITY_THEME_KIND, "symbol": "__theme__:ptt", "day": "2026-W47", "step": "2026-11-22T16:00:00Z", "content_hash": "sha256:a", "persisted": True},
+    ]

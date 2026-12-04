@@ -2846,10 +2846,10 @@ class CollectorBundleAdapter:
         ]
 
     @staticmethod
-    def _read_theme_markers(path: Path, *, persisted_only: bool = False) -> frozenset[tuple[str, str, str]]:
+    def _read_theme_markers(path: Path, *, persisted_only: bool = False) -> frozenset[tuple[str, str]]:
         if not path.is_file():
             return frozenset()
-        markers: set[tuple[str, str, str]] = set()
+        markers: set[tuple[str, str]] = set()
         for line in path.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
@@ -2858,10 +2858,7 @@ class CollectorBundleAdapter:
                 continue
             if persisted_only and d.get("persisted") is not True:
                 continue
-            sym, week = str(d["symbol"]), str(d["day"])
-            markers.add((sym, week, str(d["step"])))
-            if d.get("content_hash"):
-                markers.add((sym, week, str(d["content_hash"])))
+            markers.add((str(d["symbol"]), str(d["day"])))
         return frozenset(markers)
 
     @staticmethod
@@ -3021,9 +3018,10 @@ class CollectorBundleAdapter:
             known = set(done)
             theme_rows: tuple[dict[str, Any], ...] = ()
             fresh_theme: tuple[dict[str, Any], ...] = ()
-            known_theme: frozenset[tuple[str, str, str]] = frozenset()
+            known_theme: frozenset[tuple[str, str]] = frozenset()
             if include_themes and self.source_type == "social":
                 theme_ledger = dict(load_community_theme_ledger(path, persisted_only=persisted_only, now=now_dt))
+                known_theme = self._read_theme_markers(emitted_path, persisted_only=persisted_only)
                 theme_entries = community_theme_ledger_entries(
                     records,
                     seen_at=now,
@@ -3031,10 +3029,20 @@ class CollectorBundleAdapter:
                     default_platform=self.platform or self.source_id,
                     default_license_scope=self.license_scope,
                 )
-                fresh_theme_list = list({e["key"]: e for e in theme_entries if e["key"] not in theme_ledger}.values())
+                fresh_theme_list = list(
+                    {
+                        e["key"]: e
+                        for e in theme_entries
+                        if e["key"] not in theme_ledger
+                        and (
+                            _theme_marker_symbol(str(e.get("tenant_id") or ""), str(e.get("platform") or "")),
+                            str(e.get("week") or ""),
+                        )
+                        not in known_theme
+                    }.values()
+                )
                 for entry in fresh_theme_list:
                     theme_ledger[entry["key"]] = entry
-                known_theme = self._read_theme_markers(emitted_path, persisted_only=persisted_only)
                 theme_rows = community_theme_rows_from_ledger(
                     theme_ledger,
                     now=now_dt,
@@ -3075,10 +3083,9 @@ class CollectorBundleAdapter:
             sym, week, step, chash = (
                 str(row["marker_symbol"]), str(row["week"]), str(row["available_time"]), str(row["content_hash"])
             )
-            if (sym, week, step) in known_theme or (sym, week, chash) in known_theme:
+            if (sym, week) in known_theme:
                 continue
-            known_theme.add((sym, week, step))
-            known_theme.add((sym, week, chash))
+            known_theme.add((sym, week))
             new_theme_markers.append({
                 "kind": COMMUNITY_THEME_KIND,
                 "symbol": sym,
@@ -3631,10 +3638,7 @@ class _FeaturePlan:
         return (row["symbol"], row["event_time"], row["available_time"]) in self.known_markers
 
     def is_theme_acked(self, row: Mapping[str, Any]) -> bool:
-        return (
-            (row["marker_symbol"], row["week"], row["available_time"]) in self.known_theme_markers
-            or (row["marker_symbol"], row["week"], row["content_hash"]) in self.known_theme_markers
-        )
+        return (row["marker_symbol"], row["week"]) in self.known_theme_markers
 
 
 def _slug(value: str) -> str:
@@ -4171,6 +4175,12 @@ def _collapse_excerpt(text: Any, max_chars: int) -> str:
     return flat[:max_chars].strip()
 
 
+def _theme_marker_symbol(tenant_id: str, platform: str) -> str:
+    tenant = str(tenant_id or "").strip()
+    plat = str(platform or "").strip().lower()
+    return f"__theme__:{tenant}:{plat}" if tenant else f"__theme__:{plat}"
+
+
 def _theme_week_bounds(week_id: str) -> tuple[date, date, datetime]:
     year_str, _, week_str = str(week_id).partition("-W")
     week_start = date.fromisocalendar(int(year_str), int(week_str), 1)
@@ -4279,14 +4289,19 @@ def _compact_community_theme_emitted(path: Path) -> None:
             daily_lines.append(line)
         else:
             theme_markers.append(doc)
-    if len(theme_markers) <= COMMUNITY_THEME_MAX_EMITTED_MARKERS:
-        return
-    dedup: dict[tuple[str, str, str], dict[str, Any]] = {}
+    dedup: dict[tuple[str, str], dict[str, Any]] = {}
+    has_dup = False
     for doc in theme_markers:
-        key = (str(doc.get("symbol") or ""), str(doc.get("day") or ""), str(doc.get("step") or ""))
+        key = (str(doc.get("symbol") or ""), str(doc.get("day") or ""))
         prev = dedup.get(key)
-        if prev is None or (doc.get("persisted") is True and prev.get("persisted") is not True):
+        if prev is None:
             dedup[key] = doc
+        else:
+            has_dup = True
+            if doc.get("persisted") is True and prev.get("persisted") is not True:
+                dedup[key] = doc
+    if not has_dup and len(theme_markers) <= COMMUNITY_THEME_MAX_EMITTED_MARKERS:
+        return
     retained = sorted(dedup.values(), key=lambda d: (str(d.get("day") or ""), str(d.get("step") or ""), str(d.get("symbol") or "")))
     retained = retained[-COMMUNITY_THEME_MAX_EMITTED_MARKERS:]
     out_lines = [*daily_lines, *(json.dumps(m, sort_keys=True) for m in retained)]
@@ -4422,14 +4437,16 @@ def community_theme_rows_from_ledger(
     ledger: Mapping[str, Mapping[str, Any]],
     *,
     now: datetime | None = None,
-    emitted: Collection[tuple[str, str, str]] | None = None,
+    emitted: Collection[tuple[str, ...]] | None = None,
     blocked_weeks: Collection[str] = (),
 ) -> tuple[dict[str, Any], ...]:
     """Derive closed-week bounded extractive theme digest rows per ``(tenant_id, platform, week)``.
 
     Enforces closed-week availability (Asia/Taipei Monday..Sunday; ``available_time >= week_close``
-    and ``available_time >= max(_known_at(post))``), author-dominance down-weighting and per-author
-    cap, bounded post/body size, platform/tenant isolation, and §6.4 90-day text retention.
+    and ``available_time >= max(_known_at(post))``), strictly once-per-closed-week emission per
+    ``(marker_symbol, week)`` (late arrivals for an already-emitted closed ISO week do not
+    re-emit a second digest or marker), author-dominance down-weighting and per-author cap,
+    bounded post/body size, platform/tenant isolation, and §6.4 90-day text retention.
     """
     grouped: dict[tuple[str, str, str], list[Mapping[str, Any]]] = {}
     for entry in ledger.values():
@@ -4442,11 +4459,18 @@ def community_theme_rows_from_ledger(
             continue
         grouped.setdefault((tenant_id, platform, week_id), []).append(entry)
 
-    done = {tuple(x) for x in (emitted or ())}
+    done: set[tuple[str, str]] = set()
+    for item in (emitted or ()):
+        tup = tuple(item)
+        if len(tup) >= 2:
+            done.add((str(tup[0]), str(tup[1])))
     blocked = set(blocked_weeks)
     rows: list[dict[str, Any]] = []
     for tenant_id, platform, week_id in sorted(grouped):
         if week_id in blocked:
+            continue
+        marker_symbol = _theme_marker_symbol(tenant_id, platform)
+        if (marker_symbol, week_id) in done:
             continue
         try:
             week_start, week_end, week_close = _theme_week_bounds(week_id)
@@ -4464,9 +4488,6 @@ def community_theme_rows_from_ledger(
         if now is not None and step > now:
             continue
         available_iso = _feature_iso(step)
-        marker_symbol = f"__theme__:{tenant_id}:{platform}" if tenant_id else f"__theme__:{platform}"
-        if (marker_symbol, week_id, available_iso) in done:
-            continue
 
         weights = _community_post_weights(visible)
         dominance_downweighted = any(w < 1.0 for w in weights)
@@ -4550,8 +4571,6 @@ def community_theme_rows_from_ledger(
 
         body = "\n".join(body_lines)[:COMMUNITY_THEME_MAX_BODY_CHARS]
         content_hash = f"sha256:{hashlib.sha256(body.encode('utf-8')).hexdigest()}"
-        if (marker_symbol, week_id, content_hash) in done:
-            continue
 
         lead_title = str(included[0][0].get("title") or included[0][0].get("excerpt") or "")[:80]
         title = f"Weekly community theme digest ({platform} {week_id}): {lead_title}"
