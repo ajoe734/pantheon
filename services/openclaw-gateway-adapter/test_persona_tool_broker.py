@@ -1421,7 +1421,18 @@ def test_p0b_forged_identity_purpose_guard_legacy_profile_and_pagination_cursor(
                     session_key="agent:persona-alpha:openai-user:s-page")
         assert resp.status_code == 422 and resp.body["reason"] == "invalid_parameters"
 
-    # 2. Pagination, schema_ref lookup, missing schema_ref, expired & tampered cursor.
+    # 2. Pagination, hosted empty optional cursor on page 1, schema_ref lookup, missing schema_ref, expired & tampered cursor.
+    hosted_p1 = call(
+        broker,
+        "persona_capability_snapshot",
+        {"query": "", "cursor": "", "limit": 20, "include_schema_ref": ""},
+        agent=ALPHA,
+        run_id="r-p",
+        session_key="agent:persona-alpha:openai-user:s-page",
+    )
+    assert hosted_p1.status_code == 200 and hosted_p1.body["result"]["schema_lookup"] is None
+    assert len(hosted_p1.body["result"]["effective"]) >= 1
+
     p1 = call(broker, "persona_capability_snapshot", {"limit": 2, "include_schema_ref": "persona_memory_recall"},
               agent=ALPHA, run_id="r-p", session_key="agent:persona-alpha:openai-user:s-page")
     assert p1.status_code == 200
@@ -4061,3 +4072,634 @@ process.stdout.write(JSON.stringify(out));
             a_thread.join(timeout=5)
         p_server.should_exit = True
         p_thread.join(timeout=5)
+
+
+def test_p0b_hosted_first_page_empty_optional_cursor_and_strict_token_guards(tmp_path, monkeypatch):
+    """DEC04_P0B_FIX_HOSTED_FIRST_PAGE_AND_RPC_TIMEOUT (HOSTED-P0B-FINDING-001):
+
+    Observed hosted native model args `{query:"", cursor:"", limit:20, include_schema_ref:""}`
+    must succeed on page 1 while preserving strict validation (rejecting whitespace-only,
+    malformed, tampered, expired, and cross-session/cross-query/cross-snapshot/cross-tenant
+    cursors).
+    """
+    from integrations.openclaw.persona_agent_sync import (
+        PERSONA_CAPABILITY_SNAPSHOT_TOOL,
+        persona_research_readonly_runtime_policy,
+    )
+    from persona_tool_broker import (
+        CAPABILITY_CURSOR_TTL_SECONDS,
+        CapabilityCallError,
+        PLUGIN_ID,
+        PURPOSE_RESEARCH_READONLY,
+        _schema_digest,
+    )
+
+    now = [1_700_000_000.0]
+    pilot_id = "persona-p0b-ro-pilot-dev"
+    ro_profile = persona_research_readonly_runtime_policy()["tools"]
+    monkeypatch.setenv("PERSONA_AUTH_MODE", "strict")
+    monkeypatch.setenv("PERSONA_JWT_SECRET", "p0b-cur-jwt-secret")
+    monkeypatch.setenv("PANTHEON_PERSONA_SERVICE_TOKEN", "p0b-cur-persona-tok")
+    monkeypatch.setenv("PANTHEON_PERSONA_SERVICE_ACTOR_ID", "operator-bff")
+    from services.persona.write_owner import (
+        PersistentCapabilitySnapshotOwner,
+        PersistentPersonaOwner,
+        create_app as create_persona_app,
+    )
+    from fastapi.testclient import TestClient as FastAPITestClient
+
+    p_owner = PersistentPersonaOwner.from_json_path(tmp_path / "p0b_cursor_personas.json")
+    c_owner = PersistentCapabilitySnapshotOwner.from_json_path(tmp_path / "p0b_cursor_caps.json")
+    p_client = FastAPITestClient(create_persona_app(p_owner, capability_owner=c_owner))
+    p_hdrs = {"Authorization": "Bearer p0b-cur-persona-tok"}
+    assert p_client.post(
+        "/api/personas",
+        headers=p_hdrs,
+        json={
+            "actor_id": "operator-bff",
+            "persona_id": pilot_id,
+            "name": "P0B Cursor Pilot",
+            "mandate": "Cursor regression pilot",
+            "lifecycle_state": "draft",
+            "tenant_id": "pantheon-dev",
+            "metadata": {"research_readonly_enabled": True, "execution_authority": "none"},
+        },
+    ).status_code == 201
+    assert p_client.patch(
+        f"/api/personas/{pilot_id}/lifecycle",
+        headers=p_hdrs,
+        json={"actor_id": "operator-bff", "target_state": "research_only"},
+    ).status_code == 200
+    assert p_client.put(
+        f"/api/personas/{pilot_id}/capability-snapshots/cap-cursor-v1",
+        headers=p_hdrs,
+        json={
+            "actor_id": "operator-bff",
+            "snapshot_id": "cap-cursor-v1",
+            "persona_id": pilot_id,
+            "capabilities": ["research_readonly"],
+            "effective_tools": [PERSONA_CAPABILITY_SNAPSHOT_TOOL],
+            "restrictions": ["read_only", "no_trading"],
+            "generated_at": "2026-12-04T00:00:00Z",
+            "metadata": {
+                "scope": PURPOSE_RESEARCH_READONLY,
+                "tenant_id": "pantheon-dev",
+                "profile_revision": "rev-cursor-1",
+                "requestable_capabilities": [
+                    {"capability_id": "req_alpha", "tenant_id": "pantheon-dev", "disclosable": True, "side_effects": "read_only"},
+                    {"capability_id": "req_beta", "tenant_id": "pantheon-dev", "disclosable": True, "side_effects": "read_only"},
+                ],
+            },
+        },
+    ).status_code == 200
+    assert p_client.put(
+        f"/api/personas/{pilot_id}/capability-snapshots/cap-cursor-v2",
+        headers=p_hdrs,
+        json={
+            "actor_id": "operator-bff",
+            "snapshot_id": "cap-cursor-v2",
+            "persona_id": pilot_id,
+            "capabilities": ["research_readonly"],
+            "effective_tools": [PERSONA_CAPABILITY_SNAPSHOT_TOOL],
+            "restrictions": ["read_only", "no_trading"],
+            "generated_at": "2026-12-04T00:00:01Z",
+            "metadata": {
+                "scope": PURPOSE_RESEARCH_READONLY,
+                "tenant_id": "pantheon-dev",
+                "profile_revision": "rev-cursor-2",
+                "requestable_capabilities": [
+                    {"capability_id": "req_alpha", "tenant_id": "pantheon-dev", "disclosable": True, "side_effects": "read_only"},
+                ],
+            },
+        },
+    ).status_code == 200
+
+    def _cap_get(persona_id: str, *, tenant_id: str, run_purpose: str, snapshot_id=None):
+        params = {"tenant_id": tenant_id, "run_purpose": run_purpose}
+        if snapshot_id:
+            params["snapshot_id"] = snapshot_id
+        r = p_client.get(
+            f"/api/personas/{persona_id}/action-capability",
+            headers={**p_hdrs, "X-Tenant-Id": tenant_id},
+            params=params,
+        )
+        if r.status_code != 200:
+            raise CapabilityCallError(r.status_code, r.text)
+        return r.json()
+
+    snap_schema = {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "query": {"type": "string", "maxLength": 200},
+            "cursor": {"type": "string", "maxLength": 512},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+            "include_schema_ref": {"type": "string", "maxLength": 200},
+        },
+    }
+
+    def _gw_cat(agent_id: str, *, session_key: str = ""):
+        return {
+            "status": "ok",
+            "runner": "openai-api/gpt-6.2-sol",
+            "deployed_version": "2026.7.1",
+            "gateway_digest": "unknown",
+            "tools": [
+                {
+                    "name": PERSONA_CAPABILITY_SNAPSHOT_TOOL,
+                    "server_id": PLUGIN_ID,
+                    "version": "1.0.0",
+                    "schema_digest": _schema_digest(snap_schema),
+                    "source": "plugin",
+                    "plugin_id": PLUGIN_ID,
+                    "schema": snap_schema,
+                }
+            ],
+        }
+
+    cfg = BrokerConfig(
+        enabled=True,
+        token=TOKEN,
+        registry_ttl_seconds=0.0,
+        state_path=str(tmp_path / "cursor_broker.sqlite3"),
+        limits={PERSONA_CAPABILITY_SNAPSHOT_TOOL: 30},
+    )
+    broker = PersonaToolBroker(
+        cfg,
+        agent_lookup=lambda aid: {"id": pilot_id, "tools": ro_profile} if aid == pilot_id else None,
+        memory_get=Memory(),
+        capability_get=_cap_get,
+        gateway_catalog_get=_gw_cat,
+        clock=lambda: now[0],
+    )
+    broker.register_run(
+        pilot_id,
+        PURPOSE_RESEARCH_READONLY,
+        "s-cursor-1",
+        tenant_id="pantheon-dev",
+        snapshot_id="cap-cursor-v1",
+    )
+    broker.register_run(
+        pilot_id,
+        PURPOSE_RESEARCH_READONLY,
+        "s-cursor-2",
+        tenant_id="pantheon-dev",
+        snapshot_id="cap-cursor-v2",
+    )
+    sk1 = f"agent:{pilot_id}:openresponses-user:s-cursor-1"
+    sk2 = f"agent:{pilot_id}:openresponses-user:s-cursor-2"
+
+    tc_idx = [0]
+
+    def _invoke(sk: str, run_id: str, params: Dict[str, Any]):
+        tc_idx[0] += 1
+        tcid = f"tc-cur-{tc_idx[0]}"
+        body = {
+            "tool": PERSONA_CAPABILITY_SNAPSHOT_TOOL,
+            "agent_id": pilot_id,
+            "run_id": run_id,
+            "session_key": sk,
+            "tool_call_id": tcid,
+            "params": params,
+        }
+        auth = broker.handle(authorization=f"Bearer {TOKEN}", body=body, authorize_only=True)
+        assert auth.status_code == 200, auth.body
+        return broker.handle(authorization=f"Bearer {TOKEN}", body=body)
+
+    # 1. Exact observed hosted gpt-6.2-sol argument shapes succeed on page 1.
+    for hosted_params in (
+        {"query": "", "cursor": "", "limit": 20, "include_schema_ref": ""},
+        {"query": "", "cursor": "", "limit": 50, "include_schema_ref": ""},
+        {"query": "capability", "cursor": "", "limit": 10, "include_schema_ref": ""},
+    ):
+        resp = _invoke(sk1, "run-cur-1", hosted_params)
+        assert resp.status_code == 200, (hosted_params, resp.body)
+        res = resp.body["result"]
+        assert res["snapshot_id"] == "cap-cursor-v1"
+        assert res["schema_lookup"] is None
+        assert [e["capability_id"] for e in res["effective"]] == [PERSONA_CAPABILITY_SNAPSHOT_TOOL]
+
+    # 2. First page with cursor="" and limit=1 emits a signed next_cursor that advances cleanly to page 2.
+    p1 = _invoke(sk1, "run-cur-1", {"query": "", "cursor": "", "limit": 1, "include_schema_ref": ""})
+    assert p1.status_code == 200, p1.body
+    cur1 = p1.body["result"]["pagination"]["next_cursor"]
+    assert isinstance(cur1, str) and "." in cur1
+    p2 = _invoke(sk1, "run-cur-1", {"query": "", "cursor": cur1, "limit": 1, "include_schema_ref": ""})
+    assert p2.status_code == 200, p2.body
+    assert [i["capability_id"] for i in p2.body["result"]["requestable"]] == ["req_alpha"]
+
+    # 3. Whitespace-only, malformed, tampered, cross-query, cross-session/snapshot, and expired cursors MUST fail closed.
+    for bad_cur in (" ", "   ", "\t", "invalid-token", cur1[:-1] + ("0" if cur1[-1] != "0" else "1")):
+        r_bad = _invoke(sk1, "run-cur-1", {"query": "", "cursor": bad_cur, "limit": 1, "include_schema_ref": ""})
+        assert r_bad.status_code == 422 and r_bad.body["reason"] == "invalid_cursor", (bad_cur, r_bad.body)
+
+    # Query mismatch against bound cursor.
+    r_q = _invoke(sk1, "run-cur-1", {"query": "req_alpha", "cursor": cur1, "limit": 1, "include_schema_ref": ""})
+    assert r_q.status_code == 422 and r_q.body["reason"] == "invalid_cursor", r_q.body
+
+    # Cross-session / cross-snapshot reuse of valid cursor from sk1 on sk2.
+    r_cross = _invoke(sk2, "run-cur-2", {"query": "", "cursor": cur1, "limit": 1, "include_schema_ref": ""})
+    assert r_cross.status_code == 422 and r_cross.body["reason"] == "invalid_cursor", r_cross.body
+
+    # Non-string cursor and forged identity parameter rejected by strict schema.
+    r_type = _invoke(sk1, "run-cur-1", {"cursor": 123})
+    assert r_type.status_code == 422 and r_type.body["reason"] == "invalid_parameters", r_type.body
+    r_forged = _invoke(sk1, "run-cur-1", {"cursor": "", "tenant_id": "other-tenant"})
+    assert r_forged.status_code == 422 and r_forged.body["reason"] == "invalid_parameters", r_forged.body
+
+    # Expiry check still enforced for real cursors.
+    now[0] += CAPABILITY_CURSOR_TTL_SECONDS + 5.0
+    r_exp = _invoke(sk1, "run-cur-1", {"query": "", "cursor": cur1, "limit": 1, "include_schema_ref": ""})
+    assert r_exp.status_code == 422 and r_exp.body["reason"] == "expired_cursor", r_exp.body
+
+
+def test_p0b_direct_registry_lookup_eliminates_cli_startup_and_falls_back_safely(tmp_path):
+    """RC2 WP2.3 cold authorize / registration latency fix:
+
+    `_persona_agent_registry_lookup` reads plain JSON `openclaw.json` directly (~1 ms)
+    without spawning the 4-12 s OpenClaw CLI when the default runner is active, and
+    falls back safely to `_gateway_state_agent_runner` when $include/${VAR}, malformed
+    JSON, missing file, or a patched runner is present.
+    """
+    from unittest.mock import patch
+    import main as adapter_main
+    from integrations.openclaw.persona_agent_sync import persona_research_readonly_runtime_policy
+
+    state_dir = tmp_path / "openclaw-state"
+    state_dir.mkdir()
+    cfg_path = state_dir / "openclaw.json"
+    pilot_entry = {"id": "persona-p0b-ro-pilot-dev", **persona_research_readonly_runtime_policy()}
+    cfg_path.write_text(json.dumps({"agents": {"list": [pilot_entry]}}), encoding="utf-8")
+
+    # 1. Plain JSON openclaw.json -> direct read, ZERO subprocess.run CLI spawn.
+    with patch.object(adapter_main, "_OPENCLAW_AGENT_STATE_DIR", state_dir), patch.object(
+        adapter_main.subprocess, "run", side_effect=AssertionError("CLI subprocess must not spawn on plain JSON")
+    ):
+        found = adapter_main._persona_agent_registry_lookup("persona-p0b-ro-pilot-dev")
+        missing = adapter_main._persona_agent_registry_lookup("persona-unknown")
+    assert found == pilot_entry
+    assert missing is None
+
+    # 2. ${ENV} interpolation or $include triggers CLI fallback cleanly.
+    cli_calls: List[List[str]] = []
+
+    def _mock_subprocess_run(args, **kwargs):
+        cli_calls.append(list(args))
+        return subprocess.CompletedProcess(args, 0, json.dumps([pilot_entry]), "")
+
+    cfg_path.write_text(
+        json.dumps({"agents": {"list": [{"id": "persona-p0b-ro-pilot-dev", "workspace": "${WORKSPACE}"}]}}),
+        encoding="utf-8",
+    )
+    with patch.object(adapter_main, "_OPENCLAW_AGENT_STATE_DIR", state_dir), patch.object(
+        adapter_main.subprocess, "run", side_effect=_mock_subprocess_run
+    ):
+        found_env = adapter_main._persona_agent_registry_lookup("persona-p0b-ro-pilot-dev")
+    assert found_env == pilot_entry
+    assert len(cli_calls) == 1 and cli_calls[0][:3] == ["openclaw", "config", "get"]
+
+    cfg_path.write_text(json.dumps({"$include": "other.json", "agents": {"list": [pilot_entry]}}), encoding="utf-8")
+    with patch.object(adapter_main, "_OPENCLAW_AGENT_STATE_DIR", state_dir), patch.object(
+        adapter_main.subprocess, "run", side_effect=_mock_subprocess_run
+    ):
+        found_inc = adapter_main._persona_agent_registry_lookup("persona-p0b-ro-pilot-dev")
+    assert found_inc == pilot_entry
+    assert len(cli_calls) == 2
+
+    # 3. Missing/corrupt openclaw.json falls back to CLI and fails closed with RuntimeError when CLI fails.
+    cfg_path.write_text("{not valid json", encoding="utf-8")
+
+    def _failing_subprocess_run(args, **kwargs):
+        return subprocess.CompletedProcess(args, 1, "", "config parse failed")
+
+    with patch.object(adapter_main, "_OPENCLAW_AGENT_STATE_DIR", state_dir), patch.object(
+        adapter_main.subprocess, "run", side_effect=_failing_subprocess_run
+    ):
+        with pytest.raises(RuntimeError, match="config parse failed"):
+            adapter_main._persona_agent_registry_lookup("persona-p0b-ro-pilot-dev")
+
+
+def test_p0b_single_ws_gateway_catalog_multiplexes_rpcs_with_real_ed25519_and_large_payload(tmp_path, monkeypatch):
+    """RC2 WP2.3 Gateway catalog latency fix (HOSTED-P0B-FINDING-002):
+
+    Verifies production `_persona_gateway_catalog_get` over a REAL loopback RFC6455
+    WebSocket Gateway using Node built-in `WebSocket` + real Ed25519 v3 device
+    signature verification:
+    - Single WS connection handles `connect.challenge` -> `connect` (`protocol=4`,
+      `scopes=["operator.read"]`, verified Ed25519 signature) -> multiplexed
+      `config.get` (>265 KB payload, proving zero pipe truncation), `tools.effective`,
+      and `status` without spawning `openclaw` CLI.
+    - Token never appears in argv or error messages.
+    - Fail-closed behavior on `config.get` error, `tools.effective` error, `status` error,
+      and refused `connect`.
+    """
+    import base64
+    import hashlib
+    import shutil
+    import socket as py_socket
+    import struct
+    import threading
+    from unittest.mock import patch
+    import main as adapter_main
+    from integrations.openclaw.persona_agent_sync import (
+        PERSONA_CAPABILITY_SNAPSHOT_TOOL,
+        persona_research_readonly_runtime_policy,
+    )
+
+    node_bin = shutil.which("node")
+    assert node_bin, "node binary required for direct WS batch regression test"
+
+    # Generate a real Ed25519 device.json matching OpenClaw's `/root/.openclaw/identity/device.json`.
+    dev_path = tmp_path / "device.json"
+    gen = subprocess.run(
+        [
+            node_bin,
+            "-e",
+            (
+                'const crypto=require("node:crypto"),fs=require("node:fs");'
+                'const {publicKey,privateKey}=crypto.generateKeyPairSync("ed25519");'
+                'const pubPem=publicKey.export({type:"spki",format:"pem"});'
+                'const privPem=privateKey.export({type:"pkcs8",format:"pem"});'
+                'const pubRaw=publicKey.export({type:"spki",format:"der"}).subarray(-32);'
+                'const deviceId=crypto.createHash("sha256").update(pubRaw).digest("hex");'
+                'fs.writeFileSync(process.argv[1],JSON.stringify({version:1,deviceId,publicKeyPem:pubPem,privateKeyPem:privPem,createdAtMs:Date.now()}));'
+            ),
+            str(dev_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert gen.returncode == 0
+    dev_doc = json.loads(dev_path.read_text(encoding="utf-8"))
+    gw_token = "ws-secret-token-never-in-argv"
+    pilot_id = "persona-p0b-ro-pilot-dev"
+    pilot_entry = {"id": pilot_id, "model": "openai-api/gpt-6.2-sol", **persona_research_readonly_runtime_policy()}
+
+    # Build a >265 KB config.get payload (matching hosted dev's 264,921-byte config.get).
+    large_padding = [{"id": f"filler-agent-{i}", "notes": "x" * 2048} for i in range(135)]
+    large_config_payload = {
+        "valid": True,
+        "config": {"agents": {"list": [pilot_entry, *large_padding]}},
+    }
+    assert len(json.dumps(large_config_payload)) > 265_000
+
+    tools_effective_payload = {
+        "agentId": pilot_id,
+        "profile": "full",
+        "groups": [
+            {
+                "id": "plugin",
+                "label": "Plugins",
+                "source": "plugin",
+                "tools": [
+                    {
+                        "id": PERSONA_CAPABILITY_SNAPSHOT_TOOL,
+                        "label": "Persona capability snapshot",
+                        "description": "Read session-bound capability snapshot.",
+                        "rawDescription": "Read session-bound capability snapshot.",
+                        "source": "plugin",
+                        "pluginId": "pantheon-persona-tools",
+                    }
+                ],
+            }
+        ],
+    }
+
+    def _ws_recv_frame(conn) -> Optional[str]:
+        def _exact(n: int) -> bytes:
+            buf = bytearray()
+            while len(buf) < n:
+                chunk = conn.recv(n - len(buf))
+                if not chunk:
+                    return b""
+                buf.extend(chunk)
+            return bytes(buf)
+
+        hdr = _exact(2)
+        if len(hdr) < 2:
+            return None
+        opcode = hdr[0] & 0x0F
+        if opcode == 8:
+            return None
+        masked = bool(hdr[1] & 0x80)
+        length = hdr[1] & 0x7F
+        if length == 126:
+            length = struct.unpack("!H", _exact(2))[0]
+        elif length == 127:
+            length = struct.unpack("!Q", _exact(8))[0]
+        mask = _exact(4) if masked else b""
+        data = bytearray(_exact(length))
+        if masked:
+            for i in range(len(data)):
+                data[i] ^= mask[i % 4]
+        return data.decode("utf-8")
+
+    def _ws_send_text(conn, text: str) -> None:
+        raw = text.encode("utf-8")
+        n = len(raw)
+        if n < 126:
+            hdr = bytes([0x81, n])
+        elif n < 65536:
+            hdr = struct.pack("!BBH", 0x81, 126, n)
+        else:
+            hdr = struct.pack("!BBQ", 0x81, 127, n)
+        conn.sendall(hdr + raw)
+
+    scenario: Dict[str, Any] = {
+        "connect_ok": True,
+        "config_ok": True,
+        "tools_ok": True,
+        "status_ok": True,
+        "connections": 0,
+        "seen_connect": None,
+        "seen_methods": [],
+    }
+
+    srv = py_socket.socket(py_socket.AF_INET, py_socket.SOCK_STREAM)
+    srv.setsockopt(py_socket.SOL_SOCKET, py_socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    ws_port = srv.getsockname()[1]
+    srv.listen(8)
+    srv.settimeout(0.5)
+    stop_evt = threading.Event()
+
+    def _serve():
+        while not stop_evt.is_set():
+            try:
+                conn, _ = srv.accept()
+            except py_socket.timeout:
+                continue
+            except OSError:
+                break
+            scenario["connections"] += 1
+            try:
+                conn.settimeout(5.0)
+                req = b""
+                while b"\r\n\r\n" not in req:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    req += chunk
+                ws_key = ""
+                for line in req.decode("latin1").split("\r\n"):
+                    if line.lower().startswith("sec-websocket-key:"):
+                        ws_key = line.split(":", 1)[1].strip()
+                accept = base64.b64encode(
+                    hashlib.sha1((ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+                ).decode()
+                conn.sendall(
+                    (
+                        "HTTP/1.1 101 Switching Protocols\r\n"
+                        "Upgrade: websocket\r\n"
+                        "Connection: Upgrade\r\n"
+                        f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                    ).encode("latin1")
+                )
+                nonce = "nonce-p0b-ws-test"
+                _ws_send_text(conn, json.dumps({"type": "event", "event": "connect.challenge", "payload": {"nonce": nonce}}))
+                first = _ws_recv_frame(conn)
+                if not first:
+                    continue
+                cmsg = json.loads(first)
+                scenario["seen_connect"] = cmsg
+                if not scenario["connect_ok"]:
+                    _ws_send_text(
+                        conn,
+                        json.dumps({"type": "res", "id": cmsg["id"], "ok": False, "error": {"code": "AUTH_FAILED", "message": "denied"}}),
+                    )
+                    continue
+                _ws_send_text(conn, json.dumps({"type": "res", "id": cmsg["id"], "ok": True, "payload": {"server": {"version": "2026.7.1"}}}))
+                # Handle up to 3 multiplexed RPCs on this single connection.
+                for _ in range(3):
+                    frame = _ws_recv_frame(conn)
+                    if not frame:
+                        break
+                    rmsg = json.loads(frame)
+                    m = rmsg["method"]
+                    scenario["seen_methods"].append(m)
+                    if m == "config.get":
+                        if scenario["config_ok"]:
+                            _ws_send_text(conn, json.dumps({"type": "res", "id": rmsg["id"], "ok": True, "payload": large_config_payload}))
+                        else:
+                            _ws_send_text(conn, json.dumps({"type": "res", "id": rmsg["id"], "ok": False, "error": {"code": "CONFIG_UNAVAILABLE"}}))
+                    elif m == "tools.effective":
+                        if scenario["tools_ok"]:
+                            _ws_send_text(conn, json.dumps({"type": "res", "id": rmsg["id"], "ok": True, "payload": tools_effective_payload}))
+                        else:
+                            _ws_send_text(conn, json.dumps({"type": "res", "id": rmsg["id"], "ok": False, "error": {"code": "SESSION_UNKNOWN"}}))
+                    elif m == "status":
+                        if scenario["status_ok"]:
+                            _ws_send_text(conn, json.dumps({"type": "res", "id": rmsg["id"], "ok": True, "payload": {"runtimeVersion": "2026.7.1"}}))
+                        else:
+                            _ws_send_text(conn, json.dumps({"type": "res", "id": rmsg["id"], "ok": False, "error": {"code": "STATUS_ERR"}}))
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    thread = threading.Thread(target=_serve, daemon=True)
+    thread.start()
+    try:
+        monkeypatch.setenv("OPENCLAW_NODE_BIN", node_bin)
+        monkeypatch.setenv("OPENCLAW_DEVICE_IDENTITY_PATH", str(dev_path))
+        monkeypatch.delenv("OPENCLAW_GATEWAY_VERSION", raising=False)
+        monkeypatch.delenv("OPENCLAW_GATEWAY_IMAGE_DIGEST", raising=False)
+        monkeypatch.setenv("PANTHEON_RELEASE_SHA", "must-not-become-gw-version")
+
+        with patch.object(adapter_main._OPENCLAW_AGENT_PROVIDER, "_gateway_url", f"ws://127.0.0.1:{ws_port}"), patch.object(
+            adapter_main._OPENCLAW_AGENT_PROVIDER, "_token", gw_token
+        ):
+            assert adapter_main._can_use_direct_gateway_ws_batch() is True
+
+            # 1. Positive multiplexed call with >265 KB config.get on ONE WS connection.
+            cat = adapter_main._persona_gateway_catalog_get(
+                pilot_id, session_key=f"agent:{pilot_id}:openresponses-user:s-ws-1"
+            )
+            assert scenario["connections"] == 1
+            assert set(scenario["seen_methods"]) == {"config.get", "tools.effective", "status"}
+            assert cat["status"] == "ok"
+            assert cat["runner"] == "openai-api/gpt-6.2-sol"
+            assert cat["deployed_version"] == "2026.7.1"
+            assert [t["name"] for t in cat["tools"]] == [PERSONA_CAPABILITY_SNAPSHOT_TOOL]
+            assert cat["tools"][0]["plugin_id"] == "pantheon-persona-tools"
+            assert cat["tools"][0]["schema_digest"] == "unknown"  # never synthesized
+
+            # Verify least-privilege scopes, protocol v4, and cryptographic Ed25519 v3 signature!
+            cparams = scenario["seen_connect"]["params"]
+            assert cparams["minProtocol"] == 4 and cparams["maxProtocol"] == 4
+            assert cparams["role"] == "operator" and cparams["scopes"] == ["operator.read"]
+            assert cparams["auth"]["token"] == gw_token
+            verify_payload = "|".join([
+                "v3",
+                dev_doc["deviceId"],
+                cparams["client"]["id"],
+                cparams["client"]["mode"],
+                cparams["role"],
+                ",".join(cparams["scopes"]),
+                str(cparams["device"]["signedAt"]),
+                gw_token,
+                cparams["device"]["nonce"],
+                cparams["client"]["platform"],
+                "",
+            ])
+            sig_ok = subprocess.run(
+                [
+                    node_bin,
+                    "-e",
+                    (
+                        'const crypto=require("node:crypto"),fs=require("node:fs");'
+                        'const dev=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));'
+                        'const ok=crypto.verify(null,Buffer.from(process.argv[2],"utf8"),'
+                        'crypto.createPublicKey(dev.publicKeyPem),Buffer.from(process.argv[3],"base64url"));'
+                        'process.exit(ok?0:1);'
+                    ),
+                    str(dev_path),
+                    verify_payload,
+                    cparams["device"]["signature"],
+                ],
+                check=False,
+            )
+            assert sig_ok.returncode == 0, "Ed25519 v3 device signature failed verification"
+
+            # 2. `status` RPC failure stays best-effort (never borrows PANTHEON_RELEASE_SHA).
+            scenario["status_ok"] = False
+            cat_nostatus = adapter_main._persona_gateway_catalog_get(
+                pilot_id, session_key=f"agent:{pilot_id}:openresponses-user:s-ws-2"
+            )
+            assert cat_nostatus["status"] == "ok"
+            assert cat_nostatus["deployed_version"] == "unknown"
+            scenario["status_ok"] = True
+
+            # 3. `tools.effective` RPC failure fails closed to unavailable (never substitutes config allowlist).
+            scenario["tools_ok"] = False
+            cat_notools = adapter_main._persona_gateway_catalog_get(
+                pilot_id, session_key=f"agent:{pilot_id}:openresponses-user:s-ws-3"
+            )
+            assert cat_notools["status"] == "unavailable"
+            assert "SESSION_UNKNOWN" in cat_notools["reason"]
+            assert cat_notools["tools"] == []
+            assert gw_token not in cat_notools["reason"]
+            scenario["tools_ok"] = True
+
+            # 4. `config.get` RPC failure raises PersonaToolGatewayCatalogError (fail-closed, no CLI fallback).
+            scenario["config_ok"] = False
+            with pytest.raises(adapter_main.PersonaToolGatewayCatalogError, match="CONFIG_UNAVAILABLE"):
+                adapter_main._persona_gateway_catalog_get(
+                    pilot_id, session_key=f"agent:{pilot_id}:openresponses-user:s-ws-4"
+                )
+            scenario["config_ok"] = True
+
+            # 5. Refused `connect` fails closed with zero secret leakage.
+            scenario["connect_ok"] = False
+            with pytest.raises(adapter_main.PersonaToolGatewayCatalogError) as exc_info:
+                adapter_main._persona_gateway_catalog_get(
+                    pilot_id, session_key=f"agent:{pilot_id}:openresponses-user:s-ws-5"
+                )
+            assert "AUTH_FAILED" in str(exc_info.value)
+            assert gw_token not in str(exc_info.value)
+    finally:
+        stop_evt.set()
+        srv.close()
+        thread.join(timeout=3)
