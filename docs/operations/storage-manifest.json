@@ -230,11 +230,15 @@
    "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
   },
   {
+   "bound_proof": {
+    "contains": "COMMUNITY_THEME_MAX_EMITTED_MARKERS = 520",
+    "file": "services/source_ingestion/connectors/collector_bundle.py"
+   },
    "bound_status": "unreviewed",
-   "cap": "none verified in code",
-   "cleanup": "none found by the static inventory",
-   "growth_driver": "append-only JSONL log or journal (inferred from the .jsonl name)",
-   "growth_per_day": "unmeasured: no hosted measurement yet (RC3 WP3.3)",
+   "cap": "none verified in code for inherited daily-feature markers (RC3 WP3.1); incremental weekly community_theme markers (DISCOVERY-W2-COMMUNITY-THEME-HANDOFF-20261204, kind=community_theme) are deduplicated per (marker_symbol, iso_week, step/content_hash) and capped at COMMUNITY_THEME_MAX_EMITTED_MARKERS = 520 per connector (~10 years of weekly markers, <= ~115 KB/connector, <= ~575 KB across 5 social connectors)",
+   "cleanup": "none for inherited daily-feature markers (RC3 WP3.1); atomic write-time compaction in _compact_community_theme_emitted retains only the newest 520 deduplicated community_theme markers per connector while preserving daily-feature markers untouched",
+   "growth_driver": "append-only JSONL emission markers per social connector: inherited daily tw_community_daily markers plus at most 1 community_theme marker per closed ISO week per platform/tenant (no new cadence; runs on existing social collector pulls)",
+   "growth_per_day": "whole-file total unmeasured on hosted (RC3 WP3.3); incremental community_theme delta measured on offline captured fixtures (collector_intake_20261128.json): 216-222 bytes/marker (avg 218.8 B); hosted scale (5 social connectors x 1 closed ISO week/week): <= 5 markers/week (~1,094 B/week, ~156 B/day, ~57 KB/year across 5 connectors)",
    "kind": "jsonl",
    "name": "community_emitted.jsonl",
    "owner": "source_ingestion",
@@ -245,11 +249,15 @@
    "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
   },
   {
+   "bound_proof": {
+    "contains": "COMMUNITY_THEME_MAX_LEDGER_POSTS = 2000",
+    "file": "services/source_ingestion/connectors/collector_bundle.py"
+   },
    "bound_status": "unreviewed",
-   "cap": "none verified in code",
-   "cleanup": "none found by the static inventory",
-   "growth_driver": "append-only JSONL log or journal (inferred from the .jsonl name)",
-   "growth_per_day": "unmeasured: no hosted measurement yet (RC3 WP3.3)",
+   "cap": "none verified in code for inherited daily-feature ledger entries (RC3 WP3.1); incremental weekly theme_post entries (DISCOVERY-W2-COMMUNITY-THEME-HANDOFF-20261204, kind=theme_post) are bounded per entry (COMMUNITY_THEME_TITLE_MAX_CHARS = 120, COMMUNITY_THEME_EXCERPT_MAX_CHARS = 280, redaction-clean, hashed author only), retained for COMMUNITY_THEME_RETENTION_DAYS = 90 days (SD section 6.4), and capped at COMMUNITY_THEME_MAX_LEDGER_POSTS = 2000 entries per connector (<= ~3.0 MB/connector, <= ~15 MB steady-state across 5 social connectors); emitted weekly community_theme SourceRecords are bounded to COMMUNITY_THEME_MAX_POSTS = 8 posts (<= COMMUNITY_THEME_MAX_POSTS_PER_AUTHOR = 2) and COMMUNITY_THEME_MAX_BODY_CHARS = 4000 chars (~6-11 KB JSON/week/connector, <= 5/week across 5 connectors into existing collector_social_posts keyed store and source_ingest.source_evidence)",
+   "cleanup": "none for inherited daily-feature ledger entries (RC3 WP3.1); atomic write-time compaction in _compact_community_theme_ledger prunes theme_post entries older than COMMUNITY_THEME_RETENTION_DAYS = 90 days (SD section 6.4) and trims oldest excess theme_post entries above COMMUNITY_THEME_MAX_LEDGER_POSTS = 2000 per connector while keeping daily-feature entries untouched",
+   "growth_driver": "append-only per-connector community ledger: inherited daily symbol-post entries plus deduplicated finance-relevant redaction-clean theme_post entries (first-sight wins, at existing social connector cadence and COLLECTOR_COMMUNITY_TEST_VOLUME = 50 per pull; no new scheduler or store)",
+   "growth_per_day": "whole-file total unmeasured on hosted (RC3 WP3.3); incremental theme_post delta measured on offline captured fixtures (collector_intake_20261128.json): 42 captured posts = 60,265 bytes (avg 1,434.9 B/post: Instagram 11 posts / 15,487 B, PTT 11 posts / 13,230 B, Threads 20 posts / 31,548 B); at hosted scale (5 social connectors at COLLECTOR_COMMUNITY_TEST_VOLUME = 50, ~10-30 unique finance-relevant posts/connector/day): ~70-215 KB/day before 90-day steady-state compaction (ceiling <= ~15 MB across 5 connectors); downstream emitted weekly community_theme SourceRecords: 5/week (~6,034-11,420 B each, ~40-60 KB/week, ~6-9 KB/day; <= 5 L2 extraction jobs/week vs 400/day cap)",
    "kind": "jsonl",
    "name": "community_ledger.jsonl",
    "owner": "source_ingestion",

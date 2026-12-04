@@ -3142,3 +3142,559 @@ def test_nonmarket_connector_fault_still_fails_the_pull(tmp_path, monkeypatch):
         adapter.pull()
     assert not list(Path(adapter.raw_root).rglob("*.html"))
     assert not list(Path(adapter.raw_root).rglob("resume_cursor*"))
+
+
+# ---------------------------------------------------------------------------
+# DISCOVERY-W2-COMMUNITY-THEME-HANDOFF-20261204 (SD §8.2 / §8.5)
+# ---------------------------------------------------------------------------
+
+
+def _make_social_theme_bundle(
+    posts: list[dict],
+    *,
+    source_id: str = "collector-tw-ptt-stock",
+    run_id: str = "run-w47",
+    date: str = "2026-11-18",
+    finished: str = "2026-11-18T09:05:00Z",
+    status: str = "complete",
+    terms_ref: str = "https://www.ptt.cc/robots.txt (read 2026-11-10)",
+    robots_decision: str = "allowed",
+    attribution: str | None = None,
+):
+    manifest_items, rows, files = [], [], {}
+    base = f"bundles/{source_id}/{date}/{run_id}"
+    for p in posts:
+        item_id = p["id"]
+        raw_bytes = json.dumps({"id": item_id, "text": p["text"]}, ensure_ascii=False).encode("utf-8")
+        sha = hashlib.sha256(raw_bytes).hexdigest()
+        manifest_items.append({
+            "item_id": item_id,
+            "url": p.get("url") or f"https://www.ptt.cc/bbs/Stock/{item_id}.html",
+            "http_status": 200,
+            "content_sha256": sha,
+            "raw_path": f"raw/{sha}.json",
+            "bytes": len(raw_bytes),
+        })
+        rows.append({
+            "id": item_id,
+            "url": p.get("url") or f"https://www.ptt.cc/bbs/Stock/{item_id}.html",
+            "fetched_at": p.get("fetched_at") or f"{date}T09:00:00Z",
+            "published_at": p.get("published_at") or f"{date}T08:00:00Z",
+            "text": p["text"],
+            "title": p.get("title") or p["text"][:80],
+            "lang": "zh-TW",
+            "hashed_author": p.get("hashed_author") or hashlib.sha256(f"author-{item_id}".encode()).hexdigest(),
+            "metrics": p.get("metrics") or {"push_count": 20, "sentiment": "bullish"},
+            **({"symbols": p["symbols"]} if "symbols" in p else {}),
+        })
+        files[f"{base}/raw/{sha}.json"] = raw_bytes
+    manifest = {
+        "schema_version": "collector_bundle.v1",
+        "source_id": source_id,
+        "run_id": run_id,
+        "collector_version": "1.0.0",
+        "started_at": f"{date}T09:00:00Z",
+        "finished_at": finished,
+        "fetch_policy_hash": "fph-theme",
+        "robots_decision": robots_decision,
+        "terms_ref": terms_ref,
+        "items": manifest_items,
+        "status": status,
+        "bundle_sha256": compute_bundle_sha256([m["content_sha256"] for m in manifest_items]),
+    }
+    if attribution:
+        manifest["attribution"] = attribution
+    files[f"{base}/manifest.json"] = json.dumps(manifest).encode("utf-8")
+    files[f"{base}/items.jsonl"] = "\n".join(json.dumps(r, ensure_ascii=False) for r in rows).encode("utf-8")
+    entry = {
+        "source_id": source_id,
+        "date": date,
+        "run_id": run_id,
+        "finished_at": finished,
+        "status": status,
+        "bundle_sha256": manifest["bundle_sha256"],
+    }
+    return files, entry, manifest
+
+
+def test_weekly_community_theme_closed_week_availability_and_daily_features_preserved(tmp_path, monkeypatch):
+    from services.source_ingestion.connectors import collector_bundle as cb
+
+    monkeypatch.setattr(cb, "stored_instrument_authority", lambda *a: pytest.fail("unexpected price scan"))
+    posts = [
+        {
+            "id": "ptt-1",
+            "title": "台積電月營收創高 外資調升目標價",
+            "text": "台積電月營收創高，先進製程產能滿載，外資連續買超帶動半導體族群上攻。",
+            "symbols": ["2330.TW"],
+            "metrics": {"push_count": 85, "sentiment": "bullish"},
+        },
+        {
+            "id": "ptt-2",
+            "title": "AI伺服器供應鏈法說會焦點整理",
+            "text": "鴻海與台積電受惠AI伺服器出貨成長，法人關注毛利率與營收年增率變化。",
+            "symbols": ["2330.TW", "2317.TW"],
+            "metrics": {"push_count": 42, "sentiment": "bullish"},
+        },
+    ]
+    files, entry, _ = _make_social_theme_bundle(posts, date="2026-11-18", finished="2026-11-18T09:05:00Z")
+    files["status.json"] = json.dumps({
+        "sources": {
+            "collector-tw-ptt-stock": {
+                "status": "ok",
+                "last_run_at": "2026-11-18T09:05:00Z",
+                "last_run_id": "run-w47",
+            }
+        }
+    }).encode("utf-8")
+
+    # 2026-11-19T03:00:00Z: day 2026-11-18 closed, but ISO week 2026-W47 does NOT close until 2026-11-22T16:00:00Z.
+    def make_adapter(now_dt: datetime) -> CollectorBundleAdapter:
+        return adapter_for(
+            files,
+            [entry],
+            tmp_path,
+            source_id="collector-tw-ptt-stock",
+            source_type="social",
+            platform="ptt",
+            dataset="collector_social_posts",
+            max_records=50,
+            clock=lambda: now_dt,
+        )
+
+    open_week = make_adapter(datetime(2026, 11, 19, 3, 0, tzinfo=timezone.utc))
+    with cb.deferred_collector_acknowledgement():
+        first = open_week.pull()
+    daily_features = [r for r in first.records if r.metadata.get("dataset") == "tw_community_daily"]
+    themes = [r for r in first.records if r.metadata.get("record_kind") == "community_theme"]
+    raw_posts = [r for r in first.records if r.source_type.value == "social" and not r.metadata.get("record_kind")]
+    assert len(raw_posts) == 2
+    assert {r.metadata["symbol"] for r in daily_features} == {"2330.TWSE", "2317.TWSE"}
+    assert themes == []  # week 2026-W47 is still open: zero lookahead
+    first.delivery.validate(first.records)
+    first.delivery.acknowledge()
+
+    # Still 1 second before week close (2026-11-22T15:59:59Z): must NOT emit yet.
+    pre_close = make_adapter(datetime(2026, 11, 22, 15, 59, 59, tzinfo=timezone.utc))
+    with cb.deferred_collector_acknowledgement():
+        before_close = pre_close.pull(cursor=first.next_cursor)
+    assert before_close.records == ()
+
+    # At exact week close (2026-11-22T16:00:00Z = Monday 00:00 Asia/Taipei): closed-week theme flushes!
+    after_close = make_adapter(datetime(2026, 11, 22, 16, 0, 0, tzinfo=timezone.utc))
+    with cb.deferred_collector_acknowledgement():
+        flushed = after_close.pull(cursor=first.next_cursor)
+    assert len(flushed.records) == 1
+    theme = flushed.records[0]
+    md = theme.metadata
+    assert theme.source_type.value == "social"
+    assert md["record_kind"] == "community_theme"
+    assert md["kind"] == "theme_digest"
+    assert md["origin"] == "community_theme"
+    assert md["dataset"] == "collector_social_posts"
+    assert md["platform"] == "ptt"
+    assert md["available_time"] == "2026-11-22T16:00:00Z"
+    assert md["event_time"] <= md["available_time"]
+    assert md["pit"]["validated"] is True
+    assert md["redistribution_allowed"] is False
+    assert md["direct_execution_allowed"] is False
+    assert md["license_scope"] == "collector_public_web"
+    assert md["platform_policy_ref"] == "https://www.ptt.cc/robots.txt (read 2026-11-10)"
+    assert md["author_id_hash"].startswith("aggregate:")
+    assert md["community_theme"]["iso_week"] == "2026-W47"
+    assert md["community_theme"]["week_close_utc"] == "2026-11-22T16:00:00Z"
+    assert md["community_theme"]["selected_post_count"] == 2
+    assert len(md["source_records"]) == 2
+    assert {sr["post_id"] for sr in md["source_records"]} == {"ptt-1", "ptt-2"}
+    assert all(sr["source_id"].startswith("collector:collector-tw-ptt-stock:") for sr in md["source_records"])
+    assert all(sr["content_hash"].startswith("sha256:") and sr["raw_uri"].startswith("raw/") for sr in md["source_records"])
+    assert "台積電月營收創高，先進製程產能滿載" in md["body"]
+    flushed.delivery.validate(flushed.records)
+    flushed.delivery.acknowledge()
+
+    # Replay & retry after acknowledgement: zero duplicate theme digests.
+    with cb.deferred_collector_acknowledgement():
+        replay_empty = after_close.pull(cursor=first.next_cursor)
+        replay_full = after_close.pull(cursor=None)
+    assert replay_empty.records == ()
+    assert [r for r in replay_full.records if r.metadata.get("record_kind") == "community_theme"] == []
+
+
+def test_weekly_community_theme_unacknowledged_and_partial_source_negative_controls(tmp_path):
+    from services.source_ingestion.connectors import collector_bundle as cb
+
+    posts = [
+        {
+            "id": "ptt-u1",
+            "title": "台積電法說會外資觀點",
+            "text": "台積電法說會釋出資本支出上修訊號，半導體族群量能放大。",
+            "metrics": {"push_count": 50, "sentiment": "bullish"},
+        }
+    ]
+    files, entry, _ = _make_social_theme_bundle(posts, date="2026-11-18", finished="2026-11-18T09:05:00Z")
+    closed_now = datetime(2026, 11, 24, 1, 0, tzinfo=timezone.utc)
+    adapter = adapter_for(
+        files, [entry], tmp_path,
+        source_id="collector-tw-ptt-stock", source_type="social", platform="ptt",
+        dataset="collector_social_posts", clock=lambda: closed_now,
+    )
+
+    # 1. Deferred pull WITHOUT acknowledge() writes nothing to community_ledger or community_emitted.
+    with cb.deferred_collector_acknowledgement():
+        unacked = adapter.pull()
+    assert len([r for r in unacked.records if r.metadata.get("record_kind") == "community_theme"]) == 1
+    assert not adapter._community_ledger_path().exists()
+    assert not adapter._community_ledger_path().with_name("community_emitted.jsonl").exists()
+
+    # 2. Unacknowledged (persisted=False) ledger line is ignored by configured ingestion.
+    unacked_entry = cb.community_theme_ledger_entries(
+        [r for r in unacked.records if not r.metadata.get("record_kind")],
+        seen_at="2026-11-24T01:00:00Z", now=closed_now, default_platform="ptt",
+    )[0]
+    ledger_path = adapter._community_ledger_path()
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    ledger_path.write_text(json.dumps({**unacked_entry, "persisted": False}) + "\n", encoding="utf-8")
+    with cb.deferred_collector_acknowledgement():
+        empty_from_unacked = adapter.pull(cursor=unacked.next_cursor)
+    assert [r for r in empty_from_unacked.records if r.metadata.get("record_kind") == "community_theme"] == []
+
+    # 3. Retry with proper acknowledge() succeeds once, then next retry emits 0 duplicates.
+    with cb.deferred_collector_acknowledgement():
+        retry_ok = adapter.pull()
+    assert len([r for r in retry_ok.records if r.metadata.get("record_kind") == "community_theme"]) == 1
+    retry_ok.delivery.validate(retry_ok.records)
+    retry_ok.delivery.acknowledge()
+    with cb.deferred_collector_acknowledgement():
+        second_retry = adapter.pull()
+    assert [r for r in second_retry.records if r.metadata.get("record_kind") == "community_theme"] == []
+
+    # 4. Partial and paused bundles never produce weekly community themes.
+    for bad_status in ("partial", "paused"):
+        bad_files, bad_entry, _ = _make_social_theme_bundle(
+            posts, date="2026-11-18", finished="2026-11-18T09:05:00Z", status=bad_status, run_id=f"run-{bad_status}",
+        )
+        bad_adapter = adapter_for(
+            bad_files, [bad_entry], tmp_path / bad_status,
+            source_id="collector-tw-ptt-stock", source_type="social", platform="ptt",
+            dataset="collector_social_posts", clock=lambda: closed_now,
+        )
+        with cb.deferred_collector_acknowledgement():
+            bad_res = bad_adapter.pull()
+        assert [r for r in bad_res.records if r.metadata.get("record_kind") == "community_theme"] == []
+        bad_res.delivery.validate(bad_res.records)
+        bad_res.delivery.acknowledge()
+        assert not bad_adapter._community_ledger_path().exists()
+
+
+def test_weekly_community_theme_bounded_selection_and_author_dominance_control(tmp_path):
+    from services.source_ingestion.connectors import collector_bundle as cb
+
+    dominant_author = hashlib.sha256(b"spammer-author").hexdigest()
+    posts = []
+    # 7 posts from one dominant author (> 50% of 12 total posts) with engagement=20
+    for i in range(7):
+        posts.append({
+            "id": f"dom-{i}",
+            "title": f"台股半導體籌碼觀察 #{i}",
+            "text": f"台股半導體族群第{i}篇重複觀察，台積電成交量放大但須留意追高風險。",
+            "hashed_author": dominant_author,
+            "metrics": {"push_count": 20, "sentiment": "bullish"},
+        })
+    # 5 posts from distinct authors with engagement=15..19
+    for i in range(5):
+        posts.append({
+            "id": f"ind-{i}",
+            "title": f"台積電營收與外資動向獨立分析 #{i}",
+            "text": f"獨立作者{i}指出台積電月營收年增率與外資買超呈正向動能，值得驗證。" + (" 補充分析細節" * 40),
+            "hashed_author": hashlib.sha256(f"ind-author-{i}".encode()).hexdigest(),
+            "metrics": {"push_count": 15 + i, "sentiment": "bullish"},
+        })
+    files, entry, _ = _make_social_theme_bundle(posts, date="2026-11-18", finished="2026-11-18T09:05:00Z")
+    adapter = adapter_for(
+        files, [entry], tmp_path,
+        source_id="collector-tw-ptt-stock", source_type="social", platform="ptt",
+        dataset="collector_social_posts", clock=lambda: datetime(2026, 11, 24, 1, 0, tzinfo=timezone.utc),
+    )
+    res = adapter.pull()
+    themes = [r for r in res.records if r.metadata.get("record_kind") == "community_theme"]
+    assert len(themes) == 1
+    theme = themes[0]
+    ct = theme.metadata["community_theme"]
+    selected_sources = theme.metadata["source_records"]
+    assert ct["author_dominance_downweighted"] is True
+    assert ct["candidate_post_count"] == 12
+    assert ct["selected_post_count"] <= cb.COMMUNITY_THEME_MAX_POSTS
+    assert len(selected_sources) == ct["selected_post_count"]
+    # Non-dominant authors rank ahead of the down-weighted dominant author.
+    assert all(sr["post_id"].startswith("ind-") for sr in selected_sources[:5])
+    # Per-author cap holds strictly (at most 2 posts from dominant author).
+    dominant_selected = [sr for sr in selected_sources if sr["author_id_hash"] == dominant_author]
+    assert len(dominant_selected) <= cb.COMMUNITY_THEME_MAX_POSTS_PER_AUTHOR
+    assert all(sr["weight"] < 1.0 for sr in dominant_selected)
+    # Body stays strictly bounded.
+    assert len(theme.metadata["body"]) <= cb.COMMUNITY_THEME_MAX_BODY_CHARS
+
+
+def test_weekly_community_theme_tenant_and_platform_isolation(tmp_path):
+    from services.source_ingestion.connectors import collector_bundle as cb
+    from services.source_ingestion.connectors.base import SourceRecord
+
+    now = datetime(2026, 11, 24, 1, 0, tzinfo=timezone.utc)
+    common_meta = {
+        "license_scope": "collector_public_web",
+        "access_scope": ["research"],
+        "entitlement_tags": ["social-research"],
+        "event_time": "2026-11-18T08:00:00Z",
+        "available_time": "2026-11-18T09:00:00Z",
+        "platform_policy_ref": "https://example.test/terms",
+        "robots_decision": "allowed",
+        "trust_score": 0.3,
+        "content_hash": "sha256:" + "a" * 64,
+        "raw_uri": "raw/sample.json",
+    }
+    records = [
+        SourceRecord(
+            source_id="src-ta-ptt", connector_id="c1", source_type="social",
+            title="台積電營收動能 PTT TenantA", content_ref="https://ptt.cc/ta",
+            metadata={**common_meta, "tenant_id": "tenant-alpha", "platform": "ptt", "post_id": "p1",
+                      "author_id_hash": hashlib.sha256(b"a1").hexdigest(),
+                      "body": "TENANT_ALPHA_PTT_MARKER 台積電月營收成長帶動半導體動能。"},
+        ),
+        SourceRecord(
+            source_id="src-tb-ptt", connector_id="c2", source_type="social",
+            title="聯發科外資買超 PTT TenantB", content_ref="https://ptt.cc/tb",
+            metadata={**common_meta, "tenant_id": "tenant-beta", "platform": "ptt", "post_id": "p2",
+                      "author_id_hash": hashlib.sha256(b"b1").hexdigest(),
+                      "body": "TENANT_BETA_PTT_MARKER 聯發科外資連買與營收年增率同步轉強。"},
+        ),
+        SourceRecord(
+            source_id="src-ta-threads", connector_id="c3", source_type="social",
+            title="鴻海AI伺服器 Threads TenantA", content_ref="https://threads.com/ta",
+            metadata={**common_meta, "tenant_id": "tenant-alpha", "platform": "threads", "post_id": "t1",
+                      "author_id_hash": hashlib.sha256(b"c1").hexdigest(),
+                      "body": "TENANT_ALPHA_THREADS_MARKER 鴻海AI伺服器出貨推升毛利率展望。"},
+        ),
+    ]
+    entries = cb.community_theme_ledger_entries(records, seen_at="2026-11-18T09:05:00Z", now=now)
+    ledger = {e["key"]: e for e in entries}
+    rows = cb.community_theme_rows_from_ledger(ledger, now=now)
+    theme_records = cb.community_theme_rows_to_records(
+        rows, connector_id="conn-iso", collector_source_id="collector-iso",
+    )
+    assert len(theme_records) == 3
+    by_scope = {(r.metadata["tenant_id"], r.metadata["platform"]): r for r in theme_records}
+    assert set(by_scope) == {("tenant-alpha", "ptt"), ("tenant-beta", "ptt"), ("tenant-alpha", "threads")}
+    assert "TENANT_ALPHA_PTT_MARKER" in by_scope[("tenant-alpha", "ptt")].metadata["body"]
+    assert "TENANT_BETA_PTT_MARKER" not in by_scope[("tenant-alpha", "ptt")].metadata["body"]
+    assert "TENANT_ALPHA_THREADS_MARKER" not in by_scope[("tenant-alpha", "ptt")].metadata["body"]
+    assert "TENANT_BETA_PTT_MARKER" in by_scope[("tenant-beta", "ptt")].metadata["body"]
+    assert "TENANT_ALPHA_PTT_MARKER" not in by_scope[("tenant-beta", "ptt")].metadata["body"]
+    assert "TENANT_ALPHA_THREADS_MARKER" in by_scope[("tenant-alpha", "threads")].metadata["body"]
+    assert len({r.source_id for r in theme_records}) == 3
+
+
+def test_weekly_community_theme_masking_90_day_retention_and_license_boundaries(tmp_path):
+    from services.source_ingestion.connectors import collector_bundle as cb
+
+    raw_handle = "raw_author_handle_secret"
+    posts = [
+        {
+            "id": "pii-email",
+            "title": "台積電研究分享",
+            "text": "台積電營收成長，聯絡我 trader@example.com 領取報告。",
+            "hashed_author": hashlib.sha256(b"u-email").hexdigest(),
+        },
+        {
+            "id": "cred-leak",
+            "title": "外資籌碼分析",
+            "text": "外資買超台股，我的 API key 是 sk-1234567890abcdef1234567890。",
+            "hashed_author": hashlib.sha256(b"u-cred").hexdigest(),
+        },
+        {
+            "id": "clean-post",
+            "title": "台積電先進封裝產能觀察",
+            "text": "台積電先進封裝產能利用率提升，月營收與法人買超趨勢值得持續追蹤。",
+            "hashed_author": raw_handle,
+            "symbols": ["2330.TW"],
+        },
+    ]
+    files, entry, _ = _make_social_theme_bundle(
+        posts, date="2026-11-18", finished="2026-11-18T09:05:00Z", attribution="來源：公開社群研究歸納",
+    )
+    t1 = datetime(2026, 11, 24, 1, 0, tzinfo=timezone.utc)
+    adapter_t1 = adapter_for(
+        files, [entry], tmp_path,
+        source_id="collector-tw-ptt-stock", source_type="social", platform="ptt",
+        dataset="collector_social_posts", attribution_required=True, clock=lambda: t1,
+    )
+    res1 = adapter_t1.pull()
+    themes = [r for r in res1.records if r.metadata.get("record_kind") == "community_theme"]
+    assert len(themes) == 1
+    body = themes[0].metadata["body"]
+    assert "trader@example.com" not in body
+    assert "sk-1234567890abcdef1234567890" not in body
+    assert raw_handle not in body
+    assert raw_handle not in adapter_t1._community_ledger_path().read_text(encoding="utf-8")
+    assert [sr["post_id"] for sr in themes[0].metadata["source_records"]] == ["clean-post"]
+    assert themes[0].metadata["redistribution_allowed"] is False
+    assert themes[0].metadata["attribution_text"] == "來源：公開社群研究歸納"
+    assert themes[0].metadata["license_policy"]["attribution_required"] is True
+    assert themes[0].metadata["license_policy"]["redistribution_allowed"] is False
+
+    # 91 days later (2027-02-22): §6.4 90-day raw text retention prunes expired theme_post lines
+    # from community_ledger.jsonl while keeping daily feature entries intact.
+    later_posts = [{
+        "id": "fresh-2027",
+        "title": "台股半導體營收更新",
+        "text": "台積電2027年首季營收動能持續領先大盤。",
+        "published_at": "2027-02-11T08:00:00Z",
+        "fetched_at": "2027-02-11T09:00:00Z",
+    }]
+    files2, entry2, _ = _make_social_theme_bundle(
+        later_posts, run_id="run-2027", date="2027-02-11", finished="2027-02-11T09:05:00Z",
+        attribution="來源：公開社群研究歸納",
+    )
+    t2 = datetime(2027, 2, 22, 1, 0, tzinfo=timezone.utc)
+    adapter_t2 = adapter_for(
+        {**files, **files2}, [entry, entry2], tmp_path,
+        source_id="collector-tw-ptt-stock", source_type="social", platform="ptt",
+        dataset="collector_social_posts", attribution_required=True, clock=lambda: t2,
+    )
+    res2 = adapter_t2.pull(cursor=res1.next_cursor)
+    assert len([r for r in res2.records if r.metadata.get("record_kind") == "community_theme"]) == 1
+    ledger_lines = [json.loads(line) for line in adapter_t2._community_ledger_path().read_text(encoding="utf-8").splitlines() if line.strip()]
+    theme_lines = [d for d in ledger_lines if d.get("kind") == cb.COMMUNITY_THEME_LEDGER_KIND]
+    daily_lines = [d for d in ledger_lines if d.get("kind") != cb.COMMUNITY_THEME_LEDGER_KIND]
+    assert [d["post_id"] for d in theme_lines] == ["fresh-2027"]  # 2026-11-18 (>90d) pruned
+    assert len(daily_lines) == 1  # daily feature entry preserved
+
+
+def test_weekly_community_theme_real_captured_fixture_and_pipeline_handoff(tmp_path, monkeypatch):
+    from services.source_ingestion.connectors import collector_bundle as cb
+    from services.source_ingestion.connectors.base import SourceConnector
+    from services.source_ingestion.runtime import create_runtime
+
+    capture = Path(__file__).with_name("fixtures") / "collector_intake_20261128.json"
+    doc = json.loads(capture.read_text(encoding="utf-8"))
+    collector_root = tmp_path / "collector"
+    for rel, content in doc["files"].items():
+        target = collector_root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content.encode("utf-8"))
+    source = "collector-tw-instagram-popular"
+    entries = [e for e in doc["entries"] if e["source_id"] == source]
+    (collector_root / "bundles/index.json").write_text(json.dumps({"bundles": entries}), encoding="utf-8")
+    (collector_root / "status.json").write_text(json.dumps({
+        "sources": {source: {"status": "ok", "last_run_at": entries[-1]["finished_at"], "last_run_id": entries[-1]["run_id"]}}
+    }), encoding="utf-8")
+
+    monkeypatch.setenv("SOURCE_INGEST_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("SEARCH_INGEST_NOTIFY_URL", "")
+    monkeypatch.setattr(CollectorBundleAdapter, "_transport", lambda self: cb.LocalDirectoryBundleTransport(collector_root))
+    monkeypatch.setattr(CollectorBundleAdapter, "_instrument_authority", lambda self: {"0050": ("0050.TWSE",)})
+    real_observed = cb.observed_from_collector_status
+    # 2026-11-29T17:00:00Z is 1h after ISO week 2026-W48 close (16:00Z) and < 48h (2x cadence) from 2026-11-28T00:15:42Z.
+    closed_now = datetime(2026, 11, 29, 17, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(cb, "observed_from_collector_status", lambda *a, **kw: real_observed(*a, **{**kw, "now": closed_now}))
+
+    runtime = create_runtime(data_dir=tmp_path / "data")
+    adapter = CollectorBundleAdapter(
+        connector_id="conn-ig-theme", source_id=source, source_type="social", platform="instagram",
+        dataset="collector_social_posts", raw_root=str(tmp_path / "data" / "market_data_store"),
+        max_records=50, host=HOST,
+    )
+    connector_dict = adapter.connector().to_dict()
+    connector_dict["metadata"]["tenant_id"] = "tenant-dev"
+    connector = SourceConnector.from_dict(connector_dict)
+    runtime.manager.register_connector(connector)
+    runtime.connector_store.upsert_config(connector, {
+        "mode": "provider_owned_adapter",
+        "adapter": COLLECTOR_BUNDLE_ADAPTER_TOKEN,
+        "adapter_config": {
+            "source_id": source, "source_type": "social", "platform": "instagram",
+            "dataset": "collector_social_posts", "host": HOST,
+            "raw_root": str(tmp_path / "data" / "market_data_store"), "max_records": 50,
+        },
+        "max_records": 50,
+    })
+    result, refs, _ = runtime.pipeline.run_job(
+        connector=connector,
+        trace_id="trace-ig-theme",
+        trigger_type="scheduled",
+        fetch_batch=runtime.pipeline.configured_fetch(connector.connector_id, trace_id="trace-ig-theme"),
+    )
+    assert result.run.status.value == "completed", [e.message for e in result.run.events]
+    themes = [r for r in result.records if r.metadata.get("record_kind") == "community_theme"]
+    daily = [r for r in result.records if r.metadata.get("dataset") == "tw_community_daily"]
+    assert len(themes) == 1
+    assert len(daily) == 1 and daily[0].metadata["symbol"] == "0050.TWSE"
+    theme = themes[0]
+    assert theme.metadata["tenant_id"] == "tenant-dev"
+    assert theme.metadata["platform"] == "instagram"
+    assert theme.metadata["community_theme"]["iso_week"] == "2026-W48"
+    assert theme.metadata["community_theme"]["selected_post_count"] <= cb.COMMUNITY_THEME_MAX_POSTS
+    assert theme.source_id in refs["distillation_admissions"]
+    assert refs["distillation_admissions"][theme.source_id]["status"] == "admitted"
+    stored = runtime.evidence_repository.get_source_record(theme.source_id, tenant_id="tenant-dev")
+    assert stored is not None and stored.metadata["record_kind"] == "community_theme"
+
+    # Second scheduled pull on the consumed boundary emits 0 duplicates.
+    second, _, _ = runtime.pipeline.run_job(
+        connector=connector,
+        trace_id="trace-ig-theme-2",
+        trigger_type="scheduled",
+        fetch_batch=runtime.pipeline.configured_fetch(connector.connector_id, trace_id="trace-ig-theme-2"),
+    )
+    assert second.run.status.value == "completed"
+    assert second.records == ()
+
+
+def test_weekly_community_theme_writer_caps_and_volume_posture_preserved(tmp_path, monkeypatch):
+    from services.source_ingestion.connector_definitions import COLLECTOR_COMMUNITY_TEST_VOLUME
+    from services.source_ingestion.connectors import collector_bundle as cb
+
+    # Original O-6 community test volume and social connector definitions stay intact.
+    assert COLLECTOR_COMMUNITY_TEST_VOLUME == 50
+    for did in (
+        "collector-tw-threads",
+        "collector-tw-instagram-popular",
+        "collector-tw-cmoney-forum",
+        "collector-tw-ptt-stock",
+        "collector-youtube-finance",
+    ):
+        defn = get_connector_definition(did)
+        assert defn.default_limits["max_records"] == COLLECTOR_COMMUNITY_TEST_VOLUME
+        assert defn.metadata["collector"]["redistribution_allowed"] is False
+
+    # Bound and cleanup enforcement on both existing writers (community_ledger.jsonl & community_emitted.jsonl).
+    monkeypatch.setattr(cb, "COMMUNITY_THEME_MAX_LEDGER_POSTS", 3)
+    monkeypatch.setattr(cb, "COMMUNITY_THEME_MAX_EMITTED_MARKERS", 2)
+    ledger_path = tmp_path / "community_ledger.jsonl"
+    emitted_path = tmp_path / "community_emitted.jsonl"
+    daily_entry = {"key": "p0|2330.TWSE", "symbol": "2330.TWSE", "day": "2026-11-10", "persisted": True}
+    theme_entries = [
+        {"kind": cb.COMMUNITY_THEME_LEDGER_KIND, "key": f"theme_post||ptt|p{i}", "day": f"2026-11-{15 + i:02d}",
+         "event_time": f"2026-11-{15 + i:02d}T08:00:00Z", "persisted": True}
+        for i in range(5)
+    ]
+    ledger_path.write_text("\n".join(json.dumps(x) for x in [daily_entry, *theme_entries]) + "\n", encoding="utf-8")
+    cb._compact_community_theme_ledger(ledger_path, now=datetime(2026, 11, 25, tzinfo=timezone.utc))
+    kept_ledger = [json.loads(line) for line in ledger_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [d for d in kept_ledger if d.get("kind") != cb.COMMUNITY_THEME_LEDGER_KIND] == [daily_entry]
+    kept_theme_posts = [d for d in kept_ledger if d.get("kind") == cb.COMMUNITY_THEME_LEDGER_KIND]
+    assert len(kept_theme_posts) == 3
+    assert [d["day"] for d in kept_theme_posts] == ["2026-11-17", "2026-11-18", "2026-11-19"]
+
+    daily_marker = {"symbol": "2330.TWSE", "day": "2026-11-10", "step": "2026-11-10T16:00:00Z", "persisted": True}
+    theme_markers = [
+        {"kind": cb.COMMUNITY_THEME_KIND, "symbol": "__theme__:ptt", "day": f"2026-W{44 + i:02d}",
+         "step": f"2026-11-{1 + i:02d}T16:00:00Z", "content_hash": f"sha256:{i}", "persisted": True}
+        for i in range(4)
+    ]
+    emitted_path.write_text("\n".join(json.dumps(x) for x in [daily_marker, *theme_markers]) + "\n", encoding="utf-8")
+    cb._compact_community_theme_emitted(emitted_path)
+    kept_emitted = [json.loads(line) for line in emitted_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [d for d in kept_emitted if d.get("kind") != cb.COMMUNITY_THEME_KIND] == [daily_marker]
+    kept_theme_markers = [d for d in kept_emitted if d.get("kind") == cb.COMMUNITY_THEME_KIND]
+    assert len(kept_theme_markers) == 2
+    assert [d["day"] for d in kept_theme_markers] == ["2026-W46", "2026-W47"]

@@ -2861,3 +2861,156 @@ def test_answer_shape_retry_runs_after_fresh_and_bypasses_cached_answer(tmp_path
     assert result.model_answer_shape_retried == 1 and len(calls) == 3
     assert "source_record_id='old-shape'" in calls[-1]
     assert MODEL_ANSWER_SHAPE_RETRY in queue.get("old-shape").defect_reattempts
+
+
+# ---------------------------------------------------------------------------
+# DISCOVERY-W2-COMMUNITY-THEME-HANDOFF-20261204 (SD §8.2 / §8.5)
+# ---------------------------------------------------------------------------
+
+
+def _collector_theme_and_raw_records(tmp_path: Path, *, license_scope: str = "collector_public_web"):
+    from datetime import datetime, timezone
+    from services.source_ingestion.connectors.collector_bundle import CollectorBundleAdapter
+    from services.source_ingestion.tests.test_collector_bundle_connector import (
+        FakeTransport,
+        HOST,
+        _make_social_theme_bundle,
+    )
+
+    posts = [
+        {
+            "id": "ptt-h1",
+            "title": "台積電月營收創高 外資連買觀察",
+            "text": "台積電月營收創高且外資連五日買超，半導體族群關注度上升帶動短中期動能。",
+            "symbols": ["2330.TW"],
+            "metrics": {"push_count": 90, "sentiment": "bullish"},
+        },
+        {
+            "id": "ptt-h2",
+            "title": "AI伺服器供應鏈法說會焦點",
+            "text": "伺服器供應鏈月營收年增率轉強，投信與外資同步加碼龍頭權值股。",
+            "symbols": ["2317.TW"],
+            "metrics": {"push_count": 48, "sentiment": "bullish"},
+        },
+    ]
+    files, entry, _ = _make_social_theme_bundle(posts, date="2026-11-18", finished="2026-11-18T09:05:00Z")
+    files["bundles/index.json"] = json.dumps({"bundles": [entry]}).encode("utf-8")
+    adapter = CollectorBundleAdapter(
+        connector_id="conn-ptt-l2",
+        source_id="collector-tw-ptt-stock",
+        source_type="social",
+        platform="ptt",
+        dataset="collector_social_posts",
+        license_scope=license_scope,
+        raw_root=str(tmp_path / "store"),
+        transport=FakeTransport(files),
+        host=HOST,
+        max_records=50,
+        clock=lambda: datetime(2026, 11, 24, 1, 0, tzinfo=timezone.utc),
+    )
+    pull = adapter.pull()
+    normalized = []
+    for rec in pull.records:
+        if rec.source_type.value != "social":
+            continue
+        normalized.append(
+            SourceRecord(
+                source_id=rec.source_id,
+                connector_id=rec.connector_id,
+                source_type=rec.source_type.value,
+                title=rec.title,
+                content_ref=rec.content_ref,
+                status="normalized",
+                metadata={**dict(rec.metadata), "tenant_id": "tenant-dev"},
+                trace_id=rec.trace_id,
+            )
+        )
+    theme = next(r for r in normalized if r.metadata.get("record_kind") == "community_theme")
+    raw_posts = [r for r in normalized if not r.metadata.get("record_kind")]
+    return theme, raw_posts
+
+
+def test_collector_weekly_community_theme_handoff_admitted_while_raw_social_post_denied_pre_adapter(tmp_path):
+    theme, raw_posts = _collector_theme_and_raw_records(tmp_path)
+    assert len(raw_posts) == 2
+    body = theme.metadata["body"]
+    exact_quote = "台積電月營收創高且外資連五日買超，半導體族群關注度上升帶動短中期動能。"
+    start = body.index(exact_quote)
+    end = start + len(exact_quote)
+    card = _card(
+        text=body,
+        span=exact_quote,
+        sid=theme.source_id,
+        claim="Elevated community attention alongside rising monthly revenue predicts Taiwan semiconductor outperformance",
+        mechanism="Retail and institutional attention convergence around earnings/revenue surprises",
+        signal_inputs=["tw_monthly_revenue.yoy", "tw_community_attention.post_volume"],
+        rule_sketch="rank by monthly_revenue_yoy and community post_volume, hold top decile",
+        testability="testable",
+    )
+    transport = _Transport({"is_abstained": False, "abstention_reason": None, "hypothesis_card": card})
+    worker, queue, store, ledger = _worker(tmp_path, transport)
+    result = _run(worker, *raw_posts, theme)
+
+    # Ordinary raw social posts are denied before the adapter (0 model calls, 0 budget spent).
+    assert result.created == 1 and result.skipped == 2
+    assert len(transport.calls) == 1 and ledger.calls_today() == 1
+    assert transport.calls[0]["agent_id"] == "structured-extraction"
+    assert "tools" not in transport.calls[0]
+    for raw in raw_posts:
+        assert [e["outcome"] for e in ledger.events(raw.source_id)] == ["no_hypothesis"]
+        assert ledger.events(raw.source_id)[0]["detail"] == "not_extractable_record_kind"
+        assert "not_extractable_record_kind" in (queue.get(raw.source_id).skip_reason or "")
+
+    # The actual weekly community_theme SourceRecord produces a verified community_theme card.
+    seeds = store.list_all()
+    assert len(seeds) == 1
+    extracted = _card_with_origin(seeds[0])
+    jsonschema.validate(extracted, hypothesis_card_contract_schema())
+    assert extracted["origin"] == "community_theme"
+    span = extracted["cited_spans"][0]
+    assert span == {
+        "source_record_id": theme.source_id,
+        "start": start,
+        "end": end,
+        "exact_text": exact_quote,
+    }
+    assert body[span["start"]:span["end"]] == span["exact_text"]
+
+    # Unchanged replay reuses the prior answer with zero extra adapter/budget calls.
+    reused = worker._hypothesis_extractor.extract(theme)
+    assert reused.status == "card" and reused.extra.get("reused_event_id") is not None
+    assert len(transport.calls) == 1 and ledger.calls_today() == 1
+
+
+def test_collector_weekly_community_theme_fabricated_citation_and_prohibited_license_rejected(tmp_path):
+    theme, _ = _collector_theme_and_raw_records(tmp_path / "cit")
+    bad_card = _card(
+        text=theme.metadata["body"],
+        span="nonexistent fabricated quote",
+        sid=theme.source_id,
+        cited_spans=[{
+            "source_record_id": theme.source_id,
+            "start": 0,
+            "end": 18,
+            "exact_text": "Fabricated citation",
+        }],
+    )
+    transport = _Transport({"is_abstained": False, "abstention_reason": None, "hypothesis_card": bad_card})
+    worker, queue, store, ledger = _worker(tmp_path / "cit_w", transport)
+    result = _run(worker, theme)
+    assert result.created == 0 and result.skipped == 1
+    assert store.list_all() == []
+    assert [e["outcome"] for e in ledger.events(theme.source_id)] == ["rejected"]
+    assert "citation_unverifiable" in ledger.events(theme.source_id)[0]["detail"]
+    assert "hypothesis_rejected" in (queue.get(theme.source_id).skip_reason or "")
+
+    # Prohibited license boundary preserved from CollectorBundleAdapter denies before adapter call.
+    prohibited_theme, _ = _collector_theme_and_raw_records(tmp_path / "lic", license_scope="prohibited")
+    t_lic = _Transport()
+    w_lic, _, s_lic, l_lic = _worker(tmp_path / "lic_w", t_lic)
+    res_lic = _run(w_lic, prohibited_theme)
+    assert res_lic.created == 0 and res_lic.skipped == 1
+    assert t_lic.calls == [] and l_lic.calls_today() == 0
+    assert s_lic.list_all() == []
+    assert [e["outcome"] for e in l_lic.events(prohibited_theme.source_id)] == ["admission_denied"]
+    assert "LICENSE_SCOPE_PROHIBITED" in l_lic.events(prohibited_theme.source_id)[0]["detail"]
