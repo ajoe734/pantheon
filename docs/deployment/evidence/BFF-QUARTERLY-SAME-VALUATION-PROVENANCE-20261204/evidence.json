@@ -1,0 +1,34 @@
+{
+  "task_id": "BFF-QUARTERLY-SAME-VALUATION-PROVENANCE-20261204",
+  "owner": "Antigravity2",
+  "reviewer": "Codex",
+  "root_cause_class": "RC2 (done means merged, not working); register row WP6.4 Ranking Center",
+  "base_dev_sha": "8565bc6a577398f99bf155c2fef80b010b39c647",
+  "delivery": {
+    "source": "pending independent exact-head review and supervisor merge",
+    "hosted": "pending: coordinator runs execute-plans scripts/accept-ranking-center-hosted-readonly.mjs (min_ranked 3) after release; no hosted pass claimed"
+  },
+  "runtime_budget": "read-only BFF change; no new writer, recurring job, table, queue, cache, image, or temporary directory",
+  "changes": {
+    "file": "services/control-plane/bff/personas/service.py",
+    "acceptance_1_equal_valuation_identity": "_pm12_quarter_metrics now compares known observations at the same (runtime_id, as_of) boundary by valuation identity (_pm12_quarter_sample_valuation_identity and _pm12_mark_valuation_identity): every valuation field (pnl, equity, initial_cash, period_start_at, currency, fill_count, runtime_id, binding_id, schema_version, valuation_method, status, reason, as_of, plus any extra top-level keys except event_id) and the set of marks compared by (symbol, price, as_of). Mark provenance (source_ref, observed_at, lineage, and any other mark field besides symbol/price/as_of) is excluded from valuation identity.",
+    "acceptance_2_fail_closed_deterministic_and_evidence": "Samples differing in any valuation field or in any mark symbol, price, or as_of still append ambiguous_quarter_observation and fail closed with rank null (ambiguous_quarter_observation is not added to _PM12_QUARTER_SERIES_ABSENT_REASONS). Equal valuations at one boundary select one kept sample deterministically via _pm12_quarter_sample_sort_key (sorted mark source_refs, event_id, canonical JSON), never by arrival order. Quarter evidence preserves every distinct mark source_ref of the merged samples on the quarter_equity evidence entry (mark_source_refs) and as sorted quarter_equity_mark refs in telemetry_evidence_refs / evidence_refs / evidence_ref_ids.",
+    "acceptance_5_scope": "BFF read-only change only. services/telemetry/runtime_summary.py and services/execution/lean_runtime are untouched. Existing lineage, multi-runtime, and latest-ledger fallback rules from PR #8375 remain unchanged."
+  },
+  "tests": {
+    "file": "services/control-plane/bff/tests/test_quarterly_rank_ledger_gaps.py",
+    "added": [
+      "test_equal_valuation_with_different_mark_provenance_ranks_like_league (hosted 2026-12-04 01:45Z shape: 衡岳/青禾/澄川 with restart + settlement provenance variants at 2026-12-03T00:00:00Z; verifies ranks 1/2/3 match league, returns equal league, drawdown from 116957.41->116455.28, coverage count, and merged mark source_refs in evidence)",
+      "test_equal_valuation_arrival_order_is_deterministic_for_result_and_evidence (forward vs reverse arrival order and reversed multi-symbol mark_refs list order produce identical rank, return, pnl_sources, telemetry_evidence_refs, evidence_refs, evidence_ref_ids, and ranking_snapshot_id)",
+      "test_conflicting_mark_or_valuation_field_still_fails_closed_as_ambiguous[mark_price,mark_symbol,mark_as_of,fill_count,binding_id] (real conflicts still fail closed as ambiguous_quarter_observation with rank null and no latest_ledger_valuation fallback)"
+    ],
+    "command": "\"$PANTHEON_PY\" -m pytest -q services/control-plane/bff/tests/test_quarterly_rank_ledger_gaps.py services/control-plane/bff/tests/test_bff_pm12_persona_league.py services/control-plane/bff/tests/test_cockpit_trading_overview.py services/control-plane/bff/tests/test_bff_test_architecture.py",
+    "result": "120 passed, 0 failed"
+  },
+  "diff_budget": {
+    "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+    "exit_code": 0,
+    "summary": "production +128/-17 net +111; test +235/-0 net +235; docs/evidence +35/-0 net +35 (cap 400)"
+  },
+  "residual_findings": []
+}
