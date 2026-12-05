@@ -281,6 +281,69 @@
       "cause": "approval_decisions_dataset_source had unnecessarily changed approval_queue_items from pending to unfiltered reader, adding one unbounded owner GET to standalone human-inbox. Restored original two-dataset pending-reader condition; pending_approval_records already uses shared unfiltered snapshots for opted-in routes, so sharing needs no dataset-source change.",
       "reproduced": "timeout 120s /tmp/bff-ledger-reuse-venv/bin/python -m pytest -q services/control-plane/bff/tests/test_human_inbox_governance_latency.py services/control-plane/bff/tests/test_human_inbox_owner_filtered_reads.py --disable-warnings --maxfail=4; 4 failed, 5 passed, exit 1 in 8.52s.",
       "verification": "timeout 150s /tmp/bff-ledger-reuse-venv/bin/python -m pytest -q services/control-plane/bff/tests/{test_human_inbox_governance_latency.py,test_human_inbox_owner_filtered_reads.py,test_control_room_borrowed_reads.py,test_shell_summary_jobs_read.py} --disable-warnings --maxfail=2; 39 passed, 2 opt-in skips, exit 0 in 50.66s. Existing test files and assertions unchanged."
+    },
+    "paired_recheck": {
+      "command": "timeout 150s env CONTROL_ROOM_READ_CPU_OUTPUT=/tmp/BFF-CONTROL-ROOM-READ-CPU-20261204-inbox-fix-paired.json /tmp/bff-ledger-reuse-venv/bin/python -m pytest -q services/control-plane/bff/tests/test_control_room_borrowed_reads.py::test_opt_in_paired_before_after --disable-warnings --maxfail=1",
+      "result": "2 passed, exit 0 in 24.62s; two scenarios, five before/after pairs each; original timestamps-only normalization retained.",
+      "code_anchor": "611a8d711",
+      "scenarios": {
+        "calibrated": {
+          "round_count": 5,
+          "medians": {
+            "before": 0.4819054170000005,
+            "after": 0.4739716469999973
+          },
+          "cpu_seconds_before": [
+            0.4606454299999997,
+            0.4986383539999992,
+            0.4819054170000005,
+            0.7660647190000003,
+            0.48066224200000063
+          ],
+          "cpu_seconds_after": [
+            0.493534585999999,
+            0.7331649380000006,
+            0.45735767999999977,
+            0.4489834309999996,
+            0.4739716469999973
+          ],
+          "semantic_differences_each_round": [],
+          "all_after_shared_owner_calls_one_per_page": true,
+          "local_raw_sha256": "7f3c5fc690816f2f74246af6ff4097f1abd3777bd339cd2f725ee3e333d4c8da"
+        },
+        "terminal_history_5000_per_source": {
+          "round_count": 5,
+          "medians": {
+            "before": 1.0657501020000004,
+            "after": 0.45528952899999986
+          },
+          "cpu_seconds_before": [
+            1.0993490569999997,
+            1.103277222000001,
+            0.6719797649999986,
+            1.0596224639999987,
+            1.0657501020000004
+          ],
+          "cpu_seconds_after": [
+            0.44064878200000257,
+            0.45528952899999986,
+            0.4472697229999986,
+            0.46672250100000023,
+            0.46457499099999877
+          ],
+          "semantic_differences_each_round": [
+            {
+              "route": "/bff/management/shell-summary",
+              "path": "data.counts.running_jobs",
+              "before": 10,
+              "after": 13,
+              "cause": "training owner oldest-50 default hid three active jobs"
+            }
+          ],
+          "all_after_shared_owner_calls_one_per_page": true,
+          "local_raw_sha256": "1749eb6efc9fb3b8c5646a13ef543de65a4490678e0444d3b04dd4549d8cd2d5"
+        }
+      }
     }
   }
 }
