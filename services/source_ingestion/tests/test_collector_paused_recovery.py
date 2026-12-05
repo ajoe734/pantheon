@@ -11,6 +11,27 @@ from services.source_ingestion.tests.test_controller_worker import (
 from services.source_ingestion.controller_worker import select_collector_pull_connectors
 
 
+@pytest.mark.parametrize("status,reason", [("paused", "http_429"), ("partial", "parse_failed: invalid numeric value '--'")])
+def test_reasoned_state_skips_repeated_scheduled_runs_and_readmits_on_recovery(status, reason):
+    actual = _collector_actual()
+    item = actual["connectors"][0]
+    doc = {"sources": {"source": {"offered": True, "status": status, "reason": reason}}}
+    observation = source_offering(doc, "source")
+    assert observation == {"offered": False, "collector_status": status, "reason": reason}
+    for _ in range(1000):
+        item["collector_offering"] = source_offering(doc, "source")
+        assert item["collector_offering"] == observation
+        assert select_collector_pull_connectors(actual, _collector_reconcile(COLLECTOR_CONNECTOR_ID)) == []
+    doc["sources"]["source"].update(status="complete", reason=None)
+    item["collector_offering"] = source_offering(doc, "source")
+    assert select_collector_pull_connectors(actual, _collector_reconcile(COLLECTOR_CONNECTOR_ID)) == [COLLECTOR_CONNECTOR_ID]
+
+
+@pytest.mark.parametrize("status", ["paused", "partial"])
+def test_unexplained_or_unverified_state_still_runs_fail_closed(status):
+    assert source_offering({"sources": {"source": {"offered": True, "status": status}}}, "source")["offered"] is True
+    assert source_offering({"sources": {"source": {"status": status, "reason": "429"}}}, "source")["offered"] is None
+
 @pytest.mark.parametrize("status", ["paused", "partial"])
 @pytest.mark.parametrize("source_id", ["collector-gdelt", "collector-paper-arxiv",
                                       "collector-paper-openalex", "collector-papers"])
