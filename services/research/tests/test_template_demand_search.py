@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 import io
@@ -102,11 +103,12 @@ def test_source_owner_attests_exact_screened_sessions(tmp_path, monkeypatch, fla
     dataset['records'].append({**dataset['records'][0], 'date': '2099-01-01', 'available_time': None})
     calls = []
     owner = _owner_window(days, flag=flag)
-    def attest(root, sessions):
+    def attest(root, sessions, *, symbols=None):
         calls.append((root, sessions))
+        assert symbols == sorted({r["instrument"] for r in dataset["records"] if r["available_time"]})
         return owner
     monkeypatch.setattr(module, 'attest_daily_bars_window', attest)
-    market = market_from_dataset(dataset, root=tmp_path)
+    market = market_from_dataset(dataset, root=tmp_path, project_non_traded=True)
     assert calls == [(tmp_path, days)]
     assert market['trading_sessions'] == days
     assert market['includes_delisted'] is (flag is True)
@@ -118,7 +120,7 @@ def test_source_owner_attests_exact_screened_sessions(tmp_path, monkeypatch, fla
 @pytest.mark.parametrize('changed', ['first', 'last', 'sessions'])
 def test_source_owner_true_for_different_window_fails_closed(monkeypatch, changed):
     import services.research.template_demand_search as module
-    def attest(root, sessions):
+    def attest(root, sessions, *, symbols=None):
         result = _owner_window(sessions)
         result['window'][changed] = 0 if changed == 'sessions' else '2000-01-01'
         return result
@@ -155,7 +157,7 @@ def test_owner_gaps_reach_one_bounded_search_refusal_before_any_trial(tmp_path, 
     search.context_loader = lambda d: {'dataset': dataset, 'universe': ['2330.TW', '0050.TW'],
                                        'templates': entries()}
     calls = []
-    def attest(root, sessions):
+    def attest(root, sessions, *, symbols=None):
         calls.append(list(sessions))
         result = _owner_window(sessions, flag=False)
         # Ensure refusal bounds survive full-window gap arrays.
@@ -180,7 +182,7 @@ def test_attested_owner_read_is_shared_by_multiple_template_gate_attempts(tmp_pa
     assert len(context['templates']) == 2
     context['dataset'].pop('candidate_pool_market')
     calls, gates = [], []
-    def attest(root, sessions):
+    def attest(root, sessions, *, symbols=None):
         calls.append(list(sessions))
         return _owner_window(sessions)
     def evaluate(**kwargs):
@@ -210,9 +212,9 @@ def test_second_demand_reuses_source_memo_with_one_owner_call_per_search(tmp_pat
     context['dataset'] = dataset
     monkeypatch.setenv('GOVERNED_MARKET_STORE_ROOT', str(window_store))
     owner, calls = module.attest_daily_bars_window, []
-    def read(root, sessions):
+    def read(root, sessions, **kwargs):
         calls.append((root, list(sessions)))
-        return owner(root, sessions)
+        return owner(root, sessions, **kwargs)
     monkeypatch.setattr(module, 'attest_daily_bars_window', read)
     cold = search.run(first)['discovery']['template_search']
     def refuse_parquet(*args, **kwargs):
@@ -230,14 +232,14 @@ def test_second_demand_reuses_source_memo_with_one_owner_call_per_search(tmp_pat
 
 def test_owner_exception_and_missing_digest_preserve_fail_closed_diagnostics(monkeypatch):
     import services.research.template_demand_search as module
-    def broken(*args):
+    def broken(*args, **kwargs):
         raise OSError('unavailable')
     monkeypatch.setattr(module, 'attest_daily_bars_window', broken)
     market = market_from_dataset(governed_view())
     assert market['includes_delisted'] is market['includes_suspended'] is False
     assert market['survivorship_attestation']['delisted']['reasons'] == ['survivorship_read_error:OSError']
     monkeypatch.setattr(module, 'attest_daily_bars_window',
-                        lambda root, sessions: _owner_window(sessions, flag=False, digest=None))
+                        lambda root, sessions, **kwargs: _owner_window(sessions, flag=False, digest=None))
     market = market_from_dataset(governed_view())
     assert market['includes_delisted'] is market['includes_suspended'] is False
     block = market['survivorship_attestation']['delisted']
@@ -248,7 +250,7 @@ def test_owner_timeout_discards_late_true_and_bounds_outstanding_reads(monkeypat
     import services.research.template_demand_search as module
     entered, release = threading.Event(), threading.Event()
     calls = []
-    def slow(root, sessions):
+    def slow(root, sessions, **kwargs):
         calls.append(list(sessions))
         entered.set()
         assert release.wait(5)
@@ -479,6 +481,9 @@ def test_real_persona_reconcile_entry_refuses_unattested_market_without_a_trial(
         monkeypatch.setenv('PANTHEON_RESEARCH_' + key, value)
     _use_recorded_market(monkeypatch, tmp_path)
     module = _load_service_module(data_dir=str(tmp_path / 'research'))
+    # The run's clock at the recorded market's as-of time: the settled end day (2026-11-01) keeps the stored
+    # 2026-10-30 session inside the window and inside the stale limit.
+    monkeypatch.setattr(module, 'utc_now', lambda: '2026-11-02T00:00:00Z')
     monkeypatch.setattr(module, 'ALPHA_REPLICATION_DATA_DIR', tmp_path / 'alpha')
     monkeypatch.setenv('RESEARCH_REPLICATION_TRIAL_COUNTER_PATH', str(tmp_path / 'trials.json'))
     owner_calls = []
@@ -572,7 +577,12 @@ def test_template_runs_use_existing_resume_retry_capacity_and_cancel(tmp_path, m
     assert module.get_run(run['run_id'])['status'] == 'queued'
     # The existing terminal and retry paths retain the demand identity.
     module._finish_run(run['run_id'], 'failed', 'recorded owner unavailable', 'research-orchestrator')
-    retry = module.retry_run(run['run_id'])
+    verified_actor = module._authenticated_run_retry_actor("Bearer operator-1:operator", "tenant-a")
+    retry = module.retry_run(
+        run['run_id'],
+        module.RetryRunBody(reason="Retry after recorded owner recovery"),
+        verified_actor=verified_actor,
+    )
     assert retry['parent_run_id'] == run['run_id']
     assert retry['parameters'] == run['parameters']
     assert launches[-1][0] == retry['run_id']
@@ -726,6 +736,7 @@ def test_search_loads_the_governed_market_from_an_empty_authority_directory(tmp_
     monkeypatch.setenv('ALPHA_REPLICATION_DATA_DIR', str(tmp_path / 'alpha'))
     monkeypatch.setenv('RESEARCH_REPLICATION_TRIAL_COUNTER_PATH', str(tmp_path / 'trials.json'))
     module = _load_service_module(data_dir=str(tmp_path / 'research'))
+    monkeypatch.setattr(module, 'utc_now', lambda: '2026-11-02T00:00:00Z')
     monkeypatch.setattr(module, 'ALPHA_REPLICATION_DATA_DIR', tmp_path / 'alpha')
     monkeypatch.setattr(module, '_retrain_call', lambda **kw: (
         {'tenant_id': 'tenant-a', 'persona_id': BODY['persona_id'], 'metadata': {'market_scope': {'symbols': ['2330']}}}
@@ -861,7 +872,7 @@ def test_evaluation_over_the_cost_limit_is_refused_before_any_trial_and_never_tr
 def test_evaluation_memory_guard_tests_both_sides_cgroup_fallback_and_unreadable_limit(tmp_path, monkeypatch):
     import os
     from services.research.template_demand_search import (
-        EVALUATION_MEMORY_INCREMENT_BYTES,
+        EVALUATION_MEMORY_INCREMENT_BYTES, MAX_EVALUATION_SYMBOL_DAYS,
         process_rss_bytes,
     )
     search, store, demand, context = setup_search(tmp_path)
@@ -872,7 +883,7 @@ def test_evaluation_memory_guard_tests_both_sides_cgroup_fallback_and_unreadable
     search.cgroup_memory_max_path = cgroup
 
     # 1. In research-orchestrator-svc (384 MiB cgroup memory.max), the service baseline after loading the governed
-    #    dataset (192 MiB) plus the measured 246 MiB evaluation increment (438 MiB) exceeds 90% of 384 MiB (345.6 MiB).
+    #    dataset (192 MiB) plus the measured 448 MiB evaluation increment (640 MiB) exceeds 90% of 384 MiB (345.6 MiB).
     rss_192 = (192 * 1024 * 1024 // page_size) * page_size
     statm.write_text(f'{rss_192 // page_size} {rss_192 // page_size} 0 0 0 0 0\n', encoding='utf-8')
     old_hosted_limit = 384 * 1024**2
@@ -943,7 +954,7 @@ def test_evaluation_memory_guard_tests_both_sides_cgroup_fallback_and_unreadable
     assert row['discovery']['template_search']['reason'].startswith('template_search_unavailable:market_evaluation_over_limit:')
     assert row['discovery']['template_search']['attempts'] == {}
 
-    search.max_symbol_days = 5200
+    search.max_symbol_days = MAX_EVALUATION_SYMBOL_DAYS
     row = search.run(demand)
     assert row['discovery']['template_search']['reason'] == 'search_completed'
     assert len(row['discovery']['template_search']['attempts']) == 1
@@ -1126,9 +1137,9 @@ def test_dataset_refusal_precedes_every_template_guard_and_trial(
 
 @pytest.mark.parametrize('demand_id,persona_id', HOSTED_DEMANDS)
 @pytest.mark.parametrize('rss,limit,attested,reason', [
-    (339406848, 402653184, True, 'market_evaluation_over_memory:339406848+257949696:402653184'),
-    (346726400, 402653184, True, 'market_evaluation_over_memory:346726400+257949696:402653184'),
-    (346726400, 1073741824, True, 'market_evaluation_over_limit:60x485:5200'),
+    (339406848, 402653184, True, 'market_evaluation_over_memory:339406848+469762048:402653184'),
+    (346726400, 402653184, True, 'market_evaluation_over_memory:346726400+469762048:402653184'),
+    (346726400, 1073741824, True, 'market_evaluation_over_limit:61x520:31200'),
     (339406848, 402653184, False, 'survivorship_unattested:includes_delisted,includes_suspended'),
 ])
 def test_hosted_zero_attempt_refusals_fail_the_real_research_worker(
@@ -1141,6 +1152,8 @@ def test_hosted_zero_attempt_refusals_fail_the_real_research_worker(
     monkeypatch.setenv('RESEARCH_REPLICATION_TRIAL_COUNTER_PATH', str(tmp_path / 'trials.json'))
     monkeypatch.setattr(search_module, 'process_rss_bytes', lambda *a: rss)
     monkeypatch.setattr(search_module, 'container_memory_limit_bytes', lambda *a: limit)
+    if 'over_limit' in reason:  # hosted 60x501 is admitted; a boundary above MAX_EVALUATION_SYMBOL_DAYS is refused
+        monkeypatch.setattr(search_module, 'evaluation_cost', lambda *a: (61, 520))
     context = hosted_shape_context
     if attested:
         market = market_from_dataset(context['dataset'])
@@ -1193,12 +1206,12 @@ def test_guard_after_an_attempt_keeps_the_existing_partial_run_reason(tmp_path, 
     readings = iter([1, 2**40] if guard == 'memory' else [1, 1])
     monkeypatch.setattr(search_module, 'process_rss_bytes', lambda *a: next(readings))
     monkeypatch.setattr(search_module, 'container_memory_limit_bytes', lambda *a: 2**30)
-    costs = iter([(2, 680), (60, 485)])
+    costs = iter([(2, 680), (61, 520)])
     monkeypatch.setattr(search_module, 'evaluation_cost', lambda *a: next(costs))
     result = search.run(demand)['discovery']['template_search']
     assert result['templates_attempted'] == len(result['attempts']) == 1
-    expected = ('market_evaluation_over_memory:1099511627776+257949696:1073741824' if guard == 'memory'
-                else 'market_evaluation_over_limit:60x485:5200')
+    expected = ('market_evaluation_over_memory:1099511627776+469762048:1073741824' if guard == 'memory'
+                else 'market_evaluation_over_limit:61x520:31200')
     assert result['reason'] == expected
     assert sum(search.gate.counts.values()) == 1
     # The Research executor keeps partial searches completed with their existing bare reason.
@@ -1217,3 +1230,822 @@ def test_guard_after_an_attempt_keeps_the_existing_partial_run_reason(tmp_path, 
     assert run['status'] == module.store.get_task(run['task_id'])['status'] == 'completed'
     assert run['outcome_reason'] == expected
     assert run['template_search']['templates_attempted'] == 1
+
+
+def test_hosted_sixty_by_five_hundred_one_boundary_is_admitted_and_above_cap_fails_closed(tmp_path, monkeypatch):
+    import services.research.template_demand_search as search_module
+    from services.research.alpha_replication import admission
+    from services.research.template_demand_search import (
+        DEFAULT_MEMORY_LIMIT_BYTES, EVALUATION_MEMORY_INCREMENT_BYTES, MAX_EVALUATION_SYMBOL_DAYS,
+    )
+    assert 60 * 501 <= MAX_EVALUATION_SYMBOL_DAYS  # observed hosted 60x501 = 30,060 is admitted
+    assert MAX_EVALUATION_SYMBOL_DAYS == 60 * 520  # two-year 60x520 ceiling (+10.5% above measured 58x487)
+    assert EVALUATION_MEMORY_INCREMENT_BYTES == 448 * 1024 * 1024  # covers cold-service + 60x520 + control margin
+    assert EVALUATION_MEMORY_INCREMENT_BYTES >= 441_864_192  # exceeds observed cold-service 58x487 Eval 1 increment
+    assert DEFAULT_MEMORY_LIMIT_BYTES == 1024 * 1024 * 1024  # conservative non-Dev fallback when cgroup is unreadable
+
+    # Exact hosted 60x501 cost with Dev 1536 MiB cgroup cap passes both guards at idle (330.66 MiB) and post-eval-1 resting.
+    search, store, demand, _ = setup_search(tmp_path / 'admit', templates=entries('qlib_alpha158:KMID'))
+    compiled, evaluated = [], []
+    real_compile = search_module.compile_template
+    def spy_compile(*a, **kw):
+        compiled.append(a[0]['template_id'])
+        return real_compile(*a, **kw)
+    def fake_evaluate(**kwargs):
+        evaluated.append(kwargs['family_id'])
+        return SimpleNamespace(passed=False, admission_status=SimpleNamespace(value='rejected'),
+                               to_dict=lambda: {'reason': 'stub_after_guards'})
+    monkeypatch.setattr(search_module, 'process_rss_bytes', lambda *a: 346_726_400)
+    monkeypatch.setattr(search_module, 'container_memory_limit_bytes', lambda *a: 1536 * 1024 * 1024)
+    monkeypatch.setattr(search_module, 'evaluation_cost', lambda *a: (60, 501))
+    monkeypatch.setattr(search_module, 'compile_template', spy_compile)
+    monkeypatch.setattr(admission, 'evaluate_template_candidate', fake_evaluate)
+    admitted = search.run(demand)['discovery']['template_search']
+    assert admitted['reason'] == 'search_completed'
+    assert admitted['templates_attempted'] == 1
+    assert compiled == ['qlib_alpha158:KMID'] and len(evaluated) == 1
+
+    # Conservative 1024 MiB fallback outside Dev refuses a 2nd eval at 536 MiB resting before compile or trial.
+    search_mem, _, demand_mem, _ = setup_search(tmp_path / 'refuse_mem', templates=entries('qlib_alpha158:KMID'))
+    compiled.clear()
+    evaluated.clear()
+    resting_536 = 536 * 1024 * 1024
+    monkeypatch.setattr(search_module, 'process_rss_bytes', lambda *a: resting_536)
+    monkeypatch.setattr(search_module, 'container_memory_limit_bytes', lambda *a: DEFAULT_MEMORY_LIMIT_BYTES)
+    refused_mem = search_mem.run(demand_mem)['discovery']['template_search']
+    assert refused_mem['reason'] == (
+        f'template_search_unavailable:market_evaluation_over_memory:{resting_536}+{EVALUATION_MEMORY_INCREMENT_BYTES}:{DEFAULT_MEMORY_LIMIT_BYTES}'
+    )
+    assert refused_mem['templates_attempted'] == 0 and refused_mem['attempts'] == {}
+    assert compiled == [] and evaluated == []
+    assert not (tmp_path / 'refuse_mem' / 'trials.json').exists()
+
+    # Above-cap symbol-day boundary (60x521 = 31,260 > 31,200) fails closed before compile or trial without truncation.
+    search_over, _, demand_over, _ = setup_search(tmp_path / 'refuse', templates=entries('qlib_alpha158:KMID'))
+    compiled.clear()
+    evaluated.clear()
+    monkeypatch.setattr(search_module, 'process_rss_bytes', lambda *a: 346_726_400)
+    monkeypatch.setattr(search_module, 'container_memory_limit_bytes', lambda *a: 1536 * 1024 * 1024)
+    monkeypatch.setattr(search_module, 'evaluation_cost', lambda *a: (60, 521))
+    refused = search_over.run(demand_over)['discovery']['template_search']
+    assert refused['reason'] == f'template_search_unavailable:market_evaluation_over_limit:60x521:{MAX_EVALUATION_SYMBOL_DAYS}'
+    assert refused['templates_attempted'] == 0 and refused['attempts'] == {}
+    assert compiled == [] and evaluated == []
+    assert not (tmp_path / 'refuse' / 'trials.json').exists()
+
+
+# --- SCREEN-BACKTEST-NON-TRADED-NO-FILL-20261202: execution-only status carried into candidate_pool_market.v1 ---
+
+def _market_with_owner(monkeypatch, tmp_path, non_traded, *, reader=None):
+    import services.research.template_demand_search as module
+    dataset = governed_view()
+    days = sorted({r['date'] for r in dataset['records']})
+    owner = _owner_window(days)
+    if non_traded is not None:
+        owner['suspended']['non_traded'] = non_traded
+    monkeypatch.setattr(module, 'attest_daily_bars_window', lambda root, sessions, **kwargs: owner)
+    if reader is not None:
+        import services.source_ingestion.corporate_action_reader as source
+        monkeypatch.setattr(source, 'read_corporate_actions', reader)
+    return market_from_dataset(dataset, root=tmp_path), days
+
+
+def test_market_carries_the_per_session_non_traded_map_and_the_reader_halt_windows(monkeypatch, tmp_path):
+    seen = []
+
+    def reader(root, symbols, first, last, **kwargs):
+        seen.append((symbols, first, last))
+        return {"actions": [{"action_id": "TWSE:2317:split:2026-09-10", "revision_id": 3}],
+                "halt_windows": [{"action_id": "TWSE:2317:split:2026-09-10", "symbol": "2317", "venue": "TWSE",
+                                  "halt_start": "2026-09-03", "resume_date": "2026-09-10"}]}
+
+    days = sorted({r['date'] for r in governed_view()['records']})
+    owner = {"sessions": {days[1]: {"TWSE": {"ref": "page+twtawu", "no_close_row": ["2317.TWSE"],
+                                             "suspension_record": ["2317.TWSE", "2330.TWSE"]}}},
+             "status_unknown": {"TPEx": days[:2]}}
+    market, days = _market_with_owner(monkeypatch, tmp_path, owner, reader=reader)
+    assert market["non_traded_sessions"] == {
+        "schema_version": "non_traded_sessions.v1", "status": "known",
+        "sessions": {days[1]: {"2317.TW": {"inputs": ["no_close_row", "suspension_record"], "ref": "page+twtawu"},
+                               "2330.TW": {"inputs": ["suspension_record"], "ref": "page+twtawu"}}},
+        "status_unknown": {"TWO": days[:2]}}
+    assert market["corporate_action_halts"] == {
+        "schema_version": "corporate_action_halts.v1", "status": "known",
+        "windows": [{"symbol": "2317.TW", "halt_start": "2026-09-03", "resume_date": "2026-09-10",
+                     "action_id": "TWSE:2317:split:2026-09-10", "ref": "tw_corporate_action/TWSE:2317:split:2026-09-10#rev3"}]}
+    # one read per <=800-day span, inclusive and contiguous over the window; venue-qualified codes only
+    assert seen[0][1] == days[0] and seen[-1][2] == days[-1] and len(seen) == 2
+    assert all(b[1] == (date.fromisoformat(a[2]) + timedelta(days=1)).isoformat() for a, b in zip(seen, seen[1:]))
+    assert all(s.endswith(".TWSE") for call in seen for s in call[0])
+
+
+def test_missing_or_unreadable_status_is_unknown_never_traded(monkeypatch, tmp_path):
+    def broken(*args, **kwargs):
+        from services.source_ingestion.corporate_action_reader import CorporateActionUnavailable
+        raise CorporateActionUnavailable("official corporate-action store has not been ingested")
+
+    market, _ = _market_with_owner(monkeypatch, tmp_path, None, reader=broken)
+    assert market["non_traded_sessions"]["status"] == "unknown" and market["non_traded_sessions"]["sessions"] == {}
+    assert market["corporate_action_halts"] == {
+        "schema_version": "corporate_action_halts.v1", "status": "unknown", "windows": [],
+        "reason": "corporate_action_read_error:CorporateActionUnavailable"}
+
+
+def test_corporate_action_reader_timeout_fails_closed(monkeypatch, tmp_path):
+    import threading
+    import services.research.template_demand_search as module
+
+    release = threading.Event()
+    monkeypatch.setattr(module, 'CORPORATE_ACTION_READ_TIMEOUT_SECONDS', 0.05)
+    monkeypatch.setattr(module._corporate_action_halts, '__defaults__', (0.05,))
+    market, _ = _market_with_owner(monkeypatch, tmp_path, None,
+                                   reader=lambda *a, **k: release.wait(5) or {"actions": [], "halt_windows": []})
+    release.set()
+    assert market["corporate_action_halts"]["status"] == "unknown"
+    assert market["corporate_action_halts"]["reason"] == "corporate_action_read_timeout"
+
+
+# --- TEMPLATE-SEARCH-WINDOW-ENDS-PREVIOUS-DAY-20261203: the search window ends at the settled end day ---
+
+def _settled_market(root, last: str, *, count: int = 530, holidays: tuple = ()) -> list[str]:
+    """A fixture daily_bars store of ``count`` weekday sessions ending at ``last`` (minus ``holidays``); each
+    session's bars are available at 08:00Z of that day, so the newest session is stored and readable by 10:00Z.
+    Default count=530 spans >=740 calendar days so settled-day tests satisfy the 480-bar/730-day PIT floor."""
+    from services.research.tests.test_governed_market_dataset import row
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
+    from services.source_ingestion.daily_bars_store import DailyBarsStore
+
+    store, days, day = DailyBarsStore(root), [], date.fromisoformat(last)
+    while len(days) < count:
+        if day.weekday() < 5 and day.isoformat() not in holidays:
+            days.append(day.isoformat())
+        day -= timedelta(days=1)
+    days.sort()
+    for i, d in enumerate(days):
+        store.write_day(d, [row(s, d, 100.0 + i, available=datetime.fromisoformat(d + 'T08:00:00+00:00'))
+                            for s in ('2330.TW', '2317.TW')], ingest_run_id='r-' + d)
+    persist_verified_actions(root, [])
+    return days
+
+
+def _load_at(monkeypatch, tmp_path, as_of: datetime):
+    pytest.importorskip('pyarrow')
+    module = _load_service_module(data_dir=str(tmp_path / 'research'))
+    monkeypatch.setenv('GOVERNED_MARKET_STORE_ROOT', str(tmp_path / 'store'))
+    monkeypatch.setattr(module, 'utc_now',
+                        lambda: as_of.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace('+00:00', 'Z'))
+    return module._load_template_search_governed_dataset({'demand_id': 'demand-window'})
+
+
+@pytest.mark.parametrize('as_of, stored_through, holidays, end_day, window_end', [
+    # 10:00Z on Wednesday D with D's bars stored: the window ends at D-1 (D's suspension coverage lands D+1 01:00Z).
+    (datetime(2026, 12, 2, 10, 0, tzinfo=timezone.utc), '2026-12-02', (), '2026-12-01', '2026-12-01'),
+    # 00:30Z on D+1: the window ends at D.
+    (datetime(2026, 12, 3, 0, 30, tzinfo=timezone.utc), '2026-12-02', (), '2026-12-02', '2026-12-02'),
+    # Monday 10:00Z with Monday's bars stored: the previous Friday's session.
+    (datetime(2026, 11, 30, 10, 0, tzinfo=timezone.utc), '2026-11-30', (), '2026-11-29', '2026-11-27'),
+    # The day after a holiday (Thursday 2026-11-26 closed): the last trading session before it.
+    (datetime(2026, 11, 27, 10, 0, tzinfo=timezone.utc), '2026-11-27', ('2026-11-26',), '2026-11-26', '2026-11-25'),
+])
+def test_template_search_window_ends_at_the_settled_end_day(tmp_path, monkeypatch, as_of, stored_through,
+                                                              holidays, end_day, window_end):
+    days = _settled_market(tmp_path / 'store', stored_through, holidays=holidays)
+    dataset = _load_at(monkeypatch, tmp_path, as_of)
+    boundary = dataset['market_boundary']
+    assert boundary['end_day'] == end_day
+    assert boundary['window_end'] == window_end and boundary['as_of'] == as_of.isoformat()
+    assert dataset['dataset_id'].startswith('gmd-' + window_end + '-')
+    assert max(r['date'] for r in dataset['records']) == window_end
+    assert [d for d in days if d <= end_day] == sorted({r['date'] for r in dataset['records']})
+
+
+def test_template_search_refuses_a_stale_store_against_the_end_day(tmp_path, monkeypatch):
+    _settled_market(tmp_path / 'store', '2026-11-20')
+    # End day 2026-12-01 is 11 days after the newest stored session (limit 7): refused, never widened.
+    with pytest.raises(ValueError, match=r'^daily_bars_store_stale: newest stored day 2026-11-20 is 11 days '
+                                         r'before 2026-12-01 \(limit 7\)'):
+        _load_at(monkeypatch, tmp_path, datetime(2026, 12, 2, 10, 0, tzinfo=timezone.utc))
+    # Within the limit (7 days before 2026-11-27) it still binds.
+    assert _load_at(monkeypatch, tmp_path, datetime(2026, 11, 28, 10, 0, tzinfo=timezone.utc))[
+        'market_boundary']['window_end'] == '2026-11-20'
+
+
+def test_template_search_attests_exactly_the_trimmed_window(tmp_path, monkeypatch):
+    import services.research.template_demand_search as module
+    days = _settled_market(tmp_path / 'store', '2026-12-02')
+    dataset = _load_at(monkeypatch, tmp_path, datetime(2026, 12, 2, 10, 0, tzinfo=timezone.utc))
+    calls = []
+
+    def attest(root, sessions, *, symbols=None):
+        calls.append((root, list(sessions)))
+        return _owner_window(sessions)
+
+    monkeypatch.setattr(module, 'attest_daily_bars_window', attest)
+    market = market_from_dataset(dataset, root=tmp_path / 'store')
+    trimmed = [d for d in days if d <= '2026-12-01']
+    assert calls == [(tmp_path / 'store', trimmed)] and '2026-12-02' not in calls[0][1]
+    assert market['survivorship_attestation']['window'] == {
+        'first': trimmed[0], 'last': '2026-12-01', 'sessions': len(trimmed)}
+    assert market['includes_delisted'] is market['includes_suspended'] is True
+
+
+def test_template_search_records_the_end_day_next_to_the_survivorship_window(tmp_path, monkeypatch, configured_owners):
+    import services.research.template_demand_search as search_mod
+    pytest.importorskip('pyarrow')
+    days = _settled_market(tmp_path / 'store', '2026-12-02')
+    monkeypatch.setenv('GOVERNED_MARKET_STORE_ROOT', str(tmp_path / 'store'))
+    monkeypatch.setenv('ALPHA_REPLICATION_DATA_DIR', str(tmp_path / 'alpha'))
+    monkeypatch.setenv('RESEARCH_REPLICATION_TRIAL_COUNTER_PATH', str(tmp_path / 'trials.json'))
+    module = _load_service_module(data_dir=str(tmp_path / 'research'))
+    monkeypatch.setattr(module, 'ALPHA_REPLICATION_DATA_DIR', tmp_path / 'alpha')
+    monkeypatch.setattr(module, 'utc_now', lambda: '2026-12-02T10:00:00Z')
+    monkeypatch.setattr(module, '_retrain_call', lambda **kw: (
+        {'tenant_id': 'tenant-a', 'persona_id': BODY['persona_id'], 'metadata': {}}
+        if kw['service'] == 'persona' else []))
+    attested_sessions = []
+
+    def attest(root, sessions, *, symbols=None):
+        attested_sessions.append(list(sessions))
+        return _owner_window(sessions)
+
+    monkeypatch.setattr(search_mod, 'attest_daily_bars_window', attest)
+    demand = module.research_demand_store.open('tenant-a', BODY)
+    module._search_demand_templates([demand])
+    run_id = module.store.list_runs()[0]['run_id']
+    for t in threading.enumerate():
+        if t.name == 'retrain-executor-' + run_id:
+            t.join(30)
+            assert not t.is_alive()
+    trimmed = [d for d in days if d <= '2026-12-01']
+    assert attested_sessions == [trimmed] and '2026-12-02' not in attested_sessions[0]
+    demand_surv = module.research_demand_store.list('tenant-a')[0]['discovery']['template_search']['survivorship']
+    run_surv = module.get_run(run_id)['template_search']['survivorship']
+    for surv in (demand_surv, run_surv):
+        assert surv['end_day'] == '2026-12-01'
+        assert surv['window'] == {'first': trimmed[0], 'last': '2026-12-01', 'sessions': len(trimmed)}
+        assert surv['includes_delisted'] is surv['includes_suspended'] is True
+
+
+def test_template_search_retrain_dataset_loader_override_is_unchanged(tmp_path, monkeypatch):
+    module = _load_service_module(data_dir=str(tmp_path / 'research'))
+    sentinel = {'dataset_id': 'custom-fixture', 'records': []}
+    seen = []
+    monkeypatch.setattr(module, '_RETRAIN_DATASET_LOADER', lambda parent, params: seen.append((parent, params)) or sentinel)
+    assert module._load_template_search_governed_dataset({'demand_id': 'demand-custom'}) is sentinel
+    assert seen == [({'strategy_id': 'demand-custom'}, {})]
+
+
+def test_template_search_same_run_restart_across_utc_midnight_preserves_run_as_of(
+    tmp_path, monkeypatch, configured_owners
+):
+    """Exact startup-selection and loader regression for DEC03_8334_CFC_REOPEN_EXACT_RESTART_REPRO_AND_SCOPE:
+    restarting the same running rrun-* across UTC midnight preserves its persisted created_at as-of time
+    (choosing end_day 2026-12-02 both before and after midnight), while a newly created retry run after
+    midnight uses its own new created_at (2026-12-03)."""
+    import services.research.template_demand_search as search_mod
+    pytest.importorskip('pyarrow')
+
+    days = _settled_market(tmp_path / 'store', '2026-12-03')
+    trimmed_1202 = [d for d in days if d <= '2026-12-02']
+    monkeypatch.setenv('GOVERNED_MARKET_STORE_ROOT', str(tmp_path / 'store'))
+    monkeypatch.setenv('ALPHA_REPLICATION_DATA_DIR', str(tmp_path / 'alpha'))
+    monkeypatch.setenv('RESEARCH_REPLICATION_TRIAL_COUNTER_PATH', str(tmp_path / 'trials.json'))
+
+    research_dir = str(tmp_path / 'research')
+    run_id = 'rrun-local-same-id'
+    created_at = '2026-12-03T23:59:45Z'
+    expected_as_of = '2026-12-03T23:59:45+00:00'
+
+    def _seed_running_run(mod, demand_row):
+        task = mod.store.get_task('rtask-local-same-id') or {
+            'id': 'rtask-local-same-id', 'task_id': 'rtask-local-same-id',
+            'title': 'Search registered templates for ' + demand_row['demand_id'],
+            'objective': 'Compile mandate-compatible templates through the replication gate',
+            'actor_id': 'persona-pool-cycle', 'status': 'running',
+            'constraints': {'tenant_id': 'tenant-a', 'persona_id': BODY['persona_id']},
+            'created_at': created_at, 'updated_at': created_at,
+        }
+        mod.store.put_task(task)
+        run = {
+            'id': run_id, 'run_id': run_id, 'task_id': task['task_id'],
+            'adapter': 'template_demand_gate', 'requested_mode': 'replication_gate',
+            'dispatch_mode': 'replication_gate', 'production_activation': 'disabled',
+            'status': 'running', 'tenant_id': 'tenant-a', 'created_by': 'persona-pool-cycle',
+            'paper_only': True, 'attempt_number': 1, 'parent_run_id': None, 'root_run_id': run_id,
+            'parameters': {'action_type': 'template_search', 'tenant_id': 'tenant-a',
+                           'persona_id': BODY['persona_id'], 'demand_id': demand_row['demand_id']},
+            'created_at': created_at, 'updated_at': created_at, 'events': [],
+            'artifact_refs': [], 'proposal_refs': [], 'registry_writebacks': [],
+        }
+        mod.store.put_run(run)
+        return run
+
+    def _run_startup_pass(wall_clock_iso: str):
+        mod = _load_service_module(data_dir=research_dir)
+        monkeypatch.setattr(mod, 'ALPHA_REPLICATION_DATA_DIR', tmp_path / 'alpha')
+        monkeypatch.setattr(mod, 'utc_now', lambda: wall_clock_iso)
+        monkeypatch.setattr(mod, '_retrain_call', lambda **kw: (
+            {'tenant_id': 'tenant-a', 'persona_id': BODY['persona_id'], 'metadata': {}}
+            if kw['service'] == 'persona' else []))
+        existing_demands = mod.research_demand_store.list('tenant-a', BODY['persona_id'])
+        demand_row = existing_demands[0] if existing_demands else mod.research_demand_store.open('tenant-a', BODY)
+        _seed_running_run(mod, demand_row)
+
+        observed = {}
+        orig_loader = mod._load_template_search_governed_dataset
+
+        def _spy_loader(target_demand, *args, **kwargs):
+            ds = orig_loader(target_demand, *args, **kwargs)
+            observed['dataset_id'] = ds['dataset_id']
+            observed['as_of'] = ds['market_boundary']['as_of']
+            observed['end_day'] = ds['market_boundary']['end_day']
+            observed['window_end'] = ds['market_boundary']['window_end']
+            return ds
+
+        monkeypatch.setattr(mod, '_load_template_search_governed_dataset', _spy_loader)
+        attested_sessions = []
+        monkeypatch.setattr(search_mod, 'attest_daily_bars_window',
+                            lambda root, sessions, **kwargs: attested_sessions.append(list(sessions)) or _owner_window(sessions))
+
+        mod.resume_retrain_runs()
+        for t in threading.enumerate():
+            if t.name == 'retrain-executor-' + run_id:
+                t.join(30)
+                assert not t.is_alive()
+        run_record = mod.get_run(run_id)
+        observed['attested_sessions'] = attested_sessions
+        observed['run_survivorship'] = run_record['template_search']['survivorship']
+        observed['demand_survivorship'] = mod.research_demand_store.list('tenant-a')[0]['discovery']['template_search']['survivorship']
+        observed['created_at'] = run_record['created_at']
+        return mod, demand_row, observed
+
+    # Pass 1: startup resume before UTC midnight (2026-12-03T23:59:59Z) -> end_day 2026-12-02.
+    _, _, before_midnight = _run_startup_pass('2026-12-03T23:59:59Z')
+    assert before_midnight['created_at'] == created_at
+    assert before_midnight['as_of'] == expected_as_of
+    assert before_midnight['end_day'] == '2026-12-02'
+    assert before_midnight['window_end'] == '2026-12-02'
+    assert before_midnight['attested_sessions'] == [trimmed_1202]
+    assert '2026-12-03' not in before_midnight['attested_sessions'][0]
+    assert before_midnight['run_survivorship']['end_day'] == '2026-12-02'
+    assert before_midnight['demand_survivorship']['end_day'] == '2026-12-02'
+
+    # Pass 2: process restart after UTC midnight (2026-12-04T00:00:01Z) with identical run_id & created_at.
+    restarted_mod, demand_row, after_midnight = _run_startup_pass('2026-12-04T00:00:01Z')
+    assert after_midnight['created_at'] == created_at
+    assert after_midnight['as_of'] == expected_as_of
+    assert after_midnight['end_day'] == '2026-12-02'
+    assert after_midnight['window_end'] == '2026-12-02'
+    assert after_midnight['dataset_id'] == before_midnight['dataset_id']
+    assert after_midnight['attested_sessions'] == [trimmed_1202]
+    assert '2026-12-03' not in after_midnight['attested_sessions'][0]
+    assert after_midnight['run_survivorship']['end_day'] == '2026-12-02'
+    assert after_midnight['demand_survivorship']['end_day'] == '2026-12-02'
+
+    # Direct loader call while the same running run exists in Research run state also preserves its created_at.
+    _seed_running_run(restarted_mod, demand_row)
+    direct_ds = restarted_mod._load_template_search_governed_dataset(demand_row)
+    assert direct_ds['market_boundary']['as_of'] == expected_as_of
+    assert direct_ds['market_boundary']['end_day'] == '2026-12-02'
+    assert direct_ds['market_boundary']['window_end'] == '2026-12-02'
+    assert direct_ds['dataset_id'] == before_midnight['dataset_id']
+
+    # A brand-new retry run created after UTC midnight uses its own new created_at -> end_day 2026-12-03.
+    restarted_mod._finish_run(run_id, 'failed', 'simulated crash', 'research-orchestrator')
+    retry_attested = []
+    monkeypatch.setattr(search_mod, 'attest_daily_bars_window',
+                        lambda root, sessions, **kwargs: retry_attested.append(list(sessions)) or _owner_window(sessions))
+    verified_actor = restarted_mod._authenticated_run_retry_actor("Bearer operator-1:operator", "tenant-a")
+    retry_run = restarted_mod.retry_run(
+        run_id,
+        restarted_mod.RetryRunBody(reason="Retry template search after UTC midnight"),
+        verified_actor=verified_actor,
+    )
+    assert retry_run['created_at'] == '2026-12-04T00:00:01Z'
+    for t in threading.enumerate():
+        if t.name == 'retrain-executor-' + retry_run['run_id']:
+            t.join(30)
+            assert not t.is_alive()
+    assert retry_attested == [days]
+    assert restarted_mod.get_run(retry_run['run_id'])['template_search']['survivorship']['end_day'] == '2026-12-03'
+
+
+def _established_tw_sessions(first: str = '2024-11-11', last: str = '2026-12-02', target_count: int = 501) -> list[str]:
+    """Deterministic Taiwan-like trading calendar (~244 sessions/year, 501 sessions over 751 calendar days)."""
+    weekdays = []
+    d = date.fromisoformat(first)
+    end = date.fromisoformat(last)
+    while d <= end:
+        if d.weekday() < 5:
+            weekdays.append(d.isoformat())
+        d += timedelta(days=1)
+    assert len(weekdays) >= target_count
+    drop = len(weekdays) - target_count
+    if drop == 0:
+        return weekdays
+    # Remove evenly spaced interior holidays while keeping first and last fixed (exact 751 calendar-day span).
+    interior = len(weekdays) - 2
+    skip_indices = {1 + (k * interior) // drop for k in range(drop)}
+    sessions = [day for idx, day in enumerate(weekdays) if idx not in skip_indices]
+    assert sessions[0] == first and sessions[-1] == last and len(sessions) == target_count
+    return sessions
+
+
+def test_template_search_keeps_default_symbol_read_cap_without_pit_rescan(tmp_path, monkeypatch):
+    """Template search applies the replication-gate 480-bar / 730-day policy before liquidity ranking and
+    keeps full bar reads strictly capped at 60 symbols ([20, 20, 20]) with zero replacement reads."""
+    pytest.importorskip('pyarrow')
+    from services.research import governed_market_dataset as gmd
+    from services.research.replication.gate_config import GateConfig
+    from services.research.tests.test_governed_market_dataset import row
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
+    from services.source_ingestion.daily_bars_store import DailyBarsStore
+
+    as_of = datetime(2026, 12, 3, 10, 0, tzinfo=timezone.utc)
+    store = DailyBarsStore(tmp_path / 'store')
+    days = _established_tw_sessions('2024-11-11', '2026-12-02', target_count=501)
+    symbols = [f'S{i:03d}.TW' for i in range(65)]
+    for i, day in enumerate(days):
+        avail = datetime.fromisoformat(day + 'T08:00:00+00:00')
+        store.write_day(
+            day,
+            [row(sym, day, 100.0 + i * 0.1, traded_value=500_000_000.0 - idx * 1_000_000.0, available=avail)
+             for idx, sym in enumerate(symbols)],
+            ingest_run_id='r-' + day,
+        )
+    persist_verified_actions(tmp_path / 'store', [])
+
+    dataset_read_batch_sizes = []
+    orig_reader = gmd._reader
+
+    class _CountingReader:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def read_range(self, syms, start, end, **kwargs):
+            cols = kwargs.get('columns') or ()
+            if 'open' in cols:
+                dataset_read_batch_sizes.append(len(list(syms)))
+            return self._inner.read_range(syms, start, end, **kwargs)
+
+    monkeypatch.setattr(gmd, '_reader', lambda root: _CountingReader(orig_reader(root)))
+    dataset = _load_at(monkeypatch, tmp_path, as_of)
+    assert dataset['market_boundary']['end_day'] == '2026-12-02'
+    expected_policy = gmd.MarketPolicy(
+        min_history_days=GateConfig.DEFAULT_MIN_PIT_HISTORY_BARS,
+        min_history_calendar_days=GateConfig.DEFAULT_MIN_PIT_HISTORY_DAYS,
+    )
+    assert expected_policy.min_history_days == 480
+    assert expected_policy.min_history_calendar_days == 730
+    assert dataset['market_boundary']['policy'] == expected_policy.as_dict()
+    assert sum(dataset_read_batch_sizes) == gmd.MAX_DATASET_SYMBOLS == 60
+    assert dataset_read_batch_sizes == [20, 20, 20]
+
+
+def test_template_search_excludes_three_short_high_liquidity_names_and_reads_at_most_60(tmp_path, monkeypatch):
+    """Acceptance 5 (1): mirrors hosted Dev 2024-11-11..2026-12-02 where three newly listed high-liquidity
+    securities (00406A 117b/174d, 7769 245b/370d, 00981A 372b/554d) outrank established names by traded value.
+    Template search excludes them on _list_stats before liquidity ranking, promotes the next three eligible
+    names into the top 60 in unchanged liquidity order, reads at most 60 symbols of full bars, and preserves
+    other consumers' default governed boundary and raw gmd- snapshot verification."""
+    pytest.importorskip('pyarrow')
+    from services.research import governed_market_dataset as gmd
+    from services.research.tests.test_governed_market_dataset import row
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
+    from services.source_ingestion.daily_bars_store import DailyBarsStore
+
+    as_of = datetime(2026, 12, 3, 10, 0, tzinfo=timezone.utc)
+    store_root = tmp_path / 'store'
+    store = DailyBarsStore(store_root)
+    days = _established_tw_sessions('2024-11-11', '2026-12-02', target_count=501)
+
+    short_specs = {
+        '00406A.TWSE': (117, 9_900_000_000.0),  # rank #1 liquidity, 117 bars (~174 calendar days)
+        '7769.TWSE': (245, 9_800_000_000.0),    # rank #2 liquidity, 245 bars (~370 calendar days)
+        '00981A.TWSE': (372, 9_700_000_000.0),  # rank #3 liquidity, 372 bars (~554 calendar days)
+    }
+    established = [f'{2000 + i}.TWSE' for i in range(63)]
+    for i, day in enumerate(days):
+        avail = datetime.fromisoformat(day + 'T08:00:00+00:00')
+        day_rows = [
+            row(sym, day, 100.0 + i * 0.05, traded_value=5_000_000_000.0 - idx * 50_000_000.0, available=avail)
+            for idx, sym in enumerate(established)
+        ]
+        for sym, (bar_count, tv) in short_specs.items():
+            if i >= len(days) - bar_count:
+                day_rows.append(row(sym, day, 50.0 + i * 0.05, traded_value=tv, available=avail))
+        store.write_day(day, day_rows, ingest_run_id='r-' + day)
+    persist_verified_actions(store_root, [])
+
+    full_read_symbols = []
+    liquidity_read_symbols = []
+    orig_reader = gmd._reader
+
+    class _SpyReader:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def read_range(self, syms, start, end, **kwargs):
+            cols = kwargs.get('columns') or ()
+            if 'open' in cols:
+                full_read_symbols.extend(list(syms))
+            elif 'traded_value' in cols:
+                liquidity_read_symbols.extend(list(syms))
+            return self._inner.read_range(syms, start, end, **kwargs)
+
+    monkeypatch.setattr(gmd, '_reader', lambda root: _SpyReader(orig_reader(root)))
+    dataset = _load_at(monkeypatch, tmp_path, as_of)
+
+    # All three short high-liquidity securities are excluded before liquidity reads.
+    for short_sym in short_specs:
+        assert dataset['boundary_exclusions'][short_sym].startswith('too_short_history:')
+        assert short_sym not in liquidity_read_symbols
+        assert short_sym not in full_read_symbols
+
+    # The next three eligible names (indices 57, 58, 59 -> 2057..2059.TWSE) are selected in liquidity order
+    # within the 60-symbol full-bar read cap; 2060..2062.TWSE stay outside the top 60.
+    expected_top_60 = established[:60]
+    assert full_read_symbols == expected_top_60
+    assert len(full_read_symbols) == 60
+    assert {r['instrument'] for r in dataset['records']} == set(expected_top_60)
+    assert all(s in full_read_symbols for s in established[57:60])
+    assert all(s not in full_read_symbols for s in established[60:])
+
+    # Other consumers' default governed boundary is untouched (still includes the 3 short names >= 60 bars)
+    # and its raw gmd- snapshot id still verifies under default MarketPolicy().
+    monkeypatch.setattr(gmd, '_reader', orig_reader)
+    default_boundary = gmd.build_market_boundary(store_root, end_date='2026-12-02', now=as_of)
+    for short_sym in short_specs:
+        assert short_sym in default_boundary.symbols
+    assert gmd.select_market_symbols(default_boundary)[:3] == ['00406A.TWSE', '7769.TWSE', '00981A.TWSE']
+    assert gmd.verify_snapshot(default_boundary.snapshot_id, store_root)
+    assert default_boundary.snapshot_id != dataset['dataset_id']
+
+
+def test_template_search_refuses_late_available_time_without_extra_reads_or_trial(
+    tmp_path, monkeypatch, configured_owners
+):
+    """Acceptance 5 (2): when a top-60 selected symbol passes _list_stats (stored count & span) but loses
+    enough bars to the normal available_time filter to drop below 480 PIT bars or 730 calendar days,
+    template search fails closed with insufficient_pit_history without reading any replacement symbol
+    beyond the 60 read cap and without spending a family trial."""
+    pytest.importorskip('pyarrow')
+    from services.research import governed_market_dataset as gmd
+    from services.research.tests.test_governed_market_dataset import row
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
+    from services.source_ingestion.daily_bars_store import DailyBarsStore
+
+    as_of = datetime(2026, 12, 3, 10, 0, tzinfo=timezone.utc)
+    late = as_of + timedelta(hours=4)
+    days = _established_tw_sessions('2024-11-11', '2026-12-02', target_count=501)
+    symbols = [f'{3000 + i}.TWSE' for i in range(65)]
+
+    # Case A: top-ranked symbol 3000.TWSE has 25 early bars with available_time > as_of -> 476 PIT bars (< 480).
+    store_root = tmp_path / 'store_late_bars'
+    store = DailyBarsStore(store_root)
+    for i, day in enumerate(days):
+        avail = datetime.fromisoformat(day + 'T08:00:00+00:00')
+        store.write_day(
+            day,
+            [row(sym, day, 100.0 + i * 0.05, traded_value=5_000_000_000.0 - idx * 50_000_000.0,
+                 available=late if (sym == '3000.TWSE' and i < 25) else avail)
+             for idx, sym in enumerate(symbols)],
+            ingest_run_id='r-' + day,
+        )
+    persist_verified_actions(store_root, [])
+
+    full_read_batches = []
+    full_read_symbols = []
+    orig_reader = gmd._reader
+
+    class _CountingReader:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def read_range(self, syms, start, end, **kwargs):
+            cols = kwargs.get('columns') or ()
+            if 'open' in cols:
+                batch = list(syms)
+                full_read_batches.append(len(batch))
+                full_read_symbols.extend(batch)
+            return self._inner.read_range(syms, start, end, **kwargs)
+
+    monkeypatch.setattr(gmd, '_reader', lambda root: _CountingReader(orig_reader(root)))
+    monkeypatch.setenv('GOVERNED_MARKET_STORE_ROOT', str(store_root))
+    monkeypatch.setenv('ALPHA_REPLICATION_DATA_DIR', str(tmp_path / 'alpha'))
+    monkeypatch.setenv('RESEARCH_REPLICATION_TRIAL_COUNTER_PATH', str(tmp_path / 'trials.json'))
+
+    module = _load_service_module(data_dir=str(tmp_path / 'research'))
+    monkeypatch.setattr(module, 'ALPHA_REPLICATION_DATA_DIR', tmp_path / 'alpha')
+    monkeypatch.setattr(module, 'utc_now', lambda: '2026-12-03T10:00:00Z')
+    monkeypatch.setattr(module, '_retrain_call', lambda **kw: (
+        {'tenant_id': 'tenant-a', 'persona_id': BODY['persona_id'], 'metadata': {}}
+        if kw['service'] == 'persona' else entries('qlib_alpha158:KMID')))
+
+    demand = module.research_demand_store.open('tenant-a', BODY)
+    module._search_demand_templates([demand])
+    run_id = module.store.list_runs()[0]['run_id']
+    for t in threading.enumerate():
+        if t.name == 'retrain-executor-' + run_id:
+            t.join(30)
+            assert not t.is_alive()
+
+    run = module.get_run(run_id)
+    assert run['status'] == 'failed'
+    ts = module.research_demand_store.list('tenant-a')[0]['discovery']['template_search']
+    assert ts['templates_attempted'] == 0 and ts['attempts'] == {}
+    assert not (tmp_path / 'trials.json').exists()
+    assert 'insufficient_pit_history' in ts['reason']
+    assert '3000.TWSE (476b/' in ts['reason']
+    assert ts['reason'] == run['rejection']['detail']
+    # Strictly at most 60 symbols read; zero replacement reads of symbols 3060..3064.
+    assert full_read_batches == [20, 20, 20]
+    assert len(full_read_symbols) == 60
+    assert all(s not in full_read_symbols for s in symbols[60:])
+
+    # Case B: top-ranked symbol keeps >= 480 PIT bars (483 bars) after late-availability filter on earliest
+    # 18 sessions, but its earliest visible PIT date shifts forward so calendar span drops below 730 days.
+    store_span_root = tmp_path / 'store_late_span'
+    store_span = DailyBarsStore(store_span_root)
+    for i, day in enumerate(days):
+        avail = datetime.fromisoformat(day + 'T08:00:00+00:00')
+        store_span.write_day(
+            day,
+            [row(sym, day, 100.0 + i * 0.05, traded_value=5_000_000_000.0 - idx * 50_000_000.0,
+                 available=late if (sym == '3000.TWSE' and i < 18) else avail)
+             for idx, sym in enumerate(symbols[:5])],
+            ingest_run_id='r-' + day,
+        )
+    persist_verified_actions(store_span_root, [])
+    full_read_batches.clear()
+    full_read_symbols.clear()
+    monkeypatch.setenv('GOVERNED_MARKET_STORE_ROOT', str(store_span_root))
+    with pytest.raises(ValueError, match=r'^insufficient_pit_history: 1/5 selected symbols fail PIT history.*3000\.TWSE \(483b/'):
+        module._load_template_search_governed_dataset({'demand_id': 'demand-late-span'}, as_of=as_of)
+    assert full_read_batches == [5]
+
+
+def test_template_search_real_established_calendar_behavior_and_adjusted_prices(tmp_path, monkeypatch):
+    """Acceptance 5 (3) & Acceptance 4: verifies real established Taiwan calendar behavior (including
+    occasional non-traded days like 0050=495b/751d and 2327=494b/751d, exact 480b/730d boundary, <480b
+    rejection, and dense >=480b/<730d calendar-span rejection) plus recorded TWSE bars with #8334 settled
+    end-day and #8337 split-adjusted prices intact."""
+    pytest.importorskip('pyarrow')
+    import math
+    from services.research import governed_market_dataset as gmd
+    from services.research.tests.test_governed_market_dataset import row, store_from_records
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
+    from services.source_ingestion.daily_bars_store import DailyBarsStore
+
+    # Part 1: 751-calendar-day Taiwan-like schedule (2024-11-11..2026-12-02, 501 sessions).
+    as_of = datetime(2026, 12, 3, 10, 0, tzinfo=timezone.utc)
+    store_root = tmp_path / 'calendar_store'
+    store = DailyBarsStore(store_root)
+    days = _established_tw_sessions('2024-11-11', '2026-12-02', target_count=501)
+    # Find the earliest index whose span to 2026-12-02 is < 730 days (first date > 2024-12-03).
+    short_span_start_idx = next(
+        idx for idx, d in enumerate(days) if (date.fromisoformat('2026-12-02') - date.fromisoformat(d)).days < 730
+    )
+    # Ensure short-span symbol STILL has >= 480 bars so only the 730-calendar-day threshold catches it.
+    assert len(days) - short_span_start_idx >= 480
+
+    # Exact-boundary symbol: starts at the last session giving >= 730 calendar days, skips interior sessions to land on 480 bars.
+    exact_start_idx = short_span_start_idx - 1
+    exact_span_days = (date.fromisoformat('2026-12-02') - date.fromisoformat(days[exact_start_idx])).days
+    assert exact_span_days >= 730
+    exact_available = len(days) - exact_start_idx
+    exact_drop = set(range(exact_start_idx + 1, exact_start_idx + 1 + (exact_available - 480)))
+    short_bars_drop = set(range(1, 1 + (len(days) - 479)))  # 479 bars over full 751 calendar days
+    halted_0050_drop = {10, 11, 12, 13, 14, 15}  # 495 bars over 751 calendar days (matches real hosted 0050)
+
+    for i, day in enumerate(days):
+        avail = datetime.fromisoformat(day + 'T08:00:00+00:00')
+        day_rows = [row('2330.TWSE', day, 1000.0 + i, traded_value=50_000_000_000.0, available=avail)]
+        if i not in halted_0050_drop:
+            day_rows.append(row('0050.TWSE', day, 190.0 + i * 0.1, traded_value=10_000_000_000.0, available=avail))
+        if i >= exact_start_idx and i not in exact_drop:
+            day_rows.append(row('EXACT480.TWSE', day, 80.0 + i * 0.1, traded_value=8_000_000_000.0, available=avail))
+        if i not in short_bars_drop:
+            day_rows.append(row('SHORT479.TWSE', day, 70.0 + i * 0.1, traded_value=9_000_000_000.0, available=avail))
+        if i >= short_span_start_idx:
+            day_rows.append(row('SHORTSPAN.TWSE', day, 60.0 + i * 0.1, traded_value=9_500_000_000.0, available=avail))
+        store.write_day(day, day_rows, ingest_run_id='r-' + day)
+    persist_verified_actions(store_root, [])
+
+    monkeypatch.setenv('GOVERNED_MARKET_STORE_ROOT', str(store_root))
+    module = _load_service_module(data_dir=str(tmp_path / 'research_cal'))
+    ds = module._load_template_search_governed_dataset({'demand_id': 'demand-cal'}, as_of=as_of)
+    included = {r['instrument'] for r in ds['records']}
+    assert included == {'2330.TWSE', '0050.TWSE', 'EXACT480.TWSE'}
+    assert ds['boundary_exclusions']['SHORT479.TWSE'] == 'too_short_history: 479 bars, need 480'
+    assert ds['boundary_exclusions']['SHORTSPAN.TWSE'].startswith('too_short_history: ')
+    assert 'calendar days' in ds['boundary_exclusions']['SHORTSPAN.TWSE']
+    assert 'need 730' in ds['boundary_exclusions']['SHORTSPAN.TWSE']
+
+    # Part 2: Real recorded TWSE fixture (2024-01-02..2026-10-30, 0050.TW 678b/1032d and 2330.TW 683b/1032d)
+    # with official 0050 split corporate action (#8337) and #8334 settled end-day rule intact.
+    rec_root = tmp_path / 'recorded_twse'
+    raw_recorded = recorded()['records']
+    store_from_records(rec_root, raw_recorded, seed_corporate_actions=True)
+    fixture = json.loads(
+        (Path(__file__).parent / 'fixtures' / 'price_adjustment' / 'recorded_tw_events.json').read_text(encoding='utf-8')
+    )
+    split_0050 = [
+        {**a, 'available_time': '2025-06-18T00:00:00Z'}
+        for a in fixture['actions'] if a['action_id'] == 'TWSE:0050:split:2025-06-18'
+    ]
+    persist_verified_actions(rec_root, split_0050)
+    monkeypatch.setenv('GOVERNED_MARKET_STORE_ROOT', str(rec_root))
+    # Run at 2026-10-30T10:00:00Z -> settled end day is 2026-10-29 (excludes same-day 2026-10-30).
+    rec_ds = module._load_template_search_governed_dataset(
+        {'demand_id': 'demand-recorded'},
+        as_of=datetime(2026, 10, 30, 10, 0, tzinfo=timezone.utc),
+    )
+    assert rec_ds['market_boundary']['end_day'] == '2026-10-29'
+    assert rec_ds['market_boundary']['window_end'] == '2026-10-29'
+    assert {r['instrument'] for r in rec_ds['records']} == {'0050.TW', '2330.TW'}
+    assert [a['action_id'] for a in rec_ds['price_adjustment']['applied_actions']] == ['TWSE:0050:split:2025-06-18']
+    assert gmd.verify_snapshot(rec_ds['dataset_id'], rec_root, policy=module._template_search_market_policy())
+    bars_0050 = {r['date']: r for r in rec_ds['records'] if r['instrument'] == '0050.TW'}
+    raw_0050 = {r['date']: r for r in raw_recorded if r['instrument'] == '0050.TW'}
+    assert '2026-10-30' not in bars_0050
+    factor = split_0050[0]['price_factor']
+    assert math.isclose(bars_0050['2025-06-10']['close'], raw_0050['2025-06-10']['close'] * factor, rel_tol=1e-9)
+    assert math.isclose(bars_0050['2025-06-18']['close'], raw_0050['2025-06-18']['close'], rel_tol=1e-12)
+    bars_2330 = {r['date']: r for r in rec_ds['records'] if r['instrument'] == '2330.TW'}
+    raw_2330 = {r['date']: r for r in raw_recorded if r['instrument'] == '2330.TW'}
+    assert math.isclose(bars_2330['2025-06-10']['close'], raw_2330['2025-06-10']['close'], rel_tol=1e-12)
+
+
+def test_market_from_dataset_carries_split_adjusted_records_and_adjustment_block(tmp_path):
+    """Acceptance 2: governed dataset feeds split-adjusted records into market_from_dataset without
+    extra adjustment passes, preserving continuity and the price_adjustment block."""
+    pytest.importorskip("pyarrow")
+    import math
+    from datetime import datetime, timezone
+    from services.research import governed_market_dataset as gmd
+    from services.research.tests.test_governed_market_dataset import store_from_records
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
+
+    fixture = json.loads(
+        (Path(__file__).parent / "fixtures" / "price_adjustment" / "recorded_tw_events.json").read_text(encoding="utf-8")
+    )
+    store_from_records(tmp_path, fixture["bars"], seed_corporate_actions=True)
+    persist_verified_actions(tmp_path, fixture["actions"])
+    policy = gmd.MarketPolicy(
+        window_days=800, min_history_days=1, liquidity_days=5, min_liquidity_observations=1,
+        min_median_traded_value=0.0, max_stale_calendar_days=400,
+    )
+    boundary = gmd.build_market_boundary(tmp_path, policy=policy, now=datetime(2026, 12, 3, tzinfo=timezone.utc))
+    dataset = gmd.dataset_for(boundary, ["0050.TW", "2330.TW"], root=tmp_path)
+    market = market_from_dataset(dataset, root=tmp_path)
+    bars_0050 = {b["event_time"][:10]: b for b in market["symbols"]["0050.TW"]["bars"]}
+    assert math.isclose(bars_0050["2025-06-10"]["close"], 47.16, rel_tol=1e-9)
+    assert math.isclose(bars_0050["2025-06-18"]["close"], 47.57, rel_tol=1e-9)
+    assert market["price_adjustment"] == dataset["price_adjustment"]
+
+
+def test_real_source_projection_matches_full_status_on_the_exact_market(window_store, monkeypatch):
+    from services.source_ingestion import survivorship_attestation as source
+    from services.source_ingestion.tests.test_candidate_pool_market_feed import _status_observation
+    import services.research.template_demand_search as module
+
+    days = ['2026-10-12', '2026-10-13', '2026-10-14']
+    for day in days:
+        for venue in ('TWSE', 'TPEx'):
+            _status_observation(window_store, day, venue, non_traded=['2317', '00631L', '9999'])
+    full = source.attest_daily_bars_window(window_store, days)
+    dataset = governed_view()
+    dataset['records'] = [{**dataset['records'][0], 'instrument': symbol, 'date': day,
+                            'available_time': day + 'T08:00:00Z'}
+                          for day in days for symbol in ['2317.TW', '00631L.TWO']]
+    dataset.pop('candidate_pool_market', None)
+    monkeypatch.setattr(module, '_corporate_action_halts', lambda *args: {
+        'schema_version': 'corporate_action_halts.v1', 'status': 'known', 'windows': []})
+    market = module.market_from_dataset(dataset, root=window_store, project_non_traded=True)
+    assert market['includes_delisted'] and market['includes_suspended']
+    reference = module._non_traded_sessions(full)
+    reference['sessions'] = {d: {s: v for s, v in items.items() if s in market['symbols']}
+                             for d, items in reference['sessions'].items()}
+    assert market['non_traded_sessions'] == reference
+    projected = market['survivorship_attestation']
+    assert projected['symbol_projection'] == ['00631L.TPEx', '2317.TWSE']
+    assert projected['delisted'] == full['delisted']
+    template = next(t for t in load_library_templates() if t['template_id'] == 'qlib_alpha158:KMID')
+    def compiled():
+        return compile_template(template, universe=sorted(market['symbols']), demand={
+            'tenant_id': 't', 'demand_id': 'd'}, source_ref='registry:recorded', dataset=dataset)
+    artifact = compiled()
+    market_full = module.market_from_dataset(dataset, root=window_store)
+    assert market_full['survivorship_attestation'] == full
+    assert market_full['symbols'] == market['symbols']
+    assert compiled() == artifact

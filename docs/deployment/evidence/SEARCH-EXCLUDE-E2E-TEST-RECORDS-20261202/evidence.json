@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "task_id": "SEARCH-EXCLUDE-E2E-TEST-RECORDS-20261202",
+  "owner": "Claude",
+  "reviewer": "Codex",
+  "delivery_state": "source_complete_pending_hosted_acceptance",
+  "rule": {
+    "location": "services/search/filters.py: is_test_origin_record + SearchAccessContext.permits step 7b (reason test_origin)",
+    "provenance_read": "Only fields already stored on the rows: knowledge-object/evidence-item/bundle metadata connector_id starting conn-l12-e2e- or hosted-all12-; content_ref/canonical_url starting urn:pantheon:l12-e2e:; metadata keys e2e_task_id/e2e_run_token; provider containing 'L12 deployed E2E'.",
+    "why_not_connector_provider": "The ingest pipeline (services/source_ingestion/pipeline.py, outside this task's artifacts) does not copy connector provider/metadata onto knowledge objects, so existing hosted rows only expose connector_id and content_ref; the rule keys on those, with provider/e2e metadata honoured wherever present.",
+    "both_retrieval_paths": "permits() is used by the keyword path and the pg backend hit-validation path in services/search/gateway.py, so hybrid/pgvector is covered."
+  },
+  "acceptance": {
+    "1": "services/search/tests/test_e2e_record_exclusion.py builds the three recorded ko-evi ids/bundle ids/run tokens with hosted-all12 connector ids and urn:pantheon:l12-e2e content_refs, queries purpose decision_case_file: none returned; an ordinary internal_note whose text contains the same phrase is returned.",
+    "2": "Opt-in is filters.include_test_origin=true AND purpose l12_e2e_readback; SearchRequest forces it false for any other purpose (tested for research, decision_case_file, meeting, panel). The case-file composer (services/knowledge/case_file.py _evidence) builds a fixed body with purpose decision_case_file and no filters, so it cannot opt in. tests/integration/l12/test_current_research_loops_deployed_e2e.py makes no Search call (grep: no /api/search use), so it needs no change and was not edited.",
+    "3": "Full services/search suite: 262 passed, 30 skipped, 3 failed; the 3 failures are test_zh_segmentation (jieba not installed in this local env), unrelated; no existing test edited.",
+    "4": "Single composer services/knowledge/case_file.py _evidence is the only path to /api/search/v2/query for case files; all callers (persona daily decision, meeting, panel, research_demand, consult) go through it and get the exclusion in Search with no per-caller filter.",
+    "5": "No hosted row deleted or rewritten. Hosted count not obtained: task rules forbid VM/SSH access and no read-only hosted query path was available in this worker; known from recorded evidence: at least the 3 ko-evi ids in both W49 MT-2 case files. Operator acceptance task should count.",
+    "6": "No new writer or job. Per-query cost: one in-memory metadata scan of up to 3 dicts and ~6 string prefix checks per candidate that already passed earlier policy checks; no I/O.",
+    "7": "Pending hosted acceptance by coordinator after release.",
+    "8": "No existing test weakened or deleted; no assertion changed."
+  },
+  "tests": "uv run python -m pytest services/search: 262 passed, 30 skipped, 3 failed (jieba missing); new file 8 passed."
+}

@@ -61,6 +61,7 @@ EXCHANGE_SURVIVORSHIP_SOURCE_IDS = frozenset(
     {
         "collector-tw-trading-holidays",
         "collector-tw-trading-suspension",
+        "collector-tw-corporate-actions",
     }
 )
 DISABLED_BY_BUILD_TOKENS = frozenset({"yahoo", "cnyes", "anue"})
@@ -543,31 +544,42 @@ def validate_collector_config(
 
 
 def _ensure_survivorship_spiders_registered() -> None:
+    import importlib
     import sys
 
-    runner_mod = sys.modules.get("collector_stack.runner")
-    if runner_mod is None:
-        return
-    runner_cls = getattr(runner_mod, "CollectorRunner", None)
-    if runner_cls is None or getattr(runner_cls, "_survivorship_spiders_registered", False):
-        return
-    orig_build = runner_cls._build_collector
+    for mod_name in ("collector_stack.runner", "deploy.collector.collector_stack.runner"):
+        runner_mod = sys.modules.get(mod_name)
+        if runner_mod is None:
+            continue
+        runner_cls = getattr(runner_mod, "CollectorRunner", None)
+        if runner_cls is None or getattr(runner_cls, "_survivorship_spiders_registered", False):
+            continue
+        orig_build = runner_cls._build_collector
+        pkg_name = str(getattr(runner_mod, "__package__", "") or "").strip()
 
-    def _build_collector(self: Any, policy: SourceFetchPolicy) -> Any:
-        sid = policy.source_id
-        if sid in EXCHANGE_SURVIVORSHIP_SOURCE_IDS:
-            from .spiders import TwTradingHolidayScheduleSpider, TwTradingSuspensionSpider
+        def _make_build(orig: Any, pkg: str) -> Any:
+            def _build_collector(self: Any, policy: SourceFetchPolicy) -> Any:
+                sid = policy.source_id
+                if sid in EXCHANGE_SURVIVORSHIP_SOURCE_IDS:
+                    spiders_mod = importlib.import_module(f"{pkg}.spiders") if pkg else None
+                    if spiders_mod is None:
+                        from . import spiders as spiders_mod  # type: ignore[no-redef]
+                    cls = (
+                        spiders_mod.TwCorporateActionSpider
+                        if sid == spiders_mod.TwCorporateActionSpider.source_id
+                        else (
+                            spiders_mod.TwTradingHolidayScheduleSpider
+                            if sid == spiders_mod.TwTradingHolidayScheduleSpider.source_id
+                            else spiders_mod.TwTradingSuspensionSpider
+                        )
+                    )
+                    return cls(policy, transport=self.transport, contact_user_agent=self.config.contact_user_agent)
+                return orig(self, policy)
 
-            cls = (
-                TwTradingHolidayScheduleSpider
-                if sid == TwTradingHolidayScheduleSpider.source_id
-                else TwTradingSuspensionSpider
-            )
-            return cls(policy, transport=self.transport, contact_user_agent=self.config.contact_user_agent)
-        return orig_build(self, policy)
+            return _build_collector
 
-    runner_cls._build_collector = _build_collector  # type: ignore[method-assign]
-    runner_cls._survivorship_spiders_registered = True  # type: ignore[attr-defined]
+        runner_cls._build_collector = _make_build(orig_build, pkg_name)  # type: ignore[method-assign]
+        runner_cls._survivorship_spiders_registered = True  # type: ignore[attr-defined]
 
 
 def load_collector_config(

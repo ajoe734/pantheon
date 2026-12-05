@@ -444,7 +444,7 @@ def create_agora_router(
         store=proposal_store,
     ))
     router.include_router(create_trading_data_router(**_kw))
-    router.include_router(create_decision_projection_router(**_kw, require_write_role=require_write_role))
+    router.include_router(create_decision_projection_router(**_kw, require_write_role=require_write_role, trading_room_store=trading_room_store))
     router.include_router(create_operational_readiness_router(
         **_kw,
         get_read_store=get_read_store,

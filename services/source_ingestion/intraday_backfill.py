@@ -18,17 +18,35 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from .connectors.base import SourceEvidenceError
 from .connectors.finmind_taiwan import (
     FINMIND_KBAR_DATASET,
+    FINMIND_KBAR_DOCUMENTED_PUBLICATION_LOCAL,
     FINMIND_KBAR_HOURLY_SELF_LIMIT,
+    TAIPEI_TZ,
     FinMindCredentialError,
     FinMindFetchError,
+    FinMindQuotaError,
     FinMindTaiwanKBarAdapter,
     KBarHourlyBudget,
     fetch_kbar,
+    sanitize_finmind_message,
     shared_kbar_budget,
+)
+from .intraday_reconcile import (
+    OUTCOME_ALREADY_QUARANTINED,
+    OUTCOME_MINUTE_MISSING,
+    OUTCOME_PASS,
+    OUTCOME_PENDING,
+    QUARANTINE_OUTCOMES,
+    OfficialDaily,
+    OfficialDailyUnavailableError,
+    load_config as load_reconcile_config,
+    pass_rate_summary,
+    reconcile_day,
 )
 from .intraday_store import (
     DiskBudgetExhausted,
@@ -42,6 +60,8 @@ from .intraday_store import (
 DEFAULT_UNIVERSE_SIZE = 200
 DEFAULT_HISTORY_DAYS = 730  # two years, rolling
 MAX_CONSECUTIVE_FETCH_ERRORS = 5
+_TW_EQUITY_SUFFIXES = (".TWSE", ".TWO", ".TW", ".TPEX")
+POST_CLOSE_OUTCOME_SCHEMA = "tw_price_1m_post_close_outcome.v1"
 
 STOP_COMPLETED = "completed"
 STOP_BUDGET = "budget_exhausted"
@@ -50,6 +70,80 @@ STOP_CREDENTIAL = "credential_error"
 STOP_DISK = "disk_budget_exhausted"
 STOP_MAX_REQUESTS = "max_requests_reached"
 STOP_FETCH_ERRORS = "repeated_fetch_errors"
+
+_SAFE_CREDENTIAL_QUOTA_META_KEYS = frozenset(
+    {
+        "http_status",
+        "api_status",
+        "ratelimit_limit",
+        "ratelimit_remaining",
+        "ratelimit_reset",
+        "retry_after_seconds",
+        "quota_limit",
+        "quota_remaining",
+        "quota_reset",
+    }
+)
+
+
+def _safe_quota_meta(quota_meta: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Allowlisted, secret-free rate-limit/status metadata (never retains request_url or tokens)."""
+    if not isinstance(quota_meta, Mapping):
+        return {}
+    out: dict[str, Any] = {}
+    for key in sorted(_SAFE_CREDENTIAL_QUOTA_META_KEYS):
+        value = quota_meta.get(key)
+        if value is not None and isinstance(value, (int, float, str, bool)):
+            out[key] = value[:64] if isinstance(value, str) else value
+    return out
+
+
+def _fetcher_token(fetcher: Any) -> str | None:
+    resolve = getattr(fetcher, "resolve_token", None)
+    if callable(resolve):
+        try:
+            token = resolve()
+        except Exception:
+            return None
+        return str(token) if token else None
+    return None
+
+
+def _credential_error_detail(
+    exc: FinMindCredentialError,
+    *,
+    symbol: str,
+    session_date: str,
+    fetcher: Any,
+) -> dict[str, Any]:
+    token = _fetcher_token(fetcher)
+    request_sent = bool(getattr(exc, "request_sent", True))
+    safe_msg = sanitize_finmind_message(str(exc), token)
+    safe_provider_msg = sanitize_finmind_message(getattr(exc, "provider_msg", "") or "", token)
+    safe_meta = _safe_quota_meta(getattr(exc, "quota_meta", None))
+    detail: dict[str, Any] = {
+        "error": type(exc).__name__,
+        "symbol": symbol,
+        "session_date": session_date,
+        "request_sent": request_sent,
+        "message": safe_msg,
+        "provider_msg": safe_provider_msg,
+        "quota_meta": safe_meta,
+    }
+    if "http_status" in safe_meta:
+        detail["http_status"] = safe_meta["http_status"]
+    if "api_status" in safe_meta:
+        detail["api_status"] = safe_meta["api_status"]
+    return detail
+
+
+def normalize_kbar_symbol(symbol: str) -> str:
+    """Map active-universe TW symbols (2330.TWSE / 2330.TW / 6488.TWO) to FinMind bare code."""
+    text = str(symbol or "").strip().upper()
+    for suffix in _TW_EQUITY_SUFFIXES:
+        if text.endswith(suffix) and len(text) > len(suffix):
+            return text[: -len(suffix)]
+    return text
 
 
 def governed_trading_days(start: date, end: date, *, extra_closed: Sequence[str] = ()) -> list[date]:
@@ -114,11 +208,18 @@ def run_backfill(
     max_requests: int | None = None,
     trading_days: Sequence[date] | None = None,
     is_trading_day: Callable[[date], bool] | None = None,
+    max_records_per_symbol_day: int | None = None,
+    persist_provider_empty: bool = True,
+    clock: Callable[[], datetime] | None = None,
 ) -> BackfillReport:
     """Run (or resume) the backfill until done, throttled, blocked or out of disk."""
     budget = budget or shared_kbar_budget()
     adapter = adapter or FinMindTaiwanKBarAdapter()
     gate = is_trading_day or _governed_gate
+    if max_symbols < 1 or max_symbols > DEFAULT_UNIVERSE_SIZE:
+        raise ValueError(f"max_symbols must be between 1 and {DEFAULT_UNIVERSE_SIZE}")
+    if max_records_per_symbol_day is not None and int(max_records_per_symbol_day) < 1:
+        raise ValueError("max_records_per_symbol_day must be >= 1")
     syms = list(dict.fromkeys(str(s).strip().upper() for s in symbols if str(s).strip()))
     if len(syms) > max_symbols:
         raise ValueError(f"universe of {len(syms)} symbols exceeds max_symbols={max_symbols}")
@@ -141,6 +242,7 @@ def run_backfill(
     except DiskBudgetExhausted as exc:
         return finish(STOP_DISK, detail=exc.detail)
 
+    checked_credentials = False
     consecutive_errors = 0
     for day in days:
         day_iso = day.isoformat()
@@ -159,15 +261,41 @@ def run_backfill(
                 store.check_disk_budget(max(remaining, 0))
             except DiskBudgetExhausted as exc:
                 return finish(STOP_DISK, detail=exc.detail)
+            if not checked_credentials and hasattr(fetcher, "credential_status"):
+                checked_credentials = True
+                cred = fetcher.credential_status()
+                if isinstance(cred, Mapping) and not cred.get("available"):
+                    secret_ref = str(
+                        cred.get("secret_ref_id")
+                        or getattr(fetcher, "secret_ref_id", "env://FINMIND_API_TOKEN")
+                    )
+                    return finish(
+                        STOP_CREDENTIAL,
+                        detail={
+                            "error": FinMindCredentialError.__name__,
+                            "symbol": symbol,
+                            "session_date": day_iso,
+                            "request_sent": False,
+                            "message": f"missing credential at {secret_ref}",
+                            "provider_msg": "",
+                            "quota_meta": {},
+                            "secret_ref_id": secret_ref,
+                        },
+                    )
             remaining -= 1
             try:
                 result = fetch_kbar(fetcher, symbol, day_iso, budget=budget)
             except FinMindCredentialError as exc:
                 # Credential error: report and stop; never retry, never substitute data.
-                return finish(STOP_CREDENTIAL, detail={"error": type(exc).__name__, "symbol": symbol,
-                                                      "session_date": day_iso})
+                detail = _credential_error_detail(
+                    exc, symbol=symbol, session_date=day_iso, fetcher=fetcher
+                )
+                if detail["request_sent"]:
+                    report.requests += 1
+                return finish(STOP_CREDENTIAL, detail=detail)
             except FinMindFetchError as exc:
-                report.requests += 1
+                if bool(getattr(exc, "request_sent", True)):
+                    report.requests += 1
                 consecutive_errors += 1
                 report.fetch_errors.append({"symbol": symbol, "session_date": day_iso,
                                             "error": type(exc).__name__})
@@ -185,7 +313,28 @@ def run_backfill(
                 store.check_disk_budget(max(remaining + 1, 0))  # re-check before the write
             except DiskBudgetExhausted as exc:
                 return finish(STOP_DISK, detail=exc.detail)
-            _store_result(store, adapter, report, symbol, day, day_iso, result, gate)
+            try:
+                _store_result(
+                    store,
+                    adapter,
+                    report,
+                    symbol,
+                    day,
+                    day_iso,
+                    result,
+                    gate,
+                    max_records_per_symbol_day=max_records_per_symbol_day,
+                    persist_provider_empty=persist_provider_empty,
+                    clock=clock,
+                )
+            except SourceEvidenceError as exc:
+                report.budget = budget.snapshot()
+                raise _attach_failure_outcome(
+                    exc,
+                    session_date=day_iso,
+                    symbol_count=len(syms),
+                    report=report,
+                ) from None
     return finish(STOP_COMPLETED)
 
 
@@ -198,10 +347,14 @@ def _store_result(
     day_iso: str,
     result: Any,
     gate: Callable[[date], bool],
+    *,
+    max_records_per_symbol_day: int | None = None,
+    persist_provider_empty: bool = True,
+    clock: Callable[[], datetime] | None = None,
 ) -> None:
     fetched_at = str((result.quota_meta or {}).get("fetched_at") or "")
     if not fetched_at:
-        fetched_at = datetime.now(timezone.utc).isoformat()
+        fetched_at = (clock or _utc_now)().astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
     norm = adapter.normalize_kbar_payload(
         result.payload or {}, symbol=symbol, session_date=day_iso, fetched_at=fetched_at,
         quota_meta=result.quota_meta, is_trading_day=gate,
@@ -220,6 +373,11 @@ def _store_result(
         report.non_trading_day += 1
         return
     rows = [dict(r.metadata["normalized_row"]) for r in norm.records]
+    if max_records_per_symbol_day is not None and len(rows) > int(max_records_per_symbol_day):
+        raise SourceEvidenceError(
+            f"FinMind KBar {symbol} {day_iso}: max_records cannot hold the complete symbol-day; "
+            f"required={len(rows)} allowed={int(max_records_per_symbol_day)}; no records emitted"
+        )
     if norm.conflicting_duplicates or norm.unsupported_session_minutes:
         reason = ("conflicting_duplicate_minute_bars" if norm.conflicting_duplicates
                   else "unsupported_session_shape")
@@ -231,6 +389,11 @@ def _store_result(
         )
         report.quarantined += 1
         return
+    if not rows:
+        fetched_dt = datetime.fromisoformat(fetched_at.replace("Z", "+00:00"))
+        if not persist_provider_empty or _as_taipei(fetched_dt) < kbar_publication_time(day):
+            report.provider_empty += 1
+            return
     put = store.put_symbol_day(symbol, day_iso, rows, raw_envelope=envelope)
     if put.status in ("written", "added"):
         report.written += 1
@@ -289,3 +452,395 @@ def coverage_report(
                    "trading_days": len(day_isos)},
         "symbols": per_symbol,
     }
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _as_taipei(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(TAIPEI_TZ)
+
+
+def kbar_publication_time(session_day: date) -> datetime:
+    """Documented KBar post-close publication timestamp in Asia/Taipei (SD §3, §6.4: 15:50)."""
+    hh, mm = (int(part) for part in FINMIND_KBAR_DOCUMENTED_PUBLICATION_LOCAL.split(":", 1))
+    return datetime(session_day.year, session_day.month, session_day.day, hh, mm, tzinfo=TAIPEI_TZ)
+
+
+def _backfill_summary(report: BackfillReport) -> dict[str, Any]:
+    return {
+        "status": report.status,
+        "requests": int(report.requests),
+        "written": int(report.written),
+        "unchanged": int(report.unchanged),
+        "quarantined": int(report.quarantined),
+        "provider_empty": int(report.provider_empty),
+        "non_trading_day": int(report.non_trading_day),
+        "skipped_already_complete": int(report.skipped_already_complete),
+        "fetch_error_count": len(report.fetch_errors),
+        "resume_after_seconds": int(report.resume_after_seconds),
+    }
+
+
+def _attach_failure_outcome(
+    exc: Exception,
+    *,
+    session_date: str,
+    symbol_count: int,
+    report: BackfillReport,
+) -> Exception:
+    outcome: dict[str, Any] = {
+        "schema_version": POST_CLOSE_OUTCOME_SCHEMA,
+        "status": "failed",
+        "session_date": session_date,
+        "symbol_count": symbol_count,
+        "error_type": type(exc).__name__,
+        "reason": str(exc)[:200],
+        "backfill": _backfill_summary(report),
+        "budget": dict(report.budget or {}),
+    }
+    if isinstance(exc, FinMindFetchError):
+        outcome["request_sent"] = bool(exc.request_sent)
+        if exc.provider_msg:
+            outcome["provider_msg"] = str(exc.provider_msg)[:200]
+        safe_meta = _safe_quota_meta(exc.quota_meta)
+        if safe_meta:
+            outcome["quota_meta"] = safe_meta
+    setattr(exc, "intraday_outcome", outcome)
+    return exc
+
+
+def _trading_day_gate(
+    *,
+    closed_dates: Sequence[str] = (),
+    holidays: Sequence[str] = (),
+    is_trading_day: Callable[[date], bool] | None = None,
+) -> Callable[[date], bool]:
+    """Governed TW trading calendar; caller closures may restrict further but never reopen closures."""
+    closed = {str(d)[:10] for d in (*closed_dates, *holidays) if str(d or "").strip()}
+    return lambda day: (
+        _governed_gate(day)
+        and day.isoformat() not in closed
+        and (is_trading_day is None or bool(is_trading_day(day)))
+    )
+
+
+@dataclass(frozen=True)
+class PostCloseIntradayResult:
+    """Bounded outcome of one scheduled post-close ``tw_price_1m`` session."""
+
+    status: str
+    session_date: str
+    symbols: tuple[str, ...]
+    backfill: BackfillReport
+    reconciliation_summary: dict[str, Any]
+    reconciliation_outcomes: dict[str, str]
+    projection: dict[str, Any]
+    official_daily_status: str
+    official_daily_reason: str | None = None
+    reconcile_config_hash: str | None = None
+    store_root: str = ""
+    official_root: str = ""
+
+    def compact_outcome(self) -> dict[str, Any]:
+        """Bounded, secret-free summary for connector fetch state and IngestBatch metadata."""
+        rec = self.reconciliation_summary
+        proj = self.projection
+        return {
+            "schema_version": POST_CLOSE_OUTCOME_SCHEMA,
+            "status": self.status,
+            "session_date": self.session_date,
+            "symbol_count": len(self.symbols),
+            "backfill": _backfill_summary(self.backfill),
+            "reconciliation": {
+                "outcome_counts": dict(rec.get("outcome_counts") or {}),
+                "decided_symbol_days": int(rec.get("decided_symbol_days") or 0),
+                "pass_rate": rec.get("pass_rate"),
+                "operator_review_required": bool(rec.get("operator_review_required", False)),
+                "tolerance_widened": False,
+                "config_hash": self.reconcile_config_hash,
+            },
+            "projection": {
+                "projected_symbol_days": int(proj.get("projected_symbol_days") or 0),
+                "updated_snapshot_count": int(proj.get("updated_snapshot_count") or 0),
+                "withheld_count": len(proj.get("withheld") or ()),
+                "withdrawn_count": len(proj.get("withdrawn") or ()),
+                "skipped_outcome_counts": dict(proj.get("skipped_outcome_counts") or {}),
+            },
+            "official_daily_status": self.official_daily_status,
+            "official_daily_reason": (
+                str(self.official_daily_reason)[:200] if self.official_daily_reason else None
+            ),
+            "budget": dict(self.backfill.budget or {}),
+        }
+
+
+def run_post_close_session(
+    *,
+    store: IntradayStore,
+    fetcher: Any,
+    symbols: Sequence[str],
+    session_date: str | date,
+    official_daily_root: str | Path,
+    snapshot_store: Any | None = None,
+    budget: KBarHourlyBudget | None = None,
+    adapter: FinMindTaiwanKBarAdapter | None = None,
+    reconcile_config_path: str | Path | None = None,
+    max_symbols: int = DEFAULT_UNIVERSE_SIZE,
+    max_requests: int | None = None,
+    max_records_per_symbol_day: int | None = None,
+    closed_dates: Sequence[str] = (),
+    holidays: Sequence[str] = (),
+    is_trading_day: Callable[[date], bool] | None = None,
+    clock: Callable[[], datetime] | None = None,
+) -> PostCloseIntradayResult:
+    """Execute one bounded post-close ``tw_price_1m`` session through K1 -> K2 -> K3 -> K4.
+
+    * Single trading session only (no recurring historical backfill).
+    * Reuses ``run_backfill`` (4,500/h shared budget, 20 GB / 10x disk guard, idempotency,
+      raw/normalized/manifest/quarantine) and ``reconcile_day`` (versioned official comparison,
+      quarantine, reconciled-only ``tw_price_1m`` snapshot projection).
+    * Respects KBar's documented post-close publication window (15:50 Asia/Taipei): runs
+      before publication return ``not_yet_published`` with zero provider calls and zero store
+      writes, and same-day empty provider responses are never persisted as terminal
+      ``provider_empty`` so a legitimate later run remains eligible.
+    * Never writes ``tw_price_daily`` or daily snapshots, never fabricates bars, and preserves
+      original hostile failure semantics on credential, quota, disk, cap, or corrupt-official errors.
+    """
+    active_clock = clock or _utc_now
+    if isinstance(session_date, date) and not isinstance(session_date, datetime):
+        session_day = session_date
+    else:
+        raw_day = str(session_date or "").strip()[:10]
+        try:
+            session_day = date.fromisoformat(raw_day)
+        except ValueError as exc:
+            raise SourceEvidenceError(f"intraday minute post-close session requires valid run_date: {session_date!r}") from exc
+    day_iso = session_day.isoformat()
+
+    effective_max_symbols = min(int(max_symbols), DEFAULT_UNIVERSE_SIZE)
+    if effective_max_symbols < 1:
+        raise SourceEvidenceError(f"max_symbols must be between 1 and {DEFAULT_UNIVERSE_SIZE}")
+    syms = list(dict.fromkeys(normalize_kbar_symbol(s) for s in symbols if str(s or "").strip()))
+    if not syms:
+        raise SourceEvidenceError("intraday minute post-close session requires at least one symbol")
+    if len(syms) > effective_max_symbols:
+        raise SourceEvidenceError(f"universe of {len(syms)} symbols exceeds max_symbols={effective_max_symbols}")
+
+    if max_records_per_symbol_day is not None and int(max_records_per_symbol_day) < 1:
+        raise SourceEvidenceError("fetch.max_records must be > 0 for provider_owned_adapter")
+    effective_max_requests: int | None = None
+    if max_requests is not None:
+        if int(max_requests) < 1:
+            raise SourceEvidenceError("max_requests must be >= 1")
+        effective_max_requests = min(int(max_requests), effective_max_symbols)
+
+    active_budget = budget or shared_kbar_budget()
+    active_adapter = adapter or FinMindTaiwanKBarAdapter()
+    gate = _trading_day_gate(closed_dates=closed_dates, holidays=holidays, is_trading_day=is_trading_day)
+
+    if not gate(session_day):
+        report = BackfillReport(status=STOP_COMPLETED, non_trading_day=len(syms), budget=active_budget.snapshot())
+        return PostCloseIntradayResult(
+            status="non_trading_day",
+            session_date=day_iso,
+            symbols=tuple(syms),
+            backfill=report,
+            reconciliation_summary={"outcome_counts": {}, "decided_symbol_days": 0, "pass_rate": None,
+                                    "operator_review_required": False, "tolerance_widened": False},
+            reconciliation_outcomes={},
+            projection={},
+            official_daily_status="skipped",
+            official_daily_reason="non_trading_day",
+            store_root=str(store.root),
+            official_root=str(official_daily_root),
+        )
+
+    now_taipei = _as_taipei(active_clock())
+    if now_taipei < kbar_publication_time(session_day):
+        report = BackfillReport(status=STOP_COMPLETED, budget=active_budget.snapshot())
+        return PostCloseIntradayResult(
+            status="not_yet_published",
+            session_date=day_iso,
+            symbols=tuple(syms),
+            backfill=report,
+            reconciliation_summary={"outcome_counts": {}, "decided_symbol_days": 0, "pass_rate": None,
+                                    "operator_review_required": False, "tolerance_widened": False},
+            reconciliation_outcomes={},
+            projection={},
+            official_daily_status="skipped",
+            official_daily_reason=(
+                f"before_kbar_publication_window:{FINMIND_KBAR_DOCUMENTED_PUBLICATION_LOCAL}_Asia/Taipei"
+            ),
+            store_root=str(store.root),
+            official_root=str(official_daily_root),
+        )
+
+    pending = [s for s in syms if not store.is_symbol_day_complete(s, day_iso)]
+    if pending and hasattr(fetcher, "credential_status"):
+        cred = fetcher.credential_status()
+        if isinstance(cred, Mapping) and not cred.get("available"):
+            secret_ref = str(
+                cred.get("secret_ref_id")
+                or getattr(fetcher, "secret_ref_id", "env://FINMIND_API_TOKEN")
+            )
+            msg = f"missing credential at {secret_ref}"
+            missing_report = BackfillReport(
+                status=STOP_CREDENTIAL,
+                budget=active_budget.snapshot(),
+                detail={
+                    "error": FinMindCredentialError.__name__,
+                    "symbol": pending[0],
+                    "session_date": day_iso,
+                    "request_sent": False,
+                    "message": msg,
+                    "provider_msg": "",
+                    "quota_meta": {},
+                    "secret_ref_id": secret_ref,
+                },
+            )
+            raise _attach_failure_outcome(
+                FinMindCredentialError(msg, request_sent=False),
+                session_date=day_iso,
+                symbol_count=len(syms),
+                report=missing_report,
+            )
+
+    report = run_backfill(
+        store,
+        fetcher,
+        syms,
+        end_date=session_day,
+        history_days=0,
+        budget=active_budget,
+        adapter=active_adapter,
+        max_symbols=effective_max_symbols,
+        max_requests=effective_max_requests,
+        trading_days=[session_day],
+        is_trading_day=gate,
+        max_records_per_symbol_day=max_records_per_symbol_day,
+        persist_provider_empty=(now_taipei.date() > session_day),
+        clock=active_clock,
+    )
+
+    if report.status == STOP_DISK:
+        raise _attach_failure_outcome(
+            DiskBudgetExhausted(report.detail),
+            session_date=day_iso,
+            symbol_count=len(syms),
+            report=report,
+        )
+    if report.status == STOP_CREDENTIAL:
+        detail = report.detail if isinstance(report.detail, Mapping) else {}
+        sym_err = str(detail.get("symbol") or "").strip()
+        request_sent = bool(detail.get("request_sent", False))
+        token = _fetcher_token(fetcher)
+        raw_msg = sanitize_finmind_message(detail.get("message") or "", token) if detail.get("message") else ""
+        provider_msg = (
+            sanitize_finmind_message(detail.get("provider_msg") or "", token)
+            if detail.get("provider_msg")
+            else ""
+        )
+        quota_meta = _safe_quota_meta(detail.get("quota_meta"))
+        base_msg = f"FinMind KBar credential error for {sym_err} {day_iso}".strip()
+        if raw_msg:
+            exc_msg = f"{base_msg}: {raw_msg}"
+        elif provider_msg:
+            exc_msg = f"{base_msg}: {provider_msg}"
+        else:
+            exc_msg = base_msg
+        raise _attach_failure_outcome(
+            FinMindCredentialError(
+                exc_msg,
+                provider_msg=provider_msg,
+                quota_meta=quota_meta,
+                request_sent=request_sent,
+            ),
+            session_date=day_iso,
+            symbol_count=len(syms),
+            report=report,
+        )
+    if report.status in (STOP_QUOTA, STOP_BUDGET):
+        raise _attach_failure_outcome(
+            FinMindQuotaError(
+                f"FinMind KBar fetch stopped ({report.status}); resume after {report.resume_after_seconds}s; "
+                "no retry in this window",
+                request_sent=(report.status == STOP_QUOTA),
+            ),
+            session_date=day_iso,
+            symbol_count=len(syms),
+            report=report,
+        )
+    if report.status == STOP_FETCH_ERRORS or report.fetch_errors:
+        raise _attach_failure_outcome(
+            FinMindFetchError(
+                f"FinMind KBar fetch failed for {len(report.fetch_errors)} symbol(s) on {day_iso}",
+                request_sent=(report.requests > 0),
+            ),
+            session_date=day_iso,
+            symbol_count=len(syms),
+            report=report,
+        )
+    if report.status == STOP_MAX_REQUESTS:
+        raise _attach_failure_outcome(
+            SourceEvidenceError(
+                f"FinMind KBar post-close session reached max_requests={effective_max_requests} "
+                f"before completing {len(syms)} symbols"
+            ),
+            session_date=day_iso,
+            symbol_count=len(syms),
+            report=report,
+        )
+
+    cfg = load_reconcile_config(reconcile_config_path)
+    official_daily_status = "available"
+    official_daily_reason: str | None = None
+    try:
+        official = OfficialDaily.from_snapshot(official_daily_root)
+    except OfficialDailyUnavailableError as exc:
+        official = OfficialDaily(rows=(), dates_present=())
+        official_daily_status = "unavailable"
+        official_daily_reason = str(exc)
+
+    projection_report: dict[str, Any] = {}
+    results = reconcile_day(
+        store,
+        official,
+        day_iso,
+        cfg,
+        symbols=syms,
+        clock=active_clock,
+        write=True,
+        snapshot_store=snapshot_store,
+        projection_report=projection_report,
+    )
+    summary = pass_rate_summary(results, cfg)
+    counts = summary["outcome_counts"]
+    if counts.get(OUTCOME_PASS, 0) > 0:
+        status = "reconciled"
+    elif counts.get(OUTCOME_PENDING, 0) > 0:
+        status = "pending_official"
+    elif any(counts.get(k, 0) > 0 for k in (*QUARANTINE_OUTCOMES, OUTCOME_ALREADY_QUARANTINED)):
+        status = "quarantined"
+    elif report.provider_empty > 0 or counts.get(OUTCOME_MINUTE_MISSING, 0) > 0:
+        status = "provider_empty"
+    else:
+        status = "no_reconciled_pass"
+
+    return PostCloseIntradayResult(
+        status=status,
+        session_date=day_iso,
+        symbols=tuple(syms),
+        backfill=report,
+        reconciliation_summary=summary,
+        reconciliation_outcomes={r.symbol: r.outcome for r in results},
+        projection=projection_report,
+        official_daily_status=official_daily_status,
+        official_daily_reason=official_daily_reason,
+        reconcile_config_hash=cfg.config_hash,
+        store_root=str(store.root),
+        official_root=str(official_daily_root),
+    )
