@@ -737,3 +737,51 @@ def test_dataset_for_verify_pit_history_refuses_late_available_time_without_extr
     assert exc_span.value.code == "insufficient_pit_history"
     assert "2317.TW (20b/" in str(exc_span.value)
     assert read_calls == [["2330.TW", "2317.TW"]]
+
+
+# --- GOVERNED-DATASET-NULL-AVAILABLE-TIME-NAMED-REFUSAL-20261205 ---
+
+def _store_with_null_available(root, days: int, null_index: int, *, future_index: int | None = None):
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
+
+    store = DailyBarsStore(root)
+    ds = trading_days(days)
+    for i, d in enumerate(ds):
+        rows = []
+        for s in ("2330.TW", "2317.TW"):
+            r = row(s, d, 100.0 + i)
+            if i == null_index and s == "2330.TW":
+                r["available_time"] = None
+            if i == future_index and s == "2330.TW":
+                r["available_time"] = datetime(2026, 11, 26, tzinfo=timezone.utc)
+            rows.append(r)
+        store.write_day(d, rows, ingest_run_id=d)
+    persist_verified_actions(root, [])
+    return ds
+
+
+def test_null_available_time_in_window_is_refused_by_name_with_day_and_count(tmp_path):
+    ds = _store_with_null_available(tmp_path, 30, 10)
+    boundary = gmd.build_market_boundary(tmp_path, policy=SMALL, now=NOW)
+    with pytest.raises(gmd.GovernedMarketDatasetError) as info:
+        gmd.dataset_for(boundary, root=tmp_path)
+    assert info.value.code == "bars_available_time_missing"
+    assert ds[10] in str(info.value) and "1 stored bar(s)" in str(info.value)
+    with pytest.raises(gmd.GovernedMarketDatasetError) as info:
+        gmd.resolve_governed_dataset(symbols=["2330.TW"], root=tmp_path, now=NOW, policy=SMALL)
+    assert info.value.code == "bars_available_time_missing" and ds[10] in str(info.value)
+
+
+def test_null_available_time_outside_the_window_is_ignored(tmp_path):
+    ds = _store_with_null_available(tmp_path, 40, 0)
+    boundary = gmd.build_market_boundary(tmp_path, policy=SMALL, now=NOW)
+    assert boundary.window_start > ds[0]
+    dataset = gmd.dataset_for(boundary, root=tmp_path)
+    assert ds[0] not in {r["date"] for r in dataset["records"]}
+
+
+def test_future_available_time_is_still_counted_not_refused(tmp_path):
+    _store_with_null_available(tmp_path, 30, 99, future_index=29)
+    boundary = gmd.build_market_boundary(tmp_path, policy=SMALL, now=NOW)
+    dataset = gmd.dataset_for(boundary, root=tmp_path)
+    assert dataset["bars_not_point_in_time"] == 1
