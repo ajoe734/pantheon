@@ -1,0 +1,73 @@
+# Validation Log — TRADE-LESSON-ORIGINAL-GOVERNANCE-REVIEW-20261203
+Base commit: 9dc09f7d6 (origin/dev, PR #8382 + PR #8383 + PR #8390 + PR #8374 + PR #8381 + PR #8386 merged)
+Branch: task/TRADE-LESSON-ORIGINAL-GOVERNANCE-REVIEW-20261203
+Python: .venv-pantheon/bin/python3 (provisioned via scripts/dev/provision_python_distribution.py)
+
+## 1. Focused Unit + BFF + Memory + Persona + Governance Suite (incl. Native Unmodified Compose Origin & Real Deployment Owner HTTP)
+Command:
+  .venv-pantheon/bin/python3 -m pytest -q \
+    services/persona/test_lesson_governance.py \
+    services/memory/test_lesson_governance_api.py \
+    services/control-plane/bff/test_trade_journal_owner_reads.py \
+    services/control-plane/governance/test_approval_decision.py \
+    services/governance/test_approval_authority.py
+Result: 189 passed, 3 warnings in 72.37s (exit 0)
+Verified:
+- Native unmodified docker-compose.yml Memory environment (zero Deployment URL env vars; PANTHEON_GOVERNANCE_AUTHZ_URL=http://governance:8082 only): memory._deployment_base_url() resolves http://deployment:8095 via established Compose service-family contract; explicit empty alias (PANTHEON_DEPLOYMENT_API_URL="") or non-compose/unconfigured Governance origin fails closed with 503 deployment_owner_unconfigured and zero Deployment HTTP attempts; explicit non-empty override takes precedence
+- Real installed services.deployment.service:app over HTTP exercised using ONLY Memory's unmodified native docker-compose.yml environment (zero Deployment URL env vars): rejects trade_lesson_candidate approval at POST /api/deployment/plans (422), creates genuine Registry-backed canary and live DeploymentPlans with registry_entry approval (201), enforces tenant isolation and wrong-link/draft/revocation failures, fails closed with 503 deployment_owner_unconfigured when explicitly disabled, and passes full canary -> live -> merge in zh-TW
+- Distinct trade_lesson_candidate and registry_entry Governance approval authorities preserved; bare client deployment_plan_ref="does-not-exist" and unrelated evidence_refs fail closed without mutation; paper endorsement requires no deployment plan
+- P2: BFF queries Governance with exact target_type, persona_id, target_id, target_version, target_ref, and limit=256 (1 HTTP call for page; 0 for empty/clean-paper-only); 600 unrelated rows return 1 exact row (<4 KB); malformed unrelated row isolated; byte/row/truncation overflow fails closed as status="unavailable"; cross-tenant row fails closed
+
+## 2. Real Isolated PostgreSQL (postgres:16-alpine) + Mounted Uvicorn Governance/Registry/Deployment + BFF/Memory/Persona E2E
+Command:
+  GOV_APPROVAL_TEST_DSN="postgresql://postgres:postgres@127.0.0.1:<port>/gov_approval_test" \
+  .venv-pantheon/bin/python3 -m pytest -q \
+    services/governance/test_approval_targets.py \
+    services/governance/test_approval_authority_postgres.py
+Result: 155 passed, 3 warnings in 78.82s (exit 0); disposable container removed
+Verified end-to-end (zero scripted approved-dict overrides):
+- Memory configured with ONLY unmodified native docker-compose.yml owner origins (PANTHEON_GOVERNANCE_AUTHZ_URL=http://governance:8082; zero Deployment URL env vars)
+- Human submit-review on proposed and pre-existing pending_review sensitive candidates; concurrent submit-review creates 1 pending trade_lesson_candidate decision
+- Authorized governance_reviewer decides approved; operator endorses in zh-TW with distinct Memory receipt and Governance decision link; untouched sibling stays proposed
+- Full 4-service real PostgreSQL canary/live promotion proof via native origins: Governance + Registry (draft -> candidate -> approved with real registry_entry decision) + Deployment (POST/GET /api/deployment/plans rejecting trade_lesson_candidate approval and creating real canary/live/wrong-version plans) + Memory (rejecting wrong-version plan, passing canary -> live -> merge, and rejecting endorse immediately after revoking the registry_entry approval in PostgreSQL)
+- Real PostgreSQL SQL-level filtering on GET /api/governance/approvals by exact target_ref/persona_id/limit with X-Pantheon-Approvals-Truncated=false/true and 422 on invalid target_ref
+- Rejected decision reused without duplicate; cross-tenant denied (404); Governance uvicorn restart + readback + idempotent replay; unavailable Governance upstream fails closed (503)
+
+## 3. Governance API (isolated Postgres)
+Command:
+  GOV_APPROVAL_TEST_DSN=... .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/governance/test_governance_api.py
+Result: 44 passed, 1 warning in 9.43s (exit 0); disposable container removed
+
+## 4. Native Docker Compose Resolution Check & Memory Suite
+Commands:
+  docker compose --profile root --env-file /dev/null -f docker-compose.yml config --format json -> verified memory_compose_deployment_keys={} -> memory._deployment_base_url()==http://deployment:8095, memory._governance_base_url()==http://governance:8082
+  .venv-pantheon/bin/python3 -m pytest -q services/memory/test_main.py services/memory/test_lesson_governance_api.py
+Result: 86 passed, 1 warning, 2 subtests passed in 15.55s (exit 0)
+
+## 5. Compose Contract, Persona Reflection Owner, Deployment Service & Companion Regressions
+Command:
+  .venv-pantheon/bin/python3 -m pytest -q \
+    scripts/test_persona_provisioning_compose_contract.py \
+    services/persona/test_trade_reflection_owner.py \
+    services/deployment/test_service.py \
+    services/persona/test_trade_reflection_contracts.py \
+    services/persona/test_lesson_rule_proposals.py \
+    services/control-plane/bff/test_ptj_004_trade_journal.py \
+    services/governance/test_lesson_rule_targets.py \
+    services/memory/test_main.py \
+    services/consultation/tests/test_meeting_outputs.py
+Result: 170 passed, 97 warnings, 2 subtests passed in 42.41s (exit 0)
+
+## 6. BFF Architecture & Tenant Fallback Audit Guards
+Command:
+  .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider \
+    services/control-plane/bff/tests/test_bff_test_architecture.py \
+    services/control-plane/bff/tests/test_tenant_fallback_audit.py
+Result: 179 passed, 1 skipped, 3 warnings in 91.77s (exit 0)
+
+## 7. Hygiene & Offline Probe Checks
+- git diff --check: exit 0
+- probe_hosted.py py_compile + --help: exit 0
+- scripts/git/diff_budget.py --base 9dc09f7d60a231b5abf1065ba8efc34409b640ac --head HEAD: exit 0
+- Changed files vs origin/dev: strictly inside declared task artifact contract (16 files; zero compose changes)
+- Hosted writes: 0

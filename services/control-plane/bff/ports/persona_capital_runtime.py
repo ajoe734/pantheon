@@ -38,7 +38,12 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Tuple
 from starlette.exceptions import HTTPException
 
 from services.control_plane.bff.command_adapters.base import ActionUnavailableError
-from services.control_plane.bff.core.owner_reads import cached_owner_call, request_read_cache, selected_tenant
+from services.control_plane.bff.core.owner_reads import (
+    cached_owner_call,
+    note_narrow_port_unavailable,
+    request_read_cache,
+    selected_tenant,
+)
 from services.control_plane.bff.ports.lifecycle_telemetry_governance import DomainGovernancePort
 from services.control_plane.bff.ports.persona_training import OwnerReadUnconfiguredError
 
@@ -134,7 +139,10 @@ def _cached_port_records_with_error(
             except Exception as exc:
                 return ("missing", [], None) if _is_unconfigured(exc) else ("unavailable", [], exc)
         return "missing", [], None
-    return cached_owner_call((key, id(port), selected_tenant.get()), _load)
+    source, records, err = cached_owner_call((key, id(port), selected_tenant.get()), _load)
+    if source == "unavailable":
+        note_narrow_port_unavailable(key, err)
+    return source, records, err
 
 
 def _cached_port_records(
@@ -148,7 +156,10 @@ def _cached_port_records(
         source, records, _err = _cached_port_records_with_error(key, port, store, attr, provider)
         return source, records
     except Exception as exc:
-        return ("missing", []) if _is_unconfigured(exc) else ("unavailable", [])
+        if _is_unconfigured(exc):
+            return "missing", []
+        note_narrow_port_unavailable(key, exc)
+        return "unavailable", []
 
 
 # ---------------------------------------------------------------------------
@@ -631,7 +642,10 @@ class RankingProjectionPort:
             records = cached_owner_call(("pcr_reader", id(reader), selected_tenant.get()), reader)
             return "service", [dict(r) for r in (records or [])]
         except Exception as exc:
-            return ("missing", []) if _is_unconfigured(exc) else ("unavailable", [])
+            if _is_unconfigured(exc):
+                return "missing", []
+            note_narrow_port_unavailable("pcr_reader", exc)
+            return "unavailable", []
 
     def _surface_readers(self) -> Tuple[Tuple[str, Optional[Callable[[], List[Dict[str, Any]]]]], ...]:
         return (
@@ -874,7 +888,10 @@ class EvolutionProjectionPort:
             records = cached_owner_call(("pcr_reader", id(reader), selected_tenant.get()), reader)
             return "service", [dict(r) for r in (records or [])]
         except Exception as exc:
-            return ("missing", []) if _is_unconfigured(exc) else ("unavailable", [])
+            if _is_unconfigured(exc):
+                return "missing", []
+            note_narrow_port_unavailable("pcr_reader", exc)
+            return "unavailable", []
 
     def _surface_readers(self) -> Tuple[Tuple[str, Optional[Callable[[], List[Dict[str, Any]]]]], ...]:
         return (

@@ -163,6 +163,7 @@ class DecisionEventProducer:
         strategy_spec_registry_id: Optional[str] = None,
         symbol: Optional[str] = None,
         instrument_kind: Optional[str] = None,
+        create_only: bool = False,
     ) -> Dict[str, Any]:
         """Project a DecisionEventRecord into a canonical TradingDecisionEvent in TradingRoomStore."""
         from ..trading_room.router import _get_store as _get_tr_store
@@ -252,6 +253,9 @@ class DecisionEventProducer:
             },
             "no_order_route_proof": "agora_decision_support_only",
         }
+        if create_only:
+            # Atomic create-if-absent: never overwrite an existing (e.g. decided) event.
+            return tr_store.create_decision_event_if_absent(event_dict)
         tr_store.upsert_decision_event(event_dict)
         return event_dict
 

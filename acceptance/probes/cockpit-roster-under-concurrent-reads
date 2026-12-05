@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+# acceptance-owner: BFF-COCKPIT-DIRECTORY-TIMEOUT-NOT-EMPTY-ROSTER-20261203
+"""Read-only stage viewer probe: 0 pass, 1 defect, 77 unverifiable.
+
+One login POST, /bff/me GET, then 1..5 rounds of six concurrent GETs,
+20 seconds between round starts. 30s/request, 5 MiB/response. No files,
+recurring jobs or persistent writers; daily storage growth zero. Existing
+stage stdout retention owns the bounded verdict, with no new storage cap.
+"""
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+
+PATHS = (
+    "/bff/management/quarterly-ranking/formula",
+    "/bff/management/portfolio-book",
+    "/bff/management/cockpit",
+    "/bff/management/shell-summary",
+    "/bff/management/data-sources/summary?page_size=200",
+    "/bff/management/quarterly-ranking",
+)
+DEGRADED = {"unavailable", "partial", "degraded"}
+MAX_BYTES = 5 * 1024 * 1024
+
+
+class Unverifiable(Exception):
+    pass
+
+
+def check(body):
+    data = body.get("data") or {}
+    pulse = data.get("trading_pulse") or {}
+    scope = (pulse.get("summary") or {}).get("operator_scope") or {}
+    today = data.get("today") or {}
+    surface = ((today.get("meta") or {}).get("surfaces") or {}).get("today") or {}
+    health = data.get("system_health") or {}
+    runtime = next((g for g in (data.get("runtime_health") or {}).get("groups", [])
+                    if g.get("group_id") == "runtime"), {})
+    rows = pulse.get("runtime_rows") or []
+    failures = []
+    verified = scope.get("status") == "verified"
+    persona_count = len({r.get("persona_id") for r in rows if r.get("persona_id")})
+    runtime_count = len(rows)
+    if verified:
+        if (not persona_count or any(not r.get("persona_id") for r in rows)
+                or scope.get("persona_count") != persona_count
+                or scope.get("runtime_count") != runtime_count
+                or scope.get("verified_runtime_count") != runtime_count):
+            failures.append("pulse_verified_roster_invalid_or_empty")
+    elif scope.get("status") not in DEGRADED:
+        failures.append("pulse_scope_not_explicit")
+    for name, status, total, expected in (
+        ("today", surface.get("status"), (today.get("summary") or {}).get("persona_count"), persona_count),
+        ("system_health", health.get("status"), health.get("trading_runtimes_total"), runtime_count),
+        ("runtime_health", runtime.get("status"), (runtime.get("details") or {}).get("total_runtimes"), runtime_count),
+    ):
+        if status == "ok":
+            if not verified or not total or total != expected:
+                failures.append(name + "_healthy_roster_unverified_or_mismatched")
+        elif status not in DEGRADED:
+            failures.append(name + "_availability_not_explicit")
+    return {"passed": not failures, "failed": failures,
+            "pulse_scope": scope.get("status"), "pulse_reason": scope.get("reason"),
+            "roster_personas": persona_count if verified else None,
+            "roster_runtimes": runtime_count if verified else None,
+            "today_status": surface.get("status"),
+            "today_persona_count": (today.get("summary") or {}).get("persona_count"),
+            "system_health_status": health.get("status"),
+            "system_health_total": health.get("trading_runtimes_total"),
+            "runtime_health_status": runtime.get("status"),
+            "runtime_health_total": (runtime.get("details") or {}).get("total_runtimes")}
+
+
+def run(fetch, *, rounds=5, clock=time.monotonic, sleep=time.sleep, emit=print):
+    if type(rounds) is not int or not 1 <= rounds <= 5:
+        raise Unverifiable("round_count_must_be_1_to_5")
+    defect, unverifiable = False, False
+    previous_start = None
+    for number in range(1, rounds + 1):
+        if previous_start is not None:
+            sleep(max(0.0, 20.0 - (clock() - previous_start)))
+        previous_start = clock()
+        bodies, errors = {}, {}
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            futures = {path: pool.submit(fetch, path) for path in PATHS}
+            for path, future in futures.items():
+                try:
+                    bodies[path] = future.result()
+                except (Unverifiable, OSError, ValueError, KeyError, TypeError) as exc:
+                    errors[path] = str(exc) if isinstance(exc, Unverifiable) else type(exc).__name__
+        if PATHS[2] in bodies:
+            try:
+                report = check(bodies[PATHS[2]])
+            except (ValueError, KeyError, TypeError, AttributeError):
+                report = {"passed": False, "failed": ["cockpit_shape_invalid"]}
+            defect |= not report["passed"]
+        else:
+            report = {"passed": False}
+        if errors:
+            report.update(passed=False, unverifiable=errors)
+            unverifiable = True
+        emit(json.dumps({"round": number, **report}, sort_keys=True))
+    return 1 if defect else (77 if unverifiable else 0)
+
+
+def main():
+    required = ("ACCEPTANCE_BFF_URL", "ACCEPTANCE_VIEWER_CLIENT_ID", "ACCEPTANCE_VIEWER_CLIENT_SECRET")
+    if any(not os.getenv(key) for key in required):
+        print(json.dumps({"passed": False, "unverifiable": "missing_environment"}))
+        return 77
+    base = os.environ["ACCEPTANCE_BFF_URL"].rstrip("/")
+
+    def request(path, payload=None, token=None):
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["Authorization"] = "Bearer " + token
+        req = urllib.request.Request(base + path, headers=headers,
+                                     data=json.dumps(payload).encode() if payload is not None else None,
+                                     method="POST" if payload is not None else "GET")
+        try:
+            with urllib.request.urlopen(req, timeout=30) as response:
+                raw = response.read(MAX_BYTES + 1)
+                if len(raw) > MAX_BYTES:
+                    raise Unverifiable("response_size_cap_exceeded")
+                return json.loads(raw)
+        except urllib.error.HTTPError as exc:
+            raise Unverifiable(f"http_{exc.code}") from None
+
+    try:
+        rounds = int(os.getenv("ACCEPTANCE_COCKPIT_ROUNDS", "5"))
+        if not 1 <= rounds <= 5:
+            raise Unverifiable("round_count_must_be_1_to_5")
+        login = request("/bff/auth/dev-login", {
+            "grant_type": "client_credentials", "client_id": os.environ[required[1]],
+            "client_secret": os.environ[required[2]],
+        })
+        token = login.get("access_token")
+        if not token:
+            raise Unverifiable("login_token_missing")
+        me = request("/bff/me", token=token).get("data") or {}
+        if not me.get("tenant_id") or me["tenant_id"] not in (me.get("allowed_tenants") or []):
+            raise Unverifiable("viewer_tenant_unverified")
+        return run(lambda path: request(path, token=token), rounds=rounds)
+    except (Unverifiable, OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        print(json.dumps({"passed": False, "unverifiable": str(exc) if isinstance(exc, Unverifiable) else type(exc).__name__}))
+        return 77
+
+
+if __name__ == "__main__":
+    sys.exit(main())
