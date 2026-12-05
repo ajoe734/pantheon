@@ -4298,6 +4298,7 @@ def _build_logical_activity_snapshot_unlocked(
     capture_logical_entries: bool = True,
     recent_task_id: str | None = None,
     recent_limit: int | None = None,
+    task_id: str | None = None,
 ) -> sqlite3.Connection:
     """Validate every source into an unlink-on-create, disk-backed snapshot."""
 
@@ -4312,6 +4313,15 @@ def _build_logical_activity_snapshot_unlocked(
         or recent_limit <= 0
     ):
         raise RuntimeError("recent activity snapshot query is invalid")
+    if task_id is not None and (
+        not capture_logical_entries
+        or recent_task_id is not None
+        or recent_limit is not None
+        or not isinstance(task_id, str)
+        or not task_id
+        or task_id != task_id.strip()
+    ):
+        raise RuntimeError("task-scoped activity snapshot query is invalid")
 
     sources = _ordered_activity_sources_unlocked(log_path)
     conn = _open_ephemeral_activity_snapshot_database()
@@ -4355,11 +4365,15 @@ def _build_logical_activity_snapshot_unlocked(
             line_number: int,
         ) -> None:
             if capture_logical_entries:
-                conn.execute(
-                    "INSERT INTO logical_entries "
-                    "(payload, source_path, line_number) VALUES (?, ?, ?)",
-                    (decoded, str(source), line_number),
-                )
+                if (
+                    task_id is None
+                    or str(entry.get("task_id") or "").strip() == task_id
+                ):
+                    conn.execute(
+                        "INSERT INTO logical_entries "
+                        "(payload, source_path, line_number) VALUES (?, ?, ?)",
+                        (decoded, str(source), line_number),
+                    )
                 return
             if recent_entries is not None and (
                 str(entry.get("task_id") or "").strip() == recent_task_id
@@ -4952,22 +4966,39 @@ def _resolved_activity_log_path(log_path: Path) -> Path:
 def stream_logical_activity(
     log_path: Path,
     on_collapse: Callable[[Path | None, Path, int, int, str], None] | None = None,
+    *,
+    task_id: str | None = None,
 ) -> Generator[tuple[dict[str, Any], Path, int], None, None]:
     """Replay a validation-complete, bounded-disk logical activity snapshot.
 
     The first row and every collapse callback are withheld until all sources
     pass ordering, JSON, duplicate, identity, metadata, and before/after raw
     digest checks under the shared activity lock. Early stop therefore cannot
-    turn incomplete source validation into apparent success.
+    turn incomplete source validation into apparent success. When ``task_id``
+    is set, every source and event is still validated in full while only the
+    requested task's payloads are stored in ``logical_entries`` and yielded in
+    logical append order with no recent-event cap.
     """
 
     requested_log_path = Path(log_path)
+    if task_id is not None and (
+        not isinstance(task_id, str)
+        or not task_id
+        or task_id != task_id.strip()
+    ):
+        raise RuntimeError("requested activity task_id is not canonical")
     snapshot: sqlite3.Connection | None = None
     try:
         try:
             log_path = _resolved_activity_log_path(requested_log_path)
             with activity_audit_lock_file(log_path, shared=True):
-                snapshot = _build_logical_activity_snapshot_unlocked(log_path)
+                if task_id is None:
+                    snapshot = _build_logical_activity_snapshot_unlocked(log_path)
+                else:
+                    snapshot = _build_logical_activity_snapshot_unlocked(
+                        log_path,
+                        task_id=task_id,
+                    )
         except RuntimeError as exc:
             raise activity_audit_invariant_error(
                 exc,

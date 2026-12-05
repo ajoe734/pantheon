@@ -152,8 +152,13 @@ def test_telemetry_owner_failure_cannot_serve_a_healthy_old_snapshot(pulse_clien
     assert get(client, PULSE)["data"]["summary"]["telemetry_coverage_count"] == 3
 
 
-def test_release_probe_replays_heartbeat_between_pulse_and_owner_read(pulse_client):
+@pytest.mark.parametrize("return_basis", [False, True])
+def test_release_probe_replays_heartbeat_between_pulse_and_owner_read(pulse_client, return_basis):
     client, server = pulse_client
+    if return_basis:
+        for raw in server.dataset["telemetry_summaries"]:
+            if raw.get("pnl") is not None:
+                raw.update(initial_cash=100000, pnl_definition="fill_cash_ledger_mark_to_market")
     path = Path(__file__).resolve().parents[4] / "acceptance/probes/trading-pulse-operator"
     spec = importlib.util.spec_from_loader("fresh_pulse_probe", SourceFileLoader("fresh_pulse_probe", str(path)))
     probe = importlib.util.module_from_spec(spec)
@@ -205,3 +210,34 @@ def test_local_sequential_pulse_measurements(pulse_client):
     target = os.getenv("PULSE_LOCAL_MEASUREMENTS")
     if target:
         Path(target).write_text(json.dumps(output, indent=2))
+
+
+@pytest.mark.parametrize("third_currency", ["TWD", "USD"])
+def test_return_ranking_fraction_preserves_currency_cohorts_and_cash_summary(pulse_client, third_currency):
+    client, server = pulse_client
+    for i in (0, 2):
+        raw = server.dataset["telemetry_summaries"][i]
+        raw.update(initial_cash=100000, pnl_definition="fill_cash_ledger_mark_to_market")
+        if i == 2:
+            raw.update(pnl_period_start_at="2026-11-02T00:00:00Z", pnl_at=NEXT)
+            raw["positions"][0]["currency"] = third_currency
+            raw["last_fill"]["currency"] = third_currency
+    before = Counter(server.snapshot_counts())
+    pulse = get(client, PULSE)["data"]
+    ranks = get(client, RANKINGS)["data"]
+    pnl_block = next(b for b in ranks["items"] if b["metric"] == "pnl")
+    assert len(pnl_block["items"]) == 2
+    for item in pnl_block["items"]:
+        raw = next(r for r in server.dataset["telemetry_summaries"] if r["runtime_id"] == item["runtime_id"])
+        assert item["ranking_metric_value"] == pytest.approx(raw["pnl"] / raw["initial_cash"])
+        assert item["ranking_unit"] == "fraction"
+        assert item["comparison_scope"] == {
+            "stage": "paper", "unit": "fraction", "currency": raw["positions"][0]["currency"],
+            "definition": "fill_cash_ledger_mark_to_market",
+            "basis": "return_on_capital", "period": {"basis": "return_on_capital"}}
+    assert sorted(i["rank"] for i in pnl_block["items"]) == ([1, 2] if third_currency == "TWD" else [1, 1])
+    groups = pulse["summary"]["pnl_groups"]
+    assert sorted(g["value"] for g in groups) == [-168.085, 25.5]
+    assert {g["currency"] for g in groups} == {"TWD", third_currency}
+    # The existing routes still read the telemetry collection once per request.
+    assert (Counter(server.snapshot_counts()) - before)["telemetry_summaries_collection"] == 2

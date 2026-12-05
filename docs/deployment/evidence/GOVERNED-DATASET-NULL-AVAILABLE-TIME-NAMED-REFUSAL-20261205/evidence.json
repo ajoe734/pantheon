@@ -1,0 +1,15 @@
+{
+  "task": "GOVERNED-DATASET-NULL-AVAILABLE-TIME-NAMED-REFUSAL-20261205",
+  "code": "bars_available_time_missing",
+  "change": "dataset_for and the resolve_governed_dataset symbol-session path raise GovernedMarketDatasetError when a stored available_time is null inside the rows read (days, per-day counts for up to 5 days, total). available_time > cutoff is unchanged and still counted in bars_not_point_in_time. Nothing is filled or imputed.",
+  "callers": {
+    "template_search (main.py _load_template_search_governed_dataset)": "GovernedMarketDatasetError re-raised as ValueError during dataset load, before any template; run records template_search_unavailable:ValueError:bars_available_time_missing..., templates_attempted 0, no trial (tested)",
+    "card binding (distillation_controller.resolve_card_dataset_binding)": "already handled: catches GovernedMarketDatasetError -> status unavailable, reason card_binding_unavailable:<code>: <detail>",
+    "alpha_templates/schedule.py": "already handled: catches GovernedMarketDatasetError -> governed_data_refused with reason",
+    "alpha_replication/card_production_wiring.py": "wiring wraps in broad except -> path disabled with reason",
+    "persona pool (services/persona/pool_dataset_authority.py)": "already converts to AuthorityValidationError (refusal by name); behavior not changed in this task. Residual for persona owner: a null row now refuses pool admission instead of silently dropping the day",
+    "control-plane bff research service.py:741": "wrapped by try/except Exception; not changed"
+  },
+  "runtime_budget": "No new writer, file, table, job, cadence or cache; the check reuses rows the reader already returned.",
+  "hosted_proof": "pending: needs the first serving Root; read-only scan expected to report 0 null rows. Not performed by this worker."
+}

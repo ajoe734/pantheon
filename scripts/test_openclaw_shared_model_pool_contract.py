@@ -660,3 +660,18 @@ def test_retires_stock_first_run_files_installs_service_agents_and_is_idempotent
         json.loads(line) for line in receipts_file.read_text(encoding="utf-8").splitlines() if line.strip()
     ]
     assert receipts_after == receipts
+
+
+def test_configure_cli_never_runs_in_the_serving_gateway_cgroup() -> None:
+    text = (REPO_ROOT / "scripts/openclaw-configure-shared-model-pool.sh").read_text(encoding="utf-8")
+    code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    # No compose exec into the serving gateway may start node / the openclaw CLI.
+    for match in re.finditer(r"compose exec[^\n]*", code):
+        assert "node" not in match.group(0).split(), match.group(0)
+        assert "dist/index.js" not in match.group(0), match.group(0)
+    assert not re.search(r"compose exec -T -u node openclaw-gateway", code)
+    # The CLI goes through one one-off container of the same service.
+    run = re.search(r"compose run [^\n]*openclaw-gateway[^\n]*", code)
+    assert run, "one-off compose run missing"
+    assert "--rm" in run.group(0) and "--no-deps" in run.group(0)
+    assert "docker rm -f" in code  # removed on failure too

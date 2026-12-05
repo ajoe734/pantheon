@@ -78,6 +78,7 @@ services:
     extends:
       file: docker-compose.yml
       service: research-orchestrator-svc
+    mem_limit: 1024m
     environment:
       # Hard-enforce Postgres in staging/prod; override to dev only for local dev rollback.
       PANTHEON_PERSISTENCE_POSTURE: ${PANTHEON_PERSISTENCE_POSTURE:-production}

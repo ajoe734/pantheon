@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Protected caller for the Trading Pulse page read-only browser acceptance.
 
-Runs in the same supplementary, non-gating dev release QA position as
-``run_dev_paired_readonly_qa.py`` and drives the SAME frontend CLI
-(``accept-persona-strategy-hosted-readonly.mjs --mode trading-pulse``) on the
-exact served FE/BFF pair with the VIEWER profile only.
+Runs as a supplementary, non-gating dev release QA check and drives the
+frontend CLI (``accept-persona-strategy-hosted-readonly.mjs --mode
+trading-pulse``) on the exact served FE/BFF pair with the VIEWER profile only.
 
 Contract with the CLI: one JSON document on stdin
 (``profile``, ``expected``, ``sources``, ``history``), ``--mode trading-pulse``
@@ -32,21 +31,99 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
+import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import quote, urlencode
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import run_dev_paired_readonly_qa as base  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from acceptance.trading_pulse_facts import (  # noqa: E402
+    capital_return, fill_rate_facts, ledger_currency, pnl_definition, pnl_groups, source_stale,
+)
 
-Unproven = base.Unproven
+CLI_RELATIVE = "scripts/accept-persona-strategy-hosted-readonly.mjs"
+SHA40 = re.compile(r"^[0-9a-f]{40}$")
+HOST_SUFFIX = ".mvl-cap.tw"
+READY_TIMEOUT_SECONDS = 120
+READY_SCRIPT = (
+    "for (const p of ['playwright','@playwright/test']) {"
+    " try { const m = await import(p);"
+    " if (m.chromium && require_fs(m.chromium.executablePath())) process.exit(0); } catch {} }"
+    " process.exit(3);"
+).replace("require_fs(", "(await import('node:fs')).existsSync(")
+CLI_TIMEOUT_SECONDS = 3600
+
+Http = Callable[[str, str, Mapping[str, str], "bytes | None", float], "tuple[int, Any]"]
+CliRunner = Callable[..., "tuple[int, str, str]"]  # (argv, stdin, timeout, cwd=None)
+
+
+class Unproven(Exception):
+    """The measurement could not be performed; never convertible to PASS."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+def _check_origin(label: str, url: str, canonical: str) -> str:
+    parsed = urllib.parse.urlparse(url)
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or not parsed.hostname.endswith(HOST_SUFFIX)
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+        or parsed.username
+        or parsed.port not in (None, 443)
+    ):
+        raise Unproven("wrong_origin", f"{label} is not a canonical https {HOST_SUFFIX} origin")
+    origin = f"https://{parsed.hostname}"
+    if canonical and origin != canonical.rstrip("/"):
+        raise Unproven("wrong_origin", f"{label} differs from the canonical origin")
+    return origin
+
+
+def default_http(
+    url: str, method: str, headers: Mapping[str, str], body: "bytes | None", timeout: float
+) -> "tuple[int, Any]":
+    request = urllib.request.Request(url, data=body, headers=dict(headers), method=method)
+    try:
+        response = urllib.request.urlopen(request, timeout=timeout)  # noqa: S310 (https checked)
+        status, raw = response.status, response.read()
+    except urllib.error.HTTPError as exc:
+        status, raw = exc.code, exc.read()
+    try:
+        return status, json.loads(raw.decode("utf-8")) if raw else {}
+    except ValueError:
+        return status, {}
+
+
+def default_cli_runner(
+    argv: Sequence[str], stdin: bytes, timeout: float, cwd: "str | None" = None
+) -> "tuple[int, str, str]":
+    # Minimal environment: nothing from the workflow (secrets included) leaks.
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.environ.get("HOME", "/tmp")}
+    try:
+        proc = subprocess.run(  # noqa: S603
+            list(argv), input=stdin, capture_output=True, timeout=timeout, env=env, check=False, cwd=cwd
+        )
+    except subprocess.TimeoutExpired:
+        return 124, "", "cli timed out"
+    except OSError as exc:
+        return 127, "", f"cli could not be started: {type(exc).__name__}"
+    return proc.returncode, proc.stdout.decode("utf-8", "replace"), proc.stderr.decode("utf-8", "replace")
+
 
 SCHEMA = "pantheon.dev-trading-pulse-readonly-qa-caller.v1"
-CLI_RELATIVE = base.CLI_RELATIVE
 MODE = "trading-pulse"
 VIEWER = "VIEWER"
 MAX_EVIDENCE_BYTES = 5 * 1024 * 1024
@@ -96,8 +173,9 @@ def _is_probe(persona: Mapping[str, Any]) -> bool:
     root = str(Path(__file__).resolve().parents[1])
     if root not in sys.path:
         sys.path.insert(0, root)
+    from services.control_plane.persona.persona_policy_resolver import non_trading_identity_source  # noqa: PLC0415
     from services.control_plane.bff.persona_paper_enrollment import is_probe_or_test_persona  # noqa: PLC0415
-    return bool(is_probe_or_test_persona(persona))
+    return bool(non_trading_identity_source(persona) or is_probe_or_test_persona(persona))
 
 
 Probe = Callable[[Mapping[str, Any]], bool]
@@ -109,8 +187,8 @@ class Caller:
         args: argparse.Namespace,
         environ: Mapping[str, str],
         *,
-        http: base.Http = base.default_http,
-        cli_runner: base.CliRunner = base.default_cli_runner,
+        http: Http = default_http,
+        cli_runner: CliRunner = default_cli_runner,
         probe: Probe = _is_probe,
         now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> None:
@@ -253,26 +331,30 @@ class Caller:
                 continue
             raw = self._get(bff, f"/api/v1/telemetry/{quote(runtime, safe='')}/summary")
             if not isinstance(raw, dict) or raw.get("tenant_id") != tenant or (
-                    raw.get("binding_id") or raw.get("runtime_binding_id")) != bid:
+                    raw.get("binding_id") or raw.get("runtime_binding_id")) != bid or (
+                    raw.get("runtime_id") not in (None, "") and raw.get("runtime_id") != runtime) or (
+                    raw.get("pnl_binding_id") not in (None, "") and raw.get("pnl_binding_id") != bid):
                 raise Unproven("telemetry_scope", "ledger telemetry is not scoped to the tested binding")
             ledger[runtime] = raw
             meta = b.get("metadata") if isinstance(b.get("metadata"), dict) else {}
             symbol, missing = self._strategy_symbol(bff, b, meta, spec_cache)
             fills = raw.get("ledger_fill_count", raw.get("total_trades"))
-            details = raw.get("fill_rate_details") if isinstance(raw.get("fill_rate_details"), dict) else {}
             period = _pnl_period(raw)
+            currency, conflict = ledger_currency(raw, bid)
+            if conflict:
+                raise Unproven("raw_pnl_currency_ledger_mismatch", "raw PnL currency contradicts independent ledger facts")
             row = {
                 "persona_id": pid, "persona_name": str(person.get("name") or ""), "runtime_id": runtime,
                 "binding_id": bid, "underlying_symbol": str(symbol or ""), "stage": stage,
                 "ledger_fill_count": _number(fills), "pnl": _number(raw.get("pnl")),
-                "pnl_currency": raw.get("pnl_currency") if isinstance(raw.get("pnl_currency"), str) else None,
+                "return_on_capital": _number(capital_return(raw, stage, bid)),
+                "pnl_currency": currency,
                 "pnl_period": period,
-                "filled_quantity": _number(details.get("numerator")),
-                "requested_quantity": _number(details.get("denominator")),
+                "pnl_period_start_at": raw.get("pnl_period_start_at"),
+                "pnl_period_end_at": raw.get("pnl_at"), "pnl_definition": pnl_definition(raw),
+                "source_status": "stale" if source_stale(raw, binding_id=bid) else "available",
+                **fill_rate_facts(raw, symbol),
             }
-            unit = raw.get("quantity_unit") or details.get("quantity_unit")
-            if unit:
-                row["quantity_unit"] = unit
             if not row["persona_name"]:
                 raise Unproven("identity_missing", f"persona name is missing for operator row {runtime}")
             if not row["underlying_symbol"]:
@@ -284,18 +366,7 @@ class Caller:
         people_after, bindings_after = self._roster(bff)
         if people_after != people or bindings_after != bindings:
             raise Unproven("roster_changed_during_read", "registry roster changed while the witness was read")
-        groups: dict[tuple, dict] = {}
-        for r in rows:
-            if r["pnl_currency"] and r["pnl_period"]:
-                g = groups.setdefault((r["stage"], r["pnl_currency"], r["pnl_period"]),
-                                      {"covered": set(), "eligible": set(), "value": 0.0})
-                g["eligible"].add(r["persona_id"])
-                if r["pnl"] is not None:
-                    g["covered"].add(r["persona_id"])
-                    g["value"] += r["pnl"]
-        pnl_groups = [{"stage": k[0], "currency": k[1], "period": k[2], "value": g["value"],
-                       "covered_persona_count": len(g["covered"]), "eligible_persona_count": len(g["eligible"])}
-                      for k, g in sorted(groups.items()) if g["covered"]]
+        groups = pnl_groups([{**r, "raw": ledger[r["runtime_id"]]} for r in rows])
         return {
             "tenant_id": tenant, "captured_at": self.now().isoformat(),
             "provenance": [
@@ -303,7 +374,7 @@ class Caller:
                 {"source": "ledger:/api/v1/telemetry/{runtime}/summary", "sha256": _digest(ledger)},
                 {"source": "strategy:/api/v1/knowledge/strategy-specs/{strategy_id}", "sha256": _digest(spec_cache)},
             ],
-            "rows": rows, "excluded": excluded, "pnl_groups": pnl_groups,
+            "rows": rows, "excluded": excluded, "pnl_groups": groups,
         }
 
     def build_history(self, bff: str, sources: dict) -> dict:
@@ -398,14 +469,14 @@ class Caller:
     def _run(self, evidence: dict) -> None:
         a = self.args
         for label in ("fe_sha", "bff_sha"):
-            if not base.SHA40.match(getattr(a, label) or ""):
+            if not SHA40.match(getattr(a, label) or ""):
                 raise Unproven("bad_pair", f"{label} is not an exact 40-hex SHA")
         if not (a.root_run_id and a.tenant_id):
             raise Unproven("missing_input", "root run and tenant identity are required")
         if a.history_environment not in ("paper", "canary", "live"):
             raise Unproven("missing_input", "history environment is invalid")
-        fe = base._check_origin("DEV_FE_URL", a.fe_url, "https://app.dev.mvl-cap.tw")
-        bff = base._check_origin("DEV_BFF_URL", a.bff_url, "https://api.dev.mvl-cap.tw")
+        fe = _check_origin("DEV_FE_URL", a.fe_url, "https://app.dev.mvl-cap.tw")
+        bff = _check_origin("DEV_BFF_URL", a.bff_url, "https://api.dev.mvl-cap.tw")
         cid = self.environ.get(f"DEV_BFF_DEV_LOGIN_{VIEWER}_CLIENT_ID", "")
         secret = self.environ.get(f"DEV_BFF_DEV_LOGIN_{VIEWER}_CLIENT_SECRET", "")
         if not cid or not secret:
@@ -419,8 +490,8 @@ class Caller:
         if "trading-pulse" not in cli.read_text("utf-8", "replace"):
             raise Unproven("missing_cli_mode", "frontend CLI has no trading-pulse mode")
         evidence["cli"] = {"path": CLI_RELATIVE, "sha256": hashlib.sha256(cli.read_bytes()).hexdigest()}
-        ready, _, ready_err = self.cli_runner(["node", "--input-type=module", "-e", base.READY_SCRIPT], b"",
-                                              base.READY_TIMEOUT_SECONDS, cwd=a.frontend_checkout)
+        ready, _, ready_err = self.cli_runner(["node", "--input-type=module", "-e", READY_SCRIPT], b"",
+                                              READY_TIMEOUT_SECONDS, cwd=a.frontend_checkout)
         evidence["cli_ready"] = {"exit_code": ready}
         if ready != 0:
             raise Unproven("cli_not_ready", "frontend CLI dependencies/browser are not prepared: "
@@ -446,7 +517,7 @@ class Caller:
         os.chmod(out_dir, 0o700)
         code, out, err = self.cli_runner(
             ["node", str(cli), "--mode", MODE, "--out-dir", str(out_dir)],
-            json.dumps(payload, separators=(",", ":")).encode(), base.CLI_TIMEOUT_SECONDS, cwd=a.frontend_checkout)
+            json.dumps(payload, separators=(",", ":")).encode(), CLI_TIMEOUT_SECONDS, cwd=a.frontend_checkout)
         evidence["cli_result"] = {"exit_code": code, "stdout_tail": self._redact(out)[-2000:],
                                   "stderr_tail": self._redact(err)[-2000:]}
         summary = self._collect(out_dir, Path(a.evidence_dir), evidence) if a.evidence_dir else None

@@ -319,21 +319,40 @@ class PersonaPolicyResolver:
         )
 
 
-def evaluate_participant_action_capability(
+_RESEARCH_READONLY_PURPOSE = "research_readonly"
+_RESEARCH_READONLY_BLOCKING_RESTRICTIONS = frozenset(
+    {"advisory_only", "no_execution", "deny_all", "no_tools", "revoked", "suspended"}
+)
+_NON_LIVE_CAPITAL_PURPOSES = frozenset(
+    {"daily_cycle", "consultation", "panel_interpretation", _RESEARCH_READONLY_PURPOSE}
+)
+_UNSET: Any = object()
+
+
+def _is_action_capability_admitted(evaluated: Mapping[str, Any], run_purpose: str) -> bool:
+    if run_purpose == "consultation":
+        return (
+            evaluated.get("status") == "advisory_only"
+            and evaluated.get("reason") == "consultation_run_is_advisory"
+        )
+    return evaluated.get("status") == "allowed" and evaluated.get("executable") is True
+
+
+def _evaluate_single_snapshot_action_capability(
     persona: Mapping[str, Any], snapshot: Mapping[str, Any] | None, *,
     run_purpose: str = "daily_cycle", requirements: Mapping[str, Any] | None = None,
     resolver: PersonaPolicyResolver | None = None, owner_available: bool = True,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Join owner-issued access with the active harness and the broker's ceiling.
-
-    The caller must read both records from their owners. Inline meeting/BFF
-    snapshots are never inputs to this function. A label cannot confer access.
-    Referenced policies must resolve; absent references use the owner harness.
-    """
-    from integrations.openclaw.persona_agent_sync import active_harness_version, PERSONA_AGENT_TOOL_PROFILE
+    from integrations.openclaw.persona_agent_sync import (
+        PERSONA_AGENT_TOOL_PROFILE,
+        PERSONA_CAPABILITY_SNAPSHOT_TOOL,
+        PERSONA_RESEARCH_READONLY_TOOL_PROFILE,
+        active_harness_version,
+    )
 
     pid = persona.get("persona_id")
+    is_research_readonly = run_purpose == _RESEARCH_READONLY_PURPOSE
     out = {"persona_id": pid, "status": "owner_unavailable", "executable": False,
            "can_be_assigned": False, "can_receive_persona_action": False,
            "can_execute_in_current_run": False, "can_mutate_trading_state": False,
@@ -349,41 +368,71 @@ def evaluate_participant_action_capability(
         return deny("owner_unavailable", "capability_owner_unavailable")
     if persona.get("status") != "active" or persona.get("lifecycle_state") in {"frozen", "retired"}:
         return deny("suspended", "persona_not_active")
-    if persona.get("lifecycle_state") not in {"paper_owner", "paper_running"} or non_trading_identity_source(persona):
+    persona_tenant = ""
+    if is_research_readonly:
+        if persona.get("lifecycle_state") != "research_only" or non_trading_identity_source(persona) is not None:
+            return deny("advisory_only", "persona_not_enrolled_for_research_readonly")
+        persona_meta = persona.get("metadata") if isinstance(persona.get("metadata"), Mapping) else {}
+        persona_tenant = str(persona.get("tenant_id") or "").strip()
+        if (
+            not persona_tenant
+            or persona_meta.get("research_readonly_enabled") is not True
+            or str(persona_meta.get("execution_authority") or "").strip() != "none"
+        ):
+            return deny("advisory_only", "research_readonly_not_enabled")
+    elif persona.get("lifecycle_state") not in {"paper_owner", "paper_running"} or non_trading_identity_source(persona):
         return deny("advisory_only", "persona_not_enrolled_for_daily_execution")
     if not snapshot or snapshot.get("persona_id") != pid:
         return deny("owner_unavailable", "capability_snapshot_missing")
-    meta = snapshot.get("metadata") or {}
+    meta = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
     if meta.get("canonical_write_authority") != "persona_service":
         return deny("downgraded_access", "unverified_capability_authority")
+    if is_research_readonly:
+        if meta.get("scope") != _RESEARCH_READONLY_PURPOSE:
+            return deny("advisory_only", "snapshot_scope_not_research_readonly")
+        if str(meta.get("tenant_id") or "").strip() != persona_tenant:
+            return deny("downgraded_access", "snapshot_tenant_binding_mismatch")
     if meta.get("access_status") in {"expired", "downgraded", "revoked"}:
         return deny("expired_access" if meta["access_status"] == "expired" else "downgraded_access",
-                    "capability_access_" + meta["access_status"])
+                    "capability_access_" + str(meta["access_status"]))
     if meta.get("expires_at"):
         try:
-            expires = datetime.fromisoformat(meta["expires_at"].replace("Z", "+00:00"))
+            expires = datetime.fromisoformat(str(meta["expires_at"]).replace("Z", "+00:00"))
             if expires <= (now or datetime.now(timezone.utc)):
                 return deny("expired_access", "capability_expired")
         except (ValueError, TypeError):
             return deny("expired_access", "capability_expiry_invalid")
-    version, reason = active_harness_version(persona)
-    if not version:
-        return deny("no_workflow", reason)
-    surface = version["surface"]
-    # A paper_advisory receipt is the advisory purpose's ceiling only. For the
-    # registered daily actor it carries no daily grant either way, so the daily
-    # ceiling derives from the broker profile, the active harness and owner
-    # policy below. Explicit restrictions/expiry above and below still apply.
-    advisory_receipt = meta.get("scope") == "paper_advisory" and run_purpose == "daily_cycle"
-    granted_tools = PERSONA_AGENT_TOOL_PROFILE["allow"] if advisory_receipt else snapshot.get("effective_tools")
-    tools = set(granted_tools or []) & set(PERSONA_AGENT_TOOL_PROFILE["allow"])
-    # 'read' is the established harness permission for brokered decision reads.
-    harness_tools = set(surface["guardrails"]["allowed_tools"])
-    if "read" not in harness_tools:
-        tools &= harness_tools
-    workflows = set(snapshot.get("effective_workflows") or [])
-    if advisory_receipt:
-        workflows.add("persona_daily_cycle")  # only valid with the five-step active harness checked below
+
+    advisory_receipt = False
+    workflow: Mapping[str, Any] | None = None
+    if is_research_readonly:
+        readonly_ceiling = set(PERSONA_RESEARCH_READONLY_TOOL_PROFILE["allow"])
+        raw_tools = {str(t).strip() for t in (snapshot.get("effective_tools") or []) if str(t).strip()}
+        if raw_tools - readonly_ceiling:
+            return deny("downgraded_access", "snapshot_exceeds_research_readonly_ceiling")
+        tools = raw_tools & readonly_ceiling
+        workflows = {str(w).strip() for w in (snapshot.get("effective_workflows") or []) if str(w).strip()}
+    else:
+        version, reason = active_harness_version(persona)
+        if not version:
+            return deny("no_workflow", reason)
+        surface = version["surface"]
+        # A paper_advisory receipt is the advisory purpose's ceiling only. For the
+        # registered daily actor it carries no daily grant either way, so the daily
+        # ceiling derives from the broker profile, the active harness and owner
+        # policy below. Explicit restrictions/expiry above and below still apply.
+        advisory_receipt = meta.get("scope") == "paper_advisory" and run_purpose == "daily_cycle"
+        granted_tools = PERSONA_AGENT_TOOL_PROFILE["allow"] if advisory_receipt else snapshot.get("effective_tools")
+        tools = set(granted_tools or []) & set(PERSONA_AGENT_TOOL_PROFILE["allow"])
+        # 'read' is the established harness permission for brokered decision reads.
+        harness_tools = set(surface["guardrails"]["allowed_tools"])
+        if "read" not in harness_tools:
+            tools &= harness_tools
+        workflows = set(snapshot.get("effective_workflows") or [])
+        if advisory_receipt:
+            workflows.add("persona_daily_cycle")  # only valid with the five-step active harness checked below
+        workflow = surface["workflow"]
+
     if persona.get("tool_profile_id") or persona.get("route_policy_id"):
         resolved = (resolver or PersonaPolicyResolver()).resolve(SimpleNamespace(**persona))
         if persona.get("tool_profile_id"):
@@ -392,19 +441,32 @@ def evaluate_participant_action_capability(
             workflows &= set(resolved.effective_workflows)
         if resolved.denied:
             return deny("no_workflow", "; ".join(resolved.denial_reasons))
-    workflow = surface["workflow"]
-    if not workflows.intersection({"persona_daily_cycle", "pantheon.persona.daily-cycle"}) or not {
-            "observe", "orient", "decide", "act", "learn"} <= set(workflow["steps"]):
-        return deny("no_workflow", "effective_daily_workflow_missing")
-    if "persona_proposal_submit" not in tools:
-        return deny("downgraded_access", "decision_tool_unavailable")
-    restrictions = set(snapshot.get("restrictions") or [])
-    if restrictions & {"advisory_only", "no_execution", "read_only"}:
-        return deny("advisory_only", "snapshot_advisory_only")
+
+    restrictions = {str(r).strip() for r in (snapshot.get("restrictions") or []) if str(r).strip()}
+    if is_research_readonly:
+        if restrictions & _RESEARCH_READONLY_BLOCKING_RESTRICTIONS:
+            return deny("advisory_only", "snapshot_advisory_only")
+        if PERSONA_CAPABILITY_SNAPSHOT_TOOL not in tools:
+            return deny("downgraded_access", "capability_snapshot_tool_unavailable")
+        allowed_caps = {
+            str(c).strip()
+            for c in (snapshot.get("allowed_capabilities") or snapshot.get("capabilities") or [])
+            if str(c).strip()
+        }
+        if _RESEARCH_READONLY_PURPOSE not in allowed_caps:
+            return deny("downgraded_access", "research_readonly_capability_not_granted")
+    else:
+        if not workflows.intersection({"persona_daily_cycle", "pantheon.persona.daily-cycle"}) or not {
+                "observe", "orient", "decide", "act", "learn"} <= set((workflow or {}).get("steps") or []):
+            return deny("no_workflow", "effective_daily_workflow_missing")
+        if "persona_proposal_submit" not in tools:
+            return deny("downgraded_access", "decision_tool_unavailable")
+        if restrictions & {"advisory_only", "no_execution", "read_only"}:
+            return deny("advisory_only", "snapshot_advisory_only")
+
     req = dict(requirements or {})
-    deliverable = req.get("deliverable_kind", "research_note")
-    accessible = set(meta.get("accessible_data") or [])
-    revoked = restrictions | set(meta.get("revoked_data") or [])
+    accessible = {str(d).strip() for d in (meta.get("accessible_data") or []) if str(d).strip()}
+    revoked = restrictions | {str(d).strip() for d in (meta.get("revoked_data") or []) if str(d).strip()}
     required = {str(d).strip() for d in (req.get("required_data") or []) if str(d).strip()}
     gated = {r["dataset"]: r for r in (persona.get("required_data_sources") or [])
              if isinstance(r, Mapping) and r.get("dataset") and r.get("policy_gates")}
@@ -420,7 +482,7 @@ def evaluate_participant_action_capability(
         src = gated[ds]
         gates = set(src.get("policy_gates") or [])
         if (src.get("source_class") == "seed_only"
-                or ("no_live_capital" in gates and run_purpose not in {"daily_cycle", "consultation", "panel_interpretation"})
+                or ("no_live_capital" in gates and run_purpose not in _NON_LIVE_CAPITAL_PURPOSES)
                 or ("require_connector_approved" in gates and (not src.get("connector_candidates") or ds in set(meta.get("unapproved_connectors") or [])))
                 or ("require_schedule_active" in gates and ds in set(meta.get("inactive_schedules") or []))
                 or ("require_source_health_ok" in gates and ds in unhealthy)
@@ -429,6 +491,30 @@ def evaluate_participant_action_capability(
     if missing:
         out["missing_data"] = sorted(missing)
         return deny("restricted_data", "deliverable_data_not_accessible")
+
+    if is_research_readonly:
+        if req.get("deliverable_kind"):
+            return deny("downgraded_access", "deliverable_not_granted")
+        out.update(
+            status="allowed",
+            reason="owner_research_readonly_verified",
+            blocked_reason=None,
+            executable=True,
+            can_be_assigned=False,
+            can_receive_persona_action=False,
+            can_execute_in_current_run=True,
+            can_mutate_trading_state=False,
+            consultation_can_mutate_trading_state=False,
+            effective_tools=sorted(tools),
+            effective_workflows=sorted(workflows),
+            accessible_data=sorted(accessible - revoked),
+            allowed_deliverables=[],
+            snapshot_id=snapshot.get("snapshot_id"),
+            scope=_RESEARCH_READONLY_PURPOSE,
+        )
+        return out
+
+    deliverable = req.get("deliverable_kind", "research_note")
     granted = advisory_receipt or "research_note" in snapshot.get("allowed_capabilities", [])
     if deliverable != "research_note" or not granted:
         return deny("downgraded_access", "deliverable_not_granted")
@@ -440,4 +526,184 @@ def evaluate_participant_action_capability(
         out.update(status="advisory_only", reason="consultation_run_is_advisory", blocked_reason="consultation_run_is_advisory")
         return out
     out.update(executable=True, can_execute_in_current_run=True)
+    return out
+
+
+def evaluate_participant_action_capability(
+    persona: Mapping[str, Any], snapshot: Mapping[str, Any] | None, *,
+    run_purpose: str = "daily_cycle", requirements: Mapping[str, Any] | None = None,
+    resolver: PersonaPolicyResolver | None = None, owner_available: bool = True,
+    now: datetime | None = None, current_snapshot: Any = _UNSET,
+) -> dict[str, Any]:
+    """Join owner-issued access with the active harness and the broker's ceiling.
+
+    The caller must read both records from their owners. Inline meeting/BFF
+    snapshots are never inputs to this function. A label cannot confer access.
+    Referenced policies must resolve; absent references use the owner harness.
+    Supports both ordinary daily/consultation evaluation and the explicitly
+    opted-in, snapshot-only ``research_readonly`` pilot through one shared
+    authority.
+
+    When ``current_snapshot`` is supplied (explicit historical session read),
+    the bound historical ``snapshot`` stays the frozen identity and upper bound
+    (newer widening never expands the old session), while ``current_snapshot``
+    governs live executability (revocation, expiry, narrowing, or owner
+    unavailability immediately takes effect).
+    """
+    from integrations.openclaw.persona_agent_sync import PERSONA_CAPABILITY_SNAPSHOT_TOOL
+
+    bound_eval = _evaluate_single_snapshot_action_capability(
+        persona,
+        snapshot,
+        run_purpose=run_purpose,
+        requirements=requirements,
+        resolver=resolver,
+        owner_available=owner_available,
+        now=now,
+    )
+    if current_snapshot is _UNSET:
+        return bound_eval
+
+    bound_id = snapshot.get("snapshot_id") if isinstance(snapshot, Mapping) else None
+    cur_id = current_snapshot.get("snapshot_id") if isinstance(current_snapshot, Mapping) else None
+    same_snapshot = (
+        current_snapshot is snapshot
+        or (bound_id is not None and cur_id is not None and bound_id == cur_id)
+    )
+    if same_snapshot:
+        out = dict(bound_eval)
+        if bound_id is not None:
+            out["snapshot_id"] = bound_id
+        out["current_snapshot_id"] = cur_id
+        out["current_status"] = bound_eval.get("status")
+        out["current_reason"] = bound_eval.get("reason")
+        out["narrowed_tools"] = []
+        return out
+
+    current_eval = _evaluate_single_snapshot_action_capability(
+        persona,
+        current_snapshot,
+        run_purpose=run_purpose,
+        requirements=requirements,
+        resolver=resolver,
+        owner_available=owner_available,
+        now=now,
+    )
+    bound_admitted = _is_action_capability_admitted(bound_eval, run_purpose)
+    current_admitted = _is_action_capability_admitted(current_eval, run_purpose)
+
+    if not current_admitted:
+        out = dict(current_eval)
+        if bound_id is not None:
+            out["snapshot_id"] = bound_id
+        else:
+            out.pop("snapshot_id", None)
+        out.update(
+            executable=False,
+            can_be_assigned=False,
+            can_receive_persona_action=False,
+            can_execute_in_current_run=False,
+            can_mutate_trading_state=False,
+            consultation_can_mutate_trading_state=False,
+            effective_tools=[],
+            effective_workflows=[],
+            accessible_data=[],
+            allowed_deliverables=[],
+            current_snapshot_id=cur_id,
+            current_status=current_eval.get("status"),
+            current_reason=current_eval.get("reason"),
+            narrowed_tools=[],
+        )
+        return out
+
+    if not bound_admitted:
+        out = dict(bound_eval)
+        if bound_id is not None:
+            out["snapshot_id"] = bound_id
+        out.update(
+            current_snapshot_id=cur_id,
+            current_status=current_eval.get("status"),
+            current_reason=current_eval.get("reason"),
+            narrowed_tools=[],
+        )
+        return out
+
+    bound_tools = set(bound_eval.get("effective_tools") or [])
+    current_tools = set(current_eval.get("effective_tools") or [])
+    tools = sorted(bound_tools & current_tools)
+    narrowed_tools = sorted(bound_tools - current_tools)
+    workflows = sorted(
+        set(bound_eval.get("effective_workflows") or [])
+        & set(current_eval.get("effective_workflows") or [])
+    )
+    accessible_data = sorted(
+        set(bound_eval.get("accessible_data") or [])
+        & set(current_eval.get("accessible_data") or [])
+    )
+    allowed_deliverables = sorted(
+        set(bound_eval.get("allowed_deliverables") or [])
+        & set(current_eval.get("allowed_deliverables") or [])
+    )
+
+    def _deny_intersection(status: str, reason: str) -> dict[str, Any]:
+        denied = dict(bound_eval)
+        if bound_id is not None:
+            denied["snapshot_id"] = bound_id
+        denied.update(
+            status=status,
+            reason=reason,
+            blocked_reason=reason,
+            denial_reasons=[reason],
+            executable=False,
+            can_be_assigned=False,
+            can_receive_persona_action=False,
+            can_execute_in_current_run=False,
+            can_mutate_trading_state=False,
+            consultation_can_mutate_trading_state=False,
+            effective_tools=[],
+            effective_workflows=[],
+            accessible_data=[],
+            allowed_deliverables=[],
+            current_snapshot_id=cur_id,
+            current_status=current_eval.get("status"),
+            current_reason=current_eval.get("reason"),
+            narrowed_tools=narrowed_tools,
+        )
+        return denied
+
+    if run_purpose == _RESEARCH_READONLY_PURPOSE:
+        if PERSONA_CAPABILITY_SNAPSHOT_TOOL not in tools:
+            return _deny_intersection("downgraded_access", "capability_snapshot_tool_unavailable")
+    else:
+        if not set(workflows).intersection({"persona_daily_cycle", "pantheon.persona.daily-cycle"}):
+            return _deny_intersection("no_workflow", "effective_daily_workflow_missing")
+        if "persona_proposal_submit" not in tools:
+            return _deny_intersection("downgraded_access", "decision_tool_unavailable")
+        deliverable = (requirements or {}).get("deliverable_kind", "research_note")
+        if deliverable not in allowed_deliverables:
+            return _deny_intersection("downgraded_access", "deliverable_not_granted")
+
+    out = dict(bound_eval)
+    if bound_id is not None:
+        out["snapshot_id"] = bound_id
+    out.update(
+        executable=bool(bound_eval.get("executable") and current_eval.get("executable")),
+        can_be_assigned=bool(bound_eval.get("can_be_assigned") and current_eval.get("can_be_assigned")),
+        can_receive_persona_action=bool(
+            bound_eval.get("can_receive_persona_action") and current_eval.get("can_receive_persona_action")
+        ),
+        can_execute_in_current_run=bool(
+            bound_eval.get("can_execute_in_current_run") and current_eval.get("can_execute_in_current_run")
+        ),
+        can_mutate_trading_state=False,
+        consultation_can_mutate_trading_state=False,
+        effective_tools=tools,
+        effective_workflows=workflows,
+        accessible_data=accessible_data,
+        allowed_deliverables=allowed_deliverables,
+        current_snapshot_id=cur_id,
+        current_status=current_eval.get("status"),
+        current_reason=current_eval.get("reason"),
+        narrowed_tools=narrowed_tools,
+    )
     return out
