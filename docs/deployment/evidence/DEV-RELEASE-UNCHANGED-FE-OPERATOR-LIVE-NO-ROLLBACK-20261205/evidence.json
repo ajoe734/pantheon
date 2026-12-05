@@ -1,0 +1,6 @@
+{
+  "task": "DEV-RELEASE-UNCHANGED-FE-OPERATOR-LIVE-NO-ROLLBACK-20261205",
+  "tests": "scripts/test_cross_repo_release_controller.py: 128 passed",
+  "replayed_root": "47410287609",
+  "post_merge_acceptance": "pending: first dev Root with unchanged frontend and gate/pre-switch deploy failure; not induced"
+}
