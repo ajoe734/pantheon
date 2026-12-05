@@ -5315,3 +5315,61 @@ def test_meeting_without_named_original_keeps_legacy_record_and_fingerprint(tmp_
                  "participants": ["persona-alpha", "persona-risk-officer"], "iso_week": "2026-W31"},
     )
     assert "continue_ticket_id" not in created and "submission_revision" not in created
+
+
+@pytest.mark.parametrize("revision_change", [False, True])
+def test_resumed_round_ignores_display_only_live_owner_status(
+    stack: dict[str, Any], monkeypatch: pytest.MonkeyPatch, revision_change: bool,
+) -> None:
+    """A round interrupted after round 1 resumes with the stored round-1 input.
+
+    The detail projection adds ``live_owner_status`` to prior_actions; the executor
+    must not feed it back into round inputs, or the provider rejects the replay as
+    different content and the work dead-letters on the third attempt.
+    """
+    import copy as _c
+    from dataclasses import replace
+    from services.consultation import meeting_outputs
+    from services.consultation.provider import ContributionBlocked
+
+    stack["cfg"] = replace(stack["cfg"], batch_size=1)
+    ticket = "rt-action-continuity-local"
+    original = {
+        "action_id": ticket, "ticket_id": ticket, "meeting_id": "mtg-local-issuing",
+        "state": "open", "revision": 0, "assignee": "persona-alpha", "owner": "persona-alpha",
+        "assignee_kind": "persona", "deliverable": "Write a baseline note.",
+        "acceptance_criterion": "Cite the baseline and the observed evidence.",
+    }
+    owner_now = {"action_id": ticket, "ticket_id": ticket, "state": "open", "revision": 0}
+    monkeypatch.setattr(meeting_outputs, "read_meeting_actions",
+                        lambda meeting, **k: {"status": "ok", "items": [_c.deepcopy(original)], "evidence": []})
+    monkeypatch.setattr(meeting_outputs, "read_action_status",
+                        lambda tenant, t, **k: {"status": "ok", "ticket": _c.deepcopy(owner_now)})
+    mid = _open_chair_timing_meeting(stack, new_evidence=[])
+    frames: list[tuple[int, str, Any]] = []
+    tick = {"n": 1, "held": False}
+    real = HttpContributionProvider.obtain
+
+    def obtain(self, *, tenant_id, request, participant_scope=""):
+        ctx = request.get("meeting") or {}
+        if participant_scope.endswith(":round1"):
+            frames.append((tick["n"], participant_scope, _c.deepcopy(request)))
+        if not tick["held"] and ctx.get("round") == 2:
+            tick["held"] = True
+            raise ContributionBlocked("controlled interruption before round two")
+        return real(self, tenant_id=tenant_id, request=request, participant_scope=participant_scope)
+
+    monkeypatch.setattr(HttpContributionProvider, "obtain", obtain)
+    _tick(stack)
+    assert tick["held"]
+    if revision_change:
+        owner_now.update(state="submitted", revision=1)
+    tick["n"] = 2
+    _tick(stack)
+    state = consultation_main.workflow_state.get(tenant_id=TENANT, request_id=mid)
+    assert state["status"] == "completed" and state["blocked_count"] == 1
+    assert consultation_main.store.get_meeting(mid)["status"] == "closed"
+    first = {s: r for n, s, r in frames if n == 1}
+    again = {s: r for n, s, r in frames if n == 2}
+    assert first and first == {s: again[s] for s in first if s in again}
+    assert all("live_owner_status" not in a for r in again.values() for a in r["meeting"]["prior_actions"])

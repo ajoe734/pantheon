@@ -1691,8 +1691,16 @@ class _HttpMeetingStoreProxy:
             return dict(self._cached_meeting)
         resp = _api_get(self.config, f"/api/consult/meetings/{meeting_id}")
         if isinstance(resp, Mapping):
-            self._cached_meeting = dict(resp)
-            return dict(resp)
+            meeting = dict(resp)
+            # The detail route adds display-only live owner progress to the frozen
+            # prior_actions snapshot. Round inputs must be built from the snapshot
+            # alone, or a resumed round no longer matches its stored receipts.
+            meeting["prior_actions"] = [
+                {k: v for k, v in a.items() if k != "live_owner_status"} if isinstance(a, Mapping) else a
+                for a in meeting.get("prior_actions") or []
+            ]
+            self._cached_meeting = meeting
+            return dict(meeting)
         return None
 
     def freeze_evidence(self, meeting_id: str) -> dict[str, Any] | None:
