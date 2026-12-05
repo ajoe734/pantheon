@@ -1685,11 +1685,69 @@ class RuntimeSummaryProjectionStore:
             candidate = {k: book[k] for k in _PAPER_ACCOUNT_BOOK_KEYS if k in book}
             if len(json.dumps(candidate, allow_nan=False).encode("utf-8")) > 8 * 1024 * 1024:
                 raise ValueError("paper_account_projection_byte_limit")
+            order_reader = getattr(self._paper_account_history_reader, "paper_order_history", None)
+            if callable(order_reader):
+                candidate["_recovered_order_facts"] = self._recover_order_facts(
+                    order_reader, binding, catalog, identity, ids, rows)
             return candidate
         except Exception as exc:
             # Keep the failure named and never publish the partially folded book.
             reason = str(exc) if str(exc).startswith("paper_account_") else "paper_account_history_owner_unavailable"
             return {"_paper_account_recovery_error": reason} if account_candidate else None
+
+    @staticmethod
+    def _recover_order_facts(order_reader, binding, catalog, identity, ids, fill_rows) -> dict[str, Any]:
+        """Facts from the verified lineage's own events; failures never touch the book."""
+        try:
+            history = order_reader(binding, catalog)
+            if history.get("complete") is not True:
+                out: dict[str, Any] = {"error": str(history.get("reason") or "paper_order_history_incomplete")}
+                if isinstance(history.get("error_class"), str):
+                    out["error_class"] = history["error_class"]
+                return out
+            if history.get("paper_account") != identity or history.get("binding_lineage") != ids:
+                return {"error": "paper_order_history_lineage_mismatch"}
+            events = [row for row in fill_rows if row.get("event_type") == "paper_fill_simulated"]
+            events += [row for row in history.get("events") or [] if isinstance(row, dict)
+                       and row.get("event_type") in ("order_submitted", "order_rejection")]
+            facts = []
+            for row in events:
+                meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+                row_bid = row.get("binding_id") or row.get("runtime_binding_id")
+                if (row_bid not in ids or row.get("deployment_stage") != "paper"
+                        or any(row.get(k) != identity[k] for k in ("tenant_id", "runtime_id", "capital_pool_id"))
+                        or any(meta.get(k, identity[k]) != identity[k] for k in ("tenant_id", "runtime_id", "capital_pool_id"))
+                        or row.get("runtime_binding_id", row_bid) != row_bid
+                        or meta.get("binding_id", row_bid) != row_bid):
+                    continue
+                facts.extend(_order_execution_observations(row))
+            return {"facts": facts}
+        except Exception as exc:
+            return {"error": "paper_order_history_read_failed", "error_class": type(exc).__name__}
+
+    @staticmethod
+    def _merge_order_facts(current: dict[str, Any], recovered: dict[str, Any]) -> None:
+        """Merge by fact identity; retained facts win and are never reordered."""
+        for key in ("_paper_order_history_error", "_paper_order_history_error_class"):
+            current.pop(key, None)
+        if "error" in recovered:
+            current["_paper_order_history_error"] = recovered["error"]
+            if recovered.get("error_class"):
+                current["_paper_order_history_error_class"] = recovered["error_class"]
+            return
+        def ident(fact: dict[str, Any]) -> tuple:
+            return (fact.get("kind"), fact.get("order_id"),
+                    fact.get("fill_id") if fact.get("kind") == "fill" else fact.get("event_id"))
+        history = list(current.get("order_execution_observations") or [])
+        seen = {ident(f) for f in history if isinstance(f, dict)}
+        added = []
+        for fact in recovered.get("facts") or []:
+            if ident(fact) not in seen:
+                seen.add(ident(fact))
+                added.append(fact)
+        added.sort(key=lambda f: (str(f.get("as_of") or ""), json.dumps(ident(f), default=str)))
+        if added:
+            current["order_execution_observations"] = history + added
 
     @staticmethod
     def _fill_decision_identity(
@@ -1893,10 +1951,15 @@ class RuntimeSummaryProjectionStore:
                 elif "_paper_account_recovery_error_class" not in recovered_book:
                     current.pop("_paper_account_recovery_error_class", None)
                     current.pop("positions_unavailable_error_class", None)
+                recovered_book = dict(recovered_book)
+                recovered_orders = recovered_book.pop("_recovered_order_facts", None)
                 current.update(recovered_book)
                 current.pop("paper_account_lineage_binding_ids", None)
                 if "_paper_account" in recovered_book:
                     current["paper_account_lineage_binding_ids"] = list(recovered_book["_paper_account_lineage"])
+                    if recovered_orders is not None and "_paper_account" in recovered_book:
+                        self._merge_order_facts(current, recovered_orders)
+                        _bound_account_series(current, event_at=event_boundary_at)
             # Trim before last_event_at is replaced, preserving its watermark
             # for out-of-order deliveries even when neither series appends.
             _bound_account_series(current, event_at=event_boundary_at)

@@ -7446,6 +7446,28 @@
     "file": "services/source_ingestion/intraday_backfill.py",
     "contains": "def run_post_close_session"
    }
+  },
+  {
+   "bound_proof": {
+    "contains": "paper_order_history_page_limit",
+    "file": "services/telemetry/ingest_svc.py"
+   },
+   "cadence": "Once per binding per telemetry process start or verified rebind (the existing _paper_account_attempts guard); no polling",
+   "cap": "Existing _bound_account_series bound (current and previous calendar quarter by as_of), about 260 facts or about 72 KB per runtime; an order read at or above 1000 rows is treated as incomplete and merges nothing",
+   "cleanup": "Existing _bound_account_series trim on every event; the diagnostic field _paper_order_history_error(_class) is replaced on each recovery and removed on success",
+   "count_at_hosted_scale": "3 trading runtimes x 1 order read per process start; 16 to 23 order/fill rows per runtime at 2026-12-05 (fills come from the existing book read)",
+   "growth_per_day": "At most 2 facts per trading runtime per trading day, about 560 bytes/day per runtime; recovery itself adds a one-time ~26 orders (about 7 KB) across the three runtimes",
+   "kind": "bounded_read_and_in_place_summary_series",
+   "name": "Telemetry order-fact recovery read and order_execution_observations growth (inside runtime_summaries.json)",
+   "owner": "telemetry (services/telemetry/ingest_svc.py, services/telemetry/runtime_summary.py)",
+   "readers": [
+    "services/telemetry/runtime_summary.py",
+    "services/telemetry/ingest_svc.py"
+   ],
+   "register_class": "RC2 binding replacement / persona-loop owner 77b586b6",
+   "size": "Read cap 1000 rows, 4 MiB bytes, 10 s deadline (5 s per page), separate from the book read (5000 rows, 32 MiB, 30 s); about 10 KB per row per runtime at hosted scale. Summary growth about 280 bytes per fact.",
+   "task": "TELEMETRY-ORDER-FACTS-RECOVER-ACROSS-LINEAGE-20261205",
+   "writer": "RuntimeSummaryProjectionStore._recover_order_facts / _merge_order_facts inside the existing _recover_paper_account_book; reads order_submitted and order_rejection via CanonicalFillHistoryReader.paper_order_history (read-only, repeatable_read); no new job, emitter, file, table or queue; facts merge in place into order_execution_observations of the existing runtime_summaries.json record"
   }
  ]
 }
