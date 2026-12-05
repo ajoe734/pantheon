@@ -266,6 +266,13 @@
     "failed_run": "https://github.com/ajoe734/pantheon/actions/runs/47447863357/job/145441806785",
     "failed_base": "eecbb65d7bb004515fbb324302d1ed9c3494c12e",
     "failed_synthetic_merge": "160ac48a6167b1a4f8a031875c22a3f7ffc92acf",
-    "production_net_lines": 54
+    "production_net_lines": 54,
+    "verification": {
+      "summary_integrity": "Original Git blob, SHA256 and byte count verified locally; GitHub contents API confirms immutable commit/path resolves to that blob and size. CPU arrays/medians, per-round semantic differences and unchanged summary fields checked against the raw blob. Product and test trees match original PR head 52680f05 exactly.",
+      "command": "timeout 240s /tmp/bff-ledger-reuse-venv/bin/python -m pytest -q services/control-plane/bff/tests/{test_control_room_borrowed_reads.py,test_shell_summary_jobs_read.py,test_control_room_cpu_inventory.py,test_management_read_models_router.py,test_management_incident_owner_semantics.py,test_bff_jobs_newest_first.py,test_persona_directory_ledger_reuse.py,test_cockpit_shared_read_deadline.py,test_cockpit_idle_and_routes_cpu.py,test_bff_test_architecture.py} --disable-warnings --maxfail=3",
+      "result": "154 passed, 7 skipped, 3 warnings; exit 0 in 170.29s. Skips are existing opt-in profiles; immutable paired CPU samples retained rather than remeasured for this evidence-only revision.",
+      "diff_budget": "Existing scripts/git/diff_budget.py passes against both original failed base eecbb65d7 and current dev 47ced2e63; production +65/-11 net +54, tests +427/-10 net +417. Evidence remains below the unchanged 400 added-line cap.",
+      "ci": "Full PR CI must run on the new pushed head before independent re-review; exact run/check results are recorded in the canonical handoff. Canonical review gate remains subject to Antigravity approval."
+    }
   }
 }
