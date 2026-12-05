@@ -16,6 +16,11 @@ from typing import Any
 
 from services.knowledge.evidence.repository import InMemoryEvidenceRepository
 
+from .filters import (
+    INDEX_TEST_ORIGIN_METADATA_KEY,
+    extract_record_entitlement_tags,
+    is_test_origin_record,
+)
 from .index_adapter import KeywordIndexAdapter, _parse_time
 
 
@@ -200,9 +205,22 @@ class JsonlIndexPipelineStore:
 
 def _knowledge_object_to_retrieval_record(ko: Any, repository: InMemoryEvidenceRepository) -> Any:
     from services.search.pg_retrieval import RetrievalIndexRecord
-    evidence_item = repository.get_evidence_item(ko.evidence_item_id)
-    bundle = repository.get_bundle(ko.evidence_bundle_id)
+    ko_tenant = getattr(ko, "tenant_id", None)
+    evidence_item = repository.get_evidence_item(ko.evidence_item_id, tenant_id=ko_tenant)
+    bundle = repository.get_bundle(ko.evidence_bundle_id, tenant_id=ko_tenant)
     metadata = dict(ko.metadata) if ko.metadata else {}
+    # Project canonical multi-layer provenance (KO + EvidenceItem + EvidenceBundle)
+    # into the index metadata copy so upstream-only E2E markers and bundle
+    # entitlement_tags are enforced in PostgreSQL before ranking/LIMIT.
+    if is_test_origin_record(ko, evidence_item, bundle):
+        metadata[INDEX_TEST_ORIGIN_METADATA_KEY] = True
+    else:
+        metadata.pop(INDEX_TEST_ORIGIN_METADATA_KEY, None)
+    entitlement_tags = sorted(extract_record_entitlement_tags(ko, evidence_item, bundle))
+    if entitlement_tags:
+        metadata["entitlement_tags"] = entitlement_tags
+    elif "entitlement_tags" in metadata:
+        metadata.pop("entitlement_tags", None)
 
     search_parts = [
         ko.title,
@@ -265,6 +283,32 @@ def _desired_active(obj: Any) -> bool:
     return bool(dict(obj.metadata).get("is_active", True)) if obj.metadata else True
 
 
+def _desired_eligibility_state(
+    obj: Any, repository: InMemoryEvidenceRepository
+) -> tuple[bool, bool, tuple[str, ...], str]:
+    """Canonical projected eligibility tuple matching PostgresRetrievalBackend.indexed_document_eligibility_states."""
+    ko_tenant = getattr(obj, "tenant_id", None)
+    evidence_item = repository.get_evidence_item(obj.evidence_item_id, tenant_id=ko_tenant)
+    bundle = repository.get_bundle(obj.evidence_bundle_id, tenant_id=ko_tenant)
+    return (
+        _desired_active(obj),
+        is_test_origin_record(obj, evidence_item, bundle),
+        tuple(sorted(extract_record_entitlement_tags(obj, evidence_item, bundle))),
+        str(obj.license_scope or "internal"),
+    )
+
+
+def _record_effective_time(record: Any) -> datetime | None:
+    if record is None:
+        return None
+    meta = dict(getattr(record, "metadata", None) or {})
+    for key in ("updated_at", "indexed_at", "created_at"):
+        t = _parse_time(meta.get(key))
+        if t is not None:
+            return t
+    return _parse_time(getattr(record, "created_at", None))
+
+
 DEFAULT_REFRESH_BATCH_SIZE = 16
 DEFAULT_REFRESH_CHUNK_SIZE = 4
 DEFAULT_REFRESH_TIME_BUDGET_SECONDS = 15.0
@@ -318,22 +362,31 @@ class IncrementalIndexPipeline:
         return watermarks
 
     def _object_effective_time(self, knowledge_object: Any) -> datetime | None:
-        meta = dict(knowledge_object.metadata) if knowledge_object.metadata else {}
-        for key in ("updated_at", "indexed_at", "created_at"):
-            t = _parse_time(meta.get(key))
-            if t is not None:
-                return t
-        return _parse_time(knowledge_object.created_at)
+        ko_time = _record_effective_time(knowledge_object)
+        if ko_time is None:
+            return None
+        latest = ko_time
+        ko_tenant = getattr(knowledge_object, "tenant_id", None)
+        for upstream in (
+            self.repository.get_evidence_item(knowledge_object.evidence_item_id, tenant_id=ko_tenant),
+            self.repository.get_bundle(knowledge_object.evidence_bundle_id, tenant_id=ko_tenant),
+        ):
+            t = _record_effective_time(upstream)
+            if t is not None and t > latest:
+                latest = t
+        return latest
 
     def _objects_missing_from_backend(self, all_objects: list[Any], selected: list[Any]) -> list[Any]:
-        """Objects the retained checkpoint claims are indexed but the retrieval backend lacks.
+        """Objects the retained checkpoint claims are indexed but the retrieval backend lacks
+        or holds with stale active/provenance/entitlement/license projections.
 
         The checkpoint is JSONL while the hybrid index is a separate store; an empty or
-        underfilled backend (new backend, wiped volume) otherwise never receives pre-existing
-        objects because incremental runs only select changed ones.
+        underfilled backend (new backend, wiped volume) or an in-place EvidenceItem/Bundle
+        provenance or entitlement correction otherwise stays invisible to KO-only checkpoints.
         """
-        probe = getattr(self.retrieval_backend, "indexed_document_states", None)
-        if probe is None:
+        elig_probe = getattr(self.retrieval_backend, "indexed_document_eligibility_states", None)
+        state_probe = getattr(self.retrieval_backend, "indexed_document_states", None)
+        if elig_probe is None and state_probe is None:
             return []
         selected_ids = {obj.knowledge_object_id for obj in selected}
         by_tenant: dict[str, list[Any]] = {}
@@ -344,15 +397,25 @@ class IncrementalIndexPipeline:
             by_tenant.setdefault(tenant, []).append(obj)
         missing: list[Any] = []
         for tenant, objects in by_tenant.items():
-            states = probe(tenant, [o.knowledge_object_id for o in objects])
-            if not isinstance(states, dict):
-                return []  # backend cannot report presence; keep checkpoint-only behaviour
-            # In sync = row exists with the canonical desired active flag (inactive stays inactive).
-            missing.extend(
-                o
-                for o in objects
-                if states.get(o.knowledge_object_id) is not _desired_active(o)
-            )
+            if elig_probe is not None:
+                states = elig_probe(tenant, [o.knowledge_object_id for o in objects])
+                if not isinstance(states, dict):
+                    return []
+                missing.extend(
+                    o
+                    for o in objects
+                    if states.get(o.knowledge_object_id) != _desired_eligibility_state(o, self.repository)
+                )
+            else:
+                states = state_probe(tenant, [o.knowledge_object_id for o in objects])
+                if not isinstance(states, dict):
+                    return []  # backend cannot report presence; keep checkpoint-only behaviour
+                # In sync = row exists with the canonical desired active flag (inactive stays inactive).
+                missing.extend(
+                    o
+                    for o in objects
+                    if states.get(o.knowledge_object_id) is not _desired_active(o)
+                )
         return missing
 
     def run(
@@ -618,9 +681,10 @@ class IncrementalIndexPipeline:
             updates_since = sweep_started_at
             updates_cursor = 0
 
-        # (C) rolling presence audit (only when the backend can report presence)
-        probe = getattr(self.retrieval_backend, "indexed_document_states", None)
-        if probe is not None and budget_left() > 0 and new_cursor > 0:
+        # (C) rolling presence & eligibility-projection audit (bounded per page)
+        elig_probe = getattr(self.retrieval_backend, "indexed_document_eligibility_states", None)
+        state_probe = getattr(self.retrieval_backend, "indexed_document_states", None)
+        if (elig_probe is not None or state_probe is not None) and budget_left() > 0 and new_cursor > 0:
             page = repo.fetch_knowledge_object_page(audit_cursor, max_append_id=new_cursor)
             if not page:
                 audit_cursor = 0
@@ -633,11 +697,26 @@ class IncrementalIndexPipeline:
                 missing: list[tuple[int, Any]] = []
                 supported = True
                 for tenant, rows in by_tenant.items():
-                    states = probe(tenant, [o.knowledge_object_id for _, o in rows])
-                    if not isinstance(states, dict):
-                        supported = False
-                        break
-                    missing.extend((a, o) for a, o in rows if states.get(o.knowledge_object_id) is not _desired_active(o))
+                    if elig_probe is not None:
+                        states = elig_probe(tenant, [o.knowledge_object_id for _, o in rows])
+                        if not isinstance(states, dict):
+                            supported = False
+                            break
+                        missing.extend(
+                            (a, o)
+                            for a, o in rows
+                            if states.get(o.knowledge_object_id) != _desired_eligibility_state(o, repo)
+                        )
+                    else:
+                        states = state_probe(tenant, [o.knowledge_object_id for _, o in rows])
+                        if not isinstance(states, dict):
+                            supported = False
+                            break
+                        missing.extend(
+                            (a, o)
+                            for a, o in rows
+                            if states.get(o.knowledge_object_id) is not _desired_active(o)
+                        )
                 if supported:
                     missing.sort(key=lambda pair: pair[0])
                     audit_cursor = page[-1][0]

@@ -373,3 +373,144 @@ def test_bff_management_data_sources_empty_v2_store_returns_degraded_legacy_proj
         assert "persona_fleet_status" not in item
         assert "inferred_persona_fleet_status" not in item
 
+
+def test_bff_management_data_sources_v2_partial_owner_failure_contract_and_auth() -> None:
+    """Contract test for v2 list, summary, and detail envelopes on partial owner detail failure."""
+    from services.control_plane.bff.console_gap.datasources import clear_data_sources_summary_cache
+    from services.control_plane.bff.source_management_client import (
+        SourceManagementClient,
+        SourceManagementClientError,
+    )
+
+    class _PartialFailV2Client(SourceManagementClient):
+        def __init__(self) -> None:
+            super().__init__(base_url="http://source-ingest:8000", service_token="svc-token")
+
+        def list_sources(self, *, source_kind: Any = None, lifecycle_state: Any = None) -> dict[str, Any]:
+            return {
+                "sources": [
+                    {
+                        "data_source_id": "src-stale-fail",
+                        "source_instance_id": "src-stale-fail",
+                        "definition_id": "def-twse",
+                        "provider": "TWSE",
+                        "source_class": "market_daily",
+                        "lifecycle_state": "enabled",
+                        "revision": 1,
+                    },
+                    {
+                        "data_source_id": "src-healthy-ok",
+                        "source_instance_id": "src-healthy-ok",
+                        "definition_id": "def-twse",
+                        "provider": "TWSE",
+                        "source_class": "market_daily",
+                        "lifecycle_state": "enabled",
+                        "revision": 1,
+                    },
+                ],
+                "count": 2,
+            }
+
+        def list_connector_definitions(self) -> dict[str, Any]:
+            return {
+                "definitions": [
+                    {
+                        "definition_id": "def-twse",
+                        "provider": "TWSE",
+                        "definition_state": "supported",
+                        "deployment_sha": "sha256-test",
+                    }
+                ],
+                "count": 1,
+            }
+
+        def get_source(self, source_instance_id: str) -> dict[str, Any]:
+            if source_instance_id == "src-stale-fail":
+                raise SourceManagementClientError(
+                    "detail unavailable",
+                    status_code=503,
+                    error_code="DEPENDENCY_UNAVAILABLE",
+                )
+            return {
+                "source": {
+                    "data_source_id": "src-healthy-ok",
+                    "source_instance_id": "src-healthy-ok",
+                    "definition_id": "def-twse",
+                    "provider": "TWSE",
+                    "lifecycle_state": "enabled",
+                    "revision": 1,
+                },
+                "desired": {"desired_lifecycle": "enabled", "revision": 1, "definition_id": "def-twse"},
+                "observed": {
+                    "effective_lifecycle": "enabled",
+                    "health_state": "healthy",
+                    "freshness": {"status": "fresh"},
+                    "reasons": [],
+                    "observed_at": "2026-12-03T12:00:00Z",
+                },
+            }
+
+        def get_connector_definition(self, definition_id: str) -> dict[str, Any]:
+            return {
+                "definition": {
+                    "definition_id": definition_id,
+                    "provider": "TWSE",
+                    "definition_state": "supported",
+                    "deployment_sha": "sha256-test",
+                }
+            }
+
+    clear_data_sources_summary_cache()
+    store = create_in_memory_read_surface_ports()
+    store.get_source_connector_registry = lambda: {"source": "missing", "connectors": []}
+    app = FastAPI()
+    register_error_handlers(app)
+    app.include_router(
+        create_datasources_router(
+            read_surface=store,
+            extract_identity=_default_extract_identity,
+            require_read_role=_default_require_read_role,
+            snapshot_meta=_default_snapshot_meta,
+            utc_now=_utc_now_rfc3339,
+            get_source_management_client=lambda: _PartialFailV2Client(),
+            bff_error=_default_bff_error,
+        )
+    )
+    client = TestClient(app, raise_server_exceptions=False)
+
+    # Auth guard across all three read views
+    assert client.get("/bff/management/data-sources").status_code == 401
+    assert client.get("/bff/management/data-sources/summary").status_code == 401
+    assert client.get("/bff/management/data-sources/src-healthy-ok").status_code == 401
+
+    # Full list envelope contract
+    full = client.get("/bff/management/data-sources", headers=OPERATOR_HEADERS)
+    assert full.status_code == 200, full.text
+    full_payload = full.json()
+    assert "items" not in full_payload
+    assert full_payload["meta"]["status"] == "degraded"
+    assert full_payload["meta"]["surfaces"]["data_sources"]["status"] == "degraded"
+    assert full_payload["meta"]["degradation"]["reason"]
+    assert full_payload["data"]["status"] == "degraded"
+    assert full_payload["page_info"]["total"] == 2
+
+    # Summary envelope contract
+    summary = client.get("/bff/management/data-sources/summary", headers=OPERATOR_HEADERS)
+    assert summary.status_code == 200, summary.text
+    sum_payload = summary.json()
+    assert "items" not in sum_payload
+    assert sum_payload["meta"]["status"] == "degraded"
+    assert sum_payload["meta"]["surfaces"]["data_sources"]["status"] == "degraded"
+    assert sum_payload["data"]["summary"]["total_items"] == 2
+    assert sum_payload["data"]["summary"]["degraded_items"] == 1
+    sum_rows = {r["id"]: r for r in sum_payload["data"]["items"]}
+    assert sum_rows["src-stale-fail"]["status"] == "unavailable"
+    assert sum_rows["src-stale-fail"]["reason"] == "source_observation_unavailable"
+    assert sum_rows["src-healthy-ok"]["status"] == "healthy"
+
+    # Direct detail typed 503 on failed source, 200 with lineage_summary.health on healthy sibling
+    assert client.get("/bff/management/data-sources/src-stale-fail", headers=OPERATOR_HEADERS).status_code == 503
+    ok_detail = client.get("/bff/management/data-sources/src-healthy-ok", headers=OPERATOR_HEADERS)
+    assert ok_detail.status_code == 200, ok_detail.text
+    assert ok_detail.json()["data"]["lineage_summary"]["health"]["health_state"] == "healthy"
+

@@ -1119,7 +1119,7 @@ def test_sanitized_counterexample_unconfigured_owner_fails_closed_and_viewer_den
     # Code catalogs remain readable without a metadata owner; memory-only writes are excluded
     tools_list = unconfigured_client.get("/bff/tools", headers=OPERATOR_HEADERS)
     assert tools_list.status_code == 200
-    assert len(tools_list.json()["data"]) == 4
+    assert len(tools_list.json()["data"]) == 5
     assert tools_list.json()["meta"]["surfaces"]["tool_list"]["status"] == "ok"
     assert tools_list.json()["meta"]["surfaces"]["tool_list"]["source"] == "code_catalog"
 

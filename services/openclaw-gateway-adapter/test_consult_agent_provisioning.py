@@ -159,3 +159,36 @@ def test_slow_first_provisioning_answers_in_progress_then_ready(env, monkeypatch
     ready = client.post(provisioning.ENSURE_PATH, json=_body(), headers=headers())
     assert ready.status_code == 200 and ready.json()["status"] == "ready"
     assert len(gateway.patches) == 1
+
+
+def test_a_flight_that_finished_before_its_callback_does_not_hang_the_caller(env, monkeypatch):
+    """CONSULT-ENSURE-CALLBACK-DEADLOCK-20261202: add_done_callback runs
+    the callback at once when the future is already done, and the callback takes
+    _flight_lock. Registered under that lock, the request thread waited on itself
+    forever; the Branch CI runtime suite hung on it intermittently."""
+    import threading
+    from concurrent.futures import Future
+
+    gateway, client = env
+
+    class FinishesBeforeCallback:  # the worker won the race against the caller
+        def submit(self, fn, *args):
+            done = Future()
+            done.set_result(fn(*args))
+            return done
+
+    monkeypatch.setattr(provisioning, "_pool", FinishesBeforeCallback())
+    # A private lock and table: if this regresses, only they stay held, not the
+    # module's, so later tests in this process still run.
+    monkeypatch.setattr(provisioning, "_flight_lock", threading.Lock())
+    monkeypatch.setattr(provisioning, "_flights", {})
+    answer = {}
+    caller = threading.Thread(
+        target=lambda: answer.update(r=client.post(provisioning.ENSURE_PATH, json=_body(), headers=headers())),
+        daemon=True)
+    caller.start()
+    caller.join(10)
+    assert not caller.is_alive(), "ensure waited on its own _flight_lock"
+    assert answer["r"].status_code == 200 and answer["r"].json()["status"] == "ready"
+    assert provisioning._flights == {} and not provisioning._flight_lock.locked()
+    assert len(gateway.patches) == 1

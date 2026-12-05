@@ -1583,3 +1583,62 @@ def test_governed_lag_hosted_probe_is_read_only_and_requires_draft_seed_registry
     _sql(tmp_path / "compiler.sqlite", "DELETE FROM rule_drafts")
     assert observe()["stage_passed"] is False
     assert "COMPILER_GOVERNED_INPUT_LAG_DEFECT" in probe
+
+
+# DISTILLATION-SHARED-BUDGET-COMPILE-HANDOFF-20261204
+
+
+def test_compiler_ledger_binding_reserves_sixth_call_for_compile_and_honors_hard_limit(tmp_path, monkeypatch):
+    from services.source_ingestion import hypothesis_card as hc
+    from services.source_ingestion.semantic_extraction import ExtractionFailureCode
+    from services.source_ingestion.semantic_extraction_client import SemanticExtractionClientError
+
+    day = ["2026-12-03"]
+    monkeypatch.setattr(hc, "_today", lambda: day[0])
+
+    ledger = ExtractionLedger(tmp_path / "bind.sqlite", daily_cap=400)
+    assert ledger.reserve_compile_slot is False
+    propose_calls = []
+
+    def flaky_then_valid(card, catalogue):
+        propose_calls.append(card["claim"])
+        if len(propose_calls) == 1:
+            raise SemanticExtractionClientError(
+                "adapter unreachable", ExtractionFailureCode.TRANSPORT_ERROR, 503,
+                unsent_reason="dns_failure",
+            )
+        return _proposal()
+
+    compiler = HypothesisCompiler(flaky_then_valid, CompilerStore(tmp_path / "c.sqlite"))
+    compiler.bind_ledger(ledger)
+    assert ledger.reserve_compile_slot is True
+
+    # Extraction spends 3 calls on Day 1 and 2 calls on Day 2 -> 5 total; 6th extraction is refused.
+    assert [ledger.reserve_attempt("src-1") for _ in range(3)] == [hc.RESERVED] * 3
+    day[0] = "2026-12-04"
+    assert [ledger.reserve_attempt("src-1") for _ in range(2)] == [hc.RESERVED] * 2
+    assert ledger.reserve_attempt("src-1") == hc.RECORD_TOTAL_LIMIT
+
+    # First compile hits unsent dns_failure -> refunds call #6 so total stays 5.
+    card = _card()
+    unsent = compiler.compile(card, source_id="src-1", digest="d1")
+    assert unsent.status == "extraction_unavailable"
+    assert ledger.record_attempts("src-1")["total"] == 5
+
+    # Retry compile consumes the preserved 6th call and succeeds.
+    compiled = compiler.compile(card, source_id="src-1", digest="d1")
+    assert compiled.status == COMPILED
+    assert ledger.record_attempts("src-1")["total"] == 6
+    summary = ledger.summary()
+    assert (summary["calls"], summary["extraction_calls"], summary["compile_calls"], summary["unsent_calls"]) == (3, 2, 1, 1)
+
+    # Cached compile of same card spends 0 calls.
+    cached = compiler.compile(card, source_id="src-1", digest="d1")
+    assert cached.status == COMPILED and cached.extra.get("cached") is True
+    assert len(propose_calls) == 2
+
+    # Different card for the same source still hits the true 6-call lifetime hard limit.
+    other_card = {**card, "claim": "Distinct claim on exhausted source"}
+    exhausted = compiler.compile(other_card, source_id="src-1", digest="d2")
+    assert exhausted.status == "attempts_exhausted"
+    assert ledger.record_attempts("src-1")["total"] == 6

@@ -140,6 +140,8 @@ def _backfilled(tmp_path, n=45):
     for p in (tmp_path / "normalized" / "tw_price_daily").glob("date=*/*.jsonl"):
         pass
     bf.backfill(tmp_path, state, today="2026-11-17", apply=True)
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
+    persist_verified_actions(tmp_path, [])
     return tmp_path
 
 
@@ -172,7 +174,7 @@ def test_daily_bars_read_survives_run_file_deletion_and_five_day_window(tmp_path
 
     root = _backfilled(tmp_path)
     monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "daily_bars")
-    shutil.rmtree(root / "normalized")
+    shutil.rmtree(root / "normalized" / "tw_price_daily")
     uni = load_tw_price_daily_snapshot(root, symbols=["AAA"])
     assert list(uni) == ["AAA"] and len(uni["AAA"]["decision_times"]) == 45
     assert summarize_universe_provenance(uni)["governed"] is True
@@ -208,6 +210,8 @@ def test_daily_bars_read_pages_symbols_and_dates_within_reader_caps(tmp_path, mo
         day = (date(2026, 1, 5) + timedelta(days=i)).isoformat()
         _write(tmp_path, day, [_rec(s, day, 10 + i) for s in syms])
     bf.backfill(tmp_path, state, today="2026-11-17", apply=True)
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
+    persist_verified_actions(tmp_path, [])
     monkeypatch.setenv("PANTHEON_DAILY_PRICE_READER", "daily_bars")
     assert snapshot_coverage(tmp_path) == {s: 3 for s in sorted(syms)}
 
@@ -254,6 +258,8 @@ def _hosted_shape(tmp_path, n=45):
         state.allowlist[code] = {"venue": "TWSE", "category": "x", "cfi": "ESVUFR", "is_warrant": False,
                                  "first_seen": "2026-01-01", "last_seen": "2026-11-17"}
     bf.backfill(tmp_path, state, today="2026-11-17", apply=True)
+    from services.source_ingestion.corporate_action_reader import persist_verified_actions
+    persist_verified_actions(tmp_path, [])
     return tmp_path
 
 
