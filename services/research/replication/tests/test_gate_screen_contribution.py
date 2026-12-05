@@ -279,3 +279,70 @@ def test_colliding_selection_input_still_gets_contribution_comparison():
         build_request(art, dataset(recorded_market(attest_coverage=True))),
         {"artifact_bundle": {}},
     ) is not None
+
+
+# --- Unmodified default screen is selection-free (GATE-DEFAULT-SCREEN-SELECTION-FREE-20261205) ---
+
+TEMPLATE_FIXTURE = (Path(__file__).parents[2] / "tests" / "fixtures" / "template_demand_tw_bars.json")
+
+
+def _compiled_default_artifact():
+    from services.registry.alpha_template import load_library_templates
+    from services.research.template_demand_search import compile_template
+
+    ds = json.loads(TEMPLATE_FIXTURE.read_text())["dataset"]
+    template = next(t for t in load_library_templates() if t["template_id"] == "qlib_alpha158:KMID")
+    art = compile_template(
+        template, universe=["2330.TW", "0050.TW"],
+        demand={"tenant_id": "t", "demand_id": "rd-1"}, source_ref="registry:x", dataset=ds,
+    )
+    return art
+
+
+def _inputs(art):
+    request = build_request(art, dataset(recorded_market(attest_coverage=True)))
+    return ReplicationGate._screen_inputs(request, {})
+
+
+def test_compiled_template_default_screen_has_no_screen_inputs():
+    assert _inputs(_compiled_default_artifact()) is None
+
+
+def test_default_screen_with_real_selection_step_is_still_compared():
+    art = _compiled_default_artifact()
+    art["strategy_logic"]["screen"]["steps"].append(
+        {"kind": "rank", "side": "top", "refresh": "daily",
+         "count": {"const_param": "hc_default_min_size"}, "by": {"ref": "hc_default_close"}})
+    assert _inputs(art) is not None
+
+
+def test_modified_default_constant_is_still_compared():
+    art = _compiled_default_artifact()
+    art["parameters"]["hc_default_min_size"] = 5
+    assert _inputs(art) is not None
+
+
+def test_hypothesis_compiler_default_draft_matches_template_candidate():
+    from services.source_ingestion.hypothesis_compiler import attach_default_market_screen
+
+    art = _compiled_default_artifact()
+    logic, params, controls = {"inputs": []}, {}, []
+    attach_default_market_screen(logic, params, controls)
+    draft = copy.deepcopy(art)
+    draft["strategy_logic"]["screen"] = logic["screen"]
+    assert _inputs(draft) is None
+
+
+def test_default_screened_candidate_reaches_criteria_with_one_family_trial():
+    art = _compiled_default_artifact()
+    art["parameters"]["symbols"] = ["2330.TW"]
+    gate, request, response, result = evaluate(art)
+    assert result.details.get("status") != "screen_dropped"
+    assert "screen_contribution" not in result.details
+    assert {
+        "oos_sharpe_exceeds_deflated_threshold",
+        "oos_max_drawdown_within_mandate",
+        "oos_minimum_round_trips_met",
+    } <= set(result.details["checks"])
+    # before: 2 (screen + entry variant); after: one trial for the single evaluation
+    assert gate.get_family_trial_count(result.details["family_id"]) == 1

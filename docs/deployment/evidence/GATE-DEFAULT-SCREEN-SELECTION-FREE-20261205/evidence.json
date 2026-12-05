@@ -1,0 +1,14 @@
+{
+  "task": "GATE-DEFAULT-SCREEN-SELECTION-FREE-20261205",
+  "change": "ReplicationGate._screen_inputs returns None for the unmodified code-owned default screen (structurally validated against attach_default_market_screen output); screen-contribution comparison skipped.",
+  "evidence_text_choice": "Named the actual outcome (smaller change): screen_dropped evidence now says the candidate is refused and the entry-only variant is only reported in screen_contribution.re_registration; template_demand_search does not consume it. Revalidation-worker path unchanged.",
+  "trial_accounting": {
+    "fixture_candidate": "qlib_alpha158:KMID compiled from template_demand_tw_bars.json, symbols [2330.TW]",
+    "family_trial_count_before": 2,
+    "family_trial_count_after": 1,
+    "note": "Skipping the comparison skips the entry-variant increment (intended). Stored counters not rewritten."
+  },
+  "runtime_budget": "No new writer, file, table, job, cadence or cache; one fewer control backtest per default-screened candidate.",
+  "tests": "test_gate_screen_contribution.py + alpha_replication/test_revalidation_worker.py: 70 passed",
+  "hosted_proof": "pending: requires first serving Root and a natural template-search run reaching the gate (criterion 5); not yet observed"
+}
