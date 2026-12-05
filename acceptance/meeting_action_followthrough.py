@@ -9,7 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import datetime
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 from urllib.parse import quote
 
 LEGACY_W47_MEETING_ID = "mtg-0f7fa4993625ca47"
@@ -1053,26 +1053,53 @@ def check_chain(fetch: Fetch, m1_id: str | None, m2_id: str | None, *, expected_
     return finish()
 
 
-def check_in_round_evidence(fetch: Fetch, meeting_id: str | None, *, expected_scope: tuple | None = None) -> dict:
+def check_in_round_evidence(fetch: Fetch, meeting_id: str | None, *, expected_scope: tuple | None = None,
+                            expected_ticket: Mapping[str, Any] | None = None) -> dict:
     """GET-only: did a chair return recorded DURING rounds 1-2 reach round 3 of the same meeting?
 
     Only an item stamped received_after_round in {1, 2}, listed in the owner-frozen
     evidence_cutoff, with a recorded round 3 and no not_used outcome counts as used.
     Preloaded (no stamp) items, a missing meeting field or an unreadable owner never pass.
     Bodies are never output; only item ids and counts.
+
+    expected_ticket ({"ticket_id", optional "revision"/"checksum"}) additionally answers whether
+    THAT Research ticket's return was used: the generic verdict stays independent and a
+    different ticket's return or citation never satisfies it (report["named_ticket"]).
     """
     report = {"passed": False, "pending": False, "failed": [], "unavailable": [],
               "pending_observations": [], "meeting": meeting_id, "in_round_item_ids": [],
               "preloaded_item_ids": []}
     fails, unavailable, pending = (report[k] for k in ("failed", "unavailable", "pending_observations"))
 
+    named = None
+    if expected_ticket is not None:
+        named = report["named_ticket"] = {"ticket_id": expected_ticket.get("ticket_id"),
+                                          "status": "pending", "item_ids": [], "cited_item_ids": []}
+
     def finish():
+        report["generic_verdict"] = ("violation" if fails else "unavailable" if unavailable else
+                                     "pending" if pending else "passed")
+        if named is not None and not named["item_ids"] and not (fails or unavailable or pending):
+            pending.append("named_ticket_return_not_yet_observed")  # only other tickets arrived
         report["pending"] = bool(pending) and not fails and not unavailable
         report["passed"] = not (fails or unavailable or pending)
         report["verdict"] = ("violation" if fails else "unavailable" if unavailable else
                              "pending" if pending else "passed")
+        if named is not None:
+            if unavailable:
+                named["status"] = "unavailable"
+            elif named["status"] == "pending" and named["item_ids"] and not named["cited_item_ids"] \
+                    and report["verdict"] == "passed":
+                named["status"] = "not_used"  # present in-round, round 3 reviewed something else
+            named["passed"] = named["status"] == "used"
+            if named["status"] == "not_used":
+                fails.append("named_ticket_return_not_used_by_round_three")
+                report["verdict"], report["passed"] = "violation", False
         return report
 
+    if named is not None and not str(named["ticket_id"] or "").strip():
+        unavailable.append("Operator:expected_ticket_id_required")
+        return finish()
     if not meeting_id:
         pending.append("in_round_return_not_yet_observed")
         return finish()
@@ -1094,6 +1121,16 @@ def check_in_round_evidence(fetch: Fetch, meeting_id: str | None, *, expected_sc
     inround = [i for i in items if i.get("received_after_round") in (1, 2)]
     report["in_round_item_ids"] = [str(i.get("item_id")) for i in inround]
     report["preloaded_item_ids"] = [str(i.get("item_id")) for i in items if i not in inround]
+    if named is not None:
+        def _same(i):
+            return (i.get("ticket_id") == named["ticket_id"]
+                    and all(i.get(k) in (None, expected_ticket[k]) for k in ("revision", "checksum")
+                            if expected_ticket.get(k) is not None))
+        mine = [i for i in inround if _same(i)]
+        named["item_ids"] = [str(i.get("item_id")) for i in mine]
+        if any(i.get("ticket_id") == named["ticket_id"] for i in inround) and not mine:
+            fails.append("named_ticket_version_or_checksum_mismatch")
+            return finish()
     if not inround:
         pending.append("in_round_return_not_yet_observed")  # a preloaded item never attests this
         return finish()
@@ -1111,6 +1148,12 @@ def check_in_round_evidence(fetch: Fetch, meeting_id: str | None, *, expected_sc
         frozen = set((cutoff or {}).get("item_ids") or [])
         if any(i not in frozen for i in report["in_round_item_ids"]):
             fails.append("in_round_item_missing_from_frozen_cutoff")
+    if named is not None and named["item_ids"]:
+        cited = {str(c) for r in round3 for p in _rows(r.get("positions"))
+                 for c in (p.get("citations") or []) if isinstance(c, str)}
+        named["cited_item_ids"] = [i for i in named["item_ids"] if i in cited]
+        if named["cited_item_ids"] and not fails and outcome != "not_used":
+            named["status"] = "used"
     return finish()
 
 

@@ -852,6 +852,52 @@ def test_in_round_check_without_meeting_is_pending_and_unreadable_is_unavailable
     assert maf.check_in_round_evidence(fetch({}), "mtg-x", expected_scope=SCOPE)["verdict"] == "unavailable"
 
 
+def _named(meeting, **ticket):
+    ticket.setdefault("ticket_id", "rt-req")
+    return maf.check_in_round_evidence(fetch({"/bff/management/meetings/mtg-x": meeting}), "mtg-x",
+                                       expected_scope=SCOPE, expected_ticket=ticket)
+
+
+def _named_meeting(items, cited, **over):
+    positions = [{"persona_id": "p1", "citations": cited}]
+    return _round_meeting(new_evidence=items, evidence_cutoff={"item_ids": [i["item_id"] for i in items]},
+                          rounds=[{"round": 1}, {"round": 2}, {"round": 3, "positions": positions}], **over)
+
+
+REQ = {"item_id": "research:req", "ticket_id": "rt-req", "revision": 1, "checksum": "c1", "received_after_round": 1}
+OTHER = {"item_id": "research:other", "ticket_id": "rt-other", "revision": 1, "checksum": "c2", "received_after_round": 1}
+
+
+def test_named_ticket_return_used_only_when_that_ticket_reaches_round_three():
+    r = _named(_named_meeting([REQ], ["research:req"]), revision=1, checksum="c1")
+    assert r["passed"] and r["named_ticket"]["status"] == "used"
+    assert r["named_ticket"]["cited_item_ids"] == ["research:req"]
+
+
+def test_named_ticket_other_only_return_is_generic_pass_but_named_pending():
+    r = _named(_named_meeting([OTHER], ["research:other"]))
+    assert r["generic_verdict"] == "passed" and r["verdict"] == "pending" and not r["named_ticket"]["passed"]
+
+
+def test_named_ticket_both_arrived_but_chair_reviewed_other_is_violation():
+    r = _named(_named_meeting([REQ, OTHER], ["research:other"]))
+    assert r["generic_verdict"] == "passed" and r["verdict"] == "violation"
+    assert r["named_ticket"]["status"] == "not_used"
+
+
+def test_named_ticket_no_return_pending_and_version_or_checksum_mismatch_fails():
+    assert _named(_round_meeting(new_evidence=[]))["verdict"] == "pending"
+    for bad in ({"revision": 2}, {"checksum": "other"}):
+        r = _named(_named_meeting([REQ], ["research:req"]), **bad)
+        assert r["verdict"] == "violation" and "named_ticket_version_or_checksum_mismatch" in r["failed"]
+
+
+def test_named_ticket_replayed_item_counts_once_and_unspecified_ticket_unavailable():
+    r = _named(_named_meeting([REQ, dict(REQ)], ["research:req"]))
+    assert r["named_ticket"]["status"] == "used"
+    assert _named(_named_meeting([REQ], ["research:req"]), ticket_id="")["verdict"] == "unavailable"
+
+
 def return_source_chain():
     data = returned_chain()
     row = data[PP]['data']['persona_cycle']['observe_bundle']['meeting_actions']['runnable'][0]
