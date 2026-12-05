@@ -2068,13 +2068,29 @@ class CycleOwners:
             ("verified_results", "verified_results_persona", "submitted,accepted",
              {"subject_ref": "persona:" + pid}),
         )
-        for lane, cursor_key, states, scope_filter in specs:
+        specs = [(*spec, True) for spec in specs]
+        topped_up = False
+        index = 0
+        while True:
+            if index == len(specs) and not topped_up and out["pending_pages"].get("verified_results") \
+                    and out["cursors"].get("verified_results"):
+                # Personal scope left capacity: hand it back to the pool scope's next page.
+                topped_up = True
+                specs.append(("verified_results", "verified_results", specs[1][2], specs[1][3], False))
+            if index >= len(specs):
+                break
+            lane, cursor_key, states, scope_filter, reserve = specs[index]
+            index += 1
             remaining = MEETING_ACTION_PAGE_SIZE - len(out[lane])
             if remaining <= 0:
                 if cursor_key != lane and out["cursors"].get(cursor_key):
                     out["pending_pages"][lane] = True
                 continue
             allowed_states = set(states.split(","))
+            if cursor_key == "verified_results" and reserve:
+                # Pool and personal result scopes share one cap: reserve half for the personal scope
+                # so a full pool page cannot hide a submitted personal ticket on every cycle.
+                remaining = remaining - remaining // 2
             query = {"meeting_linked": "true", **scope_filter, "action_state": states, "page_size": remaining}
             if out["cursors"].get(cursor_key):
                 query["page_token"] = out["cursors"][cursor_key]

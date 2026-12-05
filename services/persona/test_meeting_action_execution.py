@@ -108,11 +108,11 @@ def action_system(system, tmp_path, monkeypatch):
                         and ("owner" not in query or r["owner"] == query["owner"][0])
                         and ("subject_ref" not in query or r.get("_unfiltered")
                              or r["meeting_action"].get("subject_ref") == query["subject_ref"][0])]
-                anchor = query.get("page_token", [""])[0]
+                anchor = bytes.fromhex(query.get("page_token", [""])[0]).decode()  # opaque owner cursor
                 rows = [r for r in rows if r["ticket_id"] > anchor]
                 size = int(query["page_size"][0])
                 self.reply(200, {"data": rows[:size], "page_info": {
-                    "next_page_token": rows[size-1]["ticket_id"] if len(rows) > size else None}})
+                    "next_page_token": rows[size-1]["ticket_id"].encode().hex() if len(rows) > size else None}})
             elif url.path.startswith("/api/research/notes/"):
                 if state["notes_outage"]:
                     self.reply(503, {})
@@ -1143,6 +1143,38 @@ def test_real_three_persona_gated_data_shape_executes_note_and_restricts_unavail
     third = controller.consume_run(persona, "job-1", run(3))
     assert third["persona_cycle"]["decisions"][0]["status"] == "unavailable"
     assert third["persona_cycle"]["decisions"][0]["reason"] == "deliverable_data_not_accessible"
+
+
+def test_personal_result_scope_is_not_starved_by_full_pool_page(action_system, monkeypatch):
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    pid = persona["persona_id"]
+    rows = []
+    for n in range(1, 7):
+        t = ticket(n, owner=pid, assignee_kind="persona", subject_ref=f"pool:{pid}", action_state="accepted")
+        rows.append((t, f"note-pool-{n}"))
+    personal = ticket(9, owner=pid, assignee_kind="persona", subject_ref=f"persona:{pid}",
+                      meeting_type="MT-2", action_state="accepted")
+    rows.append((personal, "note-personal-9"))
+    research["tickets"], research["notes"] = {}, {}
+    for t, nid in rows:
+        digest_value = "digest-" + nid
+        t["review_decision"] = {"decision": "accept", "reason": "ok", "review_source": "mtg-x"}
+        t["evidence_refs"] = [{"kind": "research_note", "artifact_id": nid, "checksum": digest_value}]
+        research["tickets"][t["ticket_id"]] = t
+        research["notes"][nid] = {"note_id": nid, "title": nid, "body": nid,
+                                  "_meeting_binding": {"tenant_id": "tenant-a", "ticket_id": t["ticket_id"],
+                                                       "actor_id": "persona-pool-cycle"},
+                                  "_meeting_digest": digest_value}
+    monkeypatch.setattr(controller.owners, "_action_evidence",
+                        lambda p_, ref, *a, **k: {"kind": ref["kind"], "artifact_id": ref["artifact_id"],
+                                                  "checksum": ref["checksum"], "excerpt": "x"})
+    observed = controller.owners.observe_meeting_actions(persona, {})
+    ids = [r["ticket_id"] for r in observed["verified_results"]]
+    assert not observed["unavailable"], observed["unavailable"]
+    assert len(ids) == 4 and personal["ticket_id"] in ids
+    assert observed["pending_pages"]["verified_results"] is True
+    assert observed["cursors"].get("verified_results")
 
 
 def test_mt1_pool_series_human_and_persona_results_reach_decide_with_zero_semantic_hits(action_system, monkeypatch):
