@@ -2775,3 +2775,98 @@ def test_adapter_listing_filter_skips_unlisted_and_counts_and_rollback_restores(
     assert len(off.records_from_payload("tw_price_daily", "TWSE", payload, trace_id="t")) == 3
     # other datasets are never filtered by the price listing rule
     assert TaiwanOfficialMarketDatasetAdapter(max_records=10).records_from_payload("tw_price_daily", "TWSE", payload, trace_id="t")
+
+
+def test_bounded_cash_job_parameters_preserve_row_dates_and_leave_older_row_pending(
+    cash_priorities, tmp_path
+) -> None:
+    """TW-OFFICIAL-PENDING-CASH-REQUEST-BINDING-20261204: run_date in job_parameters never stamps as_of_date."""
+    from services.source_ingestion.market_data_storage import _date_for_record
+    from services.source_ingestion.tests.test_tw_close_reconcile import DAILY_QUOTES_URL, _collector_records, _row
+
+    request = _two_venue_cash_request(("TWSE", "TPEx"), tpex_codes=(*map(str, range(4001, 4105)), "4563", "6488", "8069"))
+    # Simulate 8069.TPEX returning only an older official session (2026-06-22) while 4563 & 6488 return 2026-06-23.
+    for row in request["payloads"]["TPEx"]:
+        if row["SecuritiesCompanyCode"] == "8069":
+            row["Date"] = "1150622"
+
+    job_parameters = {
+        "schema_version": "active_universe_ingest_job.v1",
+        "connector_id": "tw-twse-tpex-official-market",
+        "dataset": "tw_price_daily",
+        "run_date": "2026-06-23",
+        "symbols": ["4563.TPEX", "6488.TPEX", "8069.TPEX"],
+    }
+    records = execute_provider_owned_adapter(
+        connector=TaiwanOfficialMarketDatasetAdapter(max_records=100).connector(),
+        fetch={
+            "adapter": "TaiwanOfficialMarketDatasetAdapter",
+            "adapter_config": {"max_records": 100},
+            "request": request,
+            "max_records": 100,
+        },
+        job_parameters=job_parameters,
+        trace_id="trace-pending-cash-job-params",
+    )
+    assert len(records) == 100
+    for rec in records:
+        row_date = str(rec.metadata["normalized_row"]["date"])
+        assert "as_of_date" not in rec.metadata
+        assert _date_for_record(rec) == row_date
+        assert rec.metadata["ingest_job"]["run_date"] == "2026-06-23"
+
+    older_8069 = next(r for r in records if r.metadata["symbol_canonical"] == "8069.TPEX")
+    assert older_8069.metadata["normalized_row"]["date"] == "2026-06-22"
+    assert older_8069.metadata["event_time"] == "2026-06-22"
+
+    # Persist into snapshot store holding provisional 2026-06-23 closes for all 3 TPEx symbols:
+    # 4563 & 6488 reconcile to official; 8069 keeps its 2026-06-23 collector close truthfully pending.
+    store = LatestMarketSnapshotStore(tmp_path / "snapshots.jsonl")
+    for sym in ("4563.TPEX", "6488.TPEX", "8069.TPEX"):
+        code = sym.rsplit(".", 1)[0]
+        store.append_normalized_records(
+            _collector_records(
+                tmp_path,
+                [{**_row("2026-06-23", 999.0, url=DAILY_QUOTES_URL), "symbol": code, "exchange": "TPEX"}],
+                source_id="collector-tw-tpex-price-history",
+            ),
+            ingest_run_id=f"collector-{code}",
+            observed_at="2026-06-23T07:00:00Z",
+        )
+    store.append_normalized_records(records, ingest_run_id="official-bound", observed_at="2026-06-24T01:00:00Z")
+    reloaded = LatestMarketSnapshotStore(store.path)
+    for reconciled_sym in ("4563.TPEX", "6488.TPEX"):
+        snap = reloaded.get(reconciled_sym)
+        assert snap.closes[-1] == 118.5
+        assert not snap.lineage.get("collector_close")
+        comp = snap.to_public_dict()["close_reconciliation"]
+        assert comp["compared"] == 1 and comp["mismatched"] == 1 and comp["mismatches"][0]["kept"] == "official"
+    pending_snap = reloaded.get("8069.TPEX")
+    assert any(entry.get("trade_date") == "2026-06-23" for entry in (pending_snap.lineage.get("collector_close") or []))
+    assert pending_snap.closes[-1] == 999.0
+
+
+def test_bounded_cash_job_parameters_suspended_pending_symbol_raises_typed_error(cash_priorities) -> None:
+    """A suspended/unavailable requested pending symbol fails with typed SourceEvidenceError."""
+    request = _two_venue_cash_request(("TWSE", "TPEx"), tpex_codes=(*map(str, range(4001, 4105)), "4563", "6488", "8069"))
+    for row in request["payloads"]["TPEx"]:
+        if row["SecuritiesCompanyCode"] == "8069":
+            row["Close"] = "---"
+
+    with pytest.raises(SourceEvidenceError, match="requested Taiwan daily symbols: 8069.TPEX"):
+        execute_provider_owned_adapter(
+            connector=TaiwanOfficialMarketDatasetAdapter(max_records=100).connector(),
+            fetch={
+                "adapter": "TaiwanOfficialMarketDatasetAdapter",
+                "adapter_config": {"max_records": 100},
+                "request": request,
+                "max_records": 100,
+            },
+            job_parameters={
+                "connector_id": "tw-twse-tpex-official-market",
+                "dataset": "tw_price_daily",
+                "run_date": "2026-06-23",
+                "symbols": ["4563.TPEX", "6488.TPEX", "8069.TPEX"],
+            },
+            trace_id="trace-suspended-pending",
+        )

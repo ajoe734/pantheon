@@ -3947,6 +3947,10 @@ def _verify_research_readonly_ensure_authority(
             expected_snapshot_id=str(snapshot_id or "").strip(),
         )
     except PersonaToolBrokerRefusal as exc:
+        if exc.status_code >= 500:
+            raise RuntimeError(
+                f"persona_owner_unavailable_for_research_readonly_ensure:{exc.message or exc.reason}"
+            ) from exc
         raise ValueError(
             f"research_readonly_owner_authorization_denied:{exc.message or exc.reason}"
         ) from exc

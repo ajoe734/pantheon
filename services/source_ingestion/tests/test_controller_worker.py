@@ -4765,3 +4765,159 @@ def test_regular_due_price_keeps_priority_after_previous_session_completed():
                            newest_session_pending=False, last_success_at='2026-11-29T10:00:00Z')
     h = _rc2_collector_item(holiday, last_success_at='2026-11-28T00:00:00Z')
     assert limit_collector_pull_batch({'connectors': [p, h]}, [price, holiday], limit=1) == [price]
+
+
+def test_active_universe_schedule_binds_pending_cash_symbols_through_runtime_and_reconciles(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TW-OFFICIAL-PENDING-CASH-REQUEST-BINDING-20261204: active-universe/schedule -> run-scheduled -> reconcile."""
+    from dataclasses import replace as dc_replace
+    from fastapi.testclient import TestClient
+    from services.source_ingestion import runtime as rt_mod
+    from services.source_ingestion.active_universe import DEFAULT_SOURCE_UPDATE_RULES
+    from services.source_ingestion.main import create_app
+    from services.source_ingestion.connectors.taiwan_official import TaiwanOfficialMarketDatasetAdapter
+    from services.source_ingestion.tests.test_taiwan_official_connectors import _two_venue_cash_request
+    from services.source_ingestion.tests.test_tw_close_reconcile import (
+        DAILY_QUOTES_URL,
+        MI_INDEX_URL,
+        _collector_records,
+        _row,
+    )
+
+    monkeypatch.setenv("SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS", "2330.TWSE,2317.TWSE,0050.TWSE")
+    monkeypatch.delenv("SOURCE_INGEST_TW_HISTORY_SYMBOLS", raising=False)
+    token = "test-controller-token-pending-cash-0123456789"
+    monkeypatch.setenv("SOURCE_INGEST_CONTROLLER_TOKEN", token)
+
+    def forbidden_fetch(*args, **kwargs):
+        raise AssertionError("live provider fetch must not be called in offline binding test")
+
+    monkeypatch.setattr(TaiwanOfficialMarketDatasetAdapter, "fetch_payload", forbidden_fetch)
+    monkeypatch.setattr(TaiwanOfficialMarketDatasetAdapter, "fetch_price_history_records", forbidden_fetch)
+
+    data_dir = tmp_path / "runtime-cash-binding"
+    monkeypatch.setenv("SOURCE_INGEST_DATA_DIR", str(data_dir))
+    runtime = rt_mod.SourceIngestionRuntime(data_dir=data_dir)
+    runtime.snapshot_universe.stop_background_sweeps()
+    client = TestClient(create_app(runtime))
+    headers = {"Authorization": f"Bearer {token}"}
+
+    # Configure official market connector with supplied offline two-venue cash payloads (>100 TPEx rows).
+    desired = ("4563.TPEX", "6488.TPEX", "8069.TPEX")
+    active_paper = ("2330.TWSE", "2317.TWSE", "0050.TWSE")
+    cash_req = _two_venue_cash_request(
+        ("TWSE", "TPEx"),
+        tpex_codes=(*map(str, range(4001, 4105)), "4563", "6488", "8069"),
+        max_records=100,
+    )
+    from services.source_ingestion.api_models import ConfigureConnectorRequest
+
+    adapter = TaiwanOfficialMarketDatasetAdapter(max_records=100)
+    conn_dict = adapter.connector().to_dict()
+    conn_dict.pop("schema_version", None)
+    fetch_cfg = {
+        "mode": "provider_owned_adapter",
+        "adapter": "TaiwanOfficialMarketDatasetAdapter",
+        "adapter_config": {"max_records": 100},
+        "request": cash_req,
+        "max_records": 100,
+    }
+    runtime._configure_connector(ConfigureConnectorRequest(connector=conn_dict, fetch=fetch_cfg))
+    runtime.schedule_config_store.upsert_schedule(
+        "tw-twse-tpex-official-market",
+        interval_seconds=86400,
+        enabled=True,
+    )
+
+    # Seed provisional collector closes for both active Paper and monitored TPEx symbols.
+    for sym in (*active_paper, *desired):
+        venue = sym.rsplit(".", 1)[1]
+        provisional = _collector_records(
+            tmp_path,
+            [
+                {
+                    **_row("2026-06-23", 999.0, url=MI_INDEX_URL if venue == "TWSE" else DAILY_QUOTES_URL),
+                    "symbol": sym.rsplit(".", 1)[0],
+                    "exchange": venue,
+                }
+            ],
+            source_id=f"collector-tw-{'twse' if venue == 'TWSE' else 'tpex'}-price-history",
+        )
+        runtime.latest_market_snapshot_store.append_normalized_records(
+            provisional, ingest_run_id=f"collector-{sym}", observed_at="2026-06-23T07:00:00Z"
+        )
+
+    # Enqueue exact same-session pending monitored TPEx symbols through existing active-universe/schedule.
+    rule = next(
+        r
+        for r in DEFAULT_SOURCE_UPDATE_RULES
+        if r.connector_id == "tw-twse-tpex-official-market" and r.dataset == "tw_price_daily"
+    )
+    rule = dc_replace(rule, max_symbols_per_run=100)
+    enq_resp = client.post(
+        "/api/source-ingest/active-universe/schedule",
+        json={
+            "members": [
+                {
+                    "symbol": sym,
+                    "tier": "core_universe",
+                    "market": "TW",
+                    "reason": "collector_close_pending_official",
+                    "metadata": {"mode": "paper", "status": "active"},
+                }
+                for sym in desired
+            ],
+            "rules": [rule.to_dict()],
+            "run_date": "2026-06-23",
+            "default_max_symbols_per_job": 100,
+            "enqueue": True,
+        },
+        headers=headers,
+    )
+    assert enq_resp.status_code == 200, enq_resp.text
+    enq_body = enq_resp.json()
+    assert len(enq_body["enqueued"]) == 1
+    assert enq_body["enqueued"][0]["job_parameters"]["symbols"] == list(desired)
+
+    # Run one scheduled bounded tick exclusively for tw-twse-tpex-official-market.
+    run_resp = client.post(
+        "/api/source-ingest/run-scheduled",
+        json={
+            "max_concurrency": 1,
+            "force_connector_ids": ["tw-twse-tpex-official-market"],
+            "exclusive_connector_ids": ["tw-twse-tpex-official-market"],
+        },
+        headers=headers,
+    )
+    assert run_resp.status_code == 200, run_resp.text
+    run_body = run_resp.json()
+    assert len(run_body["ran"]) == 1
+    assert run_body["failed"] == []
+    readback_resp = client.get(
+        "/api/source-ingest/controller/readback?connector_id=tw-twse-tpex-official-market&dataset=tw_price_daily"
+    )
+    assert readback_resp.status_code == 200, readback_resp.text
+    readback_body = readback_resp.json()
+    assert readback_body["frontier_backlog"] == 0
+    conn_rb = next(c for c in readback_body["connectors"] if c["connector_id"] == "tw-twse-tpex-official-market")
+    assert conn_rb["latest_source_record"]["metadata"]["venue"] == "TWSE"
+    assert conn_rb["latest_source_record"]["metadata"].get("calendar_evidence")
+
+    # Verify all 3 monitored TPEx symbols reconciled (official wins) and active Paper history preserved.
+    for sym in desired:
+        snap = runtime.latest_market_snapshot_store.get(sym)
+        assert snap is not None
+        assert snap.closes[-1] == 118.5
+        assert not snap.lineage.get("collector_close")
+        comp = snap.to_public_dict()["close_reconciliation"]
+        assert comp["compared"] == 1 and comp["agreed"] == 0 and comp["mismatched"] == 1
+        assert comp["mismatches"][0]["kept"] == "official"
+        assert comp["mismatches"][0]["reason_code"] == "collector_close_mismatch"
+    for sym in active_paper:
+        snap = runtime.latest_market_snapshot_store.get(sym)
+        assert snap is not None
+        assert snap.closes[-1] == 11.23
+        assert len(snap.closes) == 32
+        assert not snap.lineage.get("collector_close")
