@@ -175,6 +175,7 @@ class _FakeV2SourceManagementClient(SourceManagementClient):
         *,
         source_kind: Optional[str] = None,
         lifecycle_state: Optional[str] = None,
+        include_state: bool = False,
     ) -> Dict[str, Any]:
         self.calls["list_sources"] += 1
         rows = list(self._sources)
