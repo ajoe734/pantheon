@@ -102,7 +102,7 @@ _COCKPIT_READ_PATHS = frozenset(
     "/bff/management/" + suffix for suffix in (
         "cockpit", "portfolio-book", "persona-league", "persona-league/rankings",
         "quarterly-ranking", "quarterly-ranking/formula", "persona-fleet",
-        "trading-pulse", "trading-pulse/rankings",
+        "trading-pulse", "trading-pulse/rankings", "shell-summary",
     )
 )
 
@@ -554,7 +554,7 @@ def cached_owner_call(key: Any, fn: Any) -> Any:
             # request keys (which may hold mutable command state).
             reusable = isinstance(key, tuple) and key and key[0] in {
                 "http_records", "pcr_personas", "pcr_bindings", "pcr_runtime_bindings",
-                "pcr_pools", "pcr_plans",
+                "pcr_pools", "pcr_plans", "approval_records", "evo_records", "incidents_list",
                 "rsp_sessions", "rsp_cap_snaps", "rsp_paper_monitoring",
                 "rsp_strategy_persona_binding_counts", "persona_records_merged",
             }
@@ -813,6 +813,9 @@ def _evolution_http_get(url: str, caller_token: str, tenant_id: str) -> Any:
 
 
 def read_evolution_records(url_builder, path, key=None):
+    if cockpit_read_reuse.get() and path == DECIDABLE_EVOLUTION_QUERY_PATH:
+        return [r for r in read_evolution_records(url_builder, "/api/evolution/proposals", key)
+                if str(r.get("decision_state") or "").lower() in DECIDABLE_EVOLUTION_STATES]
     auth = authorization.get()
     if not auth:
         raise RuntimeError("Owner reads require the caller's authorization")
@@ -894,6 +897,12 @@ DECIDABLE_EVOLUTION_QUERY_PATH = "/api/evolution/proposals?decision_state=review
 
 
 def pending_approval_records():
+    if cockpit_read_reuse.get() and approval_records is _DEFAULT_APPROVAL_RECORDS:
+        # Match the owner's decision_state query, then its pending_only filter.
+        # Reviewed/in_review/pending aliases are not owner states in that query.
+        return [r for r in approval_records()
+                if str(r.get("decision_state") or r.get("state") or "").lower()
+                in approval_owner.OWNER_PENDING_DECISION_STATES]
     if approval_records is not _DEFAULT_APPROVAL_RECORDS:
         return [
             r
@@ -924,7 +933,7 @@ def approval_records_by_ids(decision_ids):
     )
     if not clean_ids:
         return []
-    if approval_records is not _DEFAULT_APPROVAL_RECORDS:
+    if cockpit_read_reuse.get() or approval_records is not _DEFAULT_APPROVAL_RECORDS:
         want = set(clean_ids)
         return [
             r

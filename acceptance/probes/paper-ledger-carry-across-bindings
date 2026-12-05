@@ -30,6 +30,36 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 DEFAULT_RUNTIMES = ("rt-3b65a843", "rt-3252fa75", "rt-ad81501b")
 MAX_INPUT_BYTES = 32 * 1024 * 1024
+CURRENT_BINDING_STATUSES = frozenset({"active", "paused"})
+TERMINAL_BINDING_STATUSES = frozenset({"retired", "failed"})
+
+
+def select_current_paper_binding(catalog, runtime_id):
+    """Select the single active or paused paper binding; all other bindings of runtime_id must be terminal."""
+    if not isinstance(catalog, list):
+        raise ValueError("paper_account_probe_active_binding_ambiguous")
+    runtime_bindings = []
+    for binding in catalog:
+        if not isinstance(binding, dict):
+            raise TypeError("paper_account_probe_invalid_binding")
+        if binding.get("runtime_id") == runtime_id:
+            runtime_bindings.append(binding)
+    current = [
+        binding for binding in runtime_bindings
+        if binding.get("deployment_mode") == "paper"
+        and binding.get("status") in CURRENT_BINDING_STATUSES
+    ]
+    if len(current) != 1:
+        raise ValueError("paper_account_probe_active_binding_ambiguous")
+    selected = current[0]
+    if not isinstance(selected.get("binding_id"), str) or not selected["binding_id"]:
+        raise ValueError("paper_account_probe_active_binding_ambiguous")
+    for other in runtime_bindings:
+        if other is selected:
+            continue
+        if other.get("status") not in TERMINAL_BINDING_STATUSES:
+            raise ValueError("paper_account_probe_active_binding_ambiguous")
+    return selected
 
 
 def owner_json(url, token, tenant):
@@ -49,13 +79,10 @@ def owner_snapshot(runtime_manager_url, telemetry_url, runtime_ids):
                          os.getenv('PANTHEON_RUNTIME_MANAGER_TOKEN', ''), tenant)['bindings']
     histories = {}
     for runtime_id in runtime_ids:
-        live = [b for b in catalog if b.get('runtime_id') == runtime_id
-                and b.get('status') == 'active' and b.get('deployment_mode') == 'paper']
-        if len(live) != 1:
-            raise ValueError('paper_account_probe_active_binding_ambiguous')
+        binding = select_current_paper_binding(catalog, runtime_id)
         histories[runtime_id] = owner_json(
             telemetry_url.rstrip('/') + '/api/telemetry/paper-accounts/' + quote(runtime_id, safe='')
-            + '/history?' + urlencode({'binding_id': live[0]['binding_id']}),
+            + '/history?' + urlencode({'binding_id': binding['binding_id']}),
             os.getenv('PANTHEON_TELEMETRY_SERVICE_TOKEN', ''), tenant)
     return {'bindings': catalog, 'histories': histories}
 
@@ -76,11 +103,7 @@ def audit(snapshot, state_root, runtime_ids):
     results = []
     catalog = snapshot["bindings"]
     for runtime_id in runtime_ids:
-        active = [binding for binding in catalog if binding.get("runtime_id") == runtime_id
-                  and binding.get("status") == "active" and binding.get("deployment_mode") == "paper"]
-        if len(active) != 1:
-            raise ValueError("paper_account_probe_active_binding_ambiguous")
-        binding = active[0]
+        binding = select_current_paper_binding(catalog, runtime_id)
         identity = paper_account_identity(binding)
         lineage = verified_paper_account_lineage(binding, catalog)
         ids = [item["binding_id"] for item in lineage]
@@ -125,6 +148,7 @@ def audit(snapshot, state_root, runtime_ids):
         if ledger.get("holdings") != positions:
             raise ValueError("paper_account_probe_holdings_mismatch")
         results.append({"runtime_id": runtime_id, "binding_id": ids[-1],
+                        "binding_status": binding["status"],
                         "fill_count": ledger["fill_count"], "status": "passed"})
     return results
 

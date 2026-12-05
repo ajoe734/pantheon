@@ -4745,15 +4745,18 @@ def worker_process_generation_is_current(worker: Mapping[str, Any]) -> bool:
 
 
 def normalize_pr_url(config: dict[str, Any], url: str | None) -> str | None:
-    if not url:
+    if not isinstance(url, str):
+        return None
+    cleaned = url.strip()
+    if not cleaned:
         return None
     repo = str(repository_slug(config, "pantheon") or "").strip()
     if not repo:
-        return url
+        return cleaned
     expected = f"github.com/{repo}/"
-    if "github.com/" in url and expected not in url:
+    if "github.com/" in cleaned and expected not in cleaned:
         return None
-    return url
+    return cleaned
 
 
 def canonical_agent_name(config: dict[str, Any], value: str | None) -> str:
@@ -4990,10 +4993,17 @@ def update_from_log(
             if normalized.get("stop_reason") == "tool_deferred":
                 worker["status"] = "waiting_approval"
                 worker["deferred_tool_use"] = normalized.get("deferred_tool_use")
-            if normalized.get("pr_url") and not worker.get("pr_url"):
-                worker["pr_url"] = normalize_pr_url(config, normalized.get("pr_url"))
-                worker["pr_url_source"] = "result_payload"
-                worker["prepared_review_head"] = True
+            raw_pr_url = normalized.get("pr_url")
+            has_structured_pr_url = (
+                bool(normalize_pr_url(config, worker.get("pr_url")))
+                and str(worker.get("pr_url_source") or "") == "result_payload"
+            )
+            if raw_pr_url and not has_structured_pr_url:
+                normalized_pr_url = normalize_pr_url(config, raw_pr_url)
+                if normalized_pr_url:
+                    worker["pr_url"] = normalized_pr_url
+                    worker["pr_url_source"] = "result_payload"
+                    worker["prepared_review_head"] = True
             if normalized.get("session_url") and not worker.get("session_url"):
                 worker["session_url"] = normalized.get("session_url")
             usage = normalized.get("usage")
@@ -5032,10 +5042,16 @@ def update_from_log(
     if not worker.get("pr_url"):
         for url in URL_PATTERN.findall(content):
             if "/pull/" in url:
-                worker["pr_url"] = normalize_pr_url(config, url)
-                worker["pr_url_source"] = "log_scrape"
-                break
-    worker["pr_url"] = normalize_pr_url(config, worker.get("pr_url"))
+                scraped_pr_url = normalize_pr_url(config, url)
+                if scraped_pr_url:
+                    worker["pr_url"] = scraped_pr_url
+                    worker["pr_url_source"] = "log_scrape"
+                    break
+    normalized_worker_pr_url = normalize_pr_url(config, worker.get("pr_url"))
+    worker["pr_url"] = normalized_worker_pr_url
+    if not normalized_worker_pr_url:
+        worker.pop("pr_url_source", None)
+        worker.pop("prepared_review_head", None)
     if not worker.get("session_url"):
         for url in URL_PATTERN.findall(content):
             if "/agent" in url or "/sessions/" in url:
@@ -9653,9 +9669,10 @@ def worker_prepared_review_head(worker: dict[str, Any]) -> bool:
     """
     if not str(worker.get("pr_url") or "").strip():
         return False
-    if worker.get("prepared_review_head") is not True and str(
-        worker.get("pr_url_source") or ""
-    ) != "result_payload":
+    pr_url_source = str(worker.get("pr_url_source") or "").strip()
+    if pr_url_source == "log_scrape":
+        return False
+    if worker.get("prepared_review_head") is not True and pr_url_source != "result_payload":
         return False
     dispatch_reason = str((worker.get("request_snapshot") or {}).get("reason") or "").strip()
     return dispatch_reason in {
@@ -18197,8 +18214,20 @@ def _run_reserved_worktree_prunes(
 ) -> bool:
     """Prune ordinary orphaned and inactive worker worktrees."""
 
-    changed = prune_orphan_worktrees(config, state, sweep_worker_temp=True)
-    return cleanup_inactive_worker_worktrees(config, state) or changed
+    changed = prune_orphan_worktrees(
+        config,
+        state,
+        sweep_worker_temp=True,
+        reclaim_codex_catalog=True,
+    )
+    return (
+        cleanup_inactive_worker_worktrees(
+            config,
+            state,
+            reclaim_codex_catalog=True,
+        )
+        or changed
+    )
 
 
 def _finalize_runtime_cycle_locked(

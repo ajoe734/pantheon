@@ -3851,6 +3851,7 @@ class ManagementService:
             return items, surface
         return items, {"status": "ok", "source": "bff_composed"}
 
+    @request_read_scope()
     def build_shell_summary_counts(self, ttl_seconds: float = 5.0) -> Dict[str, Any]:
         now_str = self._utc_now()
         now_mono = time.monotonic()

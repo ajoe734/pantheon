@@ -2,7 +2,7 @@
   "task_id": "BFF-TEST-ARCH-001",
   "version": "2.0",
   "description": "BFF test architecture inventory. imports_main / disposition are derived from a live AST scan of the tests on disk (see test_bff_test_architecture.py), not self-reported. live_scan_non_whitelisted_main_importer_ceiling is the process-controlled cap on non-whitelisted BFF main importers; it may only be lowered in a PR.",
-  "total_test_files": 422,
+  "total_test_files": 424,
   "migrated_in_task_count": 33,
   "composition_allowlist": [
     "auth/test_composition_root_smoke.py",
@@ -102,7 +102,7 @@
     "application": 193,
     "composition": 19,
     "hosted": 12,
-    "router": 131
+    "router": 133
   },
   "main_by_layer": {
     "composition": 14,
@@ -110,7 +110,7 @@
     "hosted": 1
   },
   "disposition_summary": {
-    "DECOUPLED": 343,
+    "DECOUPLED": 345,
     "MIGRATED": 45,
     "ALLOWLIST": 21
   },
@@ -3075,6 +3075,20 @@
       "imports_main": false,
       "disposition": "DECOUPLED",
       "rationale": "Event-controlled shared owner read deadline isolation, narrow-port unavailability, and eight-request concurrent cockpit roster proofs; no main imports."
+    },
+    {
+      "file": "tests/test_control_room_cpu_inventory.py",
+      "layer": "router",
+      "imports_main": false,
+      "disposition": "DECOUPLED",
+      "rationale": "BFF-CONTROL-ROOM-CPU-INVENTORY-20261204: measurement-only calibrated six-read control-room CPU/owner-read/payload inventory extending test_cockpit_hosted_scale_routes.py with opt-in profiler and zero main imports."
+    },
+    {
+      "file": "tests/test_control_room_borrowed_reads.py",
+      "layer": "router",
+      "imports_main": false,
+      "disposition": "DECOUPLED",
+      "rationale": "Hosted-shape borrowed GET mutation audit, retention caps, owner filter parity and opt-in exact-baseline paired CPU; no main import."
     }
   ],
   "live_scan_non_whitelisted_main_importer_ceiling": 0,

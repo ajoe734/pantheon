@@ -2630,8 +2630,129 @@ def finmind_coverage(records, expected, *, accept):
     wanted = [finmind_bare_symbol(item) for item in expected]
     missing = [item for item in dict.fromkeys(wanted) if item not in covered]
     return seen, missing, sorted(covered), sorted(partial_missing)
+
+
+def load_monitored_close_snapshots(snap_path_raw=None):
+    """Read-only collector_close lineage strictly for governed SnapshotUniverse members.
+
+    Never instantiates LatestMarketSnapshotStore (avoids compaction/seeding), never touches
+    universe recency, and never scans snapshots outside SnapshotUniverse membership.
+    """
+    import fcntl
+    import json as _json
+    import os as _os
+    import sqlite3 as _sqlite3
+    from pathlib import Path as _Path
+    from services.source_ingestion.requirement_state import (
+        DAILY_SNAPSHOT_DATASET,
+        MARKET_SNAPSHOT_STORE_ENV,
+        _market_snapshots_from_lines,
+        _snapshot_from_row,
+    )
+    from services.source_ingestion.snapshot_universe import STATE_SCHEMA_VERSION, member_key
+
+    raw_path = (
+        str(snap_path_raw or "").strip()
+        or str(_os.environ.get("SOURCE_INGEST_LATEST_MARKET_SNAPSHOT_PATH") or "").strip()
+        or "/data/source-ingest/latest_market_snapshots.jsonl"
+    )
+    snap_path = _Path(raw_path)
+    universe_path = snap_path.with_name(snap_path.name + ".universe.json")
+    if not universe_path.is_file():
+        return {"universe_state": "missing", "monitored_snapshots": {}}
+    try:
+        data = _json.loads(universe_path.read_text(encoding="utf-8"))
+        members = data.get("members") if isinstance(data, dict) else None
+        if data.get("schema_version") != STATE_SCHEMA_VERSION or not isinstance(members, dict):
+            return {"universe_state": "unreadable", "monitored_snapshots": {}}
+    except Exception:
+        return {"universe_state": "unreadable", "monitored_snapshots": {}}
+    member_keys = {str(k).strip().upper() for k in members if str(k).strip()}
+    if not member_keys:
+        return {"universe_state": "ready", "monitored_snapshots": {}}
+    candidate_symbols = set()
+    for raw_key, entry in members.items():
+        key = str(raw_key).strip().upper()
+        if not key:
+            continue
+        candidate_symbols.update((key, f"{key}.TWSE", f"{key}.TPEX", f"{key}.TW", f"{key}.TWO"))
+        if isinstance(entry, dict):
+            sym_val = str(entry.get("symbol") or "").strip().upper()
+            if sym_val:
+                candidate_symbols.add(sym_val)
+    mode = str(_os.environ.get(MARKET_SNAPSHOT_STORE_ENV) or "journal").strip().lower()
+    sqlite_path = _Path(str(snap_path) + ".current.sqlite3")
+    matched = []
+    try:
+        if mode in ("sqlite", "dual") and sqlite_path.is_file():
+            conn = _sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True, timeout=5.0)
+            try:
+                ordered_candidates = sorted(candidate_symbols)
+                rows = []
+                for idx in range(0, len(ordered_candidates), 200):
+                    chunk = ordered_candidates[idx : idx + 200]
+                    placeholders = ",".join("?" for _ in chunk)
+                    rows.extend(
+                        conn.execute(
+                            f"SELECT symbol, digest, record, observed_at FROM snapshot_current "
+                            f"WHERE dataset=? AND symbol IN ({placeholders})",
+                            (DAILY_SNAPSHOT_DATASET, *chunk),
+                        ).fetchall()
+                    )
+            finally:
+                conn.close()
+            for sym, digest, blob, observed_at in rows:
+                if member_key(sym) in member_keys:
+                    matched.append(
+                        _snapshot_from_row(
+                            (str(sym), DAILY_SNAPSHOT_DATASET),
+                            (str(digest), bytes(blob), str(observed_at)),
+                        )
+                    )
+        elif snap_path.is_file():
+            with snap_path.open("rb") as handle:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
+                try:
+                    lines = handle.read().decode("utf-8").splitlines()
+                finally:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            loaded = _market_snapshots_from_lines(lines, path=snap_path)
+            for (sym, ds), snap in loaded.items():
+                if ds == DAILY_SNAPSHOT_DATASET and member_key(sym) in member_keys:
+                    matched.append(snap)
+    except Exception:
+        return {"universe_state": "unreadable", "monitored_snapshots": {}}
+    monitored = {}
+    for snap in matched:
+        pub = snap.to_public_dict()
+        cc = (pub.get("lineage") or {}).get("collector_close") or []
+        if not cc:
+            continue
+        sym_key = str(pub.get("symbol") or snap.symbol).upper()
+        monitored[sym_key] = {
+            "symbol": sym_key,
+            "event_time": pub.get("event_time"),
+            "observed_at": pub.get("observed_at"),
+            "lineage": {"collector_close": cc},
+        }
+    return {"universe_state": "ready", "monitored_snapshots": monitored}
 # --- END_SHARED_TW_REFRESH_HELPERS ---
 SHARED_TW_REFRESH_HELPERS_PY
+}
+
+# Reads collector_close lineage only for already-governed SnapshotUniverse members inside the
+# running source-ingest container (read-only: no broad scan, no _touch, no seeding, no writes).
+fetch_tw_monitored_close_snapshots() {
+  local out_path="$1" cid=""
+  cid="$(docker compose -p pantheon -f docker-compose.yml ps -q source-ingest 2>/dev/null | head -n1 || true)"
+  [[ -n "${cid}" ]] || return 1
+  {
+    emit_taiwan_refresh_shared_helpers
+    cat <<'TW_MONITORED_CLOSE_PY'
+import json
+print(json.dumps(load_monitored_close_snapshots(), sort_keys=True))
+TW_MONITORED_CLOSE_PY
+  } | docker exec -i "${cid}" python3 - >"${out_path}" 2>/dev/null || return 1
 }
 
 # Reads FinMind broker coverage records through the real strict JWT/tenant
@@ -2800,12 +2921,16 @@ BROKER_WHOLE_MARKET_PY
 }
 
 check_taiwan_refresh_preflight() {
-  local force="${1:-false}" finmind_records_file=""
+  local force="${1:-false}" finmind_records_file="" monitored_close_file=""
   if [[ "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID:-}" == "tw-finmind-broker-daily-report" ]]; then
     finmind_records_file="$(mktemp)"
     fetch_finmind_source_records "${finmind_records_file}" || { rm -f "${finmind_records_file}"; finmind_records_file=""; }
+  elif [[ ( -z "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID:-}" || "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID:-}" == "tw-twse-tpex-official-market" ) && ( -z "${SOURCE_INGEST_BOUNDED_DATASET:-}" || "${SOURCE_INGEST_BOUNDED_DATASET:-}" == "tw_price_daily" ) ]]; then
+    monitored_close_file="$(mktemp)"
+    fetch_tw_monitored_close_snapshots "${monitored_close_file}" || { rm -f "${monitored_close_file}"; monitored_close_file=""; }
   fi
   FINMIND_SOURCE_RECORDS_PATH="${finmind_records_file}" \
+    TW_MONITORED_CLOSE_SNAPSHOTS_PATH="${monitored_close_file}" \
     TW_REFRESH_SHARED_HELPERS_PY="$(emit_taiwan_refresh_shared_helpers)" \
     python3 - "${force}" <<'PREFLIGHT_PY'
 import json, os, sys, urllib.error, urllib.parse, urllib.request
@@ -2895,10 +3020,204 @@ for symbol in symbols:
     except Exception as exc:
         emit("error", reason="preflight_failed", detail=str(exc))
 
+is_official_cash = connector_id == "tw-twse-tpex-official-market" and bounded_dataset == "tw_price_daily"
+OFFICIAL_PUBLISH_TIME = time(7, 0)  # Taipei, morning after the session; 07:30 refresh is past it
+OFFICIAL_PENDING_LOOKBACK_DAYS = 7
+
+
+def _load_monitored_close_snaps():
+    if not is_official_cash:
+        return {}
+    monitored_path = os.environ.get("TW_MONITORED_CLOSE_SNAPSHOTS_PATH", "").strip()
+    if monitored_path:
+        try:
+            with open(monitored_path, encoding="utf-8") as mf:
+                payload = json.load(mf)
+            if isinstance(payload, dict) and isinstance(payload.get("monitored_snapshots"), dict):
+                return payload["monitored_snapshots"]
+        except Exception:
+            pass
+    local_snap_path = os.environ.get("SOURCE_INGEST_LATEST_MARKET_SNAPSHOT_PATH", "").strip()
+    if local_snap_path:
+        try:
+            payload = load_monitored_close_snapshots(local_snap_path)
+            if isinstance(payload, dict) and isinstance(payload.get("monitored_snapshots"), dict):
+                return payload["monitored_snapshots"]
+        except Exception:
+            pass
+    return {}
+
+
+def _canonical_pending_symbol(raw_symbol, collector_source_id=""):
+    from services.source_ingestion.connectors.taiwan_official import canonical_taiwan_equity_symbol
+
+    text = str(raw_symbol or "").strip().upper()
+    if not text:
+        return None
+    if "." not in text:
+        src = str(collector_source_id or "").upper()
+        if ":TPEX:" in src or src.endswith(":TPEX") or "TPEX" in src:
+            text = f"{text}.TPEX"
+        elif ":TWSE:" in src or src.endswith(":TWSE") or "TWSE" in src:
+            text = f"{text}.TWSE"
+        else:
+            return None
+    try:
+        return canonical_taiwan_equity_symbol(text)
+    except Exception:
+        return None
+
+
+def _collect_pending_official(target_session):
+    if not is_official_cash or target_session is None:
+        return {}, [], {}
+    pending_official = {}
+    pending_session_symbols = set()
+    prior_session_pending = {}
+    active_canonical = set()
+    for symbol, snap in snaps:
+        if not isinstance(snap, dict):
+            continue
+        snap_sym = snap.get("symbol") or symbol
+        canonical = _canonical_pending_symbol(snap_sym) or _canonical_pending_symbol(symbol)
+        if canonical:
+            active_canonical.add(canonical)
+        for entry in ((snap.get("lineage") or {}).get("collector_close") or []):
+            if not isinstance(entry, dict):
+                continue
+            try:
+                entry_date = date.fromisoformat(str(entry.get("trade_date"))[:10])
+            except (AttributeError, ValueError):
+                continue
+            published_at = datetime.combine(entry_date + timedelta(days=1), OFFICIAL_PUBLISH_TIME, tzinfo=tz)
+            if (
+                entry_date <= target_session
+                and (target_session - entry_date).days <= OFFICIAL_PENDING_LOOKBACK_DAYS
+                and now_u >= published_at.astimezone(timezone.utc)
+            ):
+                date_key = str(entry_date)
+                pending_official.setdefault(date_key, set()).add(symbol)
+                entry_canonical = canonical or _canonical_pending_symbol(
+                    snap_sym, entry.get("collector_source_id") or ""
+                )
+                if entry_canonical:
+                    if entry_date == target_session:
+                        pending_session_symbols.add(entry_canonical)
+                    else:
+                        prior_session_pending.setdefault(date_key, set()).add(entry_canonical)
+    monitored_snaps = _load_monitored_close_snaps()
+    for sym_key in sorted(monitored_snaps):
+        snap = monitored_snaps.get(sym_key)
+        if not isinstance(snap, dict):
+            continue
+        snap_sym = snap.get("symbol") or sym_key
+        base_canonical = _canonical_pending_symbol(snap_sym) or _canonical_pending_symbol(sym_key)
+        if base_canonical and base_canonical in active_canonical:
+            continue
+        for entry in ((snap.get("lineage") or {}).get("collector_close") or []):
+            if not isinstance(entry, dict):
+                continue
+            try:
+                entry_date = date.fromisoformat(str(entry.get("trade_date"))[:10])
+            except (AttributeError, ValueError):
+                continue
+            published_at = datetime.combine(entry_date + timedelta(days=1), OFFICIAL_PUBLISH_TIME, tzinfo=tz)
+            if (
+                entry_date <= target_session
+                and (target_session - entry_date).days <= OFFICIAL_PENDING_LOOKBACK_DAYS
+                and now_u >= published_at.astimezone(timezone.utc)
+            ):
+                entry_canonical = base_canonical or _canonical_pending_symbol(
+                    snap_sym, entry.get("collector_source_id") or ""
+                )
+                if not entry_canonical or entry_canonical in active_canonical:
+                    continue
+                date_key = str(entry_date)
+                pending_official.setdefault(date_key, set()).add(entry_canonical)
+                if entry_date == target_session:
+                    pending_session_symbols.add(entry_canonical)
+                else:
+                    prior_session_pending.setdefault(date_key, set()).add(entry_canonical)
+    return (
+        pending_official,
+        sorted(pending_session_symbols),
+        {k: sorted(v) for k, v in sorted(prior_session_pending.items())},
+    )
+
+
+def _pending_official_extras(target_session):
+    pending_official, pending_session_symbols, prior_session_pending = _collect_pending_official(target_session)
+    if not pending_official:
+        return {}
+    extras = {
+        "pending_trade_dates": sorted(pending_official),
+        "pending_session_symbols": pending_session_symbols,
+    }
+    if prior_session_pending:
+        extras["prior_session_pending"] = prior_session_pending
+    return extras
+
+
+def _latest_closed_session(is_day_fn):
+    cursor = now_t.date() if now_t.time() >= time(13, 30) else now_t.date() - timedelta(days=1)
+    for _ in range(20):
+        if is_day_fn(cursor):
+            break
+        cursor -= timedelta(days=1)
+    return cursor
+
+
+def _governed_fallback_session(extra_holidays=None):
+    from services.source_ingestion.connectors.taiwan_official import governed_taiwan_calendar_evidence
+
+    known_holidays = dict(extra_holidays or {})
+
+    def _is_governed_day(day):
+        if day.weekday() >= 5:
+            return False
+        iso = day.isoformat()
+        if iso in known_holidays:
+            return False
+        ev = governed_taiwan_calendar_evidence(venue="TWSE", trade_date=iso)
+        return not (isinstance(ev, dict) and iso in (ev.get("holidays") or {}))
+
+    return _latest_closed_session(_is_governed_day)
+
+
+def _official_cash_recovery_fields(extra_holidays=None):
+    if not is_official_cash:
+        return {}
+    fallback_session = _governed_fallback_session(extra_holidays)
+    return {
+        "session_date": str(fallback_session),
+        **_pending_official_extras(fallback_session),
+    }
+
+
+def _validated_snapshot_holidays():
+    valid_holidays = {}
+    for _, snap in snaps:
+        if not isinstance(snap, dict):
+            continue
+        cal = snap.get("calendar_evidence") or (snap.get("lineage") or {}).get("calendar_evidence")
+        if not cal:
+            continue
+        c_ok, _, c_norm = validate_taiwan_calendar_evidence(cal, now_dt=now_u)
+        if c_ok and isinstance(c_norm, dict):
+            valid_holidays.update(c_norm.get("holidays") or {})
+    return valid_holidays
+
+
 if connector_id not in CHIP_CONNECTORS and any(snap is None for _, snap in snaps):
+    recovery_fields = _official_cash_recovery_fields(_validated_snapshot_holidays())
     if force:
-        emit("proceed")
-    emit("proceed", reason="snapshot_missing", symbols=[sym for sym, snap in snaps if snap is None])
+        emit("proceed", **recovery_fields)
+    emit(
+        "proceed",
+        reason="snapshot_missing",
+        symbols=[sym for sym, snap in snaps if snap is None],
+        **recovery_fields,
+    )
 
 holidays = {}
 calendars = {}
@@ -2910,34 +3229,37 @@ if connector_id in CHIP_CONNECTORS and all(snap is None for _, snap in snaps):
         emit("proceed", reason="calendar_evidence_refresh_needed", detail=str(c_err), connector_id=connector_id, dataset=bounded_dataset)
     holidays.update(c_norm.get("holidays") or {})
 else:
+    first_calendar_err = None
     for symbol, snap in snaps:
         if snap is None:
             continue
         cal = snap.get("calendar_evidence") or (snap.get("lineage") or {}).get("calendar_evidence")
         c_ok, c_err, c_norm = validate_taiwan_calendar_evidence(cal, now_dt=now_u) if cal else (False, "snapshot missing calendar evidence", None)
         if not c_ok:
-            print(f"refresh needed: existing snapshot calendar evidence unusable: {c_err}", file=sys.stderr)
-            emit("proceed", reason="calendar_evidence_refresh_needed", detail=str(c_err))
+            if first_calendar_err is None:
+                first_calendar_err = str(c_err)
+            continue
         calendars[symbol] = cal
         holidays.update(c_norm.get("holidays") or {})
+    if first_calendar_err is not None:
+        print(f"refresh needed: existing snapshot calendar evidence unusable: {first_calendar_err}", file=sys.stderr)
+        recovery_fields = _official_cash_recovery_fields(holidays)
+        emit("proceed", reason="calendar_evidence_refresh_needed", detail=first_calendar_err, **recovery_fields)
 
 def is_session_day(day):
     return day.weekday() < 5 and day.isoformat() not in holidays
 
+# Latest closed official session: today only after the 13:30 close, otherwise walk back
+# over weekends and evidenced holidays. Never decided from the wall-clock date alone.
+session_date = _latest_closed_session(is_session_day)
+session_close = datetime(session_date.year, session_date.month, session_date.day, 13, 30, tzinfo=tz).astimezone(timezone.utc)
+
 if force:
     if d_str in holidays:
         emit("skipped", reason="holiday", checked_at=now_u.isoformat())
+    if is_official_cash:
+        emit("proceed", session_date=str(session_date), **_pending_official_extras(session_date))
     emit("proceed")
-
-# Latest closed official session: today only after the 13:30 close, otherwise walk back
-# over weekends and evidenced holidays. Never decided from the wall-clock date alone.
-cursor = now_t.date() if now_t.time() >= time(13, 30) else now_t.date() - timedelta(days=1)
-for _ in range(20):
-    if is_session_day(cursor):
-        break
-    cursor -= timedelta(days=1)
-session_date = cursor
-session_close = datetime(session_date.year, session_date.month, session_date.day, 13, 30, tzinfo=tz).astimezone(timezone.utc)
 from services.source_ingestion.chip_publication_schedule import (
     CHIP_PUBLICATION_SCHEDULES,
     evaluate_chip_provider_session,
@@ -3138,38 +3460,30 @@ for symbol, snap in snaps:
     if not ok:
         admission_failure = admission_failure or f"{symbol}: {reason}: {detail}"
 if missing:
-    emit("proceed", reason="closed_session_missing", session_date=str(session_date), symbols=missing)
+    missing_extras = _pending_official_extras(session_date)
+    emit("proceed", reason="closed_session_missing", session_date=str(session_date), symbols=missing, **missing_extras)
 if admission_failure:
     emit("error", reason="existing_snapshot_admission_failed", detail=admission_failure)
-# TW-OFFICIAL-RECONCILE-AFTER-COLLECTOR-20261117: a session covered only by provisional collector
-# closes still lacks its official OpenAPI rows. Once the official next-morning publication time has
-# passed, proceed so the existing bounded official refresh ingests them and the snapshot store
-# reconciles collector vs official (official wins). A collector_close lineage entry exists only
-# while no official row replaced it, so a session already holding official rows never matches.
-OFFICIAL_PUBLISH_TIME = time(7, 0)  # Taipei, morning after the session; 07:30 refresh is past it
-OFFICIAL_PENDING_LOOKBACK_DAYS = 7
-pending_official = {}
-for symbol, snap in snaps:
-    for entry in ((snap.get("lineage") or {}).get("collector_close") or []):
-        try:
-            entry_date = date.fromisoformat(str(entry.get("trade_date"))[:10])
-        except (AttributeError, ValueError):
-            continue
-        published_at = datetime.combine(entry_date + timedelta(days=1), OFFICIAL_PUBLISH_TIME, tzinfo=tz)
-        if (
-            entry_date <= session_date
-            and (session_date - entry_date).days <= OFFICIAL_PENDING_LOOKBACK_DAYS
-            and now_u >= published_at.astimezone(timezone.utc)
-        ):
-            pending_official.setdefault(str(entry_date), set()).add(symbol)
+# TW-OFFICIAL-RECONCILE-AFTER-COLLECTOR-20261117 + TW-OFFICIAL-PENDING-CASH-REQUEST-BINDING-20261204:
+# a session covered only by provisional collector closes (active Paper or monitored SnapshotUniverse
+# cash members) still lacks its official OpenAPI rows. Once the official next-morning publication
+# time has passed, proceed and report exact same-session pending_session_symbols so the existing
+# bounded official refresh carries them into request["symbols"] without widening active Paper history.
+pending_official, pending_session_symbols, prior_session_pending = _collect_pending_official(session_date)
 if pending_official:
+    pending_kwargs = {
+        "session_date": str(session_date),
+        "pending_trade_dates": sorted(pending_official),
+        "pending_session_symbols": pending_session_symbols,
+        "symbols": sorted({sym for syms in pending_official.values() for sym in syms}),
+        "checked_at": now_u.isoformat(),
+    }
+    if prior_session_pending:
+        pending_kwargs["prior_session_pending"] = prior_session_pending
     emit(
         "proceed",
         reason="official_rows_missing_collector_only",
-        session_date=str(session_date),
-        pending_trade_dates=sorted(pending_official),
-        symbols=sorted({sym for syms in pending_official.values() for sym in syms}),
-        checked_at=now_u.isoformat(),
+        **pending_kwargs,
     )
 # Reconcile earlier sessions on nontrading days too, once their official publication is due.
 # With no pending official rows, preserve the normal weekend/holiday skip.
@@ -3183,6 +3497,7 @@ emit("noop", reason="already_fresh", session_date=str(session_date), snapshot_id
 PREFLIGHT_PY
   local preflight_rc=$?
   [[ -z "${finmind_records_file}" ]] || rm -f "${finmind_records_file}"
+  [[ -z "${monitored_close_file}" ]] || rm -f "${monitored_close_file}"
   return "${preflight_rc}"
 }
 
@@ -3651,8 +3966,16 @@ RECOVER_DLQ_PY
 }
 
 prepare_bounded_source_refresh_dataset() {
-  local connector_id="${1:-}" dataset="${2:-}" active_symbols_csv="${3:-}" cid="${4:-}"
+  local connector_id="${1:-}" dataset="${2:-}" active_symbols_csv="${3:-}" cid="${4:-}" pending_symbols_csv="${5:-}" pending_session_date="${6:-}"
+  local official_cash_pending=false
   case "${connector_id}:${dataset}" in
+    tw-twse-tpex-official-market:|tw-twse-tpex-official-market:tw_price_daily)
+      if [[ -z "${pending_symbols_csv}" ]]; then
+        return 0
+      fi
+      dataset="tw_price_daily"
+      official_cash_pending=true
+      ;;
     tw-official-twse-margin-balances:tw_margin_short_balance|tw-official-tpex-margin-balances:tw_margin_short_balance|tw-official-tpex-institutional-flow:tw_institutional_flow|tw-taifex-institutional-positions:taifex_futures_chip|tw-taifex-put-call:taifex_options_chip|tw-taifex-tx-daily:taifex_tx_daily)
       return 0 ;;
     tw-finmind-monthly-revenue:tw_monthly_revenue|tw-finmind-quarterly-statements:tw_financial_statement|tw-finmind-valuation:tw_valuation_bwibbu)
@@ -3660,7 +3983,9 @@ prepare_bounded_source_refresh_dataset() {
     tw-finmind-monthly-revenue:*|tw-finmind-quarterly-statements:*|tw-finmind-valuation:*)
       error "FinMind fundamentals bounded refresh got unsupported dataset '${dataset:-missing}' for ${connector_id}" ;;
   esac
-  if [[ "${connector_id}" == "tw-finmind-broker-daily-report" ]]; then
+  if [[ "${official_cash_pending}" == "true" ]]; then
+    :
+  elif [[ "${connector_id}" == "tw-finmind-broker-daily-report" ]]; then
     [[ "${dataset}" == "tw_broker_top" ]] || error "FinMind bounded refresh requires dataset tw_broker_top, got '${dataset:-missing}'"
   elif [[ "${connector_id}" == tw-finmind-monthly-revenue || "${connector_id}" == tw-finmind-quarterly-statements || "${connector_id}" == tw-finmind-valuation ]]; then
     :
@@ -3692,6 +4017,163 @@ prepare_bounded_source_refresh_dataset() {
   [[ -n "${controller_token}" ]] || error "empty controller_token for running source-ingest container ${cid}"
 
   local api_url="${SOURCE_INGEST_API_URL:-http://127.0.0.1:18097}"
+  if [[ "${official_cash_pending}" == "true" ]]; then
+    SOURCE_INGEST_API_URL="${api_url}" \
+    SOURCE_INGEST_CONTROLLER_TOKEN="${controller_token}" \
+    SOURCE_INGEST_MAX_RECORDS="${PANTHEON_BOUNDED_RUNTIME_MAX_RECORDS:-${SOURCE_INGEST_MAX_RECORDS:-100}}" \
+    SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT="${SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT:-${refresh_started_at:-}}" \
+    PYTHONPATH="${PANTHEON_REMOTE_DIR:-$(pwd)}:${PYTHONPATH:-}" \
+      python3 - "${connector_id}" "${dataset}" "${pending_symbols_csv}" "${pending_session_date}" <<'PREPARE_OFFICIAL_CASH_PENDING_PY' \
+      || error "failed to bind pending Taiwan cash symbols for ${connector_id}"
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from dataclasses import replace as dataclass_replace
+from datetime import date, datetime, time, timedelta, timezone
+
+from services.source_ingestion.active_universe import DEFAULT_SOURCE_UPDATE_RULES
+from services.source_ingestion.connectors.taiwan_official import (
+    canonical_taiwan_equity_symbol,
+    governed_taiwan_calendar_evidence,
+)
+
+api_url = (os.environ.get("SOURCE_INGEST_API_URL") or "http://127.0.0.1:18097").rstrip("/")
+connector_id = (sys.argv[1] if len(sys.argv) > 1 else "").strip()
+dataset = (sys.argv[2] if len(sys.argv) > 2 else "").strip()
+pending_csv = (sys.argv[3] if len(sys.argv) > 3 else "").strip()
+pending_session_raw = (sys.argv[4] if len(sys.argv) > 4 else "").strip()
+controller_token = (os.environ.get("SOURCE_INGEST_CONTROLLER_TOKEN") or "").strip()
+
+if connector_id != "tw-twse-tpex-official-market" or dataset != "tw_price_daily":
+    raise SystemExit(f"Unsupported official cash pending binding profile: {connector_id}:{dataset}")
+if not controller_token:
+    raise SystemExit("Missing SOURCE_INGEST_CONTROLLER_TOKEN for official cash pending symbol binding")
+
+pending_symbols = list(
+    dict.fromkeys(
+        canonical_taiwan_equity_symbol(raw)
+        for raw in pending_csv.split(",")
+        if raw.strip()
+    )
+)
+if not pending_symbols:
+    raise SystemExit("Empty pending Taiwan cash symbol list")
+
+max_records = int(os.environ.get("SOURCE_INGEST_MAX_RECORDS") or "100")
+if max_records < 1:
+    raise SystemExit(f"Invalid SOURCE_INGEST_MAX_RECORDS={max_records}")
+if len(pending_symbols) > max_records:
+    raise SystemExit(
+        f"Pending Taiwan cash symbols ({len(pending_symbols)}) exceed bounded max_records ({max_records})"
+    )
+
+if pending_session_raw:
+    try:
+        run_date = date.fromisoformat(pending_session_raw[:10]).isoformat()
+    except ValueError as exc:
+        raise SystemExit(f"Invalid pending Taiwan cash session_date: {pending_session_raw!r}") from exc
+else:
+    _now = datetime.now(timezone.utc)
+    _selected_at = os.environ.get("SOURCE_INGEST_BOUNDED_SESSION_SELECTED_AT", "").strip()
+    _session_now = _now
+    if _selected_at:
+        _parsed = datetime.fromisoformat(_selected_at.replace("Z", "+00:00"))
+        if _parsed.tzinfo is None or _parsed > _now:
+            raise SystemExit(f"Invalid bounded session selection time: {_selected_at!r}")
+        _session_now = _parsed
+    _taipei = _session_now.astimezone(timezone(timedelta(hours=8)))
+    _cursor = _taipei.date() if _taipei.time() >= time(13, 30) else _taipei.date() - timedelta(days=1)
+    for _ in range(20):
+        ev = governed_taiwan_calendar_evidence(venue="TWSE", trade_date=_cursor.isoformat())
+        if _cursor.weekday() < 5 and (not ev or _cursor.isoformat() not in (ev.get("holidays") or {})):
+            break
+        _cursor -= timedelta(days=1)
+    run_date = _cursor.isoformat()
+
+selected_rule = next(
+    (r for r in DEFAULT_SOURCE_UPDATE_RULES if r.connector_id == connector_id and r.dataset == dataset),
+    None,
+)
+if selected_rule is None:
+    raise SystemExit(f"Missing DEFAULT_SOURCE_UPDATE_RULES entry for {connector_id}:{dataset}")
+selected_rule = dataclass_replace(selected_rule, max_symbols_per_run=max_records)
+
+payload = {
+    "members": [
+        {
+            "symbol": sym,
+            "tier": "core_universe",
+            "market": "TW",
+            "reason": "collector_close_pending_official",
+            "metadata": {"mode": "paper", "status": "active"},
+        }
+        for sym in pending_symbols
+    ],
+    "rules": [selected_rule.to_dict()],
+    "run_date": run_date,
+    "default_max_symbols_per_job": max_records,
+    "enqueue": True,
+}
+headers = {
+    "Accept": "application/json",
+    "Content-Type": "application/json",
+    "Authorization": f"Bearer {controller_token}",
+}
+req = urllib.request.Request(
+    f"{api_url}/api/source-ingest/active-universe/schedule",
+    data=json.dumps(payload).encode("utf-8"),
+    headers=headers,
+    method="POST",
+)
+try:
+    with urllib.request.urlopen(req, timeout=30.0) as resp:
+        raw = resp.read().decode("utf-8")
+        schedule_resp = json.loads(raw) if raw else {}
+except urllib.error.HTTPError as exc:
+    err_body = exc.read().decode("utf-8", errors="replace")
+    raise SystemExit(
+        f"HTTP {exc.code} from POST {api_url}/api/source-ingest/active-universe/schedule: {err_body}"
+    ) from exc
+except Exception as exc:
+    raise SystemExit(
+        f"Request POST {api_url}/api/source-ingest/active-universe/schedule failed: {exc}"
+    ) from exc
+
+enqueued_items = schedule_resp.get("enqueued_items") or schedule_resp.get("enqueued") or []
+matching = [
+    item
+    for item in enqueued_items
+    if isinstance(item, dict)
+    and item.get("connector_id") == connector_id
+    and (item.get("job_parameters") or {}).get("dataset") == dataset
+]
+if len(matching) != 1:
+    raise SystemExit(
+        f"Active-universe schedule must enqueue exactly 1 {dataset} item for {connector_id}, "
+        f"got {len(matching)}: {schedule_resp}"
+    )
+job_params = matching[0].get("job_parameters") or {}
+enqueued_symbols = {
+    canonical_taiwan_equity_symbol(sym)
+    for sym in (job_params.get("symbols") or [])
+    if str(sym).strip()
+}
+uncovered = [sym for sym in pending_symbols if sym not in enqueued_symbols]
+if uncovered:
+    raise SystemExit(
+        f"Active-universe schedule did not bind all pending Taiwan cash symbols; missing={uncovered}"
+    )
+if job_params.get("run_date") and str(job_params.get("run_date"))[:10] != run_date:
+    raise SystemExit(
+        f"Active-universe schedule run_date mismatch: {job_params.get('run_date')!r} != {run_date!r}"
+    )
+PREPARE_OFFICIAL_CASH_PENDING_PY
+    info "bound pending Taiwan cash symbols for ${connector_id} (session=${pending_session_date:-auto} symbols=${pending_symbols_csv})"
+    return 0
+  fi
+
   local desired_state_json=""
   desired_state_json="$(
     SOURCE_INGEST_API_URL="${api_url}" \
@@ -5189,6 +5671,12 @@ OUTCOME_PY
       ;;
   esac
 
+  local preflight_pending_symbols_csv="" preflight_session_date=""
+  if [[ ( -z "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID:-}" || "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID:-}" == "tw-twse-tpex-official-market" ) && ( -z "${SOURCE_INGEST_BOUNDED_DATASET:-}" || "${SOURCE_INGEST_BOUNDED_DATASET:-}" == "tw_price_daily" ) ]]; then
+    preflight_pending_symbols_csv="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(",".join(str(s).strip() for s in (d.get("pending_session_symbols") or []) if str(s).strip()))' "${preflight_output}" 2>/dev/null || true)"
+    preflight_session_date="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(str(d.get("session_date") or "").strip())' "${preflight_output}" 2>/dev/null || true)"
+  fi
+
   local refresh_started_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   steady_env="" running_image_id="" steady_ids=() bounded_containers=()
   # In a run, steady_env is the recorded pre-environment inside the state directory (never deleted here).
@@ -5459,7 +5947,7 @@ print((env.get("SOURCE_INGEST_CONTROLLER_MODE") or "").strip())' "${steady_sched
   fi
 
   recover_bounded_source_refresh_dlq "${force}" "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID}" "${SOURCE_INGEST_BOUNDED_RUN_TIMEOUT_SECONDS}"
-  prepare_bounded_source_refresh_dataset "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID}" "${SOURCE_INGEST_BOUNDED_DATASET:-}" "${SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS:-}" "${cid}"
+  prepare_bounded_source_refresh_dataset "${SOURCE_INGEST_BOUNDED_CONNECTOR_ID}" "${SOURCE_INGEST_BOUNDED_DATASET:-}" "${SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS:-}" "${cid}" "${preflight_pending_symbols_csv:-}" "${preflight_session_date:-}"
 
   docker rm -f "${bounded_containers[@]}" >/dev/null 2>&1 || true
 
@@ -7287,16 +7775,41 @@ docker_storage_diagnostics() {
   info "docker storage diagnostics (${label}): filesystem usage"
   df -h . /var/lib/docker /var/lib/containerd 2>/dev/null || df -h . || true
   info "docker storage diagnostics (${label}): docker system df"
+  if [[ "${PANTHEON_DEPLOY_ENV:-}" == "dev" ]]; then
+    local raw_timeout="${PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS:-45}"
+    local timeout_seconds=""
+    if [[ "${raw_timeout}" =~ ^0*([1-9]|[1-9][0-9]|1[01][0-9]|120)$ ]]; then
+      timeout_seconds="${BASH_REMATCH[1]}"
+    else
+      info "warning: invalid PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS=${raw_timeout}; skipping docker storage diagnostics (${label}): docker system df"
+      return 0
+    fi
+    if ! command -v timeout >/dev/null 2>&1; then
+      info "warning: timeout utility unavailable; skipping docker storage diagnostics (${label}): docker system df"
+      return 0
+    fi
+    local status=0
+    timeout --signal=TERM --kill-after=10s "${timeout_seconds}s" docker system df || status=$?
+    if (( status == 124 || status == 137 )); then
+      info "warning: docker storage diagnostics (${label}): docker system df timed out after ${timeout_seconds}s (status ${status}); continuing deployment"
+    elif (( status != 0 )); then
+      info "warning: docker storage diagnostics (${label}): docker system df exited with status ${status}; continuing deployment"
+    fi
+    return 0
+  fi
   docker system df || true
 }
 
 run_bounded_docker_prune() {
   local label="$1"
   shift
-  local timeout_seconds="${PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS:-45}"
+  local raw_timeout="${PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS:-45}"
+  local timeout_seconds=""
 
-  if ! [[ "${timeout_seconds}" =~ ^[0-9]+$ ]] || (( timeout_seconds < 1 || timeout_seconds > 120 )); then
-    info "warning: invalid PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS=${timeout_seconds}; skipping ${label}"
+  if [[ "${raw_timeout}" =~ ^0*([1-9]|[1-9][0-9]|1[01][0-9]|120)$ ]]; then
+    timeout_seconds="${BASH_REMATCH[1]}"
+  else
+    info "warning: invalid PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS=${raw_timeout}; skipping ${label}"
     return 0
   fi
   if ! command -v timeout >/dev/null 2>&1; then
@@ -7323,14 +7836,20 @@ run_bounded_docker_prune() {
 # parent images. Tagged images (including pantheon-protect/*) are never
 # candidates. Each removal is persistent, so a budget cut keeps earlier progress.
 remove_dev_untagged_unreferenced_images_for_build() {
-  local budget="${PANTHEON_DEV_DOCKER_UNTAGGED_IMAGE_BUDGET_SECONDS:-900}"
-  if ! [[ "${budget}" =~ ^[0-9]+$ ]] || (( budget < 1 || budget > 3600 )); then
-    info "warning: invalid PANTHEON_DEV_DOCKER_UNTAGGED_IMAGE_BUDGET_SECONDS=${budget}; skipping untagged image removal"
+  local raw_budget="${PANTHEON_DEV_DOCKER_UNTAGGED_IMAGE_BUDGET_SECONDS:-900}"
+  local budget=""
+  if [[ "${raw_budget}" =~ ^0*([1-9]|[1-9][0-9]{1,2}|[12][0-9]{3}|3[0-5][0-9]{2}|3600)$ ]]; then
+    budget="${BASH_REMATCH[1]}"
+  else
+    info "warning: invalid PANTHEON_DEV_DOCKER_UNTAGGED_IMAGE_BUDGET_SECONDS=${raw_budget}; skipping untagged image removal"
     return 0
   fi
   local deadline_total="${DEV_DEPLOY_DEADLINE_SECONDS:-}"
-  if [[ "${deadline_total}" =~ ^[0-9]+$ ]] && (( deadline_total >= 4 && budget > deadline_total / 4 )); then
-    budget=$((deadline_total / 4))
+  if [[ "${deadline_total}" =~ ^0*([1-9][0-9]{0,6})$ ]]; then
+    local deadline_num="${BASH_REMATCH[1]}"
+    if (( 10#${deadline_num} >= 4 && 10#${budget} > 10#${deadline_num} / 4 )); then
+      budget=$(( 10#${deadline_num} / 4 ))
+    fi
   fi
   if ! command -v timeout >/dev/null 2>&1; then
     info "warning: timeout utility unavailable; skipping untagged image removal"
@@ -7583,6 +8102,7 @@ prune_dev_docker_storage_for_build() {
   docker_storage_diagnostics "before prune"
   local builder_prune="${PANTHEON_DEV_DOCKER_BUILDER_PRUNE:-true}"
   local dangling_prune="${PANTHEON_DEV_DOCKER_DANGLING_IMAGE_PRUNE:-true}"
+  local prune_ran=false
   if [[ "${builder_prune}" == "false" ]]; then
     info "dev Docker builder cache prune disabled before root build"
   fi
@@ -7594,6 +8114,7 @@ prune_dev_docker_storage_for_build() {
       if [[ "${builder_prune}" != "false" ]]; then
         info "bounding dev Docker build cache before root build (keep-storage=${builder_keep_storage})"
         run_bounded_docker_prune "builder cache" docker builder prune -f --keep-storage "${builder_keep_storage}"
+        prune_ran=true
       fi
       if [[ "${dangling_prune}" != "false" ]]; then
         # Every root build moves the :latest tags, so the previous build's
@@ -7602,6 +8123,7 @@ prune_dev_docker_storage_for_build() {
         # rollback restores from release-artifacts tars, not from these images.
         info "removing dangling dev Docker images before root build"
         run_bounded_docker_prune "dangling images" docker image prune -f
+        prune_ran=true
         if [[ "${PANTHEON_DEV_DOCKER_UNTAGGED_IMAGE_REMOVE:-true}" != "false" ]]; then
           # Guarded so harnesses that source only the older prune helpers keep working.
           if declare -F remove_dev_untagged_unreferenced_images_for_build >/dev/null; then
@@ -7616,7 +8138,9 @@ prune_dev_docker_storage_for_build() {
 
   if [[ "${PANTHEON_DEV_DOCKER_PRUNE:-false}" != "true" ]]; then
     info "dev Docker unused-image prune disabled before root build (PANTHEON_DEV_DOCKER_PRUNE=false)"
-    docker_storage_diagnostics "after prune"
+    if [[ "${prune_ran}" == "true" ]]; then
+      docker_storage_diagnostics "after prune"
+    fi
     return
   fi
 
@@ -7632,9 +8156,28 @@ prune_dev_docker_storage_for_build() {
 # Build cache size in bytes from `docker system df` ("Build Cache" row), or
 # "unknown". Docker prints decimal units (kB/MB/GB); the cap is parsed the way
 # Docker parses --reserved-space (binary), so the comparison errs permissive.
+# Bounded by PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS (default 45s, 1..120s)
+# so a slow or stalled daemon metadata walk cannot hold a Dev deploy.
 dev_docker_builder_cache_bytes() {
-  local row
-  row="$(docker system df --format '{{.Type}}|{{.Size}}' 2>/dev/null | grep -i '^Build Cache|' | head -n1 || true)"
+  local raw_timeout="${PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS:-45}"
+  if (( $# > 0 )); then
+    raw_timeout="$1"
+  fi
+  local timeout_seconds=""
+  if [[ "${raw_timeout}" =~ ^0*([1-9]|[1-9][0-9]|1[01][0-9]|120)$ ]]; then
+    timeout_seconds="${BASH_REMATCH[1]}"
+  else
+    return 1
+  fi
+  if ! command -v timeout >/dev/null 2>&1; then
+    return 127
+  fi
+  local df_out="" rc=0 row=""
+  df_out="$(timeout --signal=TERM --kill-after=10s "${timeout_seconds}s" docker system df --format '{{.Type}}|{{.Size}}' 2>/dev/null)" || rc=$?
+  if (( rc != 0 )); then
+    return "${rc}"
+  fi
+  row="$(printf '%s\n' "${df_out}" | grep -i '^Build Cache|' | head -n1 || true)"
   python3 -c '
 import re, sys
 m = re.match(r"^[^|]*\|\s*([0-9.]+)\s*([kKmMgGtTpP]?)[bB]?\s*$", sys.argv[1])
@@ -7668,20 +8211,35 @@ cap_dev_docker_builder_cache_after_build() {
     return 0
   fi
   local keep="${PANTHEON_DEV_DOCKER_BUILDER_KEEP_STORAGE:-20GB}"
-  local timeout_seconds="${PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS:-45}"
+  local raw_timeout="${PANTHEON_DEV_DOCKER_PRUNE_TIMEOUT_SECONDS:-45}"
+  local timeout_seconds="" timeout_valid=false
   local status="" reason="" flag="" before="unknown" after="unknown" cap_bytes="unknown" rc=0
+  local before_rc=0 after_rc=0
+
+  if [[ "${raw_timeout}" =~ ^0*([1-9]|[1-9][0-9]|1[01][0-9]|120)$ ]]; then
+    timeout_seconds="${BASH_REMATCH[1]}"
+    timeout_valid=true
+  fi
 
   if [[ ! "${keep}" =~ ^[0-9]+([.][0-9]+)?([bBkKmMgGtT][bB]?|[kKmMgGtT][iI][bB])?$ ]] || [[ "${keep}" =~ ^0+([.][0]+)?([bBkKmMgGtT][bB]?|[kKmMgGtT][iI][bB])?$ ]]; then
     status="not_done"; reason="invalid_keep_storage"
   elif [[ "${PANTHEON_DEV_DOCKER_BUILDER_PRUNE:-true}" == "false" ]]; then
     status="not_done"; reason="builder_prune_disabled"
-  elif ! [[ "${timeout_seconds}" =~ ^[0-9]+$ ]] || (( timeout_seconds < 1 || timeout_seconds > 120 )); then
+  elif [[ "${timeout_valid}" != "true" ]]; then
     status="not_done"; reason="invalid_timeout"
   elif ! command -v timeout >/dev/null 2>&1; then
     status="not_done"; reason="timeout_utility_unavailable"
   fi
   cap_bytes="$(dev_docker_size_to_bytes "${keep}" 2>/dev/null || echo unknown)"
-  before="$(dev_docker_builder_cache_bytes 2>/dev/null || echo unknown)"
+  if [[ "${timeout_valid}" == "true" ]] && command -v timeout >/dev/null 2>&1; then
+    before="$(dev_docker_builder_cache_bytes "${timeout_seconds}" 2>/dev/null)" || before_rc=$?
+    [[ -n "${before}" ]] || before="unknown"
+    if (( before_rc == 124 || before_rc == 137 )); then
+      info "warning: dev_builder_cache_cap ${phase} before_read (docker system df) timed out after ${timeout_seconds}s (status ${before_rc}); continuing with before_bytes=unknown"
+    elif (( before_rc != 0 )); then
+      info "warning: dev_builder_cache_cap ${phase} before_read (docker system df) exited with status ${before_rc}; continuing with before_bytes=unknown"
+    fi
+  fi
 
   if [[ -z "${status}" ]]; then
     local help_text
@@ -7702,7 +8260,18 @@ cap_dev_docker_builder_cache_after_build() {
   if [[ -z "${status}" ]]; then
     info "capping dev Docker build cache ${phase} (${flag}=${keep}, timeout=${timeout_seconds}s, before=${before}B)"
     timeout --signal=TERM --kill-after=10s "${timeout_seconds}s" docker builder prune -f "${flag}" "${keep}" || rc=$?
-    after="$(dev_docker_builder_cache_bytes 2>/dev/null || echo unknown)"
+    if (( (before_rc == 124 || before_rc == 137) && (rc == 124 || rc == 137) )); then
+      after="unknown"
+      info "warning: dev_builder_cache_cap ${phase} skipping after_read after before_read and prune both timed out; reporting after_bytes=unknown"
+    else
+      after="$(dev_docker_builder_cache_bytes "${timeout_seconds}" 2>/dev/null)" || after_rc=$?
+      [[ -n "${after}" ]] || after="unknown"
+      if (( after_rc == 124 || after_rc == 137 )); then
+        info "warning: dev_builder_cache_cap ${phase} after_read (docker system df) timed out after ${timeout_seconds}s (status ${after_rc}); reporting after_bytes=unknown"
+      elif (( after_rc != 0 )); then
+        info "warning: dev_builder_cache_cap ${phase} after_read (docker system df) exited with status ${after_rc}; reporting after_bytes=unknown"
+      fi
+    fi
     if (( rc == 124 || rc == 137 )); then
       status="not_done"; reason="prune_timeout_${timeout_seconds}s"
     elif (( rc != 0 )); then
@@ -7715,7 +8284,7 @@ cap_dev_docker_builder_cache_after_build() {
       status="done"
     fi
   else
-    after="$(dev_docker_builder_cache_bytes 2>/dev/null || echo unknown)"
+    after="${before}"
   fi
 
   DEV_BUILDER_CACHE_CAP_STATUS="${status}"

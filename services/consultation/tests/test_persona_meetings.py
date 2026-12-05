@@ -4252,6 +4252,554 @@ def test_redriven_or_closed_round_1_meeting_keeps_stored_status():
     assert d("m-refused")["effective_status"] == "refused"
 
 
+# --- CONSULT-MTG-DEAD-LETTER-FILTER-COUNT-20261204: scoped dead_letter_count ---
+
+def _scoped_dead_letter_fixture(*, extra_active: list[dict[str, Any]] | None = None):
+    """Recorded hosted shape from 288917a1-scoped-owner-status-rows.json with distinct personas."""
+    meetings: list[dict[str, Any]] = [
+        {
+            "meeting_id": "mtg-7087ea03a30a391a",
+            "meeting_type": "MT-1",
+            "topic": "Pool evolution review for persona-hengyue (2026-W47)",
+            "status": "convened",
+            "round": 0,
+            "outcome": None,
+            "tenant_id": "t1",
+            "chair_persona_id": "persona-hengyue",
+            "convened_by": {"id": "persona-convenor-mt1", "kind": "persona"},
+            "participants": [
+                {"persona_id": "persona-hengyue", "role": "chair"},
+                {"persona_id": "persona-chengchuan", "role": "peer"},
+                {"persona_id": "persona-risk-officer", "role": "risk"},
+            ],
+            "created_at": "2026-11-19T00:00:01Z",
+        },
+        {
+            "meeting_id": "mtg-4aa14e1dff8715bf",
+            "meeting_type": "MT-2",
+            "topic": "Optimisation review for persona-qinghe: lessons:4",
+            "status": "in_round",
+            "round": 1,
+            "outcome": None,
+            "tenant_id": "t1",
+            "chair_persona_id": "persona-qinghe",
+            "convened_by": {"id": "persona-convenor-mt2", "kind": "persona"},
+            "participants": [
+                {"persona_id": "persona-qinghe", "role": "chair"},
+                {"persona_id": "persona-risk-officer", "role": "risk"},
+            ],
+            "created_at": "2026-11-30T10:00:00Z",
+        },
+        {
+            "meeting_id": "mtg-ce73f5966e7f23be",
+            "meeting_type": "MT-1",
+            "topic": "Pool evolution review for persona-chengchuan (2026-W48)",
+            "status": "closed",
+            "round": 2,
+            "outcome": "proposals_issued",
+            "tenant_id": "t1",
+            "chair_persona_id": "persona-chengchuan",
+            "convened_by": {"id": "persona-chengchuan", "kind": "persona"},
+            "participants": [{"persona_id": "persona-chengchuan", "role": "chair"}],
+            "created_at": "2026-11-24T09:00:00Z",
+            "closed_at": "2026-11-24T09:10:00Z",
+        },
+        {
+            "meeting_id": "mtg-b6daec0bc86b1651",
+            "meeting_type": "MT-2",
+            "topic": "Optimisation review for persona-qinghe: lessons:4",
+            "status": "closed",
+            "round": 2,
+            "outcome": "completed_no_proposal",
+            "tenant_id": "t1",
+            "chair_persona_id": "persona-qinghe",
+            "convened_by": {"id": "pantheon-dev-admin-test", "kind": "operator"},
+            "participants": [{"persona_id": "persona-qinghe", "role": "chair"}],
+            "created_at": "2026-12-01T08:00:00Z",
+            "closed_at": "2026-12-01T08:10:00Z",
+        },
+        {
+            "meeting_id": "mtg-redriven-mt2",
+            "meeting_type": "MT-2",
+            "topic": "Optimisation review for persona-qinghe: lessons:2",
+            "status": "in_round",
+            "round": 1,
+            "outcome": None,
+            "tenant_id": "t1",
+            "chair_persona_id": "persona-qinghe",
+            "convened_by": {"id": "persona-qinghe", "kind": "persona"},
+            "participants": [{"persona_id": "persona-qinghe", "role": "chair"}],
+            "created_at": "2026-12-02T01:00:00Z",
+        },
+        {
+            "meeting_id": "mtg-active-mt1",
+            "meeting_type": "MT-1",
+            "topic": "Pool evolution review for persona-hengyue (2026-W49)",
+            "status": "convened",
+            "round": 0,
+            "outcome": None,
+            "tenant_id": "t1",
+            "chair_persona_id": "persona-hengyue",
+            "convened_by": {"id": "persona-hengyue", "kind": "persona"},
+            "participants": [{"persona_id": "persona-hengyue", "role": "chair"}],
+            "created_at": "2026-12-02T02:00:00Z",
+        },
+        {
+            "meeting_id": "mtg-other-tenant-dl",
+            "meeting_type": "MT-2",
+            "topic": "Other tenant dead letter",
+            "status": "in_round",
+            "round": 1,
+            "outcome": None,
+            "tenant_id": "other-tenant",
+            "chair_persona_id": "persona-qinghe",
+            "convened_by": {"id": "persona-qinghe", "kind": "persona"},
+            "participants": [{"persona_id": "persona-qinghe", "role": "chair"}],
+            "created_at": "2026-12-02T03:00:00Z",
+        },
+    ]
+    if extra_active:
+        meetings.extend(extra_active)
+
+    wf = [
+        {
+            "tenant_id": "t1",
+            "request_id": "mtg-7087ea03a30a391a",
+            "status": "dead_letter",
+            "attempt_count": 3,
+            "blocked_count": 3,
+            "last_error": "provider timeout",
+            "updated_at": 1763510400.0,
+        },
+        {
+            "tenant_id": "t1",
+            "request_id": "mtg-4aa14e1dff8715bf",
+            "status": "dead_letter",
+            "attempt_count": 3,
+            "blocked_count": 3,
+            "last_error": "persona agent answer is not valid JSON",
+            "updated_at": 1764497829.0,
+        },
+        {
+            "tenant_id": "t1",
+            "request_id": "mtg-ce73f5966e7f23be",
+            "status": "dead_letter",
+            "attempt_count": 3,
+            "blocked_count": 3,
+            "last_error": "post-close stale workflow row",
+            "updated_at": 1764000000.0,
+        },
+        {
+            "tenant_id": "t1",
+            "request_id": "mtg-b6daec0bc86b1651",
+            "status": "completed",
+            "attempt_count": 1,
+            "blocked_count": 0,
+            "last_error": None,
+            "updated_at": 1764576600.0,
+        },
+        {
+            "tenant_id": "t1",
+            "request_id": "mtg-redriven-mt2",
+            "status": "pending",
+            "attempt_count": 1,
+            "blocked_count": 0,
+            "last_error": None,
+            "updated_at": 1764637200.0,
+        },
+        {
+            "tenant_id": "t1",
+            "request_id": "mtg-active-mt1",
+            "status": "leased",
+            "attempt_count": 1,
+            "blocked_count": 0,
+            "last_error": None,
+            "updated_at": 1764640800.0,
+        },
+        {
+            "tenant_id": "other-tenant",
+            "request_id": "mtg-other-tenant-dl",
+            "status": "dead_letter",
+            "attempt_count": 3,
+            "blocked_count": 3,
+            "last_error": "other tenant error",
+            "updated_at": 1764644400.0,
+        },
+    ]
+    return _FakeMeetingStore(meetings), _FakeWorkflowState(wf)
+
+
+def test_dead_letter_count_respects_type_alias_and_persona_filters():
+    st, wf = _scoped_dead_letter_fixture()
+    before_snapshot = copy.deepcopy(st.list_meetings())
+
+    def _assert_upcoming_pair(
+        *,
+        status: str = "upcoming",
+        meeting_type: str | None = None,
+        persona_id: str | None = None,
+        expected_excluded: int,
+        expected_hidden_ids: set[str],
+        expected_omitted_ids: set[str],
+    ) -> None:
+        calls_before = wf.list_calls
+        hidden = meetings_mod.list_meetings_view(
+            st,
+            tenant_id="t1",
+            status=status,
+            meeting_type=meeting_type,
+            persona_id=persona_id,
+            workflow_state=wf,
+            include_failed=False,
+        )
+        assert wf.list_calls == calls_before + 1
+        shown = meetings_mod.list_meetings_view(
+            st,
+            tenant_id="t1",
+            status=status,
+            meeting_type=meeting_type,
+            persona_id=persona_id,
+            workflow_state=wf,
+            include_failed=True,
+        )
+        assert wf.list_calls == calls_before + 2
+        hidden_ids = {i["meeting_id"] for i in hidden["items"]}
+        shown_ids = {i["meeting_id"] for i in shown["items"]}
+        omitted_ids = shown_ids - hidden_ids
+        assert hidden_ids == expected_hidden_ids
+        assert omitted_ids == expected_omitted_ids
+        assert hidden["summary"]["dead_letter_count"] == expected_excluded == len(omitted_ids)
+        assert shown["summary"]["dead_letter_count"] == 0
+        for row in shown["items"]:
+            if row["meeting_id"] in omitted_ids:
+                assert row["effective_status"] == "execution_failed"
+                assert row["execution_state"]["status"] == "dead_letter"
+
+    # Unfiltered upcoming / open: excludes both active dead letters (MT-1 round 0 + MT-2 round 1).
+    # Closed MT-1 with raw dead_letter, redriven MT-2, and other-tenant dead_letter are never counted.
+    for st_name in ("upcoming", "open"):
+        _assert_upcoming_pair(
+            status=st_name,
+            expected_excluded=2,
+            expected_hidden_ids={"mtg-redriven-mt2", "mtg-active-mt1"},
+            expected_omitted_ids={"mtg-4aa14e1dff8715bf", "mtg-7087ea03a30a391a"},
+        )
+
+    # Type filter (exact code + catalogue aliases): MT-2 -> 1, MT-1 -> 1, MT-6 -> 0.
+    for mt2_alias in ("MT-2", "mt-2", "optimisation_review", "optimization_review"):
+        _assert_upcoming_pair(
+            meeting_type=mt2_alias,
+            expected_excluded=1,
+            expected_hidden_ids={"mtg-redriven-mt2"},
+            expected_omitted_ids={"mtg-4aa14e1dff8715bf"},
+        )
+    for mt1_alias in ("MT-1", "pool_evolution_review"):
+        _assert_upcoming_pair(
+            meeting_type=mt1_alias,
+            expected_excluded=1,
+            expected_hidden_ids={"mtg-active-mt1"},
+            expected_omitted_ids={"mtg-7087ea03a30a391a"},
+        )
+    _assert_upcoming_pair(
+        meeting_type="MT-6",
+        expected_excluded=0,
+        expected_hidden_ids=set(),
+        expected_omitted_ids=set(),
+    )
+
+    # Named persona via chair, convenor, participant, shared participant, and non-matching persona.
+    _assert_upcoming_pair(
+        persona_id="persona-qinghe",
+        expected_excluded=1,
+        expected_hidden_ids={"mtg-redriven-mt2"},
+        expected_omitted_ids={"mtg-4aa14e1dff8715bf"},
+    )
+    _assert_upcoming_pair(
+        persona_id="persona-convenor-mt1",
+        expected_excluded=1,
+        expected_hidden_ids=set(),
+        expected_omitted_ids={"mtg-7087ea03a30a391a"},
+    )
+    _assert_upcoming_pair(
+        persona_id="persona-convenor-mt2",
+        expected_excluded=1,
+        expected_hidden_ids=set(),
+        expected_omitted_ids={"mtg-4aa14e1dff8715bf"},
+    )
+    _assert_upcoming_pair(
+        persona_id="persona-chengchuan",
+        expected_excluded=1,
+        expected_hidden_ids=set(),
+        expected_omitted_ids={"mtg-7087ea03a30a391a"},
+    )
+    _assert_upcoming_pair(
+        persona_id="persona-risk-officer",
+        expected_excluded=2,
+        expected_hidden_ids=set(),
+        expected_omitted_ids={"mtg-4aa14e1dff8715bf", "mtg-7087ea03a30a391a"},
+    )
+    _assert_upcoming_pair(
+        persona_id="persona-unrelated",
+        expected_excluded=0,
+        expected_hidden_ids=set(),
+        expected_omitted_ids=set(),
+    )
+
+    # Combined type + persona filters.
+    _assert_upcoming_pair(
+        meeting_type="MT-2",
+        persona_id="persona-qinghe",
+        expected_excluded=1,
+        expected_hidden_ids={"mtg-redriven-mt2"},
+        expected_omitted_ids={"mtg-4aa14e1dff8715bf"},
+    )
+    _assert_upcoming_pair(
+        meeting_type="MT-2",
+        persona_id="persona-hengyue",
+        expected_excluded=0,
+        expected_hidden_ids=set(),
+        expected_omitted_ids=set(),
+    )
+    _assert_upcoming_pair(
+        meeting_type="MT-1",
+        persona_id="persona-qinghe",
+        expected_excluded=0,
+        expected_hidden_ids=set(),
+        expected_omitted_ids=set(),
+    )
+    _assert_upcoming_pair(
+        meeting_type="MT-1",
+        persona_id="persona-chengchuan",
+        expected_excluded=1,
+        expected_hidden_ids=set(),
+        expected_omitted_ids={"mtg-7087ea03a30a391a"},
+    )
+    _assert_upcoming_pair(
+        meeting_type="MT-2",
+        persona_id="persona-risk-officer",
+        expected_excluded=1,
+        expected_hidden_ids=set(),
+        expected_omitted_ids={"mtg-4aa14e1dff8715bf"},
+    )
+
+    # Closed / completed / history: owner hides none, retains raw dead_letter on completed MT-1.
+    for hist_status in ("closed", "completed", "history"):
+        hist = meetings_mod.list_meetings_view(
+            st, tenant_id="t1", status=hist_status, workflow_state=wf
+        )
+        assert hist["summary"]["dead_letter_count"] == 0
+        by_id = {i["meeting_id"]: i for i in hist["items"]}
+        assert set(by_id) == {"mtg-ce73f5966e7f23be", "mtg-b6daec0bc86b1651"}
+        closed_dl = by_id["mtg-ce73f5966e7f23be"]
+        assert closed_dl["status"] == "closed"
+        assert closed_dl["effective_status"] == "closed"
+        assert closed_dl["execution_state"]["status"] == "dead_letter"
+        assert closed_dl["execution_state"]["last_error"] == "post-close stale workflow row"
+
+    # All-status (status=None): returns full scoped records and reports 0 excluded.
+    all_rows = meetings_mod.list_meetings_view(st, tenant_id="t1", workflow_state=wf)
+    assert all_rows["summary"]["dead_letter_count"] == 0
+    all_by_id = {i["meeting_id"]: i for i in all_rows["items"]}
+    assert set(all_by_id) == {
+        "mtg-7087ea03a30a391a",
+        "mtg-4aa14e1dff8715bf",
+        "mtg-ce73f5966e7f23be",
+        "mtg-b6daec0bc86b1651",
+        "mtg-redriven-mt2",
+        "mtg-active-mt1",
+    }
+    assert all_by_id["mtg-4aa14e1dff8715bf"]["effective_status"] == "execution_failed"
+    assert all_by_id["mtg-7087ea03a30a391a"]["effective_status"] == "execution_failed"
+    assert all_by_id["mtg-ce73f5966e7f23be"]["effective_status"] == "closed"
+    assert all_by_id["mtg-ce73f5966e7f23be"]["execution_state"]["status"] == "dead_letter"
+
+    all_mt2 = meetings_mod.list_meetings_view(
+        st, tenant_id="t1", meeting_type="MT-2", workflow_state=wf
+    )
+    assert all_mt2["summary"]["dead_letter_count"] == 0
+    assert {i["meeting_id"] for i in all_mt2["items"]} == {
+        "mtg-4aa14e1dff8715bf",
+        "mtg-b6daec0bc86b1651",
+        "mtg-redriven-mt2",
+    }
+
+    # Projection-only: stored records were never mutated.
+    assert st.list_meetings() == before_snapshot
+
+
+def test_dead_letter_count_paginated_request_counts_full_filtered_set():
+    extra = [
+        {
+            "meeting_id": "mtg-active-mt2-b",
+            "meeting_type": "MT-2",
+            "topic": "Optimisation review for persona-qinghe: lessons:3",
+            "status": "convened",
+            "round": 0,
+            "outcome": None,
+            "tenant_id": "t1",
+            "chair_persona_id": "persona-qinghe",
+            "convened_by": {"id": "persona-qinghe", "kind": "persona"},
+            "participants": [{"persona_id": "persona-qinghe", "role": "chair"}],
+            "created_at": "2026-12-02T04:00:00Z",
+        },
+        {
+            "meeting_id": "mtg-active-mt1-b",
+            "meeting_type": "MT-1",
+            "topic": "Pool evolution review for persona-hengyue (2026-W50)",
+            "status": "triggered",
+            "round": 0,
+            "outcome": None,
+            "tenant_id": "t1",
+            "chair_persona_id": "persona-hengyue",
+            "convened_by": {"id": "persona-hengyue", "kind": "persona"},
+            "participants": [{"persona_id": "persona-hengyue", "role": "chair"}],
+            "created_at": "2026-12-02T05:00:00Z",
+        },
+    ]
+    st, wf = _scoped_dead_letter_fixture(extra_active=extra)
+
+    def _walk_pages(*, meeting_type=None, persona_id=None, include_failed=False, limit=1):
+        items = []
+        counts = []
+        cursor = None
+        while True:
+            calls_before = wf.list_calls
+            page = meetings_mod.list_meetings_view(
+                st,
+                tenant_id="t1",
+                status="upcoming",
+                meeting_type=meeting_type,
+                persona_id=persona_id,
+                cursor=cursor,
+                limit=limit,
+                workflow_state=wf,
+                include_failed=include_failed,
+            )
+            assert wf.list_calls == calls_before + 1
+            items.extend(page["items"])
+            counts.append(page["summary"]["dead_letter_count"])
+            cursor = page["next_cursor"]
+            if cursor is None:
+                break
+        return items, counts
+
+    for mtype, pid, expected_count in (
+        (None, None, 2),
+        ("MT-2", None, 1),
+        ("MT-1", "persona-hengyue", 1),
+        ("MT-6", None, 0),
+    ):
+        hidden_items, hidden_counts = _walk_pages(
+            meeting_type=mtype, persona_id=pid, include_failed=False, limit=1
+        )
+        shown_items, shown_counts = _walk_pages(
+            meeting_type=mtype, persona_id=pid, include_failed=True, limit=1
+        )
+        assert all(c == expected_count for c in hidden_counts)
+        assert all(c == 0 for c in shown_counts)
+        assert len(shown_items) - len(hidden_items) == expected_count
+        # Sort order (created_at, meeting_id) preserved across pages.
+        keys = [(i["created_at"], i["meeting_id"]) for i in hidden_items]
+        assert keys == sorted(keys)
+
+    # Meeting-id cursor pagination preserves the same scoped count.
+    after_first = meetings_mod.list_meetings_view(
+        st,
+        tenant_id="t1",
+        status="upcoming",
+        meeting_type="MT-2",
+        cursor="mtg-redriven-mt2",
+        limit=1,
+        workflow_state=wf,
+    )
+    assert [i["meeting_id"] for i in after_first["items"]] == ["mtg-active-mt2-b"]
+    assert after_first["summary"]["dead_letter_count"] == 1
+
+
+def test_bff_meetings_list_preserves_scoped_dead_letter_count_and_include_failed():
+    from fastapi.testclient import TestClient
+    from services.control_plane.bff.meetings.router import create_meetings_router
+
+    st, wf = _scoped_dead_letter_fixture()
+
+    class _InProcessMeetingsOwnerClient:
+        def __init__(self, tenant_id: str, actor_id: str) -> None:
+            self.tenant_id = tenant_id
+            self.actor_id = actor_id
+
+        def list_meetings(
+            self,
+            *,
+            status=None,
+            meeting_type=None,
+            persona_id=None,
+            cursor=None,
+            limit=50,
+            include_failed=False,
+        ):
+            return meetings_mod.list_meetings_view(
+                st,
+                tenant_id=self.tenant_id,
+                status=status,
+                meeting_type=meeting_type,
+                persona_id=persona_id,
+                cursor=cursor,
+                limit=limit,
+                workflow_state=wf,
+                include_failed=include_failed,
+            )
+
+        def list_gate_panels(self):
+            return []
+
+    app = FastAPI()
+    app.include_router(
+        create_meetings_router(
+            extract_identity=lambda _req: SimpleNamespace(
+                tenant_id="t1",
+                operator_id="op-1",
+                user_id="op-1",
+                roles=("operator",),
+            ),
+            require_read_role=lambda _id: None,
+            require_operator_role=lambda _id: None,
+            client_factory=_InProcessMeetingsOwnerClient,
+        )
+    )
+    client = TestClient(app)
+
+    for base_path in ("/bff/meetings", "/bff/management/meetings"):
+        for query, expected_excluded, expected_omitted in (
+            ("status=upcoming", 2, {"mtg-4aa14e1dff8715bf", "mtg-7087ea03a30a391a"}),
+            ("status=upcoming&type=MT-2", 1, {"mtg-4aa14e1dff8715bf"}),
+            ("status=upcoming&type=MT-6", 0, set()),
+            ("status=upcoming&persona_id=persona-qinghe", 1, {"mtg-4aa14e1dff8715bf"}),
+            ("status=upcoming&type=MT-2&persona_id=persona-hengyue", 0, set()),
+        ):
+            r_hidden = client.get(f"{base_path}?{query}")
+            r_shown = client.get(f"{base_path}?{query}&include_failed=true")
+            assert r_hidden.status_code == 200 and r_shown.status_code == 200
+            b_hidden = r_hidden.json()
+            b_shown = r_shown.json()
+            hidden_ids = {i["meeting_id"] for i in b_hidden["items"]}
+            shown_ids = {i["meeting_id"] for i in b_shown["items"]}
+            assert shown_ids - hidden_ids == expected_omitted
+            assert b_hidden["data"]["summary"]["dead_letter_count"] == expected_excluded
+            assert b_shown["data"]["summary"]["dead_letter_count"] == 0
+            # open_count continues to exclude execution_failed rows even when include_failed=true.
+            assert b_shown["data"]["summary"]["open_count"] == b_hidden["data"]["summary"]["open_count"]
+
+    # All-status through BFF keeps raw execution_state on closed MT-1 and reports 0 excluded.
+    r_all = client.get("/bff/management/meetings?type=MT-1")
+    assert r_all.status_code == 200
+    body_all = r_all.json()
+    assert body_all["data"]["summary"]["dead_letter_count"] == 0
+    by_id = {i["meeting_id"]: i for i in body_all["items"]}
+    assert by_id["mtg-ce73f5966e7f23be"]["effective_status"] == "closed"
+    assert by_id["mtg-ce73f5966e7f23be"]["execution_state"]["status"] == "dead_letter"
+    assert by_id["mtg-7087ea03a30a391a"]["effective_status"] == "execution_failed"
+
+
 def test_compose_meeting_case_file_recognises_case_file_item_ids_pool_shift_and_refuse_flag(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

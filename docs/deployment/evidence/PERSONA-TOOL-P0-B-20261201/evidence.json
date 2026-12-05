@@ -2,19 +2,26 @@
   "schema_version": "pantheon.persona-tool.p0-b-evidence.v1",
   "task_id": "PERSONA-TOOL-P0-B-20261201",
   "title": "Read the session-bound Persona capability snapshot",
-  "generation": 4,
-  "task_generation": 8,
+  "generation": 6,
+  "task_generation": 18,
   "owner": "Antigravity2",
-  "reviewer": "Codex2",
+  "reviewer": "Codex",
   "design_pr": "https://github.com/ajoe734/pantheon/pull/8196",
   "design_v2_pr": "https://github.com/ajoe734/pantheon/pull/8268",
-  "base_dev_sha": "1ef7e957ac5489737a103ef44dc6312b6d23bec4",
+  "base_dev_sha": "316d5135913de32c0bdb2f4cc2b990ef34741f49",
+  "shared_ci_prereq_merged_pr": "https://github.com/ajoe734/pantheon/pull/8459",
+  "shared_ci_prereq_merge_commit": "316d5135913de32c0bdb2f4cc2b990ef34741f49",
+  "shared_ci_prereq_ci_run": "https://github.com/ajoe734/pantheon/actions/runs/47391172960",
   "gen2_merged_pr": "https://github.com/ajoe734/pantheon/pull/8242",
   "gen2_merge_commit": "fd75a83a2ba2789263b3c961af24bb10b8987762",
   "schema_prereq_merged_pr": "https://github.com/ajoe734/pantheon/pull/8300",
   "schema_prereq_merge_commit": "9fb826f8d36d7053ecb231cfc105302968d70823",
   "gen3_merged_pr": "https://github.com/ajoe734/pantheon/pull/8336",
   "gen3_merge_commit": "9956b60321096afcb7d259e57a5e8cfe279b9bd4",
+  "gen4_merged_pr": "https://github.com/ajoe734/pantheon/pull/8407",
+  "gen4_merge_commit": "79a2af4c2834a4c7f51311fbcb49576df3a79106",
+  "gen5_merged_pr": "https://github.com/ajoe734/pantheon/pull/8436",
+  "gen5_merge_commit": "9a93a991e35404be1baeb18b7304736506ed10e5",
   "anchor_commits": [
     "b6e5a0cae394bc5ecd0ec4cc1b61314cc5d77467",
     "1418ea48b65dea90a6c3ded0d773dbb3a0dd5c57",
@@ -31,7 +38,21 @@
     "f9237d5a2bacf45ecc9581561107d8f2aa76e9a2",
     "8398e54ca49c6f73c8945cb6fa581c531b316c58",
     "9d627c94baf02cfcc911d7651be88cadb76e484e",
-    "d694eb4e62e9c9f2461318399e685b9ab795200d"
+    "d694eb4e62e9c9f2461318399e685b9ab795200d",
+    "6340c387637b57b65d7ebcebd49c5129b63c9f6d",
+    "4f81ac12e475da762b931840898ae839c861430e",
+    "1ef866d1ee3f838c3c2f579dae355e73b649b97a",
+    "a5c439e49b1385116511a3fe1f3e9aa433f014a3",
+    "1e1e63989f9360b195c7b36001391b5be710d2c4",
+    "801ce3836a261a7b4003f538a8d535787aed80bd",
+    "ceff150b35ce2705e50b507fe7849b2e36d6c795",
+    "6d23b3409732ff6d83dcb5ed98b26bbbe6cf69f8",
+    "a9bff8e9823dd8a5770c06ef344e2887b8ac4850",
+    "3c0ceafbca268bd799fdfd76ad2d03f796188bf0",
+    "6ec934baf75f59599f10d2e55e5ae46dcba58d68",
+    "f6a5536c96d447064281fd760046f243f009da8d",
+    "ff73973d6d29da086624d83af1d834a4f26a30e2",
+    "938f29600204de12cba73f922e8d1b811434d75d"
   ],
   "delivery_states": {
     "merged": false,
@@ -39,9 +60,259 @@
     "accepted": false,
     "gen2_source_merged": true,
     "gen3_source_merged": true,
-    "prior_deployed_root": "47182018543 (FE c3e036c5a1b462a501679b81a518a51c3c15dd82 accepted 2026-12-03T21:00:33Z; BFF 8090f759484aee1559fc1ffd09168edc09dbe10d carrying #8242/#8300/#8336)",
+    "gen4_source_merged": true,
+    "gen5_source_merged": true,
+    "prior_deployed_root": "47297470715 (BFF b2fec3c7f55cce1a735fbc0f11c4f173a8ea77a8 + FE 244849e91cf381db8d9d930030eaebac60b2ea48; prior 47274656383 carried #8242/#8300/#8336/#8407)",
     "hosted_two_tenant_accepted": false,
-    "note": "Delivery states merged, deployed, and accepted are tracked separately. Generation 4 on PR #8407 (P0B_REPAIR_EXISTING_OWNER_READONLY_SESSION_TO_FINISH_ORIGINAL_AC + DEC04_P0B_EXISTING_RESOLVER_SCOPE_ADMITTED + DEC04_P0B_ORIGINAL_ORDINARY_FIXTURE_RESUME; supersedes rejected heads 4d1127137b58b4c173dbccc26cd524dd886deda2 and 8398e54ca49c6f73c8945cb6fa581c531b316c58) adds the default-closed, owner-verified snapshot-only research_readonly pilot across the existing shared Persona policy resolver, Persona owner, Gateway agent sync, adapter provisioning, fail-closed memory materialization authority, broker, and plugin without trading cohorts, schedules, proposals, consultation, native filesystem read, or shared/foreign Memory. This PR head is not yet merged, deployed, or accepted; completion_tracks.hosted remains external_wait until deployed on its paired dev release and verified live."
+    "note": "Delivery states merged, deployed, and accepted are tracked separately. Generation 6 (DEC04_P0B_EFFECTIVE_ACCESS_CURRENT_OWNER) aligns existing P0-B owner, adapter, broker, and plugin enforcement with 04_CAPABILITY_AND_TOOL_CONTRACTS §4 and 05_SECURITY_AND_GOVERNANCE §3 after the 2026-12-04T15:33Z two-tenant component readback (SHA-256 87ddac40252b0b9f57461a556f573c928d424715589e95e67217d0ecb4e7510a) showed explicit historical snapshot_id queries returning allowed/executable=true for a revoked pilot. Closes Codex independent review REJECT findings on head a5c439e49b1385116511a3fe1f3e9aa433f014a3 (broker tool_pins[tool].pin_conflict enforcement and plugin /authorize denial TTL persistence), head 1e1e63989f9360b195c7b36001391b5be710d2c4 (plugin execute /call session-wide denial propagation across matching host registrations), head ceff150b35ce2705e50b507fe7849b2e36d6c795 (known Persona direct native read live broker/owner authority enforcement through existing POST /internal/persona-tools/v1/authorize without trusting stale allowNativeRead=true), AND head 3c0ceafbca268bd799fdfd76ad2d03f796188bf0 (decoupling cold llm_input-observed Persona session classification from PLUGIN_RUNTIME_TTL_MS schema freshness and run_id lookup so missing host identity always fails closed and stale observations still enforce live native-read authority). Following Codex source approval on ff73973d6d29da086624d83af1d834a4f26a30e2 and merge of shared CI fix PR #8459 (CI-PYTHON-OPENTELEMETRY-COMPAT-20261204, origin/dev 316d5135913de32c0bdb2f4cc2b990ef34741f49, CI run 47391172960), task/PERSONA-TOOL-P0-B-20261201 forward-merged origin/dev cleanly as 938f29600204de12cba73f922e8d1b811434d75d with zero source code changes, re-ran all bounded verification suites on the merged base, and refreshed this frozen-head evidence manifest for required CI and exact-head independent review. Preserves #8436 first-page cursor and WS RPC latency fixes, bound historical ceiling, immutable historical snapshots, normal trading Persona settings, non-Persona agent behavior, and separate hosted acceptance milestones. This PR head is not yet merged, deployed, or accepted."
+  },
+  "shared_ci_fix_forward_merge_refresh": {
+    "reason_code": "DEC04_SHARED_CI_FIX_MERGED",
+    "prior_codex_approved_head": "ff73973d6d29da086624d83af1d834a4f26a30e2",
+    "prior_codex_approved_base": "e3420aad00e6702a5ab8e24559d448e37d2223be",
+    "prior_codex_review_gate_run": "https://github.com/ajoe734/pantheon/actions/runs/47391615424",
+    "shared_ci_fix_task": "CI-PYTHON-OPENTELEMETRY-COMPAT-20261204",
+    "shared_ci_fix_pr": "https://github.com/ajoe734/pantheon/pull/8459",
+    "shared_ci_fix_merge_commit": "316d5135913de32c0bdb2f4cc2b990ef34741f49",
+    "shared_ci_fix_ci_run": "https://github.com/ajoe734/pantheon/actions/runs/47391172960",
+    "forward_merge_commit": "938f29600204de12cba73f922e8d1b811434d75d",
+    "source_files_changed_after_ff73973d6": [],
+    "evidence_files_refreshed": [
+      "docs/deployment/evidence/PERSONA-TOOL-P0-B-20261201/evidence.json"
+    ],
+    "summary": "Clean conflict-free forward merge of corrected origin/dev (316d5135913de32c0bdb2f4cc2b990ef34741f49, capping opentelemetry-api<1.46.0 in root requirements.txt) onto Codex-approved head ff73973d6d29da086624d83af1d834a4f26a30e2. Zero P0-B production or test source files changed; all prior P0-B scope, diff budget (+927/-106 production, +2012/-85 test), review closures, and residual findings remain preserved intact.",
+    "verification_commands": [
+      {"command": "cd integrations/openclaw/plugins/pantheon-persona-tools && npm run typecheck && npm test", "exit_code": 0, "result": "30 passed, 0 failed; tsc --noEmit clean; built dist/src/index.js cold Persona repro confirmed caseA missing_host_identity:run_id (block=true, brokerRequests=0) and caseB +300001ms capability_access_revoked (block=true, brokerRequests=1)"},
+      {"command": ".venv-pantheon/bin/python3 -m unittest services/control-plane/persona/test_persona_policy_resolver.py", "exit_code": 0, "result": "Ran 33 tests in 0.002s (OK; stdlib-only standalone module loading verified)"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py services/openclaw-gateway-adapter/test_persona_memory_materialize_query.py integrations/openclaw/test_persona_agent_sync.py integrations/openclaw/test_trading_persona_agent_adapter.py integrations/openclaw/test_persona_ooda_runtime.py services/openclaw-gateway-adapter/tests/test_persona_tool_runtime_schema_probe.py", "exit_code": 0, "result": "158 passed, 4 skipped in 39.54s"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py services/persona/test_persona_owner_read_roles.py services/persona/test_owner_port_health.py services/openclaw-gateway-adapter/test_main.py services/openclaw-gateway-adapter/test_consult_agent_provisioning.py", "exit_code": 0, "result": "318 passed, 35 subtests passed in 166.06s"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/persona/test_main.py services/control-plane/persona/test_panel_persona_bootstrap.py services/openclaw-gateway-adapter/test_tool_workflow_bridge.py services/openclaw-gateway-adapter/test_compose_activation.py services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py services/openclaw-gateway-adapter/tests/test_persona_tool_broker_memory_credential.py services/openclaw-gateway-adapter/tests/test_structured_data_tool_contract.py", "exit_code": 0, "result": "240 passed, 3 subtests passed in 34.20s"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_risk_runtime_capability.py services/control-plane/bff/tests/test_bff_consol_skills_mcp_registry_contract.py services/control-plane/bff/tests/test_tools_integrations_router.py scripts/test_openclaw_gateway_plugin_rollback_contract.py", "exit_code": 0, "result": "63 passed, 4 skipped in 31.10s"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_meeting_action_execution.py", "exit_code": 0, "result": "131 passed, 1 skipped in 121.44s"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_test_architecture.py", "exit_code": 0, "result": "39 passed in 43.27s"},
+      {"command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 -m unittest scripts.test_check_storage_manifest && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && git diff --check origin/dev...HEAD && python3 scripts/git/diff_budget.py --base origin/dev && python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --task-id PERSONA-TOOL-P0-B-20261201", "exit_code": 0, "result": "storage_manifest passed (389 entries, 0 failures), 11 unittest ok, test inventory ok, git diff --check exit 0, diff_budget exit 0, commit trailers passed"}
+    ]
+  },
+  "codex_reject_3c0ceafbc_closure": {
+    "rejected_head": "3c0ceafbca268bd799fdfd76ad2d03f796188bf0",
+    "prior_evidence_status": "superseded_by_this_head",
+    "findings_closed": [
+      {
+        "id": "P1-plugin-cold-observed-persona-classification-decoupled-from-schema-ttl-and-runid",
+        "finding": "integrations/openclaw/plugins/pantheon-persona-tools/src/index.ts:624-631 classified a cold llm_input-observed Persona session as unknown and returned undefined before native-read identity/authority checks when host run_id was absent or observation age exceeded PLUGIN_RUNTIME_TTL_MS=300000 (both returned blocked=false, brokerRequests=0).",
+        "fix": "Decoupled Persona session/identity classification (bounded observedPersonaSessions, observedPersonaAgents, observedPersonaSessionKeys scoped to hostPluginId|hostPluginVersion on createPlugin(), capped at PERSONA_SESSION_CACHE_MAX=500, zero persistent writers) from run-specific TTL-bounded schema attestation (observedLlmTools, which continues to require run_id and <= PLUGIN_RUNTIME_TTL_MS for TOOL_CAPABILITY_SNAPSHOT plugin_runtime). Updated llm_input to record Persona classification whenever any PANTHEON_TOOLS entry is present (even if runId is absent on llm_input) while keeping non-Persona agents (without Pantheon tools) unclassified, and updated before_tool_call (with trimmed host identity fields) so cold llm_input-observed Persona sessions always reach native-read missing-host-identity checks (run_id, session_key, agent_id -> fail closed with 0 broker calls) and live POST /authorize checks after +300001ms (revoked, expired, research_readonly, owner/broker outage, and active controls), while clearing accidental non-Persona observations on not_a_persona_agent/unregistered_agent and keeping non-Persona agents completely untouched.",
+        "proof_tests": [
+          "integrations/openclaw/plugins/pantheon-persona-tools/test/index.test.ts::cold llm_input-observed Persona session enforces native read identity and live authority after PLUGIN_RUNTIME_TTL_MS without prior Pantheon authorization",
+          "services/openclaw-gateway-adapter/test_persona_tool_broker.py::test_p0b_native_read_direct_authority_bound_ceiling_and_compiled_plugin_roundtrip",
+          "Built dist/src/index.js exact Codex repro: emit llm_input with TOOL_RECALL -> broker refuses capability_access_revoked -> no intervening brokered call -> (a) native read without runId, (b) native read after +300001ms with complete identity, and fresh complete-identity control"
+        ],
+        "verified_outcome": "30/30 plugin tests pass and tsc --noEmit is clean; built dist/src/index.js exact repro returned case_a_missing_run_id={blocked:true,reason:\"persona_tools_blocked:missing_host_identity:run_id (missing host identity: agent, session or run id)\",brokerRequests:0}, case_b_stale_300001ms={blocked:true,reason:\"persona tool blocked: capability_access_revoked\",brokerRequests:1}, fresh_complete_control={blocked:true,reason:\"persona tool blocked: capability_access_revoked\",brokerRequests:1}; real compiled dist/src/index.js -> real HTTP uvicorn Adapter -> real HTTP uvicorn Persona owner chronological test verifies cold llm_input-observed Persona sessions (no prior Pantheon authorization) across missing runId (fresh & +300001ms), active control (+300001ms), research_readonly (+300001ms), owner outage (+300001ms), revocation (+300001ms & missing runId), and untouched non-Persona main (0 owner hits)."
+      }
+    ]
+  },
+  "codex_reject_ceff150b3_closure": {
+    "rejected_head": "ceff150b35ce2705e50b507fe7849b2e36d6c795",
+    "prior_evidence_status": "superseded_by_this_head",
+    "findings_closed": [
+      {
+        "id": "P1-plugin-native-read-live-owner-authority",
+        "finding": "integrations/openclaw/plugins/pantheon-persona-tools/src/index.ts:637-641 trusted an old allowNativeRead=true indefinitely without consulting current owner authority when native read was invoked with no intervening brokered call (immediateReadBlocked=false, after60001msReadBlocked=false, ownerOrBrokerRequestsForReads=0).",
+        "fix": "Updated services/openclaw-gateway-adapter/persona_tool_broker.py::PersonaToolBroker.handle so authorize_only=True (/authorize) evaluates native 'read' through the exact existing agent profile, active session run, run_id binding, purpose, and live current owner authority (_verify_live_run_tool_authority bound_snapshot ∩ current_snapshot, including revocation, expiry, narrowing, pin_conflict, and owner outage) while never writing a /call authorization row and always refusing 'read' on /call (403 call_not_authorized_by_hook / tool_outside_profile) and on research_readonly (403 tool_outside_profile / tool_not_allowed_for_purpose). Updated integrations/openclaw/plugins/pantheon-persona-tools/src/index.ts::before_tool_call so known Persona sessions (and cold llm_input-observed Persona runs) never trust cached allowNativeRead=true: explicit denials and allowNativeRead=false remain fail-closed immediately and past PERSONA_CACHE_TTL_MS, and otherwise native 'read' verifies current authority via POST /authorize (failing closed on missing host run_id, revocation, expiry, read removal/pin_conflict, owner/broker outage, or allowed!=true; persisting denials past 60001ms without poisoning still-authorized Pantheon tools on single-tool read removal) while retaining bound historical ceilings, active ordinary Persona configuration, panel_interpretation read, research_readonly 0-extra-call read denial, and untouched non-Persona agents.",
+        "proof_tests": [
+          "integrations/openclaw/plugins/pantheon-persona-tools/test/index.test.ts::direct native read verifies current broker/owner authority without an intervening brokered refusal, including after 60001ms",
+          "services/openclaw-gateway-adapter/test_persona_tool_broker.py::test_p0b_native_read_direct_authority_bound_ceiling_and_compiled_plugin_roundtrip",
+          "Built dist/src/index.js exact Codex repro: authorize recall (daily_cycle, allow_native_read=true) -> revoke with NO intervening brokered call -> direct native read immediate + +60001ms"
+        ],
+        "verified_outcome": "29/29 plugin tests pass and tsc --noEmit is clean; built dist/src/index.js exact repro returned {\"authRecallBlocked\":false,\"immediateReadBlocked\":true,\"immediateReadReason\":\"persona tool blocked: capability_access_revoked\",\"after60001msReadBlocked\":true,\"after60001msReadReason\":\"persona session denied (capability_access_revoked): tool read is blocked until reauthorized\",\"ownerOrBrokerRequestsForReads\":1,\"subsequentRecallBlocked\":true,\"subsequentRecallReason\":\"persona tool blocked: capability_access_revoked\"}; real compiled dist/src/index.js -> real HTTP uvicorn Adapter -> real HTTP uvicorn Persona owner round-trip verifies chronological grant -> owner outage / read removal / expiry / revocation -> direct native read blocked immediately & after +60001ms without any intervening brokered call, bound ceiling blocking newer read widening on older v0 sessions, /call refusal for read, active ordinary Persona native read allowed, and non-Persona agent main untouched with 0 adapter/owner requests."
+      }
+    ]
+  },
+  "codex_reject_1e1e63989_closure": {
+    "rejected_head": "1e1e63989f9360b195c7b36001391b5be710d2c4",
+    "prior_evidence_status": "superseded_by_this_head",
+    "findings_closed": [
+      {
+        "id": "P1-plugin-call-time-session-denial-propagation",
+        "finding": "integrations/openclaw/plugins/pantheon-persona-tools/src/index.ts:643-683 only recorded session denials for /authorize failures; execute() at lines 742-746 propagated a /call refusal (e.g. 403 capability_access_revoked after authorize succeeded with allow_native_read=true) without updating personaSessions, leaving native read allowed immediately and after +60001ms.",
+        "fix": "Extracted shared recordSessionDenialFromError(agentId, sessionKey, error) backed by top-level SINGLE_TOOL_DENIAL_REASONS and NON_PERSONA_AGENT_REASONS and invoked it from BOTH before_tool_call (/authorize) and registerTool execute() (/call) catch blocks while still re-throwing the exact execute error. Scoped personaSessions on createPlugin() keyed by (hostPluginId, hostPluginVersion, agentId, sessionKey) alongside observedLlmTools so call-time revocations learned in a split tool-factory register() instance reach the active before_tool_call hook for the same host plugin id+version while isolating different versions and independent createPlugin() instances. Single-tool refusals (tool_not_authorized_by_owner, schema_digest_mismatch, server_identity_mismatch, call_not_authorized_by_hook, run_call_limit_exceeded, call_store_cap_reached, recall_required_before_proposal, invalid_parameters, invalid_cursor, expired_cursor, memory_* backend failures) remain scoped without revoking permitted native read; non-persona agents (not_a_persona_agent, unregistered_agent) stay untouched.",
+        "proof_tests": [
+          "integrations/openclaw/plugins/pantheon-persona-tools/test/index.test.ts::call-time revocation, expiry, and outage propagate to session denial past TTL while single-tool refusals stay scoped",
+          "Built dist/src/index.js exact repro: before_tool_call recall /authorize allowed=true,allow_native_read=true -> owner revokes before execute -> /call 403 capability_access_revoked -> immediate native read block=true AND +60001ms block=true"
+        ],
+        "verified_outcome": "28/28 plugin tests pass and tsc --noEmit is clean; built dist/src/index.js repro returned {\"authAllowed\":true,\"callErr\":\"persona tool refused: capability_access_revoked\",\"immediateBlocked\":true,\"after60001msBlocked\":true}; chronological call-time capability_access_revoked, capability_expired, capability_owner_unavailable, and ECONNREFUSED block native read and exec immediately, at +60001ms, and at +600000ms until genuine trusted reauthorization restores permitted native read; single-tool refusals keep native read allowed; split register() with matching api.id+api.version propagates denial while different api.version stays isolated; non-persona agent main stays untouched."
+      }
+    ]
+  },
+  "codex_reject_a5c439e49_closure": {
+    "rejected_head": "a5c439e49b1385116511a3fe1f3e9aa433f014a3",
+    "prior_evidence_status": "superseded_by_this_head",
+    "findings_closed": [
+      {
+        "id": "P1-broker-tool-pin-conflict-enforcement",
+        "finding": "services/openclaw-gateway-adapter/persona_tool_broker.py:958-965 checked owner effective_tools but ignored tool_pins[tool].pin_conflict, allowing persona_memory_recall authorize+call to return 200 and reach memory owner after v3b pin drift (pin_conflict=schema_digest_mismatch, projection invocable=false).",
+        "fix": "Added PersonaToolBroker._owner_pin_conflicts and enforced pin_conflict rejection (403 with exact pin_conflict reason such as schema_digest_mismatch or server_identity_mismatch) in both _verify_daily_cycle_owner_payload and _verify_research_readonly_owner_payload at authorize AND call time, excluding conflicted tools from callable effective_tools so handle() excludes them from allowed_tools and disables allow_native_read when read has a pin_conflict.",
+        "proof_tests": [
+          "services/openclaw-gateway-adapter/test_persona_tool_broker.py::test_p0b_chronological_current_authority_widening_narrowing_expiry_revocation_outage_and_frozen_history"
+        ],
+        "verified_outcome": "After v3b schema_digest_mismatch pin drift, snapshot authorize excludes persona_memory_recall from allowed_tools, projection marks it invocable=false, direct authorize returns 403 schema_digest_mismatch, and a pre-drift authorized /call also fails closed 403 schema_digest_mismatch with 0 memory owner requests. After v3c server_identity_mismatch + read pin conflict, recall authorize returns 403 server_identity_mismatch with 0 memory requests and snapshot authorize sets allow_native_read=false."
+      },
+      {
+        "id": "P1-plugin-session-denial-cache-ttl-fail-open",
+        "finding": "integrations/openclaw/plugins/pantheon-persona-tools/src/index.ts:547-550,629-631 cleared revoked sessions to allowNativeRead=false but only enforced denial while cache age <= PERSONA_CACHE_TTL_MS (60000ms), allowing native read with zero owner checks after 60001ms.",
+        "fix": "Added explicit deniedReason state via rememberSessionDenied in personaSessions, exported PERSONA_CACHE_TTL_MS, persisted revocation/expiry/outage/not-allowed session denials and explicit allowNativeRead=false restrictions across cache TTL expiry until a subsequent trusted /authorize response returns allowed=true, recorded cold-session revocations without poisoning non-persona agents (not_a_persona_agent/unregistered_agent), and kept single-tool pin conflicts in singleToolDenialReasons.",
+        "proof_tests": [
+          "integrations/openclaw/plugins/pantheon-persona-tools/test/index.test.ts::revocation, expiry, outage, and allow_native_read=false persist past cache TTL until trusted reauthorization",
+          "Built dist/src/index.js direct 60001ms clock-advance repro after capability_access_revoked"
+        ],
+        "verified_outcome": "Warm daily_cycle session receiving capability_access_revoked, capability_expired, capability_owner_unavailable, broker_unreachable_or_timed_out, or allowed=false blocks native read and exec immediately, after +60001ms, and after +600000ms with 0 extra broker calls, restoring native read only after trusted reauthorization with allow_native_read=true; narrowed allow_native_read=false and cold-session revocation also persist past TTL while non-persona agent main stays untouched."
+      }
+    ]
+  },
+  "generation_6_current_authority_and_frozen_history": {
+    "reason_code": "DEC04_P0B_EFFECTIVE_ACCESS_CURRENT_OWNER",
+    "trigger_evidence_ref": "/home/chloe_ong_dev_cctech_support_com/pantheon-acceptance-evidence/persona-meeting-openclaw-20261203.LFTW4k9a/existing-pilot-two-tenant-owner-b2fec3c7f.json",
+    "trigger_evidence_sha256": "87ddac40252b0b9f57461a556f573c928d424715589e95e67217d0ecb4e7510a",
+    "contracts_aligned": [
+      "docs/04/pantheon_persona_tool_autonomy_2026-12-01/04_CAPABILITY_AND_TOOL_CONTRACTS.md §4 (revoked/degraded/invocable semantics)",
+      "docs/04/pantheon_persona_tool_autonomy_2026-12-01/05_SECURITY_AND_GOVERNANCE.md §3 (revoke/stale session, schema pin drift, tenant isolation)"
+    ],
+    "summary": "Separated frozen session-bound historical identity/ceiling from live current Persona owner authority across existing owner, adapter, broker, and plugin boundaries without adding any new service, endpoint, credential, recurring job, or persistent writer. Explicit historical GET /api/personas/{id}/action-capability?snapshot_id=<bound_id> now evaluates bound_snapshot AND current latest_for_purpose through the single shared evaluate_participant_action_capability authority (1 local read, 0 extra HTTP hops): bound snapshot remains frozen provenance/version/ceiling (newer widening never grants new tools or requestable items to an older session; revoked/expired historical sessions are never revived by a newer active snapshot), while current revocation, expiry, narrowing, pin drift, or owner unavailability immediately takes effect. Existing ensure, register_run (research_readonly and tenant-bound daily_cycle), capability projection, broker authorize/call tool entry (enforcing tool_pins[tool].pin_conflict and reusing prefetched owner payload so snapshot /call makes 1 owner HTTP read), and plugin session cache (persisting revocation/expiry/outage and allow_native_read=false denials past cache TTL until trusted reauthorization) all enforce live current effective authority while keeping GET /api/capability-snapshots/{id} immutable, consultation/legacy tenantless paths preserved, and PR #8436 latency/cursor fixes intact.",
+    "changed_files": [
+      {
+        "path": "services/control-plane/persona/persona_policy_resolver.py",
+        "symbols": ["_is_action_capability_admitted", "_evaluate_single_snapshot_action_capability", "evaluate_participant_action_capability"],
+        "role": "Single shared stdlib-only evaluator computing bound_snapshot ∩ current_snapshot (preserving bound snapshot_id while enforcing current revocation, expiry, narrowing, unavailable, post-intersection invariants, and narrowed_tools tracking; default single-snapshot callers unchanged)."
+      },
+      {
+        "path": "services/persona/write_owner.py",
+        "symbols": ["_parse_iso_utc", "_snapshot_recency_key", "_earlier_expiry", "_effective_access_status", "_merge_tool_pins", "PersistentCapabilitySnapshotOwner.get_for_persona", "action_capability"],
+        "role": "Chronological UTC sorting in get_for_persona; explicit snapshot_id reads also load current latest_for_purpose for the same (persona_id, run_purpose, admitted_tenant) and evaluate bound+current together while preserving bound snapshot_id/profile_revision/source_refs/generated_at, merging restrictions/expires_at/access_status/tool_pins, intersecting disclosable requestable_capabilities when explicitly scoped, and keeping GET /api/capability-snapshots/{id} immutable."
+      },
+      {
+        "path": "services/openclaw-gateway-adapter/persona_tool_broker.py",
+        "symbols": ["PersonaToolBroker._owner_pin_conflicts", "PersonaToolBroker._verify_research_readonly_owner_payload", "PersonaToolBroker._verify_daily_cycle_owner_payload", "PersonaToolBroker._fetch_owner_capability", "PersonaToolBroker._verify_live_run_tool_authority", "PersonaToolBroker.register_run", "PersonaToolBroker.handle", "PersonaToolBroker._execute", "PersonaToolBroker._capability_snapshot"],
+        "role": "Enforces live current owner authority and tool_pins[tool].pin_conflict at register_run (research_readonly and tenant-bound daily_cycle) and at handle() authorize+call tool entry (including authorize_only=True native 'read' verification without minting /call authorizations, 403 on revoked/expired/narrowed-out/pin-conflicted tool, 503 on owner outage), narrows authorize allowed_tools and allow_native_read to non-conflicted live owner effective_tools, reuses prefetched owner payload in _capability_snapshot (1 owner read per /call), and surfaces narrowed_tools and pin conflicts as non-invocable items."
+      },
+      {
+        "path": "services/openclaw-gateway-adapter/main.py",
+        "symbols": ["_verify_research_readonly_ensure_authority"],
+        "role": "Preserves 503 status when Persona owner returns capability_owner_unavailable during research_readonly ensure while continuing to reject policy/revocation denials with 400 AGENT_SYNC_POLICY_DENIED."
+      },
+      {
+        "path": "integrations/openclaw/plugins/pantheon-persona-tools/src/index.ts",
+        "symbols": ["PERSONA_CACHE_TTL_MS", "SINGLE_TOOL_DENIAL_REASONS", "NON_PERSONA_AGENT_REASONS", "addBoundedKey", "rememberObservedPersona", "clearObservedNonPersona", "rememberSessionTools", "rememberSessionDenied", "recordSessionDenialFromError", "llm_input", "before_tool_call", "registerTool.execute"],
+        "role": "Keeps Persona session/identity classification strictly separate from PLUGIN_RUNTIME_TTL_MS schema attestation and run_id lookup so cold llm_input-observed Persona sessions always fail closed on missing host identity (run_id/session_key/agent_id) and verify live current broker/owner authority via POST /authorize on direct native 'read' even after observation expiry; persists session-wide revocation/expiry/outage/not-allowed and narrowed allowNativeRead=false denials learned at /authorize and execute /call across cache TTL expiry and matching host registrations until trusted reauthorization, keeps single-tool refusals scoped, and leaves non-persona agents untouched."
+      },
+      {
+        "path": "services/openclaw-gateway-adapter/test_persona_tool_broker.py",
+        "symbols": ["test_p0b_degraded_owner_gateway_revocation_and_pin_drift_fail_closed", "test_http_adapter_entry_genuine_persona_owner_readback_and_gateway_catalog", "test_p0b_store_prunes_expired_runs_and_calls_and_enforces_hard_caps", "test_prereq_p0b_fail_closed_negatives_stale_missing_split_version_revocation_concurrent_panel_gw_down_legacy", "test_p0b_research_readonly_second_tenant_end_to_end_owner_adapter_broker_and_direct_refusals", "test_p0b_chronological_current_authority_widening_narrowing_expiry_revocation_outage_and_frozen_history", "test_p0b_native_read_direct_authority_bound_ceiling_and_compiled_plugin_roundtrip"],
+        "role": "Chronological grant -> revision widening -> narrowing -> pin drift -> expiry -> owner outage -> revocation -> frozen historical readback, direct native 'read' broker/owner bound ceiling and compiled dist/src/index.js + real HTTP uvicorn Adapter + Persona owner round-trip covering both warm sessions and cold llm_input-observed Persona sessions (no prior Pantheon authorization, missing runId, +300001ms stale observation across active, research_readonly, owner outage, revocation, and untouched non-Persona main), and single-owner-read call-count assertions across daily_cycle, research_readonly, panel_interpretation, and consultation."
+      },
+      {
+        "path": "services/persona/test_persona_cycle_controller.py",
+        "symbols": ["test_daily_brokered_turn_wires_owner_tenant_and_original_snapshot_through_real_client_and_broker", "test_evaluate_participant_action_capability_consolidates_research_readonly_and_preserves_daily_boundaries"],
+        "role": "Chronological widening ceiling + subsequent narrowing refusal in daily_cycle controller/broker turn, plus direct resolver unit tests for bound+current revocation and non-revival."
+      },
+      {
+        "path": "integrations/openclaw/test_trading_persona_agent_adapter.py",
+        "symbols": ["test_research_readonly_ensure_requires_owner_verification_and_denies_memory_materialization"],
+        "role": "Verifies research_readonly ensure refuses revoked current authority even with historical snapshot_id (400) and returns 503 on capability_owner_unavailable."
+      },
+      {
+        "path": "integrations/openclaw/plugins/pantheon-persona-tools/test/index.test.ts",
+        "symbols": [
+          "revocation or allow_native_read=false immediately clears cached session authority including native read",
+          "revocation, expiry, outage, and allow_native_read=false persist past cache TTL until trusted reauthorization",
+          "call-time revocation, expiry, and outage propagate to session denial past TTL while single-tool refusals stay scoped",
+          "direct native read verifies current broker/owner authority without an intervening brokered refusal, including after 60001ms",
+          "cold llm_input-observed Persona session enforces native read identity and live authority after PLUGIN_RUNTIME_TTL_MS without prior Pantheon authorization"
+        ],
+        "role": "Verifies direct native read consults live broker/owner authority without any intervening brokered call across revoke, expiry, read removal, read pin conflict, owner/broker outage, and allowed=false both immediately and after +60001ms; cold llm_input-observed Persona direct read with no prior Pantheon authorization across missing host identity (run_id/session_key/agent_id, fresh & +300001ms) and stale observation (+300001ms across revoked, expired, research_readonly, owner/broker outage, active control, and split register() versions); session-wide denial persistence across /authorize and /call; single-tool refusal scoping; and untouched non-persona agents."
+      }
+    ],
+    "guardrails_verified": {
+      "frozen_historical_records_immutable": true,
+      "bound_ceiling_blocks_newer_widening": true,
+      "current_revocation_expiry_narrowing_outage_enforced_across_register_projection_and_tool_entry": true,
+      "owner_tool_pin_conflict_rejected_at_authorize_and_call_and_excluded_from_allowed_tools": true,
+      "plugin_session_denial_persists_past_cache_ttl_until_reauthorization": true,
+      "plugin_call_time_session_denial_persists_past_cache_ttl_until_reauthorization": true,
+      "plugin_native_read_verifies_live_owner_authority_without_intervening_brokered_call": true,
+      "plugin_cold_observed_persona_classification_decoupled_from_schema_ttl_and_run_id": true,
+      "consultation_and_legacy_tenantless_paths_preserved": true,
+      "pr8436_cursor_and_ws_rpc_latency_fixes_preserved": true,
+      "single_owner_read_per_snapshot_call_preserved": true,
+      "ordinary_trading_personas_untouched": true,
+      "hosted_acceptance_remains_separate_milestone": true,
+      "zero_new_services_credentials_writers_or_recurring_jobs": true
+    },
+    "verification_commands": [
+      {"command": "cd integrations/openclaw/plugins/pantheon-persona-tools && npm run typecheck && npm test", "exit_code": 0, "result": "30 passed, 0 failed; tsc --noEmit clean; built dist/src/index.js exact Codex repro (emit llm_input with TOOL_RECALL -> broker refuses capability_access_revoked -> no intervening brokered call -> missing runId & +300001ms stale observation & fresh complete control) confirmed case_a_missing_run_id blocked=true (missing_host_identity:run_id, brokerRequests=0), case_b_stale_300001ms blocked=true (capability_access_revoked, brokerRequests=1), fresh_complete_control blocked=true (capability_access_revoked, brokerRequests=1)"},
+      {"command": ".venv-pantheon/bin/python3 -m unittest services/control-plane/persona/test_persona_policy_resolver.py", "exit_code": 0, "result": "Ran 33 tests in 0.002s (OK; stdlib-only standalone module loading verified)"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py services/openclaw-gateway-adapter/test_persona_memory_materialize_query.py integrations/openclaw/test_persona_agent_sync.py integrations/openclaw/test_trading_persona_agent_adapter.py integrations/openclaw/test_persona_ooda_runtime.py services/openclaw-gateway-adapter/tests/test_persona_tool_runtime_schema_probe.py", "exit_code": 0, "result": "158 passed, 4 skipped in 50.18s (includes real compiled dist/src/index.js -> real HTTP uvicorn Adapter -> real HTTP uvicorn Persona owner chronological warm + cold llm_input-observed direct native read round-trip)"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py services/persona/test_persona_owner_read_roles.py services/persona/test_owner_port_health.py services/openclaw-gateway-adapter/test_main.py services/openclaw-gateway-adapter/test_consult_agent_provisioning.py", "exit_code": 0, "result": "318 passed, 35 subtests passed in 173.69s (prior head; unchanged Python runtime files)"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/persona/test_main.py services/control-plane/persona/test_panel_persona_bootstrap.py services/openclaw-gateway-adapter/test_tool_workflow_bridge.py services/openclaw-gateway-adapter/test_compose_activation.py services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py services/openclaw-gateway-adapter/tests/test_persona_tool_broker_memory_credential.py services/openclaw-gateway-adapter/tests/test_structured_data_tool_contract.py", "exit_code": 0, "result": "240 passed, 3 subtests passed in 35.33s (prior head; unchanged Python runtime files)"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_risk_runtime_capability.py services/control-plane/bff/tests/test_bff_consol_skills_mcp_registry_contract.py services/control-plane/bff/tests/test_tools_integrations_router.py", "exit_code": 0, "result": "58 passed in 46.85s (prior head; unchanged BFF files)"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_openclaw_gateway_plugin_rollback_contract.py", "exit_code": 0, "result": "5 passed, 4 skipped in 2.72s"},
+      {"command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 -m unittest scripts.test_check_storage_manifest && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && git diff --check origin/dev...HEAD && python3 scripts/git/diff_budget.py --base origin/dev", "exit_code": 0, "result": "storage_manifest passed (389 entries, 0 failures), 11 unittest ok, test inventory ok, git diff --check exit 0, diff_budget exit 0"}
+    ]
+  },
+  "generation_5_hosted_first_page_and_rpc_latency_fix": {
+    "reason_code": "DEC04_P0B_FIX_HOSTED_FIRST_PAGE_AND_RPC_TIMEOUT",
+    "hosted_pilot_artifact_sha256": "9c3cc66796c8e2e2bf86985f9ce7954cdf5190e6dd572c935ecb67837042f368",
+    "existing_pilot_preserved": {"tenant_id": "pantheon-dev", "persona_id": "persona-p0b-ro-pilot-dev", "snapshots": ["cap-p0b-ro-pilot-dev-v1", "cap-p0b-ro-pilot-dev-v2", "cap-p0b-ro-pilot-dev-revoked"]},
+    "rc2_wp2_3_measured_latency_breakdown": {
+      "register_class": "RC2 WP2.3 (docs/operations/problem-register.md:431, PERSONA-CYCLE-BROKER-REGISTER-DEADLINE-20261202)",
+      "host": "pantheon-dev-deploy (load average 9.15-9.93, 12 vCPU, 2026-12-04T08:08-08:15Z read-only diagnostics)",
+      "measurements": {
+        "python_direct_openclaw_json_load_ms": 0.90,
+        "node24_startup_ms": 56.0,
+        "openclaw_version_cli_ms": 70.0,
+        "openclaw_config_get_agents_list_cli_ms": 4019.0,
+        "tcp_connect_gateway_18789_ms": 14.76,
+        "cli_gateway_call_config_get_wall_ms": 9177.0,
+        "gateway_server_ws_config_get_rpc_ms": 229.0,
+        "cli_gateway_call_tools_effective_wall_ms": 8859.0,
+        "gateway_server_ws_tools_effective_rpc_ms": 375.0,
+        "cli_gateway_call_status_wall_ms": 9373.0,
+        "gateway_server_ws_status_rpc_ms": 411.0,
+        "single_ws_multiplexed_3_rpcs_trials_ms": [1256.0, 1058.3, 571.9],
+        "single_ws_multiplexed_peak_spike_ms": 2998.2
+      },
+      "root_cause_conclusion": "95.6%-97.5% of the 9-12s per-RPC delay (27.4-35.8s for 3 sequential calls) and 4-12s registry lookup delay is OpenClaw Node CLI bundle import overhead, not Gateway RPC execution (229-411ms) or local file I/O (0.90ms)."
+    },
+    "fixes": [
+      {
+        "finding_id": "HOSTED-P0B-FINDING-001",
+        "path": "services/openclaw-gateway-adapter/persona_tool_broker.py",
+        "symbol": "PersonaToolBroker._capability_snapshot",
+        "change": "Treat exact empty string optional cursor (args.cursor == '') as absent on page 1 for native strict-decoder calls ({query:'',cursor:'',limit:20,include_schema_ref:''}), while keeping all non-empty values (including whitespace-only, malformed, tampered, expired, and cross-tenant/persona/run/snapshot/revision/query cursors) strictly rejected by _decode_capability_cursor."
+      },
+      {
+        "finding_id": "HOSTED-P0B-FINDING-002",
+        "path": "services/openclaw-gateway-adapter/main.py",
+        "symbols": ["_config_requires_openclaw_cli", "_read_gateway_state_agents_list_direct", "_persona_agent_registry_lookup", "_OPENCLAW_WS_BATCH_SCRIPT", "_openclaw_node_binary", "_openclaw_adapter_device_identity_path", "_can_use_direct_gateway_ws_batch", "_persona_gateway_ws_batch_call", "_persona_gateway_catalog_get"],
+        "change": "1) _persona_agent_registry_lookup reads mounted plain-JSON /home/node/.openclaw/openclaw.json directly (~0.9ms) when the default runner is active and no $include/${VAR} directives exist, falling back to _gateway_state_agent_runner otherwise (eliminates cold authorize >5s timeout and RC2 WP2.3 register_run CLI delay). 2) _persona_gateway_catalog_get multiplexes config.get + tools.effective/tools.catalog + status over one authenticated Gateway WS v4 session (operator.read scope, existing /root/.openclaw/identity/device.json Ed25519 v3 auth, token via stdin only, async stdout flush for >265KB payloads) when _gateway_call is unpatched, cutting 3x CLI calls from 27-36s to ~0.6-1.3s while preserving exact fail-closed semantics and all test mocks."
+      }
+    ],
+    "guardrails_verified": {
+      "no_new_dispatcher_service_queue_or_recurring_job": true,
+      "no_broad_timeout_bump": true,
+      "no_fake_schema_or_widened_scopes": true,
+      "no_cross_identity_caching": true,
+      "no_credential_or_trading_scheduler_ordinary_persona_changes": true,
+      "zero_new_persistent_writers": true,
+      "strictly_within_declared_artifacts": true
+    },
+    "verification_commands": [
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py services/openclaw-gateway-adapter/test_persona_memory_materialize_query.py integrations/openclaw/test_trading_persona_agent_adapter.py integrations/openclaw/test_persona_agent_sync.py", "exit_code": 0, "result": "103 passed, 4 skipped in 25.40s (post-rebase on origin/dev b2fec3c7f; includes hosted cursor, direct registry lookup, and real loopback WS+Ed25519 >265KB payload regressions)"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_persona_tool_broker.py services/openclaw-gateway-adapter/test_persona_memory_materialize_query.py integrations/openclaw/test_trading_persona_agent_adapter.py integrations/openclaw/test_persona_agent_sync.py integrations/openclaw/test_persona_ooda_runtime.py", "exit_code": 0, "result": "148 passed, 4 skipped in 31.04s"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/openclaw-gateway-adapter/test_main.py services/openclaw-gateway-adapter/test_tool_workflow_bridge.py services/openclaw-gateway-adapter/test_compose_activation.py services/openclaw-gateway-adapter/test_consult_agent_provisioning.py services/openclaw-gateway-adapter/tests/test_consultation_meeting_rounds.py services/openclaw-gateway-adapter/tests/test_persona_tool_broker_memory_credential.py services/openclaw-gateway-adapter/tests/test_persona_tool_runtime_schema_probe.py", "exit_code": 0, "result": "301 passed, 35 subtests passed in 29.43s"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_risk_runtime_capability.py services/control-plane/bff/tests/test_bff_consol_skills_mcp_registry_contract.py services/control-plane/bff/tests/test_tools_integrations_router.py services/openclaw-gateway-adapter/tests/test_structured_data_tool_contract.py", "exit_code": 0, "result": "149 passed in 44.22s"},
+      {"command": ".venv-pantheon/bin/python3 -m pytest -q services/persona/test_persona_cycle_controller.py -k 'research_readonly or evaluate_participant_action_capability or ordinary_case_file_prompt or daily_brokered_turn or daily_run_capability_binding'", "exit_code": 0, "result": "5 passed in 4.52s"},
+      {"command": "cd integrations/openclaw/plugins/pantheon-persona-tools && npm run typecheck && npm test", "exit_code": 0, "result": "25 passed, 0 failed; tsc --noEmit clean"},
+      {"command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_test_inventory.py check && git diff --check", "exit_code": 0, "result": "storage_manifest passed (389 entries, 0 failures), test inventory ok, git diff --check exit 0"}
+    ]
   },
   "codex2_reject_8398e54ca_closure": {
     "rejected_head": "8398e54ca49c6f73c8945cb6fa581c531b316c58",
@@ -583,6 +854,18 @@
       "severity": "resolved_preexisting_test_isolation_defect",
       "summary": "Codex's mixed-suite failure (87 failed / cron.list missing status) was caused by a pre-existing non-thread-safe unittest.mock.patch('...urllib.request.urlopen') inside concurrent worker threads in integrations/openclaw/test_trading_persona_agent_adapter.py:207 leaking a MagicMock onto urllib.request.urlopen. Isolated test_persona_cycle_controller.py took 124.72s (121 passed, no hang; exceeded 60s timeout purely by duration).",
       "required_action": "Fixed in-place in integrations/openclaw/test_trading_persona_agent_adapter.py (hoisted patch outside threads); full mixed batch now passes 257/257 (4 skipped)."
+    },
+    {
+      "id": "RES-P0B-007",
+      "severity": "coordinator_register_attachment_outside_declared_artifacts",
+      "summary": "Measured RC2 WP2.3 CLI startup latency recurrence on pantheon-dev-deploy (openclaw config get 4.02s vs 0.90ms direct openclaw.json read; gateway call config.get/tools.effective/status 8.86-9.37s wall vs 229-411ms Gateway WS RPC; single-WS batch 0.57-1.26s) is recorded in this manifest and needs attachment to docs/operations/problem-register.md:431 (PERSONA-CYCLE-BROKER-REGISTER-DEADLINE-20261202), which is outside P0-B's declared artifact contract.",
+      "required_action": "Persona-loop / register coordinator appends this measured instance to RC2 WP2.3 row 431 without widening P0-B's artifact contract."
+    },
+    {
+      "id": "RES-P0B-008",
+      "severity": "external_provider_billing_outside_scope",
+      "summary": "Hosted OpenClaw Gateway primary model anthropic/claude-opus-4-8 failed with HTTP 400 invalid_request_error (Anthropic credit balance too low) during S1/S2/S3 pilot turns on 2026-12-04T07:47-07:56Z and ongoing structured extractions at 08:08-08:09Z, causing automatic failover to openai-api/gpt-6.2-sol.",
+      "required_action": "Operator billing decision for Anthropic primary model credits; P0-B does not modify credentials or model chain."
     }
   ]
 }

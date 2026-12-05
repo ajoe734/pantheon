@@ -2628,6 +2628,510 @@ def test_prompt_observe_and_snapshot_compaction_are_lossless_scoped_and_idempote
             assert ref["excerpt"] != ""
 
 
+def _safe_live_telemetry_bundle(persona_id: str, artifact_id: str, *, obs_count: int = 13,
+                                extra_book_note: str = "") -> tuple[dict, dict]:
+    """Safe synthetic fixture matching live telemetry structure (overlaid net_of_costs book,
+    lifecycle identity copy, elided equity tail, positions, pool risk snapshot)."""
+    dates = [f"2026-11-{d:02d}" for d in range(1, 15)]
+    gross_returns = [round(0.0012 * (i + 1), 6) for i in range(14)]
+    net_returns = [round(r - 0.0003, 6) for r in gross_returns]
+    fills = [
+        {
+            "fill_id": f"fill-{artifact_id[-6:]}-{i:02d}",
+            "as_of": dates[i],
+            "side": "buy" if i % 2 == 0 else "sell",
+            "qty": 100,
+            "price": round(100.0 + i * 1.5, 2),
+            "fee": 14.25,
+            "tax": 30.0 if i % 2 else 0.0,
+            "source_ref": f"market://twse/2330.TW/{dates[i]}",
+            "note": f"成交\"{i}\"\\測試\n{extra_book_note}" + ("數" * 95),
+        }
+        for i in range(14)
+    ]
+    net_of_costs = {
+        "basis": "net_of_costs_after_tw_fee_and_tax",
+        "is_real_order": False,
+        "max_drawdown": 0.0842,
+        "observation_count": 14,
+        "periods_per_year": 252,
+        "return_series": list(net_returns),
+        "returns": list(net_returns),
+        "sharpe_ratio": 1.18,
+        "sharpe_undefined_reason": None,
+        "total_return": 0.0915,
+    }
+    raw_book = {
+        "member_id": artifact_id,
+        "artifact_id": artifact_id,
+        "binding_id": f"bind-{artifact_id[-6:]}",
+        "checksum": "sha256:" + "c" * 64,
+        "envelope_checksum": "sha256:" + "d" * 64,
+        "as_of": "2026-12-03",
+        "version": 14,
+        "basis": "gross_virtual_mark",
+        "is_real_order": False,
+        "max_drawdown": 0.0791,
+        "observation_count": 14,
+        "periods_per_year": 252,
+        "return_series": list(gross_returns),
+        "returns": list(gross_returns),
+        "sharpe_ratio": 1.31,
+        "sharpe_undefined_reason": None,
+        "total_return": 0.0987,
+        "dates": dates,
+        "fills": fills,
+        "fill_gaps": [{"date": "2026-11-19", "reason": "missing_next_open", "detail": "缺價\"補錄\"\\紀錄" + ("錄" * 80)}],
+        "admission_fill": {"as_of": "2026-11-16", "status": "replayed", "detail": "x" * 240},
+        "baseline": {"status": "no_approved_baseline", "reason": "backtest_run_missing", "key": f"tenant-a/{persona_id}/{artifact_id}"},
+        "baseline_comparison": {"status": "unavailable", "reason": "backtest_run_missing", "detail": "b" * 240},
+        "net_of_costs": net_of_costs,
+        "source_ref": f"telemetry://member-virtual-books/{artifact_id}",
+        "underlyings": ["2330.TW"],
+        "virtual_only": True,
+        "marks_complete": True,
+    }
+    overlaid_book = {**copy.deepcopy(raw_book), **copy.deepcopy(net_of_costs)}
+    observations = [
+        {"as_of": f"2026-11-{d:02d}", "equity": 1000000.0 + d * 1200.0, "gross_exposure": 0.15,
+         "drawdown": 0.02, "status": "known", "source": f"obs-row-{d:02d}-" + ("v" * 80)}
+        for d in range(1, obs_count + 1)
+    ]
+    shared_identity = {
+        "aggregate_id": f"agg-{persona_id[-8:]}",
+        "aggregate_type": "paper_runtime",
+        "artifact_id": artifact_id,
+        "artifact_version": "v14",
+        "authority_refs": [f"auth://tenant-a/runtime/{persona_id}", f"auth://tenant-a/pool/{persona_id}"],
+        "binding_id": f"bind-{artifact_id[-6:]}",
+        "capital_pool_id": f"pool-{persona_id[-8:]}",
+        "causal_parent_id": "evt-parent-00000000000000000000000000",
+        "correlation_envelope": {
+            "journey_id": f"jrn-{persona_id[-8:]}",
+            "causation_event_id": "evt-cause-0000000000000000000000000",
+            "correlation_id": "corr-000000000000000000000000000000",
+            "event_id": "evt-00000000000000000000000000000000",
+            "trace_id": "trace-000000000000000000000000000000",
+            "event_time": "2026-12-04T09:55:00Z",
+            "received_at": "2026-12-04T09:55:01Z",
+            "schema_version": "lifecycle.envelope.v2",
+        },
+        "deployment_stage": "paper",
+        "environment": "dev",
+        "execution_mode": "paper",
+        "journey_id": f"jrn-{persona_id[-8:]}",
+        "loop_run_id": f"loop-run-{persona_id[-8:]}-20261204-001",
+        "persona_capital_binding_id": f"pcb-{persona_id[-8:]}",
+        "plan_id": f"plan-{persona_id[-8:]}-v14",
+        "run_id": f"run-{persona_id[-8:]}-20261204-001",
+        "runtime_id": f"rt-{persona_id[-8:]}",
+        "sequence_no": 42,
+        "signal_id": "sig-00000000000000000000000000000000",
+        "source_mode": "paper",
+        "tenant_id": "tenant-a",
+        "trace_id": "trace-000000000000000000000000000000",
+    }
+    valued_points = [
+        {"as_of": f"2026-11-{20 + i:02d}", "equity": 1005000.0 + i * 500.0, "status": "known",
+         "cash": 850000.0, "market_value": 155000.0 + i * 500.0, "valuation_note": "點位" + ("值" * 70)}
+        for i in range(4)
+    ]
+    position = {
+        "instrument_id": "2330.TW",
+        "symbol": "2330",
+        "quantity": 1000,
+        "average_price": 980.5,
+        "mark_price": 1015.0,
+        "market_value": 1015000.0,
+        "unrealized_pnl": 34500.0,
+        "realized_pnl": 0.0,
+        "mark_as_of": "2026-12-03",
+        "mark_source_ref": "market://twse/2330.TW/2026-12-03",
+        "mark_calendar_evidence": {"session": "2026-12-03", "official_close": True, "detail": "c" * 1600},
+    }
+    telemetry_row = {
+        **copy.deepcopy(shared_identity),
+        "member_virtual_books": [raw_book],
+        "pool_observations": [copy.deepcopy(observations[-1])],
+        "pool_observations_elided": {"elided": True, "length": obs_count, "sha256": "e" * 64, "source_ref": f"telemetry://runtime-summaries/rt-{persona_id[-8:]}"},
+        "last_lifecycle_identity": {
+            **copy.deepcopy(shared_identity),
+            "created_at": "2026-12-04T09:55:01Z",
+            "event_id": "evt-last-00000000000000000000000000",
+            "event_type": "mark_updated",
+            "metadata": {"source_ref": "telemetry://events/evt-last", "note": "元資料\"反斜線\"\\\n保留"},
+            "target": {"kind": "runtime", "id": f"rt-{persona_id[-8:]}", "detail": "target-snapshot"},
+        },
+        "positions": [position],
+        "pool_risk_snapshots": [{"as_of": "2026-12-03", "equity": 1015000.0, "gross_exposure": 0.15,
+                                 "drawdown_pct": 0.02, "detail": "r" * 1700}],
+        "quarter_equity_observations_elided": {
+            "elided": True, "length": 35, "sha256": "q" * 64,
+            "source_ref": f"telemetry://runtime-summaries/rt-{persona_id[-8:]}",
+            "first_as_of": "2026-10-01", "last_as_of": "2026-12-03",
+            "latest_valued": copy.deepcopy(valued_points[-1]),
+            "last_valued": valued_points,
+        },
+        "fill_rate_details": {"status": "ok", "numerator": 14, "denominator": 14, "detail": "f" * 500},
+        "instrument_counterfactuals": [{"instrument_id": "2330.TW", "pnl_cf": 1200.0, "detail": "i" * 350}],
+        "projection_diagnostics": {"binding_rollover_rejection_count": 0, "detail": "p" * 350},
+        "recent_lifecycle_event_ids": [f"evt-recent-{i:02d}-{'0'*24}" for i in range(9)],
+        "pnl": 34500.0,
+        "drawdown": 0.02,
+        "ledger_cash": 850000.0,
+    }
+    observe = {
+        "persona_id": persona_id,
+        "tenant_id": "tenant-a",
+        "persona_capital_binding_id": f"pcb-{persona_id[-8:]}",
+        "telemetry": [telemetry_row],
+        "books": {artifact_id: overlaid_book},
+        "observations": observations,
+        "pool": {"pool_version": 14, "members": [{"artifact_ref": artifact_id, "weight": 1.0}], "policy": "p" * 3100},
+        "pool_exposures": {"self": {"gross": 0.15, "detail": "x" * 1450}},
+        "harness": {"version": 7, "rules": "h" * 1500},
+        "pool_health": {"status": "degraded", "demand_reasons": ["insufficient_window"], "detail": "k" * 450},
+        "retrieved_memory": {"status": "ok", "summary": "m" * 550},
+        "cycle_subject": {"shortfall": ["window"], "families": ["close_to_close_momentum"], "underlyings": ["2330"], "member_refs": [artifact_id]},
+        "regime": {"status": "unavailable", "reason": "incomplete_data"},
+        "unavailable": [],
+    }
+    base_case = {
+        "case_file_id": f"casefile-{persona_id[-8:]}",
+        "digest": "9" * 64,
+        "budgets": {},
+        "groups": {
+            "facts": {
+                "status": "ok",
+                "items": [
+                    {"item_id": f"facts:registry_entry:{artifact_id}", "group": "facts", "kind": "registry_entry",
+                     "source_owner": "registry", "source_id": artifact_id, "excerpt": "Registry entry " + ("r" * 600),
+                     "subject_fields": {"strategy_id": "close_to_close_momentum", "approved_scope": "paper"}},
+                    {"item_id": f"facts:strategy_pool:{persona_id}@14", "group": "facts", "kind": "strategy_pool",
+                     "source_owner": "persona", "source_id": f"{persona_id}@14", "excerpt": "Strategy pool " + ("p" * 500),
+                     "subject_fields": {"pool_version": 14}},
+                    {"item_id": f"facts:member_virtual_book:{artifact_id}", "group": "facts", "kind": "member_virtual_book",
+                     "source_owner": "telemetry", "source_id": artifact_id, "excerpt": "Member book " + ("b" * 500),
+                     "subject_fields": {"member_id": artifact_id, "observation_count": 14}},
+                ],
+            },
+            "similar_history": {"status": "ok", "items": []},
+            "lessons": {"status": "ok", "items": []},
+            "evidence": {"status": "ok", "items": []},
+        },
+    }
+    return observe, base_case
+
+
+def test_live_telemetry_projection_preserves_gross_vs_net_versions_scope_and_escaped_unicode():
+    observe, base_case = _safe_live_telemetry_bundle(
+        "persona-live-shape-unit", "artifact-paper-001", extra_book_note="unicode🚀\"quote\"\\"
+    )
+    # Add a second book in telemetry with a DIFFERENT version/as_of so it must NOT collapse into Observe.books.
+    other_version_book = copy.deepcopy(observe["telemetry"][0]["member_virtual_books"][0])
+    other_version_book["version"] = 13
+    other_version_book["as_of"] = "2026-12-02"
+    observe["telemetry"][0]["member_virtual_books"].append(other_version_book)
+
+    # Add a second telemetry row whose last_lifecycle_identity has a DIFFERENT runtime_id (must NOT collapse)
+    # and a different latest_valued (must NOT collapse) and a non-tail pool_observations (must NOT collapse).
+    mismatched_row = copy.deepcopy(observe["telemetry"][0])
+    mismatched_row["runtime_id"] = "rt-other"
+    mismatched_row["member_virtual_books"] = []
+    mismatched_row["pool_observations"] = [copy.deepcopy(observe["observations"][0])]
+    mismatched_row["quarter_equity_observations_elided"]["latest_valued"] = {
+        **copy.deepcopy(mismatched_row["quarter_equity_observations_elided"]["last_valued"][-1]),
+        "equity": 999999.0,
+    }
+    observe["telemetry"].append(mismatched_row)
+
+    # Add a third telemetry row where bool vs int differs on a shared key (must be preserved as diff, never conflated).
+    bool_int_row = copy.deepcopy(observe["telemetry"][0])
+    bool_int_row["member_virtual_books"] = []
+    bool_int_row["sequence_no"] = True  # bool True != int 42
+    bool_int_row["last_lifecycle_identity"]["sequence_no"] = 1  # int 1 != bool True
+    observe["telemetry"].append(bool_int_row)
+
+    # Add verified_results for same-version vs differing-revision CaseFile test.
+    vr_same = {
+        "ticket_id": "rt-action-vr-same",
+        "revision": 1,
+        "state": "submitted",
+        "review_status": "submitted",
+        "accepted": False,
+        "owner": "persona-live-shape-unit",
+        "assignee": "persona-live-shape-unit",
+        "assignee_kind": "persona",
+        "accountable_persona_id": "persona-live-shape-unit",
+        "reviewer_id": "consultation-svc",
+        "deliverable": "Read-only diagnostic \"quoted\"\\中文",
+        "acceptance_criterion": "Verify baseline key and high-water reproducibility. " + ("驗" * 240),
+        "meeting_id": "mtg-vr-1",
+        "meeting_type": "MT-1",
+        "subject_ref": "pool:persona-live-shape-unit",
+        "next_review": "Next MT-1 review",
+        "human_input": False,
+        "evidence_refs": [{"kind": "research_note", "artifact_id": "note-vr-1", "checksum": "1" * 64, "excerpt": "摘要" * 80}],
+    }
+    vr_diff = {**copy.deepcopy(vr_same), "ticket_id": "rt-action-vr-diff", "revision": 2}
+    observe["meeting_actions"] = {"status": "observed", "runnable": [], "verified_results": [vr_same, vr_diff]}
+    case = regime_consumer._action_case_file(base_case, observe)
+    # Mutate ONLY the CaseFile's vr_diff item revision to simulate a stale/different version in CaseFile.
+    for it in case["groups"]["facts"]["items"]:
+        if it.get("source_id") == "rt-action-vr-diff":
+            it["subject_fields"]["revision"] = 1
+
+    observe_before = copy.deepcopy(observe)
+    case_before = copy.deepcopy(case)
+    proj_obs = regime_consumer._project_observe_for_prompt(observe)
+    proj_case = regime_consumer._project_case_file_for_prompt(case, observe)
+
+    assert observe == observe_before
+    assert case == case_before
+    assert proj_obs == regime_consumer._project_observe_for_prompt(proj_obs)
+    assert proj_case == regime_consumer._project_case_file_for_prompt(proj_case, observe)
+
+    # Row 0: overlaid book collapses identical keys while preserving ALL gross valuation differences losslessly.
+    mvb0 = proj_obs["telemetry"][0]["member_virtual_books"]
+    assert mvb0[0]["observe_ref"] == "Observe.books[artifact-paper-001]"
+    assert mvb0[0]["basis"] == "gross_virtual_mark"
+    assert mvb0[0]["total_return"] == 0.0987
+    assert proj_obs["books"]["artifact-paper-001"]["basis"] == "net_of_costs_after_tw_fee_and_tax"
+    assert proj_obs["books"]["artifact-paper-001"]["total_return"] == 0.0915
+    reconstructed_book = {**proj_obs["books"]["artifact-paper-001"], **{k: v for k, v in mvb0[0].items() if k != "observe_ref"}}
+    assert regime_consumer._json_equal(reconstructed_book, observe["telemetry"][0]["member_virtual_books"][0])
+    # Differing version/as_of book stays completely uncollapsed.
+    assert mvb0[1] == other_version_book
+    # Pool observations tail & elided latest_valued & last_lifecycle_identity anchored losslessly.
+    assert proj_obs["telemetry"][0]["pool_observations"] == {"observe_ref": "Observe.observations[-1:]"}
+    assert proj_obs["telemetry"][0]["quarter_equity_observations_elided"]["latest_valued"] == {
+        "observe_ref": "Observe.telemetry[0].quarter_equity_observations_elided.last_valued[-1]"
+    }
+    lli0 = proj_obs["telemetry"][0]["last_lifecycle_identity"]
+    assert lli0["observe_ref"] == "Observe.telemetry[0]"
+    assert lli0["metadata"] == observe["telemetry"][0]["last_lifecycle_identity"]["metadata"]
+    assert lli0["target"] == observe["telemetry"][0]["last_lifecycle_identity"]["target"]
+    reconstructed_lli = {
+        **{k: proj_obs["telemetry"][0][k] for k in lli0["same_fields"]},
+        **{k: v for k, v in lli0.items() if k not in {"observe_ref", "same_fields"}},
+    }
+    assert regime_consumer._json_equal(reconstructed_lli, observe["telemetry"][0]["last_lifecycle_identity"])
+    # Positions preserved verbatim.
+    assert proj_obs["telemetry"][0]["positions"] == observe["telemetry"][0]["positions"]
+
+    # Row 1: mismatched scope / non-tail / differing latest_valued stay uncollapsed.
+    assert proj_obs["telemetry"][1]["last_lifecycle_identity"] == mismatched_row["last_lifecycle_identity"]
+    assert proj_obs["telemetry"][1]["pool_observations"] == mismatched_row["pool_observations"]
+    assert proj_obs["telemetry"][1]["quarter_equity_observations_elided"]["latest_valued"] == (
+        mismatched_row["quarter_equity_observations_elided"]["latest_valued"]
+    )
+    # Row 2: bool True vs int 1 preserved as diff (never conflated).
+    lli2 = proj_obs["telemetry"][2]["last_lifecycle_identity"]
+    assert "sequence_no" not in lli2["same_fields"] and lli2["sequence_no"] == 1 and type(lli2["sequence_no"]) is int
+
+    # CaseFile: same-revision meeting_action_result collapses matching fields while keeping awaiting_chair_review & excerpt;
+    # differing-revision meeting_action_result stays uncollapsed.
+    items_by_id = {i["item_id"]: i for i in proj_case["groups"]["facts"]["items"]}
+    same_item = items_by_id["facts:meeting_action_result:rt-action-vr-same"]
+    assert same_item["subject_fields"] == {
+        "observe_ref": "Observe.meeting_actions.verified_results[ticket_id=rt-action-vr-same]",
+        "awaiting_chair_review": True,
+    }
+    assert "[awaiting_chair_review; not_adopted]" in same_item["excerpt"]
+    diff_item = items_by_id["facts:meeting_action_result:rt-action-vr-diff"]
+    assert "observe_ref" not in diff_item["subject_fields"]
+    assert diff_item["subject_fields"]["revision"] == 1
+
+
+@pytest.mark.parametrize("shape", ["verified_heavy_chengchuan", "returned_plus_verified_qinghe"])
+def test_live_telemetry_both_observed_shapes_fit_initial_revision_fit_path_and_refuse_oversize(shape):
+    from integrations.openclaw.persona_ooda_runtime import TURN_INPUT_BYTES_BUDGET
+    from services.consultation.meeting_outputs import source_identity
+
+    pid = f"persona-{shape[:12]}"
+    artifact_id = f"artifact-paper-{shape[:8]}"
+    observe, base_case = _safe_live_telemetry_bundle(
+        pid, artifact_id, obs_count=13 if shape == "verified_heavy_chengchuan" else 9
+    )
+    mandate = "遵守台股 Paper 紀律：不以缺值推斷方向，不變更交易狀態，僅依實際證據提案。" + ("紀" * 60)
+    persona = {"persona_id": pid, "mandate": mandate}
+
+    if shape == "verified_heavy_chengchuan":
+        verified = [
+            {
+                "ticket_id": f"rt-action-vr-{i}",
+                "action_id": f"rt-action-vr-{i}",
+                "revision": 1,
+                "state": "submitted",
+                "review_status": "submitted",
+                "accepted": False,
+                "owner": pid,
+                "assignee": pid,
+                "assignee_kind": "persona",
+                "accountable_persona_id": pid,
+                "reviewer_id": "consultation-svc",
+                "deliverable": f"Read-only diagnostic note {i} " + ("d" * 240),
+                "acceptance_criterion": f"Record exact baseline key and reproducible health {i}. " + ("a" * 580),
+                "meeting_id": f"mtg-vr-{i}",
+                "meeting_type": "MT-1" if i != 2 else "MT-2",
+                "subject_ref": f"pool:{pid}",
+                "next_review": f"Next review {i}",
+                "human_input": False,
+                "evidence_refs": [{
+                    "kind": "research_note",
+                    "artifact_id": f"note-vr-{i}",
+                    "checksum": f"{i:02x}" * 32,
+                    "excerpt": f"診斷摘要{i}：" + ("摘" * 250),
+                }],
+            }
+            for i in range(1, 4)
+        ]
+        observe["meeting_actions"] = {"status": "observed", "runnable": [], "verified_results": verified}
+        waiting_count = 5
+    else:
+        issuing_refs = [
+            {"kind": "meeting_case_item", "artifact_id": f"facts:item:{i}", "checksum": "1" * 64,
+             "meeting_id": "mtg-issuing-1", "case_file_id": "cf-issuing-1", "excerpt": f"原證{i}：" + ("原" * 120)}
+            for i in range(3)
+        ]
+        reviewer_refs = [
+            {"kind": "meeting_case_item", "artifact_id": f"facts:item:{i}", "checksum": "2" * 64,
+             "meeting_id": "mtg-review-2", "case_file_id": "cf-review-2", "excerpt": f"審證{i}：" + ("審" * 120)}
+            for i in range(3)
+        ]
+        returned_row = {
+            "ticket_id": "rt-action-ret-1",
+            "action_id": "rt-action-ret-1",
+            "revision": 2,
+            "state": "returned",
+            "review_status": "returned",
+            "accepted": False,
+            "owner": pid,
+            "assignee": pid,
+            "assignee_kind": "persona",
+            "accountable_persona_id": pid,
+            "reviewer_id": "consultation-svc",
+            "deliverable": "research_note",
+            "acceptance_criterion": "Cite verifiable backtest match and observed high-water history. " + ("c" * 600),
+            "meeting_id": "mtg-issuing-1",
+            "meeting_type": "MT-1",
+            "subject_ref": f"pool:{pid}",
+            "next_review": "Next MT-1 review",
+            "human_input": False,
+            "evidence_refs": issuing_refs + reviewer_refs,
+            "review_decision": {
+                "decision": "return",
+                "reason": "修正要求：請區分發行快照與審查快照並補充可重現證據。" + ("修" * 180),
+                "review_source": "mtg-review-2",
+                "reviewed_by": "consultation-svc",
+                "reviewed_at": "2026-12-03T10:08:57Z",
+                "submission_revision": 1,
+            },
+            "reviewer_sources": {"status": "ok", "meeting_id": "mtg-review-2", "case_file_id": "cf-review-2", "unavailable": []},
+            "prior_submission": {
+                "status": "returned_prior_work",
+                "revision": 1,
+                "evidence_refs": [{"kind": "research_note", "artifact_id": "note-prior-1", "checksum": "9" * 64, "excerpt": "前稿" * 240}],
+            },
+        }
+        verified_row = {
+            "ticket_id": "rt-action-vr-1",
+            "action_id": "rt-action-vr-1",
+            "revision": 1,
+            "state": "submitted",
+            "review_status": "submitted",
+            "accepted": False,
+            "owner": pid,
+            "assignee": pid,
+            "assignee_kind": "persona",
+            "accountable_persona_id": pid,
+            "reviewer_id": "consultation-svc",
+            "deliverable": "Read-only research note " + ("v" * 340),
+            "acceptance_criterion": "Verify baseline key and coverage " + ("w" * 380),
+            "meeting_id": "mtg-vr-1",
+            "meeting_type": "MT-1",
+            "subject_ref": f"pool:{pid}",
+            "next_review": "Next MT-1 review",
+            "human_input": False,
+            "evidence_refs": [{"kind": "research_note", "artifact_id": "note-vr-1", "checksum": "8" * 64, "excerpt": "已交摘要" * 160}],
+        }
+        observe["meeting_actions"] = {"status": "observed", "runnable": [returned_row], "verified_results": [verified_row]}
+        waiting_count = 4
+
+    observe["lesson_endorsement_waiting"] = {
+        "source_packet_id": f"ooda-prev-{shape[:8]}",
+        "source_recorded_at": "2026-12-03T10:00:00Z",
+        "pending_count": waiting_count,
+        "candidates": [
+            {"lesson_candidate_id": f"lc-{shape[:4]}-{i:04d}-0000-000000000000", "status": "pending", "reason": "human_endorsement_required"}
+            for i in range(waiting_count)
+        ],
+    }
+    case = regime_consumer._action_case_file(base_case, observe)
+    observe_before = copy.deepcopy(observe)
+    case_before = copy.deepcopy(case)
+
+    # Confirm the unprojected prompt exceeds 65,536 bytes (reproducing the live failure shape).
+    raw_prompt = regime_consumer._render_case_file_prompt(persona, observe, case)
+    assert len(raw_prompt.encode("utf-8")) > TURN_INPUT_BYTES_BUDGET
+
+    # 1. Initial prompt fits <= 65,536 bytes without mutating inputs, preserving citations, valuations, positions, and mandates.
+    prompt = regime_consumer.build_case_file_prompt(persona, observe, case)
+    assert observe == observe_before and case == case_before
+    assert len(prompt.encode("utf-8")) <= TURN_INPUT_BYTES_BUDGET
+    prompt_persona = json.loads(prompt.split("Persona:\n", 1)[1].split("\nObserve:\n", 1)[0])
+    assert prompt_persona["mandate"] == mandate
+    prompt_obs = json.loads(prompt.split("Observe:\n", 1)[1].split("\nCaseFile", 1)[0])
+    prompt_case = json.loads(prompt.rsplit("\n", 1)[1])
+    orig_ids = regime_consumer.case_file_item_ids(case)
+    assert regime_consumer.case_file_item_ids(prompt_case) == orig_ids
+    assert prompt_obs["books"][artifact_id]["basis"] == "net_of_costs_after_tw_fee_and_tax"
+    assert prompt_obs["telemetry"][0]["member_virtual_books"][0]["basis"] == "gross_virtual_mark"
+    assert prompt_obs["telemetry"][0]["positions"] == observe["telemetry"][0]["positions"]
+    for lane in ("runnable", "verified_results"):
+        for orig_r, sent_r in zip(observe["meeting_actions"][lane], prompt_obs["meeting_actions"][lane]):
+            assert sent_r["acceptance_criterion"] == orig_r["acceptance_criterion"]
+            assert sent_r.get("review_decision") == orig_r.get("review_decision")
+            snaps = sent_r.get("source_snapshots") or {}
+            expanded = [
+                {**snaps[r["snapshot"]], "artifact_id": r["artifact_id"]} if "snapshot" in r else source_identity(r)
+                for r in sent_r["evidence_refs"]
+            ]
+            assert expanded == [source_identity(r) for r in orig_r["evidence_refs"]]
+
+    # 2. Revision turn fits <= 65,536 bytes, keeps every item_id, and preserves proposal-specific items verbatim.
+    proposal_case = copy.deepcopy(case)
+    extra_item = {
+        "item_id": "evidence:proposal_specific:001", "group": "evidence", "kind": "backtest_check",
+        "source_owner": "research", "source_id": "bt-001", "excerpt": "Proposal-specific evidence retained verbatim.",
+        "subject_fields": {"matched": False},
+    }
+    proposal_case["groups"]["evidence"]["items"].append(extra_item)
+    draft = regime_consumer.CaseFileTurnOutput(proposals=[regime_consumer.CaseFileProposal(
+        kind="consult_request", reason="Check unresolved health gap", evidence_refs=[],
+        parameters={"meeting_type": "MT-1", "question": "Review open evidence"},
+        case_file_item_ids=sorted(orig_ids)[:1],
+    )])
+    rev_prompt = regime_consumer.build_proposal_case_prompt(persona, observe, case, draft, {0: proposal_case})
+    assert len(rev_prompt.encode("utf-8")) <= TURN_INPUT_BYTES_BUDGET
+    rev_cases = json.loads(rev_prompt.split("ProposalCaseFiles: ", 1)[1])
+    assert regime_consumer.case_file_item_ids(rev_cases["0"]) == orig_ids | {"evidence:proposal_specific:001"}
+    assert rev_cases["0"]["groups"]["evidence"]["items"] == [extra_item]
+    regime_consumer.check_case_file_citations(draft, proposal_case)
+
+    # 3. Fit-path: small under-cap prompt remains byte-exact (no projection applied).
+    small_observe = {"persona_id": pid, "telemetry": [], "books": {}, "observations": []}
+    small_case = {"case_file_id": "cf-small", "digest": "1" * 64, "budgets": {}, "groups": {"facts": {"status": "ok", "items": []}}}
+    assert (regime_consumer.build_case_file_prompt(persona, small_observe, small_case)
+            == regime_consumer._render_case_file_prompt(persona, small_observe, small_case))
+
+    # 4. True hard overage: oversize immutable mandate still exceeds budget so caller refuses fail-closed.
+    oversize_persona = {**persona, "mandate": "原" * 6000}
+    assert len(regime_consumer.build_case_file_prompt(oversize_persona, observe, case).encode("utf-8")) > TURN_INPUT_BYTES_BUDGET
+    assert len(regime_consumer.build_proposal_case_prompt(oversize_persona, observe, case, draft, {0: proposal_case}).encode("utf-8")) > TURN_INPUT_BYTES_BUDGET
+
+
+
 def test_daily_brokered_turn_wires_owner_tenant_and_original_snapshot_through_real_client_and_broker(
     system, tmp_path, monkeypatch
 ):
@@ -2653,7 +3157,7 @@ def test_daily_brokered_turn_wires_owner_tenant_and_original_snapshot_through_re
             snapshot_id="snap-daily-v1",
             persona_id="persona-cycle-test",
             capabilities=["research_note"],
-            effective_tools=list(PERSONA_AGENT_TOOL_PROFILE["allow"]),
+            effective_tools=["read", "persona_memory_recall", "persona_capability_snapshot", "persona_proposal_submit"],
             effective_workflows=["persona_daily_cycle"],
             generated_at="2026-12-01T00:00:00Z",
             metadata={
@@ -2741,16 +3245,18 @@ def test_daily_brokered_turn_wires_owner_tenant_and_original_snapshot_through_re
     controller.tool_broker = client
 
     captured_snapshot = {}
+    captured_session_key = {}
 
     def runner(persona_id: str, prompt: str, *, session_user: str):
-        # Advance the owner to snap-daily-v2 AFTER run registration to prove the session stays bound to snap-daily-v1.
+        # Advance the owner to widened snap-daily-v2 AFTER run registration to prove the session stays
+        # bound to snap-daily-v1 and does NOT inherit v2's added persona_mental_model_read capability.
         cap_owner.upsert(
             UpsertCapabilitySnapshotRequest(
                 actor_id="operator",
                 snapshot_id="snap-daily-v2",
                 persona_id="persona-cycle-test",
                 capabilities=["research_note"],
-                effective_tools=["read"],
+                effective_tools=list(PERSONA_AGENT_TOOL_PROFILE["allow"]),
                 effective_workflows=["persona_daily_cycle"],
                 generated_at="2026-12-02T00:00:00Z",
                 metadata={
@@ -2761,7 +3267,22 @@ def test_daily_brokered_turn_wires_owner_tenant_and_original_snapshot_through_re
             )
         )
         session_key = f"agent:{persona_id}:openresponses-user:{session_user}"
+        captured_session_key["key"] = session_key
         auth_headers = "Bearer daily-broker-tok"
+        # Widened tool added only in v2 is refused on the v1-bound session.
+        mm_auth = broker.handle(
+            authorization=auth_headers,
+            body={
+                "tool": "persona_mental_model_read",
+                "agent_id": persona_id,
+                "run_id": "gw-daily-1",
+                "session_key": session_key,
+                "tool_call_id": "tc-mm-denied",
+                "params": {},
+            },
+            authorize_only=True,
+        )
+        assert mm_auth.status_code == 403 and mm_auth.body["reason"] == "tool_not_authorized_by_owner"
         # Authorize and call persona_capability_snapshot through the broker.
         auth = broker.handle(
             authorization=auth_headers,
@@ -2776,6 +3297,7 @@ def test_daily_brokered_turn_wires_owner_tenant_and_original_snapshot_through_re
             authorize_only=True,
         )
         assert auth.status_code == 200
+        assert "persona_mental_model_read" not in auth.body["allowed_tools"]
         snap_resp = broker.handle(
             authorization=auth_headers,
             body={
@@ -2850,14 +3372,54 @@ def test_daily_brokered_turn_wires_owner_tenant_and_original_snapshot_through_re
             "profile_revision": PERSONA_TOOL_PROFILE_REVISION,
         }
     ]
-    assert owner_reads == [("persona-cycle-test", TENANT_A, "daily_cycle", "snap-daily-v1")]
+    assert all(r == ("persona-cycle-test", TENANT_A, "daily_cycle", "snap-daily-v1") for r in owner_reads)
+    assert len(owner_reads) >= 1
     res = captured_snapshot["result"]
     assert res["catalog_status"] == "verified", res
     assert res["snapshot_id"] == "snap-daily-v1"
     assert res["tenant_id"] == TENANT_A
     assert res["profile_revision"] == PERSONA_TOOL_PROFILE_REVISION
     assert res["degraded_reasons"] == []
-    assert {e["capability_id"] for e in res["effective"]} == set(PERSONA_AGENT_TOOL_PROFILE["allow"])
+    assert {e["capability_id"] for e in res["effective"]} == {
+        "read",
+        "persona_memory_recall",
+        "persona_capability_snapshot",
+        "persona_proposal_submit",
+    }
+
+    # Chronological narrowing: snap-daily-v3 strips proposal_submit -> existing v1 session immediately fails closed.
+    cap_owner.upsert(
+        UpsertCapabilitySnapshotRequest(
+            actor_id="operator",
+            snapshot_id="snap-daily-v3-narrowed",
+            persona_id="persona-cycle-test",
+            capabilities=["research_note"],
+            effective_tools=["read"],
+            effective_workflows=["persona_daily_cycle"],
+            generated_at="2026-12-03T00:00:00Z",
+            metadata={
+                "tenant_id": TENANT_A,
+                "canonical_write_authority": "persona_service",
+                "profile_revision": "persona-tool-profile-v4",
+            },
+        )
+    )
+    after_narrow = broker.handle(
+        authorization="Bearer daily-broker-tok",
+        body={
+            "tool": "persona_capability_snapshot",
+            "agent_id": "persona-cycle-test",
+            "run_id": "gw-daily-1",
+            "session_key": captured_session_key["key"],
+            "tool_call_id": "tc-after-narrow",
+            "params": {},
+        },
+        authorize_only=True,
+    )
+    assert after_narrow.status_code == 403
+    assert after_narrow.body["reason"] == "daily_cycle_not_authorized"
+    assert after_narrow.body["message"] == "decision_tool_unavailable"
+    assert cap_owner.get("snap-daily-v1").generated_at == "2026-12-01T00:00:00Z"
 
 
 def test_daily_run_capability_binding_fails_closed_on_mismatched_tenant_or_cross_tenant_snapshot(
@@ -3762,3 +4324,38 @@ def test_evaluate_participant_action_capability_consolidates_research_readonly_a
     assert ro_denied_for_daily["status"] == "advisory_only"
     assert ro_denied_for_daily["reason"] == "persona_not_enrolled_for_research_readonly"
     assert ro_denied_for_daily["executable"] is False
+
+    # 6. Bound-history + current-authority intersection:
+    #    revoked/expired current revokes historical bound snapshot; newer active never revives revoked bound snapshot.
+    revoked_current = {
+        **ro_snapshot,
+        "snapshot_id": "cap-ro-revoked",
+        "effective_tools": [],
+        "metadata": {**ro_snapshot["metadata"], "access_status": "revoked"},
+    }
+    hist_after_rev = evaluate_participant_action_capability(
+        ro_persona,
+        ro_snapshot,
+        run_purpose="research_readonly",
+        current_snapshot=revoked_current,
+        now=now,
+    )
+    assert hist_after_rev["status"] == "downgraded_access"
+    assert hist_after_rev["reason"] == "capability_access_revoked"
+    assert hist_after_rev["executable"] is False
+    assert hist_after_rev["effective_tools"] == []
+    assert hist_after_rev["snapshot_id"] == "cap-ro-shared-1"
+    assert hist_after_rev["current_snapshot_id"] == "cap-ro-revoked"
+
+    revoked_bound_not_revived = evaluate_participant_action_capability(
+        ro_persona,
+        revoked_current,
+        run_purpose="research_readonly",
+        current_snapshot=ro_snapshot,
+        now=now,
+    )
+    assert revoked_bound_not_revived["status"] == "downgraded_access"
+    assert revoked_bound_not_revived["reason"] == "capability_access_revoked"
+    assert revoked_bound_not_revived["executable"] is False
+    assert revoked_bound_not_revived["snapshot_id"] == "cap-ro-revoked"
+    assert revoked_bound_not_revived["current_snapshot_id"] == "cap-ro-shared-1"

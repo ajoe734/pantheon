@@ -89,7 +89,8 @@ _PAPER_ACCOUNT_BOOK_KEYS = (
     "_currency_by_symbol", "_broker_by_symbol", "_instrument_by_key", "_decision_by_key",
     "_paper_account", "_paper_account_lineage", "_paper_account_replayed_event_ids",
     "_paper_account_fill_watermark", "_paper_account_pending_fill_counts",
-    "_paper_account_recovery_error", "_applied_corporate_action_ids",
+    "_paper_account_recovery_error", "_paper_account_recovery_error_class",
+    "_applied_corporate_action_ids",
     "_book_fill_log", "_book_fill_log_complete", "_corporate_action_log",
     "_futures_settlement_log", "_corporate_action_order_error",
 )
@@ -948,11 +949,17 @@ def _rebuild_positions(
     if current.get("_paper_account_recovery_error"):
         current.update(positions=[], position_count=None, positions_status="unavailable",
                        positions_unavailable_reason=current["_paper_account_recovery_error"])
+        error_class = current.get("_paper_account_recovery_error_class")
+        if isinstance(error_class, str) and error_class:
+            current["positions_unavailable_error_class"] = error_class
+        else:
+            current.pop("positions_unavailable_error_class", None)
         current.pop("positions_by_underlying", None)
         return
     if current.get("_corporate_action_order_error"):
         current.update(positions=[], position_count=None, positions_status="unavailable",
                        positions_unavailable_reason=current["_corporate_action_order_error"])
+        current.pop("positions_unavailable_error_class", None)
         current.pop("positions_by_underlying", None)
         return
     if (
@@ -972,9 +979,11 @@ def _rebuild_positions(
             f"fill_event_gap: runtime ledger fill_count={ledger_fill_count} "
             f"but {executed_fills} fill event(s) projected"
         )
+        current.pop("positions_unavailable_error_class", None)
         return
     current.pop("positions_status", None)
     current.pop("positions_unavailable_reason", None)
+    current.pop("positions_unavailable_error_class", None)
     positions = current.get("_positions_by_symbol")
     marks = current.get("_marks_by_symbol")
     if not isinstance(positions, dict):
@@ -1583,7 +1592,13 @@ class RuntimeSummaryProjectionStore:
             account_candidate = True
             history = self._paper_account_history_reader.complete_paper_account_history(binding, catalog)
             if history.get("complete") is not True:
-                raise ValueError(history.get("reason") or "paper_account_fill_history_incomplete")
+                raw_reason = str(history.get("reason") or "paper_account_fill_history_incomplete")
+                reason = raw_reason if raw_reason.startswith("paper_account_") else "paper_account_history_owner_unavailable"
+                failed: dict[str, Any] = {"_paper_account_recovery_error": reason}
+                error_class = history.get("error_class")
+                if isinstance(error_class, str) and error_class.strip():
+                    failed["_paper_account_recovery_error_class"] = error_class.strip()
+                return failed
             if history.get("paper_account") != identity or history.get("binding_lineage") != ids:
                 raise ValueError("paper_account_history_lineage_mismatch")
             rows = history.get("events")
@@ -1817,6 +1832,7 @@ class RuntimeSummaryProjectionStore:
                     "last_fill",
                     "_positions_by_symbol", "_marks_by_symbol", "_valuation_failure", "_valuation_attempt_at", "positions", "position_count",
                     "ledger_fill_count", "positions_status", "positions_unavailable_reason",
+                    "positions_unavailable_error_class",
                     "ledger_cash", "ledger_cash_fill_count", "ledger_cash_as_of",
                     _pool_risk_snapshot.ACCOUNT_KEY, _pool_risk_snapshot.POLICY_KEY,
                     "_cost_by_symbol", "_cost_applied_fill_count", "_cost_pending_fills", "_cost_withheld",
@@ -1871,8 +1887,12 @@ class RuntimeSummaryProjectionStore:
             if recovered_book is not None:
                 if "_paper_account" in recovered_book:
                     for key in (*_PAPER_ACCOUNT_BOOK_KEYS, "_cost_withheld", "_cost_pending_fills",
-                                "positions_status", "positions_unavailable_reason"):
+                                "positions_status", "positions_unavailable_reason",
+                                "positions_unavailable_error_class"):
                         current.pop(key, None)
+                elif "_paper_account_recovery_error_class" not in recovered_book:
+                    current.pop("_paper_account_recovery_error_class", None)
+                    current.pop("positions_unavailable_error_class", None)
                 current.update(recovered_book)
                 current.pop("paper_account_lineage_binding_ids", None)
                 if "_paper_account" in recovered_book:
