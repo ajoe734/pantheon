@@ -48,6 +48,25 @@ commit while tip is not green). `scripts/test_isolated_l12_provider_workflow.py`
 `scripts/test_release_gate_current_run.py` do not pin `branch-ci.yml` (they cover
 `nonprod-deploy.yml` and a stage0 workflow), so they are unchanged.
 
+## Unchanged frontend: a gate or pre-switch deploy failure keeps the backend
+
+Task: DEV-RELEASE-UNCHANGED-FE-OPERATOR-LIVE-NO-ROLLBACK-20261205 (extends DEV-RELEASE-UNCHANGED-FE-GATE-FAILURE-NO-ROLLBACK-20261119).
+
+On dev, when the frontend commit equals the one served, the compatibility manifest
+states the pair is compatible, and the served frontend `deployment.json` profile equals
+the candidate profile (read-only or operator-live alike; a profile change is never
+tolerated), the controller records `deployed_not_accepted` and keeps the backend if
+
+- the integration gate fails, or
+- the gate passes but `pantheon-dev-fe-deploy.yml` fails before its switch, proven by
+  re-reading the served pair through `verify_served_identity` (served frontend and pair
+  still the predecessor, served backend the candidate).
+
+The record carries the failed frontend deploy run id and failed job names. A failure
+during or after the switch, a moved served frontend/pair, or a backend that is not the
+candidate takes the existing reject and compensation path. Staging and production are
+unchanged. Register: RC1 WP1.2; instance Root 47410287609.
+
 ## Commits that change no build input are not released
 
 Task: DEV-DEPLOY-SKIP-NON-RUNTIME-CHANGES-20261117.
