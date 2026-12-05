@@ -2,7 +2,7 @@
 
 Covers:
 1. Step 2 code definition projection, adapter allowlist, and catalog consistency.
-2. Step 3 import of actual configured connectors only (39 hosted-shaped connectors;
+2. Step 3 import of actual configured connectors only (40 hosted-shaped connectors;
    no catalog-only definitions or test fixtures).
 3. Draft-07 JSON Schema validation for every imported DataSourceEntryV2,
    SourceDesiredState, SourceManagementReceipt, and SourceObservedState.
@@ -89,7 +89,7 @@ def _populate_hosted_39_configured_connectors(
     data_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> tuple[JsonlConfiguredConnectorStore, JsonlConnectorScheduleStore, JsonlIngestScheduleStore]:
-    """Populate the exact 39 hosted-shaped configured connectors and schedules."""
+    """Populate the exact 40 hosted-shaped configured connectors and schedules."""
     monkeypatch.setenv("PANTHEON_COLLECTOR_HOST", "127.0.0.1:19999")
     monkeypatch.setenv("PANTHEON_COLLECTOR_BUNDLE_TOKEN", "test-collector-bundle-token")
     monkeypatch.setenv("FINMIND_API_TOKEN", "test-finmind-token-from-env")
@@ -108,7 +108,7 @@ def _populate_hosted_39_configured_connectors(
     )
     reconciler.reconcile_personas(personas)
 
-    # Add the remaining 8 configured connectors present on hosted dev (total = 31 + 8 = 39):
+    # Add the remaining 7 configured connectors present on hosted dev (total = 33 + 7 = 40):
     # 1. agora-platform-source (enabled)
     # 2. collector-library-books (held disabled by reconcile)
     # 3. tw-taifex-futures-options-chip (enabled)
@@ -242,7 +242,7 @@ def _populate_hosted_39_configured_connectors(
 
     # Seed sample runs, receipts, and watermarks in schedule_store for observed health/watermark projection
     configs, _ = connector_store.read_snapshot()
-    assert len(configs) == 39
+    assert len(configs) == 40
     for idx, cfg in enumerate(sorted(configs, key=lambda c: c.connector.connector_id)[:10]):
         cid = cfg.connector.connector_id
         run_id = f"run-import-seed-{idx:02d}"
@@ -295,9 +295,9 @@ def _populate_hosted_39_configured_connectors(
 
 
 def test_verify_definitions_and_catalog_consistency() -> None:
-    """SD-SRCM § 10.1 Step 2: verify all 58 code definitions and catalog consistency."""
+    """SD-SRCM § 10.1 Step 2: verify all 59 code definitions and catalog consistency."""
     result = verify_definitions_and_catalog_consistency()
-    assert result["definition_count"] == 58
+    assert result["definition_count"] == 59
     assert len(result["definitions_fingerprint"]) == 64
     assert result["adapter_count"] >= 20
     assert result["catalog_template_count"] > 0
@@ -307,7 +307,7 @@ def test_import_hosted_shaped_39_configured_connectors_only_and_schema_complianc
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """SD-SRCM § 10.1 Steps 2-5: import 39 configured connectors, skip catalog-only, validate schemas."""
+    """SD-SRCM § 10.1 Steps 2-5: import 40 configured connectors, skip catalog-only, validate schemas."""
     connector_store, schedule_config_store, schedule_store = _populate_hosted_39_configured_connectors(
         tmp_path, monkeypatch
     )
@@ -322,16 +322,16 @@ def test_import_hosted_shaped_39_configured_connectors_only_and_schema_complianc
         now_iso="2026-11-20T03:00:00Z",
     )
 
-    assert report.definition_count == 58
-    assert report.configured_connector_count == 39
-    assert report.imported_count == 39
+    assert report.definition_count == 59
+    assert report.configured_connector_count == 40
+    assert report.imported_count == 40
     assert report.already_present_count == 0
-    assert len(report.imported_ids) == 39
-    assert len(report.imported_instance_ids) == 39
+    assert len(report.imported_ids) == 40
+    assert len(report.imported_instance_ids) == 40
     assert report.redaction_count == 0
     assert len(report.checksum) == 64
 
-    # Catalog-only definitions (from the 58 definitions not among the 39 configured) and example-alpha-db
+    # Catalog-only definitions (from the 59 definitions not among the 40 configured) and example-alpha-db
     # must be recorded as skipped and NEVER imported into management_store.
     skipped_ids = {entry["id"] for entry in report.skipped_entries}
     assert "example-alpha-db" in skipped_ids
@@ -347,7 +347,7 @@ def test_import_hosted_shaped_39_configured_connectors_only_and_schema_complianc
     observed_validator = _load_contract_validator("source_observed_state.schema.json")
 
     instances = management_store.list_instances()
-    assert len(instances) == 39
+    assert len(instances) == 40
 
     seeded_watermark_count = 0
     for inst in instances:
@@ -377,7 +377,7 @@ def test_import_hosted_shaped_39_configured_connectors_only_and_schema_complianc
 
     assert seeded_watermark_count == 10
 
-    # Verify GET /api/source-ingest/management/sources lists all 39 rows
+    # Verify GET /api/source-ingest/management/sources lists all 40 rows
     runtime = SourceIngestionRuntime(data_dir=tmp_path)
     app = FastAPI()
     app.include_router(create_management_router(runtime))
@@ -385,8 +385,8 @@ def test_import_hosted_shaped_39_configured_connectors_only_and_schema_complianc
     resp = client.get("/api/source-ingest/management/sources")
     assert resp.status_code == 200
     body = resp.json()
-    assert body["count"] == 39
-    assert len(body["sources"]) == 39
+    assert body["count"] == 40
+    assert len(body["sources"]) == 40
     for row in body["sources"]:
         assert row["data_source_id"].startswith("src-")
         assert row["connector_id"] in report.imported_ids
@@ -418,7 +418,7 @@ def test_import_is_repeatable_and_idempotent(
         deployment_sha="9d463652c25e05a834055ddf2e1dec7e4dd7f22f",
         now_iso="2026-11-20T03:00:00Z",
     )
-    assert first.imported_count == 39
+    assert first.imported_count == 40
     assert first.already_present_count == 0
 
     instances_bytes_before = (tmp_path / "data_source_instances.jsonl").read_bytes()
@@ -435,7 +435,7 @@ def test_import_is_repeatable_and_idempotent(
         now_iso="2026-11-20T03:05:00Z",
     )
     assert second.imported_count == 0
-    assert second.already_present_count == 39
+    assert second.already_present_count == 40
     assert second.checksum == first.checksum
 
     assert (tmp_path / "data_source_instances.jsonl").read_bytes() == instances_bytes_before
@@ -471,7 +471,7 @@ def test_import_does_not_mutate_connector_or_schedule_stores(
         schedule_config_store=schedule_config_store,
         schedule_store=schedule_store,
     )
-    assert report.imported_count == 39
+    assert report.imported_count == 40
 
     connector_bytes_after = connector_file.read_bytes()
     schedule_bytes_after = schedule_file.read_bytes()
@@ -587,9 +587,9 @@ def test_runtime_startup_import_guard_and_cli_entrypoint(
 
     runtime = SourceIngestionRuntime(data_dir=tmp_path)
     instances = runtime.source_management_store.list_instances()
-    assert len(instances) == 39
+    assert len(instances) == 40
     assert runtime._last_import_report is not None
-    assert runtime._last_import_report.imported_count == 39
+    assert runtime._last_import_report.imported_count == 40
 
     # Calling import_configured_connectors_if_changed again when nothing changed is a guarded no-op
     first_report = runtime._last_import_report
@@ -601,9 +601,9 @@ def test_runtime_startup_import_guard_and_cli_entrypoint(
     rc = import_cli_main(["--data-dir", str(tmp_path), "--output", str(report_out)])
     assert rc == 0
     cli_payload = json.loads(report_out.read_text(encoding="utf-8"))
-    assert cli_payload["configured_connector_count"] == 39
+    assert cli_payload["configured_connector_count"] == 40
     assert cli_payload["imported_count"] == 0
-    assert cli_payload["already_present_count"] == 39
+    assert cli_payload["already_present_count"] == 40
     assert cli_payload["checksum"] == first_report.checksum
 
 
@@ -760,3 +760,93 @@ def test_preserve_verified_desired_state_false_and_disabled_by_build_conflict(
         assert des is not None
         assert des.desired_lifecycle == DesiredLifecycleState.CONFIGURED_DISABLED
         assert des.schedule["enabled"] is False
+
+
+def _collector_credential_states(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, token: str | None) -> dict[str, str]:
+    connector_store, schedule_config_store, schedule_store = _populate_hosted_39_configured_connectors(
+        tmp_path, monkeypatch
+    )
+    if token is None:
+        monkeypatch.delenv("PANTHEON_COLLECTOR_BUNDLE_TOKEN", raising=False)
+    management_store = JsonlSourceManagementStore(tmp_path)
+    import_configured_connectors(
+        management_store=management_store,
+        connector_store=connector_store,
+        schedule_config_store=schedule_config_store,
+        schedule_store=schedule_store,
+        deployment_sha="9d463652c25e05a834055ddf2e1dec7e4dd7f22f",
+        now_iso="2026-11-20T03:00:00Z",
+    )
+    out: dict[str, str] = {}
+    for inst in management_store.list_instances():
+        if inst.connector_id.startswith("collector-"):
+            obs = management_store.get_latest_observed_snapshot(inst.data_source_id)
+            out[inst.connector_id] = getattr(obs.credential_state, "value", str(obs.credential_state))
+    return out
+
+
+def test_import_collector_bundle_token_present_projects_ready_without_leaking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    states = _collector_credential_states(tmp_path, monkeypatch, token="x")
+    assert states and set(states.values()) == {"ready"}
+    for p in tmp_path.glob("*.jsonl"):
+        assert "test-collector-bundle-token" not in p.read_text(encoding="utf-8")
+
+
+def test_import_collector_bundle_token_absent_projects_credential_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    states = _collector_credential_states(tmp_path, monkeypatch, token=None)
+    assert states and set(states.values()) == {"credential_unavailable"}
+
+
+def _reimport_with_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, first_token: bool, second_token: bool):
+    connector_store, schedule_config_store, schedule_store = _populate_hosted_39_configured_connectors(
+        tmp_path, monkeypatch
+    )
+    management_store = JsonlSourceManagementStore(tmp_path)
+
+    def run(present: bool) -> None:
+        if present:
+            monkeypatch.setenv("PANTHEON_COLLECTOR_BUNDLE_TOKEN", "test-collector-bundle-token")
+        else:
+            monkeypatch.delenv("PANTHEON_COLLECTOR_BUNDLE_TOKEN", raising=False)
+        import_configured_connectors(
+            management_store=management_store, connector_store=connector_store,
+            schedule_config_store=schedule_config_store, schedule_store=schedule_store,
+            deployment_sha="9d463652c25e05a834055ddf2e1dec7e4dd7f22f", now_iso="2026-11-20T03:00:00Z",
+        )
+
+    run(first_token)
+    before = {i.connector_id: (management_store.get_latest_observed_snapshot(i.data_source_id),
+                               management_store.get_desired_state(i.data_source_id))
+              for i in management_store.list_instances() if i.connector_id.startswith("collector-")}
+    run(second_token)
+    return management_store, before
+
+
+def test_reimport_with_token_present_corrects_existing_credential_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, before = _reimport_with_token(tmp_path, monkeypatch, first_token=False, second_token=True)
+    assert before
+    for cid, (obs_before, desired_before) in before.items():
+        assert obs_before.credential_state.value == "credential_unavailable"
+        inst = store.get_instance_by_connector_id(cid)
+        obs = store.get_latest_observed_snapshot(inst.data_source_id)
+        assert obs.credential_state.value == "ready"
+        assert obs.observed_revision == obs_before.observed_revision
+        assert obs.health_state == obs_before.health_state
+        assert obs.freshness == obs_before.freshness and obs.last_run == obs_before.last_run
+        assert store.get_desired_state(inst.data_source_id) == desired_before
+
+
+def test_reimport_with_token_absent_does_not_downgrade_ready_row_without_proof_loss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, before = _reimport_with_token(tmp_path, monkeypatch, first_token=True, second_token=False)
+    for cid in before:
+        obs = store.get_latest_observed_snapshot(store.get_instance_by_connector_id(cid).data_source_id)
+        # Presence is re-read: a non-run-proven ready row follows the absent token.
+        assert obs.credential_state.value == "credential_unavailable"

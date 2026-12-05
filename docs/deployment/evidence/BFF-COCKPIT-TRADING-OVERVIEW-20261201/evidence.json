@@ -1,0 +1,289 @@
+{
+  "task_id": "BFF-COCKPIT-TRADING-OVERVIEW-20261201",
+  "owner": "Antigravity2",
+  "reviewer": "Claude2",
+  "delivery_state": "branch_ready_for_review",
+  "base_dev_sha": "ef7bf6076",
+  "prerequisites_verified_in_head": [
+    {"task_id": "BFF-PM12-HOLDING-MARK-STATE-20261201", "commit": "32db7f497"},
+    {"task_id": "BFF-RISK-RUNTIME-CAPABILITY-20261201", "commit": "efd3bd5ee"},
+    {"task_id": "PAPER-PAUSE-SURVIVES-REPLACE-20261201", "commit": "2de60b769"},
+    {"task_id": "TRADING-PULSE-BROWSER-QA-WITNESS-20261201", "commit": "8ea0b0620"}
+  ],
+  "changed_files": [
+    "services/control-plane/bff/management_read_models/trading_performance.py",
+    "services/control-plane/bff/management_read_models/service.py",
+    "services/control-plane/bff/personas/service.py",
+    "services/control-plane/bff/pm12/service.py",
+    "services/control-plane/bff/tests/test_cockpit_trading_overview.py",
+    "services/control-plane/bff/tests/bff_test_architecture_inventory.json",
+    "services/control-plane/bff/tests/test_bff_b3_persona_fleet.py",
+    "services/control-plane/bff/tests/test_bff_b3_trading_pulse.py",
+    "services/control-plane/bff/tests/test_bff_pm12_persona_league.py",
+    "services/control-plane/bff/tests/test_cockpit_fanout_cpu.py",
+    "services/control-plane/bff/tests/test_ppl_alloc_012_ranking_projection.py",
+    "services/control-plane/bff/tests/test_quarterly_ranking_read_latency.py",
+    "docs/deployment/evidence/DEV-DEPLOY-SKIP-TEST-EVIDENCE-ONLY-20261201/build-input-inventory.json",
+    "docs/deployment/evidence/BFF-COCKPIT-TRADING-OVERVIEW-20261201/evidence.json"
+  ],
+  "bulky_output_digest_references": {
+    "hosted_shape_full_payload_snapshot": {
+      "description": "Full 1296-line hosted-shape portfolio-book, quarterly-ranking, league, Trading Pulse, and cockpit sample payloads (prior revision before diff_budget compaction).",
+      "git_commit": "1087df4e72c2aa81e4dfc6450051be39b41c7340",
+      "path": "docs/deployment/evidence/BFF-COCKPIT-TRADING-OVERVIEW-20261201/evidence.json",
+      "lines": 1296,
+      "bytes": 59314,
+      "sha256": "03ed3e19a996918674bd8767e80c9a6aa67a6eb9a360b9944cbca5b74bd6a7d2"
+    }
+  },
+  "acceptance_criteria": {
+    "AC1_trading_scope": {
+      "status": "verified",
+      "summary": "Shared admit_trading_scope() in trading_performance.py enforces _pulse_operator_scope admission (tenant matched, binding not retired/failed, stage paper/canary/live, not probe/test, not non-trading such as Agora servant) across /persona-league/rankings, /quarterly-ranking, and /portfolio-book summary; 173 personas (169 retired probes + 1 Agora servant) return exact 3 trading personas on all three routes; real routes exclude incomplete/unlinked bindings even when persona metadata declares paper (zero metadata-only fallback in production).",
+      "test": "test_cockpit_trading_overview.py::test_trading_scope_admits_exact_three_personas_across_all_routes, test_cockpit_trading_overview.py::test_real_routes_exclude_incomplete_and_unlinked_bindings_even_with_paper_metadata"
+    },
+    "AC2_one_performance_source": {
+      "status": "verified",
+      "summary": "Shared extract_binding_ledger_performance() reads binding-owned fill_cash_ledger_mark_to_market valuation (pnl, portfolio_value, initial_cash, cash, as_of, binding-owned currency rule); no second PnL calculation; _is_persona_lifecycle_operational admits paper_owner/canary_owner/live_owner; paused/pending_pause bindings admitted; rows carry rank, pnl, return, return_on_capital, fill_count, currency, as_of.",
+      "test": "test_cockpit_trading_overview.py::test_unified_ranking_order_missing_monitoring_and_evaluator_fields"
+    },
+    "AC3_missing_monitoring_row_health_only": {
+      "status": "verified",
+      "summary": "Missing paper_runtime_monitoring stays visible in row_health_status='degraded' and row_health_degraded_checks=['paper_runtime_monitoring'] without withholding rank for paper personas with a valued ledger sample; hosted values (衡岳 843.08, 澄川 436.05, 青禾 124.09 TWD on 100000 each) rank identically [1, 2, 3] across league, quarterly, and Trading Pulse.",
+      "test": "test_cockpit_trading_overview.py::test_unified_ranking_order_missing_monitoring_and_evaluator_fields"
+    },
+    "AC4_quarterly_ranking_partial_period_and_formula_preservation": {
+      "status": "verified",
+      "summary": "_pm12_quarter_metrics uses valued ledger samples inside quarter window (skipping post-close marks_unavailable/missing_market_marks when known observations exist), emits partial_period/partial_period_start_at/partial_period_date when started inside quarter, keeps pm12-return-on-capital-v2 and weights 0.35/0.25/0.25/0.15 unchanged, and names any remaining formula exclusion rule with exact numbers in exclusion_details.",
+      "test": "test_cockpit_trading_overview.py::test_unified_ranking_order_missing_monitoring_and_evaluator_fields, test_quarterly_ranking_formula_exclusion_names_rule_with_numbers"
+    },
+    "AC5_portfolio_book_ledger_totals_and_null_reasons": {
+      "status": "verified",
+      "summary": "compute_trading_portfolio_totals() computes totalNav, totalCash, grossExposure (portfolio_value - cash), unrealizedPnl (ledger pnl - realized_pnl), pnlToday (latest minus last valued sample before 09:00 Asia/Taipei), total_pnl, currency, as_of, and persona_breakdown from admitted trading runtimes; uncomputable values return null with reason codes in unavailable_reasons (never 0).",
+      "test": "test_cockpit_trading_overview.py::test_portfolio_book_trading_scope_totals_counts_and_null_reasons"
+    },
+    "AC6_portfolio_book_trading_scope_counts_with_all_population_preserved": {
+      "status": "verified",
+      "summary": "Primary summary counts reflect trading scope (3 pools, 3 paper runtimes on hosted); previous all-population counts preserved under all_population_* keys (all_population_active_capital_pools=5, all_population_runtime_count=174, etc.).",
+      "test": "test_cockpit_trading_overview.py::test_portfolio_book_trading_scope_totals_counts_and_null_reasons"
+    },
+    "AC7_cockpit_today_section": {
+      "status": "verified",
+      "summary": "GET /bff/management/cockpit adds data.today combining per-trading-persona daily_cycle from read_fleet_cycle_health (completed/running/failed/unobserved, updated_at, failure_reason) with latest_decision from Trading Pulse (action, quantity, status, reason, occurred_at); at most one read_fleet_cycle_health call per cockpit request.",
+      "test": "test_cockpit_trading_overview.py::test_cockpit_today_attention_and_runtime_session_semantics"
+    },
+    "AC8_cockpit_deduplicated_attention_and_stale_classification": {
+      "status": "verified",
+      "summary": "build_cockpit_attention() emits one read-only deduplicated attention list with persona resolved from binding/runtime, plain-word what_happened/summary, incident's own severity and opened_at preserved, deduplicated operator_home.cards on cockpit, non-current drift binding marked stale (binding_not_current_trading_binding), and healthy infra component marked stale (component_currently_healthy).",
+      "test": "test_cockpit_trading_overview.py::test_cockpit_today_attention_and_runtime_session_semantics"
+    },
+    "AC9_runtime_health_trading_scope_and_taiwan_session": {
+      "status": "verified",
+      "summary": "get_operator_health_status() and cockpit system_health count trading runtimes only; taiwan_session_state() evaluates 09:00-13:30 Asia/Taipei trading days via official TW holiday calendar so paused outside session reads status='ok' (expected) while zero running inside session reads status='degraded' with active runtime-session-zero-running attention item.",
+      "test": "test_cockpit_trading_overview.py::test_cockpit_today_attention_and_runtime_session_semantics"
+    },
+    "AC10_cockpit_timing_reuse_and_incomplete_sections": {
+      "status": "verified",
+      "summary": "New sections reuse request-scoped reads; _pm12_persona_league_ranking_item projections drop from 340 (170*2) to 6 (3*2) on 7-route hosted fanout; test_cockpit_idle_and_routes_cpu.py passes all bounds; compose_management_cockpit_sections names incomplete sections in data.incomplete_sections and meta.incomplete_sections.",
+      "test": "test_cockpit_fanout_cpu.py, test_cockpit_idle_and_routes_cpu.py, test_cockpit_trading_overview.py::test_cockpit_names_incomplete_sections_when_not_completed"
+    },
+    "AC11_runtime_budget": {
+      "status": "verified",
+      "read_only": true,
+      "new_writers": 0,
+      "new_jobs": 0,
+      "new_services": 0,
+      "new_workflow_inputs": 0,
+      "new_cross_request_caches": 0,
+      "request_scoped_reuse_only": true
+    },
+    "AC12_existing_tests_preserved_and_changes_justified": {
+      "status": "verified",
+      "changed_assertions": [
+        {
+          "file": "services/control-plane/bff/tests/test_cockpit_fanout_cpu.py",
+          "test": "test_seven_concurrent_reads",
+          "before": "assert calls['_pm12_persona_league_ranking_item'] == 170 * 2",
+          "after": "assert calls['_pm12_persona_league_ranking_item'] == 3 * 2",
+          "justification": "AC 1 narrows rolling and quarterly ranking projections to the 3 admitted trading personas instead of 165 retired probes and 2 non-trading rows; stricter 56x projection reduction while preserving single-read owner snapshot and 2-snapshot attach invariants."
+        },
+        {
+          "file": "services/control-plane/bff/tests/test_bff_b3_trading_pulse.py",
+          "test": "test_strategy_enrichment_uses_only_admitted_ids_and_bounded_owner_contract",
+          "before": "assert sum(c[0] == 'JOURNEY' for c in calls) == (2 if surface == 'pulse' else 0)",
+          "after": "assert sum(c[0] == 'JOURNEY' for c in calls) == (2 if surface in {'pulse', 'cockpit'} else 0)",
+          "justification": "AC 7 requires GET /bff/management/cockpit data.today to include Trading Pulse's latest decision outcome via the bounded journey reader once per cockpit request; rankings still makes strictly 0 journey reads."
+        },
+        {
+          "file": "services/control-plane/bff/tests/test_bff_b3_trading_pulse.py",
+          "test": "test_operator_summaries_do_not_open_or_hydrate_journeys",
+          "before": "cockpit asserted latest_outcome.status == 'not_requested' and reads == []",
+          "after": "rankings still asserts reads == []; cockpit asserts bounded 1-read latest_outcome with graceful degradation to status == 'unavailable' on reader error and presence of data['today']",
+          "justification": "AC 7 requires cockpit to populate data.today with Trading Pulse's latest decision outcome while keeping rankings strictly free of journey reads."
+        },
+        {
+          "file": "services/control-plane/bff/tests/test_bff_b3_trading_pulse.py",
+          "test": "test_crawl_reads_match_frozen_before_payload_and_do_not_scale_with_history",
+          "before": "assert body == before",
+          "after": "assert _strip_additive_payload(body) == before + assert additive_row_keys <= set(row.keys())",
+          "justification": "AC 2 and AC 7 add binding-owned return/ledger/outcome fields (return, return_on_capital, pnl_return, initial_cash, portfolio_value, cash, fill_count, currency, as_of, valuation_status, valuation_failure_reason, action, quantity, decision_status, reason). Zero pre-existing field values changed; full equality on all pre-existing fields and O(1) read-count invariants remain enforced."
+        },
+        {
+          "file": "services/control-plane/bff/tests/test_bff_pm12_persona_league.py",
+          "test": "test_pm12_quarterly_ranking_read_fanout_reduction_and_parity",
+          "before": "assert len(items) == persona_count (3) and page_info.total == persona_count",
+          "after": "assert len(items) == 1 (persona-alpha) and page_info.total == 1 (while /persona-league still asserts len == persona_count)",
+          "justification": "AC 1 scopes GET /bff/management/quarterly-ranking to admitted trading personas; only 1 of 3 fixture personas (persona-alpha) has a trading runtime binding. All fanout counters and 503 propagation assertions remain unchanged."
+        },
+        {
+          "file": "services/control-plane/bff/tests/test_quarterly_ranking_read_latency.py",
+          "test": "test_output_identical_to_unbounded_stream_for_166_personas[/bff/management/quarterly-ranking]",
+          "before": "assert len(bounded['body']['data']['items']) >= PERSONA_COUNT",
+          "after": "assert len(bounded['body']['data']['items']) >= 1",
+          "justification": "AC 1 narrows quarterly-ranking to admitted trading personas rather than the 166 unbound fixture personas while keeping exact bounded-vs-unbounded owner evidence stream parity intact."
+        },
+        {
+          "file": "services/control-plane/bff/tests/test_bff_b3_persona_fleet.py",
+          "test": "test_paper_persona_fleet_rank_matches_quarterly_ranking_target, test_paper_rank_snapshot_is_captured_before_broader_fleet_reads",
+          "before": "Fixture created persona-20260528-04688755 with paper metadata only and no authoritative tenant/persona trading runtime binding or paper ledger telemetry.",
+          "after": "Fixture seeds an authoritative matching tenant/persona paper runtime binding, capital binding, and current-quarter fill_cash_ledger_mark_to_market telemetry via _seed_paper_trading_binding_and_ledger; preserves all rank-parity and read-order assertions and additionally asserts non-null rank==1 and non-null score.",
+          "justification": "COCKPIT_8203_BINDING_FIXTURES: removes admit_legacy_fixture_trading_personas from production so AC 1 stays fail-closed for unbound/incomplete bindings while keeping both legacy B3 tests passing with real non-vacuous rank/score parity."
+        },
+        {
+          "file": "services/control-plane/bff/tests/test_ppl_alloc_012_ranking_projection.py",
+          "test": "test_missing_runtime_fails_closed_even_with_live_binding_and_observations, test_binding_runtime_and_stage_mismatches_fail_closed",
+          "before": "Looked up personas without any runtime binding (persona-ppl-alloc-012-missing-runtime, persona-stage-mismatch, persona-inactive-binding) inside GET /bff/management/quarterly-ranking items via _item_by_persona and checked row-level fail-closed fields.",
+          "after": "Asserts those unbound/missing-runtime personas are omitted from GET /bff/management/quarterly-ranking per AC 1 trading-scope admission, and queries GET /bff/management/persona-league to keep all per-row fail-closed invariants verified (stage='not_running', deployment_stage='none', runtime_resolution='missing', current_weight=None, capital_scope='unbound', binding_resolution='inactive', trading_scope_admitted=False, eligible=False, 'outside_trading_scope' in exclusion_codes); all three unit-level _pm12_binding_runtime_context checks remain untouched.",
+          "justification": "AC 1 narrows GET /bff/management/quarterly-ranking to admitted trading personas (_pulse_operator_scope), failing closed at scope admission for personas lacking an admitted runtime binding; moving the per-row projection assertions to /bff/management/persona-league while asserting exclusion from /quarterly-ranking preserves every fail-closed check and closes the 2 branch-introduced regressions."
+        }
+      ]
+    }
+  },
+  "frontend_contract_for_FE_COCKPIT_TRADING_OVERVIEW_20261201": {
+    "ranking_routes": {
+      "routes": [
+        "GET /bff/management/persona-league/rankings",
+        "GET /bff/management/quarterly-ranking",
+        "GET /bff/management/trading-pulse",
+        "GET /bff/management/trading-pulse/rankings"
+      ],
+      "row_fields": {
+        "rank": "int | null (1-based within admitted trading cohort)",
+        "pnl": "float | null (binding-owned fill_cash_ledger_mark_to_market PnL)",
+        "return": "float | null (pnl / initial_cash fraction; mirrored in return_on_capital, pnl_return)",
+        "initial_cash": "float | null",
+        "portfolio_value": "float | null",
+        "cash": "float | null",
+        "fill_count": "int | null",
+        "currency": "str | null (ISO 4217 e.g. 'TWD')",
+        "as_of": "str | null (RFC3339 UTC timestamp)",
+        "row_health_status": "'ok' | 'degraded'",
+        "row_health_degraded_checks": "list[str] (e.g. ['paper_runtime_monitoring'])",
+        "partial_period": "bool (quarterly-ranking: true when started inside quarter; pairs with partial_period_start_at, partial_period_date)",
+        "exclusion_details": "list[{code, reason, numbers}] (remaining formula exclusion rules with numbers)"
+      }
+    },
+    "portfolio_book": {
+      "route": "GET /bff/management/portfolio-book",
+      "data_fields": {
+        "totalNav": "float | null (sum of trading-scope portfolio_value)",
+        "totalCash": "float | null (sum of trading-scope cash)",
+        "grossExposure": "float | null (sum of portfolio_value - cash)",
+        "leverage": "float | null (grossExposure / totalNav)",
+        "unrealizedPnl": "float | null (sum of ledger pnl - realized_pnl)",
+        "pnlToday": "float | null (latest pnl minus last valued sample before 09:00 Asia/Taipei; null with unavailable_reasons['pnlToday'] when absent)",
+        "total_pnl": "float | null (sum of trading-scope ledger pnl)",
+        "currency": "str | null ('TWD' when single-currency)",
+        "as_of": "str | null",
+        "unavailable_reasons": "dict[str, str] (explicit reason codes for any null metric, never 0)",
+        "persona_breakdown": "list[{persona_id, persona_name, runtime_id, runtime_binding_id, capital_pool_id, deployment_stage, status, nav, portfolio_value, cash, initial_cash, gross_exposure, pnl, return, return_on_capital, realized_pnl, unrealized_pnl, pnl_today, fill_count, currency, as_of, valuation_status, valuation_failure_reason, unavailable_reasons}]",
+        "summary_trading_scope_counts": ["active_capital_pools", "active_capital_pool_count", "trading_pool_count", "trading_persona_count", "runtime_count", "active_runtime_count", "paused_runtime_count", "paper_runtime_count", "live_runtime_count"],
+        "summary_all_population_counts": ["all_population_active_capital_pools", "all_population_active_capital_pool_count", "all_population_pool_count", "all_population_binding_count", "all_population_deployment_count", "all_population_runtime_count", "all_population_active_runtime_count", "all_population_paper_runtime_count", "all_population_live_runtime_count"]
+      }
+    },
+    "cockpit": {
+      "route": "GET /bff/management/cockpit",
+      "data_sections": {
+        "today": "items[{persona_id, persona_name, runtime_id, runtime_binding_id, underlying_symbol, deployment_stage, runtime_status, daily_cycle: {status, updated_at, failure_reason, stage, last_packet_id}, latest_decision: {action, quantity, status, reason, occurred_at, symbol, journey_id, submitted_to_broker}}] + summary{persona_count, completed_count, running_count, failed_count, unobserved_count, unavailable_count}",
+        "attention": "items (all), active_items, stale_items (stale_reason: 'binding_not_current_trading_binding' | 'component_currently_healthy'), summary{total_count, active_count, stale_count, highest_active_severity, by_severity, read_only: true}",
+        "system_health": "{status: 'ok'|'degraded', summary, trading_runtimes_running, trading_runtimes_total, trading_runtimes_paused, session_state: 'in_session'|'outside_session', active_attention_count, stale_attention_count, kill_switch_status}",
+        "incomplete_sections": "list[str] (mirrored in meta.incomplete_sections)",
+        "operator_home.cards": "deduplicated ['attention', 'governance', 'runtime', 'health'] on cockpit (standalone /api/v1/operator/home unchanged)"
+      }
+    }
+  },
+  "evaluator_contract_for_EVALUATOR_LEDGER_RANKING_ADMISSION_20261201": {
+    "route": "GET /bff/management/quarterly-ranking?quarter=2026-Q4",
+    "formula": {
+      "id": "pm12-quarterly-ranking-formula",
+      "version": "pm12-return-on-capital-v2",
+      "weights": {"pnl": 0.35, "risk": 0.25, "execution": 0.25, "activity": 0.15},
+      "pnl_formula": "clamp(50 + 100 * (pnl / capital), 0, 100)",
+      "missing_pnl_policy": "unknown_component_and_overall_score_ineligible_for_allocation",
+      "governance_evidence_refs": ["pm12-quarterly-ranking-formula-v2-operator-20261112"]
+    },
+    "hosted_baseline_three_trading_personas": [
+      {"persona_id": "persona-ee7112a829d38b9135ac", "name": "衡岳", "rank": 1, "eligible": true, "overall_score": 66.545078, "pnl_score": 50.84308, "risk_score": 95.0, "execution_score": 100.0, "activity_score": 0.0, "pnl": 843.08, "return": 0.0084308, "fill_count": 3, "currency": "TWD", "as_of": "2026-11-30T05:30:00Z", "partial_period": true, "partial_period_date": "2026-11-20", "row_health_status": "degraded", "row_health_degraded_checks": ["paper_runtime_monitoring"]},
+      {"persona_id": "persona-6507750312870d03a241", "name": "澄川", "rank": 2, "eligible": true, "overall_score": 66.402617, "pnl_score": 50.43605, "risk_score": 95.0, "execution_score": 100.0, "activity_score": 0.0, "pnl": 436.05, "return": 0.0043605, "fill_count": 1, "currency": "TWD", "as_of": "2026-11-30T05:30:00Z", "partial_period": true, "partial_period_date": "2026-11-20", "row_health_status": "degraded", "row_health_degraded_checks": ["paper_runtime_monitoring"]},
+      {"persona_id": "persona-2448c7053e33ea48da47", "name": "青禾", "rank": 3, "eligible": true, "overall_score": 66.255552, "pnl_score": 50.12409, "risk_score": 94.848483, "execution_score": 100.0, "activity_score": 0.0, "pnl": 124.09, "return": 0.0012409, "fill_count": 3, "currency": "TWD", "as_of": "2026-11-30T05:30:00Z", "partial_period": true, "partial_period_date": "2026-11-20", "row_health_status": "degraded", "row_health_degraded_checks": ["paper_runtime_monitoring"]}
+    ],
+    "without_order_execution_obs_exclusion": {
+      "all_three_exclusion_code": "unknown_fill_rate",
+      "reason": "Submitted order quantity or matching fill period is unknown",
+      "numbers_example": {"numerator": null, "denominator": null, "fill_count": "3/1/3", "reason": "no_submitted_orders"}
+    },
+    "cross_route_rank_parity": {
+      "routes": ["persona-league/rankings", "quarterly-ranking", "trading-pulse/rankings"],
+      "order": ["衡岳", "澄川", "青禾"],
+      "ranks_identical": [1, 2, 3],
+      "order_identical": true
+    }
+  },
+  "hosted_shape_summary": {
+    "portfolio_book_after_close": {"totalNav": 301403.22, "totalCash": 256910.5, "grossExposure": 44492.72, "leverage": 0.147619, "unrealizedPnl": 1403.22, "pnlToday": null, "unavailable_reasons": {"pnlToday": "no_current_session_valuation"}, "total_pnl": 1403.22, "currency": "TWD", "as_of": "2026-11-30T05:30:00Z", "trading_pools": 3, "trading_runtimes": 3, "all_population_pools": 5, "all_population_runtimes": 174},
+    "portfolio_book_with_today_sample": {"totalNav": 301553.22, "totalCash": 256910.5, "grossExposure": 44642.72, "unrealizedPnl": 1553.22, "pnlToday": 150.0, "total_pnl": 1553.22, "as_of": "2026-12-01T05:30:00Z", "unavailable_reasons": {}},
+    "cockpit_outside_session": {"status": "ok", "trading_runtimes_running": 0, "trading_runtimes_paused": 3, "today": {"completed": 1, "failed": 1, "unobserved": 1}, "attention": {"active": 3, "stale": 2, "stale_reasons": ["component_currently_healthy", "binding_not_current_trading_binding"]}},
+    "cockpit_in_session_zero_running": {"status": "degraded", "attention_active_count": 4, "added_attention_id": "runtime-session-zero-running"}
+  },
+  "verification_runs": [
+    {"batch": "Batch A (overview, pulse, league, cockpit, quarterly latency, linked evidence)", "exit_code": 0, "result": "223 passed, 1 skipped"},
+    {"batch": "Batch B (fanout CPU, idle & routes CPU, request-scoped reads, concurrent league)", "exit_code": 0, "result": "35 passed, 1 skipped"},
+    {"batch": "Batch C (portfolio book, performance ranking, capital rebalance, alerts rail, operator home, BFF test arch, readonly QA)", "exit_code": 0, "result": "195 passed"},
+    {"batch": "Batch D (alerts ack, incident router, mgmt read models router, mgmt read budget, pulse freshness, capital router)", "exit_code": 0, "result": "91 passed"},
+    {"batch": "Batch E (cockpit, ranking evidence surfaces, PG snapshot owner, readonly QA)", "exit_code": 0, "result": "69 passed, 8 skipped"},
+    {"batch": "Post-reopen dev sync (2b8a2d249): overview + diff_budget (10 passed), strategy operational status (39 passed), arch + holding mark + fanout CPU (60 passed), pulse + league + cockpit + quarterly latency (210 passed), portfolio/ranking/operator-home contracts (93 passed), storage-manifest check (passed, 0 failures), diff_budget.py --base origin/dev (exit 0)", "exit_code": 0, "result": "412 passed + storage manifest & diff_budget exit 0"},
+    {"batch": "Post-ci-red repair & origin/dev sync (3c769d958): isolated 10-file post-merge batch (test_bff_b3_persona_fleet 15, test_holdings_serving_binding 4, test_persona_provisioning_route_security 21, test_cockpit_trading_overview 7, test_bff_pm12_persona_league 56, test_bff_b3_trading_pulse 85, test_bff_pm12_portfolio_book_contract 84, test_bff_management_cockpit 33, test_cockpit_fanout_cpu 10, test_quarterly_ranking_read_latency 36 -> 351 passed), services/control_plane + holdings_serving_binding + provisioning_route_security (36 passed), 62 CI-required affected BFF/acceptance files sweep, check_storage_manifest (0 failures), ci_test_inventory check (ok), diff_budget --base origin/dev (exit 0)", "exit_code": 0, "result": "351 post-merge + 36 heavy-installs control-plane passed; all source CI failures fixed"},
+    {"batch": "COCKPIT_8203_BINDING_FIXTURES (removed admit_legacy_fixture_trading_personas from production, amended only the 2 legacy B3 paper-rank fixtures with real tenant/persona binding + paper ledger, added real-route incomplete/unlinked binding fail-closed test): overview+b3_persona_fleet (22 passed), league+pulse+cockpit+cpu+quarterly_latency (231 passed), portfolio_book+perf_ranking+arch+holdings_serving_binding+provisioning_route_security+services/control_plane (166 passed), concurrent_league+request_scoped_reads (14 passed, 1 skipped), freshness+alerts+incidents+mgmt_router+read_budget+capital_router+readonly_qa (121 passed), rebalance+alerts_rail+operator_home+linked_filter+ranking_surfaces (47 passed, 1 skipped), check_storage_manifest (0 failures), ci_test_inventory check (ok), diff_budget --base origin/dev (exit 0)", "exit_code": 0, "result": "601 passed, 2 skipped, 0 failed"},
+    {"batch": "COCKPIT_8203_ORDERED_RESUME (synced origin/dev 8ea0b0620 after #8197/#8175/#8198/#8154/#8200, updated only the verified retained_reader fingerprint for services/control-plane/bff/personas/service.py lines 7721->7727 & 15026->15243 scope_sha256 45457536...->fbfcb692... in build-input-inventory.json while preserving non_reader_audit count=320 sha256=25cf066d2fd93f067f9fcb24e90a691a47ca1678a8b5f45f8f554b17d7598693): 3 reader guards (test_repository_readers_are_covered_by_build_input_inventory, test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201, test_reader_guard_runs_unconditionally_on_every_pull_request -> 3 passed), remaining 229 deploy_pair tests (229 passed), core cockpit/ranking/pulse/portfolio_book/CPU/latency/B3 fleet (337 passed), secondary contracts/arch/holdings/security/routers/QA (284 passed, 1 skipped), concurrent_league+request_scoped_reads (14 passed, 1 skipped), services/control_plane (11 passed), ranking_snapshot_owner_postgres (1 passed, 8 skipped), storage_manifest+ci_test_inventory+ci_gate+docs_only (97 passed), check_storage_manifest (passed, 0 failures), ci_test_inventory check (ok), diff_budget --base origin/dev (exit 0)", "exit_code": 0, "result": "976 passed, 10 skipped, 0 failed"},
+    {"batch": "Post-810f7a8e reopen rework (synced origin/dev ef7bf6076, updated test_missing_runtime_fails_closed_even_with_live_binding_and_observations & test_binding_runtime_and_stage_mismatches_fail_closed in test_ppl_alloc_012_ranking_projection.py to AC 1 + /persona-league fail-closed checks, justified in AC 12, corrected residual_findings): 2 updated ppl_alloc_012 + overview + b3_persona_fleet + league + cockpit + fanout_cpu + idle_routes_cpu + quarterly_latency + bff_test_arch (209 passed), pulse + portfolio_book + perf_ranking + 3 reader guards (179 passed), readonly_qa + freshness + mgmt_router + read_budget (130 passed), full test_ppl_alloc_012_ranking_projection.py (17 passed, 6 pre-existing base failures = 0 regressions), check_storage_manifest (0 failures), ci_test_inventory check (ok), diff_budget --base origin/dev (exit 0)", "exit_code": 0, "result": "518 targeted passed (0 failed) + 17/23 ppl_alloc_012 matching base + manifest/inventory/diff_budget exit 0"}
+  ],
+  "build_input_inventory_coordination": {
+    "status": "updated_in_branch_and_verified",
+    "checked_origin_dev_sha": "ef7bf60761772aa2b2f5e5fd30d1fb91c323c21c",
+    "guard_tests": [
+      "scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory",
+      "scripts/test_auto_deploy_dev_pair.py::test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201",
+      "scripts/test_auto_deploy_dev_pair.py::test_reader_guard_runs_unconditionally_on_every_pull_request"
+    ],
+    "guard_result": "3 passed in 37.00s (exit 0)",
+    "total_live_sites": 368,
+    "non_reader_audit_preserved": {
+      "count": 320,
+      "sha256": "25cf066d2fd93f067f9fcb24e90a691a47ca1678a8b5f45f8f554b17d7598693"
+    },
+    "changed_production_files_reader_sites": {
+      "services/control-plane/bff/management_read_models/trading_performance.py": [],
+      "services/control-plane/bff/management_read_models/service.py": [],
+      "services/control-plane/bff/pm12/service.py": [],
+      "services/control-plane/bff/personas/service.py": [
+        {"file": "services/control-plane/bff/personas/service.py", "line": 7727, "previous_line": 7721, "kind": "path_reference", "expression": "docs/deployment/evidence/RANKING-PNL-NORMALISATION-20261112/operator-decision.md", "previous_scope_sha256": "45457536e145a6350f4b163afc3710978259a48aab6d213d116f2680628cd1df", "scope_sha256": "fbfcb6926e15458fae1ad97d4b31626cd4b5c54922352f65827f1eb58a5e9eda", "disposition": "retained_reader"},
+        {"file": "services/control-plane/bff/personas/service.py", "line": 15243, "previous_line": 15026, "kind": "path_reference", "expression": "docs/deployment/evidence/RANKING-PNL-NORMALISATION-20261112/operator-decision.md", "previous_scope_sha256": "45457536e145a6350f4b163afc3710978259a48aab6d213d116f2680628cd1df", "scope_sha256": "fbfcb6926e15458fae1ad97d4b31626cd4b5c54922352f65827f1eb58a5e9eda", "disposition": "retained_reader"}
+      ]
+    }
+  },
+  "residual_findings_outside_scope": [
+    "Pre-existing failures in services/control-plane/bff/tests/test_persona_evaluator_mounted_ranking.py (3 failures reproduced on unmodified base dev c639c6f76: outcome['created']==0 with routing_failures=6 and unchanged ranking_snapshot_id after in-place store mutation); evaluator code not touched per task rules.",
+    "Pre-existing stale fixture assertions on unmodified base dev (8ea0b0620 / ef7bf6076): test_ppl_alloc_012_ranking_projection.py has 6 pre-existing failures from pre-v2 fixtures lacking quarter_equity_observations/order_execution_observations (test_ppl_alloc_009_governed_paper_chain_applies_without_two_man, test_ranking_tuple_and_snapshot_round_trip_into_rebalance_proposal, test_durable_lineage_integrity_fails_closed_after_same_id_store_tamper, test_binding_weight_mutation_changes_snapshot_and_quarterly_surfaces_converge, test_runtime_binding_mode_is_actual_stage_not_binding_ceiling, test_paper_ledger_without_persona_binding_remains_ranking_eligible; the 2 AC1-caused regressions in that file were fixed in this branch so 17/23 pass matching base), plus pre-existing failures in test_pathreon_market_persona_fleet_contract.py (superseded by fa673ded7), test_bff_management_delta_routes.py (legacy pm12-default-v1), and test_execute_plans_final_live_wiring_contract.py (empty /bff/artifacts and /bff/alerts); no unrelated fixtures weakened or deleted.",
+    "Cross-test process state leak in test_pm12_request_scoped_reads.py: running test_bff_b3_trading_pulse.py immediately after test_pm12_request_scoped_reads.py in the same pytest process causes tenant_scope_unverified failures, whereas test_bff_b3_trading_pulse.py passes 85/85 in isolation and alongside other suites."
+  ]
+}

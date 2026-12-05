@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import http.client
 import re
 import urllib.error
 from pathlib import Path
@@ -82,7 +83,9 @@ class FakeClient:
         self.timeout_workflow = timeout_workflow
         self.controller_sha = controller_sha
 
-    def list_runs(self, workflow: str, *, branch: str = "dev") -> list[dict[str, Any]]:
+    def list_runs(
+        self, workflow: str, *, branch: str = "dev", created: str | None = None,
+    ) -> list[dict[str, Any]]:
         dispatched = [item for item in self.dispatches if item[0] == workflow]
         if not dispatched:
             return []
@@ -2012,6 +2015,150 @@ class _R:
 
     def __exit__(self, *a):
         return False
+
+
+def _incident_run() -> dict[str, Any]:
+    evidence = ROOT / "docs/deployment/evidence/DEV-RELEASE-CTRL-INCOMPLETE-READ-20261202/evidence.json"
+    return json.loads(evidence.read_text())["fixture"]["run"]
+
+
+@pytest.mark.parametrize("error_type", [http.client.IncompleteRead, http.client.BadStatusLine])
+def test_response_read_transient_get_recovers(monkeypatch, error_type) -> None:
+    row = _incident_run()
+    sleeps: list[float] = []
+    calls: list[Any] = []
+    closed: list[Any] = []
+
+    class Response(_R):
+        def read(self):
+            if len(calls) == 1:
+                raise error_type(b"truncated GitHub response")
+            return json.dumps({"workflow_runs": [row]}).encode()
+
+        def __exit__(self, *args):
+            closed.append(args[0])
+            return False
+
+    def transport(request, timeout):
+        calls.append(request)
+        return Response(b"")
+
+    monkeypatch.setattr(_ctl.urllib.request, "urlopen", transport)
+    path = f"/repos/ajoe734/execute-plans/actions/workflows/{GATE_WORKFLOW}/runs"
+    assert _gh(sleeps).request("GET", path) == {"workflow_runs": [row]}
+    assert len(calls) == len(closed) == 2
+    assert closed == [error_type, None]
+    assert sleeps == [0.5]
+
+
+@pytest.mark.parametrize("method,attempts,delays", [
+    ("GET", 4, [0.5, 1.0, 2.0]), ("POST", 1, []),
+])
+def test_response_read_incomplete_exhaustion(monkeypatch, method, attempts, delays) -> None:
+    sleeps: list[float] = []
+    calls: list[Any] = []
+
+    class Response(_R):
+        def read(self):
+            raise http.client.IncompleteRead(b"x" * 65536, 1168521)
+
+    def transport(request, timeout):
+        calls.append(request)
+        return Response(b"")
+
+    monkeypatch.setattr(_ctl.urllib.request, "urlopen", transport)
+    suffix = "runs" if method == "GET" else "dispatches"
+    path = f"/repos/ajoe734/execute-plans/actions/workflows/{GATE_WORKFLOW}/{suffix}"
+    with pytest.raises(ControllerError) as caught:
+        _gh(sleeps).request(method, path, {"ref": "dev"} if method == "POST" else None)
+    assert f"{method} {path}" in str(caught.value)
+    assert "IncompleteRead" in str(caught.value)
+    assert isinstance(caught.value.__cause__, http.client.IncompleteRead)
+    assert len(calls) == attempts == (_ctl.GET_RETRY_MAX_ATTEMPTS if method == "GET" else 1)
+    assert sleeps == delays
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_bounded_dispatch_listing_matches_real_incident_row(monkeypatch, capsys, duplicate) -> None:
+    row = _incident_run()
+    other = {**row, "id": row["id"] + 1, "display_title": "Release candidate " + "f" * 64}
+    old = {**row, "id": row["id"] - 1}
+    duplicate_row = {**row, "id": row["id"] + 2}
+    dispatched: list[Any] = []
+    queries: list[Any] = []
+    sleeps: list[float] = []
+    gets: list[int] = []
+    before = _ctl.datetime.now(_ctl.UTC)
+
+    def transport(request, timeout):
+        url = _ctl.urllib.parse.urlsplit(request.full_url)
+        if request.get_method() == "POST":
+            assert url.path.endswith(f"/{GATE_WORKFLOW}/dispatches")
+            dispatched.append(json.loads(request.data))
+            return _R(b"")
+        if url.path.endswith(f"/{GATE_WORKFLOW}/runs"):
+            queries.append(_ctl.urllib.parse.parse_qs(url.query))
+            rows = [old]
+            if dispatched:
+                # Both new rows have the real incident's same created_at minute;
+                # title and the baseline ID set must still select the exact run.
+                rows += [other, row]
+                if duplicate:
+                    rows.append(duplicate_row)
+            return _R(json.dumps({"total_count": len(rows), "workflow_runs": rows}).encode())
+        assert url.path.endswith(f"/actions/runs/{row['id']}")
+        gets.append(row["id"])
+        return _R(json.dumps({**row, "status": "completed", "conclusion": "success"}).encode())
+
+    monkeypatch.setattr(_ctl.urllib.request, "urlopen", transport)
+    client = _ctl.GitHubClient(
+        api_url="https://api.test", token="t", repository="ajoe734/execute-plans",
+        sleep=sleeps.append,
+    )
+    expected = _ctl.ExpectedRun(GATE_WORKFLOW, row["display_title"], row["head_sha"])
+    inputs = {"fe_sha": row["head_sha"], "release_candidate_id": row["display_title"].split()[-1]}
+    kwargs = dict(expected=expected, inputs=inputs, timeout_seconds=60, poll_seconds=0)
+    if duplicate:
+        with pytest.raises(ControllerError, match="multiple candidate runs"):
+            _ctl.dispatch_and_wait(client, **kwargs)
+        assert gets == []
+    else:
+        result = _ctl.dispatch_and_wait(client, **kwargs)
+        assert result["id"] == row["id"]
+        assert gets == [row["id"]]
+    assert dispatched == [{"ref": "dev", "inputs": inputs}]
+    assert len(queries) == 2 and queries[0] == queries[1]
+    assert queries[0]["branch"] == ["dev"]
+    assert queries[0]["event"] == ["workflow_dispatch"]
+    assert queries[0]["per_page"] == ["100"]
+    bound = queries[0]["created"][0]
+    assert bound.startswith(">=")
+    lower = _ctl.datetime.fromisoformat(bound[2:].replace("Z", "+00:00"))
+    # iso_z rounds to whole seconds; allow that rounding without loosening
+    # the controller's fixed two-minute lookback.
+    assert 119 <= (before - lower).total_seconds() <= 121
+    assert "created=%3E%3D" in capsys.readouterr().err
+    assert sleeps == []
+
+
+@pytest.mark.parametrize("error_type", [http.client.IncompleteRead, http.client.BadStatusLine])
+def test_fetch_response_read_uses_shared_transient_errors(monkeypatch, error_type) -> None:
+    calls: list[Any] = []
+    sleeps: list[float] = []
+
+    class Response(_R):
+        def read(self):
+            if len(calls) == 1:
+                raise error_type(b"truncated")
+            return b'{"ok": true}'
+
+    def transport(request, timeout):
+        calls.append(request)
+        return Response(b"")
+
+    monkeypatch.setattr(_ctl.urllib.request, "urlopen", transport)
+    assert _ctl.fetch_url_json("https://host.test/identity", sleep=sleeps.append) == {"ok": True}
+    assert len(calls) == 2 and sleeps == [1.0]
 
 
 def _urlopen(monkeypatch, outcomes):

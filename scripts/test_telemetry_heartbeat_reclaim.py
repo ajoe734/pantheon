@@ -893,3 +893,44 @@ def test_reclaim_reports_and_applies_14d_telemetry_events_retention(
         "evt-reclaim-14d-pnl-anchor-keep",
         "evt-reclaim-14d-sig-5d-keep",
     }
+
+    # TELEMETRY-14D-PRUNE-KEEPSET-BOUNDED-20261202 AC 7: reclaim dry-run and
+    # rebuild_runtime_summaries_from_db obtain the exact same keep set via the shared
+    # bounded anchor code path (telemetry_retention_14d_anchors).
+    async def _verify_shared_anchor_code_path() -> None:
+        from services.telemetry.heartbeat_retention import (
+            rebuild_runtime_summaries_from_db,
+            resolve_protected_telemetry_anchor_event_ids,
+        )
+
+        conn = await asyncpg.connect(db_dsn)
+        try:
+            stored_anchor_ids = {
+                str(r["event_id"])
+                for r in await conn.fetch(
+                    "SELECT DISTINCT event_id FROM public.telemetry_retention_14d_anchors"
+                )
+            }
+            resolved_ids = await resolve_protected_telemetry_anchor_event_ids(conn)
+            assert stored_anchor_ids == resolved_ids
+            post_plan = await run_reclaim(
+                db_dsn,
+                tables=[CANONICAL_TELEMETRY_TABLE],
+                apply=False,
+                now=now,
+                retention_days=3,
+                infra_health_retention_days=7,
+                telemetry_events_retention_days=14,
+                free_disk_bytes_override=50_000_000,
+            )
+            assert post_plan["protected_telemetry_anchor_event_ids_count"] == len(resolved_ids)
+            assert post_plan["telemetry_events_rows_to_delete"] == 0
+            summary_store, _ = await rebuild_runtime_summaries_from_db(
+                conn,
+                summary_store_path=str(tmp_path / "reclaim_rebuild_summaries.json"),
+            )
+            assert summary_store.list(tenant_id="tenant-dev", now=now)
+        finally:
+            await conn.close()
+
+    asyncio.run(_verify_shared_anchor_code_path())

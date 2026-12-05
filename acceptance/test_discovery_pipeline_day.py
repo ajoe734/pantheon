@@ -1191,3 +1191,75 @@ def test_missing_or_unreadable_split_keeps_1128_total_failure(ratio):
     assert result["values"]["calls_per_source"] == 1.932
     assert result["values"]["calls_per_source_basis"] == "total"
     assert result["values"]["extraction_calls_per_source"] is None
+
+
+def test_canceled_template_search_reports_run_canceled_and_missing_reason_stays_unrecorded():
+    from services.control_plane.bff.console_gap.alpha_factory import _search_items
+
+    hosted_reason = "Stop this Dev paper attempt after two confirmed 3 GiB Research memory kills"
+    # 1. Typed cancel field on latest run -> last_search_attempted_nothing:run_canceled.
+    board = good_board()
+    board["data"]["scaffolded"] = [
+        {
+            "kind": "template_search",
+            "demand_id": "rd-1",
+            "attempt_count": 1,
+            "templates_attempted": 0,
+            "excluded_by_reason": {},
+            "latest_run_id": "rrun-20261203-052",
+            "latest_at": "2026-11-28T10:03:00Z",
+            "outcome": "canceled",
+            "reason_code": "run_canceled",
+            "reason": f"run_canceled: {hosted_reason}",
+        }
+    ]
+    res = dpd.stage_template_search(board, NOW)
+    assert res["status"] == "failed"
+    assert res["reason"] == "last_search_attempted_nothing:run_canceled"
+    assert res["values"]["reason_code"] == "run_canceled"
+    assert res["values"]["owner_reason"] == f"run_canceled: {hosted_reason}"
+
+    # 2. Legacy event-only canceled run (rrun-20261203-051) projected by alpha_factory -> run_canceled.
+    legacy_run = {
+        "run_id": "rrun-20261203-051",
+        "tenant_id": "tenant-dev",
+        "status": "canceled",
+        "created_at": "2026-11-28T10:00:00Z",
+        "updated_at": "2026-11-28T10:05:00Z",
+        "cancellation_fence": "2026-11-28T10:05:00Z",
+        "rejection": None,
+        "parameters": {"action_type": "template_search", "demand_id": "rd-1", "persona_id": "persona-a"},
+        "events": [
+            {"event_type": "run_queued", "summary": "Template search queued."},
+            {"event_type": "run_canceled", "summary": hosted_reason, "actor": "operator"},
+        ],
+    }
+    legacy_items = _search_items([{"demand_id": "rd-1", "persona_id": "persona-a"}], [legacy_run], {})
+    board_legacy = good_board()
+    board_legacy["data"]["scaffolded"] = legacy_items
+    res_legacy = dpd.stage_template_search(board_legacy, NOW)
+    assert res_legacy["status"] == "failed"
+    assert res_legacy["reason"] == "last_search_attempted_nothing:run_canceled"
+    assert res_legacy["values"]["reason_code"] == "run_canceled"
+    assert hosted_reason in str(res_legacy["values"]["owner_reason"])
+
+    # 3. A run with no recorded reason (or whitespace-only reason_code) still reports reason_not_recorded.
+    for blank_code in (None, "", "   "):
+        board_empty = good_board()
+        board_empty["data"]["scaffolded"] = [
+            {
+                "kind": "template_search",
+                "demand_id": "rd-1",
+                "attempt_count": 1,
+                "templates_attempted": 0,
+                "excluded_by_reason": {},
+                "latest_run_id": "rrun-no-reason",
+                "latest_at": "2026-11-28T10:03:00Z",
+                "outcome": "canceled",
+                "reason_code": blank_code,
+                "reason": None,
+            }
+        ]
+        res_empty = dpd.stage_template_search(board_empty, NOW)
+        assert res_empty["status"] == "failed"
+        assert res_empty["reason"] == "last_search_attempted_nothing:reason_not_recorded"

@@ -977,3 +977,451 @@ def test_historical_placeholder_projects_only_saved_reason_without_mutation(
     assert client.get('/api/consult/meetings/mtg-history', headers=_headers(tenant='other')).status_code == 404
     assert client.get('/api/consult/meetings/mtg-history', headers={
         'X-Pantheon-Tenant-Id': TENANT}).status_code in {401, 403}
+
+
+# --- CONSULT-OPERATOR-MTG-EVIDENCE-REFS-20261202 ----------------------------
+
+_QINGHE_PERSONA_ID = "persona-2448c7053e33ea48da47"
+_QINGHE_MEMBER_ARTIFACT_ID = "artifact-persona-paper-06d4775a9b6a8f63b311"
+_QINGHE_BINDING_ID = "pcb-persona-paper-06d4775a9b6a8f63b311"
+_MTG_4AA1_RECORDED_EVIDENCE_REFS = [
+    f"facts:strategy_pool:{_QINGHE_PERSONA_ID}@11",
+    f"facts:registry_entry:{_QINGHE_MEMBER_ARTIFACT_ID}",
+    f"facts:member_virtual_book:{_QINGHE_MEMBER_ARTIFACT_ID}",
+    "evidence:search_excerpt:ko-evi-04275e27f59d0886-15f6d52a7ec6",
+    "evidence:search_excerpt:ko-evi-7cc5f89d925599f2-8a53b61dd533",
+    "evidence:search_excerpt:ko-evi-1217cd1c8ccc7274-94a73ebc0814",
+    "pmem-4ff56598-64ee-5ef4-91af-356b70f5d189",
+]
+_MTG_B6DA_RECORDED_BROKEN_ITEM_IDS = [
+    f"facts:registry_entry:facts:strategy_pool:{_QINGHE_PERSONA_ID}@11",
+    f"facts:registry_entry:facts:registry_entry:{_QINGHE_MEMBER_ARTIFACT_ID}",
+    f"facts:registry_entry:facts:member_virtual_book:{_QINGHE_MEMBER_ARTIFACT_ID}",
+    "facts:registry_entry:evidence:search_excerpt:ko-evi-04275e27f59d0886-15f6d52a7ec6",
+    "facts:registry_entry:evidence:search_excerpt:ko-evi-7cc5f89d925599f2-8a53b61dd533",
+    "facts:registry_entry:evidence:search_excerpt:ko-evi-1217cd1c8ccc7274-94a73ebc0814",
+    "facts:registry_entry:pmem-4ff56598-64ee-5ef4-91af-356b70f5d189",
+]
+
+
+def _install_qinghe_owner_stub(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    return_pmem_in_lessons: bool = False,
+) -> list[tuple[str, str]]:
+    """Wire deterministic owner APIs matching the recorded hosted Qinghe shapes."""
+    from services.consultation import meetings as meetings_mod
+    from services.knowledge import case_file as cf
+
+    calls: list[tuple[str, str]] = []
+    monkeypatch.setenv("PANTHEON_REGISTRY_API_URL", "http://registry.invalid")
+    monkeypatch.setenv("PANTHEON_PERSONA_API_URL", "http://persona.invalid")
+    monkeypatch.setenv("PANTHEON_TELEMETRY_API_URL", "http://telemetry.invalid")
+    monkeypatch.setenv("PANTHEON_MEMORY_API_URL", "http://memory.invalid")
+    monkeypatch.setenv("PANTHEON_SEARCH_API_URL", "http://search.invalid")
+    monkeypatch.setattr(
+        meetings_mod,
+        "_fetch_persona_directory",
+        lambda _tenant_id: {
+            _QINGHE_PERSONA_ID: {
+                "persona_id": _QINGHE_PERSONA_ID,
+                "status": "active",
+                "strategy_family": "close_to_close_momentum",
+                "metadata": {"trading": True},
+            }
+        },
+    )
+
+    registry_entry = {
+        "registry_id": _QINGHE_MEMBER_ARTIFACT_ID,
+        "artifact_type": "execution_bundle",
+        "strategy_id": "strategy-persona-06d4775a9b6a8f63b311",
+        "version": "1.0.0",
+        "artifact_state": "approved",
+        "owner_tenant": TENANT,
+        "metadata": {
+            "market": "TW",
+            "tenant_id": TENANT,
+            "persona_id": _QINGHE_PERSONA_ID,
+            "execution_context": "paper",
+            "persona_capital_binding_id": _QINGHE_BINDING_ID,
+            "strategy_artifact": {
+                "artifact_id": _QINGHE_MEMBER_ARTIFACT_ID,
+                "strategy_id": "strategy-persona-06d4775a9b6a8f63b311",
+                "version": "1.0.0",
+                "strategy_logic": {
+                    "kind": "close_to_close_momentum",
+                    "positive_action": "BUY",
+                    "non_positive_action": "SELL",
+                },
+                "parameters": {
+                    "market": "TW",
+                    "symbols": ["2330.TWSE"],
+                    "bar_frequency": "1d",
+                    "lookback_bars": 2,
+                    "momentum_threshold": 0.0,
+                },
+            },
+        },
+    }
+    pool_doc = {
+        "schema_version": "persona_strategy_pool.v1",
+        "tenant_id": TENANT,
+        "persona_id": _QINGHE_PERSONA_ID,
+        "pool_version": 11,
+        "change_reason": "paper pool reweight: refused; virtual_book_high_water_history_missing",
+        "members": [
+            {
+                "artifact_ref": _QINGHE_MEMBER_ARTIFACT_ID,
+                "stage": "active",
+                "risk_weight": 1.0,
+            }
+        ],
+        "decision": {
+            "action": "reweight",
+            "status": "refused",
+            "reasons": ["virtual_book_high_water_history_missing"],
+            "health": {
+                "demand_reasons": ["health_inputs_unknown"],
+                "effective_bets": {
+                    "status": "unknown",
+                    "value": None,
+                    "reason": "health_window_missing_or_invalid",
+                },
+            },
+        },
+    }
+    telemetry_doc = {
+        "summaries": [
+            {
+                "runtime_id": "rt-persona-paper-06d4775a9b6a8f63b311",
+                "tenant_id": TENANT,
+                "deployment_stage": "paper",
+                "persona_capital_binding_id": _QINGHE_BINDING_ID,
+                "member_virtual_books": [
+                    {
+                        "member_id": _QINGHE_MEMBER_ARTIFACT_ID,
+                        "artifact_id": _QINGHE_MEMBER_ARTIFACT_ID,
+                        "observation_count": 4,
+                        "total_return": 0.012,
+                        "max_drawdown": -0.004,
+                        "as_of": "2026-11-30T09:00:00+08:00",
+                    }
+                ],
+            }
+        ]
+    }
+    search_doc = {
+        "retrieval_mode": "hybrid",
+        "results": [
+            {
+                "result_id": "res-1",
+                "relevance_score": 0.5,
+                "citations": ["Deployed E2E Taiwan equity mean-reversion hypothesis"],
+                "evidence_bundle_id": "evbundle-ingest-33375b32af27-cd936292e16f",
+                "matched_items": [
+                    {
+                        "object_id": "ko-evi-04275e27f59d0886-15f6d52a7ec6",
+                        "excerpt": "Controlled research evidence excerpt 1",
+                    }
+                ],
+            },
+            {
+                "result_id": "res-2",
+                "relevance_score": 0.49,
+                "citations": ["Deployed E2E Taiwan equity mean-reversion hypothesis"],
+                "evidence_bundle_id": "evbundle-ingest-3301673d8257-4eda66b3e981",
+                "matched_items": [
+                    {
+                        "object_id": "ko-evi-7cc5f89d925599f2-8a53b61dd533",
+                        "excerpt": "Controlled research evidence excerpt 2",
+                    }
+                ],
+            },
+            {
+                "result_id": "res-3",
+                "relevance_score": 0.48,
+                "citations": ["Deployed E2E Taiwan equity mean-reversion hypothesis"],
+                "evidence_bundle_id": "evbundle-ingest-f098cf134f2f-621abc7c6e63",
+                "matched_items": [
+                    {
+                        "object_id": "ko-evi-1217cd1c8ccc7274-94a73ebc0814",
+                        "excerpt": "Controlled research evidence excerpt 3",
+                    }
+                ],
+            },
+        ],
+    }
+
+    def _stub_http_json(endpoint: Any, path: str, **kwargs: Any) -> Any:
+        method = str(kwargs.get("method") or "GET")
+        calls.append((method, path))
+        if path == f"/api/registry/entries/{_QINGHE_MEMBER_ARTIFACT_ID}":
+            return registry_entry
+        if path.startswith("/api/registry/entries/"):
+            raise cf.OwnerUnavailable(f"http_404:Registry entry not found: {path.rsplit('/', 1)[-1]}")
+        if path == f"/api/personas/{_QINGHE_PERSONA_ID}/strategy-pool":
+            return pool_doc
+        if path == f"/api/personas/{_QINGHE_PERSONA_ID}/strategy-pool/versions":
+            return {"versions": [pool_doc], "refusals": []}
+        if path.startswith("/api/registry/strategies/") and path.endswith("/entries"):
+            return []
+        if path == "/api/telemetry/runtime-summaries":
+            return telemetry_doc
+        if path == "/api/memory/retrieve":
+            params = dict(kwargs.get("params") or [])
+            if return_pmem_in_lessons and params.get("scope") == "persona":
+                return {
+                    "retrieval_mode": "hybrid",
+                    "hits": [
+                        {
+                            "type": "persona",
+                            "relevance_score": 0.88,
+                            "entry": {
+                                "memory_id": "pmem-4ff56598-64ee-5ef4-91af-356b70f5d189",
+                                "persona_id": _QINGHE_PERSONA_ID,
+                                "relevance_scope": "persona_and_committee",
+                                "content": {"summary": "Committee lesson from prior cycle"},
+                            },
+                        }
+                    ],
+                }
+            return {"retrieval_mode": "hybrid", "hits": []}
+        if path == "/api/search/v2/query":
+            return search_doc
+        raise cf.OwnerUnavailable(f"http_404:{path}")
+
+    monkeypatch.setattr(cf, "http_json", _stub_http_json)
+    return calls
+
+
+@pytest.mark.parametrize("return_pmem_in_lessons", [False, True])
+def test_operator_convene_route_resolves_recorded_mtg4aa1_evidence_refs_without_404_registry_items(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    return_pmem_in_lessons: bool,
+) -> None:
+    calls = _install_qinghe_owner_stub(monkeypatch, return_pmem_in_lessons=return_pmem_in_lessons)
+
+    resp = client.post(
+        "/api/consult/meetings",
+        json={
+            "meeting_type": "MT-2",
+            "topic": (
+                f"Optimisation review for {_QINGHE_PERSONA_ID}: lessons:4 "
+                "(operator re-run after #8096 re-ask fix; prior mtg-4aa14e1dff8715bf dead-lettered)"
+            ),
+            "convened_by": {"kind": "operator", "id": "pantheon-dev-admin-test"},
+            "participants": [_QINGHE_PERSONA_ID, "persona-risk-officer"],
+            "evidence_refs": list(_MTG_4AA1_RECORDED_EVIDENCE_REFS),
+            "iso_week": "2026-W49",
+        },
+        headers=_headers(f"idem-op-qinghe-{int(return_pmem_in_lessons)}"),
+    )
+    assert resp.status_code == 202, resp.text
+    meeting_id = resp.json()["meeting_id"]
+
+    detail_resp = client.get(f"/api/consult/meetings/{meeting_id}", headers=_headers())
+    assert detail_resp.status_code == 200, detail_resp.text
+    detail = detail_resp.json()
+    case_items = detail["case_file_items"]
+    by_id = {item["item_id"]: item for item in case_items}
+
+    # Strategy pool, member registry entry, member virtual book, and search excerpts are all composed
+    assert f"facts:strategy_pool:{_QINGHE_PERSONA_ID}@11" in by_id
+    assert by_id[f"facts:strategy_pool:{_QINGHE_PERSONA_ID}@11"]["kind"] == "strategy_pool"
+
+    reg_key = f"facts:registry_entry:{_QINGHE_MEMBER_ARTIFACT_ID}"
+    assert reg_key in by_id
+    assert by_id[reg_key]["kind"] == "registry_entry"
+    assert by_id[reg_key].get("status") != "unavailable"
+    assert "close_to_close_momentum" in by_id[reg_key]["excerpt"]
+
+    vbook_key = f"facts:member_virtual_book:{_QINGHE_MEMBER_ARTIFACT_ID}"
+    assert vbook_key in by_id
+    assert by_id[vbook_key]["kind"] == "member_virtual_book"
+    assert by_id[vbook_key]["subject_fields"]["observation_count"] == 4
+
+    for search_id in (
+        "evidence:search_excerpt:ko-evi-04275e27f59d0886-15f6d52a7ec6",
+        "evidence:search_excerpt:ko-evi-7cc5f89d925599f2-8a53b61dd533",
+        "evidence:search_excerpt:ko-evi-1217cd1c8ccc7274-94a73ebc0814",
+    ):
+        assert search_id in by_id
+        assert by_id[search_id]["kind"] == "search_excerpt"
+
+    # None of the 7 refs is stored as a facts:registry_entry item with http_404 or broken mtg-b6da shape
+    for item in case_items:
+        assert not (item.get("kind") == "registry_entry" and item.get("status") == "unavailable"), item
+        assert "http_404" not in str(item.get("unavailable_reason") or ""), item
+    for broken_id in _MTG_B6DA_RECORDED_BROKEN_ITEM_IDS:
+        assert broken_id not in by_id
+
+    # Each cited ref stays as a citation on its case-file item and remains listed on the meeting record
+    for ref in _MTG_4AA1_RECORDED_EVIDENCE_REFS:
+        matching_items = [
+            it
+            for it in case_items
+            if ref in (it.get("cited_refs") or []) and ref in (it.get("citations") or [])
+        ]
+        assert matching_items, f"missing citation for {ref} in {case_items}"
+        assert ref in detail["evidence_refs"]
+
+    # Owner reads stayed strictly within existing case-file budgets (only 1 real Registry entry read, 0 404 reads)
+    reg_entry_calls = [p for _m, p in calls if p.startswith("/api/registry/entries/")]
+    assert reg_entry_calls == [f"/api/registry/entries/{_QINGHE_MEMBER_ARTIFACT_ID}"]
+    assert len([p for _m, p in calls if p.endswith("/strategy-pool")]) == 1
+    assert len([p for _m, p in calls if p == "/api/telemetry/runtime-summaries"]) == 1
+    assert len([p for _m, p in calls if p == "/api/search/v2/query"]) == 1
+
+
+def test_operator_convene_route_refuses_unrecognised_and_mtg_b6da_corrupted_refs_without_spending_budget(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_qinghe_owner_stub(monkeypatch, return_pmem_in_lessons=False)
+
+    # Seed 2 meetings in 2026-W49 so 1 weekly slot remains (limit=3)
+    for idx in range(2):
+        consultation_main.store.put_meeting(
+            {
+                "meeting_id": f"mtg-seed-w49-{idx}",
+                "tenant_id": TENANT,
+                "iso_week": "2026-W49",
+                "status": "closed",
+                "participants": [{"persona_id": _QINGHE_PERSONA_ID}],
+            }
+        )
+    before_meetings = copy.deepcopy(consultation_main.store.list_meetings())
+    before_refusals = copy.deepcopy(consultation_main.store.list_meeting_refusals())
+
+    # 1. Mix of recognised case-file ref and two unresolvable/unrecognised refs -> 422 naming each bad ref
+    bad_resp = client.post(
+        "/api/consult/meetings",
+        json={
+            "meeting_type": "MT-2",
+            "topic": f"Optimisation review for {_QINGHE_PERSONA_ID}: lessons:4",
+            "convened_by": {"kind": "operator", "id": "pantheon-dev-admin-test"},
+            "participants": [_QINGHE_PERSONA_ID, "persona-risk-officer"],
+            "evidence_refs": [
+                f"facts:strategy_pool:{_QINGHE_PERSONA_ID}@11",
+                "unresolvable-registry-id-alpha",
+                "bogus:unknown_group:item-99",
+            ],
+            "iso_week": "2026-W49",
+        },
+        headers=_headers("idem-op-bad-refs"),
+    )
+    assert bad_resp.status_code == 422, bad_resp.text
+    bad_body = bad_resp.json()
+    assert bad_body["reason"].startswith("unresolved_evidence_refs:")
+    assert "unresolvable-registry-id-alpha" in bad_body["reason"]
+    assert "bogus:unknown_group:item-99" in bad_body["reason"]
+    assert "unresolvable-registry-id-alpha" in bad_body["message"]
+    assert "bogus:unknown_group:item-99" in bad_body["message"]
+    assert f"facts:strategy_pool:{_QINGHE_PERSONA_ID}@11" not in bad_body["reason"]
+    assert bad_body["meeting_id"] is None
+    assert consultation_main.store.list_meetings() == before_meetings
+    assert consultation_main.store.list_meeting_refusals() == before_refusals
+
+    # 2. The 7 corrupted double-wrapped mtg-b6daec0bc86b1651 case_file_items IDs are also refused with 422
+    corrupted_resp = client.post(
+        "/api/consult/meetings",
+        json={
+            "meeting_type": "MT-2",
+            "topic": f"Optimisation review for {_QINGHE_PERSONA_ID}: lessons:4",
+            "convened_by": {"kind": "operator", "id": "pantheon-dev-admin-test"},
+            "participants": [_QINGHE_PERSONA_ID, "persona-risk-officer"],
+            "evidence_refs": list(_MTG_B6DA_RECORDED_BROKEN_ITEM_IDS),
+            "iso_week": "2026-W49",
+        },
+        headers=_headers("idem-op-corrupted-b6da"),
+    )
+    assert corrupted_resp.status_code == 422, corrupted_resp.text
+    corrupted_body = corrupted_resp.json()
+    assert corrupted_body["reason"].startswith("unresolved_evidence_refs:")
+    for broken_id in _MTG_B6DA_RECORDED_BROKEN_ITEM_IDS:
+        assert broken_id in corrupted_body["reason"]
+        assert broken_id in corrupted_body["message"]
+    assert corrupted_body["meeting_id"] is None
+    assert consultation_main.store.list_meetings() == before_meetings
+
+    # 3. Weekly budget is unchanged: the 3rd valid meeting in 2026-W49 still succeeds
+    ok_resp = client.post(
+        "/api/consult/meetings",
+        json={
+            "meeting_type": "MT-2",
+            "topic": f"Optimisation review for {_QINGHE_PERSONA_ID}: lessons:4",
+            "convened_by": {"kind": "operator", "id": "pantheon-dev-admin-test"},
+            "participants": [_QINGHE_PERSONA_ID, "persona-risk-officer"],
+            "evidence_refs": list(_MTG_4AA1_RECORDED_EVIDENCE_REFS),
+            "iso_week": "2026-W49",
+        },
+        headers=_headers("idem-op-valid-3rd-slot"),
+    )
+    assert ok_resp.status_code == 202, ok_resp.text
+    assert ok_resp.json()["status"] == "convened"
+
+
+def test_cycle_empty_evidence_refs_and_operator_bare_registry_id_compose_normally_via_route(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_qinghe_owner_stub(monkeypatch, return_pmem_in_lessons=False)
+
+    # 1. Cycle meeting with empty evidence_refs=[]
+    cycle_resp = client.post(
+        "/api/consult/meetings",
+        json={
+            "meeting_type": "MT-2",
+            "topic": f"Optimisation review for {_QINGHE_PERSONA_ID}: lessons:5",
+            "convened_by": {"kind": "persona", "id": _QINGHE_PERSONA_ID},
+            "subject_ref": f"persona:{_QINGHE_PERSONA_ID}",
+            "participants": [_QINGHE_PERSONA_ID, "persona-risk-officer"],
+            "evidence_refs": [],
+            "iso_week": "2026-W50",
+        },
+        headers=_headers("idem-cycle-empty-refs"),
+    )
+    assert cycle_resp.status_code == 202, cycle_resp.text
+    cycle_detail = client.get(f"/api/consult/meetings/{cycle_resp.json()['meeting_id']}", headers=_headers()).json()
+    cycle_kinds = {it["kind"] for it in cycle_detail["case_file_items"]}
+    assert {"strategy_pool", "registry_entry", "member_virtual_book", "search_excerpt"} <= cycle_kinds
+    assert all("cited_refs" not in it for it in cycle_detail["case_file_items"])
+
+    # 2. Operator meeting with bare Registry artifact id
+    bare_resp = client.post(
+        "/api/consult/meetings",
+        json={
+            "meeting_type": "MT-1",
+            "topic": f"Pool evolution review for {_QINGHE_PERSONA_ID} (2026-W50)",
+            "convened_by": {"kind": "operator", "id": "pantheon-dev-admin-test"},
+            "subject_ref": f"persona:{_QINGHE_PERSONA_ID}",
+            "participants": [_QINGHE_PERSONA_ID, "persona-risk-officer"],
+            "evidence_refs": [_QINGHE_MEMBER_ARTIFACT_ID],
+            "iso_week": "2026-W50",
+        },
+        headers=_headers("idem-op-bare-registry"),
+    )
+    assert bare_resp.status_code == 202, bare_resp.text
+    bare_detail = client.get(f"/api/consult/meetings/{bare_resp.json()['meeting_id']}", headers=_headers()).json()
+    bare_by_id = {it["item_id"]: it for it in bare_detail["case_file_items"]}
+    reg_item = bare_by_id[f"facts:registry_entry:{_QINGHE_MEMBER_ARTIFACT_ID}"]
+    assert reg_item.get("status") != "unavailable"
+    assert _QINGHE_MEMBER_ARTIFACT_ID in (reg_item.get("cited_refs") or [])
+    assert _QINGHE_MEMBER_ARTIFACT_ID in (reg_item.get("citations") or [])
+    assert _QINGHE_MEMBER_ARTIFACT_ID in bare_detail["evidence_refs"]
+    assert f"facts:strategy_pool:{_QINGHE_PERSONA_ID}@11" in bare_by_id
+    assert f"facts:member_virtual_book:{_QINGHE_MEMBER_ARTIFACT_ID}" in bare_by_id
+
+
+def test_other_tenant_sync_freeze_changes_nothing(client: TestClient) -> None:
+    record = {"meeting_id": "mtg-victim", "tenant_id": TENANT, "meeting_type": "MT-1", "status": "running",
+              "chair_persona_id": "chair", "new_evidence": []}
+    consultation_main.store.put_meeting(copy.deepcopy(record))
+    for body in ({"freeze_evidence": True}, {"meeting": {"tenant_id": "other", "status": "closed"}},
+                 {"freeze_evidence": True, "meeting": {"status": "closed"}}):
+        resp = client.post("/api/consult/meetings/mtg-victim/sync", json=body,
+                           headers=_headers(tenant="other-tenant"))
+        assert resp.status_code in (403, 404), resp.text
+    assert consultation_main.store.get_meeting("mtg-victim") == record
