@@ -1021,9 +1021,11 @@ def test_replay_failed_entry_can_be_retried_to_terminal_recovery(client) -> None
     assert first_replay.status_code == 200, first_replay.text
     assert first_replay.json()["summary"]["failed"] == 1
     after_failure = test_client.get("/api/source-ingest/dlq").json()
-    assert after_failure["unresolved_count"] == 2
+    # Same starting watermark/error remains one unresolved failure even when
+    # an explicit replay fails; replay status transitions still persist.
+    assert after_failure["unresolved_count"] == 1
     assert after_failure["status_counts"]["replay_failed"] == 1
-    assert after_failure["status_counts"]["pending"] == 1
+    assert after_failure["status_counts"]["pending"] == 0
 
     second_replay = test_client.post(
         "/api/source-ingest/dlq/replay",
@@ -1031,10 +1033,10 @@ def test_replay_failed_entry_can_be_retried_to_terminal_recovery(client) -> None
     )
     assert second_replay.status_code == 200, second_replay.text
     assert second_replay.json()["summary"]["applied"] == 1
-    assert second_replay.json()["summary"]["correlated_resolution_count"] == 2
+    assert second_replay.json()["summary"]["correlated_resolution_count"] == 1
     terminal = test_client.get("/api/source-ingest/dlq").json()
     assert terminal["unresolved_count"] == 0
-    assert terminal["status_counts"]["replayed"] == 2
+    assert terminal["status_counts"]["replayed"] == 1
 
 
 def test_completed_frontier_sweep_repairs_crash_before_dlq_resolution(

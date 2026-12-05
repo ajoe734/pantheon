@@ -1,0 +1,19 @@
+{
+  "task_id": "DEV-DEPLOY-SKIP-DOCS-TOOLING-WITHOUT-READER-AUDIT-20261205",
+  "status": "merged_pending_hosted_acceptance",
+  "decision": "2026-12-05 operator: skip tooling-state and operations/reviews Markdown-only candidates without the reader audit",
+  "skip_basis_values": ["audit_free_tooling_or_operations_markdown", "reader_audit_matched"],
+  "local_verification": {
+    "command": "pytest scripts/test_auto_deploy_dev_pair.py",
+    "result": "260 passed, 2 failed",
+    "preexisting_failures": [
+      "test_repository_readers_are_covered_by_build_input_inventory (reader guard red, 3 unaudited sites)",
+      "test_scope_edit_outside_delivery_paths_is_guarded_replay_20261201 (also fails on base commit)"
+    ]
+  },
+  "hosted_acceptance": {
+    "audit_free_skip_run_id": null,
+    "code_change_root_dispatch_run_id": null,
+    "note": "pending: record Hourly Publish Cut run ids after merge"
+  }
+}
