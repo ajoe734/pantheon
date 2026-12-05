@@ -477,3 +477,14 @@ def test_training_session_source_is_bounded_with_200_cap(monkeypatch: pytest.Mon
     assert diagnostics["total"] == 450
     full = port.list_jobs_bff(diagnostics=diagnostics)
     assert len(full) == 450 and diagnostics["total"] == 450
+
+
+def test_training_preview_rows_with_only_requested_at_sort_newest_first(monkeypatch: pytest.MonkeyPatch) -> None:
+    from services.control_plane.bff.ports.job_read import _JOB_SOURCES
+
+    monkeypatch.setenv("PANTHEON_TRAINING_SESSION_API_URL", "http://owner-t")
+    rows = [{"job_id": "pj-b", "status": "queued", "requested_at": "2026-12-02T00:00:00Z"},
+            {"job_id": "pj-a", "status": "queued", "requested_at": "2026-12-01T00:00:00Z"}]
+    port = JobReadPort(http_get=lambda url: (True, {"jobs": rows, "page_info": {"total": 2, "next_page_token": None}}),
+                       sources=tuple(s for s in _JOB_SOURCES if s.name == "training_session"))
+    assert [j["id"] for j in port.list_jobs_bff(limit=10)] == ["job-trainer-pj-b", "job-trainer-pj-a"]

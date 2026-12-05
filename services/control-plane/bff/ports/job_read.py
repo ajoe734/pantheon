@@ -474,7 +474,12 @@ class JobReadPort:
                 native_id = str(record.get(spec.native_id_field) or record.get("id") or "").strip()
                 if not native_id:
                     continue
-                source_jobs.append(_project_job(spec, native_id, record))
+                projected = _project_job(spec, native_id, record)
+                if not projected.get("created_at") and record.get("requested_at"):
+                    # Preview jobs carry only ``requested_at``; without a
+                    # timestamp they would sort after every dated job.
+                    projected["created_at"] = record["requested_at"]
+                source_jobs.append(projected)
             if wanted:
                 source_jobs = [j for j in source_jobs if j.get("status") in wanted]
             jobs.extend(source_jobs)
