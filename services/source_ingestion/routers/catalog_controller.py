@@ -106,6 +106,7 @@ def _bind_intraday_single_attempt_scheduler(runtime: SourceIngestionRuntime) -> 
                 environment=scheduler.environment,
                 actor_ref=scheduler.actor_ref,
                 max_attempts=1,
+                failure_policy=scheduler.failure_policy,
             )
             return single_attempt_scheduler.run_once(
                 connector_id=connector_id,
