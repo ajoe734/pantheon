@@ -10,8 +10,7 @@
   "refreshed_dev_base": "e3420aad00e6702a5ab8e24559d448e37d2223be",
   "changed_files_relative_to_dev": [
     "scripts/dev_release_artifact_driver.py",
-    "scripts/dev_release_artifacts.py",
-    "scripts/test_dev_release_artifact_driver.py",
+      "scripts/test_dev_release_artifact_driver.py",
     ".github/workflows/nonprod-deploy.yml",
     "docs/operations/problem-register.md",
     "docs/deployment/evidence/DEV-ROUNDTRIP-STEADY-READBACK-20261204/evidence.json"
@@ -182,7 +181,7 @@
   "review_remediation_round2_20261205": {
     "p1_expected_images_bound_to_verified_candidate": "Opt-in only: the final `verify` step (workflow sets PANTHEON_DEV_ARTIFACT_SCOPE=images only when run_exact_artifact_roundtrip) reads the live steady stack once, requires healthy/single/declared services via readback_stack, and seals roundtrip-candidate-stack.json. Both legs compare against that seal; a pre-leg live image/health is never adopted. A missing seal fails closed.",
     "p1_healthy_required": "Sealed non-sealed services with a healthcheck get healthy_at_capture=true regardless of baseline health; an unhealthy service fails verify (cannot seal) and both legs.",
-    "retired_minio_scope": "Baseline-running services the exact leg Compose does not declare (retired minio) are excluded via readback_stack(ignore_services=...) only when baseline-running and undeclared; stray undeclared services still fail candidate-only-still-running; no Docker/data/rollback mutation.",
+    "retired_minio_scope": "Baseline-running services the exact leg Compose does not declare (retired minio) are hidden from the shared readback listing by a driver-local _ScopedDocker (shared checker unchanged) only when baseline-running and undeclared; stray undeclared services still fail candidate-only-still-running; no Docker/data/rollback mutation.",
     "p2_storage": "scripts/check_storage_manifest.py discovers services/** writers only, so the VM-local seal cannot be registered there (it would be a stale entry). Budget recorded in problem-register: event-driven, 0 periodic writes, ~13 KB per opt-in run for 58 services, 0 B ordinary, pruned with parent baseline dir.",
     "tests": "focused: pre-leg wrong image both legs, unhealthy at capture, missing seal, retired undeclared container, plus existing healthy control and fault matrix"
   }

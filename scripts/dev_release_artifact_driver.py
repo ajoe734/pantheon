@@ -848,6 +848,25 @@ def _declared_services(compose_file, docker):
     return set(services)
 
 
+class _ScopedDocker:
+    """Hide containers of retired, undeclared services from the shared stack readback.
+
+    Only the listing is filtered; every other call passes through unchanged, so the
+    shared checker (and whole-stack compensation) keeps its exact semantics.
+    """
+
+    def __init__(self, docker, ignored):
+        self._docker, self._ignored = docker, frozenset(ignored)
+
+    def call(self, *args, **kwargs):
+        out = self._docker.call(*args, **kwargs)
+        if self._ignored and args and args[0] == "ps":
+            hidden = {c["container_id"] for service, rows in a._stack_rows(self._docker).items()
+                      if service in self._ignored for c in rows}
+            out = "".join(line + "\n" for line in out.split() if line not in hidden)
+        return out
+
+
 def _baseline_running(outer):
     return {s: r for s, r in outer["stack_baseline"]["services"].items() if r["state"] == "running"}
 
@@ -889,8 +908,8 @@ def _seal_roundtrip_stack(outer, candidate_images, candidate_sha, compose_file, 
         services[service] = entry
     services.update({service: _sealed_entry(candidate_images[service]) for service in a.SERVICES})
     stack = _roundtrip_stack(services, candidate_sha)
-    a.readback_stack(stack, docker=docker, check_lease=barrier.check, recreated=(), budget_seconds=0,
-                     tolerate_residual=False, ignore_services=legacy)
+    a.readback_stack(stack, docker=_ScopedDocker(docker, legacy), check_lease=barrier.check, recreated=(), budget_seconds=0,
+                     tolerate_residual=False)
     _publish(seal_path, a.manifest_bytes(stack))
     barrier.check()
 
@@ -907,8 +926,8 @@ def _roundtrip_leg_readback(outer, seal_path, target_images, target_sha, candida
         raise a.ArtifactError("roundtrip steady stack omits baseline steady services")
     services = {s: dict(r) for s, r in sealed["services"].items()}
     services.update({service: _sealed_entry(target_images[service]) for service in a.SERVICES})
-    a.readback_stack(_roundtrip_stack(services, target_sha), docker=docker, check_lease=barrier.check,
-                     recreated=(), budget_seconds=0, tolerate_residual=False, ignore_services=legacy)
+    a.readback_stack(_roundtrip_stack(services, target_sha), docker=_ScopedDocker(docker, legacy), check_lease=barrier.check,
+                     recreated=(), budget_seconds=0, tolerate_residual=False)
 
 
 def resolve_scope(requested, command, return_final, outer):

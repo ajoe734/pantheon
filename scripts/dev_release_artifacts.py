@@ -1118,7 +1118,7 @@ def readback_stack(stack: dict, *, docker: Docker, check_lease: Callable[[], Non
                    monotonic: Callable[[], float] = time.monotonic,
                    budget_seconds: int = STACK_READBACK_SECONDS,
                    compose_refs: dict[str, str] | None = None,
-                   tolerate_residual: bool = False, ignore_services=()) -> dict:
+                   tolerate_residual: bool = False) -> dict:
     """Prove each recorded service runs its recorded image, healthy within budget.
 
     A wrong image, missing container or surviving candidate-only service fails at
@@ -1131,7 +1131,7 @@ def readback_stack(stack: dict, *, docker: Docker, check_lease: Callable[[], Non
     residual: dict[str, str] = {}
     while True:
         check_lease()
-        current = {s: r for s, r in _stack_rows(docker).items() if s not in ignore_services}
+        current = _stack_rows(docker)
         hard, soft = _stack_problems(stack, current)
         if hard:
             raise _mixed({**soft, **hard})
