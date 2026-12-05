@@ -6621,7 +6621,7 @@
    "cap": "RETENTION_TRADING_DAYS = 400 rows per pool, overflow deleted on every write (enforce_retention); the served summary carries at most the last 20 rows (OBSERVATION_ROWS) as pool_risk_snapshots and pool_observations, never the retained 400",
    "cleanup": "enforce_retention on each write; rows leave with the summary on retirement",
    "count_at_hosted_scale": "3 pools: about 750 rows per year, about 1.2 MB per year retained (cap 1,200 rows, 1.9 MB)",
-   "growth": "about 1.55 KB per pool per trading day, about 4.7 KB per day for three pools",
+   "growth": "about 1.55 KB per pool per trading day, about 4.7 KB per day for three pools; PAPER-POOL-DRAWDOWN-LADDER-20261205 adds drawdown_warn_limit (one number) to each row and fills ladder_state (a short string) that was null, about +60 B per row; the 400-day cap is unchanged",
    "growth_per_day": "about 4.7 KB/day for 3 pools; capped at 1.9 MB total",
    "name": "PoolRiskSnapshot rows (key _pool_risk_snapshot_rows inside the telemetry runtime summary store runtime_summaries.json)",
    "owner": "telemetry (services/telemetry/pool_risk_snapshot.py, written from RuntimeSummaryProjectionStore.project_event)",
@@ -7412,6 +7412,28 @@
     "file": "services/source_ingestion/intraday_backfill.py",
     "contains": "def run_post_close_session"
    }
+  },
+ {
+  "name": "Pool drawdown ladder state (key drawdown_ladder inside the paper performance ledger file, plus one last-transition summary key)",
+  "task": "PAPER-POOL-DRAWDOWN-LADDER-20261205",
+  "register_class": "RC2",
+  "owner": "paper execution (ledger state) / telemetry (snapshot ladder_state and transition event)",
+  "writer": "PaperExecutionAlgorithm.advance_drawdown_ladder -> _persist_state (the existing atomic ledger write; no new file, table, queue or job); telemetry replays ladder_state from the retained snapshot rows in pool_risk_snapshot.finalize and logs one pool_drawdown_ladder_transition line per state change; the last transition is kept in the runtime summary key _pool_drawdown_ladder_last_transition",
+  "cadence": "Stepped at every order risk gate and every performance valuation (existing events); the ledger is rewritten only when state, peak, trigger peak, policy key or last event day changes (not per call); at most one transition event per pool per trading day",
+  "count_at_hosted_scale": "3 pools: one ladder dict (about 230 B) per paper account ledger and one last-transition dict (about 300 B) per runtime summary",
+  "size": "about 230 B in the ledger file; about 300 B in the summary; transition log line about 400 B",
+  "growth_per_day": "0 bytes/day persistent (both dicts are replaced in place); at most 3 log lines/day (one per pool) under the existing runtime logger retention",
+  "cap": "one ladder dict per account (inside the existing 8 MiB ledger cap) and one last-transition dict per summary; log lines capped by one per pool per trading day",
+  "cleanup": "replaced in place on every change; leaves with the ledger file or runtime summary; no separate cleanup job",
+  "readers": [
+   "services/execution/lean_runtime/paper_runtime.py",
+   "services/telemetry/pool_risk_snapshot.py",
+   "acceptance/probes/paper-pool-drawdown-ladder"
+  ],
+  "bound_proof": {
+   "file": "services/capital/risk_policy.py",
+   "contains": "def drawdown_ladder_step("
   }
+ }
  ]
 }

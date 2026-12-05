@@ -11858,3 +11858,168 @@ class TestPaperCorporateActionQuantityAdjustment(unittest.TestCase):
 
 
 
+
+
+class TestPaperPoolDrawdownLadder(unittest.TestCase):
+    """PAPER-POOL-DRAWDOWN-LADDER-20261205: halved at warn, reduce_only at risk_off, close legs always pass.
+
+    Book shapes replay the hosted books of 2026-12-04 (Qinghe 2330 x6, Chengchuan 2317 x45, Hengyue flat). The exact
+    hosted cash and equity of that day are not readable from a worker worktree, so cash, marks and peak are fixtures
+    named here: budget 100,000 TWD, 2330 marked 1,000, 2317 marked 221.
+    """
+
+    _harness = TestPaperSizingBoundRiskPolicySubmissionRecheck
+    _observed_historical_inline_v1_policy_dict = _harness._observed_historical_inline_v1_policy_dict
+    _make_2317_algo = _harness._make_2317_algo
+
+    LADDER = {"warn": 0.05, "risk_off": 0.10}
+
+    def _algo(self, *, gross=0.6, ladder=None):
+        events: list = []
+        algo, pool_rec = self._make_2317_algo(events, policy_dict={
+            "version": "2.0", "gross_limit": gross, "net_limit": gross, "max_leverage": gross,
+            "drawdown_actions": dict(ladder or self.LADDER)})
+        return algo, pool_rec, events
+
+    def _signal(self, algo, underlying, price, side, units, *, reason="long_cash"):
+        decision = f"dec-ladder-{underlying}-{side}-{units}-{reason}"
+        algo.SetCurrentSignalContext({
+            "decision_id": decision, "instrument_id": f"eq:{underlying}", "kind": "cash_share",
+            "underlying": underlying, "market_price": float(price),
+            "market_price_as_of": "2026-12-04T05:30:00Z", "market_price_source": f"source-ingest://snapshots/{underlying}",
+            "reason_code": reason, "recheck_sizing_at_submission": reason != "close_leg" or None,
+            "expression_decision": {"decision_id": decision, "instrument_id": f"eq:{underlying}", "side": side,
+                                    "units": units, "reason_code": reason},
+        })
+
+    def _order(self, algo, events, underlying, price, side, units, *, reason="long_cash", sig=None):
+        self._signal(algo, underlying, price, side, units, reason=reason)
+        algo.SubmitTaiwanBrokerOrder(
+            f"{underlying}.TW", signal_id=sig or f"sig-ladder-{underlying}-{side}-{units}-{reason}-{len(events)}",
+            side=side, quantity=units, quantity_type="SHARES", action=side.upper())
+        return events[-1]
+
+    def _seed_ladder(self, algo, state, peak, trigger_peak=None):
+        policy = algo._resolve_active_risk_policy()
+        from services.capital.risk_policy import drawdown_ladder_policy_key
+        algo._drawdown_ladder = {"state": state, "peak": peak, "trigger_peak": trigger_peak,
+                                 "policy_key": drawdown_ladder_policy_key(policy), "as_of": None,
+                                 "last_event_day": None}
+
+    def test_normal_state_sizes_against_the_full_policy_limit(self):
+        algo, _, events = self._algo()
+        self._order(algo, events, "2317", 221.0, "buy", 100)
+        fill = self._order(algo, events, "2317", 221.0, "buy", 100)  # 22,100 held; 0.6 x equity = ~60k
+        self.assertEqual(fill.event_type, "paper_fill_simulated")
+        self.assertEqual(algo.drawdown_ladder_state()["state"], "normal")
+
+    def test_halved_reduces_an_increasing_order_to_half_the_policy_limit_and_records_the_reason(self):
+        algo, _, events = self._algo()
+        self._order(algo, events, "2317", 221.0, "buy", 100)
+        self._seed_ladder(algo, "normal", peak=108_000.0)  # equity ~100k -> 7.4% below peak: warn crossed
+        fill = self._order(algo, events, "2317", 221.0, "buy", 100)
+        self.assertEqual(algo.drawdown_ladder_state()["state"], "halved")
+        self.assertEqual(fill.event_type, "paper_fill_simulated")
+        qty_after = algo._holding("2317.TW").Quantity
+        equity = algo.ledger_reconciliation_snapshot()["equity"]
+        # gross after the order stays within 0.5 x the policy limit (0.6 -> 0.3); the same order was 100 units
+        self.assertLessEqual(qty_after * 221.0, 0.3 * equity + 221.0)
+        self.assertLess(qty_after, 200.0)
+        self.assertTrue(fill.metadata["resized_at_submission"])
+        self.assertEqual(fill.metadata["submission_sizing_evidence"]["binding_limit"], "drawdown_halved_budget")
+        # the digest of the evidence is the bound policy's, not of the halved copy
+        from services.capital.risk_policy import risk_policy_digest
+        self.assertEqual(algo._last_risk_gate_result["risk_policy_digest"],
+                         risk_policy_digest(algo._resolve_active_risk_policy()))
+
+    def test_halved_refuses_with_budget_exhausted_when_not_one_lot_fits(self):
+        algo, _, events = self._algo(gross=0.4)
+        self._order(algo, events, "2317", 221.0, "buy", 100)  # 22.1% held: already above 0.5 x 0.4 = 0.2
+        self._seed_ladder(algo, "normal", peak=108_000.0)
+        rejected = self._order(algo, events, "2317", 221.0, "buy", 10)
+        self.assertEqual(rejected.event_type, "order_rejection")
+        self.assertEqual(rejected.metadata["reason"], "drawdown_halved_budget_exhausted")
+        self.assertEqual(algo._holding("2317.TW").Quantity, 100.0)  # held positions are never force-closed
+
+    def test_reduce_only_refuses_every_opening_or_increasing_order_with_the_reason(self):
+        algo, _, events = self._algo()
+        self._order(algo, events, "2317", 221.0, "buy", 100)
+        self._seed_ladder(algo, "normal", peak=120_000.0)  # >= 10% below peak
+        for symbol, price in (("2317", 221.0), ("2330", 1000.0)):
+            rejected = self._order(algo, events, symbol, price, "buy", 1)
+            self.assertEqual(rejected.event_type, "order_rejection")
+            self.assertEqual(rejected.metadata["reason"], "drawdown_risk_off")
+        self.assertEqual(algo.drawdown_ladder_state()["state"], "reduce_only")
+
+    def test_close_legs_pass_in_every_state(self):
+        for state, peak in (("normal", 100_000.0), ("halved", 108_000.0), ("reduce_only", 120_000.0)):
+            with self.subTest(state=state):
+                algo, _, events = self._algo()
+                self._order(algo, events, "2317", 221.0, "buy", 100)
+                self._seed_ladder(algo, "normal", peak=peak)
+                sold = self._order(algo, events, "2317", 221.0, "sell", 40, reason="close_leg")
+                self.assertEqual(sold.event_type, "paper_fill_simulated", sold.metadata)
+                self.assertEqual(algo._holding("2317.TW").Quantity, 60.0)
+                self.assertEqual(algo.drawdown_ladder_state()["state"], state if state != "normal" else "normal")
+
+    def test_reduce_only_survives_a_restart_and_clears_only_with_a_new_policy_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "ledger.json"
+            events: list = []
+            algo, pool_rec = self._make_2317_algo(events, policy_dict={
+                "version": "2.0", "gross_limit": 0.6, "net_limit": 0.6, "max_leverage": 0.6,
+                "drawdown_actions": dict(self.LADDER)})
+            algo._state_path = state_path
+            algo.BindPerformanceBinding("binding-a")
+            self._seed_ladder(algo, "normal", peak=120_000.0)
+            self.assertEqual(self._order(algo, events, "2317", 221.0, "buy", 1).metadata["reason"], "drawdown_risk_off")
+            saved = json.loads(state_path.read_text())["drawdown_ladder"]
+            self.assertEqual(saved["state"], "reduce_only")
+            # worker restart: a new instance on the same ledger file keeps the state
+            events2: list = []
+            algo2, pool_rec2 = self._make_2317_algo(events2, policy_dict={
+                "version": "2.0", "gross_limit": 0.6, "net_limit": 0.6, "max_leverage": 0.6,
+                "drawdown_actions": dict(self.LADDER)})
+            algo2._state_path = state_path
+            algo2._load_state()
+            self.assertEqual(algo2.drawdown_ladder_state()["state"], "reduce_only")
+            self.assertEqual(self._order(algo2, events2, "2317", 221.0, "buy", 1).metadata["reason"], "drawdown_risk_off")
+            # a binding replacement of the same pool (same policy version) keeps it
+            self.assertTrue(algo2.BindPerformanceBinding(algo2._performance_binding_id or "binding-a"))
+            self.assertEqual(algo2.drawdown_ladder_state()["state"], "reduce_only")
+            # a newly approved policy version clears it and resets the peak
+            pool_rec2["metadata"]["risk_policy"] = self._observed_historical_inline_v1_policy_dict(
+                version="3.0", gross_limit=0.6, net_limit=0.6, max_leverage=0.6, drawdown_actions=dict(self.LADDER))
+            ok = self._order(algo2, events2, "2317", 221.0, "buy", 1)
+            self.assertEqual(ok.event_type, "paper_fill_simulated", ok.metadata)
+            cleared = algo2.drawdown_ladder_state()
+            self.assertEqual(cleared["state"], "normal")
+            self.assertLess(cleared["peak"], 110_000.0)
+
+    def test_replay_of_the_hosted_books_in_normal_halved_and_reduce_only(self):
+        books = {  # name: (underlying, mark, units held)
+            "Qinghe": ("2330", 1000.0, 6), "Chengchuan": ("2317", 221.0, 45), "Hengyue": (None, None, 0)}
+        for name, (underlying, mark, held) in books.items():
+            for state, peak in (("normal", 100_000.0), ("halved", 108_000.0), ("reduce_only", 120_000.0)):
+                with self.subTest(book=name, state=state):
+                    algo, _, events = self._algo(gross=0.6)
+                    symbol, price = underlying or "2317", mark or 221.0
+                    if held:
+                        self.assertEqual(self._order(algo, events, symbol, price, "buy", held).event_type,
+                                         "paper_fill_simulated")
+                    self._seed_ladder(algo, "normal", peak=peak)
+                    if held:  # the close_leg SELL always passes
+                        sold = self._order(algo, events, symbol, price, "sell", held, reason="close_leg")
+                        self.assertEqual(sold.event_type, "paper_fill_simulated", sold.metadata)
+                        self.assertEqual(algo._holding(f"{symbol}.TW").Quantity, 0.0)
+                    # an increasing BUY (a flat book included) is allowed / reduced / refused per state
+                    buy = self._order(algo, events, symbol, price, "buy", 60)
+                    if state == "reduce_only":
+                        self.assertEqual(buy.event_type, "order_rejection")
+                        self.assertEqual(buy.metadata["reason"], "drawdown_risk_off")
+                    elif state == "halved":
+                        self.assertEqual(buy.event_type, "paper_fill_simulated")
+                        equity = algo.ledger_reconciliation_snapshot()["equity"]
+                        self.assertLessEqual(algo._holding(f"{symbol}.TW").Quantity * price, 0.3 * equity + price)
+                    else:
+                        self.assertEqual(buy.event_type, "paper_fill_simulated")

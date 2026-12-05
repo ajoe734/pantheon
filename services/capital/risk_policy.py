@@ -3424,7 +3424,7 @@ def _caller_is_risk_reducing_order_gate() -> bool:
         cur = frame.f_back if frame is not None else None
         depth = 0
         while cur is not None and depth < 6:
-            if cur.f_code.co_name == "EvaluateOrderRiskGate":
+            if cur.f_code.co_name in ("EvaluateOrderRiskGate", "_evaluate_order_risk_gate"):
                 f_locals = cur.f_locals
                 is_opening_or_increasing = f_locals.get("is_opening_or_increasing")
                 is_sign_reversal = f_locals.get("is_sign_reversal")
