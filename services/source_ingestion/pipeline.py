@@ -2023,8 +2023,16 @@ class IngestPipelineService:
         schedules = self.schedule_config_store.list_schedules()
         offerings = self.runtime._collector_offerings(self.connector_store.list_configs())
         not_offered = {cid for cid, offering in offerings.items() if offering.get("offered") is False}
+        failure_snapshot = self.store.failure_repeat_snapshot()
+        sweep_watermarks = {
+            sched.connector_id: self.store.get_watermark(sched.connector_id)
+            for sched in schedules
+            if self.store._failure_key(sched.connector_id) in failure_snapshot
+        }
         cooling = {sched.connector_id for sched in schedules
-                   if (retry_at := self.store.failure_retry_at(sched.connector_id))
+                   if (retry_at := self.store.failure_retry_at_from_snapshot(
+                       failure_snapshot, sched.connector_id,
+                       getattr(sweep_watermarks.get(sched.connector_id), "value", None)))
                    and datetime.fromisoformat(retry_at.replace("Z", "+00:00")) > now}
         enqueued: list[dict[str, Any]] = []
         ran: list[dict[str, Any]] = []

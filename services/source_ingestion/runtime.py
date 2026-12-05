@@ -1717,11 +1717,24 @@ class SourceIngestionRuntime:
                 self._cached_freshness_group = grouped
         return grouped
 
-    def _connector_failure_retry_at(self, connector_id: str) -> str | None:
+    def _connector_failure_retry_at(
+        self, connector_id: str, *, snapshot: Mapping[str, Any] | None = None,
+        watermark: Any = None,
+    ) -> str | None:
         # Snapshot-only consumers and legacy store implementations have no
         # repeat state. Keep I/O at the runtime boundary, outside the projection.
-        read_retry_at = getattr(getattr(self, "store", None), "failure_retry_at", None)
+        # Bulk readbacks pass one per-sweep snapshot plus the watermark they already
+        # hold, so no per-connector lock or watermark read happens inside the loop.
+        store = getattr(self, "store", None)
+        if snapshot is not None and callable(getattr(store, "failure_retry_at_from_snapshot", None)):
+            return store.failure_retry_at_from_snapshot(
+                snapshot, connector_id, getattr(watermark, "value", None))
+        read_retry_at = getattr(store, "failure_retry_at", None)
         return read_retry_at(connector_id) if callable(read_retry_at) else None
+
+    def _failure_repeat_snapshot(self) -> Mapping[str, Any] | None:
+        read = getattr(getattr(self, "store", None), "failure_repeat_snapshot", None)
+        return read() if callable(read) else None
 
     def _connector_freshness_summary(self, connector_id: str) -> dict[str, Any]:
         config = self.connector_store.get_config(connector_id)
@@ -2314,6 +2327,7 @@ class SourceIngestionRuntime:
             latest_by_connector = {}
 
         entries: list[dict[str, Any]] = []
+        failure_snapshot = self._failure_repeat_snapshot()
         for connector_id in sorted(connector_ids):
             config = configured_by_id.get(connector_id)
             connector = config.connector if config else self.manager.get_connector(connector_id)
@@ -2337,7 +2351,8 @@ class SourceIngestionRuntime:
                         latest_record=latest_by_connector.get(connector_id),
                         _preordered_receipts=True,
                         _precomputed_latest_run=latest_run_by_connector.get(connector_id),
-                        failure_retry_at=self._connector_failure_retry_at(connector_id),
+                        failure_retry_at=self._connector_failure_retry_at(
+                            connector_id, snapshot=failure_snapshot, watermark=watermarks.get(connector_id)),
                     ),
                 )
             )
@@ -2981,6 +2996,7 @@ class SourceIngestionRuntime:
             _precomputed_latest_run_by_connector=grouped["latest_completed_run_id_by_connector"],
         )
         readbacks: list[dict[str, Any]] = []
+        failure_snapshot = self._failure_repeat_snapshot()
         for config in sorted(configs, key=lambda item: item.connector.connector_id):
             connector = config.connector
             connector_id = connector.connector_id
@@ -2996,7 +3012,8 @@ class SourceIngestionRuntime:
                 latest_record=latest_by_connector.get(connector_id),
                 _preordered_receipts=True,
                 _precomputed_latest_run=latest_run_by_connector.get(connector_id),
-                failure_retry_at=self._connector_failure_retry_at(connector_id),
+                failure_retry_at=self._connector_failure_retry_at(
+                    connector_id, snapshot=failure_snapshot, watermark=watermarks.get(connector_id)),
             )
             health = self.source_health_store.get(connector_id)
             health_payload = health.to_dict() if health is not None else None

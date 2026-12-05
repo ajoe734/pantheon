@@ -291,7 +291,7 @@ def test_scheduled_repeat_cooldown_survives_terminal_frontier_and_health_recover
     assert failed_again['run']['status'] == 'failed', failed_again
     assert module.runtime.store.failure_repeat_state(cid)['backoff_seconds'] == 600
     assert module.runtime.store.get_frontier(frontier_id).status == 'failed'
-    monkeypatch.setattr(module.runtime.store, 'failure_retry_at', lambda _: None)
+    monkeypatch.setattr(module.runtime.store, 'failure_retry_at_from_snapshot', lambda *_: None)
     next_frontier = c.post('/api/source-ingest/run-scheduled').json()
     assert next_frontier['summary']['total_failed'] == 1, next_frontier
     assert next_frontier['failed'][0]['frontier']['frontier_id'] != frontier_id
@@ -584,3 +584,18 @@ def test_snapshot_freshness_accepts_explicit_retry_without_store_io(with_legacy_
     assert cooling['next_due_at'] == '2026-12-05T00:10:00Z'
     assert cooling['seconds_until_due'] == 600
     assert cooling['status'] == ordinary['status']
+
+
+def test_failure_retry_snapshot_matches_per_connector_read_without_extra_locks(tmp_path, monkeypatch):
+    store = _failing_scheduler(tmp_path).store
+    state = store.note_failure_repeat('c1', None, 'boom', cadence_seconds=3600, backoff_seconds=60)
+    snapshot = store.failure_repeat_snapshot()
+    assert store.failure_retry_at_from_snapshot(snapshot, 'c1', None) == state['next_retry_at']
+    assert store.failure_retry_at_from_snapshot(snapshot, 'c1', None) == store.failure_retry_at('c1')
+    # A moved watermark or unknown connector is not cooling down.
+    assert store.failure_retry_at_from_snapshot(snapshot, 'c1', 'moved') is None
+    assert store.failure_retry_at_from_snapshot(snapshot, 'other', None) is None
+    # The snapshot path never re-enters the store (no lock / watermark read).
+    monkeypatch.setattr(store, 'get_watermark', lambda _id: (_ for _ in ()).throw(AssertionError('per-connector read')))
+    monkeypatch.setattr(store, 'failure_repeat_state', lambda _id: (_ for _ in ()).throw(AssertionError('per-connector lock')))
+    assert store.failure_retry_at_from_snapshot(snapshot, 'c1', None) == state['next_retry_at']

@@ -901,6 +901,19 @@ class JsonlIngestScheduleStore:
             self._write_failure_repeats_unlocked(states)
             return state
 
+    def failure_repeat_snapshot(self) -> dict[str, Any]:
+        """One locked read of every connector's repeat state, for per-sweep reuse."""
+        with exclusive_file_lock(self._lock_path, self._lock):
+            return dict(self._failure_repeats_unlocked())
+
+    def failure_retry_at_from_snapshot(
+        self, snapshot: Mapping[str, Any], connector_id: str, watermark_value: str | None,
+    ) -> str | None:
+        state = snapshot.get(self._failure_key(connector_id)) or {}
+        if state.get("watermark_hash") != self._failure_key(watermark_value):
+            return None
+        return state.get("next_retry_at")
+
     def failure_retry_at(self, connector_id: str) -> str | None:
         state = self.failure_repeat_state(connector_id)
         watermark = self.get_watermark(connector_id)

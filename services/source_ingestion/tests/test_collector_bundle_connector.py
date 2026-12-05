@@ -4063,7 +4063,7 @@ def test_nonmarket_barriers_are_never_acknowledged(tmp_path, variant):
     adapter, entries = _nonmarket_polls(
         tmp_path, days=0 if variant == 'current_boundary' else 1,
         first_status='paused' if variant == 'paused' else 'partial',
-        reason='operator_hold' if variant == 'unknown' else 'parse_failed',
+        reason=None if variant == 'paused' else 'operator_hold' if variant == 'unknown' else 'parse_failed',
         first_rows=1 if variant == 'nonempty' else 0)
     if variant == 'empty_successor':
         for entry in entries[1:]:
