@@ -1009,6 +1009,10 @@ def _meeting_persona_prompt(
             "never invent an action_review from an unloaded reference. "
             "Do not accept evidence that is unavailable, truncated or not read. "
             "Outstanding, overdue or blocked work stays on its original ticket; do not create replacements. "
+            "When prior_actions_source.named_original is present, the Persona explicitly asked to continue that "
+            "one original ticket at its stated submitted revision: review the prior_actions item marked "
+            "named_original first. If its status is not ok (missing, denied, revision changed or unavailable), "
+            "state that exact reason and keep the original open; never substitute another ticket for it. "
             "Continuation pages remain pending agenda, never imply completion. For justified no action, "
             "emit actions=[] with no_action_reason; REVIEW creates no work."
         )
