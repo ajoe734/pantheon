@@ -218,11 +218,18 @@ def test_calculate_source_allowed_actions_fails_closed_when_import_unavailable()
     """Re-import the real module with the policy unavailable; a permissive fallback in it fails this test."""
     module_name = "services.control_plane.bff.console_gap.datasources"
     unavailable = {"services.source_ingestion.connector_definitions": None, "connector_definitions": None}
-    with unittest.mock.patch.dict("sys.modules", unavailable):  # patch.dict restores sys.modules, including the real module
-        sys.modules.pop(module_name, None)
-        module = importlib.import_module(module_name)
-        with pytest.raises(RuntimeError, match="Source action policy is unavailable"):
-            module.calculate_source_allowed_actions({}, {}, {}, {})
+    package = importlib.import_module("services.control_plane.bff.console_gap")
+    real_module = importlib.import_module(module_name)
+    try:
+        with unittest.mock.patch.dict("sys.modules", unavailable):  # patch.dict restores sys.modules, including the real module
+            sys.modules.pop(module_name, None)
+            module = importlib.import_module(module_name)
+            with pytest.raises(RuntimeError, match="Source action policy is unavailable"):
+                module.calculate_source_allowed_actions({}, {}, {}, {})
+    finally:
+        # The re-import also rebinds the package attribute; patch.dict does not undo that, so later
+        # `from ...console_gap import datasources` would get a second copy with its own summary cache.
+        package.datasources = real_module
 
 
 # ---------------------------------------------------------------------------
