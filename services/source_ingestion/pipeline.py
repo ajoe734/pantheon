@@ -1846,7 +1846,12 @@ class IngestPipelineService:
                 continue
             event_frontier_id = str(entry.event.payload.get("frontier_id") or "").strip()
             event_connector_id = str(entry.event.payload.get("connector_id") or "").strip()
-            if event_frontier_id != frontier_id or event_connector_id != connector_id:
+            if event_connector_id != connector_id:
+                continue
+            if event_frontier_id != frontier_id and (
+                not frontier.starting_watermark_hash
+                or frontier.starting_watermark_hash != self.store._failure_key(entry.event.payload.get("watermark"))
+            ):
                 continue
             failed_ingest_run_id = str(entry.event.payload.get("ingest_run_id") or "").strip()
             failed_run = self.store.get_run(failed_ingest_run_id)
@@ -1859,6 +1864,13 @@ class IngestPipelineService:
                 or failed_run.status.value != "failed"
             ):
                 continue
+            # A prior successful poll at this watermark cannot settle a later
+            # failure. Legacy frontiers without a claim hash keep exact-id recovery.
+            if event_frontier_id != frontier_id:
+                failed_at = _parse_utc_datetime(failed_run.finished_at)
+                recovery_started_at = _parse_utc_datetime(recovery_run.started_at)
+                if failed_at is None or recovery_started_at is None or recovery_started_at < failed_at:
+                    continue
             audit = AuditAction.record(
                 actor_ref=self.scheduler.actor_ref,
                 action_type="source_ingestion.scheduled_run.recovered",
@@ -1869,6 +1881,7 @@ class IngestPipelineService:
                 payload={
                     "entry_id": entry.entry_id,
                     "frontier_id": frontier_id,
+                    "failed_frontier_id": event_frontier_id,
                     "connector_id": connector_id,
                     "failed_ingest_run_id": failed_ingest_run_id,
                     "recovery_ingest_run_id": recovery_ingest_run_id,
@@ -1878,6 +1891,7 @@ class IngestPipelineService:
                 metadata={
                     "dead_letter_entry_id": entry.entry_id,
                     "frontier_id": frontier_id,
+                    "failed_frontier_id": event_frontier_id,
                     "failed_ingest_run_id": failed_ingest_run_id,
                     "recovery_ingest_run_id": recovery_ingest_run_id,
                 },
@@ -1911,6 +1925,17 @@ class IngestPipelineService:
             for entry in self.unresolved_dead_letter_entries(tag_filter="retry_exhausted")
             if entry.event.event_type == "source_ingestion.scheduled_run_failed"
         }
+        pending_points = {
+            (entry.event.payload.get("connector_id"), self.store._failure_key(entry.event.payload.get("watermark")))
+            for entry in self.unresolved_dead_letter_entries(tag_filter="retry_exhausted")
+            if entry.event.event_type == "source_ingestion.scheduled_run_failed"
+        }
+        # Include completed successors: a reused DLQ still names the exhausted
+        # original frontier. The persisted claim hash survives success and restart.
+        pending_frontier_ids.update(
+            item.frontier_id for item in self.store.list_frontier(status="done")
+            if (item.connector_id, item.starting_watermark_hash) in pending_points
+        )
         for event_frontier_id in sorted(pending_frontier_ids):
             if not event_frontier_id:
                 continue

@@ -115,6 +115,7 @@ class CrawlFrontierItem:
     job_parameters: Mapping[str, Any] = field(default_factory=dict)
     created_at: str = ""
     updated_at: str = ""
+    starting_watermark_hash: str | None = None
     schema_version: str = "crawl_frontier_item.v1"
 
     VALID_STATUSES: ClassVar[set[str]] = {"queued", "running", "done", "failed", "retry"}
@@ -172,6 +173,7 @@ class CrawlFrontierItem:
             "job_parameters": dict(self.job_parameters),
             "created_at": self.created_at,
             "updated_at": self.updated_at,
+            "starting_watermark_hash": self.starting_watermark_hash,
         }
 
     @classmethod
@@ -190,6 +192,7 @@ class CrawlFrontierItem:
             job_parameters=dict(data.get("job_parameters") or {}),
             created_at=str(data.get("created_at") or ""),
             updated_at=str(data.get("updated_at") or ""),
+            starting_watermark_hash=data.get("starting_watermark_hash"),
             schema_version=str(data.get("schema_version", "crawl_frontier_item.v1")),
         )
 
@@ -1654,13 +1657,14 @@ class JsonlIngestScheduleStore:
             self._frontier[item.frontier_id] = claimed_item
             return claimed_item
 
-    @staticmethod
-    def _claimed_frontier(item: CrawlFrontierItem) -> CrawlFrontierItem:
+    def _claimed_frontier(self, item: CrawlFrontierItem) -> CrawlFrontierItem:
+        watermark = self._watermarks.get(item.connector_id)
         return CrawlFrontierItem(
             **{
                 **item.to_dict(),
                 "status": "running",
                 "attempts": item.attempts + 1,
+                "starting_watermark_hash": self._failure_key(watermark.value if watermark else None),
                 "updated_at": _utc_now(),
             }
         )

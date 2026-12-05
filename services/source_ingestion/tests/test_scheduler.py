@@ -297,15 +297,16 @@ def test_scheduled_repeat_cooldown_survives_terminal_frontier_and_health_recover
     assert next_frontier['failed'][0]['frontier']['frontier_id'] != frontier_id
     assert module.runtime.store.failure_repeat_state(cid)['backoff_seconds'] == 1200
     assert module.runtime.DLQ_STORE_PATH.read_bytes() == original_spill
-    # Recover the original frontier: unchanged resolution mechanism handles the
-    # original entry, then clears repeat state and consecutive health failures.
+    # Recover the successor frontier: its successful retry settles the original
+    # entry, then clears repeat state and consecutive health failures.
     fetch.update(fail_until_attempt=0, records=[{'source_id': 'recovered', 'title': 'recovered',
                                                'content_ref': 'memory://repeat/recovered'}])
     assert c.post('/api/source-ingest/connectors', json={
         'connector': {'connector_id': cid, 'source_type': 'internal_note', 'provider': 'test',
                       'license_scope': 'internal', 'metadata': {'tenant_id': 'tenant-dev'}},
         'fetch': fetch}).status_code == 201
-    recovered = c.post(f'/api/source-ingest/frontier/{frontier_id}/replay').json()
+    successor_id = next_frontier['failed'][0]['frontier']['frontier_id']
+    recovered = c.post(f'/api/source-ingest/frontier/{successor_id}/replay').json()
     assert recovered['run']['status'] == 'completed', recovered
     assert module.runtime.store.failure_repeat_state(cid) == {}
     assert module.runtime.source_health_store.get(cid).metadata['failure_count'] == 0
@@ -363,3 +364,158 @@ def test_readonly_hosted_probe_checks_catchup_24h_and_duplicate_growth(tmp_path)
                   for i in range(2)]
     write('source_ingest_dlq.jsonl', duplicates)
     assert call('24h', '--baseline-json', baseline.stdout).returncode != 0
+
+
+@pytest.mark.parametrize("rollover", [False, True], ids=["same-frontier", "frontier-rollover"])
+@pytest.mark.parametrize("sweep_after_reload", [False, True], ids=["normal-closeout", "crash-sweep"])
+def test_actual_frontier_failure_closeout(tmp_path, rollover, sweep_after_reload):
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from services.foundation import DeadLetterQueue
+    from services.source_ingestion import IngestManager
+    from services.source_ingestion.connectors import SourceEvidenceError, SourceRecord
+    from services.source_ingestion.pipeline import IngestPipelineService
+    from services.source_ingestion.scheduler import IngestBatch, IngestionScheduler, JsonlIngestScheduleStore
+    from services.source_ingestion.tests.test_bounded_ingestion import _connector
+
+    connector_id = "fixture-frontier"
+    manager = IngestManager()
+    manager.register_connector(_connector(connector_id))
+    queue = DeadLetterQueue(tmp_path / "dlq.jsonl")
+    store = JsonlIngestScheduleStore(tmp_path / "schedule.jsonl")
+    scheduler = IngestionScheduler(manager=manager, store=store, dead_letter_queue=queue, max_attempts=1)
+    audit = []
+    pipeline = IngestPipelineService(SimpleNamespace(
+        store=store, dead_letter_queue=queue, scheduler=scheduler, _append_audit_actions=audit.extend,
+    ))
+
+    def fail(_watermark):
+        raise SourceEvidenceError("same fixture data error")
+
+    def succeed(_watermark):
+        return IngestBatch(records=[SourceRecord(
+            source_id="src-fixture-recovered-1", connector_id=connector_id,
+            source_type="internal_note", title="Recovered fixture",
+            content_ref="memory://fixture/source/1",
+        )], next_watermark="2026-07-14T10:00:00Z")
+
+    def attempt(frontier, fetch):
+        future = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+        claimed = store.claim_frontier(frontier.frontier_id, now=future)
+        result = scheduler.run_once(
+            connector_id=connector_id, frontier_id=claimed.frontier_id,
+            trace_id=f"trace-{claimed.frontier_id}", fetch_batch=fetch,
+        )
+        if result.run.status.value == "failed":
+            updated = store.fail_frontier(
+                claimed.frontier_id, error="same fixture data error", backoff_seconds=60,
+                ingest_run_id=result.run.ingest_run_id,
+            )
+        else:
+            updated = store.complete_frontier(claimed.frontier_id, ingest_run_id=result.run.ingest_run_id)
+            if not sweep_after_reload:
+                pipeline.resolve_pending_dlq_for_recovery(
+                    frontier_id=claimed.frontier_id, connector_id=connector_id,
+                    recovery_ingest_run_id=result.run.ingest_run_id,
+                )
+        return result, updated
+
+    origin = store.enqueue_frontier(connector_id=connector_id)
+    failed_run, retry = attempt(origin, fail)
+    assert failed_run.run.status.value == "failed"
+    original_entry = failed_run.dlq_entries[0].entry_id
+    recovery_frontier = retry
+    if rollover:
+        second_failure, terminal_frontier = attempt(retry, fail)
+        assert terminal_frontier.status == "failed"
+        assert second_failure.dlq_entries[0].entry_id == original_entry
+        replacement = store.enqueue_frontier(connector_id=connector_id)
+        assert replacement.frontier_id != origin.frontier_id
+        third_failure, recovery_frontier = attempt(replacement, fail)
+        assert third_failure.dlq_entries[0].entry_id == original_entry
+
+    original_spill = (tmp_path / "dlq.jsonl").read_bytes()
+    recovered, completed = attempt(recovery_frontier, succeed)
+    assert recovered.run.status.value == "completed"
+    assert completed.status == "done"
+    if sweep_after_reload:
+        assert queue.pending_entries()
+        # Real journal/queue replay: the successful watermark has advanced and
+        # repeat state has been cleared; neither can serve as recovery evidence.
+        store = JsonlIngestScheduleStore(tmp_path / "schedule.jsonl")
+        queue = DeadLetterQueue(tmp_path / "dlq.jsonl")
+        queue.load_from_spill()
+        pipeline = IngestPipelineService(SimpleNamespace(
+            store=store, dead_letter_queue=queue, scheduler=scheduler, _append_audit_actions=audit.extend,
+        ))
+    sweep_resolutions = pipeline.resolve_pending_dlq_for_completed_frontiers()
+    assert len(sweep_resolutions) == int(sweep_after_reload), {
+        "frontiers": [f.to_dict() for f in store.list_frontier()],
+        "runs": [r.to_dict() for r in store.list_runs()],
+        "dlq": [e.to_dict() for e in queue.entries()],
+    }
+    pending = [(entry.entry_id, entry.event.payload["frontier_id"])
+               for entry in queue.pending_entries(tag_filter="retry_exhausted")]
+    assert not pending
+    assert not pipeline.resolve_pending_dlq_for_completed_frontiers()
+    assert (tmp_path / "dlq.jsonl").read_bytes().startswith(original_spill)
+    assert len(audit) == 1
+    assert audit[0].metadata["failed_frontier_id"] == origin.frontier_id
+    assert audit[0].metadata["frontier_id"] == completed.frontier_id
+    durable = DeadLetterQueue(tmp_path / "dlq.jsonl")
+    durable.load_from_spill()
+    assert len(durable.entries()) == 1
+    assert not durable.pending_entries()
+
+
+@pytest.mark.parametrize("isolation", ["connector", "watermark", "null-versus-empty", "older-success", "legacy-claim"])
+def test_successor_dlq_resolution_keeps_unrelated_failures_pending(tmp_path, isolation):
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from dataclasses import replace
+    from services.source_ingestion.connectors.base import SourceConnector
+    from services.source_ingestion.pipeline import IngestPipelineService
+    from services.source_ingestion.scheduler import CrawlFrontierItem, IngestBatch, SourceWatermark
+
+    scheduler = _failing_scheduler(tmp_path)
+    store, queue = scheduler.store, scheduler.dead_letter_queue
+    cid = 'repeat-poller'
+    future = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+    original = store.enqueue_frontier(connector_id=cid, max_attempts=1)
+    store.claim_frontier(original.frontier_id, now=future)
+    failed = _fail_repeat(scheduler, frontier=original.frontier_id)
+    store.fail_frontier(original.frontier_id, error='parse blocked', backoff_seconds=60,
+                        ingest_run_id=failed.run.ingest_run_id)
+    original_spill = (tmp_path / 'source_ingest_dlq.jsonl').read_bytes()
+    if isolation == 'connector':
+        cid = 'different-poller'
+        scheduler.manager.register_connector(SourceConnector(
+            connector_id=cid, source_type='macro', provider='test', license_scope='internal'))
+    elif isolation in {'watermark', 'null-versus-empty'}:
+        store.update_watermark(SourceWatermark(cid, 'macro', 'moved' if isolation == 'watermark' else '', future))
+    successor = store.enqueue_frontier(connector_id=cid)
+    store.claim_frontier(successor.frontier_id, now=future)
+    recovered = scheduler.run_once(connector_id=cid, trace_id='successor', frontier_id=successor.frontier_id,
+                                   fetch_batch=lambda _: IngestBatch(empty_ok=True, empty_reason='verified_no_data'))
+    completed = store.complete_frontier(successor.frontier_id, ingest_run_id=recovered.run.ingest_run_id)
+    if isolation == 'older-success':
+        # A completed poll at the same watermark, but before this failure,
+        # must not make the compensation sweep erase the newer incident.
+        older = datetime.now(timezone.utc) - timedelta(days=2)
+        store.upsert_run(replace(recovered.run, started_at=older, finished_at=older))
+    elif isolation == 'legacy-claim':
+        # Missing pre-upgrade claim context must never mean a null watermark.
+        legacy = completed.to_dict()
+        del legacy['starting_watermark_hash']
+        completed = CrawlFrontierItem.from_dict(legacy)
+        store._append('crawl_frontier_item', completed.frontier_id, completed.to_dict())
+        store._frontier[completed.frontier_id] = completed
+    audits = []
+    pipeline = IngestPipelineService(SimpleNamespace(
+        store=store, dead_letter_queue=queue, scheduler=scheduler, _append_audit_actions=audits.extend))
+    assert not pipeline.resolve_pending_dlq_for_recovery(
+        frontier_id=completed.frontier_id, connector_id=cid, recovery_ingest_run_id=recovered.run.ingest_run_id)
+    assert not pipeline.resolve_pending_dlq_for_completed_frontiers()
+    assert [e.entry_id for e in queue.pending_entries()] == [failed.dlq_entries[0].entry_id]
+    assert (tmp_path / 'source_ingest_dlq.jsonl').read_bytes() == original_spill
+    assert not audits
