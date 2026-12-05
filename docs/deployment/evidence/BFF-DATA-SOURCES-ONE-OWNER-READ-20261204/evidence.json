@@ -139,14 +139,61 @@
     "persistent_growth_bytes_per_day": 0,
     "cleanup": "Request-local maps released normally. PostgreSQL verification used an isolated disposable local container, stopped and removed after test; no hosted access."
   },
-  "existing_assertions": "No assertion weakened or deleted. Existing N+1 count tests retain the legacy-owner fixture. Existing fake list_sources methods accept the additive keyword but still return the legacy shape; new tests exercise embedded and malformed/null paths separately. The BFF architecture inventory rationale is extended for the existing test file only.",
+  "existing_assertions": "No assertion weakened or deleted. Existing N+1 count tests retain the legacy-owner fixture. Existing fake list_sources methods accept the additive keyword but still return the legacy shape; new tests exercise embedded and malformed/null paths separately. The BFF architecture inventory rationale is extended for the existing test file only. The existing v2 fake now also accepts include_state=False; its return value, filtering, and every existing assertion are unchanged.",
+  "ci_remediation": {
+    "previous_head": "c6b013fa5cd85647c971c115d67423c4471ab673",
+    "previous_failed_job": "https://github.com/ajoe734/pantheon/actions/runs/47443539364/job/145431306014",
+    "cause": "Nine existing v2 cases failed because FakeSourceManagementClient.list_sources did not accept the additive include_state keyword used by the BFF.",
+    "authorized_artifact": "services/control-plane/bff/test_management_data_sources_v2.py (Human/Ops artifact-contract addition 2026-12-05T01:08:40Z)",
+    "fix_commit": "fec083e16",
+    "change": "Add only include_state: bool = False to the fake method signature. Retain legacy owner shape so existing tests continue exercising fallback, with no production code or assertion changes.",
+    "v2_validation": {
+      "command": "timeout 180 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/test_management_data_sources_v2.py",
+      "result": "94 passed, 1 warning in 14.74s",
+      "exit_status": 0,
+      "environment": "Task-scoped interpreter provisioned through scripts/dev/provision_python_distribution.py; imports verified against this worktree."
+    },
+    "initial_focused_validation": {
+      "command": "timeout 240 /tmp/pantheon-cockpit-profile-baseline-20261128/.venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/source_ingestion/tests/test_source_observed_from_runs.py services/source_ingestion/tests/test_source_management_import.py services/control-plane/bff/tests/test_bff_management_data_sources_contract.py services/control-plane/bff/tests/test_cockpit_data_sources_exclude_test_connectors.py services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py services/control-plane/bff/tests/test_control_room_cpu_inventory.py services/control-plane/bff/tests/test_bff_test_architecture.py",
+      "result": "1 failed, 136 passed, 1 skipped, 3 warnings in 164.15s",
+      "exit_status": 1,
+      "failure": "test_one_owner_state_read_matches_legacy_on_five_paired_rounds: normalized cockpit response differed at round_index=3; loopback owner logged ConnectionResetError/BrokenPipeError. Root cause not established. Interpreter imports were verified to resolve this task worktree. No failed result is counted as passed."
+    },
+    "isolated_paired_validation": {
+      "command": "timeout 120 .venv-pantheon/bin/python3 -m pytest -vv -p no:cacheprovider services/control-plane/bff/tests/test_control_room_cpu_inventory.py -k one_owner_state",
+      "result": "1 passed, 3 deselected, 3 warnings in 11.75s",
+      "exit_status": 0
+    },
+    "second_focused_validation": {
+      "command": "timeout 240 .venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/source_ingestion/tests/test_source_observed_from_runs.py services/source_ingestion/tests/test_source_management_import.py services/control-plane/bff/tests/test_bff_management_data_sources_contract.py services/control-plane/bff/tests/test_cockpit_data_sources_exclude_test_connectors.py services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py services/control-plane/bff/tests/test_control_room_cpu_inventory.py services/control-plane/bff/tests/test_bff_test_architecture.py",
+      "result": "1 failed, 136 passed, 1 skipped, 3 warnings in 158.55s",
+      "exit_status": 1,
+      "failure": "Same paired equality test, cockpit response at round_index=0; no connection errors printed in this invocation."
+    },
+    "third_focused_validation": {
+      "command": "timeout 240 .venv-pantheon/bin/python3 /tmp/bff-data-sources-diagnose.py -q -p no:cacheprovider services/source_ingestion/tests/test_source_observed_from_runs.py services/source_ingestion/tests/test_source_management_import.py services/control-plane/bff/tests/test_bff_management_data_sources_contract.py services/control-plane/bff/tests/test_cockpit_data_sources_exclude_test_connectors.py services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py services/control-plane/bff/tests/test_control_room_cpu_inventory.py services/control-plane/bff/tests/test_bff_test_architecture.py",
+      "result": "137 passed, 1 skipped, 3 warnings in 166.07s",
+      "exit_status": 0,
+      "diagnostic_runner": "Calls pytest.main(sys.argv[1:], plugins=[Explain()]); the sole hook pytest_assertrepr_compare returns nested field paths for a failed dict equality. It changes only failure explanation text, never values, fixtures, assertions, deadlines, collection or results. No paired mismatch occurred in this batch, so root cause remains unproven."
+    },
+    "guards": {
+      "commands": ["python3 scripts/git/diff_budget.py --base origin/dev --head HEAD", "python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD", "git diff --name-status origin/dev HEAD | python3 scripts/check_staged_generated_files.py --diff-name-status", "git diff --check origin/dev", "python3 scripts/ci_test_inventory.py check"],
+      "exit_status": 0
+    },
+    "github_checks": "Required CI is rerun on the refreshed PR #8464 head; terminal results must be checked on the frozen head at https://github.com/ajoe734/pantheon/pull/8464/checks. Canonical independent review remains required."
+  },
   "hosted_acceptance": {
     "status": "pending chain owner after deployment",
     "owner_conversation": "52a1dacf",
     "companion_task": "BFF-CONTROL-ROOM-READ-CPU-20261204",
     "requirement": "Same data-source items per source after deploy plus the companion ten-round hosted six-read sample; no VM/SSH access or hosted probe performed here. The calibrated fixture CPU ratio is not a hosted prediction."
   },
-  "residual_findings": [],
+  "residual_findings": [
+    {
+      "register_class": "RC3 WP3.4 cockpit row",
+      "summary": "Two refreshed focused batches had five-pair cockpit response mismatches (round_index=3 then 0); the first also logged loopback connection-reset/broken-pipe output. The isolated unchanged test and the third full focused batch passed all five pairs. Root cause is unproven; retain for chain-owner/reviewer disposition rather than relaxing equality assertions or read deadlines."
+    }
+  ],
   "known_limitations": [
     "Existing unpaged owner list remains unpaged; histories can affect DISTINCT ON execution work despite bounded result cardinality.",
     "Separate RC3 hosted CPU contention and companion shell-summary work stay with their existing owners."
