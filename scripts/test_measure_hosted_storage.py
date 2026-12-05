@@ -947,5 +947,50 @@ class PostgresRelationDeduplication(unittest.TestCase):
         self.assertEqual(r2["red_count"], 2)
 
 
+class StageBoundTests(unittest.TestCase):
+    def _manifest(self):
+        return json.loads(mhs.MANIFEST_PATH.read_text(encoding="utf-8"))
+
+    def test_remote_script_bounds_expensive_stages(self):
+        s = mhs.REMOTE_SCRIPT
+        self.assertIn("timeout -k 2 25 docker system df", s)
+        self.assertIn("timeout -k 2 15 docker stats", s)
+        self.assertIn("timeout -k 2 60 docker exec", s)
+        self.assertIn("@@diagnostics", s)
+
+    def test_stalled_headline_does_not_suppress_report(self):
+        raw = audit_raw().replace("@@mounts", "@@mounts")
+        raw += "\n"
+        raw = raw.replace("@@lines", "@@diagnostics\ndocker_system_df|timeout|124|25\n@@lines", 1)
+        rep = mhs.build_report(raw, self._manifest())
+        diag = [f for f in rep["findings"] if f["finding"] == "collection_stage_incomplete"]
+        self.assertEqual(diag[0]["stage"], "docker_system_df")
+        self.assertEqual(diag[0]["severity"], "warning")
+        self.assertEqual(rep["diagnostics"][0]["status"], "timeout")
+
+    def test_partial_transport_capture_builds_red_report(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            t = d / "transport.sh"
+            t.write_text("#!/bin/bash\ncat >/dev/null\nprintf '@@time\\n%s\\n@@disk\\n' 1794000000\nexit 255\n")
+            t.chmod(0o755)
+            out = d / "raw.txt"
+            mhs.collect(out, t)
+            raw = out.read_text()
+            self.assertIn("@@transport", raw)
+            rep = mhs.build_report(raw, self._manifest())
+            self.assertEqual(rep["status"], "red")
+            self.assertTrue(any(f["finding"] == "collection_transport_failed" for f in rep["findings"]))
+
+    def test_no_output_transport_failure_still_raises(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            t = d / "transport.sh"
+            t.write_text("#!/bin/bash\ncat >/dev/null\nexit 255\n")
+            t.chmod(0o755)
+            with self.assertRaises(SystemExit):
+                mhs.collect(d / "raw.txt", t)
+
+
 if __name__ == "__main__":
     unittest.main()

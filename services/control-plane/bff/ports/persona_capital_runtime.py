@@ -40,6 +40,7 @@ from starlette.exceptions import HTTPException
 from services.control_plane.bff.command_adapters.base import ActionUnavailableError
 from services.control_plane.bff.core.owner_reads import (
     cached_owner_call,
+    cockpit_read_reuse,
     note_narrow_port_unavailable,
     request_read_cache,
     selected_tenant,
@@ -64,6 +65,15 @@ def _parse_rfc3339(val: Any) -> Optional[datetime]:
 
 
 def _deep_copy(value: Any) -> Any:
+    # Only authenticated GET projections opt in to borrowing nested owner data.
+    # Keep a private outer row for sorting/enrichment; commands and other callers
+    # retain their detached mutable results.
+    if cockpit_read_reuse.get():
+        if isinstance(value, dict):
+            return dict(value)
+        if isinstance(value, (list, tuple)):
+            return list(value)
+        return value
     if isinstance(value, dict):
         return {k: _deep_copy(v) if isinstance(v, (dict, list, tuple)) else v for k, v in value.items()}
     if isinstance(value, (list, tuple)):
