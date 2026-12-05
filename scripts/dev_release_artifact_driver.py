@@ -1024,7 +1024,11 @@ def run(args, *, docker, http, barrier):
     a.verify_frontend(target_frontend, release_store=args.fe_release_store, live_link=args.fe_live_link)
     owners_before = _owners(docker)
     roundtrip_stack_seal = folder / ROUNDTRIP_CANDIDATE_STACK
-    roundtrip_images = outer["schema_version"] == OUTER_SCHEMA_V2 and scope == "images"
+    # Opt-in drill: explicit --scope images, or a restore leg following a verify that sealed the
+    # steady expectation. Ordinary auto-scope restore-final without a seal keeps frozen behaviour.
+    roundtrip_images = (outer["schema_version"] == OUTER_SCHEMA_V2 and scope == "images" and
+                        (getattr(args, "scope", "auto") == "images" or
+                         roundtrip_stack_seal.exists() or roundtrip_stack_seal.is_symlink()))
     restored = cas = stack_readback = None
     if is_restore:
         if os.environ.get("PANTHEON_BFF_AUTH_STUB") != "false" or os.environ.get("PANTHEON_BFF_AUTH_MODE") != "strict":
