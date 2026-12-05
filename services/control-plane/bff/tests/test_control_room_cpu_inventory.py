@@ -2190,3 +2190,48 @@ def test_opt_in_control_room_cpu_inventory_profile(
         "optimistic_route_omission_bounds": optimistic_route_omission_bounds,
     }
     Path(out_path).write_text(json.dumps(output_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def test_one_owner_state_read_matches_legacy_on_five_paired_rounds(calibrated_control_room_client):
+    """Real client + loopback owner; all six routes equal, no candidate production patches."""
+    client, server = calibrated_control_room_client
+    auth = {"Authorization": source._make_auth_header()}
+    volatile = {"snapshot_at", "observed_time", "last_known_at", "last_confirmed_at", "checked_at", "computed_at"}
+
+    def normalize(value):
+        if isinstance(value, dict):
+            return {k: ("<VOLATILE_TS>" if k in volatile and isinstance(v, str) else normalize(v))
+                    for k, v in value.items()}
+        if isinstance(value, list):
+            return [normalize(v) for v in value]
+        return value
+
+    paired = []
+    measure_cpu = bool(os.getenv("DATA_SOURCES_ONE_OWNER_CPU_OUTPUT"))
+    for round_index in range(5):
+        samples = {}
+        # Alternate order so the optimized pass does not always get warmed Python caches.
+        for embedded in ((False, True) if round_index % 2 == 0 else (True, False)):
+            server.embed_source_state = embedded
+            result = _measure_unprofiled_concurrent(client, server, SIX_CONTROL_ROOM_ROUTES, auth, repeats=1)
+            counts = result["owner_calls"]
+            assert counts["source_mgmt_list_sources"] == 1
+            assert counts.get("source_mgmt_get_source", 0) == (0 if embedded else 35)
+            assert counts.get("source_mgmt_list_definitions", 0) == 0
+            assert len(result["bodies"][SIX_CONTROL_ROOM_ROUTES[-1]]["data"]["items"]) == 35
+            samples[embedded] = result
+        for route in SIX_CONTROL_ROOM_ROUTES:
+            assert normalize(samples[False]["bodies"][route]) == normalize(samples[True]["bodies"][route]), (round_index, route)
+        paired.append({
+            "round": round_index + 1, "six_routes_semantically_equal": True,
+            "legacy_summary_owner_calls": 36, "embedded_summary_owner_calls": 1,
+            **({"legacy_bff_cpu_seconds": samples[False]["median_bff_cpu_seconds"],
+                "embedded_bff_cpu_seconds": samples[True]["median_bff_cpu_seconds"]} if measure_cpu else {}),
+        })
+    if measure_cpu:
+        Path(os.environ["DATA_SOURCES_ONE_OWNER_CPU_OUTPUT"]).write_text(json.dumps({
+            "paired_rounds": paired, "normalized_timestamp_keys": sorted(volatile),
+            "legacy_median_bff_cpu_seconds": statistics.median(s["legacy_bff_cpu_seconds"] for s in paired),
+            "embedded_median_bff_cpu_seconds": statistics.median(s["embedded_bff_cpu_seconds"] for s in paired),
+            "measurement_only": True, "hosted_performance_claim": False,
+        }, indent=2) + "\n")

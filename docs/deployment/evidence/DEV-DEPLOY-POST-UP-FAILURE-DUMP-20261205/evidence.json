@@ -1,0 +1,8 @@
+{
+  "task": "DEV-DEPLOY-POST-UP-FAILURE-DUMP-20261205",
+  "change": "rollback_dev_bff_on_failure appends the stage's mapped service(s) and every pantheon service container unhealthy/restarting/OOM-killed/exited non-zero/restarted since DEV_DEPLOY_BEGAN_AT to DEV_FAILED_COMPONENTS (after stack-check names, deduplicated, cap 8) before dump_dev_root_failure_diagnostics",
+  "tests": "scripts/test_source_ingest_deploy_diagnostics_contract.py: 54 passed; 2 taifex preflight tests fail locally only because the ad-hoc venv lacks the services package (unrelated to this change)",
+  "replay": "test_post_up_failure_replays_root_47497196519_gateway_oom",
+  "unchanged": ["rollback", "compensation", "stack component check", "gates", "no new jobs or persistent writers"],
+  "post_merge_acceptance": "first dev Root failing a post-up stage shows the named component dump in the job log; no failure induced"
+}
