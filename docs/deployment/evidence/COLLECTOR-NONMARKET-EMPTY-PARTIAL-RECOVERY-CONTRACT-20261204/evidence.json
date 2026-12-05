@@ -8,7 +8,7 @@
     "nonmarket": "Every source_type other than social/market: status=partial, zero items, reason fetch_failed/parse_failed/parse_zero (or fetch_failed:/parse_failed: details); traverse only after later same-source verified complete nonempty bundle. No source-id allowlist.",
     "continuation": "Complete or resolved-empty verified prefix with records and remaining work sets existing continuation_pending; nonmarket uses existing controller selector/1s continuation pause. Unresolved partial/paused stays a barrier; social continuation behavior and market recovery unchanged.",
     "dlq": "Reuse any unresolved scheduled failure with identical connector_id, exact starting watermark (None distinct from empty string), and exact error reason; do not append duplicate DLQ/audit. Same point after explicit resolution may create a new event. Existing DLQ bytes left untouched; explicit replay/completed-frontier resolution retains existing status-appending semantics.",
-    "retries": "Latest failure per connector in bounded atomic snapshot survives restart/frontier exhaustion. Exponential existing frontier backoff, capped by current configured cadence. Runtime freshness and scheduled enqueue/claims respect retry_at, including force/exclusive sweeps; direct/manual replay remains explicit. Watermark movement ignores old cooldown; successful persisted pipeline clears it and resets health failure_count to zero.",
+    "retries": "Latest failure per connector in bounded atomic snapshot survives restart/frontier exhaustion. Exponential existing frontier backoff, capped by current configured cadence. Runtime freshness and scheduled enqueue/claims respect retry_at, including force/exclusive sweeps; direct/manual replay remains explicit. Watermark movement ignores old cooldown; successful persisted pipeline clears it and resets health failure_count to zero. Freshness snapshot projection accepts failure_retry_at as explicit optional input; all five runtime read paths obtain it at the store boundary if supported. Snapshot-only consumers and existing stores without a retry reader keep their previous freshness evidence and assertions.",
     "unchanged": [
       "configured.py verified no-new-data admission",
       "social recovery and YouTube/other social holds",
@@ -17,7 +17,7 @@
       "current incomplete boundary",
       "hosted volumes and historical DLQ"
     ],
-    "successor_recovery": "AC3 follow-through: existing frontier claim records carry a 64-hex starting_watermark_hash, preserved on completion. Normal recovery and completed-frontier compensation match same connector and exact starting watermark, plus validated failed/completed runs and durable run admission order. The completed frontier must reference the successful recovery run. An earlier completed poll cannot resolve a later failure (even within one clock second). Legacy frontiers without this hash keep exact-frontier recovery only. None and empty watermark remain distinct. Status revisions append under the existing DLQ/audit protocol; original event and spill prefix stay intact."
+    "successor_recovery": "AC3 follow-through: new scheduled failure events and existing frontier claim records each carry a 64-hex starting_watermark_hash. Cross-frontier resolution requires both hashes and the exact payload watermark to agree, the same connector, validated failed/completed runs and durable run admission order. A completed frontier must name the successful recovery run. Failure-side provenance is never inferred or retrofitted onto an old event: legacy failures stay pending on successor success even at the same watermark. Exact-frontier explicit recovery keeps its existing contract. Earlier success cannot resolve a later failure (even within one second). None and empty watermark remain distinct. Original event/spill bytes remain intact; eligible new failures use existing resolution status/audit append semantics."
   },
   "hosted_inventory": {
     "basis": "All deployed collector connector definitions in this exact checkout; hosted runtime enable/offering state must be verified by coordinator at serving Root; worker made no hosted reads. Includes source installed after 2026-12-04 brief.",
@@ -215,77 +215,147 @@
       "size_and_count": "At most 100 additional serialized bytes per existing frontier record, independent of watermark length. One scalar per frontier, replaced on each claim, preserved on completion; no list of attempts or DLQ ids. At 39 current connectors, 39 current claimed-frontier hashes add <3.9KB of serialized state (historic frontier count remains the existing journal responsibility).",
       "growth_per_day": "<=100 bytes times existing frontier journal rows/day. A normal queued/claimed/completed pull adds <=300 bytes; e.g. 39 daily pulls <=11.7KB/day. At the incident rate ~1000 failed attempts/day, <=400KB/day incremental bytes allowing four existing frontier rows/attempt; source-cadence backoff reduces a continuously stuck daily source to <=400B/day after ramp. Continuation follows existing fleet throughput, no additional journal rows are emitted for correlation.",
       "cap_and_cleanup": "64 hex chars per claim field; no attempt history. Hash is overwritten at retry, survives success for crash compensation, and follows existing frontier journal lifecycle. Existing frontier journal retention/cardinality is not newly capped by this task; remains RC3 WP3.1 residual. Compensation uses existing journal projections and returns before scanning completed frontiers if no unresolved scheduled failures exist."
+    },
+    "failure_event_correlation": {
+      "writer": "Existing scheduled_run_failed event payload only; one 64-hex starting_watermark_hash for new failures. No extra event, process, job, snapshot or cadence.",
+      "size_and_count": "<=100 bytes per event, <3.9KB for 39 newly stuck connectors. Scalar does not scale with watermark length; resolution revisions retain it.",
+      "growth_per_day": "<=100B times distinct new failed points/day; 0 duplicate-event bytes/day. 39 newly failed points <=3.9KB/day, plus <=100B per existing resolution revision. Overall distinct-point and DLQ cardinality remain RC3 WP3.1.",
+      "cap_and_cleanup": "64 hex characters per event, follows existing DLQ lifecycle. Legacy rows are never backfilled; new cross-frontier recovery requires explicit failure-side provenance."
     }
   },
   "validation": {
-    "prior_candidate": {
-      "head": "1ac1b371bd99ca9e04db834c04a285c977e191ef",
-      "note": "Historical pre-AC3-follow-through results only; current repair is validated by the bounded batches below.",
-      "checks": {
-        "full_regression": {
-          "command": "timeout 300 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_collector_bundle_connector.py services/source_ingestion/tests/test_collector_partial_bundle_resolution.py services/source_ingestion/tests/test_collector_empty_attempt_recovery.py services/source_ingestion/tests/test_collector_paused_recovery.py services/source_ingestion/tests/test_collector_outcome_truth.py services/source_ingestion/tests/test_scheduler.py services/source_ingestion/tests/test_scheduled_connector.py services/source_ingestion/tests/test_pipeline_snapshot_dataset_isolation.py -q --tb=short",
-          "exit_status": 0,
-          "result": "471 passed, 2 skipped, 1 existing Starlette deprecation warning in223.54s; terminal output collected. Two skips are existing optional/private fixtures."
-        },
-        "additional_barriers": {
-          "command": "timeout 60 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_collector_bundle_connector.py -k 'nonmarket or dbnomics_ten_day' -q --tb=short",
-          "exit_status": 0,
-          "result": "26 passed,141 deselected in6.59s; includes extra corrupt manifest/raw successor and complete-prefix-before-unresolved-partial/paused cases added after full-regression collection."
-        },
-        "readonly_probe": {
-          "command": "timeout 60 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_scheduler.py::test_readonly_hosted_probe_checks_catchup_24h_and_duplicate_growth -q --tb=short",
-          "exit_status": 0,
-          "result": "1 passed in3.08s; baseline/catchup/24h synthetic fixture passes, duplicate new DLQ point fails closed, all input file hashes unchanged."
-        },
-        "storage_manifest": {
-          "command": "python3 scripts/check_storage_manifest.py",
-          "exit_status": 0,
-          "result": "passed=true,389 entries,4 waivers,0 failures; new bounded JSON sidecar registered as associated snapshot of ingest_schedule.jsonl (static checker does not separately discover JSON sidecars)."
-        },
-        "compile": {
-          "command": "python3 -m compileall -q services/source_ingestion/scheduler.py services/source_ingestion/pipeline.py services/source_ingestion/runtime.py services/source_ingestion/routers/catalog_controller.py",
-          "exit_status": 0
-        },
-        "whitespace": {
-          "command": "git diff --check",
-          "exit_status": 0
-        },
-        "provisioning": {
-          "command": "python3 scripts/dev/provision_python_distribution.py --dependency-python /tmp/codex2-src-observed-review-venv/bin/python",
-          "exit_status": 0,
-          "result": "Checkout-scoped .venv-pantheon verified from foreign cwd without PYTHONPATH; no shared interpreter mapping changed."
+    "previous_round_4760": {
+      "prior_candidate": {
+        "head": "1ac1b371bd99ca9e04db834c04a285c977e191ef",
+        "note": "Historical pre-AC3-follow-through results only; current repair is validated by the bounded batches below.",
+        "checks": {
+          "full_regression": {
+            "command": "timeout 300 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_collector_bundle_connector.py services/source_ingestion/tests/test_collector_partial_bundle_resolution.py services/source_ingestion/tests/test_collector_empty_attempt_recovery.py services/source_ingestion/tests/test_collector_paused_recovery.py services/source_ingestion/tests/test_collector_outcome_truth.py services/source_ingestion/tests/test_scheduler.py services/source_ingestion/tests/test_scheduled_connector.py services/source_ingestion/tests/test_pipeline_snapshot_dataset_isolation.py -q --tb=short",
+            "exit_status": 0,
+            "result": "471 passed, 2 skipped, 1 existing Starlette deprecation warning in223.54s; terminal output collected. Two skips are existing optional/private fixtures."
+          },
+          "additional_barriers": {
+            "command": "timeout 60 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_collector_bundle_connector.py -k 'nonmarket or dbnomics_ten_day' -q --tb=short",
+            "exit_status": 0,
+            "result": "26 passed,141 deselected in6.59s; includes extra corrupt manifest/raw successor and complete-prefix-before-unresolved-partial/paused cases added after full-regression collection."
+          },
+          "readonly_probe": {
+            "command": "timeout 60 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_scheduler.py::test_readonly_hosted_probe_checks_catchup_24h_and_duplicate_growth -q --tb=short",
+            "exit_status": 0,
+            "result": "1 passed in3.08s; baseline/catchup/24h synthetic fixture passes, duplicate new DLQ point fails closed, all input file hashes unchanged."
+          },
+          "storage_manifest": {
+            "command": "python3 scripts/check_storage_manifest.py",
+            "exit_status": 0,
+            "result": "passed=true,389 entries,4 waivers,0 failures; new bounded JSON sidecar registered as associated snapshot of ingest_schedule.jsonl (static checker does not separately discover JSON sidecars)."
+          },
+          "compile": {
+            "command": "python3 -m compileall -q services/source_ingestion/scheduler.py services/source_ingestion/pipeline.py services/source_ingestion/runtime.py services/source_ingestion/routers/catalog_controller.py",
+            "exit_status": 0
+          },
+          "whitespace": {
+            "command": "git diff --check",
+            "exit_status": 0
+          },
+          "provisioning": {
+            "command": "python3 scripts/dev/provision_python_distribution.py --dependency-python /tmp/codex2-src-observed-review-venv/bin/python",
+            "exit_status": 0,
+            "result": "Checkout-scoped .venv-pantheon verified from foreign cwd without PYTHONPATH; no shared interpreter mapping changed."
+          }
         }
-      }
+      },
+      "initial_combined_attempt": {
+        "command": "timeout 300 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_collector_bundle_connector.py services/source_ingestion/tests/test_collector_partial_bundle_resolution.py services/source_ingestion/tests/test_collector_empty_attempt_recovery.py services/source_ingestion/tests/test_collector_paused_recovery.py services/source_ingestion/tests/test_collector_outcome_truth.py services/source_ingestion/tests/test_scheduler.py services/source_ingestion/tests/test_scheduled_connector.py services/source_ingestion/tests/test_pipeline_snapshot_dataset_isolation.py -q --tb=long",
+        "exit_status": 124,
+        "result": "NOT PASSED: reached timeout; before cap exposed runtime optimized override still using old frontier-only sweep. Fixed in a73a12853 and validated using the subsequent split batches. No partial dots counted as success."
+      },
+      "collector_regression": {
+        "command": "timeout 240 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_collector_bundle_connector.py services/source_ingestion/tests/test_collector_partial_bundle_resolution.py services/source_ingestion/tests/test_collector_empty_attempt_recovery.py services/source_ingestion/tests/test_collector_paused_recovery.py services/source_ingestion/tests/test_collector_outcome_truth.py -q --tb=short",
+        "exit_status": 0,
+        "result": "377 passed, 1 skipped, 1 existing deprecation warning in 88.63s; terminal result collected."
+      },
+      "scheduler_runtime_and_bounded": {
+        "command": "timeout 60 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_scheduler.py services/source_ingestion/tests/test_bounded_ingestion.py -q --tb=short",
+        "exit_status": 0,
+        "result": "24 passed in 4.54s; scheduler client fixtures load actual runtime optimized sweep, successor direct/sweep + clean-successor + reload + isolation + same-second older-success cases pass."
+      },
+      "pipeline_core_recovery": {
+        "command": "timeout 60 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_scheduler.py -k 'actual_frontier_failure_closeout or successor_dlq_resolution or earlier_success' -q --tb=short",
+        "exit_status": 0,
+        "result": "12 passed, 8 deselected in 2.36s; isolated process loads core pipeline without runtime override."
+      },
+      "reviewer_original_reproduction": {
+        "command": "timeout 60 .venv-pantheon/bin/python -m pytest /tmp/collector-rollover-original-proof.py -q --tb=short",
+        "exit_status": 0,
+        "result": "2 passed in 2.06s; unchanged original reproducer same-frontier and rollover controls."
+      },
+      "controller_frontier_regression": {
+        "command": "timeout 60 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_controller_worker.py -k 'explicit_frontier_recovery or terminal_readback_reconciles_frontier' -q --tb=short",
+        "exit_status": 0,
+        "result": "9 passed, 215 deselected in 2.62s."
+      },
+      "static_checks": {
+        "commands": [
+          "python3 scripts/check_storage_manifest.py",
+          "python3 -m compileall -q services/source_ingestion/scheduler.py services/source_ingestion/pipeline.py services/source_ingestion/runtime.py",
+          "git diff --check"
+        ],
+        "exit_status": 0,
+        "result": "389 manifest entries, 4 waivers, 0 failures; compile and whitespace passed."
+      },
+      "scheduled_and_pipeline_regression": {
+        "command": "timeout 300 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_scheduled_connector.py services/source_ingestion/tests/test_pipeline_snapshot_dataset_isolation.py -q --tb=short",
+        "exit_status": 0,
+        "result": "91 passed, 1 skipped, 1 existing deprecation warning in 140.96s; terminal result collected."
+      },
+      "current_summary": "Final disjoint collector + scheduler/bounded + scheduled/pipeline batches: 492 passed, 2 skipped. Core-only recovery 12, reviewer reproducer 2 and controller frontier 9 also pass. Initial combined attempt exit124 is retained as NOT PASSED and superseded by these completed split batches."
     },
-    "initial_combined_attempt": {
-      "command": "timeout 300 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_collector_bundle_connector.py services/source_ingestion/tests/test_collector_partial_bundle_resolution.py services/source_ingestion/tests/test_collector_empty_attempt_recovery.py services/source_ingestion/tests/test_collector_paused_recovery.py services/source_ingestion/tests/test_collector_outcome_truth.py services/source_ingestion/tests/test_scheduler.py services/source_ingestion/tests/test_scheduled_connector.py services/source_ingestion/tests/test_pipeline_snapshot_dataset_isolation.py -q --tb=long",
-      "exit_status": 124,
-      "result": "NOT PASSED: reached timeout; before cap exposed runtime optimized override still using old frontier-only sweep. Fixed in a73a12853 and validated using the subsequent split batches. No partial dots counted as success."
+    "freshness_and_admission": {
+      "command": "timeout 60 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_scheduler.py services/source_ingestion/tests/test_chip_readback_published_session_freshness.py services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py -q --tb=short",
+      "exit_status": 0,
+      "result": "92 passed in 7.97s; original freshness assertions unchanged. Two initial new-fixture setup failures omitted required runtime constants; fixed fixture then reran entire batch. Terminal output and exit status collected."
+    },
+    "formal_failed_source_files": {
+      "command": "timeout 180 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py services/source_ingestion/tests/test_chip_readback_published_session_freshness.py services/source_ingestion/tests/test_source_observed_from_runs.py services/source_ingestion/test_service.py services/source_ingestion/tests/test_finmind_fundamentals_freshness.py services/source_ingestion/tests/test_finmind_fundamentals_readback_source_age.py -q --tb=short",
+      "exit_status": 0,
+      "result": "196 passed, 2 skipped in 44.35s. All four files named by FAILED lines in Branch CI 47468808074/job/145512292996 are included unchanged, plus fundamental regressions. Existing optional fixture skips and Starlette deprecation only. Terminal output and exit status collected."
     },
     "collector_regression": {
       "command": "timeout 240 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_collector_bundle_connector.py services/source_ingestion/tests/test_collector_partial_bundle_resolution.py services/source_ingestion/tests/test_collector_empty_attempt_recovery.py services/source_ingestion/tests/test_collector_paused_recovery.py services/source_ingestion/tests/test_collector_outcome_truth.py -q --tb=short",
       "exit_status": 0,
-      "result": "377 passed, 1 skipped, 1 existing deprecation warning in 88.63s; terminal result collected."
+      "result": "377 passed, 1 skipped in 91.97s. Terminal output and exit status collected."
     },
     "scheduler_runtime_and_bounded": {
       "command": "timeout 60 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_scheduler.py services/source_ingestion/tests/test_bounded_ingestion.py -q --tb=short",
       "exit_status": 0,
-      "result": "24 passed in 4.54s; scheduler client fixtures load actual runtime optimized sweep, successor direct/sweep + clean-successor + reload + isolation + same-second older-success cases pass."
+      "result": "27 passed in 6.88s. Runtime optimized sweep, new/historical failure isolation, direct/sweep after reload and explicit retry input without store I/O. Terminal output and exit status collected."
     },
-    "pipeline_core_recovery": {
+    "core_recovery": {
       "command": "timeout 60 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_scheduler.py -k 'actual_frontier_failure_closeout or successor_dlq_resolution or earlier_success' -q --tb=short",
       "exit_status": 0,
-      "result": "12 passed, 8 deselected in 2.36s; isolated process loads core pipeline without runtime override."
+      "result": "13 passed, 10 deselected in 2.55s; core pipeline without runtime monkeypatch. Terminal output and exit status collected."
     },
-    "reviewer_original_reproduction": {
-      "command": "timeout 60 .venv-pantheon/bin/python -m pytest /tmp/collector-rollover-original-proof.py -q --tb=short",
+    "original_reproducer_and_bounded": {
+      "command": "timeout 60 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_bounded_ingestion.py /tmp/collector-rollover-original-proof.py -q --tb=short",
       "exit_status": 0,
-      "result": "2 passed in 2.06s; unchanged original reproducer same-frontier and rollover controls."
+      "result": "6 passed in 1.58s; original same-frontier and cross-frontier controls unchanged. Terminal output and exit status collected."
     },
-    "controller_frontier_regression": {
+    "controller_recovery": {
       "command": "timeout 60 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_controller_worker.py -k 'explicit_frontier_recovery or terminal_readback_reconciles_frontier' -q --tb=short",
       "exit_status": 0,
-      "result": "9 passed, 215 deselected in 2.62s."
+      "result": "9 passed, 215 deselected in 2.95s. Terminal output and exit status collected."
+    },
+    "scheduled_and_pipeline_regression": {
+      "command": "timeout 300 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_scheduled_connector.py services/source_ingestion/tests/test_pipeline_snapshot_dataset_isolation.py -q --tb=short",
+      "exit_status": 0,
+      "result": "91 passed, 1 skipped in 144.26s. Terminal output and exit status collected."
+    },
+    "legacy_before_upgrade": {
+      "proof_source": "/tmp/pantheon-collector-legacy-proof.KoWDE1/check_legacy.py",
+      "python": "from datetime import datetime, timedelta, timezone\nfrom pathlib import Path\nfrom types import SimpleNamespace\nimport sys\n\nfrom services.foundation import DeadLetterQueue\nfrom services.source_ingestion import IngestManager\nfrom services.source_ingestion.connectors import SourceEvidenceError, SourceRecord\nfrom services.source_ingestion.pipeline import IngestPipelineService\nfrom services.source_ingestion.scheduler import IngestBatch, IngestionScheduler, JsonlIngestScheduleStore\nfrom services.source_ingestion.tests.test_bounded_ingestion import _connector\n\nphase, state = sys.argv[1], Path(sys.argv[2])\nconnector_id = \"fixture-legacy-recovery\"\nmanager = IngestManager()\nmanager.register_connector(_connector(connector_id))\nqueue = DeadLetterQueue(state / \"dlq.jsonl\")\nstore = JsonlIngestScheduleStore(state / \"schedule.jsonl\")\nscheduler = IngestionScheduler(manager=manager, store=store, dead_letter_queue=queue, max_attempts=1)\naudit = []\npipeline = IngestPipelineService(SimpleNamespace(\n    store=store, dead_letter_queue=queue, scheduler=scheduler, _append_audit_actions=audit.extend,\n))\n\ndef fail(_watermark):\n    raise SourceEvidenceError(\"legacy failure before candidate activation\")\n\ndef succeed(_watermark):\n    return IngestBatch(records=[SourceRecord(\n        source_id=\"src-fixture-later\", connector_id=connector_id, source_type=\"internal_note\",\n        title=\"Later successful poll\", content_ref=\"memory://fixture/later-poll\",\n    )], next_watermark=\"2026-07-14T10:00:00Z\")\n\ndef run(frontier, fetch):\n    now = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()\n    claim = store.claim_frontier(frontier.frontier_id, now=now)\n    return scheduler.run_once(connector_id=connector_id, frontier_id=claim.frontier_id,\n                              trace_id=f\"trace-{phase}\", fetch_batch=fetch)\n\nif phase == \"seed\":\n    old = store.enqueue_frontier(connector_id=connector_id, max_attempts=1)\n    failure = run(old, fail)\n    terminal = store.fail_frontier(old.frontier_id, error=\"legacy failure\", backoff_seconds=60,\n                                   ingest_run_id=failure.run.ingest_run_id)\n    assert terminal.status == \"failed\"\n    pending = queue.pending_entries(tag_filter=\"retry_exhausted\")\n    assert len(pending) == 1\n    print({\"legacy_pending\": pending[0].entry_id, \"old_frontier\": old.frontier_id, \"old_claim\": getattr(terminal,\"starting_watermark_hash\", None)})\nelif phase == \"candidate\":\n    queue.load_from_spill()\n    original = queue.pending_entries(tag_filter=\"retry_exhausted\")\n    assert len(original) == 1\n    old_id = original[0].event.payload[\"frontier_id\"]\n    old = store.get_frontier(old_id)\n    assert old.status == \"failed\" and old.starting_watermark_hash is None\n    new = store.enqueue_frontier(connector_id=connector_id)\n    assert new.frontier_id != old_id\n    success = run(new, succeed)\n    assert success.run.status.value == \"completed\"\n    store.complete_frontier(new.frontier_id, ingest_run_id=success.run.ingest_run_id)\n    resolutions = pipeline.resolve_pending_dlq_for_recovery(\n        frontier_id=new.frontier_id, connector_id=connector_id, recovery_ingest_run_id=success.run.ingest_run_id)\n    pipeline.resolve_pending_dlq_for_completed_frontiers()\n    pending = queue.pending_entries(tag_filter=\"retry_exhausted\")\n    print({\"legacy_pending_before\": original[0].entry_id, \"legacy_pending_after\": [e.entry_id for e in pending],\n           \"direct_resolution\": resolutions, \"old_frontier\": old_id, \"new_frontier\": new.frontier_id})\n    assert [e.entry_id for e in pending] == [original[0].entry_id]\nelse:\n    raise ValueError(phase)\n",
+      "method": "On fresh state dirs run unchanged script seed with pre-review dev f3e1ef832 sources, then candidate with task sources. Verified baseline scheduler.py/pipeline.py/runtime.py bytes against git show f3e1ef832. Checked services.__file__ points to requested source root. Repeated on a second fresh state dir with runtime imported before candidate to exercise optimized sweep override.",
+      "exit_status": 0,
+      "result": "Both core and optimized runtime cases leave exactly the original legacy DLQ pending; direct_resolution=[]; no retries of old frontier. In-repo legacy-failure negative test additionally asserts unchanged DLQ bytes and zero recovery audits. Positive new-data controls still recover same/cross frontier including clean successor and reload."
     },
     "static_checks": {
       "commands": [
@@ -294,14 +364,14 @@
         "git diff --check"
       ],
       "exit_status": 0,
-      "result": "389 manifest entries, 4 waivers, 0 failures; compile and whitespace passed."
+      "result": "389 entries, 4 waivers, 0 failures; compile and whitespace pass."
     },
-    "scheduled_and_pipeline_regression": {
-      "command": "timeout 300 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_scheduled_connector.py services/source_ingestion/tests/test_pipeline_snapshot_dataset_isolation.py -q --tb=short",
-      "exit_status": 0,
-      "result": "91 passed, 1 skipped, 1 existing deprecation warning in 140.96s; terminal result collected."
+    "exact_head_ci": {
+      "binding": "Final handoff must bind PR #8472 exact head, current base, and this committed manifest. Owner records terminal GitHub run/job links and exit conclusions in canonical handoff; no old-head CI result is used as final-head evidence.",
+      "query": "gh pr view 8472 --json headRefOid,statusCheckRollup,autoMergeRequest",
+      "source_step": "Branch CI Gate / Smoke acceptance / Run source ingestion tests: scripts/ci_source_ingestion_test_shards.py --shards 4 --max-test-seconds 300"
     },
-    "current_summary": "Final disjoint collector + scheduler/bounded + scheduled/pipeline batches: 492 passed, 2 skipped. Core-only recovery 12, reviewer reproducer 2 and controller frontier 9 also pass. Initial combined attempt exit124 is retained as NOT PASSED and superseded by these completed split batches."
+    "current_summary": "Disjoint collector/scheduler-bounded/scheduled-pipeline batches: 495 passed, 2 skipped. Unchanged formal failed source files plus fundamental freshness: 196 passed, 2 skipped. Core recovery 13, original reproducer/bounded 6 and controller recovery 9 also pass. Unchanged pre-upgrade seed/new-candidate script preserves legacy DLQ in core and runtime sweeps."
   },
   "hosted_acceptance": {
     "status": "pending coordinator after first serving Root; source review/merge is not hosted acceptance",
@@ -323,7 +393,7 @@
   "residual_findings": [
     {
       "class": "RC3 WP3.1",
-      "finding": "Global DLQ retention, distinct-point cardinality and existing frontier-journal cardinality remain RC3 WP3.1. This patch adds only a bounded scalar to existing frontier rows. Historical DLQ source rows remain byte-for-byte intact; correlated same-source/same-watermark successor success appends the existing resolution status/audit. Unrelated sources/watermarks, unverifiable failed runs and legacy successor claims without watermark proof stay unresolved; historical backlog disposition remains coordinator/operator owned."
+      "finding": "Global DLQ retention, distinct-point cardinality and existing frontier-journal cardinality remain RC3 WP3.1. This patch adds bounded 64-hex scalars to existing frontier rows and new failure events. Historical DLQ source rows remain byte-for-byte intact and lack failure-side correlation, so successor success never automatically settles them. Unrelated sources/watermarks and unverifiable runs also stay unresolved. Legacy backlog disposition remains coordinator/operator owned; no historical bulk resolution is authorized."
     },
     {
       "class": "RC2 collector intake",
@@ -348,7 +418,13 @@
     "runtime_override": "runtime.py overrides the core sweep when imported; optimized bulk and overridden-get_frontier fallback paths now also include connector/start-watermark successor candidates. Existing bulk-read optimization remains.",
     "anchor_commits": [
       "4db2f5573",
-      "a73a12853"
-    ]
+      "a73a12853",
+      "efce5b5de"
+    ],
+    "second_return": {
+      "request": "2026-12-05 03:03Z: preserve genuine pre-upgrade failures and restore unchanged source freshness regressions on original PR #8472.",
+      "implementation": "Failure event carries explicit bounded starting-watermark correlation; cross-frontier closeout fails closed without it. Freshness projection receives optional retry time from outer runtime store boundary with legacy-store compatibility.",
+      "review": "Antigravity2 independently reviews new exact head; canonical supervisor integrates. No owner self-approval or merge."
+    }
   }
 }

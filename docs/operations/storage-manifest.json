@@ -1095,7 +1095,7 @@
   {
    "bound_status": "unreviewed",
    "cap": "Scheduled retry-exhausted failures: at most one new failure line per unresolved (connector, starting watermark, exact error), including frontier turnover and restart. Different errors/watermarks create new entries; record rejections and explicit replay/resolution status lines remain unchanged. Overall DLQ bytes/retention still unreviewed (RC3 WP3.1).",
-   "cleanup": "Existing rows retained byte-for-byte by this change; existing explicit replay and completed-frontier resolution still append status transitions. No automatic historical replay/deletion; global retention remains RC3 WP3.1.",
+   "cleanup": "Existing rows retained byte-for-byte by this change. Existing explicit replay and exact-frontier resolution retain their status transitions; new cross-frontier resolution requires failure-side correlation on the original event. No automatic historical successor replay/deletion; global retention remains RC3 WP3.1.",
    "growth_driver": "append-only JSONL log or journal (inferred from the .jsonl name)",
    "growth_per_day": "One new scheduled failure line per distinct unresolved stuck point (0/day thereafter until resolved; satisfies <=1/point/day). Historical symptom: about 1000 dbnomics lines/day at ~81s sweeps, task brief 2026-12-04. Other DLQ growth remains unmeasured.",
    "kind": "jsonl",
@@ -1107,7 +1107,14 @@
    "register_class": "RC3",
    "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)",
    "cadence": "Existing ingestion attempts only; duplicate failures write repeat snapshot instead of another DLQ line; exponential retry cooldown capped by configured source cadence.",
-   "dedup_task": "COLLECTOR-NONMARKET-EMPTY-PARTIAL-RECOVERY-CONTRACT-20261204"
+   "dedup_task": "COLLECTOR-NONMARKET-EMPTY-PARTIAL-RECOVERY-CONTRACT-20261204",
+   "failure_recovery_correlation": {
+    "task": "COLLECTOR-NONMARKET-EMPTY-PARTIAL-RECOVERY-CONTRACT-20261204",
+    "writer": "Existing scheduled_run_failed event only: optional 64-hex starting_watermark_hash; no extra DLQ line or writer cadence.",
+    "size_and_count": "<=100 additional serialized bytes per new failure event, independent of cursor length; 39 concurrent stuck points add <3.9KB. Existing recovery status revisions retain the same event field.",
+    "growth_per_day": "<=100B per distinct newly failed unresolved point (0 repeated-event bytes/day). 39 newly stuck points <=3.9KB/day; normal resolution adds <=100B per existing event status revision. Distinct-point count and global DLQ retention remain RC3 WP3.1.",
+    "cap_and_cleanup": "64-hex scalar per event; follows existing DLQ lifecycle. No field is retrofitted onto historical events. Cross-frontier recovery requires this failure-side hash and the matching later successful claim; historical rows retain exact-frontier explicit recovery only."
+   }
   },
   {
    "bound_proof": {
