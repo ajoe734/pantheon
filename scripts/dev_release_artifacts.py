@@ -528,7 +528,9 @@ def _not_compose_created(row: dict) -> str | None:
         return "compose one-off (oneoff True)"
     if row.get("oneoff") != "False":
         return "not created by Compose (oneoff label is not False)"
-    if not row.get("container_number"):
+    # STACK_FORMAT always emits the key ("" when the label is absent); a row
+    # without it comes from a pre-label inspect shape and is not judged on it.
+    if "container_number" in row and not row["container_number"]:
         return "not created by Compose (no container-number label)"
     return None
 

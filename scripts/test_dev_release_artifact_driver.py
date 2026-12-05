@@ -71,7 +71,7 @@ class Docker(FakeDocker):
         if source and args[0] == "inspect" and args[-1] == source["container_id"]:
             if args[2] == d.a.STACK_FORMAT:
                 self.calls.append(args)
-                return json.dumps({"service": "source-ingest", "oneoff": "False", "container_number": "1", "image_id": source["image_id"],
+                return json.dumps({"service": "source-ingest", "oneoff": "False", "image_id": source["image_id"],
                                    "status": "running", "exit_code": 0, "health_test": ["CMD", "true"], "health": "healthy"})
             if args[2] == d.a.SOURCE_PATH_FORMAT:
                 return json.dumps("SOURCE_INGEST_LATEST_MARKET_SNAPSHOT_PATH=" + str(self.source_journal)) + "\n"
@@ -99,7 +99,7 @@ class Docker(FakeDocker):
             self.calls.append(args)
             service, row = next((s, r) for s, r in self.owners.items() if r and r["container_id"] == args[-1])
             state = self.owner_status.get(service, {})
-            return json.dumps({"service": service, "oneoff": "False", "container_number": "1", "image_id": row["image_id"],
+            return json.dumps({"service": service, "oneoff": "False", "image_id": row["image_id"],
                                "status": state.get("status", "running"), "exit_code": state.get("exit_code", 0),
                                "health_test": state.get("health_test", ["CMD", "true"]),
                                "health": state.get("health", "healthy")})
@@ -1801,7 +1801,7 @@ def test_whole_stack_restore_rejects_unintended_or_invalid_owner_transitions(cas
             if args[0] == "inspect" and args[2] == d.a.STACK_FORMAT and int(args[-1], 16) > len(d.a.SERVICES):
                 service, row = next((s, r) for s, r in case.docker.owners.items() if r and r["container_id"] == args[-1])
                 if service == "governance":
-                    return json.dumps({"service": service, "oneoff": "False", "container_number": "1", "image_id": baseline_gov_img,
+                    return json.dumps({"service": service, "oneoff": "False", "image_id": baseline_gov_img,
                                        "status": "running", "exit_code": 0, "health_test": ["CMD", "true"], "health": "healthy"})
             if args[0] == "ps" and args[-1].endswith("=governance") and any(c[0] == "compose" and "up" in c for c in case.docker.calls):
                 case.docker.owners["governance"] = {
