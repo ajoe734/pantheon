@@ -33,19 +33,24 @@ def test_unexplained_or_unverified_state_still_runs_fail_closed(status):
     assert source_offering({"sources": {"source": {"status": status, "reason": "429"}}}, "source")["offered"] is None
 
 
-@pytest.mark.parametrize("status", ["paused", "partial"])
+@pytest.mark.parametrize("status,reason", [("paused", "fetch_failed"), ("partial", "fetch_failed"),
+                                        ("partial", "http_429")])
 @pytest.mark.parametrize("source_id", ["collector-gdelt", "collector-paper-arxiv",
                                       "collector-paper-openalex", "collector-papers"])
-def test_empty_failure_does_not_hold_later_verified_run_forever(tmp_path, status, source_id):
+def test_empty_failure_recovery_preserves_paused_and_unknown_holds(tmp_path, status, reason, source_id):
     old, first, manifest = make_bundle(source_id=source_id, status=status)
     base = f"bundles/{first['source_id']}/{first['date']}/{first['run_id']}"
-    manifest.update(items=[], bundle_sha256=compute_bundle_sha256([]), paused_reason="http_429")
+    manifest.update(items=[], bundle_sha256=compute_bundle_sha256([]), reason=reason)
     old[f"{base}/manifest.json"] = json.dumps(manifest).encode()
     old[f"{base}/items.jsonl"] = b""
     newer, second, _ = make_bundle(source_id=source_id, run_id="recovered", finished="2026-11-10T03:05:00Z")
     adapter = adapter_for({**old, **newer}, [first, second], tmp_path,
                           source_id=source_id, source_type="news", platform=None)
     result = adapter.pull()
+    if status == "paused" or reason == "http_429":
+        assert not result.complete and not result.records
+        assert result.next_cursor != "2026-11-10T03:05:00Z#recovered"
+        return
     assert len(result.records) == 2
     assert result.next_cursor == "2026-11-10T03:05:00Z#recovered"
     assert result.complete and not result.paused_reasons

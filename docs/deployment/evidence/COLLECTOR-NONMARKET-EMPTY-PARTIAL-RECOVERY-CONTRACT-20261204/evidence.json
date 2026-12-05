@@ -1,0 +1,241 @@
+{
+  "task_id": "COLLECTOR-NONMARKET-EMPTY-PARTIAL-RECOVERY-CONTRACT-20261204",
+  "owner": "Codex2",
+  "reviewer": "Antigravity2",
+  "delivery_state": "source ready for independent exact-head review; not merged, deployed, or accepted",
+  "root_cause_class": "RC2 collector intake ordered traversal; market-data coordinator cb4f6795; existing register instance 2026-12-04 (register unchanged)",
+  "contract": {
+    "nonmarket": "Every source_type other than social/market: status=partial, zero items, reason fetch_failed/parse_failed/parse_zero (or fetch_failed:/parse_failed: details); traverse only after later same-source verified complete nonempty bundle. No source-id allowlist.",
+    "continuation": "Complete or resolved-empty verified prefix with records and remaining work sets existing continuation_pending; nonmarket uses existing controller selector/1s continuation pause. Unresolved partial/paused stays a barrier; social continuation behavior and market recovery unchanged.",
+    "dlq": "Reuse any unresolved scheduled failure with identical connector_id, exact starting watermark (None distinct from empty string), and exact error reason; do not append duplicate DLQ/audit. Same point after explicit resolution may create a new event. Existing DLQ bytes left untouched; explicit replay/completed-frontier resolution retains existing status-appending semantics.",
+    "retries": "Latest failure per connector in bounded atomic snapshot survives restart/frontier exhaustion. Exponential existing frontier backoff, capped by current configured cadence. Runtime freshness and scheduled enqueue/claims respect retry_at, including force/exclusive sweeps; direct/manual replay remains explicit. Watermark movement ignores old cooldown; successful persisted pipeline clears it and resets health failure_count to zero.",
+    "unchanged": [
+      "configured.py verified no-new-data admission",
+      "social recovery and YouTube/other social holds",
+      "market partial/closure recovery",
+      "nonempty partial barriers",
+      "current incomplete boundary",
+      "hosted volumes and historical DLQ"
+    ]
+  },
+  "hosted_inventory": {
+    "basis": "All deployed collector connector definitions in this exact checkout; hosted runtime enable/offering state must be verified by coordinator at serving Root; worker made no hosted reads. Includes source installed after 2026-12-04 brief.",
+    "connectors": [
+      {
+        "source_id": "collector-papers",
+        "source_type": "paper",
+        "branch": "nonmarket_empty_producer_failure",
+        "cadence_seconds": 86400,
+        "max_records": 500
+      },
+      {
+        "source_id": "collector-macro-dbnomics",
+        "source_type": "macro",
+        "branch": "nonmarket_empty_producer_failure",
+        "cadence_seconds": 86400,
+        "max_records": 500
+      },
+      {
+        "source_id": "collector-paper-arxiv",
+        "source_type": "paper",
+        "branch": "nonmarket_empty_producer_failure",
+        "cadence_seconds": 86400,
+        "max_records": 500
+      },
+      {
+        "source_id": "collector-paper-openalex",
+        "source_type": "paper",
+        "branch": "nonmarket_empty_producer_failure",
+        "cadence_seconds": 86400,
+        "max_records": 500
+      },
+      {
+        "source_id": "collector-paper-nber-rss",
+        "source_type": "paper",
+        "branch": "nonmarket_empty_producer_failure",
+        "cadence_seconds": 86400,
+        "max_records": 500
+      },
+      {
+        "source_id": "collector-tw-threads",
+        "source_type": "social",
+        "branch": "social_failed_attempt_existing",
+        "cadence_seconds": 21600,
+        "max_records": 50
+      },
+      {
+        "source_id": "collector-tw-instagram-popular",
+        "source_type": "social",
+        "branch": "social_hold_existing",
+        "cadence_seconds": 86400,
+        "max_records": 50
+      },
+      {
+        "source_id": "collector-tw-cmoney-forum",
+        "source_type": "social",
+        "branch": "social_hold_existing",
+        "cadence_seconds": 21600,
+        "max_records": 50
+      },
+      {
+        "source_id": "collector-tw-ptt-stock",
+        "source_type": "social",
+        "branch": "social_failed_attempt_existing",
+        "cadence_seconds": 21600,
+        "max_records": 50
+      },
+      {
+        "source_id": "collector-youtube-finance",
+        "source_type": "social",
+        "branch": "social_hold_existing",
+        "cadence_seconds": 86400,
+        "max_records": 50
+      },
+      {
+        "source_id": "collector-news-rss",
+        "source_type": "news",
+        "branch": "nonmarket_empty_producer_failure",
+        "cadence_seconds": 3600,
+        "max_records": 500
+      },
+      {
+        "source_id": "collector-gdelt",
+        "source_type": "news",
+        "branch": "nonmarket_empty_producer_failure",
+        "cadence_seconds": 3600,
+        "max_records": 500
+      },
+      {
+        "source_id": "collector-tw-macro-cbc",
+        "source_type": "macro",
+        "branch": "nonmarket_empty_producer_failure",
+        "cadence_seconds": 86400,
+        "max_records": 500
+      },
+      {
+        "source_id": "collector-tw-macro-ndc",
+        "source_type": "macro",
+        "branch": "nonmarket_empty_producer_failure",
+        "cadence_seconds": 2678400,
+        "max_records": 500
+      },
+      {
+        "source_id": "collector-tw-macro-dgbas",
+        "source_type": "macro",
+        "branch": "nonmarket_empty_producer_failure",
+        "cadence_seconds": 2678400,
+        "max_records": 500
+      },
+      {
+        "source_id": "collector-tw-twse-t86",
+        "source_type": "market",
+        "branch": "market_existing",
+        "cadence_seconds": 86400,
+        "max_records": 500
+      },
+      {
+        "source_id": "collector-tw-twse-price-history",
+        "source_type": "market",
+        "branch": "market_existing",
+        "cadence_seconds": 600,
+        "max_records": 1000
+      },
+      {
+        "source_id": "collector-tw-tpex-price-history",
+        "source_type": "market",
+        "branch": "market_existing",
+        "cadence_seconds": 600,
+        "max_records": 1000
+      },
+      {
+        "source_id": "collector-tw-twse-index-breadth",
+        "source_type": "market",
+        "branch": "market_existing",
+        "cadence_seconds": 86400,
+        "max_records": 500
+      },
+      {
+        "source_id": "collector-tw-trading-holidays",
+        "source_type": "market",
+        "branch": "market_existing",
+        "cadence_seconds": 86400,
+        "max_records": 500
+      },
+      {
+        "source_id": "collector-tw-trading-suspension",
+        "source_type": "market",
+        "branch": "market_existing",
+        "cadence_seconds": 86400,
+        "max_records": 500
+      },
+      {
+        "source_id": "collector-tw-corporate-actions",
+        "source_type": "market",
+        "branch": "market_existing",
+        "cadence_seconds": 86400,
+        "max_records": 1000
+      },
+      {
+        "source_id": "collector-tw-twse-taiex-history",
+        "source_type": "market",
+        "branch": "market_existing",
+        "cadence_seconds": 86400,
+        "max_records": 500
+      },
+      {
+        "source_id": "collector-library-books",
+        "source_type": "paper",
+        "branch": "nonmarket_empty_producer_failure",
+        "cadence_seconds": 2678400,
+        "max_records": 500
+      }
+    ]
+  },
+  "catchup": {
+    "basis": "Task brief read-only hosted facts 2026-12-04: 40 complete x60 rows after run-20261124T182042Z, and later empty run-20261126T061940Z. No worker hosted mutation.",
+    "max_records": 500,
+    "minimum_pulls": 5,
+    "calculation": "ceil(40*60/500)=5 pulls; empty partials consume zero output capacity. Old daily cadence needs four further days after first pull; verified nonmarket continuation now uses existing 1s pause.",
+    "fixture": "test_dbnomics_ten_day_backlog_crosses_both_empty_failures_in_five_pulls: 2400 unique macro records, 5 pulls, both partials resolved, exact newest complete cursor.",
+    "hosted_time_budget_seconds": 600,
+    "timing_assumptions": "10-minute acceptance target from serving switch for this frozen 2400-row backlog: 5 pulls at existing measured ~81s sweep turnaround <=405s plus startup/selection headroom. Existing 1s continuation pause should reduce that. 15s transport deadline or fleet contention may split into more pulls; probe reports actual catchup latency and fails >600s rather than claiming a hosted bound from local fixtures."
+  },
+  "runtime_budget": {
+    "manifest_entry": "ingest_schedule.jsonl associated_snapshots[<ingest_schedule_path>.failure_repeats.json] plus source_ingest_dlq.jsonl",
+    "snapshot_max_connectors": 1024,
+    "snapshot_max_bytes": 524288,
+    "transient_max_bytes_including_atomic_temp": 1048576,
+    "hosted_scale": "39 instances -> <20KiB snapshot if all fail; one latest fixed-size hash/count/time state per connector, <512 bytes each. Saturated count <=2^63-1.",
+    "growth": "No append-only repeat log. 0 steady-state snapshot growth; existing failed attempts overwrite it, success removes connector entry. Daily source steady <=1 rewrite/day after exponential ramp (12 levels from 60s to86400s). Shorter cadence or explicit manual attempts can write more bytes but cap unchanged. DLQ: <=1 new failure line per unresolved stuck point (0/day repeats), different points remain separate.",
+    "cleanup": "Success removes connector; on failure write prune unseen >=30d and evict oldest at1024; temp overwritten on next write and removed finally. Idle file remains bounded. No new process, recurring job, or schedule.",
+    "global_dlq_cap": "Overall DLQ retention/bytes still RC3 WP3.1; this task only deduplicates recurring scheduled failures."
+  },
+  "validation": {},
+  "hosted_acceptance": {
+    "status": "pending coordinator after first serving Root; source review/merge is not hosted acceptance",
+    "required": [
+      "dbnomics passes both failed partials and baseline newest complete cursor within600s",
+      "failure_count=0",
+      "no new dbnomics failure entry for24h",
+      "<=1 new failure per stuck point for every connector;0 duplicate of unresolved baseline points",
+      "post-2026-11-24 collector_macro_series rows"
+    ],
+    "release_identity": "Coordinator must bind serving Root manifest SHA and all expected healthy component versions to probe outputs."
+  },
+  "hosted_probe": {
+    "execution": "Coordinator runs on current dev source-ingest container resolved from current hosted manifest; no runtime/store constructors or status mutations. Reads journals and normalized partitions, baseline optionally guarded GETs latest complete collector metadata. stdout only; timeout30 around each invocation. Capture baseline at switch, catchup within600s, final at>=24h.",
+    "command_template": "python3 -c 'import json; print(json.load(open(\"docs/deployment/evidence/COLLECTOR-NONMARKET-EMPTY-PARTIAL-RECOVERY-CONTRACT-20261204/evidence.json\"))[\"hosted_probe\"][\"python\"])' | timeout 30 docker exec -i \"$SOURCE_INGEST_CONTAINER\" python - --phase baseline --switch-at \"$SWITCH_AT\"",
+    "followup": "Use the same extraction command and container for --phase catchup / --phase 24h, --switch-at \"$SWITCH_AT\" --baseline-json \"$BASELINE_JSON\". Capture the baseline JSON outside product volumes. --expected-newest may supply the coordinator verified frozen complete cursor instead of remote GET.",
+    "python": "import argparse, gzip, hashlib, json, os, sys\nfrom collections import Counter\nfrom datetime import datetime, timezone\nfrom pathlib import Path\n\np = argparse.ArgumentParser(description='Read-only nonmarket catch-up and 24h DLQ probe; never imports runtime/store constructors')\np.add_argument('--phase', choices=('baseline', 'catchup', '24h'), required=True)\np.add_argument('--switch-at', required=True)\np.add_argument('--baseline-json')\np.add_argument('--expected-newest', help='Optional frozen collector cursor; baseline otherwise verifies latest complete metadata over guarded GET')\na = p.parse_args()\ndef dt(v): return datetime.fromisoformat(v.replace('Z', '+00:00'))\ndef read_rows(path):\n    opener = gzip.open if path.suffix == '.gz' else open\n    with opener(path, 'rt', encoding='utf-8') as f:\n        for line in f:\n            if line.strip():\n                if not line.endswith('\\n'): break  # live append tail is not durable yet\n                yield json.loads(line)\nroot = Path(os.environ.get('SOURCE_INGEST_DATA_DIR', '/data'))\ndef path(env, name): return Path(os.environ.get(env, str(root / name)))\nconfigs = {}\nfor row in read_rows(path('SOURCE_INGEST_CONNECTOR_STORE_PATH', 'connector_config.jsonl')):\n    if row.get('record_type') == 'connector_config':\n        config = row['payload']; configs[config['connector']['connector_id']] = config\nsource = 'collector-macro-dbnomics'\ncids = {cid for cid, c in configs.items()\n        if (c.get('fetch', {}).get('adapter_config', {}).get('source_id') == source\n            or c['connector'].get('metadata', {}).get('definition_id') == source)}\nassert cids, 'dbnomics connector missing'\nwatermarks = {}; receipts = {}\nfor row in read_rows(path('SOURCE_INGEST_STORE_PATH', 'ingest_schedule.jsonl')):\n    payload = row.get('payload', {})\n    if row.get('record_type') == 'source_watermark' and payload.get('connector_id') in cids:\n        watermarks[payload['connector_id']] = payload\n    elif row.get('record_type') == 'ingest_receipt' and payload.get('connector_id') in cids:\n        receipts[payload['ingest_run_id']] = payload\nhealth = {}\nfor row in read_rows(path('SOURCE_INGEST_HEALTH_STORE_PATH', 'source_health.jsonl')):\n    if row.get('source_id') in cids: health[row['source_id']] = row\nentries = {}\nfor row in read_rows(path('SOURCE_INGEST_DLQ_PATH', 'source_ingest_dlq.jsonl')):\n    entries[row['entry_id']] = row  # status revisions do not count as a second failure\n\ndef point(row):\n    payload = row['event']['payload']\n    return hashlib.sha256(json.dumps([payload.get('connector_id'), payload.get('watermark'), row['reason']], sort_keys=True).encode()).hexdigest()\nfailed = [e for e in entries.values() if e['event'].get('event_type') == 'source_ingestion.scheduled_run_failed']\nnew = [e for e in failed if dt(e['rejected_at']) >= dt(a.switch_at)]\npoints = Counter(point(e) for e in new)\nnew_dbnomics = sum(e['event']['payload'].get('connector_id') in cids for e in new)\nexpected = a.expected_newest\nif a.phase == 'baseline' and expected is None:\n    from services.source_ingestion.connectors.collector_bundle import HttpBundleTransport, collector_host, verify_bundle, MAX_JSON_BYTES\n    transport = HttpBundleTransport(collector_host())\n    index = json.loads(transport.read('bundles/index.json', max_bytes=MAX_JSON_BYTES))\n    for entry in sorted((e for e in index['bundles'] if e['source_id'] == source),\n                        key=lambda e: (e['finished_at'], e['run_id']), reverse=True):\n        bundle = verify_bundle(transport, expected_source_id=source, entry=entry, item_window=(0, 0))\n        if bundle.status == 'complete' and bundle.items:\n            expected = bundle.cursor; break\n    assert expected, 'no verified complete nonempty collector boundary'\nbaseline = json.loads(a.baseline_json) if a.baseline_json else {}\nexpected = expected or baseline.get('expected_newest')\nreport = {'phase': a.phase, 'observed_at': datetime.now(timezone.utc).isoformat(), 'switch_at': a.switch_at,\n          'expected_newest': expected, 'connector_ids': sorted(cids),\n          'watermarks': {cid: v['value'] for cid, v in watermarks.items()},\n          'failure_counts': {cid: v.get('metadata', {}).get('failure_count') for cid, v in health.items()},\n          'new_dbnomics_dead_letters': new_dbnomics, 'max_new_failures_per_point': max(points.values(), default=0)}\nif a.phase == 'baseline':\n    report['unresolved_points'] = sorted({point(e) for e in failed if e['status'] in ('pending', 'replay_failed', 'schema_rejected')})\nelse:\n    assert baseline and baseline['switch_at'] == a.switch_at and expected, 'matching baseline required'\n    assert set(watermarks) == cids and all(v['value'] >= expected and '|items=' not in v['value'] for v in watermarks.values()), report\n    assert all('#run-20261124T182042Z' not in v['value'] and '#run-20261126T061940Z' not in v['value'] for v in watermarks.values()), report\n    assert set(health) == cids and all(v.get('metadata', {}).get('failure_count') == 0 for v in health.values()), report\n    completed = [r for r in receipts.values() if r.get('status') == 'completed' and (r.get('watermark') or '') >= expected]\n    assert completed, 'no completed receipt reaches baseline newest bundle'\n    reached = min(dt(r.get('finished_at') or r['started_at']) for r in completed)\n    report['catchup_seconds_from_switch'] = (reached - dt(a.switch_at)).total_seconds()\n    assert report['catchup_seconds_from_switch'] <= 600, report\n    normalized = Path(os.environ.get('SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT', str(root / 'market_data_store'))) / 'normalized' / 'collector_macro_series'\n    found = None\n    for file in sorted(normalized.glob('date=*/run-*.jsonl*'), reverse=True):\n        if file.parent.name > 'date=2026-11-24':\n            for row in read_rows(file):\n                if row.get('connector_id') in cids:\n                    found = str(file.relative_to(normalized)); break\n        if found: break\n    assert found, 'no post-2026-11-24 collector_macro_series row'\n    report['post_20261124_normalized_partition'] = found\n    assert new_dbnomics == 0 and max(points.values(), default=0) <= 1, report\n    if a.phase == '24h':\n        assert (datetime.now(timezone.utc) - dt(a.switch_at)).total_seconds() >= 86400, '24h window still pending'\n        assert not (set(points) & set(baseline['unresolved_points'])), 'new failure duplicates a pre-switch unresolved point'\nprint(json.dumps(report, sort_keys=True))\n"
+  },
+  "residual_findings": [
+    {
+      "class": "RC3 WP3.1",
+      "finding": "Global DLQ retention and distinct-point cardinality remain unbounded. Existing historical failed-frontier DLQ rows are not automatically replayed/cleared by a later unrelated frontier; original-frontier completion/replay resolves them under existing policy. Historical backlog disposition remains coordinator/operator owned."
+    },
+    {
+      "class": "RC2 collector intake",
+      "finding": "Runtime inventory and 600s/24h proof require coordinator after first serving Root. More arriving bundles, transport deadlines or fleet contention can increase the five-pull fixture count; acceptance probe measures rather than assumes hosted success."
+    }
+  ]
+}

@@ -1288,7 +1288,6 @@ class IngestPipelineService:
                 return stamped_records
             effective_fetch_batch = tenant_stamped_fetch_batch
 
-        schedule = self.schedule_config_store.get_schedule(connector.connector_id)
         result = self.scheduler.run_once(
             connector_id=connector.connector_id,
             trace_id=trace_id,
@@ -1296,8 +1295,6 @@ class IngestPipelineService:
             fetch_batch=effective_fetch_batch,
             frontier_id=frontier_id,
             defer_commit=True,
-            failure_cadence_seconds=schedule.interval_seconds if schedule else 3600,
-            failure_backoff_seconds=self.runtime.FRONTIER_BACKOFF_SECONDS,
         )
         evidence_refs: dict[str, Any] = {
             "source_ids": [],

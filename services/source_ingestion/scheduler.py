@@ -887,7 +887,7 @@ class JsonlIngestScheduleStore:
             fingerprint = self._failure_key([connector_id, watermark, error])
             previous = states.get(key, {})
             count = min(2**63 - 1, int(previous.get("count", 0)) + 1) if previous.get("fingerprint") == fingerprint else 1
-            delay = min(max(1, cadence_seconds), max(1, backoff_seconds) * 2**min(count - 1, 32))
+            delay = min(max(1, cadence_seconds), max(0, backoff_seconds) * 2**min(count - 1, 32))
             state = {"fingerprint": fingerprint, "watermark_hash": self._failure_key(watermark),
                      "count": count, "last_seen_at": _utc_now(), "backoff_seconds": delay,
                      "next_retry_at": (now + timedelta(seconds=delay)).isoformat().replace("+00:00", "Z")}
@@ -1871,6 +1871,7 @@ class IngestionScheduler:
         environment: EnvironmentScope | None = None,
         actor_ref: ActorRef | None = None,
         max_attempts: int = 2,
+        failure_policy: Callable[[str], tuple[int, int]] | None = None,
     ) -> None:
         if max_attempts < 1:
             raise SourceEvidenceError("max_attempts must be >= 1")
@@ -1880,6 +1881,7 @@ class IngestionScheduler:
         self.environment = environment or EnvironmentScope(EnvironmentName.PAPER, timezone="UTC")
         self.actor_ref = actor_ref or ActorRef(ActorType.SERVICE, "source-ingestion-scheduler", roles=("source_ingest",))
         self.max_attempts = max_attempts
+        self.failure_policy = failure_policy
 
     def run_once(
         self,
@@ -2062,6 +2064,8 @@ class IngestionScheduler:
                 tags=("source_ingestion", "scheduled_ingest", "retry_exhausted"),
                 source_ref=f"source_ingest_run:{run.ingest_run_id}",
             )
+        if self.failure_policy is not None:
+            failure_cadence_seconds, failure_backoff_seconds = self.failure_policy(connector_id)
         repeat_state = self.store.note_failure_repeat(
             connector_id, event.payload["watermark"], message,
             cadence_seconds=failure_cadence_seconds, backoff_seconds=failure_backoff_seconds,

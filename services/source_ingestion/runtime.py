@@ -984,7 +984,14 @@ class SourceIngestionRuntime:
         with startup.stage("dlq_spill_load", bytes=_file_size(self.DLQ_STORE_PATH)) as facts:
             self.dead_letter_queue = DeadLetterQueue(self.DLQ_STORE_PATH)
             facts["entries"] = self.dead_letter_queue.load_from_spill()
-        self.scheduler = IngestionScheduler(manager=self.manager, store=self.store, dead_letter_queue=self.dead_letter_queue)
+        def failure_policy(connector_id: str) -> tuple[int, int]:
+            schedule = self.schedule_config_store.get_schedule(connector_id)
+            return (schedule.interval_seconds if schedule else 3600, self.FRONTIER_BACKOFF_SECONDS)
+
+        self.scheduler = IngestionScheduler(
+            manager=self.manager, store=self.store, dead_letter_queue=self.dead_letter_queue,
+            failure_policy=failure_policy,
+        )
         self.replay_processor = DeadLetterReplayProcessor(schema_registry=SchemaRegistry())
         with startup.stage(
             "health_usage_requirement_stores",

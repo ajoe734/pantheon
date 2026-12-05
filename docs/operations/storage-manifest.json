@@ -505,7 +505,25 @@
    "readers": [
     "services/source_ingestion/runtime.py"
    ],
-   "task": "SOURCE-RECEIPT-STORAGE-REFS-BOUND-20261118"
+   "task": "SOURCE-RECEIPT-STORAGE-REFS-BOUND-20261118",
+   "associated_snapshots": [
+    {
+     "name": "<ingest_schedule_path>.failure_repeats.json",
+     "kind": "bounded JSON snapshot",
+     "writer": "services/source_ingestion/scheduler.py::JsonlIngestScheduleStore.note_failure_repeat / clear_failure_repeat",
+     "cadence": "Once per exhausted scheduled run; cleared after successful persisted ingestion. No new process, job or cadence. Retries grow exponentially from existing frontier backoff to source cadence; explicit manual retries remain explicit.",
+     "size": "One connector digest key plus two digests, saturated 64-bit count, last_seen_at, next_retry_at, and backoff_seconds: <512 bytes/connector; ~20 KiB for hosted-shape 39 connectors all failing.",
+     "count_at_hosted_scale": "<=39 current snapshots at 39 instances; hard maximum 1024 connector hashes.",
+     "growth_per_day": "0 steady-state file growth after current connectors populate; each retry replaces snapshot. Daily source with 60s initial backoff: <=12 ramp-up writes then <=1/day; all 39 daily-failing instances ~20 KiB/day steady rewrites, <=~240 KiB across ramp-up at full 39-entry size. Short cadence/manual attempts write more bytes but same cap.",
+     "cap": "1024 latest connector states; entire snapshot <=524288 bytes enforced on read/write. Atomic sibling .json.tmp <=524288 bytes; <=1 MiB combined. Reuses existing schedule lock.",
+     "cleanup": "Successful pipeline persistence removes connector state; failure write prunes entries unseen for 30 days and evicts oldest when the 1024 cap is reached. Fixed temp name is overwritten on next write and unlinked in finally. No timer cleanup; idle snapshot stays bounded. DLQ scan remains dedup authority after eviction.",
+     "bound_proof": {
+      "file": "services/source_ingestion/scheduler.py",
+      "contains": "FAILURE_REPEAT_MAX_BYTES = 512 * 1024"
+     },
+     "task": "COLLECTOR-NONMARKET-EMPTY-PARTIAL-RECOVERY-CONTRACT-20261204"
+    }
+   ]
   },
   {
    "bound_status": "unreviewed",
@@ -1069,10 +1087,10 @@
   },
   {
    "bound_status": "unreviewed",
-   "cap": "none verified in code",
-   "cleanup": "none found by the static inventory",
+   "cap": "Scheduled retry-exhausted failures: at most one new failure line per unresolved (connector, starting watermark, exact error), including frontier turnover and restart. Different errors/watermarks create new entries; record rejections and explicit replay/resolution status lines remain unchanged. Overall DLQ bytes/retention still unreviewed (RC3 WP3.1).",
+   "cleanup": "Existing rows retained byte-for-byte by this change; existing explicit replay and completed-frontier resolution still append status transitions. No automatic historical replay/deletion; global retention remains RC3 WP3.1.",
    "growth_driver": "append-only JSONL log or journal (inferred from the .jsonl name)",
-   "growth_per_day": "unmeasured: no hosted measurement yet (RC3 WP3.3)",
+   "growth_per_day": "One new scheduled failure line per distinct unresolved stuck point (0/day thereafter until resolved; satisfies <=1/point/day). Historical symptom: about 1000 dbnomics lines/day at ~81s sweeps, task brief 2026-12-04. Other DLQ growth remains unmeasured.",
    "kind": "jsonl",
    "name": "source_ingest_dlq.jsonl",
    "owner": "source_ingestion",
@@ -1080,7 +1098,9 @@
     "services/source_ingestion/runtime.py"
    ],
    "register_class": "RC3",
-   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)",
+   "cadence": "Existing ingestion attempts only; duplicate failures write repeat snapshot instead of another DLQ line; exponential retry cooldown capped by configured source cadence.",
+   "dedup_task": "COLLECTOR-NONMARKET-EMPTY-PARTIAL-RECOVERY-CONTRACT-20261204"
   },
   {
    "bound_proof": {

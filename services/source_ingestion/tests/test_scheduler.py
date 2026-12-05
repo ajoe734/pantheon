@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import json
 import os
 import sys
 import tempfile
@@ -171,3 +172,141 @@ def test_operator_stop_preservation_blocks_schedule_enable(client) -> None:
     failed = run_resp.json()["failed"]
     assert len(failed) == 1
     assert "disabled by explicit operator stop" in failed[0]["error"]
+
+
+def _failing_scheduler(tmp_path):
+    from services.foundation import DeadLetterQueue
+    from services.source_ingestion.connectors.base import SourceConnector
+    from services.source_ingestion.ingest_manager import IngestManager
+    from services.source_ingestion.scheduler import IngestionScheduler, JsonlIngestScheduleStore
+    manager = IngestManager()
+    manager.register_connector(SourceConnector(connector_id='repeat-poller', source_type='macro',
+                                               provider='test', license_scope='internal'))
+    store = JsonlIngestScheduleStore(tmp_path / 'ingest_schedule.jsonl')
+    dlq = DeadLetterQueue(tmp_path / 'source_ingest_dlq.jsonl')
+    dlq.load_from_spill()
+    return IngestionScheduler(manager=manager, store=store, dead_letter_queue=dlq, max_attempts=1)
+
+
+def _fail_repeat(scheduler, error='parse blocked', frontier='frontier-one'):
+    def fail(_):
+        raise ValueError(error)
+    return scheduler.run_once(connector_id='repeat-poller', fetch_batch=fail, trace_id='repeat-test',
+                              frontier_id=frontier, failure_cadence_seconds=86400, failure_backoff_seconds=60)
+
+
+def test_same_failure_deduplicates_across_frontiers_restart_and_preserves_spill(tmp_path):
+    scheduler = _failing_scheduler(tmp_path)
+    first = _fail_repeat(scheduler)
+    path = tmp_path / 'source_ingest_dlq.jsonl'
+    original_bytes = path.read_bytes()
+    for i in range(12):
+        scheduler = _failing_scheduler(tmp_path)  # real stores/queue reload each time
+        result = _fail_repeat(scheduler, frontier=f'frontier-{i}')
+        assert result.dlq_entries[0].entry_id == first.dlq_entries[0].entry_id
+        assert not result.audit_actions
+        state = scheduler.store.failure_repeat_state('repeat-poller')
+        assert state['count'] == i + 2
+        assert state['backoff_seconds'] == min(86400, 60 * 2 ** (i + 1))
+        assert state['last_seen_at'] and state['next_retry_at']
+    assert path.read_bytes() == original_bytes
+    assert len(path.read_text().splitlines()) == 1
+    assert scheduler.store.failure_repeat_path.stat().st_size < 512
+
+
+def test_changed_error_watermark_and_resolved_entry_write_new_dead_letters(tmp_path):
+    from dataclasses import replace
+    from services.foundation import DeadLetterStatus
+    from services.source_ingestion.scheduler import SourceWatermark
+    scheduler = _failing_scheduler(tmp_path)
+    _fail_repeat(scheduler)
+    _fail_repeat(scheduler, error='different error')
+    # Returning to an older unresolved error must still deduplicate it.
+    _fail_repeat(scheduler)
+    assert len(scheduler.dead_letter_queue.entries()) == 2
+    scheduler.store.update_watermark(SourceWatermark('repeat-poller', 'macro', 'moved', '2026-12-05T00:00:00Z'))
+    assert scheduler.store.failure_retry_at('repeat-poller') is None
+    _fail_repeat(scheduler)
+    assert len(scheduler.dead_letter_queue.entries()) == 3
+    entry = scheduler.dead_letter_queue.entries()[-1]
+    scheduler.dead_letter_queue.replace_entry(replace(entry, status=DeadLetterStatus.REPLAYED))
+    _fail_repeat(scheduler)
+    assert len(scheduler.dead_letter_queue.entries()) == 4
+
+
+def test_failure_repeat_state_is_count_byte_and_age_bounded_and_clears_on_success(tmp_path, monkeypatch):
+    from services.source_ingestion import scheduler as sched
+    store = _failing_scheduler(tmp_path).store
+    monkeypatch.setattr(store, 'FAILURE_REPEAT_MAX_CONNECTORS', 3)
+    monkeypatch.setattr(sched, '_utc_now', lambda: '2026-12-05T00:00:00Z')
+    for i in range(5):
+        state = store.note_failure_repeat(str(i), None, 'x' * 100000, cadence_seconds=30, backoff_seconds=60)
+        assert state['backoff_seconds'] == 30
+    assert len(json.loads(store.failure_repeat_path.read_text())) == 3
+    monkeypatch.setattr(sched, '_utc_now', lambda: '2027-01-05T00:00:00Z')
+    store.note_failure_repeat('new', None, 'new', cadence_seconds=30, backoff_seconds=60)
+    assert len(json.loads(store.failure_repeat_path.read_text())) == 1
+    store.clear_failure_repeat('new')
+    assert json.loads(store.failure_repeat_path.read_text()) == {}
+
+
+def test_scheduler_success_clears_repeat_state(tmp_path):
+    from services.source_ingestion.scheduler import IngestBatch
+    scheduler = _failing_scheduler(tmp_path)
+    _fail_repeat(scheduler)
+    result = scheduler.run_once(connector_id='repeat-poller', trace_id='success',
+                                fetch_batch=lambda _: IngestBatch(empty_ok=True, empty_reason='verified_no_data'))
+    assert result.run.status.value == 'completed'
+    assert scheduler.store.failure_repeat_state('repeat-poller') == {}
+
+
+def test_scheduled_repeat_cooldown_survives_terminal_frontier_and_health_recovers(client, monkeypatch):
+    from services.source_ingestion.scheduler import JsonlIngestScheduleStore
+    c, root, module = client
+    cid = 'repeat-cadence-source'
+    fetch = {'mode': 'static_records', 'fail_until_attempt': 100,
+             'failure_reason': 'same blocked poll', 'records': []}
+    configured = c.post('/api/source-ingest/connectors', json={
+        'connector': {'connector_id': cid, 'source_type': 'internal_note', 'provider': 'test',
+                      'license_scope': 'internal', 'metadata': {'tenant_id': 'tenant-dev'}},
+        'fetch': fetch})
+    assert configured.status_code == 201, configured.text
+    assert c.put(f'/api/source-ingest/connectors/{cid}/schedule',
+                 json={'interval_seconds': 86400, 'enabled': True}).status_code == 200
+    first = c.post('/api/source-ingest/run-scheduled').json()
+    assert first['summary']['total_failed'] == 1, first
+    frontier_id = first['failed'][0]['frontier']['frontier_id']
+    original_spill = module.runtime.DLQ_STORE_PATH.read_bytes()
+    state = module.runtime.store.failure_repeat_state(cid)
+    assert state['backoff_seconds'] == 300
+    assert module.runtime._connector_freshness_summary(cid)['is_due'] is False
+    assert JsonlIngestScheduleStore(module.runtime.SCHEDULE_STORE_PATH).failure_repeat_state(cid) == state
+    # Even a forced/exclusive controller sweep cannot bypass the durable cooldown.
+    immediate = c.post('/api/source-ingest/run-scheduled', json={'exclusive_connector_ids': [cid]}).json()
+    assert immediate['summary']['total_failed'] == immediate['summary']['total_ran'] == 0, immediate
+    assert module.runtime.DLQ_STORE_PATH.read_bytes() == original_spill
+    # An explicit frontier replay still works; repeating it exhausts the first
+    # frontier, but a new scheduled frontier shares the same repeat state/DLQ.
+    failed_again = c.post(f'/api/source-ingest/frontier/{frontier_id}/replay').json()
+    assert failed_again['run']['status'] == 'failed', failed_again
+    assert module.runtime.store.failure_repeat_state(cid)['backoff_seconds'] == 600
+    assert module.runtime.store.get_frontier(frontier_id).status == 'failed'
+    monkeypatch.setattr(module.runtime.store, 'failure_retry_at', lambda _: None)
+    next_frontier = c.post('/api/source-ingest/run-scheduled').json()
+    assert next_frontier['summary']['total_failed'] == 1, next_frontier
+    assert next_frontier['failed'][0]['frontier']['frontier_id'] != frontier_id
+    assert module.runtime.store.failure_repeat_state(cid)['backoff_seconds'] == 1200
+    assert module.runtime.DLQ_STORE_PATH.read_bytes() == original_spill
+    # Recover the original frontier: unchanged resolution mechanism handles the
+    # original entry, then clears repeat state and consecutive health failures.
+    fetch.update(fail_until_attempt=0, records=[{'source_id': 'recovered', 'title': 'recovered',
+                                               'content_ref': 'memory://repeat/recovered'}])
+    assert c.post('/api/source-ingest/connectors', json={
+        'connector': {'connector_id': cid, 'source_type': 'internal_note', 'provider': 'test',
+                      'license_scope': 'internal', 'metadata': {'tenant_id': 'tenant-dev'}},
+        'fetch': fetch}).status_code == 201
+    recovered = c.post(f'/api/source-ingest/frontier/{frontier_id}/replay').json()
+    assert recovered['run']['status'] == 'completed', recovered
+    assert module.runtime.store.failure_repeat_state(cid) == {}
+    assert module.runtime.source_health_store.get(cid).metadata['failure_count'] == 0
+    assert not module.runtime.dead_letter_queue.pending_entries()
