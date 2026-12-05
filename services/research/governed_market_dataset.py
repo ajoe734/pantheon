@@ -371,6 +371,19 @@ def _verify_pit_history(
         )
 
 
+def _raise_if_available_time_null(null_days: Mapping[Any, int]) -> None:
+    """A stored null ``available_time`` is a data defect, not a not-yet-available bar: refuse by name (days and
+    counts) instead of silently dropping the day. Nothing is filled or imputed; reuses the rows already read."""
+    if not null_days:
+        return
+    days = sorted(null_days, key=str)
+    shown = ", ".join(f"{d}={null_days[d]} row(s)" for d in days[:5])
+    more = f" (+{len(days) - 5} more days)" if len(days) > 5 else ""
+    raise GovernedMarketDatasetError(
+        "bars_available_time_missing",
+        f"{sum(null_days.values())} stored bar(s) on {len(days)} day(s) have a null available_time: {shown}{more}")
+
+
 def dataset_for(
     boundary: MarketBoundary, symbols: Sequence[str] | None = None, *, root: str | Path | None = None,
     strategy_id: str = "governed-market-dataset", env: Mapping[str, str] | None = None,
@@ -397,6 +410,7 @@ def dataset_for(
     cutoff = datetime.fromisoformat(boundary.as_of)
     records: list[dict[str, Any]] = []
     unavailable = 0
+    null_days: dict[Any, int] = {}
     for chunk in _chunks(wanted, _READ_CHUNK):
         rows = reader.read_range(
             chunk, boundary.window_start, boundary.window_end,
@@ -404,6 +418,9 @@ def dataset_for(
         for symbol in chunk:
             for r in rows[symbol]:
                 available = r.get("available_time")
+                if available is None:
+                    null_days[r["trade_date"]] = null_days.get(r["trade_date"], 0) + 1
+                    continue
                 if not isinstance(available, datetime) or available > cutoff:
                     unavailable += 1  # not point in time by its stored available_time: left out, never filled
                     continue
@@ -411,6 +428,7 @@ def dataset_for(
                     "instrument": symbol, "date": r["trade_date"], "open": r["open"], "high": r["high"],
                     "low": r["low"], "close": r["close"], "volume": r["volume"],
                     "traded_value": r["traded_value"], "available_time": _iso(available)})
+    _raise_if_available_time_null(null_days)
     if not records:
         raise GovernedMarketDatasetError("dataset_records_missing", f"no bar of {len(wanted)} symbols is available")
     if verify_pit_history:
@@ -492,6 +510,7 @@ def _resolve_symbol_sessions(
         cutoff = as_of
         records: list[dict[str, Any]] = []
         unavailable = 0
+        null_days: dict[Any, int] = {}
         seen: dict[str, int] = {s: 0 for s in wanted}
         warmup_seen: dict[str, int] = {s: 0 for s in wanted}
         cols = ["symbol", "trade_date", "open", "high", "low", "close", "volume", "traded_value", "available_time"]
@@ -502,6 +521,9 @@ def _resolve_symbol_sessions(
                     for r in rows[requested]:
                         seen[requested] += 1
                         available = r.get("available_time")
+                        if available is None:
+                            null_days[r["trade_date"]] = null_days.get(r["trade_date"], 0) + 1
+                            continue
                         if not isinstance(available, datetime) or available > cutoff:
                             unavailable += 1
                             continue
@@ -523,6 +545,9 @@ def _resolve_symbol_sessions(
                         for r in rows[requested]:
                             seen[requested] += 1
                             available = r.get("available_time")
+                            if available is None:
+                                null_days[r["trade_date"]] = null_days.get(r["trade_date"], 0) + 1
+                                continue
                             if not isinstance(available, datetime) or available > cutoff:
                                 unavailable += 1
                                 continue
@@ -533,6 +558,7 @@ def _resolve_symbol_sessions(
                                 "traded_value": r["traded_value"], "available_time": _iso(available)})
                     reader._meta_cache.clear()
                     reader._manifest_cache.clear()
+        _raise_if_available_time_null(null_days)
         missing = [s for s in wanted if seen[s] == 0]
         if missing:
             raise GovernedMarketDatasetError("symbols_not_in_store", ", ".join(missing[:5]))
