@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 import sys
+import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -41,6 +42,12 @@ from evolution_decision import (  # type: ignore
 
 
 INFRASTRUCTURE_SKIP_REASON = "infrastructure_incident"
+READER_BUDGET_DEFERRED_REASON = "binding_reader_budget_exhausted_deferred"
+# Scheduler HTTP budget (scheduler_worker timeout) and the PoolOwner single-call
+# ceiling. A reader call starts only when a worst-case call still fits.
+SWEEP_CALL_BUDGET_SECONDS = 30.0
+READER_CALL_CEILING_SECONDS = 15.0
+SWEEP_SAFETY_MARGIN_SECONDS = 5.0
 
 
 def is_infrastructure_incident(incident: IncidentCase) -> bool:
@@ -102,20 +109,33 @@ def run_daily_sweep(
     evaluator: ThresholdEvaluator | None = None,
     tenant_id: str = DEFAULT_TENANT_ID,
     binding_owner: Any | None = None,
+    clock: Any = time.monotonic,
 ) -> DailySweepResult:
-    """Create EvolutionDecision proposals for eligible incident triggers."""
+    """Create EvolutionDecision proposals for eligible incident triggers.
+
+    ``max_incidents`` bounds actionable candidates (those that would need a
+    new proposal and, when bound, a reader call). Already-linked, infrastructure
+    and cooldown-blocked incidents are skipped without consuming it, so an old
+    completed prefix cannot starve newer candidates. Reader calls are also
+    bounded by the scheduler's call budget; candidates past it are deferred
+    (retried on the next sweep), while unbound candidates continue.
+    """
     incidents = _select_incidents(
         incident_store=incident_store,
         incident_ids=incident_ids,
         include_closed=include_closed,
     )
-    if max_incidents is not None:
-        incidents = incidents[:max_incidents]
+    started = clock()
+    actionable = 0
+    scanned = 0
 
     classifier = evaluator or ThresholdEvaluator()
     items: list[SweepItem] = []
 
     for incident in incidents:
+        if max_incidents is not None and actionable >= max_incidents:
+            break
+        scanned += 1
         target_type = EvolutionTargetType.CANDIDATE_ARTIFACT.value
         target_id = incident.artifact_id
         if is_infrastructure_incident(incident):
@@ -169,9 +189,25 @@ def run_daily_sweep(
             )
             continue
 
+        actionable += 1
         try:
             persona_id = None
             if incident.persona_capital_binding_id:
+                if binding_owner is not None and (
+                    clock() - started + READER_CALL_CEILING_SECONDS
+                    > SWEEP_CALL_BUDGET_SECONDS - SWEEP_SAFETY_MARGIN_SECONDS
+                ):
+                    actionable -= 1  # deferred, not consumed; later unbound candidates continue
+                    items.append(
+                        SweepItem(
+                            incident_id=incident.incident_id,
+                            status="skipped",
+                            target_type=target_type,
+                            target_id=target_id,
+                            reason=READER_BUDGET_DEFERRED_REASON,
+                        )
+                    )
+                    continue
                 if binding_owner is None:
                     raise PersonaBindingAttributionError(
                         "binding_owner_unavailable",
@@ -216,7 +252,7 @@ def run_daily_sweep(
 
     return DailySweepResult(
         sweep_id=sweep_id,
-        scanned_incidents=len(incidents),
+        scanned_incidents=scanned,
         created_decisions=sum(1 for item in items if item.status == "created"),
         existing_decisions=sum(1 for item in items if item.status == "existing"),
         cooldown_blocked=sum(1 for item in items if item.status == "cooldown_blocked"),

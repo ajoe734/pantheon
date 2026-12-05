@@ -3805,4 +3805,48 @@ def test_sweep_lookup_count_respects_requested_cap_and_existing_decisions(monkey
     assert all(call[0] == "GET" and call[3] is None for call in calls)
     replay = client.post("/api/evolution/daily-sweep", json={"max_incidents": 2})
     assert replay.json()["existing_decisions"] == 2
-    assert len(calls) == 2
+    # Linked prefix is skipped without budget; the remaining candidate continues.
+    assert replay.json()["created_decisions"] == 1
+    assert len(calls) == 3
+
+
+def test_sweep_linked_prefix_does_not_starve_newer_candidate_across_ticks():
+    for index in range(2):
+        evo_main.incident_store.create_incident(_recorded_shape_incident(
+            f"inc-prefix-{index}", artifact_id=f"artifact-prefix-{index}",
+            persona_capital_binding_id=f"pcb-prefix-{index}"))
+    first = client.post("/api/evolution/daily-sweep", json={"max_incidents": 1}).json()
+    second = client.post("/api/evolution/daily-sweep", json={"max_incidents": 1}).json()
+    assert first["created_decisions"] == 1
+    assert second["created_decisions"] == 1
+    assert second["existing_decisions"] == 1
+    assert len(evo_main.store.list_all()) == 2
+
+
+def test_sweep_default_schedule_bounds_slow_reader_and_defers_rest():
+    from services.evolution.sweep import READER_BUDGET_DEFERRED_REASON, run_daily_sweep
+    for index in range(3):
+        evo_main.incident_store.create_incident(_recorded_shape_incident(
+            f"inc-slow-{index}", artifact_id=f"artifact-slow-{index}",
+            persona_capital_binding_id=f"pcb-slow-{index}"))
+    now = [0.0]
+    calls = []
+
+    class SlowOwner:
+        def resolve_binding_persona(self, binding_id, **kwargs):
+            calls.append(binding_id)
+            now[0] += 15.0  # worst-case PoolOwner call
+            return {"persona_id": "persona-test-owner"}
+
+    result = run_daily_sweep(
+        incident_store=evo_main.incident_store, decision_store=evo_main.store,
+        binding_owner=SlowOwner(), clock=lambda: now[0])  # no max_incidents: real schedule
+    assert len(calls) == 1
+    assert result.created_decisions == 1
+    assert [i.reason for i in result.items if i.status == "skipped"] == [READER_BUDGET_DEFERRED_REASON] * 2
+    # Resend continues with the deferred candidates.
+    now[0] = 0.0
+    again = run_daily_sweep(
+        incident_store=evo_main.incident_store, decision_store=evo_main.store,
+        binding_owner=SlowOwner(), clock=lambda: now[0])
+    assert again.existing_decisions == 1 and again.created_decisions == 1
