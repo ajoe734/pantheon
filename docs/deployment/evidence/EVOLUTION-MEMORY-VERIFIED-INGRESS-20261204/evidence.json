@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "task_id": "EVOLUTION-MEMORY-VERIFIED-INGRESS-20261204",
-  "owner": "Codex2",
-  "reviewer": "Antigravity",
+  "owner": "Claude",
+  "reviewer": "Claude2",
   "register_class": "RC2 WP2.3 / original MEMORY-WRITEBACK-WIRING-20261112 AC2 producer residual",
   "source_base": "56922d9d416082eb04de2627392aa11fbe77b313",
   "prior_delivery": {
@@ -18,8 +18,8 @@
   "changes": {
     "docker-compose.yml": "Evolution receives only the existing AUTO_CONSUMER_CAPITAL URL/token/file configuration through its existing own read-only dev-paper-evolution-tokens volume. No scheduler volume, proposer, gate, BFF or unrelated scheduler credentials added.",
     "scripts/issue_dev_paper_principals.py": "Add the existing AUTO_CONSUMER_CAPITAL_TOKEN to CONSUMER_FILES[evolution]. Existing runtime-manager / capital-reader subject, dev tenant, issuer/audience, TTL and issuance authority remain unchanged. No new credential profile or role is defined; no real credentials were read or issued during this task.",
-    "services/evolution/main.py": "Bound incident, published Postmortem and generic outbox admissions require the existing same-tenant binding lookup before storing a decision or successful receipt. Entirely absent reader returns retryable 503. Partial config, missing/unsafe/empty token file and upstream read/auth failures already map to 503 in PoolOwner. Generic linked-local incident/postmortem inputs merge their canonical binding/pool to prevent omission of metadata bypassing required verification. Unbound inputs remain valid; unverified claims are omitted. No historical repair or fingerprint relaxation.",
-    "services/evolution/sweep.py": "For new eligible bound incidents, resolve active binding Persona before put. Existing/cooldown/infrastructure checks run first. A rejected/unavailable attribution yields existing skipped item + recorded reason, no decision, and eligibility on a later sweep. Existing linked decisions are returned unchanged without a lookup.",
+    "services/evolution/main.py": "Bound incident, published Postmortem and generic outbox admissions require the existing same-tenant binding lookup before storing a decision or successful receipt. Entirely absent reader returns retryable 503. Partial config, missing/unsafe/empty token file and upstream read/auth failures already map to 503 in PoolOwner. Generic linked-local incident/postmortem inputs merge their canonical binding/pool to prevent omission of metadata bypassing required verification. Unbound inputs remain valid; unverified claims are omitted. No historical repair or fingerprint relaxation. A source-claimed Persona with no Capital binding returns 422, distinct from a truly unbound claim-free proposal, which stays valid.",
+    "services/evolution/sweep.py": "For new eligible bound incidents, resolve active binding Persona before put. Existing/cooldown/infrastructure checks run first. A rejected/unavailable attribution yields existing skipped item + recorded reason, no decision, and eligibility on a later sweep. Existing linked decisions are returned unchanged without a lookup. Scan order: completed/not-applicable (linked, infrastructure, cooldown) candidates are skipped without consuming max_incidents, so an old prefix cannot starve newer candidates across ticks. Default schedule (no max_incidents) bounds reader calls by the 30s call budget with 15s per-call ceiling and 5s margin; candidates past it are reported skipped with binding_reader_budget_exhausted_deferred and retried on the next sweep while unbound candidates continue.",
     "docs/operations/storage-manifest.json": "Required runtime-budget registration of the existing issuer output file in the evolution principal volume; no new writer implementation, store or recurring job."
   },
   "acceptance": [
@@ -74,6 +74,16 @@
       "command": "git diff --check",
       "exit_code": 0,
       "result": "passed"
+    },
+    {
+      "command": "/tmp/evolution-verified-venv/bin/python -m pytest -q services/evolution/test_evolution_service.py services/evolution/tests/test_postmortem_evolution_decision_e2e.py",
+      "exit_code": 0,
+      "result": "all service/e2e tests passed incl. test_sweep_linked_prefix_does_not_starve_newer_candidate_across_ticks and test_sweep_default_schedule_bounds_slow_reader_and_defers_rest"
+    },
+    {
+      "command": "/tmp/evolution-verified-venv312/bin/python -m pytest -q scripts/test_issue_dev_paper_principals.py",
+      "exit_code": 0,
+      "result": "109 passed (python3.11 venv fails an unrelated f-string syntax in a generated script; py3.12 required)"
     }
   ],
   "validation_environment": {
