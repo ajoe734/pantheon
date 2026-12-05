@@ -172,15 +172,15 @@
     }
   },
   "hosted_proof_pending": {
-    "status": "pending_first_serving_root_and_coordinator_ac2_decision",
-    "precondition": "Read-only check of /data/source-ingest/market_data_store/daily_bars_completion_state.json confirms last_run.survivorship_daily_bars_pending == 0 (all 502 daily_bars days summarized in place). Note: AC6 cold budget (<= 10 s, <= 100 MB) additionally requires the Source coordinator's AC2/AC7 storage decision for the ~518 MB of unkeyed auxiliary normalized run files; AC1 alone reduces hosted cold read from ~1.33 GB / 51.84 s to ~520 MB / ~29-31 s.",
+    "status": "pending_first_serving_root_and_fill_complete",
+    "precondition": "Read-only check of daily_bars_completion_state.json: last_run.survivorship_daily_bars_pending == 0 and no survivorship_failed dates. Operator-approved in-place fill by the existing bounded completer; no manual hosted write.",
     "read_only_probe_command": "docker run --rm --memory 1536m --cpus 2 --network none --read-only -v pantheon_source-ingest-data:/data/source-ingest:ro <served-research-image> python3 -m services.source_ingestion.survivorship_attestation /data/source-ingest/market_data_store --first-session 2024-11-11 --cold-budget-seconds 10 --cold-disk-budget-mb 100 --compare-full --require-complete --no-warm --omit-attestation",
     "acceptance_criteria": [
-      "cold_seconds <= 10.0 and cold_disk_read_mb <= 100.0 in a fresh process with --memory 1536m, --network none, --read-only, volume mounted ro (blocked on coordinator AC2/AC7 decision for ~518 MB unkeyed auxiliary run files; AC1 alone proves parity and eliminates 719 MB lineage)",
-      "full_comparison.flags_gaps_match == true and full_comparison.exact_match == true",
-      "includes_delisted == true and includes_suspended == true",
-      "Next natural template search after a Root restart attests within the 90 s limit"
-    ]
+      "(a) fresh-process cold read of 2024-11-11..latest settled session does no daily_bars lineage reads for summarised days; remaining time is the auxiliary datasets (~30 s idle projected)",
+      "(b) flags and gaps equal a use_summaries=False read of the same window (full_comparison.flags_gaps_match == true)",
+      "(c) next natural template search attests survivorship within the 90 s research timeout"
+    ],
+    "scope": "daily_bars part only (coordinator option C). Auxiliary datasets (AC2, auxiliary AC5, AC6 10 s / 100 MB targets) moved to a follow-up using KEYED_DATASETS."
   },
   "tests": {
     "commands": [
@@ -236,5 +236,11 @@
       "finding": "Verified in source: _start_daily_bars_completion enforces single-flight and COMPLETION_MIN_INTERVAL_SECONDS = 30.0 (line 561) by returning immediately without recording a pending rerun flag when a second daily bars batch lands while completion is running or within 30 s of _completion_last. The final batch of a burst can therefore remain unexamined by DailyBarsCompleter until the next batch triggers a new run (note: write-time survivorship_evidence is already written inline by DailyBarsStore.write_day regardless of completion throttling).",
       "action": "Recorded as residual finding for coordinator/register disposition; intentionally not modified in this task."
     }
+  ],
+  "review_fixes_option_c": [
+    "completion fill catches per-day exceptions and reports survivorship_failed, continuing",
+    "max_summary_days <= 0 disables the fill without stopped='days' and without skipping capture repair",
+    "attest_daily_bars_window re-checks the fast digest on read error and returns the retryable 'evidence changed during attestation' refusal; tests added",
+    "storage-manifest survivorship_evidence kind corrected to json"
   ]
 }

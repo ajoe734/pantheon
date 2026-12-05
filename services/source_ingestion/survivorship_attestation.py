@@ -163,6 +163,8 @@ def attest_daily_bars_window(root: str | Path, sessions: Sequence[str], *,
     """
     window: list[str] = []
     digest = None
+    fast_digest = None
+    resolved = None
     try:
         if isinstance(sessions, (str, bytes)) or not isinstance(sessions, Sequence):
             raise ValueError("sessions must be an exact list of ISO dates")
@@ -187,7 +189,7 @@ def attest_daily_bars_window(root: str | Path, sessions: Sequence[str], *,
             if any(s is None for s in canonical):
                 raise ValueError("symbols must contain qualified Taiwan codes")
             selected = frozenset(s.rsplit('.', 1)[0] + ('.TWSE' if s.endswith('.TW') else '.TPEx') for s in canonical)
-        root = Path(root).resolve()
+        root = resolved = Path(root).resolve()
         # Large manifests can themselves take >1 s to parse across 486 days.
         # The fast key checks every individual manifest/lineage file (size,
         # nanosecond mtime AND ctime) plus every auxiliary partition, without
@@ -251,6 +253,15 @@ def attest_daily_bars_window(root: str | Path, sessions: Sequence[str], *,
                     _WINDOW_CACHE.popitem(last=False)
         return result
     except Exception as exc:  # Public diagnostic reads must never escape into discovery.
+        if fast_digest is not None and resolved is not None:
+            # A concurrent write_day replacement can surface as a read error (e.g. DailyBarsCorrupt on a
+            # size check); if the signatures moved, this is a retryable race, not permanent corruption.
+            try:
+                changed = _window_evidence(resolved, window, manifest_contents=False)[0] != fast_digest
+            except Exception:
+                changed = False
+            if changed:
+                return _window_failure(window, "evidence changed during attestation; retry the window")
         return _window_failure(window, f"daily_bars window attestation refused: {type(exc).__name__}: {exc}",
                                digest=digest)
 

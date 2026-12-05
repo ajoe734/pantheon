@@ -1195,3 +1195,42 @@ def test_bounded_completion_fills_existing_daily_bars_survivorship_summaries_in_
     # Second pass is a complete no-op.
     r3 = completer.run(max_survivorship_days=2, capture_repair=False)
     assert r3["stopped"] is None and r3["progress"] == 0 and r3["survivorship_pending_total"] == 0
+
+
+def _stored_days_without_summary(tmp_path, dates):
+    store = DailyBarsStore(tmp_path)
+    for d in dates:
+        store.write_records(
+            [collector("2330", d, 1000.0, 1000.0, 1_000_000.0, available_time=f"{d}T06:40:31Z")],
+            ingest_run_id=f"r-{d}", default_market="TW",
+        )
+        mp = tmp_path / "daily_bars" / "_manifest" / f"date={d}.json"
+        m = json.loads(mp.read_text(encoding="utf-8"))
+        m.pop("survivorship_evidence", None)
+        mp.write_text(json.dumps(m), encoding="utf-8")
+    return store
+
+
+def test_survivorship_fill_failure_is_per_day_and_continues(tmp_path, monkeypatch):
+    dates = ["2026-11-18", "2026-11-19", "2026-11-20"]
+    store = _stored_days_without_summary(tmp_path, dates)
+    original = store.summarize_day_survivorship
+
+    def flaky(d):
+        if d == "2026-11-19":
+            raise RuntimeError("bad day")
+        return original(d)
+
+    monkeypatch.setattr(store, "summarize_day_survivorship", flaky)
+    report = DailyBarsCompleter(store).run(capture_repair=False)
+    assert report["survivorship_failed"] == ["2026-11-19"]
+    assert sorted(report["survivorship_daily_bars_summarized"]) == ["2026-11-18", "2026-11-20"]
+    assert report["survivorship_daily_bars_pending"] == 1
+
+
+def test_survivorship_fill_disabled_with_zero_days_does_not_stop(tmp_path):
+    store = _stored_days_without_summary(tmp_path, ["2026-11-18", "2026-11-19"])
+    report = DailyBarsCompleter(store).run(max_survivorship_days=0, capture_repair=False)
+    assert report["stopped"] != "days"
+    assert report["survivorship_daily_bars_summarized"] == []
+    assert report["survivorship_daily_bars_pending"] == 2

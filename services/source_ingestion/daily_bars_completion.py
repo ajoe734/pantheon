@@ -459,6 +459,9 @@ class DailyBarsCompleter:
             if report["stopped"]:
                 daily_pending += 1
                 continue
+            if max_summary_days <= 0:  # fill disabled: pending only, no stop, capture repair proceeds
+                daily_pending += 1
+                continue
             if done >= max_summary_days:
                 report["stopped"] = "days"
                 daily_pending += 1
@@ -468,7 +471,12 @@ class DailyBarsCompleter:
                 report["stopped"] = reason
                 daily_pending += 1
                 continue
-            res = self.store.summarize_day_survivorship(trade_date)
+            try:
+                res = self.store.summarize_day_survivorship(trade_date)
+            except Exception:
+                report.setdefault("survivorship_failed", []).append(trade_date)
+                daily_pending += 1
+                continue
             if res.get("written"):
                 report["survivorship_daily_bars_summarized"].append(trade_date)
                 done += 1

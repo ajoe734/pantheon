@@ -240,6 +240,31 @@ def test_changed_evidence_during_read_fails_closed(window_store, monkeypatch, sy
     assert "evidence changed" in result["delisted"]["reasons"][0]
 
 
+def test_rewrite_between_digest_and_read_is_retryable_not_corruption(window_store, monkeypatch):
+    from services.source_ingestion import candidate_pool_market_feed as feed
+    from services.source_ingestion.daily_bars_store import DailyBarsCorrupt
+
+    def raced(*args, **kwargs):
+        (window_store / "lineage" / f"date={S[0]}.json").write_text('{"runs":{}}')
+        raise DailyBarsCorrupt("status-only size check")
+
+    monkeypatch.setattr(feed, "_read_captures_from_daily_bars", raced)
+    result = att.attest_daily_bars_window(window_store, S)
+    assert not result["includes_delisted"] and not result["includes_suspended"]
+    assert "evidence changed during attestation; retry the window" in result["delisted"]["reasons"][0]
+    assert "DailyBarsCorrupt" not in result["delisted"]["reasons"][0]
+
+
+def test_unchanged_read_error_still_reports_refusal(window_store, monkeypatch):
+    from services.source_ingestion import candidate_pool_market_feed as feed
+
+    def boom(*args, **kwargs):
+        raise OSError("real failure")
+
+    monkeypatch.setattr(feed, "_read_captures_from_daily_bars", boom)
+    assert "real failure" in att.attest_daily_bars_window(window_store, S)["delisted"]["reasons"][0]
+
+
 def test_window_memo_is_bounded(window_store):
     for i in range(10):
         path = window_store / "lineage" / f"date={S[0]}.json"

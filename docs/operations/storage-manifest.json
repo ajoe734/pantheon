@@ -1279,7 +1279,7 @@
       "file": "services/source_ingestion/daily_bars_store.py",
       "contains": "SURVIVORSHIP_EVIDENCE_SCHEMA_VERSION = \"daily_bars_survivorship_evidence.v1\""
      },
-     "kind": "jsonl",
+     "kind": "json",
      "growth_driver": "One replaced per-day survivorship_evidence object inside existing daily_bars/_manifest/date=YYYY-MM-DD.json written inline by DailyBarsStore (existing file layout preserved; unkeyed auxiliary normalized datasets remain run-files-only per AC2/AC7 limitation)."
     }
    ]
