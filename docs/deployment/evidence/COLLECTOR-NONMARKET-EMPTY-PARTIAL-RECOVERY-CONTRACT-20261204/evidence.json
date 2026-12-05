@@ -1,0 +1,355 @@
+{
+  "task_id": "COLLECTOR-NONMARKET-EMPTY-PARTIAL-RECOVERY-CONTRACT-20261204",
+  "owner": "Codex2",
+  "reviewer": "Antigravity2",
+  "delivery_state": "source ready for independent exact-head review; not merged, deployed, or accepted",
+  "root_cause_class": "RC2 collector intake ordered traversal; market-data coordinator cb4f6795; existing register instance 2026-12-04 (register unchanged)",
+  "contract": {
+    "nonmarket": "Every source_type other than social/market: status=partial, zero items, reason fetch_failed/parse_failed/parse_zero (or fetch_failed:/parse_failed: details); traverse only after later same-source verified complete nonempty bundle. No source-id allowlist.",
+    "continuation": "Complete or resolved-empty verified prefix with records and remaining work sets existing continuation_pending; nonmarket uses existing controller selector/1s continuation pause. Unresolved partial/paused stays a barrier; social continuation behavior and market recovery unchanged.",
+    "dlq": "Reuse any unresolved scheduled failure with identical connector_id, exact starting watermark (None distinct from empty string), and exact error reason; do not append duplicate DLQ/audit. Same point after explicit resolution may create a new event. Existing DLQ bytes left untouched; explicit replay/completed-frontier resolution retains existing status-appending semantics.",
+    "retries": "Latest failure per connector in bounded atomic snapshot survives restart/frontier exhaustion. Exponential existing frontier backoff, capped by current configured cadence. Runtime freshness and scheduled enqueue/claims respect retry_at, including force/exclusive sweeps; direct/manual replay remains explicit. Watermark movement ignores old cooldown; successful persisted pipeline clears it and resets health failure_count to zero. Freshness snapshot projection accepts failure_retry_at as explicit optional input; all five runtime read paths obtain it at the store boundary if supported. Snapshot-only consumers and existing stores without a retry reader keep their previous freshness evidence and assertions.",
+    "unchanged": [
+      "configured.py verified no-new-data admission",
+      "social recovery and YouTube/other social holds",
+      "market partial/closure recovery",
+      "nonempty partial barriers",
+      "current incomplete boundary",
+      "hosted volumes and historical DLQ"
+    ],
+    "successor_recovery": "AC3 follow-through: new scheduled failure events and existing frontier claim records each carry a 64-hex starting_watermark_hash. Cross-frontier resolution requires both hashes and the exact payload watermark to agree, the same connector, validated failed/completed runs and durable run admission order. A completed frontier must name the successful recovery run. Failure-side provenance is never inferred or retrofitted onto an old event: legacy failures stay pending on successor success even at the same watermark. Exact-frontier explicit recovery keeps its existing contract. Earlier success cannot resolve a later failure (even within one second). None and empty watermark remain distinct. Original event/spill bytes remain intact; eligible new failures use existing resolution status/audit append semantics."
+  },
+  "hosted_inventory": {
+    "basis": "All deployed collector connector definitions in this exact checkout; hosted runtime enable/offering state must be verified by coordinator at serving Root; worker made no hosted reads. Includes source installed after 2026-12-04 brief.",
+    "connectors": [
+      {
+        "source_id": "collector-papers",
+        "source_type": "paper",
+        "branch": "nonmarket_empty_producer_failure",
+        "cadence_seconds": 86400,
+        "max_records": 500
+      },
+      {
+        "source_id": "collector-macro-dbnomics",
+        "source_type": "macro",
+        "branch": "nonmarket_empty_producer_failure",
+        "cadence_seconds": 86400,
+        "max_records": 500
+      },
+      {
+        "source_id": "collector-paper-arxiv",
+        "source_type": "paper",
+        "branch": "nonmarket_empty_producer_failure",
+        "cadence_seconds": 86400,
+        "max_records": 500
+      },
+      {
+        "source_id": "collector-paper-openalex",
+        "source_type": "paper",
+        "branch": "nonmarket_empty_producer_failure",
+        "cadence_seconds": 86400,
+        "max_records": 500
+      },
+      {
+        "source_id": "collector-paper-nber-rss",
+        "source_type": "paper",
+        "branch": "nonmarket_empty_producer_failure",
+        "cadence_seconds": 86400,
+        "max_records": 500
+      },
+      {
+        "source_id": "collector-tw-threads",
+        "source_type": "social",
+        "branch": "social_failed_attempt_existing",
+        "cadence_seconds": 21600,
+        "max_records": 50
+      },
+      {
+        "source_id": "collector-tw-instagram-popular",
+        "source_type": "social",
+        "branch": "social_hold_existing",
+        "cadence_seconds": 86400,
+        "max_records": 50
+      },
+      {
+        "source_id": "collector-tw-cmoney-forum",
+        "source_type": "social",
+        "branch": "social_hold_existing",
+        "cadence_seconds": 21600,
+        "max_records": 50
+      },
+      {
+        "source_id": "collector-tw-ptt-stock",
+        "source_type": "social",
+        "branch": "social_failed_attempt_existing",
+        "cadence_seconds": 21600,
+        "max_records": 50
+      },
+      {
+        "source_id": "collector-youtube-finance",
+        "source_type": "social",
+        "branch": "social_hold_existing",
+        "cadence_seconds": 86400,
+        "max_records": 50
+      },
+      {
+        "source_id": "collector-news-rss",
+        "source_type": "news",
+        "branch": "nonmarket_empty_producer_failure",
+        "cadence_seconds": 3600,
+        "max_records": 500
+      },
+      {
+        "source_id": "collector-gdelt",
+        "source_type": "news",
+        "branch": "nonmarket_empty_producer_failure",
+        "cadence_seconds": 3600,
+        "max_records": 500
+      },
+      {
+        "source_id": "collector-tw-macro-cbc",
+        "source_type": "macro",
+        "branch": "nonmarket_empty_producer_failure",
+        "cadence_seconds": 86400,
+        "max_records": 500
+      },
+      {
+        "source_id": "collector-tw-macro-ndc",
+        "source_type": "macro",
+        "branch": "nonmarket_empty_producer_failure",
+        "cadence_seconds": 2678400,
+        "max_records": 500
+      },
+      {
+        "source_id": "collector-tw-macro-dgbas",
+        "source_type": "macro",
+        "branch": "nonmarket_empty_producer_failure",
+        "cadence_seconds": 2678400,
+        "max_records": 500
+      },
+      {
+        "source_id": "collector-tw-twse-t86",
+        "source_type": "market",
+        "branch": "market_existing",
+        "cadence_seconds": 86400,
+        "max_records": 500
+      },
+      {
+        "source_id": "collector-tw-twse-price-history",
+        "source_type": "market",
+        "branch": "market_existing",
+        "cadence_seconds": 600,
+        "max_records": 1000
+      },
+      {
+        "source_id": "collector-tw-tpex-price-history",
+        "source_type": "market",
+        "branch": "market_existing",
+        "cadence_seconds": 600,
+        "max_records": 1000
+      },
+      {
+        "source_id": "collector-tw-twse-index-breadth",
+        "source_type": "market",
+        "branch": "market_existing",
+        "cadence_seconds": 86400,
+        "max_records": 500
+      },
+      {
+        "source_id": "collector-tw-trading-holidays",
+        "source_type": "market",
+        "branch": "market_existing",
+        "cadence_seconds": 86400,
+        "max_records": 500
+      },
+      {
+        "source_id": "collector-tw-trading-suspension",
+        "source_type": "market",
+        "branch": "market_existing",
+        "cadence_seconds": 86400,
+        "max_records": 500
+      },
+      {
+        "source_id": "collector-tw-corporate-actions",
+        "source_type": "market",
+        "branch": "market_existing",
+        "cadence_seconds": 86400,
+        "max_records": 1000
+      },
+      {
+        "source_id": "collector-tw-twse-taiex-history",
+        "source_type": "market",
+        "branch": "market_existing",
+        "cadence_seconds": 86400,
+        "max_records": 500
+      },
+      {
+        "source_id": "collector-library-books",
+        "source_type": "paper",
+        "branch": "nonmarket_empty_producer_failure",
+        "cadence_seconds": 2678400,
+        "max_records": 500
+      }
+    ]
+  },
+  "catchup": {
+    "basis": "Task brief read-only hosted facts 2026-12-04: 40 complete x60 rows after run-20261124T182042Z, and later empty run-20261126T061940Z. No worker hosted mutation.",
+    "max_records": 500,
+    "minimum_pulls": 5,
+    "calculation": "ceil(40*60/500)=5 pulls; empty partials consume zero output capacity. Old daily cadence needs four further days after first pull; verified nonmarket continuation now uses existing 1s pause.",
+    "fixture": "test_dbnomics_ten_day_backlog_crosses_both_empty_failures_in_five_pulls: 2400 unique macro records, 5 pulls, both partials resolved, exact newest complete cursor.",
+    "hosted_time_budget_seconds": 600,
+    "timing_assumptions": "10-minute acceptance target from serving switch for this frozen 2400-row backlog: 5 pulls at existing measured ~81s sweep turnaround <=405s plus startup/selection headroom. Existing 1s continuation pause should reduce that. 15s transport deadline or fleet contention may split into more pulls; probe reports actual catchup latency and fails >600s rather than claiming a hosted bound from local fixtures."
+  },
+  "runtime_budget": {
+    "manifest_entry": "ingest_schedule.jsonl associated_snapshots[<ingest_schedule_path>.failure_repeats.json] plus source_ingest_dlq.jsonl",
+    "snapshot_max_connectors": 1024,
+    "snapshot_max_bytes": 524288,
+    "transient_max_bytes_including_atomic_temp": 1048576,
+    "hosted_scale": "39 instances -> <20KiB snapshot if all fail; one latest fixed-size hash/count/time state per connector, <512 bytes each. Saturated count <=2^63-1.",
+    "growth": "No append-only repeat log. 0 steady-state snapshot growth; existing failed attempts overwrite it, success removes connector entry. Daily source steady <=1 rewrite/day after exponential ramp (12 levels from 60s to86400s). Shorter cadence or explicit manual attempts can write more bytes but cap unchanged. DLQ: <=1 new failure line per unresolved stuck point (0/day repeats), different points remain separate.",
+    "cleanup": "Success removes connector; on failure write prune unseen >=30d and evict oldest at1024; temp overwritten on next write and removed finally. Idle file remains bounded. No new process, recurring job, or schedule.",
+    "global_dlq_cap": "Overall DLQ retention/bytes still RC3 WP3.1; this task only deduplicates recurring scheduled failures.",
+    "frontier_correlation": {
+      "writer": "Existing CrawlFrontierItem journal records only: one optional 64-hex starting_watermark_hash; no new file, record type, process, job, or cadence. Captured under existing schedule-store claim lock; scheduled/replay runtime serializes source execution.",
+      "size_and_count": "At most 100 additional serialized bytes per existing frontier record, independent of watermark length. One scalar per frontier, replaced on each claim, preserved on completion; no list of attempts or DLQ ids. At 39 current connectors, 39 current claimed-frontier hashes add <3.9KB of serialized state (historic frontier count remains the existing journal responsibility).",
+      "growth_per_day": "<=100 bytes times existing frontier journal rows/day. A normal queued/claimed/completed pull adds <=300 bytes; e.g. 39 daily pulls <=11.7KB/day. At the incident rate ~1000 failed attempts/day, <=400KB/day incremental bytes allowing four existing frontier rows/attempt; source-cadence backoff reduces a continuously stuck daily source to <=400B/day after ramp. Continuation follows existing fleet throughput, no additional journal rows are emitted for correlation.",
+      "cap_and_cleanup": "64 hex chars per claim field; no attempt history. Hash is overwritten at retry, survives success for crash compensation, and follows existing frontier journal lifecycle. Existing frontier journal retention/cardinality is not newly capped by this task; remains RC3 WP3.1 residual. Compensation uses existing journal projections and returns before scanning completed frontiers if no unresolved scheduled failures exist."
+    },
+    "failure_event_correlation": {
+      "writer": "Existing scheduled_run_failed event payload only; one 64-hex starting_watermark_hash for new failures. No extra event, process, job, snapshot or cadence.",
+      "size_and_count": "<=100 bytes per event, <3.9KB for 39 newly stuck connectors. Scalar does not scale with watermark length; resolution revisions retain it.",
+      "growth_per_day": "<=100B times distinct new failed points/day; 0 duplicate-event bytes/day. 39 newly failed points <=3.9KB/day, plus <=100B per existing resolution revision. Overall distinct-point and DLQ cardinality remain RC3 WP3.1.",
+      "cap_and_cleanup": "64 hex characters per event, follows existing DLQ lifecycle. Legacy rows are never backfilled; new cross-frontier recovery requires explicit failure-side provenance."
+    }
+  },
+  "validation": {
+    "previous_round_4760": {
+      "head": "4760fa30e719204c5656c00ddeb9c40ca3589493",
+      "evidence_sha256": "3008c04ef723e86103ca3f61beff39ff4e759c56552dc74f2be82af0f333007a",
+      "reference": "git show 4760fa30e719204c5656c00ddeb9c40ca3589493:docs/deployment/evidence/COLLECTOR-NONMARKET-EMPTY-PARTIAL-RECOVERY-CONTRACT-20261204/evidence.json",
+      "summary": "Historical only: collector/scheduler/pipeline 492 passed/2 skipped; core12/original2/controller9. Initial combined timeout124 was NOT PASSED. Prior head failed legacy preservation and freshness and is superseded by this repair."
+    },
+    "freshness_and_admission": {
+      "command": "timeout 60 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_scheduler.py services/source_ingestion/tests/test_chip_readback_published_session_freshness.py services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py -q --tb=short",
+      "exit_status": 0,
+      "result": "92 passed in 7.97s; original freshness assertions unchanged. Two initial new-fixture setup failures omitted required runtime constants; fixed fixture then reran entire batch. Terminal output and exit status collected."
+    },
+    "formal_failed_source_files": {
+      "command": "timeout 180 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py services/source_ingestion/tests/test_chip_readback_published_session_freshness.py services/source_ingestion/tests/test_source_observed_from_runs.py services/source_ingestion/test_service.py services/source_ingestion/tests/test_finmind_fundamentals_freshness.py services/source_ingestion/tests/test_finmind_fundamentals_readback_source_age.py -q --tb=short",
+      "exit_status": 0,
+      "result": "196 passed, 2 skipped in 44.35s. All four files named by FAILED lines in Branch CI 47468808074/job/145512292996 are included unchanged, plus fundamental regressions. Existing optional fixture skips and Starlette deprecation only. Terminal output and exit status collected."
+    },
+    "collector_regression": {
+      "command": "timeout 240 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_collector_bundle_connector.py services/source_ingestion/tests/test_collector_partial_bundle_resolution.py services/source_ingestion/tests/test_collector_empty_attempt_recovery.py services/source_ingestion/tests/test_collector_paused_recovery.py services/source_ingestion/tests/test_collector_outcome_truth.py -q --tb=short",
+      "exit_status": 0,
+      "result": "377 passed, 1 skipped in 91.97s. Terminal output and exit status collected."
+    },
+    "scheduler_runtime_and_bounded": {
+      "command": "timeout 60 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_scheduler.py services/source_ingestion/tests/test_bounded_ingestion.py -q --tb=short",
+      "exit_status": 0,
+      "result": "27 passed in 6.88s. Runtime optimized sweep, new/historical failure isolation, direct/sweep after reload and explicit retry input without store I/O. Terminal output and exit status collected."
+    },
+    "core_recovery": {
+      "command": "timeout 60 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_scheduler.py -k 'actual_frontier_failure_closeout or successor_dlq_resolution or earlier_success' -q --tb=short",
+      "exit_status": 0,
+      "result": "13 passed, 10 deselected in 2.55s; core pipeline without runtime monkeypatch. Terminal output and exit status collected."
+    },
+    "original_reproducer_and_bounded": {
+      "command": "timeout 60 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_bounded_ingestion.py /tmp/collector-rollover-original-proof.py -q --tb=short",
+      "exit_status": 0,
+      "result": "6 passed in 1.58s; original same-frontier and cross-frontier controls unchanged. Terminal output and exit status collected."
+    },
+    "controller_recovery": {
+      "command": "timeout 60 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_controller_worker.py -k 'explicit_frontier_recovery or terminal_readback_reconciles_frontier' -q --tb=short",
+      "exit_status": 0,
+      "result": "9 passed, 215 deselected in 2.95s. Terminal output and exit status collected."
+    },
+    "scheduled_and_pipeline_regression": {
+      "command": "timeout 300 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_scheduled_connector.py services/source_ingestion/tests/test_pipeline_snapshot_dataset_isolation.py -q --tb=short",
+      "exit_status": 0,
+      "result": "91 passed, 1 skipped in 144.26s. Terminal output and exit status collected."
+    },
+    "legacy_before_upgrade": {
+      "proof_source": "/tmp/pantheon-collector-legacy-proof.KoWDE1/check_legacy.py",
+      "python": "from datetime import datetime, timedelta, timezone\nfrom pathlib import Path\nfrom types import SimpleNamespace\nimport sys\n\nfrom services.foundation import DeadLetterQueue\nfrom services.source_ingestion import IngestManager\nfrom services.source_ingestion.connectors import SourceEvidenceError, SourceRecord\nfrom services.source_ingestion.pipeline import IngestPipelineService\nfrom services.source_ingestion.scheduler import IngestBatch, IngestionScheduler, JsonlIngestScheduleStore\nfrom services.source_ingestion.tests.test_bounded_ingestion import _connector\n\nphase, state = sys.argv[1], Path(sys.argv[2])\nconnector_id = \"fixture-legacy-recovery\"\nmanager = IngestManager()\nmanager.register_connector(_connector(connector_id))\nqueue = DeadLetterQueue(state / \"dlq.jsonl\")\nstore = JsonlIngestScheduleStore(state / \"schedule.jsonl\")\nscheduler = IngestionScheduler(manager=manager, store=store, dead_letter_queue=queue, max_attempts=1)\naudit = []\npipeline = IngestPipelineService(SimpleNamespace(\n    store=store, dead_letter_queue=queue, scheduler=scheduler, _append_audit_actions=audit.extend,\n))\n\ndef fail(_watermark):\n    raise SourceEvidenceError(\"legacy failure before candidate activation\")\n\ndef succeed(_watermark):\n    return IngestBatch(records=[SourceRecord(\n        source_id=\"src-fixture-later\", connector_id=connector_id, source_type=\"internal_note\",\n        title=\"Later successful poll\", content_ref=\"memory://fixture/later-poll\",\n    )], next_watermark=\"2026-07-14T10:00:00Z\")\n\ndef run(frontier, fetch):\n    now = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()\n    claim = store.claim_frontier(frontier.frontier_id, now=now)\n    return scheduler.run_once(connector_id=connector_id, frontier_id=claim.frontier_id,\n                              trace_id=f\"trace-{phase}\", fetch_batch=fetch)\n\nif phase == \"seed\":\n    old = store.enqueue_frontier(connector_id=connector_id, max_attempts=1)\n    failure = run(old, fail)\n    terminal = store.fail_frontier(old.frontier_id, error=\"legacy failure\", backoff_seconds=60,\n                                   ingest_run_id=failure.run.ingest_run_id)\n    assert terminal.status == \"failed\"\n    pending = queue.pending_entries(tag_filter=\"retry_exhausted\")\n    assert len(pending) == 1\n    print({\"legacy_pending\": pending[0].entry_id, \"old_frontier\": old.frontier_id, \"old_claim\": getattr(terminal,\"starting_watermark_hash\", None)})\nelif phase == \"candidate\":\n    queue.load_from_spill()\n    original = queue.pending_entries(tag_filter=\"retry_exhausted\")\n    assert len(original) == 1\n    old_id = original[0].event.payload[\"frontier_id\"]\n    old = store.get_frontier(old_id)\n    assert old.status == \"failed\" and old.starting_watermark_hash is None\n    new = store.enqueue_frontier(connector_id=connector_id)\n    assert new.frontier_id != old_id\n    success = run(new, succeed)\n    assert success.run.status.value == \"completed\"\n    store.complete_frontier(new.frontier_id, ingest_run_id=success.run.ingest_run_id)\n    resolutions = pipeline.resolve_pending_dlq_for_recovery(\n        frontier_id=new.frontier_id, connector_id=connector_id, recovery_ingest_run_id=success.run.ingest_run_id)\n    pipeline.resolve_pending_dlq_for_completed_frontiers()\n    pending = queue.pending_entries(tag_filter=\"retry_exhausted\")\n    print({\"legacy_pending_before\": original[0].entry_id, \"legacy_pending_after\": [e.entry_id for e in pending],\n           \"direct_resolution\": resolutions, \"old_frontier\": old_id, \"new_frontier\": new.frontier_id})\n    assert [e.entry_id for e in pending] == [original[0].entry_id]\nelse:\n    raise ValueError(phase)\n",
+      "method": "On fresh state dirs run unchanged script seed with pre-review dev f3e1ef832 sources, then candidate with task sources. Verified baseline scheduler.py/pipeline.py/runtime.py bytes against git show f3e1ef832. Checked services.__file__ points to requested source root. Repeated on a second fresh state dir with runtime imported before candidate to exercise optimized sweep override.",
+      "exit_status": 0,
+      "result": "Both core and optimized runtime cases leave exactly the original legacy DLQ pending; direct_resolution=[]; no retries of old frontier. In-repo legacy-failure negative test additionally asserts unchanged DLQ bytes and zero recovery audits. Positive new-data controls still recover same/cross frontier including clean successor and reload."
+    },
+    "static_checks": {
+      "commands": [
+        "python3 scripts/check_storage_manifest.py",
+        "python3 -m compileall -q services/source_ingestion/scheduler.py services/source_ingestion/pipeline.py services/source_ingestion/runtime.py",
+        "git diff --check"
+      ],
+      "exit_status": 0,
+      "result": "389 entries, 4 waivers, 0 failures; compile and whitespace pass."
+    },
+    "exact_head_ci": {
+      "binding": "Final handoff must bind PR #8472 exact head, current base, and this committed manifest. Owner records terminal GitHub run/job links and exit conclusions in canonical handoff; no old-head CI result is used as final-head evidence.",
+      "query": "gh pr view 8472 --json headRefOid,statusCheckRollup,autoMergeRequest",
+      "source_step": "Branch CI Gate / Smoke acceptance / Run source ingestion tests: scripts/ci_source_ingestion_test_shards.py --shards 4 --max-test-seconds 300"
+    },
+    "current_summary": "Disjoint collector/scheduler-bounded/scheduled-pipeline batches: 495 passed, 2 skipped. Unchanged formal failed source files plus fundamental freshness: 196 passed, 2 skipped. Core recovery 13, original reproducer/bounded 6 and controller recovery 9 also pass. Unchanged pre-upgrade seed/new-candidate script preserves legacy DLQ in core and runtime sweeps.",
+    "ci_evidence_size_repair": {
+      "run": "https://github.com/ajoe734/pantheon/actions/runs/47471914328",
+      "head": "f1a4a49dc9448dc86f5e8b2ea9209a83914be27e",
+      "result": "Runtime mirror guard failed diff budget: evidence 430 added lines exceeds per-file 400-line cap. Smoke and service legs were skipped, NOT PASSED. Replaced bulky historical validation with immutable commit reference and SHA256; source/test bytes unchanged. Final-head CI must rerun."
+    }
+  },
+  "hosted_acceptance": {
+    "status": "pending coordinator after first serving Root; source review/merge is not hosted acceptance",
+    "required": [
+      "dbnomics passes both failed partials and baseline newest complete cursor within600s",
+      "failure_count=0",
+      "no new dbnomics failure entry for24h",
+      "<=1 new failure per stuck point for every connector;0 duplicate of unresolved baseline points",
+      "post-2026-11-24 collector_macro_series rows"
+    ],
+    "release_identity": "Coordinator must bind serving Root manifest SHA and all expected healthy component versions to probe outputs."
+  },
+  "hosted_probe": {
+    "execution": "Coordinator runs on current dev source-ingest container resolved from current hosted manifest; no runtime/store constructors or status mutations. Reads journals and normalized partitions, baseline optionally guarded GETs latest complete collector metadata. stdout only; timeout30 around each invocation. Capture baseline at switch, catchup within600s, final at>=24h.",
+    "command_template": "python3 -c 'import json; print(json.load(open(\"docs/deployment/evidence/COLLECTOR-NONMARKET-EMPTY-PARTIAL-RECOVERY-CONTRACT-20261204/evidence.json\"))[\"hosted_probe\"][\"python\"])' | timeout 30 docker exec -i \"$SOURCE_INGEST_CONTAINER\" python - --phase baseline --switch-at \"$SWITCH_AT\"",
+    "followup": "Use the same extraction command and container for --phase catchup / --phase 24h, --switch-at \"$SWITCH_AT\" --baseline-json \"$BASELINE_JSON\". Capture the baseline JSON outside product volumes. --expected-newest may supply the coordinator verified frozen complete cursor instead of remote GET.",
+    "python": "import argparse, gzip, hashlib, json, os, sys\nfrom collections import Counter\nfrom datetime import datetime, timezone\nfrom pathlib import Path\n\np = argparse.ArgumentParser(description='Read-only nonmarket catch-up and 24h DLQ probe; never imports runtime/store constructors')\np.add_argument('--phase', choices=('baseline', 'catchup', '24h'), required=True)\np.add_argument('--switch-at', required=True)\np.add_argument('--baseline-json')\np.add_argument('--expected-newest', help='Optional frozen collector cursor; baseline otherwise verifies latest complete metadata over guarded GET')\na = p.parse_args()\ndef dt(v): return datetime.fromisoformat(v.replace('Z', '+00:00'))\ndef read_rows(path):\n    opener = gzip.open if path.suffix == '.gz' else open\n    with opener(path, 'rt', encoding='utf-8') as f:\n        for line in f:\n            if line.strip():\n                if not line.endswith('\\n'): break  # live append tail is not durable yet\n                yield json.loads(line)\nroot = Path(os.environ.get('SOURCE_INGEST_DATA_DIR', '/tmp/pantheon/source-ingest'))\ndef path(env, name): return Path(os.environ.get(env, str(root / name)))\nconfigs = {}\nfor row in read_rows(path('SOURCE_INGEST_CONNECTOR_STORE_PATH', 'connector_config.jsonl')):\n    if row.get('record_type') == 'connector_config':\n        config = row['payload']; configs[config['connector']['connector_id']] = config\nsource = 'collector-macro-dbnomics'\ncids = {cid for cid, c in configs.items()\n        if (c.get('fetch', {}).get('adapter_config', {}).get('source_id') == source\n            or c['connector'].get('metadata', {}).get('definition_id') == source)}\nassert cids, 'dbnomics connector missing'\nwatermarks = {}; receipts = {}\nfor row in read_rows(path('SOURCE_INGEST_STORE_PATH', 'ingest_schedule.jsonl')):\n    payload = row.get('payload', {})\n    if row.get('record_type') == 'source_watermark' and payload.get('connector_id') in cids:\n        watermarks[payload['connector_id']] = payload\n    elif row.get('record_type') == 'ingest_receipt' and payload.get('connector_id') in cids:\n        receipts[payload['ingest_run_id']] = payload\nhealth = {}\nfor row in read_rows(path('SOURCE_INGEST_HEALTH_STORE_PATH', 'source_health.jsonl')):\n    if row.get('source_id') in cids: health[row['source_id']] = row\nentries = {}\nfor row in read_rows(path('SOURCE_INGEST_DLQ_PATH', 'source_ingest_dlq.jsonl')):\n    entries[row['entry_id']] = row  # status revisions do not count as a second failure\n\ndef point(row):\n    payload = row['event']['payload']\n    return hashlib.sha256(json.dumps([payload.get('connector_id'), payload.get('watermark'), row['reason']], sort_keys=True).encode()).hexdigest()\nfailed = [e for e in entries.values() if e['event'].get('event_type') == 'source_ingestion.scheduled_run_failed']\nnew = [e for e in failed if dt(e['rejected_at']) >= dt(a.switch_at)]\npoints = Counter(point(e) for e in new)\nnew_dbnomics = sum(e['event']['payload'].get('connector_id') in cids for e in new)\nexpected = a.expected_newest\nif a.phase == 'baseline' and expected is None:\n    from services.source_ingestion.connectors.collector_bundle import HttpBundleTransport, collector_host, verify_bundle, MAX_JSON_BYTES\n    transport = HttpBundleTransport(collector_host())\n    index = json.loads(transport.read('bundles/index.json', max_bytes=MAX_JSON_BYTES))\n    for entry in sorted((e for e in index['bundles'] if e['source_id'] == source),\n                        key=lambda e: (e['finished_at'], e['run_id']), reverse=True):\n        bundle = verify_bundle(transport, expected_source_id=source, entry=entry, item_window=(0, 0))\n        if bundle.status == 'complete' and bundle.items:\n            expected = bundle.cursor; break\n    assert expected, 'no verified complete nonempty collector boundary'\nbaseline = json.loads(a.baseline_json) if a.baseline_json else {}\nexpected = expected or baseline.get('expected_newest')\nreport = {'phase': a.phase, 'observed_at': datetime.now(timezone.utc).isoformat(), 'switch_at': a.switch_at,\n          'expected_newest': expected, 'connector_ids': sorted(cids),\n          'watermarks': {cid: v['value'] for cid, v in watermarks.items()},\n          'failure_counts': {cid: v.get('metadata', {}).get('failure_count') for cid, v in health.items()},\n          'new_dbnomics_dead_letters': new_dbnomics, 'max_new_failures_per_point': max(points.values(), default=0)}\nif a.phase == 'baseline':\n    report['unresolved_points'] = sorted({point(e) for e in failed if e['status'] in ('pending', 'replay_failed', 'schema_rejected') and dt(e['rejected_at']) < dt(a.switch_at)})\nelse:\n    assert baseline and baseline['switch_at'] == a.switch_at and expected, 'matching baseline required'\n    assert set(watermarks) == cids and all(v['value'] >= expected and '|items=' not in v['value'] for v in watermarks.values()), report\n    assert all('#run-20261124T182042Z' not in v['value'] and '#run-20261126T061940Z' not in v['value'] for v in watermarks.values()), report\n    assert set(health) == cids and all(v.get('metadata', {}).get('failure_count') == 0 for v in health.values()), report\n    completed = [r for r in receipts.values() if r.get('status') == 'completed' and (r.get('watermark') or '') >= expected]\n    assert completed, 'no completed receipt reaches baseline newest bundle'\n    reached = min(dt(r.get('finished_at') or r['started_at']) for r in completed)\n    report['catchup_seconds_from_switch'] = (reached - dt(a.switch_at)).total_seconds()\n    assert report['catchup_seconds_from_switch'] <= 600, report\n    normalized = Path(os.environ.get('SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT', str(root / 'market_data_store'))) / 'normalized' / 'collector_macro_series'\n    found = None\n    for file in sorted(normalized.glob('date=*/*.jsonl*'), reverse=True):\n        if file.parent.name > 'date=2026-11-24':\n            for row in read_rows(file):\n                if row.get('connector_id') in cids and row.get('metadata', {}).get('available_time', '')[:10] > '2026-11-24':\n                    found = str(file.relative_to(normalized)); break\n        if found: break\n    assert found, 'no post-2026-11-24 collector_macro_series row'\n    report['post_20261124_normalized_partition'] = found\n    assert new_dbnomics == 0 and max(points.values(), default=0) <= 1, report\n    if a.phase == '24h':\n        assert (datetime.now(timezone.utc) - dt(a.switch_at)).total_seconds() >= 86400, '24h window still pending'\n        assert not (set(points) & set(baseline['unresolved_points'])), 'new failure duplicates a pre-switch unresolved point'\nprint(json.dumps(report, sort_keys=True))\n"
+  },
+  "residual_findings": [
+    {
+      "class": "RC3 WP3.1",
+      "finding": "Global DLQ retention, distinct-point cardinality and existing frontier-journal cardinality remain RC3 WP3.1. This patch adds bounded 64-hex scalars to existing frontier rows and new failure events. Historical DLQ source rows remain byte-for-byte intact and lack failure-side correlation, so successor success never automatically settles them. Unrelated sources/watermarks and unverifiable runs also stay unresolved. Legacy backlog disposition remains coordinator/operator owned; no historical bulk resolution is authorized."
+    },
+    {
+      "class": "RC2 collector intake",
+      "finding": "Runtime inventory and 600s/24h proof require coordinator after first serving Root. More arriving bundles, transport deadlines or fleet contention can increase the five-pull fixture count; acceptance probe measures rather than assumes hosted success."
+    }
+  ],
+  "scope_composition": {
+    "additional_required_files": [
+      "services/source_ingestion/routers/catalog_controller.py",
+      "services/source_ingestion/tests/test_collector_empty_attempt_recovery.py",
+      "services/source_ingestion/tests/test_collector_paused_recovery.py",
+      "services/source_ingestion/tests/test_scheduled_connector.py"
+    ],
+    "why": "Intraday single-attempt wrapper must carry the same failure policy. Existing tests expecting duplicate replay failures or paused/unknown supersession are updated to the requested dedup/paused-hold contract. Social-type negative fixture now recognizes the generalized news contract when explicitly configured as news."
+  },
+  "review_followthrough": {
+    "request": "2026-12-05 original PR #8472: repair reproduced AC3 rollover closeout before Antigravity2 independent exact-head review.",
+    "reproduction": "/tmp/pantheon-collector-rollover-check.p7irQ8/test_rollover_proof.py (copied unchanged to /tmp/collector-rollover-original-proof.py for this checkout distribution); same-frontier and successor-frontier cases both pass.",
+    "preservation": "No deployed service, hosted file or historical spill line was edited; all fixtures create fresh schedule/DLQ files. Normal resolution appends only the existing status revision and recovery audit.",
+    "anchor_commit": "4db2f5573",
+    "gate": "Owner hands off updated PR #8472/head/evidence to Antigravity2; assigned different-family reviewer and canonical supervisor merge remain required. First-serving-Root <=600s catchup and 24h proof remain coordinator owned.",
+    "runtime_override": "runtime.py overrides the core sweep when imported; optimized bulk and overridden-get_frontier fallback paths now also include connector/start-watermark successor candidates. Existing bulk-read optimization remains.",
+    "anchor_commits": [
+      "4db2f5573",
+      "a73a12853",
+      "efce5b5de"
+    ],
+    "second_return": {
+      "request": "2026-12-05 03:03Z: preserve genuine pre-upgrade failures and restore unchanged source freshness regressions on original PR #8472.",
+      "implementation": "Failure event carries explicit bounded starting-watermark correlation; cross-frontier closeout fails closed without it. Freshness projection receives optional retry time from outer runtime store boundary with legacy-store compatibility.",
+      "review": "Antigravity2 independently reviews new exact head; canonical supervisor integrates. No owner self-approval or merge."
+    }
+  }
+}

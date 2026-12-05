@@ -501,11 +501,36 @@
    "growth_per_day": "measured on hosted 13a08deaa 2026-11-18: about 34 KB per hour (about 0.8 MB/day) with 70 lines over the bound before this change; after it the line size no longer grows with dates or records",
    "kind": "jsonl",
    "name": "ingest_schedule.jsonl",
+   "frontier_recovery_correlation": {
+    "task": "COLLECTOR-NONMARKET-EMPTY-PARTIAL-RECOVERY-CONTRACT-20261204",
+    "writer": "Existing CrawlFrontierItem claim/update journal; no new rows or cadence.",
+    "size_and_count": "One optional 64-hex starting_watermark_hash per frontier, <=100 serialized bytes per existing frontier row. 39 current claimed frontiers add <3.9KB; retries overwrite the scalar, never append an id list.",
+    "growth_per_day": "<=100B times existing frontier rows/day: <=300B per normal 3-row pull, <=11.7KB for 39 daily pulls; at ~1000 failed attempts/day <=400KB/day allowing 4 rows/attempt; stuck daily source <=400B/day after retry ramp. Existing continuation throughput controls catch-up volume.",
+    "cap_and_cleanup": "64-hex scalar follows existing frontier lifecycle; retained after success for crash compensation, replaced on next claim. No new global frontier retention cap: existing historical frontier cardinality is RC3 WP3.1 residual, separate from receipt line/retention bounds."
+   },
    "owner": "source_ingestion",
    "readers": [
     "services/source_ingestion/runtime.py"
    ],
-   "task": "SOURCE-RECEIPT-STORAGE-REFS-BOUND-20261118"
+   "task": "SOURCE-RECEIPT-STORAGE-REFS-BOUND-20261118",
+   "associated_snapshots": [
+    {
+     "name": "<ingest_schedule_path>.failure_repeats.json",
+     "kind": "bounded JSON snapshot",
+     "writer": "services/source_ingestion/scheduler.py::JsonlIngestScheduleStore.note_failure_repeat / clear_failure_repeat",
+     "cadence": "Once per exhausted scheduled run; cleared after successful persisted ingestion. No new process, job or cadence. Retries grow exponentially from existing frontier backoff to source cadence; explicit manual retries remain explicit.",
+     "size": "One connector digest key plus two digests, saturated 64-bit count, last_seen_at, next_retry_at, and backoff_seconds: <512 bytes/connector; ~20 KiB for hosted-shape 39 connectors all failing.",
+     "count_at_hosted_scale": "<=39 current snapshots at 39 instances; hard maximum 1024 connector hashes.",
+     "growth_per_day": "0 steady-state file growth after current connectors populate; each retry replaces snapshot. Daily source with 60s initial backoff: <=12 ramp-up writes then <=1/day; all 39 daily-failing instances ~20 KiB/day steady rewrites, <=~240 KiB across ramp-up at full 39-entry size. Short cadence/manual attempts write more bytes but same cap.",
+     "cap": "1024 latest connector states; entire snapshot <=524288 bytes enforced on read/write. Atomic sibling .json.tmp <=524288 bytes; <=1 MiB combined. Reuses existing schedule lock.",
+     "cleanup": "Successful pipeline persistence removes connector state; failure write prunes entries unseen for 30 days and evicts oldest when the 1024 cap is reached. Fixed temp name is overwritten on next write and unlinked in finally. No timer cleanup; idle snapshot stays bounded. DLQ scan remains dedup authority after eviction.",
+     "bound_proof": {
+      "file": "services/source_ingestion/scheduler.py",
+      "contains": "FAILURE_REPEAT_MAX_BYTES = 512 * 1024"
+     },
+     "task": "COLLECTOR-NONMARKET-EMPTY-PARTIAL-RECOVERY-CONTRACT-20261204"
+    }
+   ]
   },
   {
    "bound_status": "unreviewed",
@@ -1069,10 +1094,10 @@
   },
   {
    "bound_status": "unreviewed",
-   "cap": "none verified in code",
-   "cleanup": "none found by the static inventory",
+   "cap": "Scheduled retry-exhausted failures: at most one new failure line per unresolved (connector, starting watermark, exact error), including frontier turnover and restart. Different errors/watermarks create new entries; record rejections and explicit replay/resolution status lines remain unchanged. Overall DLQ bytes/retention still unreviewed (RC3 WP3.1).",
+   "cleanup": "Existing rows retained byte-for-byte by this change. Existing explicit replay and exact-frontier resolution retain their status transitions; new cross-frontier resolution requires failure-side correlation on the original event. No automatic historical successor replay/deletion; global retention remains RC3 WP3.1.",
    "growth_driver": "append-only JSONL log or journal (inferred from the .jsonl name)",
-   "growth_per_day": "unmeasured: no hosted measurement yet (RC3 WP3.3)",
+   "growth_per_day": "One new scheduled failure line per distinct unresolved stuck point (0/day thereafter until resolved; satisfies <=1/point/day). Historical symptom: about 1000 dbnomics lines/day at ~81s sweeps, task brief 2026-12-04. Other DLQ growth remains unmeasured.",
    "kind": "jsonl",
    "name": "source_ingest_dlq.jsonl",
    "owner": "source_ingestion",
@@ -1080,7 +1105,16 @@
     "services/source_ingestion/runtime.py"
    ],
    "register_class": "RC3",
-   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)"
+   "task": "to_be_opened: RC3 WP3.1 remaining writers (review each unreviewed writer, then bound or prove it)",
+   "cadence": "Existing ingestion attempts only; duplicate failures write repeat snapshot instead of another DLQ line; exponential retry cooldown capped by configured source cadence.",
+   "dedup_task": "COLLECTOR-NONMARKET-EMPTY-PARTIAL-RECOVERY-CONTRACT-20261204",
+   "failure_recovery_correlation": {
+    "task": "COLLECTOR-NONMARKET-EMPTY-PARTIAL-RECOVERY-CONTRACT-20261204",
+    "writer": "Existing scheduled_run_failed event only: optional 64-hex starting_watermark_hash; no extra DLQ line or writer cadence.",
+    "size_and_count": "<=100 additional serialized bytes per new failure event, independent of cursor length; 39 concurrent stuck points add <3.9KB. Existing recovery status revisions retain the same event field.",
+    "growth_per_day": "<=100B per distinct newly failed unresolved point (0 repeated-event bytes/day). 39 newly stuck points <=3.9KB/day; normal resolution adds <=100B per existing event status revision. Distinct-point count and global DLQ retention remain RC3 WP3.1.",
+    "cap_and_cleanup": "64-hex scalar per event; follows existing DLQ lifecycle. No field is retrofitted onto historical events. Cross-frontier recovery requires this failure-side hash and the matching later successful claim; historical rows retain exact-frontier explicit recovery only."
+   }
   },
   {
    "bound_proof": {

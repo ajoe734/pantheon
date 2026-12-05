@@ -822,20 +822,27 @@ def _cached_stored_instrument_authority(*roots: str | Path) -> dict[str, tuple[s
 
 def _fast_resolve_pending_dlq_for_completed_frontiers(self: Any) -> list[dict[str, Any]]:
     resolved: list[dict[str, Any]] = []
+    pending_entries = [
+        entry for entry in self.unresolved_dead_letter_entries(tag_filter="retry_exhausted")
+        if entry.event.event_type == "source_ingestion.scheduled_run_failed"
+    ]
     pending_frontier_ids = {
         str(entry.event.payload.get("frontier_id") or "").strip()
-        for entry in self.unresolved_dead_letter_entries(tag_filter="retry_exhausted")
-        if entry.event.event_type == "source_ingestion.scheduled_run_failed"
+        for entry in pending_entries
     }
     pending_frontier_ids.discard("")
-    if not pending_frontier_ids:
+    if not pending_entries:
         return resolved
+    pending_points = {
+        (entry.event.payload.get("connector_id"), self.store._failure_key(entry.event.payload.get("watermark")))
+        for entry in pending_entries
+    }
+    done_by_id = {
+        f.frontier_id: f for f in self.store.list_frontier(status="done")
+        if f.ingest_run_id and (f.frontier_id in pending_frontier_ids
+            or (f.connector_id, f.starting_watermark_hash) in pending_points)
+    } if hasattr(self.store, "list_frontier") else {}
     if "get_frontier" not in getattr(self.store, "__dict__", {}) and hasattr(self.store, "list_frontier"):
-        done_by_id = {
-            f.frontier_id: f
-            for f in self.store.list_frontier(status="done")
-            if f.ingest_run_id and f.frontier_id in pending_frontier_ids
-        }
         for event_frontier_id in sorted(done_by_id):
             frontier = done_by_id[event_frontier_id]
             resolved.extend(
@@ -846,6 +853,7 @@ def _fast_resolve_pending_dlq_for_completed_frontiers(self: Any) -> list[dict[st
                 )
             )
         return resolved
+    pending_frontier_ids.update(done_by_id)
     for event_frontier_id in sorted(pending_frontier_ids):
         frontier = self.store.get_frontier(event_frontier_id)
         if frontier is None or frontier.status != "done" or not frontier.ingest_run_id:
@@ -984,7 +992,14 @@ class SourceIngestionRuntime:
         with startup.stage("dlq_spill_load", bytes=_file_size(self.DLQ_STORE_PATH)) as facts:
             self.dead_letter_queue = DeadLetterQueue(self.DLQ_STORE_PATH)
             facts["entries"] = self.dead_letter_queue.load_from_spill()
-        self.scheduler = IngestionScheduler(manager=self.manager, store=self.store, dead_letter_queue=self.dead_letter_queue)
+        def failure_policy(connector_id: str) -> tuple[int, int]:
+            schedule = self.schedule_config_store.get_schedule(connector_id)
+            return (schedule.interval_seconds if schedule else 3600, self.FRONTIER_BACKOFF_SECONDS)
+
+        self.scheduler = IngestionScheduler(
+            manager=self.manager, store=self.store, dead_letter_queue=self.dead_letter_queue,
+            failure_policy=failure_policy,
+        )
         self.replay_processor = DeadLetterReplayProcessor(schema_registry=SchemaRegistry())
         with startup.stage(
             "health_usage_requirement_stores",
@@ -1396,6 +1411,7 @@ class SourceIngestionRuntime:
         latest_record: Any | None = None,
         _preordered_receipts: bool = False,
         _precomputed_latest_run: Any | None = None,
+        failure_retry_at: str | None = None,
     ) -> dict[str, Any]:
         from .pipeline import _parse_utc_datetime
 
@@ -1578,6 +1594,11 @@ class SourceIngestionRuntime:
             elif status == "stale" and chip_verdict.status == "provider_publication_late":
                 status = "provider_publication_late"
 
+        if failure_retry_at and (retry_dt := _parse_utc_datetime(failure_retry_at)) and retry_dt > now:
+            is_due = False
+            next_due_at = failure_retry_at
+            seconds_until_due = max(0, int((retry_dt - now).total_seconds()))
+
         latest_run_payload = None
         if latest_run is not None:
             latest_run_payload = {
@@ -1696,6 +1717,12 @@ class SourceIngestionRuntime:
                 self._cached_freshness_group = grouped
         return grouped
 
+    def _connector_failure_retry_at(self, connector_id: str) -> str | None:
+        # Snapshot-only consumers and legacy store implementations have no
+        # repeat state. Keep I/O at the runtime boundary, outside the projection.
+        read_retry_at = getattr(getattr(self, "store", None), "failure_retry_at", None)
+        return read_retry_at(connector_id) if callable(read_retry_at) else None
+
     def _connector_freshness_summary(self, connector_id: str) -> dict[str, Any]:
         config = self.connector_store.get_config(connector_id)
         schedule = self.schedule_config_store.get_schedule(connector_id)
@@ -1730,6 +1757,7 @@ class SourceIngestionRuntime:
             latest_record=latest_record,
             _preordered_receipts=True,
             _precomputed_latest_run=latest_run,
+            failure_retry_at=self._connector_failure_retry_at(connector_id),
         )
 
     def _note_run_winner_record(
@@ -1856,6 +1884,7 @@ class SourceIngestionRuntime:
                 latest_record=latest_record,
                 _preordered_receipts=True,
                 _precomputed_latest_run=latest_run,
+                failure_retry_at=self._connector_failure_retry_at(connector_id),
             )
             return record_run_observed_state(
                 self.source_management_store,
@@ -1892,6 +1921,7 @@ class SourceIngestionRuntime:
             latest_record=None,
             _preordered_receipts=True,
             _precomputed_latest_run=latest_run,
+            failure_retry_at=self._connector_failure_retry_at(connector_id),
         )
 
     def record_unoffered_collector_observed_state(
@@ -2307,6 +2337,7 @@ class SourceIngestionRuntime:
                         latest_record=latest_by_connector.get(connector_id),
                         _preordered_receipts=True,
                         _precomputed_latest_run=latest_run_by_connector.get(connector_id),
+                        failure_retry_at=self._connector_failure_retry_at(connector_id),
                     ),
                 )
             )
@@ -2965,6 +2996,7 @@ class SourceIngestionRuntime:
                 latest_record=latest_by_connector.get(connector_id),
                 _preordered_receipts=True,
                 _precomputed_latest_run=latest_run_by_connector.get(connector_id),
+                failure_retry_at=self._connector_failure_retry_at(connector_id),
             )
             health = self.source_health_store.get(connector_id)
             health_payload = health.to_dict() if health is not None else None

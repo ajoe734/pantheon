@@ -1981,7 +1981,7 @@ class CollectorBundleAdapter:
         if paused:
             observed = {**observed, "health_state": "degraded",
                         "reasons": (*observed["reasons"], *(f"collector_bundle_paused:{r}" for r in paused))}
-        if (self.source_type == "market" and records and not complete and not paused
+        if (self.source_type != "social" and records and not complete and not paused
                 and all(b.status == "complete"
                         or (b.status == "partial" and bool(b.resolution) and not b.items)
                         for b in verified)):
@@ -2045,22 +2045,21 @@ class CollectorBundleAdapter:
                     return f"recovered_empty_attempt:{later.run_id}", None
             return None
         if self.source_type != "market":
-            # Recovery of other pollers keeps its own narrower contract. Unknown
-            # timer/operator holds, including YouTube, are not auto-resolved here.
-            if self.source_id not in {"collector-gdelt", "collector-paper-arxiv",
-                                      "collector-paper-openalex", "collector-papers"}:
+            # Nonmarket poller contract: only empty producer fetch/parse failures
+            # may be superseded by verified same-source complete nonempty data.
+            # Social retains its separate contract above. Paused/unknown holds
+            # are never inferred to be failed polls from a reason string.
+            if (self.source_type == "social" or bundle.status != "partial" or bundle.items
+                    or not _is_market_fetch_or_parse_failure(bundle.manifest.get("reason"))):
                 return None
-            # Empty producer failures carry no records. Traverse them only after
-            # verifying a later complete run of this source; never acknowledge
-            # the current incomplete boundary or discard a partial payload.
-            if bundle.items or not (bundle.manifest.get("paused_reason") or bundle.manifest.get("reason")):
-                return None
-            for key, entry in sorted(source_entries, reverse=True, key=lambda pair: pair[0]):
-                if key <= bundle.cursor:
+            for key, entry in sorted(source_entries, key=lambda pair: pair[0]):
+                if key <= bundle.cursor or entry.get("status", "complete") != "complete":
                     continue
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("collector partial recovery exceeded the operation deadline")
                 later = self._verify_ordered_bundle(
                     transport, expected_source_id=self.source_id, entry=entry, item_window=None, deadline=deadline)
-                if later.status == "complete":
+                if later.status == "complete" and later.items:
                     return f"superseded:{later.run_id}", None
             return None
         if bundle.status != "partial":
