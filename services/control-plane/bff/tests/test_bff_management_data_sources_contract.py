@@ -310,7 +310,7 @@ def test_bff_management_data_sources_empty_v2_store_returns_degraded_legacy_proj
         def __init__(self) -> None:
             super().__init__(base_url="http://source-ingest:8000", service_token="svc-token")
 
-        def list_sources(self, *, source_kind: Any = None, lifecycle_state: Any = None) -> dict[str, Any]:
+        def list_sources(self, *, source_kind: Any = None, lifecycle_state: Any = None, include_state: bool = False) -> dict[str, Any]:
             return {"sources": [], "count": 0}
 
         def list_connector_definitions(self) -> dict[str, Any]:
@@ -386,7 +386,7 @@ def test_bff_management_data_sources_v2_partial_owner_failure_contract_and_auth(
         def __init__(self) -> None:
             super().__init__(base_url="http://source-ingest:8000", service_token="svc-token")
 
-        def list_sources(self, *, source_kind: Any = None, lifecycle_state: Any = None) -> dict[str, Any]:
+        def list_sources(self, *, source_kind: Any = None, lifecycle_state: Any = None, include_state: bool = False) -> dict[str, Any]:
             return {
                 "sources": [
                     {
@@ -514,3 +514,98 @@ def test_bff_management_data_sources_v2_partial_owner_failure_contract_and_auth(
     assert ok_detail.status_code == 200, ok_detail.text
     assert ok_detail.json()["data"]["lineage_summary"]["health"]["health_state"] == "healthy"
 
+
+
+def test_hosted_shape_list_state_matches_point_reads_and_handles_partial_batch():
+    """35 hosted-shaped rows; unchanged full/summary DTOs, bounded reads and partial fallback."""
+    from collections import Counter
+    from copy import deepcopy
+    from services.control_plane.bff.console_gap.datasources import clear_data_sources_summary_cache
+    from services.control_plane.bff.source_management_client import SourceManagementClient
+    from services.control_plane.bff.tests.test_cockpit_hosted_scale_routes import _hosted_data_sources
+
+    dataset = _hosted_data_sources(35)
+
+    class Client(SourceManagementClient):
+        def __init__(self):
+            super().__init__(base_url="http://unused")
+            self.calls = Counter()
+            self.states = None
+
+        def list_sources(self, *, source_kind=None, lifecycle_state=None, include_state=False):
+            assert include_state
+            self.calls["list"] += 1
+            response = {"sources": deepcopy(dataset["sources"]), "count": 35}
+            if self.states is not None:
+                response["states"] = deepcopy(self.states)
+            return response
+
+        def get_source(self, sid):
+            self.calls["point"] += 1
+            return deepcopy(dataset["details_by_id"][sid])
+
+        def list_connector_definitions(self):
+            self.calls["definitions"] += 1
+            return {"definitions": dataset["definitions"]}
+
+    owner = Client()
+    app = FastAPI()
+    app.include_router(create_datasources_router(
+        read_surface=create_in_memory_read_surface_ports(), extract_identity=_default_extract_identity,
+        require_read_role=_default_require_read_role, snapshot_meta=_default_snapshot_meta,
+        utc_now=lambda: "2026-12-04T22:00:00Z", get_source_management_client=lambda: owner))
+    http = TestClient(app)
+    states = {sid: {k: detail[k] for k in ("desired", "observed")}
+              for sid, detail in dataset["details_by_id"].items()}
+    # True nulls in the owner response still avoid redundant point reads and remain unavailable.
+    first, second = list(states)[:2]
+    for sid in (first, second):
+        states[sid]["observed"] = None
+        dataset["details_by_id"][sid]["observed"] = None
+    states[first]["desired"] = dataset["details_by_id"][first]["desired"] = None
+    for route, definition_calls in (("/bff/management/data-sources/summary?page_size=200", 0),
+                                    ("/bff/management/data-sources?page_size=200", 1)):
+        owner.states = None
+        owner.calls.clear()
+        clear_data_sources_summary_cache()
+        legacy = http.get(route, headers=OPERATOR_HEADERS)
+        assert legacy.status_code == 200
+        assert owner.calls["list"] == 1 and owner.calls["point"] == 35
+        assert owner.calls["definitions"] == definition_calls
+        owner.states = states
+        owner.calls.clear()
+        clear_data_sources_summary_cache()
+        embedded = http.get(route, headers=OPERATOR_HEADERS)
+        assert embedded.status_code == 200
+        assert embedded.json() == legacy.json()
+        assert owner.calls["list"] == 1 and owner.calls["definitions"] == definition_calls
+        assert owner.calls["point"] == 0
+        # Incomplete or malformed batch rows individually fall back; valid nulls do not.
+        third = list(states)[2]
+        for bad in ({"observed": states[third]["observed"]}, {"desired": [], "observed": None}, "bad", None):
+            owner.states = {**states, third: bad}
+            owner.calls.clear()
+            clear_data_sources_summary_cache()
+            assert http.get(route, headers=OPERATOR_HEADERS).json() == legacy.json()
+            assert owner.calls["point"] == 1
+
+
+def test_source_client_opts_in_without_changing_default_and_retries_legacy(monkeypatch):
+    from services.control_plane.bff.source_management_client import SourceManagementClient, SourceManagementClientError
+    client = SourceManagementClient(base_url="http://unused")
+    calls = []
+
+    def request(method, path, *, params):
+        calls.append((method, path, dict(params)))
+        if "include_state" in params:
+            raise SourceManagementClientError("batch unavailable", status_code=500, error_code="batch_error")
+        return {"sources": [], "count": 0}
+
+    monkeypatch.setattr(client, "_http_request", request)
+    client.list_sources(source_kind="data_source", lifecycle_state="enabled")
+    legacy_params = {"source_kind": "data_source", "lifecycle_state": "enabled"}
+    assert calls[-1][2] == legacy_params
+    calls.clear()
+    assert client.list_sources(**legacy_params, include_state=True) == {"sources": [], "count": 0}
+    assert [c[2] for c in calls] == [{**legacy_params, "include_state": "true"}, legacy_params]
+    assert all(c[:2] == ("GET", "/api/source-ingest/management/sources") for c in calls)
