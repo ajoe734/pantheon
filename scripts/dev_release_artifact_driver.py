@@ -838,79 +838,77 @@ def _load(args, identity, manifest_path):
     return outer, raw
 
 
-def _component_steady_expectation(
-    outer, stack_seal, target_images, target_sha, candidate_sha, pre_rows, pre_control, docker
-):
-    """Build steady-service expectation for an opt-in component-only roundtrip leg.
+def _declared_services(compose_file, docker):
+    """Service names the exact Compose file declares (the existing steady-set authority input)."""
+    model = a._json(docker.call("compose", "-p", "pantheon", "-f", str(compose_file),
+                                "config", "--no-interpolate", "--no-env-resolution", "--format", "json"))
+    services = model.get("services") if isinstance(model, dict) else None
+    if not isinstance(services, dict) or not all(isinstance(name, str) for name in services):
+        raise a.ArtifactError("Compose service inventory is unavailable")
+    return set(services)
 
-    Reuses ``dev_release_artifacts.STACK_SCHEMA`` and ``validate_stack``. The
-    three sealed components must match the exact leg (baseline or final); every
-    other expected steady service must match the candidate steady expectation
-    verified during the drill (sealed by the baseline leg for the final leg, or
-    derived from the v2 baseline plus pre-leg steady rows).
+
+def _baseline_running(outer):
+    return {s: r for s, r in outer["stack_baseline"]["services"].items() if r["state"] == "running"}
+
+
+def _roundtrip_stack(services, sha):
+    return a.validate_stack({"schema_version": a.STACK_SCHEMA, "source_sha": sha, "services": services}, source_sha=sha)
+
+
+def _sealed_entry(image_id):
+    return {"image_id": image_id, "state": "running", "has_healthcheck": True, "healthy_at_capture": True,
+            "env": {"PANTHEON_TENANT_ID": None, "GIT_SHA": None}}
+
+
+def _seal_roundtrip_stack(outer, candidate_images, candidate_sha, compose_file, docker, barrier, seal_path):
+    """Seal and verify the candidate steady expectation at the final verify step (opt-in).
+
+    Non-sealed services must be declared by the candidate Compose, single, running
+    and healthy where a healthcheck exists. Retired baseline-only containers that
+    the exact Compose no longer declares are outside the steady set (never touched).
     """
-    baseline_running = {s: r for s, r in outer["stack_baseline"]["services"].items() if r["state"] == "running"}
-    if stack_seal.exists() or stack_seal.is_symlink():
-        candidate_stack = a.validate_stack(a._json(a._document_bytes(stack_seal)), source_sha=candidate_sha)
-        if not set(baseline_running).issubset(candidate_stack["services"]):
-            raise a.ArtifactError("roundtrip steady stack omits baseline steady services")
-        services = {s: dict(r) for s, r in candidate_stack["services"].items()}
-    else:
-        services = {}
-        pre_rows = pre_rows or {}
-        pre_control = pre_control or {}
-        nonsealed = (
-            set(baseline_running)
-            | {s for s, rows in pre_rows.items() if any(c["status"] in ("running", "restarting", "paused") for c in rows)}
-        ) - set(a.SERVICES)
-        for service in sorted(nonsealed):
-            base_row = baseline_running.get(service)
-            containers = pre_rows.get(service, [])
-            image_id = (
-                containers[0]["image_id"]
-                if len(containers) == 1
-                else (base_row["image_id"] if base_row else containers[0]["image_id"])
-            )
-            if base_row:
-                has_hc = base_row["has_healthcheck"] or (len(containers) == 1 and a._has_healthcheck(containers[0]))
-                if not has_hc:
-                    healthy_req = False
-                elif not base_row["has_healthcheck"]:
-                    healthy_req = True
-                else:
-                    healthy_req = bool(base_row.get("healthy_at_capture", True)) or (
-                        len(containers) == 1 and containers[0]["health"] == "healthy"
-                    )
-            else:
-                has_hc = len(containers) == 1 and a._has_healthcheck(containers[0])
-                healthy_req = has_hc
-            entry = {
-                "image_id": image_id,
-                "state": "running",
-                "has_healthcheck": has_hc,
-                "healthy_at_capture": healthy_req,
-                "env": {"PANTHEON_TENANT_ID": None, "GIT_SHA": None},
-            }
-            if service in a.CONTROL_POSTURE:
-                if service in pre_control:
-                    entry["control"] = pre_control[service]
-                elif base_row and "control" in base_row:
-                    entry["control"] = base_row["control"]
-                elif containers:
-                    entry["control"] = a._stack_control(docker, service, containers[0]["container_id"])
-            services[service] = entry
-    for service in a.SERVICES:
-        services[service] = {
-            "image_id": target_images[service],
-            "state": "running",
-            "has_healthcheck": True,
-            "healthy_at_capture": True,
-            "env": {"PANTHEON_TENANT_ID": None, "GIT_SHA": None},
-        }
-    return a.validate_stack(
-        {"schema_version": a.STACK_SCHEMA, "source_sha": target_sha, "services": services},
-        source_sha=target_sha,
-    )
+    declared = _declared_services(compose_file, docker)
+    base = _baseline_running(outer)
+    barrier.check()
+    live = a._stack_rows(docker)
+    legacy = set(base) - declared
+    services = {}
+    for service in sorted((set(base) | {s for s, rows in live.items() if any(c["status"] in ("running", "restarting", "paused") for c in rows)}) & declared - set(a.SERVICES)):
+        rows, base_row = live.get(service, []), base.get(service)
+        single = rows[0] if len(rows) == 1 else None
+        has_hc = bool((base_row and base_row["has_healthcheck"]) or (single and a._has_healthcheck(single)))
+        entry = {"image_id": single["image_id"] if single else base_row["image_id"] if base_row else rows[0]["image_id"],
+                 "state": "running", "has_healthcheck": has_hc, "healthy_at_capture": has_hc,
+                 "env": {"PANTHEON_TENANT_ID": None, "GIT_SHA": None}}
+        if service in a.CONTROL_POSTURE:
+            if single:
+                entry["control"] = a._stack_control(docker, service, single["container_id"])
+            elif base_row and "control" in base_row:
+                entry["control"] = base_row["control"]
+        services[service] = entry
+    services.update({service: _sealed_entry(candidate_images[service]) for service in a.SERVICES})
+    stack = _roundtrip_stack(services, candidate_sha)
+    a.readback_stack(stack, docker=docker, check_lease=barrier.check, recreated=(), budget_seconds=0,
+                     tolerate_residual=False, ignore_services=legacy)
+    _publish(seal_path, a.manifest_bytes(stack))
+    barrier.check()
+
+
+def _roundtrip_leg_readback(outer, seal_path, target_images, target_sha, candidate_sha, compose_file, docker, barrier):
+    """Strict steady readback after a component-only leg against the sealed candidate expectation."""
+    if not (seal_path.exists() or seal_path.is_symlink()):
+        raise a.ArtifactError("roundtrip steady seal is missing; the final verify must seal it with scope images")
+    sealed = a.validate_stack(a._json(a._document_bytes(seal_path)), source_sha=candidate_sha)
+    declared = _declared_services(compose_file, docker)
+    base = _baseline_running(outer)
+    legacy = set(base) - declared
+    if not (set(base) - legacy).issubset(sealed["services"]):
+        raise a.ArtifactError("roundtrip steady stack omits baseline steady services")
+    services = {s: dict(r) for s, r in sealed["services"].items()}
+    services.update({service: _sealed_entry(target_images[service]) for service in a.SERVICES})
+    a.readback_stack(_roundtrip_stack(services, target_sha), docker=docker, check_lease=barrier.check,
+                     recreated=(), budget_seconds=0, tolerate_residual=False, ignore_services=legacy)
 
 
 def resolve_scope(requested, command, return_final, outer):
@@ -1006,17 +1004,8 @@ def run(args, *, docker, http, barrier):
         compose_files = ((args.compose_file, compose_digest), (_candidate_paths(folder)[1], candidate["image_override_sha256"]))
     a.verify_frontend(target_frontend, release_store=args.fe_release_store, live_link=args.fe_live_link)
     owners_before = _owners(docker)
-    pre_steady_rows = pre_steady_control = None
     roundtrip_stack_seal = folder / ROUNDTRIP_CANDIDATE_STACK
-    if is_restore and scope == "images" and outer["schema_version"] == OUTER_SCHEMA_V2:
-        if not (roundtrip_stack_seal.exists() or roundtrip_stack_seal.is_symlink()):
-            barrier.check()
-            pre_steady_rows = a._stack_rows(docker)
-            pre_steady_control = {
-                service: a._stack_control(docker, service, containers[0]["container_id"])
-                for service, containers in pre_steady_rows.items()
-                if service in a.CONTROL_POSTURE and len(containers) == 1
-            }
+    roundtrip_images = outer["schema_version"] == OUTER_SCHEMA_V2 and scope == "images"
     restored = cas = stack_readback = None
     if is_restore:
         if os.environ.get("PANTHEON_BFF_AUTH_STUB") != "false" or os.environ.get("PANTHEON_BFF_AUTH_MODE") != "strict":
@@ -1046,36 +1035,14 @@ def run(args, *, docker, http, barrier):
     _validate_owners(owners_before, owners_after, scope=scope, outer=outer, restored=restored, cas=cas)
     barrier.check()
     if args.command == "verify" and return_final:
+        if roundtrip_images and getattr(args, "scope", "auto") == "images":
+            _seal_roundtrip_stack(outer, target_images, args.candidate_backend_sha, args.compose_file, docker,
+                                  barrier, roundtrip_stack_seal)
         _publish(fe_seal, a.manifest_bytes(target_frontend))
         barrier.check()
-    elif is_restore and scope == "images" and outer["schema_version"] == OUTER_SCHEMA_V2:
-        expected_steady = _component_steady_expectation(
-            outer, roundtrip_stack_seal, target_images, target_sha,
-            args.candidate_backend_sha, pre_steady_rows, pre_steady_control, docker,
-        )
-        a.readback_stack(
-            expected_steady,
-            docker=docker,
-            check_lease=barrier.check,
-            recreated=(),
-            budget_seconds=0,
-            tolerate_residual=False,
-        )
-        if not return_final and not (roundtrip_stack_seal.exists() or roundtrip_stack_seal.is_symlink()):
-            cand_services = {s: dict(r) for s, r in expected_steady["services"].items()}
-            for service in a.SERVICES:
-                cand_services[service] = {
-                    "image_id": candidate["services"][service]["image_id"],
-                    "state": "running",
-                    "has_healthcheck": True,
-                    "healthy_at_capture": True,
-                    "env": {"PANTHEON_TENANT_ID": None, "GIT_SHA": None},
-                }
-            candidate_stack = a.validate_stack(
-                {"schema_version": a.STACK_SCHEMA, "source_sha": args.candidate_backend_sha, "services": cand_services},
-                source_sha=args.candidate_backend_sha,
-            )
-            _publish(roundtrip_stack_seal, a.manifest_bytes(candidate_stack))
+    elif is_restore and roundtrip_images:
+        _roundtrip_leg_readback(outer, roundtrip_stack_seal, target_images, target_sha, args.candidate_backend_sha,
+                                args.compose_file, docker, barrier)
         barrier.check()
     result = {"schema_version": "pantheon.dev-artifact-readback.v1", "operation": args.command,
             "manifest_sha256": hashlib.sha256(raw).hexdigest(), "identity": identity,
