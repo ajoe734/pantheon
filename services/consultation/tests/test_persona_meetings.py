@@ -3247,6 +3247,51 @@ def test_new_review_dispositions_use_schedule_watermark_without_archival_scan(tm
     assert 'page_token' not in urllib.parse.parse_qs(owner.requests[-1][1].query)
 
 
+def _named_original_owner():
+    owner = _ActionResearchBoundary()
+    series = {'meeting_type': 'MT-1', 'subject_ref': 'pool:persona-alpha'}
+    for tid in ('rt-first', 'rt-second'):
+        owner.tickets[tid] = {'ticket_id': tid, 'tenant_id': TENANT, 'action_state': 'submitted', 'revision': 1,
+                              'evidence_refs': [], 'owner': 'persona-alpha',
+                              'meeting_action': {**series, 'meeting_id': 'older', 'source_action_id': tid}}
+    return owner, series
+
+
+@pytest.mark.parametrize('named', ['rt-first', 'rt-second'])
+def test_named_original_is_read_first_not_replaced_by_page_order(monkeypatch, named):
+    from services.consultation.meeting_outputs import read_meeting_actions
+    monkeypatch.setenv('PANTHEON_RESEARCH_JWT_SECRET', 'test-action-secret-with-enough-length')
+    owner, series = _named_original_owner()
+    m = {'tenant_id': TENANT, 'meeting_id': 'm-new', 'meeting_series': series,
+         'continue_ticket_id': named, 'submission_revision': 1}
+    result = read_meeting_actions(m, transport=owner)
+    assert result['named_original'] == {'ticket_id': named, 'expected_revision': 1, 'revision': 1, 'status': 'ok'}
+    assert result['items'][0]['action_id'] == named and result['items'][0]['named_original'] is True
+    assert [i['action_id'] for i in result['items']].count(named) == 1
+    # A background citation keeps the lane-only behaviour and reports no named original.
+    plain = read_meeting_actions({k: v for k, v in m.items() if k not in {'continue_ticket_id', 'submission_revision'}},
+                                 transport=owner)
+    assert 'named_original' not in plain and not any(i.get('named_original') for i in plain['items'])
+
+
+@pytest.mark.parametrize('ticket,revision,reason', [
+    ('rt-second', 2, 'named_original_revision_changed'),
+    ('rt-missing', 1, None),
+])
+def test_named_original_failure_states_exact_reason_without_substitute(monkeypatch, ticket, revision, reason):
+    from services.consultation.meeting_outputs import read_meeting_actions
+    monkeypatch.setenv('PANTHEON_RESEARCH_JWT_SECRET', 'test-action-secret-with-enough-length')
+    owner, series = _named_original_owner()
+    m = {'tenant_id': TENANT, 'meeting_id': 'm-new', 'meeting_series': series,
+         'continue_ticket_id': ticket, 'submission_revision': revision}
+    result = read_meeting_actions(m, transport=owner)
+    receipt = result['named_original']
+    assert receipt['status'] == 'unavailable' and receipt['ticket_id'] == ticket
+    if reason:
+        assert receipt['reason'] == reason
+    assert not any(i.get('named_original') for i in result['items'])
+
+
 def test_oversize_shared_case_and_provider_envelope_are_refused_without_truncating_work():
     with pytest.raises(meetings_mod.MeetingRefusedError, match='256 KiB'):
         meetings_mod._attach_meeting_action_case({'groups': {}, 'unexpected_owner_payload': 'x' * 262145}, [])

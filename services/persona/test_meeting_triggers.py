@@ -2410,6 +2410,8 @@ def test_persisted_voluntary_continuation_meeting_reads_submitted_original_revis
             return 200, {"data": [], "page_info": {"has_more": False, "next_page_token": None}}
         if url.endswith(f"/api/research/notes/{nid}"):
             return 200, saved_note
+        if url.endswith(f"/api/research/tickets/{submitted_ticket['ticket_id']}"):
+            return 200, submitted_ticket
         return 404, {"detail": "not_found"}
 
     def brokered_packet(packet_id, proposal):
@@ -2457,7 +2459,11 @@ def test_persisted_voluntary_continuation_meeting_reads_submitted_original_revis
     reloaded = ConsultationStore(str(tmp_path / "meetings")).get_meeting(mid)
     assert reloaded["meeting_series"] == {"meeting_type": "MT-2", "subject_ref": subject}
     intake = meeting_outputs.read_meeting_actions(reloaded, transport=research_http)
-    assert intake["status"] == "ok" and len(calls) == 4
+    # The explicitly named original is read first and by name (one extra owner call over the 3 lanes
+    # plus its note); the named item leads the first-round intake.
+    assert intake["status"] == "ok" and len(calls) == 5
+    assert calls[0][1].endswith("/api/research/tickets/" + tid)
+    assert intake["items"][0]["action_id"] == tid and intake["named_original"]["status"] == "ok"
     assert any(r["action_id"] == tid and r["state"] == "submitted" and r["revision"] == 1
                and r.get("evidence_available") for r in intake["items"])
     assert any(e["action_id"] == tid and e["artifact_id"] == nid and e["status"] == "ok"

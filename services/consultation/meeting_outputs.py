@@ -1693,6 +1693,40 @@ def _note_meeting_sources(note: Mapping[str, Any], ticket: Mapping[str, Any], te
     return results
 
 
+def _read_named_original(meeting: Mapping[str, Any], series: Mapping[str, Any], tenant: str,
+                         transport: HttpTransport | None) -> dict | None:
+    """Read the one Research ticket a Persona explicitly named, ahead of the paged lanes.
+
+    Returns None when the meeting names no original (legacy and background-citation meetings keep
+    the lane behaviour). Otherwise a status receipt; only status "ok" carries a ``_snapshot`` that
+    the caller places first. A missing, foreign, changed-version or own-meeting ticket is reported
+    with its exact reason and never replaced by another ticket from the same series."""
+    ticket_id = meeting.get("continue_ticket_id")
+    if not isinstance(ticket_id, str) or not ticket_id:
+        return None
+    expected = meeting.get("submission_revision")
+    receipt: dict[str, Any] = {"ticket_id": ticket_id, "expected_revision": expected}
+    try:
+        reply = _action_request("GET", "/api/research/tickets/" + urllib.parse.quote(ticket_id, safe=""),
+                                tenant, transport=transport)
+        ticket = _ticket_receipt(reply, tenant, ticket_id=ticket_id, origin=series)
+    except Exception as exc:
+        status = getattr(exc, "status_code", None)
+        reason = str(exc) if isinstance(exc, MeetingOutputRoutingError) else type(exc).__name__
+        receipt.update(status="denied" if status in {401, 403} else "unavailable", reason=reason)
+        return receipt
+    receipt["revision"] = ticket.get("revision")
+    if ticket["meeting_action"].get("meeting_id") == meeting.get("meeting_id"):
+        receipt.update(status="unavailable", reason="named_original_is_this_meetings_own_ticket")
+    elif expected is not None and ticket.get("revision") != expected:
+        receipt.update(status="unavailable", reason="named_original_revision_changed")
+    else:
+        snapshot = action_snapshot(ticket)
+        snapshot["named_original"] = True
+        receipt.update(status="ok", _snapshot=snapshot)
+    return receipt
+
+
 def read_meeting_actions(meeting: Mapping[str, Any], *, transport: HttpTransport | None = None) -> dict:
     """Three bounded owner queries; no meeting archive or semantic-memory scan.
 
@@ -1715,6 +1749,11 @@ def read_meeting_actions(meeting: Mapping[str, Any], *, transport: HttpTransport
         tokens = {}
         started_at = _iso(_utc_now())
     completed = set(scan.get("completed_lanes") or []) if scan.get("started_at") else set()
+    named_original = _read_named_original(meeting, series, tenant, transport)
+    named_id = None
+    if named_original and named_original["status"] == "ok":
+        named_id = named_original["ticket_id"]
+        items.append(named_original.pop("_snapshot"))
     for lane, states in (("outstanding", "open,in_progress,waiting_for_input,returned"),
                          ("submitted", "submitted"), ("reviewed", "accepted")):
         if lane in completed:
@@ -1742,7 +1781,8 @@ def read_meeting_actions(meeting: Mapping[str, Any], *, transport: HttpTransport
             page_items = []
             for raw in rows:
                 ticket = _ticket_receipt(raw, tenant, origin=series)
-                if ticket["meeting_action"].get("meeting_id") != meeting.get("meeting_id"):
+                if (ticket["meeting_action"].get("meeting_id") != meeting.get("meeting_id")
+                        and ticket["ticket_id"] != named_id):
                     page_items.append(action_snapshot(ticket))
             items.extend(page_items)
             pages[lane] = {"status": "ok", "next_page_token": info.get("next_page_token"),
@@ -1757,7 +1797,7 @@ def read_meeting_actions(meeting: Mapping[str, Any], *, transport: HttpTransport
     # merely because another lane used its allocation; at most 24 owner reads.
     evidence = []
     source_meetings, source_tickets = {}, {}
-    for item in sorted(items, key=lambda a: a["state"] != "submitted"):
+    for item in sorted(items, key=lambda a: (not a.get("named_original"), a["state"] != "submitted")):
         refs = item.get("evidence_refs") or []
         item["evidence_available"] = bool(refs)
         if item["state"] not in {"submitted", "accepted", "returned"}:
@@ -1814,6 +1854,7 @@ def read_meeting_actions(meeting: Mapping[str, Any], *, transport: HttpTransport
             evidence.append(record)
     result = {"status": "degraded" if failures and items else "unavailable" if failures else "ok",
               "items": items, "pages": pages, "evidence": evidence,
+              **({"named_original": named_original} if named_original else {}),
               "scan": {"started_at": started_at, "page_tokens": dict(tokens),
                        "completed_lanes": sorted(completed),
                        "evidence_failed": bool(scan.get("evidence_failed")) if scan.get("started_at") else False}}
