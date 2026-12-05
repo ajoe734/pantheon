@@ -1425,3 +1425,678 @@ def test_other_tenant_sync_freeze_changes_nothing(client: TestClient) -> None:
                            headers=_headers(tenant="other-tenant"))
         assert resp.status_code in (403, 404), resp.text
     assert consultation_main.store.get_meeting("mtg-victim") == record
+
+
+# --- CONSULT-ORIGINAL-CHAIR-REVIEW-READBACK-20261204 ---
+
+_CHENGCHUAN_PERSONA = "persona-6507750312870d03a241"
+_CHENGCHUAN_ORIGIN_MTG = "mtg-9857b34f04dac356"
+_CHENGCHUAN_REVIEW_MTG = "mtg-59471efd53feb455"
+_CHENGCHUAN_TICKET = "rt-action-2062525f1f69efb40a3dee02571203bc"
+_CHENGCHUAN_FOLLOWUP = "rt-action-2bebc64659c5aa1913b5e06bea047e92"
+_CHENGCHUAN_MT2_TICKET = "rt-action-ac71eba28b4007b1941a4c4adceab910"
+_OTHER_ORIG_TICKET = "rt-action-c8c0934c075a98f5d94f4bf7f44faacd"
+_QINGHE_TICKET = "rt-action-978778a2e816de5292558b64c31fb79e"
+_HENGYUE_TICKET = "rt-action-16f4b51de06f6629684a6ab4402dbc5a"
+_CHENGCHUAN_MT1_SERIES = {"meeting_type": "MT-1", "subject_ref": f"pool:{_CHENGCHUAN_PERSONA}"}
+_CHENGCHUAN_MT2_SERIES = {"meeting_type": "MT-2", "subject_ref": f"persona:{_CHENGCHUAN_PERSONA}"}
+
+
+def _seed_chengchuan_incident_meetings(store: ConsultationStore, *, tenant: str = TENANT) -> None:
+    store.put_meeting(
+        {
+            "meeting_id": _CHENGCHUAN_ORIGIN_MTG,
+            "tenant_id": tenant,
+            "meeting_type": "MT-1",
+            "meeting_series": dict(_CHENGCHUAN_MT1_SERIES),
+            "status": "closed",
+            "outcome": "actions_adopted",
+            "chair_persona_id": _CHENGCHUAN_PERSONA,
+            "convened_by": {"kind": "persona", "id": _CHENGCHUAN_PERSONA},
+            "participants": [{"persona_id": _CHENGCHUAN_PERSONA, "role": "chair"}],
+            "created_at": "2026-11-25T10:00:00Z",
+            "closed_at": "2026-11-25T10:05:00Z",
+            "prior_actions": [],
+            "synthesis": {
+                "outcome": "actions_adopted",
+                "proposals": [],
+                "actions": [
+                    {
+                        "action_id": _CHENGCHUAN_TICKET,
+                        "ticket_id": _CHENGCHUAN_TICKET,
+                        "source_action_id": "chair-1",
+                        "assignee": _CHENGCHUAN_PERSONA,
+                        "assignee_kind": "persona",
+                        "deliverable": "research_note",
+                        "acceptance_criterion": "Original criterion",
+                        "state": "open",
+                    }
+                ],
+                "action_reviews": [],
+                "rejected_actions": [],
+            },
+        }
+    )
+    store.put_meeting(
+        {
+            "meeting_id": _CHENGCHUAN_REVIEW_MTG,
+            "tenant_id": tenant,
+            "meeting_type": "MT-1",
+            "meeting_series": dict(_CHENGCHUAN_MT1_SERIES),
+            "status": "closed",
+            "outcome": "actions_adopted",
+            "chair_persona_id": _CHENGCHUAN_PERSONA,
+            "convened_by": {"kind": "persona", "id": _CHENGCHUAN_PERSONA},
+            "participants": [{"persona_id": _CHENGCHUAN_PERSONA, "role": "chair"}],
+            "created_at": "2026-12-03T10:00:00Z",
+            "closed_at": "2026-12-03T10:08:00Z",
+            "prior_actions": [
+                {
+                    "action_id": _CHENGCHUAN_TICKET,
+                    "ticket_id": _CHENGCHUAN_TICKET,
+                    "meeting_id": _CHENGCHUAN_ORIGIN_MTG,
+                    "state": "submitted",
+                    "revision": 1,
+                    "owner": _CHENGCHUAN_PERSONA,
+                    "assignee_kind": "persona",
+                    "deliverable": "research_note",
+                    "acceptance_criterion": "Original criterion",
+                }
+            ],
+            "synthesis": {
+                "outcome": "actions_adopted",
+                "proposals": [],
+                "actions": [
+                    {
+                        "action_id": _CHENGCHUAN_FOLLOWUP,
+                        "ticket_id": _CHENGCHUAN_FOLLOWUP,
+                        "source_action_id": "chair-followup",
+                        "assignee": _CHENGCHUAN_PERSONA,
+                        "assignee_kind": "persona",
+                        "deliverable": "research_note",
+                        "acceptance_criterion": "Follow-up criterion",
+                        "state": "open",
+                    }
+                ],
+                "action_reviews": [],
+                "rejected_actions": [
+                    {
+                        "action_id": _CHENGCHUAN_TICKET,
+                        "reason": "invalid_review_criterion_or_evidence",
+                        "detail": "criterion_changed",
+                    }
+                ],
+                "dissent_memo_id": "mem-5947-dissent",
+            },
+        }
+    )
+    # Historical unsubmitted open rev 0 rejection (mtg-c7bc36c4e4522551): must never match submitted rev 1.
+    store.put_meeting(
+        {
+            "meeting_id": "mtg-c7bc36c4e4522551",
+            "tenant_id": tenant,
+            "meeting_type": "MT-2",
+            "meeting_series": dict(_CHENGCHUAN_MT2_SERIES),
+            "status": "closed",
+            "outcome": "REVIEW",
+            "chair_persona_id": _CHENGCHUAN_PERSONA,
+            "created_at": "2026-11-30T10:14:00Z",
+            "closed_at": "2026-11-30T10:16:00Z",
+            "prior_actions": [
+                {
+                    "action_id": _CHENGCHUAN_MT2_TICKET,
+                    "ticket_id": _CHENGCHUAN_MT2_TICKET,
+                    "meeting_id": "mtg-e585f6a827ede4d4",
+                    "state": "open",
+                    "revision": 0,
+                }
+            ],
+            "synthesis": {
+                "outcome": "REVIEW",
+                "proposals": [],
+                "actions": [],
+                "action_reviews": [],
+                "rejected_actions": [
+                    {
+                        "action_id": _CHENGCHUAN_MT2_TICKET,
+                        "reason": "invalid_review_criterion_or_evidence",
+                    }
+                ],
+            },
+        }
+    )
+    # Index-only rejected proposal meeting (mtg-b6daec0bc86b1651): must never produce a review failure.
+    store.put_meeting(
+        {
+            "meeting_id": "mtg-b6daec0bc86b1651",
+            "tenant_id": tenant,
+            "meeting_type": "MT-2",
+            "meeting_series": {"meeting_type": "MT-2", "subject_ref": "persona:persona-2448c7053e33ea48da47"},
+            "status": "closed",
+            "outcome": "completed_no_proposal",
+            "chair_persona_id": "persona-2448c7053e33ea48da47",
+            "created_at": "2026-12-01T07:00:00Z",
+            "closed_at": "2026-12-01T07:10:00Z",
+            "prior_actions": [],
+            "synthesis": {
+                "outcome": "completed_no_proposal",
+                "proposals": [],
+                "actions": [],
+                "action_reviews": [],
+                "rejected_actions": [{"index": 0, "reason": "stable_series_unavailable"}],
+            },
+        }
+    )
+    # Hengyue recovered meeting (mtg-10c3352ec89c3bfd): kept historical rejected_actions + effective action_reviews.
+    store.put_meeting(
+        {
+            "meeting_id": "mtg-10c3352ec89c3bfd",
+            "tenant_id": tenant,
+            "meeting_type": "MT-1",
+            "meeting_series": {"meeting_type": "MT-1", "subject_ref": "pool:persona-ee7112a829d38b9135ac"},
+            "status": "closed",
+            "outcome": "completed_no_proposal",
+            "chair_persona_id": "persona-ee7112a829d38b9135ac",
+            "created_at": "2026-12-01T10:00:00Z",
+            "closed_at": "2026-12-01T10:18:00Z",
+            "prior_actions": [
+                {
+                    "action_id": _HENGYUE_TICKET,
+                    "ticket_id": _HENGYUE_TICKET,
+                    "meeting_id": "mtg-34ee6bcfe9cf8d22",
+                    "state": "submitted",
+                    "revision": 3,
+                }
+            ],
+            "synthesis": {
+                "outcome": "completed_no_proposal",
+                "proposals": [],
+                "actions": [],
+                "action_reviews": [
+                    {
+                        "action_id": _HENGYUE_TICKET,
+                        "decision": "accept",
+                        "reason": "Meets original criterion",
+                        "submitted_revision": 3,
+                    }
+                ],
+                "rejected_actions": [
+                    {
+                        "action_id": _HENGYUE_TICKET,
+                        "reason": "invalid_review_criterion_or_evidence",
+                    }
+                ],
+            },
+        }
+    )
+
+
+def test_failed_chair_review_lookup_and_meeting_detail_readback_real_shape(
+    client: TestClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    from services.consultation import meeting_outputs
+    from services.consultation.store import PostgresConsultationStore
+
+    _seed_chengchuan_incident_meetings(consultation_main.store, tenant=TENANT)
+
+    live_state: dict[str, dict[str, Any]] = {
+        _CHENGCHUAN_TICKET: {
+            "status": "ok",
+            "ticket": {
+                "action_id": _CHENGCHUAN_TICKET,
+                "ticket_id": _CHENGCHUAN_TICKET,
+                "meeting_id": _CHENGCHUAN_ORIGIN_MTG,
+                "state": "submitted",
+                "revision": 1,
+                "review_decision": None,
+            },
+        },
+        _CHENGCHUAN_FOLLOWUP: {
+            "status": "ok",
+            "ticket": {
+                "action_id": _CHENGCHUAN_FOLLOWUP,
+                "ticket_id": _CHENGCHUAN_FOLLOWUP,
+                "meeting_id": _CHENGCHUAN_REVIEW_MTG,
+                "state": "submitted",
+                "revision": 1,
+                "review_decision": None,
+            },
+        },
+    }
+    monkeypatch.setattr(
+        meeting_outputs,
+        "read_action_status",
+        lambda tenant, tid, **kw: copy.deepcopy(
+            live_state.get(tid, {"status": "unavailable", "reason": "not_seeded"})
+        ),
+    )
+
+    expected_ref = {
+        "action_id": _CHENGCHUAN_TICKET,
+        "origin_meeting_id": _CHENGCHUAN_ORIGIN_MTG,
+        "reviewing_meeting_id": _CHENGCHUAN_REVIEW_MTG,
+        "reviewing_meeting_href": (
+            f"/management/meetings/{_CHENGCHUAN_REVIEW_MTG}?action={_CHENGCHUAN_TICKET}"
+        ),
+        "submitted_revision": 1,
+        "reason": "invalid_review_criterion_or_evidence",
+        "detail": "criterion_changed",
+        "reviewed_at": "2026-12-03T10:08:00Z",
+    }
+
+    # 1. Batch lookup matches only the exact submitted revision of Chengchuan's original ticket.
+    lookup_resp = client.post(
+        "/api/consult/meetings/action-review-failures/lookup",
+        json={
+            "items": [
+                {
+                    "action_id": _CHENGCHUAN_TICKET,
+                    "origin_meeting_id": _CHENGCHUAN_ORIGIN_MTG,
+                    **_CHENGCHUAN_MT1_SERIES,
+                    "submitted_revision": 1,
+                },
+                {
+                    "action_id": _CHENGCHUAN_TICKET,
+                    "origin_meeting_id": _CHENGCHUAN_ORIGIN_MTG,
+                    **_CHENGCHUAN_MT1_SERIES,
+                    "submitted_revision": 2,
+                },
+                {
+                    "action_id": _CHENGCHUAN_FOLLOWUP,
+                    "origin_meeting_id": _CHENGCHUAN_REVIEW_MTG,
+                    **_CHENGCHUAN_MT1_SERIES,
+                    "submitted_revision": 1,
+                },
+                {
+                    "action_id": _CHENGCHUAN_MT2_TICKET,
+                    "origin_meeting_id": "mtg-e585f6a827ede4d4",
+                    **_CHENGCHUAN_MT2_SERIES,
+                    "submitted_revision": 1,
+                },
+                {
+                    "action_id": _HENGYUE_TICKET,
+                    "origin_meeting_id": "mtg-34ee6bcfe9cf8d22",
+                    "meeting_type": "MT-1",
+                    "subject_ref": "pool:persona-ee7112a829d38b9135ac",
+                    "submitted_revision": 3,
+                },
+            ]
+        },
+        headers=_headers(),
+    )
+    assert lookup_resp.status_code == 200, lookup_resp.text
+    assert lookup_resp.json() == {"status": "ok", "checked_count": 5, "items": [expected_ref]}
+
+    # Foreign tenant receives zero matches for the exact same key.
+    other_tenant_resp = client.post(
+        "/api/consult/meetings/action-review-failures/lookup",
+        json={
+            "items": [
+                {
+                    "action_id": _CHENGCHUAN_TICKET,
+                    "origin_meeting_id": _CHENGCHUAN_ORIGIN_MTG,
+                    **_CHENGCHUAN_MT1_SERIES,
+                    "submitted_revision": 1,
+                }
+            ]
+        },
+        headers=_headers(tenant="other-tenant"),
+    )
+    assert other_tenant_resp.status_code == 200
+    assert other_tenant_resp.json() == {"status": "ok", "checked_count": 1, "items": []}
+
+    # 2. Original issuing meeting and reviewing meeting both expose the exact same reference.
+    origin_detail = client.get(f"/api/consult/meetings/{_CHENGCHUAN_ORIGIN_MTG}", headers=_headers())
+    assert origin_detail.status_code == 200, origin_detail.text
+    origin_body = origin_detail.json()
+    assert origin_body["actions"][0]["last_failed_chair_review"] == expected_ref
+    assert origin_body["synthesis"]["actions"][0]["last_failed_chair_review"] == expected_ref
+    assert origin_body["prior_action_review_failures"] == []
+
+    review_detail = client.get(f"/api/consult/meetings/{_CHENGCHUAN_REVIEW_MTG}", headers=_headers())
+    assert review_detail.status_code == 200, review_detail.text
+    review_body = review_detail.json()
+    assert review_body["prior_actions"][0]["last_failed_chair_review"] == expected_ref
+    assert "last_failed_chair_review" not in review_body["actions"][0]
+    assert review_body["prior_action_review_failures"] == [expected_ref]
+
+    # Index-only rejection meeting has 0 review failures while keeping its rejected_actions entry.
+    b6da_body = client.get("/api/consult/meetings/mtg-b6daec0bc86b1651", headers=_headers()).json()
+    assert b6da_body["prior_action_review_failures"] == []
+    assert len(b6da_body["synthesis"]["rejected_actions"]) == 1
+
+    # 3. Older failure followed by new submitted revision (rev 2) or recorded decision -> omitted.
+    live_state[_CHENGCHUAN_TICKET]["ticket"]["revision"] = 2
+    assert "last_failed_chair_review" not in client.get(
+        f"/api/consult/meetings/{_CHENGCHUAN_ORIGIN_MTG}", headers=_headers()
+    ).json()["actions"][0]
+    assert "last_failed_chair_review" not in client.get(
+        f"/api/consult/meetings/{_CHENGCHUAN_REVIEW_MTG}", headers=_headers()
+    ).json()["prior_actions"][0]
+
+    live_state[_CHENGCHUAN_TICKET]["ticket"].update(
+        state="accepted", revision=2, review_decision={"decision": "accept", "submission_revision": 1}
+    )
+    assert "last_failed_chair_review" not in client.get(
+        f"/api/consult/meetings/{_CHENGCHUAN_ORIGIN_MTG}", headers=_headers()
+    ).json()["actions"][0]
+
+    # 4. Research outage on live_owner_status leaves meeting detail 200 and usable without guessing.
+    live_state[_CHENGCHUAN_TICKET] = {"status": "unavailable", "reason": "research_owner_unavailable"}
+    outage_body = client.get(f"/api/consult/meetings/{_CHENGCHUAN_ORIGIN_MTG}", headers=_headers()).json()
+    assert outage_body["actions"][0]["ticket_id"] == _CHENGCHUAN_TICKET
+    assert "last_failed_chair_review" not in outage_body["actions"][0]
+
+    # 5. JSONL replay and Postgres reload rebuild the exact same in-memory projection.
+    replayed_jsonl = ConsultationStore(str(tmp_path / "domain"))
+    assert replayed_jsonl.get_latest_failed_chair_review(
+        tenant_id=TENANT,
+        action_id=_CHENGCHUAN_TICKET,
+        origin_meeting_id=_CHENGCHUAN_ORIGIN_MTG,
+        submitted_revision=1,
+        **_CHENGCHUAN_MT1_SERIES,
+    ) == expected_ref
+
+    raw_events = [
+        (json.loads(line),)
+        for line in (tmp_path / "domain" / "consult_lifecycle_events.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+    class _FakePgConn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, _sql, _params=None):
+            return self
+
+        def fetchall(self):
+            return raw_events
+
+    monkeypatch.setattr(PostgresConsultationStore, "_connect", lambda self: _FakePgConn())
+    pg_store = PostgresConsultationStore("postgresql://fake/test", bootstrap=False)
+    assert pg_store.get_latest_failed_chair_review(
+        tenant_id=TENANT,
+        action_id=_CHENGCHUAN_TICKET,
+        origin_meeting_id=_CHENGCHUAN_ORIGIN_MTG,
+        submitted_revision=1,
+        **_CHENGCHUAN_MT1_SERIES,
+    ) == expected_ref
+
+
+def test_failed_chair_review_projection_updates_recovery_ambiguity_and_bounds(
+    client: TestClient,
+) -> None:
+    _seed_chengchuan_incident_meetings(consultation_main.store, tenant=TENANT)
+    store = consultation_main.store
+    key_kwargs = {
+        "tenant_id": TENANT,
+        "action_id": _CHENGCHUAN_TICKET,
+        "origin_meeting_id": _CHENGCHUAN_ORIGIN_MTG,
+        "submitted_revision": 1,
+        **_CHENGCHUAN_MT1_SERIES,
+    }
+
+    # Newer failed attempt in the same series replaces the older one as latest.
+    later = copy.deepcopy(store.get_meeting(_CHENGCHUAN_REVIEW_MTG))
+    assert later is not None
+    later.update(
+        meeting_id="mtg-later-attempt",
+        created_at="2026-12-04T10:00:00Z",
+        closed_at="2026-12-04T10:09:00Z",
+    )
+    later["synthesis"]["rejected_actions"] = [
+        {
+            "action_id": _CHENGCHUAN_TICKET,
+            "reason": "invalid_review_criterion_or_evidence",
+            "detail": "incomplete_evidence_set",
+        }
+    ]
+    store.put_meeting(later)
+    assert store.get_latest_failed_chair_review(**key_kwargs)["reviewing_meeting_id"] == "mtg-later-attempt"
+
+    # Updating the older meeting (e.g. adding operator_review) must NOT overtake the newer meeting.
+    older = copy.deepcopy(store.get_meeting(_CHENGCHUAN_REVIEW_MTG))
+    assert older is not None
+    older["operator_review"] = {
+        "status": "reviewed",
+        "reviewed_by": "op-1",
+        "note": "Checked historical refusal",
+        "reviewed_at": "2026-12-04T11:00:00Z",
+    }
+    store.put_meeting(older)
+    assert store.get_latest_failed_chair_review(**key_kwargs)["reviewing_meeting_id"] == "mtg-later-attempt"
+
+    # Recovering the newer meeting (adding effective action_reviews) supersedes the failed attempt.
+    recovered = copy.deepcopy(later)
+    recovered["synthesis"]["action_reviews"] = [
+        {
+            "action_id": _CHENGCHUAN_TICKET,
+            "decision": "accept",
+            "reason": "Recovered review",
+            "submitted_revision": 1,
+        }
+    ]
+    store.put_meeting(recovered)
+    assert store.get_latest_failed_chair_review(**key_kwargs) is None
+
+    # Ambiguous or malformed bindings never produce a failed-review reference.
+    ambiguous_cases = [
+        # Missing series
+        {
+            "meeting_id": "mtg-ambig-no-series",
+            "tenant_id": TENANT,
+            "status": "closed",
+            "closed_at": "2026-12-04T12:00:00Z",
+            "prior_actions": [
+                {"action_id": "rt-ambig-1", "meeting_id": "mtg-orig-a", "state": "submitted", "revision": 1}
+            ],
+            "synthesis": {
+                "rejected_actions": [
+                    {"action_id": "rt-ambig-1", "reason": "invalid_review_criterion_or_evidence", "detail": "criterion_changed"}
+                ]
+            },
+        },
+        # Duplicate prior_actions for the same action_id
+        {
+            "meeting_id": "mtg-ambig-dup-pa",
+            "tenant_id": TENANT,
+            "status": "closed",
+            "meeting_series": dict(_CHENGCHUAN_MT1_SERIES),
+            "closed_at": "2026-12-04T12:00:00Z",
+            "prior_actions": [
+                {"action_id": "rt-ambig-2", "meeting_id": "mtg-orig-a", "state": "submitted", "revision": 1},
+                {"action_id": "rt-ambig-2", "meeting_id": "mtg-orig-b", "state": "submitted", "revision": 1},
+            ],
+            "synthesis": {
+                "rejected_actions": [
+                    {"action_id": "rt-ambig-2", "reason": "invalid_review_criterion_or_evidence", "detail": "criterion_changed"}
+                ]
+            },
+        },
+        # Conflicting rejection details for same action_id in one meeting
+        {
+            "meeting_id": "mtg-ambig-conflict-detail",
+            "tenant_id": TENANT,
+            "status": "closed",
+            "meeting_series": dict(_CHENGCHUAN_MT1_SERIES),
+            "closed_at": "2026-12-04T12:00:00Z",
+            "prior_actions": [
+                {"action_id": "rt-ambig-3", "meeting_id": "mtg-orig-a", "state": "submitted", "revision": 1}
+            ],
+            "synthesis": {
+                "rejected_actions": [
+                    {"action_id": "rt-ambig-3", "reason": "invalid_review_criterion_or_evidence", "detail": "criterion_changed"},
+                    {"action_id": "rt-ambig-3", "reason": "invalid_review_criterion_or_evidence", "detail": "evidence_not_verified"},
+                ]
+            },
+        },
+        # Non-integer revision
+        {
+            "meeting_id": "mtg-ambig-bool-rev",
+            "tenant_id": TENANT,
+            "status": "closed",
+            "meeting_series": dict(_CHENGCHUAN_MT1_SERIES),
+            "closed_at": "2026-12-04T12:00:00Z",
+            "prior_actions": [
+                {"action_id": "rt-ambig-4", "meeting_id": "mtg-orig-a", "state": "submitted", "revision": True}
+            ],
+            "synthesis": {
+                "rejected_actions": [
+                    {"action_id": "rt-ambig-4", "reason": "invalid_review_criterion_or_evidence", "detail": "criterion_changed"}
+                ]
+            },
+        },
+    ]
+    for rec in ambiguous_cases:
+        store.put_meeting(rec)
+    for aid in ("rt-ambig-1", "rt-ambig-2", "rt-ambig-3", "rt-ambig-4"):
+        assert store.get_latest_failed_chair_review(
+            tenant_id=TENANT,
+            action_id=aid,
+            origin_meeting_id="mtg-orig-a",
+            submitted_revision=1,
+            **_CHENGCHUAN_MT1_SERIES,
+        ) is None
+
+    # Lookup route rejects non-integer revision and oversized batches (>200).
+    bad_rev = client.post(
+        "/api/consult/meetings/action-review-failures/lookup",
+        json={
+            "items": [
+                {
+                    "action_id": _CHENGCHUAN_TICKET,
+                    "origin_meeting_id": _CHENGCHUAN_ORIGIN_MTG,
+                    **_CHENGCHUAN_MT1_SERIES,
+                    "submitted_revision": True,
+                }
+            ]
+        },
+        headers=_headers(),
+    )
+    assert bad_rev.status_code == 422
+
+    too_many = client.post(
+        "/api/consult/meetings/action-review-failures/lookup",
+        json={
+            "items": [
+                {
+                    "action_id": f"rt-action-{i}",
+                    "origin_meeting_id": _CHENGCHUAN_ORIGIN_MTG,
+                    **_CHENGCHUAN_MT1_SERIES,
+                    "submitted_revision": 1,
+                }
+                for i in range(201)
+            ]
+        },
+        headers=_headers(),
+    )
+    assert too_many.status_code == 422
+
+
+def test_consultation_client_lookup_failed_chair_reviews_skips_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    from services.consultation.client import ConsultationServiceClient
+
+    calls: list[tuple[str, str]] = []
+    client_obj = ConsultationServiceClient(base_url="http://consult.test", tenant_id=TENANT)
+
+    def _fake_request(method, path, payload=None, **kwargs):
+        calls.append((method, path))
+        return {"status": "ok", "checked_count": len(payload["items"]), "items": []}
+
+    monkeypatch.setattr(client_obj, "_request_json", _fake_request)
+    assert client_obj.lookup_failed_chair_reviews([]) == {"status": "ok", "checked_count": 0, "items": []}
+    assert calls == []
+
+    resp = client_obj.lookup_failed_chair_reviews(
+        [
+            {
+                "action_id": _CHENGCHUAN_TICKET,
+                "origin_meeting_id": _CHENGCHUAN_ORIGIN_MTG,
+                **_CHENGCHUAN_MT1_SERIES,
+                "submitted_revision": 1,
+            }
+        ]
+    )
+    assert resp == {"status": "ok", "checked_count": 1, "items": []}
+    assert calls == [("POST", "/api/consult/meetings/action-review-failures/lookup")]
+
+
+def test_store_get_meeting_failed_chair_reviews_preserves_history_after_subsequent_effective_decision(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import copy
+    from services.consultation import main, meeting_outputs
+
+    _seed_chengchuan_incident_meetings(main.store, tenant=TENANT)
+    monkeypatch.setattr(
+        meeting_outputs,
+        "read_action_status",
+        lambda tenant, tid, **kw: {
+            "status": "ok",
+            "ticket": {
+                "ticket_id": tid,
+                "action_id": tid,
+                "meeting_id": _CHENGCHUAN_ORIGIN_MTG if tid == _CHENGCHUAN_TICKET else _CHENGCHUAN_REVIEW_MTG,
+                "state": "submitted",
+                "revision": 1,
+                "review_decision": None,
+            },
+        },
+    )
+
+    own_before = main.store.get_meeting_failed_chair_reviews(
+        tenant_id=TENANT,
+        meeting_id=_CHENGCHUAN_REVIEW_MTG,
+    )
+    assert len(own_before) == 1
+    assert own_before[0]["reviewing_meeting_id"] == _CHENGCHUAN_REVIEW_MTG
+    assert main.store.get_meeting_failed_chair_reviews(
+        tenant_id="other-tenant",
+        meeting_id=_CHENGCHUAN_REVIEW_MTG,
+    ) == []
+
+    later = copy.deepcopy(main.store.get_meeting(_CHENGCHUAN_REVIEW_MTG))
+    later.update(
+        meeting_id="mtg-later-effective-accept",
+        created_at="2026-12-04T10:00:00Z",
+        closed_at="2026-12-04T10:08:00Z",
+    )
+    later["synthesis"].update(
+        rejected_actions=[],
+        actions=[],
+        action_reviews=[
+            {
+                "action_id": _CHENGCHUAN_TICKET,
+                "submitted_revision": 1,
+                "decision": "accept",
+                "reason": "Meets original criterion.",
+            }
+        ],
+    )
+    later["action_review_dispatches"] = [{"action_id": _CHENGCHUAN_TICKET, "state": "dispatch_pending"}]
+    main.store.put_meeting(later)
+
+    # Current active failure is cleared across store & detail, while historical record stays on the old meeting.
+    assert main.store.get_latest_failed_chair_review(
+        tenant_id=TENANT,
+        action_id=_CHENGCHUAN_TICKET,
+        origin_meeting_id=_CHENGCHUAN_ORIGIN_MTG,
+        submitted_revision=1,
+        **_CHENGCHUAN_MT1_SERIES,
+    ) is None
+    assert main.store.get_meeting_failed_chair_reviews(
+        tenant_id=TENANT,
+        meeting_id=_CHENGCHUAN_REVIEW_MTG,
+    ) == own_before
+    detail = client.get(f"/api/consult/meetings/{_CHENGCHUAN_REVIEW_MTG}", headers=_headers()).json()
+    assert detail["prior_action_review_failures"] == own_before
+    prior_row, = [a for a in detail["prior_actions"] if a["action_id"] == _CHENGCHUAN_TICKET]
+    assert "last_failed_chair_review" not in prior_row
