@@ -263,7 +263,9 @@ def test_owner_timeout_discards_late_true_and_bounds_outstanding_reads(monkeypat
         assert len(calls) == 1
         for value in (market, again):
             assert value['includes_delisted'] is value['includes_suspended'] is False
-            assert value['survivorship_attestation']['delisted']['reasons'] == ['survivorship_read_timeout']
+            assert value['survivorship_attestation']['delisted']['reasons'] == (
+                ['survivorship_read_timeout'] if value is market else ['survivorship_read_busy'])
+            assert value['survivorship_read']['slot_busy'] is (value is again)
     finally:
         release.set()
         for worker in threading.enumerate():
@@ -273,6 +275,24 @@ def test_owner_timeout_discards_late_true_and_bounds_outstanding_reads(monkeypat
     assert market['includes_delisted'] is False  # no late publication
     fresh = market_from_dataset(governed_view(), timeout_seconds=1)
     assert fresh['includes_delisted'] is True and len(calls) == 2
+
+
+def test_busy_slot_is_typed_and_fast_and_normal_read_is_attested(monkeypatch):
+    import services.research.template_demand_search as module
+    monkeypatch.setattr(module, 'attest_daily_bars_window', lambda root, sessions, **kw: _owner_window(sessions))
+    assert module._SURVIVORSHIP_READ_SLOT.acquire(blocking=False)
+    try:
+        busy = market_from_dataset(governed_view(), timeout_seconds=30)
+    finally:
+        module._SURVIVORSHIP_READ_SLOT.release()
+    assert busy['survivorship_attestation']['delisted']['reasons'] == ['survivorship_read_busy']
+    assert busy['survivorship_read']['slot_busy'] is True
+    assert busy['survivorship_read']['elapsed_seconds'] < 5
+    assert 'survivorship_read_busy' in module._survivorship_refusal(busy)
+    assert module._survivorship_refusal(busy).startswith('template_search_unavailable:survivorship_unattested:')
+    ok = market_from_dataset(governed_view(), timeout_seconds=30)
+    assert ok['survivorship_read']['slot_busy'] is False
+    assert ok['includes_delisted'] is True
 
 
 def test_consumer_imports_only_the_public_survivorship_reader():

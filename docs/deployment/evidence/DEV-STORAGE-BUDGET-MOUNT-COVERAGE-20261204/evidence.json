@@ -142,5 +142,22 @@
   "residual_findings": [
     "Existing hosted over-budget tables (public.telemetry_events at 5.84 GB vs 5 GB cap, reconciliation_drift.work_claims at 68.59 MB vs 50 MB cap) remain open under their owning RC3 retention/reclaim work packages; this fix removes duplicate counting of public.telemetry_events without altering thresholds or data.",
     "Once mounted /data/* files become visible on the first post-merge hosted run, existing genuinely over-budget or orphan temp files (e.g. /data/source-ingest/latest_market_snapshots.jsonl, /data/bff/downstream_health.sqlite3, legacy runtime temp files) may surface as red findings belonging to their owning RC3 WP3.1 work packages."
-  ]
+  ],
+  "collection_stage_bounds": {
+    "summary": "Root66 continuation: collector time-bounds each expensive stage so a stall yields diagnostics instead of suppressing the report.",
+    "remote_bounds_seconds": {
+      "docker_system_df": 25,
+      "docker_stats": 15,
+      "per_mount_scan": 60,
+      "total_mount_scan_budget": 240,
+      "postgres_query": 45
+    },
+    "behaviour": [
+      "stalled docker system df / stats recorded under @@diagnostics and reported as warning finding collection_stage_incomplete",
+      "mount scan timeout or exhausted budget reports mount unreadable (exit 124): coverage stays red, never silently green",
+      "collect() keeps partial transport output on non-zero exit/timeout, appends @@transport and builds a red collection_transport_failed report; no output at all still fails"
+    ],
+    "tests": "python3 -m unittest scripts.test_measure_hosted_storage: 35 passed (4 new StageBoundTests)",
+    "not_verified": "Hosted AC4 run on merged dev serving this fix remains Human/Ops-owned; worker ran no hosted action."
+  }
 }

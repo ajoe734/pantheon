@@ -66,11 +66,11 @@ def detail(*, admitted=None, as_of="2026-11-24T05:30:00+00:00", joined=JOINED, s
     return out
 
 
-def run(build_time, persona_detail, calls=None):
+def run(persona_detail, calls=None, build_time="2099-01-01T00:00:00Z"):
     def fetch(path):
         if calls is not None:
             calls.append(path)
-        if path == "/bff/version":
+        if path == "/bff/version":  # never needed; a far-future build_time proves it is not the anchor
             return {"service": "operator-bff", "build_time": build_time}
         if path.startswith("/bff/personas?"):
             return LISTING
@@ -79,60 +79,85 @@ def run(build_time, persona_detail, calls=None):
     return probe.run(fetch)
 
 
+AFTER = "2026-12-04T23:35:09+00:00"
+
+
 def test_probe_is_executable_with_owner_header():
     assert os.access(PROBE, os.X_OK)
     assert "# acceptance-owner: POOL-MEMBER-JOINED-AT-CARRY-20261126" in PROBE.read_text().splitlines()[1]
 
 
-def test_hosted_shape_today_is_skipped_because_no_book_was_marked_after_the_build():
+def test_fixed_instant_and_source_are_cited_and_no_wall_clock_is_used():
+    text = PROBE.read_text()
+    assert probe.FIXED_INSTANT.isoformat() == "2026-11-27T04:33:30+00:00"
+    assert "8101210159" in text and "45935529622" in text and "2be8b4be6" in text
+    assert "datetime.now" not in text and "time.time" not in text and "/bff/version" not in text.split('"""')[2]
+
+
+def test_hosted_shape_marked_before_the_fixed_instant_is_skipped_and_not_judged():
     calls = []
-    report = run("2026-11-26T10:00:00Z", HOSTED_DETAIL, calls)
-    assert report["skipped"] is True and report["reason"] == "no_member_book_marked_after_bff_build"
+    report = run(HOSTED_DETAIL, calls)
+    assert report["skipped"] is True and report["reason"] == "no_member_book_marked_after_fixed_instant"
     assert report["passed"] is False and report["books_checked"] == 0
-    assert calls == ["/bff/version", "/bff/personas?page_size=200", f"/bff/personas/{PID}"]
+    assert calls == ["/bff/personas?page_size=200", f"/bff/personas/{PID}"]
 
 
-def test_book_marked_after_the_build_without_admission_fails():
-    report = run("2026-11-26T10:00:00Z", detail(as_of="2026-11-27T05:30:00+00:00"))
+def test_build_time_later_than_every_mark_still_judges_the_books():
+    report = run(detail(admitted=JOINED, as_of=AFTER, since_inception=True), build_time="2026-12-04T23:45:35Z")
+    assert report["passed"] is True and report["books_checked"] == 1 and report["results"] == {PID: "ok"}
+
+
+def test_book_marked_after_the_fixed_instant_without_admission_fails():
+    report = run(detail(as_of=AFTER))
     assert report["passed"] is False and report["skipped"] is False and report["books_checked"] == 1
     # Changed assertion (MEMBER-BOOK-ADMISSION-GAP-FILL-20261126): the same book also has since_inception
-    # false in the hosted fixture, which the probe now reports after the admission failure.
+    # false in the hosted fixture, which the probe reports after the admission failure.
     assert report["failed"][PID] == [f"admitted_at_not_joined_at:{REF}:admitted_at=None:joined_at={JOINED}",
                                      f"book_not_since_inception:{REF}:reason=None"]
 
 
-def test_book_marked_after_the_build_with_another_admission_fails():
-    report = run("2026-11-26T10:00:00Z", detail(admitted="2026-11-19T05:30:00Z", as_of="2026-11-27T05:30:00+00:00"))
+def test_book_marked_after_the_fixed_instant_with_another_admission_fails():
+    report = run(detail(admitted="2026-11-19T05:30:00Z", as_of=AFTER))
     assert report["results"] == {PID: "failed"}
 
 
-def test_book_marked_after_the_build_with_the_member_joined_at_passes():
-    # MEMBER-BOOK-ADMISSION-GAP-FILL-20261126: the book must also be since_inception; this passing case
-    # now carries since_inception true (it was false in the hosted fixture, which the probe now fails).
-    report = run("2026-11-26T10:00:00Z",
-                 detail(admitted=JOINED, as_of="2026-11-27T05:30:00+00:00", since_inception=True))
+def test_book_marked_after_the_fixed_instant_with_the_member_joined_at_passes():
+    report = run(detail(admitted=JOINED, as_of=AFTER, since_inception=True))
     assert report["passed"] is True and report["results"] == {PID: "ok"} and report["failed"] == {}
 
 
-def test_book_marked_after_the_build_with_the_admission_but_not_since_inception_fails():
+def test_book_with_the_admission_but_not_since_inception_fails_naming_the_reason():
     reason = "admission_gap_unfilled:admission_replay_unavailable:daily_bars_reader_unavailable"
-    report = run("2026-11-26T10:00:00Z", detail(admitted=JOINED, as_of="2026-11-27T05:30:00+00:00", reason=reason))
+    report = run(detail(admitted=JOINED, as_of=AFTER, reason=reason))
     assert report["passed"] is False and report["skipped"] is False and report["books_checked"] == 1
     assert report["failed"][PID] == [f"book_not_since_inception:{REF}:reason={reason}"]
 
 
-def test_book_not_since_inception_with_a_mark_not_newer_than_the_build_is_not_judged():
-    report = run("2026-11-26T10:00:00Z", detail(admitted=JOINED, as_of="2026-11-24T05:30:00+00:00"))
-    assert report["skipped"] is True and report["books_checked"] == 0
+def test_book_marked_before_the_fixed_instant_is_not_judged_even_if_failing():
+    report = run(detail(admitted=None, as_of="2026-11-27T04:33:30+00:00"))
+    assert report["skipped"] is True and report["books_checked"] == 0 and report["failed"] == {}
 
 
-def test_unavailable_book_row_and_unknown_build_time_are_not_passes():
-    unavailable = detail(as_of="2026-11-27T05:30:00+00:00")
+def test_stale_book_is_named_and_neither_failed_nor_counted():
+    two = detail(admitted=JOINED, as_of=AFTER, since_inception=True)
+    rows = two["data"]["strategyPool"]["memberVirtualBooks"]
+    stale = copy.deepcopy(rows[0])
+    stale["artifact_ref"] = "artifact-stale"
+    stale["book"].update(admitted_at=None, since_inception=False, as_of="2026-12-01T05:30:00+00:00")
+    stale["book"]["underlyings"][0]["as_of"] = "2026-12-01T05:30:00+00:00"
+    rows.append(stale)
+    two["data"]["strategyPool"]["current"]["members"].append(
+        {"artifact_ref": "artifact-stale", "stage": "active", "joined_at": JOINED})
+    report = run(two)
+    assert report["passed"] is True and report["books_checked"] == 1 and report["failed"] == {}
+    assert report["stale"] == [f"{PID}:artifact-stale:newest_mark=2026-12-01T05:30:00+00:00"]
+
+
+def test_unavailable_book_row_is_not_a_pass():
+    unavailable = detail(as_of=AFTER)
     row = unavailable["data"]["strategyPool"]["memberVirtualBooks"][0]
     row.update(status="unavailable", book=None, reason="member_book_missing_incomplete_or_mismatched")
-    assert run("2026-11-26T10:00:00Z", unavailable)["skipped"] is True
-    unknown = run("unknown", HOSTED_DETAIL)
-    assert unknown["passed"] is False and unknown["reason"] == "bff_build_time_unknown"
+    assert run(unavailable)["skipped"] is True
 
 
 def test_missing_credentials_skip_without_network():

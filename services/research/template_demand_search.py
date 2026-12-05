@@ -135,6 +135,7 @@ def _read_survivorship(root: Path, sessions: list[str], timeout_seconds: float, 
     started = time.monotonic()
     output: Queue = Queue(maxsize=1)
     abandoned = threading.Event()
+    slot_busy = False
 
     def read():
         try:
@@ -163,13 +164,16 @@ def _read_survivorship(root: Path, sessions: list[str], timeout_seconds: float, 
         else:
             result = output.get_nowait()
     else:
-        result = _survivorship_failure(sessions, "survivorship_read_timeout")
+        # An earlier abandoned read still holds the slot: name it separately
+        # from a real timeout of this read. No retry; the read is unchanged.
+        slot_busy = True
+        result = _survivorship_failure(sessions, "survivorship_read_busy")
     try:
         memory_peak = int(Path("/sys/fs/cgroup/memory.peak").read_text().strip())
     except (OSError, ValueError):
         memory_peak = None
     return result, {"elapsed_seconds": time.monotonic() - started, "timeout_seconds": timeout_seconds,
-                    "cgroup_memory_peak_bytes": memory_peak}
+                    "slot_busy": slot_busy, "cgroup_memory_peak_bytes": memory_peak}
 
 
 def _survivorship_refusal(market: Mapping) -> str:
