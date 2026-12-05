@@ -501,6 +501,13 @@
    "growth_per_day": "measured on hosted 13a08deaa 2026-11-18: about 34 KB per hour (about 0.8 MB/day) with 70 lines over the bound before this change; after it the line size no longer grows with dates or records",
    "kind": "jsonl",
    "name": "ingest_schedule.jsonl",
+   "frontier_recovery_correlation": {
+    "task": "COLLECTOR-NONMARKET-EMPTY-PARTIAL-RECOVERY-CONTRACT-20261204",
+    "writer": "Existing CrawlFrontierItem claim/update journal; no new rows or cadence.",
+    "size_and_count": "One optional 64-hex starting_watermark_hash per frontier, <=100 serialized bytes per existing frontier row. 39 current claimed frontiers add <3.9KB; retries overwrite the scalar, never append an id list.",
+    "growth_per_day": "<=100B times existing frontier rows/day: <=300B per normal 3-row pull, <=11.7KB for 39 daily pulls; at ~1000 failed attempts/day <=400KB/day allowing 4 rows/attempt; stuck daily source <=400B/day after retry ramp. Existing continuation throughput controls catch-up volume.",
+    "cap_and_cleanup": "64-hex scalar follows existing frontier lifecycle; retained after success for crash compensation, replaced on next claim. No new global frontier retention cap: existing historical frontier cardinality is RC3 WP3.1 residual, separate from receipt line/retention bounds."
+   },
    "owner": "source_ingestion",
    "readers": [
     "services/source_ingestion/runtime.py"
