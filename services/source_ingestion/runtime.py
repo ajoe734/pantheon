@@ -1578,6 +1578,12 @@ class SourceIngestionRuntime:
             elif status == "stale" and chip_verdict.status == "provider_publication_late":
                 status = "provider_publication_late"
 
+        failure_retry_at = self.store.failure_retry_at(connector_id)
+        if failure_retry_at and (retry_dt := _parse_utc_datetime(failure_retry_at)) and retry_dt > now:
+            is_due = False
+            next_due_at = failure_retry_at
+            seconds_until_due = max(0, int((retry_dt - now).total_seconds()))
+
         latest_run_payload = None
         if latest_run is not None:
             latest_run_payload = {

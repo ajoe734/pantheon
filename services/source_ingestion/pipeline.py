@@ -1204,7 +1204,7 @@ class IngestPipelineService:
         previous_failures = int((existing.metadata.get("failure_count") if existing else 0) or 0)
         status = health_status_for_run(result.run)
         source_error = source_error_for_result(result)
-        failure_count = previous_failures + (0 if result.run.status.value == "completed" else 1)
+        failure_count = 0 if result.run.status.value == "completed" else previous_failures + 1
         fetch_state = self.connector_store.get_fetch_state(connector.connector_id)
         config = self.connector_store.get_config(connector.connector_id)
         total_attempts = max(1, int(fetch_state.get("attempts") or 0))
@@ -1288,6 +1288,7 @@ class IngestPipelineService:
                 return stamped_records
             effective_fetch_batch = tenant_stamped_fetch_batch
 
+        schedule = self.schedule_config_store.get_schedule(connector.connector_id)
         result = self.scheduler.run_once(
             connector_id=connector.connector_id,
             trace_id=trace_id,
@@ -1295,6 +1296,8 @@ class IngestPipelineService:
             fetch_batch=effective_fetch_batch,
             frontier_id=frontier_id,
             defer_commit=True,
+            failure_cadence_seconds=schedule.interval_seconds if schedule else 3600,
+            failure_backoff_seconds=self.runtime.FRONTIER_BACKOFF_SECONDS,
         )
         evidence_refs: dict[str, Any] = {
             "source_ids": [],
@@ -1418,6 +1421,7 @@ class IngestPipelineService:
             self._corporate_action_index_committed_runs.discard(result.run.ingest_run_id)
         source_search_refresh: dict[str, Any] | None = None
         if result.run.status.value == "completed":
+            self.store.clear_failure_repeat(connector.connector_id)
             source_search_refresh = notify_search_index_refresh(
                 self.runtime.SEARCH_INGEST_NOTIFY_URL,
                 result.run.ingest_run_id,
@@ -1801,10 +1805,11 @@ class IngestPipelineService:
                     recovery_ingest_run_id=result.run.ingest_run_id,
                 )
         else:
+            repeat = (result.typed_failure or {}).get("failure_repeat", {})
             updated = self.store.fail_frontier(
                 item.frontier_id,
                 error=result_error(result),
-                backoff_seconds=self.runtime.FRONTIER_BACKOFF_SECONDS,
+                backoff_seconds=int(repeat.get("backoff_seconds", self.runtime.FRONTIER_BACKOFF_SECONDS)),
                 ingest_run_id=result.run.ingest_run_id,
             )
         return result, evidence_refs, updated, source_search_refresh
@@ -1988,6 +1993,9 @@ class IngestPipelineService:
         schedules = self.schedule_config_store.list_schedules()
         offerings = self.runtime._collector_offerings(self.connector_store.list_configs())
         not_offered = {cid for cid, offering in offerings.items() if offering.get("offered") is False}
+        cooling = {sched.connector_id for sched in schedules
+                   if (retry_at := self.store.failure_retry_at(sched.connector_id))
+                   and datetime.fromisoformat(retry_at.replace("Z", "+00:00")) > now}
         enqueued: list[dict[str, Any]] = []
         ran: list[dict[str, Any]] = []
         skipped: list[str] = []
@@ -2012,6 +2020,9 @@ class IngestPipelineService:
         for sched in schedules:
             if exclusive_connector_ids and sched.connector_id not in exclusive_connector_ids:
                 excluded.append(sched.connector_id)
+                continue
+            if sched.connector_id in cooling:
+                skipped.append(sched.connector_id)
                 continue
             if sched.connector_id in not_offered:
                 if hasattr(self.runtime, "record_unoffered_collector_observed_state"):
@@ -2095,7 +2106,7 @@ class IngestPipelineService:
             limit=max_concurrency,
             now=now_iso,
             connector_ids=((exclusive_connector_ids or {c.connector.connector_id for c in self.connector_store.list_configs()})
-                           - not_offered) if not_offered else exclusive_connector_ids or None,
+                           - not_offered - cooling) if not_offered or cooling else exclusive_connector_ids or None,
         )
         for frontier in claimed:
             try:
@@ -2133,7 +2144,7 @@ class IngestPipelineService:
                 if isinstance(item, Mapping)
             }
             claimed_connector_ids = {item.connector_id for item in claimed}
-            for connector_id in sorted(exclusive_connector_ids - accounted_connector_ids - claimed_connector_ids - not_offered):
+            for connector_id in sorted(exclusive_connector_ids - accounted_connector_ids - claimed_connector_ids - not_offered - cooling):
                 failed.append({
                     "connector_id": connector_id,
                     "error": "exclusively selected connector was not runnable",
