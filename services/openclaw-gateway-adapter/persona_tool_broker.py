@@ -889,18 +889,37 @@ class PersonaToolBroker:
         }
 
     @staticmethod
+    def _owner_pin_conflicts(payload: Mapping[str, Any]) -> Dict[str, str]:
+        raw_pins = payload.get("tool_pins")
+        if not isinstance(raw_pins, Mapping):
+            return {}
+        conflicts: Dict[str, str] = {}
+        for tool_name, pin in raw_pins.items():
+            if not isinstance(pin, Mapping):
+                continue
+            name = str(tool_name).strip()
+            conflict = str(pin.get("pin_conflict") or "").strip()
+            if name and conflict:
+                conflicts[name] = conflict
+        return conflicts
+
+    @staticmethod
     def _verify_research_readonly_owner_payload(
         persona_id: str,
         payload: Any,
         *,
         expected_snapshot_id: str = "",
+        required_tool: Optional[str] = None,
     ) -> tuple[str, str]:
         if not isinstance(payload, Mapping):
             raise BrokerRefusal(403, "research_readonly_not_authorized", "capability_owner_invalid_response")
         if str(payload.get("persona_id") or "") != persona_id:
             raise BrokerRefusal(403, "research_readonly_not_authorized", "owner_persona_mismatch")
-        if str(payload.get("status") or "") != "allowed" or payload.get("executable") is not True:
-            reason = str(payload.get("reason") or payload.get("status") or "not_allowed")
+        status_label = str(payload.get("status") or "")
+        reason = str(payload.get("reason") or status_label or "not_allowed")
+        if status_label == "owner_unavailable" and reason == "capability_owner_unavailable":
+            raise BrokerRefusal(503, "capability_owner_unavailable", reason)
+        if status_label != "allowed" or payload.get("executable") is not True:
             raise BrokerRefusal(403, "research_readonly_not_authorized", reason)
         if str(payload.get("run_purpose") or "") != PURPOSE_RESEARCH_READONLY:
             raise BrokerRefusal(403, "research_readonly_not_authorized", "owner_run_purpose_mismatch")
@@ -918,7 +937,149 @@ class PersonaToolBroker:
         eff_tools = {str(t).strip() for t in (payload.get("effective_tools") or []) if str(t).strip()}
         if PERSONA_CAPABILITY_SNAPSHOT_TOOL not in eff_tools or not (eff_tools <= RESEARCH_READONLY_PURPOSE_ALLOWED):
             raise BrokerRefusal(403, "research_readonly_not_authorized", "owner_effective_tools_outside_readonly_scope")
+        pin_conflicts = PersonaToolBroker._owner_pin_conflicts(payload)
+        if required_tool is not None:
+            if required_tool not in eff_tools:
+                raise BrokerRefusal(403, "tool_not_authorized_by_owner", f"tool {required_tool} is not authorized")
+            if required_tool in pin_conflicts:
+                raise BrokerRefusal(
+                    403,
+                    pin_conflicts[required_tool],
+                    f"tool {required_tool} has conflicting owner pin: {pin_conflicts[required_tool]}",
+                )
+        elif PERSONA_CAPABILITY_SNAPSHOT_TOOL in pin_conflicts:
+            raise BrokerRefusal(
+                403,
+                pin_conflicts[PERSONA_CAPABILITY_SNAPSHOT_TOOL],
+                f"tool {PERSONA_CAPABILITY_SNAPSHOT_TOOL} has conflicting owner pin: "
+                f"{pin_conflicts[PERSONA_CAPABILITY_SNAPSHOT_TOOL]}",
+            )
         return resolved_snapshot, str(payload.get("profile_revision") or "").strip()
+
+    @staticmethod
+    def _verify_daily_cycle_owner_payload(
+        persona_id: str,
+        payload: Any,
+        *,
+        expected_snapshot_id: str = "",
+        required_tool: Optional[str] = None,
+    ) -> tuple[str, str, set[str]]:
+        if not isinstance(payload, Mapping):
+            raise BrokerRefusal(403, "daily_cycle_not_authorized", "capability_owner_invalid_response")
+        if str(payload.get("persona_id") or "") != persona_id:
+            raise BrokerRefusal(403, "daily_cycle_not_authorized", "owner_persona_mismatch")
+        resolved_snapshot = str(payload.get("snapshot_id") or "").strip()
+        if expected_snapshot_id and resolved_snapshot and resolved_snapshot != expected_snapshot_id:
+            raise BrokerRefusal(403, "daily_cycle_not_authorized", "owner_snapshot_id_mismatch")
+        status_label = str(payload.get("status") or "")
+        access_status = str(payload.get("access_status") or "")
+        denials = [str(r) for r in (payload.get("denial_reasons") or []) if str(r)]
+        reason = str(payload.get("reason") or (denials[0] if denials else "") or status_label or "not_allowed")
+        if status_label == "owner_unavailable" and reason == "capability_owner_unavailable":
+            raise BrokerRefusal(503, "capability_owner_unavailable", reason)
+        if access_status == "revoked" or "capability_access_revoked" in denials:
+            raise BrokerRefusal(403, "capability_access_revoked", reason)
+        if status_label == "expired_access" or access_status == "expired":
+            raise BrokerRefusal(403, "capability_expired", reason)
+        if status_label != "allowed" or payload.get("executable") is not True:
+            raise BrokerRefusal(403, "daily_cycle_not_authorized", reason)
+        if payload.get("can_mutate_trading_state") is True:
+            raise BrokerRefusal(403, "daily_cycle_not_authorized", "owner_trading_mutation_authority_present")
+        eff_tools = {str(t).strip() for t in (payload.get("effective_tools") or []) if str(t).strip()}
+        pin_conflicts = PersonaToolBroker._owner_pin_conflicts(payload)
+        if required_tool is not None:
+            if required_tool not in eff_tools:
+                raise BrokerRefusal(
+                    403,
+                    "tool_not_authorized_by_owner",
+                    f"tool {required_tool} is not in current owner effective_tools",
+                )
+            if required_tool in pin_conflicts:
+                raise BrokerRefusal(
+                    403,
+                    pin_conflicts[required_tool],
+                    f"tool {required_tool} has conflicting owner pin: {pin_conflicts[required_tool]}",
+                )
+        callable_eff_tools = eff_tools - set(pin_conflicts)
+        return resolved_snapshot, str(payload.get("profile_revision") or "").strip(), callable_eff_tools
+
+    def _fetch_owner_capability(
+        self,
+        persona_id: str,
+        *,
+        tenant_id: str,
+        run_purpose: str,
+        snapshot_id: Optional[str] = None,
+    ) -> Any:
+        if self._capability_get is None:
+            raise BrokerRefusal(
+                503,
+                "capability_owner_unconfigured",
+                "Persona owner capability reader is not configured",
+            )
+        try:
+            return self._capability_get(
+                persona_id,
+                tenant_id=tenant_id,
+                run_purpose=run_purpose,
+                snapshot_id=snapshot_id or None,
+            )
+        except CapabilityCallError as exc:
+            if exc.status_code == 404:
+                raise BrokerRefusal(404, "capability_snapshot_not_found", exc.reason) from exc
+            if exc.status_code in (401, 403):
+                raise BrokerRefusal(403, "capability_owner_refused", exc.reason) from exc
+            raise BrokerRefusal(503, "capability_owner_unavailable", exc.reason) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise BrokerRefusal(503, "capability_owner_unavailable", type(exc).__name__) from exc
+
+    def _verify_live_run_tool_authority(
+        self,
+        persona_id: str,
+        run: Mapping[str, Any],
+        tool: str,
+    ) -> tuple[Optional[Mapping[str, Any]], Optional[set[str]]]:
+        """Enforce live Persona owner authority (bound ceiling ∩ current authority) at tool entry."""
+        purpose = str(run.get("purpose") or "")
+        bound_tenant = str(run.get("tenant_id") or "").strip()
+        bound_snapshot = str(run.get("snapshot_id") or "").strip()
+        if purpose == PURPOSE_RESEARCH_READONLY:
+            if not bound_tenant or not bound_snapshot:
+                raise BrokerRefusal(403, "research_readonly_not_authorized", "session_binding_missing")
+            raw_owner = self._fetch_owner_capability(
+                persona_id,
+                tenant_id=bound_tenant,
+                run_purpose=PURPOSE_RESEARCH_READONLY,
+                snapshot_id=bound_snapshot,
+            )
+            self._verify_research_readonly_owner_payload(
+                persona_id,
+                raw_owner,
+                expected_snapshot_id=bound_snapshot,
+                required_tool=tool,
+            )
+            pin_conflicts = self._owner_pin_conflicts(raw_owner)
+            eff_tools = {
+                str(t).strip()
+                for t in (raw_owner.get("effective_tools") or [])
+                if str(t).strip() and str(t).strip() not in pin_conflicts
+            }
+            return raw_owner, eff_tools
+        if purpose == PURPOSE_DAILY_CYCLE and bound_tenant and self._capability_get is not None:
+            raw_owner = self._fetch_owner_capability(
+                persona_id,
+                tenant_id=bound_tenant,
+                run_purpose=PURPOSE_DAILY_CYCLE,
+                snapshot_id=bound_snapshot or None,
+            )
+            _, _, eff_tools = self._verify_daily_cycle_owner_payload(
+                persona_id,
+                raw_owner,
+                expected_snapshot_id=bound_snapshot,
+                required_tool=tool,
+            )
+            return raw_owner, eff_tools
+        return None, None
 
     @staticmethod
     def _profile_allows(profile: Mapping[str, Any], tool: str) -> bool:
@@ -965,27 +1126,12 @@ class PersonaToolBroker:
         if purpose == PURPOSE_RESEARCH_READONLY:
             if not bound_tenant:
                 raise BrokerRefusal(422, "tenant_required", "research_readonly run requires verified tenant_id")
-            if self._capability_get is None:
-                raise BrokerRefusal(
-                    503,
-                    "capability_owner_unconfigured",
-                    "research_readonly run requires Persona owner verification",
-                )
-            try:
-                initial = self._capability_get(
-                    persona_id,
-                    tenant_id=bound_tenant,
-                    run_purpose=PURPOSE_RESEARCH_READONLY,
-                    snapshot_id=bound_snapshot or None,
-                )
-            except CapabilityCallError as exc:
-                if exc.status_code == 404:
-                    raise BrokerRefusal(404, "capability_snapshot_not_found", exc.reason) from exc
-                if exc.status_code in (401, 403):
-                    raise BrokerRefusal(403, "capability_owner_refused", exc.reason) from exc
-                raise BrokerRefusal(503, "capability_owner_unavailable", exc.reason) from exc
-            except Exception as exc:  # noqa: BLE001
-                raise BrokerRefusal(503, "capability_owner_unavailable", type(exc).__name__) from exc
+            initial = self._fetch_owner_capability(
+                persona_id,
+                tenant_id=bound_tenant,
+                run_purpose=PURPOSE_RESEARCH_READONLY,
+                snapshot_id=bound_snapshot or None,
+            )
             resolved_snapshot, owner_rev = self._verify_research_readonly_owner_payload(
                 persona_id,
                 initial,
@@ -994,21 +1140,22 @@ class PersonaToolBroker:
             bound_snapshot = resolved_snapshot
             if owner_rev and not str(profile_revision or "").strip():
                 bound_revision = owner_rev
-        elif bound_tenant and not bound_snapshot and purpose == PURPOSE_DAILY_CYCLE and self._capability_get is not None:
-            try:
-                initial = self._capability_get(
-                    persona_id,
-                    tenant_id=bound_tenant,
-                    run_purpose=purpose,
-                    snapshot_id=None,
-                )
-                if isinstance(initial, Mapping) and str(initial.get("persona_id") or "") == persona_id:
-                    bound_snapshot = str(initial.get("snapshot_id") or "").strip()
-                    owner_rev = str(initial.get("profile_revision") or "").strip()
-                    if owner_rev and not str(profile_revision or "").strip():
-                        bound_revision = owner_rev
-            except Exception:  # noqa: BLE001 - never block daily run registration; snapshot tool fails closed later
-                bound_snapshot = ""
+        elif bound_tenant and purpose == PURPOSE_DAILY_CYCLE and self._capability_get is not None:
+            initial = self._fetch_owner_capability(
+                persona_id,
+                tenant_id=bound_tenant,
+                run_purpose=purpose,
+                snapshot_id=bound_snapshot or None,
+            )
+            resolved_snapshot, owner_rev, _ = self._verify_daily_cycle_owner_payload(
+                persona_id,
+                initial,
+                expected_snapshot_id=bound_snapshot,
+            )
+            if resolved_snapshot:
+                bound_snapshot = resolved_snapshot
+            if owner_rev and not str(profile_revision or "").strip():
+                bound_revision = owner_rev
         run_ref = "ptr-" + uuid.uuid4().hex
         now = self._clock()
         self._store.register(
@@ -1082,7 +1229,8 @@ class PersonaToolBroker:
         try:
             agent = self.resolve_agent(agent_id)
             persona_id = agent["persona_id"]
-            if tool not in PERSONA_BROKERED_TOOLS or not self._profile_allows(agent["profile"], tool):
+            is_native_read_auth = authorize_only and tool == "read"
+            if (tool not in PERSONA_BROKERED_TOOLS and not is_native_read_auth) or not self._profile_allows(agent["profile"], tool):
                 raise BrokerRefusal(403, "tool_outside_profile")
             run = self._store.find_for_session(persona_id, session_key, self._clock())
             if run is None:
@@ -1097,12 +1245,13 @@ class PersonaToolBroker:
                     raise BrokerRefusal(403, "tool_not_allowed_for_purpose")
             elif profile_scope == PURPOSE_RESEARCH_READONLY:
                 raise BrokerRefusal(403, "purpose_not_allowed_for_profile")
-            if run["purpose"] == PURPOSE_PANEL_INTERPRETATION and tool not in PANEL_ALLOWED_TOOLS:
+            if run["purpose"] == PURPOSE_PANEL_INTERPRETATION and not is_native_read_auth and tool not in PANEL_ALLOWED_TOOLS:
                 raise BrokerRefusal(403, "tool_not_allowed_for_purpose")
             if tool == PERSONA_CAPABILITY_SNAPSHOT_TOOL and run["purpose"] not in _CAPABILITY_SNAPSHOT_PURPOSES:
                 raise BrokerRefusal(403, "tool_not_allowed_for_purpose")
+            prefetched_owner_data, owner_eff_tools = self._verify_live_run_tool_authority(persona_id, run, tool)
             if authorize_only:
-                if isinstance(tool_call_id, str) and tool_call_id.strip():
+                if not is_native_read_auth and isinstance(tool_call_id, str) and tool_call_id.strip():
                     runtime_meta = (
                         _serialize_plugin_runtime(body_plugin_runtime)
                         if tool == PERSONA_CAPABILITY_SNAPSHOT_TOOL
@@ -1113,13 +1262,22 @@ class PersonaToolBroker:
                         self._clock(), AUTHORIZATION_TTL_SECONDS, MAX_AUTHORIZATIONS,
                         runtime_meta=runtime_meta,
                     )
+                allowed_tools = [
+                    t for t in agent["profile"]["allow"]
+                    if t in PERSONA_BROKERED_TOOLS
+                    and self._profile_allows(agent["profile"], t)
+                    and (run["purpose"] != PURPOSE_PANEL_INTERPRETATION or t in PANEL_ALLOWED_TOOLS)
+                    and (run["purpose"] != PURPOSE_RESEARCH_READONLY or t in RESEARCH_READONLY_ALLOWED_TOOLS)
+                    and (t != PERSONA_CAPABILITY_SNAPSHOT_TOOL or run["purpose"] in _CAPABILITY_SNAPSHOT_PURPOSES)
+                    and (owner_eff_tools is None or t in owner_eff_tools)
+                ]
+                allow_native_read = (
+                    run["purpose"] != PURPOSE_RESEARCH_READONLY
+                    and self._profile_allows(agent["profile"], "read")
+                    and (owner_eff_tools is None or "read" in owner_eff_tools)
+                )
                 return BrokerResponse(200, {"allowed": True, "persona_id": persona_id, "purpose": run["purpose"],
-                                            "allowed_tools": [t for t in agent["profile"]["allow"]
-                                                              if t in PERSONA_BROKERED_TOOLS
-                                                              and self._profile_allows(agent["profile"], t)
-                                                              and (run["purpose"] != PURPOSE_PANEL_INTERPRETATION or t in PANEL_ALLOWED_TOOLS)
-                                                              and (run["purpose"] != PURPOSE_RESEARCH_READONLY or t in RESEARCH_READONLY_ALLOWED_TOOLS)
-                                                              and (t != PERSONA_CAPABILITY_SNAPSHOT_TOOL or run["purpose"] in _CAPABILITY_SNAPSHOT_PURPOSES)]})
+                                            "allowed_tools": allowed_tools, "allow_native_read": allow_native_read})
             if self._store.count(run["run_ref"], tool) >= self.config.limit_for(tool):
                 raise BrokerRefusal(429, "run_call_limit_exceeded")
             cap_error = self._store.ensure_call_capacity(run["run_ref"], self._clock())
@@ -1137,6 +1295,7 @@ class PersonaToolBroker:
                 run_id=run_id,
                 hook_runtime=hook_runtime_raw,
                 call_runtime=body_plugin_runtime if tool == PERSONA_CAPABILITY_SNAPSHOT_TOOL else None,
+                prefetched_owner_data=prefetched_owner_data,
             )
         except BrokerRefusal as refusal:
             self._finish(run, run_id, tool, persona_id, digest, [], "refused", refusal.reason, None)
@@ -1183,6 +1342,7 @@ class PersonaToolBroker:
         run_id: str = "",
         hook_runtime: Any = None,
         call_runtime: Any = None,
+        prefetched_owner_data: Optional[Mapping[str, Any]] = None,
     ):
         if tool == PERSONA_MEMORY_RECALL_TOOL:
             return self._recall(params, persona_id, run)
@@ -1198,6 +1358,7 @@ class PersonaToolBroker:
                 run_id=run_id,
                 hook_runtime=hook_runtime,
                 call_runtime=call_runtime,
+                prefetched_owner_data=prefetched_owner_data,
             )
         if tool == PERSONA_PROPOSAL_TOOL:
             return self._proposal(params, persona_id, run)
@@ -1382,6 +1543,7 @@ class PersonaToolBroker:
         run_id: str = "",
         hook_runtime: Any = None,
         call_runtime: Any = None,
+        prefetched_owner_data: Optional[Mapping[str, Any]] = None,
     ):
         if run.get("purpose") not in _CAPABILITY_SNAPSHOT_PURPOSES:
             raise BrokerRefusal(403, "tool_not_allowed_for_purpose")
@@ -1462,9 +1624,23 @@ class PersonaToolBroker:
             return (payload, [], None)
 
         # 1. Read exact bound capability receipt from Persona owner (never latest-snapshot fallback).
+        # Reuse prefetched live owner data from handle() so a call makes at most 1 owner HTTP read.
         owner_status = "ok"
         owner_data: Optional[Mapping[str, Any]] = None
-        if self._capability_get is None:
+        if prefetched_owner_data is not None:
+            raw_owner = prefetched_owner_data
+            if not isinstance(raw_owner, Mapping):
+                owner_status = "unavailable"
+                degraded_reasons.append("capability_owner_invalid_response")
+            elif str(raw_owner.get("persona_id") or "") != persona_id:
+                owner_status = "unavailable"
+                degraded_reasons.append("owner_persona_mismatch")
+            elif raw_owner.get("snapshot_id") and str(raw_owner.get("snapshot_id")) != bound_snapshot:
+                owner_status = "unavailable"
+                degraded_reasons.append("owner_snapshot_id_mismatch")
+            else:
+                owner_data = raw_owner
+        elif self._capability_get is None:
             owner_status = "unavailable"
             degraded_reasons.append("capability_owner_unconfigured")
         else:
@@ -1716,6 +1892,22 @@ class PersonaToolBroker:
                     _index_schema(entry, summary)
                     continue
                 pin = owner_pins.get(tool_name) or {}
+                pin_conflict = str(pin.get("pin_conflict") or "").strip()
+                if pin_conflict:
+                    entry, summary = self._build_tool_entry(
+                        tool_name,
+                        category="unknown_or_degraded",
+                        invocable=False,
+                        discoverable=True,
+                        availability_status="degraded",
+                        reason=pin_conflict,
+                        gateway_entry=gw_entry,
+                        run_ref=str(run["run_ref"]),
+                    )
+                    unknown_items.append(entry)
+                    _index_schema(entry, summary)
+                    degraded_reasons.append(f"{pin_conflict}:{tool_name}")
+                    continue
                 pin_digest = str(pin.get("schema_digest") or "").strip()
                 gw_digest = str(gw_entry.get("schema_digest") or "").strip()
                 pin_server = str(pin.get("server_id") or "").strip()
@@ -1781,6 +1973,30 @@ class PersonaToolBroker:
                 )
                 effective_items.append(entry)
                 _index_schema(entry, summary)
+            # Tools present in the bound historical snapshot that current owner authority
+            # narrowed away are never marked effective; surface them as revoked/non-invocable.
+            seen_ids = {item["capability_id"] for item in (*effective_items, *unknown_items)}
+            narrowed_from_owner = [
+                str(t).strip()
+                for t in ((owner_data.get("narrowed_tools") if owner_data else None) or [])
+                if str(t).strip()
+            ]
+            for tool_name in sorted(set(narrowed_from_owner) & purpose_allowed):
+                if tool_name in seen_ids or _is_forbidden_capability(tool_name):
+                    continue
+                entry, summary = self._build_tool_entry(
+                    tool_name,
+                    category="unknown_or_degraded",
+                    invocable=False,
+                    discoverable=True,
+                    availability_status="revoked",
+                    reason="capability_narrowed_by_current_owner",
+                    gateway_entry=gateway_tools.get(tool_name),
+                    run_ref=str(run["run_ref"]),
+                )
+                unknown_items.append(entry)
+                _index_schema(entry, summary)
+                degraded_reasons.append(f"capability_narrowed_by_current_owner:{tool_name}")
         else:
             # Never mark cached or profile tools as effective when owner or gateway is unavailable/revoked.
             fallback_candidates = sorted(

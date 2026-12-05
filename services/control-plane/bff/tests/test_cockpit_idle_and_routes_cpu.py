@@ -27,6 +27,15 @@ DEFAULT_HOSTED_CONTROL_ROOM_ROUTES = (
     "data-sources/summary",
 )
 
+CONTROL_ROOM_SIX_HOSTED_ROUTES = (
+    "cockpit",
+    "portfolio-book",
+    "quarterly-ranking",
+    "quarterly-ranking/formula",
+    "shell-summary",
+    "data-sources/summary?page_size=200",
+)
+
 
 def hosted_acceptance(argv=None):
     """Stdlib-only read-only probe, runnable inside the BFF container.

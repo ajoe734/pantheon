@@ -863,6 +863,89 @@ def _filter_disclosable_requestable_capabilities(
     return visible
 
 
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except (ValueError, TypeError):
+        return None
+
+
+def _snapshot_recency_key(item: CapabilitySnapshotBody) -> tuple[int, float, str, str]:
+    parsed = _parse_iso_utc(item.generated_at)
+    if parsed is not None:
+        return (1, parsed.timestamp(), item.generated_at, item.snapshot_id)
+    return (0, 0.0, str(item.generated_at or ""), item.snapshot_id)
+
+
+def _earlier_expiry(bound_expires: Any, current_expires: Any) -> Any:
+    b_str = str(bound_expires).strip() if bound_expires is not None else ""
+    c_str = str(current_expires).strip() if current_expires is not None else ""
+    if not b_str:
+        return current_expires
+    if not c_str:
+        return bound_expires
+    b_dt = _parse_iso_utc(b_str)
+    c_dt = _parse_iso_utc(c_str)
+    if b_dt is None:
+        return bound_expires
+    if c_dt is None:
+        return current_expires
+    return bound_expires if b_dt <= c_dt else current_expires
+
+
+_ACCESS_STATUS_SEVERITY = {"revoked": 3, "expired": 2, "downgraded": 1}
+
+
+def _effective_access_status(bound_status: Any, current_status: Any) -> Any:
+    b_norm = str(bound_status or "").strip().lower()
+    c_norm = str(current_status or "").strip().lower()
+    b_rank = _ACCESS_STATUS_SEVERITY.get(b_norm, 0)
+    c_rank = _ACCESS_STATUS_SEVERITY.get(c_norm, 0)
+    if c_rank > b_rank:
+        return current_status
+    if b_rank > 0:
+        return bound_status
+    return bound_status if bound_status is not None else current_status
+
+
+def _merge_tool_pins(bound_pins: Any, current_pins: Any) -> dict[str, dict[str, Any]]:
+    b_map = (
+        {str(k): dict(v) for k, v in bound_pins.items() if isinstance(v, Mapping)}
+        if isinstance(bound_pins, Mapping)
+        else {}
+    )
+    c_map = (
+        {str(k): dict(v) for k, v in current_pins.items() if isinstance(v, Mapping)}
+        if isinstance(current_pins, Mapping)
+        else {}
+    )
+    merged: dict[str, dict[str, Any]] = {}
+    for tool_name in sorted(set(b_map) | set(c_map)):
+        b_pin = b_map.get(tool_name)
+        c_pin = c_map.get(tool_name)
+        if b_pin is None:
+            merged[tool_name] = dict(c_pin or {})
+        elif c_pin is None:
+            merged[tool_name] = dict(b_pin)
+        else:
+            combined = {**b_pin, **{k: v for k, v in c_pin.items() if v not in (None, "")}}
+            b_dig = str(b_pin.get("schema_digest") or "").strip()
+            c_dig = str(c_pin.get("schema_digest") or "").strip()
+            b_srv = str(b_pin.get("server_id") or "").strip()
+            c_srv = str(c_pin.get("server_id") or "").strip()
+            if b_dig and c_dig and b_dig != c_dig:
+                combined["pin_conflict"] = "schema_digest_mismatch"
+            elif b_srv and c_srv and b_srv != c_srv:
+                combined["pin_conflict"] = "server_identity_mismatch"
+            merged[tool_name] = combined
+    return merged
+
+
 _RESEARCH_READONLY_PURPOSE = "research_readonly"
 _RESEARCH_READONLY_LIFECYCLE_STATES = frozenset({"draft", "research_only", "frozen", "retired"})
 _RESEARCH_READONLY_ALLOWED_TOOLS = frozenset({"persona_capability_snapshot"})
@@ -1304,7 +1387,7 @@ class PersistentCapabilitySnapshotOwner:
             )
         return sorted(
             matches,
-            key=lambda item: (item.generated_at, item.snapshot_id),
+            key=_snapshot_recency_key,
             reverse=True,
         )[0]
 
@@ -2045,6 +2128,7 @@ def create_app(
             if persona.get("tenant_id") != admitted:
                 raise HTTPException(status_code=404, detail="Persona not found")
             explicit_snapshot_id = str(snapshot_id or "").strip() or None
+            current_snapshot: dict[str, Any] | None = None
             try:
                 if explicit_snapshot_id is not None:
                     raw_snapshot = persistent_capability_owner.get(explicit_snapshot_id).model_dump(mode="json")
@@ -2053,12 +2137,31 @@ def create_app(
                     if raw_snapshot.get("persona_id") != persona_id or (snap_tenant and snap_tenant != admitted):
                         raise HTTPException(status_code=404, detail="Capability snapshot not found")
                     snapshot = raw_snapshot
+                    try:
+                        raw_current = persistent_capability_owner.get_for_persona(persona_id, run_purpose).model_dump(mode="json")
+                        cur_meta = raw_current.get("metadata") if isinstance(raw_current.get("metadata"), Mapping) else {}
+                        cur_tenant = str(cur_meta.get("tenant_id") or "").strip()
+                        if raw_current.get("persona_id") == persona_id and (not cur_tenant or cur_tenant == admitted):
+                            current_snapshot = raw_current
+                        else:
+                            current_snapshot = None
+                    except CapabilitySnapshotNotFound:
+                        current_snapshot = None
                 else:
-                    snapshot = persistent_capability_owner.get_for_persona(persona_id, run_purpose).model_dump(mode="json")
+                    raw_current = persistent_capability_owner.get_for_persona(persona_id, run_purpose).model_dump(mode="json")
+                    cur_meta = raw_current.get("metadata") if isinstance(raw_current.get("metadata"), Mapping) else {}
+                    cur_tenant = str(cur_meta.get("tenant_id") or "").strip()
+                    if raw_current.get("persona_id") == persona_id and (not cur_tenant or cur_tenant == admitted):
+                        snapshot = raw_current
+                        current_snapshot = raw_current
+                    else:
+                        snapshot = None
+                        current_snapshot = None
             except CapabilitySnapshotNotFound:
                 if explicit_snapshot_id is not None:
                     raise HTTPException(status_code=404, detail="Capability snapshot not found")
                 snapshot = None
+                current_snapshot = None
             except HTTPException:
                 raise
             except Exception:
@@ -2067,14 +2170,26 @@ def create_app(
                 )
             evaluated = evaluate_participant_action_capability(
                 persona, snapshot, run_purpose=run_purpose,
-                requirements={"required_data": required_data}, resolver=action_policy_resolver)
+                requirements={"required_data": required_data}, resolver=action_policy_resolver,
+                current_snapshot=current_snapshot)
             if snapshot is not None:
                 snap_meta = snapshot.get("metadata") if isinstance(snapshot.get("metadata"), Mapping) else {}
+                cur_meta = (
+                    current_snapshot.get("metadata")
+                    if isinstance(current_snapshot, Mapping) and isinstance(current_snapshot.get("metadata"), Mapping)
+                    else {}
+                )
                 persona_meta = persona.get("metadata") if isinstance(persona.get("metadata"), Mapping) else {}
-                evaluated.setdefault("snapshot_id", snapshot.get("snapshot_id"))
+                evaluated["snapshot_id"] = snapshot.get("snapshot_id")
                 evaluated["snapshot_binding"] = "explicit_snapshot_id" if explicit_snapshot_id else "latest_for_purpose"
                 evaluated["generated_at"] = snapshot.get("generated_at")
-                evaluated["restrictions"] = list(snapshot.get("restrictions") or [])
+                bound_restrictions = [str(r) for r in (snapshot.get("restrictions") or []) if str(r)]
+                cur_restrictions = (
+                    [str(r) for r in (current_snapshot.get("restrictions") or []) if str(r)]
+                    if isinstance(current_snapshot, Mapping)
+                    else []
+                )
+                evaluated["restrictions"] = list(dict.fromkeys([*bound_restrictions, *cur_restrictions]))
                 evaluated["source_refs"] = list(snapshot.get("source_refs") or [])
                 evaluated["effective_skills"] = list(snapshot.get("effective_skills") or [])
                 evaluated["snapshot_effective_tools"] = list(snapshot.get("effective_tools") or [])
@@ -2083,17 +2198,46 @@ def create_app(
                 evaluated["profile_revision"] = (
                     str(snap_meta.get("profile_revision") or persona_meta.get("profile_revision") or "").strip() or None
                 )
-                evaluated["expires_at"] = snap_meta.get("expires_at")
-                evaluated["access_status"] = snap_meta.get("access_status")
-                raw_tool_pins = snap_meta.get("tool_pins")
-                evaluated["tool_pins"] = (
-                    {str(k): dict(v) for k, v in raw_tool_pins.items() if isinstance(v, Mapping)}
-                    if isinstance(raw_tool_pins, Mapping)
-                    else {}
+                evaluated["expires_at"] = _earlier_expiry(snap_meta.get("expires_at"), cur_meta.get("expires_at"))
+                evaluated["access_status"] = _effective_access_status(
+                    snap_meta.get("access_status"), cur_meta.get("access_status")
                 )
-                evaluated["requestable_capabilities"] = _filter_disclosable_requestable_capabilities(
-                    snap_meta.get("requestable_capabilities"), admitted
-                )
+                evaluated["tool_pins"] = _merge_tool_pins(snap_meta.get("tool_pins"), cur_meta.get("tool_pins"))
+                if isinstance(current_snapshot, Mapping):
+                    evaluated["current_snapshot_id"] = current_snapshot.get("snapshot_id")
+                    evaluated["current_profile_revision"] = (
+                        str(cur_meta.get("profile_revision") or persona_meta.get("profile_revision") or "").strip()
+                        or None
+                    )
+                    evaluated["current_generated_at"] = current_snapshot.get("generated_at")
+                    evaluated["current_source_refs"] = list(current_snapshot.get("source_refs") or [])
+                    evaluated["current_access_status"] = cur_meta.get("access_status")
+                    evaluated["current_expires_at"] = cur_meta.get("expires_at")
+                if evaluated.get("status") == "allowed" and evaluated.get("executable") is True:
+                    bound_req = _filter_disclosable_requestable_capabilities(
+                        snap_meta.get("requestable_capabilities"), admitted
+                    )
+                    if (
+                        isinstance(current_snapshot, Mapping)
+                        and current_snapshot is not snapshot
+                        and "requestable_capabilities" in cur_meta
+                    ):
+                        cur_req = _filter_disclosable_requestable_capabilities(
+                            cur_meta.get("requestable_capabilities"), admitted
+                        )
+                        cur_req_ids = {
+                            str(item.get("capability_id") or item.get("name") or "").strip()
+                            for item in cur_req
+                        }
+                        evaluated["requestable_capabilities"] = [
+                            item
+                            for item in bound_req
+                            if str(item.get("capability_id") or item.get("name") or "").strip() in cur_req_ids
+                        ]
+                    else:
+                        evaluated["requestable_capabilities"] = bound_req
+                else:
+                    evaluated["requestable_capabilities"] = []
             return evaluated
         except PersonaAuthorityError as exc:
             raise HTTPException(status_code=exc.status_code, detail=f"{exc.code}: {exc.message}") from exc

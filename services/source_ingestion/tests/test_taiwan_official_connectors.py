@@ -1465,6 +1465,182 @@ def test_bounded_official_refresh_fails_before_fetch_when_budget_cannot_hold_pri
     assert "allowed=5" in message
 
 
+def _two_venue_cash_request(venues, *, tpex_codes=("3105",), max_records=100):
+    request = _incident_20261102_request(max_records)
+    request["venues"] = list(venues)
+    request["payloads"]["TPEx"] = [
+        {**TPEX_PRICE_PAYLOAD[0], "Date": "1150623", "SecuritiesCompanyCode": code}
+        for code in tpex_codes
+    ]
+    return request
+
+
+def _execute_cash_request(request):
+    return execute_provider_owned_adapter(
+        connector=TaiwanOfficialMarketDatasetAdapter(max_records=100).connector(),
+        fetch={
+            "adapter": "TaiwanOfficialMarketDatasetAdapter",
+            "adapter_config": {"max_records": 100},
+            "request": request,
+            "max_records": request["max_records"],
+        },
+        trace_id="trace-two-venue-cash",
+    )
+
+
+@pytest.fixture
+def cash_priorities(monkeypatch):
+    monkeypatch.setenv("SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS", "2330.TWSE,2317.TWSE,0050.TWSE")
+    monkeypatch.delenv("SOURCE_INGEST_TW_HISTORY_SYMBOLS", raising=False)
+
+    def forbidden_fetch(*args, **kwargs):
+        raise AssertionError("cash replay must use supplied payloads only")
+
+    monkeypatch.setattr(TaiwanOfficialMarketDatasetAdapter, "fetch_payload", forbidden_fetch)
+    monkeypatch.setattr(TaiwanOfficialMarketDatasetAdapter, "fetch_price_history_records", forbidden_fetch)
+
+
+@pytest.mark.parametrize("venues", [("TWSE", "TPEx"), ("TPEx", "TWSE")])
+@pytest.mark.parametrize("history_days", [40, 32])
+def test_bounded_cash_preserves_scarce_second_venue_and_priority_history(cash_priorities, venues, history_days):
+    request = _two_venue_cash_request(venues)
+    request["history_trading_days"] = history_days
+    records = _execute_cash_request(request)
+    assert len(records) == 100
+    assert {r.metadata["venue"] for r in records} == {"TWSE", "TPEx"}
+    assert sum(r.metadata["symbol_canonical"] == "3105.TPEX" for r in records) == 1
+    for symbol in ("2330.TWSE", "2317.TWSE", "0050.TWSE"):
+        times = [r.metadata["event_time"] for r in records if r.metadata["symbol_canonical"] == symbol]
+        assert len(times) == min(history_days, 33)
+        assert times == sorted(set(times))
+        assert times[-1] == "2026-06-23"
+    for record in records:
+        row = record.metadata["normalized_row"]
+        assert record.source_id.startswith(f"tw-official:tw_price_daily:{row['venue']}:")
+        assert row["date"] == record.metadata["event_time"]
+
+
+@pytest.mark.parametrize("venues", [("TWSE", "TPEx"), ("TPEx", "TWSE")])
+def test_bounded_cash_exact_requested_rows_reconcile_provisional_closes(cash_priorities, tmp_path, venues):
+    from services.source_ingestion.tests.test_tw_close_reconcile import (
+        DAILY_QUOTES_URL, MI_INDEX_URL, _collector_records, _row,
+    )
+
+    # The three TPEx symbols are the original hosted pending readback, behind
+    # >100 unrelated daily rows. They must survive both the per-venue and shared
+    # limits; selecting an arbitrary TPEx ticker would not reconcile them.
+    desired = ("4563.TPEX", "6488.TPEX", "8069.TPEX")
+    tracked = ("2330.TWSE", "2317.TWSE", "0050.TWSE", *desired)
+    request = _two_venue_cash_request(venues, tpex_codes=(*map(str, range(4001, 4105)), "4563", "6488", "8069"))
+    request["symbols"] = ["4563.TWO", "6488.TPEX", "8069.TWO"]
+    store = LatestMarketSnapshotStore(tmp_path / "latest-market-snapshots.jsonl")
+    for symbol in tracked:
+        venue = symbol.rsplit(".", 1)[1]
+        provisional = _collector_records(
+            tmp_path,
+            [{**_row("2026-06-23", 999.0, url=MI_INDEX_URL if venue == "TWSE" else DAILY_QUOTES_URL),
+              "symbol": symbol.rsplit(".", 1)[0], "exchange": venue}],
+            source_id=f"collector-tw-{'twse' if venue == 'TWSE' else 'tpex'}-price-history",
+        )
+        store.append_normalized_records(provisional, ingest_run_id=f"collector-{symbol}", observed_at="2026-06-23T07:00:00Z")
+        assert store.get(symbol).closes[-1] == 999.0
+        assert store.get(symbol).lineage["collector_close"]
+
+    records = _execute_cash_request(request)
+    assert len(records) == 100
+    assert set(desired) <= {r.metadata["symbol_canonical"] for r in records}
+    for symbol in tracked[:3]:
+        times = [r.metadata["event_time"] for r in records if r.metadata["symbol_canonical"] == symbol]
+        assert len(times) == 32 and times[-1] == "2026-06-23"
+        assert times == sorted(set(times))
+    store.append_normalized_records(records, ingest_run_id="next-morning-official", observed_at="2026-06-24T01:00:00Z")
+    # Reopen the actual snapshot journal owner, including the retained comparison.
+    reloaded = LatestMarketSnapshotStore(store.path)
+    for symbol in tracked:
+        snap = reloaded.get(symbol)
+        assert snap.closes[-1] == (118.5 if symbol in desired else 11.23)
+        assert not snap.lineage.get("collector_close")
+        comparison = snap.to_public_dict()["close_reconciliation"]
+        assert comparison["compared"] == comparison["mismatched"] == 1
+        mismatch = comparison["mismatches"][0]
+        assert mismatch["trade_date"] == "2026-06-23" and mismatch["kept"] == "official"
+        assert mismatch["collector_source_id"] == f"collector-tw-{'tpex' if symbol in desired else 'twse'}-price-history"
+        assert len(mismatch["bundle_sha256"]) == 64
+
+
+def test_bounded_cash_missing_venue_does_not_reconcile_or_claim_coverage(cash_priorities, tmp_path):
+    from services.source_ingestion.tests.test_tw_close_reconcile import DAILY_QUOTES_URL, _collector_records, _row
+
+    request = _two_venue_cash_request(("TWSE", "TPEx"), tpex_codes=())
+    store = LatestMarketSnapshotStore(tmp_path / "latest-market-snapshots.jsonl")
+    provisional = _collector_records(
+        tmp_path, [{**_row("2026-06-23", 999.0, url=DAILY_QUOTES_URL), "symbol": "6488", "exchange": "TPEX"}],
+        source_id="collector-tw-tpex-price-history",
+    )
+    store.append_normalized_records(provisional, ingest_run_id="collector", observed_at="2026-06-23T07:00:00Z")
+    records = _execute_cash_request(request)
+    assert len(records) == 100 and {r.metadata["venue"] for r in records} == {"TWSE"}
+    store.append_normalized_records(records, ingest_run_id="official", observed_at="2026-06-24T01:00:00Z")
+    snap = LatestMarketSnapshotStore(store.path).get("6488.TPEX")
+    assert snap.closes[-1] == 999.0 and snap.lineage["collector_close"]
+    assert not snap.close_reconciliation
+    request["symbols"] = ["6488.TPEX"]
+    with pytest.raises(SourceEvidenceError, match="requested Taiwan daily symbols: 6488.TPEX"):
+        _execute_cash_request(request)
+
+
+@pytest.mark.parametrize("cap,desired", [(6, []), (8, ["4563.TPEX", "6488.TPEX", "8069.TPEX"])])
+def test_bounded_cash_insufficient_budget_is_explicit(cash_priorities, cap, desired):
+    request = _two_venue_cash_request(("TWSE", "TPEx"), tpex_codes=("4563", "6488", "8069"), max_records=cap)
+    request["symbols"] = desired
+    with pytest.raises(SourceEvidenceError, match="cannot hold priority history and daily venue coverage"):
+        _execute_cash_request(request)
+
+
+def test_bounded_cash_requested_row_must_pass_existing_listing_filter(cash_priorities):
+    from services.source_ingestion.security_listing import ListingFilter
+
+    request = _two_venue_cash_request(("TWSE", "TPEx"), tpex_codes=("4563", "6488"))
+    request["listing_filter"] = ListingFilter(listed=frozenset({"2330", "2317", "0050", "4563"}), listing_date="2026-06-23")
+    request["symbols"] = ["6488.TPEX"]
+    with pytest.raises(SourceEvidenceError, match="requested Taiwan daily symbols: 6488.TPEX"):
+        _execute_cash_request(request)
+
+
+def test_bounded_cash_no_priorities_still_preserves_two_venues(monkeypatch):
+    monkeypatch.delenv("SOURCE_INGEST_ACTIVE_PAPER_SYMBOLS", raising=False)
+    monkeypatch.delenv("SOURCE_INGEST_TW_HISTORY_SYMBOLS", raising=False)
+    for venues in (("TWSE", "TPEx"), ("TPEx", "TWSE")):
+        records = _execute_cash_request(_two_venue_cash_request(venues, max_records=2))
+        assert len(records) == 2 and {r.metadata["venue"] for r in records} == {"TWSE", "TPEx"}
+        with pytest.raises(SourceEvidenceError, match="daily venue coverage"):
+            _execute_cash_request(_two_venue_cash_request(venues, max_records=1))
+
+
+@pytest.mark.parametrize("venues", [("TWSE", "TPEx"), ("TPEx", "TWSE")])
+def test_bounded_cash_under_cap_keeps_existing_history_and_daily_order(cash_priorities, venues):
+    request = _two_venue_cash_request(venues, max_records=500)
+    records = _execute_cash_request(request)
+    # Existing adapter limit: 100 daily rows per venue, including three priorities;
+    # 40 closes per priority replace those three daily rows without any truncation.
+    assert len(records) == 218
+    for index, symbol in enumerate(("2330.TWSE", "2317.TWSE", "0050.TWSE")):
+        history = records[index * 40:(index + 1) * 40]
+        assert {r.metadata["symbol_canonical"] for r in history} == {symbol}
+        times = [r.metadata["event_time"] for r in history]
+        assert times == sorted(set(times)) and times[-1] == "2026-06-23"
+    residual = records[120:]
+    assert residual[0].metadata["venue"] == venues[0]
+    assert residual[-1].metadata["venue"] == venues[-1]
+
+
+def test_bounded_cash_missing_active_symbol_stays_explicit(cash_priorities):
+    request = _two_venue_cash_request(("TWSE", "TPEx"))
+    request["payloads"]["TWSE"] = request["payloads"]["TWSE"][1:]
+    with pytest.raises(SourceEvidenceError, match="active Taiwan paper symbols: 2330.TWSE"):
+        _execute_cash_request(request)
+
+
 def test_taiwan_official_adapter_binds_emergency_closure_v2_for_oct22_price() -> None:
     adapter = TaiwanOfficialMarketDatasetAdapter(max_records=10)
     records = adapter.records_from_payload(
@@ -2599,3 +2775,98 @@ def test_adapter_listing_filter_skips_unlisted_and_counts_and_rollback_restores(
     assert len(off.records_from_payload("tw_price_daily", "TWSE", payload, trace_id="t")) == 3
     # other datasets are never filtered by the price listing rule
     assert TaiwanOfficialMarketDatasetAdapter(max_records=10).records_from_payload("tw_price_daily", "TWSE", payload, trace_id="t")
+
+
+def test_bounded_cash_job_parameters_preserve_row_dates_and_leave_older_row_pending(
+    cash_priorities, tmp_path
+) -> None:
+    """TW-OFFICIAL-PENDING-CASH-REQUEST-BINDING-20261204: run_date in job_parameters never stamps as_of_date."""
+    from services.source_ingestion.market_data_storage import _date_for_record
+    from services.source_ingestion.tests.test_tw_close_reconcile import DAILY_QUOTES_URL, _collector_records, _row
+
+    request = _two_venue_cash_request(("TWSE", "TPEx"), tpex_codes=(*map(str, range(4001, 4105)), "4563", "6488", "8069"))
+    # Simulate 8069.TPEX returning only an older official session (2026-06-22) while 4563 & 6488 return 2026-06-23.
+    for row in request["payloads"]["TPEx"]:
+        if row["SecuritiesCompanyCode"] == "8069":
+            row["Date"] = "1150622"
+
+    job_parameters = {
+        "schema_version": "active_universe_ingest_job.v1",
+        "connector_id": "tw-twse-tpex-official-market",
+        "dataset": "tw_price_daily",
+        "run_date": "2026-06-23",
+        "symbols": ["4563.TPEX", "6488.TPEX", "8069.TPEX"],
+    }
+    records = execute_provider_owned_adapter(
+        connector=TaiwanOfficialMarketDatasetAdapter(max_records=100).connector(),
+        fetch={
+            "adapter": "TaiwanOfficialMarketDatasetAdapter",
+            "adapter_config": {"max_records": 100},
+            "request": request,
+            "max_records": 100,
+        },
+        job_parameters=job_parameters,
+        trace_id="trace-pending-cash-job-params",
+    )
+    assert len(records) == 100
+    for rec in records:
+        row_date = str(rec.metadata["normalized_row"]["date"])
+        assert "as_of_date" not in rec.metadata
+        assert _date_for_record(rec) == row_date
+        assert rec.metadata["ingest_job"]["run_date"] == "2026-06-23"
+
+    older_8069 = next(r for r in records if r.metadata["symbol_canonical"] == "8069.TPEX")
+    assert older_8069.metadata["normalized_row"]["date"] == "2026-06-22"
+    assert older_8069.metadata["event_time"] == "2026-06-22"
+
+    # Persist into snapshot store holding provisional 2026-06-23 closes for all 3 TPEx symbols:
+    # 4563 & 6488 reconcile to official; 8069 keeps its 2026-06-23 collector close truthfully pending.
+    store = LatestMarketSnapshotStore(tmp_path / "snapshots.jsonl")
+    for sym in ("4563.TPEX", "6488.TPEX", "8069.TPEX"):
+        code = sym.rsplit(".", 1)[0]
+        store.append_normalized_records(
+            _collector_records(
+                tmp_path,
+                [{**_row("2026-06-23", 999.0, url=DAILY_QUOTES_URL), "symbol": code, "exchange": "TPEX"}],
+                source_id="collector-tw-tpex-price-history",
+            ),
+            ingest_run_id=f"collector-{code}",
+            observed_at="2026-06-23T07:00:00Z",
+        )
+    store.append_normalized_records(records, ingest_run_id="official-bound", observed_at="2026-06-24T01:00:00Z")
+    reloaded = LatestMarketSnapshotStore(store.path)
+    for reconciled_sym in ("4563.TPEX", "6488.TPEX"):
+        snap = reloaded.get(reconciled_sym)
+        assert snap.closes[-1] == 118.5
+        assert not snap.lineage.get("collector_close")
+        comp = snap.to_public_dict()["close_reconciliation"]
+        assert comp["compared"] == 1 and comp["mismatched"] == 1 and comp["mismatches"][0]["kept"] == "official"
+    pending_snap = reloaded.get("8069.TPEX")
+    assert any(entry.get("trade_date") == "2026-06-23" for entry in (pending_snap.lineage.get("collector_close") or []))
+    assert pending_snap.closes[-1] == 999.0
+
+
+def test_bounded_cash_job_parameters_suspended_pending_symbol_raises_typed_error(cash_priorities) -> None:
+    """A suspended/unavailable requested pending symbol fails with typed SourceEvidenceError."""
+    request = _two_venue_cash_request(("TWSE", "TPEx"), tpex_codes=(*map(str, range(4001, 4105)), "4563", "6488", "8069"))
+    for row in request["payloads"]["TPEx"]:
+        if row["SecuritiesCompanyCode"] == "8069":
+            row["Close"] = "---"
+
+    with pytest.raises(SourceEvidenceError, match="requested Taiwan daily symbols: 8069.TPEX"):
+        execute_provider_owned_adapter(
+            connector=TaiwanOfficialMarketDatasetAdapter(max_records=100).connector(),
+            fetch={
+                "adapter": "TaiwanOfficialMarketDatasetAdapter",
+                "adapter_config": {"max_records": 100},
+                "request": request,
+                "max_records": 100,
+            },
+            job_parameters={
+                "connector_id": "tw-twse-tpex-official-market",
+                "dataset": "tw_price_daily",
+                "run_date": "2026-06-23",
+                "symbols": ["4563.TPEX", "6488.TPEX", "8069.TPEX"],
+            },
+            trace_id="trace-suspended-pending",
+        )

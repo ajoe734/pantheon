@@ -439,7 +439,9 @@ class CancelRunBody(BaseModel):
 
 
 class RetryRunBody(BaseModel):
-    actor_id: str = "operator"
+    reason: Optional[str] = None
+    on_behalf_of: Optional[str] = None
+    actor_id: Optional[str] = None
     idempotency_key: Optional[str] = None
     requested_at: Optional[str] = None
 
@@ -1257,6 +1259,25 @@ def _authenticated_alpha_replication_tenant(
     x_tenant_id: Optional[str] = Header(default=None),
 ) -> str:
     return _authenticated_alpha_replication_actor(authorization, x_tenant_id).tenant_id
+
+
+_RUN_RETRY_ROLES = frozenset(
+    ("operator", "approver", "admin", "reviewer", *AUTHENTICATED_SERVICE_ROLES)
+)
+
+
+def _authenticated_run_retry_actor(
+    authorization: Optional[str] = Header(default=None),
+    x_tenant_id: Optional[str] = Header(default=None),
+) -> AuthenticatedTenant:
+    """Verified bearer identity authorized to retry a research run (viewer roles denied)."""
+    actor = _authenticated_alpha_replication_actor(authorization, x_tenant_id)
+    if not any(role in _RUN_RETRY_ROLES for role in actor.roles):
+        raise HTTPException(
+            status_code=403,
+            detail="Run retry requires an authorized operator or service role.",
+        )
+    return actor
 
 
 def _authenticated_persona_demand_writer_tenant(
@@ -4135,6 +4156,7 @@ def get_run_status(run_id: str) -> Dict[str, Any]:
         "root_run_id": run.get("root_run_id"),
         "cancellation_fence": run.get("cancellation_fence"),
         "cancellation": run.get("cancellation"),
+        "retry": run.get("retry"),
         "adapter": run["adapter"],
         "requested_mode": run["requested_mode"],
         "dispatch_mode": run["dispatch_mode"],
@@ -4336,12 +4358,37 @@ def cancel_run(run_id: str, body: Optional[CancelRunBody] = None) -> Dict[str, A
 
 
 @app.post("/api/research-orchestrator/runs/{run_id}/retry", status_code=201)
-def retry_run(run_id: str, body: Optional[RetryRunBody] = None) -> Dict[str, Any]:
+def retry_run(
+    run_id: str,
+    body: Optional[RetryRunBody] = None,
+    verified_actor: AuthenticatedTenant = Depends(_authenticated_run_retry_actor),
+    x_on_behalf_of: Optional[str] = Header(default=None, alias="X-On-Behalf-Of"),
+) -> Dict[str, Any]:
+    if not isinstance(verified_actor, AuthenticatedTenant):
+        raise HTTPException(status_code=401, detail="Authenticated bearer identity is required to retry a run.")
+    clean_reason = str((body.reason if body is not None else None) or "").strip()
+    if not clean_reason:
+        raise HTTPException(
+            status_code=422,
+            detail="retry reason is required and must be a non-empty string",
+        )
+    raw_on_behalf_of = (
+        body.on_behalf_of
+        if body is not None and body.on_behalf_of is not None
+        else (x_on_behalf_of if isinstance(x_on_behalf_of, str) else None)
+    )
+    clean_on_behalf_of = str(raw_on_behalf_of or "").strip() or None
     with _plan_progress_lock:
-        new_run, replayed = _create_retry_run(run_id, body)
+        new_run, replayed = _create_retry_run(
+            run_id,
+            body,
+            verified_actor=verified_actor,
+            reason=clean_reason,
+            on_behalf_of=clean_on_behalf_of,
+        )
     if replayed:
         return new_run
-    b = body or RetryRunBody()
+    b = body or RetryRunBody(reason=clean_reason)
     timestamp = b.requested_at or utc_now()
     params = new_run.get("parameters") or {}
     plan_payload = params.get("plan") or {}
@@ -4360,14 +4407,39 @@ def retry_run(run_id: str, body: Optional[RetryRunBody] = None) -> Dict[str, Any
     if _is_retrain_action(params) or _is_template_search_run(new_run):
         _trigger_retrain_execution(new_run["run_id"], params)
     elif is_stage_backend and (params.get("stage") or (params.get("plan") and params["plan"].get("stages"))):
-        _progress_plan_stages(params.get("plan") or {}, new_run, b.actor_id, store, timestamp)
+        _progress_plan_stages(params.get("plan") or {}, new_run, verified_actor.actor_id, store, timestamp)
     return new_run
 
 
-def _create_retry_run(run_id: str, body: Optional[RetryRunBody]) -> tuple[Dict[str, Any], bool]:
+def _create_retry_run(
+    run_id: str,
+    body: Optional[RetryRunBody],
+    *,
+    verified_actor: AuthenticatedTenant,
+    reason: str,
+    on_behalf_of: Optional[str] = None,
+) -> tuple[Dict[str, Any], bool]:
     run = get_run(run_id)
     if not run:
         raise HTTPException(status_code=404, detail="research run not found")
+    task_id = run["task_id"]
+    task = store.get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="parent research task not found")
+    task_constraints = task.get("constraints") if isinstance(task.get("constraints"), dict) else {}
+    run_params = run.get("parameters") if isinstance(run.get("parameters"), dict) else {}
+    run_tenant = str(
+        run.get("tenant_id")
+        or task.get("tenant_id")
+        or task_constraints.get("tenant_id")
+        or run_params.get("tenant_id")
+        or ""
+    ).strip()
+    if run_tenant and run_tenant != verified_actor.tenant_id:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Authenticated actor is not authorized to retry run in tenant {run_tenant!r}.",
+        )
     status = str(run.get("status") or "").lower()
     eligible_statuses = {"failed", "canceled", "timeout"}
     if status not in eligible_statuses:
@@ -4375,41 +4447,47 @@ def _create_retry_run(run_id: str, body: Optional[RetryRunBody]) -> tuple[Dict[s
             status_code=409,
             detail=f"only runs in eligible terminal states ({', '.join(sorted(eligible_statuses))}) can be retried; run '{run_id}' is in status '{status}'",
         )
-    b = body or RetryRunBody()
+    b = body or RetryRunBody(reason=reason)
+    verified_actor_id = verified_actor.actor_id
     if b.idempotency_key:
         scoped = [
             r for r in store.list_runs()
             if r.get("parent_run_id") == run_id
             and r.get("task_id") == run.get("task_id")
-            and r.get("created_by") == (b.actor_id or run.get("created_by"))
+            and r.get("created_by") == verified_actor_id
         ]
         existing = _idempotent_match(scoped, b.idempotency_key)
         if existing:
             return existing, True
 
     timestamp = b.requested_at or utc_now()
-    task_id = run["task_id"]
-    task = store.get_task(task_id)
-    if not task:
-        raise HTTPException(status_code=404, detail="parent research task not found")
-
     attempt_number = int(run.get("attempt_number") or 1) + 1
     parent_run_id = run["run_id"]
     root_run_id = run.get("root_run_id") or run["run_id"]
 
     new_run_id = _next_id("rrun", timestamp, {str(r.get("run_id") or "") for r in store.list_runs()})
 
+    retry_record: Dict[str, Any] = {
+        "code": "run_retried",
+        "reason": reason,
+        "actor": verified_actor_id,
+        "on_behalf_of": on_behalf_of,
+        "parent_run_id": parent_run_id,
+        "retried_at": timestamp,
+    }
+
     events: List[Dict[str, Any]] = []
-    events.append(
-        _event(
-            timestamp,
-            "run_queued",
-            f"Retry attempt #{attempt_number} queued (retrying parent run {parent_run_id}).",
-            b.actor_id,
-            new_run_id,
-            events,
-        )
+    queued_event = _event(
+        timestamp,
+        "run_queued",
+        f"Retry attempt #{attempt_number} queued (retrying parent run {parent_run_id}): {reason}",
+        verified_actor_id,
+        new_run_id,
+        events,
     )
+    queued_event["reason"] = reason
+    queued_event["on_behalf_of"] = on_behalf_of
+    events.append(queued_event)
 
     new_run: Dict[str, Any] = {
         "id": new_run_id, "run_id": new_run_id, "task_id": task_id, "stage_id": run.get("stage_id"),
@@ -4417,33 +4495,49 @@ def _create_retry_run(run_id: str, body: Optional[RetryRunBody]) -> tuple[Dict[s
         "adapter": run.get("adapter", "stub"), "requested_mode": run.get("requested_mode", "stub"),
         "dispatch_mode": run.get("dispatch_mode", "stub"), "status": "queued",
         "production_activation": "disabled", "input_refs": run.get("input_refs", []),
-        "parameters": run.get("parameters", {}), "created_by": b.actor_id or run.get("created_by"),
+        "parameters": run.get("parameters", {}), "created_by": verified_actor_id,
         "tenant_id": run.get("tenant_id") or task.get("tenant_id"), "user_id": run.get("user_id") or task.get("user_id"),
         "created_at": timestamp, "updated_at": timestamp, "idempotency_key": b.idempotency_key,
+        "retry": retry_record,
         "events": events, "artifact_refs": [], "proposal_refs": [], "registry_writebacks": [],
     }
 
     old_events = list(run.get("events") or [])
-    old_events.append(
-        _event(
-            timestamp,
-            "run_retried",
-            f"Run retried via new run {new_run_id} (attempt #{attempt_number}).",
-            b.actor_id,
-            run_id,
-            old_events,
-        )
+    retried_event = _event(
+        timestamp,
+        "run_retried",
+        f"Run retried via new run {new_run_id} (attempt #{attempt_number}): {reason}",
+        verified_actor_id,
+        run_id,
+        old_events,
     )
+    retried_event["reason"] = reason
+    retried_event["on_behalf_of"] = on_behalf_of
+    old_events.append(retried_event)
     run["events"] = old_events
     run["updated_at"] = timestamp
     store.put_run(run)
     store.append_event(old_events[-1])
 
     with _plan_progress_lock:
+        prior_fence = task.get("cancellation_fence")
+        prior_cancellation = dict(task["cancellation"]) if isinstance(task.get("cancellation"), dict) else None
         task["status"] = "running"
         task["cancellation_fence"] = None
         task.pop("cancellation_fence", None)
         task.pop("cancellation", None)
+        if prior_fence is not None or prior_cancellation is not None:
+            task["cancellation_fence_cleared"] = {
+                "cleared_at": timestamp,
+                "cleared_by": verified_actor_id,
+                "actor": verified_actor_id,
+                "on_behalf_of": on_behalf_of,
+                "reason": reason,
+                "previous_cancellation_fence": prior_fence,
+                "previous_cancellation": prior_cancellation,
+                "parent_run_id": parent_run_id,
+                "retry_run_id": new_run_id,
+            }
         task["generation"] = int(task.get("generation") or 1) + 1
         task["updated_at"] = timestamp
         store.put_task(task)

@@ -1,0 +1,228 @@
+{
+  "task_id": "RESEARCH-TASK-REASON-AND-RETRY-IDENTITY-20261204",
+  "owner": "Antigravity",
+  "reviewer": "Codex",
+  "source_base": "3e3795c610c0f691399ecfef6e462b2076b4b4ae",
+  "base_refresh": {
+    "reason": "DEC04_8443_RESUME_AFTER_AGORA_CI_FIX",
+    "prior_reviewed_head": "6cefe2b87ac31127cebbbcec70f3e5703c685a5d",
+    "prior_source_base": "9a93a991e35404be1baeb18b7304736506ed10e5",
+    "dev_merge_commit": "3e13ff2b7f204a7e150c7b2d56d08bc18329337b",
+    "incorporated_dev_head": "3e3795c610c0f691399ecfef6e462b2076b4b4ae",
+    "incorporated_fix": "PR #8444 (CI-AGORA-TRADER-REPORT-FIXTURE-CLOCK-20261204) pinned the Agora trader-report fixture clock on protected dev.",
+    "scope_and_acceptance_retained": "All 15 canonical scoped artifacts, request identity, auth acceptance, runtime budget, credential audit, and residual findings are retained unchanged relative to 6cefe2b87ac31127cebbbcec70f3e5703c685a5d; only this evidence manifest is updated after merging current dev.",
+    "no_provider_or_hosted_claims": "No provider or hosted acceptance claims derive from these local/CI tests."
+  },
+  "delivery": {
+    "state": "source_ready_for_review",
+    "review": "pending independent Codex review",
+    "merge": "pending",
+    "hosted": "pending deployment and coordinator read-only verification on GET /bff/research/tasks for rd-796e24e24bf2055d3c42 and rd-975bb89106f1c696a680; retry identity is accepted on hosted only when a real later retry record shows the verified actor and reason; no hosted write performed"
+  },
+  "credential_audit": {
+    "new_secret_or_token_minted": false,
+    "existing_secret_rotated": false,
+    "bff_credential_used": "Signed-in caller Bearer JWT (Authorization header) and verified X-Tenant-Id already held by operator-bff on incoming operator requests and forwarded to research-orchestrator-svc.",
+    "research_acceptance_proof": [
+      "docker-compose.yml wires research-orchestrator-svc PANTHEON_RESEARCH_AUTH_MODE/JWT_SECRET/JWT_ISSUER/JWT_AUDIENCE from PANTHEON_BFF_* -> PANTHEON_DEV_BFF_* (same verifier material as operator-bff).",
+      "deploy/staging/docker-compose.staging.yml and deploy/production/docker-compose.prod-control.yml share the exact STAGING_JWT_* / PROD_JWT_* issuer, audience, and secret between operator-bff and research-orchestrator-svc.",
+      "operator-bff already forwards the caller Bearer JWT + X-Tenant-Id to _authenticated_alpha_replication_actor on GET /api/research-orchestrator/alpha-replication/entries, GET /api/research-orchestrator/runs?limit=..., and GET /api/research/persona-demands.",
+      "Viewer-only tokens (including persona-pool-cycle's PERSONA_RESEARCH_SERVICE_TOKEN with role 'viewer') are rejected with 403 by _authenticated_run_retry_actor because _RUN_RETRY_ROLES excludes viewer/view_only."
+    ]
+  },
+  "changed_surfaces": {
+    "bff_research_tasks_reason": {
+      "files": [
+        "services/control-plane/bff/console_gap/alpha_factory.py",
+        "services/control-plane/bff/research/routes/tasks.py"
+      ],
+      "summary": "_run_reason_code in services/control-plane/bff/research/routes/tasks.py now delegates directly to alpha_factory._run_reason (rejection.detail -> template_search.reason -> typed cancellation -> legacy run_canceled event -> None) with no second copy of that precedence order. Runs with no recorded reason still report None."
+    },
+    "research_retry_identity_and_reason": {
+      "file": "services/research/main.py",
+      "summary": [
+        "POST /api/research-orchestrator/runs/{run_id}/retry authenticates through _authenticated_run_retry_actor -> _authenticated_alpha_replication_actor, returning 401 without a verified bearer identity, 403 for viewer/view_only roles or cross-tenant targets, and 422 when reason is missing or blank.",
+        "Recorded actor (new_run.created_by, new_run.retry.actor, run_queued event actor, run_retried event actor, and task cancellation_fence_cleared actor/cleared_by) is always the verified principal; caller-supplied actor_id alone is never recorded as actor.",
+        "Optional forwarded operator id (on_behalf_of body field or X-On-Behalf-Of header) is recorded beside the verified principal as on_behalf_of.",
+        "New retry run stores typed field retry={code:'run_retried', reason, actor, on_behalf_of, parent_run_id, retried_at} (also exposed on GET /api/research-orchestrator/runs/{run_id}/status).",
+        "Both the new run's run_queued event and the parent run's run_retried event carry the same reason and verified actor.",
+        "When retry clears a task's cancellation_fence or cancellation, task.cancellation_fence and task.cancellation are still cleared with unchanged execution/fence semantics, and task.cancellation_fence_cleared records cleared_at, cleared_by, actor, on_behalf_of, reason, previous_cancellation_fence, previous_cancellation, parent_run_id, and retry_run_id."
+      ]
+    },
+    "bff_retry_callers": {
+      "files": [
+        "services/control-plane/bff/ports/research_commands.py",
+        "services/control-plane/bff/command_adapters/job_adapter.py",
+        "services/control-plane/bff/jobs/router.py",
+        "services/control-plane/bff/command_adapters/service.py"
+      ],
+      "summary": [
+        "ResearchCommandsPort.retry_run requires a non-empty reason (422 before HTTP), resolves the existing caller bearer token (explicit auth_token or owner_reads.authorization) and verified bound_tenant (401/403 before HTTP if missing or mismatched), sends Authorization + X-Tenant-Id headers plus reason and on_behalf_of in the JSON body, and raises ResearchCommandAuthError on 401/403 from Research.",
+        "JobCommandAdapter._execute_orchestrator_retry forwards auth_token, tenant_id, reason, and on_behalf_of to ResearchCommandsPort.retry_run and maps 401/403 to non-retryable ActionUnavailableError with exact downstream_status (401/403), surfacing as command status=failed and never success.",
+        "POST /bff/jobs/{job_id}/actions/retry fails closed with 422 before admission when retrying a job-orchestrator-* run without a non-empty reason; CommandAdapterService enforces signed-in caller attribution (identity.operator_id / audit.operator_id for actor_id and on_behalf_of) and verified tenant_id (rejecting cross-tenant body tenant_id with 403 TENANT_MISMATCH and overwriting execution params from audit.tenant_id), plus propagates non-synthetic reason into JOB_ACTION execution params."
+      ]
+    }
+  },
+  "runtime_budget": {
+    "new_writers_or_jobs": false,
+    "new_secrets_or_services": false,
+    "hosted_writes": false,
+    "existing_writers_touched": [
+      "research_runs.json (services/research/store.py:ResearchOrchestratorStore.runs_path)",
+      "research_tasks.json (services/research/store.py:ResearchOrchestratorStore.tasks_path)",
+      "research_events.jsonl (services/research/store.py:ResearchOrchestratorStore.events_path)",
+      "research_orchestrator.research_events (optional Postgres backend in services/research/store.py:PostgresResearchEventStore)"
+    ],
+    "cadence": "Event-driven only: fires exclusively on explicit authenticated POST /api/research-orchestrator/runs/{run_id}/retry requests. No recurring job, timer, or periodic emitter is added. Idempotent replays write 0 new records or events.",
+    "size_and_count_at_hosted_scale": "Measured with a representative operator retry reason ('Operator approved retry after survivorship cold-read bound landed'): new_run.retry adds 242 bytes compact / 267 bytes indented inside the existing research_runs.json entry; when clearing a task cancellation_fence, task.cancellation_fence_cleared adds 537 bytes compact / 601 bytes indented (replaced in place on any subsequent retry) inside the existing research_tasks.json entry; adding reason/on_behalf_of onto the already-emitted run_queued and run_retried events adds ~110 bytes per event. Whole-store hosted counts are unmeasured by this worker (RC3 WP3.3; no hosted read/write performed).",
+    "growth_per_day": "Incremental daily growth is 0 B/day on steady-state days with 0 manual retries and ~0.5-1.1 KB per retried run (~0.5-11 KB/day for 1-10 manual retries/day).",
+    "cap": "UNBOUNDED on existing whole-store research_runs.json, research_tasks.json, research_events.jsonl, and research_orchestrator.research_events (no record-count, byte-size, or age cap is enforced in code; this task adds no new writer and does not claim whole-store boundedness). Per-task cancellation_fence_cleared is a single overwritten dict (not appended).",
+    "cleanup": "None in code for historical research_runs.json, research_tasks.json, or append-only research_events (archival/retention authority stays with RC3 WP3.1/WP3.3 and operator policy).",
+    "storage_manifest_check": "scripts/check_storage_manifest.py passed=true (389 entries, failures=[], waivers=4; no new persistent writer added)."
+  },
+  "validation": [
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_agora_servant_revisions_and_report.py",
+      "exit_code": 0,
+      "result": "13 passed in 26.38s (verifies PR #8444 Agora fixture clock fix after merging 3e3795c610c0f691399ecfef6e462b2076b4b4ae)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_bff_research_tasks_reason.py services/control-plane/bff/tests/test_research_commands_retry_identity.py services/control-plane/bff/tests/test_research_tasks_read.py services/control-plane/bff/tests/test_bff_alpha_factory_contract.py services/control-plane/bff/tests/test_research_jobs_action_receipts.py services/control-plane/bff/tests/test_receipt_research_routes.py",
+      "exit_code": 0,
+      "result": "104 passed in 36.88s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/research/tests/test_research_orchestrator_http_service.py services/research/tests/test_retrain_executor_real_auth.py -k \"not slow_never_skip\"",
+      "exit_code": 0,
+      "result": "65 passed in 108.14s (43 research HTTP + 22 retrain executor real auth)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_jobs_source_owner_contract.py services/control-plane/bff/tests/test_command_target_binding_entry_points.py services/control-plane/bff/tests/test_tenant_fallback_audit.py",
+      "exit_code": 0,
+      "result": "188 passed, 1 skipped in 99.30s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/research/tests/test_research_single_owner_routes.py services/research/tests/test_template_demand_search.py services/control-plane/bff/tests/test_bff_main_composition.py -k \"retry or midnight or mutation or job\"",
+      "exit_code": 0,
+      "result": "7 passed, 190 deselected in 47.07s (full 140 passed on unchanged test_research_single_owner_routes.py + test_template_demand_search.py at 7202d1ddc)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/tests/test_bff_test_architecture.py",
+      "exit_code": 0,
+      "result": "39 passed in 51.31s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider acceptance/test_discovery_pipeline_day.py",
+      "exit_code": 0,
+      "result": "83 passed in 22.11s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q -p no:cacheprovider services/control-plane/bff/research/test_router.py services/research/tests/test_research_postgres_event_store.py services/research/alpha_replication/test_replication_entries_read.py",
+      "exit_code": 0,
+      "result": "14 passed in 5.76s"
+    },
+    {
+      "command": "python3 scripts/check_storage_manifest.py && git diff --check origin/dev..HEAD && python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+      "exit_code": 0,
+      "result": "storage_manifest passed=true (389 entries, failures=[], waivers=4); git diff --check clean; diff_budget exit 0 (production +278/-45 net +233, test +1014/-19 net +995)"
+    }
+  ],
+  "residual_findings": [
+    {
+      "location": "services/research/main.py:4323",
+      "route": "POST /api/research-orchestrator/runs/{run_id}/cancel",
+      "handler": "cancel_run",
+      "finding": "Mutates run and parent task cancellation state and accepts caller-supplied actor_id without verifying bearer identity or tenant ownership."
+    },
+    {
+      "location": "services/research/main.py:1455",
+      "route": "POST /api/research-orchestrator/tasks/{task_id}/cancel",
+      "handler": "cancel_task",
+      "finding": "Mutates task and active sibling runs to canceled with cancellation_fence and accepts caller-supplied actor_id without verifying bearer identity or tenant ownership."
+    },
+    {
+      "location": "services/research/main.py:1422",
+      "route": "POST /api/research-orchestrator/tasks",
+      "handler": "create_task",
+      "finding": "Creates research orchestrator task state with caller-supplied actor_id without verified bearer identity."
+    },
+    {
+      "location": "services/research/main.py:1548",
+      "route": "POST /api/research-orchestrator/tasks/{task_id}/runs",
+      "handler": "dispatch_run",
+      "finding": "Creates and dispatches a research run under a task with caller-supplied actor_id without verified bearer identity."
+    },
+    {
+      "location": "services/research/main.py:4291",
+      "route": "POST /api/research-orchestrator/runs/{run_id}/complete",
+      "handler": "complete_run",
+      "finding": "Transitions run/task to terminal state (or records late completion discard) with caller-supplied actor_id without verified bearer identity."
+    },
+    {
+      "location": "services/research/main.py:4552",
+      "route": "POST /api/research-orchestrator/runs/{run_id}/artifacts",
+      "handler": "handoff_artifact",
+      "finding": "Persists run artifact records and mutates run.artifact_refs with caller-supplied actor_id without verified bearer identity."
+    },
+    {
+      "location": "services/research/main.py:4616",
+      "route": "POST /api/research-orchestrator/runs/{run_id}/registry-writeback",
+      "handler": "writeback_run_artifact",
+      "finding": "Mutates run.registry_writebacks and writes artifacts to the registry with caller-supplied actor_id without verified bearer identity."
+    },
+    {
+      "location": "services/research/main.py:4757",
+      "route": "POST /api/research-orchestrator/runs/{run_id}/memory-writeback",
+      "handler": "writeback_run_memory",
+      "finding": "Enqueues research memory outbox records and mutates run state without verified bearer identity."
+    },
+    {
+      "location": "services/research/main.py:4845",
+      "route": "POST /api/research-orchestrator/outbox/memory/{outbox_id}/retry",
+      "handler": "retry_memory_outbox_record",
+      "finding": "Requeues a memory outbox record for retry without verified bearer identity."
+    },
+    {
+      "location": "services/research/main.py:4855",
+      "route": "POST /api/research-orchestrator/outbox/memory/drain",
+      "handler": "drain_memory_outbox",
+      "finding": "Triggers memory outbox drain without verified bearer identity."
+    },
+    {
+      "location": "services/research/main.py:4862",
+      "route": "POST /api/research-orchestrator/runs/{run_id}/retrieval-influence",
+      "handler": "record_run_retrieval_influence",
+      "finding": "Mutates run retrieval-influence evidence without verified bearer identity."
+    },
+    {
+      "location": "services/research/main.py:4903",
+      "route": "POST /api/research-orchestrator/runs/{run_id}/proposals",
+      "handler": "handoff_proposal",
+      "finding": "Persists run proposals and mutates run.proposal_refs without verified bearer identity."
+    },
+    {
+      "location": "services/research/main.py:4971",
+      "route": "POST /api/research-orchestrator/stages/{stage_type}/execute",
+      "handler": "execute_research_stage",
+      "finding": "Executes a research stage backend and mutates stage/run state without verified bearer identity."
+    },
+    {
+      "location": "services/research/main.py:1177",
+      "route": "POST /api/research-orchestrator/intake/imitation-candidate",
+      "handler": "intake_imitation_candidate_endpoint",
+      "finding": "Creates candidate intake state without verified bearer identity."
+    },
+    {
+      "location": "services/research/main.py:1187",
+      "route": "POST /api/research-orchestrator/alpha-replication/admissions",
+      "handler": "create_alpha_replication_admission",
+      "finding": "Admits a StrategySpec into the alpha replication store without verified bearer identity."
+    },
+    {
+      "location": "services/research/main.py:6148",
+      "route": "POST /api/research-orchestrator/alpha-templates/evaluate",
+      "handler": "evaluate_alpha_templates_endpoint",
+      "finding": "Executes template evaluation and writes evaluation records without verified bearer identity."
+    }
+  ]
+}

@@ -2256,3 +2256,144 @@ def test_return_source_full_page_distinct_reasons_selection_and_immutable_refusa
     assert gateway["turns"] == turns_before
     assert oversize_persona["mandate"] == "原" * 3000
     assert research["tickets"] == owner_tickets_before
+
+
+def test_live_telemetry_returned_and_verified_shapes_end_to_end_cycle_and_oversize_refusal(action_system, monkeypatch):
+    from types import SimpleNamespace
+    from integrations.openclaw.persona_ooda_runtime import TURN_INPUT_BYTES_BUDGET
+    from services.consultation.meeting_outputs import source_identity
+    from services.persona import persona_cycle_controller as cc
+    from services.persona.test_persona_cycle_controller import _safe_live_telemetry_bundle
+
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    pid = persona["persona_id"]
+    row, prior = returned_ticket(research, pid, reason="修正理由：請核對實際高水位與基線快照。" + ("修" * 180))
+    old, new = local_review_sources(research, persona, row)
+    for m in (old, new):
+        m["case_file"]["groups"] = {"facts": {"items": [
+            {"item_id": f"facts:source:{i}", "source_owner": "registry", "excerpt": f"來源{i}：" + ("證" * 130)}
+            for i in range(4)
+        ]}}
+        research["meetings"][m["meeting_id"]] = m
+    row["meeting_action"]["source_refs"] = [f"facts:source:{i}" for i in range(4)]
+    research["tickets"] = {row["ticket_id"]: row}
+
+    # Add a submitted verified_result ticket alongside the returned runnable ticket (live Qinghe-like shape).
+    vr_tid = ticket(2)["ticket_id"]
+    vr_note = copy.deepcopy(prior)
+    vr_note.update(note_id="prior-vr-note-2", body="已交診斷備忘錄：" + ("診" * 250))
+    vr_note["_meeting_binding"] = {"tenant_id": "tenant-a", "ticket_id": vr_tid, "actor_id": pid}
+    research["notes"][vr_note["note_id"]] = vr_note
+    vr_row = copy.deepcopy(row)
+    vr_row.update(
+        ticket_id=vr_tid,
+        action_id=vr_tid,
+        action_state="submitted",
+        revision=1,
+        review_decision=None,
+        evidence_refs=[{
+            "kind": "research_note",
+            "artifact_id": vr_note["note_id"],
+            "checksum": vr_note["_meeting_digest"],
+            "tenant_id": "tenant-a",
+        }],
+    )
+    vr_row["meeting_action"]["acceptance_criterion"] = "Verify baseline key and pool health. " + ("v" * 520)
+    vr_row["meeting_action"]["deliverable"] = "Read-only research note " + ("d" * 340)
+    research["tickets"][vr_tid] = vr_row
+
+    # Add two more submitted verified_results so raw prompt comfortably exceeds 65,536 bytes even on small test harness.
+    for extra_n in (3, 4):
+        extra_tid = ticket(extra_n)["ticket_id"]
+        extra_note = copy.deepcopy(vr_note)
+        extra_note.update(note_id=f"prior-vr-note-{extra_n}")
+        extra_note["_meeting_binding"] = {"tenant_id": "tenant-a", "ticket_id": extra_tid, "actor_id": pid}
+        research["notes"][extra_note["note_id"]] = extra_note
+        extra_row = copy.deepcopy(vr_row)
+        extra_row.update(
+            ticket_id=extra_tid,
+            action_id=extra_tid,
+            evidence_refs=[{
+                "kind": "research_note",
+                "artifact_id": extra_note["note_id"],
+                "checksum": extra_note["_meeting_digest"],
+                "tenant_id": "tenant-a",
+            }],
+        )
+        research["tickets"][extra_tid] = extra_row
+
+    live_obs, _ = _safe_live_telemetry_bundle(pid, "artifact-live-paper-01", obs_count=12)
+    orig_observe = controller.owners.observe
+    def live_shaped_observe(p, *, since=None):
+        bundle = orig_observe(p, since=since)
+        bundle["telemetry"] = copy.deepcopy(live_obs["telemetry"])
+        bundle["books"] = copy.deepcopy(live_obs["books"])
+        bundle["observations"] = copy.deepcopy(live_obs["observations"])
+        bundle["pool_exposures"] = copy.deepcopy(live_obs["pool_exposures"])
+        bundle["pool"] = copy.deepcopy(live_obs["pool"])
+        return bundle
+    monkeypatch.setattr(controller.owners, "observe", live_shaped_observe)
+
+    owner_tickets_before = copy.deepcopy(research["tickets"])
+    gateway["answer"] = {"proposals": [{
+        "kind": "no_action",
+        "reason": "Inspect returned and submitted actions under live telemetry shape",
+        "evidence_refs": [],
+        "case_file_item_ids": [
+            f"facts:meeting_action_ticket:{row['ticket_id']}",
+            f"facts:meeting_action_result:{vr_tid}",
+        ],
+    }]}
+    packet = controller.consume_run(persona, "job-1", run(1))
+    cycle = packet["persona_cycle"]
+    assert cycle["failure_reason"] is None, cycle["failure_reason"]
+    prompt = gateway["prompts"][pid]
+    assert len(prompt.encode("utf-8")) <= TURN_INPUT_BYTES_BUDGET
+    assert research["tickets"] == owner_tickets_before
+
+    # Raw unprojected prompt on this exact bundle exceeds 65,536 bytes; stored packet stays unprojected.
+    persisted_obs = cycle["observe_bundle"]
+    persisted_case = next(iter(cycle["case_files"].values()))
+    assert len(cc._render_case_file_prompt(persona, persisted_obs, persisted_case).encode("utf-8")) > TURN_INPUT_BYTES_BUDGET
+    assert "observe_ref" not in persisted_obs["telemetry"][0]["member_virtual_books"][0]
+
+    prompt_obs = json.loads(prompt.split("Observe:\n", 1)[1].split("\nCaseFile", 1)[0])
+    prompt_case = json.loads(prompt.rsplit("\n", 1)[1])
+    assert prompt_obs["telemetry"][0]["member_virtual_books"][0]["observe_ref"] == "Observe.books[artifact-live-paper-01]"
+    assert prompt_obs["telemetry"][0]["member_virtual_books"][0]["basis"] == "gross_virtual_mark"
+    assert prompt_obs["books"]["artifact-live-paper-01"]["basis"] == "net_of_costs_after_tw_fee_and_tax"
+    assert cc.case_file_item_ids(prompt_case) == cc.case_file_item_ids(persisted_case)
+    vr_item = next(i for i in prompt_case["groups"]["facts"]["items"] if i["item_id"] == f"facts:meeting_action_result:{vr_tid}")
+    assert vr_item["subject_fields"] == {
+        "observe_ref": f"Observe.meeting_actions.verified_results[ticket_id={vr_tid}]",
+        "awaiting_chair_review": True,
+    }
+
+    # Exact scoped snapshot selection against unchanged stored allowlist still works.
+    target_orig = persisted_obs["meeting_actions"]["runnable"][0]
+    target_sent = prompt_obs["meeting_actions"]["runnable"][0]
+    snaps = target_sent.get("source_snapshots") or {}
+    expanded = [
+        {**snaps[r["snapshot"]], "artifact_id": r["artifact_id"]} if "snapshot" in r else source_identity(r)
+        for r in target_sent["evidence_refs"]
+    ]
+    assert expanded == [source_identity(r) for r in target_orig["evidence_refs"]]
+    reviewer_ref = next(r for r in expanded if r.get("meeting_id") == target_orig["reviewer_sources"]["meeting_id"])
+    plan = controller.owners.meeting_action_plan(
+        persona, target_orig,
+        SimpleNamespace(parameters={
+            "action": "submit", "title": "Corrected live-shape submission",
+            "analysis": "Grounded in verified reviewer snapshot.",
+            "evidence_refs": [reviewer_ref],
+        }),
+        {"packet_id": packet["packet_id"], "persona_cycle": {"tool_use": cycle["tool_use"]}},
+    )
+    assert plan["note"]["source_refs"][0] == reviewer_ref
+
+    # Hard overage refusal when immutable mandate exceeds remaining headroom.
+    turns_before = gateway["turns"]
+    refused = controller.consume_run({**persona, "mandate": "原" * 6000}, "job-1", run(2))
+    assert refused["persona_cycle"]["failure_reason"] == "turn_input_budget_exceeded"
+    assert refused["persona_cycle"]["turn_input_bytes"] > TURN_INPUT_BYTES_BUDGET
+    assert gateway["turns"] == turns_before

@@ -4823,7 +4823,8 @@ jobs:
           version = fetch(os.environ["DEV_BFF_URL"].rstrip("/") + "/bff/version")
           sha = re.compile(r"^[0-9a-f]{40}$")
           backend, frontend = str(manifest.get("bffCommit") or ""), str(manifest.get("frontendSha") or "")
-          if manifest.get("deploymentState") not in {"accepted", "functional-accepted"} or not manifest.get("releaseAdmission"):
+          dep_state = manifest.get("deploymentState")
+          if not isinstance(dep_state, str) or dep_state not in {"accepted", "functional-accepted"} or not manifest.get("releaseAdmission"):
               raise SystemExit("hosted baseline is not an accepted exact pair; refusing to run a chain segment")
           if not (sha.match(backend) and sha.match(frontend)) or version.get("source_commit_sha") != backend:
               raise SystemExit("hosted FE manifest and BFF /bff/version do not agree on one exact backend commit")
@@ -4839,6 +4840,7 @@ jobs:
               json.dump(record, handle, indent=2, sort_keys=True)
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"backend_sha={backend}\n")
+              out.write(f"frontend_sha={frontend}\n")
           PY
 
       # The prior receipt is a lookup hint only; owners remain the truth.
@@ -4852,19 +4854,120 @@ jobs:
           download_dir="$(mktemp -d "${RUNNER_TEMP}/hosted-all12-prior-XXXXXX")"
           gh run download "${PRIOR_RECEIPT_RUN_ID}" --repo "${GITHUB_REPOSITORY}" \
             --pattern "hosted-all12-${CHAIN_ID}-*" --dir "${download_dir}"
-          python3 - "${download_dir}" "${evidence_dir}/prior-receipt.json" <<'PY'
+          python3 - "${download_dir}" "${evidence_dir}/prior-receipt.json" "${evidence_dir}/accepted-identity.json" "${evidence_dir}/prior-accepted-identity.json" <<'PY'
           import json
           import os
           import pathlib
           import sys
 
+          sys.dont_write_bytecode = True
+          ws = os.environ.get("GITHUB_WORKSPACE", "").strip()
+          authority_rel = pathlib.Path("tests/integration/l12/test_stimulus_cross_loop_deployed_e2e.py")
+          repo_root = (
+              pathlib.Path(ws).resolve()
+              if ws
+              else next(
+                  (p for p in (pathlib.Path.cwd().resolve(), *pathlib.Path.cwd().resolve().parents) if (p / authority_rel).is_file()),
+                  pathlib.Path.cwd().resolve(),
+              )
+          )
+          if not (repo_root / authority_rel).is_file():
+              raise SystemExit(f"shared hosted all-12 qualification authority not found at {repo_root / authority_rel}")
+          if str(repo_root) not in sys.path:
+              sys.path.insert(0, str(repo_root))
+          from tests.integration.l12 import test_stimulus_cross_loop_deployed_e2e as authority
+
+          def parse_pair_obj(data, label):
+              try:
+                  pair = authority.parse_accepted_pair(data, label=label)
+              except authority.StimulusProofError as exc:
+                  raise SystemExit(str(exc)) from exc
+              return pair["accepted_backend_sha"], pair["accepted_frontend_sha"], data
+
+          def parse_pair(path, label):
+              try:
+                  data = json.loads(path.read_text(encoding="utf-8"))
+              except (OSError, ValueError) as exc:
+                  raise SystemExit(f"{label} is missing or unreadable JSON: {exc}") from exc
+              return parse_pair_obj(data, label)
+
           found = sorted(pathlib.Path(sys.argv[1]).rglob("receipt.json"))
           if len(found) != 1:
               raise SystemExit(f"expected exactly one prior receipt for this chain, found {len(found)}")
           receipt = json.loads(found[0].read_text(encoding="utf-8"))
-          hosted = receipt.get("hosted") or {}
+          if not isinstance(receipt, dict):
+              raise SystemExit("prior receipt must be a JSON object")
+          hosted = receipt.get("hosted")
+          if hosted is None:
+              hosted = {}
+          if not isinstance(hosted, dict):
+              raise SystemExit("prior receipt hosted payload must be a JSON object")
           if hosted.get("chain_id") != os.environ["CHAIN_ID"]:
               raise SystemExit("prior receipt belongs to a different chain id")
+          curr_be, curr_fe, _ = parse_pair(pathlib.Path(sys.argv[3]), "current accepted-identity.json")
+          prior_id_path = found[0].parent / "accepted-identity.json"
+          prior_id_out = pathlib.Path(sys.argv[4])
+          phase = os.environ.get("CHAIN_PHASE", "")
+          if phase != "E_close":
+              if hosted.get("pair_identity_verified") is False or hosted.get("pair_identity_mismatch") not in (None, ""):
+                  raise SystemExit("prior receipt carries an unverified or mismatched FE/BFF pair identity")
+              prior_loop_errors = hosted.get("loop_set_errors")
+              if prior_loop_errors is not None and not (isinstance(prior_loop_errors, list) and len(prior_loop_errors) == 0):
+                  raise SystemExit("prior receipt carries unresolved loop_set_errors")
+              prior_be, prior_fe, prior_id_data = parse_pair(prior_id_path, "prior accepted-identity.json")
+              receipt_sha = receipt.get("expected_sha")
+              if not isinstance(receipt_sha, str) or receipt_sha != prior_be:
+                  raise SystemExit(
+                      "prior receipt expected_sha is missing, malformed, or disagrees with prior accepted-identity.json"
+                  )
+              hosted_id = hosted.get("accepted_identity")
+              if hosted_id is not None:
+                  emb_be, emb_fe, _ = parse_pair_obj(hosted_id, "prior receipt hosted.accepted_identity")
+                  if (emb_be, emb_fe) != (prior_be, prior_fe):
+                      raise SystemExit(
+                          "prior receipt hosted.accepted_identity disagrees with prior accepted-identity.json"
+                      )
+              if (prior_be, prior_fe) != (curr_be, curr_fe):
+                  raise SystemExit(
+                      f"prior receipt FE/BFF pair ({prior_be}, {prior_fe}) does not match current hosted pair ({curr_be}, {curr_fe})"
+                  )
+              raw_phases = hosted.get("phases")
+              if raw_phases is not None and not isinstance(raw_phases, dict):
+                  raise SystemExit("prior receipt hosted.phases must be a JSON object")
+              phases = raw_phases or {}
+              if isinstance(hosted.get("loops"), list) and hosted["loops"] and not phases:
+                  raise SystemExit("prior receipt carries loop evidence without phase provenance")
+              for phase_name, phase_record in sorted(phases.items()):
+                  if not isinstance(phase_record, dict):
+                      raise SystemExit(f"prior phase {phase_name} record must be a JSON object")
+                  if phase_record.get("accepted_identity") is None:
+                      raise SystemExit(f"prior phase {phase_name} lacks accepted_identity")
+                  p_be, p_fe, _ = parse_pair_obj(
+                      phase_record.get("accepted_identity"),
+                      f"prior phase {phase_name} accepted_identity",
+                  )
+                  if (p_be, p_fe) != (curr_be, curr_fe):
+                      raise SystemExit(
+                          f"prior phase {phase_name} FE/BFF pair ({p_be}, {p_fe}) does not match current hosted pair ({curr_be}, {curr_fe})"
+                      )
+              _, loop_errors = authority.qualify_hosted_loop_receipts(hosted.get("loops"), allow_none=True)
+              if loop_errors:
+                  raise SystemExit(
+                      f"prior receipt hosted.loops failed qualification: {'; '.join(loop_errors)}"
+                  )
+              prior_id_out.write_text(json.dumps(prior_id_data, sort_keys=True), encoding="utf-8")
+          elif prior_id_path.is_file():
+              # Safe E_close cleanup still carries the prior sidecar so the parent runner can retire
+              # verified earlier chain resources while denying any cross-pair all-12 claim.
+              prior_id_out.write_text(prior_id_path.read_text(encoding="utf-8"), encoding="utf-8")
+          else:
+              prior_id_out.write_text(
+                  json.dumps(
+                      {"_malformed_accepted_identity_error": "prior accepted-identity.json sidecar is missing"},
+                      sort_keys=True,
+                  ),
+                  encoding="utf-8",
+              )
           pathlib.Path(sys.argv[2]).write_text(json.dumps(receipt, sort_keys=True), encoding="utf-8")
           PY
 
@@ -5315,6 +5418,8 @@ jobs:
 
               packet = os.path.join(scratch, "chain-input.json")
               prior = os.path.join(scratch, "prior-receipt.json")
+              accepted_id = os.path.join(scratch, "accepted-identity.json")
+              prior_accepted_id = os.path.join(scratch, "prior-accepted-identity.json")
               receipt = os.path.join(scratch, "receipt.json")
               compose_input = compose_files(bff_cid)
               if not compose_input:
@@ -5337,6 +5442,10 @@ jobs:
               )
               if os.path.exists(prior):
                   environment["PANTHEON_L12_HOSTED_CHAIN_PRIOR_RECEIPT"] = prior
+              if os.path.exists(accepted_id):
+                  environment["PANTHEON_L12_HOSTED_CHAIN_ACCEPTED_IDENTITY"] = accepted_id
+              if os.path.exists(prior_accepted_id):
+                  environment["PANTHEON_L12_HOSTED_CHAIN_PRIOR_ACCEPTED_IDENTITY"] = prior_accepted_id
               if use_staged_harness:
                   existing_py = environment.get("PYTHONPATH", "").strip()
                   environment["PYTHONPATH"] = (
@@ -5394,7 +5503,10 @@ jobs:
             cp "${GITHUB_WORKSPACE}/${harness_rel}" "${WHEELS_DIR}/harness/${harness_rel}"
           done
           cp "${EVIDENCE_DIR}/chain-input.json" "${WHEELS_DIR}/chain-input.json"
+          [[ -s "${EVIDENCE_DIR}/accepted-identity.json" ]] || { echo "accepted-identity.json missing" >&2; exit 1; }
+          cp "${EVIDENCE_DIR}/accepted-identity.json" "${WHEELS_DIR}/accepted-identity.json"
           [[ -f "${EVIDENCE_DIR}/prior-receipt.json" ]] && cp "${EVIDENCE_DIR}/prior-receipt.json" "${WHEELS_DIR}/prior-receipt.json"
+          [[ -f "${EVIDENCE_DIR}/prior-accepted-identity.json" ]] && cp "${EVIDENCE_DIR}/prior-accepted-identity.json" "${WHEELS_DIR}/prior-accepted-identity.json"
           rc=0
           tar -C "${WHEELS_DIR}" -cf - . | timeout --kill-after=10 300 "${transport}" exec \
             "set -euo pipefail; umask 077; rm -rf -- ${scratch_q}; mkdir -m 700 ${scratch_q}; tar -xf - -C ${scratch_q}; python3 ${scratch_q}/run_phase.py bootstrap --scratch ${scratch_q} --pins ${pins_q}" \
@@ -5464,6 +5576,23 @@ jobs:
           import pathlib
           import sys
 
+          sys.dont_write_bytecode = True
+          ws = os.environ.get("GITHUB_WORKSPACE", "").strip()
+          authority_rel = pathlib.Path("tests/integration/l12/test_stimulus_cross_loop_deployed_e2e.py")
+          repo_root = (
+              pathlib.Path(ws).resolve()
+              if ws
+              else next(
+                  (p for p in (pathlib.Path.cwd().resolve(), *pathlib.Path.cwd().resolve().parents) if (p / authority_rel).is_file()),
+                  pathlib.Path.cwd().resolve(),
+              )
+          )
+          if not (repo_root / authority_rel).is_file():
+              raise SystemExit(f"shared hosted all-12 qualification authority not found at {repo_root / authority_rel}")
+          if str(repo_root) not in sys.path:
+              sys.path.insert(0, str(repo_root))
+          from tests.integration.l12 import test_stimulus_cross_loop_deployed_e2e as authority
+
           directory, rc, phase = pathlib.Path(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
 
           def load(name):
@@ -5473,25 +5602,94 @@ jobs:
               except (OSError, ValueError):
                   return None
 
-          receipt, meta = load("receipt.json") or {}, load("segment-meta.json") or {}
-          hosted = receipt.get("hosted") or {}
+          raw_receipt, raw_meta = load("receipt.json"), load("segment-meta.json")
+          receipt = raw_receipt if isinstance(raw_receipt, dict) else {}
+          meta = raw_meta if isinstance(raw_meta, dict) else {}
+          accepted_identity = load("accepted-identity.json")
+          raw_hosted = receipt.get("hosted")
+          hosted = raw_hosted if isinstance(raw_hosted, dict) else {}
           status = hosted.get("phase_status")
+
+          def try_pair_obj(obj):
+              try:
+                  return authority.parse_accepted_pair(obj, label="accepted_identity")
+              except authority.StimulusProofError:
+                  return None
+
+          parsed_current = try_pair_obj(accepted_identity)
+          expected_pair = (
+              parsed_current
+              if (
+                  parsed_current is not None
+                  and parsed_current["accepted_backend_sha"] == os.environ.get("ACCEPTED_BACKEND_SHA", "")
+              )
+              else None
+          )
+          hosted_pair = try_pair_obj(hosted.get("accepted_identity"))
+          hosted_phases = hosted.get("phases") if isinstance(hosted.get("phases"), dict) else {}
+          phases_pair_ok = bool(
+              expected_pair is not None
+              and all(
+                  isinstance(hosted_phases.get(p), dict)
+                  and hosted_phases[p].get("phase_status") == "completed"
+                  and try_pair_obj(hosted_phases[p].get("accepted_identity")) == expected_pair
+                  for p in authority.HOSTED_PHASES
+              )
+          )
+          pair_ok = bool(
+              expected_pair is not None
+              and receipt.get("expected_sha") == expected_pair["accepted_backend_sha"]
+              and hosted.get("pair_identity_verified") is True
+              and hosted.get("pair_identity_mismatch") is None
+              and hosted_pair == expected_pair
+              and phases_pair_ok
+          )
+          raw_loops = hosted.get("loops")
+          qualifying_loops, loop_shape_errors = authority.qualify_hosted_loop_receipts(
+              raw_loops,
+              require_complete=True,
+              require_canonical_order=True,
+          )
+          loop_set_errors = hosted.get("loop_set_errors")
+          no_loop_errors = loop_set_errors is None or (isinstance(loop_set_errors, list) and len(loop_set_errors) == 0)
+          loops_exact = (
+              isinstance(raw_loops, list)
+              and not loop_shape_errors
+              and len(raw_loops) == len(authority.CANONICAL_LOOP_IDS)
+              and len(qualifying_loops) == len(authority.CANONICAL_LOOP_IDS)
+              and tuple(qualifying_loops) == authority.CANONICAL_LOOP_IDS
+              and no_loop_errors
+          )
+          reported_loop_errors = loop_set_errors
+          if no_loop_errors and loop_shape_errors and phase == "E_close":
+              reported_loop_errors = loop_shape_errors
+          e_close_phase = hosted_phases.get("E_close") if isinstance(hosted_phases.get("E_close"), dict) else {}
+          baseline_ok = e_close_phase.get("baseline_fleet_check") == "verified"
+          claim_allowed = bool(
+              rc == 0
+              and phase == "E_close"
+              and status == "completed"
+              and hosted.get("all12_passed") is True
+              and pair_ok
+              and loops_exact
+              and baseline_ok
+          )
           result = {
-              "accepted_identity": load("accepted-identity.json"),
+              "accepted_identity": accepted_identity,
               "accepted_runtime_sha": os.environ.get("ACCEPTED_BACKEND_SHA", ""),
-              "all12_claim_allowed": bool(
-                  rc == 0 and phase == "E_close" and status == "completed" and hosted.get("all12_passed") is True
-              ),
+              "all12_claim_allowed": claim_allowed,
               "all12_natural": bool(
-                  rc == 0 and phase == "E_close" and status == "completed" and hosted.get("all12_passed") is True
-                  and hosted.get("l10_trigger") == "natural"
+                  claim_allowed and hosted.get("all12_natural") is True and hosted.get("l10_trigger") == "natural"
               ),
               "blocked_before": hosted.get("blocked_before"),
               "chain_id": os.environ["CHAIN_ID"],
               "complete": status == "completed",
-              "harness_source_sha": (meta.get("harness_source") or {}).get("sha") or os.environ.get("GITHUB_SHA", ""),
+              "harness_source_sha": (meta["harness_source"].get("sha") if isinstance(meta.get("harness_source"), dict) else None) or os.environ.get("GITHUB_SHA", ""),
               "l10_trigger": hosted.get("l10_trigger"),
               "incomplete_reason": None if status == "completed" else (hosted.get("blocked_before") or "segment_not_completed"),
+              "loop_set_errors": reported_loop_errors,
+              "pair_identity_mismatch": hosted.get("pair_identity_mismatch"),
+              "pair_identity_verified": hosted.get("pair_identity_verified"),
               "phase": phase,
               "phase_status": status,
               "pytest_exit": rc,

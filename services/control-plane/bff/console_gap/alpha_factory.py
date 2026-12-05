@@ -442,6 +442,10 @@ def _format_cancel_reason(code: Any, detail: Any) -> Optional[str]:
 
 
 def _run_reason(run: Dict[str, Any]) -> Optional[str]:
+    """Single shared reader for template-search run reasons (Alpha Factory and Research Tasks).
+
+    Order: rejection.detail -> template_search.reason -> typed cancellation -> legacy run_canceled event -> None.
+    """
     rejection = run.get("rejection") if isinstance(run.get("rejection"), dict) else {}
     result = run.get("template_search") if isinstance(run.get("template_search"), dict) else {}
     for candidate in (rejection.get("detail"), result.get("reason")):

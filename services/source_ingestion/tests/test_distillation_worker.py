@@ -2934,3 +2934,67 @@ def test_run_pending_non_extraction_deadline_leaves_zero_orphaned_leases(tmp_pat
     assert queue.metrics()["done"] == 10
     assert queue.metrics()["pending"] == 0
     assert queue.metrics()["leased"] == 0
+
+
+# DISTILLATION-SHARED-BUDGET-COMPILE-HANDOFF-20261204
+
+
+def test_reopen_and_redrive_use_step_aware_can_attempt_at_compile_reserve_boundary(
+    tmp_path, monkeypatch
+) -> None:
+    """At 5/6 calls with compile reserve active, reopening/redriving allows jobs that
+    already have a persisted card (needing step='compile') while blocking extraction-only
+    retries (needing step='extraction'), and blocks both at the true 6/6 hard limit."""
+    from services.source_ingestion import hypothesis_card as hc
+
+    day = ["2026-12-03"]
+    monkeypatch.setattr(hc, "_today", lambda: day[0])
+
+    queue = DistillationJobQueue(tmp_path / "queue.sqlite")
+    ledger = hc.ExtractionLedger(tmp_path / "ledger.sqlite", daily_cap=400, reserve_compile_slot=True)
+
+    # Source A: closed compiler-only defect WITH persisted card at 5/6 calls -> eligible to reopen.
+    compile_job = _closed_compile_job(queue, ledger, "src-compile-5", _fixed_number_reason("z", legacy=True))
+    # Source B: closed extraction defect WITHOUT card at 5/6 calls -> blocked by compile reserve.
+    extract_job = queue.enqueue_source_record(_normalized_source("src-extract-5"), enqueued_at=101)
+    with sqlite3.connect(queue.path) as c:
+        c.execute(
+            "UPDATE distillation_outbox SET status='skipped', skip_reason=? WHERE job_id=?",
+            (CITATION_DEFECT_REASON, extract_job.job_id),
+        )
+    # Source C: dead-lettered extraction unavailable WITH persisted card at 5/6 calls -> eligible to redrive.
+    dl_card_job = queue.enqueue_source_record(_normalized_source("src-dl-card-5"), enqueued_at=102)
+    ledger.put_card(dl_card_job.source_id, dl_card_job.source_digest, {"claim": "c", "testability": "testable"})
+    _force_dead_letter(queue, dl_card_job, reason="hypothesis_extraction_unavailable: timeout")
+    # Source D: dead-lettered extraction unavailable WITHOUT card at 5/6 calls -> blocked by compile reserve.
+    dl_nocard_job = queue.enqueue_source_record(_normalized_source("src-dl-nocard-5"), enqueued_at=103)
+    _force_dead_letter(queue, dl_nocard_job, reason="hypothesis_extraction_unavailable: timeout")
+
+    # Spend 3 calls on Day 1 and 2 calls on Day 2 for all four sources (total=5, today=2).
+    for sid in ("src-compile-5", "src-extract-5", "src-dl-card-5", "src-dl-nocard-5"):
+        for _ in range(3):
+            assert ledger.reserve_attempt(sid) == hc.RESERVED
+    day[0] = "2026-12-04"
+    for sid in ("src-compile-5", "src-extract-5", "src-dl-card-5", "src-dl-nocard-5"):
+        for _ in range(2):
+            assert ledger.reserve_attempt(sid) == hc.RESERVED
+
+    reopened = queue.reattempt_fixed_defect_records(requested_by="ctl", ledger=ledger, now=200)
+    assert reopened == [compile_job.job_id]
+    assert queue.get("src-extract-5").status == DistillationJobStatus.SKIPPED
+
+    redriven = queue.redrive_extraction_unavailable_dead_letters(requested_by="ctl", ledger=ledger, now=200)
+    assert redriven["redriven"] == [dl_card_job.job_id]
+    assert queue.get("src-dl-nocard-5").status == DistillationJobStatus.DEAD_LETTER
+
+    # Consume the 6th call via compile on a fresh compile-defect job -> true hard limit blocks reopen.
+    compile_at_6 = _closed_compile_job(queue, ledger, "src-compile-6", _fixed_number_reason("y", legacy=True))
+    day[0] = "2026-12-03"
+    for _ in range(3):
+        assert ledger.reserve_attempt("src-compile-6") == hc.RESERVED
+    day[0] = "2026-12-04"
+    for _ in range(2):
+        assert ledger.reserve_attempt("src-compile-6") == hc.RESERVED
+    assert ledger.reserve_attempt("src-compile-6", step="compile") == hc.RESERVED
+    assert queue.reattempt_fixed_defect_records(requested_by="ctl", ledger=ledger, now=201) == []
+    assert queue.get("src-compile-6").status == DistillationJobStatus.SKIPPED

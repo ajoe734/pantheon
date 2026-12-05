@@ -577,7 +577,12 @@ def test_template_runs_use_existing_resume_retry_capacity_and_cancel(tmp_path, m
     assert module.get_run(run['run_id'])['status'] == 'queued'
     # The existing terminal and retry paths retain the demand identity.
     module._finish_run(run['run_id'], 'failed', 'recorded owner unavailable', 'research-orchestrator')
-    retry = module.retry_run(run['run_id'])
+    verified_actor = module._authenticated_run_retry_actor("Bearer operator-1:operator", "tenant-a")
+    retry = module.retry_run(
+        run['run_id'],
+        module.RetryRunBody(reason="Retry after recorded owner recovery"),
+        verified_actor=verified_actor,
+    )
     assert retry['parent_run_id'] == run['run_id']
     assert retry['parameters'] == run['parameters']
     assert launches[-1][0] == retry['run_id']
@@ -1610,7 +1615,12 @@ def test_template_search_same_run_restart_across_utc_midnight_preserves_run_as_o
     retry_attested = []
     monkeypatch.setattr(search_mod, 'attest_daily_bars_window',
                         lambda root, sessions, **kwargs: retry_attested.append(list(sessions)) or _owner_window(sessions))
-    retry_run = restarted_mod.retry_run(run_id)
+    verified_actor = restarted_mod._authenticated_run_retry_actor("Bearer operator-1:operator", "tenant-a")
+    retry_run = restarted_mod.retry_run(
+        run_id,
+        restarted_mod.RetryRunBody(reason="Retry template search after UTC midnight"),
+        verified_actor=verified_actor,
+    )
     assert retry_run['created_at'] == '2026-12-04T00:00:01Z'
     for t in threading.enumerate():
         if t.name == 'retrain-executor-' + retry_run['run_id']:
