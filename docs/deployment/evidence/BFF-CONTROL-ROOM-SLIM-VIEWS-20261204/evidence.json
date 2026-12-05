@@ -5,7 +5,7 @@
   "register_class": "RC3 WP3.4 cockpit row; coordinator f4c32790 / chain owner 52a1dacf",
   "delivery": {
     "state": "source prepared for independent review; not merged, deployed or accepted",
-    "base": "47ced2e638dfc08871907884d1e4f2649c18a4ed",
+    "base": "f5595dec9c26b6978ff83a07b5cb95dd170d420f",
     "hosted_acceptance": "Pending coordinated four-task release; owned by 52a1dacf with fce0cde2. No VM/SSH/key access performed. This manifest contains functional evidence only."
   },
   "acceptance": {
@@ -251,6 +251,11 @@
       "command": "python3 -m compileall -q services/control-plane/bff/pm12/service.py services/control-plane/bff/management_read_models/router.py; git diff --check; python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD",
       "exit_code": 0,
       "result": "No errors; final type annotations/import ordering do not change runtime behavior"
+    },
+    {
+      "command": "rebase onto dev f5595dec9; pytest slim_views + management_cockpit + pm12_portfolio_book_contract + cockpit_trading_overview",
+      "exit_code": 0,
+      "result": "136 passed, 1 opt-in skipped in 115.07s; only conflict was docs/operations/problem-register.md WP3.4 row, resolved keeping both the READ-CPU and SLIM-VIEWS text"
     }
   ],
   "residual_findings": [
