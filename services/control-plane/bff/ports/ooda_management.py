@@ -657,7 +657,7 @@ class ManagementReviewQueuePort:
             return "missing"
         try:
             if (
-                dataset == "governance_review_queue_items"
+                dataset in {"approval_queue_items", "governance_review_queue_items"}
                 and self._pending_approval_decisions_reader is not None
                 and self._approval_decisions_reader is self._initial_approval_decisions_reader
             ):
