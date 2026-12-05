@@ -225,90 +225,10 @@
   },
   "validation": {
     "previous_round_4760": {
-      "prior_candidate": {
-        "head": "1ac1b371bd99ca9e04db834c04a285c977e191ef",
-        "note": "Historical pre-AC3-follow-through results only; current repair is validated by the bounded batches below.",
-        "checks": {
-          "full_regression": {
-            "command": "timeout 300 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_collector_bundle_connector.py services/source_ingestion/tests/test_collector_partial_bundle_resolution.py services/source_ingestion/tests/test_collector_empty_attempt_recovery.py services/source_ingestion/tests/test_collector_paused_recovery.py services/source_ingestion/tests/test_collector_outcome_truth.py services/source_ingestion/tests/test_scheduler.py services/source_ingestion/tests/test_scheduled_connector.py services/source_ingestion/tests/test_pipeline_snapshot_dataset_isolation.py -q --tb=short",
-            "exit_status": 0,
-            "result": "471 passed, 2 skipped, 1 existing Starlette deprecation warning in223.54s; terminal output collected. Two skips are existing optional/private fixtures."
-          },
-          "additional_barriers": {
-            "command": "timeout 60 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_collector_bundle_connector.py -k 'nonmarket or dbnomics_ten_day' -q --tb=short",
-            "exit_status": 0,
-            "result": "26 passed,141 deselected in6.59s; includes extra corrupt manifest/raw successor and complete-prefix-before-unresolved-partial/paused cases added after full-regression collection."
-          },
-          "readonly_probe": {
-            "command": "timeout 60 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_scheduler.py::test_readonly_hosted_probe_checks_catchup_24h_and_duplicate_growth -q --tb=short",
-            "exit_status": 0,
-            "result": "1 passed in3.08s; baseline/catchup/24h synthetic fixture passes, duplicate new DLQ point fails closed, all input file hashes unchanged."
-          },
-          "storage_manifest": {
-            "command": "python3 scripts/check_storage_manifest.py",
-            "exit_status": 0,
-            "result": "passed=true,389 entries,4 waivers,0 failures; new bounded JSON sidecar registered as associated snapshot of ingest_schedule.jsonl (static checker does not separately discover JSON sidecars)."
-          },
-          "compile": {
-            "command": "python3 -m compileall -q services/source_ingestion/scheduler.py services/source_ingestion/pipeline.py services/source_ingestion/runtime.py services/source_ingestion/routers/catalog_controller.py",
-            "exit_status": 0
-          },
-          "whitespace": {
-            "command": "git diff --check",
-            "exit_status": 0
-          },
-          "provisioning": {
-            "command": "python3 scripts/dev/provision_python_distribution.py --dependency-python /tmp/codex2-src-observed-review-venv/bin/python",
-            "exit_status": 0,
-            "result": "Checkout-scoped .venv-pantheon verified from foreign cwd without PYTHONPATH; no shared interpreter mapping changed."
-          }
-        }
-      },
-      "initial_combined_attempt": {
-        "command": "timeout 300 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_collector_bundle_connector.py services/source_ingestion/tests/test_collector_partial_bundle_resolution.py services/source_ingestion/tests/test_collector_empty_attempt_recovery.py services/source_ingestion/tests/test_collector_paused_recovery.py services/source_ingestion/tests/test_collector_outcome_truth.py services/source_ingestion/tests/test_scheduler.py services/source_ingestion/tests/test_scheduled_connector.py services/source_ingestion/tests/test_pipeline_snapshot_dataset_isolation.py -q --tb=long",
-        "exit_status": 124,
-        "result": "NOT PASSED: reached timeout; before cap exposed runtime optimized override still using old frontier-only sweep. Fixed in a73a12853 and validated using the subsequent split batches. No partial dots counted as success."
-      },
-      "collector_regression": {
-        "command": "timeout 240 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_collector_bundle_connector.py services/source_ingestion/tests/test_collector_partial_bundle_resolution.py services/source_ingestion/tests/test_collector_empty_attempt_recovery.py services/source_ingestion/tests/test_collector_paused_recovery.py services/source_ingestion/tests/test_collector_outcome_truth.py -q --tb=short",
-        "exit_status": 0,
-        "result": "377 passed, 1 skipped, 1 existing deprecation warning in 88.63s; terminal result collected."
-      },
-      "scheduler_runtime_and_bounded": {
-        "command": "timeout 60 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_scheduler.py services/source_ingestion/tests/test_bounded_ingestion.py -q --tb=short",
-        "exit_status": 0,
-        "result": "24 passed in 4.54s; scheduler client fixtures load actual runtime optimized sweep, successor direct/sweep + clean-successor + reload + isolation + same-second older-success cases pass."
-      },
-      "pipeline_core_recovery": {
-        "command": "timeout 60 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_scheduler.py -k 'actual_frontier_failure_closeout or successor_dlq_resolution or earlier_success' -q --tb=short",
-        "exit_status": 0,
-        "result": "12 passed, 8 deselected in 2.36s; isolated process loads core pipeline without runtime override."
-      },
-      "reviewer_original_reproduction": {
-        "command": "timeout 60 .venv-pantheon/bin/python -m pytest /tmp/collector-rollover-original-proof.py -q --tb=short",
-        "exit_status": 0,
-        "result": "2 passed in 2.06s; unchanged original reproducer same-frontier and rollover controls."
-      },
-      "controller_frontier_regression": {
-        "command": "timeout 60 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_controller_worker.py -k 'explicit_frontier_recovery or terminal_readback_reconciles_frontier' -q --tb=short",
-        "exit_status": 0,
-        "result": "9 passed, 215 deselected in 2.62s."
-      },
-      "static_checks": {
-        "commands": [
-          "python3 scripts/check_storage_manifest.py",
-          "python3 -m compileall -q services/source_ingestion/scheduler.py services/source_ingestion/pipeline.py services/source_ingestion/runtime.py",
-          "git diff --check"
-        ],
-        "exit_status": 0,
-        "result": "389 manifest entries, 4 waivers, 0 failures; compile and whitespace passed."
-      },
-      "scheduled_and_pipeline_regression": {
-        "command": "timeout 300 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_scheduled_connector.py services/source_ingestion/tests/test_pipeline_snapshot_dataset_isolation.py -q --tb=short",
-        "exit_status": 0,
-        "result": "91 passed, 1 skipped, 1 existing deprecation warning in 140.96s; terminal result collected."
-      },
-      "current_summary": "Final disjoint collector + scheduler/bounded + scheduled/pipeline batches: 492 passed, 2 skipped. Core-only recovery 12, reviewer reproducer 2 and controller frontier 9 also pass. Initial combined attempt exit124 is retained as NOT PASSED and superseded by these completed split batches."
+      "head": "4760fa30e719204c5656c00ddeb9c40ca3589493",
+      "evidence_sha256": "3008c04ef723e86103ca3f61beff39ff4e759c56552dc74f2be82af0f333007a",
+      "reference": "git show 4760fa30e719204c5656c00ddeb9c40ca3589493:docs/deployment/evidence/COLLECTOR-NONMARKET-EMPTY-PARTIAL-RECOVERY-CONTRACT-20261204/evidence.json",
+      "summary": "Historical only: collector/scheduler/pipeline 492 passed/2 skipped; core12/original2/controller9. Initial combined timeout124 was NOT PASSED. Prior head failed legacy preservation and freshness and is superseded by this repair."
     },
     "freshness_and_admission": {
       "command": "timeout 60 .venv-pantheon/bin/python -m pytest services/source_ingestion/tests/test_scheduler.py services/source_ingestion/tests/test_chip_readback_published_session_freshness.py services/source_ingestion/tests/test_source_freshness_newest_valid_receipt.py -q --tb=short",
@@ -371,7 +291,12 @@
       "query": "gh pr view 8472 --json headRefOid,statusCheckRollup,autoMergeRequest",
       "source_step": "Branch CI Gate / Smoke acceptance / Run source ingestion tests: scripts/ci_source_ingestion_test_shards.py --shards 4 --max-test-seconds 300"
     },
-    "current_summary": "Disjoint collector/scheduler-bounded/scheduled-pipeline batches: 495 passed, 2 skipped. Unchanged formal failed source files plus fundamental freshness: 196 passed, 2 skipped. Core recovery 13, original reproducer/bounded 6 and controller recovery 9 also pass. Unchanged pre-upgrade seed/new-candidate script preserves legacy DLQ in core and runtime sweeps."
+    "current_summary": "Disjoint collector/scheduler-bounded/scheduled-pipeline batches: 495 passed, 2 skipped. Unchanged formal failed source files plus fundamental freshness: 196 passed, 2 skipped. Core recovery 13, original reproducer/bounded 6 and controller recovery 9 also pass. Unchanged pre-upgrade seed/new-candidate script preserves legacy DLQ in core and runtime sweeps.",
+    "ci_evidence_size_repair": {
+      "run": "https://github.com/ajoe734/pantheon/actions/runs/47471914328",
+      "head": "f1a4a49dc9448dc86f5e8b2ea9209a83914be27e",
+      "result": "Runtime mirror guard failed diff budget: evidence 430 added lines exceeds per-file 400-line cap. Smoke and service legs were skipped, NOT PASSED. Replaced bulky historical validation with immutable commit reference and SHA256; source/test bytes unchanged. Final-head CI must rerun."
+    }
   },
   "hosted_acceptance": {
     "status": "pending coordinator after first serving Root; source review/merge is not hosted acceptance",
