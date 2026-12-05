@@ -312,7 +312,7 @@ def test_default_screen_with_real_selection_step_is_still_compared():
     art = _compiled_default_artifact()
     art["strategy_logic"]["screen"]["steps"].append(
         {"kind": "rank", "side": "top", "refresh": "daily",
-         "count": {"const_param": "hc_default_min_size"}, "by": {"ref": "hc_default_close"}})
+         "count": {"const_param": "hc_default_min_size"}, "expression": {"ref": "hc_default_close"}})
     assert _inputs(art) is not None
 
 
@@ -322,15 +322,80 @@ def test_modified_default_constant_is_still_compared():
     assert _inputs(art) is not None
 
 
-def test_hypothesis_compiler_default_draft_matches_template_candidate():
-    from services.source_ingestion.hypothesis_compiler import attach_default_market_screen
+def _hypothesis_compiler_default_artifact():
+    """Gate artifact built through the real HypothesisCompiler for a card without screen_idea.
 
+    The proposer is a stub returning a valid proposal (the template's own signal rules, no
+    screen); the compiler pairs the code-owned default screen. Only the registry shell and the
+    TW execution parameters are taken from the template artifact.
+    """
+    from services.source_ingestion.hypothesis_compiler import COMPILED, CompilerStore, HypothesisCompiler
+
+    base = _compiled_default_artifact()
+    logic = copy.deepcopy(base["strategy_logic"])
+    for key in ("screen",):
+        logic.pop(key)
+    logic["inputs"] = [i for i in logic["inputs"] if not i["name"].startswith("hc_default_")]
+    execution_keys = {"market", "symbols", "bar_frequency", "data_source", "order_quantity",
+                      "quantity_type"}
+    params = {k: v for k, v in base["parameters"].items()
+              if not k.startswith("hc_default_") and k not in execution_keys}
+    controls = [c for c in base["mutation_surface"]["controls"]
+                if not c["parameter_key"].startswith("hc_default_")]
+    proposal = {"outcome": "factor_rule", "strategy_logic": logic, "parameters": params,
+                "mutation_surface": {"controls": controls, "immutable_parameters": []}}
+    span = "span 1"
+    card = {"claim": "claim 1", "testability": "testable",
+            "cited_spans": [{"source_record_id": "src-1", "start": 0, "end": len(span),
+                             "exact_text": span}]}
+    assert "screen_idea" not in card
+    outcome = HypothesisCompiler(lambda c, cat: copy.deepcopy(proposal), CompilerStore()).compile(card)
+    assert outcome.status == COMPILED, outcome.reason
+    draft = outcome.artifact
+    assert draft["default_pairing"]["screen"] == "whole_governed_tw_boundary.v1"
+    art = copy.deepcopy(base)
+    art["strategy_logic"] = draft["strategy_logic"]
+    art["parameters"] = {**draft["parameters"],
+                         **{k: base["parameters"][k] for k in execution_keys}}
+    art["mutation_surface"] = {
+        "controls": draft["mutation_surface"]["controls"],
+        "immutable_parameters": [k for k in art["parameters"] if k in execution_keys],
+    }
+    return art
+
+
+def test_hypothesis_compiler_default_draft_matches_template_candidate():
+    art = _hypothesis_compiler_default_artifact()
+    assert ReplicationGate._is_unmodified_default_screen(art)
+    assert _inputs(art) is None
+    art["parameters"]["symbols"] = ["2330.TW"]
+    gate, request, response, result = evaluate(art)
+    assert result.details.get("status") != "screen_dropped"
+    assert "screen_contribution" not in result.details
+    assert {
+        "oos_sharpe_exceeds_deflated_threshold",
+        "oos_max_drawdown_within_mandate",
+        "oos_minimum_round_trips_met",
+    } <= set(result.details["checks"])
+    assert gate.get_family_trial_count(result.details["family_id"]) == 1
+
+
+def test_default_screen_with_real_selection_step_can_still_be_screen_dropped():
+    # Default screen plus a real rank step that keeps the whole 3-symbol boundary: the screened
+    # pool equals the control pool, so the contribution is exactly zero and the screen is dropped.
     art = _compiled_default_artifact()
-    logic, params, controls = {"inputs": []}, {}, []
-    attach_default_market_screen(logic, params, controls)
-    draft = copy.deepcopy(art)
-    draft["strategy_logic"]["screen"] = logic["screen"]
-    assert _inputs(draft) is None
+    art["parameters"]["symbols"] = ["2330.TW"]
+    art["strategy_logic"]["screen"]["steps"].append(
+        {"kind": "rank", "side": "bottom", "refresh": "daily",
+         "count": {"const_param": "hc_default_min_size"}, "expression": {"ref": "hc_default_close"}})
+    assert _inputs(art) is not None
+    gate, request, response, result = evaluate(art)
+    contribution = result.details["screen_contribution"]
+    assert contribution["oos_improvement"] <= 0.0
+    assert contribution["status"] == "screen_dropped"
+    assert not result.passed and result.details["status"] == "screen_dropped"
+    assert contribution["trial_accounting"]["family_trial_count_after"] == 2
+    assert gate.get_family_trial_count(result.details["family_id"]) == 2
 
 
 def test_default_screened_candidate_reaches_criteria_with_one_family_trial():

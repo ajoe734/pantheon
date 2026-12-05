@@ -9,6 +9,6 @@
     "note": "Skipping the comparison skips the entry-variant increment (intended). Stored counters not rewritten."
   },
   "runtime_budget": "No new writer, file, table, job, cadence or cache; one fewer control backtest per default-screened candidate.",
-  "tests": "test_gate_screen_contribution.py + alpha_replication/test_revalidation_worker.py: 70 passed",
+  "tests": "test_gate_screen_contribution.py + alpha_replication/test_revalidation_worker.py: 71 passed. Added end-to-end evaluate() cases: default screen + real rank step is screen_dropped with family trial count 2; hypothesis-compiler default draft (real HypothesisCompiler.compile, card without screen_idea) has _screen_inputs None and reaches deflated Sharpe/drawdown/round-trip criteria with family trial count 1.",
   "hosted_proof": "pending: requires first serving Root and a natural template-search run reaching the gate (criterion 5); not yet observed"
 }
