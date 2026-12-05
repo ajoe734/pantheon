@@ -48,6 +48,7 @@ _CANONICAL_ACTIONS = [
     "retire_program",
     "stop",
     "freeze_generation",
+    "unfreeze_generation",
     "promote_candidate_paper",
     "promote_candidate_live",
     "approve_mutation",
@@ -1060,3 +1061,100 @@ def test_draft_metadata_action_rejects_unknown_conflicting_and_unauthorized_call
     assert prog_untouched["revision"] == 1
     assert prog_untouched["constraints"] == []
 
+
+
+@pytest.mark.parametrize("raw", ["unfreeze_generation", "UnfreezeGeneration", "UnfreezeEvolutionGeneration"])
+def test_unfreeze_generation_normalizes_through_canonical_command_path(raw: str) -> None:
+    from services.control_plane.bff.command_adapters.contracts import canonicalize_wrapped_payload
+
+    out = canonicalize_wrapped_payload(
+        {"command": "EvolutionProgramAction", "action": raw, "params": {"action_id": raw, "program_id": "p1"}}
+    )
+    assert out["command"] == "EvolutionProgramAction"
+    assert out["action"] == "unfreeze_generation"
+    assert out["params"]["action_id"] == "unfreeze_generation"
+    assert "unfreeze_generation" in _APPROVER_PROGRAM_ACTIONS
+    assert _CMD_TO_ACTION_ID["UnfreezeEvolutionGeneration"] == "unfreeze_generation"
+
+
+def test_unfreeze_generation_e2e_with_real_owner(tmp_path) -> None:
+    """D2: freeze -> unfreeze through the adapter to the real owner; refusal, replay, tenant."""
+    from urllib.parse import urlparse
+    from services.evolution.program_store import JsonProgramStore
+    from services.evolution.program_router import create_program_router
+    from services.evolution.test_program_owner import GovernedProgramService
+
+    service = GovernedProgramService(JsonProgramStore(tmp_path / "programs.json"))
+    seen = {"tenant": "tenant-e2e"}
+    backend_app = FastAPI()
+    backend_app.include_router(
+        create_program_router(
+            service=service,
+            current_tenant=lambda: seen["tenant"],
+            authorize_request_tenant=lambda t: t or seen["tenant"],
+        )
+    )
+    backend_client = TestClient(backend_app)
+
+    def dispatch(url, method="POST", payload=None, headers=None, **kwargs):
+        req_headers = {"X-Tenant-Id": "tenant-e2e"}
+        req_headers.update(headers or {})
+        seen["tenant"] = req_headers["X-Tenant-Id"]
+        path = urlparse(url).path
+        resp = backend_client.post(path, json=payload, headers=req_headers) if method.upper() == "POST" else backend_client.get(path, headers=req_headers)
+        if resp.status_code >= 400:
+            body = json.dumps({"detail": resp.json().get("detail", resp.text)}).encode("utf-8")
+            raise urllib.error.HTTPError(url=url, code=resp.status_code, msg="Error", hdrs={}, fp=MagicMock(read=lambda: body))
+        return resp.json()
+
+    adapter = EvolutionCommandAdapter()
+    p, _ = service.create_program(tenant_id="tenant-e2e", actor_id="admin-1", name="D2 Program")
+    pid = p["program_id"]
+    service.execute_action(tenant_id="tenant-e2e", actor_id="admin-1", program_id=pid, action_id="submit_evolution_review")
+    service.execute_action(tenant_id="tenant-e2e", actor_id="admin-1", actor_role="approver", program_id=pid, action_id="approve_program")
+
+    def run(cmd_id, action, role="approver"):
+        return adapter.execute(
+            command_id=cmd_id,
+            command_type="EvolutionProgramAction",
+            params={"action_id": action, "program_id": pid, "actor_id": "approver-e2e", "actor_role": role, "generation_id": "gen-d2"},
+        )
+
+    with patch.dict(os.environ, {"PANTHEON_EVOLUTION_API_URL": "http://evolution-backend"}):
+        with patch("services.control_plane.bff.command_adapters.evolution_adapter.evolution_owner_request", side_effect=dispatch):
+            frozen = run("cmd-freeze-d2", "freeze_generation")
+            assert frozen["domain_receipt"]["details"]["generation_id"] == "gen-d2"
+            def is_frozen():
+                return bool(service.get_program(tenant_id="tenant-e2e", program_id=pid).get("is_frozen"))
+
+            assert is_frozen() is True
+
+            # Ordinary operator is refused and leaves the freeze in place.
+            with pytest.raises(ActionUnavailableError):
+                run("cmd-unfreeze-op", "unfreeze_generation", role="operator")
+            assert is_frozen() is True
+
+            # Foreign tenant cannot release this tenant's generation.
+            with pytest.raises(ActionUnavailableError):
+                adapter.execute(
+                    command_id="cmd-unfreeze-foreign",
+                    command_type="EvolutionProgramAction",
+                    params={"action_id": "unfreeze_generation", "program_id": pid, "actor_id": "approver-x", "actor_role": "approver", "generation_id": "gen-d2"},
+                    auth_token=_tenant_token("tenant-foreign"),
+                )
+            assert is_frozen() is True
+
+            receipt = run("cmd-unfreeze-d2", "unfreeze_generation")
+            assert receipt["action_id"] == "unfreeze_generation"
+            assert receipt["live_capital_side_effects"] is False
+            assert receipt["domain_receipt"]["details"]["generation_id"] == "gen-d2"
+            assert is_frozen() is False
+
+            replay = run("cmd-unfreeze-d2", "unfreeze_generation")
+            assert replay["domain_receipt"]["details"]["generation_id"] == "gen-d2"
+            assert replay["domain_receipt"]["details"].get("unfrozen_at") == receipt["domain_receipt"]["details"].get("unfrozen_at")
+
+            # Freeze still works afterwards.
+            again = run("cmd-freeze-d2-b", "freeze_generation")
+            assert again["action_id"] == "freeze_generation"
+            assert is_frozen() is True

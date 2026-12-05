@@ -782,6 +782,8 @@ def _catalog_entry_for_command(cmd: OperatorCommand) -> Optional[Any]:
             return get_catalog_entry("PromoteEvolutionCandidatePaper")
         if norm in {"freezegeneration", "freezeevolutiongeneration"}:
             return get_catalog_entry("FreezeEvolutionGeneration")
+        if norm in {"unfreezegeneration", "unfreezeevolutiongeneration"}:
+            return get_catalog_entry("UnfreezeEvolutionGeneration")
         if norm in {"retireprogram", "retireevolutionprogram"}:
             return get_catalog_entry("RetireEvolutionProgram")
         if norm in {"completeprogram", "completeevolutionprogram"}:
