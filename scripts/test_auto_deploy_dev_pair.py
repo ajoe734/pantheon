@@ -2207,7 +2207,7 @@ def _setup_audit_case(sha, run_id, job_id, annotations, files=None, *, run_concl
     backend.ci_jobs[run_id] = _smoke_jobs_payload(run_id, job_id, sha, total_count=1)
     backend.annotations[job_id] = annotations
     if files is None:
-        files = [{"filename": "docs/operations/problem-register.md", "status": "modified"}]
+        files = [{"filename": "services/foo/tests/test_register.py", "status": "modified"}]
     backend.comparisons[f"{OLD}...{sha}"] = report_compare(files=files, commits=[{"sha": sha}])
     return backend, frontend, run
 
@@ -2350,7 +2350,7 @@ def test_reader_audit_checks_exact_selected_ancestor_not_dev_tip():
     backend.annotations[JOB_8197] = []  # selected ancestor matched
     backend.comparisons[f"{SHA_8197}...{B}"] = ahead()
     backend.comparisons[f"{OLD}...{SHA_8197}"] = report_compare(
-        files=[{"filename": "docs/operations/problem-register.md", "status": "modified"}],
+        files=[{"filename": "services/foo/tests/test_register.py", "status": "modified"}],
         commits=[{"sha": SHA_8197}],
     )
     skipped = run(apply=True)
@@ -2560,3 +2560,106 @@ def test_self_attr_store_rhs_names_resolve_in_defining_method():
     assert prints(base) != prints(base.replace("/data", "/app/services"))
     # An unrelated local edit in the method keeps it stable.
     assert prints(base) == prints(base.replace("self.root = root\n", "self.root = root\n        unrelated = 1\n"))
+
+
+# DEV-DEPLOY-SKIP-DOCS-TOOLING-WITHOUT-READER-AUDIT-20261205
+from scripts import auto_deploy_dev_pair as _selector
+from scripts.auto_deploy_dev_pair import is_audit_free_input
+
+
+def _no_audit(monkeypatch):
+    def boom(*args, **kwargs):
+        raise AssertionError("candidate_reader_audit must not be called")
+    monkeypatch.setattr(_selector, "candidate_reader_audit", boom)
+
+
+@pytest.mark.parametrize("paths", [
+    [".orchestrator/state/x.json"],
+    ["ai-task-archive/2026/t.md", ".orchestrator/skills/a.md"],
+    ["docs/operations/problem-register.md"],
+    ["docs/reviews/r.md", "docs/operations/sub/x.md", "ai-task-archive/a.json"],
+])
+def test_audit_free_changes_skip_without_calling_reader_audit(monkeypatch, paths):
+    _no_audit(monkeypatch)
+    backend, _, _, _, run = setup_pair(OLD, F)
+    files = [{"filename": p, "status": "modified"} for p in paths]
+    backend.comparisons[f"{OLD}...{B}"] = report_compare(files=files)
+    result = run(apply=True)
+    assert result["state"] == "report_only_no_deploy"
+    assert result["skip_basis"] == "audit_free_tooling_or_operations_markdown"
+    assert "reader_audit" not in result
+    assert not backend.dispatches
+    assert "audit_free_tooling_or_operations_markdown" in summary_lines(result)
+
+
+@pytest.mark.parametrize("extra", [
+    "README.md",
+    "docs/deployment/evidence/X/evidence.json",
+    "services/foo/tests/test_a.py",
+    "acceptance/test_a.py",
+])
+def test_mixed_change_keeps_reader_audit_rule(monkeypatch, extra):
+    calls = []
+    def audit(backend, sha):
+        calls.append(sha)
+        return {"matched": False, "reason": "guard_failed", "commit_sha": sha,
+                "run_id": None, "job_id": None, "detail": None}
+    monkeypatch.setattr(_selector, "candidate_reader_audit", audit)
+    backend, _, _, _, run = setup_pair(OLD, F)
+    files = [{"filename": "docs/operations/problem-register.md", "status": "modified"},
+             {"filename": extra, "status": "modified"}]
+    backend.comparisons[f"{OLD}...{B}"] = report_compare(files=files)
+    assert run(apply=True)["state"] == "dispatched"
+    assert calls == [B]
+
+
+def test_mixed_change_with_matching_audit_records_audit_basis(monkeypatch):
+    monkeypatch.setattr(_selector, "candidate_reader_audit", lambda b, sha: {
+        "matched": True, "reason": "matched", "commit_sha": sha, "run_id": 1, "job_id": 2, "detail": None})
+    backend, _, _, _, run = setup_pair(OLD, F)
+    files = [{"filename": "services/foo/tests/test_a.py", "status": "modified"}]
+    backend.comparisons[f"{OLD}...{B}"] = report_compare(files=files)
+    result = run(apply=True)
+    assert result["state"] == "report_only_no_deploy"
+    assert result["skip_basis"] == "reader_audit_matched"
+
+
+def test_renames_across_the_audit_free_boundary_need_the_audit():
+    assert is_audit_free_input("docs/operations/a.md")
+    assert not is_audit_free_input("docs/deployment/latest-dev-six-area-closure.md")
+    assert not is_audit_free_input("docs/operations/a.json")
+    assert not is_audit_free_input("docs/operations/../x.md")
+    assert not is_audit_free_input("README.md")
+
+
+def test_retained_build_inputs_never_reach_audit_free_path():
+    from scripts.auto_deploy_dev_pair import RETAINED_BUILD_INPUTS
+    for item in RETAINED_BUILD_INPUTS:
+        sample = item + ("x.md" if item.endswith("/") else "")
+        assert not is_audit_free_input(sample)
+    for prefix in (".orchestrator/", "ai-task-archive/", "docs/operations/", "docs/reviews/"):
+        for item in RETAINED_BUILD_INPUTS:
+            assert not item.startswith(prefix) and not prefix.startswith(item)
+
+
+def test_audit_free_tooling_dirs_stay_dockerignored():
+    root = Path(__file__).resolve().parents[1]
+    lines = [s.strip() for s in (root / ".dockerignore").read_text().splitlines()]
+    assert ".orchestrator/*" in lines or ".orchestrator" in lines or ".orchestrator/" in lines
+    assert "ai-task-archive" in lines or "ai-task-archive/" in lines
+
+
+def test_no_inventoried_reader_reads_operations_or_reviews_docs():
+    root = Path(__file__).resolve().parents[1]
+    inventory = json.loads((root / BUILD_INPUT_INVENTORY).read_text())
+    targets = ("docs/operations/", "docs/reviews/")
+
+    def covers(entry):
+        entry = entry if entry.endswith("/") else entry + "/"
+        return any(t.startswith(entry) or entry.startswith(t) for t in targets)
+
+    for row in inventory["retained_prefix_readers"]:
+        assert not covers(row["path"]), row
+    for row in inventory["directory_walks_and_references"]:
+        if row.get("disposition") == "retained_reader":
+            assert not any(covers(r) for r in row.get("candidate_roots", [])), row
