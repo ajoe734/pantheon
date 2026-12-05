@@ -1411,6 +1411,7 @@ class SourceIngestionRuntime:
         latest_record: Any | None = None,
         _preordered_receipts: bool = False,
         _precomputed_latest_run: Any | None = None,
+        failure_retry_at: str | None = None,
     ) -> dict[str, Any]:
         from .pipeline import _parse_utc_datetime
 
@@ -1593,7 +1594,6 @@ class SourceIngestionRuntime:
             elif status == "stale" and chip_verdict.status == "provider_publication_late":
                 status = "provider_publication_late"
 
-        failure_retry_at = self.store.failure_retry_at(connector_id)
         if failure_retry_at and (retry_dt := _parse_utc_datetime(failure_retry_at)) and retry_dt > now:
             is_due = False
             next_due_at = failure_retry_at
@@ -1717,6 +1717,12 @@ class SourceIngestionRuntime:
                 self._cached_freshness_group = grouped
         return grouped
 
+    def _connector_failure_retry_at(self, connector_id: str) -> str | None:
+        # Snapshot-only consumers and legacy store implementations have no
+        # repeat state. Keep I/O at the runtime boundary, outside the projection.
+        read_retry_at = getattr(getattr(self, "store", None), "failure_retry_at", None)
+        return read_retry_at(connector_id) if callable(read_retry_at) else None
+
     def _connector_freshness_summary(self, connector_id: str) -> dict[str, Any]:
         config = self.connector_store.get_config(connector_id)
         schedule = self.schedule_config_store.get_schedule(connector_id)
@@ -1751,6 +1757,7 @@ class SourceIngestionRuntime:
             latest_record=latest_record,
             _preordered_receipts=True,
             _precomputed_latest_run=latest_run,
+            failure_retry_at=self._connector_failure_retry_at(connector_id),
         )
 
     def _note_run_winner_record(
@@ -1877,6 +1884,7 @@ class SourceIngestionRuntime:
                 latest_record=latest_record,
                 _preordered_receipts=True,
                 _precomputed_latest_run=latest_run,
+                failure_retry_at=self._connector_failure_retry_at(connector_id),
             )
             return record_run_observed_state(
                 self.source_management_store,
@@ -1913,6 +1921,7 @@ class SourceIngestionRuntime:
             latest_record=None,
             _preordered_receipts=True,
             _precomputed_latest_run=latest_run,
+            failure_retry_at=self._connector_failure_retry_at(connector_id),
         )
 
     def record_unoffered_collector_observed_state(
@@ -2328,6 +2337,7 @@ class SourceIngestionRuntime:
                         latest_record=latest_by_connector.get(connector_id),
                         _preordered_receipts=True,
                         _precomputed_latest_run=latest_run_by_connector.get(connector_id),
+                        failure_retry_at=self._connector_failure_retry_at(connector_id),
                     ),
                 )
             )
@@ -2986,6 +2996,7 @@ class SourceIngestionRuntime:
                 latest_record=latest_by_connector.get(connector_id),
                 _preordered_receipts=True,
                 _precomputed_latest_run=latest_run_by_connector.get(connector_id),
+                failure_retry_at=self._connector_failure_retry_at(connector_id),
             )
             health = self.source_health_store.get(connector_id)
             health_payload = health.to_dict() if health is not None else None

@@ -1850,6 +1850,7 @@ class IngestPipelineService:
                 continue
             if event_frontier_id != frontier_id and (
                 not frontier.starting_watermark_hash
+                or entry.event.payload.get("starting_watermark_hash") != frontier.starting_watermark_hash
                 or frontier.starting_watermark_hash != self.store._failure_key(entry.event.payload.get("watermark"))
             ):
                 continue
@@ -1865,7 +1866,8 @@ class IngestPipelineService:
             ):
                 continue
             # A prior successful poll at this watermark cannot settle a later
-            # failure. Legacy frontiers without a claim hash keep exact-id recovery.
+            # failure. Legacy entries without explicit failure correlation keep
+            # exact-id recovery; a later claim alone cannot authorize their closeout.
             if event_frontier_id != frontier_id:
                 failed_at = _parse_utc_datetime(failed_run.finished_at)
                 recovery_started_at = _parse_utc_datetime(recovery_run.started_at)

@@ -470,7 +470,7 @@ def test_actual_frontier_failure_closeout(tmp_path, rollover, sweep_after_reload
     assert not durable.pending_entries()
 
 
-@pytest.mark.parametrize("isolation", ["connector", "watermark", "null-versus-empty", "older-success", "legacy-claim"])
+@pytest.mark.parametrize("isolation", ["connector", "watermark", "null-versus-empty", "older-success", "legacy-claim", "legacy-failure"])
 def test_successor_dlq_resolution_keeps_unrelated_failures_pending(tmp_path, isolation):
     from datetime import datetime, timedelta, timezone
     from types import SimpleNamespace
@@ -488,6 +488,13 @@ def test_successor_dlq_resolution_keeps_unrelated_failures_pending(tmp_path, iso
     failed = _fail_repeat(scheduler, frontier=original.frontier_id)
     store.fail_frontier(original.frontier_id, error='parse blocked', backoff_seconds=60,
                         ingest_run_id=failed.run.ingest_run_id)
+    if isolation == 'legacy-failure':
+        # Pre-upgrade rows have no failure-side correlation, even if a later
+        # claim captures exactly the same watermark. Keep their bytes intact.
+        event = replace(failed.dlq_entries[0].event, payload={
+            key: value for key, value in failed.dlq_entries[0].event.payload.items()
+            if key != 'starting_watermark_hash'})
+        queue.replace_entry(replace(failed.dlq_entries[0], event=event))
     original_spill = (tmp_path / 'source_ingest_dlq.jsonl').read_bytes()
     if isolation == 'connector':
         cid = 'different-poller'
@@ -552,3 +559,28 @@ def test_earlier_success_in_same_second_does_not_resolve_later_failure(tmp_path)
     pipeline = IngestPipelineService(SimpleNamespace(store=store, dead_letter_queue=queue, scheduler=scheduler))
     assert not pipeline.resolve_pending_dlq_for_completed_frontiers()
     assert [e.entry_id for e in queue.pending_entries()] == [failed.dlq_entries[0].entry_id]
+
+
+@pytest.mark.parametrize("with_legacy_store", [False, True])
+def test_snapshot_freshness_accepts_explicit_retry_without_store_io(with_legacy_store):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from services.source_ingestion.runtime import SourceIngestionRuntime
+
+    runtime = SourceIngestionRuntime.__new__(SourceIngestionRuntime)
+    runtime.DEFAULT_STALE_THRESHOLD_SECONDS = 86400
+    runtime.SOURCE_TIMESTAMP_FUTURE_TOLERANCE_SECONDS = 300
+    if with_legacy_store:
+        runtime.store = SimpleNamespace()  # existing store contract has no repeat reader
+    assert runtime._connector_failure_retry_at('repeat-poller') is None
+    now = datetime(2026, 12, 5, tzinfo=timezone.utc)
+    inputs = dict(connector_metadata={}, schedule=SimpleNamespace(enabled=True, interval_seconds=86400),
+                  watermark=None, runs=(), receipts=(), now=now)
+    ordinary = runtime._connector_freshness_summary_from_snapshot('repeat-poller', **inputs)
+    assert ordinary['is_due'] is True
+    cooling = runtime._connector_freshness_summary_from_snapshot(
+        'repeat-poller', **inputs, failure_retry_at='2026-12-05T00:10:00Z')
+    assert cooling['is_due'] is False
+    assert cooling['next_due_at'] == '2026-12-05T00:10:00Z'
+    assert cooling['seconds_until_due'] == 600
+    assert cooling['status'] == ordinary['status']

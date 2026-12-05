@@ -2044,6 +2044,7 @@ class IngestionScheduler:
                 "error": message,
                 "watermark": starting_watermark.value if starting_watermark else None,
                 "frontier_id": frontier_id,
+                "starting_watermark_hash": self.store._failure_key(starting_watermark.value if starting_watermark else None),
             },
         )
         audit_action = AuditAction.record(
