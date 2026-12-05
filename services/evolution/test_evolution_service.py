@@ -3748,11 +3748,21 @@ def test_unbound_incident_source_proposal_needs_no_capital_reader(monkeypatch):
     for key in ("AUTO_CONSUMER_CAPITAL_URL", "AUTO_CONSUMER_CAPITAL_TOKEN", "AUTO_CONSUMER_CAPITAL_TOKEN_FILE"):
         monkeypatch.delenv(key, raising=False)
     body = {**LOW_RISK_BODY, "decision_id": uid(),
-            "metadata": {"source": "incident_postmortem", "persona_id": "unverified"}}
+            "metadata": {"source": "incident_postmortem"}}
     response = client.post("/api/evolution/proposals", json=body)
     assert response.status_code == 201, response.text
     assert response.json()["persona_id"] is None
-    assert "persona_id" not in response.json()["metadata"]
+
+
+def test_persona_claim_without_binding_is_rejected_422_not_silently_dropped(monkeypatch):
+    for key in ("AUTO_CONSUMER_CAPITAL_URL", "AUTO_CONSUMER_CAPITAL_TOKEN", "AUTO_CONSUMER_CAPITAL_TOKEN_FILE"):
+        monkeypatch.delenv(key, raising=False)
+    decision_id = uid()
+    body = {**LOW_RISK_BODY, "decision_id": decision_id,
+            "metadata": {"source": "incident_postmortem", "persona_id": "unverified"}}
+    response = client.post("/api/evolution/proposals", json=body)
+    assert response.status_code == 422, response.text
+    assert evo_main.store.get(decision_id) is None
 
 
 def test_direct_linked_incident_cannot_omit_required_binding_reference(monkeypatch):

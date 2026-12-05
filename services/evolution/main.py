@@ -1223,6 +1223,14 @@ def _resolve_verified_binding_persona(
     Never infer a Persona from an opaque binding identifier string.
     """
     if not binding_id:
+        if claimed_persona_id:
+            # A source-claimed Persona with no Capital binding is unverifiable
+            # (permanent 422, as before the reader became required); only a
+            # truly unbound proposal with no claim stays valid.
+            raise HTTPException(
+                status_code=422,
+                detail="persona_id claim requires persona_capital_binding_id for verification",
+            )
         return None
     owner = _configured_binding_owner(tenant_id)
     if owner is None:
