@@ -7227,6 +7227,7 @@ class PaperExecutionAlgorithm:
                 replay._paper_account = identity
                 replay._binding_lineage = ids
                 replay._performance_binding_id = ids[-1]
+                replay._drawdown_ladder = self._drawdown_ladder  # a recovered book keeps its ladder state
                 replay._fill_replay = {
                     "event_count": len(events),
                     "first_event_id": replay._replay_event_ids[0] if events else None,

@@ -3178,6 +3178,10 @@ class PaperAccountCarryTest(unittest.TestCase):
             algo = PaperExecutionAlgorithm(state_path=path)
             self.assertTrue(algo.BindPerformanceAccount(bindings[-1], bindings, history=history),
                             algo.performance_ledger())
+            # The ladder state of the account is carried with the book across the replacement.
+            algo._drawdown_ladder = {'state': 'reduce_only', 'peak': 120000.0, 'trigger_peak': 120000.0,
+                                     'policy_key': 'rp@1', 'as_of': None, 'last_event_day': None}
+            self.assertTrue(algo._persist_state())
             before = algo.performance_ledger()
             self.assertEqual(before['cash'], 100060)
             self.assertEqual(before['positions'], [])
@@ -3203,6 +3207,9 @@ class PaperAccountCarryTest(unittest.TestCase):
             for key in ('cash', 'positions', 'realized_pnl', 'total_costs', 'fill_count'):
                 self.assertEqual(after[key], before[key])
             self.assertEqual(after['binding_lineage'], ['old', 'new', 'third'])
+            self.assertEqual(successor.drawdown_ladder_state()['state'], 'reduce_only')
+            self.assertEqual(successor.drawdown_ladder_state()['peak'], 120000.0)
+            self.assertEqual(json.loads(path.read_text())['drawdown_ladder']['state'], 'reduce_only')
 
     def test_native_lineage_invalid_edges_refuse_without_replacing_book(self):
         import copy
