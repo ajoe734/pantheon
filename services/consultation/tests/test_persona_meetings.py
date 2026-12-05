@@ -5228,3 +5228,45 @@ def test_meeting_case_file_and_operator_readback_keep_the_actual_search_query(mo
            "case_file_items": items}
     detail = meetings_mod.get_meeting_detail_view(_FakeMeetingStore([row]), tenant_id=TENANT, meeting_id="mtg-query-1")
     assert detail["case_file"]["groups"]["evidence"]["search_query"] == sent[0]["query"]
+
+
+def test_named_original_continuation_is_persisted_and_distinguished_on_retry(tmp_path):
+    store = ConsultationStore(str(tmp_path / "named"))
+    wf_state = WorkflowStateStore(tmp_path / "named.sqlite3")
+
+    def convene(**extra):
+        return meetings_mod.convene_persona_meeting(
+            store=store, workflow_state=wf_state, tenant_id=TENANT, persona_directory={},
+            idempotency_key="named-original-key",
+            payload={"meeting_type": "MT-1", "topic": "Review the named original",
+                     "convened_by": {"kind": "persona", "id": "persona-alpha"},
+                     "participants": ["persona-alpha", "persona-risk-officer"],
+                     "iso_week": "2026-W31", **extra},
+        )
+
+    created, replayed = convene(continue_ticket_id="rt-a", submission_revision=1)
+    assert replayed is False
+    assert (created["continue_ticket_id"], created["submission_revision"]) == ("rt-a", 1)
+    again, replayed = convene(continue_ticket_id="rt-a", submission_revision=1)
+    assert replayed is True and again["meeting_id"] == created["meeting_id"]
+    for other in ({"continue_ticket_id": "rt-b", "submission_revision": 1},
+                  {"continue_ticket_id": "rt-a", "submission_revision": 2},
+                  {}):
+        with pytest.raises(meetings_mod.MeetingRefusedError) as exc:
+            convene(**other)
+        assert exc.value.status_code == 409
+    for bad in ({"submission_revision": 1}, {"continue_ticket_id": "rt-a", "submission_revision": 0}):
+        with pytest.raises(meetings_mod.MeetingRefusedError):
+            convene(**bad)
+
+
+def test_meeting_without_named_original_keeps_legacy_record_and_fingerprint(tmp_path):
+    store = ConsultationStore(str(tmp_path / "legacy"))
+    wf_state = WorkflowStateStore(tmp_path / "legacy.sqlite3")
+    created, _ = meetings_mod.convene_persona_meeting(
+        store=store, workflow_state=wf_state, tenant_id=TENANT, persona_directory={},
+        payload={"meeting_type": "MT-1", "topic": "plain",
+                 "convened_by": {"kind": "persona", "id": "persona-alpha"},
+                 "participants": ["persona-alpha", "persona-risk-officer"], "iso_week": "2026-W31"},
+    )
+    assert "continue_ticket_id" not in created and "submission_revision" not in created

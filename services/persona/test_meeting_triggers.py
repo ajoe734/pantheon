@@ -2484,3 +2484,18 @@ def test_persisted_voluntary_continuation_meeting_reads_submitted_original_revis
     assert anchor in (bg_open.get("evidence_refs") or [])
     intake_bg = meeting_outputs.read_meeting_actions(reloaded_bg, transport=research_http)
     assert intake_bg["status"] == "unavailable" and intake_bg["reason"] == "stable_series_unavailable" and calls == []
+
+
+def test_named_continuation_wire_carries_ticket_and_submission_revision():
+    work = {"item_id": "facts:meeting_action_result:rt-1", "ticket_id": "rt-1",
+            "meeting_type": "MT-2", "subject_ref": "persona:persona-b", "revision": 2}
+    detail = {"ticket_id": "rt-1", "item_id": work["item_id"], "submission_revision": 2}
+    assert mt._named_continuation_body(detail) == {"continue_ticket_id": "rt-1", "submission_revision": 2}
+    # no revision visible, series continuation or background citation: existing body unchanged
+    assert mt._named_continuation_body({"ticket_id": "rt-1", "item_id": "x"}) == {"continue_ticket_id": "rt-1"}
+    assert mt._named_continuation_body({"ticket_ids": ["rt-1"]}) == {}
+    assert mt._named_continuation_body(None) == {}
+    # same question/ticket at a different submitted revision is a different substantive request
+    sig = mt._consult_request_dedupe_sig
+    assert sig("MT-2", "s", "q", detail, []) != sig("MT-2", "s", "q", {**detail, "submission_revision": 3}, [])
+    assert mt._positive_int(0, True, "2", 3) == 3 and mt._positive_int(None) is None

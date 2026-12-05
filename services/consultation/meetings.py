@@ -2946,6 +2946,18 @@ def convene_persona_meeting(
         "evidence_refs": payload.get("evidence_refs") or [],
         "attribution_record_id": payload.get("attribution_record_id"),
     }
+    # A named original is a substantive part of the request: a retry naming a different ticket or
+    # version must conflict. Absent fields leave the fingerprint (and stored records) unchanged.
+    continue_ticket_id = str(payload.get("continue_ticket_id") or "").strip() or None
+    submission_revision = payload.get("submission_revision")
+    if submission_revision is not None and (type(submission_revision) is not int or submission_revision < 1):
+        raise MeetingRefusedError("invalid_submission_revision", "submission_revision must be an integer >= 1")
+    if submission_revision is not None and continue_ticket_id is None:
+        raise MeetingRefusedError("invalid_submission_revision", "submission_revision requires continue_ticket_id")
+    if continue_ticket_id is not None:
+        fingerprint_body["continue_ticket_id"] = continue_ticket_id
+    if submission_revision is not None:
+        fingerprint_body["submission_revision"] = submission_revision
     fingerprint = hashlib.sha256(
         json.dumps(fingerprint_body, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
     ).hexdigest()
@@ -3105,6 +3117,10 @@ def convene_persona_meeting(
         "trace_id": trace_id,
         "metadata": meta,
     }
+    if continue_ticket_id is not None:
+        meeting_record["continue_ticket_id"] = continue_ticket_id
+    if submission_revision is not None:
+        meeting_record["submission_revision"] = submission_revision
     meeting_record["meeting_series"] = _meeting_series(meeting_record)
     store.put_meeting(meeting_record)
 
