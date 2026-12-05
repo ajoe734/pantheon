@@ -1399,6 +1399,15 @@ class JsonlIngestScheduleStore:
             self._reload_if_changed_unlocked()
             return self._runs.get(ingest_run_id)
 
+    def run_follows(self, connector_id: str, earlier_run_id: str, later_run_id: str) -> bool:
+        """Compare durable run admission order, including within one clock second."""
+        with exclusive_file_lock(self._lock_path, self._lock):
+            self._reload_if_changed_unlocked()
+            runs = self._conn_runs.get(connector_id, {})
+            earlier = runs.get(earlier_run_id)
+            later = runs.get(later_run_id)
+            return earlier is not None and later is not None and later[0] > earlier[0]
+
     def get_job(self, ingest_run_id: str) -> tuple[IngestRun | None, IngestReceipt | None]:
         with exclusive_file_lock(self._lock_path, self._lock):
             self._reload_if_changed_unlocked()

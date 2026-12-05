@@ -822,20 +822,27 @@ def _cached_stored_instrument_authority(*roots: str | Path) -> dict[str, tuple[s
 
 def _fast_resolve_pending_dlq_for_completed_frontiers(self: Any) -> list[dict[str, Any]]:
     resolved: list[dict[str, Any]] = []
+    pending_entries = [
+        entry for entry in self.unresolved_dead_letter_entries(tag_filter="retry_exhausted")
+        if entry.event.event_type == "source_ingestion.scheduled_run_failed"
+    ]
     pending_frontier_ids = {
         str(entry.event.payload.get("frontier_id") or "").strip()
-        for entry in self.unresolved_dead_letter_entries(tag_filter="retry_exhausted")
-        if entry.event.event_type == "source_ingestion.scheduled_run_failed"
+        for entry in pending_entries
     }
     pending_frontier_ids.discard("")
-    if not pending_frontier_ids:
+    if not pending_entries:
         return resolved
+    pending_points = {
+        (entry.event.payload.get("connector_id"), self.store._failure_key(entry.event.payload.get("watermark")))
+        for entry in pending_entries
+    }
+    done_by_id = {
+        f.frontier_id: f for f in self.store.list_frontier(status="done")
+        if f.ingest_run_id and (f.frontier_id in pending_frontier_ids
+            or (f.connector_id, f.starting_watermark_hash) in pending_points)
+    } if hasattr(self.store, "list_frontier") else {}
     if "get_frontier" not in getattr(self.store, "__dict__", {}) and hasattr(self.store, "list_frontier"):
-        done_by_id = {
-            f.frontier_id: f
-            for f in self.store.list_frontier(status="done")
-            if f.ingest_run_id and f.frontier_id in pending_frontier_ids
-        }
         for event_frontier_id in sorted(done_by_id):
             frontier = done_by_id[event_frontier_id]
             resolved.extend(
@@ -846,6 +853,7 @@ def _fast_resolve_pending_dlq_for_completed_frontiers(self: Any) -> list[dict[st
                 )
             )
         return resolved
+    pending_frontier_ids.update(done_by_id)
     for event_frontier_id in sorted(pending_frontier_ids):
         frontier = self.store.get_frontier(event_frontier_id)
         if frontier is None or frontier.status != "done" or not frontier.ingest_run_id:

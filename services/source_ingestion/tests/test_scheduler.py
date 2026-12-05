@@ -366,7 +366,7 @@ def test_readonly_hosted_probe_checks_catchup_24h_and_duplicate_growth(tmp_path)
     assert call('24h', '--baseline-json', baseline.stdout).returncode != 0
 
 
-@pytest.mark.parametrize("rollover", [False, True], ids=["same-frontier", "frontier-rollover"])
+@pytest.mark.parametrize("rollover", [False, True, "clean-successor"], ids=["same-frontier", "frontier-rollover", "clean-successor"])
 @pytest.mark.parametrize("sweep_after_reload", [False, True], ids=["normal-closeout", "crash-sweep"])
 def test_actual_frontier_failure_closeout(tmp_path, rollover, sweep_after_reload):
     from datetime import datetime, timedelta, timezone
@@ -431,8 +431,10 @@ def test_actual_frontier_failure_closeout(tmp_path, rollover, sweep_after_reload
         assert second_failure.dlq_entries[0].entry_id == original_entry
         replacement = store.enqueue_frontier(connector_id=connector_id)
         assert replacement.frontier_id != origin.frontier_id
-        third_failure, recovery_frontier = attempt(replacement, fail)
-        assert third_failure.dlq_entries[0].entry_id == original_entry
+        recovery_frontier = replacement
+        if rollover is True:
+            third_failure, recovery_frontier = attempt(replacement, fail)
+            assert third_failure.dlq_entries[0].entry_id == original_entry
 
     original_spill = (tmp_path / "dlq.jsonl").read_bytes()
     recovered, completed = attempt(recovery_frontier, succeed)
@@ -519,3 +521,34 @@ def test_successor_dlq_resolution_keeps_unrelated_failures_pending(tmp_path, iso
     assert [e.entry_id for e in queue.pending_entries()] == [failed.dlq_entries[0].entry_id]
     assert (tmp_path / 'source_ingest_dlq.jsonl').read_bytes() == original_spill
     assert not audits
+
+
+def test_earlier_success_in_same_second_does_not_resolve_later_failure(tmp_path):
+    from dataclasses import replace
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from services.source_ingestion.pipeline import IngestPipelineService
+    from services.source_ingestion.scheduler import IngestBatch, JsonlIngestScheduleStore
+
+    scheduler = _failing_scheduler(tmp_path)
+    store, queue = scheduler.store, scheduler.dead_letter_queue
+    cid = 'repeat-poller'
+    earlier = store.enqueue_frontier(connector_id=cid)
+    store.claim_frontier(earlier.frontier_id)
+    result = scheduler.run_once(connector_id=cid, trace_id='earlier-success', frontier_id=earlier.frontier_id,
+                                fetch_batch=lambda _: IngestBatch(empty_ok=True, empty_reason='verified_no_data'))
+    store.complete_frontier(earlier.frontier_id, ingest_run_id=result.run.ingest_run_id)
+    later = store.enqueue_frontier(connector_id=cid)
+    store.claim_frontier(later.frontier_id)
+    failed = _fail_repeat(scheduler, frontier=later.frontier_id)
+    store.fail_frontier(later.frontier_id, error='parse blocked', backoff_seconds=60,
+                        ingest_run_id=failed.run.ingest_run_id)
+    # Persist equal timestamps without changing the journal's run-admission
+    # order: wall-clock second granularity alone cannot establish recovery.
+    stamp = datetime(2026, 12, 5, tzinfo=timezone.utc)
+    for run in (result.run, failed.run):
+        store.upsert_run(replace(run, started_at=stamp, finished_at=stamp))
+    store = JsonlIngestScheduleStore(tmp_path / 'ingest_schedule.jsonl')
+    pipeline = IngestPipelineService(SimpleNamespace(store=store, dead_letter_queue=queue, scheduler=scheduler))
+    assert not pipeline.resolve_pending_dlq_for_completed_frontiers()
+    assert [e.entry_id for e in queue.pending_entries()] == [failed.dlq_entries[0].entry_id]

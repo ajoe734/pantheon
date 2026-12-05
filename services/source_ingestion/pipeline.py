@@ -1871,6 +1871,8 @@ class IngestPipelineService:
                 recovery_started_at = _parse_utc_datetime(recovery_run.started_at)
                 if failed_at is None or recovery_started_at is None or recovery_started_at < failed_at:
                     continue
+                if not self.store.run_follows(connector_id, failed_ingest_run_id, recovery_ingest_run_id):
+                    continue
             audit = AuditAction.record(
                 actor_ref=self.scheduler.actor_ref,
                 action_type="source_ingestion.scheduled_run.recovered",
@@ -1920,15 +1922,19 @@ class IngestPipelineService:
 
     def resolve_pending_dlq_for_completed_frontiers(self) -> list[dict[str, Any]]:
         resolved: list[dict[str, Any]] = []
+        pending_entries = [
+            entry for entry in self.unresolved_dead_letter_entries(tag_filter="retry_exhausted")
+            if entry.event.event_type == "source_ingestion.scheduled_run_failed"
+        ]
+        if not pending_entries:
+            return resolved
         pending_frontier_ids = {
             str(entry.event.payload.get("frontier_id") or "").strip()
-            for entry in self.unresolved_dead_letter_entries(tag_filter="retry_exhausted")
-            if entry.event.event_type == "source_ingestion.scheduled_run_failed"
+            for entry in pending_entries
         }
         pending_points = {
             (entry.event.payload.get("connector_id"), self.store._failure_key(entry.event.payload.get("watermark")))
-            for entry in self.unresolved_dead_letter_entries(tag_filter="retry_exhausted")
-            if entry.event.event_type == "source_ingestion.scheduled_run_failed"
+            for entry in pending_entries
         }
         # Include completed successors: a reused DLQ still names the exhausted
         # original frontier. The persisted claim hash survives success and restart.
