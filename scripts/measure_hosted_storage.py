@@ -68,8 +68,19 @@ export LC_ALL=C
 echo "@@time"; date -u +%s
 echo "@@disk"; df -B1 --output=source,size,used,avail,target / /var/lib/docker 2>/dev/null
 echo "@@free"; free -b 2>/dev/null
-echo "@@docker_df"; docker system df --format '{{json .}}' 2>/dev/null
-echo "@@docker_stats"; docker stats --no-stream --format '{{json .}}' 2>/dev/null
+# Every expensive stage is time-bounded; a stalled stage is recorded under @@diagnostics
+# (stage|status|exit_code|seconds) and never suppresses the rest of the report.
+diagnostics=""
+t0=$SECONDS
+echo "@@docker_df"
+timeout -k 2 25 docker system df --format '{{json .}}' 2>/dev/null
+rc=$?
+[ "$rc" -eq 0 ] || diagnostics="${diagnostics}docker_system_df|$([ "$rc" -eq 124 ] && echo timeout || echo failed)|${rc}|$((SECONDS - t0))"$'\n'
+t0=$SECONDS
+echo "@@docker_stats"
+timeout -k 2 15 docker stats --no-stream --format '{{json .}}' 2>/dev/null
+rc=$?
+[ "$rc" -eq 0 ] || diagnostics="${diagnostics}docker_stats|$([ "$rc" -eq 124 ] && echo timeout || echo failed)|${rc}|$((SECONDS - t0))"$'\n'
 echo "@@memory"
 # One line per running container: name|service|restarts|limit|peak|max|oom_kill|created.
 # Reads docker inspect and world-readable cgroup files only; "-" when a value is unavailable.
@@ -143,6 +154,7 @@ fi
 
 declare -A mount_scanned=()
 mount_report=""
+scan_start=$SECONDS
 if [ -n "$mount_candidates" ]; then
   sorted_mounts="$(printf '%s' "$mount_candidates" | LC_ALL=C sort -t'|' -k1,1 -k2,2 -k3,3)"
   while IFS='|' read -r rw_rank dst c svc mtype mkey mrw; do
@@ -151,7 +163,12 @@ if [ -n "$mount_candidates" ]; then
       mount_report="${mount_report}${c}|${svc}|${mtype}|${mkey}|${dst}|${mrw}|deduplicated|0"$'\n'
       continue
     fi
-    out="$(docker exec "$c" sh -c '
+    if [ $((SECONDS - scan_start)) -ge 240 ]; then
+      # Total scan budget exhausted: report truthfully as unreadable (124) so coverage stays red.
+      mount_report="${mount_report}${c}|${svc}|${mtype}|${mkey}|${dst}|${mrw}|unreadable|124"$'\n'
+      continue
+    fi
+    out="$(timeout -k 2 60 docker exec "$c" sh -c '
       m="$1"; c="$2"
       [ -e "$m" ] || exit 2
       if [ -d "$m" ]; then
@@ -181,12 +198,14 @@ echo "@@mounts"
 [ -n "$mount_report" ] && printf '%s' "$mount_report"
 echo "@@mount_errors"
 [ -n "$mount_errors" ] && printf '%s' "$mount_errors"
+echo "@@diagnostics"
+[ -n "$diagnostics" ] && printf '%s' "$diagnostics"
 echo "@@lines"
 # Intentionally omitted: counting lines reads raw file bodies; this probe stays strictly metadata-only.
 echo "@@tables"
 pg="$(docker ps --filter label=com.docker.compose.service=postgres --format '{{.Names}}' 2>/dev/null | head -n 1)"
 if [ -n "$pg" ]; then
-  docker exec -i -e PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=30000' "$pg" \
+  timeout -k 2 45 docker exec -i -e PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=30000' "$pg" \
     sh -c 'psql -X -At -F "|" -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-pantheon}"' <<'SQL' 2>/dev/null
 SELECT n.nspname || '.' || c.relname, pg_total_relation_size(c.oid), GREATEST(c.reltuples, 0)::bigint
 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -198,14 +217,25 @@ echo "@@end"
 
 
 def collect(output: Path, transport: Path) -> None:
-    proc = subprocess.run(
-        [str(transport), "exec", "bash -s"], input=REMOTE_SCRIPT, text=True,
-        capture_output=True, timeout=600, check=False,
-    )
-    if proc.returncode != 0:
-        sys.stderr.write(proc.stderr[-2000:])
-        raise SystemExit(f"hosted collection failed with exit {proc.returncode}")
-    output.write_text(proc.stdout, encoding="utf-8")
+    """Run the probe; keep whatever the transport delivered so a late failure still yields a report."""
+    stdout, stderr, rc = "", "", 0
+    try:
+        proc = subprocess.run(
+            [str(transport), "exec", "bash -s"], input=REMOTE_SCRIPT, text=True,
+            capture_output=True, timeout=600, check=False,
+        )
+        stdout, stderr, rc = proc.stdout or "", proc.stderr or "", proc.returncode
+    except subprocess.TimeoutExpired as exc:
+        def _t(v):
+            return v.decode("utf-8", "replace") if isinstance(v, bytes) else (v or "")
+        stdout, stderr, rc = _t(exc.stdout), _t(exc.stderr), 124
+    if rc != 0:
+        sys.stderr.write(stderr[-2000:])
+        if "@@time" not in stdout:
+            raise SystemExit(f"hosted collection failed with exit {rc}")
+        # Partial capture: append an explicit transport diagnostic so the report is built and stays red.
+        stdout = stdout.rstrip("\n") + f"\n@@transport\nexit|{rc}\n@@end\n"
+    output.write_text(stdout, encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------- parsing
@@ -455,6 +485,17 @@ def parse_collection(raw: str) -> dict:
     now = int(float((sec.get("time") or ["0"])[0]))
     mounts = parse_mounts(sec.get("mounts", []))
     mount_errors = parse_mount_errors(sec.get("mount_errors", []))
+    diagnostics = []
+    for line in sec.get("diagnostics", []):
+        p = line.split("|")
+        if len(p) == 4 and p[0].strip():
+            diagnostics.append({"stage": p[0].strip(), "status": p[1].strip(),
+                                "exit_code": _int_or_none(p[2]), "seconds": _int_or_none(p[3])})
+    transport_exit = None
+    for line in sec.get("transport", []):
+        p = line.split("|")
+        if len(p) == 2 and p[0] == "exit":
+            transport_exit = _int_or_none(p[1])
 
     destinations_by_mkey: dict[str, set[str]] = {}
     mounts_by_container: dict[str, list[tuple[str, str]]] = {}
@@ -557,7 +598,8 @@ def parse_collection(raw: str) -> dict:
         if p and p[0] == "Mem:" and len(p) >= 7:
             mem = {"total": int(p[1]), "used": int(p[2]), "available": int(p[6])}
     return {"collected_at": now, "container_memory": parse_memory(sec.get("memory", [])),
-            "mounts": mounts, "mount_errors": mount_errors, "files": files, "line_counts": lines, "tables": tables,
+            "mounts": mounts, "mount_errors": mount_errors, "diagnostics": diagnostics,
+            "transport_exit": transport_exit, "files": files, "line_counts": lines, "tables": tables,
             "disk": disk, "docker_df": docker_df, "top_containers_by_memory": containers[:10], "memory": mem}
 
 
@@ -756,6 +798,15 @@ def build_report(raw: str, manifest: dict, previous: dict | None = None) -> dict
     mount_table, mount_cov, mount_f = mount_findings(data["mounts"], data["mount_errors"])
     findings += mount_f
 
+    for d in data["diagnostics"]:
+        findings.append({"finding": "collection_stage_incomplete", "stage": d["stage"], "status": d["status"],
+                         "exit_code": d["exit_code"], "seconds": d["seconds"],
+                         "register_class": "RC3", "severity": "warning"})
+    if data["transport_exit"] is not None:
+        # Truncated capture: coverage is unproven, so this stays red.
+        findings.append({"finding": "collection_transport_failed", "exit_code": data["transport_exit"],
+                         "register_class": "RC3", "severity": "red"})
+
     mem_table, mem_findings = memory_findings(data["container_memory"], previous)
     findings += mem_findings
 
@@ -781,6 +832,7 @@ def build_report(raw: str, manifest: dict, previous: dict | None = None) -> dict
             **mount_cov,
         },
         "headline": {k: data[k] for k in ("disk", "memory", "docker_df", "top_containers_by_memory")},
+        "diagnostics": data["diagnostics"],
         "previous_collected_at": prev_t,
     }
 

@@ -828,7 +828,7 @@ def test_calibrated_fixture_matches_hosted_shapes_and_six_read_contract(calibrat
 
 
 def test_six_read_page_load_duplicate_owner_reads_are_deterministic(calibrated_control_room_client):
-    """AC5: Deterministic proof of owner reads executed >1 time in a cold six-read page load."""
+    """Deterministic proof that cockpit and shell-summary share cold owner reads."""
     client, server = calibrated_control_room_client
     auth = {"Authorization": source._make_auth_header()}
     hs._clear_all_caches(server)
@@ -845,11 +845,11 @@ def test_six_read_page_load_duplicate_owner_reads_are_deterministic(calibrated_c
     assert counts["runtime_bindings_collection"] == 1
     assert counts["telemetry_summaries_collection"] == 1
 
-    # Duplicated across one page load (shell-summary outside _COCKPIT_READ_PATHS + filtered vs unfiltered queries)
-    assert counts["governance_approvals_collection"] == 4
-    assert counts["evolution_decisions_collection"] == 3
-    assert counts["incidents_collection"] == 2
-    assert counts["deployment_plans_collection"] == 2
+    # Shared across the six-read page load, including shell-summary.
+    assert counts["governance_approvals_collection"] == 1
+    assert counts["evolution_decisions_collection"] == 1
+    assert counts["incidents_collection"] == 1
+    assert counts["deployment_plans_collection"] == 1
     assert counts["evidence_items_collection"] >= 2
     # Data-sources N+1 fan-out
     assert counts["source_mgmt_list_sources"] == 1

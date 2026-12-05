@@ -1,0 +1,23 @@
+{
+  "task": "PROBE-MEMBER-BOOK-ADMISSION-FIX-INSTANT-20261205",
+  "fixed_instant": "2026-11-27T04:33:30Z",
+  "source": {
+    "github_deployment_id": 8101210159,
+    "environment": "dev",
+    "deployment_sha": "84b002124b23359add7ed43d72217d7b489d86bd",
+    "workflow_run_id": 45935529622,
+    "run_title": "Dev release d55c5eea44f73933de51c42a643673b51f21063a + 0a753647bb4f25e9b03cd03a0a8489c6e02cfc7b",
+    "first_success_status_at": "2026-11-27T04:33:30Z",
+    "release_backend_contains_2be8b4be6": true,
+    "earlier_failed_deployments_of_containing_shas": ["8100434080 (failure 02:53:34Z)", "8101170214 (failure 03:39:14Z)", "8101826910 (failure 04:46:17Z)"],
+    "note_on_dev_release_job": "Admit-and-switch of the exact FE/BFF release completed 2026-11-27T05:39:33Z; the coordinator-recorded hosted BFF d55c5eea4 at 06:52Z is later than the chosen instant, so the instant is the earliest bound."
+  },
+  "limitation_paper_writers": "The run's candidate-image manifest lists only operator-bff, agora-interaction-worker and loop-run-projector-scheduler; the artifacts and step list do not name paper-fleet-reconciler or paper-signal-producer, and run logs are no longer retrievable. The deploy step 'Deploy dev VM stack under lease' (success 04:33:29Z) brings up the dev compose stack, which defines both writers, but this worker could not prove from retained records that both were switched at that moment. If the acceptance owner has a hosted manifest that shows a later writer switch, change FIXED_INSTANT (one constant) and the docstring.",
+  "changed_assertions": [
+    "Tests keyed on /bff/version build_time were replaced by tests keyed on FIXED_INSTANT (acceptance item 1 removes the build_time anchor).",
+    "test_unavailable_book_row_and_unknown_build_time_are_not_passes lost its unknown-build-time half: the probe no longer reads /bff/version, so bff_build_time_unknown no longer exists; the unavailable-row half is kept.",
+    "Skip reason renamed no_member_book_marked_after_bff_build -> no_member_book_marked_after_fixed_instant."
+  ],
+  "tests": "13 test functions in acceptance/test_persona_member_book_admission.py ran with a direct runner (pytest not installed in the worker): 13 ok, 0 failed.",
+  "hosted_acceptance": "NOT RUN by this worker (no ACCEPTANCE_* credentials). Acceptance item 5 (release stage run with exit 0 and verdict artifact cited) remains pending for the next Root."
+}
