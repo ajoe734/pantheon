@@ -1,0 +1,22 @@
+{
+  "task_id": "PERSONA-TOOL-P0-C-20261201",
+  "source_head": "3b5308a8e13d6b00b122d4267a14512d7767f8b0",
+  "stages": {
+    "merged": false,
+    "deployed": false,
+    "accepted": false
+  },
+  "local_replay": {
+    "command": "pytest services/consultation/tests/test_persona_meetings.py services/persona/test_meeting_triggers.py acceptance/test_meeting_action_followthrough.py",
+    "result": "450 passed",
+    "also_verified_earlier_at_538ec7701": "consultation_meeting_rounds, case_file, action_loop, cycle_controller, ooda_runtime: 330 passed, 18 skipped"
+  },
+  "scope": "named-original ticket/version continuation, chair intake, resumed round input snapshot, pool/personal result coverage",
+  "pending": [
+    "hosted dev real-OpenClaw parent/child acceptance with release SHA/digest and trace IDs",
+    "independent cross-family review (reviewer Claude2)",
+    "legacy inventory / negative samples / rollback readback",
+    "storage manifest entry if a writer or recurring job changed"
+  ],
+  "note": "Local replay only; not hosted or deployed evidence."
+}
