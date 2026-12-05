@@ -2,12 +2,13 @@
   "task": "EVOLUTION-D2-UNFREEZE-COMMAND-PATH-20261204",
   "continues": "EVO-PROGRAM-ACTIONS-CLOSURE-CORRECTIVE-001 D2",
   "parent_preserved": "EVOLUTION-RESEARCH-HOSTED-ACCEPT-20261104",
-  "change": "unfreeze_generation admitted via canonical EvolutionProgramAction: alias normalization (contracts.py), command-to-action map and handled commands (evolution_adapter.py), approver-only gate in BFF program router, catalog entry UnfreezeEvolutionGeneration (approver/admin), precondition catalog lookup. No new route or endpoint.",
+  "change": "unfreeze_generation admitted via canonical EvolutionProgramAction: alias normalization (contracts.py) and command-to-action map / handled commands (evolution_adapter.py). No new route or endpoint. Approver ACL is enforced by the existing Evolution owner (APPROVER_ONLY_ACTIONS already includes unfreeze_generation).",
   "verification": {
     "command": "pytest test_evolution_program_action_receipts.py test_evolution_program_owner_contract.py services/evolution/test_program_owner.py",
-    "result": "80 passed, 3 skipped",
+    "result": "78 passed, 3 skipped",
     "e2e_isolated_owner": "tmp-path JsonProgramStore + real program router; operator refused, foreign tenant refused (frozen stays), approver unfreezes same generation with receipt, exact replay idempotent, freeze works again"
   },
   "not_done": "No production, provider, funded, promotion or live hosted test run.",
-  "hosted_follow_through": "Read-only hosted readback of unfreeze_generation (owner is_frozen false, same generation_id) remains to be recorded after deploy; out of scope for this source task. Journal router work is separate."
+  "hosted_follow_through": "Read-only hosted readback of unfreeze_generation (owner is_frozen false, same generation_id) remains to be recorded after deploy; out of scope for this source task. Journal router work is separate.",
+  "scope_note": "action_catalog.py, preconditions.py and bff evolution/router.py were NOT changed (outside artifact contract). Consequence: no BFF catalog entry/approval-evidence precondition and no BFF router-level approver gate for unfreeze_generation (/bff/evolution-programs/{id}/actions route); the owner still refuses non-approvers. Reviewer may request a follow-up if a catalog entry like FreezeEvolutionGeneration is wanted."
 }

@@ -220,7 +220,6 @@ _APPROVER_PROGRAM_ACTIONS = {
     "reject_program",
     "retire_program",
     "freeze_generation",
-    "unfreeze_generation",
     "promote_candidate_paper",
     "promote_candidate_live",
     "approve_mutation",

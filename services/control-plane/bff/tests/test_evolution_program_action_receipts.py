@@ -1073,7 +1073,6 @@ def test_unfreeze_generation_normalizes_through_canonical_command_path(raw: str)
     assert out["command"] == "EvolutionProgramAction"
     assert out["action"] == "unfreeze_generation"
     assert out["params"]["action_id"] == "unfreeze_generation"
-    assert "unfreeze_generation" in _APPROVER_PROGRAM_ACTIONS
     assert _CMD_TO_ACTION_ID["UnfreezeEvolutionGeneration"] == "unfreeze_generation"
 
 
