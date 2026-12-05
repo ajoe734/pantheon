@@ -421,6 +421,15 @@ class RiskPolicyEvaluator:
                 if facts["target_type"] == "capital_pool_activation" and "stage" not in facts and limit in _ALLOCATION_LIMITS:
                     continue
                 if (
+                    limit == "drawdown_actions"
+                    and facts.get("stage") == "paper"
+                    and facts.get(fact) is None
+                ):
+                    # The paper pool drawdown ladder (SD_PAPER_RISK_MANAGEMENT 3.2) is measured from the pool's own
+                    # equity curve at order time; an activation or rebalance has no peak to observe. Canary and
+                    # live still require the fact.
+                    continue
+                if (
                     facts["target_type"] in {"capital_pool_activation", "capital_binding_activation"}
                     and facts.get("stage") == "paper"
                     and facts.get("target_weights") == {}
@@ -941,6 +950,9 @@ class RiskPolicyEvaluator:
     ) -> None:
         if context.drawdown_pct is None or not policy.drawdown_actions:
             return
+        if context.runtime_action == "order_reduce":
+            # A pure reducing or closing order is never refused by a drawdown action (reduce_only means exactly that).
+            return
         for action in _DRAW_DOWN_ACTIONS:
             threshold = _optional_float(policy.drawdown_actions.get(action))
             if threshold is None or context.drawdown_pct < threshold:
@@ -1386,6 +1398,7 @@ _MAX_LIMITS = (
     "max_target_overlap", "max_signal_correlation", "max_canary_capital_scale_pct",
     "max_canary_gross_scale_pct", "max_sector_exposure", "max_factor_exposure",
     "max_strategy_family_concentration",
+    "drawdown_actions",  # lower threshold = stricter; added/lowered reduces, removed/raised increases (SD 3.3)
 )
 _MIN_LIMITS = ("min_cash_reserve_pct", "min_cash_reserve")
 
@@ -4716,9 +4729,15 @@ DEFAULT_PROFILE_OUTER_BOUNDS: Mapping[str, Mapping[str, float]] = {
         # Operator decision 2026-11-23: single name <= 20% of NAV, cash reserve >= 10% of NAV.
         "max_single_name_weight": 0.20,
         "min_cash_reserve_pct": 0.10,
+        # Operator decision 2026-11-24 (SD_PAPER_RISK_MANAGEMENT 3.2): pool drawdown ladder, fractions of peak equity.
+        # warn (halved) <= 5%, risk_off (reduce_only) <= 10%.
+        "drawdown_warn": 0.05,
+        "drawdown_risk_off": 0.10,
     },
 }
 PROFILE_OUTER_BOUND_KEYS = (
+    "drawdown_warn",
+    "drawdown_risk_off",
     "gross_limit",
     "max_leverage",
     "max_single_name_weight",
@@ -4767,6 +4786,31 @@ def profile_outer_bounds(env: Mapping[str, str] | None = None) -> dict[str, dict
             normalized_limits[k] = float(num)
         bounds[str(profile).strip().lower()] = normalized_limits
     return bounds
+
+
+def _validate_drawdown_ladder(model: RiskPolicy) -> str | None:
+    """Paper pool drawdown ladder (operator 2026-11-24): warn and risk_off are fractions of peak equity.
+
+    Both are required (never defaulted), positive, below 1, and warn < risk_off.
+    """
+    actions = model.drawdown_actions if isinstance(model.drawdown_actions, Mapping) else {}
+    values: dict[str, float] = {}
+    for action in ("warn", "risk_off"):
+        raw = actions.get(action)
+        if raw is None:
+            return "risk_policy_draft_missing_limit:drawdown_actions"
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(float(raw)):
+            return f"risk_policy_draft_missing_or_non_numeric:drawdown_actions.{action}"
+        if float(raw) <= 0.0:
+            return f"risk_policy_draft_limit_not_positive:drawdown_actions.{action}={raw!r}"
+        if float(raw) >= 1.0:
+            return (f"risk_policy_draft_drawdown_not_a_fraction:drawdown_actions.{action}={raw!r}"
+                    " (fraction of peak equity, 0.05 means 5%)")
+        values[action] = float(raw)
+    if not values["warn"] < values["risk_off"]:
+        return (f"risk_policy_draft_drawdown_order:drawdown_actions warn={values['warn']!r} "
+                f"must be below risk_off={values['risk_off']!r}")
+    return None
 
 
 def validate_drafted_pool_risk_policy(
@@ -4843,8 +4887,18 @@ def validate_drafted_pool_risk_policy(
             if not _optional_text(omit_reason):
                 return None, f"risk_policy_draft_missing_omission_reason:{omit_key}"
 
+    ladder_reason = _validate_drawdown_ladder(model)
+    if ladder_reason:
+        return None, ladder_reason
+
     limits = (profile_outer_bounds() if bounds is None else bounds).get(str(profile or "").strip().lower())
     if limits:
+        for bound_name, action in (("drawdown_warn", "warn"), ("drawdown_risk_off", "risk_off")):
+            cap = _optional_float(limits.get(bound_name))
+            value = _optional_float((model.drawdown_actions or {}).get(action))
+            if cap is not None and value is not None and value > cap + 1e-12:
+                return None, (f"risk_policy_draft_outside_bounds:drawdown_actions.{action}="
+                              f"{value!r} exceeds {profile} bound {cap!r}")
         for name in _PROFILE_UPPER_BOUND_KEYS:
             cap = _optional_float(limits.get(name))
             if cap is not None and float(getattr(model, name)) > cap + 1e-12:
@@ -4898,3 +4952,108 @@ def validate_drafted_pool_risk_policy(
                 return None, (f"risk_policy_draft_outside_bounds:min_avg_daily_volume="
                               f"{draft_adv!r} below {profile} bound {min_adv_floor!r}")
     return model, None
+
+
+# ---------------------------------------------------------------------------
+# Paper pool drawdown ladder (SD_PAPER_RISK_MANAGEMENT_2026-11-24 3.2; operator decision 2026-11-24)
+# ---------------------------------------------------------------------------
+LADDER_NORMAL = "normal"
+LADDER_HALVED = "halved"
+LADDER_REDUCE_ONLY = "reduce_only"
+LADDER_STATES = (LADDER_NORMAL, LADDER_HALVED, LADDER_REDUCE_ONLY)
+# Operator Q1 (2026-11-25): halved returns to normal when equity is back to >= 97.5% of the peak at the trigger.
+LADDER_HALVED_RECOVERY_FRACTION = 0.975
+LADDER_HALVED_BUDGET_FACTOR = 0.5
+
+
+def drawdown_ladder_thresholds(policy: RiskPolicy | Mapping[str, Any] | None) -> tuple[float, float] | None:
+    """(warn, risk_off) of a bound policy as fractions of peak equity, or None when the ladder is not configured."""
+    actions = policy.drawdown_actions if isinstance(policy, RiskPolicy) else (
+        policy.get("drawdown_actions") if isinstance(policy, Mapping) else None
+    )
+    if not isinstance(actions, Mapping):
+        return None
+    warn, risk_off = _optional_float(actions.get("warn")), _optional_float(actions.get("risk_off"))
+    if warn is None or risk_off is None or not 0.0 < warn < risk_off < 1.0:
+        return None
+    return float(warn), float(risk_off)
+
+
+def drawdown_ladder_policy_key(policy: RiskPolicy | Mapping[str, Any]) -> str:
+    """Identity of a bound policy version; a different key means a new approved version is bound."""
+    if isinstance(policy, RiskPolicy):
+        return f"{policy.risk_policy_id}@{policy.version}"
+    return f"{policy.get('risk_policy_id') or policy.get('policy_id') or ''}@{policy.get('version') or ''}"
+
+
+def drawdown_ladder_step(
+    state: Mapping[str, Any] | None,
+    *,
+    equity: float | None,
+    thresholds: tuple[float, float] | None,
+    policy_key: str,
+    as_of: str,
+    seed_peak: float | None = None,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """One deterministic ladder step (no LLM, no clock, no randomness). Returns (new_state, transition or None).
+
+    State: ``state`` (normal|halved|reduce_only), ``peak`` equity, ``trigger_peak`` (peak when the ladder left
+    normal), ``policy_key`` (the bound policy version the state was last evaluated under), ``as_of``.
+    * halved when drawdown from peak >= warn; reduce_only when >= risk_off;
+    * halved -> normal only when equity >= 0.975 x trigger peak (and drawdown is back under warn);
+    * reduce_only clears only when a different policy version is bound, and the peak resets to current equity then.
+    Equity unknown or non-positive, or no thresholds: the state is carried unchanged (never invented).
+    """
+    prev = dict(state) if isinstance(state, Mapping) else {}
+    cur_state = prev.get("state") if prev.get("state") in LADDER_STATES else LADDER_NORMAL
+    peak = _optional_float(prev.get("peak"))
+    trigger_peak = _optional_float(prev.get("trigger_peak"))
+    prev_key = prev.get("policy_key")
+    new = {"state": cur_state, "peak": peak, "trigger_peak": trigger_peak, "policy_key": policy_key or prev_key,
+           "as_of": as_of}
+    if equity is None or not math.isfinite(float(equity)) or float(equity) <= 0.0:
+        return new, None
+    equity = float(equity)
+    reset = False
+    if cur_state == LADDER_REDUCE_ONLY and prev_key and policy_key and prev_key != policy_key:
+        cur_state, peak, trigger_peak, reset = LADDER_NORMAL, equity, None, True
+    if peak is None:
+        peak = max(equity, float(seed_peak)) if seed_peak and seed_peak > 0 else equity
+    else:
+        peak = max(peak, equity)
+    drawdown = max(0.0, (peak - equity) / peak)
+    target = cur_state
+    if thresholds is None:
+        if cur_state != LADDER_REDUCE_ONLY:
+            target = LADDER_NORMAL
+    else:
+        warn, risk_off = thresholds
+        if cur_state == LADDER_REDUCE_ONLY:
+            target = LADDER_REDUCE_ONLY
+        elif drawdown >= risk_off - 1e-12:
+            target = LADDER_REDUCE_ONLY
+        elif cur_state == LADDER_HALVED:
+            anchor = trigger_peak if trigger_peak else peak
+            recovered = equity >= LADDER_HALVED_RECOVERY_FRACTION * anchor - 1e-9 and drawdown < warn - 1e-12
+            target = LADDER_NORMAL if recovered else LADDER_HALVED
+        elif drawdown >= warn - 1e-12:
+            target = LADDER_HALVED
+    if target == LADDER_NORMAL:
+        trigger_peak = None
+    elif cur_state == LADDER_NORMAL or (cur_state == LADDER_HALVED and target == LADDER_REDUCE_ONLY):
+        trigger_peak = peak
+    new = {"state": target, "peak": peak, "trigger_peak": trigger_peak, "policy_key": policy_key,
+           "as_of": as_of}
+    transition = None
+    if target != state_of(prev):
+        transition = {
+            "from": state_of(prev), "to": target, "drawdown_pct": round(drawdown, 10), "peak": peak,
+            "equity": equity, "as_of": as_of, "thresholds": {"warn": thresholds[0], "risk_off": thresholds[1]}
+            if thresholds else None, "policy_key": policy_key, "peak_reset": reset,
+        }
+    return new, transition
+
+
+def state_of(state: Mapping[str, Any] | None) -> str:
+    value = state.get("state") if isinstance(state, Mapping) else None
+    return value if value in LADDER_STATES else LADDER_NORMAL
