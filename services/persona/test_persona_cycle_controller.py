@@ -3157,7 +3157,7 @@ def test_daily_brokered_turn_wires_owner_tenant_and_original_snapshot_through_re
             snapshot_id="snap-daily-v1",
             persona_id="persona-cycle-test",
             capabilities=["research_note"],
-            effective_tools=list(PERSONA_AGENT_TOOL_PROFILE["allow"]),
+            effective_tools=["read", "persona_memory_recall", "persona_capability_snapshot", "persona_proposal_submit"],
             effective_workflows=["persona_daily_cycle"],
             generated_at="2026-12-01T00:00:00Z",
             metadata={
@@ -3245,16 +3245,18 @@ def test_daily_brokered_turn_wires_owner_tenant_and_original_snapshot_through_re
     controller.tool_broker = client
 
     captured_snapshot = {}
+    captured_session_key = {}
 
     def runner(persona_id: str, prompt: str, *, session_user: str):
-        # Advance the owner to snap-daily-v2 AFTER run registration to prove the session stays bound to snap-daily-v1.
+        # Advance the owner to widened snap-daily-v2 AFTER run registration to prove the session stays
+        # bound to snap-daily-v1 and does NOT inherit v2's added persona_mental_model_read capability.
         cap_owner.upsert(
             UpsertCapabilitySnapshotRequest(
                 actor_id="operator",
                 snapshot_id="snap-daily-v2",
                 persona_id="persona-cycle-test",
                 capabilities=["research_note"],
-                effective_tools=["read"],
+                effective_tools=list(PERSONA_AGENT_TOOL_PROFILE["allow"]),
                 effective_workflows=["persona_daily_cycle"],
                 generated_at="2026-12-02T00:00:00Z",
                 metadata={
@@ -3265,7 +3267,22 @@ def test_daily_brokered_turn_wires_owner_tenant_and_original_snapshot_through_re
             )
         )
         session_key = f"agent:{persona_id}:openresponses-user:{session_user}"
+        captured_session_key["key"] = session_key
         auth_headers = "Bearer daily-broker-tok"
+        # Widened tool added only in v2 is refused on the v1-bound session.
+        mm_auth = broker.handle(
+            authorization=auth_headers,
+            body={
+                "tool": "persona_mental_model_read",
+                "agent_id": persona_id,
+                "run_id": "gw-daily-1",
+                "session_key": session_key,
+                "tool_call_id": "tc-mm-denied",
+                "params": {},
+            },
+            authorize_only=True,
+        )
+        assert mm_auth.status_code == 403 and mm_auth.body["reason"] == "tool_not_authorized_by_owner"
         # Authorize and call persona_capability_snapshot through the broker.
         auth = broker.handle(
             authorization=auth_headers,
@@ -3280,6 +3297,7 @@ def test_daily_brokered_turn_wires_owner_tenant_and_original_snapshot_through_re
             authorize_only=True,
         )
         assert auth.status_code == 200
+        assert "persona_mental_model_read" not in auth.body["allowed_tools"]
         snap_resp = broker.handle(
             authorization=auth_headers,
             body={
@@ -3354,14 +3372,54 @@ def test_daily_brokered_turn_wires_owner_tenant_and_original_snapshot_through_re
             "profile_revision": PERSONA_TOOL_PROFILE_REVISION,
         }
     ]
-    assert owner_reads == [("persona-cycle-test", TENANT_A, "daily_cycle", "snap-daily-v1")]
+    assert all(r == ("persona-cycle-test", TENANT_A, "daily_cycle", "snap-daily-v1") for r in owner_reads)
+    assert len(owner_reads) >= 1
     res = captured_snapshot["result"]
     assert res["catalog_status"] == "verified", res
     assert res["snapshot_id"] == "snap-daily-v1"
     assert res["tenant_id"] == TENANT_A
     assert res["profile_revision"] == PERSONA_TOOL_PROFILE_REVISION
     assert res["degraded_reasons"] == []
-    assert {e["capability_id"] for e in res["effective"]} == set(PERSONA_AGENT_TOOL_PROFILE["allow"])
+    assert {e["capability_id"] for e in res["effective"]} == {
+        "read",
+        "persona_memory_recall",
+        "persona_capability_snapshot",
+        "persona_proposal_submit",
+    }
+
+    # Chronological narrowing: snap-daily-v3 strips proposal_submit -> existing v1 session immediately fails closed.
+    cap_owner.upsert(
+        UpsertCapabilitySnapshotRequest(
+            actor_id="operator",
+            snapshot_id="snap-daily-v3-narrowed",
+            persona_id="persona-cycle-test",
+            capabilities=["research_note"],
+            effective_tools=["read"],
+            effective_workflows=["persona_daily_cycle"],
+            generated_at="2026-12-03T00:00:00Z",
+            metadata={
+                "tenant_id": TENANT_A,
+                "canonical_write_authority": "persona_service",
+                "profile_revision": "persona-tool-profile-v4",
+            },
+        )
+    )
+    after_narrow = broker.handle(
+        authorization="Bearer daily-broker-tok",
+        body={
+            "tool": "persona_capability_snapshot",
+            "agent_id": "persona-cycle-test",
+            "run_id": "gw-daily-1",
+            "session_key": captured_session_key["key"],
+            "tool_call_id": "tc-after-narrow",
+            "params": {},
+        },
+        authorize_only=True,
+    )
+    assert after_narrow.status_code == 403
+    assert after_narrow.body["reason"] == "daily_cycle_not_authorized"
+    assert after_narrow.body["message"] == "decision_tool_unavailable"
+    assert cap_owner.get("snap-daily-v1").generated_at == "2026-12-01T00:00:00Z"
 
 
 def test_daily_run_capability_binding_fails_closed_on_mismatched_tenant_or_cross_tenant_snapshot(
@@ -4266,3 +4324,38 @@ def test_evaluate_participant_action_capability_consolidates_research_readonly_a
     assert ro_denied_for_daily["status"] == "advisory_only"
     assert ro_denied_for_daily["reason"] == "persona_not_enrolled_for_research_readonly"
     assert ro_denied_for_daily["executable"] is False
+
+    # 6. Bound-history + current-authority intersection:
+    #    revoked/expired current revokes historical bound snapshot; newer active never revives revoked bound snapshot.
+    revoked_current = {
+        **ro_snapshot,
+        "snapshot_id": "cap-ro-revoked",
+        "effective_tools": [],
+        "metadata": {**ro_snapshot["metadata"], "access_status": "revoked"},
+    }
+    hist_after_rev = evaluate_participant_action_capability(
+        ro_persona,
+        ro_snapshot,
+        run_purpose="research_readonly",
+        current_snapshot=revoked_current,
+        now=now,
+    )
+    assert hist_after_rev["status"] == "downgraded_access"
+    assert hist_after_rev["reason"] == "capability_access_revoked"
+    assert hist_after_rev["executable"] is False
+    assert hist_after_rev["effective_tools"] == []
+    assert hist_after_rev["snapshot_id"] == "cap-ro-shared-1"
+    assert hist_after_rev["current_snapshot_id"] == "cap-ro-revoked"
+
+    revoked_bound_not_revived = evaluate_participant_action_capability(
+        ro_persona,
+        revoked_current,
+        run_purpose="research_readonly",
+        current_snapshot=ro_snapshot,
+        now=now,
+    )
+    assert revoked_bound_not_revived["status"] == "downgraded_access"
+    assert revoked_bound_not_revived["reason"] == "capability_access_revoked"
+    assert revoked_bound_not_revived["executable"] is False
+    assert revoked_bound_not_revived["snapshot_id"] == "cap-ro-revoked"
+    assert revoked_bound_not_revived["current_snapshot_id"] == "cap-ro-shared-1"

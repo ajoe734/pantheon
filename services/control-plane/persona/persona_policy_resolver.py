@@ -326,23 +326,24 @@ _RESEARCH_READONLY_BLOCKING_RESTRICTIONS = frozenset(
 _NON_LIVE_CAPITAL_PURPOSES = frozenset(
     {"daily_cycle", "consultation", "panel_interpretation", _RESEARCH_READONLY_PURPOSE}
 )
+_UNSET: Any = object()
 
 
-def evaluate_participant_action_capability(
+def _is_action_capability_admitted(evaluated: Mapping[str, Any], run_purpose: str) -> bool:
+    if run_purpose == "consultation":
+        return (
+            evaluated.get("status") == "advisory_only"
+            and evaluated.get("reason") == "consultation_run_is_advisory"
+        )
+    return evaluated.get("status") == "allowed" and evaluated.get("executable") is True
+
+
+def _evaluate_single_snapshot_action_capability(
     persona: Mapping[str, Any], snapshot: Mapping[str, Any] | None, *,
     run_purpose: str = "daily_cycle", requirements: Mapping[str, Any] | None = None,
     resolver: PersonaPolicyResolver | None = None, owner_available: bool = True,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Join owner-issued access with the active harness and the broker's ceiling.
-
-    The caller must read both records from their owners. Inline meeting/BFF
-    snapshots are never inputs to this function. A label cannot confer access.
-    Referenced policies must resolve; absent references use the owner harness.
-    Supports both ordinary daily/consultation evaluation and the explicitly
-    opted-in, snapshot-only ``research_readonly`` pilot through one shared
-    authority.
-    """
     from integrations.openclaw.persona_agent_sync import (
         PERSONA_AGENT_TOOL_PROFILE,
         PERSONA_CAPABILITY_SNAPSHOT_TOOL,
@@ -525,4 +526,184 @@ def evaluate_participant_action_capability(
         out.update(status="advisory_only", reason="consultation_run_is_advisory", blocked_reason="consultation_run_is_advisory")
         return out
     out.update(executable=True, can_execute_in_current_run=True)
+    return out
+
+
+def evaluate_participant_action_capability(
+    persona: Mapping[str, Any], snapshot: Mapping[str, Any] | None, *,
+    run_purpose: str = "daily_cycle", requirements: Mapping[str, Any] | None = None,
+    resolver: PersonaPolicyResolver | None = None, owner_available: bool = True,
+    now: datetime | None = None, current_snapshot: Any = _UNSET,
+) -> dict[str, Any]:
+    """Join owner-issued access with the active harness and the broker's ceiling.
+
+    The caller must read both records from their owners. Inline meeting/BFF
+    snapshots are never inputs to this function. A label cannot confer access.
+    Referenced policies must resolve; absent references use the owner harness.
+    Supports both ordinary daily/consultation evaluation and the explicitly
+    opted-in, snapshot-only ``research_readonly`` pilot through one shared
+    authority.
+
+    When ``current_snapshot`` is supplied (explicit historical session read),
+    the bound historical ``snapshot`` stays the frozen identity and upper bound
+    (newer widening never expands the old session), while ``current_snapshot``
+    governs live executability (revocation, expiry, narrowing, or owner
+    unavailability immediately takes effect).
+    """
+    from integrations.openclaw.persona_agent_sync import PERSONA_CAPABILITY_SNAPSHOT_TOOL
+
+    bound_eval = _evaluate_single_snapshot_action_capability(
+        persona,
+        snapshot,
+        run_purpose=run_purpose,
+        requirements=requirements,
+        resolver=resolver,
+        owner_available=owner_available,
+        now=now,
+    )
+    if current_snapshot is _UNSET:
+        return bound_eval
+
+    bound_id = snapshot.get("snapshot_id") if isinstance(snapshot, Mapping) else None
+    cur_id = current_snapshot.get("snapshot_id") if isinstance(current_snapshot, Mapping) else None
+    same_snapshot = (
+        current_snapshot is snapshot
+        or (bound_id is not None and cur_id is not None and bound_id == cur_id)
+    )
+    if same_snapshot:
+        out = dict(bound_eval)
+        if bound_id is not None:
+            out["snapshot_id"] = bound_id
+        out["current_snapshot_id"] = cur_id
+        out["current_status"] = bound_eval.get("status")
+        out["current_reason"] = bound_eval.get("reason")
+        out["narrowed_tools"] = []
+        return out
+
+    current_eval = _evaluate_single_snapshot_action_capability(
+        persona,
+        current_snapshot,
+        run_purpose=run_purpose,
+        requirements=requirements,
+        resolver=resolver,
+        owner_available=owner_available,
+        now=now,
+    )
+    bound_admitted = _is_action_capability_admitted(bound_eval, run_purpose)
+    current_admitted = _is_action_capability_admitted(current_eval, run_purpose)
+
+    if not current_admitted:
+        out = dict(current_eval)
+        if bound_id is not None:
+            out["snapshot_id"] = bound_id
+        else:
+            out.pop("snapshot_id", None)
+        out.update(
+            executable=False,
+            can_be_assigned=False,
+            can_receive_persona_action=False,
+            can_execute_in_current_run=False,
+            can_mutate_trading_state=False,
+            consultation_can_mutate_trading_state=False,
+            effective_tools=[],
+            effective_workflows=[],
+            accessible_data=[],
+            allowed_deliverables=[],
+            current_snapshot_id=cur_id,
+            current_status=current_eval.get("status"),
+            current_reason=current_eval.get("reason"),
+            narrowed_tools=[],
+        )
+        return out
+
+    if not bound_admitted:
+        out = dict(bound_eval)
+        if bound_id is not None:
+            out["snapshot_id"] = bound_id
+        out.update(
+            current_snapshot_id=cur_id,
+            current_status=current_eval.get("status"),
+            current_reason=current_eval.get("reason"),
+            narrowed_tools=[],
+        )
+        return out
+
+    bound_tools = set(bound_eval.get("effective_tools") or [])
+    current_tools = set(current_eval.get("effective_tools") or [])
+    tools = sorted(bound_tools & current_tools)
+    narrowed_tools = sorted(bound_tools - current_tools)
+    workflows = sorted(
+        set(bound_eval.get("effective_workflows") or [])
+        & set(current_eval.get("effective_workflows") or [])
+    )
+    accessible_data = sorted(
+        set(bound_eval.get("accessible_data") or [])
+        & set(current_eval.get("accessible_data") or [])
+    )
+    allowed_deliverables = sorted(
+        set(bound_eval.get("allowed_deliverables") or [])
+        & set(current_eval.get("allowed_deliverables") or [])
+    )
+
+    def _deny_intersection(status: str, reason: str) -> dict[str, Any]:
+        denied = dict(bound_eval)
+        if bound_id is not None:
+            denied["snapshot_id"] = bound_id
+        denied.update(
+            status=status,
+            reason=reason,
+            blocked_reason=reason,
+            denial_reasons=[reason],
+            executable=False,
+            can_be_assigned=False,
+            can_receive_persona_action=False,
+            can_execute_in_current_run=False,
+            can_mutate_trading_state=False,
+            consultation_can_mutate_trading_state=False,
+            effective_tools=[],
+            effective_workflows=[],
+            accessible_data=[],
+            allowed_deliverables=[],
+            current_snapshot_id=cur_id,
+            current_status=current_eval.get("status"),
+            current_reason=current_eval.get("reason"),
+            narrowed_tools=narrowed_tools,
+        )
+        return denied
+
+    if run_purpose == _RESEARCH_READONLY_PURPOSE:
+        if PERSONA_CAPABILITY_SNAPSHOT_TOOL not in tools:
+            return _deny_intersection("downgraded_access", "capability_snapshot_tool_unavailable")
+    else:
+        if not set(workflows).intersection({"persona_daily_cycle", "pantheon.persona.daily-cycle"}):
+            return _deny_intersection("no_workflow", "effective_daily_workflow_missing")
+        if "persona_proposal_submit" not in tools:
+            return _deny_intersection("downgraded_access", "decision_tool_unavailable")
+        deliverable = (requirements or {}).get("deliverable_kind", "research_note")
+        if deliverable not in allowed_deliverables:
+            return _deny_intersection("downgraded_access", "deliverable_not_granted")
+
+    out = dict(bound_eval)
+    if bound_id is not None:
+        out["snapshot_id"] = bound_id
+    out.update(
+        executable=bool(bound_eval.get("executable") and current_eval.get("executable")),
+        can_be_assigned=bool(bound_eval.get("can_be_assigned") and current_eval.get("can_be_assigned")),
+        can_receive_persona_action=bool(
+            bound_eval.get("can_receive_persona_action") and current_eval.get("can_receive_persona_action")
+        ),
+        can_execute_in_current_run=bool(
+            bound_eval.get("can_execute_in_current_run") and current_eval.get("can_execute_in_current_run")
+        ),
+        can_mutate_trading_state=False,
+        consultation_can_mutate_trading_state=False,
+        effective_tools=tools,
+        effective_workflows=workflows,
+        accessible_data=accessible_data,
+        allowed_deliverables=allowed_deliverables,
+        current_snapshot_id=cur_id,
+        current_status=current_eval.get("status"),
+        current_reason=current_eval.get("reason"),
+        narrowed_tools=narrowed_tools,
+    )
     return out

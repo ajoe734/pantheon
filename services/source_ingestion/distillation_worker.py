@@ -3022,11 +3022,17 @@ class DistillationJobQueue:
                     if remaining_daily is not None and len(redriven) >= remaining_daily:
                         continue
                     digest = str(latest["source_digest"] or row["source_digest"] or "")
-                    if callable(can_attempt_fn) and can_attempt_fn(source_id, digest) != RESERVED:
+                    has_card = (
+                        bool(digest)
+                        and ledger is not None
+                        and callable(getattr(ledger, "get_card", None))
+                        and ledger.get_card(source_id, digest) is not None
+                    )
+                    if defect is not None and defect.code in COMPILER_ONLY_DEFECTS and not has_card:
                         continue
-                    if defect is not None and defect.code in COMPILER_ONLY_DEFECTS:
-                        if ledger is None or ledger.get_card(source_id, digest) is None:
-                            continue
+                    needed_step = "compile" if has_card else "extraction"
+                    if callable(can_attempt_fn) and can_attempt_fn(source_id, digest, step=needed_step) != RESERVED:
+                        continue
                     redrive_note = (
                         f"fixed_defect_reattempt:{defect.code}:{requested_by}"
                         if defect is not None
@@ -3194,11 +3200,18 @@ class DistillationJobQueue:
                         ).fetchone()
                         if payload_row is None or str(payload_row["payload_json"]) == PRUNED_PAYLOAD_JSON:
                             continue
+                    has_card = (
+                        bool(digest)
+                        and ledger is not None
+                        and callable(getattr(ledger, "get_card", None))
+                        and ledger.get_card(source_id, digest) is not None
+                    )
                     if code in COMPILER_ONLY_DEFECTS:
                         # Never spend another card call for a compiler-only defect.
-                        if ledger is None or ledger.get_card(source_id, digest) is None:
+                        if not has_card:
                             continue
-                    if callable(can_attempt_fn) and can_attempt_fn(source_id, digest) != RESERVED:
+                    needed_step = "compile" if has_card else "extraction"
+                    if callable(can_attempt_fn) and can_attempt_fn(source_id, digest, step=needed_step) != RESERVED:
                         continue
                     changed = connection.execute(
                         """
@@ -3859,13 +3872,15 @@ class DistillationWorker:
     ) -> None:
         self._hypothesis_extractor = hypothesis_extractor
         self._hypothesis_compiler = hypothesis_compiler
-        if (
-            self._hypothesis_compiler is not None
-            and self._hypothesis_extractor is not None
-            and getattr(self._hypothesis_compiler, "ledger", None) is None
-            and hasattr(self._hypothesis_compiler, "bind_ledger")
-        ):
-            self._hypothesis_compiler.bind_ledger(self._hypothesis_extractor.ledger)
+        if self._hypothesis_compiler is not None and self._hypothesis_extractor is not None:
+            extractor_ledger = getattr(self._hypothesis_extractor, "ledger", None)
+            if (
+                getattr(self._hypothesis_compiler, "ledger", None) is None
+                and hasattr(self._hypothesis_compiler, "bind_ledger")
+            ):
+                self._hypothesis_compiler.bind_ledger(extractor_ledger)
+            if extractor_ledger is not None and hasattr(extractor_ledger, "enable_compile_reserve"):
+                extractor_ledger.enable_compile_reserve()
         self._demand_reader = demand_reader
         self._queue = job_queue or DistillationJobQueue()
         self._seed_store = seed_store or StrategySpecSeedStore()

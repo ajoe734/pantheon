@@ -29,3 +29,6 @@ pydantic>=2
 # BFF test architecture gate: services/control-plane/bff/tests/conftest.py imports httpx
 httpx
 fastapi
+# FastAPI 0.165.1 calls opentelemetry._logs.get_logger() positionally;
+# opentelemetry-api 1.46.0 made optional parameters keyword-only.
+opentelemetry-api<1.46.0
