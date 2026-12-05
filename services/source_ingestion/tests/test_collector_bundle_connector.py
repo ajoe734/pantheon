@@ -4097,3 +4097,39 @@ def test_nonmarket_capped_prefix_is_selected_by_existing_controller_before_daily
     reconcile = {'results': [{'actions': [{'connector_id': adapter.connector_id, 'status': 'unchanged'}]}]}
     assert select_collector_pull_connectors(actual, reconcile) == [adapter.connector_id]
     assert next_tick_sleep_seconds(tick=1, startup_missed_ticks=0, interval_seconds=60, continuation_pending=True) == 1
+
+
+@pytest.mark.parametrize('variant', ['manifest', 'raw'])
+def test_nonmarket_corrupt_successor_never_acknowledges_empty_failure(tmp_path, variant):
+    from services.source_ingestion.connectors.collector_bundle import deferred_collector_acknowledgement
+    adapter, entries = _nonmarket_polls(tmp_path, days=1)
+    successor = entries[1]
+    base = f"bundles/{adapter.source_id}/{successor['date']}/{successor['run_id']}"
+    manifest = json.loads(adapter.transport.files[f'{base}/manifest.json'])
+    if variant == 'manifest':
+        manifest['bundle_sha256'] = '0' * 64
+        adapter.transport.files[f'{base}/manifest.json'] = json.dumps(manifest).encode()
+    else:
+        adapter.transport.files[f"{base}/{manifest['items'][0]['raw_path']}"] = b'corrupt'
+    with deferred_collector_acknowledgement():
+        with pytest.raises(SourceEvidenceError):
+            adapter.pull()
+    assert not list((tmp_path / 'store').rglob('resume_cursor.json'))
+
+
+@pytest.mark.parametrize('status', ['partial', 'paused'])
+def test_nonmarket_complete_prefix_stops_continuation_at_unresolved_bundle(tmp_path, status):
+    adapter, entries = _nonmarket_polls(tmp_path, first_status='complete', first_rows=60, reason=None, days=1)
+    barrier = entries[1]
+    base = f"bundles/{adapter.source_id}/{barrier['date']}/{barrier['run_id']}"
+    manifest = json.loads(adapter.transport.files[f'{base}/manifest.json'])
+    manifest.update(status=status, reason='operator_hold', items=[], bundle_sha256=compute_bundle_sha256([]))
+    adapter.transport.files[f'{base}/manifest.json'] = json.dumps(manifest).encode()
+    adapter.transport.files[f'{base}/items.jsonl'] = b''
+    barrier['status'] = status
+    # adapter_for copies the index; keep that hint consistent with the actual manifest.
+    adapter.transport.files['bundles/index.json'] = json.dumps({'bundles': entries}).encode()
+    result = adapter.pull()
+    assert len(result.records) == 60 and not result.complete
+    assert not result.observed.get('continuation_pending')
+    assert result.next_cursor <= barrier['finished_at'] + '#' + barrier['run_id'] + '|items=0'

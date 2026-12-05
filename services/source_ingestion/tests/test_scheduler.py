@@ -310,3 +310,56 @@ def test_scheduled_repeat_cooldown_survives_terminal_frontier_and_health_recover
     assert module.runtime.store.failure_repeat_state(cid) == {}
     assert module.runtime.source_health_store.get(cid).metadata['failure_count'] == 0
     assert not module.runtime.dead_letter_queue.pending_entries()
+
+
+def test_readonly_hosted_probe_checks_catchup_24h_and_duplicate_growth(tmp_path):
+    import hashlib
+    import subprocess
+    from datetime import datetime, timedelta, timezone
+    evidence = Path(__file__).resolve().parents[3] / 'docs/deployment/evidence/COLLECTOR-NONMARKET-EMPTY-PARTIAL-RECOVERY-CONTRACT-20261204/evidence.json'
+    program = json.loads(evidence.read_text())['hosted_probe']['python']
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    switch = now - timedelta(days=1, minutes=5)
+    iso = lambda d: d.isoformat().replace('+00:00', 'Z')
+    switch_at = iso(switch)
+    newest = iso(switch + timedelta(seconds=10)) + '#newest-complete'
+    cid = 'dbnomics-fixture'
+    def write(name, rows):
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(''.join(json.dumps(r) + '\n' for r in rows))
+    write('connector_config.jsonl', [{'record_type': 'connector_config', 'payload': {
+        'connector': {'connector_id': cid, 'metadata': {'definition_id': 'collector-macro-dbnomics'}}, 'fetch': {}}}])
+    write('ingest_schedule.jsonl', [
+        {'record_type': 'source_watermark', 'payload': {'connector_id': cid, 'value': newest}},
+        {'record_type': 'ingest_receipt', 'payload': {'connector_id': cid, 'ingest_run_id': 'recovered',
+          'status': 'completed', 'watermark': newest, 'finished_at': iso(switch + timedelta(seconds=100))}},
+    ])
+    write('source_health.jsonl', [{'source_id': cid, 'metadata': {'failure_count': 0}}])
+    write('source_ingest_dlq.jsonl', [])
+    write(f'market_data_store/normalized/collector_macro_series/date={switch_at[:10]}/ingest-recovered.jsonl',
+          [{'connector_id': cid, 'metadata': {'available_time': iso(switch + timedelta(seconds=10))}}])
+    env = {**os.environ, 'SOURCE_INGEST_DATA_DIR': str(tmp_path)}
+    for var in ('SOURCE_INGEST_CONNECTOR_STORE_PATH', 'SOURCE_INGEST_STORE_PATH', 'SOURCE_INGEST_HEALTH_STORE_PATH',
+                'SOURCE_INGEST_DLQ_PATH', 'SOURCE_INGEST_MARKET_DATA_STORAGE_ROOT'):
+        env.pop(var, None)
+    def call(phase, *args):
+        return subprocess.run([sys.executable, '-c', program, '--phase', phase, '--switch-at', switch_at, *args],
+                              env=env, text=True, capture_output=True, timeout=10)
+    def contents():
+        return {str(p.relative_to(tmp_path)): hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in tmp_path.rglob('*') if p.is_file()}
+    before = contents()
+    baseline = call('baseline', '--expected-newest', newest)
+    assert baseline.returncode == 0, baseline.stderr
+    for phase in ('catchup', '24h'):
+        checked = call(phase, '--baseline-json', baseline.stdout)
+        assert checked.returncode == 0, checked.stderr
+        assert json.loads(checked.stdout)['catchup_seconds_from_switch'] == 100
+    assert contents() == before  # probe creates/rewrites no product file
+    duplicates = [{'entry_id': str(i), 'rejected_at': iso(switch + timedelta(seconds=5)), 'status': 'pending',
+                   'reason': 'same error', 'event': {'event_type': 'source_ingestion.scheduled_run_failed',
+                                                  'payload': {'connector_id': 'another-source', 'watermark': None}}}
+                  for i in range(2)]
+    write('source_ingest_dlq.jsonl', duplicates)
+    assert call('24h', '--baseline-json', baseline.stdout).returncode != 0
