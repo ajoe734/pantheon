@@ -1387,7 +1387,7 @@ def test_corporate_action_reader_timeout_fails_closed(monkeypatch, tmp_path):
 
 # --- TEMPLATE-SEARCH-WINDOW-ENDS-PREVIOUS-DAY-20261203: the search window ends at the settled end day ---
 
-def _settled_market(root, last: str, *, count: int = 530, holidays: tuple = ()) -> list[str]:
+def _settled_market(root, last: str, *, count: int = 530, holidays: tuple = (), null_day: str | None = None) -> list[str]:
     """A fixture daily_bars store of ``count`` weekday sessions ending at ``last`` (minus ``holidays``); each
     session's bars are available at 08:00Z of that day, so the newest session is stored and readable by 10:00Z.
     Default count=530 spans >=740 calendar days so settled-day tests satisfy the 480-bar/730-day PIT floor."""
@@ -1402,8 +1402,11 @@ def _settled_market(root, last: str, *, count: int = 530, holidays: tuple = ()) 
         day -= timedelta(days=1)
     days.sort()
     for i, d in enumerate(days):
-        store.write_day(d, [row(s, d, 100.0 + i, available=datetime.fromisoformat(d + 'T08:00:00+00:00'))
-                            for s in ('2330.TW', '2317.TW')], ingest_run_id='r-' + d)
+        rows = [row(s, d, 100.0 + i, available=datetime.fromisoformat(d + 'T08:00:00+00:00'))
+                for s in ('2330.TW', '2317.TW')]
+        if d == null_day:
+            rows[0]['available_time'] = None  # a stored data defect: no available_time
+        store.write_day(d, rows, ingest_run_id='r-' + d)
     persist_verified_actions(root, [])
     return days
 
@@ -2069,3 +2072,24 @@ def test_real_source_projection_matches_full_status_on_the_exact_market(window_s
     assert market_full['survivorship_attestation'] == full
     assert market_full['symbols'] == market['symbols']
     assert compiled() == artifact
+
+
+def test_null_available_time_in_window_refuses_before_any_template_or_trial(tmp_path, monkeypatch):
+    """GOVERNED-DATASET-NULL-AVAILABLE-TIME-NAMED-REFUSAL-20261205: the dataset load names the day and count, and
+    the run record carries the reason with templates_attempted 0 and no trial. No new writer, file, table, job,
+    cadence or cache: the check reuses the rows the reader already returned."""
+    days = _settled_market(tmp_path / 'store', '2026-12-02', null_day='2026-11-20')
+    as_of = datetime(2026, 12, 2, 10, 0, tzinfo=timezone.utc)
+    with pytest.raises(ValueError, match='bars_available_time_missing') as info:
+        _load_at(monkeypatch, tmp_path, as_of)
+    assert '2026-11-20' in str(info.value) and days
+    search, store, demand, context = setup_search(tmp_path)
+
+    def refuse(_demand):
+        raise ValueError(str(info.value))
+
+    search.context_loader = refuse
+    result = search.run(demand)['discovery']['template_search']
+    assert result['reason'].startswith('template_search_unavailable:ValueError:bars_available_time_missing')
+    assert result['templates_attempted'] == 0 and not result['attempts']
+    assert not (tmp_path / 'trials.json').exists()
