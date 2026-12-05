@@ -7317,6 +7317,28 @@
    }
   },
   {
+   "name": "Evolution journal incident subject classes",
+   "owner": "control-plane/bff/evolution",
+   "kind": "in_process_cache",
+   "task": "BFF-EVO-JOURNAL-OWNER-READS-ONCE-20261204",
+   "register_class": "RC3 WP3.4",
+   "bound_status": "bounded",
+   "cadence": "populated only by viewer journal requests; no recurring job, persistent writer, service or workflow input",
+   "count_at_hosted_scale": "dispatch evidence: 57 distinct linked incidents in 451 decisions; one class entry per caller/tenant and incident id, at most 2048 entries per BFF router/process",
+   "size": "57 entries with 36-character ids account for about 43 KiB per caller; actual key/value tuple/string/timestamp sizes plus 256 bytes map overhead are charged on admission",
+   "growth_driver": "new linked incident ids per day times distinct caller/tenant scopes; same ids can be refreshed after TTL without net growth",
+   "growth_per_day": "no persistent growth; daily new linked incident rate is not measured in dispatch evidence; retained memory is always <=1 MiB accounted and <=2048 entries regardless of daily rate",
+   "cap": "2048 entries AND 1048576 accounted bytes per existing BFF process; absolute TTL 30 seconds (not extended on access); oversized ids are not admitted; no uvicorn worker-count/process-model changes",
+   "cleanup": "expired entries removed on the next cache get/put; least-recently-used entries evicted before admission above either cap; process exit releases all entries; raw request owner records and cached exceptions live only until the request returns",
+   "readers": [
+    "services/control-plane/bff/evolution/router.py"
+   ],
+   "bound_proof": {
+    "file": "services/control-plane/bff/evolution/service.py",
+    "contains": "class JournalIncidentClassCache"
+   }
+  },
+  {
    "name": "Telemetry durable paper account history read-failure diagnostic emitter & rate-limit state",
    "kind": "diagnostic_log_emitter_and_in_process_state",
    "task": "TELEMETRY-PAPER-ACCOUNT-HISTORY-READ-FAILURE-DIAGNOSABLE-20261204",
