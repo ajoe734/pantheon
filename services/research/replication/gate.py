@@ -1085,6 +1085,11 @@ class ReplicationGate:
             # in the artifact (and so in the backtest), but there is no selection left
             # to contribute, so the screen-contribution comparison does not apply.
             return None
+        if artifact_screened and ReplicationGate._is_unmodified_default_screen(artifact):
+            # The code-owned default screen is eligibility plus an always-true step: it
+            # selects nothing, so the whole-boundary control would select the same
+            # symbols and the improvement is identically zero. Nothing to contribute.
+            return None
         bundle = backtest_eval.get("artifact_bundle")
         evidence_screened = isinstance(bundle, dict) and bool(bundle.get("candidate_pool_snapshots"))
         if not (artifact_screened or evidence_screened):
@@ -1093,6 +1098,51 @@ class ReplicationGate:
             artifact if artifact_screened else None,
             dataset if isinstance(dataset, dict) and dataset.get("candidate_pool_market") else None,
         )
+
+    @staticmethod
+    def _is_unmodified_default_screen(artifact: Dict[str, Any]) -> bool:
+        """Structurally validate the unmodified code-owned default market screen.
+
+        The expected form is produced by ``attach_default_market_screen`` itself, so the
+        two cannot drift. Screen id strings, flags and parameter names alone are not
+        trusted: the screen, its ``hc_default_*`` constants (parameter value and control)
+        and its declared input must all equal what the attach function writes.
+        """
+        try:
+            from services.source_ingestion.hypothesis_compiler import (
+                attach_default_market_screen,
+            )
+
+            logic = artifact["strategy_logic"]
+            params = artifact["parameters"]
+            controls = artifact["mutation_surface"]["controls"]
+            if not (
+                isinstance(logic, dict)
+                and isinstance(params, dict)
+                and isinstance(controls, list)
+            ):
+                return False
+            expected_logic: Dict[str, Any] = {}
+            expected_params: Dict[str, Any] = {"market": params.get("market", "TW")}
+            expected_controls: List[Any] = []
+            attach_default_market_screen(expected_logic, expected_params, expected_controls)
+            if logic.get("screen") != expected_logic["screen"]:
+                return False
+            declared = {
+                i.get("name"): i for i in logic.get("inputs", []) if isinstance(i, dict)
+            }
+            for inp in expected_logic["inputs"]:
+                if declared.get(inp["name"]) != inp:
+                    return False
+            for key, value in expected_params.items():
+                if key.startswith("hc_default_") and params.get(key) != value:
+                    return False
+            for control in expected_controls:
+                if control not in controls:
+                    return False
+            return True
+        except Exception:
+            return False
 
     @staticmethod
     def _is_registered_entry_only(artifact: Dict[str, Any]) -> bool:
@@ -1592,8 +1642,9 @@ class ReplicationGate:
                     criterion_id="real_backtest_validation",
                     passed=False,
                     evidence=(
-                        "Screen adds nothing out of sample after costs: dropped and candidate "
-                        f"re-registered as entry-only ({failure_reason})"
+                        "Screen adds nothing out of sample after costs: dropped, candidate "
+                        "refused; the entry-only variant is reported in "
+                        f"screen_contribution.re_registration only ({failure_reason})"
                         if dropped
                         else f"Screen contribution test could not be completed: {failure_reason}"
                     ),

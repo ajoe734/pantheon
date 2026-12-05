@@ -1,0 +1,253 @@
+{
+  "task_id": "BFF-COCKPIT-SECTION-PARALLEL-READS-20261202",
+  "owner": "Codex",
+  "reviewer": "Claude",
+  "source_state": "ready_for_independent_review",
+  "delivery_state": null,
+  "scope": "RC3 WP3.4 cockpit independent-section scheduling; no hosted access",
+  "base_commit": "ec057cff344905f2e1b3b92a363765a96c54dfa5",
+  "before": {
+    "command": "COCKPIT_EXPECT_SERIAL_START=1 timeout 90s /tmp/bff-ledger-reuse-venv/bin/python -m pytest -q -s services/control-plane/bff/tests/test_cockpit_section_start_order.py",
+    "exit_code": 0,
+    "result": "1 passed before runtime changes",
+    "trace": [
+      "runtime_health:start",
+      "runtime_health:finish",
+      "operator_home:start",
+      "operator_home:finish",
+      "trading_pulse:start",
+      "trading_pulse:finish",
+      "today:start",
+      "today:finish",
+      "attention:start",
+      "attention:finish",
+      "human_inbox:start",
+      "human_inbox:finish",
+      "alerts:start",
+      "alerts:finish",
+      "anomalies:start",
+      "anomalies:finish"
+    ]
+  },
+  "implementation": {
+    "independent": [
+      "runtime_health",
+      "trading_pulse",
+      "human_inbox",
+      "alerts",
+      "anomalies"
+    ],
+    "dependencies": {
+      "operator_home": [
+        "runtime_health"
+      ],
+      "today": [
+        "trading_pulse"
+      ],
+      "attention": [
+        "runtime_health",
+        "trading_pulse"
+      ]
+    },
+    "executor_boundary": "Composite sections run only in bff-cockpit-section; nested leaf submissions use the existing bff-health-owner-read executor. No section waits inside the leaf executor.",
+    "deadline": "Context copies share request cache and caller/tenant/deadline. Pending sections are cancelled on exit; expired queued sections skip reads and late nonmandatory publications are discarded. Synchronous transports must cooperate with their existing deadline; Python threads cannot forcibly stop arbitrary noncooperating code. Pulse source-batch and telemetry joins use remaining deadline and cancel queued futures; batches after expiry are not submitted. Inbox contributor grace is capped by the enclosing request deadline without changing its default.",
+    "timeout_classification": "A coordinator TimeoutError is read_timeout, preserving partial_composition and completed-section surfaces, rather than read_error."
+  },
+  "runtime_budget": {
+    "cockpit_default_seconds": 3.0,
+    "other_read_defaults": "unchanged",
+    "uvicorn_process_model_and_workers": "unchanged",
+    "new_executor_max_threads": 40,
+    "existing_owner_executor_max_threads": 16,
+    "executor_lifetime": "one lazy process-wide pool, reused until interpreter shutdown; no polling or per-request pools",
+    "local_idle_thread_measurement": {
+      "before_first_eight_request_batch": 4,
+      "after": 41,
+      "explanation": "Final core run: the order test had already started three section workers. Eight-request barriers grow the pool to 40; after the test leaf pool is joined there are 40 section threads plus the main thread. These are local pytest counts, not hosted BFF counts."
+    },
+    "hosted_idle_thread_count_before": 71,
+    "hosted_idle_thread_count_after": null,
+    "hosted_before_source": "Operator task brief, 2026-12-02 20:39Z–20:42Z, 60 s idle: 3.93 CPU s / 71 threads, largest thread 0.43 s.",
+    "writers": 0,
+    "recurring_jobs": 0,
+    "new_services": 0,
+    "new_caches": 0,
+    "persistent_growth_per_day_bytes": 0,
+    "persistent_size_and_count": 0,
+    "persistent_cap_bytes": 0,
+    "cleanup": "Request futures/progress are released after the request; no retained writer requiring storage-manifest registration.",
+    "new_composite_futures_per_request_max": 8
+  },
+  "validation": [
+    {
+      "command": "timeout 90s /tmp/bff-ledger-reuse-venv/bin/python -m pytest -q services/control-plane/bff/tests/test_cockpit_section_start_order.py services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_trading_pulse_snapshot_freshness.py services/control-plane/bff/tests/test_bff_b3_trading_pulse.py services/control-plane/bff/tests/test_management_read_budget.py",
+      "result": "135 passed, 12 warnings, 77.92 s",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 300s /tmp/bff-ledger-reuse-venv/bin/python -m pytest -q services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py services/control-plane/bff/tests/test_cockpit_idle_and_routes_cpu.py services/control-plane/bff/tests/test_cockpit_fanout_cpu.py services/control-plane/bff/tests/test_cockpit_section_start_order.py services/control-plane/bff/tests/test_bff_test_architecture.py::test_no_global_monkeypatching_in_migrated_suites",
+      "result": "36 passed, 3 warnings, 161.61 s",
+      "exit_code": 0
+    },
+    {
+      "command": "timeout 180s /tmp/bff-ledger-reuse-venv/bin/python -m pytest -q services/control-plane/bff/tests/test_event_loop_owner_reads_guard.py services/control-plane/bff/tests/test_bff_test_architecture.py services/control-plane/bff/tests/test_cockpit_fanout_cpu.py::test_payloads_match_uncached_copying_and_fastapi_encoding scripts/test_auto_deploy_dev_pair.py::test_repository_readers_are_covered_by_build_input_inventory",
+      "result": "45 passed, 1 failed, 123 warnings, 164.37 s before fixing the new parity test domain-class mutation. All five event-loop tests, the build-input inventory and old fanout parity passed. The sole failing global-monkeypatch guard passed after the instance-injection correction in the final 36-test batch.",
+      "exit_code": 1,
+      "resolved_by": "Final 36-test batch above; no architecture guard was weakened."
+    },
+    {
+      "command": "git diff --check",
+      "result": "passed",
+      "exit_code": 0
+    }
+  ],
+  "test_changes": {
+    "existing_assertions": "No existing assertion weakened or removed; cockpit failure classification adds builtin TimeoutError; probe assertions explicitly require all six exact paths.",
+    "fixture_transport": "HostedScaleOwnerServer used ThreadingHTTPServer with the Python 3.12 default five-slot TCP listen backlog, despite its docstring claiming no five-slot bottleneck. Concurrent cold sections caused connection timeouts and variable inbox counts (4/7/9). A test-only subclass sets request_queue_size=128 on the single socket that emulates all owners; production budgets and owners are unchanged. The older fanout/idle fixture also represented every owner with serial HTTPServer handlers and a five-slot backlog; its fixture now uses ThreadingHTTPServer with backlog 128. Neither fixture changes row shapes or production code/timeout defaults.",
+    "new_tests": "Event recorder runs before in explicit serial baseline mode and after by default. Eight-request full/deadline barriers exercise real health fanout and pulse batch/telemetry nesting on 16 blocked leaf workers, context propagation, queued deadline skips and cleanup. Full HTTP body parity includes the inbox on 173 personas, 172 bindings, 4 large incidents, 3 approvals and 2 reviews; existing stable timestamp/snapshot-id normalization only. A deterministic queued-Future test proves batch/telemetry joins receive remaining deadline, cancel queued futures and do not submit later batches after expiry. The reference composer is injected into a fixture-owned service instance; no production domain-class monkeypatch or architecture allowlist exception is used."
+  },
+  "hosted_acceptance": {
+    "status": "pending_operator_acceptance",
+    "worker_executed_hosted_reads": false,
+    "probe": "COCKPIT_AUTHORIZATION=<existing read-only session> python tests/test_cockpit_idle_and_routes_cpu.py --pid <bff-pid> --base-url <current-bff-origin>",
+    "required": [
+      "60-second idle CPU and per-thread split plus thread count",
+      "10 rounds 20 seconds apart of six concurrent GETs, all HTTP 200, no cockpit read_timeout surface",
+      "median slowest GET < 4.0 s and median summed BFF CPU < 3.5 s",
+      "cold solo latency/CPU for cockpit, health, home, trading-pulse, human-inbox and alerts before/after",
+      "first Root crawl has no failed read on control-room/cockpit/trading-pulse and trading-pulse-operator passes"
+    ],
+    "baseline_solo_cockpit_ms": 2767,
+    "baseline_solo_cockpit_cpu_seconds": 0.94,
+    "baseline_section_routes": {
+      "health": [
+        799,
+        0.43
+      ],
+      "home": [
+        737,
+        0.27
+      ],
+      "trading_pulse": [
+        1844,
+        0.6
+      ],
+      "human_inbox": [
+        731,
+        0.36
+      ],
+      "alerts": [
+        896,
+        0.14
+      ]
+    },
+    "required_gate_change": false,
+    "round_three_AC6": "Satisfied only after the operator records this task hosted measurement on both tasks, not by local tests."
+  },
+  "residual_findings_outside_scope": [
+    {
+      "finding": "Trading-pulse standalone cost 1844 ms / 0.60 CPU s in operator measurement; section scheduling does not reduce the route projection cost.",
+      "owner": "RC3 WP3.4 cockpit coordinator f4c32790 / chain owner 52a1dacf",
+      "disposition": "Retain for hosted measurement; no separate symptom fix in this task."
+    },
+    {
+      "finding": "Consultation list_proposals read_timeout residual (RC1 WP1.2) is unchanged.",
+      "owner": "RC1 WP1.2 owning work package",
+      "disposition": "Record in review handoff and retain owner follow-up if it blocks hosted bound."
+    },
+    {
+      "finding": "The test inventory summary predates this task: origin/dev 900169d0f declares 408 files and 129 router files but contains 418 entries including 140 router entries. This task adds exactly one entry and increments the existing summaries once, preserving the pre-existing discrepancy.",
+      "owner": "RC3 WP3.4 coordinator f4c32790 / BFF test architecture owner",
+      "disposition": "Residual handoff for owning class assessment; no unrelated inventory recount or guard change in this task."
+    },
+    {
+      "finding": "Reviewer reports eight combined-batch failures in the cockpit fanout/hosted-scale/idle files on both source base and previous head, passing in isolation. The refreshed head passes all three unchanged files in separate bounded processes (10/8/12 tests).",
+      "owner": "RC3 WP3.4 cockpit coordinator / BFF fixture isolation owner",
+      "disposition": "Retain the base-reproduced fixture-isolation finding for owning-class triage; no assertion, timeout or guard relaxed."
+    }
+  ],
+  "review_base_commit": "900169d0f",
+  "intermediate_validation": [
+    {
+      "result": "1 failed, 148 passed in 218.17 s",
+      "failure": "Hosted-shape inbox returned 7 instead of 9 rows before correcting the fixture TCP backlog."
+    },
+    {
+      "result": "1 failed, 29 passed in 183.62 s",
+      "failure": "Old serial fanout fixture complete-body parity diverged under parallel owner connections. Resolved by concurrent test handlers/backlog; the original assertion passes in the final 36-test batch."
+    }
+  ],
+  "independent_review": {
+    "reviewer": "Claude",
+    "status": "pending",
+    "model_family_independence": "Owner Codex; canonical assigned reviewer Claude is a different model family.",
+    "previous_head": "c826a29a1436b4820794e95f786fb9a19629e96c",
+    "previous_review": "Canonical reviewer Claude found no source defects but reopened because PR #8287 conflicted with dev; this is not formal approval of the refreshed head."
+  },
+  "functional_acceptance": {
+    "AC1": "Pass: same event recorder run before runtime changes in serial baseline mode and after in default parallel mode; traces preserve all dependency finishes before consumer starts.",
+    "AC2": "Pass: independent starts and dependency graph; complete 173-persona fixture HTTP body parity includes human inbox; existing completed-owner partial response tests pass.",
+    "AC3": "Pass for cooperative bounded owners: eight requests overlap 40 independent sections with 16 occupied leaf workers, all full/deadline responses are collected; no leaf-thread wait, no queued owner starts after logical expiry, all started fake sections/owners finish. Additional queued-Future tests prove pulse joins cancel at remaining deadline. Arbitrary noncooperating Python code cannot be forcibly interrupted by thread cancellation.",
+    "AC4": "Source pass: 3.0-second cockpit default and other defaults/process model unchanged; new section cap 40, existing leaf cap 16; local idle thread facts recorded. Hosted after thread count remains pending, no persistent writer/job/cache introduced.",
+    "AC5": "Pass: exact six default GET paths, body sizes and surface reason/status recording; injected read_timeout produces bounds_pass=false and exit 1. Probe stays optional and read-only.",
+    "AC6": "Pending operator hosted acceptance; no hosted, VM or SSH access used by this worker.",
+    "AC7": "Pass: task/state appended to existing RC3 WP3.4 cockpit row without opening a new root-cause class.",
+    "AC8": "Pass: no existing assertion weakened or deleted. Test-only transport concurrency/backlog corrections are explained above; timeout classification and exact six-path probe assertions add coverage."
+  },
+  "integration_rework": {
+    "date": "2026-12-03",
+    "method": "Merge current origin/dev without rewriting the published PR history.",
+    "anchor_commit": "a80079cf36b271fe3011c98cbbe876cd1ae917a0",
+    "conflict": "Only bff_test_architecture_inventory.json conflicted: retain both independent DECOUPLED entries for section-start ordering and data-source exclusion.",
+    "automatic_composition": "Preserve incoming inbox meetings last-good deadline handling, owner snapshot APIs and data-source connector exclusion unchanged. No new runtime implementation change in this rework.",
+    "review_state": "Await fresh exact-head independent review and canonical supervisor integration.",
+    "validation": [
+      {
+        "command": "timeout 240s .venv-pantheon/bin/python -m pytest -q services/control-plane/bff/tests/test_cockpit_section_start_order.py services/control-plane/bff/tests/test_bff_management_cockpit.py services/control-plane/bff/tests/test_trading_pulse_snapshot_freshness.py services/control-plane/bff/tests/test_bff_b3_trading_pulse.py services/control-plane/bff/tests/test_management_read_budget.py",
+        "result": "135 passed, 12 warnings in 80.16 s",
+        "exit_code": 0
+      },
+      {
+        "command": "timeout 240s .venv-pantheon/bin/python -m pytest -q services/control-plane/bff/tests/test_event_loop_owner_reads_guard.py services/control-plane/bff/tests/test_bff_test_architecture.py services/control-plane/bff/tests/test_cockpit_data_sources_exclude_test_connectors.py",
+        "result": "52 passed, 123 warnings in 150.26 s",
+        "exit_code": 0
+      },
+      {
+        "command": "timeout 240s .venv-pantheon/bin/python -m pytest -q services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py",
+        "result": "8 passed, 3 warnings in 90.92 s",
+        "exit_code": 0
+      },
+      {
+        "command": "timeout 240s .venv-pantheon/bin/python -m pytest -q services/control-plane/bff/tests/test_cockpit_fanout_cpu.py",
+        "result": "10 passed, 3 warnings in 112.77 s",
+        "exit_code": 0
+      },
+      {
+        "command": "timeout 240s .venv-pantheon/bin/python -m pytest -q services/control-plane/bff/tests/test_meetings_human_inbox.py",
+        "result": "52 passed, 3 warnings in 31.69 s",
+        "exit_code": 0
+      },
+      {
+        "command": "timeout 240s .venv-pantheon/bin/python -m pytest -q services/control-plane/bff/tests/test_cockpit_idle_and_routes_cpu.py",
+        "result": "12 passed, 3 warnings in 97.96 s",
+        "exit_code": 0
+      },
+      {
+        "command": "git diff --check",
+        "result": "passed",
+        "exit_code": 0
+      },
+      {
+        "command": "python3 scripts/git/check_commit_trailers.py --rev a80079cf3",
+        "result": "passed",
+        "exit_code": 0
+      },
+      {
+        "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+        "result": "passed; production +83/-49; tests +400/-9; docs/evidence +186/-1 before rework evidence update",
+        "exit_code": 0
+      }
+    ],
+    "python_environment": "Checkout-scoped .venv-pantheon provisioned by python3 scripts/dev/provision_python_distribution.py --dependency-python /tmp/bff-ledger-reuse-venv/bin/python --quiet (exit 0); no shared interpreter rebinding."
+  }
+}
