@@ -2885,6 +2885,34 @@ class PersonaToolBroker:
             proposal = _ProposalInput.model_validate(params)
         except ValidationError as exc:
             raise BrokerRefusal(422, "invalid_parameters", _validation_message(exc)) from exc
+        if proposal.kind == "tool_capability_request":
+            if run.get("purpose") != PURPOSE_DAILY_CYCLE:
+                raise BrokerRefusal(
+                    403,
+                    "tool_not_allowed_for_purpose",
+                    "tool_capability_request is permitted only in ordinary daily_cycle runs",
+                )
+            from services.persona.tool_capability_requests import (
+                scan_forbidden_capability_payload,
+                validate_tool_capability_proposal_parameters,
+            )
+            try:
+                validated_req = validate_tool_capability_proposal_parameters(proposal.parameters)
+                top_errors = scan_forbidden_capability_payload(
+                    {"reason": proposal.reason, "evidence_refs": proposal.evidence_refs},
+                    reject_identity_keys=False,
+                )
+                if top_errors:
+                    raise ValueError("; ".join(sorted(set(top_errors))))
+            except ValueError as exc:
+                raise BrokerRefusal(422, "invalid_parameters", str(exc)[:400]) from exc
+            bound_snapshot = str(run.get("snapshot_id") or "").strip()
+            if validated_req.snapshot_id and bound_snapshot and validated_req.snapshot_id != bound_snapshot:
+                raise BrokerRefusal(
+                    422,
+                    "snapshot_binding_mismatch",
+                    "request snapshot_id does not match this run's bound capability snapshot",
+                )
         cited = bool(proposal.case_file_item_ids)
         stated = bool((proposal.none_applicable_reason or "").strip())
         if cited == stated:

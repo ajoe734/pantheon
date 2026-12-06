@@ -2079,6 +2079,7 @@ def create_app(
     lesson_registrar: MemoryLessonRegistrar | None = None,
     lesson_rule_converter: Any | None = None,
     action_policy_resolver: Any | None = None,
+    tool_capability_request_owner: Any | None = None,
 ) -> FastAPI:
     persistent_owner = owner or build_persona_owner()
     governance_decision_verifier = (
@@ -2112,6 +2113,19 @@ def create_app(
     register_harness_routes(app, persistent_owner, active_harness)
     from services.persona.lesson_rule_proposals import build_lesson_rule_converter, register_lesson_rule_routes
     register_lesson_rule_routes(app, persistent_owner, lesson_rule_converter or build_lesson_rule_converter(active_harness))
+    from services.persona.tool_capability_requests import (
+        build_tool_capability_request_owner,
+        register_tool_capability_request_routes,
+    )
+    active_tool_capability_owner = (
+        tool_capability_request_owner
+        or build_tool_capability_request_owner(
+            persistent_owner,
+            capability_owner=persistent_capability_owner,
+        )
+    )
+    app.state.tool_capability_request_owner = active_tool_capability_owner
+    register_tool_capability_request_routes(app, active_tool_capability_owner)
 
     @app.get("/api/personas/{persona_id}/action-capability")
     def action_capability(

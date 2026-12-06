@@ -1500,6 +1500,34 @@ LESSON_RULE_TARGETS: Dict[str, str] = {
 LESSON_RULE_SUBJECT_FIELDS = ("proposal_kind", "lesson_ids", "case_file_id", "proposal_digest")
 TRADE_LESSON_CANDIDATE_TARGET = "trade_lesson_candidate"
 TRADE_LESSON_ENDORSEMENT_PURPOSE = "trade_lesson_endorsement"
+TOOL_CAPABILITY_REQUEST_TARGET = "tool_capability_request"
+
+
+def tool_capability_request_proposal_errors(body: Any) -> List[str]:
+    """Fail-closed shape check for Persona ToolCapabilityRequest governance proposals."""
+    from services.governance import approval_targets
+    target = str(getattr(body.target_type, "value", body.target_type))
+    if target != TOOL_CAPABILITY_REQUEST_TARGET:
+        return []
+    errors: List[str] = []
+    if not str(body.persona_id or "").strip():
+        errors.append("persona_id is required")
+    if str(getattr(body.risk_level, "value", body.risk_level)) not in ("medium", "high", "critical"):
+        errors.append("risk_level must be medium, high, or critical so an automated gate cannot decide")
+    if not str(body.proposal_content_digest or "").strip():
+        errors.append("proposal_content_digest is required")
+    subject = body.subject if isinstance(body.subject, dict) else {}
+    errors.extend(approval_targets.subject_errors(body.target_type, {"subject": subject}))
+    if subject.get("request_id") and str(subject.get("request_id")).strip() != body.target_id:
+        errors.append("subject.request_id must match target_id")
+    if subject.get("persona_id") and str(subject.get("persona_id")).strip() != str(body.persona_id or ""):
+        errors.append("subject.persona_id must match persona_id")
+    if (subject.get("content_digest")
+            and str(subject.get("content_digest")).strip() != str(body.proposal_content_digest or "")):
+        errors.append("subject.content_digest must match proposal_content_digest")
+    if body.proposal_id is not None and body.proposal_id != body.target_id:
+        errors.append("proposal_id must match target_id")
+    return errors
 
 
 def lesson_candidate_proposal_errors(body: Any) -> List[str]:
@@ -1559,7 +1587,11 @@ def _approval_command(operation, decision_id, body, authorization, idempotency_k
             raise HTTPException(403, 'Proposal owner and tenant must match verified principal')
         if body.expected_version != 0:
             raise HTTPException(409, 'Proposal expected_version must be zero')
-        rule_errors = lesson_rule_proposal_errors(body) + lesson_candidate_proposal_errors(body)
+        rule_errors = (
+            lesson_rule_proposal_errors(body)
+            + lesson_candidate_proposal_errors(body)
+            + tool_capability_request_proposal_errors(body)
+        )
         if rule_errors:
             raise HTTPException(422, '; '.join(rule_errors))
     elif role not in ctx.roles or body.actor_id != ctx.actor_id:

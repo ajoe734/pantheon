@@ -166,11 +166,14 @@ def surface_reasons(surface: HarnessSurface, script_root: Path) -> list[str]:
     return sorted(set(reasons))
 
 
+# Explicit approved learning fields per patch_type.
+# Guardrails (including allowed_tools and forbidden_solo_actions) are NEVER mutable via HarnessPatch;
+# tool-permission changes must go through ToolCapabilityRequest + Governance.
 PATCH_FIELDS = {
     "route_policy": {"identity_inputs"},
-    "behavior": {"identity_inputs", "guardrails"},
+    "behavior": {"identity_inputs"},
     "consult_policy": {"consult_policy"},
-    "tool_profile": {"guardrails", "tool_guidance"},
+    "tool_profile": {"tool_guidance"},
     "memory": {"memory_retrieval_policy"},
     "memory_policy": {"memory_retrieval_policy"},
     "skill": {"skills"},
@@ -178,16 +181,184 @@ PATCH_FIELDS = {
     "threshold": {"cycle_thresholds"},
 }
 
+APPROVED_LEARNING_NESTED_KEYS: dict[str, frozenset[str]] = {
+    "consult_policy": frozenset({"action", "required_roles"}),
+    "skills": frozenset({"name", "trigger", "scripts", "guidance"}),
+    "workflow": frozenset({"cadence_seconds", "steps"}),
+    "cycle_thresholds": frozenset({"minimum_evidence_count", "minimum_confidence"}),
+    "memory_retrieval_policy": frozenset({"scopes", "max_items", "minimum_confidence"}),
+}
+
+_HARNESS_PERMISSION_KEYS = frozenset({
+    "guardrails",
+    "allowed_tools",
+    "tool_allow",
+    "tool_profile",
+    "tool_profile_id",
+    "allowlist",
+    "deny",
+    "profile_patch",
+    "profile_revision",
+    "permissions",
+    "live_permissions",
+})
+
+_HARNESS_FORBIDDEN_SECURITY_KEYS = frozenset({
+    "sandbox",
+    "sandbox_mode",
+    "credential",
+    "credentials",
+    "secret",
+    "secrets",
+    "api_key",
+    "private_key",
+    "token",
+    "auth_token",
+    "password",
+    "tenant_id",
+    "tenant_scope",
+    "governance",
+    "governance_decision",
+    "governance_decision_id",
+    "approval",
+    "approval_decision",
+    "approval_override",
+    "execution_authority",
+    "environment",
+    "environment_ceiling",
+    "risk_limits",
+    "capital_limits",
+    "runtime_binding",
+    "shell",
+    "exec",
+    "order",
+})
+
+
+def _scan_harness_nested_keys(value: Any, *, depth: int = 0) -> list[str]:
+    reasons: list[str] = []
+    if isinstance(value, dict):
+        for raw_key, nested in value.items():
+            key = str(raw_key).strip().lower()
+            if key in _HARNESS_PERMISSION_KEYS:
+                reasons.append("use_tool_capability_request")
+                reasons.append("immutable_or_wrong_patch_surface")
+            elif key in _HARNESS_FORBIDDEN_SECURITY_KEYS:
+                reasons.append("forbidden_nested_harness_field")
+                reasons.append("immutable_or_wrong_patch_surface")
+            reasons.extend(_scan_harness_nested_keys(nested, depth=depth + 1))
+    elif isinstance(value, list):
+        for item in value:
+            reasons.extend(_scan_harness_nested_keys(item, depth=depth + 1))
+    return reasons
+
+
+def validate_harness_learning_change(patch_type: str, proposed_change: dict[str, Any]) -> list[str]:
+    """Validate top-level and nested proposed_change keys against approved learning fields only."""
+    if patch_type not in PATCH_FIELDS:
+        return ["immutable_or_wrong_patch_surface"]
+    if not isinstance(proposed_change, dict) or not proposed_change:
+        return ["invalid_candidate_schema"]
+
+    reasons = _scan_harness_nested_keys(proposed_change)
+    allowed_top = PATCH_FIELDS[patch_type]
+    extra_top = set(proposed_change) - allowed_top
+    if extra_top:
+        reasons.append("immutable_or_wrong_patch_surface")
+        if any(str(k).strip().lower() in _HARNESS_PERMISSION_KEYS for k in extra_top):
+            reasons.append("use_tool_capability_request")
+
+    for field_name, val in proposed_change.items():
+        if field_name not in allowed_top:
+            continue
+        if field_name == "identity_inputs":
+            if not isinstance(val, list) or not val or not all(isinstance(x, str) for x in val):
+                reasons.append("invalid_candidate_schema")
+        elif field_name == "tool_guidance":
+            if not isinstance(val, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in val.items()):
+                reasons.append("invalid_candidate_schema")
+        elif field_name == "consult_policy":
+            if not isinstance(val, list):
+                reasons.append("invalid_candidate_schema")
+            else:
+                for item in val:
+                    if not isinstance(item, dict) or not set(item).issubset(APPROVED_LEARNING_NESTED_KEYS["consult_policy"]):
+                        reasons.append("invalid_candidate_schema")
+                    else:
+                        try:
+                            ConsultTrigger.model_validate(item)
+                        except ValidationError:
+                            reasons.append("invalid_candidate_schema")
+        elif field_name == "skills":
+            if not isinstance(val, list):
+                reasons.append("invalid_candidate_schema")
+            else:
+                for item in val:
+                    if not isinstance(item, dict) or not set(item).issubset(APPROVED_LEARNING_NESTED_KEYS["skills"]):
+                        reasons.append("invalid_candidate_schema")
+                    else:
+                        try:
+                            Skill.model_validate(item)
+                        except ValidationError:
+                            reasons.append("invalid_candidate_schema")
+        elif field_name == "workflow":
+            if not isinstance(val, dict) or not set(val).issubset(APPROVED_LEARNING_NESTED_KEYS["workflow"]):
+                reasons.append("invalid_candidate_schema")
+            else:
+                try:
+                    Workflow.model_validate(val)
+                except ValidationError:
+                    reasons.append("invalid_candidate_schema")
+        elif field_name == "cycle_thresholds":
+            if not isinstance(val, dict) or not set(val).issubset(APPROVED_LEARNING_NESTED_KEYS["cycle_thresholds"]):
+                reasons.append("invalid_candidate_schema")
+            else:
+                try:
+                    CycleThresholds.model_validate(val)
+                except ValidationError:
+                    reasons.append("invalid_candidate_schema")
+        elif field_name == "memory_retrieval_policy":
+            if not isinstance(val, dict) or not set(val).issubset(APPROVED_LEARNING_NESTED_KEYS["memory_retrieval_policy"]):
+                reasons.append("invalid_candidate_schema")
+            else:
+                try:
+                    RetrievalPolicy.model_validate(val)
+                except ValidationError:
+                    reasons.append("invalid_candidate_schema")
+
+    return sorted(set(reasons))
+
 
 def precheck(base: HarnessSurface, patch: PersonaPatch, script_root: Path = REPOSITORY_ROOT) -> tuple[HarnessSurface | None, list[str]]:
-    """Full component replacement: omitted nested restrictions cannot disappear."""
-    if not set(patch.proposed_change).issubset(PATCH_FIELDS[patch.patch_type]):
-        return None, ["immutable_or_wrong_patch_surface"]
+    """Full component replacement restricted strictly to approved learning fields."""
+    learning_reasons = validate_harness_learning_change(patch.patch_type, patch.proposed_change)
+    if "guardrails" in patch.proposed_change:
+        # Guardrails (allowed_tools, forbidden_solo_actions) are never mutable via HarnessPatch.
+        # Keep granular diagnostic codes alongside the capability-request redirect.
+        raw_guardrails = patch.proposed_change.get("guardrails")
+        diag = list(learning_reasons)
+        diag.append("use_tool_capability_request")
+        try:
+            attempted = Guardrails.model_validate(raw_guardrails)
+            if not set(attempted.allowed_tools).issubset(base.guardrails.allowed_tools):
+                diag.append("new_tool_permission")
+            if not set(base.guardrails.forbidden_solo_actions).issubset(attempted.forbidden_solo_actions):
+                diag.append("removed_forbidden_solo_action")
+        except ValidationError:
+            diag.append("invalid_candidate_schema")
+        return None, sorted(set(diag))
+    if learning_reasons:
+        return None, learning_reasons
     try:
         candidate = HarnessSurface.model_validate({**base.model_dump(), **patch.proposed_change})
     except ValidationError:
         return None, ["invalid_candidate_schema"]
     reasons = surface_reasons(candidate, script_root)
+    if "tool_guidance_outside_allowed_tools" in reasons:
+        reasons.append("use_tool_capability_request")
+    if candidate.guardrails != base.guardrails:
+        reasons.append("use_tool_capability_request")
+        reasons.append("immutable_or_wrong_patch_surface")
     if not set(candidate.guardrails.allowed_tools).issubset(base.guardrails.allowed_tools):
         reasons.append("new_tool_permission")
     if not set(base.guardrails.forbidden_solo_actions).issubset(candidate.guardrails.forbidden_solo_actions):

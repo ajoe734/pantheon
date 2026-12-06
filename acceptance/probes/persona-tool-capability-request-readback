@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+# acceptance-owner: PERSONA-TOOL-P1-A-20261201
+"""Read-only hosted acceptance probe for Persona ToolCapabilityRequest + independent Governance readback.
+
+Performs strictly HTTP GET reads against the Persona owner and Governance owner.
+Never mutates personas, profiles, snapshots, requests, or governance decisions.
+
+Environment variables (when invoked as a CLI):
+  PANTHEON_PERSONA_API_URL        Base URL of the Persona owner service
+  PANTHEON_PERSONA_READ_TOKEN     Read-only JWT/token for Persona owner
+  PANTHEON_GOVERNANCE_API_URL     Base URL of the Governance service
+  PANTHEON_GOVERNANCE_READ_TOKEN  Read-only JWT/token for Governance service
+  PANTHEON_PROBE_TENANT_ID        Target tenant_id
+  PANTHEON_PROBE_PERSONA_ID       Target ordinary persona_id
+  PANTHEON_PROBE_REQUEST_ID       Optional specific request_id (defaults to newest listed request)
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+from typing import Any, Callable, Mapping
+from urllib.parse import quote
+from urllib.request import Request, urlopen
+
+SEVEN_GAP_TYPES = frozenset({
+    "existing_tool_permission",
+    "worker_activation",
+    "missing_mcp_facade",
+    "adapter_gap",
+    "source_or_entitlement_gap",
+    "underlying_oss_gap",
+    "one_off_research_compute",
+})
+
+
+def _http_get_json(url: str, headers: Mapping[str, str], *, timeout: float = 10.0) -> dict[str, Any]:
+    req = Request(url, headers={**dict(headers), "Accept": "application/json"}, method="GET")
+    with urlopen(req, timeout=timeout) as resp:
+        raw = resp.read(1048577)
+        if len(raw) > 1048576:
+            raise ValueError("response_budget_exceeded")
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("response_not_object")
+        return data
+
+
+def verify_readback(
+    *,
+    persona_get: Callable[[str], dict[str, Any]],
+    governance_get: Callable[[str], dict[str, Any]],
+    tenant_id: str,
+    persona_id: str,
+    request_id: str | None = None,
+) -> dict[str, Any]:
+    """Read-only verification of Persona owner request + independent Governance readback."""
+    failures: list[str] = []
+    report: dict[str, Any] = {
+        "probe": "persona-tool-capability-request-readback",
+        "passed": False,
+        "tenant_id": tenant_id,
+        "persona_id": persona_id,
+        "request_id": request_id,
+        "governance_decision_id": None,
+        "content_digest": None,
+        "capability_gap_type": None,
+        "failures": failures,
+    }
+    if not tenant_id or not persona_id:
+        failures.append("tenant_and_persona_required")
+        return report
+
+    try:
+        if request_id:
+            req_record = persona_get(f"/api/personas/{quote(persona_id, safe='')}/tool-capability-requests/{quote(request_id, safe='')}")
+        else:
+            listed = persona_get(f"/api/personas/{quote(persona_id, safe='')}/tool-capability-requests?limit=1")
+            items = listed.get("requests") if isinstance(listed, Mapping) else None
+            if not isinstance(items, list) or not items:
+                failures.append("no_tool_capability_requests_found")
+                return report
+            req_record = items[0]
+            request_id = str(req_record.get("request_id") or "").strip()
+            report["request_id"] = request_id
+    except Exception as exc:
+        failures.append(f"persona_owner_read_failed:{type(exc).__name__}")
+        return report
+
+    if req_record.get("tenant_id") != tenant_id or req_record.get("persona_id") != persona_id:
+        failures.append("owner_scope_mismatch")
+    if req_record.get("run_purpose") != "daily_cycle":
+        failures.append("run_purpose_not_daily_cycle")
+    gap_type = str((req_record.get("request") or {}).get("capability_gap_type") or "")
+    report["capability_gap_type"] = gap_type
+    if gap_type not in SEVEN_GAP_TYPES:
+        failures.append("invalid_capability_gap_type")
+    digest = str(req_record.get("content_digest") or "")
+    report["content_digest"] = digest
+    if len(digest) != 64:
+        failures.append("content_digest_invalid")
+    decision_id = str(req_record.get("governance_decision_id") or "").strip()
+    report["governance_decision_id"] = decision_id
+    if not decision_id:
+        failures.append("governance_decision_id_missing")
+        return report
+
+    try:
+        gov_record = governance_get(f"/api/governance/approvals/{quote(decision_id, safe='')}")
+    except Exception as exc:
+        failures.append(f"governance_readback_failed:{type(exc).__name__}")
+        return report
+
+    if gov_record.get("decision_id") != decision_id:
+        failures.append("governance_decision_id_mismatch")
+    if gov_record.get("tenant_id") != tenant_id:
+        failures.append("governance_tenant_mismatch")
+    if gov_record.get("target_type") != "tool_capability_request":
+        failures.append("governance_target_type_mismatch")
+    if gov_record.get("target_id") != req_record.get("request_id"):
+        failures.append("governance_target_id_mismatch")
+    if str(gov_record.get("target_version") or "") != str(req_record.get("version") or ""):
+        failures.append("governance_target_version_mismatch")
+    if gov_record.get("persona_id") != persona_id:
+        failures.append("governance_persona_mismatch")
+    if gov_record.get("proposal_content_digest") != digest:
+        failures.append("governance_digest_mismatch")
+    if gov_record.get("decision") is None and req_record.get("profile_changed") is not False:
+        failures.append("profile_changed_before_approval")
+
+    report["governance_decision_state"] = gov_record.get("decision_state")
+    report["owner_status"] = req_record.get("status")
+    report["passed"] = len(failures) == 0
+    return report
+
+
+def main() -> int:
+    persona_base = (os.getenv("PANTHEON_PERSONA_API_URL") or "").strip().rstrip("/")
+    persona_tok = (os.getenv("PANTHEON_PERSONA_READ_TOKEN") or "").strip()
+    gov_base = (os.getenv("PANTHEON_GOVERNANCE_API_URL") or "").strip().rstrip("/")
+    gov_tok = (os.getenv("PANTHEON_GOVERNANCE_READ_TOKEN") or "").strip()
+    tenant_id = (os.getenv("PANTHEON_PROBE_TENANT_ID") or "").strip()
+    persona_id = (os.getenv("PANTHEON_PROBE_PERSONA_ID") or "").strip()
+    request_id = (os.getenv("PANTHEON_PROBE_REQUEST_ID") or "").strip() or None
+
+    if not (persona_base and persona_tok and gov_base and gov_tok and tenant_id and persona_id):
+        print(json.dumps({
+            "probe": "persona-tool-capability-request-readback",
+            "passed": False,
+            "failures": ["probe_env_incomplete"],
+        }, indent=2))
+        return 2
+
+    report = verify_readback(
+        persona_get=lambda path: _http_get_json(
+            persona_base + path,
+            {"Authorization": f"Bearer {persona_tok}", "X-Tenant-Id": tenant_id},
+        ),
+        governance_get=lambda path: _http_get_json(
+            gov_base + path,
+            {"Authorization": f"Bearer {gov_tok}"},
+        ),
+        tenant_id=tenant_id,
+        persona_id=persona_id,
+        request_id=request_id,
+    )
+    print(json.dumps(report, indent=2, sort_keys=True))
+    return 0 if report["passed"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
