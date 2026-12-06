@@ -898,3 +898,70 @@ def test_research_readonly_tool_profile_validator_revision_and_soul():
     assert "MEMORY.md" not in spec.soul
     assert "NO native filesystem `read`" in spec.soul
     assert "NO proposal submission" in spec.soul
+
+
+def test_p0c_native_tool_search_and_research_child_profiles_and_soul():
+    import pytest
+    # 1. Versioned v3 ordinary native profile includes P0-A verified embedded search & subagent tools.
+    native_policy = sync.persona_agent_runtime_policy(enable_native_search_and_subagent=True)
+    native_tools = native_policy["tools"]
+    assert set(sync.NATIVE_TOOL_SEARCH_TOOLS) <= set(native_tools["allow"])
+    assert set(sync.NATIVE_SUBAGENT_TOOLS) <= set(native_tools["allow"])
+    assert native_tools["toolSearch"] == {"mode": "tools"}
+    assert native_tools["exec"]["security"] == "deny"
+    assert sync.persona_tool_profile_revision(native_tools).startswith(
+        f"{sync.PERSONA_NATIVE_TOOL_PROFILE_REVISION}:"
+    )
+    sync.assert_persona_agent_tool_profile(native_tools, allow_native=True)
+    with pytest.raises(ValueError, match="persona_agent_tool_profile_forbidden_tool"):
+        sync.assert_persona_agent_tool_profile(native_tools, allow_native=False)
+    with pytest.raises(ValueError, match="persona_agent_tool_profile_invalid_tool_search_mode"):
+        sync.assert_persona_agent_tool_profile({**native_tools, "toolSearch": {"mode": "code"}})
+
+    # 2. Approved read-only research child profile: snapshot + read-only search only, depth-1 lock.
+    child_policy = sync.persona_research_child_runtime_policy()
+    child_tools = child_policy["tools"]
+    assert set(child_tools["allow"]) == {
+        sync.PERSONA_CAPABILITY_SNAPSHOT_TOOL,
+        *sync.NATIVE_TOOL_SEARCH_TOOLS,
+    }
+    assert {
+        "read",
+        "exec",
+        "write",
+        sync.PERSONA_PROPOSAL_TOOL,
+        sync.PERSONA_MEMORY_RECALL_TOOL,
+        sync.PERSONA_MENTAL_MODEL_READ_TOOL,
+        *sync.NATIVE_SUBAGENT_TOOLS,
+    } <= set(child_tools["deny"])
+    assert sync.persona_tool_profile_revision(child_tools).startswith(
+        f"{sync.PERSONA_RESEARCH_CHILD_PROFILE_REVISION}:"
+    )
+    sync.assert_persona_research_child_tool_profile(child_tools)
+    for bad_child in (
+        {**child_tools, "allow": [*child_tools["allow"], "sessions_spawn"]},
+        {**child_tools, "allow": [*child_tools["allow"], "read"]},
+        {**child_tools, "allow": [*child_tools["allow"], sync.PERSONA_PROPOSAL_TOOL]},
+        {**child_tools, "deny": [d for d in child_tools["deny"] if d != "sessions_spawn"]},
+        {**child_tools, "exec": {"security": "allow"}},
+    ):
+        with pytest.raises(ValueError):
+            sync.assert_persona_research_child_tool_profile(bad_child)
+
+    # 3. Dedicated read-only child workspace & SOUL vs ordinary SOUL guidance.
+    child_spec = sync.desired_agent_spec(
+        {
+            "persona_id": "persona-research-child-alpha",
+            "name": "Alpha Research Child",
+            "mandate": "Bounded diagnostic read-only research",
+            "tenant_id": "tenant-alpha",
+        },
+        profile_scope="research_child",
+    )
+    assert child_spec.workspace == f"{sync.PERSONA_WORKSPACE_ROOT}/research-child/persona-research-child-alpha"
+    assert "profile_scope=research_child" in child_spec.soul
+    assert "NO nested `sessions_spawn`/`sessions_yield`" in child_spec.soul
+    assert "NO proposal submission" in child_spec.soul
+
+    ordinary_soul = sync.build_persona_soul({"persona_id": "persona-alpha", "name": "Alpha", "mandate": "M"})
+    assert "tool_search" in ordinary_soul and "sessions_spawn" in ordinary_soul and "announce" in ordinary_soul

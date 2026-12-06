@@ -28,6 +28,17 @@ export const TOOL_CAPABILITY_SNAPSHOT = "persona_capability_snapshot";
 export const TOOL_PROPOSAL = "persona_proposal_submit";
 export const PANTHEON_TOOLS = [TOOL_RECALL, TOOL_MENTAL_MODEL, TOOL_CAPABILITY_SNAPSHOT, TOOL_PROPOSAL] as const;
 export type PantheonTool = (typeof PANTHEON_TOOLS)[number];
+export const NATIVE_TOOL_SEARCH_TOOLS = ["tool_search", "tool_describe", "tool_call"] as const;
+export const NATIVE_SUBAGENT_TOOLS = ["sessions_spawn", "sessions_yield"] as const;
+export const NATIVE_GOVERNED_TOOLS = new Set<string>([
+  "read",
+  ...NATIVE_TOOL_SEARCH_TOOLS,
+  ...NATIVE_SUBAGENT_TOOLS,
+]);
+const NATIVE_DYNAMIC_AUTH_TOOLS = new Set<string>([
+  ...NATIVE_TOOL_SEARCH_TOOLS,
+  ...NATIVE_SUBAGENT_TOOLS,
+]);
 // Mirrored with broker MAX_CAPABILITY_CURSOR_CHARS (constant-length HMAC-bound cursor <= ~240 ASCII chars).
 export const MAX_CAPABILITY_CURSOR_CHARS = 512;
 export const PLUGIN_RUNTIME_TTL_MS = 300_000;
@@ -60,6 +71,14 @@ const SINGLE_TOOL_DENIAL_REASONS = new Set([
   "memory_unreachable",
   "memory_unavailable",
   "persona_mismatch",
+  "tool_call_target_required",
+  "forbidden_tool_target",
+  "spawn_target_not_approved_research_child",
+  "cross_tenant_spawn_forbidden",
+  "child_depth_limit_exceeded",
+  "child_concurrency_limit_exceeded",
+  "child_tool_outside_intersection",
+  "child_scope_intersection_empty",
 ]);
 
 const NON_PERSONA_AGENT_REASONS = new Set([
@@ -425,7 +444,14 @@ export function createPlugin(deps: PluginDeps = {}) {
   const observedPersonaSessionKeys = new Set<string>();
   const personaSessions = new Map<
     string,
-    { tools: Set<string>; purpose?: string; allowNativeRead: boolean; deniedReason?: string; at: number }
+    {
+      tools: Set<string>;
+      nativeTools: Set<string>;
+      purpose?: string;
+      allowNativeRead: boolean;
+      deniedReason?: string;
+      at: number;
+    }
   >();
 
   return {
@@ -526,15 +552,19 @@ export function createPlugin(deps: PluginDeps = {}) {
         tools: string[],
         purpose?: string,
         allowNativeRead?: boolean,
+        nativeTools?: string[],
       ): void {
         const key = sessionCacheKey(agentId, sessionKey);
         if (!key) return;
         rememberObservedPersona(agentId, sessionKey);
         const nativeReadAllowed =
-          typeof allowNativeRead === "boolean" ? allowNativeRead : purpose !== "research_readonly";
+          typeof allowNativeRead === "boolean"
+            ? allowNativeRead
+            : purpose !== "research_readonly" && purpose !== "research_child";
         personaSessions.delete(key);
         personaSessions.set(key, {
           tools: new Set(tools),
+          nativeTools: new Set(nativeTools ?? []),
           ...(purpose ? { purpose } : {}),
           allowNativeRead: nativeReadAllowed,
           at: now(),
@@ -558,6 +588,7 @@ export function createPlugin(deps: PluginDeps = {}) {
         personaSessions.delete(key);
         personaSessions.set(key, {
           tools: new Set(),
+          nativeTools: new Set(),
           ...(purpose ? { purpose } : {}),
           allowNativeRead: false,
           deniedReason: reason,
@@ -713,7 +744,8 @@ export function createPlugin(deps: PluginDeps = {}) {
               (!sessionKey && aKey && observedPersonaAgents.has(aKey)) ||
                 (!agentId && sKey && observedPersonaSessionKeys.has(sKey)),
             );
-            if (!known && !(tool === "read" && (isObservedPersonaSession || isMissingIdentityForObservedPersona))) {
+            const isNativeGoverned = NATIVE_GOVERNED_TOOLS.has(tool);
+            if (!known && !(isNativeGoverned && (isObservedPersonaSession || isMissingIdentityForObservedPersona))) {
               return undefined;
             }
             // Revocation, expiry, or owner/broker outage denials persist until trusted
@@ -724,12 +756,12 @@ export function createPlugin(deps: PluginDeps = {}) {
                 blockReason: `persona session denied (${known.deniedReason}): tool ${tool} is blocked until reauthorized`,
               };
             }
-            // Native read on known (or llm_input-observed) persona runs must never trust an old
-            // allowNativeRead=true indefinitely: explicit restrictions stay blocked until trusted
-            // reauthorization, and otherwise current owner authority is verified through /authorize
-            // (failing closed when host identity is missing or authority is unverifiable).
-            if (tool === "read") {
-              if (known && !known.allowNativeRead) {
+            // Native governed tools (read, native Tool Search, native subagent spawn/yield)
+            // on known or llm_input-observed persona runs always verify current owner/purpose
+            // authority through /authorize so concurrent daily_cycle vs panel_interpretation
+            // sessions never cross-contaminate across cold or warm caches.
+            if (isNativeGoverned) {
+              if (tool === "read" && known && !known.allowNativeRead) {
                 return { block: true, blockReason: `tool ${tool} is outside the persona tool profile` };
               }
               const missing = [
@@ -767,6 +799,9 @@ export function createPlugin(deps: PluginDeps = {}) {
                 const allowedTools = Array.isArray(result["allowed_tools"])
                   ? (result["allowed_tools"] as unknown[]).map(String)
                   : (known ? [...known.tools] : []);
+                const allowedNativeTools = Array.isArray(result["allowed_native_tools"])
+                  ? (result["allowed_native_tools"] as unknown[]).map(String)
+                  : (known ? [...known.nativeTools] : []);
                 const purpose =
                   typeof result["purpose"] === "string" && result["purpose"].trim()
                     ? result["purpose"].trim()
@@ -774,10 +809,13 @@ export function createPlugin(deps: PluginDeps = {}) {
                 const allowNativeRead =
                   typeof result["allow_native_read"] === "boolean"
                     ? result["allow_native_read"]
-                    : purpose !== "research_readonly";
-                rememberSessionTools(agentId, sessionKey, allowedTools, purpose, allowNativeRead);
-                if (!allowNativeRead) {
+                    : purpose !== "research_readonly" && purpose !== "research_child";
+                rememberSessionTools(agentId, sessionKey, allowedTools, purpose, allowNativeRead, allowedNativeTools);
+                if (tool === "read" && !allowNativeRead) {
                   return { block: true, blockReason: `tool ${tool} is outside the persona tool profile` };
+                }
+                if (NATIVE_DYNAMIC_AUTH_TOOLS.has(tool) && !allowedNativeTools.includes(tool)) {
+                  return { block: true, blockReason: `tool ${tool} is not allowed for this persona session` };
                 }
                 return undefined;
               } catch (error) {
@@ -787,15 +825,14 @@ export function createPlugin(deps: PluginDeps = {}) {
                   return undefined;
                 }
                 if (SINGLE_TOOL_DENIAL_REASONS.has(reason)) {
-                  // Narrowing or pin-conflict on native read disables allowNativeRead for this
-                  // session (persisting past cache TTL until trusted reauthorization) without
-                  // poisoning other still-authorized Pantheon tools.
+                  const nextNative = known ? [...known.nativeTools].filter((t) => t !== tool) : [];
                   rememberSessionTools(
                     agentId,
                     sessionKey,
                     known ? [...known.tools] : [],
                     known?.purpose,
-                    false,
+                    tool === "read" ? false : known?.allowNativeRead,
+                    nextNative,
                   );
                 }
                 return { block: true, blockReason: `persona tool blocked: ${reason}` };
@@ -861,10 +898,13 @@ export function createPlugin(deps: PluginDeps = {}) {
               return { block: true, blockReason: "broker did not allow the call" };
             }
             const allowedTools = Array.isArray(result["allowed_tools"]) ? (result["allowed_tools"] as unknown[]).map(String) : [];
+            const allowedNativeTools = Array.isArray(result["allowed_native_tools"])
+              ? (result["allowed_native_tools"] as unknown[]).map(String)
+              : [];
             const purpose = typeof result["purpose"] === "string" && result["purpose"].trim() ? result["purpose"].trim() : undefined;
             const allowNativeRead =
               typeof result["allow_native_read"] === "boolean" ? result["allow_native_read"] : undefined;
-            rememberSessionTools(agentId, sessionKey, allowedTools, purpose, allowNativeRead);
+            rememberSessionTools(agentId, sessionKey, allowedTools, purpose, allowNativeRead, allowedNativeTools);
             return undefined;
           } catch (error) {
             // Handler error, timeout, refusal and unreachable broker all block (fail closed).

@@ -5698,3 +5698,215 @@ for await (const line of rl) {
         p_server.should_exit = True
         a_thread.join(timeout=10)
         p_thread.join(timeout=10)
+
+
+def test_p0c_native_tool_search_child_intersection_panel_isolation_and_restart_once_only_recovery(tmp_path):
+    from integrations.openclaw.persona_agent_sync import (
+        PERSONA_NATIVE_AGENT_TOOL_PROFILE,
+        PERSONA_RESEARCH_CHILD_TOOL_PROFILE,
+    )
+    from persona_tool_broker import (
+        BrokerConfig,
+        BrokerRefusal,
+        PURPOSE_DAILY_CYCLE,
+        PURPOSE_PANEL_INTERPRETATION,
+        PURPOSE_RESEARCH_CHILD,
+        PersonaToolBroker,
+    )
+
+    state_db = str(tmp_path / "p0c_broker.sqlite3")
+    agents = {
+        "persona-alpha": {
+            "id": "persona-alpha",
+            "tenant_id": "tenant-alpha",
+            "tools": copy.deepcopy(PERSONA_NATIVE_AGENT_TOOL_PROFILE),
+        },
+        "persona-child-alpha": {
+            "id": "persona-child-alpha",
+            "tenant_id": "tenant-alpha",
+            "tools": copy.deepcopy(PERSONA_RESEARCH_CHILD_TOOL_PROFILE),
+        },
+        "persona-child-beta": {
+            "id": "persona-child-beta",
+            "tenant_id": "tenant-beta",
+            "tools": copy.deepcopy(PERSONA_RESEARCH_CHILD_TOOL_PROFILE),
+        },
+        "consult-abc123-persona-alpha": {
+            "id": "consult-abc123-persona-alpha",
+            "tools": {"allow": [], "deny": ["*"]},
+        },
+    }
+
+    def make_broker():
+        return PersonaToolBroker(
+            BrokerConfig(enabled=True, token="tok-p0c", state_path=state_db),
+            agent_lookup=lambda aid: agents.get(aid),
+            memory_get=lambda *a, **k: {},
+        )
+
+    broker = make_broker()
+    auth = "Bearer tok-p0c"
+
+    # 1. Concurrent daily_cycle and panel_interpretation runs on the SAME persona agent.
+    daily_run = broker.register_run(
+        "persona-alpha", PURPOSE_DAILY_CYCLE, "daily-s1", tenant_id="tenant-alpha"
+    )
+    panel_run = broker.register_run(
+        "persona-alpha", PURPOSE_PANEL_INTERPRETATION, "panel-s1", tenant_id="tenant-alpha"
+    )
+    daily_sk = "agent:persona-alpha:openresponses-user:daily-s1"
+    panel_sk = "agent:persona-alpha:openresponses-user:panel-s1"
+
+    # Daily session: tool_search, tool_describe, read-only tool_call, sessions_spawn, sessions_yield allowed.
+    for tool_name, params in (
+        ("tool_search", {"query": "capability snapshot"}),
+        ("tool_describe", {"name": "persona_capability_snapshot"}),
+        ("tool_call", {"name": "persona_capability_snapshot", "arguments": {}}),
+        ("sessions_yield", {"child_run_id": "child-run-1"}),
+    ):
+        resp = broker.handle(
+            authorization=auth,
+            authorize_only=True,
+            body={"tool": tool_name, "agent_id": "persona-alpha", "run_id": "run-d1",
+                  "session_key": daily_sk, "params": params},
+        )
+        assert resp.status_code == 200 and resp.body["allowed"] is True, (tool_name, resp.body)
+        assert "tool_search" in resp.body["allowed_native_tools"]
+        assert "sessions_spawn" in resp.body["allowed_native_tools"]
+
+    # tool_call forbids shell/trading/order/write/proposal/spawn targets fail-closed.
+    for bad_target in ("", "exec", "order_place", "runtime_binding_update", "persona_proposal_submit", "sessions_spawn"):
+        bad = broker.handle(
+            authorization=auth,
+            authorize_only=True,
+            body={"tool": "tool_call", "agent_id": "persona-alpha", "run_id": "run-d1",
+                  "session_key": daily_sk, "params": {"name": bad_target}},
+        )
+        assert bad.status_code == 403, (bad_target, bad.body)
+
+    # sessions_spawn: approved same-tenant research_child passes with strict scope/budget intersection.
+    spawn_ok = broker.handle(
+        authorization=auth,
+        authorize_only=True,
+        body={"tool": "sessions_spawn", "agent_id": "persona-alpha", "run_id": "run-d1",
+              "session_key": daily_sk,
+              "params": {"agent_id": "persona-child-alpha", "budget": {"max_calls": 5, "deadline_seconds": 120}}},
+    )
+    assert spawn_ok.status_code == 200 and spawn_ok.body["allowed"] is True
+    inter = spawn_ok.body["child_intersection"]
+    assert inter["tenant_id"] == "tenant-alpha"
+    assert inter["max_calls"] == 5 and inter["deadline_seconds"] == 120 and inter["max_depth"] == 1
+    assert inter["workspace_mode"] == "dedicated_readonly"
+    assert inter["inherits_credentials"] is False and inter["can_submit_proposal"] is False
+    assert inter["can_mutate_trading_state"] is False
+    assert set(inter["allowed_tools"]) == {"persona_capability_snapshot", "tool_search", "tool_describe", "tool_call"}
+
+    # sessions_spawn rejects arbitrary agent, ordinary trading persona, cross-tenant child, depth > 1, forbidden tools.
+    for bad_params, expected_reason in (
+        ({"agent_id": "persona-alpha"}, "spawn_target_not_approved_research_child"),
+        ({"agent_id": "consult-abc123-persona-alpha"}, "spawn_target_not_approved_research_child"),
+        ({"agent_id": "persona-child-beta"}, "cross_tenant_spawn_forbidden"),
+        ({"agent_id": "persona-child-alpha", "depth": 2}, "child_depth_limit_exceeded"),
+        ({"agent_id": "persona-child-alpha", "allowed_tools": ["persona_proposal_submit"]}, "child_tool_outside_intersection"),
+    ):
+        ref = broker.handle(
+            authorization=auth,
+            authorize_only=True,
+            body={"tool": "sessions_spawn", "agent_id": "persona-alpha", "run_id": "run-d1",
+                  "session_key": daily_sk, "params": bad_params},
+        )
+        assert ref.status_code == 403 and ref.body["reason"] == expected_reason, (bad_params, ref.body)
+
+    # Concurrent panel_interpretation on SAME persona refuses all native search/spawn/yield & proposal.
+    for denied_tool in ("tool_search", "tool_describe", "tool_call", "sessions_spawn", "sessions_yield",
+                        "persona_proposal_submit", "persona_capability_snapshot"):
+        p_ref = broker.handle(
+            authorization=auth,
+            authorize_only=True,
+            body={"tool": denied_tool, "agent_id": "persona-alpha", "run_id": "run-p1",
+                  "session_key": panel_sk, "params": {}},
+        )
+        assert p_ref.status_code == 403 and p_ref.body["reason"] == "tool_not_allowed_for_purpose"
+    # Consultation deny-all agent is completely refused.
+    c_ref = broker.handle(
+        authorization=auth,
+        authorize_only=True,
+        body={"tool": "tool_search", "agent_id": "consult-abc123-persona-alpha", "run_id": "run-c1",
+              "session_key": "agent:consult-abc123-persona-alpha:user:c1", "params": {}},
+    )
+    assert c_ref.status_code == 403 and c_ref.body["reason"] == "not_a_persona_agent"
+
+    # 2. Research child run: read-only search/describe/call allowed; read/spawn/yield/memory/proposal refused.
+    broker.register_run("persona-child-alpha", PURPOSE_RESEARCH_CHILD, "child-s1", tenant_id="tenant-alpha")
+    child_sk = "agent:persona-child-alpha:openresponses-user:child-s1"
+    assert broker.handle(
+        authorization=auth, authorize_only=True,
+        body={"tool": "tool_search", "agent_id": "persona-child-alpha", "run_id": "run-ch1",
+              "session_key": child_sk, "params": {"query": "read-only"}},
+    ).status_code == 200
+    for child_denied in ("read", "sessions_spawn", "sessions_yield", "persona_memory_recall", "persona_proposal_submit"):
+        cd = broker.handle(
+            authorization=auth, authorize_only=True,
+            body={"tool": child_denied, "agent_id": "persona-child-alpha", "run_id": "run-ch1",
+                  "session_key": child_sk, "params": {}},
+        )
+        assert cd.status_code == 403
+
+    # 3. Async child delegation, concurrency cap, native announce, duplicate once-only, late, revocation & restart recovery.
+    d1 = broker.register_child_delegation(
+        daily_run["run_ref"], child_agent_id="persona-child-alpha", child_run_id="c-run-1",
+        case_ref="case:rt-1", ticket_id="rt-1", question="Verify 20-day baseline",
+    )
+    assert d1["status"] == "pending"
+    # Idempotent replay of same delegation succeeds without consuming a second concurrency slot.
+    assert broker.register_child_delegation(
+        daily_run["run_ref"], child_agent_id="persona-child-alpha", child_run_id="c-run-1",
+        case_ref="case:rt-1", ticket_id="rt-1", question="Verify 20-day baseline",
+    )["child_run_id"] == "c-run-1"
+    broker.register_child_delegation(
+        daily_run["run_ref"], child_agent_id="persona-child-alpha", child_run_id="c-run-2",
+        case_ref="case:rt-1", ticket_id="rt-1", question="Check second slice",
+    )
+    # 3rd concurrent child exceeds MAX_CONCURRENT_CHILDREN_PER_RUN (2).
+    with pytest.raises(BrokerRefusal) as conc_exc:
+        broker.register_child_delegation(
+            daily_run["run_ref"], child_agent_id="persona-child-alpha", child_run_id="c-run-3",
+            case_ref="case:rt-1", ticket_id="rt-1", question="Too many",
+        )
+    assert conc_exc.value.reason == "child_concurrency_limit_exceeded"
+
+    # Simulate parent restart: fresh PersonaToolBroker instance backed by same SQLite state_db!
+    restarted = make_broker()
+    rec_pending = restarted.recover_case_delegations(
+        tenant_id="tenant-alpha", persona_id="persona-alpha", case_ref="case:rt-1"
+    )
+    assert {p["child_run_id"] for p in rec_pending["pending"]} == {"c-run-1", "c-run-2"}
+
+    # Native announce for c-run-1 (late=True), then duplicate redelivery -> once-only!
+    ann1 = restarted.record_child_announce(
+        daily_run["run_ref"], child_run_id="c-run-1", result_id="res-1",
+        case_ref="case:rt-1", artifact_id="note-1", checksum="chk-1", late=True,
+    )
+    assert ann1["status"] == "recorded" and ann1["adopted"] is True and ann1["late"] is True
+    ann1_dup = restarted.record_child_announce(
+        daily_run["run_ref"], child_run_id="c-run-1", result_id="res-1",
+        case_ref="case:rt-1", artifact_id="note-1", checksum="chk-1", late=True,
+    )
+    assert ann1_dup["status"] == "duplicate_ignored" and ann1_dup["duplicate"] is True and ann1_dup["adopted"] is False
+
+    # Revoke c-run-2 -> subsequent announce is ignored, never adopted.
+    restarted.revoke_child_delegation(daily_run["run_ref"], child_run_id="c-run-2", reason="parent_cancelled")
+    ann2 = restarted.record_child_announce(
+        daily_run["run_ref"], child_run_id="c-run-2", result_id="res-2",
+        case_ref="case:rt-1", artifact_id="note-2", checksum="chk-2",
+    )
+    assert ann2["status"] == "revoked_ignored" and ann2["adopted"] is False
+
+    # Final restart recovery shows exact once-only completed, late, and revoked sets with 0 pending.
+    rec_final = make_broker().recover_case_delegations(
+        tenant_id="tenant-alpha", persona_id="persona-alpha", case_ref="case:rt-1"
+    )
+    assert rec_final["pending"] == []
+    assert [c["child_run_id"] for c in rec_final["completed_once"]] == ["c-run-1"]
+    assert [c["child_run_id"] for c in rec_final["late"]] == ["c-run-1"]
+    assert [c["child_run_id"] for c in rec_final["revoked"]] == ["c-run-2"]
