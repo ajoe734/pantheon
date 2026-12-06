@@ -685,3 +685,552 @@ def test_the_repair_respects_the_callers_partition_bound(tmp_path):
     assert store.read_manifest(OLD) is None and report["capture_repaired_days"] == []
     later = DailyBarsCompleter(store).run(capture_repair=True, max_partitions=1)
     assert later["indexed_partitions"] == 1 and later["capture_repaired_days"] == [OLD]
+
+
+# -- SOURCE-DAILY-BARS-NULL-AVAILABLE-TIME-COMPLETION-20261204 --------------------------------------------------------
+
+def _write_v1_official_day(root: Path, trade_date: str, rows_spec: list[tuple[str, float, float]]) -> None:
+    """Write a manifest-v1 day as the official bounded refresh wrote 2026-11-16 before v2 columns existed."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from services.source_ingestion import daily_bars_store as dbs
+
+    schema = pa.schema([
+        ("market", pa.string()), ("symbol", pa.string()), ("trade_date", pa.string()),
+        ("open", pa.float64()), ("high", pa.float64()), ("low", pa.float64()), ("close", pa.float64()),
+        ("volume", pa.float64()), ("adjusted", pa.bool_()), ("source_id", pa.string()),
+        ("ingest_run_id", pa.string()), ("lineage_ref", pa.string()), ("content_hash", pa.string())])
+    rows = []
+    for symbol, close, volume in sorted(rows_spec, key=lambda x: x[0]):
+        ohlcv = {"open": close, "high": close, "low": close, "close": close, "volume": volume, "adjusted": False}
+        rows.append({
+            "market": "TW", "symbol": symbol, "trade_date": trade_date, **ohlcv,
+            "source_id": f"tw-official:tw_price_daily:TWSE:{symbol}:v1",
+            "ingest_run_id": "ingest-6fbb6d05179f", "lineage_ref": "ingest-6fbb6d05179f",
+            "content_hash": dbs._sha(ohlcv),
+        })
+    part = root / "daily_bars" / "market=TW" / f"date={trade_date}" / "part-g1-0.parquet"
+    part.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.Table.from_pylist(rows, schema=schema), part, compression="zstd")
+    manifest = {
+        "schema_version": "daily_bars_manifest.v1", "dataset": "daily_bars",
+        "key_fields": ["market", "symbol", "trade_date"], "trade_date": trade_date,
+        "generation": 1, "row_count": len(rows), "symbol_count": len(rows),
+        "bytes": part.stat().st_size, "content_digest": DailyBarsStore.day_digest(rows),
+        "files": [{"path": part.relative_to(root / "daily_bars").as_posix(), "market": "TW", "rows": len(rows),
+                   "bytes": part.stat().st_size, "min_symbol": rows[0]["symbol"], "max_symbol": rows[-1]["symbol"]}],
+    }
+    (root / "daily_bars" / "_manifest").mkdir(parents=True, exist_ok=True)
+    (root / "daily_bars" / "_manifest" / f"date={trade_date}.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+
+def _official_rec(symbol: str, day: str, close: float, volume: float, available_time: str | None) -> SourceRecord:
+    meta = {
+        "symbol": symbol, "trade_date": day, "dataset": "tw_price_daily", "market": "TW",
+        "open": close, "high": close, "low": close, "close": close,
+        "volume": volume, "value": close * volume,
+    }
+    if available_time is not None:
+        meta["available_time"] = available_time
+    return SourceRecord(source_id=f"tw-official:tw_price_daily:TWSE:{symbol}:run", connector_id="tw-official",
+                        source_type="market", title="t", content_ref=f"ref-{symbol}", metadata=meta)
+
+
+def _rows_by_symbol(store: DailyBarsStore, day: str) -> dict[str, dict]:
+    return {r["symbol"]: r for r in store._read_day_rows(store.read_manifest(day)).values()}
+
+
+def test_nov16_v1_to_v2_null_available_time_completes_with_latest_copy_and_leaves_others_unchanged(tmp_path):
+    from datetime import datetime, timezone
+
+    nov16 = "2026-11-16"
+    # 1. Written under manifest v1 by official refresh (no traded_value/available_time/trading_status columns).
+    _write_v1_official_day(tmp_path, nov16, [
+        ("0050", 190.0, 10000.0),
+        ("2317", 210.0, 20000.0),
+        ("2330", 1035.0, 30000.0),
+        ("2454", 1250.0, 5000.0),   # run files will have a price conflict
+        ("9999", 50.0, 1000.0),     # no retained copy in run files
+    ])
+    store = DailyBarsStore(tmp_path)
+    # 2. Upgraded to manifest v2 when another symbol (with non-null available_time) and a not_traded symbol arrive.
+    v2_existing = collector("6488", nov16, 500.0, 2000.0, 1_000_000.0,
+                            available_time="2026-11-16T06:40:31Z", trading_status="traded")
+    v2_idle = SourceRecord(
+        source_id="s-1102", connector_id="c", source_type="market", title="t", content_ref="r-1102",
+        metadata={"symbol": "1102", "trade_date": nov16, "market": "TW", "dataset": "tw_price_daily",
+                  "trading_status": "not_traded"},
+    )
+    store.write_records([v2_existing, v2_idle], ingest_run_id="ingest-v2-upgrade", default_market="TW")
+    before_manifest = store.read_manifest(nov16)
+    assert before_manifest["schema_version"] == "daily_bars_manifest.v2"
+    before_rows = _rows_by_symbol(store, nov16)
+    before_hashes = {sym: row["content_hash"] for sym, row in before_rows.items()}
+    assert all(before_rows[s]["available_time"] is None for s in ("0050", "2317", "2330", "2454", "9999", "1102"))
+    assert before_rows["6488"]["available_time"] == datetime(2026, 11, 16, 6, 40, 31, tzinfo=timezone.utc)
+
+    # 3. Run files: official copy (14:30+08:00), collector close (06:40:31Z), collector 6h (12:17:21Z).
+    write_run(tmp_path, nov16, "ingest-6fbb6d05179f", [
+        run_line(_official_rec("0050", nov16, 190.0, 10000.0, "2026-11-16T14:30:00+08:00")),
+        run_line(_official_rec("2317", nov16, 210.0, 20000.0, "2026-11-16T14:30:00+08:00")),
+        run_line(_official_rec("2330", nov16, 1035.0, 30000.0, "2026-11-16T14:30:00+08:00")),
+    ])
+    write_run(tmp_path, nov16, "ingest-collector-close", [
+        run_line(collector("0050", nov16, 190.0, 10000.0, 1_900_000.0, available_time="2026-11-16T06:40:31Z")),
+        run_line(collector("2317", nov16, 210.0, 20000.0, 4_200_000.0, available_time="2026-11-16T06:40:31Z")),
+        run_line(collector("2330", nov16, 1035.0, 30000.0, 31_050_000.0, available_time="2026-11-16T06:40:31Z")),
+        run_line(collector("6488", nov16, 500.0, 2000.0, 1_000_000.0, available_time="2026-11-16T06:40:31Z")),
+        run_line(collector("2454", nov16, 1260.0, 5000.0, 6_300_000.0, available_time="2026-11-16T12:17:21Z")),  # price conflict
+    ])
+    write_run(tmp_path, nov16, "ingest-collector-6h", [
+        run_line(collector("0050", nov16, 190.0, 10000.0, 1_900_000.0, available_time="2026-11-16T12:17:21Z")),
+        run_line(collector("2317", nov16, 210.0, 20000.0, 4_200_000.0, available_time="2026-11-16T12:17:21Z")),
+        run_line(collector("2330", nov16, 1035.0, 30000.0, 31_050_000.0, available_time="2026-11-16T12:17:21Z")),
+        run_line(collector("6488", nov16, 500.0, 2000.0, 1_000_000.0, available_time="2026-11-16T12:17:21Z")),
+    ])
+
+    # 4. Seed old-version completion state: day is already "complete" with matching digest, no `no_available_time`.
+    (tmp_path / "daily_bars_completion_state.json").write_text(json.dumps({
+        "schema_version": "daily_bars_completion_state.v1",
+        "indexed": {}, "files_by_date": {},
+        "days": {nov16: {
+            "status": "complete", "digest": before_manifest["content_digest"],
+            "traded_rows": 6, "no_volume": 0, "no_value": 0,
+        }},
+    }), encoding="utf-8")
+    pre_health = store.volume_health()
+    assert pre_health["available_time_unexamined_days"] == 1
+    assert pre_health["null_available_time_rows"] == 0 and pre_health["null_available_time_days"] == []
+
+    # 5. First pass re-examines the old-final day, fills the 3 null available_times with 12:17:21Z.
+    first = DailyBarsCompleter(store).run()
+    assert first["completed_days"] == [nov16] and first["filled_rows"] == 3 and first["conflicts"] == 1
+    after_manifest = store.read_manifest(nov16)
+    assert after_manifest["generation"] == before_manifest["generation"] + 1
+    assert store.verify_day(nov16)["verified"] is True
+
+    after_rows = _rows_by_symbol(store, nov16)
+    expected_at = datetime(2026, 11, 16, 12, 17, 21, tzinfo=timezone.utc)
+    for sym in ("0050", "2317", "2330"):
+        assert after_rows[sym]["available_time"] == expected_at
+        assert after_rows[sym]["content_hash"] != before_hashes[sym]
+    # Non-null available_time is untouched (even though 12:17:21Z was in run files); price conflict and uncopied stay null.
+    assert after_rows["6488"]["available_time"] == datetime(2026, 11, 16, 6, 40, 31, tzinfo=timezone.utc)
+    assert after_rows["2454"]["available_time"] is None
+    assert after_rows["9999"]["available_time"] is None
+    assert after_rows["1102"]["available_time"] is None
+    # Every other row's content_hash is unchanged.
+    for sym in ("6488", "2454", "9999", "1102"):
+        assert after_rows[sym]["content_hash"] == before_hashes[sym]
+
+    # State and volume_health record the remaining null count by name (2: 2454 + 9999; not_traded 1102 excluded).
+    state = DailyBarsCompleter(store).load_state()
+    assert state["days"][nov16]["no_available_time"] == 2
+    assert state["days"][nov16]["status"] == "source_has_no_values"
+    health = store.volume_health()
+    assert health["null_available_time_rows"] == 2
+    assert health["null_available_time_days"] == [nov16]
+    assert health["available_time_unexamined_days"] == 0
+    assert store.health()["alarms"] == []
+
+    # 6. Second pass sees the day is final with no_available_time recorded: writes nothing, stages nothing.
+    second = DailyBarsCompleter(store).run()
+    assert second["completed_days"] == [] and second["unchanged_days"] == []
+    assert second["examined_days"] == 0 and second["staged_files"] == 0 and second["filled_rows"] == 0
+    assert second["pending_days"] == 0
+    assert store.read_manifest(nov16)["generation"] == after_manifest["generation"]
+
+
+def test_same_three_rows_with_volume_and_value_present_complete_available_time(tmp_path):
+    """DEC04_SOURCE_SAME_THREE_NORMAL_COMPLETION regression: stored day already has volume & traded_value,
+    only available_time is null; normal DailyBarsCompleter fills all three instead of marking complete with 0 times."""
+    from datetime import datetime, timezone
+
+    nov16 = "2026-11-16"
+    store = DailyBarsStore(tmp_path)
+    store.write_records([
+        _official_rec("0050", nov16, 190.0, 10000.0, None),
+        _official_rec("2317", nov16, 210.0, 20000.0, None),
+        _official_rec("2330", nov16, 1035.0, 30000.0, None),
+    ], ingest_run_id="legacy-v1-upgraded", default_market="TW")
+    before_gen = store.read_manifest(nov16)["generation"]
+    write_run(tmp_path, nov16, "ingest-6fbb6d05179f", [
+        run_line(_official_rec("0050", nov16, 190.0, 10000.0, "2026-11-16T14:30:00+08:00")),
+        run_line(_official_rec("2317", nov16, 210.0, 20000.0, "2026-11-16")),  # date text -> 14:30+08:00
+        run_line(_official_rec("2330", nov16, 1035.0, 30000.0, "2026-11-16T14:30:00+08:00")),
+    ])
+    completer = DailyBarsCompleter(store)
+    assert completer.missing_values(nov16)["no_volume"] == 0
+    assert completer.missing_values(nov16)["no_value"] == 0
+    assert completer.missing_values(nov16)["no_available_time"] == 3
+
+    report = completer.run()
+    assert report["completed_days"] == [nov16] and report["filled_rows"] == 3
+    assert store.read_manifest(nov16)["generation"] == before_gen + 1
+    rows = _rows_by_symbol(store, nov16)
+    expected = datetime(2026, 11, 16, 6, 30, 0, tzinfo=timezone.utc)
+    assert all(rows[s]["available_time"] == expected for s in ("0050", "2317", "2330"))
+    state = completer.load_state()
+    assert state["days"][nov16]["status"] == "complete" and state["days"][nov16]["no_available_time"] == 0
+    assert store.volume_health()["null_available_time_rows"] == 0
+    assert store.volume_health()["null_available_time_days"] == []
+    assert store.volume_health()["available_time_unexamined_days"] == 0
+
+
+def test_copies_without_available_time_stay_null_and_are_never_invented(tmp_path):
+    store = DailyBarsStore(tmp_path)
+    store.write_records([
+        collector("2330", DAY, 2010.0, 1000.0, 2_010_000.0),
+        collector("2317", DAY, 200.0, 1000.0, 200_000.0),
+    ], ingest_run_id="r0", default_market="TW")
+    write_run(tmp_path, DAY, "run-no-time", [
+        run_line(collector("2330", DAY, 2010.0, 1000.0, 2_010_000.0)),  # no available_time
+        run_line(collector("2317", DAY, 200.0, 1000.0, 200_000.0, available_time="not-a-timestamp")),  # unparseable
+    ])
+    gen = store.read_manifest(DAY)["generation"]
+    report = DailyBarsCompleter(store).run()
+    assert report["completed_days"] == [] and report["unchanged_days"] == [DAY] and report["filled_rows"] == 0
+    assert store.read_manifest(DAY)["generation"] == gen
+    rows = _rows_by_symbol(store, DAY)
+    assert rows["2330"]["available_time"] is None and rows["2317"]["available_time"] is None
+    assert store.volume_health()["null_available_time_rows"] == 2
+    assert store.volume_health()["null_available_time_days"] == [DAY]
+
+
+def test_old_final_days_are_reexamined_once_under_bounds_without_restaging_clean_days(tmp_path):
+    d1, d2, d3 = "2026-11-18", "2026-11-19", "2026-11-20"
+    store = DailyBarsStore(tmp_path)
+    # d3: already complete with valid available_time
+    store.write_records([collector("2330", d3, 2010.0, 1000.0, 2_010_000.0, available_time=f"{d3}T06:40:31Z")],
+                        ingest_run_id="r3", default_market="TW")
+    # d2: source_has_no_values for volume/value, but available_time is already present
+    store.write_records([collector("2330", d2, 2010.0, None, None, available_time=f"{d2}T06:40:31Z")],
+                        ingest_run_id="r2", default_market="TW")
+    write_run(tmp_path, d2, "run-d2", [run_line(collector("2330", d2, 2010.0, 88179393, 177284650))])
+    # d1: unretained (no run files), null available_time
+    store.write_records([collector("2330", d1, 2010.0, None, None)], ingest_run_id="r1", default_market="TW")
+
+    (tmp_path / "daily_bars_completion_state.json").write_text(json.dumps({
+        "schema_version": "daily_bars_completion_state.v1",
+        "indexed": {f"date={d2}": {"dates": 1, "files": 1}},
+        "files_by_date": {d2: [f"normalized/tw_price_daily/date={d2}/run-d2.jsonl"]},
+        "days": {
+            d3: {"status": "complete", "digest": store.read_manifest(d3)["content_digest"],
+                 "traded_rows": 1, "no_volume": 0, "no_value": 0},
+            d2: {"status": "source_has_no_values", "digest": store.read_manifest(d2)["content_digest"],
+                 "traded_rows": 1, "no_volume": 1, "no_value": 1, "filled_rows": 0, "conflicts": 0, "rejected": {}},
+            d1: {"status": "unretained", "digest": store.read_manifest(d1)["content_digest"],
+                 "traded_rows": 1, "no_volume": 1, "no_value": 1},
+        },
+    }), encoding="utf-8")
+    assert store.volume_health()["available_time_unexamined_days"] == 3
+
+    # max_days=0 examines nothing
+    stopped_days = DailyBarsCompleter(store).run(max_days=0)
+    assert stopped_days["stopped"] == "days" and stopped_days["examined_days"] == 0 and stopped_days["pending_days"] == 3
+
+    # max_seconds stops after examining one day (newest first: d3)
+    first = DailyBarsCompleter(store, clock=StepClock(1000.0)).run(max_seconds=20)
+    assert first["stopped"] == "seconds" and first["examined_days"] == 1 and first["pending_days"] == 2
+    assert store.volume_health()["available_time_unexamined_days"] == 2
+
+    # memory ceiling stops cleanly
+    heavy = DailyBarsCompleter(store, rss=lambda: 5200.0).run(max_rss_mb=5120)
+    assert heavy["stopped"] == "memory_ceiling" and heavy["failed"] is True and heavy["examined_days"] == 0
+
+    # finish remaining two days (d2 is NOT re-staged because its available_time is already non-null)
+    rest = DailyBarsCompleter(store).run()
+    assert rest["stopped"] is None and rest["examined_days"] == 2 and rest["staged_files"] == 0 and rest["pending_days"] == 0
+    state = DailyBarsCompleter(store).load_state()
+    assert state["days"][d3]["status"] == "complete" and state["days"][d3]["no_available_time"] == 0
+    assert state["days"][d2]["status"] == "source_has_no_values" and state["days"][d2]["no_available_time"] == 0
+    assert state["days"][d1]["status"] == "unretained" and state["days"][d1]["no_available_time"] == 1
+    health = store.volume_health()
+    assert health["available_time_unexamined_days"] == 0
+    assert health["null_available_time_rows"] == 1 and health["null_available_time_days"] == [d1]
+
+    # next pass does nothing at all
+    noop = DailyBarsCompleter(store).run()
+    assert noop["examined_days"] == 0 and noop["staged_files"] == 0 and noop["completed_days"] == []
+
+
+def test_staged_available_time_resumes_file_by_file_in_any_order_and_restarts_v1_stage(tmp_path):
+    from datetime import datetime, timezone
+
+    nov16 = "2026-11-16"
+    store = DailyBarsStore(tmp_path)
+    store.write_records([_official_rec("2330", nov16, 1035.0, 30000.0, None)], ingest_run_id="r0", default_market="TW")
+    # Put latest timestamp in the first file and earliest in the last file to prove _merge_copies max rule.
+    write_run(tmp_path, nov16, "run-001-late", [
+        run_line(collector("2330", nov16, 1035.0, 30000.0, 31_050_000.0, available_time="2026-11-16T12:17:21Z")),
+    ])
+    write_run(tmp_path, nov16, "run-002-mid", [
+        run_line(collector("2330", nov16, 1035.0, 30000.0, 31_050_000.0, available_time="2026-11-16T06:40:31Z")),
+    ])
+    write_run(tmp_path, nov16, "run-003-official", [
+        run_line(_official_rec("2330", nov16, 1035.0, 30000.0, "2026-11-16T14:30:00+08:00")),
+    ])
+    # Plant a stale v1 stage file (missing available_time): completer must ignore it and stage fresh v2.
+    stage_dir = tmp_path / "daily_bars_completion_stage"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    (stage_dir / f"{nov16}.json").write_text(json.dumps({
+        "schema_version": "daily_bars_completion_stage.v1", "trade_date": nov16,
+        "done": [f"normalized/tw_price_daily/date={nov16}/run-001-late.jsonl"],
+        "rows": {"TW|2330|2026-11-16": [1035.0, 1035.0, 1035.0, 1035.0, 30000.0, 31_050_000.0]},
+        "conflicted": [], "rejected": {},
+    }), encoding="utf-8")
+
+    reports = []
+    for _ in range(12):
+        r = DailyBarsCompleter(store, clock=StepClock(1000.0)).run(max_seconds=20)
+        reports.append(r)
+        if r["stopped"] is None:
+            break
+    assert reports[-1]["completed_days"] == [nov16] and sum(r["staged_files"] for r in reports) == 3
+    assert _rows_by_symbol(store, nov16)["2330"]["available_time"] == datetime(2026, 11, 16, 12, 17, 21, tzinfo=timezone.utc)
+
+
+def test_positive_max_days_bounds_reexamination_across_legacy_final_statuses_newest_first(tmp_path):
+    """P2 regression: every re-examined legacy final day (complete, source_has_no_values, unretained) consumes
+    positive max_days and resumes newest-first exactly once."""
+    # Part A: three legacy `complete` days lacking `no_available_time` under max_days=1.
+    complete_root = tmp_path / "all_complete"
+    store_a = DailyBarsStore(complete_root)
+    dates_a = ("2026-11-18", "2026-11-19", "2026-11-20")
+    for d in dates_a:
+        store_a.write_records(
+            [collector("2330", d, 2010.0, 1000.0, 2_010_000.0, available_time=f"{d}T06:40:31Z")],
+            ingest_run_id=f"r-{d}", default_market="TW",
+        )
+    (complete_root / "daily_bars_completion_state.json").write_text(json.dumps({
+        "schema_version": "daily_bars_completion_state.v1",
+        "indexed": {}, "files_by_date": {},
+        "days": {
+            d: {"status": "complete", "digest": store_a.read_manifest(d)["content_digest"],
+                "traded_rows": 1, "no_volume": 0, "no_value": 0}
+            for d in dates_a
+        },
+    }), encoding="utf-8")
+
+    completer_a = DailyBarsCompleter(store_a)
+    seen_a: list[str] = []
+    orig_missing_a = completer_a.missing_values
+
+    def spy_missing_a(trade_date: str):
+        seen_a.append(trade_date)
+        return orig_missing_a(trade_date)
+
+    completer_a.missing_values = spy_missing_a  # type: ignore[method-assign]
+
+    r1 = completer_a.run(max_days=1, capture_repair=False)
+    assert r1["examined_days"] == 1 and r1["stopped"] == "days" and r1["pending_days"] == 2
+    assert seen_a == ["2026-11-20"]
+    assert store_a.volume_health()["available_time_unexamined_days"] == 2
+
+    r2 = completer_a.run(max_days=1, capture_repair=False)
+    assert r2["examined_days"] == 1 and r2["stopped"] == "days" and r2["pending_days"] == 1
+    assert seen_a == ["2026-11-20", "2026-11-19"]
+    assert store_a.volume_health()["available_time_unexamined_days"] == 1
+
+    r3 = completer_a.run(max_days=1, capture_repair=False)
+    assert r3["examined_days"] == 1 and r3["stopped"] is None and r3["pending_days"] == 0
+    assert seen_a == ["2026-11-20", "2026-11-19", "2026-11-18"]
+    assert store_a.volume_health()["available_time_unexamined_days"] == 0
+
+    r4 = completer_a.run(max_days=1, capture_repair=False)
+    assert r4["examined_days"] == 0 and r4["progress"] == 0 and r4["stopped"] is None and r4["pending_days"] == 0
+    assert seen_a == ["2026-11-20", "2026-11-19", "2026-11-18"]
+
+    # Part B: mixed legacy final statuses (complete, source_has_no_values, unretained) under max_days=1.
+    mixed_root = tmp_path / "mixed_final"
+    store_b = DailyBarsStore(mixed_root)
+    d1, d2, d3 = "2026-11-18", "2026-11-19", "2026-11-20"
+    store_b.write_records(
+        [collector("2330", d3, 2010.0, 1000.0, 2_010_000.0, available_time=f"{d3}T06:40:31Z")],
+        ingest_run_id="r3", default_market="TW",
+    )
+    store_b.write_records(
+        [collector("2330", d2, 2010.0, None, None, available_time=f"{d2}T06:40:31Z")],
+        ingest_run_id="r2", default_market="TW",
+    )
+    write_run(mixed_root, d2, "run-d2", [run_line(collector("2330", d2, 2010.0, 88179393, 177284650))])
+    store_b.write_records([collector("2330", d1, 2010.0, None, None)], ingest_run_id="r1", default_market="TW")
+    (mixed_root / "daily_bars_completion_state.json").write_text(json.dumps({
+        "schema_version": "daily_bars_completion_state.v1",
+        "indexed": {f"date={d2}": {"dates": 1, "files": 1}},
+        "files_by_date": {d2: [f"normalized/tw_price_daily/date={d2}/run-d2.jsonl"]},
+        "days": {
+            d3: {"status": "complete", "digest": store_b.read_manifest(d3)["content_digest"],
+                 "traded_rows": 1, "no_volume": 0, "no_value": 0},
+            d2: {"status": "source_has_no_values", "digest": store_b.read_manifest(d2)["content_digest"],
+                 "traded_rows": 1, "no_volume": 1, "no_value": 1, "filled_rows": 0, "conflicts": 0, "rejected": {}},
+            d1: {"status": "unretained", "digest": store_b.read_manifest(d1)["content_digest"],
+                 "traded_rows": 1, "no_volume": 1, "no_value": 1},
+        },
+    }), encoding="utf-8")
+
+    completer_b = DailyBarsCompleter(store_b)
+    seen_b: list[str] = []
+    orig_missing_b = completer_b.missing_values
+
+    def spy_missing_b(trade_date: str):
+        seen_b.append(trade_date)
+        return orig_missing_b(trade_date)
+
+    completer_b.missing_values = spy_missing_b  # type: ignore[method-assign]
+
+    m1 = completer_b.run(max_days=1, capture_repair=False)
+    assert m1["examined_days"] == 1 and m1["staged_files"] == 0 and m1["stopped"] == "days" and m1["pending_days"] == 2
+    assert seen_b == [d3] and store_b.volume_health()["available_time_unexamined_days"] == 2
+
+    m2 = completer_b.run(max_days=1, capture_repair=False)
+    assert m2["examined_days"] == 1 and m2["staged_files"] == 0 and m2["stopped"] == "days" and m2["pending_days"] == 1
+    assert seen_b == [d3, d2] and store_b.volume_health()["available_time_unexamined_days"] == 1
+
+    m3 = completer_b.run(max_days=1, capture_repair=False)
+    assert m3["examined_days"] == 1 and m3["staged_files"] == 0 and m3["stopped"] is None and m3["pending_days"] == 0
+    assert seen_b == [d3, d2, d1] and store_b.volume_health()["available_time_unexamined_days"] == 0
+
+    m4 = completer_b.run(max_days=1, capture_repair=False)
+    assert m4["examined_days"] == 0 and m4["progress"] == 0 and m4["stopped"] is None and m4["pending_days"] == 0
+    assert seen_b == [d3, d2, d1]
+
+    state_b = completer_b.load_state()["days"]
+    assert (state_b[d3]["status"], state_b[d3]["no_available_time"]) == ("complete", 0)
+    assert (state_b[d2]["status"], state_b[d2]["no_available_time"]) == ("source_has_no_values", 0)
+    assert (state_b[d1]["status"], state_b[d1]["no_available_time"]) == ("unretained", 1)
+    vh_b = store_b.volume_health()
+    assert vh_b["null_available_time_rows"] == 1 and vh_b["null_available_time_days"] == [d1]
+
+    # Part C: ordinary write advancing a completed day makes it pending again until refreshed.
+    store_a.write_records([collector("2317", dates_a[0], 210.0, 500.0, 105_000.0)],
+                          ingest_run_id="r-append-null", default_market="TW")
+    paused = completer_a.run(max_days=0, capture_repair=False)
+    assert paused["stopped"] == "days" and paused["pending_days"] == 1
+    refreshed = completer_a.run(max_days=1, capture_repair=False)
+    assert refreshed["examined_days"] == 1 and refreshed["stopped"] is None and refreshed["pending_days"] == 0
+    assert store_a.volume_health()["null_available_time_rows"] == 1
+    assert store_a.volume_health()["null_available_time_days"] == [dates_a[0]]
+
+
+# -- SOURCE-SURVIVORSHIP-EVIDENCE-AT-WRITE-20261204 --------------------------------------------------------
+
+def test_bounded_completion_fills_existing_daily_bars_survivorship_summaries_in_place(tmp_path):
+    """Acceptance 5 & 7: existing stored daily_bars days receive their survivorship_evidence summaries
+    in place inside existing daily_bars/_manifest/date=YYYY-MM-DD.json through DailyBarsCompleter's
+    existing per-call bounds without rewriting Parquet, without changing manifest generation or
+    content_digest, and without creating any new file family under normalized/."""
+    from services.source_ingestion.candidate_pool_market_feed import HOLIDAY_DATASET, SUSPENSION_DATASET
+
+    store = DailyBarsStore(tmp_path)
+    dates = ["2026-11-18", "2026-11-19", "2026-11-20"]
+    gens: dict[str, int] = {}
+    digests: dict[str, str] = {}
+    for d in dates:
+        store.write_records(
+            [collector("2330", d, 1000.0, 1000.0, 1_000_000.0, available_time=f"{d}T06:40:31Z")],
+            ingest_run_id=f"r-{d}", default_market="TW",
+        )
+        mp = tmp_path / "daily_bars" / "_manifest" / f"date={d}.json"
+        m = json.loads(mp.read_text(encoding="utf-8"))
+        gens[d], digests[d] = m["generation"], m["content_digest"]
+        # Simulate pre-existing manifest written before write-time survivorship summaries existed
+        m.pop("survivorship_evidence", None)
+        mp.write_text(json.dumps(m), encoding="utf-8")
+
+    # Seed pre-existing auxiliary run files to prove completer never creates any new file family there.
+    for ds, part_date, nrow in (
+        (SUSPENSION_DATASET, "2026-11-18", {
+            "dataset": SUSPENSION_DATASET, "venue": "TWSE", "symbol": "2314", "suspended_date": "2026-11-18",
+            "api_endpoint": "https://www.twse.com.tw/rwd/zh/afterTrading/TWTAWU?startDate=20260101&endDate=20261120&response=json",
+        }),
+        (HOLIDAY_DATASET, "2026-11-19", {
+            "dataset": HOLIDAY_DATASET, "venue": "TWSE", "date": "2026-11-19", "closed": True,
+            "api_endpoint": "https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?date=20260101",
+        }),
+    ):
+        p = tmp_path / "normalized" / ds / f"date={part_date}" / "legacy-run.jsonl"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps({"metadata": {"normalized_row": nrow}}) + "\n", encoding="utf-8")
+    norm_before = sorted(p.relative_to(tmp_path).as_posix() for p in (tmp_path / "normalized").rglob("*") if p.is_file())
+
+    # Mark daily_bars value/available_time completion already complete so only survivorship fill is pending.
+    (tmp_path / "daily_bars_completion_state.json").write_text(json.dumps({
+        "schema_version": "daily_bars_completion_state.v1",
+        "indexed": {}, "files_by_date": {},
+        "days": {
+            d: {"status": "complete", "digest": digests[d], "traded_rows": 1,
+                "no_volume": 0, "no_value": 0, "no_available_time": 0}
+            for d in dates
+        },
+    }), encoding="utf-8")
+
+    completer = DailyBarsCompleter(store)
+    # Bounded to 2 days per call: 3 stored daily_bars days -> 2 calls.
+    r1 = completer.run(max_survivorship_days=2, capture_repair=False)
+    assert r1["stopped"] == "days"
+    assert r1["survivorship_daily_bars_summarized"] == ["2026-11-20", "2026-11-19"]
+    assert r1["survivorship_daily_bars_pending"] == 1
+    assert r1["survivorship_pending_total"] == 1
+
+    r2 = completer.run(max_survivorship_days=2, capture_repair=False)
+    assert r2["stopped"] is None
+    assert r2["survivorship_daily_bars_summarized"] == ["2026-11-18"]
+    assert r2["survivorship_daily_bars_pending"] == 0
+    assert r2["survivorship_pending_total"] == 0
+
+    # Verify generation and content_digest stayed identical and existing file layout under normalized/ is untouched.
+    for d in dates:
+        m = store.read_manifest(d)
+        assert m["generation"] == gens[d] and m["content_digest"] == digests[d]
+        assert store.has_fresh_survivorship_evidence(d) is True
+    norm_after = sorted(p.relative_to(tmp_path).as_posix() for p in (tmp_path / "normalized").rglob("*") if p.is_file())
+    assert norm_after == norm_before
+
+    # Persisted in completion state last_run for read-only coordinator inspection.
+    last_run = completer.load_state()["last_run"]
+    assert last_run["survivorship_daily_bars_pending"] == 0
+    assert last_run["survivorship_pending_total"] == 0
+
+    # Second pass is a complete no-op.
+    r3 = completer.run(max_survivorship_days=2, capture_repair=False)
+    assert r3["stopped"] is None and r3["progress"] == 0 and r3["survivorship_pending_total"] == 0
+
+
+def _stored_days_without_summary(tmp_path, dates):
+    store = DailyBarsStore(tmp_path)
+    for d in dates:
+        store.write_records(
+            [collector("2330", d, 1000.0, 1000.0, 1_000_000.0, available_time=f"{d}T06:40:31Z")],
+            ingest_run_id=f"r-{d}", default_market="TW",
+        )
+        mp = tmp_path / "daily_bars" / "_manifest" / f"date={d}.json"
+        m = json.loads(mp.read_text(encoding="utf-8"))
+        m.pop("survivorship_evidence", None)
+        mp.write_text(json.dumps(m), encoding="utf-8")
+    return store
+
+
+def test_survivorship_fill_failure_is_per_day_and_continues(tmp_path, monkeypatch):
+    dates = ["2026-11-18", "2026-11-19", "2026-11-20"]
+    store = _stored_days_without_summary(tmp_path, dates)
+    original = store.summarize_day_survivorship
+
+    def flaky(d):
+        if d == "2026-11-19":
+            raise RuntimeError("bad day")
+        return original(d)
+
+    monkeypatch.setattr(store, "summarize_day_survivorship", flaky)
+    report = DailyBarsCompleter(store).run(capture_repair=False)
+    assert report["survivorship_failed"] == ["2026-11-19"]
+    assert sorted(report["survivorship_daily_bars_summarized"]) == ["2026-11-18", "2026-11-20"]
+    assert report["survivorship_daily_bars_pending"] == 1
+
+
+def test_survivorship_fill_disabled_with_zero_days_does_not_stop(tmp_path):
+    store = _stored_days_without_summary(tmp_path, ["2026-11-18", "2026-11-19"])
+    report = DailyBarsCompleter(store).run(max_survivorship_days=0, capture_repair=False)
+    assert report["stopped"] != "days"
+    assert report["survivorship_daily_bars_summarized"] == []
+    assert report["survivorship_daily_bars_pending"] == 2

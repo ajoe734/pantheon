@@ -358,11 +358,21 @@ def _session_bars(bars: Sequence[Any], plan: Mapping[str, Any], symbol: str, now
     return [bar for _, bar in kept]
 
 
+def operator_pause_covers_target(pending: Mapping[str, Any], window: Mapping[str, Any] | None) -> bool:
+    """Only the durable operator clock suppresses an open; market clocks never do."""
+    if not window or window.get("reason_code") != "operator_requested_pause":
+        return False
+    target = parse_ts(pending["plan"]["execution_target_bar_start"])
+    return (parse_ts(window["paused_at"]) <= target and
+            (not window.get("resumed_at") or target < parse_ts(window["resumed_at"])))
+
+
 def settle(
     pending: Mapping[str, Any],
     bars: Sequence[Any],
     *,
     now: Any,
+    operator_pause_window: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Step 5: fill from the real observed first bar of the target session, or expire.
 
@@ -375,6 +385,10 @@ def settle(
         return dict(pending)
     plan = pending["plan"]
     moment = parse_ts(now, field="now")
+    if operator_pause_covers_target(pending, operator_pause_window) and moment >= parse_ts(plan["execution_target_bar_start"]):
+        return {**pending, "status": STATUS_EXPIRED, "fill": None,
+                "reason": "operator_paused", "expired_at": _iso(moment),
+                "target_day": plan["target_day"], "operator_pause_window": dict(operator_pause_window)}
     expires_at = parse_ts(plan["expires_at"], field="expires_at")
     first = None
     target_start = parse_ts(plan["execution_target_bar_start"], field="execution_target_bar_start")
@@ -494,6 +508,7 @@ def advance_decision(
     *,
     now: Any,
     settlement_context: Mapping[str, Any] | None = None,
+    operator_pause_window: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Move one decision through steps 5 and 6 using immutable first-write records.
 
@@ -507,8 +522,9 @@ def advance_decision(
     settled = store.get_decision_record(decision_id + SETTLEMENT_RECORD_SUFFIX)
     plan = pending["plan"]
     if settled is None:
-        bars = bar_reader(str(pending["symbol"]), plan["target_day"], plan["bar_frequency"])
-        outcome = settle(pending, bars, now=now)
+        bars = ([] if operator_pause_covers_target(pending, operator_pause_window) else
+                bar_reader(str(pending["symbol"]), plan["target_day"], plan["bar_frequency"]))
+        outcome = settle(pending, bars, now=now, operator_pause_window=operator_pause_window)
         if outcome["status"] == STATUS_PENDING:
             return outcome
         settled = store.put_decision_record(decision_id + SETTLEMENT_RECORD_SUFFIX,

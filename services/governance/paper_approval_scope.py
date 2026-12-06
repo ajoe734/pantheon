@@ -69,6 +69,9 @@ RISK_POLICY_DEFAULT_BOUNDS: dict[str, dict[str, float]] = {
         # Operator decision 2026-11-23: single name <= 20% of NAV, cash reserve >= 10% of NAV.
         "max_single_name_weight": 0.20,
         "min_cash_reserve_pct": 0.10,
+        # Operator decision 2026-11-24 (SD_PAPER_RISK_MANAGEMENT 3.2): drawdown ladder, fractions of peak equity.
+        "drawdown_warn": 0.05,
+        "drawdown_risk_off": 0.10,
     },
 }
 _RISK_POLICY_UPPER_BOUND_KEYS = ("gross_limit", "max_leverage", "max_single_name_weight")
@@ -584,6 +587,24 @@ def risk_policy_candidate_failure(decision: Mapping[str, Any], env: Mapping[str,
     reserve = limits.get("min_cash_reserve_pct")
     if reserve is not None and values["min_cash_reserve_pct"] + 1e-12 < float(reserve):
         return f"min_cash_reserve_pct: {values['min_cash_reserve_pct']!r} below {profile} bound {reserve!r}"
+    actions = policy.get("drawdown_actions")
+    if actions is None and isinstance(policy.get("limits"), Mapping):
+        actions = policy["limits"].get("drawdown_actions")
+    if not isinstance(actions, Mapping):
+        return "drawdown_actions: missing; a paper pool policy needs warn and risk_off (fractions of peak equity)"
+    ladder: dict[str, float] = {}
+    for action, bound_name in (("warn", "drawdown_warn"), ("risk_off", "drawdown_risk_off")):
+        raw = actions.get(action)
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or raw != raw or raw in (float("inf"), float("-inf")):
+            return f"drawdown_actions.{action}: missing or non-numeric"
+        if not 0.0 < float(raw) < 1.0:
+            return f"drawdown_actions.{action}: must be a fraction of peak equity in (0, 1), got {raw!r}"
+        cap = limits.get(bound_name)
+        if cap is not None and float(raw) > float(cap) + 1e-12:
+            return f"drawdown_actions.{action}: {raw!r} exceeds {profile} bound {cap!r}"
+        ladder[action] = float(raw)
+    if not ladder["warn"] < ladder["risk_off"]:
+        return f"drawdown_actions: warn {ladder['warn']!r} must be below risk_off {ladder['risk_off']!r}"
     return None
 
 

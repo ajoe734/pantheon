@@ -45,6 +45,7 @@ class TradingRoomStore:
     # ------------------------------------------------------------------
 
     _REQUIRED_PROOF = "agora_decision_support_only"
+    MAX_PENDING_REVIEW_EVENTS = 200
 
     def upsert_decision_event(self, event: Dict[str, Any]) -> Dict[str, Any]:
         proof = event.get("no_order_route_proof")
@@ -56,6 +57,35 @@ class TradingRoomStore:
         event_id = event["decision_event_id"]
         self._decision_events[event_id] = event
         return event
+
+    def create_decision_event_if_absent(self, event: Dict[str, Any]) -> Dict[str, Any]:
+        """Atomically create the event; return the existing one untouched if present.
+
+        On the Postgres backend this runs inside the single FOR UPDATE
+        transaction, so concurrent identical creates cannot overwrite a
+        decided event.
+        """
+        existing = self._decision_events.get(event["decision_event_id"])
+        if existing is not None:
+            return existing
+        created = self.upsert_decision_event(event)
+        # Bound the projection write path: keep at most
+        # MAX_PENDING_REVIEW_EVENTS undecided events, evicting the oldest
+        # pending_review ones (oldest triggered_at). Decided/terminal events
+        # are never evicted.
+        # Order by persisted triggered_at (tie-break on id): dict order is not
+        # event age after a PostgreSQL JSONB reload.
+        pending = sorted(
+            (
+                v for k, v in self._decision_events.items()
+                if v.get("state") == "pending_review" and k != event["decision_event_id"]
+            ),
+            key=lambda v: (str(v.get("triggered_at", "")), str(v["decision_event_id"])),
+        )
+        overflow = len(pending) + 1 - self.MAX_PENDING_REVIEW_EVENTS
+        for v in pending[: max(0, overflow)]:
+            del self._decision_events[v["decision_event_id"]]
+        return created
 
     def get_decision_event(self, decision_event_id: str) -> Optional[Dict[str, Any]]:
         return self._decision_events.get(decision_event_id)
@@ -980,7 +1010,7 @@ class PostgresTradingRoomStore(TradingRoomStore):
         ).get("_inside_persisted_call", False):
             return super().__getattribute__(name)
         mutators = {
-            "upsert_decision_event", "record_trader_decision", "upsert_intent",
+            "upsert_decision_event", "create_decision_event_if_absent", "record_trader_decision", "upsert_intent",
             "set_intent_state", "upsert_handoff", "withdraw_intent",
             "apply_paper_execution_state", "reconcile_paper_execution_fill",
             "check_and_record_idempotency_key", "upsert_workspace_proposal",

@@ -1,0 +1,252 @@
+{
+  "schema_version": "pantheon.task_evidence.v1",
+  "task_id": "BFF-COCKPIT-HOSTED-SCALE-ROUTES-20261201",
+  "register_class": "RC3",
+  "work_package": "WP3.4",
+  "owner": "Antigravity2",
+  "reviewer": "Claude2",
+  "delivery_state": "in_review",
+  "generated_at": "2026-12-02T12:18:00Z",
+  "hosted_verification_status": "pending_deploy_and_operator_acceptance_task",
+  "vm_or_ssh_accessed": false,
+  "detailed_outputs_by_digest": {
+    "source_commit": "3a58a05a45013e2ef61d4e5339b3620e172ae7df",
+    "full_uncompacted_evidence_sha256": "cd2b421dbb236d509878d2474be3268184ccde45bd8444c454e8a8f2301da82b",
+    "per_route_profiles_sha256": "6ab0cdcf0f7dd4f6eac9731c973e83bbd7330eacec17f1d7dc2b0d1ab84ddcf8",
+    "app_shell_profile_sha256": "98f662363acec481315001f305ea6fddb373837762ea9d8abc153e8e35201538",
+    "consumer_audit_sha256": "b8c9188b52c66f7d7c7dd09a3f83e71c12eaadb5db4e9c97b50e898137bc5938"
+  },
+  "ac1_hosted_scale_fixture_and_shell_diagnosis": {
+    "fixture_path": "services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py",
+    "population": {
+      "personas": 173,
+      "trading_personas": 3,
+      "servant_personas": 1,
+      "retired_personas": 169,
+      "capital_pools": 172,
+      "bindings": 172,
+      "deployment_plans": 172,
+      "runtime_bindings": 172,
+      "ooda_packets": 35,
+      "human_inbox_items": 9,
+      "large_open_incidents": 4,
+      "incident_evidence_refs_each": 228,
+      "incident_reconciliation_ids_each": 152,
+      "incident_telemetry_event_ids_each": 76,
+      "data_sources": 39
+    },
+    "byte_scale_comparison": {
+      "hosted_bytes": {
+        "/bff/management/cockpit": 315752,
+        "/bff/management/cockpit.data.human_inbox": 194407,
+        "/bff/management/cockpit.data.trading_pulse": 112028,
+        "/bff/management/data-sources": 366683,
+        "/bff/management/quarterly-ranking/formula": 6225
+      },
+      "fixture_before_bytes": {
+        "/bff/management/cockpit": 309248,
+        "/bff/management/cockpit.data.human_inbox": 192318,
+        "/bff/management/cockpit.data.trading_pulse": 111429,
+        "/bff/management/data-sources": 375780,
+        "/bff/management/quarterly-ranking": 21181,
+        "/bff/management/portfolio-book": 7390,
+        "/bff/management/quarterly-ranking/formula": 6225
+      },
+      "fixture_after_bytes": {
+        "/bff/management/cockpit": 126829,
+        "/bff/management/cockpit.data.human_inbox": 4459,
+        "/bff/management/cockpit.data.trading_pulse": 111429,
+        "/bff/management/data-sources": 375780,
+        "/bff/management/data-sources/summary": 6389,
+        "/bff/management/quarterly-ranking": 21181,
+        "/bff/management/portfolio-book": 7390,
+        "/bff/management/quarterly-ranking/formula": 6225
+      }
+    },
+    "solo_cold_before_summary": {
+      "/bff/management/cockpit": {"bytes": 309248, "median_cpu_s": 0.114106, "median_wall_s": 1.102407, "owner_calls": 20},
+      "/bff/management/quarterly-ranking": {"bytes": 21181, "median_cpu_s": 0.106367, "median_wall_s": 0.105352, "owner_calls": 13},
+      "/bff/management/data-sources": {"bytes": 375780, "median_cpu_s": 0.066782, "median_wall_s": 0.064865, "owner_calls": 41},
+      "/bff/management/portfolio-book": {"bytes": 7390, "median_cpu_s": 0.061391, "median_wall_s": 0.060589, "owner_calls": 6},
+      "/bff/management/quarterly-ranking/formula": {"bytes": 6225, "median_cpu_s": 0.007789, "median_wall_s": 0.007356, "owner_calls": 0}
+    },
+    "solo_cold_cpu_order_before": [
+      "/bff/management/cockpit",
+      "/bff/management/quarterly-ranking",
+      "/bff/management/data-sources",
+      "/bff/management/portfolio-book",
+      "/bff/management/quarterly-ranking/formula"
+    ],
+    "app_shell_diagnosis_not_modified": {
+      "full_profile_sha256": "98f662363acec481315001f305ea6fddb373837762ea9d8abc153e8e35201538",
+      "/bff/assistant/providers": {"status": 200, "bytes": 491, "self_cpu_s": 0.000963},
+      "/bff/assistant/providers/usage-summary?auth_probe=false&window_hours=168&limit=500": {"status": 200, "bytes": 7296, "self_cpu_s": 0.024921, "top_hotspot": "_management_ai_read_audit_file"},
+      "/bff/assistant/mode": {"status": 200, "bytes": 746, "self_cpu_s": 0.000856},
+      "/bff/management/shell-summary": {"status": 200, "bytes": 1716, "self_cpu_s": 0.010778, "top_hotspot": "ports/persona_capital_runtime.py:_deep_copy"}
+    }
+  },
+  "ac2_cockpit_human_inbox_embed_consumers_and_shape": {
+    "execute_plans_dev_commit_audited": "f7e5191ebad908aa35e37a19c25e74b9bbca54f1",
+    "consumer_audit_sha256": "b8c9188b52c66f7d7c7dd09a3f83e71c12eaadb5db4e9c97b50e898137bc5938",
+    "consumers_summary": [
+      "ajoe734/execute-plans@dev src/lib/bff-v1/management.ts:adaptCockpitSnapshot (called by oversight/_core.tsx): reads_cockpit_human_inbox=false",
+      "ajoe734/pantheon assistant/management_service.py:_mgmt_nl_collect_context: reads_cockpit_human_inbox=false (calls get_human_inbox directly)",
+      "ajoe734/pantheon agora/interaction/context_resolver.py+router.py: reads_cockpit_human_inbox=false (handles human_inbox_item focus kind)",
+      "ajoe734/pantheon management_read_models/service.py + tests/test_bff_management_cockpit.py: reads_cockpit_human_inbox=true (data.human_inbox.data.summary, compact items, meta.surfaces.human_inbox)"
+    ],
+    "compact_embed_item_fields": ["id", "kind", "title", "severity", "status", "created_at", "href", "evidence_count"],
+    "forbidden_embed_fields": ["details", "evidence_refs", "reconciliation_ids", "telemetry_event_ids", "reconciliation_summary"],
+    "cockpit_bytes_before": 309248,
+    "cockpit_bytes_after": 126829,
+    "cockpit_human_inbox_bytes_before": 192318,
+    "cockpit_human_inbox_bytes_after": 4459,
+    "full_human_inbox_and_detail_unchanged": true,
+    "contract_documented_in": "services/control-plane/bff/BFF_API_CONTRACT.md"
+  },
+  "ac3_data_sources_summary_read_and_cache": {
+    "routes": ["GET /bff/management/data-sources/summary", "GET /bff/management/data-sources?view=summary"],
+    "item_fields": ["id", "name", "status", "observed_at", "freshness", "reason"],
+    "full_data_sources_bytes": 375780,
+    "summary_bytes": 6389,
+    "cache_config": {
+      "symbol": "services/control-plane/bff/console_gap/datasources.py:_DATA_SOURCES_SUMMARY_CACHE",
+      "entries_cap": 16,
+      "bytes_cap": 2097152,
+      "ttl_seconds": 30.0,
+      "single_flight": true,
+      "unavailable_cached": false,
+      "invalidated_on_write_commands": true,
+      "measured_entry_bytes_39_sources": 23411
+    },
+    "deterministic_owner_calls": {
+      "cold_4_concurrent_single_flight": {"list_sources": 1, "get_source": 39, "list_definitions": 0},
+      "within_30s_window": {"list_sources": 0, "get_source": 0},
+      "after_30s_window": {"list_sources": 1, "get_source": 39},
+      "unavailable_owner_2_requests": {"list_sources_attempts": 2, "cached_entries": 0}
+    },
+    "full_routes_unchanged": [
+      "GET /bff/management/data-sources",
+      "GET /bff/management/data-sources/catalog",
+      "GET /bff/management/data-sources/{source_instance_id}",
+      "GET /bff/management/data-sources/{source_instance_id}/runs",
+      "GET /bff/management/data-sources/{source_instance_id}/receipts"
+    ]
+  },
+  "ac4_before_after_profile_counts_and_parity": {
+    "full_per_route_profiles_sha256": "6ab0cdcf0f7dd4f6eac9731c973e83bbd7330eacec17f1d7dc2b0d1ab84ddcf8",
+    "profiled_concurrent_5_full_ds_cpu_seconds": {"before": 2.213317, "after": 2.113807, "reduction_pct": 4.5},
+    "unprofiled_concurrent_5_summary_ds": {
+      "cold_median_bff_cpu_s": 0.300788,
+      "warm_median_bff_cpu_s": 0.056635,
+      "before_total_bytes": 719824,
+      "after_total_bytes": 168014,
+      "cold_wall_s_by_route": {
+        "cockpit": 1.2762,
+        "portfolio-book": 0.1362,
+        "quarterly-ranking": 1.2624,
+        "quarterly-ranking/formula": 0.0505,
+        "data-sources/summary": 0.2031
+      },
+      "warm_wall_s_by_route": {
+        "cockpit": 0.0494,
+        "portfolio-book": 0.0360,
+        "quarterly-ranking": 0.0455,
+        "quarterly-ranking/formula": 0.0428,
+        "data-sources/summary": 0.0420
+      }
+    },
+    "solo_cold_after_summary": {
+      "/bff/management/cockpit": {"bytes": 126829, "median_cpu_s": 0.10007, "median_wall_s": 0.093403, "owner_calls": 19},
+      "/bff/management/portfolio-book": {"bytes": 7390, "median_cpu_s": 0.039008, "median_wall_s": 0.038822, "owner_calls": 6},
+      "/bff/management/quarterly-ranking": {"bytes": 21181, "median_cpu_s": 0.083036, "median_wall_s": 0.081636, "owner_calls": 11},
+      "/bff/management/quarterly-ranking/formula": {"bytes": 6225, "median_cpu_s": 0.007737, "median_wall_s": 0.007336, "owner_calls": 0},
+      "/bff/management/data-sources": {"bytes": 375780, "median_cpu_s": 0.076447, "median_wall_s": 0.074747, "owner_calls": 41}
+    },
+    "deterministic_work_count_reductions": {
+      "cockpit_list_telemetry_summaries_per_request": {"before": 4, "after": 1, "cross_request_fresh": true},
+      "cockpit_list_runtime_bindings_per_request": {"before": 5, "after_max": 2},
+      "cockpit_copy_json_value_calls": {"before": 9528, "after": 2382},
+      "portfolio_book_entry_projections": {"before": 172, "after": 3},
+      "portfolio_book_list_telemetry_summaries": {"before": 2, "after": 1},
+      "quarterly_ranking_project_persona_league_row": {"before": 173, "after": 3},
+      "quarterly_ranking_redundant_page_size_1_evidence_probes": {"before": 2, "after": 0}
+    },
+    "field_by_field_payload_parity": {
+      "/bff/management/cockpit": "non-human_inbox data and meta equal field-by-field; data.human_inbox compacted per AC2",
+      "/bff/management/portfolio-book": "field_by_field_equal=true",
+      "/bff/management/quarterly-ranking": "field_by_field_equal=true",
+      "/bff/management/quarterly-ranking/formula": "field_by_field_equal=true",
+      "/bff/management/data-sources": "field_by_field_equal=true"
+    },
+    "trading_pulse_freshness_preserved": true
+  },
+  "ac5_hosted_acceptance_probe": {
+    "file": "services/control-plane/bff/tests/test_cockpit_idle_and_routes_cpu.py",
+    "function": "hosted_acceptance",
+    "stdlib_only_verified": true,
+    "default_routes": ["cockpit", "portfolio-book", "quarterly-ranking", "quarterly-ranking/formula", "data-sources/summary"],
+    "records_per_round": ["body_bytes per route", "cockpit_surfaces status and reason", "cockpit_read_timeouts"],
+    "bounds_pass_fails_on_any_cockpit_read_timeout": true,
+    "added_to_ci_or_deploy_gate": false,
+    "unit_test": "test_hosted_acceptance_probe_records_surfaces_and_fails_on_read_timeout"
+  },
+  "ac7_runtime_budget": {
+    "new_persistent_writers": 0,
+    "new_recurring_jobs": 0,
+    "new_workflow_inputs": 0,
+    "new_services": 0,
+    "read_timeout_budgets_changed": false,
+    "uvicorn_worker_count_changed": false,
+    "storage_manifest_registered": "docs/operations/storage-manifest.json (runtime_budgets: BFF data-sources summary cache (process memory))",
+    "problem_register_updated": "docs/operations/problem-register.md (RC3 WP3.4 cockpit row)"
+  },
+  "ac8_test_integrity": {
+    "existing_tests_weakened_or_deleted": 0,
+    "persona_agent_provision_20261112_touched": false
+  },
+  "residual_findings": [
+    {
+      "id": "RESIDUAL-SHELL-USAGE-SUMMARY-AUDIT-PARSE",
+      "register_class": "RC3",
+      "owner_domain": "control-plane BFF assistant",
+      "route": "GET /bff/assistant/providers/usage-summary?auth_probe=false&window_hours=168&limit=500",
+      "summary": "Reads and parses management-ai-audit.jsonl from disk (_management_ai_read_audit_file + _assistant_provider_usage_summary) on every Management page load (~0.025 s attributed self-CPU on 165 fixture events; scales with hosted audit log size). Not modified in this task per AC1 scope boundary."
+    },
+    {
+      "id": "RESIDUAL-FULL-DATA-SOURCES-SYNC-EVENT-LOOP-REDACT",
+      "register_class": "RC3",
+      "owner_domain": "control-plane BFF data-sources",
+      "route": "GET /bff/management/data-sources (full)",
+      "summary": "Full /bff/management/data-sources remains synchronous inside async handler and spends ~0.39 s self-CPU in recursive redact_sensitive_values (9,282 calls / 72,540 genexpr on 39 sources, ~376 KB). Left untouched per AC3; Control Room card should switch to /bff/management/data-sources/summary."
+    },
+    {
+      "id": "RESIDUAL-FE-CONTROL-ROOM-SWITCH-TO-DATA-SOURCES-SUMMARY",
+      "register_class": "RC3",
+      "owner_domain": "ajoe734/execute-plans frontend",
+      "route": "Control Room Data Sources card",
+      "summary": "ajoe734/execute-plans dev (f7e5191ebad908aa35e37a19c25e74b9bbca54f1) currently fetches GET /bff/management/data-sources for the Control Room summary card. A small follow-up FE task in execute-plans is needed to point that card at GET /bff/management/data-sources/summary (or ?view=summary) once this BFF route is deployed."
+    }
+  ],
+  "verification": {
+    "ci_red_repair": {
+      "pr_number": 8264,
+      "root_causes_fixed": [
+        "personas/service.py: guard trading_scope_only fast path with _pm12_persona_league_rows is _DEFAULT_PM12_PERSONA_LEAGUE_ROWS so monkeypatched _pm12_persona_league_rows in test_bff_pm12_persona_league.py (32 tests) is not bypassed",
+        "personas/service.py: in _pm12_persona_league_rows_impl(trading_scope_only=True), only pre-skip non-admitted active personas when admitted_trading_ids is non-empty (always skipping retired personas), then filter by trading_scope_admitted at return, preserving fail-closed 503 PaperReconcilerUnavailableError in test_owner_unavailable_503_consistency.py (2 tests) while keeping hosted-scale _project_persona_league_row=3"
+      ]
+    },
+    "suites": [
+      "pytest -q services/control-plane/bff/tests/test_owner_unavailable_503_consistency.py test_bff_pm12_persona_league.py -> 79 passed",
+      "pytest -q services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py test_cockpit_fanout_cpu.py test_cockpit_idle_and_routes_cpu.py -> 30 passed",
+      "pytest -q services/control-plane/bff/tests/test_quarterly_ranking_read_latency.py test_persona_league_concurrent_read.py test_pm12_request_scoped_reads.py -> 50 passed, 1 skipped",
+      "pytest -q services/control-plane/bff/tests/test_ppl_alloc_009_paper_eligibility_proof.py test_trading_pulse_snapshot_freshness.py -> 48 passed",
+      "pytest -q services/control-plane/bff/tests/test_bff_management_cockpit.py test_management_read_budget.py test_event_loop_owner_reads_guard.py -> 42 passed",
+      "pytest -q services/control-plane/bff/tests/test_bff_b3_trading_pulse.py -> 85 passed",
+      "pytest -q services/control-plane/bff/tests/test_bff_b3_human_inbox.py test_human_inbox_truth.py test_bff_management_data_sources_contract.py test_management_data_sources_v2.py -> 134 passed",
+      "pytest -q services/control-plane/bff/tests/test_cockpit_trading_overview.py test_capital_router.py -> 20 passed",
+      "pytest -q services/control-plane/bff/tests/test_bff_test_architecture.py -k 'inventory or decoupled' -> 1 passed",
+      "python3 scripts/check_storage_manifest.py -> passed (386 entries, 0 failures)",
+      "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD -> exit 0 (evidence.json <= 400 lines)"
+    ]
+  }
+}

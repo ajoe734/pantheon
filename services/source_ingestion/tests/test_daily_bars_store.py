@@ -813,3 +813,256 @@ def test_first_generation_failure_does_not_authorize_later_uncaptured_row(tmp_pa
     assert store.read_manifest(DAY)["lineage_captures"] == {}
     assert store.lineage_venues(DAY) == set()
     assert _feed_read(tmp_path, [DAY], include_symbols=False) == {}
+
+
+# -- SOURCE-DAILY-BARS-NULL-AVAILABLE-TIME-COMPLETION-20261204 --------------------------------------------------------
+
+def test_complete_day_values_fills_null_available_time_and_protects_existing_and_conflicts(tmp_path):
+    store = DailyBarsStore(tmp_path)
+    store.write_records([
+        record("2330", DAY, 100.0, open=99.0, high=101.0, low=98.0, volume=1000.0, value=100_000.0),
+        record("2317", DAY, 200.0, open=199.0, high=201.0, low=198.0, volume=None, value=None,
+               available_time=f"{DAY}T06:40:31Z"),
+        record("2454", DAY, 300.0, open=299.0, high=301.0, low=298.0, volume=500.0, value=150_000.0),
+        record("2603", DAY, 40.0, open=39.0, high=41.0, low=38.0, volume=200.0, value=8_000.0),
+        SourceRecord(source_id="s-1102", connector_id="c", source_type="market", title="t", content_ref="r",
+                     metadata={"symbol": "1102", "trade_date": DAY, "market": "TW", "trading_status": "not_traded"}),
+    ], ingest_run_id="r1", default_market="TW")
+    before = {r["symbol"]: dict(r) for r in store._read_day_rows(store.read_manifest(DAY)).values()}
+    t_late = datetime(2026, 11, 13, 12, 17, 21, tzinfo=timezone.utc)
+    out = store.complete_day_values(DAY, [
+        # fills null available_time on priced row
+        {"market": "TW", "symbol": "2330", "trade_date": DAY, "open": 99.0, "high": 101.0, "low": 98.0,
+         "close": 100.0, "volume": 1000.0, "traded_value": 100_000.0, "available_time": t_late},
+        # fills null volume/traded_value without overwriting non-null available_time or counting conflict
+        {"market": "TW", "symbol": "2317", "trade_date": DAY, "open": 199.0, "high": 201.0, "low": 198.0,
+         "close": 200.0, "volume": 500.0, "traded_value": 100_000.0, "available_time": t_late},
+        # price conflict refused and counted
+        {"market": "TW", "symbol": "2454", "trade_date": DAY, "open": 299.0, "high": 301.0, "low": 298.0,
+         "close": 305.0, "volume": 500.0, "traded_value": 152_500.0, "available_time": t_late},
+        # naive datetime or None is never invented
+        {"market": "TW", "symbol": "2603", "trade_date": DAY, "open": 39.0, "high": 41.0, "low": 38.0,
+         "close": 40.0, "volume": 200.0, "traded_value": 8_000.0, "available_time": datetime(2026, 11, 13, 12, 0)},
+        # not_traded row is untouched
+        {"market": "TW", "symbol": "1102", "trade_date": DAY, "open": None, "high": None, "low": None,
+         "close": None, "volume": None, "traded_value": None, "available_time": t_late},
+    ])
+    assert out["filled_rows"] == 2 and out["conflicts"] == 1 and out["written"] is True
+    after = {r["symbol"]: dict(r) for r in store._read_day_rows(store.read_manifest(DAY)).values()}
+    assert after["2330"]["available_time"] == t_late
+    assert after["2317"]["available_time"] == datetime(2026, 11, 13, 6, 40, 31, tzinfo=timezone.utc)
+    assert (after["2317"]["volume"], after["2317"]["traded_value"]) == (500.0, 100_000.0)
+    assert after["2454"]["available_time"] is None and after["2454"]["content_hash"] == before["2454"]["content_hash"]
+    assert after["2603"]["available_time"] is None and after["2603"]["content_hash"] == before["2603"]["content_hash"]
+    assert after["1102"]["available_time"] is None and after["1102"]["content_hash"] == before["1102"]["content_hash"]
+    assert store.verify_day(DAY)["verified"] is True
+
+
+def test_volume_health_reports_null_available_time_without_parquet_reads_or_alarm_changes(tmp_path, monkeypatch):
+    from services.source_ingestion import daily_bars_store as dbs
+
+    store = DailyBarsStore(tmp_path)
+    for d in ("2026-11-13", "2026-11-14", "2026-11-15", "2026-11-16", "2026-11-17"):
+        store.write_records([record("2330", d, 100.0, volume=10.0, value=1000.0)], ingest_run_id="r", default_market="TW")
+    digests = {d: store.read_manifest(d)["content_digest"]
+               for d in ("2026-11-13", "2026-11-14", "2026-11-15", "2026-11-16", "2026-11-17")}
+    (tmp_path / "daily_bars_completion_state.json").write_text(json.dumps({
+        "schema_version": "daily_bars_completion_state.v1",
+        "days": {
+            "2026-11-17": {"status": "complete", "digest": digests["2026-11-17"],
+                           "traded_rows": 10, "no_value": 0, "no_available_time": 0},
+            "2026-11-16": {"status": "source_has_no_values", "digest": digests["2026-11-16"],
+                           "traded_rows": 100, "no_value": 0, "no_available_time": 88},
+            "2026-11-15": {"status": "complete", "digest": digests["2026-11-15"],
+                           "traded_rows": 10, "no_value": 0},  # old version: unexamined for field
+            # 2026-11-14 not in state at all: also unexamined
+            "2026-11-13": {"status": "complete", "digest": "stale-digest",
+                           "traded_rows": 10, "no_value": 0, "no_available_time": 7},  # stale digest: unexamined
+            "2020-01-01": {"status": "unretained", "digest": "orphan-digest",
+                           "traded_rows": 5, "no_value": 5, "no_available_time": 5},  # not stored
+        },
+    }), encoding="utf-8")
+
+    def fail_parquet(*args, **kwargs):
+        raise AssertionError("volume_health must not read parquet files")
+
+    monkeypatch.setattr(dbs, "_require_pyarrow", fail_parquet)
+    monkeypatch.setattr(pq, "read_table", fail_parquet)
+    monkeypatch.setattr(pq, "ParquetFile", fail_parquet)
+    vh = store.volume_health()
+    assert vh["stored_days"] == 5
+    assert vh["examined_days"] == 4 and vh["unexamined_days"] == 1
+    assert vh["null_available_time_rows"] == 88
+    assert vh["null_available_time_days"] == ["2026-11-16"]
+    assert vh["available_time_unexamined_days"] == 3
+    assert store.health()["alarms"] == []
+
+    # List of trade dates with null available_time is capped at 500 like `days` while the row total sums all days.
+    many_dates = [f"2024-{(i // 28) + 1:02d}-{(i % 28) + 1:02d}" for i in range(300)] + [
+        f"2025-{(i // 28) + 1:02d}-{(i % 28) + 1:02d}" for i in range(250)]
+    monkeypatch.setattr(store, "read_manifest_dates", lambda: sorted(many_dates))
+    monkeypatch.setattr(store, "read_manifest", lambda d: {"content_digest": f"digest-{d}"})
+    (tmp_path / "daily_bars_completion_state.json").write_text(json.dumps({
+        "schema_version": "daily_bars_completion_state.v1",
+        "days": {d: {"status": "unretained", "digest": f"digest-{d}",
+                     "traded_rows": 10, "no_value": 0, "no_available_time": 2}
+                 for d in many_dates},
+    }), encoding="utf-8")
+    capped = store.volume_health()
+    assert capped["null_available_time_rows"] == 550 * 2
+    assert len(capped["null_available_time_days"]) == 500
+    assert capped["null_available_time_days"][0] == max(many_dates)
+    assert capped["available_time_unexamined_days"] == 0
+
+
+def test_volume_health_marks_day_unexamined_after_normal_write_changes_manifest(tmp_path, monkeypatch):
+    """P1 regression: ordinary write_records advancing manifest generation invalidates cached no_available_time
+    until DailyBarsCompleter refreshes the day; volume_health checks manifest identity without parquet reads."""
+    from services.source_ingestion import daily_bars_store as dbs
+    from services.source_ingestion.daily_bars_completion import DailyBarsCompleter
+
+    store = DailyBarsStore(tmp_path)
+    completer = DailyBarsCompleter(store)
+    # Generation 1: complete with zero null available_time.
+    store.write_records(
+        [record("2330", DAY, 1000.0, volume=1000.0, value=1_000_000.0, available_time=f"{DAY}T06:40:31Z")],
+        ingest_run_id="r1", default_market="TW",
+    )
+    assert store.read_manifest(DAY)["generation"] == 1
+    first = completer.run(capture_repair=False)
+    assert first["examined_days"] == 1 and first["pending_days"] == 0
+    vh1 = store.volume_health()
+    assert vh1["null_available_time_rows"] == 0
+    assert vh1["null_available_time_days"] == []
+    assert vh1["available_time_unexamined_days"] == 0
+
+    # Ordinary write_records appends priced 2317 with null available_time -> generation 2.
+    store.write_records(
+        [record("2317", DAY, 200.0, volume=500.0, value=100_000.0)],
+        ingest_run_id="r2", default_market="TW",
+    )
+    assert store.read_manifest(DAY)["generation"] == 2
+    assert completer.missing_values(DAY)["no_available_time"] == 1
+
+    # Patch _require_pyarrow to fail: volume_health and health must not read parquet, and must report stale day unexamined.
+    def fail_pyarrow(*args, **kwargs):
+        raise AssertionError("volume_health must not require pyarrow or read parquet")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(dbs, "_require_pyarrow", fail_pyarrow)
+        vh2 = store.volume_health()
+        full_health = store.health()
+    assert vh2["null_available_time_rows"] == 0
+    assert vh2["null_available_time_days"] == []
+    assert vh2["available_time_unexamined_days"] == 1
+    assert full_health["alarms"] == []
+
+    # Refreshing completion records the generation-2 digest and surfaces the 1 null available_time row.
+    refreshed = completer.run(capture_repair=False)
+    assert refreshed["examined_days"] == 1 and refreshed["pending_days"] == 0
+    with monkeypatch.context() as mp:
+        mp.setattr(dbs, "_require_pyarrow", fail_pyarrow)
+        vh3 = store.volume_health()
+    assert vh3["null_available_time_rows"] == 1
+    assert vh3["null_available_time_days"] == [DAY]
+    assert vh3["available_time_unexamined_days"] == 0
+
+    # Reverse stale transition: ordinary write_records supplies available_time on generation 3 -> stale 1 is not trusted.
+    store.write_records(
+        [record("2317", DAY, 200.0, volume=500.0, value=100_000.0, available_time=f"{DAY}T12:17:21Z")],
+        ingest_run_id="r3", default_market="TW",
+    )
+    assert store.read_manifest(DAY)["generation"] == 3
+    with monkeypatch.context() as mp:
+        mp.setattr(dbs, "_require_pyarrow", fail_pyarrow)
+        vh4 = store.volume_health()
+    assert vh4["null_available_time_rows"] == 0
+    assert vh4["null_available_time_days"] == []
+    assert vh4["available_time_unexamined_days"] == 1
+
+    final = completer.run(capture_repair=False)
+    assert final["examined_days"] == 1 and final["pending_days"] == 0
+    with monkeypatch.context() as mp:
+        mp.setattr(dbs, "_require_pyarrow", fail_pyarrow)
+        vh5 = store.volume_health()
+    assert vh5["null_available_time_rows"] == 0
+    assert vh5["null_available_time_days"] == []
+    assert vh5["available_time_unexamined_days"] == 0
+
+
+# -- SOURCE-SURVIVORSHIP-EVIDENCE-AT-WRITE-20261204 --------------------------------------------------------
+
+def test_survivorship_evidence_stays_consistent_across_all_write_paths_and_detects_stale_digests(tmp_path):
+    """Acceptance 1: write_day, complete_day_values, repair_venue_captures, remove_rows, and
+    summarize_day_survivorship all keep manifest survivorship_evidence consistent and bound to content_digest."""
+    from datetime import datetime, timezone
+
+    store = DailyBarsStore(tmp_path)
+    # 1. Collector intake (write_records -> write_day): TWSE traded + not_traded
+    twse_traded = _real_record("2330", "TWSE", status="traded")
+    twse_traded.metadata["volume"] = None
+    twse_traded.metadata["value"] = None
+    twse_idle = _real_record("2314", "TWSE", status="not_traded")
+    twse_idle.metadata["close"] = None
+    store.write_records([twse_traded, twse_idle], ingest_run_id="r-twse", default_market="TW")
+    m1 = store.read_manifest(DAY)
+    ev1 = dbs.valid_day_survivorship_evidence(m1, lineage_path=tmp_path / "lineage" / f"date={DAY}.json")
+    assert ev1 is not None and ev1["content_digest"] == m1["content_digest"]
+    assert ev1["captures"]["TWSE"]["status_known"] is True
+    assert ev1["captures"]["TWSE"]["non_traded"] == ["2314.TWSE"]
+    assert "TPEx" not in ev1["captures"]
+    assert store.has_fresh_survivorship_evidence(DAY) is True
+
+    # 2. Completion (complete_day_values): updates digest and keeps survivorship_evidence bound to the new digest
+    out_comp = store.complete_day_values(DAY, [{
+        "market": "TW", "symbol": "2330", "trade_date": DAY,
+        "open": None, "high": None, "low": None, "close": 10.0,
+        "volume": 100.0, "traded_value": 1000.0,
+        "available_time": datetime(2026, 11, 13, 6, 40, tzinfo=timezone.utc),
+    }])
+    assert out_comp["written"] is True
+    m2 = store.read_manifest(DAY)
+    assert m2["content_digest"] != m1["content_digest"]
+    ev2 = dbs.valid_day_survivorship_evidence(m2)
+    assert ev2 is not None and ev2["content_digest"] == m2["content_digest"]
+    assert ev2["captures"]["TWSE"]["non_traded"] == ["2314.TWSE"]
+
+    # 3. Venue capture repair (repair_venue_captures): adds TPEx traded + not_traded and updates summary
+    tpex_traded = _real_record("6488", "TPEx", status="traded")
+    tpex_idle = _real_record("1788", "TPEx", status="not_traded")
+    tpex_idle.metadata["close"] = None
+    tpex_rows, _, _ = store.extract_rows([tpex_traded, tpex_idle], ingest_run_id="r-tpex", default_market="TW")
+    out_rep = store.repair_venue_captures(DAY, tpex_rows, ingest_run_id="r-tpex")
+    assert out_rep["written"] is True
+    m3 = store.read_manifest(DAY)
+    ev3 = dbs.valid_day_survivorship_evidence(m3)
+    assert ev3 is not None and ev3["content_digest"] == m3["content_digest"]
+    assert ev3["captures"]["TWSE"]["non_traded"] == ["2314.TWSE"]
+    assert ev3["captures"]["TPEx"]["non_traded"] == ["1788.TPEx"]
+
+    # 4. Retention row removal (remove_rows): removing 2314 updates non_traded cleanly
+    out_rm = store.remove_rows(DAY, lambda r: r["symbol"] == "2314")
+    assert out_rm["removed"] == 1
+    m4 = store.read_manifest(DAY)
+    ev4 = dbs.valid_day_survivorship_evidence(m4)
+    assert ev4 is not None and ev4["content_digest"] == m4["content_digest"]
+    assert ev4["captures"]["TWSE"]["non_traded"] == []
+    assert ev4["captures"]["TPEx"]["non_traded"] == ["1788.TPEx"]
+
+    # 5. Stale bound digest is refused (fail closed)
+    stale = dict(m4)
+    stale["content_digest"] = "stale-different-digest"
+    assert dbs.valid_day_survivorship_evidence(stale) is None
+
+    # 6. summarize_day_survivorship backfills a manifest lacking survivorship_evidence without changing generation/digest
+    mp = tmp_path / "daily_bars" / "_manifest" / f"date={DAY}.json"
+    stripped = dict(m4)
+    stripped.pop("survivorship_evidence")
+    mp.write_text(json.dumps(stripped), encoding="utf-8")
+    assert store.has_fresh_survivorship_evidence(DAY) is False
+    res_sum = store.summarize_day_survivorship(DAY)
+    assert res_sum["written"] is True and res_sum["summary_bytes"] > 0
+    m5 = store.read_manifest(DAY)
+    assert m5["generation"] == m4["generation"] and m5["content_digest"] == m4["content_digest"]
+    assert dbs.valid_day_survivorship_evidence(m5)["captures"] == ev4["captures"]
+    assert store.summarize_day_survivorship(DAY)["written"] is False  # idempotent second call

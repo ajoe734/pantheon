@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import copy
+import errno
 import hashlib
 import json
 import os
+import stat
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -570,3 +573,234 @@ def test_find_exact_prior_task_state_from_journal_ambiguous_fails_closed(
     # find_exact_prior_task_state_from_journal must detect ambiguity and return None.
     monkeypatch.setattr(store, "review_decision_task_digest", lambda task: "colliding-digest")
     assert store.find_exact_prior_task_state_from_journal(path, "T1", "colliding-digest") is None
+
+
+def _expected_temp_path(target: Path) -> Path:
+    return target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+
+
+def test_atomic_write_json_removes_temp_on_serialization_failure(tmp_path: Path) -> None:
+    target = tmp_path / "events.jsonl.head.json"
+    initial = {"sequence": 1, "note": "authoritative"}
+    updated = {"sequence": 2, "note": "retried"}
+    store._atomic_write_json(target, initial)
+    old_bytes = target.read_bytes()
+    temporary = _expected_temp_path(target)
+
+    with pytest.raises(TypeError):
+        store._atomic_write_json(target, {"bad": object()})
+
+    assert not temporary.exists()
+    assert list(tmp_path.glob("*.tmp")) == []
+    assert target.read_bytes() == old_bytes
+
+    store._atomic_write_json(target, updated)
+    assert json.loads(target.read_text(encoding="utf-8")) == updated
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+@pytest.mark.parametrize("failure_stage", ["write_zero_bytes", "write_partial", "fsync"])
+def test_atomic_write_json_removes_temp_on_enospc_and_same_thread_retry_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_stage: str
+) -> None:
+    path = tmp_path / "events.jsonl"
+    first = state("todo", note="first")
+    store.append_state_commit(path, first, source="test")
+    head_path = store._head_path(path)
+    old_head_bytes = head_path.read_bytes()
+    old_snapshot = store.load_snapshot(path)
+    candidate_head = store._build_head(
+        event=old_snapshot["last_event"],
+        state=first,
+        journal_bytes=old_snapshot["byte_size"],
+    )
+    candidate_head["updated_at"] = "2026-12-03T11:07:44Z"
+    candidate_head["head_sha256"] = store.sha256_json(
+        store._head_digest_payload(candidate_head)
+    )
+    temporary = _expected_temp_path(head_path)
+
+    real_open = os.open
+    real_write = os.write
+    real_fsync = os.fsync
+    real_close = os.close
+    tracked_fds: set[int] = set()
+    closed_fds: set[int] = set()
+    write_calls = 0
+
+    def spy_open(file_path, flags, *args, **kwargs):
+        fd = real_open(file_path, flags, *args, **kwargs)
+        if Path(file_path) == temporary:
+            tracked_fds.add(fd)
+        return fd
+
+    def spy_close(fd):
+        if fd in tracked_fds:
+            closed_fds.add(fd)
+        return real_close(fd)
+
+    def failing_write(fd, data):
+        nonlocal write_calls
+        if fd in tracked_fds:
+            write_calls += 1
+            if failure_stage == "write_zero_bytes":
+                raise OSError(errno.ENOSPC, "No space left on device")
+            if failure_stage == "write_partial":
+                if write_calls == 1:
+                    return real_write(fd, data[:16])
+                raise OSError(errno.ENOSPC, "No space left on device")
+        return real_write(fd, data)
+
+    def failing_fsync(fd):
+        if fd in tracked_fds and failure_stage == "fsync":
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, "open", spy_open)
+    monkeypatch.setattr(os, "close", spy_close)
+    monkeypatch.setattr(os, "write", failing_write)
+    monkeypatch.setattr(os, "fsync", failing_fsync)
+
+    with pytest.raises(OSError) as exc_info:
+        store._atomic_write_json(head_path, candidate_head)
+
+    assert exc_info.value.errno == errno.ENOSPC
+    assert tracked_fds and closed_fds == tracked_fds
+    assert not temporary.exists()
+    assert list(tmp_path.glob("*.tmp")) == []
+    assert head_path.read_bytes() == old_head_bytes
+    assert store.load_snapshot(path)["state"] == first
+    assert store.load_snapshot(path)["event_count"] == 1
+
+    # Restore disk space and verify retry from the exact same PID and thread succeeds.
+    monkeypatch.setattr(os, "open", real_open)
+    monkeypatch.setattr(os, "close", real_close)
+    monkeypatch.setattr(os, "write", real_write)
+    monkeypatch.setattr(os, "fsync", real_fsync)
+
+    store._atomic_write_json(head_path, candidate_head)
+    assert json.loads(head_path.read_text(encoding="utf-8")) == candidate_head
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    second = state("in_progress", note="second")
+    store.append_state_commit(path, second, source="test")
+    assert store.load_snapshot(path)["state"] == second
+    assert store.audit_full_journal(path)["ok"] is True
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_append_state_commit_enospc_on_head_write_cleans_temp_and_same_thread_retry_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "events.jsonl"
+    first = state("todo", note="first")
+    second = state("in_progress", note="second")
+    third = state("review", note="third")
+    store.append_state_commit(path, first, source="test")
+    head_path = store._head_path(path)
+    old_head_bytes = head_path.read_bytes()
+    temporary = _expected_temp_path(head_path)
+
+    real_open = os.open
+    real_write = os.write
+    head_temp_fds: set[int] = set()
+
+    def spy_open(file_path, flags, *args, **kwargs):
+        fd = real_open(file_path, flags, *args, **kwargs)
+        if Path(file_path) == temporary:
+            head_temp_fds.add(fd)
+        return fd
+
+    def enospc_head_write(fd, data):
+        if fd in head_temp_fds:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_write(fd, data)
+
+    monkeypatch.setattr(os, "open", spy_open)
+    monkeypatch.setattr(os, "write", enospc_head_write)
+
+    with pytest.raises(OSError) as exc_info:
+        store.append_state_commit(path, second, source="test")
+
+    assert exc_info.value.errno == errno.ENOSPC
+    assert head_temp_fds
+    assert not temporary.exists()
+    assert list(tmp_path.glob("*.tmp")) == []
+    assert head_path.read_bytes() == old_head_bytes
+
+    monkeypatch.setattr(os, "open", real_open)
+    monkeypatch.setattr(os, "write", real_write)
+
+    retried = store.append_state_commit(path, second, source="test")
+    assert retried["sequence"] == 2
+    assert json.loads(head_path.read_text(encoding="utf-8"))["state"] == second
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    committed_third = store.append_state_commit(path, third, source="test")
+    assert committed_third["sequence"] == 3
+    assert store.load_snapshot(path)["state"] == third
+    assert store.audit_full_journal(path)["ok"] is True
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_atomic_write_json_preserves_preexisting_temp_and_replaces_cleanly(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "events.jsonl.head.json"
+    first = {"sequence": 1, "status": "todo"}
+    second = {"sequence": 2, "status": "in_progress"}
+
+    store._atomic_write_json(target, first)
+    assert json.loads(target.read_text(encoding="utf-8")) == first
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    store._atomic_write_json(target, second)
+    assert target.read_bytes() == store.canonical_json_bytes(second) + b"\n"
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    temporary = _expected_temp_path(target)
+    sentinel = b"owned-by-another-writer"
+    temporary.write_bytes(sentinel)
+    preexisting_ino = temporary.stat().st_ino
+
+    with pytest.raises(FileExistsError):
+        store._atomic_write_json(target, {"sequence": 3, "status": "review"})
+
+    assert temporary.exists()
+    assert temporary.stat().st_ino == preexisting_ino
+    assert temporary.read_bytes() == sentinel
+    assert json.loads(target.read_text(encoding="utf-8")) == second
+
+
+def test_atomic_write_json_removes_temp_on_replace_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "events.jsonl.head.json"
+    initial = {"sequence": 1}
+    updated = {"sequence": 2}
+    store._atomic_write_json(target, initial)
+    old_bytes = target.read_bytes()
+    temporary = _expected_temp_path(target)
+
+    real_replace = os.replace
+
+    def failing_replace(src, dst):
+        if Path(src) == temporary:
+            raise OSError(errno.EIO, "simulated replace failure")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", failing_replace)
+
+    with pytest.raises(OSError) as exc_info:
+        store._atomic_write_json(target, updated)
+
+    assert exc_info.value.errno == errno.EIO
+    assert not temporary.exists()
+    assert list(tmp_path.glob("*.tmp")) == []
+    assert target.read_bytes() == old_bytes
+
+    monkeypatch.setattr(os, "replace", real_replace)
+    store._atomic_write_json(target, updated)
+    assert json.loads(target.read_text(encoding="utf-8")) == updated
+    assert list(tmp_path.glob("*.tmp")) == []

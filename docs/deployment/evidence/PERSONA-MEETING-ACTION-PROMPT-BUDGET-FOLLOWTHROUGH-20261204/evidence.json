@@ -1,0 +1,118 @@
+{
+  "task_id": "PERSONA-MEETING-ACTION-PROMPT-BUDGET-FOLLOWTHROUGH-20261204",
+  "owner": "Antigravity",
+  "reviewer": "Codex2",
+  "register_class": "RC2 WP2.3",
+  "attached_to": [
+    "RC2 WP2.3",
+    "PR #8377 (PERSONA-MEETING-ACTION-RETURN-SOURCES-20261203)"
+  ],
+  "merge_target": "dev",
+  "base_sha": "7c845cfea47ca094e447eb54e378443f94f2d47a",
+  "delivery_state": "source_ready_for_independent_review",
+  "independent_review": "Pending assigned reviewer (Codex2) exact-head decision in canonical TaskStore; no approval manufactured.",
+  "hosted_acceptance": "Not claimed; PERSONA-CYCLE-RECONNECT-HOSTED-ACCEPTANCE-20261112 retains natural hosted verification.",
+  "root_cause": {
+    "symptom": "Existing required Persona test test_return_source_full_page_preserves_existing_byte_and_owner_read_budgets failed with turn_input_budget_exceeded on CI job 144842992966 (#8423) and on frozen mainline bases (9ff0e0d0, 6a553042b).",
+    "duplications_identified": [
+      "In over-budget prompt compaction, _compact_action_snapshot_fields previously removed only meeting_id and case_file_id from meeting_case_item refs while still repeating kind='meeting_case_item' and the 64-byte checksum 16 times per ticket (64 times across 4 tickets = 5,448 redundant bytes inside meeting_actions).",
+      "In over-budget prompt projection, Observe.telemetry[*].member_virtual_books repeated verbatim copies of virtual books already present under Observe.books (and Observe.telemetry[*].pool_observations repeated Observe.observations), adding 888 redundant bytes per member book on the four-ticket fixture.",
+      "In _bound_action_source_excerpts, a sub-character UTF-8 limit (e.g. 1-2 bytes on 3-byte CJK excerpts) could leave empty excerpt='' without setting source_excerpts_omitted=true."
+    ],
+    "boundary": "Changes stay strictly inside the existing Prompt/Observe/CaseFile projection boundary in services/persona/persona_cycle_controller.py. Stored Observe bundles, Research owner records, stored allowlists, Consultation read count (8), TURN_INPUT_BYTES_BUDGET (65536), and provider request shape are unchanged."
+  },
+  "before_after_byte_breakdown": {
+    "budget_cap_bytes": 65536,
+    "exact_four_ticket_fixture": {
+      "fixture": "4 returned tickets x (8 issuing + 8 reviewer + 8 prior) refs; 2000 CJK character reasons; 8 Consultation reads",
+      "before_fix_on_6a553042b": {
+        "outcome": "failed (turn_input_budget_exceeded)",
+        "uncompacted_zero_excerpt_prompt_bytes": 75419,
+        "compacted_zero_excerpt_prompt_bytes_unbounded": 67827,
+        "compacted_zero_excerpt_prompt_bytes_bounded": 67462,
+        "over_budget_bytes": 1926,
+        "observe_json_bytes_at_zero_excerpt_floor": 54471,
+        "meeting_actions_bytes_at_zero_excerpt_floor": 44509,
+        "telemetry_bytes_at_zero_excerpt_floor": 4521,
+        "projected_case_bytes": 5509
+      },
+      "after_fix": {
+        "outcome": "passed",
+        "zero_excerpt_floor_prompt_bytes": 61184,
+        "zero_excerpt_headroom_bytes": 4352,
+        "zero_excerpt_floor_saved_bytes": 6278,
+        "observe_json_bytes_at_zero_excerpt_floor": 48135,
+        "meeting_actions_bytes_at_zero_excerpt_floor": 39061,
+        "meeting_actions_saved_bytes": 5448,
+        "telemetry_bytes_at_zero_excerpt_floor": 3633,
+        "telemetry_saved_bytes": 888,
+        "projected_case_bytes": 5509,
+        "final_binary_searched_prompt_bytes": 65471,
+        "final_observe_bytes_stored": 126881,
+        "final_case_bytes_stored": 65701,
+        "consultation_reads": 8,
+        "notes": "Binary search retains non-empty UTF-8-clean excerpt previews (27 bytes / 9 CJK chars) on all 64 selectable sources while staying <= 65536 bytes."
+      }
+    },
+    "four_distinct_reasons_and_32_distinct_prior_digests_fixture": {
+      "fixture": "4 distinct 2000-CJK-char reasons (6000 UTF-8 B each) + 32 distinct prior note digests + 8 distinct Consultation meetings",
+      "zero_excerpt_floor_prompt_bytes": 61187,
+      "final_binary_searched_prompt_bytes": 65471,
+      "within_budget": true,
+      "consultation_reads": 8,
+      "oversize_immutable_mandate_refusal": {
+        "mandate_utf8_bytes": 9000,
+        "zero_excerpt_floor_prompt_bytes": 82029,
+        "failure_reason": "turn_input_budget_exceeded",
+        "turns_bought": 0
+      }
+    }
+  },
+  "runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_emitters_or_persistent_writers": 0,
+    "added_storage_bytes_per_day": 0,
+    "consultation_read_count_change": 0,
+    "retention_and_allowlist_changes": "none; prompt-only projection never mutates stored Observe, CaseFile, Research tickets, or allowlists"
+  },
+  "scoped_artifacts": [
+    "services/persona/persona_cycle_controller.py",
+    "services/persona/test_meeting_action_execution.py",
+    "services/persona/test_persona_cycle_controller.py",
+    "docs/operations/problem-register.md",
+    "docs/deployment/evidence/PERSONA-MEETING-ACTION-PROMPT-BUDGET-FOLLOWTHROUGH-20261204/evidence.json"
+  ],
+  "validation": [
+    {
+      "batch": "meeting-action-execution-full",
+      "command": "timeout 240s env RETURN_SOURCE_BUDGET_REPORT=/tmp/persona-budget-followthrough-report.json .venv-pantheon/bin/python3 -m pytest services/persona/test_meeting_action_execution.py -q --tb=short",
+      "exit_status": 0,
+      "result": "130 passed, 1 skipped (PG-only test without RESEARCH_MEETING_TEST_DSN), 119.01s; original four-ticket test and new distinct-reasons/selection/oversize-refusal test both passed."
+    },
+    {
+      "batch": "persona-cycle-controller-full",
+      "command": "timeout 300s .venv-pantheon/bin/python3 -m pytest services/persona/test_persona_cycle_controller.py -q --tb=short",
+      "exit_status": 0,
+      "result": "135 passed, 119.40s; includes all existing budget/returned-prompt/revision regressions and new lossless/idempotent compaction unit test."
+    },
+    {
+      "batch": "persona-ooda-runtime",
+      "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest integrations/openclaw/test_persona_ooda_runtime.py -q --tb=short",
+      "exit_status": 0,
+      "result": "45 passed, 6.34s."
+    },
+    {
+      "batch": "consultation-loop-and-followthrough-acceptance",
+      "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest services/consultation/tests/test_persona_meeting_action_loop.py acceptance/test_meeting_action_followthrough.py -q --tb=short",
+      "exit_status": 0,
+      "result": "221 passed, 18 skipped (PG-only tests without DSN), 34.61s."
+    },
+    {
+      "batch": "syntax-and-diff-check",
+      "command": ".venv-pantheon/bin/python3 -m py_compile services/persona/persona_cycle_controller.py services/persona/test_meeting_action_execution.py services/persona/test_persona_cycle_controller.py && git diff --check",
+      "exit_status": 0,
+      "result": "clean compile and diff check."
+    }
+  ],
+  "residual_findings": []
+}

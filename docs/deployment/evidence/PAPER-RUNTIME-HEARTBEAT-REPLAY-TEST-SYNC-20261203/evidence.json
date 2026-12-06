@@ -1,0 +1,48 @@
+{
+  "task_id": "PAPER-RUNTIME-HEARTBEAT-REPLAY-TEST-SYNC-20261203",
+  "title": "Deterministic sync for the heartbeat-while-replay-blocked paper runtime test",
+  "owner": "Claude2",
+  "reviewer": "Codex",
+  "base_commit": "b6414d45277df32a739e1b6d2373583e4c98ba8b",
+  "origin": "Residual from #8214 CI job 46778890650 / 143116043839: replay_started.wait(timeout=1) timed out under CI load; the test also relied on time.sleep(1.2) for two heartbeats, a 3 s replay release, and had no finally cleanup.",
+  "changed_files": [
+    "services/execution/lean_runtime/test_paper_runtime.py",
+    "docs/deployment/evidence/PAPER-RUNTIME-HEARTBEAT-REPLAY-TEST-SYNC-20261203/evidence.json"
+  ],
+  "acceptance_mapping": {
+    "event_waits_not_sleeps": {
+      "criterion": "Wait on a condition for at least two heartbeat events emitted while replay is still blocked, with a generous bounded timeout and no fixed sleep; replay start uses the same bounded wait",
+      "status": "COMPLETED",
+      "summary": "time.sleep(1.2) removed. telemetry.emit_heartbeat is wrapped to append to blocked_heartbeats only when replay_started is set and release_replay is not set, then notify a threading.Condition. The test waits with Condition.wait_for(len(blocked_heartbeats) >= 2, timeout=30) and replay_started.wait(timeout=30). The heartbeat that start() emits synchronously before the drain thread begins replay no longer counts, so the assertion counts only dedicated-thread heartbeats emitted during the blocked replay. Timeouts are failure bounds only: a passing run returns as soon as the condition holds."
+    },
+    "finally_cleanup": {
+      "criterion": "release_replay.set() and service.stop() run in finally",
+      "status": "COMPLETED",
+      "summary": "service.start() and the assertions run inside try; finally runs release_replay.set() and service.stop(). The blocked replay's own wait is bounded at 60 s as a backstop. In the negative control, the failing run still completed and stopped in 31.1 s."
+    },
+    "production_unchanged_and_negative_control": {
+      "criterion": "Production code unchanged; the test still fails if heartbeats stop while replay is blocked",
+      "status": "COMPLETED",
+      "summary": "git diff touches only the test file and this manifest. Negative control (local only, not committed): a scratch runner monkeypatched PaperRuntimeService._heartbeat_loop to just wait on _shutdown, so the dedicated thread never heartbeats, then ran the target test. Result: FAILED, 'AssertionError: False is not true : expected 2 heartbeats while replay was blocked, saw 0', Ran 1 test in 30.027s, exit 1."
+    },
+    "runtime_budget": {
+      "criterion": "Runtime budget recorded",
+      "status": "COMPLETED",
+      "summary": "Test-only change: no new job, emitter, writer or required-check threshold. Passing runtime is about 3 s (three local runs: 3.16 s, 3.03 s, 3.11 s wall including interpreter start), bounded by the real 1 s minimum heartbeat interval in production. The old test took about 2.2 s. The worst-case failure bound is about 30 s per wait."
+    }
+  },
+  "verification": [
+    {
+      "command": "python3 -m unittest services.execution.lean_runtime.test_paper_runtime.PaperRuntimeServiceTest.test_dedicated_heartbeat_continues_while_replay_is_blocked (x3)",
+      "result": "OK x3 (3.16 s, 3.03 s, 3.11 s)"
+    },
+    {
+      "command": "python3 <scratch>/negative_control.py (monkeypatches _heartbeat_loop to never heartbeat, runs the target test)",
+      "result": "FAILED as expected: saw 0 blocked heartbeats; exit 1; 31.10 s"
+    },
+    {
+      "command": "python3 -m unittest services.execution.lean_runtime.test_paper_runtime",
+      "result": "165 tests run, 145 pass, 20 errors. All 20 are local-environment ModuleNotFoundError in unrelated classes (19 pydantic in TestPaperSizingBoundRiskPolicySubmissionRecheck / PaperAccountCarryTest, 1 pytest). This worker host has no pydantic or pytest installed; none of the errors are in PaperRuntimeServiceTest."
+    }
+  ]
+}

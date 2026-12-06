@@ -36,6 +36,7 @@ DEFAULT_STORE_ROOT = "/data/source-ingest/market_data_store"
 SUPPORTED_SCHEMAS = ("daily_bars_manifest.v1", "daily_bars_manifest.v2")
 MIN_INSTRUMENTS = 2  # the backtest backends need at least two instruments in a dataset
 MAX_DATASET_SYMBOLS = 60  # records are Python objects (about 0.55 MiB per symbol over 483 days): one dataset must fit a 256 MiB service
+LIQUIDITY_SELECTION_RULE = "most_liquid_by_median_traded_value_of_newest_days"
 _READ_CHUNK = 20  # symbols per read; keeps the transient row dicts of one read small (DailyBarsReader allows 500)
 _LISTING_BATCH_DAYS = 8  # list_symbols caches one symbol set per day; clear it between batches
 
@@ -59,9 +60,13 @@ class MarketPolicy:
     min_median_traded_value: float = 5_000_000.0  # TWD per day; below it = illiquid
     max_stale_calendar_days: int = 7  # newest stored day older than this vs the as-of date = stale
     min_symbols: int = 1
+    min_history_calendar_days: int = 0  # 0 disables calendar-span filtering and preserves historical default gmd- ids
 
     def as_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        if self.min_history_calendar_days <= 0:
+            data.pop("min_history_calendar_days", None)
+        return data
 
 
 @dataclass(frozen=True)
@@ -90,6 +95,27 @@ class MarketBoundary:
         }
 
 
+def select_market_symbols(
+    boundary: MarketBoundary | Mapping[str, float], n: int = MAX_DATASET_SYMBOLS, *,
+    exclude: Sequence[str] = (),
+) -> list[str]:
+    """One governed selection: median traded value descending, symbol ascending on ties.
+
+    The scheduler may pass its liquidity map directly. Exclusions let a single-symbol consumer choose
+    companions by the same rule without changing the requested symbols.
+    """
+    liquidity = boundary.liquidity if isinstance(boundary, MarketBoundary) else boundary
+    symbols = boundary.symbols if isinstance(boundary, MarketBoundary) else liquidity
+    excluded = set(exclude)
+    return sorted((s for s in symbols if s not in excluded), key=lambda s: (-liquidity[s], s))[:max(0, n)]
+
+
+def selection_summary(boundary: MarketBoundary, symbols: Sequence[str], *, default: bool) -> dict[str, Any]:
+    return {"rule": LIQUIDITY_SELECTION_RULE if default else "explicit_symbols",
+            "limit": MAX_DATASET_SYMBOLS if default else len(symbols),
+            "boundary_symbol_count": len(boundary.symbols), "selected_count": len(symbols)}
+
+
 def store_root(env: Mapping[str, str] | None = None) -> Path:
     source = os.environ if env is None else env
     return Path(str(source.get(STORE_ROOT_ENV) or "").strip() or DEFAULT_STORE_ROOT)
@@ -107,6 +133,26 @@ def _require_worker() -> None:
 def _as_of(now: Callable[[], datetime] | datetime | None) -> datetime:
     value = now() if callable(now) else (now or datetime.now(timezone.utc))
     return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+def settled_end_day(as_of: datetime) -> str:
+    """The last trade day a governed read made at ``as_of`` may use: the UTC day before ``as_of``.
+
+    Settled sessions only: a session's bars and its suspension coverage reach the store after the session (TWSE
+    suspension coverage for day D lands about 01:00Z on D+1), so a read never ends on the day it runs, and the same
+    ``as_of`` re-derives the same window on replay. Card bindings and template search share this one rule."""
+    value = as_of if as_of.tzinfo else as_of.replace(tzinfo=timezone.utc)
+    return (value.astimezone(timezone.utc).date() - timedelta(days=1)).isoformat()
+
+
+def refuse_stale_boundary(boundary: MarketBoundary, end_day: str) -> None:
+    """Refuse (``daily_bars_store_stale``) a boundary whose newest stored day is more than
+    ``policy.max_stale_calendar_days`` before ``end_day``: an ``end_date`` never widens a stale store into a pass."""
+    age = (date.fromisoformat(end_day) - date.fromisoformat(boundary.window_end)).days
+    if age > boundary.policy.max_stale_calendar_days:
+        raise GovernedMarketDatasetError(
+            "daily_bars_store_stale", f"newest stored day {boundary.window_end} is {age} days before {end_day}"
+            f" (limit {boundary.policy.max_stale_calendar_days})")
 
 
 def _reader(root: Path):
@@ -205,11 +251,17 @@ def build_market_boundary(
     exclusions: dict[str, str] = {}
     survivors: list[str] = []
     for symbol in sorted(stats):
-        days, _first, last = stats[symbol]
+        days, first, last = stats[symbol]
+        span_days = (date.fromisoformat(last) - date.fromisoformat(first)).days if days >= 2 else 0
         if last != latest:
             exclusions[symbol] = f"suspended: last bar {last}, no bar on {latest}"
         elif days < policy.min_history_days:
             exclusions[symbol] = f"too_short_history: {days} bars, need {policy.min_history_days}"
+        elif policy.min_history_calendar_days > 0 and span_days < policy.min_history_calendar_days:
+            exclusions[symbol] = (
+                f"too_short_history: {span_days} calendar days ({first}..{last}), "
+                f"need {policy.min_history_calendar_days}"
+            )
         else:
             survivors.append(symbol)
     liquidity_window = window[-policy.liquidity_days:]
@@ -256,14 +308,94 @@ def _iso(value: Any) -> str | None:
     return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z") if isinstance(value, datetime) else None
 
 
+def _apply_price_adjustment(
+    records: list[dict[str, Any]],
+    *,
+    root: Path,
+    symbols: Sequence[str],
+    window_start: str,
+    anchor: str,
+    as_of: str | datetime,
+    pinned_adjustment: Mapping[str, Any] | None = None,
+    adjustment_resolution: str = "live_cutoff",
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    from services.source_ingestion.price_adjustment import (
+        PriceAdjustmentError,
+        adjust_daily_bars,
+        read_corporate_actions_for_window,
+        resolve_pinned_actions,
+    )
+
+    try:
+        if pinned_adjustment is not None:
+            pinned_actions, pinned_record = resolve_pinned_actions(
+                root, symbols, window_start, anchor, pinned_adjustment,
+            )
+            adjusted, _ = adjust_daily_bars(records, pinned_actions, anchor=anchor, as_of=None)
+            return adjusted, pinned_record
+        ca = read_corporate_actions_for_window(root, symbols, window_start, anchor, as_of=as_of)
+        adjusted, adjustment = adjust_daily_bars(records, ca["actions"], anchor=anchor, as_of=as_of)
+        adjustment["resolution"] = adjustment_resolution
+        return adjusted, adjustment
+    except PriceAdjustmentError as exc:
+        raise GovernedMarketDatasetError(exc.code, str(exc)) from exc
+
+
+def _verify_pit_history(
+    wanted: Sequence[str],
+    records: Sequence[Mapping[str, Any]],
+    policy: MarketPolicy,
+) -> None:
+    """Verify PIT-filtered observed bars for each selected symbol without reading any further symbols."""
+    dates_by_symbol: dict[str, set[str]] = {symbol: set() for symbol in wanted}
+    for record in records:
+        instrument = record["instrument"]
+        if instrument in dates_by_symbol:
+            dates_by_symbol[instrument].add(record["date"])
+    short: list[str] = []
+    for symbol in wanted:
+        dates = sorted(dates_by_symbol[symbol])
+        bars = len(dates)
+        span_days = (date.fromisoformat(dates[-1]) - date.fromisoformat(dates[0])).days if bars >= 2 else 0
+        if bars < policy.min_history_days or (
+            policy.min_history_calendar_days > 0 and span_days < policy.min_history_calendar_days
+        ):
+            short.append(f"{symbol} ({bars}b/{span_days}d)")
+    if short:
+        need = f">={policy.min_history_days} bars"
+        if policy.min_history_calendar_days > 0:
+            need += f", >={policy.min_history_calendar_days}d"
+        raise GovernedMarketDatasetError(
+            "insufficient_pit_history",
+            f"{len(short)}/{len(wanted)} selected symbols fail PIT history ({need}): {', '.join(short[:5])}",
+        )
+
+
+def _raise_if_available_time_null(null_days: Mapping[Any, int]) -> None:
+    """A stored null ``available_time`` is a data defect, not a not-yet-available bar: refuse by name (days and
+    counts) instead of silently dropping the day. Nothing is filled or imputed; reuses the rows already read."""
+    if not null_days:
+        return
+    days = sorted(null_days, key=str)
+    shown = ", ".join(f"{d}={null_days[d]} row(s)" for d in days[:5])
+    more = f" (+{len(days) - 5} more days)" if len(days) > 5 else ""
+    raise GovernedMarketDatasetError(
+        "bars_available_time_missing",
+        f"{sum(null_days.values())} stored bar(s) on {len(days)} day(s) have a null available_time: {shown}{more}")
+
+
 def dataset_for(
     boundary: MarketBoundary, symbols: Sequence[str] | None = None, *, root: str | Path | None = None,
     strategy_id: str = "governed-market-dataset", env: Mapping[str, str] | None = None,
+    pinned_adjustment: Mapping[str, Any] | None = None,
+    adjustment_as_of: str | datetime | None = None,
+    adjustment_resolution: str = "live_cutoff",
+    verify_pit_history: bool = False,
 ) -> dict[str, Any]:
-    """Records for ``symbols`` of the boundary (default: the first ``MAX_DATASET_SYMBOLS``), in the shape the
+    """Records for ``symbols`` of the boundary (default: the most liquid ``MAX_DATASET_SYMBOLS``), in the shape the
     gate and the template search read: ``dataset_id`` is the snapshot id; nothing is filled or imputed."""
     _require_worker()
-    wanted = list(dict.fromkeys(symbols)) if symbols is not None else list(boundary.symbols[:MAX_DATASET_SYMBOLS])
+    wanted = list(dict.fromkeys(symbols)) if symbols is not None else select_market_symbols(boundary)
     if not wanted:
         raise GovernedMarketDatasetError("dataset_symbols_missing", "no symbol requested")
     if len(wanted) > MAX_DATASET_SYMBOLS:
@@ -273,10 +405,12 @@ def dataset_for(
     if outside:
         detail = "; ".join(f"{s} ({boundary.exclusions.get(s, 'not in the store')})" for s in outside[:5])
         raise GovernedMarketDatasetError("symbols_outside_market_boundary", detail)
-    reader = _reader(Path(root) if root is not None else store_root(env))
+    resolved_root = Path(root) if root is not None else store_root(env)
+    reader = _reader(resolved_root)
     cutoff = datetime.fromisoformat(boundary.as_of)
     records: list[dict[str, Any]] = []
     unavailable = 0
+    null_days: dict[Any, int] = {}
     for chunk in _chunks(wanted, _READ_CHUNK):
         rows = reader.read_range(
             chunk, boundary.window_start, boundary.window_end,
@@ -284,6 +418,9 @@ def dataset_for(
         for symbol in chunk:
             for r in rows[symbol]:
                 available = r.get("available_time")
+                if available is None:
+                    null_days[r["trade_date"]] = null_days.get(r["trade_date"], 0) + 1
+                    continue
                 if not isinstance(available, datetime) or available > cutoff:
                     unavailable += 1  # not point in time by its stored available_time: left out, never filled
                     continue
@@ -291,13 +428,29 @@ def dataset_for(
                     "instrument": symbol, "date": r["trade_date"], "open": r["open"], "high": r["high"],
                     "low": r["low"], "close": r["close"], "volume": r["volume"],
                     "traded_value": r["traded_value"], "available_time": _iso(available)})
+    _raise_if_available_time_null(null_days)
     if not records:
         raise GovernedMarketDatasetError("dataset_records_missing", f"no bar of {len(wanted)} symbols is available")
+    if verify_pit_history:
+        _verify_pit_history(wanted, records, boundary.policy)
+    records, price_adjustment = _apply_price_adjustment(
+        records,
+        root=resolved_root,
+        symbols=wanted,
+        window_start=boundary.window_start,
+        anchor=boundary.window_end,
+        as_of=adjustment_as_of if adjustment_as_of is not None else boundary.as_of,
+        pinned_adjustment=pinned_adjustment,
+        adjustment_resolution=adjustment_resolution,
+    )
     records.sort(key=lambda r: (r["date"], r["instrument"]))
     return {
         "dataset_id": boundary.snapshot_id, "strategy_id": strategy_id,
         "source_dataset_refs": [f"daily_bars:{boundary.snapshot_id}"], "data_frequency": "daily",
-        "records": records, "market_boundary": boundary.summary(), "bars_not_point_in_time": unavailable,
+        "records": records, "market_boundary": {
+            **boundary.summary(), "symbol_selection": selection_summary(boundary, wanted, default=symbols is None)},
+        "price_adjustment": price_adjustment,
+        "bars_not_point_in_time": unavailable,
     }
 
 
@@ -306,6 +459,9 @@ def _resolve_symbol_sessions(
     snapshot_id: str | None, end_date: str | None, strategy_id: str,
     root: str | Path | None, now: Callable[[], datetime] | datetime | None,
     policy: MarketPolicy | None, env: Mapping[str, str] | None,
+    pinned_adjustment: Mapping[str, Any] | None = None,
+    adjustment_as_of: str | datetime | None = None,
+    adjustment_resolution: str = "live_cutoff",
 ) -> dict[str, Any]:
     """Read only the requested symbols and the sessions they need (plus ``warmup_days`` stored sessions
     before the first session), without scanning the whole-market boundary or adding companion symbols."""
@@ -317,7 +473,8 @@ def _resolve_symbol_sessions(
     if len(wanted) > MAX_DATASET_SYMBOLS:
         raise GovernedMarketDatasetError(
             "dataset_symbols_over_limit", f"{len(wanted)} symbols requested, the limit is {MAX_DATASET_SYMBOLS}")
-    reader = _reader(Path(root) if root is not None else store_root(env))
+    resolved_root = Path(root) if root is not None else store_root(env)
+    reader = _reader(resolved_root)
     try:
         window, digests = _window_manifests(reader, end_date, policy)
         latest = window[-1]
@@ -353,6 +510,7 @@ def _resolve_symbol_sessions(
         cutoff = as_of
         records: list[dict[str, Any]] = []
         unavailable = 0
+        null_days: dict[Any, int] = {}
         seen: dict[str, int] = {s: 0 for s in wanted}
         warmup_seen: dict[str, int] = {s: 0 for s in wanted}
         cols = ["symbol", "trade_date", "open", "high", "low", "close", "volume", "traded_value", "available_time"]
@@ -363,6 +521,9 @@ def _resolve_symbol_sessions(
                     for r in rows[requested]:
                         seen[requested] += 1
                         available = r.get("available_time")
+                        if available is None:
+                            null_days[r["trade_date"]] = null_days.get(r["trade_date"], 0) + 1
+                            continue
                         if not isinstance(available, datetime) or available > cutoff:
                             unavailable += 1
                             continue
@@ -384,6 +545,9 @@ def _resolve_symbol_sessions(
                         for r in rows[requested]:
                             seen[requested] += 1
                             available = r.get("available_time")
+                            if available is None:
+                                null_days[r["trade_date"]] = null_days.get(r["trade_date"], 0) + 1
+                                continue
                             if not isinstance(available, datetime) or available > cutoff:
                                 unavailable += 1
                                 continue
@@ -394,6 +558,7 @@ def _resolve_symbol_sessions(
                                 "traded_value": r["traded_value"], "available_time": _iso(available)})
                     reader._meta_cache.clear()
                     reader._manifest_cache.clear()
+        _raise_if_available_time_null(null_days)
         missing = [s for s in wanted if seen[s] == 0]
         if missing:
             raise GovernedMarketDatasetError("symbols_not_in_store", ", ".join(missing[:5]))
@@ -401,11 +566,25 @@ def _resolve_symbol_sessions(
         reader._pool.shutdown(wait=False)
     if not records:
         raise GovernedMarketDatasetError("dataset_records_missing", f"no bar of {len(wanted)} symbols is available")
+    actual_start = min(r["date"] for r in records)
+    actual_anchor = max(r["date"] for r in records)
+    resolved_symbols = sorted({r["instrument"] for r in records})
+    records, price_adjustment = _apply_price_adjustment(
+        records,
+        root=resolved_root,
+        symbols=resolved_symbols,
+        window_start=actual_start,
+        anchor=actual_anchor,
+        as_of=adjustment_as_of if adjustment_as_of is not None else cutoff,
+        pinned_adjustment=pinned_adjustment,
+        adjustment_resolution=adjustment_resolution,
+    )
     records.sort(key=lambda r: (r["date"], r["instrument"]))
     return {
         "dataset_id": derived_id, "strategy_id": strategy_id,
         "source_dataset_refs": [f"daily_bars:{derived_id}"], "data_frequency": "daily",
-        "records": records, "bars_not_point_in_time": unavailable,
+        "records": records, "price_adjustment": price_adjustment,
+        "bars_not_point_in_time": unavailable,
     }
 
 
@@ -415,6 +594,9 @@ def resolve_governed_dataset(
     policy: MarketPolicy | None = None, env: Mapping[str, str] | None = None,
     min_instruments: int = MIN_INSTRUMENTS,
     sessions: Sequence[str] | None = None, warmup_days: int = 0,
+    pinned_adjustment: Mapping[str, Any] | None = None,
+    adjustment_as_of: str | datetime | None = None,
+    adjustment_resolution: str = "live_cutoff",
 ) -> dict[str, Any]:
     """One call for the three consumers. ``symbols`` are matched to stored forms (``2330`` finds ``2330.TW``).
     ``snapshot_id`` pins an earlier snapshot: the dataset is built at that snapshot's day and its id must
@@ -431,7 +613,9 @@ def resolve_governed_dataset(
     if sessions is not None or (symbols is not None and min_instruments <= 1):
         return _resolve_symbol_sessions(
             symbols=symbols, sessions=sessions, warmup_days=warmup_days, snapshot_id=snapshot_id,
-            end_date=end, strategy_id=strategy_id, root=root, now=now, policy=policy, env=env)
+            end_date=end, strategy_id=strategy_id, root=root, now=now, policy=policy, env=env,
+            pinned_adjustment=pinned_adjustment, adjustment_as_of=adjustment_as_of,
+            adjustment_resolution=adjustment_resolution)
     boundary = build_market_boundary(root, policy=policy, now=now, end_date=end, env=env)
     if snapshot_id and boundary.snapshot_id != snapshot_id:
         raise GovernedMarketDatasetError("snapshot_not_reproducible", f"{snapshot_id} now derives as {boundary.snapshot_id}")
@@ -450,10 +634,53 @@ def resolve_governed_dataset(
     if chosen is not None and len(set(chosen)) < min_instruments:
         # A one-symbol rule still needs a dataset of at least two instruments: add the most liquid symbols of
         # the boundary (real bars, named in ``companion_symbols``); the rule still trades only its own symbols.
-        ranked = sorted((s for s in boundary.symbols if s not in set(chosen)), key=lambda s: (-boundary.liquidity[s], s))
-        companions = ranked[:min_instruments - len(set(chosen))]
+        companions = select_market_symbols(boundary, min_instruments - len(set(chosen)), exclude=chosen)
         chosen = list(chosen) + companions
-    dataset = dataset_for(boundary, chosen, root=root, strategy_id=strategy_id, env=env)
+    dataset = dataset_for(
+        boundary, chosen, root=root, strategy_id=strategy_id, env=env,
+        pinned_adjustment=pinned_adjustment, adjustment_as_of=adjustment_as_of,
+        adjustment_resolution=adjustment_resolution,
+    )
     if companions:
         dataset["companion_symbols"] = companions
     return dataset
+
+
+def probe_selection(root: str | Path | None = None, *, snapshot_id: str | None = None) -> dict[str, Any]:
+    """Read-only release acceptance; run inside the deployed image with its store mounted read-only."""
+    from services.registry.candidate_pool import _market, canonical_symbol
+    from services.research.template_demand_search import market_from_dataset
+
+    end = None
+    if snapshot_id:
+        parts = snapshot_id.split("-")
+        if len(parts) != 5 or parts[0] != "gmd":
+            raise GovernedMarketDatasetError("snapshot_id_unknown", snapshot_id)
+        end = "-".join(parts[1:4])
+    boundary = build_market_boundary(root, end_date=end)
+    if snapshot_id and snapshot_id != boundary.snapshot_id:
+        raise GovernedMarketDatasetError("snapshot_not_reproducible", snapshot_id)
+    canonical = [canonical_symbol(s) for s in boundary.symbols]
+    dataset = dataset_for(boundary, root=root)
+    expected = select_market_symbols(boundary)
+    actual = sorted({r["instrument"] for r in dataset["records"]})
+    if set(actual) != set(expected):
+        raise GovernedMarketDatasetError("selection_probe_failed", "dataset differs from liquidity top n")
+    _, market = _market(market_from_dataset(dataset, root=root))
+    if set(market) != {canonical_symbol(s) for s in expected}:
+        raise GovernedMarketDatasetError("selection_probe_failed", "screen market differs from dataset")
+    return {"status": "passed", "snapshot_id": boundary.snapshot_id,
+            "symbol_selection": dataset["market_boundary"]["symbol_selection"],
+            "price_adjustment": dataset["price_adjustment"],
+            "symbols": expected, "canonical_boundary_count": len(canonical),
+            "screen_market_symbol_count": len(market), "record_count": len(dataset["records"])}
+
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Read-only governed dataset selection release probe")
+    parser.add_argument("root", nargs="?", default=None)
+    parser.add_argument("--snapshot-id", default=None)
+    args = parser.parse_args()
+    print(json.dumps(probe_selection(args.root, snapshot_id=args.snapshot_id), sort_keys=True))

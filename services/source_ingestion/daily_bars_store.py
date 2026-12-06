@@ -63,6 +63,161 @@ _RAW_ROW_FIELDS = (
 )
 _HASHED_FIELDS = ("open", "high", "low", "close", "volume", "adjusted", *NEW_COLUMNS)  # the twelve of design 4.1a
 _EXCHANGE_VENUE = {"TWSE": "TWSE", "TPEX": "TPEx"}
+SURVIVORSHIP_EVIDENCE_SCHEMA_VERSION = "daily_bars_survivorship_evidence.v1"
+_DAILY_BAR_DATASET = "tw_price_daily"
+_ALL_MARKET_UPSTREAM = {"TWSE": "MI_INDEX", "TPEx": "dailyQuotes"}
+_ALL_MARKET_BUNDLES = {
+    "TWSE": "bundle://collector-tw-twse-price-history",
+    "TPEx": "bundle://collector-tw-tpex-price-history",
+}
+
+
+def _file_sig_list(path: Path | None) -> list[int] | None:
+    if path is None:
+        return None
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    return [st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+
+
+def survivorship_manifest_binding(manifest: Mapping[str, Any], *, lineage_path: Path | None = None) -> str:
+    """Bind a day's ``survivorship_evidence`` summary to the manifest's content_digest, file list,
+    and capture/run identity (plus the lineage file signature on legacy manifests without ``lineage_captures``)."""
+    payload: dict[str, Any] = {
+        "content_digest": manifest.get("content_digest"),
+        "files": manifest.get("files"),
+        "lineage_captures": manifest.get("lineage_captures"),
+        "lineage_refs": manifest.get("lineage_refs"),
+    }
+    if not isinstance(manifest.get("lineage_captures"), dict):
+        payload["lineage_signature"] = _file_sig_list(lineage_path)
+    return _sha(payload)
+
+
+def build_day_survivorship_evidence(
+    trade_date: str,
+    manifest: Mapping[str, Any],
+    runs: Mapping[str, Mapping[str, Any]],
+    not_traded_rows: Sequence[Mapping[str, Any]],
+    *,
+    lineage_path: Path | None = None,
+) -> dict[str, Any]:
+    """Compute the per-session survivorship capture summary for one stored day (SOURCE-SURVIVORSHIP-EVIDENCE-AT-WRITE-20261204).
+
+    Produces the exact venue refs, ``status_known`` state, and full ``non_traded`` symbol sets that
+    ``candidate_pool_market_feed._read_captures_from_daily_bars`` derives from lineage + status-only rows.
+    """
+    from .security_listing import bare_symbol
+
+    bound = manifest.get("lineage_captures")
+    bound = bound if isinstance(bound, dict) else None
+    refs = manifest.get("lineage_refs")
+    effective_runs = {rid: {"captures": caps} for rid, caps in bound.items()} if bound is not None else runs
+
+    def valid(cap: Mapping[str, Any]) -> bool:
+        venue = str(cap.get("venue") or "")
+        return (
+            venue in _ALL_MARKET_UPSTREAM
+            and _ALL_MARKET_BUNDLES.get(venue) == f"bundle://{cap.get('collector_source_id')}"
+            and str(cap.get("upstream_endpoint") or "") == _ALL_MARKET_UPSTREAM[venue]
+        )
+
+    per_venue: dict[str, dict[str, Any]] = {}
+    row_venues: dict[tuple[Any, Any], set[str]] = {}
+    prefix_venues: dict[str, list[tuple[str, str]]] = {}
+    for run_id in sorted(effective_runs):
+        run_obj = effective_runs[run_id]
+        if not isinstance(run_obj, Mapping):
+            continue
+        for cap in run_obj.get("captures") or ():
+            if not isinstance(cap, Mapping):
+                continue
+            if not valid(cap) or (bound is None and refs is not None and run_id not in refs):
+                continue
+            if not_traded_rows:
+                ids = [cap.get("row_source_id")] if "row_source_id" in cap or "row_source_ids" not in cap else []
+                ids += list(cap.get("row_source_ids") or ())
+                for sid in ids:
+                    row_venues.setdefault((run_id, sid), set()).add(cap["venue"])
+                if cap.get("row_source_prefix"):
+                    prefix_venues.setdefault(run_id, []).append((str(cap["row_source_prefix"]), cap["venue"]))
+            venue = str(cap["venue"])
+            held = per_venue.get(venue)
+            if held is None:
+                held = per_venue[venue] = {
+                    "ref": (
+                        f"bundle://{cap['collector_source_id']}/{_DAILY_BAR_DATASET}/{trade_date}"
+                        f"@{cap['upstream_endpoint']}#{str(cap.get('bundle_sha12') or '')[:12]}"
+                    ),
+                    "status_known": False,
+                    "non_traded": set(),
+                }
+            if cap.get("status_known"):
+                held["status_known"] = True
+    for row in not_traded_rows:
+        venues = set(row_venues.get((row.get("lineage_ref"), row.get("source_id")), ()))
+        venues.update(
+            v for p, v in prefix_venues.get(str(row.get("lineage_ref") or ""), ())
+            if str(row.get("source_id") or "").startswith(p)
+        )
+        if len(venues) == 1:
+            venue = next(iter(venues))
+            held = per_venue.setdefault(venue, {"ref": "", "status_known": True, "non_traded": set()})
+            held["status_known"] = True
+            held["non_traded"].add(f"{bare_symbol(row['symbol'])}.{venue}")
+    captures_out: dict[str, dict[str, Any]] = {}
+    for venue in sorted(per_venue):
+        info = per_venue[venue]
+        if info["status_known"]:
+            captures_out[venue] = {
+                "ref": str(info["ref"]),
+                "status_known": True,
+                "non_traded": sorted(info["non_traded"]),
+            }
+        else:
+            captures_out[venue] = {"ref": str(info["ref"]), "status_known": False}
+    return {
+        "schema_version": SURVIVORSHIP_EVIDENCE_SCHEMA_VERSION,
+        "content_digest": str(manifest.get("content_digest") or ""),
+        "binding_digest": survivorship_manifest_binding(manifest, lineage_path=lineage_path),
+        "captures": captures_out,
+    }
+
+
+def valid_day_survivorship_evidence(
+    manifest: Mapping[str, Any] | None, *, lineage_path: Path | None = None,
+) -> Mapping[str, Any] | None:
+    """Return ``manifest['survivorship_evidence']`` only when it is well-formed and bound to the
+    current manifest's ``content_digest`` and ``binding_digest``; otherwise None (fail closed)."""
+    if not isinstance(manifest, Mapping):
+        return None
+    digest = manifest.get("content_digest")
+    if not isinstance(digest, str) or not digest:
+        return None
+    ev = manifest.get("survivorship_evidence")
+    if not isinstance(ev, Mapping):
+        return None
+    if ev.get("schema_version") != SURVIVORSHIP_EVIDENCE_SCHEMA_VERSION:
+        return None
+    if ev.get("content_digest") != digest:
+        return None
+    if ev.get("binding_digest") != survivorship_manifest_binding(manifest, lineage_path=lineage_path):
+        return None
+    captures = ev.get("captures")
+    if not isinstance(captures, Mapping):
+        return None
+    for venue, item in captures.items():
+        if venue not in _ALL_MARKET_UPSTREAM or not isinstance(item, Mapping):
+            return None
+        if not isinstance(item.get("ref"), str) or not isinstance(item.get("status_known"), bool):
+            return None
+        if item["status_known"]:
+            nt = item.get("non_traded")
+            if not isinstance(nt, list) or not all(isinstance(s, str) for s in nt):
+                return None
+    return ev
 
 
 class DailyBarsError(RuntimeError):
@@ -250,6 +405,16 @@ def _available_time(sources: Sequence[Mapping[str, Any]]) -> datetime | None:
         return _parse_timestamp_utc(text)
     except Exception:  # noqa: BLE001 - unparseable means the source gave none
         return None
+
+
+def _coerce_available_time(value: Any) -> datetime | None:
+    """Normalize a source row's ``available_time`` without inventing one: UTC-aware ``datetime`` stays as UTC,
+    string/date text uses ``_available_time``'s own rule, absent/naive/unparseable returns None."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc) if value.tzinfo is not None else None
+    return _available_time(({"available_time": value},))
 
 
 def _utc_text(value: datetime | None) -> str | None:
@@ -733,12 +898,14 @@ class DailyBarsStore:
                 fcntl.flock(lock_handle, fcntl.LOCK_UN)
 
     def complete_day_values(self, trade_date: str, sources: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
-        """Fill the null ``volume`` / ``traded_value`` of a stored date from source rows (``extract_rows`` output).
+        """Fill the null ``volume``, ``traded_value`` and ``available_time`` of priced rows of a stored date from
+        source rows (``extract_rows`` output).
 
         A non-null stored value is never overwritten; a source whose open, high, low or close differs from the
-        stored row, or whose non-null value differs from the stored non-null one, is refused and counted
-        (``conflicts``); a source for a key the date does not hold is not added (``unknown_keys``). One new
-        generation and digest when anything was filled, none otherwise."""
+        stored row, or whose non-null volume/traded_value differs from the stored non-null one, is refused and
+        counted (``conflicts``); a non-null stored ``available_time`` is left untouched without conflicting; a
+        source for a key the date does not hold is not added (``unknown_keys``). One new generation and digest
+        when anything was filled, none otherwise."""
         pa, pq = _require_pyarrow()
         out = {"trade_date": trade_date, "filled_rows": 0, "conflicts": 0, "unknown_keys": 0, "written": False}
         self.manifest_dir.mkdir(parents=True, exist_ok=True)
@@ -757,10 +924,14 @@ class DailyBarsStore:
                     if held is None:
                         out["unknown_keys"] += 1
                         continue
-                    if held["close"] is not None and any(held.get(f) != src.get(f) for f in ("open", "high", "low", "close")):
+                    if held.get("close") is None or held.get("trading_status") == "not_traded":
+                        if src.get("close") is not None:
+                            out["conflicts"] += 1
+                        continue
+                    if any(held.get(f) != src.get(f) for f in ("open", "high", "low", "close")):
                         out["conflicts"] += 1
                         continue
-                    fills = {}
+                    fills: dict[str, Any] = {}
                     clash = False
                     for field in ("volume", "traded_value"):
                         if src.get(field) is None:
@@ -772,6 +943,10 @@ class DailyBarsStore:
                     if clash:
                         out["conflicts"] += 1
                         continue
+                    if held.get("available_time") is None:
+                        src_time = _coerce_available_time(src.get("available_time"))
+                        if src_time is not None:
+                            fills["available_time"] = src_time
                     if fills:
                         held.update(fills)
                         held["content_hash"] = _row_hash(held)
@@ -803,6 +978,7 @@ class DailyBarsStore:
             trade_date, ingest_run_id, calendar_evidence or {}, connector_id, observed_at, merged.values(),
             captures=captures)
         self._hit("after_lineage")
+        lineage_captures = self._bound_captures(trade_date, ordered)
         new_manifest = {
             "schema_version": DAILY_BARS_SCHEMA_VERSION, "dataset": self.declaration.dataset,
             "key_fields": list(self.declaration.key_fields), "trade_date": trade_date,
@@ -810,8 +986,12 @@ class DailyBarsStore:
             "symbol_count": len({r["symbol"] for r in ordered}),
             "bytes": sum(f["bytes"] for f in files), "content_digest": digest,
             "lineage_refs": sorted({str(r["lineage_ref"]) for r in ordered}),  # the runs this generation's rows refer to
-            "lineage_captures": self._bound_captures(trade_date, ordered),  # capture facts its rows back, by run
+            "lineage_captures": lineage_captures,  # capture facts its rows back, by run
         }
+        not_traded = [r for r in ordered if r.get("close") is None and r.get("trading_status") == "not_traded"]
+        new_manifest["survivorship_evidence"] = build_day_survivorship_evidence(
+            trade_date, new_manifest, {rid: {"captures": caps} for rid, caps in lineage_captures.items()}, not_traded,
+        )
         manifest_path = self._manifest_path(trade_date)
         tmp_manifest = manifest_path.with_name(manifest_path.name + ".tmp")
         with open(tmp_manifest, "wb") as handle:
@@ -908,6 +1088,23 @@ class DailyBarsStore:
         os.replace(tmp_manifest, manifest_path)
         _fsync_dir(self.manifest_dir)
 
+    def _read_status_only_not_traded(self, manifest: Mapping[str, Any]) -> list[dict[str, Any]]:
+        """Read ``trading_status == 'not_traded'`` rows from ``status_only`` files only; never opens price Parquet."""
+        status_entries = [e for e in manifest.get("files", ()) if e.get("kind") == STATUS_ONLY_KIND]
+        if not status_entries:
+            return []
+        _, pq = _require_pyarrow()
+        out: list[dict[str, Any]] = []
+        for entry in status_entries:
+            path = self.bars_dir / entry["path"]
+            if not path.is_file() or path.stat().st_size != int(entry["bytes"]):
+                raise DailyBarsCorrupt(f"daily bars file {entry['path']} is missing or has a different size")
+            table = pq.ParquetFile(path).read(
+                columns=["symbol", "source_id", "lineage_ref", "trading_status"], use_threads=False,
+            )
+            out.extend(r for r in table.to_pylist() if r["trading_status"] == "not_traded")
+        return out
+
     def _upgrade_manifest(self, trade_date: str, manifest: Mapping[str, Any]) -> Mapping[str, Any]:
         """A retained manifest without ``lineage_captures`` is rewritten (same generation, same files and digest) with
         the capture binding of its own committed rows BEFORE a write mutates the shared lineage, so an interrupted
@@ -915,10 +1112,69 @@ class DailyBarsStore:
         if isinstance(manifest.get("lineage_captures"), dict):
             return manifest
         facts = committed_row_facts(self.bars_dir, manifest)
-        upgraded = {**manifest, "lineage_refs": sorted(facts),
-                    "lineage_captures": self._bound_captures_of(trade_date, facts)}
+        lineage_captures = self._bound_captures_of(trade_date, facts)
+        upgraded = {**manifest, "lineage_refs": sorted(facts), "lineage_captures": lineage_captures}
+        not_traded = self._read_status_only_not_traded(upgraded)
+        upgraded["survivorship_evidence"] = build_day_survivorship_evidence(
+            trade_date, upgraded, {rid: {"captures": caps} for rid, caps in lineage_captures.items()}, not_traded,
+        )
         self._write_manifest(trade_date, upgraded)
         return upgraded
+
+    def has_fresh_survivorship_evidence(self, trade_date: str) -> bool:
+        """Read-only: True when the stored day manifest holds a valid, digest-bound survivorship summary."""
+        try:
+            manifest = self.read_manifest(trade_date)
+        except (OSError, DailyBarsCorrupt):
+            return False
+        return valid_day_survivorship_evidence(
+            manifest, lineage_path=self.lineage_dir / f"date={trade_date}.json",
+        ) is not None
+
+    def summarize_day_survivorship(self, trade_date: str) -> dict[str, Any]:
+        """Compute and atomically persist ``survivorship_evidence`` in an existing day manifest under the store lock.
+
+        Keeps the exact generation, files, and ``content_digest`` unchanged (never rewrites Parquet).
+        For modern manifests (with ``lineage_captures``), reads neither lineage nor price Parquet; for legacy
+        manifests without ``lineage_captures``, reads that day's lineage and status-only Parquet only.
+        """
+        if validate_trade_date(trade_date) != trade_date:
+            raise DailyBarsError(f"trade_date {trade_date!r} is not an ISO date")
+        self.manifest_dir.mkdir(parents=True, exist_ok=True)
+        with self._lock, open(self._lock_path(), "a+") as lock_handle:
+            fcntl.flock(lock_handle, fcntl.LOCK_EX)
+            try:
+                manifest = self.read_manifest(trade_date)
+                if manifest is None:
+                    return {"trade_date": trade_date, "written": False, "reason": "no_manifest", "summary_bytes": 0}
+                lineage_path = self.lineage_dir / f"date={trade_date}.json"
+                if valid_day_survivorship_evidence(manifest, lineage_path=lineage_path) is not None:
+                    return {"trade_date": trade_date, "written": False, "reason": "already_fresh", "summary_bytes": 0}
+                bound = manifest.get("lineage_captures")
+                if isinstance(bound, dict):
+                    runs: Mapping[str, Mapping[str, Any]] = {rid: {"captures": caps} for rid, caps in bound.items()}
+                else:
+                    try:
+                        doc = json.loads(lineage_path.read_text(encoding="utf-8"))
+                    except FileNotFoundError:
+                        doc = {}
+                    except ValueError as exc:
+                        raise DailyBarsCorrupt(f"lineage for {trade_date} is not valid JSON") from exc
+                    runs = doc.get("runs") or {}
+                not_traded = self._read_status_only_not_traded(manifest)
+                ev = build_day_survivorship_evidence(
+                    trade_date, manifest, runs, not_traded, lineage_path=lineage_path,
+                )
+                updated = {**manifest, "survivorship_evidence": ev}
+                self._write_manifest(trade_date, updated)
+                return {
+                    "trade_date": trade_date,
+                    "written": True,
+                    "reason": "summarized",
+                    "summary_bytes": len(_canonical(ev).encode("utf-8")),
+                }
+            finally:
+                fcntl.flock(lock_handle, fcntl.LOCK_UN)
 
     def _bound_captures_of(self, trade_date: str, facts: Mapping[str, Mapping[str, bool]]) -> dict[str, list[dict[str, Any]]]:
         try:
@@ -1136,6 +1392,7 @@ class DailyBarsStore:
                 files, new_paths = self._write_parts(*_require_pyarrow(), trade_date, generation, ordered, yield_gil=True)
                 self._write_lineage(trade_date, None, {}, None, None, ordered)
                 self._hit("after_lineage")
+                lineage_captures = self._bound_captures(trade_date, ordered)
                 new_manifest = {
                     "schema_version": DAILY_BARS_SCHEMA_VERSION, "dataset": self.declaration.dataset,
                     "key_fields": list(self.declaration.key_fields), "trade_date": trade_date,
@@ -1143,8 +1400,12 @@ class DailyBarsStore:
                     "row_count": len(ordered), "symbol_count": len({r["symbol"] for r in ordered}),
                     "bytes": sum(f["bytes"] for f in files), "content_digest": self.day_digest(ordered, yield_gil=True),
                     "lineage_refs": sorted({str(r["lineage_ref"]) for r in ordered}),
-                    "lineage_captures": self._bound_captures(trade_date, ordered),
+                    "lineage_captures": lineage_captures,
                 }
+                not_traded = [r for r in ordered if r.get("close") is None and r.get("trading_status") == "not_traded"]
+                new_manifest["survivorship_evidence"] = build_day_survivorship_evidence(
+                    trade_date, new_manifest, {rid: {"captures": caps} for rid, caps in lineage_captures.items()}, not_traded,
+                )
                 manifest_path = self._manifest_path(trade_date)
                 tmp_manifest = manifest_path.with_name(manifest_path.name + ".tmp")
                 with open(tmp_manifest, "wb") as handle:
@@ -1345,24 +1606,58 @@ class DailyBarsStore:
 
     VOLUME_NULL_SHARE = 0.05
 
+    def _manifest_digest(self, trade_date: str) -> str | None:
+        try:
+            manifest = self.read_manifest(trade_date)
+        except (OSError, DailyBarsCorrupt):
+            return None
+        digest = manifest.get("content_digest") if isinstance(manifest, Mapping) else None
+        return digest if isinstance(digest, str) and digest else None
+
     def volume_health(self) -> dict[str, Any]:
-        """Read-only: stored days whose traded rows lack a traded value on more than 5 % of them, from the completion
-        state (no parquet is read here); ``unexamined_days`` have not been looked at by the completion yet.
-        DAILY-BARS-COLLECTOR-VOLUME-VALUE-20261125."""
+        """Read-only: stored days whose traded rows lack a traded value on more than 5 % of them, and stored rows
+        with null ``available_time``, from the completion state (no parquet is read here); ``unexamined_days`` have
+        not been looked at by the completion yet, and ``available_time_unexamined_days`` have not been examined for
+        ``available_time`` against the current manifest yet. DAILY-BARS-COLLECTOR-VOLUME-VALUE-20261125 /
+        SOURCE-DAILY-BARS-NULL-AVAILABLE-TIME-COMPLETION-20261204."""
         try:
             state = json.loads((self.root / "daily_bars_completion_state.json").read_text(encoding="utf-8"))
-            days = state.get("days") or {}
-            last_run = state.get("last_run")
+            days = state.get("days") if isinstance(state, Mapping) and isinstance(state.get("days"), Mapping) else {}
+            last_run = state.get("last_run") if isinstance(state, Mapping) else None
         except (OSError, ValueError):
             days, last_run = {}, None
         stored = self.read_manifest_dates()
+        stored_set = set(stored)
         over = [
             {"trade_date": d, "traded_rows": v.get("traded_rows"), "no_value": v.get("no_value"), "status": v.get("status")}
             for d, v in sorted(days.items(), reverse=True)
-            if d in set(stored) and v.get("traded_rows") and (v.get("no_value") or 0) / v["traded_rows"] > self.VOLUME_NULL_SHARE]
+            if d in stored_set and v.get("traded_rows") and (v.get("no_value") or 0) / v["traded_rows"] > self.VOLUME_NULL_SHARE]
+        null_at_days: list[str] = []
+        null_at_rows = 0
+        at_unexamined = 0
+        for d in sorted(stored, reverse=True):
+            entry = days.get(d)
+            digest = self._manifest_digest(d)
+            no_at = entry.get("no_available_time") if isinstance(entry, Mapping) else None
+            if (
+                not isinstance(entry, Mapping)
+                or not digest
+                or entry.get("digest") != digest
+                or not isinstance(no_at, int)
+                or isinstance(no_at, bool)
+                or no_at < 0
+            ):
+                at_unexamined += 1
+                continue
+            null_at_rows += no_at
+            if no_at > 0:
+                null_at_days.append(d)
         return {"stored_days": len(stored), "examined_days": sum(1 for d in stored if d in days),
                 "unexamined_days": sum(1 for d in stored if d not in days), "days_over_threshold": len(over),
                 "unretained_days": sum(1 for d in stored if (days.get(d) or {}).get("status") == "unretained"),
+                "null_available_time_rows": null_at_rows,
+                "null_available_time_days": null_at_days[:500],
+                "available_time_unexamined_days": at_unexamined,
                 "last_run": last_run, "completion_failed": bool((last_run or {}).get("failed")),
                 "days": over[:500]}
 
