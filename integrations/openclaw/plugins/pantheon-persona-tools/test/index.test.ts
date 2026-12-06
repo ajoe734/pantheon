@@ -1391,3 +1391,127 @@ test("cold llm_input-observed Persona session enforces native read identity and 
   assert.equal(await hook({ toolName: "exec", params: {}, toolCallId: "tc-main-c2" }, mainCtx), undefined);
   assert.equal(calls.length, callsBeforeMain);
 });
+
+test("P0-C cold and warm concurrent daily_cycle vs panel_interpretation isolate native Tool Search and sessions_spawn", async () => {
+  const { calls, hook, llmInputHook } = harness({
+    apiId: PLUGIN_ID,
+    apiVersion: "1.0.2",
+    respond: (call) => {
+      const sk = String(call.body.session_key ?? "");
+      const tool = String(call.body.tool ?? "");
+      if (call.body.agent_id === "main") {
+        return { status: 403, body: { error: "refused", reason: "not_a_persona_agent" } };
+      }
+      if (sk.includes("panel-")) {
+        if (tool === TOOL_RECALL) {
+          return {
+            status: 200,
+            body: {
+              allowed: true,
+              persona_id: "persona-alpha",
+              purpose: "panel_interpretation",
+              allowed_tools: [TOOL_RECALL],
+              allowed_native_tools: [],
+              allow_native_read: true,
+            },
+          };
+        }
+        return { status: 403, body: { error: "refused", reason: "tool_not_allowed_for_purpose" } };
+      }
+      if (sk.includes("child-")) {
+        if (tool === TOOL_CAPABILITY_SNAPSHOT || tool === "tool_search" || tool === "tool_describe" || tool === "tool_call") {
+          return {
+            status: 200,
+            body: {
+              allowed: true,
+              persona_id: "persona-child-alpha",
+              purpose: "research_child",
+              allowed_tools: [TOOL_CAPABILITY_SNAPSHOT],
+              allowed_native_tools: ["tool_search", "tool_describe", "tool_call"],
+              allow_native_read: false,
+            },
+          };
+        }
+        return { status: 403, body: { error: "refused", reason: "tool_not_allowed_for_purpose" } };
+      }
+      // daily_cycle on persona-alpha
+      if (tool === "sessions_spawn" && (call.body.params as Record<string, unknown>)?.["agent_id"] !== "persona-child-alpha") {
+        return { status: 403, body: { error: "refused", reason: "spawn_target_not_approved_research_child" } };
+      }
+      return {
+        status: 200,
+        body: {
+          allowed: true,
+          persona_id: "persona-alpha",
+          purpose: "daily_cycle",
+          allowed_tools: [TOOL_RECALL, TOOL_MENTAL_MODEL, TOOL_CAPABILITY_SNAPSHOT, TOOL_PROPOSAL],
+          allowed_native_tools: ["tool_search", "tool_describe", "tool_call", "sessions_spawn", "sessions_yield"],
+          allow_native_read: true,
+        },
+      };
+    },
+  });
+
+  const recallSpec = { name: TOOL_RECALL, description: "Recall", parameters: TOOL_SPECS[0]!.parameters };
+
+  // 1. Warm daily_cycle session on persona-alpha allows native Tool Search + approved sessions_spawn.
+  const dailyCtx = {
+    agentId: "persona-alpha",
+    sessionKey: "agent:persona-alpha:openresponses-user:daily-1",
+    runId: "run-daily-1",
+  };
+  await llmInputHook({ runId: dailyCtx.runId, tools: [recallSpec] }, dailyCtx);
+  assert.equal(await hook({ toolName: "tool_search", params: { query: "baseline" }, toolCallId: "tc-d-ts" }, dailyCtx), undefined);
+  assert.equal(
+    await hook({ toolName: "sessions_spawn", params: { agent_id: "persona-child-alpha" }, toolCallId: "tc-d-sp" }, dailyCtx),
+    undefined,
+  );
+  // Unapproved spawn target is blocked without poisoning the rest of daily_cycle.
+  const badSpawn = await hook(
+    { toolName: "sessions_spawn", params: { agent_id: "persona-other" }, toolCallId: "tc-d-sp-bad" },
+    dailyCtx,
+  );
+  assert.equal(badSpawn?.block, true);
+  assert.match(badSpawn?.blockReason ?? "", /spawn_target_not_approved_research_child/);
+  assert.equal(await hook({ toolName: "tool_describe", params: { name: "persona_capability_snapshot" }, toolCallId: "tc-d-td" }, dailyCtx), undefined);
+
+  // 2. Concurrent COLD panel_interpretation session on the SAME agent (persona-alpha) blocks tool_search, sessions_spawn, proposal!
+  const coldPanelCtx = {
+    agentId: "persona-alpha",
+    sessionKey: "agent:persona-alpha:openresponses-user:panel-cold-1",
+    runId: "run-panel-cold-1",
+  };
+  await llmInputHook({ runId: coldPanelCtx.runId, tools: [recallSpec] }, coldPanelCtx);
+  for (const blockedTool of ["tool_search", "sessions_spawn", "sessions_yield", TOOL_PROPOSAL]) {
+    const res = await hook({ toolName: blockedTool, params: {}, toolCallId: `tc-pc-${blockedTool}` }, coldPanelCtx);
+    assert.equal(res?.block, true, `cold panel must block ${blockedTool}`);
+  }
+  // Recall still works on panel_interpretation!
+  assert.equal(await hook({ toolName: TOOL_RECALL, params: { query: "committee" }, toolCallId: "tc-pc-rec" }, coldPanelCtx), undefined);
+  // Warm panel_interpretation STILL blocks tool_search & sessions_spawn!
+  for (const blockedTool of ["tool_search", "sessions_spawn", TOOL_PROPOSAL]) {
+    const res = await hook({ toolName: blockedTool, params: {}, toolCallId: `tc-pw-${blockedTool}` }, coldPanelCtx);
+    assert.equal(res?.block, true, `warm panel must block ${blockedTool}`);
+  }
+
+  // 3. Read-only research child allows tool_search/tool_call and blocks nested sessions_spawn and read.
+  const childCtx = {
+    agentId: "persona-child-alpha",
+    sessionKey: "agent:persona-child-alpha:openresponses-user:child-1",
+    runId: "run-child-1",
+  };
+  await llmInputHook(
+    { runId: childCtx.runId, tools: [{ name: TOOL_CAPABILITY_SNAPSHOT, description: "Snap", parameters: TOOL_SPECS[2]!.parameters }] },
+    childCtx,
+  );
+  assert.equal(await hook({ toolName: "tool_search", params: { query: "readonly" }, toolCallId: "tc-ch-ts" }, childCtx), undefined);
+  assert.equal((await hook({ toolName: "sessions_spawn", params: { agent_id: "persona-child-alpha" }, toolCallId: "tc-ch-sp" }, childCtx))?.block, true);
+  assert.equal((await hook({ toolName: "read", params: { path: "SOUL.md" }, toolCallId: "tc-ch-rd" }, childCtx))?.block, true);
+
+  // 4. Non-persona agent (main) remains completely untouched for native tools.
+  const mainCtx = { agentId: "main", sessionKey: "agent:main:user:p0c-1", runId: "run-main-p0c" };
+  const beforeMain = calls.length;
+  assert.equal(await hook({ toolName: "tool_search", params: { query: "any" }, toolCallId: "tc-m-ts" }, mainCtx), undefined);
+  assert.equal(await hook({ toolName: "sessions_spawn", params: { agent_id: "any" }, toolCallId: "tc-m-sp" }, mainCtx), undefined);
+  assert.equal(calls.length, beforeMain);
+});

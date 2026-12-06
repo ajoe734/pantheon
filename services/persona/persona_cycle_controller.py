@@ -61,6 +61,7 @@ DAILY_CYCLE_STATES = ELIGIBLE_STATES - {"consultable"}  # daily-cycle registrar 
 MEETING_ACTION_PAGE_SIZE = 4
 MEETING_ACTION_ENVELOPE_BYTES = 196608
 MEETING_ACTION_ANALYSIS_BYTES = 8000
+MEETING_ACTION_EVIDENCE_EXCERPT_BYTES = 4096
 MEETING_ACTION_CASE_BYTES = 65536
 # Daily proposal work (including multiple meeting actions) gets its own bound.
 # Other turn callers retain the runtime's existing 120-second default.
@@ -92,6 +93,16 @@ def _action_case_file(case, observe):
                 excerpt = f"[{review_status}; {assignee_kind}:{assignee}]"
                 if not row.get("accepted"):
                     excerpt += " [awaiting_chair_review; not_adopted]"
+                failed_review = row.get("last_failed_chair_review")
+                if isinstance(failed_review, Mapping):
+                    fr_cause = str(failed_review.get("detail") or failed_review.get("reason") or "failed").strip()
+                    fr_mtg = str(
+                        failed_review.get("reviewing_meeting_id")
+                        or failed_review.get("review_meeting_id")
+                        or failed_review.get("meeting_id")
+                        or ""
+                    ).strip()
+                    excerpt += f" [prior_chair_review_failed:{fr_cause}" + (f"@{fr_mtg}]" if fr_mtg else "]")
                 excerpt += f" {row['deliverable']}"
                 if ev_text:
                     excerpt += f" — {ev_text}"
@@ -103,7 +114,7 @@ def _action_case_file(case, observe):
                 k: row[k] for k in (
                     "ticket_id", "revision", "state", "review_status", "accepted",
                     "owner", "assignee", "assignee_kind", "accountable_persona_id",
-                    "reviewer_id", "review_decision",
+                    "reviewer_id", "review_decision", "last_failed_chair_review",
                     "acceptance_criterion", "prior_submission", "return_feedback_unavailable",
                     "reviewer_sources",
                     "meeting_id", "meeting_type", "subject_ref", "next_review",
@@ -112,6 +123,8 @@ def _action_case_file(case, observe):
                 ) if k in row}
             if key == "verified_results":
                 sf["awaiting_chair_review"] = bool(row.get("state") == "submitted" and not row.get("accepted"))
+            if any(isinstance(r, Mapping) and r.get("excerpt_truncated") for r in row.get("evidence_refs", [])):
+                sf["has_truncated_evidence"] = True
             items.append({"item_id": f"facts:{kind}:{row['ticket_id']}", "group": "facts",
                 "kind": kind, "source_owner": "research-svc", "source_id": row["ticket_id"],
                 "excerpt": excerpt[:400], "retrieval_score": None,
@@ -208,7 +221,7 @@ class CaseFileTurnOutput(BaseModel):
     memory_candidates: list[dict[str, Any]] = Field(default_factory=list, max_length=20)
 
 
-_DUPLICATED_ACTION_CASE_FIELDS = ("review_decision", "prior_submission", "reviewer_sources")
+_DUPLICATED_ACTION_CASE_FIELDS = ("review_decision", "prior_submission", "reviewer_sources", "last_failed_chair_review")
 _BOOK_IDENTITY_KEYS = ("member_id", "artifact_id", "checksum", "envelope_checksum", "binding_id", "as_of", "version")
 _LIFECYCLE_SCOPE_KEYS = ("tenant_id", "runtime_id", "binding_id", "persona_capital_binding_id")
 
@@ -239,6 +252,36 @@ def _truncate_utf8(text: str, max_bytes: int) -> str:
     if len(raw) <= max_bytes:
         return text
     return raw[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _slice_utf8_bytes(text: str, offset_bytes: int, max_bytes: int) -> tuple[str, int, int, int]:
+    """Slice UTF-8 text on valid character boundaries, returning (kept, offset, kept_bytes, total_bytes)."""
+    raw = text.encode("utf-8")
+    total = len(raw)
+    start = max(0, min(int(offset_bytes), total))
+    while start < total and (raw[start] & 0xC0) == 0x80:
+        start += 1
+    if max_bytes <= 0 or start >= total:
+        return "", start, 0, total
+    end = min(total, start + max_bytes)
+    kept = raw[start:end].decode("utf-8", errors="ignore")
+    kept_bytes = len(kept.encode("utf-8"))
+    return kept, start, kept_bytes, total
+
+
+def _action_source_excerpt_max_bytes(observe: Mapping[str, Any]) -> int:
+    actions = observe.get("meeting_actions")
+    if not isinstance(actions, Mapping):
+        return 0
+    max_len = 0
+    for lane in ("runnable", "verified_results"):
+        for row in actions.get(lane) or ():
+            if not isinstance(row, Mapping):
+                continue
+            for ref in row.get("evidence_refs") or ():
+                if isinstance(ref, Mapping) and isinstance(ref.get("excerpt"), str) and ref["excerpt"]:
+                    max_len = max(max_len, len(ref["excerpt"].encode("utf-8")))
+    return max_len
 
 
 def _project_case_file_for_prompt(case_file: Mapping[str, Any], observe: Mapping[str, Any]) -> dict[str, Any]:
@@ -507,15 +550,42 @@ def _bound_action_source_excerpts(observe: Mapping[str, Any], limit: int) -> dic
     result = copy.deepcopy(observe)
     for lane in ("runnable", "verified_results"):
         for row in (result.get("meeting_actions") or {}).get(lane, []):
+            tid = row.get("ticket_id")
             for ref in row.get("evidence_refs", []):
                 text = ref.get("excerpt")
                 if isinstance(text, str) and len(text.encode("utf-8")) > limit:
+                    orig_bytes = (
+                        ref["excerpt_original_bytes"]
+                        if type(ref.get("excerpt_original_bytes")) is int
+                        else len(text.encode("utf-8"))
+                    )
+                    offset = ref["excerpt_offset_bytes"] if type(ref.get("excerpt_offset_bytes")) is int else 0
                     kept = _truncate_utf8(text, limit) if limit else ""
                     if kept:
-                        ref.update(excerpt=kept, excerpt_truncated=True)
+                        kept_bytes = len(kept.encode("utf-8"))
+                        ref.update(
+                            excerpt=kept,
+                            excerpt_truncated=True,
+                            excerpt_original_bytes=orig_bytes,
+                            excerpt_offset_bytes=offset,
+                            excerpt_kept_bytes=kept_bytes,
+                        )
+                        if ref.get("kind") in {"research_note", "research_artifact"} and ref.get("artifact_id"):
+                            next_off = offset + kept_bytes
+                            ref["continuation_hint"] = {
+                                "kind": ref["kind"],
+                                "ticket_id": tid,
+                                "artifact_id": ref["artifact_id"],
+                                "checksum": ref.get("checksum"),
+                                "next_offset_bytes": next_off,
+                                "remaining_bytes": max(0, orig_bytes - next_off),
+                            }
                     else:
-                        ref.pop("excerpt", None)
-                        ref.pop("excerpt_truncated", None)
+                        for key in (
+                            "excerpt", "excerpt_truncated", "excerpt_original_bytes",
+                            "excerpt_offset_bytes", "excerpt_kept_bytes", "continuation_hint",
+                        ):
+                            ref.pop(key, None)
                         row["source_excerpts_omitted"] = True
     return result
 
@@ -609,7 +679,7 @@ def _fit_prompt_within_budget(render: Callable[[Mapping[str, Any]], str], observ
         best = render(_bound_action_source_excerpts(base, 0))
         if len(best.encode("utf-8")) > budget:
             return prompt
-        lo, hi = 0, 800
+        lo, hi = 0, max(800, _action_source_excerpt_max_bytes(base))
         while lo <= hi:
             mid = (lo + hi) // 2
             candidate = render(_bound_action_source_excerpts(base, mid))
@@ -1993,7 +2063,9 @@ class CycleOwners:
             raise cache[meeting_id]
         return cache[meeting_id]
 
-    def _action_evidence(self, persona, ref, tid, meeting_id=None, cache=None, *, allow_chair_string=True):
+    def _action_evidence(self, persona, ref, tid, meeting_id=None, cache=None, *,
+                         allow_chair_string=True, offset_bytes: int = 0,
+                         max_bytes: int = MEETING_ACTION_EVIDENCE_EXCERPT_BYTES):
         if isinstance(ref, str):
             if not allow_chair_string:
                 raise ValueError("unsupported_evidence_reference")
@@ -2036,8 +2108,212 @@ class CycleOwners:
         excerpt = str(saved.get("body") or saved.get("summary") or "").strip()
         if not excerpt or excerpt in {aid, str(saved.get("title") or "").strip()}:
             raise ValueError("evidence_content_missing")
-        return {"kind": kind, "artifact_id": aid, "checksum": digest,
-                "excerpt": excerpt.encode()[:800].decode(errors="ignore")}
+        kept, actual_offset, kept_bytes, orig_bytes = _slice_utf8_bytes(excerpt, offset_bytes, max_bytes)
+        out_ref: dict[str, Any] = {"kind": kind, "artifact_id": aid, "checksum": digest, "excerpt": kept}
+        if actual_offset > 0 or kept_bytes < orig_bytes:
+            next_off = actual_offset + kept_bytes
+            out_ref.update(
+                excerpt_truncated=next_off < orig_bytes or actual_offset > 0,
+                excerpt_original_bytes=orig_bytes,
+                excerpt_offset_bytes=actual_offset,
+                excerpt_kept_bytes=kept_bytes,
+                continuation_hint={
+                    "kind": kind,
+                    "ticket_id": tid,
+                    "artifact_id": aid,
+                    "checksum": digest,
+                    "next_offset_bytes": next_off,
+                    "remaining_bytes": max(0, orig_bytes - next_off),
+                },
+            )
+        return out_ref
+
+    def read_action_evidence_segment(
+        self,
+        persona,
+        ticket_id: str,
+        ref: Mapping[str, Any],
+        *,
+        expected_revision: int | None = None,
+        offset_bytes: int = 0,
+        max_bytes: int = MEETING_ACTION_EVIDENCE_EXCERPT_BYTES,
+    ) -> dict[str, Any]:
+        """Named authorized read of a continuation slice from the original Research ticket/note."""
+        if not isinstance(ticket_id, str) or not ticket_id.strip():
+            raise ValueError("ticket_identity_mismatch")
+        if not isinstance(ref, Mapping):
+            raise ValueError("unresolved_source_reference")
+        req_kind = ref.get("kind")
+        req_aid = ref.get("artifact_id")
+        if req_kind not in {"research_note", "research_artifact"} or not isinstance(req_aid, str) or not req_aid.strip():
+            raise ValueError("unsupported_evidence_reference")
+        req_aid = req_aid.strip()
+        tid = ticket_id.strip()
+        ticket = self._action_payload(self._action_http(persona, "/api/research/tickets/" + quote(tid, safe="")))
+        if not isinstance(ticket, Mapping) or ticket.get("tenant_id") != persona["tenant_id"] or ticket.get("ticket_id") != tid:
+            raise ValueError("ticket_scope_mismatch")
+        action = ticket.get("meeting_action") or {}
+        if not self._genuine_decision_series(
+            persona["persona_id"], action, ticket.get("owner"), action.get("assignee_kind")
+        ) and ticket.get("owner") != persona["persona_id"]:
+            raise ValueError("ticket_scope_mismatch")
+        if expected_revision is not None and ticket.get("revision") != expected_revision:
+            raise ValueError("ticket_revision_mismatch")
+        attached_refs: list[Mapping[str, Any]] = []
+        raw_human = ticket.get("human_input")
+        for raw_list in (
+            ticket.get("evidence_refs"),
+            raw_human.get("evidence_refs") if isinstance(raw_human, Mapping) else None,
+        ):
+            if isinstance(raw_list, list):
+                attached_refs.extend(r for r in raw_list if isinstance(r, Mapping))
+        matched_ref = next(
+            (
+                r for r in attached_refs
+                if r.get("kind") == req_kind and str(r.get("artifact_id") or "").strip() == req_aid
+            ),
+            None,
+        )
+        if matched_ref is None:
+            raise ValueError("evidence_not_attached_to_ticket")
+        if ref.get("checksum") and matched_ref.get("checksum") and ref["checksum"] != matched_ref["checksum"]:
+            raise ValueError("evidence_checksum_mismatch")
+        verified_ref = dict(matched_ref)
+        if ref.get("checksum"):
+            verified_ref["checksum"] = ref["checksum"]
+        bounded_max = max(1, min(int(max_bytes), MEETING_ACTION_EVIDENCE_EXCERPT_BYTES))
+        segment = self._action_evidence(
+            persona,
+            verified_ref,
+            tid,
+            action.get("meeting_id"),
+            allow_chair_string=False,
+            offset_bytes=max(0, int(offset_bytes)),
+            max_bytes=bounded_max,
+        )
+        segment["ticket_id"] = tid
+        segment["revision"] = ticket.get("revision")
+        return segment
+
+    def _lookup_failed_chair_reviews(self, persona, verified_results):
+        """One bounded batch Consultation readback for submitted, still-unreviewed results."""
+        pid = persona["persona_id"]
+        tenant = persona["tenant_id"]
+        queries = []
+        seen_query_keys: set[tuple[str, str, str, str, int]] = set()
+        by_key: dict[tuple[str, str, int], list[dict[str, Any]]] = {}
+        for row in verified_results:
+            if not isinstance(row, dict):
+                continue
+            if row.get("state") != "submitted" or row.get("accepted"):
+                continue
+            rev = row.get("revision")
+            if type(rev) is not int or rev < 0:
+                continue
+            rd = row.get("review_decision")
+            if isinstance(rd, Mapping) and rd.get("submission_revision") == rev:
+                continue
+            action_id = str(row.get("ticket_id") or "").strip()
+            origin_mid = str(row.get("meeting_id") or "").strip()
+            mtype = str(row.get("meeting_type") or "").strip()
+            sref = str(row.get("subject_ref") or "").strip()
+            if not (action_id and origin_mid and mtype and sref):
+                continue
+            if sref not in {f"pool:{pid}", f"persona:{pid}"}:
+                continue
+            qkey = (action_id, origin_mid, mtype, sref, rev)
+            if qkey not in seen_query_keys:
+                if len(queries) >= MEETING_ACTION_PAGE_SIZE:
+                    break
+                seen_query_keys.add(qkey)
+                queries.append({
+                    "action_id": action_id,
+                    "origin_meeting_id": origin_mid,
+                    "meeting_type": mtype,
+                    "subject_ref": sref,
+                    "submitted_revision": rev,
+                })
+            by_key.setdefault((action_id, origin_mid, rev), []).append(row)
+        if not queries:
+            return None
+        try:
+            from services.consultation.client import ConsultationServiceClient
+            from services.service_token_file import configured_service_token
+            base = self.env.get("PANTHEON_CONSULTATION_API_URL", "").strip()
+            token = configured_service_token("CONSULTATION_SERVICE_TOKEN", self.env)
+            if not base or not token:
+                return {"status": "unavailable", "source": "consultation", "reason": "consultation_owner_unconfigured"}
+            client = ConsultationServiceClient(
+                base_url=base,
+                token=token,
+                timeout_seconds=10,
+                tenant_id=tenant,
+                service_actor=f"persona:{pid}",
+            )
+            resp = client.lookup_failed_chair_reviews(queries, max_response_bytes=262144)
+        except Exception as exc:
+            return {
+                "status": "unavailable",
+                "source": "consultation",
+                "reason": self._evidence_failure_reason(exc),
+            }
+        items = resp.get("items") if isinstance(resp, Mapping) else None
+        if not isinstance(items, list) or len(items) > len(queries):
+            return {"status": "unavailable", "source": "consultation", "reason": "invalid_failed_chair_reviews_response"}
+        matched = 0
+        for item in items:
+            if not isinstance(item, Mapping):
+                continue
+            rev = item.get("submitted_revision")
+            if type(rev) is not int or rev < 0:
+                continue
+            key = (
+                str(item.get("action_id") or "").strip(),
+                str(item.get("origin_meeting_id") or "").strip(),
+                rev,
+            )
+            targets = by_key.get(key)
+            if not targets:
+                continue
+            item_mtype = str(item.get("meeting_type") or "").strip()
+            item_sref = str(item.get("subject_ref") or "").strip()
+            matched_targets = [
+                row for row in targets
+                if (not item_mtype or str(row.get("meeting_type") or "").strip() == item_mtype)
+                and (not item_sref or str(row.get("subject_ref") or "").strip() == item_sref)
+            ]
+            if not matched_targets:
+                continue
+            review_ref = {
+                k: item[k]
+                for k in (
+                    "action_id",
+                    "origin_meeting_id",
+                    "reviewing_meeting_id",
+                    "reviewing_meeting_href",
+                    "review_meeting_id",
+                    "meeting_id",
+                    "meeting_type",
+                    "subject_ref",
+                    "submitted_revision",
+                    "reason",
+                    "detail",
+                    "reviewed_at",
+                    "recorded_at",
+                )
+                if k in item and item[k] not in (None, "")
+            }
+            if not review_ref:
+                continue
+            for target_row in matched_targets:
+                target_row["last_failed_chair_review"] = dict(review_ref)
+                matched += 1
+        return {
+            "status": "ok",
+            "source": "consultation",
+            "checked_count": len(queries),
+            "matched_count": matched,
+        }
 
     @staticmethod
     def _evidence_failure_reason(exc):
@@ -2068,13 +2344,37 @@ class CycleOwners:
             ("verified_results", "verified_results_persona", "submitted,accepted",
              {"subject_ref": "persona:" + pid}),
         )
-        for lane, cursor_key, states, scope_filter in specs:
+        specs = [(*spec, True) for spec in specs]
+        lane_cursors = {
+            "runnable": ("runnable",),
+            "verified_results": ("verified_results", "verified_results_persona"),
+        }
+        cursor_pending: dict[str, bool] = {}
+        topped_up = False
+        index = 0
+        while True:
+            if index == len(specs) and not topped_up and cursor_pending.get("verified_results") \
+                    and out["cursors"].get("verified_results"):
+                # Personal scope left capacity: hand it back to the pool scope's next page.
+                topped_up = True
+                specs.append(("verified_results", "verified_results", specs[1][2], specs[1][3], False))
+            if index >= len(specs):
+                break
+            lane, cursor_key, states, scope_filter, reserve = specs[index]
+            index += 1
             remaining = MEETING_ACTION_PAGE_SIZE - len(out[lane])
             if remaining <= 0:
                 if cursor_key != lane and out["cursors"].get(cursor_key):
-                    out["pending_pages"][lane] = True
+                    cursor_pending[cursor_key] = True
+                    out["pending_pages"][lane] = any(
+                        cursor_pending.get(k, False) for k in lane_cursors[lane]
+                    )
                 continue
             allowed_states = set(states.split(","))
+            if cursor_key == "verified_results" and reserve:
+                # Pool and personal result scopes share one cap: reserve half for the personal scope
+                # so a full pool page cannot hide a submitted personal ticket on every cycle.
+                remaining = remaining - remaining // 2
             query = {"meeting_linked": "true", **scope_filter, "action_state": states, "page_size": remaining}
             if out["cursors"].get(cursor_key):
                 query["page_token"] = out["cursors"][cursor_key]
@@ -2248,8 +2548,10 @@ class CycleOwners:
                     out["cursors"][cursor_key] = next_token
                 else:
                     out["cursors"].pop(cursor_key, None)
-                out["pending_pages"][lane] = bool(
-                    out["pending_pages"].get(lane) or page.get("has_more") or next_token)
+                cursor_pending[cursor_key] = bool(page.get("has_more") or next_token)
+                out["pending_pages"][lane] = any(
+                    cursor_pending.get(k, False) for k in lane_cursors[lane]
+                )
             except Exception as exc:
                 out["status"] = "partial"
                 # Keep the page cursor; never silently skip an unresolved obligation.
@@ -2257,6 +2559,10 @@ class CycleOwners:
                 out["unavailable"].append({"lane": lane, "reason": reason})
                 if isinstance(exc, HTTPError) and exc.code in {400, 409}:
                     out["cursors"][cursor_key] = None  # expired/invalid keyset: restart, never discard owner work
+        if out["verified_results"]:
+            readback = self._lookup_failed_chair_reviews(persona, out["verified_results"])
+            if readback is not None:
+                out["chair_review_readback"] = readback
         return out
 
     def _returned_action_context(self, persona, raw, action, source_cases):

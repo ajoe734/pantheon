@@ -1691,8 +1691,34 @@ class _HttpMeetingStoreProxy:
             return dict(self._cached_meeting)
         resp = _api_get(self.config, f"/api/consult/meetings/{meeting_id}")
         if isinstance(resp, Mapping):
-            self._cached_meeting = dict(resp)
-            return dict(resp)
+            meeting = dict(resp)
+            # The detail route adds display-only live owner progress and failed chair
+            # review enrichment to the frozen snapshot. Round inputs must be built from
+            # the stored snapshot alone, or a resumed round no longer matches its receipts.
+            _detail_only_action_keys = ("live_owner_status", "last_failed_chair_review")
+            meeting["prior_actions"] = [
+                {k: v for k, v in a.items() if k not in _detail_only_action_keys}
+                if isinstance(a, Mapping) else a
+                for a in meeting.get("prior_actions") or []
+            ]
+            if isinstance(meeting.get("actions"), list):
+                meeting["actions"] = [
+                    {k: v for k, v in a.items() if k not in _detail_only_action_keys}
+                    if isinstance(a, Mapping) else a
+                    for a in meeting["actions"]
+                ]
+            if isinstance(meeting.get("synthesis"), Mapping) and isinstance(meeting["synthesis"].get("actions"), list):
+                synth_copy = dict(meeting["synthesis"])
+                synth_copy["actions"] = [
+                    {k: v for k, v in a.items() if k not in _detail_only_action_keys}
+                    if isinstance(a, Mapping) else a
+                    for a in synth_copy["actions"]
+                ]
+                meeting["synthesis"] = synth_copy
+            meeting.pop("chair_review_readback", None)
+            meeting.pop("prior_action_review_failures", None)
+            self._cached_meeting = meeting
+            return dict(meeting)
         return None
 
     def freeze_evidence(self, meeting_id: str) -> dict[str, Any] | None:
@@ -1907,6 +1933,39 @@ def _execute_meeting_claim(
             "request_id": claim.request_id,
             "outcome": "completed",
             "detail": f"meeting_refused={exc.reason}",
+        }
+
+    if completed_meeting.get("status") == "waiting_for_evidence":
+        _api_post(
+            config,
+            f"/api/consult/meetings/{claim.request_id}/sync",
+            {
+                "meeting": completed_meeting,
+            },
+        )
+        wait_state = completed_meeting.get("wait_state") if isinstance(completed_meeting.get("wait_state"), Mapping) else {}
+        now_ts = time.time()
+        deadline_ts = now_ts + max(1.0, float(config.retry_after_seconds))
+        raw_deadline = str(wait_state.get("deadline_at") or "").strip()
+        if raw_deadline:
+            try:
+                parsed_dt = datetime.fromisoformat(raw_deadline.replace("Z", "+00:00"))
+                deadline_ts = parsed_dt.timestamp()
+            except ValueError:
+                pass
+        if deadline_ts <= now_ts:
+            next_check_at = now_ts
+        else:
+            next_check_at = min(deadline_ts, now_ts + max(1.0, float(config.retry_after_seconds)))
+        state.park_waiting(nonlocal_claim, available_at=next_check_at, phase="waiting_for_evidence")
+        _phase_hook(phase_hook, "waiting_for_evidence")
+        return {
+            "request_id": claim.request_id,
+            "outcome": "waiting",
+            "detail": (
+                f"waiting_for_evidence ticket={wait_state.get('ticket_id') or 'none'} "
+                f"deadline={raw_deadline or 'unspecified'}"
+            ),
         }
 
     _api_post(
@@ -2258,6 +2317,7 @@ def run_tick(
         "completed": sum(
             item["outcome"] == "completed" for item in outcomes
         ),
+        "waiting": sum(item["outcome"] == "waiting" for item in outcomes),
         "blocked": sum(item["outcome"] == "blocked" for item in outcomes),
         "dead_lettered": sum(
             item["outcome"] == "dead_letter" for item in outcomes

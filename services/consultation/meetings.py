@@ -2606,10 +2606,13 @@ def _validate_adopted_actions(raw: Mapping[str, Any], meeting: Mapping[str, Any]
         # The model must compare the actual prior criterion and cite the submitted evidence it saw.
         reason = item.get("reason")
         detail = None
+        canonical_criterion = snapshot.get("acceptance_criterion")
         if review_counts[tid] > 1:
             detail = "duplicate_review"
         elif (snapshot.get("state") != "submitted" or type(snapshot.get("revision")) is not int
-              or ("submitted_revision" in item and item.get("submitted_revision") != snapshot.get("revision"))):
+              or ("submitted_revision" in item
+                  and (type(item.get("submitted_revision")) is not int
+                       or item.get("submitted_revision") != snapshot.get("revision")))):
             detail = "not_the_submitted_revision"
         elif snapshot.get("evidence_omitted") or snapshot.get("evidence_available") is not True:
             detail = "evidence_not_read"
@@ -2617,8 +2620,13 @@ def _validate_adopted_actions(raw: Mapping[str, Any], meeting: Mapping[str, Any]
             detail = "missing_chair_disposition"
         elif not isinstance(reason, str) or not reason.strip() or len(reason) > 2000:
             detail = "missing_or_unbounded_reason"
-        elif item.get("acceptance_criterion") != snapshot.get("acceptance_criterion"):
+        elif not isinstance(canonical_criterion, str) or not canonical_criterion.strip():
             detail = "criterion_changed"
+        elif "acceptance_criterion" in item and item.get("acceptance_criterion") is not None:
+            if item.get("acceptance_criterion") != canonical_criterion:
+                detail = "criterion_changed"
+        elif "submitted_revision" not in item:
+            detail = "not_the_submitted_revision"
         bound = None
         if detail is None:
             bound, detail = bind_review_evidence(item.get("evidence_refs"), snapshot,
@@ -2627,10 +2635,10 @@ def _validate_adopted_actions(raw: Mapping[str, Any], meeting: Mapping[str, Any]
         if detail is not None:
             rejected.append({"action_id": tid, "reason": "invalid_review_criterion_or_evidence", "detail": detail})
             continue
-        # Persist the owner's trusted envelopes (not the model's citation shape),
-        # bound to the exact submitted revision and verified digests it read.
+        # Persist the owner's trusted envelopes and canonical acceptance_criterion
+        # retrieved from that exact submitted revision (not a model paraphrase).
         reviews.append({"action_id": tid, "decision": item["decision"], "reason": reason,
-                        "acceptance_criterion": item["acceptance_criterion"], "evidence_refs": bound,
+                        "acceptance_criterion": canonical_criterion, "evidence_refs": bound,
                         "submitted_revision": snapshot["revision"]})
     return actions, reviews, rejected
 
@@ -2946,6 +2954,18 @@ def convene_persona_meeting(
         "evidence_refs": payload.get("evidence_refs") or [],
         "attribution_record_id": payload.get("attribution_record_id"),
     }
+    # A named original is a substantive part of the request: a retry naming a different ticket or
+    # version must conflict. Absent fields leave the fingerprint (and stored records) unchanged.
+    continue_ticket_id = str(payload.get("continue_ticket_id") or "").strip() or None
+    submission_revision = payload.get("submission_revision")
+    if submission_revision is not None and (type(submission_revision) is not int or submission_revision < 1):
+        raise MeetingRefusedError("invalid_submission_revision", "submission_revision must be an integer >= 1")
+    if submission_revision is not None and continue_ticket_id is None:
+        raise MeetingRefusedError("invalid_submission_revision", "submission_revision requires continue_ticket_id")
+    if continue_ticket_id is not None:
+        fingerprint_body["continue_ticket_id"] = continue_ticket_id
+    if submission_revision is not None:
+        fingerprint_body["submission_revision"] = submission_revision
     fingerprint = hashlib.sha256(
         json.dumps(fingerprint_body, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
     ).hexdigest()
@@ -3105,6 +3125,10 @@ def convene_persona_meeting(
         "trace_id": trace_id,
         "metadata": meta,
     }
+    if continue_ticket_id is not None:
+        meeting_record["continue_ticket_id"] = continue_ticket_id
+    if submission_revision is not None:
+        meeting_record["submission_revision"] = submission_revision
     meeting_record["meeting_series"] = _meeting_series(meeting_record)
     store.put_meeting(meeting_record)
 
@@ -3148,7 +3172,7 @@ _PRIVATE_EVIDENCE_MARKERS = frozenset({"persona_private", "private", "user_priva
 # Authorized provenance carried verbatim from the caller's evidence item.
 _EVIDENCE_PROVENANCE_KEYS = ("ticket_id", "origin_meeting_id", "tenant_id", "source_context",
                              "visibility_scope", "relevance_scope", "source_ref", "source_url",
-                             "evidence_bundle_id", "source_kind")
+                             "evidence_bundle_id", "source_kind", "revision", "artifact_id", "checksum")
 
 
 def _evidence_body(item: Mapping[str, Any], chair: str = "") -> Dict[str, Any]:
@@ -4774,6 +4798,133 @@ def _screen_formal_case_for_prompts(
     return screened_case, screened_items, eligible_primary_aliases, blocked_aliases, withheld_reasons
 
 
+def _wait_deadline_reached(deadline_at: Any) -> bool:
+    raw = str(deadline_at or "").strip()
+    if not raw:
+        return True
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed <= datetime.now(timezone.utc)
+    except ValueError:
+        return True
+
+
+def _resolve_wait_deadline(wait_for: Mapping[str, Any]) -> str:
+    raw = str(wait_for.get("deadline_at") or "").strip()
+    if raw:
+        try:
+            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        except ValueError:
+            pass
+    raw_secs = wait_for.get("wait_seconds")
+    secs = raw_secs if type(raw_secs) is int and 1 <= raw_secs <= 86400 else 300
+    return (datetime.now(timezone.utc) + timedelta(seconds=secs)).isoformat().replace("+00:00", "Z")
+
+
+def _build_in_round_wait_state(
+    *,
+    meeting: Dict[str, Any],
+    chair_decision: Mapping[str, Any],
+    allowed_case_ids: set[str],
+    calls_made: int,
+    max_calls: int,
+) -> Optional[Dict[str, Any]]:
+    """Validate and bind an explicit round-2 chair wait_for_evidence decision."""
+    if chair_decision.get("decision") != "wait_for_evidence":
+        return None
+    wait_for = chair_decision.get("wait_for")
+    if not isinstance(wait_for, Mapping):
+        return None
+    meeting_id = str(meeting["meeting_id"])
+    question = str(wait_for.get("question") or wait_for.get("deliverable") or "").strip()
+    assignee = str(wait_for.get("assignee") or "").strip()
+    assignee_kind = str(wait_for.get("assignee_kind") or "persona").strip()
+    criterion = str(wait_for.get("acceptance_criterion") or "").strip()
+    ticket_id = str(wait_for.get("ticket_id") or "").strip()
+    if not ticket_id:
+        if not (assignee and assignee_kind in {"persona", "human"} and question and criterion):
+            return None
+        action_spec: Dict[str, Any] = {
+            "source_action_id": str(wait_for.get("source_action_id") or f"wait-r2-{meeting_id}")[:256],
+            "assignee": assignee,
+            "assignee_kind": assignee_kind,
+            "deliverable": str(wait_for.get("deliverable") or question)[:2000],
+            "acceptance_criterion": criterion[:2000],
+            "source_refs": list(wait_for.get("source_refs") or []),
+            "due_at": _resolve_wait_deadline(wait_for),
+        }
+        if wait_for.get("human_requirement"):
+            action_spec["human_requirement"] = str(wait_for["human_requirement"])[:2000]
+        if wait_for.get("required_data"):
+            action_spec["required_data"] = list(wait_for["required_data"])
+        valid_actions, _, rejected = _validate_adopted_actions(
+            {"actions": [action_spec]},
+            meeting,
+            allowed_case_ids,
+        )
+        if not valid_actions or rejected:
+            meeting.setdefault("wait_decision_rejected", []).append(
+                {"reason": "invalid_wait_action", "rejected": rejected}
+            )
+            return None
+        from .meeting_outputs import dispatch_meeting_actions
+        dispatch_view = {
+            **meeting,
+            "synthesis": {"actions": valid_actions},
+        }
+        dispatched = dispatch_meeting_actions(dispatch_view)
+        first = dispatched[0] if dispatched else {}
+        ticket_id = str(first.get("ticket_id") or "").strip()
+        if not ticket_id:
+            meeting.setdefault("wait_decision_rejected", []).append(
+                {"reason": "wait_action_dispatch_failed", "dispatch": dispatched}
+            )
+            return None
+        meeting["in_round_actions"] = list(dispatched)
+    else:
+        prior_match = next(
+            (a for a in (meeting.get("prior_actions") or [])
+             if isinstance(a, Mapping) and str(a.get("action_id") or a.get("ticket_id") or "") == ticket_id),
+            None,
+        )
+        if not question and isinstance(prior_match, Mapping):
+            question = str(prior_match.get("deliverable") or "").strip()
+        if not assignee and isinstance(prior_match, Mapping):
+            assignee = str(prior_match.get("assignee") or prior_match.get("owner") or "").strip()
+        if not criterion and isinstance(prior_match, Mapping):
+            criterion = str(prior_match.get("acceptance_criterion") or "").strip()
+        if not question:
+            question = f"Await submitted research return for {ticket_id}"
+        if not assignee:
+            assignee = str(meeting.get("chair_persona_id") or "unassigned")
+        if not criterion:
+            criterion = "Submitted research evidence matches the original ticket acceptance criterion."
+
+    deadline_iso = _resolve_wait_deadline(wait_for)
+    return {
+        "status": "waiting",
+        "meeting_id": meeting_id,
+        "ticket_id": ticket_id,
+        "question": question[:2000],
+        "assignee": assignee[:256],
+        "assignee_kind": assignee_kind if assignee_kind in {"persona", "human"} else "persona",
+        "acceptance_criterion": criterion[:2000],
+        "deadline_at": deadline_iso,
+        "started_at": utc_now(),
+        "completed_rounds": [1, 2],
+        "calls_made": calls_made,
+        "budget_used": {"calls_made": calls_made, "max_calls": max_calls},
+        "resumed_once": False,
+        "waiting_for": f"{assignee_kind}:{assignee} ({ticket_id}: {question[:160]})",
+        "reason": str(chair_decision.get("reason") or "")[:2000],
+    }
+
+
 def execute_persona_meeting(
     *,
     store: Any,
@@ -4809,6 +4960,62 @@ def execute_persona_meeting(
 
     if meeting.get("action_decision_frozen"):
         return _close_persona_meeting(store=store, meeting=meeting, spec=spec, memory_url=memory_url)
+
+    wait_state = meeting.get("wait_state") if isinstance(meeting.get("wait_state"), Mapping) else None
+    resuming_wait = bool(
+        wait_state is not None
+        and wait_state.get("status") == "waiting"
+        and not wait_state.get("resumed_once")
+    )
+    if resuming_wait:
+        waited_tid = str(wait_state.get("ticket_id") or "").strip()
+        if waited_tid:
+            from .meeting_outputs import read_same_meeting_waited_ticket
+            waited_read = read_same_meeting_waited_ticket(meeting, waited_tid)
+            if waited_read.get("status") == "ok":
+                existing_ids = {
+                    str(i.get("item_id") or i.get("id") or "")
+                    for i in (meeting.get("new_evidence") or [])
+                    if isinstance(i, Mapping)
+                } | {
+                    str(i) for i in (meeting.get("opening_item_ids") or []) if str(i or "")
+                }
+                missing_evidence_items = [
+                    item for item in (waited_read.get("evidence_items") or [])
+                    if isinstance(item, Mapping) and str(item.get("item_id") or "") not in existing_ids
+                ]
+                if missing_evidence_items:
+                    meeting = record_chair_new_evidence(
+                        store=store,
+                        tenant_id=tenant_id,
+                        meeting_id=meeting_id,
+                        chair_persona_id=chair_persona_id,
+                        evidence_items=missing_evidence_items,
+                    )
+                prior_list = [
+                    a for a in (meeting.get("prior_actions") or [])
+                    if not (isinstance(a, Mapping) and str(a.get("action_id") or "") == waited_tid)
+                ]
+                prior_list.insert(0, waited_read["snapshot"])
+                meeting["prior_actions"] = prior_list
+                ev_list = [
+                    e for e in (meeting.get("prior_action_evidence") or [])
+                    if not (isinstance(e, Mapping) and str(e.get("action_id") or "") == waited_tid)
+                ]
+                ev_list.extend(waited_read.get("evidence_records") or [])
+                meeting["prior_action_evidence"] = ev_list
+                store.put_meeting(meeting)
+        has_new_ev = bool(meeting.get("new_evidence"))
+        timed_out = _wait_deadline_reached(wait_state.get("deadline_at"))
+        if not has_new_ev and not timed_out:
+            # Keep lease released without running model turns or publishing terminal output.
+            return meeting
+        meeting["wait_state"] = {
+            **dict(wait_state),
+            "status": "resumed" if has_new_ev else "timed_out",
+            "resumed_once": True,
+            "resumed_at": utc_now(),
+        }
 
     # Step 1: Ensure every participant's consultation-only deny-all agent
     if renew_lease:
@@ -5009,13 +5216,14 @@ def execute_persona_meeting(
     max_calls = int((meeting.get("usage") or {}).get("max_calls_per_meeting") or 16)
     rejected_positions: List[Dict[str, Any]] = []
     rounds_recorded: List[Dict[str, Any]] = []
+    chair_round2_decision: Optional[Dict[str, Any]] = None
 
     def _run_round(
         round_no: int,
         prior_positions: Optional[List[Dict[str, Any]]] = None,
         round_new_evidence: Optional[List[Dict[str, Any]]] = None,
     ) -> List[Dict[str, Any]]:
-        nonlocal calls_made
+        nonlocal calls_made, chair_round2_decision
         round_positions: List[Dict[str, Any]] = []
         anonymised_prior = (
             anonymise_round_positions(
@@ -5121,6 +5329,8 @@ def execute_persona_meeting(
                 position["assigned_case"] = assigned_case
 
             ev_content_round = dict(getattr(contribution, "event_content", None) or {})
+            if round_no == 2 and pid == chair_persona_id and isinstance(ev_content_round.get("chair_decision"), Mapping):
+                chair_round2_decision = dict(ev_content_round["chair_decision"])
             raw_summary_refs = ev_content_round.get("summary_evidence_refs")
             rejection = validate_position_citations(
                 citations=position.get("citations") or [],
@@ -5191,23 +5401,63 @@ def execute_persona_meeting(
                     )
         return round_positions
 
-    # Execute Round 1 (independent)
-    r1_positions = _run_round(1)
-    rounds_recorded.append({"round": 1, "positions": r1_positions})
-    meeting["round"] = 1
-    meeting["rounds"] = rounds_recorded
-    if not hasattr(store, "freeze_evidence"):
-        merge_owner_chair_evidence(store.get_meeting(meeting_id), meeting)
-    store.put_meeting(meeting)
+    persisted_rounds = [
+        dict(r) for r in (meeting.get("rounds") or [])
+        if isinstance(r, Mapping) and r.get("round") in (1, 2)
+    ]
+    if resuming_wait and any(r.get("round") == 1 for r in persisted_rounds) and any(
+        r.get("round") == 2 for r in persisted_rounds
+    ):
+        # Single resume after explicit wait: reuse persisted Rounds 1-2 verbatim without
+        # re-running paid turns or overwriting Round 2 with Round 1.
+        r1_positions = list(next(r.get("positions") or [] for r in persisted_rounds if r.get("round") == 1))
+        r2_positions = list(next(r.get("positions") or [] for r in persisted_rounds if r.get("round") == 2))
+        rounds_recorded = [
+            {"round": 1, "positions": r1_positions},
+            {"round": 2, "positions": r2_positions},
+        ]
+        calls_made = int((meeting.get("wait_state") or {}).get("calls_made") or (len(r1_positions) + len(r2_positions)))
+        meeting["round"] = 2
+        meeting["rounds"] = rounds_recorded
+    else:
+        # Execute Round 1 (independent)
+        r1_positions = _run_round(1)
+        rounds_recorded.append({"round": 1, "positions": r1_positions})
+        meeting["round"] = 1
+        meeting["rounds"] = rounds_recorded
+        if not hasattr(store, "freeze_evidence"):
+            merge_owner_chair_evidence(store.get_meeting(meeting_id), meeting)
+        store.put_meeting(meeting)
 
-    # Execute Round 2 (anonymised cross-visibility)
-    r2_positions = _run_round(2, prior_positions=r1_positions)
-    rounds_recorded.append({"round": 2, "positions": r2_positions})
-    meeting["round"] = 2
-    meeting["rounds"] = rounds_recorded
-    if not hasattr(store, "freeze_evidence"):
-        merge_owner_chair_evidence(store.get_meeting(meeting_id), meeting)
-    store.put_meeting(meeting)
+        # Execute Round 2 (anonymised cross-visibility)
+        r2_positions = _run_round(2, prior_positions=r1_positions)
+        rounds_recorded.append({"round": 2, "positions": r2_positions})
+        meeting["round"] = 2
+        meeting["rounds"] = rounds_recorded
+        if not hasattr(store, "freeze_evidence"):
+            merge_owner_chair_evidence(store.get_meeting(meeting_id), meeting)
+        store.put_meeting(meeting)
+
+        if isinstance(chair_round2_decision, Mapping) and not meeting.get("wait_state"):
+            decision_choice = str(chair_round2_decision.get("decision") or "").strip()
+            if decision_choice == "wait_for_evidence":
+                built_wait = _build_in_round_wait_state(
+                    meeting=meeting,
+                    chair_decision=chair_round2_decision,
+                    allowed_case_ids=allowed_case_ids,
+                    calls_made=calls_made,
+                    max_calls=max_calls,
+                )
+                if built_wait is not None:
+                    meeting["wait_state"] = built_wait
+                    meeting["status"] = "waiting_for_evidence"
+                    store.put_meeting(meeting)
+                    return meeting
+            elif decision_choice in {"continue", "conclude"}:
+                meeting["chair_round2_decision"] = {
+                    "decision": decision_choice,
+                    "reason": str(chair_round2_decision.get("reason") or "")[:2000],
+                }
 
     # Execute Round 3 ONLY when the chair recorded new evidence (AC2 & M3d)
     # Read the owner's authoritative record at the round boundary: the chair may have
@@ -5458,6 +5708,7 @@ def execute_persona_meeting(
         "own_pre_read": _filter_preread_for_prompt(
             preread_by_persona.get(chair_persona_id), blocked_case_aliases
         ),
+        **({"wait_state": dict(meeting["wait_state"])} if isinstance(meeting.get("wait_state"), Mapping) else {}),
     }
     synth_ask: Dict[str, Any] = {
         "tenant_id": tenant_id,

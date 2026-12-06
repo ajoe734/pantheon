@@ -790,6 +790,7 @@ def test_normal_chair_provider_schema_carries_explicit_adoption_and_prior_result
     assert 'same assignee' in prompt and 'prior research as cited support' in prompt
     assert 'reserved even when their prior_actions page is not loaded' in prompt
     assert 'never invent an action_review from an unloaded reference' in prompt
+    assert 'prior_actions_source.named_original' in prompt and 'never substitute another ticket' in prompt
     assert 'execution_authority=none' in prompt
     schema = _extract_prompt_schema(prompt)['properties']['event_content']
     jsonschema.validate(event, schema)

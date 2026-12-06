@@ -260,9 +260,13 @@ def test_brokered_and_case_file_prompts_guide_capability_snapshot_and_schema_ref
         # Legacy and unavailable sessions stay operable and explicit.
         assert "legacy session" in caps_line and "stay operable" in caps_line
         assert "state the missing or unverified capability explicitly" in caps_line
-        # Avoid P0-C child orchestration / native search and research-specific fixed tool names.
+        # P0-C adds native Tool Search, read-only research child delegation, and long-note continuation
+        # while still excluding P2 research-engine-specific tool names.
         lower = caps_line.lower()
-        for forbidden in ("subagent", "sessions_spawn", "tool_search", "backtest", "qlib", "finrl"):
+        for required_p0c in ("tool_search", "tool_describe", "tool_call", "sessions_spawn", "sessions_yield",
+                             "announce", "excerpt_truncated", "continuation_hint"):
+            assert required_p0c in lower
+        for forbidden in ("backtest", "qlib", "finrl"):
             assert forbidden not in lower
         assert open_ticket_id in prompt
         assert len(prompt.encode("utf-8")) < rt.TURN_INPUT_BYTES_BUDGET

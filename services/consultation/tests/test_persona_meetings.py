@@ -3247,6 +3247,74 @@ def test_new_review_dispositions_use_schedule_watermark_without_archival_scan(tm
     assert 'page_token' not in urllib.parse.parse_qs(owner.requests[-1][1].query)
 
 
+def _named_original_owner():
+    owner = _ActionResearchBoundary()
+    series = {'meeting_type': 'MT-1', 'subject_ref': 'pool:persona-alpha'}
+    for tid in ('rt-first', 'rt-second'):
+        owner.tickets[tid] = {'ticket_id': tid, 'tenant_id': TENANT, 'action_state': 'submitted', 'revision': 1,
+                              'evidence_refs': [], 'owner': 'persona-alpha',
+                              'meeting_action': {**series, 'meeting_id': 'older', 'source_action_id': tid}}
+    return owner, series
+
+
+@pytest.mark.parametrize('named', ['rt-first', 'rt-second'])
+def test_named_original_is_read_first_not_replaced_by_page_order(monkeypatch, named):
+    from services.consultation.meeting_outputs import read_meeting_actions
+    monkeypatch.setenv('PANTHEON_RESEARCH_JWT_SECRET', 'test-action-secret-with-enough-length')
+    owner, series = _named_original_owner()
+    m = {'tenant_id': TENANT, 'meeting_id': 'm-new', 'meeting_series': series,
+         'continue_ticket_id': named, 'submission_revision': 1}
+    result = read_meeting_actions(m, transport=owner)
+    assert result['named_original'] == {'ticket_id': named, 'expected_revision': 1, 'revision': 1, 'status': 'ok'}
+    assert result['items'][0]['action_id'] == named and result['items'][0]['named_original'] is True
+    assert [i['action_id'] for i in result['items']].count(named) == 1
+    # A background citation keeps the lane-only behaviour and reports no named original.
+    plain = read_meeting_actions({k: v for k, v in m.items() if k not in {'continue_ticket_id', 'submission_revision'}},
+                                 transport=owner)
+    assert 'named_original' not in plain and not any(i.get('named_original') for i in plain['items'])
+
+
+@pytest.mark.parametrize('ticket,revision,reason', [
+    ('rt-second', 2, 'named_original_revision_changed'),
+    ('rt-missing', 1, None),
+])
+def test_named_original_failure_states_exact_reason_without_substitute(monkeypatch, ticket, revision, reason):
+    from services.consultation.meeting_outputs import read_meeting_actions
+    monkeypatch.setenv('PANTHEON_RESEARCH_JWT_SECRET', 'test-action-secret-with-enough-length')
+    owner, series = _named_original_owner()
+    m = {'tenant_id': TENANT, 'meeting_id': 'm-new', 'meeting_series': series,
+         'continue_ticket_id': ticket, 'submission_revision': revision}
+    result = read_meeting_actions(m, transport=owner)
+    receipt = result['named_original']
+    assert receipt['status'] == 'unavailable' and receipt['ticket_id'] == ticket
+    if reason:
+        assert receipt['reason'] == reason
+    assert result['status'] in {'degraded', 'unavailable'}
+    assert not any(i.get('named_original') for i in result['items'])
+
+
+def test_named_original_budget_strip_marks_named_original_unavailable(monkeypatch):
+    from services.consultation import meeting_outputs
+    monkeypatch.setenv('PANTHEON_RESEARCH_JWT_SECRET', 'test-action-secret-with-enough-length')
+    monkeypatch.setattr(meeting_outputs, "_SHARED_ACTION_CONTEXT_BUDGET_BYTES", 4096)
+    owner, series = _named_original_owner()
+    owner.tickets["rt-first"]["evidence_refs"] = [
+        {"kind": "research_note", "artifact_id": "n-1", "checksum": "c-1"}
+    ]
+    owner.notes["n-1"] = {
+        "note_id": "n-1", "title": "t-1", "body": "x" * 6000, "source_refs": [],
+        "_meeting_binding": {"tenant_id": TENANT, "ticket_id": "rt-first"},
+        "_meeting_digest": "c-1",
+    }
+    m = {'tenant_id': TENANT, 'meeting_id': 'm-new', 'meeting_series': series,
+         'continue_ticket_id': 'rt-first', 'submission_revision': 1}
+    result = meeting_outputs.read_meeting_actions(m, transport=owner)
+    assert result['status'] == 'degraded'
+    assert result['named_original']['status'] == 'unavailable'
+    assert result['named_original']['reason'] == 'shared_action_context_byte_budget'
+    assert result['items'][0]['evidence_available'] is False
+
+
 def test_oversize_shared_case_and_provider_envelope_are_refused_without_truncating_work():
     with pytest.raises(meetings_mod.MeetingRefusedError, match='256 KiB'):
         meetings_mod._attach_meeting_action_case({'groups': {}, 'unexpected_owner_payload': 'x' * 262145}, [])
@@ -5228,3 +5296,398 @@ def test_meeting_case_file_and_operator_readback_keep_the_actual_search_query(mo
            "case_file_items": items}
     detail = meetings_mod.get_meeting_detail_view(_FakeMeetingStore([row]), tenant_id=TENANT, meeting_id="mtg-query-1")
     assert detail["case_file"]["groups"]["evidence"]["search_query"] == sent[0]["query"]
+
+
+def test_named_original_continuation_is_persisted_and_distinguished_on_retry(tmp_path):
+    store = ConsultationStore(str(tmp_path / "named"))
+    wf_state = WorkflowStateStore(tmp_path / "named.sqlite3")
+
+    def convene(**extra):
+        return meetings_mod.convene_persona_meeting(
+            store=store, workflow_state=wf_state, tenant_id=TENANT, persona_directory={},
+            idempotency_key="named-original-key",
+            payload={"meeting_type": "MT-1", "topic": "Review the named original",
+                     "convened_by": {"kind": "persona", "id": "persona-alpha"},
+                     "participants": ["persona-alpha", "persona-risk-officer"],
+                     "iso_week": "2026-W31", **extra},
+        )
+
+    created, replayed = convene(continue_ticket_id="rt-a", submission_revision=1)
+    assert replayed is False
+    assert (created["continue_ticket_id"], created["submission_revision"]) == ("rt-a", 1)
+    again, replayed = convene(continue_ticket_id="rt-a", submission_revision=1)
+    assert replayed is True and again["meeting_id"] == created["meeting_id"]
+    for other in ({"continue_ticket_id": "rt-b", "submission_revision": 1},
+                  {"continue_ticket_id": "rt-a", "submission_revision": 2},
+                  {}):
+        with pytest.raises(meetings_mod.MeetingRefusedError) as exc:
+            convene(**other)
+        assert exc.value.status_code == 409
+    for bad in ({"submission_revision": 1}, {"continue_ticket_id": "rt-a", "submission_revision": 0}):
+        with pytest.raises(meetings_mod.MeetingRefusedError):
+            convene(**bad)
+
+
+def test_meeting_without_named_original_keeps_legacy_record_and_fingerprint(tmp_path):
+    store = ConsultationStore(str(tmp_path / "legacy"))
+    wf_state = WorkflowStateStore(tmp_path / "legacy.sqlite3")
+    created, _ = meetings_mod.convene_persona_meeting(
+        store=store, workflow_state=wf_state, tenant_id=TENANT, persona_directory={},
+        payload={"meeting_type": "MT-1", "topic": "plain",
+                 "convened_by": {"kind": "persona", "id": "persona-alpha"},
+                 "participants": ["persona-alpha", "persona-risk-officer"], "iso_week": "2026-W31"},
+    )
+    assert "continue_ticket_id" not in created and "submission_revision" not in created
+
+
+@pytest.mark.parametrize("revision_change", [False, True])
+def test_resumed_round_ignores_display_only_live_owner_status(
+    stack: dict[str, Any], monkeypatch: pytest.MonkeyPatch, revision_change: bool,
+) -> None:
+    """A round interrupted after round 1 resumes with the stored round-1 input.
+
+    The detail projection adds ``live_owner_status`` to prior_actions; the executor
+    must not feed it back into round inputs, or the provider rejects the replay as
+    different content and the work dead-letters on the third attempt.
+    """
+    import copy as _c
+    from dataclasses import replace
+    from services.consultation import meeting_outputs
+    from services.consultation.provider import ContributionBlocked
+
+    stack["cfg"] = replace(stack["cfg"], batch_size=1)
+    ticket = "rt-action-continuity-local"
+    original = {
+        "action_id": ticket, "ticket_id": ticket, "meeting_id": "mtg-local-issuing",
+        "state": "open", "revision": 0, "assignee": "persona-alpha", "owner": "persona-alpha",
+        "assignee_kind": "persona", "deliverable": "Write a baseline note.",
+        "acceptance_criterion": "Cite the baseline and the observed evidence.",
+    }
+    owner_now = {"action_id": ticket, "ticket_id": ticket, "state": "open", "revision": 0}
+    monkeypatch.setattr(meeting_outputs, "read_meeting_actions",
+                        lambda meeting, **k: {"status": "ok", "items": [_c.deepcopy(original)], "evidence": []})
+    monkeypatch.setattr(meeting_outputs, "read_action_status",
+                        lambda tenant, t, **k: {"status": "ok", "ticket": _c.deepcopy(owner_now)})
+    mid = _open_chair_timing_meeting(stack, new_evidence=[])
+    frames: list[tuple[int, str, Any]] = []
+    tick = {"n": 1, "held": False}
+    real = HttpContributionProvider.obtain
+
+    def obtain(self, *, tenant_id, request, participant_scope=""):
+        ctx = request.get("meeting") or {}
+        if participant_scope.endswith(":round1"):
+            frames.append((tick["n"], participant_scope, _c.deepcopy(request)))
+        if not tick["held"] and ctx.get("round") == 2:
+            tick["held"] = True
+            raise ContributionBlocked("controlled interruption before round two")
+        return real(self, tenant_id=tenant_id, request=request, participant_scope=participant_scope)
+
+    monkeypatch.setattr(HttpContributionProvider, "obtain", obtain)
+    _tick(stack)
+    assert tick["held"]
+    if revision_change:
+        owner_now.update(state="submitted", revision=1)
+    tick["n"] = 2
+    _tick(stack)
+    state = consultation_main.workflow_state.get(tenant_id=TENANT, request_id=mid)
+    assert state["status"] == "completed" and state["blocked_count"] == 1
+    assert consultation_main.store.get_meeting(mid)["status"] == "closed"
+    first = {s: r for n, s, r in frames if n == 1}
+    again = {s: r for n, s, r in frames if n == 2}
+    assert first and first == {s: again[s] for s in first if s in again}
+    assert all("live_owner_status" not in a and "last_failed_chair_review" not in a
+               for r in again.values() for a in r["meeting"]["prior_actions"])
+
+
+def test_http_meeting_store_proxy_strips_detail_injected_failed_chair_review(monkeypatch):
+    from services.consultation import workflow_executor as we
+    monkeypatch.setattr(we, "_api_get", lambda c, path: {
+        "meeting_id": "mtg-strip",
+        "prior_actions": [{"action_id": "rt-1", "live_owner_status": {"status": "ok"},
+                           "last_failed_chair_review": {"reviewing_meeting_id": "mtg-old", "detail": "criterion_changed"}}],
+        "actions": [{"action_id": "rt-2", "live_owner_status": {"status": "ok"},
+                     "last_failed_chair_review": {"reviewing_meeting_id": "mtg-old", "detail": "criterion_changed"}}],
+        "synthesis": {"actions": [{"action_id": "rt-2",
+                                   "last_failed_chair_review": {"reviewing_meeting_id": "mtg-old", "detail": "criterion_changed"}}]},
+        "chair_review_readback": {"status": "ok"},
+        "prior_action_review_failures": [{"action_id": "rt-1", "detail": "criterion_changed"}],
+    })
+    proxy = we._HttpMeetingStoreProxy(object(), "mtg-strip", "trace-1")  # type: ignore[arg-type]
+    loaded = proxy.get_meeting("mtg-strip")
+    assert "chair_review_readback" not in loaded
+    assert "prior_action_review_failures" not in loaded
+    assert loaded["prior_actions"] == [{"action_id": "rt-1"}]
+    assert loaded["actions"] == [{"action_id": "rt-2"}]
+    assert loaded["synthesis"]["actions"] == [{"action_id": "rt-2"}]
+
+
+def test_chair_review_accepts_ticket_and_submitted_revision_without_restating_criterion():
+    canonical = "Deliver 20-day baseline comparison with observed checksum."
+    env = {"kind": "research_note", "artifact_id": "note-1", "tenant_id": TENANT, "checksum": "a" * 64}
+    meeting = {
+        "tenant_id": TENANT,
+        "prior_actions": [{
+            "action_id": "rt-action-1",
+            "state": "submitted",
+            "revision": 1,
+            "acceptance_criterion": canonical,
+            "evidence_available": True,
+            "evidence_refs": [env],
+        }],
+        "prior_action_evidence": [{"action_id": "rt-action-1", "artifact_id": "note-1", "status": "ok",
+                                   "checksum": "a" * 64, "content": {"body": "verified"}}],
+    }
+    # New format: omit acceptance_criterion, supply action_id + exact submitted_revision -> retrieves canonical criterion.
+    _, reviews, rejected = meetings_mod._validate_adopted_actions(
+        {"action_reviews": [{"action_id": "rt-action-1", "submitted_revision": 1, "decision": "accept",
+                             "reason": "Meets criterion.", "evidence_refs": [{"artifact_id": "note-1"}]}]},
+        meeting,
+        set(),
+    )
+    assert not rejected and len(reviews) == 1
+    assert reviews[0]["acceptance_criterion"] == canonical
+    assert reviews[0]["submitted_revision"] == 1
+
+    # Omitting BOTH acceptance_criterion and submitted_revision fails closed.
+    _, reviews_none, rej_none = meetings_mod._validate_adopted_actions(
+        {"action_reviews": [{"action_id": "rt-action-1", "decision": "accept",
+                             "reason": "Meets criterion.", "evidence_refs": [{"artifact_id": "note-1"}]}]},
+        meeting,
+        set(),
+    )
+    assert reviews_none == [] and rej_none[0]["detail"] == "not_the_submitted_revision"
+
+    # Restating a different criterion still fails with criterion_changed.
+    _, reviews_chg, rej_chg = meetings_mod._validate_adopted_actions(
+        {"action_reviews": [{"action_id": "rt-action-1", "submitted_revision": 1, "decision": "accept",
+                             "reason": "Meets criterion.", "acceptance_criterion": "Paraphrased",
+                             "evidence_refs": [{"artifact_id": "note-1"}]}]},
+        meeting,
+        set(),
+    )
+    assert reviews_chg == [] and rej_chg[0]["detail"] == "criterion_changed"
+
+
+def test_chair_in_round_wait_releases_lease_and_resumes_once_on_return_and_timeout(
+    stack: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+    from datetime import datetime, timedelta, timezone
+    from services.consultation import meeting_outputs
+
+    stack["cfg"] = replace(stack["cfg"], batch_size=1, retry_after_seconds=0)
+    waited_tid = "rt-action-wait-inround-0001"
+    waited_chk = "b" * 64
+    waited_ready = {"ready": False}
+
+    def fake_read_waited(meeting, ticket_id, **kw):
+        if ticket_id != waited_tid or not waited_ready["ready"]:
+            return {"status": "pending", "state": "in_progress", "revision": 0, "ticket_id": ticket_id}
+        return {
+            "status": "ok",
+            "ticket_id": waited_tid,
+            "revision": 1,
+            "snapshot": {
+                "action_id": waited_tid,
+                "ticket_id": waited_tid,
+                "meeting_id": meeting["meeting_id"],
+                "state": "submitted",
+                "revision": 1,
+                "assignee": "persona-alpha",
+                "owner": "persona-alpha",
+                "assignee_kind": "persona",
+                "deliverable": "Diagnose 20-day baseline gap",
+                "acceptance_criterion": "Cite 20-day baseline vs 5 observed points.",
+                "evidence_available": True,
+                "evidence_refs": [{"kind": "research_note", "artifact_id": "note-wait-1",
+                                   "tenant_id": TENANT, "checksum": waited_chk}],
+            },
+            "evidence_records": [{
+                "action_id": waited_tid, "artifact_id": "note-wait-1", "status": "ok",
+                "checksum": waited_chk, "content": {"title": "Diag", "body": "5 obs vs 20 trading days"},
+            }],
+            "evidence_items": [{
+                "item_id": f"research:{waited_tid}:rev1:note-wait-1",
+                "kind": "research_note",
+                "source_owner": "research-svc",
+                "source_id": "note-wait-1",
+                "excerpt": "5 obs vs 20 trading days",
+                "ticket_id": waited_tid,
+                "revision": 1,
+                "artifact_id": "note-wait-1",
+                "checksum": waited_chk,
+                "tenant_id": TENANT,
+            }],
+        }
+
+    monkeypatch.setattr(meeting_outputs, "read_same_meeting_waited_ticket", fake_read_waited)
+    monkeypatch.setattr(meeting_outputs, "review_meeting_actions", lambda m, **k: [
+        {"action_id": r["action_id"], "status": "recorded", "decision": r["decision"]}
+        for r in (m.get("synthesis") or {}).get("action_reviews") or []
+    ])
+    mid = _open_chair_timing_meeting(stack, new_evidence=[])
+    call_scopes: list[str] = []
+    real_obtain = HttpContributionProvider.obtain
+
+    def custom_obtain(self, *, tenant_id, request, participant_scope=""):
+        call_scopes.append(participant_scope)
+        ctx = request.get("meeting") or {}
+        pid = (request.get("participant") or {}).get("persona_id")
+        base = real_obtain(self, tenant_id=tenant_id, request=request, participant_scope=participant_scope)
+        if ctx.get("round") == 2 and pid == "persona-alpha":
+            ev = dict(base.event_content or {})
+            ev["chair_decision"] = {
+                "decision": "wait_for_evidence",
+                "reason": "Need diagnostic note before concluding.",
+                "wait_for": {
+                    "ticket_id": waited_tid,
+                    "question": "Check 20-day baseline gap",
+                    "assignee": "persona-alpha",
+                    "assignee_kind": "persona",
+                    "acceptance_criterion": "Cite 20-day baseline vs 5 observed points.",
+                    "wait_seconds": 600,
+                },
+            }
+            return replace(base, event_content=ev)
+        if ctx.get("round") == 3:
+            ev = dict(base.event_content or {})
+            cites = list(ev.get("citations") or [])
+            item_id = f"research:{waited_tid}:rev1:note-wait-1"
+            if item_id not in cites:
+                cites.append(item_id)
+            ev["citations"] = cites
+            return replace(base, event_content=ev)
+        if ctx.get("phase") == "synthesis":
+            ev = dict(base.event_content or {})
+            synth = dict(ev.get("synthesis") or {})
+            synth["action_reviews"] = [{
+                "action_id": waited_tid,
+                "submitted_revision": 1,
+                "decision": "accept",
+                "reason": "Verified 20-day baseline diagnostic.",
+                "evidence_refs": [{"artifact_id": "note-wait-1"}],
+            }]
+            ev["synthesis"] = synth
+            return replace(base, event_content=ev)
+        return base
+
+    monkeypatch.setattr(HttpContributionProvider, "obtain", custom_obtain)
+
+    # Tick 1: Runs Rounds 1-2, chair requests wait -> parks cleanly without publishing or burning retries.
+    res1 = _tick(stack)
+    assert res1["waiting"] == 1 and res1["blocked"] == 0 and res1["dead_lettered"] == 0
+    wf1 = consultation_main.workflow_state.get(tenant_id=TENANT, request_id=mid)
+    assert wf1["status"] == "pending" and wf1["phase"] == "waiting_for_evidence"
+    assert wf1["blocked_count"] == 0 and wf1["lease_owner"] is None
+    m1 = consultation_main.store.get_meeting(mid)
+    assert m1["status"] == "waiting_for_evidence" and "evidence_cutoff" not in m1
+    assert m1["wait_state"]["ticket_id"] == waited_tid and m1["wait_state"]["resumed_once"] is False
+    calls_after_wait = list(call_scopes)
+
+    # 4 ticks while still waiting: never hits dead_letter, 0 extra LLM calls!
+    for _ in range(4):
+        consultation_main.workflow_state.wake_waiting(tenant_id=TENANT, request_id=mid)
+        res_w = _tick(stack)
+        assert res_w["waiting"] == 1 and res_w["blocked"] == 0 and res_w["dead_lettered"] == 0
+    assert call_scopes == calls_after_wait
+    assert consultation_main.workflow_state.get(tenant_id=TENANT, request_id=mid)["blocked_count"] == 0
+
+    # On-time return arrives -> wake & resume ONCE: 0 re-runs of Rounds 1-2, Round 3 + Synthesis complete!
+    waited_ready["ready"] = True
+    assert consultation_main.workflow_state.wake_waiting(tenant_id=TENANT, request_id=mid) is True
+    res2 = _tick(stack)
+    assert res2["completed"] == 1 and res2["dead_lettered"] == 0, res2
+    resumed_calls = call_scopes[len(calls_after_wait):]
+    assert not any(":round1" in s or ":round2" in s for s in resumed_calls)
+    assert any(":round3" in s for s in resumed_calls) and any(":synthesis" in s for s in resumed_calls)
+    closed = consultation_main.store.get_meeting(mid)
+    assert closed["status"] == "closed"
+    assert closed["wait_state"]["status"] == "resumed" and closed["wait_state"]["resumed_once"] is True
+    assert closed["synthesis"]["action_reviews"][0]["action_id"] == waited_tid
+    assert closed["synthesis"]["action_reviews"][0]["acceptance_criterion"] == "Cite 20-day baseline vs 5 observed points."
+    # Verify named-ticket in-round acceptance passes on this closed meeting!
+    import acceptance.meeting_action_followthrough as maf
+    proj = {**closed, "meeting_type": closed["meeting_series"]["meeting_type"],
+            "series_subject_ref": closed["meeting_series"]["subject_ref"]}
+    chk = maf.check_in_round_evidence(
+        lambda p: {"data": proj}, mid,
+        expected_scope=(TENANT, proj["meeting_type"], proj["series_subject_ref"]),
+        expected_ticket={"ticket_id": waited_tid, "revision": 1, "checksum": waited_chk},
+    )
+    assert chk["passed"] is True and chk["named_ticket"]["status"] == "used", chk
+    # Late arrival after close is refused (409), preserving the ticket for next review.
+    with pytest.raises(meetings_mod.MeetingRefusedError) as late_exc:
+        meetings_mod.record_chair_new_evidence(
+            store=consultation_main.store, tenant_id=TENANT, meeting_id=mid,
+            chair_persona_id="persona-alpha",
+            evidence_items=[{"item_id": "research:late-after-close", "excerpt": "late"}],
+        )
+    assert late_exc.value.status_code == 409
+
+    # Scenario 2: Timeout without return -> skips Round 3, concludes cleanly with wait_state.status == "timed_out".
+    waited_ready["ready"] = False
+    mid2 = _open_chair_timing_meeting(stack, new_evidence=[])
+    call_scopes.clear()
+    _tick(stack)
+    m2 = consultation_main.store.get_meeting(mid2)
+    assert m2["status"] == "waiting_for_evidence"
+    m2["wait_state"]["deadline_at"] = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat().replace("+00:00", "Z")
+    consultation_main.store.put_meeting(m2)
+    consultation_main.workflow_state.wake_waiting(tenant_id=TENANT, request_id=mid2)
+    calls_before_to = len(call_scopes)
+    res_to = _tick(stack)
+    assert res_to["completed"] == 1
+    after_to_calls = call_scopes[calls_before_to:]
+    assert not any(":round1" in s or ":round2" in s or ":round3" in s for s in after_to_calls)
+    assert any(":synthesis" in s for s in after_to_calls)
+    closed2 = consultation_main.store.get_meeting(mid2)
+    assert closed2["status"] == "closed" and closed2["wait_state"]["status"] == "timed_out"
+
+    # Scenario 3: Chair /evidence arrives BEFORE executor resume (meeting.new_evidence is already non-empty)
+    # and prior_actions has a stale state="open" snapshot -> resuming_wait STILL refreshes waited_tid snapshot
+    # and evidence idempotently so synthesis action_reviews accepts waited_tid without rejection.
+    waited_ready["ready"] = False
+    mid3 = _open_chair_timing_meeting(stack, new_evidence=[])
+    call_scopes.clear()
+    _tick(stack)
+    m3 = consultation_main.store.get_meeting(mid3)
+    assert m3["status"] == "waiting_for_evidence"
+    m3["prior_actions"] = [{
+        "action_id": waited_tid,
+        "ticket_id": waited_tid,
+        "meeting_id": mid3,
+        "state": "open",
+        "revision": 0,
+        "acceptance_criterion": "Cite 20-day baseline vs 5 observed points.",
+        "evidence_available": False,
+        "evidence_refs": [],
+    }]
+    consultation_main.store.put_meeting(m3)
+    # Chair records evidence via /evidence before executor resumes.
+    meetings_mod.record_chair_new_evidence(
+        store=consultation_main.store,
+        tenant_id=TENANT,
+        meeting_id=mid3,
+        chair_persona_id="persona-alpha",
+        evidence_items=[{
+            "item_id": "facts:chair-pre-resume-notice",
+            "excerpt": "Chair confirmed diagnostic return submitted for waited ticket.",
+        }],
+    )
+    waited_ready["ready"] = True
+    assert consultation_main.workflow_state.wake_waiting(tenant_id=TENANT, request_id=mid3) is True
+    calls_before_s3 = len(call_scopes)
+    res3 = _tick(stack)
+    assert res3["completed"] == 1 and res3["dead_lettered"] == 0, res3
+    s3_resumed_calls = call_scopes[calls_before_s3:]
+    assert not any(":round1" in s or ":round2" in s for s in s3_resumed_calls)
+    assert any(":round3" in s for s in s3_resumed_calls) and any(":synthesis" in s for s in s3_resumed_calls)
+    closed3 = consultation_main.store.get_meeting(mid3)
+    assert closed3["status"] == "closed" and closed3["wait_state"]["status"] == "resumed"
+    assert not (closed3["synthesis"].get("rejected_actions") or [])
+    assert closed3["synthesis"]["action_reviews"][0]["action_id"] == waited_tid
+    assert closed3["synthesis"]["action_reviews"][0]["submitted_revision"] == 1
+    assert {i["item_id"] for i in closed3["new_evidence"]} >= {
+        "facts:chair-pre-resume-notice",
+        f"research:{waited_tid}:rev1:note-wait-1",
+    }

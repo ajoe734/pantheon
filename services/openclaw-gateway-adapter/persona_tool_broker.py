@@ -48,14 +48,21 @@ from typing import Any, Callable, Dict, List, Mapping, Optional
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from integrations.openclaw.persona_agent_sync import (
+    NATIVE_PERSONA_GOVERNED_TOOLS,
+    NATIVE_SUBAGENT_TOOLS,
+    NATIVE_TOOL_SEARCH_TOOLS,
     PERSONA_AGENT_TOOL_PROFILE,
     PERSONA_BROKERED_TOOLS,
     PERSONA_CAPABILITY_SNAPSHOT_TOOL,
     PERSONA_MEMORY_RECALL_TOOL,
     PERSONA_MENTAL_MODEL_READ_TOOL,
+    PERSONA_NATIVE_AGENT_TOOL_PROFILE,
     PERSONA_PROPOSAL_TOOL,
+    PERSONA_RESEARCH_CHILD_ALLOWED_TOOLS,
+    PERSONA_RESEARCH_CHILD_TOOL_PROFILE,
     PERSONA_RESEARCH_READONLY_TOOL_PROFILE,
     assert_persona_agent_tool_profile,
+    assert_persona_research_child_tool_profile,
     assert_persona_research_readonly_tool_profile,
     persona_tool_profile_revision,
 )
@@ -68,14 +75,45 @@ LOGGER = logging.getLogger("pantheon.persona_tool_broker")
 PURPOSE_DAILY_CYCLE = "daily_cycle"
 PURPOSE_PANEL_INTERPRETATION = "panel_interpretation"
 PURPOSE_RESEARCH_READONLY = "research_readonly"
-PURPOSES = (PURPOSE_DAILY_CYCLE, PURPOSE_PANEL_INTERPRETATION, PURPOSE_RESEARCH_READONLY)
+PURPOSE_RESEARCH_CHILD = "research_child"
+PURPOSES = (
+    PURPOSE_DAILY_CYCLE,
+    PURPOSE_PANEL_INTERPRETATION,
+    PURPOSE_RESEARCH_READONLY,
+    PURPOSE_RESEARCH_CHILD,
+)
 # A panel-interpretation run is a pre-meeting read of what may be shared in the meeting.
 PANEL_ALLOWED_TOOLS = frozenset({PERSONA_MEMORY_RECALL_TOOL})
 # A bounded research-readonly run exposes only brokered session-bound capability snapshot inspection
 # and refuses native `read`, proposals, consultation, and memory tools.
 RESEARCH_READONLY_ALLOWED_TOOLS = frozenset({PERSONA_CAPABILITY_SNAPSHOT_TOOL})
 RESEARCH_READONLY_PURPOSE_ALLOWED = frozenset({PERSONA_CAPABILITY_SNAPSHOT_TOOL})
-_CAPABILITY_SNAPSHOT_PURPOSES = frozenset({PURPOSE_DAILY_CYCLE, PURPOSE_RESEARCH_READONLY})
+# A bounded read-only research child subagent (max depth 1) allows only capability snapshot
+# and read-only native Tool Search, never nested spawn, read, memory recall, or proposals.
+RESEARCH_CHILD_ALLOWED_TOOLS = frozenset(PERSONA_RESEARCH_CHILD_ALLOWED_TOOLS)
+NATIVE_GOVERNED_TOOLS = frozenset(("read", *NATIVE_PERSONA_GOVERNED_TOOLS))
+NATIVE_READONLY_SEARCH_TOOLS = frozenset(NATIVE_TOOL_SEARCH_TOOLS)
+NATIVE_SPAWN_TOOLS = frozenset(NATIVE_SUBAGENT_TOOLS)
+_CAPABILITY_SNAPSHOT_PURPOSES = frozenset({
+    PURPOSE_DAILY_CYCLE,
+    PURPOSE_RESEARCH_READONLY,
+    PURPOSE_RESEARCH_CHILD,
+})
+MAX_CHILD_DEPTH = 1
+MAX_CONCURRENT_CHILDREN_PER_RUN = 2
+DEFAULT_CHILD_MAX_CALLS = 8
+DEFAULT_CHILD_MAX_DEADLINE_SECONDS = 300
+_CHILD_DELEGATION_MARKER = "_child_delegation"
+_CHILD_ANNOUNCE_MARKER = "_child_announce"
+_CHILD_REVOKE_MARKER = "_child_revoke"
+_INTERNAL_CHILD_MARKERS = frozenset({_CHILD_DELEGATION_MARKER, _CHILD_ANNOUNCE_MARKER, _CHILD_REVOKE_MARKER})
+_TOOL_CALL_DISALLOWED_TARGETS = frozenset({
+    PERSONA_PROPOSAL_TOOL,
+    *NATIVE_SUBAGENT_TOOLS,
+    *NATIVE_TOOL_SEARCH_TOOLS,
+    "exec", "process", "write", "edit", "apply_patch", "browser", "web_fetch", "web_search",
+    "subagents", "agents_list",
+})
 RECALL_REQUIRED_BEFORE_PROPOSAL = "recall_required_before_proposal"
 RECALL_REQUIRED_MESSAGE = (
     'call persona_memory_recall with bank="own" at least once before persona_proposal_submit'
@@ -151,6 +189,46 @@ _BUILTIN_CAPABILITY_METADATA: Dict[str, Dict[str, Any]] = {
         "data_scope": "persona_daily_cycle_proposals",
         "side_effects": "records_proposal_never_applied",
         "schema_ref": "schema:pantheon-persona-tools:persona_proposal_submit",
+    },
+    "tool_search": {
+        "applicable_questions": "Search candidate read-only tools enabled in this embedded OpenClaw session.",
+        "input_type": "object{query:string,limit?:int}",
+        "output_type": "object{tools:array}",
+        "data_scope": "session_effective_tool_directory",
+        "side_effects": "read_only",
+        "schema_ref": "schema:openclaw-gateway-core:tool_search",
+    },
+    "tool_describe": {
+        "applicable_questions": "Inspect the runtime schema and description of one discovered tool before calling it.",
+        "input_type": "object{name:string}",
+        "output_type": "object{name:string,parameters:object}",
+        "data_scope": "session_effective_tool_directory",
+        "side_effects": "read_only",
+        "schema_ref": "schema:openclaw-gateway-core:tool_describe",
+    },
+    "tool_call": {
+        "applicable_questions": "Invoke one discovered read-only tool permitted by this session's profile and purpose.",
+        "input_type": "object{name:string,arguments?:object}",
+        "output_type": "object",
+        "data_scope": "session_effective_readonly_tools",
+        "side_effects": "read_only",
+        "schema_ref": "schema:openclaw-gateway-core:tool_call",
+    },
+    "sessions_spawn": {
+        "applicable_questions": "Spawn one approved read-only research child subagent within the parent-child scope and budget intersection.",
+        "input_type": "object{agent_id:string,task:string,budget?:object,deadline_seconds?:int}",
+        "output_type": "object{child_run_id:string,child_session_key:string}",
+        "data_scope": "approved_research_child_readonly",
+        "side_effects": "spawns_readonly_research_child",
+        "schema_ref": "schema:openclaw-gateway-core:sessions_spawn",
+    },
+    "sessions_yield": {
+        "applicable_questions": "Yield the current daily turn while an approved read-only research child completes and returns via native announce.",
+        "input_type": "object{child_run_id?:string}",
+        "output_type": "object{yielded:bool}",
+        "data_scope": "parent_child_turn_coordination",
+        "side_effects": "yields_parent_turn",
+        "schema_ref": "schema:openclaw-gateway-core:sessions_yield",
     },
 }
 
@@ -663,6 +741,7 @@ class _Store:
             if run is None:
                 return None
             calls = self._db.execute("SELECT * FROM calls WHERE run_ref=? ORDER BY id", (run_ref,)).fetchall()
+        visible_calls = [c for c in calls if c["tool"] not in _INTERNAL_CHILD_MARKERS]
         record: Dict[str, Any] = {
             "run_ref": run["run_ref"],
             "persona_id": run["persona_id"],
@@ -679,16 +758,157 @@ class _Store:
                     "reason": c["reason"],
                     "at": c["at"],
                 }
-                for index, c in enumerate(calls)
+                for index, c in enumerate(visible_calls)
             ],
             # Proposals are taken only from this record, never from model text.
-            "proposals": [json.loads(c["proposal"]) for c in calls if c["proposal"] and c["outcome"] == "recorded"],
+            "proposals": [json.loads(c["proposal"]) for c in visible_calls if c["proposal"] and c["outcome"] == "recorded"],
         }
         for key in ("tenant_id", "snapshot_id", "profile_revision"):
             val = str(run[key] or "").strip() if key in run.keys() else ""
             if val:
                 record[key] = val
         return record
+
+    def get_run(self, run_ref: str, now: float) -> Optional[Dict[str, Any]]:
+        with self._lock, self._db:
+            self._prune_locked(now)
+            row = self._db.execute("SELECT * FROM runs WHERE run_ref=?", (run_ref,)).fetchone()
+        return dict(row) if row is not None else None
+
+    def list_child_events_for_run(self, run_ref: str) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT tool, outcome, proposal, at FROM calls WHERE run_ref=? AND tool IN (?,?,?) ORDER BY id",
+                (run_ref, _CHILD_DELEGATION_MARKER, _CHILD_ANNOUNCE_MARKER, _CHILD_REVOKE_MARKER),
+            ).fetchall()
+        events: List[Dict[str, Any]] = []
+        for r in rows:
+            if r["proposal"]:
+                try:
+                    payload = json.loads(r["proposal"])
+                except ValueError:
+                    continue
+                if isinstance(payload, dict):
+                    events.append({"kind": r["tool"], "outcome": r["outcome"], "at": r["at"], "payload": payload})
+        return events
+
+    def list_child_events_for_case(
+        self,
+        *,
+        tenant_id: str,
+        persona_id: str,
+        case_ref: str,
+        now: float,
+    ) -> List[Dict[str, Any]]:
+        with self._lock, self._db:
+            self._prune_locked(now)
+            rows = self._db.execute(
+                "SELECT c.run_ref, c.tool, c.outcome, c.proposal, c.at "
+                "FROM calls c JOIN runs r ON c.run_ref = r.run_ref "
+                "WHERE r.persona_id=? AND (r.tenant_id=? OR ?='') AND c.tool IN (?,?,?) "
+                "ORDER BY c.id",
+                (
+                    persona_id,
+                    tenant_id,
+                    tenant_id,
+                    _CHILD_DELEGATION_MARKER,
+                    _CHILD_ANNOUNCE_MARKER,
+                    _CHILD_REVOKE_MARKER,
+                ),
+            ).fetchall()
+        events: List[Dict[str, Any]] = []
+        for r in rows:
+            if not r["proposal"]:
+                continue
+            try:
+                payload = json.loads(r["proposal"])
+            except ValueError:
+                continue
+            if isinstance(payload, dict) and str(payload.get("case_ref") or "") == case_ref:
+                events.append({
+                    "run_ref": r["run_ref"],
+                    "kind": r["tool"],
+                    "outcome": r["outcome"],
+                    "at": r["at"],
+                    "payload": payload,
+                })
+        return events
+
+
+def compute_research_child_intersection(
+    *,
+    parent_profile: Mapping[str, Any],
+    child_profile: Mapping[str, Any],
+    parent_tenant: str,
+    child_tenant: str = "",
+    parent_remaining_calls: int = DEFAULT_CHILD_MAX_CALLS,
+    parent_effective_tools: Optional[set[str]] = None,
+    requested_tools: Optional[List[str]] = None,
+    requested_max_calls: Optional[int] = None,
+    requested_deadline_seconds: Optional[int] = None,
+    depth: int = 1,
+    active_children: int = 0,
+) -> Dict[str, Any]:
+    """Compute strict parent ∩ child scope, tenant, depth, concurrency, and budget intersection."""
+    if type(depth) is not int or depth < 1 or depth > MAX_CHILD_DEPTH:
+        raise BrokerRefusal(403, "child_depth_limit_exceeded", f"max child depth is {MAX_CHILD_DEPTH}")
+    if active_children >= MAX_CONCURRENT_CHILDREN_PER_RUN:
+        raise BrokerRefusal(
+            429,
+            "child_concurrency_limit_exceeded",
+            f"max concurrent children per run is {MAX_CONCURRENT_CHILDREN_PER_RUN}",
+        )
+    p_tenant = str(parent_tenant or "").strip()
+    c_tenant = str(child_tenant or "").strip()
+    if not p_tenant:
+        raise BrokerRefusal(403, "cross_tenant_spawn_forbidden", "parent run requires verified tenant_id")
+    if c_tenant and p_tenant != c_tenant:
+        raise BrokerRefusal(403, "cross_tenant_spawn_forbidden", "child tenant differs from parent tenant")
+    parent_allow = {str(t) for t in (parent_profile.get("allow") or [])}
+    parent_deny = {str(t) for t in (parent_profile.get("deny") or [])}
+    child_allow = {str(t) for t in (child_profile.get("allow") or [])}
+    child_deny = {str(t) for t in (child_profile.get("deny") or [])}
+    effective = (parent_allow & child_allow & RESEARCH_CHILD_ALLOWED_TOOLS) - parent_deny - child_deny
+    if parent_effective_tools is not None:
+        effective &= set(parent_effective_tools)
+    effective = {t for t in effective if not _is_forbidden_capability(t)}
+    if requested_tools is not None:
+        req_set = {str(t).strip() for t in requested_tools if str(t).strip()}
+        disallowed = sorted(t for t in req_set if t not in effective or _is_forbidden_capability(t))
+        if disallowed:
+            raise BrokerRefusal(
+                403,
+                "child_tool_outside_intersection",
+                f"requested child tools outside intersection: {','.join(disallowed)}",
+            )
+        effective &= req_set
+    if not effective:
+        raise BrokerRefusal(403, "child_scope_intersection_empty", "no permitted read-only tools in intersection")
+    req_calls = (
+        requested_max_calls
+        if type(requested_max_calls) is int and requested_max_calls >= 1
+        else DEFAULT_CHILD_MAX_CALLS
+    )
+    max_calls = min(req_calls, max(1, int(parent_remaining_calls)), DEFAULT_CHILD_MAX_CALLS)
+    req_deadline = (
+        requested_deadline_seconds
+        if type(requested_deadline_seconds) is int and requested_deadline_seconds >= 1
+        else DEFAULT_CHILD_MAX_DEADLINE_SECONDS
+    )
+    deadline_seconds = min(req_deadline, DEFAULT_CHILD_MAX_DEADLINE_SECONDS)
+    return {
+        "tenant_id": p_tenant,
+        "allowed_tools": sorted(effective),
+        "max_calls": max_calls,
+        "deadline_seconds": deadline_seconds,
+        "max_depth": MAX_CHILD_DEPTH,
+        "max_concurrent_children": MAX_CONCURRENT_CHILDREN_PER_RUN,
+        "workspace_mode": "dedicated_readonly",
+        "inherits_credentials": False,
+        "inherits_personal_memory": False,
+        "can_submit_proposal": False,
+        "can_mutate_trading_state": False,
+    }
 
 
 def _sanitize_data_text(raw: Any, *, max_chars: int = 300) -> str:
@@ -874,19 +1094,28 @@ class PersonaToolBroker:
         profile = entry.get("tools") if isinstance(entry.get("tools"), Mapping) else {}
         profile_scope = "ordinary"
         try:
-            assert_persona_agent_tool_profile(profile, allow_legacy=True)
+            assert_persona_agent_tool_profile(profile, allow_legacy=True, allow_native=True)
         except ValueError as ordinary_exc:
             try:
-                assert_persona_research_readonly_tool_profile(profile)
-                profile_scope = PURPOSE_RESEARCH_READONLY
+                assert_persona_research_child_tool_profile(profile)
+                profile_scope = PURPOSE_RESEARCH_CHILD
             except ValueError:
-                raise BrokerRefusal(403, "not_a_persona_agent", str(ordinary_exc)) from ordinary_exc
-        return {
+                try:
+                    assert_persona_research_readonly_tool_profile(profile)
+                    profile_scope = PURPOSE_RESEARCH_READONLY
+                except ValueError:
+                    raise BrokerRefusal(403, "not_a_persona_agent", str(ordinary_exc)) from ordinary_exc
+        resolved: Dict[str, Any] = {
             "persona_id": agent_id,
             "profile": dict(profile),
             "profile_revision": persona_tool_profile_revision(profile),
             "profile_scope": profile_scope,
         }
+        if isinstance(entry.get("tenant_id"), str) and entry["tenant_id"].strip():
+            resolved["tenant_id"] = entry["tenant_id"].strip()
+        if isinstance(entry.get("workspace"), str) and entry["workspace"].strip():
+            resolved["workspace"] = entry["workspace"].strip()
+        return resolved
 
     @staticmethod
     def _owner_pin_conflicts(payload: Mapping[str, Any]) -> Dict[str, str]:
@@ -1120,10 +1349,27 @@ class PersonaToolBroker:
                 "profile_not_research_readonly",
                 "research_readonly runs require a research_readonly persona profile",
             )
+        if profile_scope == PURPOSE_RESEARCH_CHILD and purpose != PURPOSE_RESEARCH_CHILD:
+            raise BrokerRefusal(
+                403,
+                "purpose_not_allowed_for_profile",
+                "research_child agent may only register research_child runs",
+            )
+        if purpose == PURPOSE_RESEARCH_CHILD and profile_scope != PURPOSE_RESEARCH_CHILD:
+            raise BrokerRefusal(
+                403,
+                "profile_not_research_child",
+                "research_child runs require an approved research_child profile",
+            )
         bound_tenant = str(tenant_id or "").strip()
         bound_snapshot = str(snapshot_id or "").strip()
         bound_revision = str(profile_revision or "").strip() or str(agent.get("profile_revision") or "")
-        if purpose == PURPOSE_RESEARCH_READONLY:
+        if purpose == PURPOSE_RESEARCH_CHILD:
+            if not bound_tenant:
+                raise BrokerRefusal(422, "tenant_required", "research_child run requires verified tenant_id")
+            if agent.get("tenant_id") and agent["tenant_id"] != bound_tenant:
+                raise BrokerRefusal(403, "cross_tenant_spawn_forbidden", "research_child tenant mismatch")
+        elif purpose == PURPOSE_RESEARCH_READONLY:
             if not bound_tenant:
                 raise BrokerRefusal(422, "tenant_required", "research_readonly run requires verified tenant_id")
             initial = self._fetch_owner_capability(
@@ -1181,6 +1427,284 @@ class PersonaToolBroker:
     def run_record(self, run_ref: str) -> Optional[Dict[str, Any]]:
         return self._store.run_record(run_ref, now=self._clock())
 
+    # -- read-only research child delegation, announce & restart once-only recovery --
+    def _active_child_count(self, parent_run_ref: str) -> int:
+        events = self._store.list_child_events_for_run(parent_run_ref)
+        delegated: set[str] = set()
+        terminal: set[str] = set()
+        for ev in events:
+            cid = str(ev["payload"].get("child_run_id") or "")
+            if not cid:
+                continue
+            if ev["kind"] == _CHILD_DELEGATION_MARKER:
+                delegated.add(cid)
+            elif ev["kind"] in {_CHILD_ANNOUNCE_MARKER, _CHILD_REVOKE_MARKER}:
+                terminal.add(cid)
+        return len(delegated - terminal)
+
+    def register_child_delegation(
+        self,
+        parent_run_ref: str,
+        *,
+        child_agent_id: str,
+        child_run_id: str,
+        case_ref: str,
+        ticket_id: str = "",
+        question: str = "",
+        deadline_at: str = "",
+        requested_tools: Optional[List[str]] = None,
+        requested_max_calls: Optional[int] = None,
+        requested_deadline_seconds: Optional[int] = None,
+        depth: int = 1,
+    ) -> Dict[str, Any]:
+        """Bind a read-only research child run to a registered daily parent run (durable across restart)."""
+        now = self._clock()
+        parent_run = self._store.get_run(parent_run_ref, now)
+        if parent_run is None:
+            raise BrokerRefusal(403, "run_not_registered", "parent run not registered")
+        if parent_run["purpose"] != PURPOSE_DAILY_CYCLE:
+            raise BrokerRefusal(403, "tool_not_allowed_for_purpose", "only daily_cycle runs may spawn research children")
+        clean_child_run = str(child_run_id or "").strip()
+        clean_case = str(case_ref or "").strip()
+        if not clean_child_run or not clean_case:
+            raise BrokerRefusal(422, "invalid_parameters", "child_run_id and case_ref are required")
+        # Idempotent replay for the exact same (parent_run_ref, child_run_id, case_ref).
+        for ev in self._store.list_child_events_for_run(parent_run_ref):
+            if ev["kind"] == _CHILD_DELEGATION_MARKER and ev["payload"].get("child_run_id") == clean_child_run:
+                if ev["payload"].get("case_ref") != clean_case or ev["payload"].get("child_agent_id") != child_agent_id:
+                    raise BrokerRefusal(409, "child_delegation_conflict", "child_run_id already bound to different work")
+                return dict(ev["payload"])
+        parent_agent = self.resolve_agent(parent_run["persona_id"])
+        parent_tenant = str(parent_run.get("tenant_id") or "").strip()
+        if not parent_tenant:
+            raise BrokerRefusal(403, "cross_tenant_spawn_forbidden", "parent run requires verified tenant_id")
+        parent_agent_tenant = str(parent_agent.get("tenant_id") or "").strip()
+        if parent_agent_tenant and parent_agent_tenant != parent_tenant:
+            raise BrokerRefusal(403, "cross_tenant_spawn_forbidden", "parent agent tenant mismatch")
+        try:
+            child_agent = self.resolve_agent(child_agent_id)
+        except BrokerRefusal as exc:
+            raise BrokerRefusal(403, "spawn_target_not_approved_research_child", exc.reason) from exc
+        if child_agent.get("profile_scope") != PURPOSE_RESEARCH_CHILD:
+            raise BrokerRefusal(
+                403, "spawn_target_not_approved_research_child", "target agent is not an approved research_child"
+            )
+        intersection = compute_research_child_intersection(
+            parent_profile=parent_agent["profile"],
+            child_profile=child_agent["profile"],
+            parent_tenant=parent_tenant,
+            child_tenant=str(child_agent.get("tenant_id") or ""),
+            parent_remaining_calls=DEFAULT_CHILD_MAX_CALLS,
+            requested_tools=requested_tools,
+            requested_max_calls=requested_max_calls,
+            requested_deadline_seconds=requested_deadline_seconds,
+            depth=depth,
+            active_children=self._active_child_count(parent_run_ref),
+        )
+        delegation: Dict[str, Any] = {
+            "parent_run_ref": parent_run_ref,
+            "parent_persona_id": parent_run["persona_id"],
+            "parent_session_user": parent_run["session_user"],
+            "tenant_id": str(parent_run.get("tenant_id") or ""),
+            "child_agent_id": child_agent_id,
+            "child_run_id": clean_child_run,
+            "case_ref": clean_case,
+            "ticket_id": str(ticket_id or "").strip(),
+            "question": _sanitize_data_text(question, max_chars=400),
+            "deadline_at": str(deadline_at or "").strip(),
+            "intersection": intersection,
+            "status": "pending",
+            "recorded_at": _utc_now(),
+        }
+        cap_err = self._store.ensure_call_capacity(parent_run_ref, now)
+        if cap_err:
+            raise BrokerRefusal(429 if cap_err == "call_store_cap_reached" else 403, cap_err)
+        self._store.record(
+            parent_run_ref,
+            str(parent_run.get("bound_run_id") or clean_child_run),
+            _CHILD_DELEGATION_MARKER,
+            parent_run["persona_id"],
+            _digest(delegation),
+            [clean_child_run, clean_case],
+            "delegated",
+            "",
+            delegation,
+        )
+        return delegation
+
+    def revoke_child_delegation(self, parent_run_ref: str, *, child_run_id: str, reason: str = "revoked") -> Dict[str, Any]:
+        """Revoke or cancel a child delegation so any subsequent/late announce cannot be adopted."""
+        now = self._clock()
+        parent_run = self._store.get_run(parent_run_ref, now)
+        if parent_run is None:
+            raise BrokerRefusal(403, "run_not_registered", "parent run not registered")
+        clean_child_run = str(child_run_id or "").strip()
+        deleg = next(
+            (ev["payload"] for ev in self._store.list_child_events_for_run(parent_run_ref)
+             if ev["kind"] == _CHILD_DELEGATION_MARKER and ev["payload"].get("child_run_id") == clean_child_run),
+            None,
+        )
+        if deleg is None:
+            raise BrokerRefusal(404, "child_delegation_not_found", "unknown child_run_id for parent run")
+        revoke_rec = {
+            "parent_run_ref": parent_run_ref,
+            "child_run_id": clean_child_run,
+            "case_ref": deleg["case_ref"],
+            "reason": _sanitize_data_text(reason, max_chars=200) or "revoked",
+            "revoked_at": _utc_now(),
+        }
+        self._store.record(
+            parent_run_ref,
+            str(parent_run.get("bound_run_id") or clean_child_run),
+            _CHILD_REVOKE_MARKER,
+            parent_run["persona_id"],
+            _digest(revoke_rec),
+            [clean_child_run, deleg["case_ref"]],
+            "revoked",
+            revoke_rec["reason"],
+            revoke_rec,
+        )
+        return revoke_rec
+
+    def record_child_announce(
+        self,
+        parent_run_ref: str,
+        *,
+        child_run_id: str,
+        result_id: str,
+        case_ref: str,
+        artifact_id: str = "",
+        checksum: str = "",
+        status: str = "completed",
+        late: bool = False,
+    ) -> Dict[str, Any]:
+        """Idempotently correlate one native OpenClaw child announce (once-only per child_run_id+result_id)."""
+        now = self._clock()
+        parent_run = self._store.get_run(parent_run_ref, now)
+        if parent_run is None:
+            raise BrokerRefusal(403, "run_not_registered", "parent run not registered")
+        clean_child_run = str(child_run_id or "").strip()
+        clean_result_id = str(result_id or "").strip()
+        clean_case = str(case_ref or "").strip()
+        if not (clean_child_run and clean_result_id and clean_case):
+            raise BrokerRefusal(422, "invalid_parameters", "child_run_id, result_id, and case_ref are required")
+        events = self._store.list_child_events_for_run(parent_run_ref)
+        deleg = next(
+            (ev["payload"] for ev in events
+             if ev["kind"] == _CHILD_DELEGATION_MARKER and ev["payload"].get("child_run_id") == clean_child_run),
+            None,
+        )
+        if deleg is None:
+            raise BrokerRefusal(404, "child_delegation_not_found", "no registered delegation for child_run_id")
+        if deleg.get("case_ref") != clean_case:
+            raise BrokerRefusal(403, "child_case_mismatch", "announce case_ref does not match delegation")
+        revoked = any(
+            ev["kind"] == _CHILD_REVOKE_MARKER and ev["payload"].get("child_run_id") == clean_child_run
+            for ev in events
+        )
+        if revoked:
+            return {
+                "status": "revoked_ignored",
+                "adopted": False,
+                "duplicate": False,
+                "late": bool(late),
+                "child_run_id": clean_child_run,
+                "result_id": clean_result_id,
+                "case_ref": clean_case,
+            }
+        existing = next(
+            (ev["payload"] for ev in events
+             if ev["kind"] == _CHILD_ANNOUNCE_MARKER and ev["payload"].get("child_run_id") == clean_child_run),
+            None,
+        )
+        if existing is not None:
+            if (existing.get("result_id") == clean_result_id
+                    and str(existing.get("checksum") or "") == str(checksum or "")
+                    and str(existing.get("artifact_id") or "") == str(artifact_id or "")):
+                return {
+                    **existing,
+                    "status": "duplicate_ignored",
+                    "duplicate": True,
+                    "adopted": False,
+                }
+            raise BrokerRefusal(409, "child_announce_conflict", "conflicting announce for already-completed child_run_id")
+        announce_rec: Dict[str, Any] = {
+            "parent_run_ref": parent_run_ref,
+            "child_run_id": clean_child_run,
+            "result_id": clean_result_id,
+            "case_ref": clean_case,
+            "ticket_id": deleg.get("ticket_id", ""),
+            "artifact_id": str(artifact_id or "").strip(),
+            "checksum": str(checksum or "").strip(),
+            "outcome_status": str(status or "completed").strip(),
+            "late": bool(late),
+            "recorded_at": _utc_now(),
+        }
+        cap_err = self._store.ensure_call_capacity(parent_run_ref, now)
+        if cap_err:
+            raise BrokerRefusal(429 if cap_err == "call_store_cap_reached" else 403, cap_err)
+        self._store.record(
+            parent_run_ref,
+            str(parent_run.get("bound_run_id") or clean_child_run),
+            _CHILD_ANNOUNCE_MARKER,
+            parent_run["persona_id"],
+            _digest(announce_rec),
+            [clean_child_run, clean_result_id],
+            "announced",
+            "late" if late else "",
+            announce_rec,
+        )
+        return {**announce_rec, "status": "recorded", "duplicate": False, "adopted": True}
+
+    def recover_case_delegations(self, *, tenant_id: str, persona_id: str, case_ref: str) -> Dict[str, Any]:
+        """Same-case once-only recovery across parent restarts from the durable SQLite store."""
+        events = self._store.list_child_events_for_case(
+            tenant_id=str(tenant_id or "").strip(),
+            persona_id=str(persona_id or "").strip(),
+            case_ref=str(case_ref or "").strip(),
+            now=self._clock(),
+        )
+        delegations: Dict[str, Dict[str, Any]] = {}
+        announces: Dict[str, Dict[str, Any]] = {}
+        revoked: Dict[str, Dict[str, Any]] = {}
+        for ev in events:
+            cid = str(ev["payload"].get("child_run_id") or "")
+            if not cid:
+                continue
+            if ev["kind"] == _CHILD_DELEGATION_MARKER:
+                delegations.setdefault(cid, dict(ev["payload"]))
+            elif ev["kind"] == _CHILD_REVOKE_MARKER:
+                revoked[cid] = dict(ev["payload"])
+            elif ev["kind"] == _CHILD_ANNOUNCE_MARKER:
+                announces.setdefault(cid, dict(ev["payload"]))
+        pending: List[Dict[str, Any]] = []
+        completed_once: List[Dict[str, Any]] = []
+        late_items: List[Dict[str, Any]] = []
+        revoked_items: List[Dict[str, Any]] = []
+        seen_results: set[tuple[str, str]] = set()
+        for cid, deleg in delegations.items():
+            if cid in revoked:
+                revoked_items.append({**deleg, "status": "revoked", "revocation": revoked[cid]})
+            elif cid in announces:
+                ann = announces[cid]
+                rkey = (cid, str(ann.get("result_id") or ""))
+                if rkey in seen_results:
+                    continue
+                seen_results.add(rkey)
+                entry = {**deleg, "status": "completed", "announce": ann}
+                completed_once.append(entry)
+                if ann.get("late"):
+                    late_items.append(entry)
+            else:
+                pending.append({**deleg, "status": "pending"})
+        return {
+            "case_ref": str(case_ref or "").strip(),
+            "pending": pending,
+            "completed_once": completed_once,
+            "late": late_items,
+            "revoked": revoked_items,
+        }
+
     # -- internal HTTP surface: authorize (no side effect) and call --
     def handle(self, *, authorization: Optional[str], body: Any, authorize_only: bool = False) -> BrokerResponse:
         if not self.config.enabled or not self.config.token:
@@ -1230,7 +1754,8 @@ class PersonaToolBroker:
             agent = self.resolve_agent(agent_id)
             persona_id = agent["persona_id"]
             is_native_read_auth = authorize_only and tool == "read"
-            if (tool not in PERSONA_BROKERED_TOOLS and not is_native_read_auth) or not self._profile_allows(agent["profile"], tool):
+            is_native_governed_auth = authorize_only and tool in NATIVE_GOVERNED_TOOLS
+            if (tool not in PERSONA_BROKERED_TOOLS and not is_native_governed_auth) or not self._profile_allows(agent["profile"], tool):
                 raise BrokerRefusal(403, "tool_outside_profile")
             run = self._store.find_for_session(persona_id, session_key, self._clock())
             if run is None:
@@ -1245,13 +1770,117 @@ class PersonaToolBroker:
                     raise BrokerRefusal(403, "tool_not_allowed_for_purpose")
             elif profile_scope == PURPOSE_RESEARCH_READONLY:
                 raise BrokerRefusal(403, "purpose_not_allowed_for_profile")
+            if run["purpose"] == PURPOSE_RESEARCH_CHILD:
+                if profile_scope != PURPOSE_RESEARCH_CHILD:
+                    raise BrokerRefusal(403, "profile_not_research_child")
+                if tool not in RESEARCH_CHILD_ALLOWED_TOOLS:
+                    raise BrokerRefusal(403, "tool_not_allowed_for_purpose")
+            elif profile_scope == PURPOSE_RESEARCH_CHILD:
+                raise BrokerRefusal(403, "purpose_not_allowed_for_profile")
             if run["purpose"] == PURPOSE_PANEL_INTERPRETATION and not is_native_read_auth and tool not in PANEL_ALLOWED_TOOLS:
                 raise BrokerRefusal(403, "tool_not_allowed_for_purpose")
             if tool == PERSONA_CAPABILITY_SNAPSHOT_TOOL and run["purpose"] not in _CAPABILITY_SNAPSHOT_PURPOSES:
                 raise BrokerRefusal(403, "tool_not_allowed_for_purpose")
             prefetched_owner_data, owner_eff_tools = self._verify_live_run_tool_authority(persona_id, run, tool)
+            child_intersection: Optional[Dict[str, Any]] = None
+            if authorize_only and tool == "tool_call":
+                target = str(
+                    params.get("name") or params.get("tool") or params.get("tool_name") or params.get("capability_id") or ""
+                ).strip()
+                if not target:
+                    raise BrokerRefusal(403, "tool_call_target_required", "tool_call requires a target tool name")
+                if target in _TOOL_CALL_DISALLOWED_TARGETS or _is_forbidden_capability(target):
+                    raise BrokerRefusal(403, "forbidden_tool_target", f"target tool {target} is forbidden")
+                if run["purpose"] == PURPOSE_RESEARCH_CHILD and target not in RESEARCH_CHILD_ALLOWED_TOOLS:
+                    raise BrokerRefusal(403, "tool_not_allowed_for_purpose", f"research_child cannot invoke {target}")
+                deny_set = {str(t) for t in (agent["profile"].get("deny") or [])}
+                if target in deny_set or "*" in deny_set:
+                    raise BrokerRefusal(403, "tool_outside_profile", f"target tool {target} is denied")
+                if not self._profile_allows(agent["profile"], target):
+                    raise BrokerRefusal(403, "tool_outside_profile", f"target tool {target} is outside effective profile")
+                if owner_eff_tools is not None and target not in owner_eff_tools:
+                    if prefetched_owner_data is not None:
+                        pin_conflicts = self._owner_pin_conflicts(prefetched_owner_data)
+                        if target in pin_conflicts:
+                            raise BrokerRefusal(
+                                403,
+                                pin_conflicts[target],
+                                f"target tool {target} has conflicting owner pin: {pin_conflicts[target]}",
+                            )
+                    raise BrokerRefusal(
+                        403,
+                        "tool_not_authorized_by_owner",
+                        f"target tool {target} is not in current owner effective_tools",
+                    )
+            if authorize_only and tool == "sessions_spawn":
+                target_agent_id = str(
+                    params.get("agent_id") or params.get("target_agent_id")
+                    or params.get("child_agent_id") or params.get("agent") or ""
+                ).strip()
+                if not target_agent_id:
+                    raise BrokerRefusal(403, "spawn_target_not_approved_research_child", "target agent_id required")
+                try:
+                    target_agent = self.resolve_agent(target_agent_id)
+                except BrokerRefusal as exc:
+                    raise BrokerRefusal(
+                        403, "spawn_target_not_approved_research_child", f"unapproved spawn target: {exc.reason}"
+                    ) from exc
+                if target_agent.get("profile_scope") != PURPOSE_RESEARCH_CHILD:
+                    raise BrokerRefusal(
+                        403,
+                        "spawn_target_not_approved_research_child",
+                        "sessions_spawn may only target an approved research_child agent",
+                    )
+                parent_tenant = str(run.get("tenant_id") or "").strip()
+                if not parent_tenant:
+                    raise BrokerRefusal(
+                        403,
+                        "cross_tenant_spawn_forbidden",
+                        "parent run requires verified tenant_id for sessions_spawn",
+                    )
+                parent_agent_tenant = str(agent.get("tenant_id") or "").strip()
+                if parent_agent_tenant and parent_agent_tenant != parent_tenant:
+                    raise BrokerRefusal(
+                        403,
+                        "cross_tenant_spawn_forbidden",
+                        "parent agent tenant differs from registered run tenant",
+                    )
+                target_tenant = str(target_agent.get("tenant_id") or "").strip()
+                if "tenant_id" in params and params.get("tenant_id") is not None:
+                    if not isinstance(params.get("tenant_id"), str) or not params["tenant_id"].strip():
+                        raise BrokerRefusal(
+                            403,
+                            "cross_tenant_spawn_forbidden",
+                            "requested tenant_id must be a non-empty string matching parent tenant",
+                        )
+                    req_param_tenant = params["tenant_id"].strip()
+                    if req_param_tenant != parent_tenant or (target_tenant and req_param_tenant != target_tenant):
+                        raise BrokerRefusal(
+                            403,
+                            "cross_tenant_spawn_forbidden",
+                            "requested tenant_id differs from verified parent or target agent tenant",
+                        )
+                budget = params.get("budget") if isinstance(params.get("budget"), Mapping) else {}
+                req_tools_raw = params.get("allowed_tools") or budget.get("allowed_tools")
+                req_tools = [str(t) for t in req_tools_raw] if isinstance(req_tools_raw, list) else None
+                raw_depth = params.get("depth", 1)
+                raw_max_calls = budget.get("max_calls", params.get("max_calls"))
+                raw_deadline = budget.get("deadline_seconds", params.get("deadline_seconds"))
+                child_intersection = compute_research_child_intersection(
+                    parent_profile=agent["profile"],
+                    child_profile=target_agent["profile"],
+                    parent_tenant=parent_tenant,
+                    child_tenant=target_tenant,
+                    parent_remaining_calls=max(1, DEFAULT_CHILD_MAX_CALLS),
+                    parent_effective_tools=owner_eff_tools,
+                    requested_tools=req_tools,
+                    requested_max_calls=raw_max_calls if type(raw_max_calls) is int else None,
+                    requested_deadline_seconds=raw_deadline if type(raw_deadline) is int else None,
+                    depth=raw_depth if type(raw_depth) is int else 99,
+                    active_children=self._active_child_count(run["run_ref"]),
+                )
             if authorize_only:
-                if not is_native_read_auth and isinstance(tool_call_id, str) and tool_call_id.strip():
+                if not is_native_governed_auth and isinstance(tool_call_id, str) and tool_call_id.strip():
                     runtime_meta = (
                         _serialize_plugin_runtime(body_plugin_runtime)
                         if tool == PERSONA_CAPABILITY_SNAPSHOT_TOOL
@@ -1268,16 +1897,34 @@ class PersonaToolBroker:
                     and self._profile_allows(agent["profile"], t)
                     and (run["purpose"] != PURPOSE_PANEL_INTERPRETATION or t in PANEL_ALLOWED_TOOLS)
                     and (run["purpose"] != PURPOSE_RESEARCH_READONLY or t in RESEARCH_READONLY_ALLOWED_TOOLS)
+                    and (run["purpose"] != PURPOSE_RESEARCH_CHILD or t in RESEARCH_CHILD_ALLOWED_TOOLS)
                     and (t != PERSONA_CAPABILITY_SNAPSHOT_TOOL or run["purpose"] in _CAPABILITY_SNAPSHOT_PURPOSES)
                     and (owner_eff_tools is None or t in owner_eff_tools)
                 ]
+                allowed_native_tools = [
+                    t for t in agent["profile"]["allow"]
+                    if t in NATIVE_PERSONA_GOVERNED_TOOLS
+                    and self._profile_allows(agent["profile"], t)
+                    and run["purpose"] not in {PURPOSE_PANEL_INTERPRETATION, PURPOSE_RESEARCH_READONLY}
+                    and (run["purpose"] != PURPOSE_RESEARCH_CHILD or t in RESEARCH_CHILD_ALLOWED_TOOLS)
+                    and (owner_eff_tools is None or t in owner_eff_tools)
+                ]
                 allow_native_read = (
-                    run["purpose"] != PURPOSE_RESEARCH_READONLY
+                    run["purpose"] not in {PURPOSE_RESEARCH_READONLY, PURPOSE_RESEARCH_CHILD}
                     and self._profile_allows(agent["profile"], "read")
                     and (owner_eff_tools is None or "read" in owner_eff_tools)
                 )
-                return BrokerResponse(200, {"allowed": True, "persona_id": persona_id, "purpose": run["purpose"],
-                                            "allowed_tools": allowed_tools, "allow_native_read": allow_native_read})
+                auth_resp: Dict[str, Any] = {
+                    "allowed": True,
+                    "persona_id": persona_id,
+                    "purpose": run["purpose"],
+                    "allowed_tools": allowed_tools,
+                    "allowed_native_tools": allowed_native_tools,
+                    "allow_native_read": allow_native_read,
+                }
+                if child_intersection is not None:
+                    auth_resp["child_intersection"] = child_intersection
+                return BrokerResponse(200, auth_resp)
             if self._store.count(run["run_ref"], tool) >= self.config.limit_for(tool):
                 raise BrokerRefusal(429, "run_call_limit_exceeded")
             cap_error = self._store.ensure_call_capacity(run["run_ref"], self._clock())
