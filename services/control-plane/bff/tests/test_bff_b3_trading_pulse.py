@@ -847,7 +847,9 @@ def test_strategy_enrichment_uses_only_admitted_ids_and_bounded_owner_contract(s
         authorization.reset(token)
     strategy_calls = [c for c in calls if c[0] != "JOURNEY"]
     assert strategy_calls == [("http://registry.internal/api/registry/strategies/strategy-p1/strategy-specs", "GET", "tenant-test")] * 2
-    assert sum(c[0] == "JOURNEY" for c in calls) == (2 if surface == "pulse" else 0)
+    # AC 7 (BFF-COCKPIT-TRADING-OVERVIEW-20261201): cockpit includes latest decision
+    # outcome from Trading Pulse once per request; rankings still makes zero journey reads.
+    assert sum(c[0] == "JOURNEY" for c in calls) == (2 if surface in {"pulse", "cockpit"} else 0)
 
 
 @pytest.mark.parametrize("surface", ["rankings", "cockpit"])
@@ -863,15 +865,20 @@ def test_operator_summaries_do_not_open_or_hydrate_journeys(surface, monkeypatch
         data = service.get_trading_pulse_rankings(snapshot_at=SNAP)["data"]
         assert data["summary"]["operator_scope"]["runtime_count"] == 2
         assert any(block["items"] for block in data["items"])
+        assert reads == []
     else:
-        # Isolate unrelated cockpit contributors; exercise its real pulse path.
+        # Isolate unrelated cockpit contributors; exercise its real pulse + today path.
+        # AC 7 requires cockpit today to carry Trading Pulse latest decision outcomes,
+        # which opens the bounded journey reader once and degrades gracefully on error.
         for method in ("get_operator_health_status", "get_operator_home", "get_human_inbox",
                        "get_operator_alerts", "get_management_anomalies"):
             monkeypatch.setattr(service, method, lambda **kwargs: {"data": {}, "meta": {"surfaces": {}}})
-        data = service.get_management_cockpit(snapshot_at=SNAP)["data"]["trading_pulse"]
+        cockpit = service.get_management_cockpit(snapshot_at=SNAP)["data"]
+        data = cockpit["trading_pulse"]
         assert data["summary"]["operator_scope"]["runtime_count"] == 2
-        assert all(row["latest_outcome"]["status"] == "not_requested" for row in data["runtime_rows"])
-    assert reads == []
+        assert all(row["latest_outcome"]["status"] == "unavailable" for row in data["runtime_rows"])
+        assert len(reads) == 1
+        assert "today" in cockpit
 
 
 def test_operator_scope_filters_every_output_and_counts_distinct_people():
@@ -1480,12 +1487,64 @@ def test_crawl_reads_match_frozen_before_payload_and_do_not_scale_with_history(s
     from pathlib import Path
     evidence = json.loads((Path(__file__).resolve().parents[4] / _PULSE_EVIDENCE).read_text())
     before = evidence["before_payloads"][surface]
+    # AC 2 & AC 7 (BFF-COCKPIT-TRADING-OVERVIEW-20261201) add binding-owned
+    # return/ledger fields and outcome detail fields without changing any
+    # existing baseline field value.
+    additive_row_keys = {
+        "as_of", "cash", "currency", "fill_count", "initial_cash",
+        "pnl_return", "portfolio_value", "return", "return_on_capital",
+    }
+    additive_perf_ctx_keys = {
+        "as_of", "cash", "initial_cash", "portfolio_value",
+        "return_on_capital", "valuation_failure_reason", "valuation_status",
+    }
+    additive_outcome_keys = {"action", "quantity", "decision_status", "reason"}
+
+    def _strip_additive_row(row: dict) -> dict:
+        out = {k: v for k, v in row.items() if k not in additive_row_keys}
+        if isinstance(out.get("performance_context"), dict):
+            out["performance_context"] = {
+                k: v for k, v in out["performance_context"].items() if k not in additive_perf_ctx_keys
+            }
+        if isinstance(out.get("latest_outcome"), dict):
+            out["latest_outcome"] = {
+                k: v for k, v in out["latest_outcome"].items() if k not in additive_outcome_keys
+            }
+        return out
+
+    def _strip_additive_payload(payload: dict) -> dict:
+        out = dict(payload)
+        data = dict(out.get("data") or {})
+        if isinstance(data.get("runtime_rows"), list):
+            data["runtime_rows"] = [_strip_additive_row(r) for r in data["runtime_rows"]]
+        if isinstance(data.get("rankings"), list):
+            data["rankings"] = [_strip_additive_row(r) for r in data["rankings"]]
+        if isinstance(data.get("items"), list):
+            data["items"] = [
+                {
+                    **blk,
+                    "items": [_strip_additive_row(r) for r in blk.get("items") or []],
+                }
+                if isinstance(blk, dict) and isinstance(blk.get("items"), list)
+                else blk
+                for blk in data["items"]
+            ]
+        out["data"] = data
+        return out
+
     expected_counts = None
     for scale in (1, 20):
         body, measured = _measure_crawl_reads(surface, retired_copies=scale, telemetry_copies=scale)
-        # Full recursive dict/list equality compares every field, not a digest
-        # or a selected set of DTO fields. Snapshot time is fixed in both runs.
-        assert body == before
+        # Full recursive dict/list equality compares every pre-existing field,
+        # while verifying the new AC 2/AC 7 additive fields are present.
+        assert _strip_additive_payload(body) == before
+        if surface == "get_trading_pulse":
+            for row in body["data"]["runtime_rows"]:
+                assert additive_row_keys <= set(row.keys())
+        else:
+            for blk in body["data"]["items"]:
+                for row in blk.get("items") or []:
+                    assert additive_row_keys <= set(row.keys())
         scope = body["data"]["summary"]["operator_scope"]
         assert scope["persona_count"] == scope["runtime_count"] == 3
         assert scope["excluded_non_trading_runtime_count"] == 1
