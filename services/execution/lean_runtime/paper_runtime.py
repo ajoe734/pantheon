@@ -25,7 +25,7 @@ except Exception:  # pragma: no cover - fallback if package path differs at runt
         ticker = s.rsplit(".", 1)[0] if "." in s else s
         suffix = s.rsplit(".", 1)[1] if "." in s else "TW"
         return ticker, {"TPEX": "OTC", "TWO": "OTC"}.get(suffix, "TSE")
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as _dc_replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
@@ -98,6 +98,14 @@ from services.capital.risk_policy import (
     RiskPolicyEvaluator,
     RiskPolicyLoadError,
     RiskPolicyTargetType,
+    LADDER_HALVED,
+    LADDER_HALVED_BUDGET_FACTOR,
+    LADDER_NORMAL,
+    LADDER_REDUCE_ONLY,
+    LADDER_STATES,
+    drawdown_ladder_policy_key,
+    drawdown_ladder_step,
+    drawdown_ladder_thresholds,
     load_risk_policy,
     load_risk_policy_model,
     normalize_risk_policy,
@@ -1116,6 +1124,10 @@ class PaperExecutionAlgorithm:
         if risk_policy is not None:
             self.SetRiskPolicy(risk_policy)
         self._state_binding_error: str | None = None
+        # Paper pool drawdown ladder state (SD_PAPER_RISK_MANAGEMENT 3.2): lives in the performance ledger
+        # state file, so it survives a worker restart and a binding replacement of the same pool.
+        self._drawdown_ladder: dict[str, Any] | None = None
+        self._gate_ladder_note: dict[str, Any] | None = None
         self._loaded_state_missing_binding_id = False
         self._state_path = Path(state_path) if state_path else None
         if self._state_path is not None:
@@ -2149,7 +2161,92 @@ class PaperExecutionAlgorithm:
         except ValueError:
             return None
 
-    def EvaluateOrderRiskGate(  # noqa: N802
+    @staticmethod
+    def _validated_drawdown_ladder(raw: Any) -> dict[str, Any] | None:
+        if raw is None:
+            return None
+        if not isinstance(raw, dict) or raw.get("state") not in LADDER_STATES:
+            raise ValueError("paper performance ledger drawdown_ladder is invalid")
+        out: dict[str, Any] = {"state": raw["state"]}
+        for key in ("peak", "trigger_peak"):
+            value = raw.get(key)
+            if value is not None:
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+                    raise ValueError(f"paper performance ledger drawdown_ladder.{key} is invalid")
+                value = float(value)
+            out[key] = value
+        for key in ("policy_key", "as_of", "last_event_day"):
+            value = raw.get(key)
+            if value is not None and not isinstance(value, str):
+                raise ValueError(f"paper performance ledger drawdown_ladder.{key} is invalid")
+            out[key] = value
+        return out
+
+    def drawdown_ladder_state(self) -> dict[str, Any] | None:
+        return dict(self._drawdown_ladder) if self._drawdown_ladder is not None else None
+
+    def advance_drawdown_ladder(
+        self, *, policy: RiskPolicy, equity: float | None, as_of: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Step the deterministic pool drawdown ladder with the pool's equity; persist when it changes.
+
+        None when the bound policy carries no valid warn/risk_off pair (nothing is invented) or equity is unknown.
+        A transition is logged once; at most one transition event per trading day is emitted (further flips on the
+        same day change the state but do not emit).
+        """
+        thresholds = drawdown_ladder_thresholds(policy)
+        if thresholds is None or equity is None or not math.isfinite(float(equity)) or float(equity) <= 0:
+            return None
+        stamp = as_of or _iso_now()
+        previous = self._drawdown_ladder
+        seed = float(self._initial_cash) if self._starting_cash_resolved and self._initial_cash else None
+        new_state, transition = drawdown_ladder_step(
+            previous, equity=float(equity), thresholds=thresholds,
+            policy_key=drawdown_ladder_policy_key(policy), as_of=stamp, seed_peak=seed,
+        )
+        new_state["last_event_day"] = (previous or {}).get("last_event_day")
+        if transition is not None:
+            day = stamp[:10]
+            if new_state["last_event_day"] != day:
+                new_state["last_event_day"] = day
+                log.warning(
+                    "pool_drawdown_ladder_transition pool=%s from=%s to=%s drawdown_pct=%.6g warn=%s risk_off=%s peak=%s as_of=%s",
+                    self._capital_pool_id, transition["from"], transition["to"], transition["drawdown_pct"],
+                    thresholds[0], thresholds[1], transition["peak"], stamp,
+                )
+        comparable = ("state", "peak", "trigger_peak", "policy_key", "last_event_day")
+        if previous is None or any(previous.get(k) != new_state.get(k) for k in comparable):
+            self._drawdown_ladder = new_state
+            self._persist_state()
+        else:
+            self._drawdown_ladder = {**previous, "as_of": stamp}
+        return dict(self._drawdown_ladder)
+
+    def EvaluateOrderRiskGate(self, **kwargs: Any) -> dict[str, Any]:  # noqa: N802
+        """Pre-trade order risk gate; adds the paper pool drawdown ladder reasons (see ``_evaluate_order_risk_gate``)."""
+        self._gate_ladder_note = None
+        result = self._evaluate_order_risk_gate(**kwargs)
+        note, self._gate_ladder_note = self._gate_ladder_note, None
+        if not isinstance(result, dict) or not note:
+            return result
+        result["drawdown_ladder"] = dict(note)
+        if note["state"] != LADDER_HALVED or not note.get("is_opening"):
+            return result
+        evidence = result.get("sizing_evidence")
+        binding = evidence.get("binding_limit") if isinstance(evidence, dict) else None
+        halved_bound = binding in ("gross_limit", "max_leverage") or result.get("reason") in (
+            "gross_limit", "leverage_limit", "gross_exposure_limit_exceeded", "leverage_limit_exceeded")
+        if not halved_bound:
+            return result
+        if isinstance(evidence, dict):
+            evidence["halved_binding_limit"] = binding
+            evidence["binding_limit"] = "drawdown_halved_budget"
+            result["binding_limit"] = "drawdown_halved_budget"
+        if not result.get("accepted") and int((evidence or {}).get("permitted_units") or 0) <= 0:
+            result["reason"] = "drawdown_halved_budget_exhausted"
+        return result
+
+    def _evaluate_order_risk_gate(  # noqa: N802
         self,
         *,
         symbol: str,
@@ -2546,6 +2643,46 @@ class PaperExecutionAlgorithm:
         raw_cash_before = float(self._cash) - float(self._injected_equity_capital)
         effective_cash_before = raw_cash_before - reserved_cash
         equity_before = raw_cash_before + equity_holdings_before + futures_unrealized_before
+        unladdered_policy = policy
+        ladder_drawdown_pct: float | None = None
+        ladder = self.advance_drawdown_ladder(policy=policy, equity=equity_before)
+        if ladder is not None:
+            ladder_peak = float(ladder.get("peak") or 0.0)
+            ladder_drawdown_pct = max(0.0, (ladder_peak - equity_before) / ladder_peak) if ladder_peak > 0 else None
+            ladder_thresholds = drawdown_ladder_thresholds(policy)
+            self._gate_ladder_note = {
+                "state": ladder["state"], "is_opening": bool(is_opening_or_increasing),
+                "drawdown_pct": ladder_drawdown_pct, "peak": ladder.get("peak"),
+                "warn": ladder_thresholds[0] if ladder_thresholds else None,
+                "risk_off": ladder_thresholds[1] if ladder_thresholds else None,
+            }
+            if is_opening_or_increasing and ladder["state"] == LADDER_REDUCE_ONLY:
+                return {
+                    "accepted": False,
+                    "risk_status": "rejected",
+                    "reason": "drawdown_risk_off",
+                    "diagnostic": (
+                        f"pool drawdown {ladder_drawdown_pct:.6g} from peak {ladder_peak:.6g} reached the risk_off "
+                        f"threshold; reduce_only until a new policy version is bound"
+                    ),
+                    "required": float(ladder_drawdown_pct or 0.0),
+                    "available": float(equity_before),
+                    "limit": float(ladder_thresholds[1]) if ladder_thresholds else 0.0,
+                    "instrument_id": instrument_id,
+                    "decision_id": raw_decision_id or f"rg-{uuid.uuid4()}",
+                    "risk_policy_id": policy.risk_policy_id,
+                    "risk_policy_version": str(policy.version),
+                    "risk_policy_digest": risk_policy_digest(policy),
+                }
+            if is_opening_or_increasing and ladder["state"] == LADDER_HALVED:
+                # Halved: the usable gross exposure and leverage are 0.5 x the policy limits for opening or
+                # increasing orders (held positions are never force-closed; reducing orders keep the full policy).
+                halved: dict[str, Any] = {}
+                for limit_name in ("gross_limit", "max_leverage"):
+                    configured = getattr(policy, limit_name, None)
+                    if configured is not None:
+                        halved[limit_name] = float(configured) * LADDER_HALVED_BUDGET_FACTOR
+                policy = _dc_replace(policy, **halved)
         min_reserve_pct = getattr(policy, "min_cash_reserve_pct", None)
         min_reserve_abs = getattr(policy, "min_cash_reserve", None)
         cash_reserve_required = max(
@@ -2623,10 +2760,11 @@ class PaperExecutionAlgorithm:
             active_reservations_count=len(active_res),
             current_sig_id=current_sig_id,
         )
+        sizing_evidence["risk_policy_digest"] = risk_policy_digest(unladdered_policy)
         policy_provenance = {
             "risk_policy_id": policy.risk_policy_id,
             "risk_policy_version": str(policy.version),
-            "risk_policy_digest": risk_policy_digest(policy),
+            "risk_policy_digest": risk_policy_digest(unladdered_policy),
             "permitted_units": sizing_evidence["permitted_units"],
             "binding_limit": sizing_evidence["binding_limit"],
             "sizing_evidence": sizing_evidence,
@@ -2784,6 +2922,7 @@ class PaperExecutionAlgorithm:
             cash_reserve_pct=observed_cash_reserve_pct,
             cash_reserve=observed_cash_reserve,
             runtime_action="order_reduce" if is_pure_reducing_exit else "order_increase",
+            drawdown_pct=ladder_drawdown_pct,
             asset_classes=order_asset_classes,
             decision_id=raw_decision_id or None,
             instrument_id=instrument_id,
@@ -4601,6 +4740,7 @@ class PaperExecutionAlgorithm:
                 or "expression_decision" in self._current_signal_metadata
                 or is_close_leg
                 or (clean_sig_id and self._find_order_reservation_key(clean_sig_id) is not None)
+                or (gate_result.get("drawdown_ladder") or {}).get("state") == LADDER_HALVED
                 or (
                     gate_result.get("reason") == "max_sector_exposure"
                     and permitted_units is not None
@@ -4613,6 +4753,7 @@ class PaperExecutionAlgorithm:
             "risk_policy_unavailable",
             "settlement_pending",
             "margin_call_active",
+            "drawdown_risk_off",
             "instrument_not_in_candidates",
             "price_stale",
             "asset_class_not_allowed",
@@ -7086,6 +7227,7 @@ class PaperExecutionAlgorithm:
                 replay._paper_account = identity
                 replay._binding_lineage = ids
                 replay._performance_binding_id = ids[-1]
+                replay._drawdown_ladder = self._drawdown_ladder  # a recovered book keeps its ladder state
                 replay._fill_replay = {
                     "event_count": len(events),
                     "first_event_id": replay._replay_event_ids[0] if events else None,
@@ -8313,6 +8455,8 @@ class PaperExecutionAlgorithm:
                     if normalized_symbol in restored or normalized_symbol in open_instrument_ids:
                         restored_episodes[normalized_symbol] = ep_id.strip()
 
+            restored_ladder = self._validated_drawdown_ladder(payload.get("drawdown_ladder"))
+            self._drawdown_ladder = restored_ladder
             self._initial_cash = initial_cash
             self._starting_cash_resolved = True
             self._cash = cash
@@ -8434,6 +8578,8 @@ class PaperExecutionAlgorithm:
             "futures_mark_diagnostic": self._last_futures_mark_diagnostic,
             "settled_futures_contracts": sorted(self._settled_futures_contracts),
         }
+        if self._drawdown_ladder is not None:
+            payload["drawdown_ladder"] = dict(self._drawdown_ladder)
         if self._applied_corporate_action_ids:
             payload["applied_corporate_action_ids"] = list(self._applied_corporate_action_ids)
         if self._corporate_action_refusals:
@@ -11414,6 +11560,13 @@ class PaperRuntimeService:
             return
 
         sample = valuation.sample
+        try:
+            # The pool drawdown ladder follows the pool's equity at every valuation, not only at order time.
+            self._algo.advance_drawdown_ladder(
+                policy=self._resolve_active_risk_policy(), equity=sample.portfolio_value, as_of=sample.as_of,
+            )
+        except Exception as exc:  # noqa: BLE001 - never breaks valuation; the next order re-steps the ladder
+            log.warning("drawdown ladder valuation step skipped: %s", type(exc).__name__)
         tracker_checkpoint = self._drawdown_tracker.export_state()
         try:
             drawdown_metrics = self._drawdown_tracker.observe(
