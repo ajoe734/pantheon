@@ -1692,13 +1692,22 @@ class _HttpMeetingStoreProxy:
         resp = _api_get(self.config, f"/api/consult/meetings/{meeting_id}")
         if isinstance(resp, Mapping):
             meeting = dict(resp)
-            # The detail route adds display-only live owner progress to the frozen
-            # prior_actions snapshot. Round inputs must be built from the snapshot
-            # alone, or a resumed round no longer matches its stored receipts.
+            # The detail route adds display-only live owner progress and failed chair
+            # review enrichment to the frozen snapshot. Round inputs must be built from
+            # the stored snapshot alone, or a resumed round no longer matches its receipts.
+            _detail_only_action_keys = ("live_owner_status", "last_failed_chair_review")
             meeting["prior_actions"] = [
-                {k: v for k, v in a.items() if k != "live_owner_status"} if isinstance(a, Mapping) else a
+                {k: v for k, v in a.items() if k not in _detail_only_action_keys}
+                if isinstance(a, Mapping) else a
                 for a in meeting.get("prior_actions") or []
             ]
+            if isinstance(meeting.get("actions"), list):
+                meeting["actions"] = [
+                    {k: v for k, v in a.items() if k not in _detail_only_action_keys}
+                    if isinstance(a, Mapping) else a
+                    for a in meeting["actions"]
+                ]
+            meeting.pop("chair_review_readback", None)
             self._cached_meeting = meeting
             return dict(meeting)
         return None

@@ -1693,6 +1693,9 @@ def _note_meeting_sources(note: Mapping[str, Any], ticket: Mapping[str, Any], te
     return results
 
 
+_SHARED_ACTION_CONTEXT_BUDGET_BYTES = 524288
+
+
 def _read_named_original(meeting: Mapping[str, Any], series: Mapping[str, Any], tenant: str,
                          transport: HttpTransport | None) -> dict | None:
     """Read the one Research ticket a Persona explicitly named, ahead of the paged lanes.
@@ -1751,9 +1754,12 @@ def read_meeting_actions(meeting: Mapping[str, Any], *, transport: HttpTransport
     completed = set(scan.get("completed_lanes") or []) if scan.get("started_at") else set()
     named_original = _read_named_original(meeting, series, tenant, transport)
     named_id = None
-    if named_original and named_original["status"] == "ok":
-        named_id = named_original["ticket_id"]
-        items.append(named_original.pop("_snapshot"))
+    if named_original:
+        if named_original["status"] == "ok":
+            named_id = named_original["ticket_id"]
+            items.append(named_original.pop("_snapshot"))
+        else:
+            failures.append(str(named_original.get("reason") or "named_original_unavailable"))
     for lane, states in (("outstanding", "open,in_progress,waiting_for_input,returned"),
                          ("submitted", "submitted"), ("reviewed", "accepted")):
         if lane in completed:
@@ -1858,12 +1864,14 @@ def read_meeting_actions(meeting: Mapping[str, Any], *, transport: HttpTransport
               "scan": {"started_at": started_at, "page_tokens": dict(tokens),
                        "completed_lanes": sorted(completed),
                        "evidence_failed": bool(scan.get("evidence_failed")) if scan.get("started_at") else False}}
-    if len(json.dumps(result).encode()) > 524288:
+    if len(json.dumps(result).encode()) > _SHARED_ACTION_CONTEXT_BUDGET_BYTES:
         for record in evidence:
             record.pop("content", None)
             record.update(status="unavailable", reason="shared_action_context_byte_budget")
         for item in items:
             item["evidence_available"] = False
+        if isinstance(named_original, dict) and named_original.get("status") == "ok":
+            named_original.update(status="unavailable", reason="shared_action_context_byte_budget")
         result["status"] = "degraded"
     return result
 

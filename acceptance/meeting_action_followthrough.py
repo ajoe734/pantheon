@@ -1119,15 +1119,33 @@ def check_in_round_evidence(fetch: Fetch, meeting_id: str | None, *, expected_sc
     owner_items = _rows(m.get("new_evidence"))
     items = owner_items or [i for i in _rows(m.get("case_file_items")) if "received_after_round" in i]
     inround = [i for i in items if i.get("received_after_round") in (1, 2)]
-    report["in_round_item_ids"] = [str(i.get("item_id")) for i in inround]
-    report["preloaded_item_ids"] = [str(i.get("item_id")) for i in items if i not in inround]
+    report["in_round_item_ids"] = list(dict.fromkeys(str(i.get("item_id")) for i in inround))
+    report["preloaded_item_ids"] = list(dict.fromkeys(str(i.get("item_id")) for i in items if i not in inround))
     if named is not None:
+        exp_rev = expected_ticket.get("revision")
+        if exp_rev is not None and (type(exp_rev) is not int or exp_rev < 0):
+            unavailable.append("Operator:invalid_expected_ticket_revision")
+            return finish()
+        exp_chk = expected_ticket.get("checksum")
+        if exp_chk is not None and (not isinstance(exp_chk, str) or not exp_chk.strip()):
+            unavailable.append("Operator:invalid_expected_ticket_checksum")
+            return finish()
+
         def _same(i):
-            return (i.get("ticket_id") == named["ticket_id"]
-                    and all(i.get(k) in (None, expected_ticket[k]) for k in ("revision", "checksum")
-                            if expected_ticket.get(k) is not None))
+            if i.get("ticket_id") != named["ticket_id"]:
+                return False
+            if exp_rev is not None:
+                got_rev = i.get("revision")
+                if type(got_rev) is not int or got_rev != exp_rev:
+                    return False
+            if exp_chk is not None:
+                got_chk = i.get("checksum")
+                if not isinstance(got_chk, str) or got_chk != exp_chk:
+                    return False
+            return True
+
         mine = [i for i in inround if _same(i)]
-        named["item_ids"] = [str(i.get("item_id")) for i in mine]
+        named["item_ids"] = list(dict.fromkeys(str(i.get("item_id")) for i in mine))
         if any(i.get("ticket_id") == named["ticket_id"] for i in inround) and not mine:
             fails.append("named_ticket_version_or_checksum_mismatch")
             return finish()
@@ -1151,7 +1169,7 @@ def check_in_round_evidence(fetch: Fetch, meeting_id: str | None, *, expected_sc
     if named is not None and named["item_ids"]:
         cited = {str(c) for r in round3 for p in _rows(r.get("positions"))
                  for c in (p.get("citations") or []) if isinstance(c, str)}
-        named["cited_item_ids"] = [i for i in named["item_ids"] if i in cited]
+        named["cited_item_ids"] = list(dict.fromkeys(i for i in named["item_ids"] if i in cited))
         if named["cited_item_ids"] and not fails and outcome != "not_used":
             named["status"] = "used"
     return finish()

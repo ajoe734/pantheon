@@ -1177,6 +1177,31 @@ def test_personal_result_scope_is_not_starved_by_full_pool_page(action_system, m
     assert observed["cursors"].get("verified_results")
 
 
+def test_pool_topup_exhaustion_clears_pending_pages_when_personal_empty(action_system, monkeypatch):
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    pid = persona["persona_id"]
+    research["tickets"], research["notes"] = {}, {}
+    for n in range(1, 5):
+        t = ticket(n, owner=pid, assignee_kind="persona", subject_ref=f"pool:{pid}", action_state="accepted")
+        nid = f"note-pool-{n}"
+        digest_value = "digest-" + nid
+        t["review_decision"] = {"decision": "accept", "reason": "ok", "review_source": "mtg-x"}
+        t["evidence_refs"] = [{"kind": "research_note", "artifact_id": nid, "checksum": digest_value}]
+        research["tickets"][t["ticket_id"]] = t
+        research["notes"][nid] = {"note_id": nid, "title": nid, "body": nid,
+                                  "_meeting_binding": {"tenant_id": "tenant-a", "ticket_id": t["ticket_id"],
+                                                       "actor_id": "persona-pool-cycle"},
+                                  "_meeting_digest": digest_value}
+    monkeypatch.setattr(controller.owners, "_action_evidence",
+                        lambda p_, ref, *a, **k: {"kind": ref["kind"], "artifact_id": ref["artifact_id"],
+                                                  "checksum": ref["checksum"], "excerpt": "x"})
+    observed = controller.owners.observe_meeting_actions(persona, {})
+    assert len(observed["verified_results"]) == 4
+    assert observed["pending_pages"]["verified_results"] is False
+    assert observed["cursors"].get("verified_results") is None
+
+
 def test_mt1_pool_series_human_and_persona_results_reach_decide_with_zero_semantic_hits(action_system, monkeypatch):
     controller, gateway, owner, cap, research = action_system
     persona = owner.list_json()[0]

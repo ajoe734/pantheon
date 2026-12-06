@@ -2069,10 +2069,15 @@ class CycleOwners:
              {"subject_ref": "persona:" + pid}),
         )
         specs = [(*spec, True) for spec in specs]
+        lane_cursors = {
+            "runnable": ("runnable",),
+            "verified_results": ("verified_results", "verified_results_persona"),
+        }
+        cursor_pending: dict[str, bool] = {}
         topped_up = False
         index = 0
         while True:
-            if index == len(specs) and not topped_up and out["pending_pages"].get("verified_results") \
+            if index == len(specs) and not topped_up and cursor_pending.get("verified_results") \
                     and out["cursors"].get("verified_results"):
                 # Personal scope left capacity: hand it back to the pool scope's next page.
                 topped_up = True
@@ -2084,7 +2089,10 @@ class CycleOwners:
             remaining = MEETING_ACTION_PAGE_SIZE - len(out[lane])
             if remaining <= 0:
                 if cursor_key != lane and out["cursors"].get(cursor_key):
-                    out["pending_pages"][lane] = True
+                    cursor_pending[cursor_key] = True
+                    out["pending_pages"][lane] = any(
+                        cursor_pending.get(k, False) for k in lane_cursors[lane]
+                    )
                 continue
             allowed_states = set(states.split(","))
             if cursor_key == "verified_results" and reserve:
@@ -2264,8 +2272,10 @@ class CycleOwners:
                     out["cursors"][cursor_key] = next_token
                 else:
                     out["cursors"].pop(cursor_key, None)
-                out["pending_pages"][lane] = bool(
-                    out["pending_pages"].get(lane) or page.get("has_more") or next_token)
+                cursor_pending[cursor_key] = bool(page.get("has_more") or next_token)
+                out["pending_pages"][lane] = any(
+                    cursor_pending.get(k, False) for k in lane_cursors[lane]
+                )
             except Exception as exc:
                 out["status"] = "partial"
                 # Keep the page cursor; never silently skip an unresolved obligation.

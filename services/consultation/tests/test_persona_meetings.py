@@ -3289,7 +3289,30 @@ def test_named_original_failure_states_exact_reason_without_substitute(monkeypat
     assert receipt['status'] == 'unavailable' and receipt['ticket_id'] == ticket
     if reason:
         assert receipt['reason'] == reason
+    assert result['status'] in {'degraded', 'unavailable'}
     assert not any(i.get('named_original') for i in result['items'])
+
+
+def test_named_original_budget_strip_marks_named_original_unavailable(monkeypatch):
+    from services.consultation import meeting_outputs
+    monkeypatch.setenv('PANTHEON_RESEARCH_JWT_SECRET', 'test-action-secret-with-enough-length')
+    monkeypatch.setattr(meeting_outputs, "_SHARED_ACTION_CONTEXT_BUDGET_BYTES", 4096)
+    owner, series = _named_original_owner()
+    owner.tickets["rt-first"]["evidence_refs"] = [
+        {"kind": "research_note", "artifact_id": "n-1", "checksum": "c-1"}
+    ]
+    owner.notes["n-1"] = {
+        "note_id": "n-1", "title": "t-1", "body": "x" * 6000, "source_refs": [],
+        "_meeting_binding": {"tenant_id": TENANT, "ticket_id": "rt-first"},
+        "_meeting_digest": "c-1",
+    }
+    m = {'tenant_id': TENANT, 'meeting_id': 'm-new', 'meeting_series': series,
+         'continue_ticket_id': 'rt-first', 'submission_revision': 1}
+    result = meeting_outputs.read_meeting_actions(m, transport=owner)
+    assert result['status'] == 'degraded'
+    assert result['named_original']['status'] == 'unavailable'
+    assert result['named_original']['reason'] == 'shared_action_context_byte_budget'
+    assert result['items'][0]['evidence_available'] is False
 
 
 def test_oversize_shared_case_and_provider_envelope_are_refused_without_truncating_work():
@@ -5372,4 +5395,22 @@ def test_resumed_round_ignores_display_only_live_owner_status(
     first = {s: r for n, s, r in frames if n == 1}
     again = {s: r for n, s, r in frames if n == 2}
     assert first and first == {s: again[s] for s in first if s in again}
-    assert all("live_owner_status" not in a for r in again.values() for a in r["meeting"]["prior_actions"])
+    assert all("live_owner_status" not in a and "last_failed_chair_review" not in a
+               for r in again.values() for a in r["meeting"]["prior_actions"])
+
+
+def test_http_meeting_store_proxy_strips_detail_injected_failed_chair_review(monkeypatch):
+    from services.consultation import workflow_executor as we
+    monkeypatch.setattr(we, "_api_get", lambda c, path: {
+        "meeting_id": "mtg-strip",
+        "prior_actions": [{"action_id": "rt-1", "live_owner_status": {"status": "ok"},
+                           "last_failed_chair_review": {"meeting_id": "mtg-old", "detail": "criterion_changed"}}],
+        "actions": [{"action_id": "rt-2", "live_owner_status": {"status": "ok"},
+                     "last_failed_chair_review": {"meeting_id": "mtg-old", "detail": "criterion_changed"}}],
+        "chair_review_readback": {"status": "ok"},
+    })
+    proxy = we._HttpMeetingStoreProxy(object(), "mtg-strip", "trace-1")  # type: ignore[arg-type]
+    loaded = proxy.get_meeting("mtg-strip")
+    assert "chair_review_readback" not in loaded
+    assert loaded["prior_actions"] == [{"action_id": "rt-1"}]
+    assert loaded["actions"] == [{"action_id": "rt-2"}]

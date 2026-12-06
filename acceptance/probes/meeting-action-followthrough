@@ -133,18 +133,33 @@ def main() -> int:
         return 1
     inround_id = os.environ.get("ACCEPTANCE_MEETING_ACTION_INROUND", "").strip()
     if inround_id:  # optional, GET-only: a chair return received during rounds 1-2 reached round 3
-        try:
-            named_id = os.environ.get("ACCEPTANCE_MEETING_ACTION_INROUND_TICKET", "").strip()
-            named = {"ticket_id": named_id} if named_id else None
-            for key in ("revision", "checksum"):
-                value = os.environ.get("ACCEPTANCE_MEETING_ACTION_INROUND_" + key.upper(), "").strip()
-                if named and value:
-                    named[key] = int(value) if key == "revision" else value
-            inround = module.check_in_round_evidence(operator, inround_id, expected_scope=scope,
-                                                     expected_ticket=named)
-        except Exception:
+        named_id = os.environ.get("ACCEPTANCE_MEETING_ACTION_INROUND_TICKET", "").strip()
+        named = {"ticket_id": named_id} if named_id else None
+        config_error = None
+        if named:
+            raw_rev = os.environ.get("ACCEPTANCE_MEETING_ACTION_INROUND_REVISION", "").strip()
+            if raw_rev:
+                try:
+                    parsed_rev = int(raw_rev)
+                    if parsed_rev < 0:
+                        config_error = "Operator:invalid_expected_ticket_revision"
+                    else:
+                        named["revision"] = parsed_rev
+                except ValueError:
+                    config_error = "Operator:invalid_expected_ticket_revision"
+            raw_chk = os.environ.get("ACCEPTANCE_MEETING_ACTION_INROUND_CHECKSUM", "").strip()
+            if raw_chk:
+                named["checksum"] = raw_chk
+        if config_error:
             inround = {"passed": False, "pending": False, "verdict": "unavailable",
-                       "unavailable": ["BFF:in_round_evidence_contract"]}
+                       "unavailable": [config_error]}
+        else:
+            try:
+                inround = module.check_in_round_evidence(operator, inround_id, expected_scope=scope,
+                                                         expected_ticket=named)
+            except Exception:
+                inround = {"passed": False, "pending": False, "verdict": "unavailable",
+                           "unavailable": ["BFF:in_round_evidence_contract"]}
         report["in_round_evidence"] = inround
         report["failed"] = list(report.get("failed") or []) + [f"in_round_evidence:{x}" for x in inround.get("failed") or []]
         report["unavailable"] = list(report.get("unavailable") or []) + [

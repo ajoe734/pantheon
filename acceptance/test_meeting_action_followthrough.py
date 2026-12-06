@@ -895,7 +895,48 @@ def test_named_ticket_no_return_pending_and_version_or_checksum_mismatch_fails()
 def test_named_ticket_replayed_item_counts_once_and_unspecified_ticket_unavailable():
     r = _named(_named_meeting([REQ, dict(REQ)], ["research:req"]))
     assert r["named_ticket"]["status"] == "used"
+    assert r["named_ticket"]["item_ids"] == ["research:req"]
+    assert r["named_ticket"]["cited_item_ids"] == ["research:req"]
+    assert r["in_round_item_ids"] == ["research:req"]
     assert _named(_named_meeting([REQ], ["research:req"]), ticket_id="")["verdict"] == "unavailable"
+
+
+def test_named_ticket_missing_revision_or_checksum_fails_closed_and_probe_reports_bad_rev(monkeypatch, capsys):
+    missing_rev = {k: v for k, v in REQ.items() if k != "revision"}
+    missing_chk = {k: v for k, v in REQ.items() if k != "checksum"}
+    r_rev = _named(_named_meeting([missing_rev], ["research:req"]), revision=1)
+    assert r_rev["verdict"] == "violation" and "named_ticket_version_or_checksum_mismatch" in r_rev["failed"]
+    r_chk = _named(_named_meeting([missing_chk], ["research:req"]), checksum="c1")
+    assert r_chk["verdict"] == "violation" and "named_ticket_version_or_checksum_mismatch" in r_chk["failed"]
+    assert _named(_named_meeting([REQ], ["research:req"]), revision="not-an-int")["verdict"] == "unavailable"
+
+    import importlib.machinery
+    import importlib.util
+    from pathlib import Path
+    probe_path = Path(__file__).resolve().parent / "probes" / "meeting-action-followthrough"
+    loader = importlib.machinery.SourceFileLoader("maf_probe_mod", str(probe_path))
+    spec = importlib.util.spec_from_loader("maf_probe_mod", loader)
+    probe_mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(probe_mod)
+    monkeypatch.setenv("ACCEPTANCE_MEETING_ACTION_M1", "mtg-1")
+    monkeypatch.setenv("ACCEPTANCE_BFF_URL", "http://127.0.0.1:8080")
+    monkeypatch.setenv("ACCEPTANCE_VIEWER_CLIENT_ID", "v")
+    monkeypatch.setenv("ACCEPTANCE_VIEWER_CLIENT_SECRET", "s")
+    monkeypatch.setenv("ACCEPTANCE_OPERATOR_CLIENT_ID", "o")
+    monkeypatch.setenv("ACCEPTANCE_OPERATOR_CLIENT_SECRET", "s")
+    monkeypatch.setenv("ACCEPTANCE_MEETING_ACTION_TENANT", SCOPE[0])
+    monkeypatch.setenv("ACCEPTANCE_MEETING_ACTION_TYPE", SCOPE[1])
+    monkeypatch.setenv("ACCEPTANCE_MEETING_ACTION_SUBJECT", SCOPE[2])
+    monkeypatch.setenv("ACCEPTANCE_MEETING_ACTION_INROUND", "mtg-in")
+    monkeypatch.setenv("ACCEPTANCE_MEETING_ACTION_INROUND_TICKET", "rt-req")
+    monkeypatch.setenv("ACCEPTANCE_MEETING_ACTION_INROUND_REVISION", "abc")
+    monkeypatch.setattr(probe_mod, "_request", lambda req: {"access_token": "tok"})
+    monkeypatch.setattr(probe_mod, "observe", lambda *a, **k: {"passed": True, "pending": False, "failed": [], "unavailable": []})
+    rc = probe_mod.main()
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 1
+    assert "Operator:invalid_expected_ticket_revision" in out["in_round_evidence"]["unavailable"]
+    assert not any("BFF:" in u for u in out["in_round_evidence"]["unavailable"])
 
 
 def return_source_chain():
