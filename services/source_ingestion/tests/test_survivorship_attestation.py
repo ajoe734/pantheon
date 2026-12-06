@@ -107,6 +107,17 @@ def test_window_public_read_equals_builder_without_price_reads(window_store, mon
     assert result["includes_delisted"] is True and result["includes_suspended"] is True
     assert {k: v for k, v in result.items() if k not in ("store", "evidence_digest")} == market["survivorship_attestation"]
     assert result["store"] == "daily_bars" and len(result["evidence_digest"]) == 64
+    assert len(opened) == 0  # write-time summaries in manifests avoid opening any Parquet file
+    # Legacy fallback (manifest without survivorship_evidence) opens only status-only Parquet files, never price files.
+    for day in S:
+        mp = window_store / "daily_bars" / "_manifest" / f"date={day}.json"
+        doc = json.loads(mp.read_text())
+        doc.pop("survivorship_evidence", None)
+        mp.write_text(json.dumps(doc))
+    att._WINDOW_CACHE.clear()
+    fallback = att.attest_daily_bars_window(window_store, market["trading_sessions"])
+    assert fallback["includes_delisted"] is True and fallback["includes_suspended"] is True
+    assert {k: v for k, v in fallback.items() if k not in ("store", "evidence_digest")} == market["survivorship_attestation"]
     assert len(opened) == len(S)
 
 
@@ -192,6 +203,12 @@ def test_invalid_window_fails_closed_before_reading(tmp_path, monkeypatch, bad):
 def test_read_error_fails_closed_and_is_not_memoised(window_store, monkeypatch):
     from services.source_ingestion.daily_bars_reader import DailyBarsReader
 
+    # Remove write-time summary for one day so fallback invokes read_not_traded.
+    mp = window_store / "daily_bars" / "_manifest" / f"date={S[0]}.json"
+    doc = json.loads(mp.read_text())
+    doc.pop("survivorship_evidence", None)
+    mp.write_text(json.dumps(doc))
+
     original = DailyBarsReader.read_not_traded
 
     def fail(*args):
@@ -221,6 +238,31 @@ def test_changed_evidence_during_read_fails_closed(window_store, monkeypatch, sy
     result = att.attest_daily_bars_window(window_store, S, symbols=symbols)
     assert not result["includes_delisted"] and not result["includes_suspended"]
     assert "evidence changed" in result["delisted"]["reasons"][0]
+
+
+def test_rewrite_between_digest_and_read_is_retryable_not_corruption(window_store, monkeypatch):
+    from services.source_ingestion import candidate_pool_market_feed as feed
+    from services.source_ingestion.daily_bars_store import DailyBarsCorrupt
+
+    def raced(*args, **kwargs):
+        (window_store / "lineage" / f"date={S[0]}.json").write_text('{"runs":{}}')
+        raise DailyBarsCorrupt("status-only size check")
+
+    monkeypatch.setattr(feed, "_read_captures_from_daily_bars", raced)
+    result = att.attest_daily_bars_window(window_store, S)
+    assert not result["includes_delisted"] and not result["includes_suspended"]
+    assert "evidence changed during attestation; retry the window" in result["delisted"]["reasons"][0]
+    assert "DailyBarsCorrupt" not in result["delisted"]["reasons"][0]
+
+
+def test_unchanged_read_error_still_reports_refusal(window_store, monkeypatch):
+    from services.source_ingestion import candidate_pool_market_feed as feed
+
+    def boom(*args, **kwargs):
+        raise OSError("real failure")
+
+    monkeypatch.setattr(feed, "_read_captures_from_daily_bars", boom)
+    assert "real failure" in att.attest_daily_bars_window(window_store, S)["delisted"]["reasons"][0]
 
 
 def test_window_memo_is_bounded(window_store):
@@ -264,6 +306,12 @@ def test_corrupt_storage_fails_closed(window_store, corrupt):
     if corrupt == "manifest":
         path = window_store / "daily_bars" / "_manifest" / f"date={S[0]}.json"
     elif corrupt == "lineage":
+        # Legacy manifest without lineage_captures relies on lineage JSON (modern manifests bind captures directly).
+        mp = window_store / "daily_bars" / "_manifest" / f"date={S[0]}.json"
+        doc = json.loads(mp.read_text())
+        doc.pop("lineage_captures", None)
+        doc.pop("survivorship_evidence", None)
+        mp.write_text(json.dumps(doc))
         path = window_store / "lineage" / f"date={S[0]}.json"
     else:
         manifest = json.loads((window_store / "daily_bars" / "_manifest" / f"date={S[0]}.json").read_text())
@@ -549,3 +597,286 @@ def test_executable_probe_attests_the_requested_window_and_projection_without_wr
     assert result['attestation']['symbol_projection'] == ['1001.TWSE']
     assert result['attestation']['window'] == {'first': S[1], 'last': S[-1], 'sessions': 2}
     assert {str(p): p.stat().st_mtime_ns for p in window_store.rglob('*') if p.is_file()} == before
+
+
+# --- SOURCE-SURVIVORSHIP-EVIDENCE-AT-WRITE-20261204: hosted-shaped equivalence & fail-closed tests ---
+
+def _build_hosted_shaped_store(tmp_path: Path) -> tuple[Path, list[str]]:
+    """Build a hosted-shaped fixture covering:
+    - legacy (pre-dedup, no lineage_captures, status_known=False) and modern recollection lineage across both venues;
+    - scheduled both-venue holiday, one-venue-only holiday, and dated both-venue empty status closure;
+    - tw_market_status_capture recollections upgrading legacy pre-intake days;
+    - multi-session suspension intervals (bounded + open-ended) and repeated run files across multiple dates;
+    - known halts (no_close_row + suspension_record overlapping & disjoint).
+    """
+    pytest.importorskip("pyarrow")
+    from types import SimpleNamespace
+    from services.source_ingestion.connectors import SourceConnector, SourceRecord
+    from services.source_ingestion.daily_bars_store import DailyBarsStore
+    from services.source_ingestion.market_data_storage import MarketDataStorageWriter
+    from services.source_ingestion.tests.test_candidate_pool_market_feed import _status_observation
+    from services.source_ingestion.tests.test_daily_bars_store import make_rows
+
+    # Trading week + next week:
+    # 2026-10-12 (Mon, legacy pre-intake + status recollection)
+    # 2026-10-13 (Tue, official both-venue holiday -> closed)
+    # 2026-10-14 (Wed, legacy pre-intake + status recollection)
+    # 2026-10-15 (Thu, unscheduled closure via both-venue empty status capture -> closed)
+    # 2026-10-16 (Fri, modern daily_bars with status_only parquet)
+    # 2026-10-19 (Mon, modern daily_bars with status_only parquet)
+    sessions = ["2026-10-12", "2026-10-14", "2026-10-16", "2026-10-19"]
+    store = DailyBarsStore(tmp_path)
+    for day in sessions:
+        rows = make_rows(4, trade_date=day, run=f"run-{day}")
+        for i, row in enumerate(rows):
+            venue, source, endpoint = (
+                ("TWSE", "collector-tw-twse-price-history", "MI_INDEX")
+                if i < 2
+                else ("TPEx", "collector-tw-tpex-price-history", "dailyQuotes")
+            )
+            row.update(
+                trading_status="traded",
+                available_time=datetime(2026, 10, 20, tzinfo=timezone.utc),
+                _capture={"venue": venue, "collector_source_id": source, "upstream_endpoint": endpoint,
+                          "bundle_sha12": "0123456789ab"},
+            )
+            if i == 1:
+                row.update(symbol="2317.TW", trading_status="not_traded", close=None)
+            elif i == 3:
+                row.update(symbol="6488.TWO", trading_status="not_traded", close=None)
+        store.write_day(day, rows, ingest_run_id=f"run-{day}")
+
+    # Turn 2026-10-12 and 2026-10-14 into true legacy manifests (no lineage_captures, no status_only,
+    # legacy per-row lineage with status_known=False), then upgrade them with tw_market_status_capture!
+    for legacy_day in ("2026-10-12", "2026-10-14"):
+        mp = tmp_path / "daily_bars" / "_manifest" / f"date={legacy_day}.json"
+        m = json.loads(mp.read_text(encoding="utf-8"))
+        m["files"] = [f for f in m["files"] if f.get("kind") != "status_only"]
+        m.pop("lineage_captures", None)
+        m.pop("survivorship_evidence", None)
+        mp.write_text(json.dumps(m), encoding="utf-8")
+        lp = tmp_path / "lineage" / f"date={legacy_day}.json"
+        ldoc = json.loads(lp.read_text(encoding="utf-8"))
+        for run in ldoc["runs"].values():
+            for cap in run.get("captures", ()):
+                cap["status_known"] = False
+                cap.pop("row_source_prefix", None)
+                cap["row_source_ids"] = ["src-0", "src-1", "src-2", "src-3"]
+        lp.write_text(json.dumps(ldoc), encoding="utf-8")
+        # Summarize legacy days via DailyBarsStore.summarize_day_survivorship
+        assert store.summarize_day_survivorship(legacy_day)["written"] is True
+        # Status recollection upgrades non_traded on legacy days
+        _status_observation(tmp_path, legacy_day, "TWSE", non_traded=["2317", "2314"])
+        _status_observation(tmp_path, legacy_day, "TPEx", non_traded=["6488", "1788"])
+
+    # Dated both-venue empty status capture closes 2026-10-15
+    _status_observation(tmp_path, "2026-10-15", "TWSE", empty=True, observed="2026-10-16T01:00:00Z")
+    _status_observation(tmp_path, "2026-10-15", "TPEx", empty=True, observed="2026-10-16T01:00:00Z")
+
+    # Write holidays and suspensions through the production MarketDataStorageWriter (so write-time summaries run!)
+    writer = MarketDataStorageWriter(tmp_path)
+    conn = SourceConnector(connector_id="collector-tw-trading-suspension", source_type="market",
+                           provider="collector", license_scope="internal", metadata={})
+    # Holidays: 2026-10-13 closed on both venues; 2026-10-20 closed on TWSE only (must NOT close day)
+    h_conn = SourceConnector(connector_id="collector-tw-trading-holidays", source_type="market",
+                             provider="collector", license_scope="internal", metadata={})
+    h_recs = [
+        SourceRecord(source_id="h-twse-13", connector_id="c", source_type="market", title="t", content_ref="r",
+                     metadata={"dataset": att.HOLIDAY_DATASET, "date": "2026-10-13", "normalized_row": {
+                         "dataset": att.HOLIDAY_DATASET, "venue": "TWSE", "date": "2026-10-13", "closed": True,
+                         "api_endpoint": "https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?date=20260101"}}),
+        SourceRecord(source_id="h-tpex-13", connector_id="c", source_type="market", title="t", content_ref="r",
+                     metadata={"dataset": att.HOLIDAY_DATASET, "date": "2026-10-13", "normalized_row": {
+                         "dataset": att.HOLIDAY_DATASET, "venue": "TPEx", "date": "2026-10-13", "closed": True,
+                         "api_endpoint": "https://www.tpex.org.tw/www/zh-tw/bulletin/tradingDate?date=2026"}}),
+        SourceRecord(source_id="h-twse-20", connector_id="c", source_type="market", title="t", content_ref="r",
+                     metadata={"dataset": att.HOLIDAY_DATASET, "date": "2026-10-20", "normalized_row": {
+                         "dataset": att.HOLIDAY_DATASET, "venue": "TWSE", "date": "2026-10-20", "closed": True,
+                         "api_endpoint": "https://www.twse.com.tw/rwd/zh/holidaySchedule/holidaySchedule?date=20260101"}}),
+    ]
+    writer.write_run(result=SimpleNamespace(records=h_recs, run=SimpleNamespace(ingest_run_id="run-h1")), connector=h_conn)
+    writer.write_run(result=SimpleNamespace(records=h_recs, run=SimpleNamespace(ingest_run_id="run-h2")), connector=h_conn)
+
+    # Suspensions across multiple dates & repeated runs:
+    # - 2317.TWSE suspended 2026-10-12..2026-10-16 (spans 10-12 & 10-14; resumes half-open on 10-16)
+    # - 2454.TWSE suspended 2026-10-14..None (open-ended halt: covers 10-14, 10-16, 10-19)
+    # - 1788.TPEx suspended 2026-10-12..2026-10-19 (covers 10-12, 10-14, 10-16; resumes 10-19)
+    def _srec(sid: str, venue: str, ep: str, sym: str, start: str, end: str | None) -> SourceRecord:
+        nrow = {"dataset": att.SUSPENSION_DATASET, "venue": venue, "api_endpoint": ep,
+                "symbol": sym, "suspended_date": start, "date": start}
+        if end is not None:
+            nrow["resumed_date"] = end
+        return SourceRecord(source_id=sid, connector_id="c", source_type="market", title="t", content_ref="r",
+                            metadata={"dataset": att.SUSPENSION_DATASET, "date": start, "normalized_row": nrow})
+
+    twse_ep_1 = "https://www.twse.com.tw/rwd/zh/afterTrading/TWTAWU?startDate=20260101&endDate=20261018&response=json"
+    twse_ep_2 = "https://www.twse.com.tw/rwd/zh/afterTrading/TWTAWU?startDate=20260101&endDate=20261019&response=json"
+    tpex_ep = "https://www.tpex.org.tw/www/zh-tw/bulletin/sprcHis?date=2026&response=json"
+    batch1 = [
+        _srec("s1", "TWSE", twse_ep_1, "2317", "2026-10-12", "2026-10-16"),
+        _srec("s2", "TPEx", tpex_ep, "1788", "2026-10-12", "2026-10-19"),
+    ]
+    batch2 = [
+        _srec("s3", "TWSE", twse_ep_2, "2317", "2026-10-12", "2026-10-16"),
+        _srec("s4", "TWSE", twse_ep_2, "2454", "2026-10-14", None),
+        _srec("s5", "TPEx", tpex_ep, "1788", "2026-10-12", "2026-10-19"),
+    ]
+    writer.write_run(result=SimpleNamespace(records=batch1, run=SimpleNamespace(ingest_run_id="run-s1")), connector=conn)
+    writer.write_run(result=SimpleNamespace(records=batch2, run=SimpleNamespace(ingest_run_id="run-s2")), connector=conn)
+    return tmp_path, sessions
+
+
+@pytest.mark.parametrize("symbols", [None, ["2317.TW", "2454.TW", "1788.TWO"]])
+def test_hosted_shaped_summary_read_equals_full_computation_without_lineage_or_parquet_reads(tmp_path, monkeypatch, symbols):
+    """Acceptance 3, 4 & 7: legacy + recollection lineage, both venues, holidays + status captures,
+    spanning suspension intervals, known halts, full-market and projected — exact match to full path,
+    with zero lineage JSON or status Parquet opens, single-pass status_capture read, and zero new
+    file families created under normalized/."""
+    from services.source_ingestion import candidate_pool_market_feed as feed
+    from services.source_ingestion.daily_bars_reader import DailyBarsReader
+    import pyarrow.parquet as pq
+
+    root, sessions = _build_hosted_shaped_store(tmp_path)
+    # Existing file layout preserved: no _survivorship_summary.json or .summary.lock under normalized/.
+    extra_aux = [p for p in (root / "normalized").rglob("*") if p.is_file() and not p.name.endswith(".jsonl")]
+    assert extra_aux == []
+
+    att._WINDOW_CACHE.clear()
+    expected = att.attest_daily_bars_window_full(root, sessions, symbols=symbols)
+    assert expected["includes_delisted"] is True and expected["includes_suspended"] is True
+    assert expected["suspended"]["non_traded"]["sessions"]["2026-10-14"]["TWSE"]["suspension_record"] == [
+        "2317.TWSE", "2454.TWSE"
+    ]
+    assert expected["suspended"]["non_traded"]["sessions"]["2026-10-16"]["TWSE"]["suspension_record"] == ["2454.TWSE"]
+    assert expected["suspended"]["non_traded"]["sessions"]["2026-10-19"]["TWSE"]["suspension_record"] == ["2454.TWSE"]
+    assert expected["suspended"]["non_traded"]["sessions"]["2026-10-16"]["TPEx"]["suspension_record"] == ["1788.TPEx"]
+    assert "TPEx" not in expected["suspended"]["non_traded"]["sessions"]["2026-10-19"] or (
+        expected["suspended"]["non_traded"]["sessions"]["2026-10-19"]["TPEx"]["suspension_record"] == []
+    )
+
+    def forbid_lineage(*args, **kwargs):
+        raise AssertionError("summary read must not open lineage JSON")
+
+    def forbid_parquet(*args, **kwargs):
+        raise AssertionError("summary read must not open Parquet")
+
+    status_reads: list[str] = []
+    orig_iter = feed._iter_normalized_rows
+
+    def spy_iter(path):
+        if att.STATUS_CAPTURE_DATASET in Path(path).parts:
+            status_reads.append(str(path))
+        return orig_iter(path)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(DailyBarsReader, "read_lineage", forbid_lineage)
+        mp.setattr(DailyBarsReader, "read_not_traded", forbid_parquet)
+        mp.setattr(pq, "ParquetFile", forbid_parquet)
+        mp.setattr(feed, "_iter_normalized_rows", spy_iter)
+        actual = att.attest_daily_bars_window(root, sessions, symbols=symbols)
+
+    assert actual == expected
+    # Each status_capture file is read at most once (shared between captures and closed_days).
+    assert len(status_reads) == len(set(status_reads))
+
+
+def test_omitted_stored_session_and_stale_summaries_match_full_and_fallback_per_day_only(tmp_path, monkeypatch):
+    """Acceptance 3 & 4: omitted stored session gap, stale manifest summary after rewrite, and
+    modified legacy lineage fall back for ONLY that one day (never per window), and evidence_digest
+    changes whenever any underlying content (including auxiliary run files) changes."""
+    from services.source_ingestion.daily_bars_reader import DailyBarsReader
+
+    root, sessions = _build_hosted_shaped_store(tmp_path)
+    att._WINDOW_CACHE.clear()
+
+    # Shape 5: omitted stored session matches full computation exactly.
+    omitted_window = [sessions[0], sessions[2], sessions[3]]  # omits stored 2026-10-14
+    assert att.attest_daily_bars_window(root, omitted_window) == att.attest_daily_bars_window_full(root, omitted_window)
+    res_omitted = att.attest_daily_bars_window(root, omitted_window)
+    assert not res_omitted["includes_delisted"] and not res_omitted["includes_suspended"]
+    assert {"session": "2026-10-14", "reason": "stored session omitted from requested window"} in res_omitted["delisted"]["gaps"]
+
+    # Shape 6a: stale modern day manifest after rewrite (content_digest changed without updating summary)
+    # falls back for ONLY that one day; digest changes and result equals full computation.
+    before = att.attest_daily_bars_window(root, sessions)
+    mp = root / "daily_bars" / "_manifest" / "date=2026-10-16.json"
+    doc = json.loads(mp.read_text(encoding="utf-8"))
+    doc["content_digest"] = "rewritten-digest-20261016"
+    mp.write_text(json.dumps(doc), encoding="utf-8")
+
+    fallback_not_traded: list[str] = []
+    orig_nt = DailyBarsReader.read_not_traded
+
+    def spy_nt(self, day):
+        fallback_not_traded.append(day)
+        return orig_nt(self, day)
+
+    att._WINDOW_CACHE.clear()
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(DailyBarsReader, "read_not_traded", spy_nt)
+        after_stale_day = att.attest_daily_bars_window(root, sessions)
+    expected_stale_day = att.attest_daily_bars_window_full(root, sessions)
+    assert fallback_not_traded == ["2026-10-16"]  # ONLY the stale session fell back
+    assert after_stale_day == expected_stale_day
+    assert after_stale_day["evidence_digest"] != before["evidence_digest"]
+
+    # Shape 6b: modified legacy lineage file invalidates ONLY that legacy day's binding_digest.
+    lp = root / "lineage" / "date=2026-10-12.json"
+    ldoc = json.loads(lp.read_text(encoding="utf-8"))
+    ldoc["calendar_evidence"]["touched"] = {"note": "changed"}
+    lp.write_text(json.dumps(ldoc), encoding="utf-8")
+
+    fallback_lineage: list[str] = []
+    orig_lin = DailyBarsReader.read_lineage
+
+    def spy_lin(self, day):
+        fallback_lineage.append(day)
+        return orig_lin(self, day)
+
+    att._WINDOW_CACHE.clear()
+    with monkeypatch.context() as mp_ctx:
+        mp_ctx.setattr(DailyBarsReader, "read_lineage", spy_lin)
+        after_stale_lineage = att.attest_daily_bars_window(root, sessions)
+    assert fallback_lineage == ["2026-10-12"]  # 2026-10-14 stayed on its manifest summary
+    assert after_stale_lineage == att.attest_daily_bars_window_full(root, sessions)
+    assert after_stale_lineage["evidence_digest"] != after_stale_day["evidence_digest"]
+
+    # Shape 6c: new suspension run file changes evidence_digest and shows up in both summary and full paths.
+    susp_extra = root / "normalized" / att.SUSPENSION_DATASET / "date=2026-10-14" / "run-s3-unindexed.jsonl"
+    susp_extra.write_text(json.dumps({"metadata": {"normalized_row": {
+        "dataset": att.SUSPENSION_DATASET, "venue": "TWSE",
+        "api_endpoint": "https://www.twse.com.tw/rwd/zh/afterTrading/TWTAWU?startDate=20260101&endDate=20261019&response=json",
+        "symbol": "2330", "suspended_date": "2026-10-19", "resumed_date": None,
+    }}}) + "\n", encoding="utf-8")
+
+    att._WINDOW_CACHE.clear()
+    after_extra_susp = att.attest_daily_bars_window(root, sessions)
+    expected_extra_susp = att.attest_daily_bars_window_full(root, sessions)
+    assert after_extra_susp == expected_extra_susp
+    assert after_extra_susp["evidence_digest"] != after_stale_lineage["evidence_digest"]
+    assert "2330.TWSE" in after_extra_susp["suspended"]["non_traded"]["sessions"]["2026-10-19"]["TWSE"]["suspension_record"]
+
+
+def test_executable_probe_compare_full_and_budgets_without_writes(tmp_path):
+    """Acceptance 6: read-only CLI probe verifies cold time/disk budgets and --compare-full parity."""
+    import subprocess
+    import sys
+
+    root, _ = _build_hosted_shaped_store(tmp_path)
+    before = {str(p): p.stat().st_mtime_ns for p in root.rglob("*") if p.is_file()}
+    process = subprocess.run(
+        [
+            sys.executable, "-m", "services.source_ingestion.survivorship_attestation",
+            str(root), "--cold-budget-seconds", "10", "--cold-disk-budget-mb", "100",
+            "--compare-full", "--require-complete", "--no-warm", "--omit-attestation",
+        ],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert process.returncode == 0, process.stderr
+    result = json.loads(process.stdout)
+    assert result["passed"] is True
+    assert result["cold_budget_seconds"] == 10.0 and result["cold_disk_budget_mb"] == 100.0
+    assert result["full_comparison"]["flags_gaps_match"] is True
+    assert result["full_comparison"]["exact_match"] is True
+    assert "attestation" not in result
+    assert {str(p): p.stat().st_mtime_ns for p in root.rglob("*") if p.is_file()} == before
