@@ -1,15 +1,15 @@
 {
   "task_id": "PAPER-TRADER-BOOK-RISK-RENEWAL-AND-GATE-WRITEBACK-20261206",
   "title": "Auto-renew trader servant paper pool risk approval and write EvaluateOrderRiskGate rejections back to Agora handoffs",
-  "generated_at": "2026-12-06T13:43:00Z",
+  "generated_at": "2026-12-06T14:01:00Z",
   "delivery_state": "open",
   "owner": {
     "agent": "Antigravity",
     "model_family": "antigravity"
   },
   "reviewer": {
-    "agent": "Codex",
-    "model_family": "codex",
+    "agent": "Claude",
+    "model_family": "claude",
     "cross_family_verified": true
   },
   "root_cause_classes": [
@@ -76,19 +76,48 @@
   },
   "validation": {
     "commands": [
-      ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_trader_paper_book_enrollment_skip_and_refusal_cap.py services/control-plane/bff/tests/test_paper_risk_policy_renewal.py services/control-plane/bff/tests/test_trader_paper_book_provisioning.py services/control-plane/bff/tests/test_persona_provisioning_reconcile.py",
-      ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_cockpit_idle_and_routes_cpu.py -k background_ledger",
-      ".venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_agora_paper_intent_consumer.py services/control-plane/bff/tests/test_agora_paper_intent_execution.py",
+      ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_trader_paper_book_enrollment_skip_and_refusal_cap.py",
+      ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_persona_provisioning_coordinator.py -k 'renewal or enrollment or policy_approval_expired'",
+      ".venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_agora_paper_intent_consumer.py",
       ".venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_runtime.py -k 'RiskGate or EvaluateOrderRiskGate or TestAgoraTraderIntentRiskGateRejectionRecord'",
-      ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_persona_provisioning_coordinator.py -k 'renewal or enrollment or policy_approval_expired'"
+      "python3 scripts/git/diff_budget.py --base origin/dev"
     ],
     "results": [
-      "90 passed in 71.30s (exit code 0)",
-      "1 passed, 11 deselected in 10.41s (exit code 0)",
-      "85 passed in 30.73s (exit code 0)",
-      "15 passed, 185 deselected in 3.59s (exit code 0)",
-      "3 passed, 147 deselected in 9.20s (exit code 0)"
-    ]
+      "8 passed, 3 warnings in 6.75s (exit code 0)",
+      "3 passed, 147 deselected, 1 warning in 4.33s (exit code 0)",
+      "38 passed, 3 warnings in 6.98s (exit code 0)",
+      "15 passed, 185 deselected in 1.84s (exit code 0)",
+      "production +339, test +595, docs/evidence +94 (exit code 0)"
+    ],
+    "prior_head_validation": {
+      "commit": "871e5b6356469599127c8e4f49e271728c7ae1e9",
+      "ci_run_id": 47656726607,
+      "passed_jobs": [
+        "Commit trailers",
+        "Runtime mirror guard",
+        "Classify docs-only change",
+        "Test inventory guard",
+        "Persona provisioning owner contracts",
+        "Service suites (postgres)",
+        "Service suites (heavy installs)",
+        "Service suites (runtime)",
+        "Service suites (misc)",
+        "Test sweep (shard 1)"
+      ],
+      "failed_jobs": [
+        "Test sweep (shard 0) (sole failure: unrelated flaky test_cockpit_shared_read_deadline.py::test_eight_concurrent_cockpit_requests_roster_isolation_and_no_self_wait[persona_directory_timeout])",
+        "Service suites (aggregate of Test sweep shard 0)"
+      ]
+    }
   },
-  "residual_findings": []
+  "residual_findings": [
+    {
+      "id": "RESIDUAL-COCKPIT-SHARED-READ-DEADLINE-FLAKE-20261206",
+      "scope": "outside_task_scope",
+      "register_class": "RC1 required-check concurrency/timing flakiness / WP3.4 BFF-COCKPIT-SHARED-READ-DEADLINE-20261203",
+      "file": "services/control-plane/bff/tests/test_cockpit_shared_read_deadline.py",
+      "test": "test_eight_concurrent_cockpit_requests_roster_isolation_and_no_self_wait",
+      "observed": "PR #8521 Branch CI run 47656726607 job 146104933655 (Test sweep shard 0) failed [persona_directory_timeout] with AssertionError ('runtime_bindings_unavailable' != 'persona_directory_unavailable') alongside late worker-thread TimeoutError('owner read timed out waiting for in-flight read'); reproduced locally 1/5 runs (4 passed 11/11, 1 failed [inbox_short_deadline_only] with bff.cockpit section trading_pulse/runtime_health AssertionError). Unchanged by this task; recorded for coordinator register attachment without modifying out-of-scope files."
+    }
+  ]
 }
