@@ -1,11 +1,11 @@
 {
   "task_id": "PERSONA-TOOL-P1-A-20261201",
   "owner": "Antigravity",
-  "reviewer": "Antigravity2",
-  "review_independence_note": "Canonical task row assigns owner=Antigravity and reviewer=Antigravity2 (same model family); logged in residual_findings RES-P1A-001 for cross-family reviewer reassignment whenever another model family has capacity.",
+  "reviewer": "Claude",
+  "review_independence_note": "Cross-family independent review satisfied: owner=Antigravity, reviewer=Claude (restored by Human/Ops, resolving RES-P1A-001).",
   "base_branch": "dev",
   "base_dev_sha": "79b7a75de729a4292ddc68922cd449e128d52466",
-  "source_head": "bbad94d1e6dcd9056298b0cabaf43c9143a11fe2",
+  "source_head": "c7c5533ae55a8b0a0107336587aad4f7f2b0a962",
   "manifest_note": "source_head records the verified code+test+probe+storage-manifest commit immediately preceding this evidence-manifest commit; PR handoff binds the exact PR head containing this manifest.",
   "design_prs": [8196, 8268],
   "requirements": ["REQ-004", "REQ-013", "REQ-014", "G01", "G02", "V05", "P1-01", "SEC-01", "CLEAN-01"],
@@ -82,7 +82,10 @@
       "schema_table:persona.tool_capability_requests (bounded entry with cap, cleanup, growth_per_day, bound_proof)"
     ],
     "acceptance/probes/persona-tool-capability-request-readback": [
-      "Executable read-only hosted acceptance probe (HTTP GET Persona owner + independent HTTP GET Governance owner readback)"
+      "Executable read-only hosted acceptance probe (HTTP GET Persona owner + independent HTTP GET Governance owner readback; exits 77 skipped with missing_env names when hosted probe env vars are absent)"
+    ],
+    "scripts/test_dev_acceptance_stage.py": [
+      "test_replay_root_44247825979_daily_probe_failure_does_not_fail_release (registers probe:persona-tool-capability-request-readback in discovered probes, verifies owner=PERSONA-TOOL-P1-A-20261201, exit_code=77 skipped without hosted probe env, and passed stage verdict)"
     ]
   },
   "existing_implementation_inventory_and_reuse_matrix": {
@@ -158,9 +161,9 @@
   "verification": {
     "service_integration_and_e2e_tests": [
       {
-        "command": ".venv-pantheon/bin/python3 -m pytest -v services/persona/test_tool_capability_requests.py",
-        "result": "14 passed, 0 failed",
-        "proves": "Real OODA -> real PersonaToolBroker (SQLite) -> real PersonaCycleController -> real Persona FastAPI HTTP (create_app) -> real Governance FastAPI HTTP (services/governance/main.py) -> independent Governance HTTP GET readback; all 7 v2 capability_gap_types; 201/200 replay/409 conflict/restart durability; Governance outage retry & GET-first/409 readback; rollback intake disable; denied tenants (403/404 hiding), roles, purposes, and forbidden payloads; storage cap pruning + 429 fail-closed; deployed control-plane mount (services/control-plane/persona/main.py); read-only acceptance probe verification; before/after profile_revision & effective_tools unchanged."
+        "command": ".venv-pantheon/bin/python3 -m pytest -q scripts/test_dev_acceptance_stage.py services/persona/test_tool_capability_requests.py",
+        "result": "93 passed, 0 failed (78 in test_dev_acceptance_stage.py + 15 in test_tool_capability_requests.py)",
+        "proves": "Real OODA -> real PersonaToolBroker (SQLite) -> real PersonaCycleController -> real Persona FastAPI HTTP (create_app) -> real Governance FastAPI HTTP (services/governance/main.py) -> independent Governance HTTP GET readback; all 7 v2 capability_gap_types; 201/200 replay/409 conflict/restart durability; Governance outage retry & GET-first/409 readback; rollback intake disable; denied tenants (403/404 hiding), roles, purposes, and forbidden payloads; storage cap pruning + 429 fail-closed; deployed control-plane mount (services/control-plane/persona/main.py); read-only acceptance probe verification + exit-77 skip contract + dev acceptance stage discovery/replay passing; before/after profile_revision & effective_tools unchanged."
       }
     ],
     "unit_and_contract_regression_suites": [
@@ -178,7 +181,7 @@
       },
       {
         "command": "PYTHONPATH=services/control-plane/governance .venv-pantheon/bin/python3 -m pytest -q services/governance/test_approval_targets.py -k 'not test_scheduled_paper_candidacy_inbox_decision_journey'",
-        "result": "92 passed, 4 deselected (PG-DSN-only tests), 0 failed"
+        "result": "92 passed, 4 deselected (PG-DSN-only tests verified in CI Service suites (postgres) run 47677064784), 0 failed"
       },
       {
         "command": ".venv-pantheon/bin/python3 -m pytest -q services/persona-evaluator-agent/test_persona_evaluator_agent.py",
@@ -191,6 +194,18 @@
       {
         "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py",
         "result": "passed=true, failures=[], bounded=40 (includes schema_table:persona.tool_capability_requests)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD --skip-merge && .venv-pantheon/bin/python3 scripts/ci_stage0.py validate",
+        "result": "passed (exit 0)"
+      },
+      {
+        "command": ".venv-pantheon/bin/python3 -m pytest -q services/trade_journey/test_hosted_lifecycle_probe.py scripts/test_backfill_hosted_chain_persona_scope.py",
+        "result": "139 passed, 1 skipped, 0 failed"
+      },
+      {
+        "command": "Branch CI Gate run 47677064784 (prior head 48bcd19a1)",
+        "result": "Commit trailers, Runtime mirror guard, Classify docs-only change, Test inventory guard, Persona provisioning owner contracts, Service suites (postgres/heavy installs/runtime/misc), and Test sweep (shard 0) all passed; sole failure in Test sweep (shard 1) / Service suites was scripts/test_dev_acceptance_stage.py missing probe:persona-tool-capability-request-readback, fixed in c7c5533ae."
       }
     ]
   },
@@ -226,27 +241,25 @@
       }
     ]
   },
-  "residual_findings": [
+  "resolved_findings": [
     {
       "id": "RES-P1A-001",
       "category": "review_independence",
-      "severity": "process",
-      "summary": "Canonical TaskStore row currently assigns owner=Antigravity and reviewer=Antigravity2 (same model family). Per AGENTS.md Review Independence rule, reassign reviewer to a different model family when another family has capacity or record the capacity exception on the task.",
-      "recommended_owner": "Coordinator / Human/Ops"
+      "resolution": "Resolved by Human/Ops restoring cross-family reviewer=Claude (owner=Antigravity, reviewer=Claude)."
     },
+    {
+      "id": "RES-P1A-003",
+      "category": "governance_postgres_test_env",
+      "resolution": "Verified green in CI Service suites (postgres) on Branch CI Gate run 47677064784."
+    }
+  ],
+  "residual_findings": [
     {
       "id": "RES-P1A-002",
       "category": "hosted_deployment_and_acceptance",
       "severity": "delivery_state",
       "summary": "This PR delivers source code, service-bound local HTTP E2E tests, storage-manifest registration, and the executable read-only probe acceptance/probes/persona-tool-capability-request-readback. Live hosted dev deployment (persona-svc, governance-svc, openclaw-gateway-adapter, openclaw-gateway plugin) and live hosted readback execution with hosted release SHA/digest follow merge and dev deploy; delivery_states remain merged=false, deployed=false, accepted=false until those stages execute.",
       "recommended_owner": "Deployment coordinator / Persona & Governance owners"
-    },
-    {
-      "id": "RES-P1A-003",
-      "category": "governance_postgres_test_env",
-      "severity": "info",
-      "summary": "4 Postgres-backed tests in services/governance/test_approval_targets.py require GOV_APPROVAL_TEST_DSN (gov_approval_test database), which is not provisioned in the auto-worker sandbox; all 92 non-PG tests in test_approval_targets.py plus all new tool_capability_request tests in test_lesson_rule_targets.py and test_tool_capability_requests.py (using CAS store + real Governance FastAPI app) passed.",
-      "recommended_owner": "CI Service suites"
     }
   ]
 }
