@@ -1298,6 +1298,31 @@
      },
      "kind": "jsonl",
      "growth_driver": "At most one retained observation per authorized historical date and venue, capped by the separate 600-date ledgers; stable source identity/content hash on resume."
+    },
+    {
+     "name": "Per-day daily_bars manifest survivorship_evidence (in-place inside existing daily_bars/_manifest/date=YYYY-MM-DD.json)",
+     "task": "SOURCE-SURVIVORSHIP-EVIDENCE-AT-WRITE-20261204",
+     "owner": "market-data domain cb4f6795 / source_ingestion",
+     "writer": "DailyBarsStore._publish_day / remove_rows / _upgrade_manifest / summarize_day_survivorship (in-place inside existing daily_bars/_manifest/date=YYYY-MM-DD.json); DailyBarsCompleter._fill_survivorship_summaries bounded existing-data fill (zero new file families under normalized/)",
+     "register_class": "RC2 / RC3",
+     "bound_status": "bounded",
+     "cadence": "Write-time only inside existing DailyBarsStore mutations (no new writer process, job, cadence, file family, or cache). Existing stored daily_bars days are backfilled once through existing DailyBarsCompleter per-call bounds (MAX_SURVIVORSHIP_DAYS=20, max_seconds=20, max_growth_mb=768, max_rss_mb=5120, COMPLETION_MAX_CALLS=400).",
+     "count_at_hosted_scale": "One survivorship_evidence object inside each stored daily_bars/_manifest/date=YYYY-MM-DD.json (502 days). Zero new files created anywhere in market_data_store or normalized/<dataset>/.",
+     "size": "Measured on hosted-shaped 502-day benchmark: daily_bars survivorship_evidence 494 B (legacy pre-intake day) / 882 B (modern day with 30 not_traded symbols); all 502 manifests total 623,171 B (~0.62 MB), avoiding 719 MB of hosted lineage JSON and status-only Parquet reads. Write-time overhead: 1.35 ms/day (build_day_survivorship_evidence on 2,000-row modern day; total write_day 531.27 ms).",
+     "growth_per_day": "~0.9 KB/trading day inside existing daily_bars/_manifest/date=YYYY-MM-DD.json (~225 KB/year at 250 trading days/year).",
+     "cap": "Bounded 1-to-1 by existing stored daily_bars days (DAILY_BARS_RETENTION_DAYS=2555); replaced atomically in place with the day manifest and bound to exact content_digest and binding_digest so stale summaries are never trusted.",
+     "cleanup": "Removed automatically with each daily_bars day manifest by DailyBarsStore.delete_day / retention.py.",
+     "readers": [
+      "services/source_ingestion/candidate_pool_market_feed.py",
+      "services/source_ingestion/survivorship_attestation.py",
+      "services/source_ingestion/daily_bars_completion.py"
+     ],
+     "bound_proof": {
+      "file": "services/source_ingestion/daily_bars_store.py",
+      "contains": "SURVIVORSHIP_EVIDENCE_SCHEMA_VERSION = \"daily_bars_survivorship_evidence.v1\""
+     },
+     "kind": "json",
+     "growth_driver": "One replaced per-day survivorship_evidence object inside existing daily_bars/_manifest/date=YYYY-MM-DD.json written inline by DailyBarsStore (existing file layout preserved; unkeyed auxiliary normalized datasets remain run-files-only per AC2/AC7 limitation)."
     }
    ]
   },

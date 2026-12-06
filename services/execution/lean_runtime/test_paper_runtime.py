@@ -12030,3 +12030,170 @@ class TestPaperPoolDrawdownLadder(unittest.TestCase):
                         self.assertLessEqual(algo._holding(f"{symbol}.TW").Quantity * price, 0.3 * equity + price)
                     else:
                         self.assertEqual(buy.event_type, "paper_fill_simulated")
+
+
+class TestAgoraTraderIntentRiskGateRejectionRecord(unittest.TestCase):
+    """PAPER-TRADER-BOOK-RISK-RENEWAL-AND-GATE-WRITEBACK-20261206 (AC3)."""
+
+    def test_evaluate_order_risk_gate_rejection_records_binding_store_outcome_for_agora_trader_intent(self):
+        from services.capital.risk_policy import RiskPolicyError
+        from services.execution.lean_runtime.agora_paper_intent_consumer import (
+            AGORA_INTENT_RISK_REJECTION_PREFIX,
+            SOURCE_WORKER,
+            agora_intent_signal_id,
+        )
+        from services.execution.lean_runtime.pending_signal_store import InMemoryPendingSignalStore
+        from services.execution.lean_runtime.signal_consumer import SignalConsumer
+        from services.execution.lean_runtime.signal_producer import DecisionSignalProducer
+
+        handoff_id = "hof-risk-gate-reject-001"
+        signal_id = agora_intent_signal_id(handoff_id)
+        now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        store = InMemoryPendingSignalStore()
+
+        decision = {
+            "decision_id": f"agora-intent:{handoff_id}",
+            "signal_id": signal_id,
+            "strategy_id": "strat-001",
+            "symbol": "2330.TW",
+            "action": "BUY",
+            "direction": "LONG",
+            "quantity": 1000.0,
+            "quantity_type": "SHARES",
+            "order_type": "MARKET",
+            "tenant_id": "tenant-dev",
+            "environment": "paper",
+            "timestamp": now_iso,
+            "metadata": {
+                "is_real_order": False,
+                "is_real_capital": False,
+                "environment": "paper",
+                "tenant_id": "tenant-dev",
+                "capital_pool_id": "pool-servant-expired",
+                "market_price": 600.0,
+                "market_data": {
+                    "price": 600.0,
+                    "as_of": now_iso,
+                    "source_ref": "src:tw-twse:2330:latest",
+                },
+                "rebalance_batch_size": 1,
+                "source": "agora_trader_intent",
+                "execution_observation_kind": "pantheon_paper_proxy",
+                "agora_handoff_id": handoff_id,
+            },
+        }
+        DecisionSignalProducer(store).produce(
+            decision,
+            now_iso=now_iso,
+            strategy_id="strat-001",
+            source_worker=SOURCE_WORKER,
+            binding_id="rb-servant-1",
+            runtime_id="rt-servant-1",
+            run_id=f"agora-intent-{handoff_id}",
+        )
+
+        events: list = []
+
+        def _expired_pool_reader(_pool_id: str) -> dict:
+            raise RiskPolicyError("capital_pool_activation approval expired: policy_approval_expired")
+
+        algo = PaperExecutionAlgorithm(
+            initial_cash=10_000_000.0,
+            event_sink=events.append,
+            deployment_stage="paper",
+            capital_pool_id="pool-servant-expired",
+            capital_pool_reader=_expired_pool_reader,
+            signal_store=store,
+        )
+        consumer = SignalConsumer(
+            store_client=store,
+            binding_id="rb-servant-1",
+            runtime_id="rt-servant-1",
+            capital_pool_id="pool-servant-expired",
+        )
+        consumer.drain(algo=algo)
+
+        rej_events = [e for e in events if e.event_type == "order_rejection"]
+        self.assertEqual(len(rej_events), 1)
+        self.assertEqual(rej_events[0].metadata["reason"], "risk_policy_unavailable")
+
+        rec = store.get_decision_record(f"{AGORA_INTENT_RISK_REJECTION_PREFIX}{signal_id}")
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec["status"], "rejected")
+        self.assertEqual(rec["stage"], "order_risk_gate")
+        self.assertEqual(rec["reason_code"], "broker_rejected")
+        self.assertEqual(rec["risk_reason"], "risk_policy_unavailable")
+        self.assertEqual(rec["signal_id"], signal_id)
+        self.assertEqual(rec["handoff_id"], handoff_id)
+        self.assertIn("risk_policy_unavailable", rec["detail"])
+        self.assertIn("policy_approval_expired", rec["detail"])
+
+    def test_evaluate_order_risk_gate_rejection_skips_agora_record_for_normal_persona_signal(self):
+        from services.capital.risk_policy import RiskPolicyError
+        from services.execution.lean_runtime.agora_paper_intent_consumer import (
+            AGORA_INTENT_RISK_REJECTION_PREFIX,
+        )
+        from services.execution.lean_runtime.pending_signal_store import InMemoryPendingSignalStore
+
+        store = InMemoryPendingSignalStore()
+        events: list = []
+        sig_id = "sig-normal-persona-001"
+
+        def _expired_pool_reader(_pool_id: str) -> dict:
+            raise RiskPolicyError("policy_approval_expired")
+
+        algo = PaperExecutionAlgorithm(
+            initial_cash=10_000_000.0,
+            event_sink=events.append,
+            deployment_stage="paper",
+            capital_pool_id="pool-normal-persona",
+            capital_pool_reader=_expired_pool_reader,
+            signal_store=store,
+        )
+        algo.SetCurrentSignalContext(
+            {
+                "signal_id": sig_id,
+                "source_worker": "paper-signal-producer",
+                "decision_id": "dec-persona-daily-1",
+                "market_price": 600.0,
+                "market_price_as_of": "2026-12-06T05:30:00Z",
+                "market_price_source": "src:tw-twse:2330",
+            }
+        )
+        try:
+            algo.SubmitTaiwanBrokerOrder(
+                symbol="2330.TW",
+                side="buy",
+                action="BUY",
+                quantity=100.0,
+                quantity_type="SHARES",
+                order_type="MARKET",
+                signal_id=sig_id,
+            )
+        finally:
+            algo.ClearCurrentSignalContext()
+
+        self.assertEqual(len([e for e in events if e.event_type == "order_rejection"]), 1)
+        self.assertIsNone(store.get_decision_record(f"{AGORA_INTENT_RISK_REJECTION_PREFIX}{sig_id}"))
+
+    def test_paper_runtime_service_wires_binding_store_into_algo(self):
+        from services.execution.lean_runtime.pending_signal_store import InMemoryPendingSignalStore
+
+        store = InMemoryPendingSignalStore()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            worker = PaperRuntimeService(
+                identity=RuntimeIdentity.from_env(
+                    {
+                        "PANTHEON_RUNTIME_ID": "rt-wire-check",
+                        "PANTHEON_RUNTIME_BINDING_ID": "rb-wire-check",
+                        "PANTHEON_CAPITAL_POOL_ID": "pool-wire-check",
+                        "PANTHEON_DEPLOYMENT_STAGE": "paper",
+                        "PANTHEON_RUNTIME_MODE": "paper",
+                        "PANTHEON_RUNTIME_MANAGER_URL": "http://runtime-manager.test",
+                        "PANTHEON_RUNTIME_MANAGER_TOKEN": "test-tok",
+                    }
+                ),
+                store=store,
+                lifecycle_outbox_path=Path(tmpdir) / "outbox.json",
+            )
+            self.assertIs(worker._algo._signal_store, store)

@@ -794,11 +794,22 @@ def test_paper_enrollment_reconcile_never_acts_on_trader_servant_paper_book_reco
     after_direct = coordinator.reconcile_paper_enrollment(stored_record)
     assert "paper_enrollment" not in (after_direct.references or {})
 
-    # Zero pool publish calls, zero lifecycle/pool/harness owner calls, and zero HTTP calls.
+    # Zero pool publish calls, zero lifecycle/pool/harness owner calls, and zero HTTP mutations.
+    # On the first pass, _reconcile_paper_enrollment_once performs only read-only GET checks
+    # to confirm the P-4 approval is not yet due for renewal and caches next_check_at.
     assert publish_calls == []
     assert world.persona_owner.seed_calls == []
     assert world.persona_owner.advance_calls == []
     assert world.persona_owner.harness_calls == []
+    assert [(owner, method, path) for owner, method, path in world.seen_http if method != "GET"] == []
+    refreshed_record = world.provisioning_store.get(TENANT, current_record.idempotency_key)
+    assert refreshed_record is not None
+    renewal_ref = (refreshed_record.references or {}).get("paper_risk_policy_renewal")
+    assert isinstance(renewal_ref, dict) and renewal_ref["status"] == "not_due"
+
+    # Second pass while validity is above threshold makes zero HTTP calls at all.
+    world.seen_http.clear()
+    assert _reconcile_paper_enrollment_once() == 0
     assert world.seen_http == []
 
     # CapitalPool, PersonaCapitalBinding, and RuntimeBinding are completely unchanged.
@@ -1245,3 +1256,276 @@ def test_p4_risk_policy_gate_enforced_without_drafter_and_replays_existing_appro
         for owner, method, path in world.seen_http
         if method != "GET"
     ] == []
+
+
+# ---------------------------------------------------------------------------
+# PAPER-TRADER-BOOK-RISK-RENEWAL-AND-GATE-WRITEBACK-20261206 (AC1 & AC2)
+# ---------------------------------------------------------------------------
+
+
+def test_reconcile_paper_enrollment_auto_renews_24h_expired_servant_paper_book_approval_and_admits_order(
+    servant_paper_world: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AC1 & AC2: _reconcile_paper_enrollment_once skips strategy-pool enrollment
+    (0 refusals/day) while renewing expiring and 24h-expired apv-risk-renew P-4
+    approvals on active provisioned trader_servant_paper_book records so
+    PaperExecutionAlgorithm.EvaluateOrderRiskGate admits orders without
+    policy_approval_expired."""
+    import datetime as _stdlib_datetime
+    import gc
+    from datetime import timedelta
+    from services.execution.lean_runtime.paper_runtime import PaperExecutionAlgorithm
+
+    world = servant_paper_world
+    real_datetime = datetime
+
+    class _SimClock:
+        def __init__(self) -> None:
+            self.offset = timedelta(0)
+            self.base = real_datetime.now(timezone.utc)
+
+        @property
+        def now(self) -> datetime:
+            return self.base + self.offset
+
+        def advance(self, **kwargs: Any) -> None:
+            self.offset += timedelta(**kwargs)
+
+    sim_clock = _SimClock()
+
+    class _Meta(type):
+        def __instancecheck__(cls, obj: Any) -> bool:
+            return isinstance(obj, real_datetime)
+
+    class _FakeDatetime(real_datetime, metaclass=_Meta):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            current = sim_clock.now
+            return current.astimezone(tz) if tz else current.replace(tzinfo=None)
+
+        @classmethod
+        def utcnow(cls) -> datetime:
+            return cls.now(timezone.utc).replace(tzinfo=None)
+
+    monkeypatch.setattr(_stdlib_datetime, "datetime", _FakeDatetime)
+    repo_prefix = str(ROOT)
+    for namespace in [
+        obj
+        for obj in gc.get_objects()
+        if isinstance(obj, dict) and obj.get("datetime") is real_datetime
+    ]:
+        if str(namespace.get("__file__") or "").startswith(repo_prefix):
+            monkeypatch.setitem(namespace, "datetime", _FakeDatetime)
+
+    # Re-issue longer-lived dev paper principals so simulated 48h clock advance stays authenticated.
+    monkeypatch.setattr(issuer, "TTL_SECONDS", 96 * 60 * 60)
+    reissued = issuer.issue_environment(
+        {
+            "PANTHEON_ENV": "dev",
+            "PANTHEON_DEV_BFF_TENANT_ID": TENANT,
+            "PANTHEON_DEV_PAPER_PRINCIPALS_AUTHORIZED": "true",
+            "PANTHEON_DEV_BFF_JWT_SECRET": "g" * 40,
+            "PANTHEON_DEV_BFF_JWT_ISSUER": "iss-test",
+            "PANTHEON_DEV_BFF_JWT_AUDIENCE": "aud-test",
+        }
+    )
+    for env_key in (
+        "CAPITAL_GOVERNANCE_SERVICE_TOKEN",
+        "PANTHEON_PERSONA_GOVERNANCE_SERVICE_TOKEN",
+        "PANTHEON_PERSONA_ENROLLMENT_PROPOSER_TOKEN",
+    ):
+        monkeypatch.setenv(env_key, reissued[env_key])
+
+    publish_calls: List[Tuple[str, str]] = []
+    orig_publish = PersonaPoolPublisher.publish
+
+    def _spy_publish(self: PersonaPoolPublisher, **kwargs: Any) -> Dict[str, Any]:
+        publish_calls.append((str(kwargs.get("tenant_id")), str(kwargs.get("persona_id"))))
+        return orig_publish(self, **kwargs)
+
+    monkeypatch.setattr(PersonaPoolPublisher, "publish", _spy_publish)
+
+    # T+0: Provision trader servant paper book -> initial P-4 apv-risk-profile-* approval.
+    book = ensure_trader_paper_book(
+        TENANT,
+        SERVANT_PERSONA,
+        requested_by="trader-user-1",
+        agora_user_id="trader-user-1",
+        persona_record=world.persona_owner.get_persona(SERVANT_PERSONA),
+        persona_write_owner=world.persona_owner,
+        runtime_client=world.rm_client,
+    )
+    pool_id = book["capital_pool_id"]
+    first_approval_id = book["risk_policy_resolution"]["profile_mapping_approval_id"]
+    assert first_approval_id.startswith("apv-risk-profile-")
+    ledger_key = f"trader-paper-book:{TENANT}:{SERVANT_PERSONA}"
+
+    # T+0 reconcile: approval is fresh -> not_due, 0 renewals, 0 strategy-pool publishes.
+    assert _reconcile_paper_enrollment_once() == 0
+    assert publish_calls == []
+    assert (world.provisioning_store.get(TENANT, ledger_key).references or {})[
+        "paper_risk_policy_renewal"
+    ]["status"] == "not_due"
+
+    # T+17h: fewer than 8h remain -> _reconcile_paper_enrollment_once renews to apv-risk-renew-*.
+    sim_clock.advance(hours=17)
+    assert _reconcile_paper_enrollment_once() == 1
+    assert publish_calls == []
+    assert "paper_enrollment" not in (
+        world.provisioning_store.get(TENANT, ledger_key).references or {}
+    )
+    second_approval_id = world.cap_main.pool_store.get(pool_id).metadata["profile_mapping_approval_id"]
+    assert second_approval_id.startswith("apv-risk-renew-")
+    assert second_approval_id != first_approval_id
+
+    # T+42h (+25h after renewal): the 24h apv-risk-renew-* approval has NOW EXPIRED.
+    sim_clock.advance(hours=25)
+    algo = PaperExecutionAlgorithm(
+        initial_cash=10_000_000.0,
+        deployment_stage="paper",
+        capital_pool_id=pool_id,
+        risk_policy=None,
+        risk_policy_id=None,
+        capital_pool_reader=lambda pid: (
+            world.cap_main.pool_store.get(pid).to_dict()
+            if world.cap_main.pool_store.get(pid) is not None
+            else None
+        ),
+    )
+    expired_verdict = algo.EvaluateOrderRiskGate(
+        symbol="2330.TW",
+        side="buy",
+        quantity=100,
+        price=600.0,
+        instrument_id="eq:2330",
+    )
+    assert expired_verdict["accepted"] is False
+    assert expired_verdict["reason"] == "risk_policy_unavailable"
+    assert "policy_approval_expired" in str(expired_verdict.get("available") or "")
+
+    # Next reconcile pass automatically renews the expired apv-risk-renew-* approval.
+    assert _reconcile_paper_enrollment_once() == 1
+    assert publish_calls == []
+    assert world.persona_owner.seed_calls == []
+    assert world.persona_owner.advance_calls == []
+    assert world.persona_owner.harness_calls == []
+    third_approval_id = world.cap_main.pool_store.get(pool_id).metadata["profile_mapping_approval_id"]
+    assert third_approval_id.startswith("apv-risk-renew-")
+    assert third_approval_id != second_approval_id
+    renewal_ref = (world.provisioning_store.get(TENANT, ledger_key).references or {})[
+        "paper_risk_policy_renewal"
+    ]
+    assert renewal_ref["status"] == "renewed"
+    assert renewal_ref["approval_id"] == third_approval_id
+
+    # EvaluateOrderRiskGate now admits subsequent paper orders without policy_approval_expired.
+    admitted_verdict = algo.EvaluateOrderRiskGate(
+        symbol="2330.TW",
+        side="buy",
+        quantity=100,
+        price=600.0,
+        instrument_id="eq:2330",
+    )
+    assert admitted_verdict["accepted"] is True, admitted_verdict
+    assert admitted_verdict["risk_status"] == "succeeded"
+
+    # Subsequent tick while above threshold does zero HTTP calls and zero renewals.
+    world.seen_http.clear()
+    assert _reconcile_paper_enrollment_once() == 0
+    assert world.seen_http == []
+
+
+def test_reconcile_paper_enrollment_uses_active_generation_pool_and_repairs_on_redraft_requested(
+    servant_paper_world: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify two edge cases for servant paper book renewal in _reconcile_paper_enrollment_once:
+    1. A generation-2 trader_servant_paper_book row resolves its active generation's capital_pool_id
+       from record.result/book_generation (never stale generation-1 ids).
+    2. When renew_paper_risk_policy_approval returns redraft_requested, the reconcile step invokes
+       coordinator.repair_paper_pool_risk_policy for that exact pool while keeping strategy-pool
+       enrollment skipped."""
+    from services.control_plane.bff.personas.trader_paper_book import (
+        trader_paper_book_generation_ids,
+    )
+
+    world = servant_paper_world
+    gen2_ids = trader_paper_book_generation_ids(TENANT, SERVANT_PERSONA, 2)
+    gen1_ids = trader_paper_book_generation_ids(TENANT, SERVANT_PERSONA, 1)
+    assert gen2_ids.capital_pool_id != gen1_ids.capital_pool_id
+
+    starting = resolve_trader_paper_starting_capital(as_of="2026-12-06T00:00:00Z")
+    rec = trader_paper_book_provisioning_record(
+        TENANT,
+        SERVANT_PERSONA,
+        requested_by="trader-user-1",
+        starting_capital=starting,
+        created_at="2026-12-06T00:00:00Z",
+    )
+    reserved, _ = world.provisioning_store.reserve(
+        tenant_id=rec.tenant_id,
+        idempotency_key=rec.idempotency_key,
+        request_hash=rec.request_hash,
+        normalized_name=rec.normalized_name,
+        persona_id=rec.persona_id,
+        request_payload=rec.request_payload,
+    )
+    leased = world.provisioning_store.acquire(
+        reserved.tenant_id,
+        reserved.idempotency_key,
+        lease_owner="seed-gen2",
+        lease_seconds=180,
+    )
+    assert leased is not None
+    leased.state = "succeeded"
+    leased.current_step = "trader_paper_book_provisioned"
+    leased.result = {
+        "status": "trader_paper_book_provisioned",
+        "book_kind": "trader_servant_paper_book",
+        "capital_pool_id": gen2_ids.capital_pool_id,
+        "book_generation": 2,
+    }
+    leased.references["book_generation"] = {"generation": 2}
+    world.provisioning_store.release(leased, lease_owner="seed-gen2", lease_seconds=180)
+
+    renew_calls: List[str] = []
+    repair_calls: List[str] = []
+
+    def _fake_renew(self: PersonaProvisioningCoordinator, **kwargs: Any) -> Dict[str, Any]:
+        renew_calls.append(str(kwargs.get("pool_id") or ""))
+        return {
+            "status": "redraft_requested",
+            "capital_pool_id": kwargs["pool_id"],
+            "approval_id": "apv-risk-renew-old",
+            "reason": "approved policy no longer validates",
+        }
+
+    def _fake_repair(self: PersonaProvisioningCoordinator, **kwargs: Any) -> Dict[str, Any]:
+        repair_calls.append(str(kwargs.get("capital_pool_id") or ""))
+        return {
+            "after_resolution": {
+                "resolved": True,
+                "profile_mapping_approval_id": "apv-risk-profile-repaired-gen2",
+            },
+            "approval_renewal": {
+                "status": "renewed",
+                "approval_expires_at": "2026-12-07T12:00:00Z",
+            },
+            "owner_decision_request": {
+                "governance_proposal_status": "decided_approved_by_automated_gate",
+            },
+        }
+
+    monkeypatch.setattr(PersonaProvisioningCoordinator, "renew_paper_risk_policy_approval", _fake_renew)
+    monkeypatch.setattr(PersonaProvisioningCoordinator, "repair_paper_pool_risk_policy", _fake_repair)
+
+    assert _reconcile_paper_enrollment_once() == 1
+    assert renew_calls == [gen2_ids.capital_pool_id]
+    assert repair_calls == [gen2_ids.capital_pool_id]
+    stored = world.provisioning_store.get(TENANT, rec.idempotency_key)
+    assert stored is not None
+    assert "paper_enrollment" not in (stored.references or {})
+    ref = (stored.references or {})["paper_risk_policy_renewal"]
+    assert ref["status"] == "renewed"
+    assert ref["approval_id"] == "apv-risk-profile-repaired-gen2"
