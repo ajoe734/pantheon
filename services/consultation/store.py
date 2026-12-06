@@ -4,9 +4,11 @@ import json
 import os
 import re
 import threading
+import urllib.parse
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Type
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Type
 
 from services.foundation import EventEnvelope, JsonlOutboxStore, OutboxRecord, TraceContext
 from services.foundation.types import ActorRef as FoundationActorRef
@@ -29,6 +31,240 @@ CONSULTATION_SERVICE_ACTOR_ID = "consultation-svc"
 MEETING_OPERATOR_REVIEW_NOTE_MAX_CHARS = 2000
 MEETING_OPERATOR_REVIEW_MAX_BYTES = 16384
 _PG_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+FAILED_CHAIR_REVIEW_REASON = "invalid_review_criterion_or_evidence"
+MAX_FAILED_CHAIR_REVIEW_LOOKUP_KEYS = 200
+_SAFE_REVIEW_CODE_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+_FailedChairReviewKey = Tuple[str, str, str, str, str, int]
+
+
+def _timestamp_sort_key(value: Any) -> Tuple[int, str]:
+    text = value.strip() if isinstance(value, str) else ""
+    if not text:
+        return (0, "")
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return (1, parsed.astimezone(timezone.utc).isoformat(timespec="microseconds"))
+    except ValueError:
+        return (0, text[:64])
+
+
+def _clean_review_code(value: Any, *, allow_none: bool = False) -> Tuple[bool, Optional[str]]:
+    if value is None:
+        return (True, None) if allow_none else (False, None)
+    if not isinstance(value, str):
+        return (False, None)
+    text = value.strip()
+    if not text:
+        return (True, None) if allow_none else (False, None)
+    if _SAFE_REVIEW_CODE_RE.fullmatch(text) is None:
+        return (False, None)
+    return (True, text)
+
+
+def _failed_chair_review_href(reviewing_meeting_id: str, action_id: str) -> str:
+    return (
+        f"/management/meetings/{urllib.parse.quote(reviewing_meeting_id, safe='')}"
+        f"?action={urllib.parse.quote(action_id, safe='')}"
+    )
+
+
+def extract_meeting_chair_review_index_entries(
+    meeting: Mapping[str, Any],
+) -> Tuple[List[Tuple[_FailedChairReviewKey, Dict[str, Any]]], List[Tuple[_FailedChairReviewKey, Tuple[Any, ...]]]]:
+    """Extract unambiguously bound failed and effective chair review entries from one stored meeting.
+
+    Read-only projection over existing owner rows (JSONL/Postgres). Ambiguous,
+    index-only, non-submitted, non-integer-revision, missing-series, or
+    recovered/effective rows never produce a failed-review entry.
+    """
+    if not isinstance(meeting, Mapping):
+        return [], []
+    status = str(meeting.get("status") or "").strip().lower()
+    if status not in {"closed", "completed"}:
+        return [], []
+    reviewing_meeting_id = meeting.get("meeting_id")
+    if not isinstance(reviewing_meeting_id, str) or not reviewing_meeting_id.strip() or len(reviewing_meeting_id.strip()) > 256:
+        return [], []
+    reviewing_meeting_id = reviewing_meeting_id.strip()
+    raw_tenant = meeting.get("tenant_id")
+    tenant_id = raw_tenant.strip() if isinstance(raw_tenant, str) and raw_tenant.strip() else "default"
+    if len(tenant_id) > 256:
+        return [], []
+
+    series = meeting.get("meeting_series")
+    if not isinstance(series, Mapping):
+        return [], []
+    series_type = series.get("meeting_type")
+    series_subject = series.get("subject_ref")
+    if (
+        not isinstance(series_type, str)
+        or not series_type.strip()
+        or len(series_type.strip()) > 64
+        or not isinstance(series_subject, str)
+        or not series_subject.strip()
+        or len(series_subject.strip()) > 256
+    ):
+        return [], []
+    series_type = series_type.strip()
+    series_subject = series_subject.strip()
+
+    synthesis = meeting.get("synthesis")
+    prior_actions = meeting.get("prior_actions")
+    if not isinstance(synthesis, Mapping) or not isinstance(prior_actions, list) or not prior_actions:
+        return [], []
+
+    pa_by_id: Dict[str, List[Mapping[str, Any]]] = {}
+    for pa in prior_actions:
+        if not isinstance(pa, Mapping):
+            continue
+        aid = pa.get("action_id")
+        if isinstance(aid, str) and aid.strip():
+            pa_by_id.setdefault(aid.strip(), []).append(pa)
+
+    closed_at = meeting.get("closed_at")
+    created_at = meeting.get("created_at")
+    reviewed_at_raw = (
+        closed_at.strip()
+        if isinstance(closed_at, str) and closed_at.strip()
+        else (created_at.strip() if isinstance(created_at, str) and created_at.strip() else None)
+    )
+    reviewed_at = reviewed_at_raw[:64] if reviewed_at_raw else None
+    sort_key = (
+        _timestamp_sort_key(closed_at if isinstance(closed_at, str) and closed_at.strip() else created_at),
+        _timestamp_sort_key(created_at),
+        reviewing_meeting_id,
+    )
+
+    effective_action_ids: set[str] = set()
+    effective_entries: List[Tuple[_FailedChairReviewKey, Tuple[Any, ...]]] = []
+    raw_action_reviews = synthesis.get("action_reviews")
+    if isinstance(raw_action_reviews, list):
+        for rev in raw_action_reviews:
+            if not isinstance(rev, Mapping):
+                continue
+            aid = rev.get("action_id")
+            if not isinstance(aid, str) or not aid.strip():
+                continue
+            aid = aid.strip()
+            effective_action_ids.add(aid)
+            if rev.get("decision") not in {"accept", "return"}:
+                continue
+            pa_entries = pa_by_id.get(aid, [])
+            if len(pa_entries) != 1:
+                continue
+            pa = pa_entries[0]
+            origin_mid = pa.get("meeting_id")
+            if not isinstance(origin_mid, str) or not origin_mid.strip() or origin_mid.strip() == reviewing_meeting_id:
+                continue
+            sub_rev = rev.get("submitted_revision")
+            pa_rev = pa.get("revision")
+            eff_rev = (
+                sub_rev
+                if type(sub_rev) is int and sub_rev >= 0
+                else (pa_rev if type(pa_rev) is int and pa_rev >= 0 else None)
+            )
+            if eff_rev is not None:
+                effective_entries.append(
+                    ((tenant_id, aid, origin_mid.strip(), series_type, series_subject, eff_rev), sort_key)
+                )
+
+    raw_recoveries = meeting.get("action_review_recoveries")
+    if isinstance(raw_recoveries, list):
+        for rec in raw_recoveries:
+            if isinstance(rec, Mapping) and isinstance(rec.get("action_id"), str) and rec["action_id"].strip():
+                effective_action_ids.add(rec["action_id"].strip())
+
+    raw_rejected = synthesis.get("rejected_actions")
+    if not isinstance(raw_rejected, list) or not raw_rejected:
+        return [], effective_entries
+
+    rej_by_id: Dict[str, List[Mapping[str, Any]]] = {}
+    for rej in raw_rejected:
+        if not isinstance(rej, Mapping):
+            continue
+        aid = rej.get("action_id")
+        if isinstance(aid, str) and aid.strip():
+            rej_by_id.setdefault(aid.strip(), []).append(rej)
+
+    failed_entries: List[Tuple[_FailedChairReviewKey, Dict[str, Any]]] = []
+    for aid, rej_entries in rej_by_id.items():
+        if len(aid) > 256 or aid in effective_action_ids:
+            continue
+        pa_entries = pa_by_id.get(aid, [])
+        if len(pa_entries) != 1:
+            continue
+        pa = pa_entries[0]
+        if pa.get("ticket_id") is not None and str(pa.get("ticket_id")).strip() != aid:
+            continue
+        if pa.get("tenant_id") is not None and str(pa.get("tenant_id")).strip() != tenant_id:
+            continue
+        if pa.get("meeting_type") is not None and str(pa.get("meeting_type")).strip() != series_type:
+            continue
+        if pa.get("subject_ref") is not None and str(pa.get("subject_ref")).strip() != series_subject:
+            continue
+        origin_mid = pa.get("meeting_id")
+        if (
+            not isinstance(origin_mid, str)
+            or not origin_mid.strip()
+            or len(origin_mid.strip()) > 256
+            or origin_mid.strip() == reviewing_meeting_id
+        ):
+            continue
+        origin_mid = origin_mid.strip()
+        if pa.get("state") != "submitted":
+            continue
+        revision = pa.get("revision")
+        if type(revision) is not int or revision < 0:
+            continue
+
+        pairs: set[Tuple[str, Optional[str]]] = set()
+        valid_group = True
+        for entry in rej_entries:
+            if "index" in entry:
+                valid_group = False
+                break
+            reason_ok, reason = _clean_review_code(entry.get("reason"), allow_none=False)
+            if not reason_ok or reason != FAILED_CHAIR_REVIEW_REASON:
+                valid_group = False
+                break
+            detail_ok, detail = _clean_review_code(entry.get("detail"), allow_none=True)
+            if not detail_ok:
+                valid_group = False
+                break
+            pairs.add((reason, detail))
+        if not valid_group or len(pairs) != 1:
+            continue
+        reason, detail = next(iter(pairs))
+        ref: Dict[str, Any] = {
+            "action_id": aid,
+            "origin_meeting_id": origin_mid,
+            "reviewing_meeting_id": reviewing_meeting_id,
+            "reviewing_meeting_href": _failed_chair_review_href(reviewing_meeting_id, aid),
+            "submitted_revision": revision,
+            "reason": reason,
+            "detail": detail,
+            "reviewed_at": reviewed_at,
+        }
+        key: _FailedChairReviewKey = (
+            tenant_id,
+            aid,
+            origin_mid,
+            series_type,
+            series_subject,
+            revision,
+        )
+        failed_entries.append((key, {"ref": ref, "sort_key": sort_key}))
+
+    return failed_entries, effective_entries
+
+
+def extract_meeting_failed_chair_reviews(
+    meeting: Mapping[str, Any],
+) -> List[Tuple[_FailedChairReviewKey, Dict[str, Any]]]:
+    failed_entries, _effective_entries = extract_meeting_chair_review_index_entries(meeting)
+    return failed_entries
 
 
 def _validate_meeting_operator_review_write(
@@ -127,6 +363,10 @@ class ConsultationStore:
         self._meetings: Dict[str, Dict[str, Any]] = {}
         self._meeting_schedules: Dict[str, Dict[str, Any]] = {}
         self._meeting_action_reviews: Dict[Tuple[str, ...], Dict[str, Any]] = {}
+        self._failed_chair_reviews_by_key: Dict[_FailedChairReviewKey, Dict[str, Dict[str, Any]]] = {}
+        self._failed_chair_review_keys_by_meeting: Dict[str, List[_FailedChairReviewKey]] = {}
+        self._effective_chair_reviews_by_key: Dict[_FailedChairReviewKey, Dict[str, Tuple[Any, ...]]] = {}
+        self._effective_chair_review_keys_by_meeting: Dict[str, List[_FailedChairReviewKey]] = {}
         self._meeting_refusals: Dict[str, Dict[str, Any]] = {}
         self._last_lifecycle_event_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._pending_meeting_reviews: Dict[str, Dict[str, Any]] = {}
@@ -240,6 +480,7 @@ class ConsultationStore:
             self._handoffs[record_id] = _model_from_data(ConsultGateHandoff, payload)
         elif record_type == "persona_meeting":
             self._meetings[record_id] = _model_copy(payload)
+            self._index_meeting_failed_chair_reviews(record_id, payload)
         elif record_type == "meeting_schedule":
             self._meeting_schedules[record_id] = _model_copy(payload)
             # Cadence has one slot per chair/type; review progress belongs to
@@ -547,6 +788,144 @@ class ConsultationStore:
     def list_meetings(self) -> List[Dict[str, Any]]:
         return [_model_copy(meeting) for meeting in self._meetings.values()]
 
+    def _index_meeting_failed_chair_reviews(self, meeting_id: str, payload: Mapping[str, Any]) -> None:
+        for old_key in self._failed_chair_review_keys_by_meeting.pop(meeting_id, []):
+            bucket = self._failed_chair_reviews_by_key.get(old_key)
+            if bucket is not None:
+                bucket.pop(meeting_id, None)
+                if not bucket:
+                    self._failed_chair_reviews_by_key.pop(old_key, None)
+        for old_key in self._effective_chair_review_keys_by_meeting.pop(meeting_id, []):
+            bucket = self._effective_chair_reviews_by_key.get(old_key)
+            if bucket is not None:
+                bucket.pop(meeting_id, None)
+                if not bucket:
+                    self._effective_chair_reviews_by_key.pop(old_key, None)
+
+        failed_entries, effective_entries = extract_meeting_chair_review_index_entries(payload)
+        if failed_entries:
+            keys: List[_FailedChairReviewKey] = []
+            for key, entry in failed_entries:
+                self._failed_chair_reviews_by_key.setdefault(key, {})[meeting_id] = entry
+                keys.append(key)
+            self._failed_chair_review_keys_by_meeting[meeting_id] = keys
+        if effective_entries:
+            eff_keys: List[_FailedChairReviewKey] = []
+            for key, sort_key in effective_entries:
+                self._effective_chair_reviews_by_key.setdefault(key, {})[meeting_id] = sort_key
+                eff_keys.append(key)
+            self._effective_chair_review_keys_by_meeting[meeting_id] = eff_keys
+
+    def get_latest_failed_chair_review(
+        self,
+        *,
+        tenant_id: str,
+        action_id: str,
+        origin_meeting_id: str,
+        meeting_type: str,
+        subject_ref: str,
+        submitted_revision: int,
+    ) -> Optional[Dict[str, Any]]:
+        """Direct O(1) by-key lookup of the latest unrecorded failed chair review for one submitted revision."""
+        if (
+            type(submitted_revision) is not int
+            or submitted_revision < 0
+            or not all(
+                isinstance(val, str) and val.strip()
+                for val in (tenant_id, action_id, origin_meeting_id, meeting_type, subject_ref)
+            )
+        ):
+            return None
+        key: _FailedChairReviewKey = (
+            tenant_id.strip(),
+            action_id.strip(),
+            origin_meeting_id.strip(),
+            meeting_type.strip(),
+            subject_ref.strip(),
+            submitted_revision,
+        )
+        with self._lock:
+            candidates = self._failed_chair_reviews_by_key.get(key)
+            if not candidates:
+                return None
+            best = max(candidates.values(), key=lambda entry: entry["sort_key"])
+            effective = self._effective_chair_reviews_by_key.get(key)
+            if effective and max(effective.values()) >= best["sort_key"]:
+                return None
+            return _model_copy(best["ref"])
+
+    def get_meeting_failed_chair_reviews(
+        self,
+        *,
+        tenant_id: str,
+        meeting_id: str,
+    ) -> List[Dict[str, Any]]:
+        """Return historical failed chair review attempts recorded by one stored meeting."""
+        clean_tenant = tenant_id.strip() if isinstance(tenant_id, str) else ""
+        clean_meeting = meeting_id.strip() if isinstance(meeting_id, str) else ""
+        if not clean_tenant or not clean_meeting:
+            return []
+        with self._lock:
+            keys = self._failed_chair_review_keys_by_meeting.get(clean_meeting) or []
+            out: List[Dict[str, Any]] = []
+            for key in keys:
+                if key[0] != clean_tenant:
+                    continue
+                bucket = self._failed_chair_reviews_by_key.get(key)
+                if not bucket:
+                    continue
+                entry = bucket.get(clean_meeting)
+                if entry is not None:
+                    out.append(_model_copy(entry["ref"]))
+            return out
+
+    def lookup_failed_chair_reviews(
+        self,
+        *,
+        tenant_id: str,
+        queries: Sequence[Mapping[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """Bounded by-key batch lookup of latest failed chair reviews for one tenant."""
+        if len(queries) > MAX_FAILED_CHAIR_REVIEW_LOOKUP_KEYS:
+            raise ValueError(f"At most {MAX_FAILED_CHAIR_REVIEW_LOOKUP_KEYS} lookup keys are allowed")
+        seen: set[_FailedChairReviewKey] = set()
+        results: List[Dict[str, Any]] = []
+        with self._lock:
+            for item in queries:
+                if not isinstance(item, Mapping):
+                    continue
+                rev = item.get("submitted_revision")
+                if type(rev) is not int or rev < 0:
+                    continue
+                action_id = str(item.get("action_id") or "").strip()
+                origin_meeting_id = str(item.get("origin_meeting_id") or "").strip()
+                meeting_type = str(item.get("meeting_type") or "").strip()
+                subject_ref = str(item.get("subject_ref") or "").strip()
+                if not (action_id and origin_meeting_id and meeting_type and subject_ref):
+                    continue
+                key: _FailedChairReviewKey = (
+                    tenant_id.strip(),
+                    action_id,
+                    origin_meeting_id,
+                    meeting_type,
+                    subject_ref,
+                    rev,
+                )
+                if key in seen:
+                    continue
+                seen.add(key)
+                found = self.get_latest_failed_chair_review(
+                    tenant_id=tenant_id,
+                    action_id=action_id,
+                    origin_meeting_id=origin_meeting_id,
+                    meeting_type=meeting_type,
+                    subject_ref=subject_ref,
+                    submitted_revision=rev,
+                )
+                if found is not None:
+                    results.append(found)
+        return results
+
     def put_meeting_schedule(self, schedule_entry: Dict[str, Any]) -> None:
         tenant_id = str(schedule_entry.get("tenant_id") or "default")
         persona_id = str(schedule_entry["persona_id"])
@@ -659,6 +1038,10 @@ class PostgresConsultationStore(ConsultationStore):
         self._meetings: Dict[str, Dict[str, Any]] = {}
         self._meeting_schedules: Dict[str, Dict[str, Any]] = {}
         self._meeting_action_reviews: Dict[Tuple[str, ...], Dict[str, Any]] = {}
+        self._failed_chair_reviews_by_key: Dict[_FailedChairReviewKey, Dict[str, Dict[str, Any]]] = {}
+        self._failed_chair_review_keys_by_meeting: Dict[str, List[_FailedChairReviewKey]] = {}
+        self._effective_chair_reviews_by_key: Dict[_FailedChairReviewKey, Dict[str, Tuple[Any, ...]]] = {}
+        self._effective_chair_review_keys_by_meeting: Dict[str, List[_FailedChairReviewKey]] = {}
         self._meeting_refusals: Dict[str, Dict[str, Any]] = {}
         self._last_lifecycle_event_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._pending_meeting_reviews: Dict[str, Dict[str, Any]] = {}
@@ -774,6 +1157,10 @@ class PostgresConsultationStore(ConsultationStore):
         self._meetings.clear()
         self._meeting_schedules.clear()
         self._meeting_action_reviews.clear()
+        self._failed_chair_reviews_by_key.clear()
+        self._failed_chair_review_keys_by_meeting.clear()
+        self._effective_chair_reviews_by_key.clear()
+        self._effective_chair_review_keys_by_meeting.clear()
         self._meeting_refusals.clear()
         self._last_lifecycle_event_by_key.clear()
         self._next_sequence_no = 1

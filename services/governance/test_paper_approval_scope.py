@@ -1204,7 +1204,8 @@ def test_empty_pool_envelope_must_continue_the_approved_previous_envelope():
 
 RISK_CLAUSE = ";risk_policy=paper_pool;risk_proposer=" + PROPOSER
 _LOW_POLICY = {"risk_policy_id": "rp-pool", "version": "2.0", "gross_limit": 1.0, "net_limit": 1.0,
-               "max_leverage": 1.0, "max_single_name_weight": 0.20, "min_cash_reserve_pct": 0.10}
+               "max_leverage": 1.0, "max_single_name_weight": 0.20, "min_cash_reserve_pct": 0.10,
+               "drawdown_actions": {"warn": 0.04, "risk_off": 0.08}}
 
 
 def _risk_decision(policy=None, **overrides):
@@ -1245,6 +1246,12 @@ def test_risk_policy_in_bounds_draft_verifies_and_identity_is_admitted(tmp_path)
     ({"gross_limit": 2.5}, "gross_limit"),
     ({"max_leverage": 2.5}, "max_leverage"),
     ({"max_leverage": None}, "max_leverage"),
+    ({"drawdown_actions": None}, "drawdown_actions"),
+    ({"drawdown_actions": {"warn": 0.06, "risk_off": 0.08}}, "drawdown_actions.warn"),
+    ({"drawdown_actions": {"warn": 0.04, "risk_off": 0.12}}, "drawdown_actions.risk_off"),
+    ({"drawdown_actions": {"warn": 0.08, "risk_off": 0.08}}, "drawdown_actions"),
+    ({"drawdown_actions": {"warn": 0.04}}, "drawdown_actions.risk_off"),
+    ({"drawdown_actions": {"warn": 5, "risk_off": 10}}, "drawdown_actions.warn"),
 ])
 def test_risk_policy_out_of_bounds_or_incomplete_names_the_failing_field(patch, named):
     policy = {**_LOW_POLICY, **patch}

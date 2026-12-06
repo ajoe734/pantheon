@@ -133,7 +133,17 @@ def env(monkeypatch) -> Iterator[Dict[str, Any]]:
 
 def _serve(env: Dict[str, Any], name: str, rows: Any) -> _Source:
     envvar, path = _SOURCE_ENVS[name]
-    src = _Source(path, rows if callable(rows) else (lambda _q: rows))
+    def filtered(q):
+        if callable(rows):
+            return rows(q)
+        records = rows if isinstance(rows, list) else next(v for v in rows.values() if isinstance(v, list))
+        state = (q.get("status") or [""])[0]
+        if state:
+            records = [r for r in records if str(r.get("status") or "").lower() == state.lower()]
+        if name in {"training_session", "research_orchestrator"} and "limit" in q:
+            records = records[:int(q["limit"][0])]
+        return records
+    src = _Source(path, filtered)
     env["closers"].append(src.close)
     env["monkeypatch"].setenv(envvar, src.url)
     return src
@@ -304,3 +314,73 @@ def test_real_source_ingestion_at_hosted_size_is_reachable_and_totals_span_owner
     assert payload["counts"]["running_jobs"] == 18  # the seeded queued runs, found without paging the 9000
     assert shell_elapsed < 2.0
     print(f"SHELL_EVIDENCE full_list_s={full_elapsed:.3f} jobs={len(jobs)} shell_s={shell_elapsed:.3f}")
+
+
+def _historical_jobs(name, terminal_count=5000, active_count=3):
+    from services.control_plane.bff.tests.test_bff_jobs_newest_first import (
+        _real_worker_gateway_row, _real_orchestrator_run_row, _real_policy_learning_row,
+    )
+    def record(index, status):
+        key = f"{name}-{index:05d}"
+        if name == "research_worker_gateway":
+            return _real_worker_gateway_row(key, created_at="2026-12-04T01:00:00Z", status=status)
+        if name == "research_orchestrator":
+            return _real_orchestrator_run_row(key, created_at="2026-12-04T01:00:00Z", status=status)
+        if name == "policy_learning":
+            return _real_policy_learning_row(key, created_at="2026-12-04T01:00:00Z", status=status)
+        # Training preview-job durable row, including its actual requested_at sort key.
+        return {"job_id": key, "session_id": "ts-1", "tenant_id": "tenant-dev", "eval_id": f"teval-{index:05d}",
+                "status": status, "mode": "preview", "terminalize_session": False, "requested_by": "op-jobs-order",
+                "requested_at": "2026-11-01T00:00:00Z" if status == "completed" else "2026-12-04T01:00:00Z",
+                "client_requested_at": None, "attempt_count": 1, "max_attempts": 3, "retryable": True,
+                "idempotency_key": f"idem-{key}", "request_hash": f"request-hash-{key}",
+                "admission_evidence": {"sequence": index + 1, "checksum": f"admission-{key}"}}
+    return [record(i, "completed") for i in range(terminal_count)] + [
+        record(terminal_count + i, ("running", "in_progress", "queued")[i % 3]) for i in range(active_count)]
+
+
+def test_active_owner_queries_decode_no_terminal_history_and_repair_training_default_limit(env, monkeypatch):
+    from services.control_plane.bff.ports import job_read
+    decoded = []
+    extract = job_read._extract_list
+    monkeypatch.setattr(job_read, "_extract_list", lambda p: (decoded.extend(extract(p)), extract(p))[1])
+    servers = {}
+    old_counts = {}
+    for name in ("research_worker_gateway", "research_orchestrator", "training_session", "policy_learning"):
+        records = _historical_jobs(name)
+        def respond(q, records=records, name=name):
+            state = (q.get("status") or [""])[0]
+            result = [r for r in records if not state or r["status"] == state]
+            if name == "training_session":
+                result = sorted(result, key=lambda r: r["requested_at"])[:int((q.get("limit") or [50])[0])]
+            elif name == "research_orchestrator" and "limit" in q:
+                result = result[:int(q["limit"][0])]
+            return result
+        servers[name] = _serve(env, name, respond)
+        old_counts[name] = sum(r["status"] in {"running", "queued", "in_progress"} for r in respond({}))
+    _serve(env, "source_ingestion", lambda q: {"runs": [], "page_info": {"total": 0, "next_page_token": None}})
+    payload = _summary()
+    assert old_counts == {"research_worker_gateway": 3, "research_orchestrator": 3, "training_session": 0, "policy_learning": 3}
+    assert payload["counts"]["running_jobs"] == 12  # old 9; training's 3 new active rows were hidden by the oldest 50
+    assert payload["surfaces"]["running_jobs"]["status"] == "ok"
+    assert len(decoded) == 12 and all(r["status"] in {"running", "queued", "in_progress"} for r in decoded)
+    for name, src in servers.items():
+        queries = [parse_qs(urlparse(path).query) for path in src.requests]
+        assert {q["status"][0] for q in queries} == {"running", "in_progress", "queued"}
+        if name in {"training_session", "research_orchestrator"}:
+            assert all(q["limit"] == ["200"] for q in queries)
+
+
+@pytest.mark.parametrize("source", ["training_session", "research_orchestrator"])
+@pytest.mark.parametrize("active_count", [200, 201])
+def test_owner_at_limit_reports_partial_count(env, source, active_count):
+    _healthy_all(env)
+    records = _historical_jobs(source, terminal_count=5000, active_count=active_count)
+    for record in records[5000:]:
+        record["status"] = "running"
+    src = _serve(env, source, records)
+    payload = _summary()
+    surface = payload["surfaces"]["running_jobs"]
+    assert surface["status"] == "degraded"
+    assert surface["degraded_sources"][source] == "partial"
+    assert len(src.requests) == 3

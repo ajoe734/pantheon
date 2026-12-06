@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from services.research.tests.test_meeting_action_tickets import world  # noqa: F401  (owner fixture)
 from fastapi.testclient import TestClient
 
 from integrations.openclaw.persona_agent_sync import PERSONA_AGENT_TOOL_PROFILE
@@ -51,7 +52,8 @@ def action_system(system, tmp_path, monkeypatch):
     controller.owners._action_capability_owner = cap
     state = {"tickets": {ticket()["ticket_id"]: ticket()}, "notes": {}, "artifacts": {}, "commands": {}, "calls": [],
              "meetings": {}, "patch_outage": False, "lose_submit_reply": False, "consult_outage": False,
-             "notes_outage": False, "consult_status": 200, "consult_identities": []}
+             "notes_outage": False, "consult_status": 200, "consult_identities": [],
+             "allowed_consult_actors": {"persona:persona-cycle-test"}}
     # Consultation is a different owner: exercise its actual required-tenant and
     # service-token authenticator instead of accepting Research's tenant header.
     from services.consultation.auth import authenticate, ConsultationAuthError
@@ -83,7 +85,7 @@ def action_system(system, tmp_path, monkeypatch):
                     return
                 state["consult_identities"].append(identity)
                 assert identity.actor_type == "service"
-                assert identity.actor_id == "persona:persona-cycle-test"
+                assert identity.actor_id in state["allowed_consult_actors"]
                 assert identity.tenant_id == "tenant-a"
                 code = 503 if state["consult_outage"] else state["consult_status"]
                 self.reply(code, state["meetings"].get(self.path.rsplit("/", 1)[1], {}) if code == 200
@@ -445,7 +447,8 @@ def test_assigned_chair_strings_submit_through_consultation_identity(action_syst
     assert list(research["tickets"]) == [tid]
     assert len(research["notes"]) == len(research["commands"]) == 1
     assert next(iter(research["notes"].values()))["source_refs"][:6] == [
-        {"kind": "meeting_case_item", "artifact_id": ref} for ref in refs]
+        {"kind": "meeting_case_item", "artifact_id": ref, "checksum": "redacted-owner-case-digest",
+         "meeting_id": mid} for ref in refs]
     assert not packet["act"]["live_capital_side_effects"]
     calls = list(research["calls"])
     assert controller.consume_run(persona, "job-1", run(1)) == packet
@@ -800,7 +803,8 @@ def test_request_exact_human_input_and_resume_original_ticket(action_system):
         {"source_ref": missing_ref, "origin": "meeting_action", "reason": "meeting_source_not_resolved"}
     ]
     submitted_note_id = research["tickets"][tid]["evidence_refs"][0]["artifact_id"]
-    assert {"kind": "research_note", "artifact_id": human_nid} in research["notes"][submitted_note_id]["source_refs"]
+    assert any(isinstance(r, dict) and r.get("kind") == "research_note" and r.get("artifact_id") == human_nid
+               and r.get("checksum") for r in research["notes"][submitted_note_id]["source_refs"])
 
     # Step 5: Next decision cycle observes the submitted result on the original ticket and cites it.
     gateway["answer"] = {"proposals": [{"kind": "no_action", "reason": "Verified human-unblocked analysis supports keeping course",
@@ -1474,3 +1478,922 @@ def test_request_receipt_must_bind_trusted_recipient(action_system, monkeypatch)
     propose(gateway, ticket()["ticket_id"], "request_input", missing_requirement="Supply the licensed dated excerpt")
     packet = controller.consume_run(persona, "job-1", run(1))
     assert packet["persona_cycle"]["decisions"][0]["status"] == "unavailable"
+
+
+def test_owner_retirement_preserves_natural_original_correction_and_independent_work(world):
+    """Real Research HTTP/Postgres + ordinary Persona reads; no read-side duplicate classifier."""
+    from urllib.error import HTTPError
+    from services.persona.persona_cycle_controller import CycleOwners
+    from services.consultation.meeting_outputs import action_snapshot
+    import services.research.tests.test_meeting_action_tickets as rt
+
+    person, review_meeting = "persona-1", "mtg-original-correction-review"
+    target = {"persona_id": person, "tenant_id": "tenant-a", "lifecycle_state": "paper_owner"}
+    subject = "pool:" + person
+    original = rt.create(world, rt.assignment("original", owner=person, subject=subject))
+    oid = original["ticket_id"]
+    n1 = rt.note(world, original, actor=person, key="original-analysis")
+    submitted = rt.advance(rt.command(world, original, "submit", actor=person, evidence_refs=[n1]))
+    returned = rt.advance(rt.command(world, submitted, "return", actor="consultation-svc", roles=("service",),
+                                     reason="Reconcile the observations", review_source=review_meeting))
+    payload = rt.assignment(oid, owner=person, subject=subject)
+    payload["meeting_action"]["meeting_id"] = review_meeting
+    duplicate = rt.create(world, payload)
+    did = duplicate["ticket_id"]
+    # A legitimate second assignment can cite the same original; the reader must
+    # not independently suppress it even after the actual duplicate is retired.
+    payload["meeting_action"]["meeting_id"] = "mtg-independent-followup"
+    independent = rt.create(world, payload)
+    iid = independent["ticket_id"]
+    frozen_receipt = action_snapshot(duplicate)
+    before = copy.deepcopy(world[2]._tickets_store.get(oid))
+
+    def read():
+        ports = CycleOwners(None, None)
+        paths = []
+
+        def http(persona, path, *, method="GET", body=None):
+            assert method == "GET"
+            paths.append(path)
+            response = world[1].get(path, headers=rt.headers("persona-pool-cycle", ("service",), persona["tenant_id"]))
+            if response.status_code >= 400:
+                raise HTTPError(path, response.status_code, "isolated owner response", None, None)
+            return response.json()
+        ports._action_http = http
+        observed = ports.observe_meeting_actions(target, {})
+        assert "superseded_duplicates" not in observed
+        assert not any(path.startswith("/api/research/tickets/") for path in paths)
+        return observed
+
+    # Until the owner changes it, the historical duplicate is still open work.
+    first = {r["ticket_id"]: r for r in read()["runnable"]}
+    assert set(first) == {oid, did, iid}
+    assert first[oid]["state"] == "returned" and first[did]["state"] == "open"
+    retired = rt.advance(rt.retire(world, returned, duplicate))
+    assert action_snapshot(retired)["overdue"] is False
+    assert frozen_receipt["state"] == "open" and frozen_receipt["overdue"] is True
+    assert world[2]._tickets_store.get(oid) == before
+    for _ in range(2):
+        assert rt.advance(rt.retire(world, returned, duplicate)) == retired
+        rows = {r["ticket_id"]: r for r in read()["runnable"]}
+        assert set(rows) == {oid, iid}
+        assert rows[oid]["review_decision"]["reason"] == returned["review_decision"]["reason"]
+        assert rows[oid]["prior_submission"]["evidence_refs"][0]["artifact_id"] == n1["artifact_id"]
+    corrected = rt.note(world, returned, actor=person, key="corrected", body="Reconciled revision-matched evidence.")
+    resubmitted = rt.advance(rt.command(world, returned, "submit", actor=person, evidence_refs=[corrected]))
+    assert [r["ticket_id"] for r in read()["runnable"]] == [iid]
+    rt.advance(rt.command(world, resubmitted, "accept", actor="consultation-svc", roles=("service",),
+                          reason="Satisfies the original criterion", review_source="mtg-next-review"))
+    assert [r["ticket_id"] for r in read()["runnable"]] == [iid]
+    assert world[2]._tickets_store.get(did)["lifecycle_history"] == retired["lifecycle_history"]
+
+
+def hosted_return_sources():
+    """GET-only public owner projection; the live work is never mutated by these tests."""
+    from pathlib import Path
+    return json.loads((Path(__file__).resolve().parents[2] / 'docs/deployment/evidence/'
+        'PERSONA-MEETING-ACTION-RETURN-SOURCES-20261203/hosted-public-sources.json').read_text())
+
+
+@pytest.fixture
+def archived_search_owner(monkeypatch, tmp_path):
+    """Real installed Search service, evidence repository and strict JWT auth; local HTTP bridge.
+
+    Historical provenance comes from the three original GET receipts. The
+    ordinary positive is independently built as an ordinary business ``news``
+    record with ``access_scope=['research']`` (not literal ``public``) and
+    comparable natural-language text: content phrases confer neither test
+    status nor permission. Consultation needs no direct Source token.
+    """
+    from io import BytesIO
+    from pathlib import Path
+    from types import SimpleNamespace
+    from services.consultation import meeting_outputs as mo
+    from services.knowledge.evidence import EvidenceBundleBuilder, EvidenceItem, InMemoryEvidenceRepository
+    from services.search.filters import is_test_origin_record
+    from services.search.main import create_app as create_search_app
+    from services.source_ingestion.connectors import SourceRecord
+    import time
+    provenance = json.loads((Path(__file__).resolve().parents[2] / 'docs/deployment/evidence/'
+        'PERSONA-MEETING-ACTION-RETURN-SOURCES-20261203/archived-search-provenance.json').read_text())
+    repo = InMemoryEvidenceRepository()
+    builder = EvidenceBundleBuilder(repo)
+    items = []
+    text = 'Controlled research evidence for the deployed owner chain; compare the observed coverage.'
+    for row in [*provenance['owner_receipt']['rows'], {'source_id':'ko-ordinary-research',
+            'archived_bundle':'bundle-ordinary', 'connector_id':'research-desk',
+            'content_ref':'note:ordinary-research', 'source_type':'news'}]:
+        sid = row['source_id']
+        stype = row.get('source_type', 'internal_note')
+        source = SourceRecord(source_id='source-'+sid, connector_id=row['connector_id'],
+            source_type=stype, title='Coverage research', content_ref=row['content_ref'],
+            status='normalized', metadata={'tenant_id':'tenant-a','license_scope':'internal','access_scope':['research']})
+        evidence = EvidenceItem(evidence_item_id='evi-'+sid, source_id=source.source_id,
+            item_type='text_chunk', content_ref=row['content_ref'], citation_label=sid, body=text,
+            access_scope=['research'], metadata={'tenant_id':'tenant-a'})
+        bundle = builder.build_bundle(source_records=[source], evidence_items=[evidence],
+            summary=text, created_by='research-desk', evidence_bundle_id=row['archived_bundle'])
+        ko = builder.build_knowledge_object(knowledge_object_id=sid, source_record=source,
+            evidence_item=evidence, evidence_bundle=bundle, title=source.title, text=text,
+            metadata={'connector_id':row['connector_id'],'content_ref':row['content_ref']})
+        assert is_test_origin_record(ko, evidence, bundle) == (sid != 'ko-ordinary-research')
+        items.append({'item_id':'evidence:search_excerpt:'+sid, 'kind':'search_excerpt',
+            'source_owner':'search','source_id':sid,'evidence_bundle_id':ko.evidence_bundle_id,
+            'excerpt':text,'subject_fields':{}})
+    secret = 'isolated-search-owner-secret-0123456789'
+    monkeypatch.setenv('PANTHEON_SEARCH_AUTH_MODE', 'strict')
+    monkeypatch.setenv('PANTHEON_SEARCH_JWT_SECRET', secret)
+    monkeypatch.setenv('PANTHEON_SEARCH_BACKEND', 'jsonl')
+    monkeypatch.delenv('PANTHEON_SOURCE_INGEST_API_URL', raising=False)
+    monkeypatch.delenv('PANTHEON_SOURCE_INGEST_SERVICE_TOKEN', raising=False)
+    token = encode_jwt_hs256({'sub':'persona_cycle_controller','service':'persona_cycle_controller',
+        'roles':['researcher','persona_session'],'tenant_id':'tenant-a','allowed_tenants':['tenant-a'],
+        'access_scopes':['operator','research','public'],'exp':int(time.time())+600},secret=secret)
+
+    class _NoRankBackend:
+        def search(self, *args, **kwargs):
+            raise AssertionError('exact citation read must not run ranked search')
+        def record_query(self, *args, **kwargs):
+            raise AssertionError('exact citation read must not log ranked search queries')
+        def check_health(self):
+            return {'status':'ok','backend':'point_read_test'}
+
+    index_path = tmp_path / 'search-snapshots.jsonl'
+    app = create_search_app(
+        index_store_path=index_path,
+        evidence_store_path=tmp_path / 'unused-evidence.jsonl',
+        materialize_store_path=tmp_path / 'materialize.jsonl',
+        pipeline_store_path=tmp_path / 'pipeline.jsonl',
+        retrieval_backend=_NoRankBackend(),
+        evidence_repository=repo,
+    )
+    client = TestClient(app)
+    calls, faults = [], {}
+    original = mo.urllib.request.urlopen
+    def post(request, **kwargs):
+        if not request.full_url.startswith('http://search-owner.invalid/'):
+            return original(request, **kwargs)
+        path = urlsplit(request.full_url).path
+        if path == '/api/search/v2/query':
+            # Normal daily case-file search query is separate from archived citation resolution.
+            return BytesIO(b'{"retrieval_mode":"hybrid","results":[]}')
+        assert request.method == 'POST' and 0 < kwargs['timeout'] <= 10
+        assert path == '/api/search/v2/citations/resolve'
+        calls.append(request)
+        if faults.get('http'):
+            from urllib.error import HTTPError
+            raise HTTPError(request.full_url,faults['http'],'private upstream body',None,None)
+        response = client.post(path,content=request.data,headers=dict(request.header_items()))
+        if response.status_code != 200:
+            from urllib.error import HTTPError
+            raise HTTPError(request.full_url,response.status_code,'scoped search refusal',None,None)
+        return BytesIO(response.content)
+    monkeypatch.setattr(mo.urllib.request,'urlopen',post)
+    env = {'PANTHEON_SEARCH_API_URL':'http://search-owner.invalid',
+        'PERSONA_SEARCH_SERVICE_TOKEN':token,'PANTHEON_SEARCH_SERVICE_TOKEN':token}
+    for k,v in env.items():
+        monkeypatch.setenv(k,v)
+    return SimpleNamespace(env=env,items=items,calls=calls,faults=faults,repo=repo,
+        client=client,token=token,secret=secret,index_path=index_path,provenance=provenance)
+
+
+def test_archived_search_sources_checked_in_ordinary_observe_and_submission(action_system, archived_search_owner):
+    controller,gateway,owner,cap,research=action_system
+    persona=owner.list_json()[0]
+    raw,_=returned_ticket(research,persona['persona_id'])
+    old,new=local_review_sources(research,persona,raw)
+    source=archived_search_owner
+    controller.owners.env.update(source.env)
+    # Same three upstream identities used by both historical November 30 cases.
+    for meeting in (old,new):
+        meeting['case_file']['groups']['evidence']={'items':copy.deepcopy(source.items)}
+    before=copy.deepcopy(research['meetings'])
+    observed,=controller.owners.observe_meeting_actions(persona,{})['runnable']
+    review=observed['reviewer_sources']
+    assert review['status']=='partial'
+    assert [r['reason'] for r in review['unavailable']]==['test_source_forbidden']*3
+    assert len(source.calls)==4  # shared cache across original and reviewing cases
+    assert not source.index_path.exists() or not source.index_path.read_text().strip()
+    assert research['meetings']==before
+    from types import SimpleNamespace
+    # Six attempts across the two snapshots cannot reintroduce the three
+    # provenance-confirmed origins by supplying the exact meeting/digest.
+    for meeting in (old,new):
+        for item in source.items[:3]:
+            proposal=SimpleNamespace(parameters={'action':'submit','title':'Correction','analysis':'Cited analysis',
+                'evidence_refs':[{'kind':'meeting_case_item','artifact_id':item['item_id'],
+                    'checksum':meeting['case_file']['digest'],'meeting_id':meeting['meeting_id'],
+                    'case_file_id':meeting['case_file']['case_file_id']}]})
+            with pytest.raises(ValueError,match='unapproved_analysis_reference'):
+                controller.owners.meeting_action_plan(persona,observed,proposal,
+                    {'packet_id':'isolated-no-write','persona_cycle':{'tool_use':{'run_ref':'run','run_id':'run'}}})
+    chosen=next(r for r in observed['evidence_refs'] if 'ko-ordinary-research' in r['artifact_id']
+                and r.get('meeting_id')==new['meeting_id'])
+    propose(gateway,raw['ticket_id'],analysis='Independent ordinary Source evidence supports the correction.',
+        evidence_refs=[{k:v for k,v in chosen.items() if k!='excerpt'}])
+    packet=controller.consume_run(persona,'job-1',run(1))
+    plan,=packet['persona_cycle']['meeting_action_attempts']
+    assert plan['result']['status']=='submitted',plan
+    assert plan['note']['source_refs'][0]['artifact_id']==chosen['artifact_id']
+    assert not any('ko-evi-' in r.get('artifact_id','') for r in plan['note']['source_refs'] if isinstance(r,dict))
+
+
+@pytest.mark.parametrize('fault,expected', [('http401','search_source_owner_http_401'),
+    ('http403','search_source_owner_http_403'),('http404','search_source_owner_http_404'),
+    ('http503','search_source_owner_http_503'),('deleted','search_source_not_accessible'),
+    ('foreign_tenant','search_source_not_accessible'),('private_persona','search_source_not_accessible'),
+    ('private_workspace','search_source_not_accessible'),('item_test_marker','test_source_forbidden'),
+    ('bundle_test_marker','test_source_forbidden'),('bundle','search_source_bundle_mismatch'),
+    ('unconfigured','search_source_owner_unconfigured')])
+def test_archived_search_owner_failure_preserves_independent_sources(action_system, archived_search_owner, fault, expected):
+    from services.knowledge.evidence import EvidenceBundle, EvidenceItem, KnowledgeObject
+    from services.source_ingestion.connectors import SourceRecord
+    controller,gateway,owner,cap,research=action_system
+    persona=owner.list_json()[0]
+    raw,_=returned_ticket(research,persona['persona_id'])
+    old,new=local_review_sources(research,persona,raw)
+    source=archived_search_owner
+    controller.owners.env.update(source.env)
+    item=copy.deepcopy(source.items[-1])
+    if fault.startswith('http'): source.faults['http']=int(fault[4:])
+    elif fault=='deleted': item['source_id']='ko-deleted-upstream'
+    elif fault=='foreign_tenant':
+        src=SourceRecord(source_id='src-foreign',connector_id='desk',source_type='news',title='Foreign',
+            content_ref='note:foreign',status='normalized',metadata={'tenant_id':'tenant-b','license_scope':'internal','access_scope':['research']})
+        evi=EvidenceItem(evidence_item_id='evi-foreign',source_id=src.source_id,item_type='text_chunk',
+            content_ref='note:foreign',citation_label='f',body='Foreign body',access_scope=['research'],metadata={'tenant_id':'tenant-b'})
+        bun=EvidenceBundle(evidence_bundle_id='bundle-foreign',source_ids=[src.source_id],evidence_item_ids=[evi.evidence_item_id],
+            summary='s',citation_refs=['f'],confidence=0.9,license_scope='internal',access_scope=['research'],created_by='desk',metadata={'tenant_id':'tenant-b'})
+        ko=KnowledgeObject(knowledge_object_id='ko-foreign',source_id=src.source_id,evidence_item_id=evi.evidence_item_id,
+            evidence_bundle_id=bun.evidence_bundle_id,title='Foreign',text='Foreign body',source_type='news',
+            license_scope='internal',access_scope=['research'],metadata={'tenant_id':'tenant-b'})
+        source.repo.add_source_record(src); source.repo.add_evidence_item(evi); source.repo.add_bundle(bun); source.repo.add_knowledge_object(ko)
+        item.update(source_id='ko-foreign',evidence_bundle_id='bundle-foreign')
+    elif fault in {'private_persona','private_workspace'}:
+        ko=source.repo.get_knowledge_object(item['source_id'],tenant_id='tenant-a')
+        scoped=KnowledgeObject(**{**ko.to_dict(),'persona_scope':(persona['persona_id'],) if fault=='private_persona' else (),
+            'workspace_scope':('tenant-a',) if fault=='private_workspace' else ()})
+        source.repo.add_knowledge_object(scoped)
+    elif fault=='item_test_marker':
+        evi=source.repo.get_evidence_item('evi-ko-ordinary-research',tenant_id='tenant-a')
+        source.repo.add_evidence_item(EvidenceItem(**{**evi.to_dict(),'content_ref':'urn:pantheon:l12-e2e:item-only'}))
+    elif fault=='bundle_test_marker':
+        bun=source.repo.get_bundle('bundle-ordinary',tenant_id='tenant-a')
+        source.repo.add_bundle(EvidenceBundle(**{**bun.to_dict(),'metadata':{**bun.metadata,'connector_id':'conn-l12-e2e-bundle-only'}}))
+    elif fault=='bundle': item['evidence_bundle_id']='swapped'
+    elif fault=='unconfigured':
+        controller.owners.env['PERSONA_SEARCH_SERVICE_TOKEN']=''
+        controller.owners.env['PANTHEON_SEARCH_SERVICE_TOKEN']=''
+    for m in (old,new): m['case_file']['groups']['evidence']={'items':[item]}
+    observed,=controller.owners.observe_meeting_actions(persona,{})['runnable']
+    review=observed['reviewer_sources']
+    assert review['status']=='partial' and len([r for r in observed['evidence_refs']
+        if r.get('meeting_id')==new['meeting_id']])==3
+    assert review['unavailable']==[{'source_ref':item['item_id'],'reason':expected}]
+    assert len(source.calls)==(0 if fault=='unconfigured' else 1)
+
+
+@pytest.mark.parametrize('budget', ['count','deadline','bytes'])
+def test_archived_search_source_bounds(archived_search_owner, monkeypatch, budget):
+    from services.consultation import meeting_outputs as mo
+    from io import BytesIO
+    import time
+    source=archived_search_owner
+    item=source.items[-1]
+    cache={}
+    if budget=='count':
+        cache={('search_source','tenant-a',str(i),'bundle'):ValueError('unavailable') for i in range(64)}
+    elif budget=='deadline':
+        cache={('search_deadline','tenant-a'):time.monotonic()-1}
+    else:
+        monkeypatch.setattr(mo.urllib.request,'urlopen',lambda *a,**k:BytesIO(b'x'*65537))
+    expected='search_source_response_budget_exceeded' if budget=='bytes' else 'search_source_read_budget_exceeded'
+    with pytest.raises(ValueError,match=expected):
+        mo._archived_search_source(item,'tenant-a',cache,source.env,persona_reader=True)
+    assert not source.calls
+
+
+def test_archived_search_source_cache_binds_persona_and_reader_principal(archived_search_owner):
+    """Shared cache must isolate authorization by effective persona, reader mode, and principal."""
+    from services.consultation import meeting_outputs as mo
+    import time
+    source = archived_search_owner
+    ordinary = copy.deepcopy(source.items[-1])
+    token_allowed = encode_jwt_hs256(
+        {
+            'sub': 'consultation-svc',
+            'service': 'consultation-svc',
+            'roles': ['researcher', 'persona_session'],
+            'tenant_id': 'tenant-a',
+            'allowed_tenants': ['tenant-a'],
+            'access_scopes': ['operator', 'research', 'public'],
+            'allowed_personas': ['persona-allowed'],
+            'exp': int(time.time()) + 600,
+        },
+        secret=source.secret,
+    )
+    token_narrow = encode_jwt_hs256(
+        {
+            'sub': 'persona_cycle_controller',
+            'service': 'persona_cycle_controller',
+            'roles': ['researcher', 'persona_session'],
+            'tenant_id': 'tenant-a',
+            'allowed_tenants': ['tenant-a'],
+            'access_scopes': ['public'],
+            'allowed_personas': ['persona-allowed'],
+            'exp': int(time.time()) + 600,
+        },
+        secret=source.secret,
+    )
+
+    def _meeting(mid: str, persona_id: str) -> dict:
+        return {
+            'meeting_id': mid,
+            'tenant_id': 'tenant-a',
+            'case_file': {
+                'case_file_id': 'cf-' + mid,
+                'digest': 'digest-' + mid,
+                'subject': {'tenant_id': 'tenant-a', 'persona_id': persona_id},
+                'groups': {'evidence': {'items': [copy.deepcopy(ordinary)]}},
+            },
+        }
+
+    mtg_allowed = _meeting('mtg-allowed', 'persona-allowed')
+    mtg_denied = _meeting('mtg-denied', 'persona-denied')
+    env_scoped = {
+        'PANTHEON_SEARCH_API_URL': source.env['PANTHEON_SEARCH_API_URL'],
+        'PANTHEON_SEARCH_SERVICE_TOKEN': token_allowed,
+        'PERSONA_SEARCH_SERVICE_TOKEN': token_allowed,
+    }
+
+    # 1. Mixed-subject reuse: allowed persona populates cache, same persona hits cache,
+    #    denied persona on the SAME cache and citation must still be rejected (403).
+    cache = {}
+    resolved = mo.public_meeting_source(
+        mtg_allowed, ordinary['item_id'], 'tenant-a',
+        source_cache=cache, env=env_scoped, persona_reader=False,
+    )
+    assert resolved['artifact_id'] == ordinary['item_id']
+    assert len(source.calls) == 1
+    # Identical persona/reader/principal hits cache without another HTTP call.
+    resolved_again = mo.public_meeting_source(
+        mtg_allowed, ordinary['item_id'], 'tenant-a',
+        source_cache=cache, env=env_scoped, persona_reader=False,
+    )
+    assert resolved_again == resolved
+    assert len(source.calls) == 1
+    # Denied persona with the same citation and shared cache must NOT inherit approval.
+    with pytest.raises(ValueError, match='^search_source_owner_http_403$'):
+        mo.public_meeting_source(
+            mtg_denied, ordinary['item_id'], 'tenant-a',
+            source_cache=cache, env=env_scoped, persona_reader=False,
+        )
+    assert len(source.calls) == 2
+
+    # 2. Mixed-reader reuse: chair (persona_reader=False) allowed vs persona reader
+    #    (persona_reader=True) narrower token sharing the same cache.
+    env_mixed = {
+        'PANTHEON_SEARCH_API_URL': source.env['PANTHEON_SEARCH_API_URL'],
+        'PANTHEON_SEARCH_SERVICE_TOKEN': token_allowed,
+        'PERSONA_SEARCH_SERVICE_TOKEN': token_narrow,
+    }
+    cache_mixed = {}
+    resolved_chair = mo.public_meeting_source(
+        mtg_allowed, ordinary['item_id'], 'tenant-a',
+        source_cache=cache_mixed, env=env_mixed, persona_reader=False,
+    )
+    assert resolved_chair['artifact_id'] == ordinary['item_id']
+    with pytest.raises(ValueError, match='^search_source_owner_http_403$'):
+        mo.public_meeting_source(
+            mtg_allowed, ordinary['item_id'], 'tenant-a',
+            source_cache=cache_mixed, env=env_mixed, persona_reader=True,
+        )
+
+    # 3. Changed principal credentials (same reader flag & persona) cannot reuse cached approval.
+    env_unconfigured = {
+        'PANTHEON_SEARCH_API_URL': source.env['PANTHEON_SEARCH_API_URL'],
+        'PANTHEON_SEARCH_SERVICE_TOKEN': '',
+    }
+    with pytest.raises(ValueError, match='^search_source_owner_unconfigured$'):
+        mo.public_meeting_source(
+            mtg_allowed, ordinary['item_id'], 'tenant-a',
+            source_cache=cache_mixed, env=env_unconfigured, persona_reader=False,
+        )
+
+    # Raw bearer tokens must never be stored in cache keys.
+    for key in (*cache.keys(), *cache_mixed.keys()):
+        assert token_allowed not in str(key)
+        assert token_narrow not in str(key)
+
+    # 4. Shared 64-entry count cap still applies across mixed personas/readers.
+    capped_cache = {('search_source', 'tenant-a', str(i), 'bundle', 'p', False, 'fp'): {'eligible': True} for i in range(63)}
+    calls_before = len(source.calls)
+    mo.public_meeting_source(
+        mtg_allowed, ordinary['item_id'], 'tenant-a',
+        source_cache=capped_cache, env=env_scoped, persona_reader=False,
+    )
+    assert len(source.calls) == calls_before + 1
+    with pytest.raises(ValueError, match='^search_source_read_budget_exceeded$'):
+        mo.public_meeting_source(
+            mtg_denied, ordinary['item_id'], 'tenant-a',
+            source_cache=capped_cache, env=env_scoped, persona_reader=False,
+        )
+    assert len(source.calls) == calls_before + 1
+
+
+def local_review_sources(research, persona, row):
+    """Same public snapshots with isolated test tenant/ticket bindings for execution tests."""
+    fixture = hosted_return_sources()
+    old, new = copy.deepcopy(fixture['meetings'])
+    for m in (old, new):
+        m.update(tenant_id=persona['tenant_id'])
+        m['meeting_series']['subject_ref'] = 'pool:' + persona['persona_id']
+        m['case_file']['subject'].update(tenant_id=persona['tenant_id'], persona_id=persona['persona_id'])
+    row['meeting_action'].update(meeting_id=old['meeting_id'], meeting_type='MT-1',
+        subject_ref='pool:' + persona['persona_id'], source_refs=fixture['ticket']['meeting_action']['source_refs'])
+    row['review_decision'].update(review_source=new['meeting_id'])
+    row['reviewer_id'] = 'consultation-svc'
+    snapshot = {**copy.deepcopy(row), **{'state':'submitted', 'revision':row['review_decision']['submission_revision'],
+        'meeting_id':old['meeting_id'], 'evidence_available':True, 'assignee':persona['persona_id'],
+        'assignee_kind':'persona', 'acceptance_criterion':row['meeting_action']['acceptance_criterion']}}
+    new['prior_actions'] = [snapshot]
+    new['synthesis']['action_reviews'] = [{'action_id':row['ticket_id'], 'decision':'return',
+        'submitted_revision':snapshot['revision'], 'evidence_refs':copy.deepcopy(row['evidence_refs']),
+        'reason':row['review_decision']['reason'], 'acceptance_criterion':snapshot['acceptance_criterion']}]
+    research['meetings'].update({m['meeting_id']:m for m in (old, new)})
+    return old, new
+
+
+def test_real_qinghe_v8_v14_and_equal_id_snapshots_are_actionable(monkeypatch):
+    from types import SimpleNamespace
+    from services.persona.persona_cycle_controller import CycleOwners
+    from services.consultation.client import ConsultationServiceClient
+    fixture = hosted_return_sources()
+    raw = fixture['ticket']
+    persona = {'persona_id':raw['owner'], 'tenant_id':raw['tenant_id'], 'lifecycle_state':'paper_running'}
+    ports = CycleOwners(None, None, env={'PANTHEON_CONSULTATION_API_URL':'http://local-only',
+                                       'CONSULTATION_SERVICE_TOKEN':'test-only'})
+    meetings = {m['meeting_id']:m for m in fixture['meetings']}
+    reads = []
+    def get_meeting(self, mid, **kw):
+        assert kw['max_response_bytes'] == 1048576
+        reads.append(mid)
+        return copy.deepcopy(meetings[mid])
+    monkeypatch.setattr(ConsultationServiceClient, 'get_meeting', get_meeting)
+    def http(p, path):
+        if path.startswith('/api/research/tickets?'):
+            return {'data':[raw] if 'owner=' in path else [], 'page_info':{}}
+        return next(n for n in fixture['prior_notes'] if path.endswith('/'+n['note_id']))
+    monkeypatch.setattr(ports, '_action_http', http)
+    current, = ports.observe_meeting_actions(persona, {})['runnable']
+    assert current['reviewer_sources']['status'] == 'ok'
+    assert current['prior_submission']['evidence_refs'][0]['checksum'] == raw['evidence_refs'][0]['checksum']
+    refs = current['evidence_refs']
+    old_pool = next(r for r in refs if r['artifact_id'].endswith('@8'))
+    new_pool = next(r for r in refs if r['artifact_id'].endswith('@14'))
+    books = [r for r in refs if 'member_virtual_book' in r['artifact_id']]
+    assert len(books) == 2 and books[0]['artifact_id'] == books[1]['artifact_id']
+    assert books[0]['checksum'] != books[1]['checksum']
+    packet = {'packet_id':'local-proof-only', 'persona_cycle':{'tool_use':{'run_ref':'run-local','run_id':'local'}}}
+    def plan(selected):
+        return ports.meeting_action_plan(persona, current, SimpleNamespace(parameters={
+            'action':'submit','title':'Corrected note','analysis':'Compare exact snapshots.',
+            'evidence_refs':selected}), packet)
+    stored = plan([old_pool,new_pool,*books])['note']['source_refs']
+    for given, saved in zip([old_pool,new_pool,*books], stored):
+        assert all(saved[k] == given[k] for k in ('artifact_id','checksum','meeting_id','case_file_id'))
+    assert len(reads) == 2 and len(set(reads)) == 2
+    assert plan([{'kind':'meeting_case_item','artifact_id':old_pool['artifact_id']}])
+    with pytest.raises(ValueError, match='ambiguous_analysis_reference'):
+        plan([{'kind':'meeting_case_item','artifact_id':books[0]['artifact_id']}])
+    for bad in ({**new_pool, 'checksum':old_pool['checksum']},
+                {**books[0], 'meeting_id':books[1]['meeting_id']},
+                {**new_pool, 'case_file_id':'different-case'},
+                current['prior_submission']['evidence_refs'][0]):
+        with pytest.raises(ValueError, match='unapproved_analysis_reference'):
+            plan([bad])
+
+
+@pytest.mark.parametrize('fault,expected', [
+    ('tenant','review_source_scope_mismatch'), ('series','review_source_scope_mismatch'),
+    ('identity','meeting_source_scope_mismatch'), ('open','review_source_scope_mismatch'),
+    ('owner','review_source_return_unbound'), ('ticket','review_source_return_unbound'),
+    ('revision','review_source_return_unbound'), ('evidence','review_source_return_unbound'),
+    ('accept','review_source_return_unbound'), ('text','review_source_return_unbound'),
+    ('private','private_source_forbidden'), ('test','test_source_forbidden'),
+    ('missing','meeting_source_content_missing'), ('unavailable','meeting_source_not_resolved'),
+])
+def test_reviewer_sources_are_scoped_and_do_not_hide_independent_issuing_evidence(action_system, fault, expected):
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    row, _ = returned_ticket(research, persona['persona_id'])
+    old, new = local_review_sources(research, persona, row)
+    if fault == 'tenant': new['tenant_id']='foreign'
+    elif fault == 'series': new['meeting_series']['subject_ref']='pool:other'
+    elif fault == 'identity': new['meeting_id']='other-meeting'
+    elif fault == 'open': new['status']='convened'
+    elif fault in {'owner','ticket','revision'}:
+        new['prior_actions'][0][{'owner':'owner','ticket':'action_id','revision':'revision'}[fault]]='wrong'
+    elif fault == 'evidence': new['prior_actions'][0]['evidence_refs']=[]
+    elif fault == 'accept': new['synthesis']['action_reviews'][0]['decision']='accept'
+    elif fault == 'text': new['synthesis']['action_reviews']=[]
+    else:
+        item = new['case_file']['groups']['facts']['items'][0]
+        if fault == 'private': item['visibility']='private'
+        elif fault == 'test': item['is_test']=True
+        elif fault == 'missing': item['excerpt']=''
+        else: item['status']='unavailable'
+    current, = controller.owners.observe_meeting_actions(persona, {})['runnable']
+    sources = current['reviewer_sources']
+    reasons = [sources.get('reason')] + [i['reason'] for i in sources['unavailable']]
+    # A cross-tenant response fails at the ordinary scoped reader before the join.
+    if fault == 'tenant': expected='meeting_source_scope_mismatch'
+    assert expected in reasons
+    assert any(r['meeting_id']==old['meeting_id'] for r in current['evidence_refs'])
+    assert all(r['artifact_id'] != 'prior-note' for r in current['evidence_refs'])
+    if fault in {'private','test','missing','unavailable'}:
+        assert sources['status']=='partial' and any(r['artifact_id'].endswith('@14') for r in current['evidence_refs'])
+
+
+def test_return_source_full_page_preserves_existing_byte_and_owner_read_budgets(action_system, tmp_path):
+    from services.persona.persona_cycle_controller import MEETING_ACTION_CASE_BYTES, MEETING_ACTION_ENVELOPE_BYTES
+    controller,gateway,owner,cap,research=action_system
+    persona=owner.list_json()[0]
+    template,prior=returned_ticket(research,persona['persona_id'],reason='修'*2000)
+    research['tickets']={}
+    for n in range(1,5):
+        row=copy.deepcopy(template)
+        tid=ticket(n)['ticket_id']
+        row.update(ticket_id=tid,action_id=tid,evidence_refs=[])
+        for i in range(8):
+            saved=copy.deepcopy(prior)
+            saved.update(note_id=f'prior-{n}-{i}',body='前'*266)
+            saved['_meeting_binding']['ticket_id']=tid
+            research['notes'][saved['note_id']]=saved
+            row['evidence_refs'].append({'kind':'research_note','artifact_id':saved['note_id'],
+                'checksum':saved['_meeting_digest'],'tenant_id':'tenant-a'})
+        old,new=local_review_sources(research,persona,row)
+        # Four distinct pairs attain the read ceiling, not just the cache best case.
+        for m in (old,new):
+            m['meeting_id']+=f'-{n}'
+            m['case_file']['groups']={'facts':{'items':[{'item_id':f'facts:source:{i}',
+                'source_owner':'registry','excerpt':'證'*266} for i in range(8)]}}
+            research['meetings'][m['meeting_id']]=m
+        row['meeting_action'].update(meeting_id=old['meeting_id'],source_refs=[f'facts:source:{i}' for i in range(8)])
+        row['review_decision']['review_source']=new['meeting_id']
+        new['prior_actions'][0]['meeting_id']=old['meeting_id']
+        research['tickets'][tid]=row
+    gateway['answer']={'proposals':[{'kind':'no_action','reason':'Review available corrections',
+        'evidence_refs':[],'case_file_item_ids':[f"facts:meeting_action_ticket:{template['ticket_id']}"]}]}
+    packet=controller.consume_run(persona,'job-1',run(1))
+    cycle=packet['persona_cycle']
+    if cycle['failure_reason']:
+        from services.persona import persona_cycle_controller as cc
+        obs=cycle['observe_bundle']
+        case=next(iter(cycle['case_files'].values()))
+        projected=cc._project_case_file_for_prompt(case,obs)
+        base=cc._bound_action_source_excerpts(cc._bound_prior_submission_excerpts(obs,0),0)
+        detail={'min_prompt':len(cc._render_case_file_prompt(persona,base,projected).encode()),
+                'compact_prompt':len(cc._render_case_file_prompt(persona,cc._compact_action_snapshot_fields(base),projected).encode()),
+                'min_observe':len(json.dumps(base,ensure_ascii=False).encode()),
+                'projected_case':len(json.dumps(projected,ensure_ascii=False).encode())}
+        assert not cycle['failure_reason'],(cycle['failure_reason'],detail)
+    assert cycle['failure_reason'] is None,cycle['failure_reason']
+    actions=cycle['observe_bundle']['meeting_actions']
+    assert len(actions['runnable'])==4 and all(len(r['evidence_refs'])==16 for r in actions['runnable'])
+    assert all(r['reviewer_sources']['status']=='ok' for r in actions['runnable'])
+    assert len([p for method,p in research['calls'] if '/api/consult/meetings/' in p])==8
+    size=lambda value:len(json.dumps(value,ensure_ascii=False).encode())
+    case=next(iter(cycle['case_files'].values()))
+    measurement={'fixture':'4 returned tickets x (8 issuing + 8 reviewer + 8 prior) refs; 2000 CJK reason',
+        'observe_bytes':size(actions),'case_bytes':size(case),'prompt_bytes':len(gateway['prompts'][persona['persona_id']].encode()),
+        'consultation_reads':8}
+    assert measurement['observe_bytes']<=MEETING_ACTION_ENVELOPE_BYTES
+    facts=[i for i in case['groups']['facts']['items'] if i.get('kind')=='meeting_action_ticket']
+    assert size(facts)<=MEETING_ACTION_CASE_BYTES
+    from integrations.openclaw.persona_ooda_runtime import TURN_INPUT_BYTES_BUDGET
+    assert measurement['prompt_bytes']<=TURN_INPUT_BYTES_BUDGET
+    import os
+    if os.environ.get('RETURN_SOURCE_BUDGET_REPORT'):
+        from pathlib import Path
+        Path(os.environ['RETURN_SOURCE_BUDGET_REPORT']).write_text(json.dumps(measurement,indent=2)+'\n')
+
+
+def test_unavailable_issuing_item_keeps_independent_sources_and_requires_citing_replacement(action_system):
+    from types import SimpleNamespace
+    controller,gateway,owner,cap,research=action_system
+    persona=owner.list_json()[0]
+    row,_=returned_ticket(research,persona['persona_id'])
+    old,new=local_review_sources(research,persona,row)
+    row['meeting_action']['source_refs'].insert(0,'facts:missing-original')
+    current,=controller.owners.observe_meeting_actions(persona,{})['runnable']
+    assert not current.get('source_unavailable')
+    assert current['original_source_unavailable']=='meeting_source_not_resolved'
+    issuing=next(r for r in current['evidence_refs'] if r['meeting_id']==old['meeting_id'])
+    reviewer=next(r for r in current['evidence_refs'] if r['meeting_id']==new['meeting_id'])
+    packet={'packet_id':'local-only','persona_cycle':{'tool_use':{'run_id':'local','run_ref':'local'}}}
+    def plan(refs):
+        return controller.owners.meeting_action_plan(persona,current,SimpleNamespace(parameters={
+            'action':'submit','title':'Corrected','analysis':'Use verified independent evidence.',
+            'evidence_refs':refs}),packet)
+    assert plan([reviewer])
+    with pytest.raises(ValueError,match='approved_source_unavailable:meeting_source_not_resolved'):
+        plan([issuing])
+
+
+def test_return_source_full_page_distinct_reasons_selection_and_immutable_refusal(action_system):
+    from types import SimpleNamespace
+    from integrations.openclaw.persona_ooda_runtime import TURN_INPUT_BYTES_BUDGET
+    from services.consultation.meeting_outputs import source_identity
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    pid = persona["persona_id"]
+    orig_mandate = persona["mandate"]
+    distinct_reasons = [
+        f"甲{'一二三四'[n - 1]}修正理由：" + ("甲乙丙丁"[n - 1] * 1993)
+        for n in range(1, 5)
+    ]
+    assert len(set(distinct_reasons)) == 4
+    assert all(len(r) == 2000 and len(r.encode("utf-8")) == 6000 for r in distinct_reasons)
+
+    template, prior = returned_ticket(research, pid, reason=distinct_reasons[0])
+    research["tickets"] = {}
+    distinct_prior_digests = set()
+    for n, reason in enumerate(distinct_reasons, 1):
+        row = copy.deepcopy(template)
+        tid = ticket(n)["ticket_id"]
+        row.update(ticket_id=tid, action_id=tid, evidence_refs=[])
+        row["review_decision"]["reason"] = reason
+        for i in range(8):
+            clean = {
+                "meeting_ticket_id": tid,
+                "idempotency_key": f"prior-{n}-{i}",
+                "title": f"Prior work {n}-{i}",
+                "body": f"前{n}-{i}：" + ("前" * 260),
+                "source_refs": [],
+            }
+            note_digest = digest(clean)
+            distinct_prior_digests.add(note_digest)
+            saved = {
+                **clean,
+                "note_id": f"prior-{n}-{i}",
+                "_meeting_digest": note_digest,
+                "_meeting_binding": {"tenant_id": "tenant-a", "ticket_id": tid, "actor_id": pid},
+            }
+            research["notes"][saved["note_id"]] = saved
+            row["evidence_refs"].append({
+                "kind": "research_note",
+                "artifact_id": saved["note_id"],
+                "checksum": note_digest,
+                "tenant_id": "tenant-a",
+            })
+        old, new = local_review_sources(research, persona, row)
+        for m in (old, new):
+            m["meeting_id"] += f"-{n}"
+            m["case_file"]["groups"] = {"facts": {"items": [
+                {"item_id": f"facts:source:{i}", "source_owner": "registry",
+                 "excerpt": f"證{n}-{i}：" + ("證" * 260)}
+                for i in range(8)
+            ]}}
+            research["meetings"][m["meeting_id"]] = m
+        row["meeting_action"].update(meeting_id=old["meeting_id"], source_refs=[f"facts:source:{i}" for i in range(8)])
+        row["review_decision"]["review_source"] = new["meeting_id"]
+        new["prior_actions"][0]["meeting_id"] = old["meeting_id"]
+        research["tickets"][tid] = row
+    assert len(distinct_prior_digests) == 32
+    owner_tickets_before = copy.deepcopy(research["tickets"])
+
+    first_tid = ticket(1)["ticket_id"]
+    gateway["answer"] = {"proposals": [{"kind": "no_action", "reason": "Review all four distinct returned tickets",
+        "evidence_refs": [], "case_file_item_ids": [f"facts:meeting_action_ticket:{first_tid}"]}]}
+    packet = controller.consume_run(persona, "job-1", run(1))
+    cycle = packet["persona_cycle"]
+    assert cycle["failure_reason"] is None, cycle["failure_reason"]
+    assert len([p for _, p in research["calls"] if "/api/consult/meetings/" in p]) == 8
+
+    prompt = gateway["prompts"][pid]
+    assert len(prompt.encode("utf-8")) <= TURN_INPUT_BYTES_BUDGET
+    assert orig_mandate in prompt
+    prompt_observe = json.loads(prompt.split("Observe:\n", 1)[1].split("\nCaseFile", 1)[0])
+    prompt_runnable = prompt_observe["meeting_actions"]["runnable"]
+    persisted_runnable = cycle["observe_bundle"]["meeting_actions"]["runnable"]
+    assert len(prompt_runnable) == 4 and len(persisted_runnable) == 4
+    assert [r["review_decision"]["reason"] for r in prompt_runnable] == distinct_reasons
+    assert research["tickets"] == owner_tickets_before
+
+    # Persisted observe bundle and allowlist stay uncompacted and intact; compacted prompt expands losslessly.
+    for orig_row, sent_row in zip(persisted_runnable, prompt_runnable):
+        assert "source_snapshots" not in orig_row
+        assert len(orig_row["evidence_refs"]) == 16
+        assert all(len(r["excerpt"].encode("utf-8")) > 200 for r in orig_row["evidence_refs"])
+        snaps = sent_row["source_snapshots"]
+        assert len(snaps) == 2
+        expanded = [
+            {**snaps[r["snapshot"]], "artifact_id": r["artifact_id"]}
+            if "snapshot" in r else source_identity(r)
+            for r in sent_row["evidence_refs"]
+        ]
+        assert expanded == [source_identity(r) for r in orig_row["evidence_refs"]]
+        assert len(sent_row["prior_submission"]["evidence_refs"]) == 8
+        assert [r["checksum"] for r in sent_row["prior_submission"]["evidence_refs"]] == [
+            r["checksum"] for r in orig_row["prior_submission"]["evidence_refs"]
+        ]
+
+    # Exact scoped reference selection using expanded prompt snapshot refs against unchanged stored allowlist.
+    target_orig = persisted_runnable[0]
+    target_sent = prompt_runnable[0]
+    snaps = target_sent["source_snapshots"]
+    same_id_refs = [
+        {**snaps[r["snapshot"]], "artifact_id": r["artifact_id"]}
+        for r in target_sent["evidence_refs"]
+        if r["artifact_id"] == "facts:source:0"
+    ]
+    assert len(same_id_refs) == 2
+    assert same_id_refs[0]["meeting_id"] != same_id_refs[1]["meeting_id"]
+    assert same_id_refs[0]["checksum"] != same_id_refs[1]["checksum"]
+    reviewer_ref = next(r for r in same_id_refs if r["meeting_id"] == target_orig["reviewer_sources"]["meeting_id"])
+    plan_packet = {"packet_id": packet["packet_id"], "persona_cycle": {"tool_use": cycle["tool_use"]}}
+
+    plan = controller.owners.meeting_action_plan(
+        persona, target_orig,
+        SimpleNamespace(parameters={
+            "action": "submit", "title": "Corrected using reviewer snapshot",
+            "analysis": "Selected the verified reviewer snapshot directly from source_snapshots.",
+            "evidence_refs": [reviewer_ref],
+        }),
+        plan_packet,
+    )
+    assert plan["note"]["source_refs"][0] == reviewer_ref
+    assert plan["note"]["source_refs"][-1] == f"persona:{pid};packet:{packet['packet_id']};run:{cycle['tool_use']['run_id']}"
+
+    with pytest.raises(ValueError, match="^ambiguous_analysis_reference$"):
+        controller.owners.meeting_action_plan(
+            persona, target_orig,
+            SimpleNamespace(parameters={
+                "action": "submit", "title": "Ambiguous",
+                "analysis": "Bare artifact_id without snapshot checksum.",
+                "evidence_refs": [{"kind": "meeting_case_item", "artifact_id": "facts:source:0"}],
+            }),
+            plan_packet,
+        )
+    with pytest.raises(ValueError, match="^unapproved_analysis_reference$"):
+        controller.owners.meeting_action_plan(
+            persona, target_orig,
+            SimpleNamespace(parameters={
+                "action": "submit", "title": "Prior work",
+                "analysis": "Must never select prior_submission as support.",
+                "evidence_refs": [target_orig["prior_submission"]["evidence_refs"][0]],
+            }),
+            plan_packet,
+        )
+
+    # Safe fail-closed refusal when immutable inputs actually cannot fit under 65536 bytes.
+    turns_before = gateway["turns"]
+    oversize_persona = {**persona, "mandate": "原" * 3000}
+    refused = controller.consume_run(oversize_persona, "job-1", run(2))
+    assert refused["persona_cycle"]["failure_reason"] == "turn_input_budget_exceeded"
+    assert refused["persona_cycle"]["turn_input_bytes"] > TURN_INPUT_BYTES_BUDGET
+    assert gateway["turns"] == turns_before
+    assert oversize_persona["mandate"] == "原" * 3000
+    assert research["tickets"] == owner_tickets_before
+
+
+def test_live_telemetry_returned_and_verified_shapes_end_to_end_cycle_and_oversize_refusal(action_system, monkeypatch):
+    from types import SimpleNamespace
+    from integrations.openclaw.persona_ooda_runtime import TURN_INPUT_BYTES_BUDGET
+    from services.consultation.meeting_outputs import source_identity
+    from services.persona import persona_cycle_controller as cc
+    from services.persona.test_persona_cycle_controller import _safe_live_telemetry_bundle
+
+    controller, gateway, owner, cap, research = action_system
+    persona = owner.list_json()[0]
+    pid = persona["persona_id"]
+    row, prior = returned_ticket(research, pid, reason="修正理由：請核對實際高水位與基線快照。" + ("修" * 180))
+    old, new = local_review_sources(research, persona, row)
+    for m in (old, new):
+        m["case_file"]["groups"] = {"facts": {"items": [
+            {"item_id": f"facts:source:{i}", "source_owner": "registry", "excerpt": f"來源{i}：" + ("證" * 130)}
+            for i in range(4)
+        ]}}
+        research["meetings"][m["meeting_id"]] = m
+    row["meeting_action"]["source_refs"] = [f"facts:source:{i}" for i in range(4)]
+    research["tickets"] = {row["ticket_id"]: row}
+
+    # Add a submitted verified_result ticket alongside the returned runnable ticket (live Qinghe-like shape).
+    vr_tid = ticket(2)["ticket_id"]
+    vr_note = copy.deepcopy(prior)
+    vr_note.update(note_id="prior-vr-note-2", body="已交診斷備忘錄：" + ("診" * 250))
+    vr_note["_meeting_binding"] = {"tenant_id": "tenant-a", "ticket_id": vr_tid, "actor_id": pid}
+    research["notes"][vr_note["note_id"]] = vr_note
+    vr_row = copy.deepcopy(row)
+    vr_row.update(
+        ticket_id=vr_tid,
+        action_id=vr_tid,
+        action_state="submitted",
+        revision=1,
+        review_decision=None,
+        evidence_refs=[{
+            "kind": "research_note",
+            "artifact_id": vr_note["note_id"],
+            "checksum": vr_note["_meeting_digest"],
+            "tenant_id": "tenant-a",
+        }],
+    )
+    vr_row["meeting_action"]["acceptance_criterion"] = "Verify baseline key and pool health. " + ("v" * 520)
+    vr_row["meeting_action"]["deliverable"] = "Read-only research note " + ("d" * 340)
+    research["tickets"][vr_tid] = vr_row
+
+    # Add two more submitted verified_results so raw prompt comfortably exceeds 65,536 bytes even on small test harness.
+    for extra_n in (3, 4):
+        extra_tid = ticket(extra_n)["ticket_id"]
+        extra_note = copy.deepcopy(vr_note)
+        extra_note.update(note_id=f"prior-vr-note-{extra_n}")
+        extra_note["_meeting_binding"] = {"tenant_id": "tenant-a", "ticket_id": extra_tid, "actor_id": pid}
+        research["notes"][extra_note["note_id"]] = extra_note
+        extra_row = copy.deepcopy(vr_row)
+        extra_row.update(
+            ticket_id=extra_tid,
+            action_id=extra_tid,
+            evidence_refs=[{
+                "kind": "research_note",
+                "artifact_id": extra_note["note_id"],
+                "checksum": extra_note["_meeting_digest"],
+                "tenant_id": "tenant-a",
+            }],
+        )
+        research["tickets"][extra_tid] = extra_row
+
+    live_obs, _ = _safe_live_telemetry_bundle(pid, "artifact-live-paper-01", obs_count=12)
+    orig_observe = controller.owners.observe
+    def live_shaped_observe(p, *, since=None):
+        bundle = orig_observe(p, since=since)
+        bundle["telemetry"] = copy.deepcopy(live_obs["telemetry"])
+        bundle["books"] = copy.deepcopy(live_obs["books"])
+        bundle["observations"] = copy.deepcopy(live_obs["observations"])
+        bundle["pool_exposures"] = copy.deepcopy(live_obs["pool_exposures"])
+        bundle["pool"] = copy.deepcopy(live_obs["pool"])
+        return bundle
+    monkeypatch.setattr(controller.owners, "observe", live_shaped_observe)
+
+    owner_tickets_before = copy.deepcopy(research["tickets"])
+    gateway["answer"] = {"proposals": [{
+        "kind": "no_action",
+        "reason": "Inspect returned and submitted actions under live telemetry shape",
+        "evidence_refs": [],
+        "case_file_item_ids": [
+            f"facts:meeting_action_ticket:{row['ticket_id']}",
+            f"facts:meeting_action_result:{vr_tid}",
+        ],
+    }]}
+    packet = controller.consume_run(persona, "job-1", run(1))
+    cycle = packet["persona_cycle"]
+    assert cycle["failure_reason"] is None, cycle["failure_reason"]
+    prompt = gateway["prompts"][pid]
+    assert len(prompt.encode("utf-8")) <= TURN_INPUT_BYTES_BUDGET
+    assert research["tickets"] == owner_tickets_before
+
+    # Raw unprojected prompt on this exact bundle exceeds 65,536 bytes; stored packet stays unprojected.
+    persisted_obs = cycle["observe_bundle"]
+    persisted_case = next(iter(cycle["case_files"].values()))
+    assert len(cc._render_case_file_prompt(persona, persisted_obs, persisted_case).encode("utf-8")) > TURN_INPUT_BYTES_BUDGET
+    assert "observe_ref" not in persisted_obs["telemetry"][0]["member_virtual_books"][0]
+
+    prompt_obs = json.loads(prompt.split("Observe:\n", 1)[1].split("\nCaseFile", 1)[0])
+    prompt_case = json.loads(prompt.rsplit("\n", 1)[1])
+    assert prompt_obs["telemetry"][0]["member_virtual_books"][0]["observe_ref"] == "Observe.books[artifact-live-paper-01]"
+    assert prompt_obs["telemetry"][0]["member_virtual_books"][0]["basis"] == "gross_virtual_mark"
+    assert prompt_obs["books"]["artifact-live-paper-01"]["basis"] == "net_of_costs_after_tw_fee_and_tax"
+    assert cc.case_file_item_ids(prompt_case) == cc.case_file_item_ids(persisted_case)
+    vr_item = next(i for i in prompt_case["groups"]["facts"]["items"] if i["item_id"] == f"facts:meeting_action_result:{vr_tid}")
+    assert vr_item["subject_fields"] == {
+        "observe_ref": f"Observe.meeting_actions.verified_results[ticket_id={vr_tid}]",
+        "awaiting_chair_review": True,
+    }
+
+    # Exact scoped snapshot selection against unchanged stored allowlist still works.
+    target_orig = persisted_obs["meeting_actions"]["runnable"][0]
+    target_sent = prompt_obs["meeting_actions"]["runnable"][0]
+    snaps = target_sent.get("source_snapshots") or {}
+    expanded = [
+        {**snaps[r["snapshot"]], "artifact_id": r["artifact_id"]} if "snapshot" in r else source_identity(r)
+        for r in target_sent["evidence_refs"]
+    ]
+    assert expanded == [source_identity(r) for r in target_orig["evidence_refs"]]
+    reviewer_ref = next(r for r in expanded if r.get("meeting_id") == target_orig["reviewer_sources"]["meeting_id"])
+    plan = controller.owners.meeting_action_plan(
+        persona, target_orig,
+        SimpleNamespace(parameters={
+            "action": "submit", "title": "Corrected live-shape submission",
+            "analysis": "Grounded in verified reviewer snapshot.",
+            "evidence_refs": [reviewer_ref],
+        }),
+        {"packet_id": packet["packet_id"], "persona_cycle": {"tool_use": cycle["tool_use"]}},
+    )
+    assert plan["note"]["source_refs"][0] == reviewer_ref
+
+    # Hard overage refusal when immutable mandate exceeds remaining headroom.
+    turns_before = gateway["turns"]
+    refused = controller.consume_run({**persona, "mandate": "原" * 6000}, "job-1", run(2))
+    assert refused["persona_cycle"]["failure_reason"] == "turn_input_budget_exceeded"
+    assert refused["persona_cycle"]["turn_input_bytes"] > TURN_INPUT_BYTES_BUDGET
+    assert gateway["turns"] == turns_before

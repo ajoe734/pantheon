@@ -74,15 +74,16 @@ def _iso(value: datetime) -> str:
 
 def select_symbols(liquidity: Mapping[str, float], max_symbols: int) -> dict[str, Any]:
     """The governed liquidity rule: highest median traded value first, symbol as the tie break."""
-    ranked = sorted(liquidity, key=lambda s: (-liquidity[s], s))
-    chosen = ranked[:max_symbols]
+    from services.research.governed_market_dataset import LIQUIDITY_SELECTION_RULE, select_market_symbols
+
+    chosen = select_market_symbols(liquidity, max_symbols)
     return {
-        "rule": "most_liquid_by_median_traded_value_of_newest_days",
-        "boundary_symbol_count": len(ranked),
+        "rule": LIQUIDITY_SELECTION_RULE,
+        "boundary_symbol_count": len(liquidity),
         "limit": max_symbols,
         "selected_count": len(chosen),
-        "bounded": len(ranked) > len(chosen),
-        "symbols": sorted(chosen),
+        "bounded": len(liquidity) > len(chosen),
+        "symbols": chosen,
     }
 
 

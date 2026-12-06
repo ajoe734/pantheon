@@ -71,9 +71,9 @@ def recorded_screen_contribution(monkeypatch):
                                                                               "rule": "recorded outcome"})
 
 
-# A screened template is two family trials in the gate (screen variant + whole-boundary entry variant;
-# replication/gate.py trial_accounting). It was one while the template carried no screen. Still charged once.
-SCREENED_EVALUATION_TRIALS = 2
+# The candidate here comes from compile_template and carries the unmodified default screen, so its gate
+# evaluation is one family trial (#8483 changed this from two). Still charged once across replay.
+DEFAULT_SCREENED_EVALUATION_TRIALS = 1
 
 
 def _recorded_dataset() -> dict[str, Any]:
@@ -601,7 +601,7 @@ def test_registration_retry_after_transient_owner_failure_does_not_recharge_fami
     # First run: gate passes (trial count = 1), governance fails mid-registration.
     first = search.run(demand)
     family = f"template:{template['origin']['library']}:{template['family']}"
-    assert raw_gate.get_family_total_trial_count(family) == SCREENED_EVALUATION_TRIALS
+    assert raw_gate.get_family_total_trial_count(family) == DEFAULT_SCREENED_EVALUATION_TRIALS
     assert first["discovery"]["template_search"]["reason"].startswith("template_search_unavailable:RuntimeError")
     assert first["discovery"]["template_search"]["attempts"][artifact["artifact_id"]]["status"] == "admitted"
     assert "registration" not in first["discovery"]["template_search"]["attempts"][artifact["artifact_id"]]
@@ -609,7 +609,7 @@ def test_registration_retry_after_transient_owner_failure_does_not_recharge_fami
     # Second run (replay after recovery): completes registration without re-charging the family trial counter!
     fail_governance = False
     second = search.run(demand)
-    assert raw_gate.get_family_total_trial_count(family) == SCREENED_EVALUATION_TRIALS
+    assert raw_gate.get_family_total_trial_count(family) == DEFAULT_SCREENED_EVALUATION_TRIALS
     assert second["discovery"]["template_search"]["reason"] == "search_completed"
     reg = second["discovery"]["template_search"]["attempts"][artifact["artifact_id"]]["registration"]
     assert reg["status"] == "approved"
