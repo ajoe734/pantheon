@@ -1103,3 +1103,31 @@ def test_readonly_acceptance_probe_verifies_matching_and_rejects_mismatched_read
     assert bad["passed"] is False
     assert "governance_digest_mismatch" in bad["failures"]
     assert "profile_changed_before_approval" in bad["failures"]
+
+
+def test_readonly_acceptance_probe_skips_with_77_when_env_incomplete(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    import importlib.machinery
+
+    for var in (
+        "PANTHEON_PERSONA_API_URL",
+        "PANTHEON_PERSONA_READ_TOKEN",
+        "PANTHEON_GOVERNANCE_API_URL",
+        "PANTHEON_GOVERNANCE_READ_TOKEN",
+        "PANTHEON_PROBE_TENANT_ID",
+        "PANTHEON_PROBE_PERSONA_ID",
+        "PANTHEON_PROBE_REQUEST_ID",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    probe_path = Path(__file__).resolve().parents[2] / "acceptance" / "probes" / "persona-tool-capability-request-readback"
+    loader = importlib.machinery.SourceFileLoader("p1a_readonly_probe_skip_test", str(probe_path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    probe = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
+    loader.exec_module(probe)
+
+    rc = probe.main()
+    assert rc == 77
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "skipped"
+    assert payload["reason"] == "probe_env_incomplete"
+    assert "PANTHEON_PERSONA_API_URL" in payload["missing_env"]

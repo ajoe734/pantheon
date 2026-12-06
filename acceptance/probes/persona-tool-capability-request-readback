@@ -143,13 +143,26 @@ def main() -> int:
     persona_id = (os.getenv("PANTHEON_PROBE_PERSONA_ID") or "").strip()
     request_id = (os.getenv("PANTHEON_PROBE_REQUEST_ID") or "").strip() or None
 
-    if not (persona_base and persona_tok and gov_base and gov_tok and tenant_id and persona_id):
+    missing = [
+        name
+        for name, value in (
+            ("PANTHEON_PERSONA_API_URL", persona_base),
+            ("PANTHEON_PERSONA_READ_TOKEN", persona_tok),
+            ("PANTHEON_GOVERNANCE_API_URL", gov_base),
+            ("PANTHEON_GOVERNANCE_READ_TOKEN", gov_tok),
+            ("PANTHEON_PROBE_TENANT_ID", tenant_id),
+            ("PANTHEON_PROBE_PERSONA_ID", persona_id),
+        )
+        if not value
+    ]
+    if missing:
         print(json.dumps({
             "probe": "persona-tool-capability-request-readback",
-            "passed": False,
-            "failures": ["probe_env_incomplete"],
-        }, indent=2))
-        return 2
+            "status": "skipped",
+            "reason": "probe_env_incomplete",
+            "missing_env": missing,
+        }, indent=2, sort_keys=True))
+        return 77
 
     report = verify_readback(
         persona_get=lambda path: _http_get_json(
