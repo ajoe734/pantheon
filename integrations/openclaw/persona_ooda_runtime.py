@@ -36,7 +36,8 @@ BROKER_REGISTER_TIMEOUT_SECONDS = 90.0
 class CycleProposal(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     kind: Literal["demand", "admit", "reweight", "mutate_request", "remove",
-                  "widen_universe", "consult_request", "harness_patch", "no_action", "meeting_action"]
+                  "widen_universe", "consult_request", "harness_patch", "no_action",
+                  "meeting_action", "tool_capability_request"]
     reason: str = Field(min_length=1, max_length=4000, pattern=r"\S")
     evidence_refs: list[str] = Field(max_length=100)
     parameters: dict[str, Any] = Field(default_factory=dict)
@@ -110,7 +111,18 @@ def build_brokered_cycle_prompt(persona: Mapping[str, Any], observe: Mapping[str
         "re-spawn duplicate work for a pending child reference). "
         "If an evidence excerpt carries excerpt_truncated=true and continuation_hint, note how many bytes "
         "were read and continue reading from the original Research ticket/note within prompt budget while "
-        "checking submission revision and checksum instead of assuming what lies past the excerpt.\n"
+        "checking submission revision and checksum instead of assuming what lies past the excerpt. "
+        "When a verified capability gap blocks research after inspecting offered tools and capability snapshot, "
+        "submit kind=tool_capability_request through persona_proposal_submit with parameters: capability_gap_type "
+        "(one of existing_tool_permission, worker_activation, missing_mcp_facade, adapter_gap, "
+        "source_or_entitlement_gap, underlying_oss_gap, one_off_research_compute), research_question, "
+        "requested_operation, capability_tags, why_existing_insufficient, expected_input, expected_output, "
+        "data_classes, min_data_scope, read_write_behavior (read_only or staged_artifact_write), budget "
+        "({max_calls_per_run, max_latency_seconds, cost_cap_note}), acceptance_cases, and optional "
+        "candidate_capability_ref / underlying_oss_candidate / existing_adapter_ref / alternatives / expiry. "
+        "Never include shell/install commands, raw credentials, arbitrary endpoints/URLs, profile patches, or "
+        "trading/order/capital/RuntimeBinding actions; never use harness_patch to request tool permissions "
+        "(harness_patch only adjusts approved learning fields), and never assume approval before Governance decides.\n"
         "For meeting_actions.runnable, propose kind=meeting_action through the same tool. Parameters: "
         "ticket_id, action=submit, title, analysis (concrete evidence-linked analysis, at most 8000 UTF-8 bytes), "
         "evidence_refs (copy the full approved reference objects supplied in Observe, preserving checksum, "

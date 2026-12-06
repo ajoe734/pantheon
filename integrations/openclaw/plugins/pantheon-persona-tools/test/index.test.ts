@@ -1515,3 +1515,10 @@ test("P0-C cold and warm concurrent daily_cycle vs panel_interpretation isolate 
   assert.equal(await hook({ toolName: "sessions_spawn", params: { agent_id: "any" }, toolCallId: "tc-m-sp" }, mainCtx), undefined);
   assert.equal(calls.length, beforeMain);
 });
+
+test("persona_proposal_submit schema advertises tool_capability_request kind (P1-A)", () => {
+  const proposalSpec = TOOL_SPECS.find((s) => s.name === TOOL_PROPOSAL);
+  assert.ok(proposalSpec);
+  const kindEnum = (proposalSpec!.parameters as any).properties.kind.enum as string[];
+  assert.ok(kindEnum.includes("tool_capability_request"));
+});

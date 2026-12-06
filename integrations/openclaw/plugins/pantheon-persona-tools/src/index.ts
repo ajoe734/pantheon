@@ -56,6 +56,7 @@ const SINGLE_TOOL_DENIAL_REASONS = new Set([
   "schema_digest_mismatch",
   "server_identity_mismatch",
   "invalid_parameters",
+  "snapshot_binding_mismatch",
   "invalid_cursor",
   "expired_cursor",
   "cursor_encoding_overflow",
@@ -211,6 +212,7 @@ const proposalParameters = {
       enum: [
         "demand", "admit", "reweight", "mutate_request", "remove",
         "widen_universe", "consult_request", "harness_patch", "no_action", "meeting_action",
+        "tool_capability_request",
       ],
     },
     reason: { type: "string", minLength: 1, maxLength: 4000 },

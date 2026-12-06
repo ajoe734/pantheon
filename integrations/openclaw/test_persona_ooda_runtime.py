@@ -641,3 +641,26 @@ def test_meeting_action_prompt_teaches_exact_review_snapshot_citations():
     assert 'reviewer_sources' in prompt and 'checksum' in prompt
     assert 'meeting_id and case_file_id' in prompt
     assert 'prior_submission is rejected work to correct, never source support' in prompt
+
+
+def test_tool_capability_request_cycle_proposal_and_v2_prompt_guidance():
+    proposal = rt.CycleProposal.model_validate({
+        "kind": "tool_capability_request",
+        "reason": "Need corporate event announcement timestamps.",
+        "evidence_refs": ["capability_snapshot:snap-1"],
+        "parameters": {"capability_gap_type": "source_or_entitlement_gap"},
+    })
+    assert proposal.kind == "tool_capability_request"
+    prompt = rt.build_brokered_cycle_prompt({"persona_id": "persona-1", "mandate": "equity"}, {})
+    for gap_type in (
+        "existing_tool_permission",
+        "worker_activation",
+        "missing_mcp_facade",
+        "adapter_gap",
+        "source_or_entitlement_gap",
+        "underlying_oss_gap",
+        "one_off_research_compute",
+    ):
+        assert gap_type in prompt
+    assert "kind=tool_capability_request" in prompt
+    assert "never use harness_patch to request tool permissions" in prompt

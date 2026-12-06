@@ -55,6 +55,7 @@ class TargetType(str, Enum):
     LESSON_GATE_CHECK_PROPOSAL = "lesson_gate_check_proposal"
     POOL_POLICY_PARAMETER_PROPOSAL = "pool_policy_parameter_proposal"
     TRADE_LESSON_CANDIDATE = "trade_lesson_candidate"
+    TOOL_CAPABILITY_REQUEST = "tool_capability_request"
 
 
 class RiskLevel(str, Enum):

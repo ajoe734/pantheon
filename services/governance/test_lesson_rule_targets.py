@@ -76,3 +76,50 @@ def test_other_targets_are_unaffected():
         "expected_version": 0, "tenant_id": "t1", "owner_user_id": "u", "target_type": "registry_entry",
         "target_id": "a", "target_version": "v1", "risk_level": "low"})
     assert main.lesson_rule_proposal_errors(request) == []
+    assert main.tool_capability_request_proposal_errors(request) == []
+
+
+def test_tool_capability_request_target_validation_and_human_authority():
+    assert TargetType.TOOL_CAPABILITY_REQUEST.value == "tool_capability_request"
+    assert ad.TargetType.TOOL_CAPABILITY_REQUEST.value == "tool_capability_request"
+    digest = "c" * 64
+    valid = ProposeApprovalRequest.model_validate({
+        "expected_version": 0,
+        "tenant_id": "t1",
+        "owner_user_id": "persona-svc",
+        "target_type": "tool_capability_request",
+        "target_id": "tcr-1234567890abcdef12345678",
+        "target_version": "1",
+        "risk_level": "high",
+        "persona_id": "p1",
+        "proposal_id": "tcr-1234567890abcdef12345678",
+        "proposal_revision": 1,
+        "proposal_content_digest": digest,
+        "subject": {
+            "request_id": "tcr-1234567890abcdef12345678",
+            "persona_id": "p1",
+            "capability_gap_type": "source_or_entitlement_gap",
+            "requested_operation": "corporate_events_read",
+            "content_digest": digest,
+            "run_purpose": "daily_cycle",
+        },
+    })
+    assert main.tool_capability_request_proposal_errors(valid) == []
+    fields = valid.model_dump(mode="json", exclude={"expected_version", "decision_id"})
+    decision = ad.ApprovalDecision.create_proposed(decision_id="toolcap-1", **fields)
+    assert decision.validate() == []
+    assert decision.decision_state.value == "proposed" and decision.decision is None
+    with pytest.raises(ValueError):
+        decision.accept_review("automated_gate", "bot")
+    decision.accept_review("risk_owner", "operator-1")
+    decision.decide("approved", "scoped review complete", actor_role="risk_owner", actor_id="operator-1")
+
+    # Low risk, unknown gap type, non-daily purpose, and digest mismatch fail closed.
+    bad_low = valid.model_copy(update={"risk_level": "low"})
+    assert any("risk_level" in e for e in main.tool_capability_request_proposal_errors(bad_low))
+    bad_gap = valid.model_copy(update={"subject": {**valid.subject, "capability_gap_type": "unknown_gap"}})
+    assert any("capability_gap_type" in e for e in main.tool_capability_request_proposal_errors(bad_gap))
+    bad_purpose = valid.model_copy(update={"subject": {**valid.subject, "run_purpose": "consultation"}})
+    assert any("run_purpose" in e for e in main.tool_capability_request_proposal_errors(bad_purpose))
+    bad_digest = valid.model_copy(update={"subject": {**valid.subject, "content_digest": "f" * 64}})
+    assert any("content_digest" in e for e in main.tool_capability_request_proposal_errors(bad_digest))
