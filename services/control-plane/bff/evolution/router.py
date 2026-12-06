@@ -32,6 +32,10 @@ from __future__ import annotations
 
 import json
 import logging
+import hashlib
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextvars import copy_context
+from threading import Lock
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
@@ -52,6 +56,8 @@ from services.evolution.program_service import (
 
 from .service import (
     EvolutionService,
+    JournalIncidentClassCache,
+    _incident_subject_class,
     _EVOLUTION_JOURNAL_ALLOWED_VIEWS,
     _EVOLUTION_JOURNAL_REFERENCE_FIELD_CATEGORY,
     _EVOLUTION_JOURNAL_TARGET_TYPE_CATEGORY,
@@ -282,6 +288,40 @@ class _JournalApprovalIsolatedReadStore:
     def __init__(self, read_store: Any) -> None:
         self._read_store = read_store
         self.approval_forbidden = False
+        self._records: Dict[Tuple[str, str], Future] = {}
+        self._records_lock = Lock()
+
+    def _once(self, method_name: str, record_id: str) -> Any:
+        # Approval aliases address the same owner record. Memoize misses and
+        # exceptions too, so failed classification cannot cause a second GET.
+        method_key = "get_approval_decision" if method_name == "get_approval_decision_by_id" else method_name
+        key = (method_key, record_id)
+        with self._records_lock:
+            existing = self._records.get(key)
+            if existing is None:
+                self._records[key] = future = Future()
+        if existing is not None:
+            return existing.result()
+        try:
+            getter = getattr(self._read_store, method_name, None)
+            result = getter(record_id) if callable(getter) else None
+        except Exception as exc:
+            future.set_exception(exc)
+            raise
+        future.set_result(result)
+        return result
+
+    def get_incident(self, incident_id: str) -> Any:
+        return self._once("get_incident", incident_id)
+
+    def get_persona(self, persona_id: str) -> Any:
+        return self._once("get_persona", persona_id)
+
+    def get_postmortem(self, postmortem_id: str) -> Any:
+        return self._once("get_postmortem", postmortem_id)
+
+    def get_rollbacks_by_incident(self, incident_id: str) -> Any:
+        return self._once("get_rollbacks_by_incident", incident_id)
 
     def _read_approval(self, method_name: str, decision_id: Optional[str]) -> Optional[Dict[str, Any]]:
         if not decision_id or not str(decision_id).strip() or self.approval_forbidden:
@@ -290,7 +330,7 @@ class _JournalApprovalIsolatedReadStore:
         if not callable(getter):
             return None
         try:
-            return getter(decision_id)
+            return self._once(method_name, decision_id)
         except Exception as exc:
             if _is_approval_forbidden_error(exc):
                 self.approval_forbidden = True
@@ -805,6 +845,7 @@ def create_evolution_router(
     _read_surface_meta_fn = read_surface_meta or _default_read_surface_meta
     _raise_unavailable = raise_if_read_surface_unavailable or _default_raise_if_read_surface_unavailable
     _meta_staleness_fn = meta_staleness or (lambda: None)
+    incident_class_cache = JournalIncidentClassCache()
 
     def _get_service() -> EvolutionService:
         if evolution_service is not None:
@@ -1294,24 +1335,52 @@ def create_evolution_router(
             decisions, personas_by_id=personas_by_id
         )
         incidents_by_id: Dict[str, Dict[str, Any]] = {}
+        incident_classes: Dict[str, str] = {}
         unreadable_incident_ids: set = set()
-        get_incident = getattr(read_store, "get_incident", None)
+        from services.control_plane.bff.core.owner_reads import authorization as owner_authorization
+
+        # No raw credentials are retained; distinct callers and tenants cannot
+        # reuse a class learned through another caller's owner permissions.
+        cache_scope = hashlib.sha256(json.dumps([
+            _caller_tenant(identity), authorization, owner_authorization.get(),
+            getattr(identity, "operator_id", None), sorted(getattr(identity, "roles", []) or []),
+        ]).encode()).hexdigest()
+        cold_refs = []
         for ref in refs_to_read:
+            cached = incident_class_cache.get(cache_scope, ref)
+            if cached is None:
+                cold_refs.append(ref)
+            else:
+                incident_classes[ref] = cached
+
+        def _read_incident_class(ref: str) -> Tuple[str, Any]:
             try:
-                rec = get_incident(ref) if callable(get_incident) else None
+                return ref, journal_read_store.get_incident(ref)
             except Exception:  # noqa: BLE001
-                rec = None
+                return ref, None
+
+        # Copy each request context separately: owner authorization, tenant,
+        # deadlines and request read caches must survive the thread boundary.
+        with ThreadPoolExecutor(max_workers=8, thread_name_prefix="journal-class") as executor:
+            pending = [executor.submit(copy_context().run, _read_incident_class, ref) for ref in cold_refs]
+            incident_results = [future.result() for future in pending]
+        for ref, rec in incident_results:
             if isinstance(rec, dict) and rec:
                 incidents_by_id[ref] = rec
+                subject_class = _incident_subject_class(rec) or "strategy"
+                incident_classes[ref] = subject_class
+                incident_class_cache.put(cache_scope, ref, subject_class)
             else:
                 unreadable_incident_ids.add(ref)
         unresolved_incident_ids = {
             ref for ref in {evolution_journal_incident_ref(d) for d in decisions if isinstance(d, dict)}
-            if ref and ref not in incidents_by_id
+            if ref and ref not in incident_classes
         }
         incident_class_reads = {
             "cap": EVOLUTION_JOURNAL_MAX_INCIDENT_READS,
-            "read": len(incidents_by_id),
+            # Preserve this existing response counter (successfully resolved
+            # incident classes); a cache hit substitutes the former owner read.
+            "read": len(incident_classes),
             "unreadable": len(unreadable_incident_ids),
             "beyond_cap": beyond_cap,
         }
@@ -1320,6 +1389,7 @@ def create_evolution_router(
             return evolution_journal_subject_class(
                 dec, incidents_by_id=incidents_by_id, personas_by_id=personas_by_id,
                 unresolved_incident_ids=unresolved_incident_ids,
+                incident_classes=incident_classes,
             )
 
         pools = _read_paper_owner_pools(

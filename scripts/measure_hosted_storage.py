@@ -7,13 +7,16 @@ Two modes:
 
   collect   Runs on the CI runner. Sends ONE fixed read-only script to the hosted VM through
             scripts/dev_vm_ssh.sh (``bash -s`` on stdin) and writes the raw output to a file.
-            The remote script lists file names, sizes and mtimes under /data of running containers
-            (find -printf, never file contents, never container environment), runs SELECT-only SQL
+            The remote script inspects running containers for declared mounts at /data or /data/*,
+            lists file names, sizes, mtimes and (dev, ino) metadata inside each unique backing data
+            mount (never file contents, never container environment, never writable layers, never
+            unrelated mounts outside /data), records mount scan coverage, runs SELECT-only SQL
             on catalog views through ``docker exec psql`` (default_transaction_read_only=on) and
             prints disk, docker and memory headline numbers, and per container memory limit,
             cgroup memory.peak, memory.events max and oom_kill and docker restart count. It writes nothing on hosted.
   report    Pure function of (raw collection, manifest, previous report). Exit 1 when a declared
-            bound is exceeded or an orphan temp file exists; 0 otherwise.
+            bound is exceeded, an orphan temp file exists, mount discovery fails, or a declared
+            /data mount cannot be read; 0 otherwise.
 
 Growth of the measurement itself: one JSON report per day, kept by workflow artifact retention.
 """
@@ -65,8 +68,19 @@ export LC_ALL=C
 echo "@@time"; date -u +%s
 echo "@@disk"; df -B1 --output=source,size,used,avail,target / /var/lib/docker 2>/dev/null
 echo "@@free"; free -b 2>/dev/null
-echo "@@docker_df"; docker system df --format '{{json .}}' 2>/dev/null
-echo "@@docker_stats"; docker stats --no-stream --format '{{json .}}' 2>/dev/null
+# Every expensive stage is time-bounded; a stalled stage is recorded under @@diagnostics
+# (stage|status|exit_code|seconds) and never suppresses the rest of the report.
+diagnostics=""
+t0=$SECONDS
+echo "@@docker_df"
+timeout -k 2 25 docker system df --format '{{json .}}' 2>/dev/null
+rc=$?
+[ "$rc" -eq 0 ] || diagnostics="${diagnostics}docker_system_df|$([ "$rc" -eq 124 ] && echo timeout || echo failed)|${rc}|$((SECONDS - t0))"$'\n'
+t0=$SECONDS
+echo "@@docker_stats"
+timeout -k 2 15 docker stats --no-stream --format '{{json .}}' 2>/dev/null
+rc=$?
+[ "$rc" -eq 0 ] || diagnostics="${diagnostics}docker_stats|$([ "$rc" -eq 124 ] && echo timeout || echo failed)|${rc}|$((SECONDS - t0))"$'\n'
 echo "@@memory"
 # One line per running container: name|service|restarts|limit|peak|max|oom_kill|created.
 # Reads docker inspect and world-readable cgroup files only; "-" when a value is unavailable.
@@ -82,17 +96,116 @@ for id in $(docker ps -q --no-trunc 2>/dev/null); do
   printf '%s|%s|%s|%s|%s|%s\n' "$meta" "$lim" "$peak" "${mx:--}" "${oom:--}" "${created:--}" | sed 's/^\///'
 done
 echo "@@files"
-for c in $(docker ps --format '{{.Names}}' 2>/dev/null); do
-  docker exec "$c" find /data -xdev -type f -printf "$c\t%s\t%T@\t%p\n" 2>/dev/null
-done
+# Discover declared /data mounts across running containers (read-only metadata only).
+# Starts find at each discovered mount root so child mounts below /data (e.g. /data/source-ingest)
+# are traversed with -xdev while never scanning writable layers or unrelated mounts outside /data.
+# Never suppress docker ps / docker inspect failures: any persistent error is emitted under
+# @@mount_errors so reporting fails closed rather than certifying green coverage.
+mount_candidates=""
+mount_errors=""
+ps_out="$(docker ps -q --no-trunc 2>/dev/null)"
+ps_rc=$?
+if [ "$ps_rc" -ne 0 ]; then
+  ps_out="$(docker ps -q --no-trunc 2>/dev/null)"
+  ps_rc=$?
+fi
+if [ "$ps_rc" -ne 0 ]; then
+  mount_errors="${mount_errors}docker_ps|-|${ps_rc}"$'\n'
+else
+  for id in $ps_out; do
+    rows="$(docker inspect -f '{{$name := .Name}}{{$svc := index .Config.Labels "com.docker.compose.service"}}{{range .Mounts}}{{$name}}|{{$svc}}|{{.Type}}|{{.Name}}|{{.Source}}|{{.Destination}}|{{.RW}}{{"\n"}}{{end}}' "$id" 2>/dev/null)"
+    ins_rc=$?
+    if [ "$ins_rc" -ne 0 ]; then
+      rows="$(docker inspect -f '{{$name := .Name}}{{$svc := index .Config.Labels "com.docker.compose.service"}}{{range .Mounts}}{{$name}}|{{$svc}}|{{.Type}}|{{.Name}}|{{.Source}}|{{.Destination}}|{{.RW}}{{"\n"}}{{end}}' "$id" 2>/dev/null)"
+      ins_rc=$?
+    fi
+    if [ "$ins_rc" -ne 0 ]; then
+      mount_errors="${mount_errors}docker_inspect|${id}|${ins_rc}"$'\n'
+      continue
+    fi
+    while IFS='|' read -r raw_name svc mtype mname msrc mdst mrw; do
+      [ -n "$mdst" ] || continue
+      c="${raw_name#/}"
+      svc="${svc:-$c}"
+      dst="$mdst"
+      while [ "$dst" != "/" ] && [ "${dst%/}" != "$dst" ]; do
+        dst="${dst%/}"
+      done
+      case "$dst" in
+        /data|/data/*) ;;
+        *) continue ;;
+      esac
+      if [ "$mtype" = "volume" ] && [ -n "$mname" ]; then
+        mkey="volume:${mname}"
+      elif [ -n "$msrc" ]; then
+        shash="$(printf '%s' "$msrc" | sha256sum | cut -c1-16)"
+        mkey="${mtype}:${shash}"
+      else
+        mkey="${mtype}:${c}:${dst}"
+      fi
+      rw_rank=1
+      [ "$mrw" = "true" ] && rw_rank=0
+      mount_candidates="${mount_candidates}${rw_rank}|${dst}|${c}|${svc}|${mtype}|${mkey}|${mrw}"$'\n'
+    done <<EOF_MOUNTS
+$rows
+EOF_MOUNTS
+  done
+fi
+
+declare -A mount_scanned=()
+mount_report=""
+scan_start=$SECONDS
+if [ -n "$mount_candidates" ]; then
+  sorted_mounts="$(printf '%s' "$mount_candidates" | LC_ALL=C sort -t'|' -k1,1 -k2,2 -k3,3)"
+  while IFS='|' read -r rw_rank dst c svc mtype mkey mrw; do
+    [ -n "$dst" ] || continue
+    if [ -n "${mount_scanned["$mkey"]:-}" ]; then
+      mount_report="${mount_report}${c}|${svc}|${mtype}|${mkey}|${dst}|${mrw}|deduplicated|0"$'\n'
+      continue
+    fi
+    if [ $((SECONDS - scan_start)) -ge 240 ]; then
+      # Total scan budget exhausted: report truthfully as unreadable (124) so coverage stays red.
+      mount_report="${mount_report}${c}|${svc}|${mtype}|${mkey}|${dst}|${mrw}|unreadable|124"$'\n'
+      continue
+    fi
+    out="$(timeout -k 2 60 docker exec "$c" sh -c '
+      m="$1"; c="$2"
+      [ -e "$m" ] || exit 2
+      if [ -d "$m" ]; then
+        [ -r "$m" ] && [ -x "$m" ] || exit 13
+      fi
+      if find / -maxdepth 0 -ignore_readdir_race -printf "" >/dev/null 2>&1; then
+        exec find "$m" -xdev -ignore_readdir_race -type f -printf "${c}\t%s\t%T@\t%p\t%D\t%i\n"
+      fi
+      tab="$(printf "\t")"
+      exec find "$m" -xdev -type f -exec stat -c "${c}${tab}%s${tab}%Y${tab}%n${tab}%d${tab}%i" {} +
+    ' sh "$dst" "$c" 2>/dev/null)"
+    rc=$?
+    if [ -n "$out" ]; then
+      printf '%s\n' "$out"
+    fi
+    if [ "$rc" -eq 0 ]; then
+      mount_scanned["$mkey"]=1
+      mount_report="${mount_report}${c}|${svc}|${mtype}|${mkey}|${dst}|${mrw}|scanned|0"$'\n'
+    else
+      mount_report="${mount_report}${c}|${svc}|${mtype}|${mkey}|${dst}|${mrw}|unreadable|${rc}"$'\n'
+    fi
+  done <<EOF_SORTED
+$sorted_mounts
+EOF_SORTED
+fi
+echo "@@mounts"
+[ -n "$mount_report" ] && printf '%s' "$mount_report"
+echo "@@mount_errors"
+[ -n "$mount_errors" ] && printf '%s' "$mount_errors"
+echo "@@diagnostics"
+[ -n "$diagnostics" ] && printf '%s' "$diagnostics"
 echo "@@lines"
-for c in $(docker ps --format '{{.Names}}' 2>/dev/null); do
-  docker exec "$c" sh -c 'for f in $(find /data -xdev -type f -name "*.jsonl" -size -2000000k 2>/dev/null); do printf "%s\t%s\n" "$f" "$(wc -l < "$f")"; done' 2>/dev/null
-done
+# Intentionally omitted: counting lines reads raw file bodies; this probe stays strictly metadata-only.
 echo "@@tables"
 pg="$(docker ps --filter label=com.docker.compose.service=postgres --format '{{.Names}}' 2>/dev/null | head -n 1)"
 if [ -n "$pg" ]; then
-  docker exec -i -e PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=30000' "$pg" \
+  timeout -k 2 45 docker exec -i -e PGOPTIONS='-c default_transaction_read_only=on -c statement_timeout=30000' "$pg" \
     sh -c 'psql -X -At -F "|" -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-pantheon}"' <<'SQL' 2>/dev/null
 SELECT n.nspname || '.' || c.relname, pg_total_relation_size(c.oid), GREATEST(c.reltuples, 0)::bigint
 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -104,14 +217,25 @@ echo "@@end"
 
 
 def collect(output: Path, transport: Path) -> None:
-    proc = subprocess.run(
-        [str(transport), "exec", "bash -s"], input=REMOTE_SCRIPT, text=True,
-        capture_output=True, timeout=600, check=False,
-    )
-    if proc.returncode != 0:
-        sys.stderr.write(proc.stderr[-2000:])
-        raise SystemExit(f"hosted collection failed with exit {proc.returncode}")
-    output.write_text(proc.stdout, encoding="utf-8")
+    """Run the probe; keep whatever the transport delivered so a late failure still yields a report."""
+    stdout, stderr, rc = "", "", 0
+    try:
+        proc = subprocess.run(
+            [str(transport), "exec", "bash -s"], input=REMOTE_SCRIPT, text=True,
+            capture_output=True, timeout=600, check=False,
+        )
+        stdout, stderr, rc = proc.stdout or "", proc.stderr or "", proc.returncode
+    except subprocess.TimeoutExpired as exc:
+        def _t(v):
+            return v.decode("utf-8", "replace") if isinstance(v, bytes) else (v or "")
+        stdout, stderr, rc = _t(exc.stdout), _t(exc.stderr), 124
+    if rc != 0:
+        sys.stderr.write(stderr[-2000:])
+        if "@@time" not in stdout:
+            raise SystemExit(f"hosted collection failed with exit {rc}")
+        # Partial capture: append an explicit transport diagnostic so the report is built and stays red.
+        stdout = stdout.rstrip("\n") + f"\n@@transport\nexit|{rc}\n@@end\n"
+    output.write_text(stdout, encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------- parsing
@@ -195,21 +319,254 @@ def memory_findings(rows: list[dict], previous: dict | None) -> tuple[list[dict]
     return table, findings
 
 
+def _is_data_path(path: str) -> bool:
+    return path == "/data" or path.startswith("/data/")
+
+
+def parse_mounts(lines: list[str]) -> list[dict]:
+    """Lines: container|service|mount_type|mount_key|destination|rw|status|exit_code."""
+    out = []
+    for line in lines:
+        p = line.split("|")
+        if len(p) != 8:
+            continue
+        raw_dst = p[4].strip()
+        if not raw_dst:
+            continue
+        dst = posixpath.normpath(raw_dst)
+        if not _is_data_path(dst):
+            continue
+        container = p[0].strip()
+        out.append({
+            "container": container,
+            "service": p[1].strip() or container,
+            "mount_type": p[2].strip(),
+            "mount_key": p[3].strip(),
+            "destination": dst,
+            "rw": p[5].strip().lower() == "true",
+            "status": p[6].strip(),
+            "exit_code": _int_or_none(p[7]),
+        })
+    return out
+
+
+def parse_mount_errors(lines: list[str]) -> list[dict]:
+    """Lines: stage|container_id|exit_code."""
+    out = []
+    for line in lines:
+        p = line.split("|")
+        if len(p) != 3:
+            continue
+        stage = p[0].strip()
+        if not stage:
+            continue
+        cid = p[1].strip()
+        out.append({
+            "stage": stage,
+            "container_id": None if cid in ("", "-") else cid,
+            "exit_code": _int_or_none(p[2]),
+        })
+    return out
+
+
+def mount_findings(mounts: list[dict], mount_errors: list[dict] | None = None) -> tuple[list[dict], dict, list[dict]]:
+    """Summarize discovered /data mounts and emit red findings for unreadable mounts or discovery errors."""
+    by_key: dict[str, list[dict]] = {}
+    for m in mounts:
+        by_key.setdefault(m["mount_key"], []).append(m)
+
+    table, findings = [], []
+    scanned_count = 0
+    unreadable_count = 0
+    scanned_destinations: set[str] = set()
+    unreadable_destinations: set[str] = set()
+
+    for mkey in sorted(by_key):
+        views = by_key[mkey]
+        scanned_views = [v for v in views if v["status"] == "scanned" and v["exit_code"] == 0]
+        dedup_views = [v for v in views if v["status"] == "deduplicated" and v["exit_code"] == 0]
+        failed_views = [
+            v for v in views
+            if not (v["status"] in ("scanned", "deduplicated") and v["exit_code"] == 0)
+        ]
+        destinations = sorted({v["destination"] for v in views})
+        containers = sorted({v["container"] for v in views})
+        services = sorted({v["service"] for v in views})
+        exit_codes = sorted({v["exit_code"] for v in failed_views if v["exit_code"] is not None})
+
+        if scanned_views:
+            status = "scanned"
+            scanned_count += 1
+            scanned_destinations.update(v["destination"] for v in (*scanned_views, *dedup_views))
+            if failed_views:
+                findings.append({
+                    "finding": "data_mount_view_unreadable",
+                    "mount_key": mkey,
+                    "destinations": sorted({v["destination"] for v in failed_views}),
+                    "containers": sorted({v["container"] for v in failed_views}),
+                    "services": sorted({v["service"] for v in failed_views}),
+                    "scanned_by": scanned_views[0]["container"],
+                    "exit_codes": exit_codes,
+                    "register_class": "RC3",
+                    "severity": "warning",
+                })
+        else:
+            status = "unreadable"
+            unreadable_count += 1
+            unreadable_destinations.update(destinations)
+            findings.append({
+                "finding": "unreadable_data_mount",
+                "mount_key": mkey,
+                "destinations": destinations,
+                "containers": containers,
+                "services": services,
+                "exit_codes": exit_codes,
+                "register_class": "RC3",
+                "severity": "red",
+            })
+
+        table.append({
+            "mount_key": mkey,
+            "mount_type": views[0]["mount_type"],
+            "status": status,
+            "destinations": destinations,
+            "containers": containers,
+            "scanned_by": scanned_views[0]["container"] if scanned_views else None,
+            "views": len(views),
+            "deduplicated_views": len(dedup_views),
+            "unreadable_views": len(failed_views),
+        })
+
+    errors = list(mount_errors or [])
+    for err in errors:
+        findings.append({
+            "finding": "mount_discovery_failed",
+            "stage": err["stage"],
+            "container_id": err["container_id"],
+            "exit_code": err["exit_code"],
+            "register_class": "RC3",
+            "severity": "red",
+        })
+
+    summary = {
+        "mounts_discovered": len(table),
+        "mounts_scanned": scanned_count,
+        "mounts_unreadable": unreadable_count,
+        "mount_discovery_errors": len(errors),
+        "mount_views_discovered": len(mounts),
+        "mount_views_deduplicated": sum(r["deduplicated_views"] for r in table),
+        "scanned_destinations": sorted(scanned_destinations),
+        "unreadable_destinations": sorted(unreadable_destinations),
+    }
+    return table, summary, findings
+
+
+def _expand_mount_aliases(
+    container: str,
+    path: str,
+    mounts_by_container: dict[str, list[tuple[str, str]]],
+    destinations_by_mkey: dict[str, set[str]],
+) -> list[str]:
+    """Expand a scanned file path to all /data destination aliases sharing the same backing mount."""
+    aliases = {path}
+    for mount_dst, mkey in mounts_by_container.get(container, ()):
+        if path == mount_dst or path.startswith(mount_dst + "/"):
+            rel = "" if path == mount_dst else path[len(mount_dst) + 1:]
+            for alias_dst in destinations_by_mkey.get(mkey, ()):
+                cand = posixpath.normpath(alias_dst if not rel else f"{alias_dst}/{rel}")
+                if _is_data_path(cand):
+                    aliases.add(cand)
+            break
+    return sorted(aliases)
+
+
 def parse_collection(raw: str) -> dict:
     sec = _sections(raw)
     now = int(float((sec.get("time") or ["0"])[0]))
-    files, seen = [], set()
+    mounts = parse_mounts(sec.get("mounts", []))
+    mount_errors = parse_mount_errors(sec.get("mount_errors", []))
+    diagnostics = []
+    for line in sec.get("diagnostics", []):
+        p = line.split("|")
+        if len(p) == 4 and p[0].strip():
+            diagnostics.append({"stage": p[0].strip(), "status": p[1].strip(),
+                                "exit_code": _int_or_none(p[2]), "seconds": _int_or_none(p[3])})
+    transport_exit = None
+    for line in sec.get("transport", []):
+        p = line.split("|")
+        if len(p) == 2 and p[0] == "exit":
+            transport_exit = _int_or_none(p[1])
+
+    destinations_by_mkey: dict[str, set[str]] = {}
+    mounts_by_container: dict[str, list[tuple[str, str]]] = {}
+    for m in mounts:
+        destinations_by_mkey.setdefault(m["mount_key"], set()).add(m["destination"])
+        mounts_by_container.setdefault(m["container"], []).append((m["destination"], m["mount_key"]))
+    for entries_list in mounts_by_container.values():
+        entries_list.sort(key=lambda item: (-len(item[0]), item[0]))
+
+    files: list[dict] = []
+    by_inode: dict[tuple[int, int], dict] = {}
+    by_path: dict[str, dict] = {}
     for line in sec.get("files", []):
         parts = line.split("\t")
-        if len(parts) != 4 or parts[3] in seen:
-            continue  # the same volume path mounted in several containers is counted once
-        seen.add(parts[3])
-        files.append({"container": parts[0], "size": int(parts[1]), "mtime": int(float(parts[2])), "path": parts[3]})
+        if len(parts) not in (4, 6):
+            continue
+        path = posixpath.normpath(parts[3])
+        if not _is_data_path(path):
+            continue
+        container = parts[0]
+        aliases = _expand_mount_aliases(container, path, mounts_by_container, destinations_by_mkey)
+        if len(parts) == 6:
+            dev = _int_or_none(parts[4])
+            ino = _int_or_none(parts[5])
+            if dev is None or ino is None:
+                continue
+            inode_key = (dev, ino)
+            existing = by_inode.get(inode_key)
+            if existing is not None:
+                # Overlapping container mount view of the same physical file: retain all alias paths, count once.
+                existing["paths"] = sorted(set(existing["paths"]).union(aliases))
+                for p in existing["paths"]:
+                    by_path.setdefault(p, existing)
+                continue
+            rec = {
+                "container": container,
+                "size": int(parts[1]),
+                "mtime": int(float(parts[2])),
+                "path": path,
+                "paths": aliases,
+                "dev": dev,
+                "ino": ino,
+            }
+            by_inode[inode_key] = rec
+            for p in aliases:
+                by_path.setdefault(p, rec)
+            files.append(rec)
+        else:
+            existing = next((by_path[p] for p in aliases if p in by_path), None)
+            if existing is not None:
+                existing["paths"] = sorted(set(existing["paths"]).union(aliases))
+                for p in existing["paths"]:
+                    by_path.setdefault(p, existing)
+                continue
+            rec = {
+                "container": container,
+                "size": int(parts[1]),
+                "mtime": int(float(parts[2])),
+                "path": path,
+                "paths": aliases,
+            }
+            for p in aliases:
+                by_path[p] = rec
+            files.append(rec)
     lines = {}
     for line in sec.get("lines", []):
         parts = line.split("\t")
         if len(parts) == 2 and parts[1].strip().isdigit():
-            lines[parts[0]] = int(parts[1])
+            lpath = posixpath.normpath(parts[0])
+            if _is_data_path(lpath):
+                lines[lpath] = int(parts[1])
     tables = {}
     for line in sec.get("tables", []):
         parts = line.split("|")
@@ -240,7 +597,9 @@ def parse_collection(raw: str) -> dict:
         p = line.split()
         if p and p[0] == "Mem:" and len(p) >= 7:
             mem = {"total": int(p[1]), "used": int(p[2]), "available": int(p[6])}
-    return {"collected_at": now, "container_memory": parse_memory(sec.get("memory", [])), "files": files, "line_counts": lines, "tables": tables,
+    return {"collected_at": now, "container_memory": parse_memory(sec.get("memory", [])),
+            "mounts": mounts, "mount_errors": mount_errors, "diagnostics": diagnostics,
+            "transport_exit": transport_exit, "files": files, "line_counts": lines, "tables": tables,
             "disk": disk, "docker_df": docker_df, "top_containers_by_memory": containers[:10], "memory": mem}
 
 
@@ -265,6 +624,30 @@ def _finding(kind: str, entry: dict | None, **extra) -> dict:
     return base
 
 
+def _file_entry_rank(entry: dict) -> tuple[int, int, str]:
+    """Prefer compose_path over named and budgeted entries over unbudgeted when a physical file has aliases."""
+    name = entry.get("name") or ""
+    return (0 if entry.get("kind") == "compose_path" else 1, 0 if name in BUDGETS else 1, entry_id(entry))
+
+
+def _table_entry_rank(entry: dict) -> tuple[int, int, str]:
+    """Prefer schema-qualified entries (and schema_table over table) when deduplicating a physical relation."""
+    name = entry.get("name") or ""
+    return (0 if "." in name else 1, 0 if entry.get("kind") == "schema_table" else 1, entry_id(entry))
+
+
+def _effective_budget(entries: list[dict]) -> dict[str, int]:
+    """Return the strictest numeric budget across a canonical entry and any deduplicated aliases."""
+    out: dict[str, int] = {}
+    for entry in entries:
+        b = BUDGETS.get(entry.get("name") or "") or {}
+        for k in ("max_bytes", "max_growth_per_day"):
+            v = b.get(k)
+            if v is not None and (k not in out or v < out[k]):
+                out[k] = v
+    return out
+
+
 def build_report(raw: str, manifest: dict, previous: dict | None = None) -> dict:
     data = parse_collection(raw)
     now = data["collected_at"]
@@ -273,59 +656,124 @@ def build_report(raw: str, manifest: dict, previous: dict | None = None) -> dict
     prev_t = (previous or {}).get("collected_at")
     elapsed_days = max((now - prev_t) / 86400, 1 / 24) if prev_t else None
 
-    # Attribute every file to a manifest entry (compose path first, then basename).
+    # Attribute every physical file across all its discovered mount destination aliases
+    # (compose path first, then basename), counting each physical file once while retaining
+    # canonical cap and historical-comparison attribution.
     sums: dict[str, dict] = {}
     unmatched, orphans = [], []
     compose = [e for e in entries if e["kind"] == "compose_path"]
     named = [e for e in entries if e["kind"] in ("jsonl", "sqlite")]
     for f in data["files"]:
-        path = f["path"]
-        base_path = SIDECAR_RE.sub("", path)
-        if TEMP_RE.search(path) and now - f["mtime"] > ORPHAN_TEMP_AGE_SECONDS:
+        paths = f.get("paths") or [f["path"]]
+        if any(TEMP_RE.search(p) for p in paths) and now - f["mtime"] > ORPHAN_TEMP_AGE_SECONDS:
             orphans.append(f)
             continue
-        owner = next((e for e in compose if _entry_matches(e, base_path)), None) \
-            or next((e for e in named if _entry_matches(e, posixpath.basename(base_path))), None)
-        if owner is None:
+        matched_by_id: dict[str, dict] = {}
+        for p in paths:
+            base_path = SIDECAR_RE.sub("", p)
+            for e in compose:
+                if _entry_matches(e, base_path):
+                    matched_by_id.setdefault(entry_id(e), e)
+            base_name = posixpath.basename(base_path)
+            for e in named:
+                if _entry_matches(e, base_name):
+                    matched_by_id.setdefault(entry_id(e), e)
+        if not matched_by_id:
             if now - f["mtime"] > UNKNOWN_AGE_SECONDS:
                 unmatched.append(f)
             continue
-        m = sums.setdefault(entry_id(owner), {"entry": owner, "bytes": 0, "files": 0, "lines": 0})
+        ordered = sorted(matched_by_id.values(), key=_file_entry_rank)
+        owner = ordered[0]
+        file_aliases = ordered[1:]
+        eid = entry_id(owner)
+        m = sums.setdefault(eid, {"entry": owner, "aliases": [], "alias_ids": set(),
+                                  "bytes": 0, "files": 0, "lines": None})
+        for alias in file_aliases:
+            aid = entry_id(alias)
+            if aid != eid and aid not in m["alias_ids"]:
+                m["alias_ids"].add(aid)
+                m["aliases"].append(alias)
         m["bytes"] += f["size"]
         m["files"] += 1
-        m["lines"] += data["line_counts"].get(path, 0)
+        file_lines = next((data["line_counts"][p] for p in paths if p in data["line_counts"]), None)
+        if file_lines is not None:
+            m["lines"] = (m["lines"] or 0) + file_lines
 
+    # Resolve each manifest table/schema_table entry to its physical PostgreSQL relation
+    # ("schema.relname") and count each physical relation once. Distinct schemas sharing a basename
+    # have distinct physical_rel keys and are never merged.
     rel_counts: dict[str, int] = {}
+    rel_by_base: dict[str, str] = {}
     for t in data["tables"]:
-        rel_counts[t.split(".", 1)[1]] = rel_counts.get(t.split(".", 1)[1], 0) + 1
+        base = t.split(".", 1)[1] if "." in t else t
+        rel_counts[base] = rel_counts.get(base, 0) + 1
+        rel_by_base[base] = t
+
+    table_groups: dict[str, list[dict]] = {}
     for e in entries:
         if e["kind"] not in ("table", "schema_table"):
             continue
         key = e.get("name") or ""
-        table = data["tables"].get(key)
-        if table is None and "." not in key and rel_counts.get(key) == 1:
-            table = next(v for k, v in data["tables"].items() if k.split(".", 1)[1] == key)
-        if table is not None:
-            sums[entry_id(e)] = {"entry": e, "bytes": table["bytes"], "files": 0, "lines": 0, "rows": table["rows"]}
+        physical_rel: str | None = None
+        if key in data["tables"]:
+            physical_rel = key
+        elif "." not in key and rel_counts.get(key) == 1:
+            physical_rel = rel_by_base[key]
+        if physical_rel is not None:
+            table_groups.setdefault(physical_rel, []).append(e)
+
+    for physical_rel, matched_entries in sorted(table_groups.items()):
+        ordered = sorted(matched_entries, key=_table_entry_rank)
+        canonical = ordered[0]
+        aliases = ordered[1:]
+        table = data["tables"][physical_rel]
+        sums[entry_id(canonical)] = {
+            "entry": canonical,
+            "aliases": aliases,
+            "physical_relation": physical_rel,
+            "bytes": table["bytes"],
+            "files": 0,
+            "lines": 0,
+            "rows": table["rows"],
+        }
 
     measurements, findings = {}, []
     for eid, m in sums.items():
         e = m["entry"]
+        aliases = m.get("aliases") or []
+        all_entries = [e, *aliases]
         row = {"bytes": m["bytes"], "files": m["files"], "lines": m["lines"], "rows": m.get("rows")}
+        if m.get("physical_relation"):
+            row["physical_relation"] = m["physical_relation"]
+        if aliases:
+            row["alias_entry_ids"] = [entry_id(a) for a in aliases]
         old = prev_m.get(eid)
+        if old is None:
+            for a in aliases:
+                old = prev_m.get(entry_id(a))
+                if old is not None:
+                    break
         if old is not None and elapsed_days:
             row["growth_per_day"] = int((m["bytes"] - old["bytes"]) / elapsed_days)
         measurements[eid] = row
-        budget = BUDGETS.get(e.get("name") or "") or {}
+        budget = _effective_budget(all_entries)
+        extra_meta = {}
+        if m.get("physical_relation"):
+            extra_meta["physical_relation"] = m["physical_relation"]
+        if aliases:
+            extra_meta["alias_entry_ids"] = [entry_id(a) for a in aliases]
         if budget.get("max_bytes") is not None and m["bytes"] > budget["max_bytes"]:
             findings.append(_finding("exceeded_size", e, bytes=m["bytes"], limit=budget["max_bytes"],
-                                     severity="red"))
+                                     severity="red", **extra_meta))
         grow = row.get("growth_per_day")
         if budget.get("max_growth_per_day") is not None and grow is not None and grow > budget["max_growth_per_day"]:
             findings.append(_finding("exceeded_growth", e, growth_per_day=grow,
-                                     limit=budget["max_growth_per_day"], severity="red"))
-        if not budget and e.get("bound_status") == "unbounded":
-            findings.append(_finding("unbounded", e, bytes=m["bytes"], severity="warning"))
+                                     limit=budget["max_growth_per_day"], severity="red", **extra_meta))
+        if not budget and (
+            e.get("bound_status") == "unbounded"
+            or (e.get("bound_status") != "bounded" and any(a.get("bound_status") == "unbounded" for a in aliases))
+        ):
+            findings.append(_finding("unbounded", e, bytes=m["bytes"], severity="warning", **extra_meta))
 
     if orphans:
         by_dir: dict[str, dict] = {}
@@ -347,6 +795,18 @@ def build_report(raw: str, manifest: dict, previous: dict | None = None) -> dict
                          "example": v["example"], "older_than_seconds": UNKNOWN_AGE_SECONDS,
                          "register_class": "RC3", "severity": "warning"})
 
+    mount_table, mount_cov, mount_f = mount_findings(data["mounts"], data["mount_errors"])
+    findings += mount_f
+
+    for d in data["diagnostics"]:
+        findings.append({"finding": "collection_stage_incomplete", "stage": d["stage"], "status": d["status"],
+                         "exit_code": d["exit_code"], "seconds": d["seconds"],
+                         "register_class": "RC3", "severity": "warning"})
+    if data["transport_exit"] is not None:
+        # Truncated capture: coverage is unproven, so this stays red.
+        findings.append({"finding": "collection_transport_failed", "exit_code": data["transport_exit"],
+                         "register_class": "RC3", "severity": "red"})
+
     mem_table, mem_findings = memory_findings(data["container_memory"], previous)
     findings += mem_findings
 
@@ -359,12 +819,20 @@ def build_report(raw: str, manifest: dict, previous: dict | None = None) -> dict
         "red_count": len(red),
         "findings": findings,
         "measurements": measurements,
+        "mounts": mount_table,
         "container_memory": {r["name"]: r for r in mem_table},
         "memory_table": [{k: r[k] for k in ("service", "limit", "peak", "percent", "max_events", "oom_kill", "restarts")}
                          for r in mem_table],
-        "coverage": {"manifest_entries": len(entries), "measured": len(measurements),
-                     "files_seen": len(data["files"]), "tables_seen": len(data["tables"])},
+        "coverage": {
+            "manifest_entries": len(entries),
+            "measured": len(measurements),
+            "files_seen": len(data["files"]),
+            "tables_seen": len(data["tables"]),
+            "line_counts_status": "provided_in_raw" if data["line_counts"] else "unavailable_metadata_only",
+            **mount_cov,
+        },
         "headline": {k: data[k] for k in ("disk", "memory", "docker_df", "top_containers_by_memory")},
+        "diagnostics": data["diagnostics"],
         "previous_collected_at": prev_t,
     }
 

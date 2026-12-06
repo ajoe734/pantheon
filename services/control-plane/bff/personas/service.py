@@ -175,6 +175,12 @@ from services.control_plane.bff.management_read_models.service import (
     _management_first_non_empty,
     _snapshot_meta,
 )
+from services.control_plane.bff.management_read_models.trading_performance import (
+    admit_trading_scope as _admit_trading_scope,
+    binding_id_of as _trading_binding_id_of,
+    extract_binding_ledger_performance as _extract_binding_ledger_performance,
+    resolve_ledger_pnl_currency as _resolve_ledger_pnl_currency,
+)
 from services.control_plane.bff.governance.command_audit import (
     project_command_record_audit_event as _project_command_record_audit_event,
     audit_event_matches as _audit_event_matches,
@@ -7986,6 +7992,7 @@ def _pm12_read_fn_accepts(read_fn: Any, name: str) -> bool:
 def _pm12_read_all_evidence_pages(
     read_fn: Any, quarter_window: Optional[Dict[str, Any]] = None,
     *, _legacy: bool = False, _deadline: Optional[float] = None,
+    source_out: Optional[List[str]] = None,
 ) -> Optional[List[Dict[str, Any]]]:
     """Read every owner evidence page exactly (no truncation, no ordering
     assumption), or return ``None`` when the owner is unavailable.
@@ -8053,6 +8060,10 @@ def _pm12_read_all_evidence_pages(
         first = _wait(_submit(None))
         if not first.available:
             return None
+        if source_out is not None and not source_out:
+            first_source = getattr(first, "source", None)
+            if isinstance(first_source, str) and first_source.strip():
+                source_out.append(first_source.strip())
         if not getattr(first, "owner_hints_applied", True):
             # First page already contains the full legacy population. Keep all
             # subsequent pages on it, with no repeated capability probes.
@@ -8105,6 +8116,8 @@ def _pm12_read_all_evidence_pages(
 def _pm12_public_quarter_evidence_refs(
     identity: OperatorIdentity,
     quarter_window: Dict[str, Any],
+    *,
+    source_out: Optional[List[str]] = None,
 ) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]], int, bool]:
     store = _get_active_read_store()
     # Availability is decided by the read that produced the rows, never by a
@@ -8114,13 +8127,16 @@ def _pm12_public_quarter_evidence_refs(
     read_fn = getattr(store, "read_evidence_refs", None) if store is not None else None
     try:
         if callable(read_fn):
-            all_rows = _pm12_read_all_evidence_pages(read_fn, quarter_window)
+            all_rows = _pm12_read_all_evidence_pages(read_fn, quarter_window, source_out=source_out)
             if all_rows is not None:
                 raw_evidence_refs = all_rows
                 evidence_dataset_available = True
         elif store is not None:
             raw_evidence_refs = list(store.list_evidence_refs() or [])
-            evidence_dataset_available = store.dataset_source("evidence_refs") not in ("missing", "unavailable")
+            src = store.dataset_source("evidence_refs")
+            evidence_dataset_available = src not in ("missing", "unavailable")
+            if source_out is not None and not source_out and isinstance(src, str) and src.strip():
+                source_out.append(src.strip())
     except Exception:
         raw_evidence_refs = []
         evidence_dataset_available = False
@@ -8327,16 +8343,21 @@ def _pm12_quarterly_ranking_items(
             quarter_window=quarter_window,
         )
 
-    ranked = sorted(
-        (ranking_item(row) for row in rows),
-        key=lambda item: (
-            item.get("overall_score") is not None,
-            _management_number(item.get("overall_score")) or 0.0,
-            str(item.get("persona_id") or ""),
-        ),
-        reverse=True,
-    )
+    def _roc_rank_value(item: Dict[str, Any]) -> Optional[float]:
+        # Same rule as the league overall block: eligible rows rank by return
+        # on capital from the ledger.
+        return _management_number(item.get("return_on_capital")) if item.get("eligible") is True else None
+
+    def _sort_key(item: Dict[str, Any]) -> Tuple[bool, float, str]:
+        roc = _roc_rank_value(item)
+        if roc is not None:
+            return (True, roc, str(item.get("persona_id") or ""))
+        score_val = _management_number(item.get("overall_score"))
+        return (score_val is not None, score_val or 0.0, str(item.get("persona_id") or ""))
+
+    ranked = sorted((ranking_item(row) for row in rows), key=_sort_key, reverse=True)
     items: List[Dict[str, Any]] = []
+    rank_counter = 0
     commands_by_persona = (
         _pm12_quarterly_governance_command_index(
             _get_active_command_store()._get_all_commands(),
@@ -8345,8 +8366,17 @@ def _pm12_quarterly_ranking_items(
         if ranked
         else {}
     )
-    for rank, item in enumerate(ranked, start=1):
+    for item in ranked:
         score = _management_number(item.get("overall_score"))
+        roc = _roc_rank_value(item)
+        rankable = roc is not None or score is not None
+        rank = None
+        if rankable:
+            rank_counter += 1
+            rank = rank_counter
+        score_field = "overall_score"
+        if score is None and roc is not None:
+            score, score_field = roc, "return_on_capital"
         persona_id = str(item.get("persona_id") or "")
         quarter = quarter_window["quarter"]
         gov_state = _pm12_quarterly_ranking_governance_state(
@@ -8354,9 +8384,9 @@ def _pm12_quarterly_ranking_items(
         )
         ranking_item = {
             **item,
-            "rank": rank if score is not None else None,
+            "rank": rank,
             "score": score,
-            "score_field": "overall_score",
+            "score_field": score_field,
             "quarter": quarter,
             "quarter_window": quarter_window,
             "formula_version": _PM12_LEAGUE_FORMULA_VERSION,
@@ -8366,7 +8396,8 @@ def _pm12_quarterly_ranking_items(
             "governance_state": gov_state,
         }
         ranking_item["allocation_policy_input"] = (
-            build_pm12_allocation_policy_input(ranking_item) if score is not None else None
+            build_pm12_allocation_policy_input(ranking_item)
+            if rank is not None and _management_number(item.get("overall_score")) is not None else None
         )
         items.append(ranking_item)
     return items
@@ -8721,7 +8752,7 @@ def _enrich_persona_item_with_bindings(
             _pm12_record_lifecycle_is_active(
                 record,
                 fields=("status", "state"),
-                active_values={"active", "running", "idle"},
+                active_values={"active", "running", "idle", "paused", "pending_pause"},
             )
             for record in runtimes
         )
@@ -9020,6 +9051,10 @@ def _enrich_persona_item_with_bindings(
     enriched["pool_id"] = live_pool_id
     if runtime_ids:
         enriched["runtime_id"] = runtime_ids[0]
+    if runtime:
+        resolved_rb_id = _trading_binding_id_of(runtime)
+        if resolved_rb_id:
+            enriched["runtime_binding_id"] = resolved_rb_id
     enriched["sleeve_id"] = projected_sleeve_id
     if artifact_ids:
         enriched["artifact_id"] = artifact_ids[0]
@@ -9556,7 +9591,7 @@ def _pm12_filter_persona_items(
 
 # --- _pm12_persona_league_rows ---
 @request_read_scope()
-def _pm12_persona_league_rows(
+def _pm12_persona_league_rows_impl(
     *,
     state: Optional[str] = None,
     archetype: Optional[str] = None,
@@ -9569,8 +9604,14 @@ def _pm12_persona_league_rows(
     include_advisory: bool = False,
     reuse_request_read: bool = False,
     on_records_read: Optional[Callable[[], None]] = None,
+    trading_scope_only: bool = False,
+    canonical_directory_only: bool = False,
 ) -> List[Dict[str, Any]]:
-    raw_records = _list_persona_records(tenant_id, reuse_request_read=reuse_request_read)
+    if canonical_directory_only:
+        raw_records = [dict(r) for r in _fleet_persona_directory() if isinstance(r, dict)
+                       and (not tenant_id or _persona_record_tenant_id(r) == tenant_id)]
+    else:
+        raw_records = _list_persona_records(tenant_id, reuse_request_read=reuse_request_read)
     if not include_advisory:
         # Classify from canonical raw metadata before projection drops it, so
         # every league consumer shares one trading-only cohort.
@@ -9687,9 +9728,83 @@ def _pm12_persona_league_rows(
     if routed_strategy_counts is None:
         routed_strategy_counts = _routed_strategy_counts_by_persona() if has_active else {}
 
+    any_binding_has_tenant = any(
+        isinstance(r, dict)
+        and (
+            r.get("tenant_id") not in (None, "")
+            or (isinstance(r.get("metadata"), dict) and r["metadata"].get("tenant_id") not in (None, ""))
+        )
+        for r in all_runtimes
+    )
+    any_persona_matches_tenant = bool(clean_tenant) and any(
+        isinstance(p, dict) and str(p.get("tenant_id") or "").strip() == clean_tenant
+        for p in raw_records
+    )
+    effective_scope_tenant = clean_tenant if (clean_tenant and (any_persona_matches_tenant or any_binding_has_tenant)) else None
+    scoped_runtimes_for_admission = all_runtimes
+    if not any_binding_has_tenant and all_bindings:
+        # Legacy fixture packs link runtime bindings to personas via capital binding id or deployment plan.
+        cb_persona_by_id = {
+            str(b.get(k) or "").strip(): str(b.get("persona_id") or "").strip()
+            for b in all_bindings
+            for k in ("id", "binding_id", "persona_capital_binding_id")
+            if str(b.get(k) or "").strip() and str(b.get("persona_id") or "").strip()
+        }
+        plan_persona_by_id: Dict[str, str] = {}
+        if any(
+            isinstance(r, dict)
+            and not r.get("persona_id")
+            and not r.get("persona_capital_binding_id")
+            and not r.get("binding_id")
+            and r.get("plan_id")
+            for r in all_runtimes
+        ):
+            try:
+                plans = _get_active_read_store().list_deployment_plans()
+                for plan in plans if isinstance(plans, list) else []:
+                    if not isinstance(plan, dict):
+                        continue
+                    pid_from_plan = ""
+                    for bid in plan.get("binding_ids") or []:
+                        pid_from_plan = cb_persona_by_id.get(str(bid or "").strip(), "")
+                        if pid_from_plan:
+                            break
+                    if pid_from_plan:
+                        for pk in (plan.get("plan_id"), plan.get("id")):
+                            if str(pk or "").strip():
+                                plan_persona_by_id[str(pk).strip()] = pid_from_plan
+            except Exception:
+                plan_persona_by_id = {}
+        resolved_runtimes: List[Dict[str, Any]] = []
+        for r in all_runtimes:
+            if not isinstance(r, dict) or r.get("persona_id"):
+                resolved_runtimes.append(r)
+                continue
+            linked_pid = (
+                cb_persona_by_id.get(str(r.get("persona_capital_binding_id") or r.get("binding_id") or "").strip())
+                or plan_persona_by_id.get(str(r.get("plan_id") or "").strip())
+            )
+            resolved_runtimes.append({**r, "persona_id": linked_pid} if linked_pid else r)
+        scoped_runtimes_for_admission = resolved_runtimes
+    trading_scope = _admit_trading_scope(
+        raw_records,
+        scoped_runtimes_for_admission,
+        tenant_id=effective_scope_tenant,
+        require_binding_tenant=bool(effective_scope_tenant and any_binding_has_tenant),
+    )
+    admitted_trading_ids = trading_scope["admitted_persona_ids"]
+    admitted_binding_by_persona: Dict[str, Dict[str, Any]] = {}
+    for admitted_binding in trading_scope["admitted_bindings"]:
+        admitted_pid = str(admitted_binding.get("persona_id") or "").strip()
+        if admitted_pid:
+            admitted_binding_by_persona[admitted_pid] = admitted_binding
+
     enriched_rows: List[Dict[str, Any]] = []
     for raw in raw_records:
         persona_id = str(raw.get("persona_id") or raw.get("id") or "").strip()
+        if trading_scope_only and persona_id not in admitted_trading_ids:
+            if _persona_record_projected_state(raw) == "retired" or admitted_trading_ids:
+                continue
         persona_bindings = bindings_by_persona.get(persona_id, [])
         persona_sessions = sessions_by_persona.get(persona_id, []) if sessions_by_persona is not None else None
         projected = _project_persona_league_row(
@@ -9703,7 +9818,11 @@ def _pm12_persona_league_rows(
             routed_strategies=int(routed_strategy_counts.get(persona_id, 0)),
         )
         if projected.get("state") == "retired":
-            enriched_rows.append(_enrich_persona_item_with_bindings(projected, bindings=[], runtimes=[], persona=raw, league_entry={}, authoritative_sessions=[], persona_sessions=[]))
+            if trading_scope_only:
+                continue
+            retired_row = _enrich_persona_item_with_bindings(projected, bindings=[], runtimes=[], persona=raw, league_entry={}, authoritative_sessions=[], persona_sessions=[])
+            retired_row["trading_scope_admitted"] = False
+            enriched_rows.append(retired_row)
             continue
         persona_id = str(projected.get("persona_id") or projected.get("id") or "").strip()
         runtime_candidates: Dict[str, Dict[str, Any]] = {}
@@ -9735,16 +9854,22 @@ def _pm12_persona_league_rows(
                 for runtime in runtimes_by_binding.get(binding_id, []):
                     include_runtime(runtime)
 
-        enriched_rows.append(
-            _enrich_persona_item_with_bindings(
-                projected,
-                bindings=persona_bindings,
-                runtimes=list(runtime_candidates.values()),
-                persona=raw,
-                league_entry=league_by_persona.get(persona_id, {}),
-                persona_sessions=persona_sessions,
-            )
+        enriched_row = _enrich_persona_item_with_bindings(
+            projected,
+            bindings=persona_bindings,
+            runtimes=list(runtime_candidates.values()),
+            persona=raw,
+            league_entry=league_by_persona.get(persona_id, {}),
+            persona_sessions=persona_sessions,
         )
+        enriched_row["trading_scope_admitted"] = persona_id in admitted_trading_ids
+        if persona_id in admitted_binding_by_persona and not enriched_row.get("runtime_binding_id"):
+            admitted_rb_id = _trading_binding_id_of(admitted_binding_by_persona[persona_id])
+            if admitted_rb_id:
+                enriched_row["runtime_binding_id"] = admitted_rb_id
+        enriched_rows.append(enriched_row)
+    if trading_scope_only:
+        enriched_rows = [row for row in enriched_rows if row.get("trading_scope_admitted", True)]
     rows = sorted(
         enriched_rows,
         key=lambda row: str(row.get("name") or row.get("id") or ""),
@@ -9755,6 +9880,40 @@ def _pm12_persona_league_rows(
         archetype=archetype,
         q=q,
     )
+
+
+def _pm12_persona_league_rows(
+    *,
+    state: Optional[str] = None,
+    archetype: Optional[str] = None,
+    q: str = "",
+    tenant_id: Optional[str] = None,
+    include_route_policy: bool = True,
+    include_health: bool = True,
+    include_allowed_actions: bool = True,
+    routed_strategy_counts: Optional[Mapping[str, int]] = None,
+    include_advisory: bool = False,
+    reuse_request_read: bool = False,
+    on_records_read: Optional[Callable[[], None]] = None,
+    trading_scope_only: bool = False,
+) -> List[Dict[str, Any]]:
+    return _pm12_persona_league_rows_impl(
+        state=state,
+        archetype=archetype,
+        q=q,
+        tenant_id=tenant_id,
+        include_route_policy=include_route_policy,
+        include_health=include_health,
+        include_allowed_actions=include_allowed_actions,
+        routed_strategy_counts=routed_strategy_counts,
+        include_advisory=include_advisory,
+        reuse_request_read=reuse_request_read,
+        on_records_read=on_records_read,
+        trading_scope_only=trading_scope_only,
+    )
+
+
+_DEFAULT_PM12_PERSONA_LEAGUE_ROWS = _pm12_persona_league_rows
 
 
 # --- _pm12_persona_league_rows_shared ---
@@ -9776,11 +9935,15 @@ def _pm12_league_rows_cache_clear() -> None:
     _pm12_league_snapshots.clear()
 
 
-def _pm12_persona_league_rows_shared(*, tenant_id: Optional[str]) -> List[Dict[str, Any]]:
+def _pm12_persona_league_rows_shared(
+    *,
+    tenant_id: Optional[str],
+    trading_scope_only: bool = False,
+) -> List[Dict[str, Any]]:
     """Borrow only in internal read composers; public callers get isolated copies."""
     import weakref
 
-    def compute() -> List[Dict[str, Any]]:
+    def compute_full() -> List[Dict[str, Any]]:
         return _pm12_persona_league_rows(
             tenant_id=tenant_id,
             include_route_policy=False,
@@ -9789,25 +9952,71 @@ def _pm12_persona_league_rows_shared(*, tenant_id: Optional[str]) -> List[Dict[s
             reuse_request_read=cockpit_read_reuse.get(),
         )
 
+    def compute_trading_scope() -> List[Dict[str, Any]]:
+        return _pm12_persona_league_rows_impl(
+            tenant_id=tenant_id,
+            include_route_policy=False,
+            include_health=False,
+            include_allowed_actions=False,
+            reuse_request_read=cockpit_read_reuse.get(),
+            trading_scope_only=True,
+        )
+
     store = _get_active_read_store()
     try:
-        key = (weakref.ref(store), id(_persona_provisioning_store()),
-               str(tenant_id or "").strip(), selected_tenant.get(),
-               hashlib.sha256((owner_authorization.get() or "").encode()).digest())
-        hash(key)
+        full_key = (weakref.ref(store), id(_persona_provisioning_store()),
+                    str(tenant_id or "").strip(), selected_tenant.get(),
+                    hashlib.sha256((owner_authorization.get() or "").encode()).digest())
+        hash(full_key)
     except TypeError:
-        return compute()
+        if trading_scope_only and _pm12_persona_league_rows is _DEFAULT_PM12_PERSONA_LEAGUE_ROWS:
+            return compute_trading_scope()
+        rows = compute_full()
+        return _pm12_trading_scope_rows(rows) if trading_scope_only else rows
     _pm12_league_snapshots.ttl = min(_PM12_LEAGUE_ROWS_REUSE_SECONDS, 30.0)
-    rows = _pm12_league_snapshots.read(key, compute)
+    if trading_scope_only and _pm12_persona_league_rows is _DEFAULT_PM12_PERSONA_LEAGUE_ROWS:
+        # Join a live or in-flight full-population snapshot when one is already
+        # active (e.g. concurrent persona-league + quarterly-ranking); otherwise
+        # project only trading-scope admitted personas into a compact snapshot.
+        now = _pm12_league_snapshots.clock()
+        with _pm12_league_snapshots.lock:
+            hit = _pm12_league_snapshots.entries.get(full_key)
+            full_active = (hit is not None and hit[0] > now) or (full_key in _pm12_league_snapshots.inflight)
+        if full_active:
+            full_rows = _pm12_league_snapshots.read(full_key, compute_full)
+            rows = _pm12_trading_scope_rows(full_rows)
+            return rows if _pm12_borrow_rows.get() else copy.deepcopy(rows)
+        key: Any = ("trading_scope",) + full_key
+        rows = _pm12_league_snapshots.read(key, compute_trading_scope)
+        return rows if _pm12_borrow_rows.get() else copy.deepcopy(rows)
+    rows = _pm12_league_snapshots.read(full_key, compute_full)
+    if trading_scope_only:
+        rows = _pm12_trading_scope_rows(rows)
     return rows if _pm12_borrow_rows.get() else copy.deepcopy(rows)
 
 
-def _pm12_borrowed_league_rows(*, tenant_id: Optional[str]) -> List[Dict[str, Any]]:
+def _pm12_borrowed_league_rows(
+    *,
+    tenant_id: Optional[str],
+    trading_scope_only: bool = False,
+) -> List[Dict[str, Any]]:
     token = _pm12_borrow_rows.set(cockpit_read_reuse.get())
     try:
+        if trading_scope_only and _pm12_persona_league_rows_shared is _DEFAULT_PM12_PERSONA_LEAGUE_ROWS_SHARED:
+            return _pm12_persona_league_rows_shared(tenant_id=tenant_id, trading_scope_only=True)
         return _pm12_persona_league_rows_shared(tenant_id=tenant_id)
     finally:
         _pm12_borrow_rows.reset(token)
+
+
+_DEFAULT_PM12_PERSONA_LEAGUE_ROWS_SHARED = _pm12_persona_league_rows_shared
+_DEFAULT_PM12_BORROWED_LEAGUE_ROWS = _pm12_borrowed_league_rows
+
+
+def _pm12_trading_scope_rows(all_rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    def compute():
+        return all_rows, [row for row in all_rows if row.get("trading_scope_admitted", True)]
+    return reusable_read_snapshot(("pm12_trading_scope_rows", id(all_rows)), compute)[1]
 
 
 def _pm12_rolling_projection(rows: List[Dict[str, Any]]) -> Any:
@@ -9850,6 +10059,74 @@ def _pm12_persona_league_source_surfaces(snapshot_at: str, read_store: Optional[
     }
 
 
+# --- _pm12_aggregate_runtime_ledger_perf ---
+def _pm12_aggregate_runtime_ledger_perf(
+    ledger_binding: Dict[str, Any],
+    primary_perf: Dict[str, Any],
+    runtime_ids: List[str],
+    telemetry_cache: Dict[str, Optional[Dict[str, Any]]],
+    snapshot_at: str,
+    row: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Sum every authoritative runtime ledger like the league; fail closed otherwise.
+
+    All runtimes need a valued sample sharing as_of, period start and a single
+    known currency with positive capital; anything else is not a valued sample.
+    """
+    perfs: List[Dict[str, Any]] = []
+    for runtime_id in runtime_ids:
+        raw = telemetry_cache.get(runtime_id)
+        if runtime_id == ledger_binding.get("runtime_id"):
+            perfs.append(primary_perf)
+            continue
+        binding = dict(ledger_binding)
+        binding["runtime_id"] = runtime_id
+        binding["runtime_binding_id"] = (raw or {}).get("binding_id") if isinstance(raw, dict) else None
+        perfs.append(_extract_binding_ledger_performance(
+            binding, raw if isinstance(raw, dict) else None, snapshot_at=snapshot_at, persona=row,
+        ))
+    out = dict(primary_perf)
+    compatible = (
+        all(p["has_valued_sample"] and p["pnl"] is not None and (p["initial_cash"] or 0) > 0 for p in perfs)
+        and len({
+            (_audit_datetime(p["as_of"]), _audit_datetime(p["period_start_at"]), p["currency"])
+            for p in perfs
+        }) == 1
+        and bool(
+            perfs[0]["currency"]
+            and _audit_datetime(perfs[0]["as_of"])
+            and _audit_datetime(perfs[0]["period_start_at"])
+        )
+    )
+    if not compatible:
+        out.update(
+            has_valued_sample=False, pnl=None, initial_cash=None, return_on_capital=None,
+            portfolio_value=None, cash=None, fill_count=None,
+        )
+        return out
+    pnl = sum(p["pnl"] for p in perfs)
+    capital = sum(p["initial_cash"] for p in perfs)
+    out.update(
+        pnl=round(pnl, 6), initial_cash=capital, return_on_capital=pnl / capital,
+        portfolio_value=(
+            round(sum(p["portfolio_value"] for p in perfs), 6)
+            if all(p["portfolio_value"] is not None for p in perfs) else None
+        ),
+        cash=(
+            round(sum(p["cash"] for p in perfs), 6)
+            if all(p["cash"] is not None for p in perfs) else None
+        ),
+        fill_count=(
+            sum(p["fill_count"] for p in perfs)
+            if all(p["fill_count"] is not None for p in perfs) else None
+        ),
+        valuation_status=(
+            "stale" if any(p["valuation_status"] == "stale" for p in perfs) else out["valuation_status"]
+        ),
+    )
+    return out
+
+
 # --- _pm12_persona_league_ranking_item ---
 def _pm12_persona_league_ranking_item(
     row: Dict[str, Any],
@@ -9858,11 +10135,70 @@ def _pm12_persona_league_ranking_item(
     telemetry_cache: Optional[Dict[str, Optional[Dict[str, Any]]]] = None,
     quarter_window: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
+    local_cache = telemetry_cache if telemetry_cache is not None else {}
     metrics = (
-        metrics
+        dict(metrics)
         if isinstance(metrics, dict)
-        else _pm12_persona_telemetry_metrics(row, telemetry_cache=telemetry_cache, quarter_window=quarter_window)
+        else _pm12_persona_telemetry_metrics(row, telemetry_cache=local_cache, quarter_window=quarter_window)
     )
+    runtime_ids = list(row.get("runtime_ids") or metrics.get("runtime_ids") or [])
+    primary_runtime_id = runtime_ids[0] if runtime_ids else str(row.get("runtime_id") or "")
+    primary_raw_telemetry = local_cache.get(primary_runtime_id) if primary_runtime_id else None
+    ledger_binding = {
+        "runtime_id": primary_runtime_id,
+        "runtime_binding_id": row.get("runtime_binding_id") or (primary_raw_telemetry or {}).get("binding_id"),
+        "persona_id": row.get("persona_id") or row.get("id"),
+        "deployment_stage": row.get("deployment_stage") or row.get("capital_mode"),
+        "status": row.get("state"),
+        "capital_pool_id": row.get("capital_pool_id"),
+    }
+    snap_ref = (
+        str(quarter_window.get("end_exclusive_at") or "")
+        if isinstance(quarter_window, dict) and quarter_window.get("end_exclusive_at")
+        else _pm12_iso_z(datetime.now(timezone.utc))
+    )
+    ledger_perf = _extract_binding_ledger_performance(
+        ledger_binding,
+        primary_raw_telemetry if isinstance(primary_raw_telemetry, dict) else None,
+        snapshot_at=snap_ref,
+        persona=row,
+    )
+    if quarter_window is not None and len(runtime_ids) > 1:
+        ledger_perf = _pm12_aggregate_runtime_ledger_perf(
+            ledger_binding, ledger_perf, runtime_ids, local_cache, snap_ref, row,
+        )
+    quarter_series_fallback = False
+    if (
+        ledger_perf["has_valued_sample"] and metrics.get("pnl_return") is None
+        and (quarter_window is None or _pm12_quarter_ledger_fallback_allowed(metrics, ledger_perf, quarter_window))
+    ):
+        quarter_series_fallback = quarter_window is not None
+        if quarter_series_fallback:
+            metrics["quarter_series_reason"] = metrics.get("pnl_return_reason")
+            metrics["pnl_return_basis"] = "latest_ledger_valuation"
+        metrics["pnl"] = ledger_perf["pnl"]
+        metrics["pnl_capital"] = ledger_perf["initial_cash"]
+        metrics["pnl_return"] = ledger_perf["return_on_capital"]
+        metrics["pnl_return_status"] = "known"
+        metrics["pnl_return_reason"] = None
+        if ledger_perf["fill_count"] is not None:
+            metrics["total_trades"] = ledger_perf["fill_count"]
+        if ledger_perf["as_of"]:
+            metrics["latest_telemetry_at"] = ledger_perf["as_of"]
+        if ledger_perf["valuation_status"] != "stale":
+            metrics["telemetry_resolution"] = "fresh"
+            if not metrics.get("telemetry_coverage_count"):
+                metrics["telemetry_coverage_count"] = 1
+            if not metrics.get("telemetry_evidence_refs") and primary_runtime_id:
+                metrics["telemetry_evidence_refs"] = [
+                    {
+                        "ref_id": f"telemetry-summary:{primary_runtime_id}",
+                        "source_type": "telemetry_summary",
+                        "runtime_id": primary_runtime_id,
+                        "observed_at": ledger_perf["as_of"],
+                    }
+                ]
+
     scores = _pm12_persona_league_scores(row, metrics)
     # Admission of missing source data is separate from the score formula.
     # The formula's historical neutral default must not invent fill evidence.
@@ -9883,69 +10219,107 @@ def _pm12_persona_league_ranking_item(
             "fresh" if telemetry_count else "missing"
         )
     )
+    has_valued_ledger_sample = bool(
+        ledger_perf["has_valued_sample"] or metrics.get("pnl_return_status") == "known"
+    )
+    has_valued_paper_ledger = stage == "paper_running" and has_valued_ledger_sample
 
     exclusion_codes: List[str] = []
     exclusion_reasons: List[str] = []
+    exclusion_details: List[Dict[str, Any]] = []
+
+    def _add_exclusion(code: str, reason: str, numbers: Optional[Dict[str, Any]] = None) -> None:
+        if code not in exclusion_codes:
+            exclusion_codes.append(code)
+            exclusion_reasons.append(reason)
+            exclusion_details.append({"code": code, "reason": reason, "numbers": dict(numbers or {})})
+
+    row_reason_codes: List[Dict[str, Any]] = []
     if metrics.get("fill_rate") is None:
-        exclusion_codes.append("unknown_fill_rate")
-        exclusion_reasons.append("Submitted order quantity or matching fill period is unknown")
+        fill_details = metrics.get("fill_rate_details") if isinstance(metrics.get("fill_rate_details"), dict) else {}
+        fill_numbers = {
+            "numerator": fill_details.get("numerator"),
+            "denominator": fill_details.get("denominator"),
+            "fill_count": ledger_perf["fill_count"] if ledger_perf["fill_count"] is not None else metrics.get("total_trades"),
+            "reason": fill_details.get("reason") or "no_submitted_orders",
+        }
+        if has_valued_paper_ledger:
+            # Visible, but a valued paper ledger is not withheld for it.
+            row_reason_codes.append({"code": "unknown_fill_rate", "numbers": fill_numbers,
+                                     "reason": "Submitted order quantity or matching fill period is unknown"})
+        else:
+            _add_exclusion(
+                "unknown_fill_rate",
+                "Submitted order quantity or matching fill period is unknown",
+                fill_numbers,
+            )
     if scores["pnl_score"] is None:
-        exclusion_codes.append("unknown_pnl_return")
-        exclusion_reasons.append("PnL, capital or matching performance period is unknown")
+        _add_exclusion(
+            "unknown_pnl_return",
+            "PnL, capital or matching performance period is unknown",
+            {
+                "pnl": metrics.get("pnl"),
+                "initial_cash": metrics.get("pnl_capital"),
+                "return_reason": metrics.get("pnl_return_reason"),
+            },
+        )
     if quarter_window is not None and metrics.get("drawdown") is None:
-        exclusion_codes.append("unknown_quarter_drawdown")
-        exclusion_reasons.append("Owner-backed quarter equity series is unknown")
+        drawdown_numbers = {
+            "observed_samples": metrics.get("telemetry_coverage_count"),
+            "drawdown_reason": metrics.get("drawdown_reason"),
+            "quarter": quarter_window.get("quarter"),
+        }
+        if quarter_series_fallback and has_valued_paper_ledger:
+            # Ranked from the latest valued ledger sample; drawdown stays unknown.
+            row_reason_codes.append({
+                "code": "missing_quarter_series",
+                "reason": "Quarter equity series could not be built; ranked from the latest valued ledger sample",
+                "numbers": {**drawdown_numbers, "return_basis": "latest_ledger_valuation",
+                            "quarter_series_reason": metrics.get("quarter_series_reason")},
+            })
+        else:
+            _add_exclusion(
+                "unknown_quarter_drawdown",
+                "Owner-backed quarter equity series is unknown",
+                drawdown_numbers,
+            )
     if not lifecycle_operational:
-        exclusion_codes.append("inactive_lifecycle")
-        exclusion_reasons.append(f"Inactive lifecycle state: {state}")
+        _add_exclusion("inactive_lifecycle", f"Inactive lifecycle state: {state}", {"state": state})
     if stage not in active_stages:
-        exclusion_codes.append("stage_not_running")
-        exclusion_reasons.append(f"Inactive governed stage: {stage}")
+        _add_exclusion("stage_not_running", f"Inactive governed stage: {stage}", {"stage": stage})
     if runtime_resolution == "missing":
-        exclusion_codes.append("missing_runtime")
-        exclusion_reasons.append("No authoritative active RuntimeBinding")
+        _add_exclusion("missing_runtime", "No authoritative active RuntimeBinding", {"runtime_resolution": runtime_resolution})
     elif runtime_resolution in {"inactive", "retired"}:
-        exclusion_codes.append("inactive_runtime")
-        exclusion_reasons.append(f"RuntimeBinding is {runtime_resolution}")
+        _add_exclusion("inactive_runtime", f"RuntimeBinding is {runtime_resolution}", {"runtime_resolution": runtime_resolution})
     elif runtime_resolution == "stale":
-        exclusion_codes.append("stale_runtime")
-        exclusion_reasons.append("RuntimeBinding freshness is stale or degraded")
+        _add_exclusion("stale_runtime", "RuntimeBinding freshness is stale or degraded", {"runtime_resolution": runtime_resolution})
     elif runtime_resolution == "invalid_deployment_mode":
-        exclusion_codes.append("inactive_runtime")
-        exclusion_reasons.append("RuntimeBinding has no authoritative deployment_mode")
+        _add_exclusion("inactive_runtime", "RuntimeBinding has no authoritative deployment_mode", {"runtime_resolution": runtime_resolution})
     elif runtime_resolution in {"ambiguous", "identity_mismatch"}:
-        exclusion_codes.append("runtime_identity_mismatch")
-        exclusion_reasons.append("RuntimeBinding identity is not authoritative")
+        _add_exclusion("runtime_identity_mismatch", "RuntimeBinding identity is not authoritative", {"runtime_resolution": runtime_resolution})
+    # Missing paper runtime monitoring stays visible in row health / session_resolution
+    # and no longer withholds rank for paper personas with a valued ledger sample.
     if session_resolution in {"missing", "missing_runtime", "inactive"}:
-        exclusion_codes.append("missing_active_session")
-        exclusion_reasons.append("No active session is joined to the RuntimeBinding")
+        if not (session_resolution == "missing" and has_valued_paper_ledger):
+            _add_exclusion("missing_active_session", "No active session is joined to the RuntimeBinding", {"session_resolution": session_resolution})
     elif session_resolution == "ended":
-        exclusion_codes.append("ended_session")
-        exclusion_reasons.append("The RuntimeBinding session has ended")
+        _add_exclusion("ended_session", "The RuntimeBinding session has ended", {"session_resolution": session_resolution})
     elif session_resolution == "stale":
-        exclusion_codes.append("stale_session")
-        exclusion_reasons.append("The RuntimeBinding session heartbeat is stale")
+        _add_exclusion("stale_session", "The RuntimeBinding session heartbeat is stale", {"session_resolution": session_resolution})
     elif session_resolution == "identity_mismatch":
-        exclusion_codes.append("runtime_identity_mismatch")
-        exclusion_reasons.append("Session identity does not join to the RuntimeBinding")
+        _add_exclusion("runtime_identity_mismatch", "Session identity does not join to the RuntimeBinding", {"session_resolution": session_resolution})
     if telemetry_resolution == "missing":
-        exclusion_codes.append("missing_telemetry")
-        exclusion_reasons.append("No telemetry coverage")
+        _add_exclusion("missing_telemetry", "No telemetry coverage", {"telemetry_coverage_count": telemetry_count})
     elif telemetry_resolution == "stale":
-        exclusion_codes.append("stale_telemetry")
-        exclusion_reasons.append("Runtime telemetry is stale")
+        _add_exclusion("stale_telemetry", "Runtime telemetry is stale", {"telemetry_resolution": telemetry_resolution})
     elif telemetry_resolution == "degraded":
-        exclusion_codes.append("degraded_telemetry")
-        exclusion_reasons.append("Runtime telemetry is degraded")
+        _add_exclusion("degraded_telemetry", "Runtime telemetry is degraded", {"telemetry_resolution": telemetry_resolution})
     elif telemetry_resolution == "identity_mismatch":
-        exclusion_codes.append("runtime_identity_mismatch")
-        exclusion_reasons.append("Telemetry identity does not join to the RuntimeBinding")
+        _add_exclusion("runtime_identity_mismatch", "Telemetry identity does not join to the RuntimeBinding", {"telemetry_resolution": telemetry_resolution})
     if stage in {"canary_running", "live_running"} and row.get("current_weight") is None:
-        exclusion_codes.append("missing_current_weight")
-        exclusion_reasons.append("Missing authoritative current weight")
+        _add_exclusion("missing_current_weight", "Missing authoritative current weight", {"stage": stage})
     if stage in {"canary_running", "live_running"} and row.get("capital_scope") == "unbound":
-        exclusion_codes.append("missing_capital_binding")
-        exclusion_reasons.append("Missing authoritative real-capital binding")
+        _add_exclusion("missing_capital_binding", "Missing authoritative real-capital binding", {"stage": stage})
     binding_resolution = str(row.get("binding_resolution") or "")
     if (
         any(token in binding_resolution for token in ("ambiguous", "mismatch"))
@@ -9954,12 +10328,16 @@ def _pm12_persona_league_ranking_item(
             and any(token in binding_resolution for token in ("missing", "inactive"))
         )
     ):
-        exclusion_codes.append("binding_mismatch")
-        exclusion_reasons.append("Binding/runtime identity prevents an authoritative allocation join")
-    exclusion_codes = list(dict.fromkeys(exclusion_codes))
-    exclusion_reasons = list(dict.fromkeys(exclusion_reasons))
+        _add_exclusion("binding_mismatch", "Binding/runtime identity prevents an authoritative allocation join", {"binding_resolution": binding_resolution})
     eligible = not exclusion_reasons
     exclusion_reason = "; ".join(exclusion_reasons) if exclusion_reasons else None
+
+    row_health_degraded_checks: List[str] = []
+    if stage == "paper_running" and session_resolution != "active":
+        row_health_degraded_checks.append("paper_runtime_monitoring")
+    if telemetry_resolution != "fresh":
+        row_health_degraded_checks.append("telemetry_summary")
+    row_health_status = "degraded" if row_health_degraded_checks else "ok"
 
     evidence_coverage = min(1.0, telemetry_count / 10.0) if telemetry_count > 0 else 0.0
 
@@ -9971,6 +10349,22 @@ def _pm12_persona_league_ranking_item(
         source_confidence = "formal"
 
     telemetry_evidence_refs = list(metrics.get("telemetry_evidence_refs") or [])
+    resolved_pnl = metrics.get("pnl") if metrics.get("pnl") is not None else ledger_perf["pnl"]
+    resolved_return = metrics.get("pnl_return") if metrics.get("pnl_return") is not None else ledger_perf["return_on_capital"]
+    resolved_initial_cash = metrics.get("pnl_capital") if metrics.get("pnl_capital") is not None else ledger_perf["initial_cash"]
+    resolved_portfolio_value = metrics.get("portfolio_value") if metrics.get("portfolio_value") is not None else ledger_perf["portfolio_value"]
+    resolved_fill_count = (
+        metrics.get("fill_count")
+        if metrics.get("fill_count") is not None
+        else (ledger_perf["fill_count"] if ledger_perf["fill_count"] is not None else metrics.get("total_trades"))
+    )
+    resolved_currency = metrics.get("currency") or ledger_perf["currency"]
+    resolved_as_of = (
+        (metrics.get("pnl_period") or {}).get("as_of")
+        if isinstance(metrics.get("pnl_period"), dict)
+        else None
+    ) or ledger_perf["as_of"] or metrics.get("latest_telemetry_at")
+
     return {
         "id": row.get("id"),
         "persona_id": row.get("persona_id") or row.get("id"),
@@ -9998,7 +10392,7 @@ def _pm12_persona_league_ranking_item(
         "current_weight_source": row.get("current_weight_source"),
         "binding_ids": list(row.get("binding_ids") or []),
         "strategy_ids": list(row.get("strategy_ids") or []),
-        "runtime_ids": list(row.get("runtime_ids") or metrics.get("runtime_ids") or []),
+        "runtime_ids": runtime_ids,
         "capital_pool_ids": list(row.get("capital_pool_ids") or []),
         "sleeve_ids": list(row.get("sleeve_ids") or []),
         "artifact_ids": list(row.get("artifact_ids") or []),
@@ -10010,6 +10404,22 @@ def _pm12_persona_league_ranking_item(
         "tier_label": tier["label"],
         "overall_score": scores["overall_score"],
         "formula_version": _PM12_LEAGUE_FORMULA_VERSION,
+        "pnl": resolved_pnl,
+        "return": resolved_return,
+        "return_on_capital": resolved_return,
+        "pnl_return": resolved_return,
+        "initial_cash": resolved_initial_cash,
+        "portfolio_value": resolved_portfolio_value,
+        "cash": ledger_perf["cash"],
+        "fill_count": resolved_fill_count,
+        "currency": resolved_currency,
+        "pnl_currency": resolved_currency,
+        "as_of": resolved_as_of,
+        "partial_period": bool(metrics.get("partial_period")),
+        "partial_period_start_at": metrics.get("partial_period_start_at"),
+        "partial_period_date": metrics.get("partial_period_date"),
+        "row_health_status": row_health_status,
+        "row_health_degraded_checks": row_health_degraded_checks,
         "metrics": metrics,
         "components": components,
         "links": row.get("links") or {},
@@ -10017,6 +10427,9 @@ def _pm12_persona_league_ranking_item(
         "exclusion_reason": exclusion_reason,
         "exclusion_reasons": exclusion_reasons,
         "exclusion_codes": exclusion_codes,
+        "exclusion_details": exclusion_details,
+        "row_reason_codes": [entry["code"] for entry in row_reason_codes],
+        "row_reason_details": row_reason_codes,
         "evidence_coverage": evidence_coverage,
         "evidence_refs": telemetry_evidence_refs,
         "evidence_ref_ids": sorted({
@@ -10050,21 +10463,37 @@ def _pm12_persona_league_rankings(
     blocks: List[Dict[str, Any]] = []
     for criterion in criteria_keys:
         score_key, label = _PM12_LEAGUE_RANKING_CRITERIA[criterion]
+
+        def _criterion_sort_value(item: Dict[str, Any]) -> Tuple[bool, float, str]:
+            score_val = _management_number((item.get("components") or {}).get(score_key))
+            if criterion in {"overall", "pnl"}:
+                roc = _management_number(item.get("return_on_capital"))
+                if roc is not None and item.get("eligible") is True:
+                    return (True, roc, str(item.get("persona_id") or ""))
+            return (score_val is not None, score_val or 0.0, str(item.get("persona_id") or ""))
+
         ranked = sorted(
             base_items,
-            key=lambda item: (
-                (item.get("components") or {}).get(score_key) is not None,
-                _management_number((item.get("components") or {}).get(score_key)) or 0.0,
-                str(item.get("persona_id") or ""),
-            ),
+            key=_criterion_sort_value,
             reverse=True,
         )[:limit]
         block_items: List[Dict[str, Any]] = []
-        for rank, item in enumerate(ranked, start=1):
+        rank_counter = 0
+        for item in ranked:
             score = _management_number((item.get("components") or {}).get(score_key))
+            roc = _management_number(item.get("return_on_capital"))
+            rankable = (
+                (criterion in {"overall", "pnl"} and roc is not None and item.get("eligible") is True)
+                or (score is not None)
+            )
+            if rankable:
+                rank_counter += 1
+                assigned_rank: Optional[int] = rank_counter
+            else:
+                assigned_rank = None
             block_items.append({
                 **item,
-                "rank": rank if score is not None else None,
+                "rank": assigned_rank,
                 "score": score,
                 "score_field": score_key,
                 "period": "short_cycle",
@@ -10449,6 +10878,19 @@ def _persona_health_status(
     if lifecycle_state in {"frozen", "retired"}:
         return "critical"
     return "healthy"
+
+
+# --- _PERSONA_FLEET_CONTEXT_METADATA_KEYS ---
+_PERSONA_FLEET_CONTEXT_METADATA_KEYS = (
+    "market_scope",
+    "asset_classes",
+    "data_source_status",
+    "data_sources",
+    "data_source_refs",
+    "research_status",
+    "research_refs",
+    "current_research_projects",
+)
 
 
 # --- _persona_fleet_context_missing ---
@@ -11988,7 +12430,7 @@ def _persona_fleet_slim_list_payload(
     paper_rankings = {
         str(item.get("persona_id") or item.get("id") or "").strip(): item
         for item in _pm12_quarterly_items_shared(
-            league_rows,
+            _pm12_trading_scope_rows(league_rows),
             quarter_window=quarter_window,
             telemetry_cache=telemetry_cache,
         )
@@ -14391,10 +14833,13 @@ _PERSONA_OPERATIONAL_LIFECYCLE_STATES = frozenset({
     "running",
     "paper",
     "paper_running",
+    "paper_owner",
     "canary",
     "canary_running",
+    "canary_owner",
     "live",
     "live_running",
+    "live_owner",
 })
 
 
@@ -15762,6 +16207,132 @@ def _pm12_fill_rate_metrics(
     return period_fill_rate(runtime_ids, records, window)
 
 
+_PM12_QUARTER_VALUATION_GAP_REASONS = frozenset({
+    "invalid_ledger", "invalid_drawdown_series", "marks_unavailable", "missing_market_marks",
+})
+
+
+# Reasons that mean "no quarter series could be built" and not "the quarter
+# evidence is contradictory". Only these allow the latest-ledger fallback.
+_PM12_QUARTER_SERIES_ABSENT_REASONS = frozenset({
+    "missing_quarter_series", "missing_quarter_opening_equity",
+}) | _PM12_QUARTER_VALUATION_GAP_REASONS
+
+
+def _pm12_quarter_ledger_fallback_allowed(
+    metrics: Dict[str, Any], ledger_perf: Dict[str, Any], quarter_window: Dict[str, Any],
+) -> bool:
+    reasons = {part for part in str(metrics.get("pnl_return_reason") or "").split(";") if part}
+    if not reasons or not reasons <= _PM12_QUARTER_SERIES_ABSENT_REASONS:
+        return False
+    as_of = _audit_datetime(ledger_perf.get("as_of"))
+    start = _audit_datetime(quarter_window.get("start_at"))
+    end = _audit_datetime(quarter_window.get("end_exclusive_at"))
+    return bool(as_of and start and end and start <= as_of < end)
+
+
+def _pm12_record_lineage_binding_ids(record: Dict[str, Any]) -> Set[str]:
+    raw = record.get("paper_account_lineage_binding_ids")
+    if not isinstance(raw, list):
+        return set()
+    ids = [item for item in raw if isinstance(item, str) and item.strip()]
+    return set(ids) if len(ids) == len(raw) else set()
+
+
+def _pm12_lineage_normalized_records(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Let order facts from any binding in a verified paper-account lineage count.
+
+    period_fill_rate requires facts to equal the record binding. For a record
+    that publishes a lineage whose every fact binding is inside it, drop the
+    record binding so the lineage governs; any fact outside the lineage keeps
+    the record untouched and so still fails closed.
+    """
+    out: List[Dict[str, Any]] = []
+    for record in records:
+        lineage = _pm12_record_lineage_binding_ids(record)
+        facts = record.get("order_execution_observations")
+        if (lineage and record.get("binding_id") and isinstance(facts, list)
+                and all(isinstance(f, dict) and f.get("binding_id") in lineage for f in facts)):
+            record = {k: v for k, v in record.items() if k != "binding_id"}
+        out.append(record)
+    return out
+
+
+def _pm12_parse_aware_datetime(raw: Any) -> Optional[datetime]:
+    if not isinstance(raw, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed.astimezone(timezone.utc) if parsed.tzinfo is not None else None
+
+
+def _pm12_mark_valuation_identity(raw_marks: Any) -> Any:
+    """Reduce mark_refs to a provenance-free valuation set of (symbol, price, as_of)."""
+    if raw_marks is None:
+        return None
+    if not isinstance(raw_marks, list):
+        return ("raw", type(raw_marks).__name__, json.dumps(raw_marks, sort_keys=True, default=str))
+    normalized: Set[Any] = set()
+    for mark in raw_marks:
+        if not isinstance(mark, dict):
+            normalized.add((1, type(mark).__name__, json.dumps(mark, sort_keys=True, default=str)))
+            continue
+        raw_symbol = mark.get("symbol")
+        symbol_key = (0, raw_symbol) if isinstance(raw_symbol, str) else (1, type(raw_symbol).__name__, repr(raw_symbol))
+        raw_price = mark.get("price")
+        price_num = _pm12_finite_number(raw_price)
+        price_key = (0, float(price_num)) if price_num is not None else (1, type(raw_price).__name__, repr(raw_price))
+        raw_as_of = mark.get("as_of")
+        as_of_dt = _pm12_parse_aware_datetime(raw_as_of)
+        as_of_key = (0, _pm12_iso_z(as_of_dt)) if as_of_dt is not None else (1, type(raw_as_of).__name__, repr(raw_as_of))
+        normalized.add((0, symbol_key, price_key, as_of_key))
+    return tuple(sorted(normalized))
+
+
+def _pm12_quarter_sample_valuation_identity(sample: Dict[str, Any]) -> Dict[str, Any]:
+    """Compare quarter observations by valuation identity, not mark provenance."""
+    identity: Dict[str, Any] = {}
+    for key, value in sample.items():
+        if key in ("event_id", "mark_refs"):
+            continue
+        if key in ("pnl", "equity", "initial_cash"):
+            num = _pm12_finite_number(value)
+            identity[key] = (0, float(num)) if num is not None else (1, type(value).__name__, repr(value))
+        elif key == "period_start_at":
+            dt = _pm12_parse_aware_datetime(value)
+            identity[key] = (0, _pm12_iso_z(dt)) if dt is not None else (1, type(value).__name__, repr(value))
+        elif key == "fill_count":
+            identity[key] = (isinstance(value, bool), value)
+        else:
+            identity[key] = value
+    if "mark_refs" in sample:
+        identity["mark_refs"] = _pm12_mark_valuation_identity(sample.get("mark_refs"))
+    return identity
+
+
+def _pm12_sample_mark_source_refs(sample: Dict[str, Any]) -> List[str]:
+    raw_marks = sample.get("mark_refs")
+    if not isinstance(raw_marks, list):
+        return []
+    refs: Set[str] = set()
+    for mark in raw_marks:
+        if isinstance(mark, dict):
+            source_ref = str(mark.get("source_ref") or "").strip()
+            if source_ref:
+                refs.add(source_ref)
+    return sorted(refs)
+
+
+def _pm12_quarter_sample_sort_key(sample: Dict[str, Any]) -> tuple[tuple[str, ...], str, str]:
+    return (
+        tuple(_pm12_sample_mark_source_refs(sample)),
+        str(sample.get("event_id") or ""),
+        json.dumps(sample, sort_keys=True, separators=(",", ":"), default=str),
+    )
+
+
 def _pm12_quarter_metrics(
     runtime_ids: List[str], records: List[Dict[str, Any]], window: Dict[str, Any],
 ) -> Dict[str, Any]:
@@ -15776,31 +16347,42 @@ def _pm12_quarter_metrics(
     end = _audit_datetime(window["end_exclusive_at"])
     days = (end - start).days
     by_runtime: Dict[str, Dict[datetime, Dict[str, Any]]] = {rid: {} for rid in runtime_ids}
+    identity_by_point: Dict[str, Dict[datetime, Dict[str, Any]]] = {rid: {} for rid in runtime_ids}
+    mark_source_refs_by_point: Dict[str, Dict[datetime, Set[str]]] = {rid: {} for rid in runtime_ids}
     reasons: List[str] = []
+    post_close_failures: List[str] = []
     evidence: List[Dict[str, Any]] = []
     covered_days: Set[str] = set()
+    valuation_gaps: List[Dict[str, Any]] = []
+    lineage_runtimes: Set[str] = set()
     for record in records:
         runtime_id = record.get("runtime_id")
         if runtime_id not in by_runtime:
             continue
+        lineage = _pm12_record_lineage_binding_ids(record)
+        if lineage:
+            lineage_runtimes.add(runtime_id)
         for sample in record.get("quarter_equity_observations") or []:
             if not isinstance(sample, dict):
                 reasons.append("malformed_quarter_observation")
                 continue
-            raw_at = sample.get("as_of")
-            try:
-                parsed = datetime.fromisoformat(str(raw_at).replace("Z", "+00:00"))
-                at = parsed.astimezone(timezone.utc) if parsed.tzinfo else None
-            except ValueError:
-                at = None
+            at = _pm12_parse_aware_datetime(sample.get("as_of"))
             if at is None:
                 reasons.append("invalid_observation_timezone")
                 continue
             if not start <= at < end:
                 continue
             if (sample.get("runtime_id") != runtime_id or not sample.get("binding_id")
-                    or (record.get("binding_id") and sample["binding_id"] != record["binding_id"])):
+                    or (record.get("binding_id") and sample["binding_id"] != record["binding_id"]
+                        and sample["binding_id"] not in lineage)):
                 reasons.append("quarter_observation_identity_mismatch")
+                continue
+            if sample.get("status") == "unknown" and sample.get("reason") in _PM12_QUARTER_VALUATION_GAP_REASONS:
+                # A failed valuation is a gap in the series, not a verdict on
+                # the known samples around it.
+                post_close_failures.append(str(sample.get("reason")))
+                valuation_gaps.append({"reason": str(sample.get("reason")), "as_of": _pm12_iso_z(at),
+                                       "runtime_id": runtime_id, "binding_id": sample.get("binding_id")})
                 continue
             covered_days.add(at.date().isoformat())
             values = [_pm12_finite_number(sample.get(key)) for key in ("pnl", "equity", "initial_cash")]
@@ -15811,17 +16393,37 @@ def _pm12_quarter_metrics(
                     or not math.isclose(equity, capital + pnl, rel_tol=1e-9, abs_tol=1e-6)):
                 reasons.append(str(sample.get("reason") or "invalid_quarter_equity"))
                 continue
-            normalized = {**sample, "as_of": _pm12_iso_z(at)}
+            period_start_dt = _pm12_parse_aware_datetime(sample.get("period_start_at"))
+            normalized = {
+                **sample,
+                "as_of": _pm12_iso_z(at),
+                **(
+                    {"period_start_at": _pm12_iso_z(period_start_dt)}
+                    if period_start_dt is not None
+                    else {}
+                ),
+            }
+            valuation_identity = _pm12_quarter_sample_valuation_identity(normalized)
             previous = by_runtime[runtime_id].get(at)
-            # Event retries may have a new id. Conflicting values, provenance,
-            # or binding generations at one boundary never pick a winner.
-            if previous and (
-                {k: v for k, v in previous.items() if k != "event_id"}
-                != {k: v for k, v in normalized.items() if k != "event_id"}
-            ):
-                reasons.append("ambiguous_quarter_observation")
-            elif previous is None:
+            # Equal valuations at one boundary (same values and same mark
+            # symbol/price/as_of, differing only in event_id or mark provenance)
+            # collapse deterministically while keeping every mark source_ref.
+            # Any real valuation or binding conflict still fails closed.
+            if previous is not None:
+                if identity_by_point[runtime_id][at] != valuation_identity:
+                    reasons.append("ambiguous_quarter_observation")
+                else:
+                    mark_source_refs_by_point[runtime_id][at].update(
+                        _pm12_sample_mark_source_refs(normalized)
+                    )
+                    if _pm12_quarter_sample_sort_key(normalized) < _pm12_quarter_sample_sort_key(previous):
+                        by_runtime[runtime_id][at] = normalized
+            else:
                 by_runtime[runtime_id][at] = normalized
+                identity_by_point[runtime_id][at] = valuation_identity
+                mark_source_refs_by_point[runtime_id][at] = set(
+                    _pm12_sample_mark_source_refs(normalized)
+                )
     observed = sum(bool(samples) for samples in by_runtime.values())
     count = sum(len(samples) for samples in by_runtime.values())
     result: Dict[str, Any] = {
@@ -15832,7 +16434,10 @@ def _pm12_quarter_metrics(
         "pnl_return_status": "unknown", "pnl_return_reason": "missing_quarter_series",
         "drawdown": None, "drawdown_status": "unknown", "drawdown_reason": "missing_quarter_series",
         "drawdown_basis": "quarter_maximum_equity_drawdown", "pnl_sources": [],
-        **_pm12_fill_rate_metrics(runtime_ids, records, window),
+        "partial_period": False, "partial_period_start_at": None, "partial_period_date": None,
+        "currency": None, "portfolio_value": None, "fill_count": None,
+        "valuation_failure_reason": post_close_failures[-1] if post_close_failures else None,
+        **_pm12_fill_rate_metrics(runtime_ids, _pm12_lineage_normalized_records(records), window),
         "avg_slippage_bps": None, "total_trades": None,
         "latest_telemetry_at": None, "telemetry_evidence_refs": evidence,
         "runtime_coverage": {"observed": observed, "expected": len(runtime_ids),
@@ -15841,14 +16446,20 @@ def _pm12_quarter_metrics(
             "observed_utc_days": len(covered_days), "quarter_utc_days": days,
             "ratio": len(covered_days) / days, "basis": "distinct_utc_days_with_observations",
             "complete_intraday_history_proven": False,
+            "valuation_gap_count": len(valuation_gaps),
+            "valuation_gaps": valuation_gaps,
         },
         "trading_sample_sufficiency": {"status": "unknown", "total_trades": None,
                                        "reason": "no_trading_sample_threshold_declared"},
     }
     if observed != len(runtime_ids) or not runtime_ids:
+        if post_close_failures and observed == 0:
+            reasons.append(post_close_failures[-1])
         reasons.append("missing_quarter_series")
     series = []
     sources = []
+    partial_starts: List[str] = []
+    latest_equities: List[float] = []
     for runtime_id, points in by_runtime.items():
         if not points:
             continue
@@ -15858,14 +16469,17 @@ def _pm12_quarter_metrics(
         if inception is None or inception > ordered[0][0]:
             reasons.append("missing_quarter_opening_equity")
             continue
-        if any((p.get("initial_cash"), p.get("period_start_at"), p.get("currency"), p.get("binding_id"))
-               != (first.get("initial_cash"), first.get("period_start_at"), first.get("currency"), first.get("binding_id"))
-               for _, p in ordered):
+        funding_key = (lambda p: (p.get("initial_cash"), p.get("period_start_at"), p.get("currency"))
+                       if runtime_id in lineage_runtimes
+                       else (p.get("initial_cash"), p.get("period_start_at"), p.get("currency"), p.get("binding_id")))
+        if any(funding_key(p) != funding_key(first) for _, p in ordered):
             reasons.append("incompatible_ledger_funding_or_binding")
             continue
         if inception >= start:
             opening_at, opening, opening_pnl, opening_fills = inception, first["initial_cash"], 0.0, 0
             values = [(opening_at, opening), *[(at, p["equity"]) for at, p in ordered]]
+            if opening_at > start:
+                partial_starts.append(first["as_of"])
         elif ordered[0][0] == start:
             opening_at, opening, opening_pnl, opening_fills = start, first["equity"], first["pnl"], first.get("fill_count")
             values = [(at, p["equity"]) for at, p in ordered]
@@ -15878,14 +16492,39 @@ def _pm12_quarter_metrics(
             reasons.append("invalid_quarter_equity_or_fill_count")
             continue
         series.append(values)
+        latest_equities.append(float(last["equity"]))
+        resolved_curr = first.get("currency")
+        if not resolved_curr:
+            matched_rec = next((r for r in records if r.get("runtime_id") == runtime_id), None)
+            if matched_rec is not None:
+                resolved_curr, _, _ = _resolve_ledger_pnl_currency(matched_rec, binding_id=first["binding_id"])
         sources.append({"runtime_id": runtime_id, "binding_id": first["binding_id"],
                         "pnl": last["pnl"] - opening_pnl, "capital": opening,
-                        "currency": first.get("currency"), "start_at": _pm12_iso_z(opening_at),
+                        "currency": resolved_curr, "start_at": _pm12_iso_z(opening_at),
                         "as_of": last["as_of"], "total_trades": fills[-1] - opening_fills,
                         "capital_source": "owner_quarter_opening_equity",
                         "event_id": last.get("event_id")})
-        evidence.extend({"ref_id": f"telemetry-event:{p.get('event_id')}", "source_type": "quarter_equity",
-                         "runtime_id": runtime_id, "observed_at": p["as_of"]} for _, p in ordered)
+        seen_mark_refs: Set[str] = set()
+        for at, p in ordered:
+            mark_refs = sorted(mark_source_refs_by_point[runtime_id].get(at) or ())
+            ev: Dict[str, Any] = {
+                "ref_id": f"telemetry-event:{p.get('event_id')}",
+                "source_type": "quarter_equity",
+                "runtime_id": runtime_id,
+                "observed_at": p["as_of"],
+            }
+            if mark_refs:
+                ev["mark_source_refs"] = mark_refs
+            evidence.append(ev)
+            for mark_source_ref in mark_refs:
+                if mark_source_ref not in seen_mark_refs:
+                    seen_mark_refs.add(mark_source_ref)
+                    evidence.append({
+                        "ref_id": mark_source_ref,
+                        "source_type": "quarter_equity_mark",
+                        "runtime_id": runtime_id,
+                        "observed_at": p["as_of"],
+                    })
     if len(series) > 1 and (
         len({tuple(at for at, _ in points) for points in series}) != 1
         or len({s["currency"] for s in sources}) != 1 or not sources[0]["currency"]
@@ -15906,13 +16545,20 @@ def _pm12_quarter_metrics(
         result.update(pnl_return_reason="nonfinite_quarter_equity", drawdown_reason="nonfinite_quarter_equity")
         return result
     trades = sum(s["total_trades"] for s in sources)
+    partial_start = min(partial_starts) if partial_starts else None
     result.update({"pnl": pnl, "pnl_capital": capital, "pnl_return": pnl / capital,
                    "pnl_return_status": "known", "pnl_return_reason": None,
                    "drawdown": maximum, "drawdown_status": "known", "drawdown_reason": None,
-                   "pnl_sources": sources, "total_trades": trades,
+                   "pnl_sources": sources, "total_trades": trades, "fill_count": trades,
+                   "currency": sources[0].get("currency"),
+                   "portfolio_value": round(sum(latest_equities), 6) if latest_equities else None,
+                   "partial_period": bool(partial_start),
+                   "partial_period_start_at": partial_start,
+                   "partial_period_date": partial_start[:10] if partial_start else None,
                    "latest_telemetry_at": sources[0]["as_of"],
                    "pnl_period": {"start_at": sources[0]["start_at"], "as_of": sources[0]["as_of"],
-                                  "quarter": window["quarter"]}})
+                                  "quarter": window["quarter"], "partial_period": bool(partial_start),
+                                  "partial_period_start_at": partial_start}})
     result["trading_sample_sufficiency"]["total_trades"] = trades
     for field in ("avg_slippage_bps",):
         per_runtime = []
@@ -16228,7 +16874,7 @@ def _pm12_binding_runtime_context(
         if _pm12_record_lifecycle_is_active(
             record,
             fields=("status", "state"),
-            active_values={"active", "running", "idle"},
+            active_values={"active", "running", "idle", "paused", "pending_pause"},
         )
     ]
     declared_runtime_records = [
@@ -16243,7 +16889,7 @@ def _pm12_binding_runtime_context(
         if _pm12_record_lifecycle_is_active(
             record,
             fields=("status", "state"),
-            active_values={"active", "running", "idle"},
+            active_values={"active", "running", "idle", "paused", "pending_pause"},
         )
     ]
     declared_runtime = declared_runtime_matches[0] if len(declared_runtime_matches) == 1 else {}
@@ -18668,11 +19314,23 @@ class PersonaService:
         identity: Any,
         caller_tenant_id: str,
         snapshot_at: Optional[str] = None,
+        trading_scope_only: bool = False,
     ) -> Dict[str, Any]:
         snap = snapshot_at or self._utc_now()
         quarter_window = _pm12_quarter_window(quarter, snap)
-        rows = _pm12_borrowed_league_rows(tenant_id=caller_tenant_id)
+        if (
+            trading_scope_only
+            and _pm12_borrowed_league_rows is _DEFAULT_PM12_BORROWED_LEAGUE_ROWS
+            and _pm12_persona_league_rows_shared is _DEFAULT_PM12_PERSONA_LEAGUE_ROWS_SHARED
+            and _pm12_persona_league_rows is _DEFAULT_PM12_PERSONA_LEAGUE_ROWS
+        ):
+            rows = _pm12_borrowed_league_rows(tenant_id=caller_tenant_id, trading_scope_only=True)
+            all_rows = rows
+        else:
+            all_rows = _pm12_borrowed_league_rows(tenant_id=caller_tenant_id)
+            rows = _pm12_trading_scope_rows(all_rows)
         ranked_items = _pm12_quarterly_items_shared(rows, quarter_window=quarter_window)
+        evidence_source_out: List[str] = []
         (
             public_evidence_refs,
             canonical_evidence_refs,
@@ -18681,6 +19339,7 @@ class PersonaService:
         ) = _pm12_public_quarter_evidence_refs(
             identity,
             quarter_window,
+            source_out=evidence_source_out,
         )
         ranked_items = _pm12_attach_ranking_evidence(
             ranked_items,
@@ -18695,12 +19354,14 @@ class PersonaService:
         return {
             "snap": snap,
             "quarter_window": quarter_window,
+            "all_rows": all_rows,
             "rows": rows,
             "ranked_items": ranked_items,
             "public_evidence_refs": public_evidence_refs,
             "canonical_evidence_refs": canonical_evidence_refs,
             "redacted_count": redacted_count,
             "evidence_dataset_available": evidence_dataset_available,
+            "evidence_dataset_source": evidence_source_out[0] if evidence_source_out else None,
             "ranking_snapshot_id": ranking_snapshot_id,
         }
 
@@ -19080,6 +19741,7 @@ class PersonaService:
                 identity=identity,
                 caller_tenant_id=caller_tenant_id,
                 snapshot_at=snapshot_at,
+                trading_scope_only=True,
             )
             snap = ctx["snap"]
             ranked_items = ctx["ranked_items"]
@@ -19139,7 +19801,7 @@ class PersonaService:
                 "quarter": quarter_window["quarter"],
                 "formula_version": formula["formula_version"],
                 "persona_count": len(rows),
-                "ranked_count": len(ranked_items),
+                "ranked_count": sum(1 for item in ranked_items if item.get("rank") is not None),
                 "recommendation_count": total,
                 "returned_count": len(page_items),
                 "top_persona_id": (top_item or {}).get("persona_id") if isinstance(top_item, dict) else None,
@@ -19257,6 +19919,30 @@ class PersonaService:
         finally:
             _current_persona_service.reset(token)
 
+    @request_read_scope()
+    def get_quarterly_countdown(self, *, quarter: Optional[str], caller_tenant_id: str) -> Dict[str, Any]:
+        """Count the trading cohort using canonical directory and production eligibility."""
+        token = _current_persona_service.set(self)
+        try:
+            snap = self._utc_now()
+            window = _pm12_quarter_window(quarter, snap)
+            rows = _pm12_persona_league_rows_impl(
+                tenant_id=caller_tenant_id, trading_scope_only=True, canonical_directory_only=True,
+                reuse_request_read=True, include_route_policy=False, include_health=False,
+                include_allowed_actions=False, routed_strategy_counts={},
+            )
+            ranked = _pm12_quarterly_ranking_items(rows, quarter_window=window)
+            items = [{"persona_id": it["persona_id"], "quarter": it["quarter"],
+                      "eligible": it["eligible"]} for it in ranked]
+            eligible = sum(it["eligible"] is True for it in items)
+            return {"data": {"view": "countdown", "quarter": window["quarter"],
+                             "formula_version": _PM12_LEAGUE_FORMULA_VERSION,
+                             "eligible_count": eligible, "disqualified_count": len(items) - eligible,
+                             "total_count": len(items), "items": items},
+                    "meta": {**self._snapshot_meta(snap), "view": "countdown"}}
+        finally:
+            _current_persona_service.reset(token)
+
     @read_model_snapshot
     def get_quarterly_ranking(
         self,
@@ -19297,6 +19983,7 @@ class PersonaService:
                 identity=identity,
                 caller_tenant_id=caller_tenant_id,
                 snapshot_at=snapshot_at,
+                trading_scope_only=True,
             )
             snapshot_at = ctx["snap"]
             ranked_items = ctx["ranked_items"]
@@ -19331,11 +20018,13 @@ class PersonaService:
             formula = _pm12_quarter_formula_payload()
             source_surfaces = _pm12_persona_league_source_surfaces(snapshot_at, read_store=self._read_store)
             formula_surface = _composed_surface_status(snapshot_at=snapshot_at, available=True)
+            evidence_dataset_source = ctx.get("evidence_dataset_source")
             evidence_surface = self._dataset_surface_status(
                 "evidence_refs",
                 read_store=self._read_store,
                 snapshot_at=snapshot_at,
                 has_data=evidence_dataset_available,
+                source=evidence_dataset_source,
                 missing_message="Evidence reference read surface is unavailable.",
             )
             knowledge_surface = self._dataset_surface_status(
@@ -19343,6 +20032,7 @@ class PersonaService:
                 read_store=self._read_store,
                 snapshot_at=snapshot_at,
                 has_data=evidence_dataset_available,
+                source=evidence_dataset_source,
                 missing_message="Knowledge evidence read surface is unavailable.",
             )
             quarterly_surface = _aggregate_group_surface(
@@ -19362,13 +20052,14 @@ class PersonaService:
                     **source_surfaces,
                 }.items()
             }
-            top_item = filtered_items[0] if filtered_items else None
+            carried_rank_items = [item for item in filtered_items if item.get("rank") is not None]
+            top_item = next((item for item in carried_rank_items if item.get("rank") == 1), None)
             summary = {
                 "quarter": quarter_window["quarter"],
                 "formula_version": formula["formula_version"],
                 "persona_count": total,
                 "ranking_universe_count": len(rows),
-                "ranked_count": total,
+                "ranked_count": len(carried_rank_items),
                 "returned_count": len(page_items),
                 "top_persona_id": (top_item or {}).get("persona_id") if isinstance(top_item, dict) else None,
                 "evidence_ref_count": len(public_evidence_refs),
@@ -19457,6 +20148,22 @@ class PersonaService:
 
             ranking_item = _pm12_quarterly_find_persona_item(ranked_items, resolved_persona_id)
             if ranking_item is None:
+                matched_raw = _pm12_quarterly_find_persona_item(ctx.get("all_rows") or [], resolved_persona_id)
+                if matched_raw is not None:
+                    single_items = _pm12_quarterly_ranking_items(
+                        [matched_raw],
+                        quarter_window=quarter_window,
+                    )
+                    single_items = _pm12_attach_ranking_evidence(
+                        single_items,
+                        ctx.get("public_evidence_refs") or [],
+                        canonical_evidence_refs=ctx.get("canonical_evidence_refs"),
+                    )
+                    if single_items:
+                        ranking_item = dict(single_items[0])
+                        ranking_item["rank"] = None
+                        ranking_item["ranking_snapshot_id"] = ranking_snapshot_id
+            if ranking_item is None:
                 raise self._bff_error(
                     404,
                     ErrorCode.RESOURCE_NOT_FOUND,
@@ -19511,17 +20218,19 @@ class PersonaService:
                 item=ranking_item,
                 row=row,
                 quarter_window=quarter_window,
-                ranked_count=len(ranked_items),
+                ranked_count=sum(1 for item in ranked_items if item.get("rank") is not None),
                 evidence_refs=item_evidence_refs,
             )
 
             source_surfaces = _pm12_persona_league_source_surfaces(snapshot_at, read_store=self._read_store)
             formula_surface = _composed_surface_status(snapshot_at=snapshot_at, available=True)
+            evidence_dataset_source = ctx.get("evidence_dataset_source")
             evidence_surface = self._dataset_surface_status(
                 "evidence_refs",
                 read_store=self._read_store,
                 snapshot_at=snapshot_at,
                 has_data=evidence_dataset_available,
+                source=evidence_dataset_source,
                 missing_message="Evidence reference read surface is unavailable.",
             )
             knowledge_surface = self._dataset_surface_status(
@@ -19529,6 +20238,7 @@ class PersonaService:
                 read_store=self._read_store,
                 snapshot_at=snapshot_at,
                 has_data=evidence_dataset_available,
+                source=evidence_dataset_source,
                 missing_message="Knowledge evidence read surface is unavailable.",
             )
             quarterly_surface = _aggregate_group_surface(
@@ -19599,16 +20309,37 @@ class PersonaService:
         snap = snapshot_at or self._utc_now()
         slice_fn = page_slice_fn or _page_slice
         all_rows = _pm12_borrowed_league_rows(tenant_id=caller_tenant_id)
-        _, ranking_basis, ranking_snapshot_id, ranking_by_persona = _pm12_rolling_projection(all_rows)
+        trading_rows = _pm12_trading_scope_rows(all_rows)
+        _, ranking_basis, ranking_snapshot_id, ranking_by_persona = _pm12_rolling_projection(trading_rows)
         rows = (
             _pm12_filter_persona_items(all_rows, state=state, archetype=archetype, q=q)
-            if state or archetype or q.strip() else all_rows
+            if state or archetype or q.strip() else sorted(
+                all_rows,
+                key=lambda r: (
+                    0 if r.get("trading_scope_admitted") else (1 if r.get("state") != "retired" else 2),
+                    str(r.get("name") or r.get("id") or ""),
+                ),
+            )
         )
         total = len(rows)
         page_items, next_page_token = slice_fn(rows, page_token, page_size)
+        _non_trading_defaults = {
+            "eligible": False,
+            "exclusion_reason": "Outside trading scope",
+            "exclusion_reasons": ["Outside trading scope"],
+            "exclusion_codes": ["outside_trading_scope"],
+            "evidence_coverage": 0.0,
+            "evidence_refs": [],
+            "source_confidence": "unavailable",
+            "ranking_snapshot_id": ranking_snapshot_id,
+        }
         page_items = [
             {**row, **{
-                field: ranking_by_persona.get(str(row.get("persona_id") or ""), {}).get(field)
+                field: (
+                    ranking_by_persona[str(row.get("persona_id") or "")].get(field)
+                    if str(row.get("persona_id") or "") in ranking_by_persona
+                    else _non_trading_defaults[field]
+                )
                 for field in (
                     "eligible", "exclusion_reason", "exclusion_reasons", "exclusion_codes",
                     "evidence_coverage", "evidence_refs", "source_confidence", "ranking_snapshot_id",
@@ -19725,9 +20456,10 @@ class PersonaService:
         # Ranking blocks never read the per-persona route-policy / health /
         # allowed-actions summaries; skipping them removes 2-3 store reads per
         # persona from this read path without changing any ranking field.
-        rows = _pm12_borrowed_league_rows(tenant_id=caller_tenant_id)
+        all_rows = _pm12_borrowed_league_rows(tenant_id=caller_tenant_id)
+        rows = _pm12_trading_scope_rows(all_rows)
 
-        # Pre-enrich and filter the base league rows represented as ranking items
+        # Pre-enrich and filter the trading-scope league rows represented as ranking items
         base_items, ranking_snapshot_id = _pm12_rolling_basis(rows)
         enriched_items = _pm12_filter_persona_items(
             base_items,
