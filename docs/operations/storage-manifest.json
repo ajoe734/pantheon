@@ -1323,6 +1323,34 @@
      },
      "kind": "json",
      "growth_driver": "One replaced per-day survivorship_evidence object inside existing daily_bars/_manifest/date=YYYY-MM-DD.json written inline by DailyBarsStore (existing file layout preserved; unkeyed auxiliary normalized datasets remain run-files-only per AC2/AC7 limitation)."
+    },
+    {
+     "name": "Legacy run-file writes stopped for survivorship auxiliary datasets (tw_trading_suspension, tw_trading_holidays, tw_market_status_capture -> keyed-only)",
+     "task": "SOURCE-SURVIVORSHIP-AUX-DATASETS-KEYED-20261204",
+     "owner": "market-data domain cb4f6795 / source_ingestion",
+     "writer": "MarketDataStorageWriter.write_run (keyed-only branch for SURVIVORSHIP_AUX_KEYED_DATASETS) and CollectorBundleAdapter._pull_ordered (identical-bundle skip)",
+     "register_class": "RC2 / RC3",
+     "bound_status": "bounded",
+     "cadence": "Existing collector schedules (no new process, job, cadence, or cache). New raw/ and normalized/ run-file copies are stopped for these three datasets while all other datasets and global defaults (dual write, run_files reader) remain unchanged.",
+     "count_at_hosted_scale": "0 new run files/day for tw_trading_suspension, tw_trading_holidays, and tw_market_status_capture (legacy hosted baseline frozen at 12,893 files / ~518 MB: 9,965 suspension / 406 MB, 1,925 holidays / 31 MB, 1,003 status_capture / 81 MB; untouched by this task).",
+     "size": "0 B/day new normalized/ or raw/ run files for these three datasets; identical re-delivered collector bundles write 0 new files and 0 new bytes (raw cache skipped too).",
+     "growth_per_day": "0 B/day in normalized/{tw_trading_suspension,tw_trading_holidays,tw_market_status_capture}/ (stopped; previously ~1.2+ MB/day from whole-history run-file copies).",
+     "cap": "0 new run files per intake for SURVIVORSHIP_AUX_KEYED_DATASETS when keyed_mode != 'run_files'; existing 12,893 legacy run files are preserved unchanged pending a separate operator deletion decision after hosted backfill + equivalence proof.",
+     "cleanup": "No legacy run files deleted by this task; separate operator-approved cleanup after hosted backfill_keyed_aux_datasets.py --apply and AC7 probe pass.",
+     "readers": [
+      "services/source_ingestion/candidate_pool_market_feed.py",
+      "services/source_ingestion/survivorship_attestation.py",
+      "services/source_ingestion/connectors/collector_bundle.py",
+      "services/source_ingestion/pipeline.py",
+      "services/source_ingestion/runtime.py",
+      "scripts/backfill_keyed_aux_datasets.py"
+     ],
+     "bound_proof": {
+      "file": "services/source_ingestion/market_data_storage.py",
+      "contains": "if keyed_mode != \"run_files\" and dataset_slug in SURVIVORSHIP_AUX_KEYED_DATASETS:"
+     },
+     "kind": "jsonl",
+     "growth_driver": "Stopped going forward: SURVIVORSHIP_AUX_KEYED_DATASETS write keyed-only under keyed/<dataset>/; legacy run files remain read-only fallback when keyed/<dataset>/_manifest/ is empty."
     }
    ]
   },
@@ -6235,19 +6263,105 @@
     "file": "services/source_ingestion/daily_bars_store.py"
    },
    "bound_status": "bounded",
-   "cap": "per-day partition bytes = section 6A budget of each dataset (declared in KEYED_DATASETS.day_budget_bytes; write refused above it); total = budget x retention_days (tw_broker_top: 6 MB x about 500 sessions in 750 calendar days <= 3.0 GB), plus evidence-pinned exceptions",
-   "cleanup": "retention_days declared per dataset (2555/750/250/180/365 d, macro none; tw_broker_top retention_days=750 calendar days); read by SOURCE-RETENTION-SWEEPER-20261118-R2 with existing pin protection; superseded generation file deleted after each manifest swap",
-   "growth_driver": "keyed partition writer (one record per key per date partition, replaced in place; unchanged re-run writes nothing)",
-   "growth_per_day": "measured on hosted-shaped rows (SOURCE-DATASETS-KEYED-WRITE-20261119 and SOURCE-BROKER-TOP-KEYED-SIDE-20261127 evidence): institutional 0.114 MB, margin 0.038 MB, broker_top whole market (SOURCE-BROKER-WHOLE-MARKET-DAILY-20261127): compact rows, 2.15 MB gzip at 2,000 symbols x 20 buy + 20 sell (80,000 rows, 51 MB uncompressed) and 2.62 MB at 2,600 symbols, <= 6 MB/day section 6A budget, key (symbol, trade_date, side, rank), broker_branch 0.175 MB, community 0.075 MB, ssf 0.012 MB, index 0.001 MB each",
+   "cap": "per-day partition bytes = section 6A budget of each dataset (declared in KEYED_DATASETS.day_budget_bytes; write refused above it); total = budget x retention_days (tw_broker_top: 6 MB x about 500 sessions in 750 calendar days <= 3.0 GB; tw_trading_suspension: 500 KB x 2555 d; tw_trading_holidays: 50 KB x 2555 d; tw_market_status_capture: 512 KB x 2555 d), plus evidence-pinned exceptions",
+   "cleanup": "retention_days declared per dataset (2555/750/250/180/365 d, macro none; tw_broker_top retention_days=750 calendar days; survivorship auxiliary datasets retention_days=2555 calendar days matching daily_bars); read by SOURCE-RETENTION-SWEEPER-20261118-R2 with existing pin protection; superseded generation file deleted after each manifest swap; inline survivorship_summary replaced atomically inside keyed/<dataset>/_manifest/date=YYYY-MM-DD.json and removed with the partition",
+   "growth_driver": "keyed partition writer (one record per key per date partition, replaced in place; unchanged re-run writes nothing; identical re-delivered survivorship aux collector bundles write 0 files/0 bytes)",
+   "growth_per_day": "measured on hosted-shaped rows (SOURCE-DATASETS-KEYED-WRITE-20261119, SOURCE-BROKER-TOP-KEYED-SIDE-20261127, SOURCE-SURVIVORSHIP-AUX-DATASETS-KEYED-20261204 evidence): institutional 0.114 MB, margin 0.038 MB, broker_top whole market (SOURCE-BROKER-WHOLE-MARKET-DAILY-20261127): compact rows, 2.15 MB gzip at 2,000 symbols x 20 buy + 20 sell (80,000 rows, 51 MB uncompressed) and 2.62 MB at 2,600 symbols, <= 6 MB/day section 6A budget, key (symbol, trade_date, side, rank), broker_branch 0.175 MB, community 0.075 MB, ssf 0.012 MB, index 0.001 MB each; survivorship aux keyed datasets (official 2024-2026 fixtures + 502-session status captures): tw_trading_suspension ~0-2 KB/day steady-state (~0.58 MiB / 115 dates total; 305 B-82.2 KB gzip part, 833 B-33.7 KB manifest+summary), tw_trading_holidays ~0.17 KB/day amortized (~0.17 MiB / 74 dates total; 1.3-1.7 KB gzip part, 672-936 B manifest+summary), tw_market_status_capture ~1.3-19.9 KB/trading day (~0.61 MiB at 30 non_traded/day up to ~9.5 MiB / 502 days at 2,000 non_traded/day; 0.6-4.6 KB gzip part, 0.7-15.3 KB manifest+summary)",
    "kind": "jsonl",
    "name": "part-g{generation}.jsonl",
    "owner": "source_ingestion",
    "readers": [
     "services/source_ingestion/market_data_storage.py",
     "services/source_ingestion/candidate_pool_market_feed.py",
+    "services/source_ingestion/survivorship_attestation.py",
+    "services/source_ingestion/connectors/collector_bundle.py",
+    "services/source_ingestion/pipeline.py",
+    "services/source_ingestion/runtime.py",
     "services/research/regime/features.py",
     "services/execution/lean_runtime/instrument_candidates.py",
     "services/data-plane/taiwan_reference.py"
+   ],
+   "scoped_budgets": [
+    {
+     "name": "keyed/tw_trading_suspension partitions + in-place per-date survivorship_summary inside _manifest/date=YYYY-MM-DD.json",
+     "task": "SOURCE-SURVIVORSHIP-AUX-DATASETS-KEYED-20261204",
+     "owner": "market-data domain cb4f6795 / source_ingestion",
+     "writer": "KeyedDatasetStore._write_partition under existing manifest lock (called by MarketDataStorageWriter.write_run keyed-only branch and scripts/backfill_keyed_aux_datasets.py --apply)",
+     "register_class": "RC2 / RC3",
+     "bound_status": "bounded",
+     "cadence": "Existing collector-tw-trading-suspension daily schedule (no new process, job, cadence, or cache). Identical re-delivered bundles write 0 files and 0 bytes; advancing TWSE endDate updates only the boundary fetch_coverage date partition (113 historical partitions unchanged).",
+     "count_at_hosted_scale": "Measured on official 2024-2026 TWSE TWTAWU + TPEx sprcHis fixtures: 114-115 date partitions, 2,480 event rows + coverage rows (vs 9,965 legacy run files / 406 MB hosted).",
+     "size": "Part gzip: min 305 B, avg 3,553.5 B, max 82,239 B (2025-07-30 783-symbol spike). Manifest+inline summary: min 833 B, avg 1,742.2 B, max 33,726 B (summary avg 1,328.6 B, max 33,307 B). Total across 3 years (115 dates): 609,002 B (~0.58 MiB: 408,651 B parts + 200,351 B manifests).",
+     "growth_per_day": "0 B on identical re-delivered bundles; ~1-2 KB/trading day for advancing endDate fetch_coverage plus ~3-5 KB/day on new suspension dates (~0.25-0.4 MiB/year).",
+     "cap": "day_budget_bytes=500,000 B compressed per date partition (write refused above cap; 6x headroom over 82.2 KB peak); retention_days=2555 calendar days (7 years matching daily_bars); worst-case theoretical ceiling <= 1.28 GB, realistic 7-year total <= ~2 MB.",
+     "cleanup": "KeyedDatasetStore deletes superseded part-g*.jsonl.gz immediately after atomic manifest swap; retention.py sweeps keyed/tw_trading_suspension older than 2555 days with pin protection; inline survivorship_summary is atomically replaced in place and removed with the partition.",
+     "readers": [
+      "services/source_ingestion/candidate_pool_market_feed.py",
+      "services/source_ingestion/survivorship_attestation.py",
+      "services/source_ingestion/pipeline.py",
+      "services/source_ingestion/runtime.py"
+     ],
+     "bound_proof": {
+      "file": "services/source_ingestion/daily_bars_store.py",
+      "contains": "KEYED_SURVIVORSHIP_SUMMARY_SCHEMA_VERSION = \"keyed_survivorship_summary.v1\""
+     },
+     "kind": "jsonl",
+     "growth_driver": "One record per (venue, trade_date, symbol, suspended_date, coverage_endpoint) key; event content_hash excludes advancing api_endpoint and serial_no while fetch_coverage records preserve official fetched range per venue."
+    },
+    {
+     "name": "keyed/tw_trading_holidays partitions + in-place per-date survivorship_summary inside _manifest/date=YYYY-MM-DD.json",
+     "task": "SOURCE-SURVIVORSHIP-AUX-DATASETS-KEYED-20261204",
+     "owner": "market-data domain cb4f6795 / source_ingestion",
+     "writer": "KeyedDatasetStore._write_partition under existing manifest lock (called by MarketDataStorageWriter.write_run keyed-only branch and scripts/backfill_keyed_aux_datasets.py --apply)",
+     "register_class": "RC2 / RC3",
+     "bound_status": "bounded",
+     "cadence": "Existing collector-tw-trading-holidays daily schedule (no new process, job, cadence, or cache). Identical re-delivered bundles write 0 files and 0 bytes.",
+     "count_at_hosted_scale": "Measured on official 2024-2026 TWSE + TPEx holiday schedules: 74 date partitions, 145 rows (vs 1,925 legacy run files / 31 MB hosted).",
+     "size": "Part gzip: min 1,296 B, avg 1,496.8 B, max 1,676 B. Manifest+inline summary: min 672 B, avg 883.5 B, max 936 B (summary avg 503.5 B). Total across 3 years (74 dates): 176,146 B (~0.17 MiB: 110,764 B parts + 65,382 B manifests).",
+     "growth_per_day": "0 B on identical re-delivered bundles; ~25 holiday dates/year (~60 KB/year, ~165 B/day amortized).",
+     "cap": "day_budget_bytes=50,000 B compressed per date partition (write refused above cap; ~30x headroom over 1.7 KB peak); retention_days=2555 calendar days (7 years matching daily_bars); realistic 7-year total <= ~0.5 MB.",
+     "cleanup": "KeyedDatasetStore deletes superseded part-g*.jsonl.gz immediately after atomic manifest swap; retention.py sweeps keyed/tw_trading_holidays older than 2555 days with pin protection; inline survivorship_summary is atomically replaced in place and removed with the partition.",
+     "readers": [
+      "services/source_ingestion/candidate_pool_market_feed.py",
+      "services/source_ingestion/survivorship_attestation.py",
+      "services/source_ingestion/connectors/collector_bundle.py",
+      "services/source_ingestion/pipeline.py",
+      "services/source_ingestion/runtime.py"
+     ],
+     "bound_proof": {
+      "file": "services/source_ingestion/daily_bars_store.py",
+      "contains": "_decl(\"tw_trading_holidays\", (\"venue\", \"trade_date\", \"holiday_name\")"
+     },
+     "kind": "jsonl",
+     "growth_driver": "One record per (venue, trade_date, holiday_name) key; unchanged daily pulls write 0 bytes."
+    },
+    {
+     "name": "keyed/tw_market_status_capture partitions + in-place per-date survivorship_summary inside _manifest/date=YYYY-MM-DD.json",
+     "task": "SOURCE-SURVIVORSHIP-AUX-DATASETS-KEYED-20261204",
+     "owner": "market-data domain cb4f6795 / source_ingestion",
+     "writer": "KeyedDatasetStore._write_partition under existing manifest lock (called by MarketDataStorageWriter.write_run keyed-only branch and scripts/backfill_keyed_aux_datasets.py --apply)",
+     "register_class": "RC2 / RC3",
+     "bound_status": "bounded",
+     "cadence": "Existing price-history status capture / status-recollection intake (no new process, job, cadence, or cache). Identical re-delivered bundles write 0 files and 0 bytes.",
+     "count_at_hosted_scale": "Measured on hosted-shaped 502 sessions x 2 venues: 502 date partitions, 1,004 rows (vs 1,003 legacy run files / 81 MB hosted).",
+     "size": "At 30 non_traded symbols/day: part gzip 595-603 B (avg 599.9 B), manifest+summary 666 B (summary 298 B), total 635,490 B (~0.61 MiB / 502 d). At hosted-heavy 2,000 non_traded symbols/day (1,200 TWSE + 800 TPEx): part gzip 4,571 B/day (2.19 MiB / 502 d), manifest+summary 15,340 B/day (summary 14,970 B, 7.34 MiB / 502 d vs 81 MB legacy).",
+     "growth_per_day": "0 B on identical re-delivered bundles; ~1.3 KB/trading day (typical) up to ~19.9 KB/trading day (2,000 non_traded symbols/day, ~0.32-5.0 MiB/year at 250 trading days/year).",
+     "cap": "day_budget_bytes=512,000 B compressed per date partition (write refused above cap; 112x headroom over 4.6 KB heavy day); retention_days=2555 calendar days (7 years matching daily_bars); realistic 7-year total ~2.3-35 MiB.",
+     "cleanup": "KeyedDatasetStore deletes superseded part-g*.jsonl.gz immediately after atomic manifest swap; retention.py sweeps keyed/tw_market_status_capture older than 2555 days with pin protection; inline survivorship_summary is atomically replaced in place and removed with the partition.",
+     "readers": [
+      "services/source_ingestion/candidate_pool_market_feed.py",
+      "services/source_ingestion/survivorship_attestation.py",
+      "services/source_ingestion/connectors/collector_bundle.py",
+      "services/source_ingestion/pipeline.py",
+      "services/source_ingestion/runtime.py"
+     ],
+     "bound_proof": {
+      "file": "services/source_ingestion/daily_bars_store.py",
+      "contains": "_decl(\"tw_market_status_capture\", (\"venue\", \"trade_date\")"
+     },
+     "kind": "jsonl",
+     "growth_driver": "One record per (venue, trade_date) key; unchanged re-runs write 0 bytes."
+    }
    ],
    "task": "SOURCE-DATASETS-KEYED-WRITE-20261119"
   },

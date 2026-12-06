@@ -93,14 +93,23 @@ def _window_evidence(
     *,
     manifest_contents: bool = True,
     parsed_manifests: dict[str, dict[str, Any]] | None = None,
+    parsed_aux_manifests: dict[str, dict[str, dict[str, Any]]] | None = None,
+    force_run_files: bool = False,
 ):
     """Small manifests plus exact auxiliary file signatures; never opens Parquet.
 
     Include stored interior sessions even when omitted by the caller, so an
     omitted session cannot be concealed by a holiday record or a weekend.
     Lineage has its own signature because it supplies capture provenance.
+    When an auxiliary dataset has keyed manifests, only the keyed manifests and
+    keyed partitions are tracked (never scanning legacy run files).
     """
-    from .candidate_pool_market_feed import _partitions
+    from .candidate_pool_market_feed import (
+        _aux_keyed_manifest_paths,
+        _aux_uses_keyed,
+        _partitions,
+        _run_file_partitions,
+    )
 
     manifest_dir = root / "daily_bars" / "_manifest"
     stored = {p.name[5:-5] for p in manifest_dir.glob("date=*.json")
@@ -127,12 +136,46 @@ def _window_evidence(
         if parsed_manifests is not None:
             parsed_manifests[session] = manifest
         manifests.append((session, digest, hashlib.sha256(raw).hexdigest(), signature, lineage))
-    paths = {dataset: _partitions(root, dataset) for dataset in (SUSPENSION_DATASET, HOLIDAY_DATASET, STATUS_CAPTURE_DATASET)}
-    # _partitions constructs paths beneath root. Avoid Path.relative_to's
-    # repeated parent walks over the ~8,000 auxiliary partitions on hosted.
     prefix = str(root).rstrip("/") + "/"
+    paths: dict[str, list[Path]] = {}
+    dataset_sigs: dict[str, Any] = {}
+    for dataset in (SUSPENSION_DATASET, HOLIDAY_DATASET, STATUS_CAPTURE_DATASET):
+        if not force_run_files and _aux_uses_keyed(root, dataset):
+            mpaths = _aux_keyed_manifest_paths(root, dataset)
+            ppaths = _partitions(root, dataset)
+            paths[dataset] = ppaths
+            if not manifest_contents:
+                dataset_sigs[dataset] = {
+                    "mode": "keyed",
+                    "manifests": [(str(p).removeprefix(prefix), _file_signature(p)) for p in mpaths],
+                    "parts": [(str(p).removeprefix(prefix), _file_signature(p)) for p in ppaths],
+                }
+            else:
+                aux_parsed: dict[str, dict[str, Any]] = {}
+                aux_entries = []
+                for mpath in mpaths:
+                    part = mpath.name[5:-5]
+                    msig = _file_signature(mpath)
+                    raw = mpath.read_bytes()
+                    mobj = json.loads(raw)
+                    cdigest = mobj.get("content_digest")
+                    if not isinstance(cdigest, str) or not cdigest:
+                        raise ValueError(f"keyed manifest has no content_digest for {dataset} {part}")
+                    aux_parsed[part] = mobj
+                    aux_entries.append((part, cdigest, hashlib.sha256(raw).hexdigest(), msig))
+                if parsed_aux_manifests is not None:
+                    parsed_aux_manifests[dataset] = aux_parsed
+                dataset_sigs[dataset] = {
+                    "mode": "keyed",
+                    "manifests": aux_entries,
+                    "parts": [(str(p).removeprefix(prefix), _file_signature(p)) for p in ppaths],
+                }
+        else:
+            ps = _run_file_partitions(root, dataset)
+            paths[dataset] = ps
+            dataset_sigs[dataset] = [(str(p).removeprefix(prefix), _file_signature(p)) for p in ps]
     signature = {"today": date.today().isoformat(), "sessions": list(window), "day_manifests": manifests,
-                 "datasets": {d: [(str(p).removeprefix(prefix), _file_signature(p)) for p in ps] for d, ps in paths.items()}}
+                 "datasets": dataset_sigs}
     digest = hashlib.sha256(json.dumps(signature, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     return digest, stored, paths
 
@@ -202,28 +245,40 @@ def attest_daily_bars_window(root: str | Path, sessions: Sequence[str], *,
             if cached is not None:
                 return deepcopy(cached[1])
         parsed_manifests: dict[str, dict[str, Any]] = {}
-        digest, stored, paths = _window_evidence(root, window, parsed_manifests=parsed_manifests)
+        parsed_aux_manifests: dict[str, dict[str, dict[str, Any]]] = {}
+        digest, stored, paths = _window_evidence(
+            root, window, parsed_manifests=parsed_manifests, parsed_aux_manifests=parsed_aux_manifests,
+        )
         if selected is not None:
             digest = hashlib.sha256(json.dumps([digest, projection], separators=(",", ":")).encode()).hexdigest()
         from .candidate_pool_market_feed import (
-            _read_captures_from_daily_bars, _read_closed_days, _status_captures, _suspension_captures)
+            _read_captures_from_daily_bars,
+            _read_closed_days,
+            _read_closed_days_from_store,
+            _read_status_observations_from_store,
+            _suspension_captures_from_store,
+        )
 
-        status_observations = list(_status_captures(paths[STATUS_CAPTURE_DATASET]))
+        status_observations = _read_status_observations_from_store(
+            root, parsed_manifests=parsed_aux_manifests.get(STATUS_CAPTURE_DATASET),
+        )
         # The non-traded symbols are exposed per session and venue (additive ``suspended.non_traded``), so the
         # capture read keeps them; the memo holds only the result and is bounded by _WINDOW_CACHE_BYTE_LIMIT.
         captures = _read_captures_from_daily_bars(
             root, [s for s in window if s in stored],
             include_symbols=True, symbols=selected,
             parsed_manifests=parsed_manifests,
-            status_paths=paths[STATUS_CAPTURE_DATASET],
             status_observations=status_observations,
         )
-        known, unknown = _suspension_captures(
-            paths[SUSPENSION_DATASET], window, captures, symbols=selected,
+        known, unknown = _suspension_captures_from_store(
+            root, window, captures,
+            symbols=selected,
+            parsed_manifests=parsed_aux_manifests.get(SUSPENSION_DATASET),
         )
         if getattr(_read_closed_days, "__name__", "") == "_read_closed_days":
-            closed_days = _read_closed_days(
-                paths[HOLIDAY_DATASET], paths[STATUS_CAPTURE_DATASET],
+            closed_days = _read_closed_days_from_store(
+                root,
+                parsed_holiday_manifests=parsed_aux_manifests.get(HOLIDAY_DATASET),
                 status_observations=status_observations,
             )
         else:
@@ -369,16 +424,25 @@ def attest_survivorship(
 
 
 def attest_daily_bars_window_full(
-    root: str | Path, sessions: Sequence[str], *, symbols: Sequence[str] | None = None,
+    root: str | Path,
+    sessions: Sequence[str],
+    *,
+    symbols: Sequence[str] | None = None,
+    aux_source: str = "auto",
 ) -> dict[str, Any]:
     """Read-only full-path computation bypassing per-day/per-date write-time summaries.
 
-    Used for equivalence verification and the read-only hosted ``--compare-full`` probe.
+    Used for equivalence verification and the read-only hosted ``--compare-full`` /
+    ``--compare-run-files`` probes. ``aux_source='auto'`` bypasses summaries on the
+    active store; ``aux_source='run_files'`` forces reading legacy normalized run files.
     Does not read or populate ``_WINDOW_CACHE`` and never writes to storage.
     """
     window: list[str] = []
     digest = None
     try:
+        if aux_source not in ("auto", "run_files"):
+            raise ValueError(f"aux_source must be 'auto' or 'run_files', got {aux_source!r}")
+        force_run_files = aux_source == "run_files"
         if isinstance(sessions, (str, bytes)) or not isinstance(sessions, Sequence):
             raise ValueError("sessions must be an exact list of ISO dates")
         if not 1 <= len(sessions) <= MAX_ATTESTATION_SESSIONS:
@@ -403,23 +467,32 @@ def attest_daily_bars_window_full(
                 raise ValueError("symbols must contain qualified Taiwan codes")
             selected = frozenset(s.rsplit('.', 1)[0] + ('.TWSE' if s.endswith('.TW') else '.TPEx') for s in canonical)
         root = Path(root).resolve()
-        fast_digest, _, _ = _window_evidence(root, window, manifest_contents=False)
-        digest, stored, paths = _window_evidence(root, window)
+        fast_digest, _, _ = _window_evidence(root, window, manifest_contents=False, force_run_files=force_run_files)
+        digest, stored, _paths = _window_evidence(root, window, force_run_files=force_run_files)
         projection = tuple(sorted(selected)) if selected is not None else None
         if selected is not None:
             digest = hashlib.sha256(json.dumps([digest, projection], separators=(",", ":")).encode()).hexdigest()
         from .candidate_pool_market_feed import (
-            _read_captures_from_daily_bars, _read_closed_days, _suspension_captures)
+            _read_captures_from_daily_bars,
+            _read_closed_days_from_store,
+            _read_status_observations_from_store,
+            _suspension_captures_from_store,
+        )
 
+        status_observations = _read_status_observations_from_store(
+            root, use_summaries=False, force_run_files=force_run_files,
+        )
         captures = _read_captures_from_daily_bars(
             root, [s for s in window if s in stored],
             include_symbols=True, symbols=selected, use_summaries=False,
+            status_observations=status_observations,
         )
-        known, unknown = _suspension_captures(
-            paths[SUSPENSION_DATASET], window, captures, symbols=selected,
+        known, unknown = _suspension_captures_from_store(
+            root, window, captures, symbols=selected,
+            use_summaries=False, force_run_files=force_run_files,
         )
-        closed_days = _read_closed_days(
-            paths[HOLIDAY_DATASET], paths[STATUS_CAPTURE_DATASET],
+        closed_days = _read_closed_days_from_store(
+            root, use_summaries=False, status_observations=status_observations, force_run_files=force_run_files,
         )
         result = attest_survivorship(window, captures, known, closed_days, suspension_unknown=unknown)
         omitted = sorted(stored - set(window))
@@ -433,7 +506,7 @@ def attest_daily_bars_window_full(
         result.update(store="daily_bars", evidence_digest=digest)
         if selected is not None:
             result["symbol_projection"] = list(projection)
-        if _window_evidence(root, window, manifest_contents=False)[0] != fast_digest:
+        if _window_evidence(root, window, manifest_contents=False, force_run_files=force_run_files)[0] != fast_digest:
             return _window_failure(window, "evidence changed during attestation; retry the window")
         return result
     except Exception as exc:
@@ -462,6 +535,7 @@ def _measure_main() -> int:
     parser.add_argument("--cold-budget-seconds", type=float, default=90.0, help="Cold-read wall-time budget in seconds (default: 90)")
     parser.add_argument("--cold-disk-budget-mb", type=float, default=None, help="Optional cold-read disk-I/O budget in MB (from ru_inblock)")
     parser.add_argument("--compare-full", action="store_true", help="Compare summary read against old full path (flags, gaps, full payload)")
+    parser.add_argument("--compare-run-files", action="store_true", help="Compare active keyed read against legacy normalized run files (flags, gaps, non_traded)")
     parser.add_argument("--no-warm", action="store_true", help="Skip warm-memo check (for full-market windows larger than the 8 MiB memo)")
     parser.add_argument("--omit-attestation", action="store_true", help="Print summary metrics without the full attestation payload")
     args = parser.parse_args()
@@ -474,14 +548,13 @@ def _measure_main() -> int:
         date.fromisoformat(args.last_session)
         sessions = [s for s in sessions if s <= args.last_session]
     if args.recollection_inventory:
-        from .candidate_pool_market_feed import _partitions, _read_captures_from_daily_bars, _read_closed_days
+        from .candidate_pool_market_feed import _read_captures_from_daily_bars, _read_closed_days_from_store
 
         captures = _read_captures_from_daily_bars(args.root, sessions, include_symbols=False)
         # Include days the venue-capture repair has yet to restore. This scans
         # directory names only, never the 13 GB of price run bodies.
         sessions = sorted(set(sessions) | {p.name[5:] for p in (args.root / "normalized" / "tw_price_daily").glob("date=*")})
-        closed = _read_closed_days(_partitions(args.root, HOLIDAY_DATASET),
-                                   _partitions(args.root, STATUS_CAPTURE_DATASET))
+        closed = _read_closed_days_from_store(args.root)
         print(json.dumps({"sessions": sessions,
                           "status_known": {v: sorted(s for (s, venue), cap in captures.items()
                                                      if venue == v and cap.get("non_traded") is not None) for v in VENUES},
@@ -541,6 +614,26 @@ def _measure_main() -> int:
             "exact_match": exact_match,
         }
         passed = passed and flags_gaps_match and exact_match
+    run_files_comparison: dict[str, Any] | None = None
+    if args.compare_run_files:
+        rf_start = time.perf_counter()
+        rf_full = attest_daily_bars_window_full(args.root, sessions, symbols=args.symbols, aux_source="run_files")
+        rf_seconds = time.perf_counter() - rf_start
+        rf_flags_gaps_match = (
+            cold.get("includes_delisted") == rf_full.get("includes_delisted")
+            and cold.get("includes_suspended") == rf_full.get("includes_suspended")
+            and cold.get("delisted", {}).get("gaps") == rf_full.get("delisted", {}).get("gaps")
+            and cold.get("suspended", {}).get("gaps") == rf_full.get("suspended", {}).get("gaps")
+            and cold.get("delisted", {}).get("reasons") == rf_full.get("delisted", {}).get("reasons")
+            and cold.get("suspended", {}).get("reasons") == rf_full.get("suspended", {}).get("reasons")
+        )
+        rf_non_traded_match = cold.get("suspended", {}).get("non_traded") == rf_full.get("suspended", {}).get("non_traded")
+        run_files_comparison = {
+            "run_files_seconds": round(rf_seconds, 3),
+            "flags_gaps_match": rf_flags_gaps_match,
+            "non_traded_match": rf_non_traded_match,
+        }
+        passed = passed and rf_flags_gaps_match and rf_non_traded_match
     payload: dict[str, Any] = {
         "probe": "source_survivorship_window_read.v1", "passed": passed,
         "cold_seconds": cold_seconds, "cold_budget_seconds": args.cold_budget_seconds,
@@ -561,6 +654,8 @@ def _measure_main() -> int:
         payload["cold_disk_budget_mb"] = args.cold_disk_budget_mb
     if full_comparison is not None:
         payload["full_comparison"] = full_comparison
+    if run_files_comparison is not None:
+        payload["run_files_comparison"] = run_files_comparison
     if not args.omit_attestation:
         payload["attestation"] = cold
     print(json.dumps(payload, sort_keys=True))

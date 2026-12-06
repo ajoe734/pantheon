@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import atexit
 import fcntl
+import gzip
 import hmac
 import json
 import logging
@@ -2618,10 +2619,17 @@ class SourceIngestionRuntime:
                 if day_match and ref.get("date") != day_match.group():
                     continue
                 uri = str(ref["uri"])
-                if uri in seen or str(Path(uri).parent.resolve()) not in owned_partitions:
+                path = Path(uri)
+                parent_dir = path.parent.resolve()
+                if uri in seen or str(parent_dir) not in owned_partitions:
                     continue
                 seen.add(uri)
-                with Path(uri).open() as handle:
+                if not path.is_file() and ref.get("storage_mode") == "keyed" and parent_dir.is_dir():
+                    parts = sorted(parent_dir.glob("part-g*.jsonl.gz"), key=lambda p: (len(p.name), p.name))
+                    if parts:
+                        path = parts[-1]
+                opener = gzip.open if path.suffix == ".gz" else Path.open
+                with opener(path, "rt", encoding="utf-8") as handle:
                     for line in handle:
                         row = json.loads(line)
                         metadata = row.get("metadata") or {}
@@ -2630,6 +2638,7 @@ class SourceIngestionRuntime:
                             continue
                         return SourceRecord.from_dict({
                             **row, "source_type": "market", "status": "normalized",
+                            "content_ref": row.get("content_ref") or str(metadata.get("raw_uri") or uri),
                             "title": source_id.removeprefix(f"collector:{native_source}:").rsplit(":", 1)[0],
                             "trace_id": metadata.get("trace_id"), "created_at": metadata.get("ingest_time"),
                             "metadata": {**metadata, "source_ingest_run_id": receipt.ingest_run_id,

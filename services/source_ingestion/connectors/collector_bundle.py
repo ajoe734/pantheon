@@ -1654,6 +1654,7 @@ class CollectorBundleAdapter:
         with _METADATA_CACHE_LOCK:
             _HISTORY_READING.pop(self._metadata_scope(transport), None)
         acknowledged_only_keys: set[str] = set()
+        identical_skipped_keys: set[str] = set()
         rejected: list[Mapping[str, Any]] = []
         rejected_keys: set[str] = set()
         rejected_items: list[Mapping[str, Any]] = []
@@ -1787,6 +1788,29 @@ class CollectorBundleAdapter:
                         # Older revisions must not overwrite a subsequently delivered correction.
                         verified.append(replace(metadata_bundle, items=()))
                         acknowledged_only_keys.add(key)
+                        window_stops[key] = 0
+                        continue
+                if (
+                    self.source_type == "market"
+                    and skip == 0
+                    and (
+                        self.dataset in SURVIVORSHIP_EVIDENCE_DATASETS
+                        or str(entry.get("run_id") or "").startswith("status-recollect-")
+                    )
+                ):
+                    metadata_bundle = metadata_bundle or self._verified_metadata(transport, entry)
+                    if (
+                        metadata_bundle.status == "complete"
+                        and metadata_bundle.items
+                        and self._find_persisted_identical_bundle(
+                            metadata_bundle, persisted_only=_DEFER_ACK.get(),
+                        ) is not None
+                    ):
+                        # Identical re-delivered survivorship auxiliary bundle: already persisted
+                        # in raw boundary and keyed store. Advance cursor with zero new files/bytes.
+                        verified.append(replace(metadata_bundle, items=(), resolution="identical_bundle_skipped"))
+                        acknowledged_only_keys.add(key)
+                        identical_skipped_keys.add(key)
                         window_stops[key] = 0
                         continue
                 partial_checked = False
@@ -1936,7 +1960,10 @@ class CollectorBundleAdapter:
             )
         # Cache the verified window even for a feature-only capped delivery.
         # Its provenance must already resolve; this cache is not a cursor ack.
-        self._write_raw([(b, {}) for b in verified if b.status != "paused" and b.cursor not in rejected_keys], records)
+        self._write_raw(
+            [(b, {}) for b in verified if b.status != "paused" and b.cursor not in rejected_keys and b.cursor not in identical_skipped_keys],
+            records,
+        )
         pending_rows = (
             sum(1 for r in plan.rows if not plan.is_acked(r))
             + sum(1 for r in plan.theme_rows if not plan.is_theme_acked(r))
@@ -2027,7 +2054,19 @@ class CollectorBundleAdapter:
                     replace(plan, rows=selected, theme_rows=selected_themes),
                     limit=None, trace_id=trace_id, persisted=True, include_themes=True,
                 )
-                if complete and boundary is not None and next_cursor == boundary.cursor and not feature_rejected:
+                if (
+                    complete
+                    and boundary is not None
+                    and next_cursor == boundary.cursor
+                    and not feature_rejected
+                    and boundary.cursor not in identical_skipped_keys
+                    and not (
+                        not verified
+                        and no_new_data
+                        and self._is_survivorship_aux_bundle(boundary)
+                        and not self._raw_bundle_path(boundary).is_dir()
+                    )
+                ):
                     self._acknowledge_boundary(boundary)
                 self.save_resume_cursor(result)
             result = replace(result, delivery=CollectorDelivery(result.records, acknowledge))
@@ -2243,11 +2282,9 @@ class CollectorBundleAdapter:
 
     def _calendar_lists_session(self, trade_day: str) -> bool:
         """The governed holiday calendar covers the year and does not close ``trade_day`` on both venues."""
-        from ..candidate_pool_market_feed import _partitions, _read_closed_days, STATUS_CAPTURE_DATASET
-        from ..survivorship_attestation import HOLIDAY_DATASET
+        from ..candidate_pool_market_feed import _read_closed_days_from_store
 
-        closed = _read_closed_days(_partitions(self._raw_root(), HOLIDAY_DATASET),
-                                   _partitions(self._raw_root(), STATUS_CAPTURE_DATASET))
+        closed = _read_closed_days_from_store(self._raw_root())
         year = trade_day[:4]
         return trade_day not in closed and any(d.startswith(year) for d in closed)
 
@@ -3213,7 +3250,14 @@ class CollectorBundleAdapter:
         # Called only by the native delivery acknowledgement, after the
         # scheduler/pipeline's existing persistence checks. Raw caching and
         # legacy eager pulls never create this receipt.
-        path = self._raw_bundle_path(bundle) / "persisted_boundary.json"
+        bundle_dir = self._raw_bundle_path(bundle)
+        if (
+            not bundle_dir.is_dir()
+            and self._is_survivorship_aux_bundle(bundle)
+            and self._find_persisted_identical_bundle(bundle, persisted_only=True) is not None
+        ):
+            return
+        path = bundle_dir / "persisted_boundary.json"
         tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
         tmp.write_text(json.dumps(self._boundary_ack(bundle), sort_keys=True), encoding="utf-8")
         os.replace(tmp, path)
@@ -3398,6 +3442,190 @@ class CollectorBundleAdapter:
                 del remaining[item_id]
         return not remaining
 
+    def _is_survivorship_aux_bundle(self, bundle: VerifiedBundle) -> bool:
+        return self.dataset in SURVIVORSHIP_EVIDENCE_DATASETS or bundle.run_id.startswith("status-recollect-")
+
+    def _keyed_aux_bundle_persisted(self, bundle: VerifiedBundle) -> bool:
+        """Confirm that the keyed store already holds every partition/coverage summary of ``bundle``."""
+        from ..daily_bars_store import (
+            KEYED_DATASETS,
+            KeyedDatasetStore,
+            parse_suspension_endpoint,
+            valid_keyed_survivorship_summary,
+        )
+
+        root = self._raw_root()
+        if self.dataset == TW_TRADING_SUSPENSION_DATASET:
+            store = KeyedDatasetStore(root, KEYED_DATASETS[TW_TRADING_SUSPENSION_DATASET])
+            needed_coverage: dict[str, set[tuple[str, str, str, str]]] = {}
+            needed_dates: set[str] = set()
+            for row in bundle.items:
+                day = str(row.get("trade_date") or row.get("date") or "")[:10]
+                if len(day) == 10:
+                    needed_dates.add(day)
+                venue = str(row.get("venue") or "")
+                endpoint = str(row.get("api_endpoint") or row.get("url") or "")
+                parsed = parse_suspension_endpoint(venue, endpoint)
+                if parsed is not None:
+                    first, last, ep = parsed
+                    needed_coverage.setdefault(last, set()).add((venue, first, last, ep))
+                    needed_dates.add(last)
+            if not needed_dates:
+                return False
+            for day in sorted(needed_dates):
+                manifest = store.read_manifest(day)
+                summary = valid_keyed_survivorship_summary(manifest, base_dir=store.base)
+                if summary is None:
+                    return False
+                required = needed_coverage.get(day)
+                if required:
+                    windows_map = summary.get("windows") or {}
+                    for venue, first, last, ep in required:
+                        if [first, last, ep] not in (windows_map.get(venue) or []):
+                            return False
+            return True
+        if self.dataset == TW_TRADING_HOLIDAYS_DATASET:
+            store = KeyedDatasetStore(root, KEYED_DATASETS[TW_TRADING_HOLIDAYS_DATASET])
+            needed_dates = {
+                str(row.get("trade_date") or row.get("date") or "")[:10]
+                for row in bundle.items
+                if len(str(row.get("trade_date") or row.get("date") or "")[:10]) == 10
+            }
+            if not needed_dates:
+                return False
+            for day in sorted(needed_dates):
+                if valid_keyed_survivorship_summary(store.read_manifest(day), base_dir=store.base) is None:
+                    return False
+            return True
+        if bundle.run_id.startswith("status-recollect-"):
+            store = KeyedDatasetStore(root, KEYED_DATASETS["tw_market_status_capture"])
+            if not bundle.items:
+                return False
+            for row in bundle.items:
+                day = str(row.get("trade_date") or row.get("date") or "")[:10]
+                venue = str(row.get("venue") or "")
+                sha = str(row.get("response_sha256") or "")
+                if len(day) != 10 or not venue or len(sha) != 64:
+                    return False
+                summary = valid_keyed_survivorship_summary(store.read_manifest(day), base_dir=store.base)
+                if summary is None:
+                    return False
+                if not any(
+                    obs.get("trade_date") == day
+                    and obs.get("venue") == venue
+                    and f"response-sha256:{sha}" in str(obs.get("ref") or "")
+                    for obs in summary.get("observations") or ()
+                ):
+                    return False
+            return True
+        return False
+
+    def _find_persisted_identical_bundle(
+        self,
+        bundle: VerifiedBundle,
+        *,
+        persisted_only: bool = False,
+    ) -> Path | None:
+        """Find an already-persisted local bundle with identical content, URLs/endpoints, and keyed coverage."""
+        if not self._is_survivorship_aux_bundle(bundle) or bundle.status != "complete" or not bundle.manifest_items:
+            return None
+        target_sha = str(bundle.manifest.get("bundle_sha256") or "").lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", target_sha):
+            return None
+        raw_base = self._raw_root() / "raw" / _slug(self.connector_id) / _slug(self.dataset)
+        if not raw_base.is_dir():
+            return None
+        target_sig = sorted(
+            (
+                str(it.get("item_id") or ""),
+                str(it.get("url") or ""),
+                str(it.get("content_sha256") or "").lower(),
+                int(it.get("http_status") or 0),
+            )
+            for it in bundle.manifest_items.values()
+        )
+        own_dir = self._raw_bundle_path(bundle)
+        candidates: list[tuple[str, str, Path]] = []
+        try:
+            for date_entry in os.scandir(raw_base):
+                if not date_entry.is_dir() or not date_entry.name.startswith("date="):
+                    continue
+                for bundle_entry in os.scandir(date_entry.path):
+                    if not bundle_entry.is_dir() or not bundle_entry.name.startswith("bundle-"):
+                        continue
+                    candidate_dir = Path(bundle_entry.path)
+                    if candidate_dir == own_dir:
+                        continue
+                    candidates.append((date_entry.name, bundle_entry.name, candidate_dir))
+        except OSError:
+            return None
+        candidates.sort(reverse=True)
+        for _date_name, _bundle_name, candidate_dir in candidates:
+            manifest_path = candidate_dir / "manifest.json"
+            try:
+                mst = manifest_path.stat()
+                if not stat.S_ISREG(mst.st_mode) or mst.st_size > MAX_MANIFEST_BYTES:
+                    continue
+                other_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(other_manifest, dict):
+                continue
+            if (
+                str(other_manifest.get("source_id") or "") != self.source_id
+                or str(other_manifest.get("status") or "") != "complete"
+                or str(other_manifest.get("bundle_sha256") or "").lower() != target_sha
+            ):
+                continue
+            other_items = other_manifest.get("items")
+            if not isinstance(other_items, list) or len(other_items) != len(target_sig):
+                continue
+            other_sig = sorted(
+                (
+                    str(it.get("item_id") or ""),
+                    str(it.get("url") or ""),
+                    str(it.get("content_sha256") or "").lower(),
+                    int(it.get("http_status") or 0),
+                )
+                for it in other_items
+                if isinstance(it, Mapping)
+            )
+            if other_sig != target_sig:
+                continue
+            if persisted_only:
+                try:
+                    other_run_id = str(other_manifest.get("run_id") or "")
+                    other_finished = _utc(other_manifest.get("finished_at"), "finished_at")
+                    expected_ack = {
+                        "source_id": self.source_id,
+                        "connector_id": self.connector_id,
+                        "cursor": _cursor_key(other_finished, other_run_id),
+                        "manifest_sha256": _sha256(json.dumps(dict(other_manifest), sort_keys=True).encode()),
+                    }
+                    if json.loads((candidate_dir / "persisted_boundary.json").read_text(encoding="utf-8")) != expected_ack:
+                        continue
+                except (OSError, ValueError, SourceEvidenceError):
+                    continue
+            raw_ok = True
+            for it in other_items:
+                try:
+                    raw_name = PurePosixPath(_safe_raw_path(str(it["raw_path"]))).name
+                except (KeyError, SourceEvidenceError):
+                    raw_ok = False
+                    break
+                expected_sha = str(it.get("content_sha256") or "").lower()
+                expected_bytes = int(it["bytes"]) if "bytes" in it else None
+                if self._verify_local_raw_file(
+                    candidate_dir / raw_name, expected_sha=expected_sha, expected_bytes=expected_bytes,
+                ) is None:
+                    raw_ok = False
+                    break
+            if not raw_ok:
+                continue
+            if self._keyed_aux_bundle_persisted(bundle):
+                return candidate_dir
+        return None
+
     def _has_verified_boundary(self, bundle: VerifiedBundle, *, persisted_only: bool = False) -> bool:
         """A supplied cursor alone cannot prove that this exact bundle was consumed.
 
@@ -3409,6 +3637,8 @@ class CollectorBundleAdapter:
         against that earlier bundle's local raw file. No network raw reads are made.
         """
         root = self._raw_bundle_path(bundle)
+        if not root.is_dir() and self._is_survivorship_aux_bundle(bundle):
+            return self._find_persisted_identical_bundle(bundle, persisted_only=persisted_only) is not None
         try:
             if persisted_only and json.loads((root / "persisted_boundary.json").read_text()) != self._boundary_ack(bundle):
                 return False

@@ -26,7 +26,13 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
-from .market_data_storage import _iter_normalized_rows, _slug, daily_price_reader_mode, normalized_dataset_base
+from .market_data_storage import (
+    SURVIVORSHIP_AUX_KEYED_DATASETS,
+    _iter_normalized_rows,
+    _slug,
+    daily_price_reader_mode,
+    normalized_dataset_base,
+)
 from .survivorship_attestation import ALL_MARKET_BUNDLES, HOLIDAY_DATASET, SUSPENSION_DATASET, attest_survivorship
 
 SCHEMA_VERSION = "candidate_pool_market.v1"
@@ -48,9 +54,35 @@ class CandidatePoolMarketNeedsData(RuntimeError):
         self.detail = detail
 
 
-def _partitions(root: Path, dataset: str) -> list[Path]:
-    base = normalized_dataset_base(root, _slug(dataset))
+def _aux_keyed_manifest_paths(root: Path, dataset: str) -> list[Path]:
+    mdir = Path(root) / "keyed" / _slug(dataset) / "_manifest"
+    return sorted(mdir.glob("date=*.json")) if mdir.is_dir() else []
+
+
+def _aux_uses_keyed(root: Path, dataset: str) -> bool:
+    slug = _slug(dataset)
+    return slug in SURVIVORSHIP_AUX_KEYED_DATASETS and bool(_aux_keyed_manifest_paths(root, slug))
+
+
+def _run_file_partitions(root: Path, dataset: str) -> list[Path]:
+    base = Path(root) / "normalized" / _slug(dataset)
     return sorted(base.glob("date=*/*.jsonl*")) if base.is_dir() else []
+
+
+def _partitions(root: Path, dataset: str) -> list[Path]:
+    slug = _slug(dataset)
+    if _aux_uses_keyed(root, slug):
+        base = Path(root) / "keyed" / slug
+        return sorted(base.glob("date=*/part-*.jsonl.gz")) if base.is_dir() else []
+    base = normalized_dataset_base(root, slug)
+    return sorted(base.glob("date=*/*.jsonl*")) if base.is_dir() else []
+
+
+def _aux_dataset_signature(root: Path, dataset: str) -> tuple[str, tuple[int, int, int], tuple[int, int, int]]:
+    slug = _slug(dataset)
+    if _aux_uses_keyed(root, slug):
+        return ("keyed", _signature(_aux_keyed_manifest_paths(root, slug)), _signature(_partitions(root, slug)))
+    return ("run_files", (0, 0, 0), _signature(_partitions(root, slug)))
 
 
 def _signature(paths: Sequence[Path]) -> tuple[int, int, int]:
@@ -378,10 +410,12 @@ def _read_captures_from_daily_bars(
         raise CandidatePoolMarketNeedsData(DAILY_BAR_DATASET, f"daily bars read refused: {exc}") from exc
     if status_observations is not None:
         _apply_status_observations(captures, status_observations, include_symbols=include_symbols, symbols=symbols)
+    elif status_paths is not None:
+        _apply_status_captures(captures, status_paths, include_symbols=include_symbols, symbols=symbols)
     else:
-        _apply_status_captures(
+        _apply_status_observations(
             captures,
-            status_paths if status_paths is not None else _partitions(root, STATUS_CAPTURE_DATASET),
+            _read_status_observations_from_store(root, use_summaries=use_summaries),
             include_symbols=include_symbols,
             symbols=symbols,
         )
@@ -455,22 +489,69 @@ def _official_rows(paths: Sequence[Path], dataset: str, endpoints: Mapping[str, 
                 yield venue, endpoint, nrow
 
 
-def _read_closed_days(
-    paths: Sequence[Path],
-    status_paths: Sequence[Path] = (),
+def _iter_aux_keyed_summaries(
+    root: Path,
+    dataset: str,
+    *,
+    use_summaries: bool = True,
+    parsed_manifests: Mapping[str, Mapping[str, Any]] | None = None,
+) -> Iterable[dict[str, Any]]:
+    """Yield per-date survivorship summaries from the keyed store, failing closed per date.
+
+    When a manifest's ``survivorship_summary`` is missing or stale (or ``use_summaries=False``),
+    recomputes ONLY that single date's summary from its keyed partition (never scanning the
+    whole window or treating an unverified partition as attested).
+    """
+    from .daily_bars_store import (
+        KEYED_DATASETS,
+        KeyedDatasetError,
+        KeyedDatasetStore,
+        build_keyed_survivorship_summary,
+        valid_keyed_survivorship_summary,
+    )
+
+    store = KeyedDatasetStore(root, KEYED_DATASETS[dataset])
+    for mpath in _aux_keyed_manifest_paths(root, dataset):
+        part = mpath.name[5:-5]
+        if parsed_manifests is not None and part in parsed_manifests:
+            manifest: Mapping[str, Any] | None = parsed_manifests[part]
+        else:
+            manifest = store.read_manifest(part)
+        if manifest is None:
+            raise KeyedDatasetError(f"{dataset} manifest disappeared for {part}")
+        if use_summaries:
+            summary = valid_keyed_survivorship_summary(manifest, base_dir=store.base)
+            if summary is not None:
+                yield summary
+                continue
+        rows = store._read_partition(manifest).values()
+        yield build_keyed_survivorship_summary(dataset, part, manifest, rows, base_dir=store.base)
+
+
+def _read_status_observations_from_store(
+    root: Path,
+    *,
+    use_summaries: bool = True,
+    parsed_manifests: Mapping[str, Mapping[str, Any]] | None = None,
+    force_run_files: bool = False,
+) -> list[tuple[tuple[str, str], dict[str, Any]]]:
+    if not force_run_files and _aux_uses_keyed(root, STATUS_CAPTURE_DATASET):
+        out: list[tuple[tuple[str, str], dict[str, Any]]] = []
+        for summary in _iter_aux_keyed_summaries(
+            root, STATUS_CAPTURE_DATASET, use_summaries=use_summaries, parsed_manifests=parsed_manifests,
+        ):
+            for obs in summary.get("observations") or ():
+                out.append(((str(obs["trade_date"]), str(obs["venue"])), dict(obs)))
+        return out
+    return list(_status_captures(_run_file_partitions(root, STATUS_CAPTURE_DATASET)))
+
+
+def _closed_days_from_parts(
+    per_day: dict[str, dict[str, str]],
+    observations: Iterable[tuple[tuple[str, str], Mapping[str, Any]]],
     *,
     today: str | None = None,
-    status_observations: Sequence[tuple[tuple[str, str], Mapping[str, Any]]] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Both-venue schedule closures or both official dated no-data responses.
-
-    A day closed for one venue only is not accounted for: the other venue may have held a session.
-    """
-    per_day: dict[str, dict[str, str]] = {}
-    for venue, endpoint, nrow in _official_rows(paths, HOLIDAY_DATASET, _HOLIDAY_ENDPOINT):
-        day = str(nrow.get("date") or "")[:10]
-        if nrow.get("closed") is True and len(day) == 10:
-            per_day.setdefault(day, {}).setdefault(venue, f"{endpoint}#{HOLIDAY_DATASET}/{day}")
     # Do not combine a one-venue schedule with a one-venue empty page. The
     # operator's no-session rule requires TWO independent official responses.
     from datetime import datetime, timezone, timedelta
@@ -478,7 +559,6 @@ def _read_closed_days(
     today = today or datetime.now(timezone(timedelta(hours=8))).date().isoformat()
     empty: dict[str, dict[str, str]] = {}
     nonempty: set[str] = set()
-    observations = status_observations if status_observations is not None else _status_captures(status_paths)
     for (day, venue), summary in observations:
         d = date.fromisoformat(day)
         if summary.get("status_known") is True:
@@ -498,6 +578,65 @@ def _read_closed_days(
             per_day[day] = refs
     return {day: {"ref": " + ".join(refs[v] for v in ("TWSE", "TPEx"))}
             for day, refs in per_day.items() if set(refs) == {"TWSE", "TPEx"}}
+
+
+def _read_closed_days(
+    paths: Sequence[Path],
+    status_paths: Sequence[Path] = (),
+    *,
+    today: str | None = None,
+    status_observations: Sequence[tuple[tuple[str, str], Mapping[str, Any]]] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Both-venue schedule closures or both official dated no-data responses.
+
+    A day closed for one venue only is not accounted for: the other venue may have held a session.
+    """
+    per_day: dict[str, dict[str, str]] = {}
+    for venue, endpoint, nrow in _official_rows(paths, HOLIDAY_DATASET, _HOLIDAY_ENDPOINT):
+        day = str(nrow.get("date") or "")[:10]
+        if nrow.get("closed") is True and len(day) == 10:
+            per_day.setdefault(day, {}).setdefault(venue, f"{endpoint}#{HOLIDAY_DATASET}/{day}")
+    observations = status_observations if status_observations is not None else _status_captures(status_paths)
+    return _closed_days_from_parts(per_day, observations, today=today)
+
+
+def _read_closed_days_from_store(
+    root: Path,
+    *,
+    today: str | None = None,
+    use_summaries: bool = True,
+    parsed_holiday_manifests: Mapping[str, Mapping[str, Any]] | None = None,
+    parsed_status_manifests: Mapping[str, Mapping[str, Any]] | None = None,
+    status_observations: Sequence[tuple[tuple[str, str], Mapping[str, Any]]] | None = None,
+    force_run_files: bool = False,
+) -> dict[str, dict[str, Any]]:
+    per_day: dict[str, dict[str, str]] = {}
+    if not force_run_files and _aux_uses_keyed(root, HOLIDAY_DATASET):
+        for summary in _iter_aux_keyed_summaries(
+            root, HOLIDAY_DATASET, use_summaries=use_summaries, parsed_manifests=parsed_holiday_manifests,
+        ):
+            for day, venue_refs in (summary.get("closed_days") or {}).items():
+                if isinstance(venue_refs, Mapping):
+                    for venue, ref in venue_refs.items():
+                        per_day.setdefault(str(day), {}).setdefault(str(venue), str(ref))
+    else:
+        for venue, endpoint, nrow in _official_rows(
+            _run_file_partitions(root, HOLIDAY_DATASET), HOLIDAY_DATASET, _HOLIDAY_ENDPOINT,
+        ):
+            day = str(nrow.get("date") or "")[:10]
+            if nrow.get("closed") is True and len(day) == 10:
+                per_day.setdefault(day, {}).setdefault(venue, f"{endpoint}#{HOLIDAY_DATASET}/{day}")
+    observations = (
+        status_observations
+        if status_observations is not None
+        else _read_status_observations_from_store(
+            root,
+            use_summaries=use_summaries,
+            parsed_manifests=parsed_status_manifests,
+            force_run_files=force_run_files,
+        )
+    )
+    return _closed_days_from_parts(per_day, observations, today=today)
 
 
 def _suspension_windows(
@@ -525,6 +664,8 @@ def _suspension_windows(
                 continue
             first, last = f"{year.group(1)}-01-01", f"{year.group(1)}-12-31"
         windows.setdefault(venue, set()).add((first, last, endpoint))
+        if nrow.get("record_kind") == "fetch_coverage":
+            continue
         symbol, suspended = str(nrow.get("symbol") or ""), nrow.get("suspended_date")
         # Recollections repeat the same records. Retain each relevant interval
         # once before the session loop; never project the official range proof.
@@ -534,17 +675,42 @@ def _suspension_windows(
     return {v: sorted(w) for v, w in windows.items()}, events
 
 
-def _suspension_captures(
-    paths: Sequence[Path], window: Sequence[str], price_captures: Mapping[tuple[str, str], Mapping[str, Any]],
-    *, symbols: frozenset[str] | None = None,
-) -> tuple[dict[tuple[str, str], dict[str, Any]], dict[tuple[str, str], str]]:
-    """Sessions whose suspended / non-traded securities are known, per venue, with the unknown ones' cause.
+def _read_suspension_windows_from_store(
+    root: Path,
+    *,
+    symbols: frozenset[str] | None = None,
+    use_summaries: bool = True,
+    parsed_manifests: Mapping[str, Mapping[str, Any]] | None = None,
+    force_run_files: bool = False,
+) -> tuple[dict[str, list[tuple[str, str, str]]], dict[str, set[tuple[str, str, str | None]]]]:
+    if not force_run_files and _aux_uses_keyed(root, SUSPENSION_DATASET):
+        windows: dict[str, set[tuple[str, str, str]]] = {}
+        events: dict[str, set[tuple[str, str, str | None]]] = {}
+        for summary in _iter_aux_keyed_summaries(
+            root, SUSPENSION_DATASET, use_summaries=use_summaries, parsed_manifests=parsed_manifests,
+        ):
+            for venue, win_list in (summary.get("windows") or {}).items():
+                for item in win_list:
+                    if isinstance(item, (list, tuple)) and len(item) == 3:
+                        windows.setdefault(str(venue), set()).add((str(item[0]), str(item[1]), str(item[2])))
+            for venue, ev_list in (summary.get("events") or {}).items():
+                for item in ev_list:
+                    if isinstance(item, (list, tuple)) and len(item) == 3:
+                        qualified = str(item[0])
+                        if symbols is None or qualified in symbols:
+                            events.setdefault(str(venue), set()).add(
+                                (qualified, str(item[1]), str(item[2]) if item[2] else None)
+                            )
+        return {v: sorted(w) for v, w in windows.items()}, events
+    return _suspension_windows(_run_file_partitions(root, SUSPENSION_DATASET), symbols=symbols)
 
-    Known only when (1) the session's all-market page was stored with its no-close rows kept
-    (``non_traded`` is not None) and (2) the official suspension list was fetched for a range that
-    contains the session.  The list is the page's non-traded rows plus the listed suspension records in force.
-    """
-    windows, events = _suspension_windows(paths, symbols=symbols)
+
+def _suspension_captures_from_windows(
+    windows: Mapping[str, Sequence[tuple[str, str, str]]],
+    events: Mapping[str, Iterable[tuple[str, str, str | None]]],
+    window: Sequence[str],
+    price_captures: Mapping[tuple[str, str], Mapping[str, Any]],
+) -> tuple[dict[tuple[str, str], dict[str, Any]], dict[tuple[str, str], str]]:
     known: dict[tuple[str, str], dict[str, Any]] = {}
     unknown: dict[tuple[str, str], str] = {}
     for session in window:
@@ -568,6 +734,40 @@ def _suspension_captures(
                     "no_close_row": sorted(capture["non_traded"]),
                     "suspension_record": sorted(listed)}
     return known, unknown
+
+
+def _suspension_captures(
+    paths: Sequence[Path], window: Sequence[str], price_captures: Mapping[tuple[str, str], Mapping[str, Any]],
+    *, symbols: frozenset[str] | None = None,
+) -> tuple[dict[tuple[str, str], dict[str, Any]], dict[tuple[str, str], str]]:
+    """Sessions whose suspended / non-traded securities are known, per venue, with the unknown ones' cause.
+
+    Known only when (1) the session's all-market page was stored with its no-close rows kept
+    (``non_traded`` is not None) and (2) the official suspension list was fetched for a range that
+    contains the session.  The list is the page's non-traded rows plus the listed suspension records in force.
+    """
+    windows, events = _suspension_windows(paths, symbols=symbols)
+    return _suspension_captures_from_windows(windows, events, window, price_captures)
+
+
+def _suspension_captures_from_store(
+    root: Path,
+    window: Sequence[str],
+    price_captures: Mapping[tuple[str, str], Mapping[str, Any]],
+    *,
+    symbols: frozenset[str] | None = None,
+    use_summaries: bool = True,
+    parsed_manifests: Mapping[str, Mapping[str, Any]] | None = None,
+    force_run_files: bool = False,
+) -> tuple[dict[tuple[str, str], dict[str, Any]], dict[tuple[str, str], str]]:
+    windows, events = _read_suspension_windows_from_store(
+        root,
+        symbols=symbols,
+        use_summaries=use_summaries,
+        parsed_manifests=parsed_manifests,
+        force_run_files=force_run_files,
+    )
+    return _suspension_captures_from_windows(windows, events, window, price_captures)
 
 
 def _read_observations(paths: Sequence[Path], dataset: str) -> dict[str, list[dict[str, Any]]]:
@@ -645,9 +845,6 @@ def build_candidate_pool_market(
         except FeatureCatalogueError as exc:
             raise CandidatePoolMarketNeedsData(dataset, str(exc)) from exc
 
-    suspension_paths = _partitions(root, SUSPENSION_DATASET)
-    holiday_paths = _partitions(root, HOLIDAY_DATASET)
-    status_paths = _partitions(root, STATUS_CAPTURE_DATASET)
     from .price_adjustment import corporate_actions_store_signature
 
     ca_sig = corporate_actions_store_signature(root) if from_bars else None
@@ -655,7 +852,9 @@ def build_candidate_pool_market(
         str(root), tuple(declared), decision_day, from_bars,
         _daily_bars_signature(root) if from_bars else None, ca_sig,
         None if from_bars else _signature(bar_paths),
-        _signature(suspension_paths), _signature(holiday_paths), _signature(status_paths),
+        _aux_dataset_signature(root, SUSPENSION_DATASET),
+        _aux_dataset_signature(root, HOLIDAY_DATASET),
+        _aux_dataset_signature(root, STATUS_CAPTURE_DATASET),
         tuple((d, _signature(p)) for d, p in sorted(paths_by_dataset.items())),
     )
     with _CACHE_LOCK:
@@ -663,14 +862,17 @@ def build_candidate_pool_market(
     if cached is not None:
         return cached
 
+    status_observations = _read_status_observations_from_store(root)
     price_adjustment: dict[str, Any] | None = None
     if from_bars:
         # Bars, sessions and the all-market captures (status and lineage) from daily_bars: no run file is read.
         bars, sessions, price_adjustment = _read_bars_from_daily_bars_with_adjustment(root)
-        price_captures = _read_captures_from_daily_bars(root, sorted(sessions)[-MAX_BARS_PER_SYMBOL:])
+        price_captures = _read_captures_from_daily_bars(
+            root, sorted(sessions)[-MAX_BARS_PER_SYMBOL:], status_observations=status_observations,
+        )
     else:
         bars, sessions, price_captures = _read_bars(bar_paths)
-        _apply_status_captures(price_captures, status_paths)
+        _apply_status_observations(price_captures, status_observations)
     if not bars:
         raise CandidatePoolMarketNeedsData(DAILY_BAR_DATASET, f"{DAILY_BAR_DATASET} holds no usable daily bars")
     symbols: dict[str, dict[str, Any]] = {s: {"dataset": DAILY_BAR_DATASET, "bars": rows} for s, rows in bars.items()}
@@ -714,9 +916,10 @@ def build_candidate_pool_market(
     bars_ref = (f"daily_bars@sha256:{_daily_bars_digest(root)}" if from_bars
                 else f"normalized/{DAILY_BAR_DATASET}@sha256:{digest}")
     window = ordered[-MAX_BARS_PER_SYMBOL:]  # the sessions the carried bars span
-    suspension_known, suspension_unknown = _suspension_captures(suspension_paths, window, price_captures)
+    suspension_known, suspension_unknown = _suspension_captures_from_store(root, window, price_captures)
+    closed_days = _read_closed_days_from_store(root, status_observations=status_observations)
     attestation = attest_survivorship(window, price_captures, suspension_known,
-                                      _read_closed_days(holiday_paths, status_paths), suspension_unknown=suspension_unknown)
+                                      closed_days, suspension_unknown=suspension_unknown)
     source_refs = [bars_ref]
     if price_adjustment and price_adjustment.get("digest"):
         source_refs.append(f"tw_corporate_action@{price_adjustment['digest']}")

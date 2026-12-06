@@ -430,12 +430,15 @@ def test_daily_bars_pool_market_applies_split_adjustment_refreshes_cache_and_fai
     _market(refreshed)
 
 
-# --- SOURCE-SURVIVORSHIP-EVIDENCE-AT-WRITE-20261204: existing layout preserved ---
+# --- SOURCE-SURVIVORSHIP-AUX-DATASETS-KEYED-20261204: keyed-only auxiliary datasets ---
 
-def test_auxiliary_writers_keep_existing_file_layout_without_new_file_family(tmp_path):
-    """AC2/AC7: MarketDataStorageWriter keeps the existing normalized run-file layout for unkeyed
-    auxiliary survivorship datasets (no new persistent summary/lock file family under normalized/)."""
+def test_auxiliary_writers_keep_existing_file_layout_without_new_file_family(tmp_path, monkeypatch):
+    """SOURCE-SURVIVORSHIP-AUX-DATASETS-KEYED-20261204: MarketDataStorageWriter writes the three
+    auxiliary survivorship datasets keyed-only into KEYED_DATASETS with digest-bound write-time
+    per-date summaries and zero new run files, preserving exact suspension/holiday reads without
+    decompressing keyed part files."""
     from services.source_ingestion.connectors import SourceConnector, SourceRecord
+    from services.source_ingestion.daily_bars_store import KEYED_DATASETS, KeyedDatasetStore, valid_keyed_survivorship_summary
     from services.source_ingestion.market_data_storage import MarketDataStorageWriter
 
     writer = MarketDataStorageWriter(tmp_path)
@@ -473,16 +476,19 @@ def test_auxiliary_writers_keep_existing_file_layout_without_new_file_family(tmp
     ]
     writer.write_run(result=SimpleNamespace(records=h_recs, run=SimpleNamespace(ingest_run_id="run-h1")), connector=h_conn)
 
-    # Existing file layout preserved: ONLY normalized run JSONL files exist (zero sidecar/lock files).
-    norm_files = sorted(p.relative_to(tmp_path / "normalized").as_posix()
-                        for p in (tmp_path / "normalized").rglob("*") if p.is_file())
-    assert norm_files == [
-        "tw_trading_holidays/date=2026-11-11/run-h1.jsonl",
-        "tw_trading_suspension/date=2026-11-10/run-001.jsonl",
-        "tw_trading_suspension/date=2026-11-10/run-002.jsonl",
-    ]
-    windows, events = feed._suspension_windows(feed._partitions(tmp_path, "tw_trading_suspension"))
+    # Keyed-only: zero new run files under normalized/ or raw/.
+    assert not (tmp_path / "normalized").exists()
+    assert not (tmp_path / "raw").exists()
+    for ds, part in (("tw_trading_suspension", "2026-11-10"), ("tw_trading_suspension", "2026-11-12"),
+                     ("tw_trading_holidays", "2026-11-11")):
+        st = KeyedDatasetStore(tmp_path, KEYED_DATASETS[ds])
+        assert valid_keyed_survivorship_summary(st.read_manifest(part), base_dir=st.base) is not None
+
+    # Summary readers never open keyed part-*.jsonl.gz files.
+    with monkeypatch.context() as mp:
+        mp.setattr(KeyedDatasetStore, "_read_partition", lambda *a, **k: (_ for _ in ()).throw(AssertionError("read part")))
+        windows, events = feed._read_suspension_windows_from_store(tmp_path)
+        closed = feed._read_closed_days_from_store(tmp_path)
     assert len(windows["TWSE"]) == 2
     assert {("2314.TWSE", "2026-11-10", "2026-11-12"), ("2454.TWSE", "2026-11-10", None)} == events["TWSE"]
-    closed = feed._read_closed_days(feed._partitions(tmp_path, "tw_trading_holidays"))
     assert "2026-11-11" in closed
