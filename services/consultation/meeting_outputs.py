@@ -1696,6 +1696,106 @@ def _note_meeting_sources(note: Mapping[str, Any], ticket: Mapping[str, Any], te
 _SHARED_ACTION_CONTEXT_BUDGET_BYTES = 524288
 
 
+def read_same_meeting_waited_ticket(
+    meeting: Mapping[str, Any],
+    ticket_id: str,
+    *,
+    expected_revision: int | None = None,
+    transport: HttpTransport | None = None,
+) -> dict[str, Any]:
+    """Read one waited Research ticket (including a ticket issued by this meeting itself).
+
+    Unlike ``read_meeting_actions`` (which excludes this meeting's own tickets from prior
+    meetings), same-meeting in-round wait explicitly reads by ``meeting_id``, ``ticket_id``
+    and revision, verifies tenant/scope/evidence digest, and returns a snapshot + verified
+    evidence item ready for ``record_chair_new_evidence`` and chair synthesis review.
+    """
+    clean_tid = str(ticket_id or "").strip()
+    tenant = str(meeting.get("tenant_id") or "").strip()
+    series = meeting.get("meeting_series") if isinstance(meeting.get("meeting_series"), Mapping) else None
+    if not clean_tid or not tenant:
+        return {"status": "unavailable", "reason": "waited_ticket_identity_missing"}
+    try:
+        reply = _action_request(
+            "GET",
+            "/api/research/tickets/" + urllib.parse.quote(clean_tid, safe=""),
+            tenant,
+            transport=transport,
+        )
+        ticket = _ticket_receipt(reply, tenant, ticket_id=clean_tid, origin=series)
+    except Exception as exc:
+        status = getattr(exc, "status_code", None)
+        reason = str(exc) if isinstance(exc, MeetingOutputRoutingError) else type(exc).__name__
+        return {"status": "denied" if status in {401, 403} else "unavailable", "reason": reason}
+
+    state = str(ticket.get("action_state") or "")
+    rev = ticket.get("revision")
+    if state != "submitted":
+        return {"status": "pending", "state": state, "revision": rev, "ticket_id": clean_tid}
+    if expected_revision is not None and rev != expected_revision:
+        return {"status": "unavailable", "reason": "waited_ticket_revision_mismatch", "revision": rev, "ticket_id": clean_tid}
+
+    snapshot = action_snapshot(ticket)
+    refs = snapshot.get("evidence_refs") or []
+    if not refs:
+        return {"status": "unavailable", "reason": "waited_ticket_no_submitted_evidence", "revision": rev, "ticket_id": clean_tid}
+
+    evidence_records: list[dict[str, Any]] = []
+    evidence_items: list[dict[str, Any]] = []
+    for ref in refs:
+        kind, aid = ref.get("kind"), str(ref.get("artifact_id") or "")
+        if kind not in {"research_note", "research_artifact"} or not aid:
+            return {"status": "unavailable", "reason": "unsupported_evidence_owner", "revision": rev, "ticket_id": clean_tid}
+        path = "/api/research/" + ("notes/" if kind == "research_note" else "artifacts/")
+        try:
+            saved = _action_request("GET", path + urllib.parse.quote(aid, safe=""), tenant, transport=transport)
+            if kind == "research_note":
+                binding = saved.get("_meeting_binding") or {}
+                if binding.get("tenant_id") != tenant or binding.get("ticket_id") != clean_tid:
+                    raise MeetingOutputRoutingError("evidence_binding_mismatch", status_code=502)
+                content = {"title": saved.get("title"), "body": saved.get("body"), "source_refs": saved.get("source_refs")}
+                checksum = saved.get("_meeting_digest")
+                excerpt = str(saved.get("body") or saved.get("title") or aid).strip()[:800]
+            else:
+                if saved.get("tenant_id") != tenant:
+                    raise MeetingOutputRoutingError("evidence_tenant_mismatch", status_code=502)
+                content = {k: saved[k] for k in ("artifact_id", "title", "summary", "result", "metrics") if k in saved}
+                checksum = saved.get("checksum")
+                if not any(saved.get(k) for k in ("summary", "result", "metrics")):
+                    raise MeetingOutputRoutingError("artifact_metadata_only_result_not_read", status_code=502)
+                excerpt = str(saved.get("summary") or saved.get("title") or aid).strip()[:800]
+            if not content or not checksum or checksum != ref.get("checksum"):
+                raise MeetingOutputRoutingError("evidence_changed_or_missing", status_code=502)
+            if len(json.dumps(content).encode()) > 16384:
+                raise MeetingOutputRoutingError("evidence_content_exceeds_budget", status_code=502)
+        except Exception as exc:
+            reason = str(exc) if isinstance(exc, MeetingOutputRoutingError) else type(exc).__name__
+            return {"status": "unavailable", "reason": reason, "revision": rev, "ticket_id": clean_tid}
+        evidence_records.append({"action_id": clean_tid, "artifact_id": aid, "status": "ok",
+                                 "content": content, "checksum": checksum})
+        evidence_items.append({
+            "item_id": f"research:{clean_tid}:rev{rev}:{aid}",
+            "kind": kind,
+            "source_owner": "research-svc",
+            "source_id": aid,
+            "excerpt": excerpt,
+            "ticket_id": clean_tid,
+            "revision": rev,
+            "artifact_id": aid,
+            "checksum": checksum,
+            "tenant_id": tenant,
+        })
+    snapshot["evidence_available"] = True
+    return {
+        "status": "ok",
+        "ticket_id": clean_tid,
+        "revision": rev,
+        "snapshot": snapshot,
+        "evidence_records": evidence_records,
+        "evidence_items": evidence_items,
+    }
+
+
 def _read_named_original(meeting: Mapping[str, Any], series: Mapping[str, Any], tenant: str,
                          transport: HttpTransport | None) -> dict | None:
     """Read the one Research ticket a Persona explicitly named, ahead of the paged lanes.

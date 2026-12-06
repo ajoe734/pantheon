@@ -1926,6 +1926,39 @@ def _execute_meeting_claim(
             "detail": f"meeting_refused={exc.reason}",
         }
 
+    if completed_meeting.get("status") == "waiting_for_evidence":
+        _api_post(
+            config,
+            f"/api/consult/meetings/{claim.request_id}/sync",
+            {
+                "meeting": completed_meeting,
+            },
+        )
+        wait_state = completed_meeting.get("wait_state") if isinstance(completed_meeting.get("wait_state"), Mapping) else {}
+        now_ts = time.time()
+        deadline_ts = now_ts + max(1.0, float(config.retry_after_seconds))
+        raw_deadline = str(wait_state.get("deadline_at") or "").strip()
+        if raw_deadline:
+            try:
+                parsed_dt = datetime.fromisoformat(raw_deadline.replace("Z", "+00:00"))
+                deadline_ts = parsed_dt.timestamp()
+            except ValueError:
+                pass
+        if deadline_ts <= now_ts:
+            next_check_at = now_ts
+        else:
+            next_check_at = min(deadline_ts, now_ts + max(1.0, float(config.retry_after_seconds)))
+        state.park_waiting(nonlocal_claim, available_at=next_check_at, phase="waiting_for_evidence")
+        _phase_hook(phase_hook, "waiting_for_evidence")
+        return {
+            "request_id": claim.request_id,
+            "outcome": "waiting",
+            "detail": (
+                f"waiting_for_evidence ticket={wait_state.get('ticket_id') or 'none'} "
+                f"deadline={raw_deadline or 'unspecified'}"
+            ),
+        }
+
     _api_post(
         config,
         f"/api/consult/meetings/{claim.request_id}/sync",
@@ -2275,6 +2308,7 @@ def run_tick(
         "completed": sum(
             item["outcome"] == "completed" for item in outcomes
         ),
+        "waiting": sum(item["outcome"] == "waiting" for item in outcomes),
         "blocked": sum(item["outcome"] == "blocked" for item in outcomes),
         "dead_lettered": sum(
             item["outcome"] == "dead_letter" for item in outcomes
