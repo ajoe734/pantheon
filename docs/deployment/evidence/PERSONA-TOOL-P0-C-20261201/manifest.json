@@ -187,7 +187,17 @@
     "batch_5_consultation_outputs_binding_recovery_routes_panel": "211 passed, 0 failed (77 + 38 + 29 + 27 + 40 across outputs/binding/recovery/routes/panel suites)",
     "batch_6_casefile_policy_resolver_bff_meetings_client": "86 passed, 7 subtests passed, 0 failed (31 + 55)",
     "typescript_plugin_typecheck_and_tests": "npm run typecheck && npm test -> 31 passed, 0 failed (tsc --noEmit clean)",
-    "guards": "check_storage_manifest.py (389 entries, 0 failures), ci_test_inventory.py check (ok), git diff --check (exit 0), diff_budget.py (prod +1932/-105 net +1827, test +1455/-5 net +1450, exit 0)"
+    "guards": "check_storage_manifest.py (389 entries, 0 failures), ci_test_inventory.py check (ok), git diff --check (exit 0), diff_budget.py (prod +1932/-105 net +1827, test +1455/-5 net +1450, exit 0)",
+    "ci_red_return_triage_20261206": {
+      "returned_head": "70399fb33f4cfada289a3b3780768492623649ee",
+      "ci_run_id": 47667092975,
+      "failed_job_id": 146137739801,
+      "failed_check": "Test sweep (shard 1) (431 passed, 1 failed) -> Service suites",
+      "failed_test": "services/control-plane/bff/tests/test_control_room_cpu_inventory.py::test_one_owner_state_read_matches_legacy_on_five_paired_rounds",
+      "unrelated_pr_corroboration": "Same test failed identically on unrelated PR task/SOURCE-SURVIVORSHIP-AUX-DATASETS-KEYED-20261204 (run 47666137002, Test sweep shard 1, 431 passed, 1 failed); PR #8490 touches 0 files under services/control-plane/bff/",
+      "local_reproduction_on_70399fb33": "pytest -vv services/control-plane/bff/tests/test_control_room_cpu_inventory.py -> 3 passed, 1 skipped (28.00s)",
+      "fresh_regression_batches": "434 passed/4 skipped (sync, ooda, broker, consultation_meeting_rounds, followthrough, meeting_triggers), 138 passed (test_persona_cycle_controller), 59 passed/18 skipped (test_persona_meeting_action_loop), 79 passed/7 subtests (case_file, risk_runtime_capability, persona_paper_enrollment), 209 passed/3 skipped (bff test_client_conclusion, test_meeting_action_human_response), 33 passed (test_persona_policy_resolver), 8 passed (test_meeting_outputs), 69 passed (test_meeting_action_review_evidence_binding, test_meeting_action_review_recovery_http), 31/31 TS plugin tests, check_storage_manifest (389 entries, 0 failures), ci_test_inventory check (ok), git diff --check (exit 0)"
+    }
   },
   "residual_findings": [
     {
@@ -204,6 +214,12 @@
       "id": "RES-P0C-003",
       "severity": "info",
       "description": "Per P0-A baseline, claude-cli remains not_supported and codex-plugin remains unknown/closed; native Tool Search and research_child apply only to verified embedded OpenClaw runners."
+    },
+    {
+      "id": "RES-P0C-004",
+      "severity": "medium",
+      "register_class": "RC1 / BFF-DATA-SOURCES-ONE-OWNER-READ-20261204 (paired-response mismatch under CI load)",
+      "description": "Out-of-scope CI flake observed during PR #8490 integration: services/control-plane/bff/tests/test_control_room_cpu_inventory.py::test_one_owner_state_read_matches_legacy_on_five_paired_rounds failed in Branch CI Gate Test sweep (shard 1) on run 47667092975 (job 146137739801, PR #8490 head 70399fb33) and identically on unrelated PR task/SOURCE-SURVIVORSHIP-AUX-DATASETS-KEYED-20261204 (run 47666137002). PR #8490 touches 0 files under services/control-plane/bff/ and the test passes locally (3 passed, 1 skipped in 28.00s). Matches the existing paired-response mismatch residual recorded in docs/operations/problem-register.md under BFF-DATA-SOURCES-ONE-OWNER-READ-20261204; coordinator should attach these two CI instances to that register class."
     }
   ]
 }
