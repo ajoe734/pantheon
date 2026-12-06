@@ -1035,6 +1035,7 @@ class PaperExecutionAlgorithm:
         capital_pool_id: str | None = None,
         capital_pool_reader: Callable[[str], Any] | None = None,
         binding_resolver: Any = None,
+        signal_store: Any = None,
         broker_fee_per_contract_per_side: float = 0.0,
         futures_costs_enabled: bool = True,
         in_process_broker: bool = False,
@@ -1113,6 +1114,7 @@ class PaperExecutionAlgorithm:
         )
         self._capital_pool_reader: Callable[[str], Any] | None = capital_pool_reader
         self._binding_resolver: Any = binding_resolver
+        self._signal_store: Any = signal_store
         self._bound_runtime_binding: dict[str, Any] | None = None
         self._last_risk_gate_result: dict[str, Any] | None = None
         self._order_reservations: dict[str, dict[str, Any]] = {}
@@ -1652,6 +1654,78 @@ class PaperExecutionAlgorithm:
 
     def last_submission_outcome(self) -> dict[str, Any] | None:
         return dict(self._last_submission_outcome) if self._last_submission_outcome is not None else None
+
+    def _agora_trader_intent_context(self) -> tuple[bool, str]:
+        meta = (
+            self._current_signal_metadata
+            if isinstance(self._current_signal_metadata, Mapping)
+            else {}
+        )
+        source = str(meta.get("source") or "").strip()
+        source_worker = str(meta.get("source_worker") or "").strip()
+        decision_id = str(meta.get("decision_id") or "").strip()
+        run_id = str(meta.get("run_id") or "").strip()
+        explicit_handoff = str(meta.get("agora_handoff_id") or "").strip()
+        handoff_id = explicit_handoff
+        if not handoff_id and decision_id.startswith("agora-intent:"):
+            handoff_id = decision_id[len("agora-intent:"):].strip()
+        if not handoff_id and run_id.startswith("agora-intent-"):
+            handoff_id = run_id[len("agora-intent-"):].strip()
+        is_agora = (
+            source == "agora_trader_intent"
+            or source_worker == "paper-signal-producer.agora-intent"
+            or decision_id.startswith("agora-intent:")
+            or bool(explicit_handoff)
+        )
+        return is_agora, handoff_id
+
+    def _record_agora_risk_gate_rejection(
+        self,
+        *,
+        signal_id: str,
+        symbol: str,
+        gate_result: Mapping[str, Any],
+    ) -> None:
+        """Persist one compact binding-store decision record when EvaluateOrderRiskGate rejects an Agora intent."""
+        store = getattr(self, "_signal_store", None)
+        put_record = getattr(store, "put_decision_record", None)
+        if not callable(put_record):
+            return
+        clean_sig_id = str(signal_id or "").strip()
+        if not clean_sig_id:
+            return
+        is_agora, handoff_id = self._agora_trader_intent_context()
+        if not is_agora:
+            return
+        reason = str(gate_result.get("reason") or "risk_gate_rejected").strip() or "risk_gate_rejected"
+        diagnostic = str(gate_result.get("diagnostic") or "").strip()
+        if not diagnostic:
+            available = gate_result.get("available")
+            if isinstance(available, str) and available.strip():
+                diagnostic = available.strip()
+        detail = (
+            f"risk_gate:{reason}: {diagnostic}" if diagnostic else f"risk_gate:{reason}"
+        )[:300]
+        record: dict[str, Any] = {
+            "signal_id": clean_sig_id,
+            "handoff_id": handoff_id or None,
+            "status": "rejected",
+            "stage": "order_risk_gate",
+            "reason_code": "broker_rejected",
+            "risk_reason": reason,
+            "detail": detail,
+            "risk_decision_id": str(gate_result.get("decision_id") or ""),
+            "symbol": str(symbol),
+            "rejected_at": _iso_now(),
+        }
+        try:
+            put_record(f"agora-intent-risk-rejected:{clean_sig_id}", record)
+        except Exception as exc:  # noqa: BLE001 - best-effort writeback marker; never break runtime loop
+            log.warning(
+                "[%s] failed to persist Agora risk-gate rejection record: %s",
+                clean_sig_id,
+                exc,
+            )
 
     def _active_holidays(self) -> tuple[Any, ...]:
         if self._holidays_override is not None:
@@ -4934,6 +5008,11 @@ class PaperExecutionAlgorithm:
                 broker_submission_status=reason,
                 submitted_to_broker=False,
                 metadata=rej_meta,
+            )
+            self._record_agora_risk_gate_rejection(
+                signal_id=clean_sig_id,
+                symbol=str(symbol),
+                gate_result=gate_result,
             )
             log.warning(
                 "[%s] TW order rejected by risk gate for %s (%s): reason=%s required=%s available=%s limit=%s",
@@ -9819,6 +9898,7 @@ class PaperRuntimeService:
             capital_pool_id=self._identity.capital_pool_id or None,
             binding_resolver=self._binding_resolver,
             capital_pool_reader=capital_pool_reader,
+            signal_store=self._store,
         )
         self._algo._after_signal_context_hook = self._maybe_process_futures_lifecycle
         self._algo._session_clock = lambda: self._valuation_now()
