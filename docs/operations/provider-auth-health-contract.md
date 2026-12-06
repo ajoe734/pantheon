@@ -30,10 +30,27 @@ prove either auth rejection or model capacity exhaustion.
 
 HTTP `Retry-After` supports delta seconds and HTTP dates. Missing, malformed or
 past deadlines use the existing configured health retry interval. No new
-backoff policy, retry loop, credential store or queue is introduced. A stale
+backoff policy, credential store or queue is introduced. A stale
 account observation cannot request a probe through an endpoint whose own
 cooldown is still in force; a durable account capacity hold remains authoritative.
 Existing explicitly authorized health refresh operations retain their semantics.
+
+## Expired idle lane recovery (changes the earlier no-new-retry rule)
+
+When the direct OAuth refresh answers 429, 5xx or a transport error for a lane
+whose access token has expired, the probe recovers the lane through the installed
+Claude CLI: it runs one minimal `claude -p` call with that lane's config dir (any
+stale `CLAUDE_CODE_OAUTH_TOKEN` removed) so the client refreshes its own
+credential file, then re-reads the file. Healthy only if the stored token is
+unexpired; otherwise `ClaudeAuthRetry` is raised as before. This is the one
+bounded retry path added: at most one CLI recovery per lane per 30 minutes,
+in-memory (<= 48 attempts per lane per day at the steady probe cadence; a
+supervisor restart may allow one extra). Direct refresh is attempted at each
+probe (cadence unchanged). A failed or temporary refresh never writes
+credentials; only a parsed non-empty access token is written. The direct request
+now matches the installed client: JSON body, `Content-Type` and `User-Agent`
+only (no Origin/Referer/Accept), full scope list incl. `user:plugins` and
+`org:create_api_key`.
 
 ## Late delivery
 
