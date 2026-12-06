@@ -1965,6 +1965,110 @@ def _management_portfolio_book_pool_sources(
     }
 
 
+def _management_trading_capital_snapshot(
+    raw_personas: List[Dict[str, Any]],
+    all_runtimes: List[Dict[str, Any]],
+    telemetry_summaries: List[Dict[str, Any]],
+    telemetry_by_runtime_id: Dict[str, Dict[str, Any]],
+    *,
+    caller_tenant: Optional[str],
+    snapshot_at: str,
+) -> Tuple[Dict[str, Any], Dict[str, Any], List[Dict[str, Any]]]:
+    """Shared portfolio-book/control-room trading scope and ledger valuation."""
+    from ..management_read_models.trading_performance import (
+        admit_trading_scope as _admit_trading_scope,
+        binding_id_of as _trading_binding_id_of,
+        compute_trading_portfolio_totals as _compute_trading_portfolio_totals,
+        extract_binding_ledger_performance as _extract_binding_ledger_performance,
+        normalize_trading_stage as _normalize_trading_stage,
+        runtime_id_of as _trading_runtime_id_of,
+    )
+
+    any_binding_has_tenant = any(
+        isinstance(r, dict)
+        and (
+            r.get("tenant_id") not in (None, "")
+            or (isinstance(r.get("metadata"), dict) and r["metadata"].get("tenant_id") not in (None, ""))
+        )
+        for r in all_runtimes
+    )
+    any_persona_matches_tenant = bool(caller_tenant) and any(
+        str(p.get("tenant_id") or "").strip() == str(caller_tenant)
+        for p in raw_personas
+    )
+    effective_tenant = (
+        str(caller_tenant)
+        if (caller_tenant and (any_persona_matches_tenant or any_binding_has_tenant))
+        else None
+    )
+    trading_scope = _admit_trading_scope(
+        raw_personas,
+        all_runtimes,
+        tenant_id=effective_tenant,
+        require_binding_tenant=bool(effective_tenant and any_binding_has_tenant),
+    )
+    admitted_bindings = trading_scope["admitted_bindings"]
+    personas_by_id = trading_scope["personas_by_id"]
+    # Match telemetry by (runtime_id, binding_id) from the single collection already read.
+    telemetry_by_rb_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for rec in telemetry_summaries:
+        if isinstance(rec, dict):
+            r_rid = str(rec.get("runtime_id") or rec.get("id") or "").strip()
+            r_bid = str(rec.get("runtime_binding_id") or rec.get("binding_id") or "").strip()
+            if r_rid and r_bid:
+                telemetry_by_rb_key[(r_rid, r_bid)] = rec
+
+    perf_rows: List[Dict[str, Any]] = []
+    admitted_telemetry_records: List[Dict[str, Any]] = []
+    for binding in admitted_bindings:
+        rid = _trading_runtime_id_of(binding)
+        bid = _trading_binding_id_of(binding)
+        pid = str(binding.get("persona_id") or "").strip()
+        matched_tel = telemetry_by_rb_key.get((rid, bid)) if (rid and bid) else None
+        if matched_tel is None and rid:
+            matched_tel = telemetry_by_runtime_id.get(rid)
+        if isinstance(matched_tel, dict):
+            admitted_telemetry_records.append(matched_tel)
+        perf_rows.append(
+            _extract_binding_ledger_performance(
+                binding,
+                matched_tel if isinstance(matched_tel, dict) else None,
+                snapshot_at=snapshot_at,
+                persona=personas_by_id.get(pid),
+            )
+        )
+    trading_totals = _compute_trading_portfolio_totals(perf_rows)
+
+    return trading_scope, trading_totals, admitted_telemetry_records
+
+
+def _control_room_capital_snapshot(read_store: Any, *, snapshot_at: str) -> Dict[str, Any]:
+    """Read only inputs used by the capital card; share portfolio-book valuation."""
+    from ..core.owner_reads import (
+        shared_persona_directory_list, selected_tenant, authorization, verified_caller_tenant,
+    )
+    personas = shared_persona_directory_list(read_store, lambda: read_store.list_personas())
+    runtimes = read_store.list_runtime_bindings() or []
+    if not personas and runtimes:
+        raise ValueError("persona_directory_unavailable")
+    telemetry, raw = _management_portfolio_telemetry_snapshot_with_raw(read_store, runtimes)
+    tenant = verified_caller_tenant() if authorization.get() else selected_tenant.get()
+    _, totals, _ = _management_trading_capital_snapshot(
+        personas or [], runtimes, raw, telemetry, caller_tenant=tenant, snapshot_at=snapshot_at,
+    )
+    fields = ("totalNav", "totalCash", "grossExposure", "pnlToday", "total_pnl",
+              "currency", "as_of", "unavailable_reasons", "persona_breakdown")
+    data = {key: totals[key] for key in fields}
+    data["persona_breakdown"] = [
+        {key: row.get(key) for key in ("persona_id", "persona_name", "nav", "cash", "gross_exposure", "pnl", "pnl_today")}
+        for row in totals["persona_breakdown"]
+    ]
+    return {"data": data, "meta": {"surfaces": {"capital_snapshot": {
+        "status": "degraded" if totals["unavailable_reasons"] else "ok",
+        "source": "portfolio_book_valuation", "snapshot_at": snapshot_at,
+    }}}}
+
+
 def _pm12_portfolio_book_response(
     read_store: Any,
     *,
@@ -2035,28 +2139,9 @@ def _pm12_portfolio_book_response(
     all_pop_live_runtime_count = len([r for r in all_runtimes if _normalize_trading_stage(r) == "live"])
 
     if has_persona_scope:
-        any_binding_has_tenant = any(
-            isinstance(r, dict)
-            and (
-                r.get("tenant_id") not in (None, "")
-                or (isinstance(r.get("metadata"), dict) and r["metadata"].get("tenant_id") not in (None, ""))
-            )
-            for r in all_runtimes
-        )
-        any_persona_matches_tenant = bool(caller_tenant) and any(
-            str(p.get("tenant_id") or "").strip() == str(caller_tenant)
-            for p in raw_personas
-        )
-        effective_tenant = (
-            str(caller_tenant)
-            if (caller_tenant and (any_persona_matches_tenant or any_binding_has_tenant))
-            else None
-        )
-        trading_scope = _admit_trading_scope(
-            raw_personas,
-            all_runtimes,
-            tenant_id=effective_tenant,
-            require_binding_tenant=bool(effective_tenant and any_binding_has_tenant),
+        trading_scope, trading_totals, admitted_telemetry_records = _management_trading_capital_snapshot(
+            raw_personas, all_runtimes, telemetry_summaries, telemetry_by_runtime_id,
+            caller_tenant=caller_tenant, snapshot_at=snapshot_at,
         )
         admitted_bindings = trading_scope["admitted_bindings"]
         personas_by_id = trading_scope["personas_by_id"]
@@ -2092,35 +2177,6 @@ def _pm12_portfolio_book_response(
                 if pool_id:
                     trading_pool_ids.add(pool_id)
 
-        # Match telemetry by (runtime_id, binding_id) from the single collection already read.
-        telemetry_by_rb_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
-        for rec in telemetry_summaries:
-            if isinstance(rec, dict):
-                r_rid = str(rec.get("runtime_id") or rec.get("id") or "").strip()
-                r_bid = str(rec.get("runtime_binding_id") or rec.get("binding_id") or "").strip()
-                if r_rid and r_bid:
-                    telemetry_by_rb_key[(r_rid, r_bid)] = rec
-
-        perf_rows: List[Dict[str, Any]] = []
-        admitted_telemetry_records: List[Dict[str, Any]] = []
-        for binding in admitted_bindings:
-            rid = _trading_runtime_id_of(binding)
-            bid = _trading_binding_id_of(binding)
-            pid = str(binding.get("persona_id") or "").strip()
-            matched_tel = telemetry_by_rb_key.get((rid, bid)) if (rid and bid) else None
-            if matched_tel is None and rid:
-                matched_tel = telemetry_by_runtime_id.get(rid)
-            if isinstance(matched_tel, dict):
-                admitted_telemetry_records.append(matched_tel)
-            perf_rows.append(
-                _extract_binding_ledger_performance(
-                    binding,
-                    matched_tel if isinstance(matched_tel, dict) else None,
-                    snapshot_at=snapshot_at,
-                    persona=personas_by_id.get(pid),
-                )
-            )
-        trading_totals = _compute_trading_portfolio_totals(perf_rows)
 
         explicit_pool_filter = qp.get("capitalPoolId") or qp.get("capital_pool_id") or qp.get("pool")
         target_pools = (

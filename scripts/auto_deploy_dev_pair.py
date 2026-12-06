@@ -47,6 +47,8 @@ CLOSEOUT_REPORT_PATHS = frozenset({
 READER_GUARD_JOB = "Smoke acceptance"
 READER_GUARD_STEP = "Build-input reader inventory guard"
 MAX_CHECK_RUN_ANNOTATIONS = 50
+SKIP_BASIS_AUDIT_FREE = "audit_free_tooling_or_operations_markdown"
+SKIP_BASIS_AUDIT_MATCHED = "reader_audit_matched"
 
 
 # The one rule for "this path is not a release build input". Conservative on purpose:
@@ -106,7 +108,28 @@ def is_non_build_input(path):
     return False
 
 
+def is_audit_free_input(path):
+    """Non-build input whose skip does not need the reader audit: ignored tooling state
+    (.dockerignore) or operations/reviews Markdown referenced only as strings. Root
+    Markdown, docs/deployment and the retained inputs never qualify."""
+    if not is_non_build_input(path):
+        return False
+    if path.startswith(NON_BUILD_INPUT_PREFIXES):
+        return True
+    return path.endswith(".md") and path.startswith(NON_BUILD_INPUT_MARKDOWN_PREFIXES)
+
+
 def non_runtime_change_count(backend, base_sha, head_sha):
+    summary = non_runtime_change_summary(backend, base_sha, head_sha)
+    return None if summary is None else summary[0]
+
+
+def non_runtime_change_summary(backend, base_sha, head_sha):
+    """(changed file count, every path audit-free) or None; see non_runtime_change_count."""
+    return _non_runtime_change_summary(backend, base_sha, head_sha)
+
+
+def _non_runtime_change_summary(backend, base_sha, head_sha):
     """Number of changed files when every one is outside the release build inputs, else None
     (fail open: any doubt returns None so the release is dispatched as before)."""
     if not base_sha or not head_sha or base_sha == head_sha:
@@ -132,6 +155,7 @@ def non_runtime_change_count(backend, base_sha, head_sha):
         return None
     if comparison.get("total_files") not in (None, len(files)):
         return None
+    audit_free = True
     for item in files:
         if not isinstance(item, dict) or item.get("truncated"):
             return None
@@ -146,7 +170,9 @@ def non_runtime_change_count(backend, base_sha, head_sha):
             return None
         if previous is not None and not is_non_build_input(previous):
             return None
-    return len(files)
+        if not is_audit_free_input(filename) or (previous is not None and not is_audit_free_input(previous)):
+            audit_free = False
+    return len(files), audit_free
 
 
 def closeout_reports_only(backend, base_sha, head_sha):
@@ -674,7 +700,16 @@ def inspect_pair(backend, frontend, *, fe_url, bff_url, fetch=fetch_url_json):
                 (backend, candidate_backend, backend_sha), (frontend, candidate_frontend, frontend_sha))
             if cand != tip]}
     if (coherent_served and served_frontend == candidate_frontend
-            and (skipped := non_runtime_change_count(backend, served_backend, candidate_backend)) is not None):
+            and (summary := non_runtime_change_summary(backend, served_backend, candidate_backend)) is not None):
+        skipped, audit_free = summary
+        if audit_free:
+            return {
+                **result,
+                "served_backend_sha": served_backend,
+                "changed_file_count": skipped,
+                "skip_basis": SKIP_BASIS_AUDIT_FREE,
+                "state": "report_only_no_deploy",
+            }
         audit = candidate_reader_audit(backend, candidate_backend)
         result["reader_audit"] = audit
         if audit["matched"]:
@@ -682,6 +717,7 @@ def inspect_pair(backend, frontend, *, fe_url, bff_url, fetch=fetch_url_json):
                 **result,
                 "served_backend_sha": served_backend,
                 "changed_file_count": skipped,
+                "skip_basis": SKIP_BASIS_AUDIT_MATCHED,
                 "state": "report_only_no_deploy",
             }
         result["non_build_input_changed_file_count"] = skipped
@@ -833,6 +869,10 @@ def _state_lines(result):
             audit_note = f"; reader audit matched ({' '.join(where)})" if where else "; reader audit matched"
         else:
             audit_note = ""
+        if result.get("skip_basis") == SKIP_BASIS_AUDIT_FREE:
+            audit_note = f"; basis {SKIP_BASIS_AUDIT_FREE} (reader audit not consulted)"
+        elif result.get("skip_basis"):
+            audit_note += f"; basis {result['skip_basis']}"
         return (f"- skipped: no release build input changed ({result.get('changed_file_count')} file(s) between "
                 f"served {result.get('served_backend_sha')} and {result.get('backend_sha')}{audit_note}); "
                 "the commits stay merged and ride the next release that changes a build input\n")

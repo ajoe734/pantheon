@@ -209,7 +209,7 @@ class FakeSourceManagementClient(SourceManagementClient):
             raise SourceManagementClientError(f"definition not found: {definition_id}", status_code=404, error_code="RESOURCE_NOT_FOUND")
         return {"definition": defn}
 
-    def list_sources(self, *, source_kind: Optional[str] = None, lifecycle_state: Optional[str] = None) -> Dict[str, Any]:
+    def list_sources(self, *, source_kind: Optional[str] = None, lifecycle_state: Optional[str] = None, include_state: bool = False) -> Dict[str, Any]:
         items = list(self.sources.values())
         if lifecycle_state:
             items = [s for s in items if s.get("lifecycle_state") == lifecycle_state]
