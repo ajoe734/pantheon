@@ -2,7 +2,7 @@
   "task_id": "BFF-TEST-ARCH-001",
   "version": "2.0",
   "description": "BFF test architecture inventory. imports_main / disposition are derived from a live AST scan of the tests on disk (see test_bff_test_architecture.py), not self-reported. live_scan_non_whitelisted_main_importer_ceiling is the process-controlled cap on non-whitelisted BFF main importers; it may only be lowered in a PR.",
-  "total_test_files": 407,
+  "total_test_files": 424,
   "migrated_in_task_count": 33,
   "composition_allowlist": [
     "auth/test_composition_root_smoke.py",
@@ -99,10 +99,10 @@
   ],
   "layer_summary": {
     "adapter": 53,
-    "application": 191,
+    "application": 193,
     "composition": 19,
     "hosted": 12,
-    "router": 128
+    "router": 133
   },
   "main_by_layer": {
     "composition": 14,
@@ -110,7 +110,7 @@
     "hosted": 1
   },
   "disposition_summary": {
-    "DECOUPLED": 338,
+    "DECOUPLED": 345,
     "MIGRATED": 45,
     "ALLOWLIST": 21
   },
@@ -2069,6 +2069,13 @@
       "rationale": "Registered persona HTTP routes exercise v2 return-on-capital scoring, unknown provenance, allocation adaptation and historical snapshot identity using owner-read adapters; no main composition globals"
     },
     {
+      "file": "tests/test_quarterly_rank_ledger_gaps.py",
+      "layer": "application",
+      "imports_main": false,
+      "disposition": "DECOUPLED",
+      "rationale": "Registered persona HTTP routes exercise quarterly ranking from the paper ledger across valuation gaps, lineage bindings and summary counts using owner-read adapters; no main composition globals"
+    },
+    {
       "file": "tests/test_bff_rebalance_proposals.py",
       "layer": "composition",
       "imports_main": true,
@@ -3000,6 +3007,13 @@
       "rationale": "Composed HTTP read fanout over local real-shape owner and provisioning fixtures; no main globals."
     },
     {
+      "file": "tests/test_cockpit_hosted_scale_routes.py",
+      "layer": "router",
+      "imports_main": false,
+      "disposition": "DECOUPLED",
+      "rationale": "BFF-COCKPIT-HOSTED-SCALE-ROUTES-20261201: hosted-scale control-room fixture, compact cockpit human_inbox embed, cached data-sources summary, deterministic owner/projection counts, and payload parity without main imports."
+    },
+    {
       "file": "tests/test_cockpit_idle_and_routes_cpu.py",
       "layer": "router",
       "imports_main": false,
@@ -3019,6 +3033,69 @@
       "imports_main": false,
       "disposition": "DECOUPLED",
       "rationale": "Risk runtime classification and shared code capability catalog with real domain routers."
+    },
+    {
+      "file": "tests/test_cockpit_trading_overview.py",
+      "layer": "router",
+      "imports_main": false,
+      "disposition": "DECOUPLED",
+      "rationale": "Hosted-shape Management Cockpit, trading-scope rankings, portfolio-book totals, and attention/session contract tests using real domain routers."
+    },
+    {
+      "file": "tests/test_cockpit_data_sources_exclude_test_connectors.py",
+      "layer": "router",
+      "imports_main": false,
+      "disposition": "DECOUPLED",
+      "rationale": "Data-sources summary marker-only test-connector exclusion, full-route preservation, cache invalidation, and read-only acceptance probe tests mounted directly on create_datasources_router with zero main.py imports."
+    },
+    {
+      "file": "tests/test_cockpit_directory_timeout_roster.py",
+      "layer": "application",
+      "imports_main": false,
+      "disposition": "DECOUPLED",
+      "rationale": "Event-controlled fake-owner directory failures through the real narrow port and concurrent cockpit sections; no main imports."
+    },
+    {
+      "file": "tests/test_human_inbox_persona_readiness_cost.py",
+      "layer": "router",
+      "imports_main": false,
+      "disposition": "DECOUPLED",
+      "rationale": "BFF-INBOX-READINESS-READ-LESS-20261203 deterministic cost, request-scoped reuse, retired-recommendation parity, and standalone/cockpit readiness tests mounted directly on create_management_router with zero main.py imports."
+    },
+    {
+      "file": "tests/test_cockpit_section_start_order.py",
+      "layer": "router",
+      "imports_main": false,
+      "disposition": "DECOUPLED",
+      "rationale": "Event-controlled section dependency and eight-request deadline proofs, plus complete hosted-shape HTTP body parity; no main imports."
+    },
+    {
+      "file": "tests/test_cockpit_shared_read_deadline.py",
+      "layer": "application",
+      "imports_main": false,
+      "disposition": "DECOUPLED",
+      "rationale": "Event-controlled shared owner read deadline isolation, narrow-port unavailability, and eight-request concurrent cockpit roster proofs; no main imports."
+    },
+    {
+      "file": "tests/test_control_room_slim_views.py",
+      "layer": "router",
+      "imports_main": false,
+      "disposition": "DECOUPLED",
+      "rationale": "Calibrated hosted-shape countdown/overview parity, excluded section work, capital failure and opt-in paired six-to-four read measurement; no main imports."
+    },
+    {
+      "file": "tests/test_control_room_cpu_inventory.py",
+      "layer": "router",
+      "imports_main": false,
+      "disposition": "DECOUPLED",
+      "rationale": "BFF-CONTROL-ROOM-CPU-INVENTORY-20261204: measurement-only calibrated six-read control-room CPU/owner-read/payload inventory extending test_cockpit_hosted_scale_routes.py with opt-in profiler and zero main imports. BFF-DATA-SOURCES-ONE-OWNER-READ-20261204 adds five-round real-client embedded/legacy owner parity with CPU output opt-in only; no production candidate monkeypatches."
+    },
+    {
+      "file": "tests/test_control_room_borrowed_reads.py",
+      "layer": "router",
+      "imports_main": false,
+      "disposition": "DECOUPLED",
+      "rationale": "Hosted-shape borrowed GET mutation audit, retention caps, owner filter parity and opt-in exact-baseline paired CPU; no main import."
     }
   ],
   "live_scan_non_whitelisted_main_importer_ceiling": 0,

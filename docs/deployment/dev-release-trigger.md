@@ -48,6 +48,25 @@ commit while tip is not green). `scripts/test_isolated_l12_provider_workflow.py`
 `scripts/test_release_gate_current_run.py` do not pin `branch-ci.yml` (they cover
 `nonprod-deploy.yml` and a stage0 workflow), so they are unchanged.
 
+## Unchanged frontend: a gate or pre-switch deploy failure keeps the backend
+
+Task: DEV-RELEASE-UNCHANGED-FE-OPERATOR-LIVE-NO-ROLLBACK-20261205 (extends DEV-RELEASE-UNCHANGED-FE-GATE-FAILURE-NO-ROLLBACK-20261119).
+
+On dev, when the frontend commit equals the one served, the compatibility manifest
+states the pair is compatible, and the served frontend `deployment.json` profile equals
+the candidate profile (read-only or operator-live alike; a profile change is never
+tolerated), the controller records `deployed_not_accepted` and keeps the backend if
+
+- the integration gate fails, or
+- the gate passes but `pantheon-dev-fe-deploy.yml` fails before its switch, proven by
+  re-reading the served pair through `verify_served_identity` (served frontend and pair
+  still the predecessor, served backend the candidate).
+
+The record carries the failed frontend deploy run id and failed job names. A failure
+during or after the switch, a moved served frontend/pair, or a backend that is not the
+candidate takes the existing reject and compensation path. Staging and production are
+unchanged. Register: RC1 WP1.2; instance Root 47410287609.
+
 ## Commits that change no build input are not released
 
 Task: DEV-DEPLOY-SKIP-NON-RUNTIME-CHANGES-20261117.
@@ -205,3 +224,20 @@ run of a frontend commit does not outvote a newer failed one.
   frontend commit reaches the gate check; selection cadence is unchanged.
 
 Evidence: `docs/deployment/evidence/DEV-PAIR-FE-CANDIDATE-GATE-GREEN-20261130/evidence.json`.
+
+### Audit-free skip basis (DEV-DEPLOY-SKIP-DOCS-TOOLING-WITHOUT-READER-AUDIT-20261205)
+
+Operator decision 2026-12-05: when every changed file between the served backend and the
+candidate is under `.orchestrator/` or `ai-task-archive/` (both `.dockerignore`d) or is a
+Markdown file under `docs/operations/` or `docs/reviews/` (referenced as strings only), the
+selector reports `report_only_no_deploy` without calling `candidate_reader_audit`, even while
+the reader guard is red. Root Markdown, every `docs/deployment` path and every
+`RETAINED_BUILD_INPUTS` path are excluded. Any other file (service tests, acceptance tests,
+`docs/deployment/evidence`, root Markdown, build inputs) keeps the 2026-12-02 rule: skip only
+when the audit matches that exact candidate, otherwise deploy. The result carries `skip_basis`
+(`audit_free_tooling_or_operations_markdown` or `reader_audit_matched`), printed in the
+Hourly Publish Cut summary. Deterministic tests pin the `.dockerignore` entries and that no
+inventoried reader covers `docs/operations/` or `docs/reviews/`. The reader guard, inventory,
+required checks, workflows and failed-pair rule are unchanged; no new job or writer.
+Hosted acceptance (first docs/operations-only candidate skips with the audit-free basis and
+dispatches no Root; next code change still dispatches) is pending and recorded in evidence.

@@ -1498,6 +1498,31 @@ LESSON_RULE_TARGETS: Dict[str, str] = {
     "pool_policy_parameter_proposal": "pool_policy",
 }
 LESSON_RULE_SUBJECT_FIELDS = ("proposal_kind", "lesson_ids", "case_file_id", "proposal_digest")
+TRADE_LESSON_CANDIDATE_TARGET = "trade_lesson_candidate"
+TRADE_LESSON_ENDORSEMENT_PURPOSE = "trade_lesson_endorsement"
+
+
+def lesson_candidate_proposal_errors(body: Any) -> List[str]:
+    """Fail-closed shape check for sensitive trade-lesson endorsement proposals."""
+    target = str(getattr(body.target_type, "value", body.target_type))
+    if target != TRADE_LESSON_CANDIDATE_TARGET:
+        return []
+    errors: List[str] = []
+    if not str(body.persona_id or "").strip():
+        errors.append("persona_id is required")
+    if str(getattr(body.risk_level, "value", body.risk_level)) not in ("medium", "high", "critical"):
+        errors.append("risk_level must be medium, high, or critical so an automated gate cannot decide")
+    subject = body.subject or {}
+    if subject:
+        if subject.get("purpose") is not None and str(subject.get("purpose")).strip() != TRADE_LESSON_ENDORSEMENT_PURPOSE:
+            errors.append(f"subject.purpose must be {TRADE_LESSON_ENDORSEMENT_PURPOSE}")
+        if subject.get("lesson_candidate_id") is not None and str(subject.get("lesson_candidate_id")).strip() != body.target_id:
+            errors.append("subject.lesson_candidate_id must match target_id")
+        if subject.get("reflection_version") is not None and str(subject.get("reflection_version")).strip() != body.target_version:
+            errors.append("subject.reflection_version must match target_version")
+        if subject.get("persona_id") is not None and str(subject.get("persona_id")).strip() != str(body.persona_id or ""):
+            errors.append("subject.persona_id must match persona_id")
+    return errors
 
 
 def lesson_rule_proposal_errors(body: Any) -> List[str]:
@@ -1534,7 +1559,7 @@ def _approval_command(operation, decision_id, body, authorization, idempotency_k
             raise HTTPException(403, 'Proposal owner and tenant must match verified principal')
         if body.expected_version != 0:
             raise HTTPException(409, 'Proposal expected_version must be zero')
-        rule_errors = lesson_rule_proposal_errors(body)
+        rule_errors = lesson_rule_proposal_errors(body) + lesson_candidate_proposal_errors(body)
         if rule_errors:
             raise HTTPException(422, '; '.join(rule_errors))
     elif role not in ctx.roles or body.actor_id != ctx.actor_id:
@@ -1753,56 +1778,254 @@ def get_latest_approved(
     return _to_response(max(candidates, key=lambda d: d.decided_at)) if candidates else None
 
 
+_LIST_APPROVALS_MAX_LIMIT = 500
+_LIST_APPROVALS_MAX_TARGETS = 256
+
+
+def _parse_multi_query(values: Optional[Any], *, allow_csv: bool = True) -> Optional[List[str]]:
+    if values is None:
+        return None
+    raw_items = [values] if isinstance(values, str) else list(values)
+    parsed: List[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        parts = str(item).split(",") if allow_csv else [str(item)]
+        for part in parts:
+            clean = part.strip()
+            if clean and clean not in seen:
+                seen.add(clean)
+                parsed.append(clean)
+    return parsed
+
+
+def _parse_target_refs(values: Optional[Any]) -> Optional[List[tuple[str, str]]]:
+    raw_refs = _parse_multi_query(values, allow_csv=False)
+    if raw_refs is None:
+        return None
+    if len(raw_refs) > _LIST_APPROVALS_MAX_TARGETS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"target_ref filter exceeds maximum of {_LIST_APPROVALS_MAX_TARGETS} entries",
+        )
+    parsed: List[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for entry in raw_refs:
+        if "@" not in entry:
+            raise HTTPException(
+                status_code=422,
+                detail="Invalid target_ref; expected <target_id>@<target_version>",
+            )
+        tid, tver = entry.rsplit("@", 1)
+        tid = tid.strip()
+        tver = tver.strip()
+        if not tid or not tver:
+            raise HTTPException(
+                status_code=422,
+                detail="Invalid target_ref; expected <target_id>@<target_version>",
+            )
+        pair = (tid, tver)
+        if pair not in seen:
+            seen.add(pair)
+            parsed.append(pair)
+    return parsed
+
+
+def _list_approvals_postgres_bounded(
+    pg_store: Any,
+    *,
+    tenant_id: str,
+    decision_states: Optional[List[str]],
+    decision_ids: Optional[List[str]],
+    target_type: Optional[str],
+    target_ids: Optional[List[str]],
+    target_versions: Optional[List[str]],
+    target_refs: Optional[List[tuple[str, str]]],
+    persona_id: Optional[str],
+    risk_level: Optional[str],
+    limit: Optional[int],
+) -> tuple[List[ApprovalDecision], bool]:
+    records = pg_store._records
+    clauses: List[str] = [
+        "coalesce(nullif(btrim(payload->>'tenant_id'), ''), 'pantheon-system') = %s"
+    ]
+    params: List[Any] = [str(tenant_id)]
+    if decision_states is not None:
+        if not decision_states:
+            return [], False
+        clauses.append("coalesce(payload->>'decision_state', '') = ANY(%s)")
+        params.append(decision_states)
+    if decision_ids is not None:
+        if not decision_ids:
+            return [], False
+        clauses.append("coalesce(payload->>'decision_id', record_id) = ANY(%s)")
+        params.append(decision_ids)
+    if target_type:
+        clauses.append("coalesce(payload->>'target_type', '') = %s")
+        params.append(str(target_type))
+    if target_ids is not None:
+        if not target_ids:
+            return [], False
+        clauses.append("coalesce(payload->>'target_id', '') = ANY(%s)")
+        params.append(target_ids)
+    if target_versions is not None:
+        if not target_versions:
+            return [], False
+        clauses.append("coalesce(payload->>'target_version', '') = ANY(%s)")
+        params.append(target_versions)
+    if target_refs is not None:
+        if not target_refs:
+            return [], False
+        pair_keys = [f"{tid}\x1f{tver}" for tid, tver in target_refs]
+        clauses.append(
+            "concat_ws(chr(31), coalesce(payload->>'target_id', ''), coalesce(payload->>'target_version', '')) = ANY(%s)"
+        )
+        params.append(pair_keys)
+    if persona_id:
+        clauses.append("coalesce(payload->>'persona_id', '') = %s")
+        params.append(str(persona_id))
+    if risk_level:
+        clauses.append("coalesce(payload->>'risk_level', '') = %s")
+        params.append(str(risk_level))
+
+    where_sql = " AND ".join(clauses)
+    limit_sql = ""
+    if limit is not None:
+        limit_sql = " LIMIT %s"
+        params.append(int(limit) + 1)
+    sql = (
+        "SELECT payload FROM ("
+        "SELECT record_id, updated_at, "
+        "CASE WHEN jsonb_typeof(u) = 'array' THEN "
+        "(CASE WHEN jsonb_typeof(payload) = 'string' THEN (payload #>> '{}')::jsonb ELSE u END) "
+        "ELSE u END AS payload "
+        f"FROM (SELECT record_id, updated_at, payload, payload || '{{}}'::jsonb AS u FROM {records.table}) AS raw"
+        ") AS rows "
+        f"WHERE jsonb_typeof(payload) = 'object' AND {where_sql} "
+        "ORDER BY coalesce(payload->>'created_at', '') DESC, updated_at DESC"
+        f"{limit_sql}"
+    )
+    with records.transaction() as conn:
+        cursor = conn.execute(sql, params)
+        rows = cursor.fetchall()
+    truncated = limit is not None and len(rows) > limit
+    kept = rows[:limit] if limit is not None else rows
+    decisions: List[ApprovalDecision] = []
+    for row in kept:
+        raw_payload = row[0] if isinstance(row, tuple) else row["payload"]
+        decoded = records._decode_payload(raw_payload)
+        if decoded is not None:
+            decisions.append(ApprovalDecision.from_dict(decoded))
+    return decisions, truncated
+
+
 @app.get(
     "/api/governance/approvals",
     response_model=List[ApprovalDecisionResponse],
     summary="List approval decisions",
 )
 def list_approvals(
+    response: Response,
     target_type:    Optional[str] = Query(None),
-    target_id:      Optional[str] = Query(None),
+    target_id:      Optional[List[str]] = Query(None),
+    target_version: Optional[List[str]] = Query(None),
+    target_ref:     Optional[List[str]] = Query(None),
+    persona_id:     Optional[str] = Query(None),
     decision_state: Optional[str] = Query(None),
     decision_id:    Optional[str] = Query(None),
     risk_level:     Optional[str] = Query(None),
+    limit:          Optional[int] = Query(None, ge=1, le=_LIST_APPROVALS_MAX_LIMIT),
     authorization: Optional[str] = Header(None),
 ) -> List[ApprovalDecisionResponse]:
-    """List all decisions with optional filters.  Most-recent first."""
+    """List decisions with optional exact-target, persona, and row-cap filters. Most-recent first."""
     ctx = _approval_reader(authorization)
     tenant_id = ctx.claims["tenant_id"]
-    parsed_states: Optional[List[str]] = None
-    if decision_state:
-        parsed_states = [part.strip() for part in decision_state.split(",") if part.strip()]
-    parsed_ids: Optional[List[str]] = None
-    if decision_id is not None:
-        parsed_ids = [part.strip() for part in decision_id.split(",") if part.strip()]
+    parsed_states: Optional[List[str]] = _parse_multi_query(decision_state, allow_csv=True)
+    parsed_ids: Optional[List[str]] = _parse_multi_query(decision_id, allow_csv=True)
+    parsed_target_ids: Optional[List[str]] = _parse_multi_query(target_id, allow_csv=True)
+    parsed_target_versions: Optional[List[str]] = _parse_multi_query(target_version, allow_csv=True)
+    parsed_target_refs: Optional[List[tuple[str, str]]] = _parse_target_refs(target_ref)
+    if parsed_target_ids is not None and len(parsed_target_ids) > _LIST_APPROVALS_MAX_TARGETS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"target_id filter exceeds maximum of {_LIST_APPROVALS_MAX_TARGETS} entries",
+        )
+    if parsed_target_versions is not None and len(parsed_target_versions) > _LIST_APPROVALS_MAX_TARGETS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"target_version filter exceeds maximum of {_LIST_APPROVALS_MAX_TARGETS} entries",
+        )
+    clean_persona_id = persona_id.strip() if isinstance(persona_id, str) and persona_id.strip() else None
 
     def _match_str(val, expected: str) -> bool:
         return val == expected or (hasattr(val, "value") and val.value == expected)
 
-    try:
-        decisions = store.list_all(
+    truncated = False
+    if hasattr(store, "_records") and hasattr(store._records, "transaction"):
+        decisions, truncated = _list_approvals_postgres_bounded(
+            store,
             tenant_id=tenant_id,
             decision_states=parsed_states,
             decision_ids=parsed_ids,
             target_type=target_type or None,
-            target_id=target_id or None,
+            target_ids=parsed_target_ids,
+            target_versions=parsed_target_versions,
+            target_refs=parsed_target_refs,
+            persona_id=clean_persona_id,
             risk_level=risk_level or None,
+            limit=limit,
         )
-    except TypeError:
-        decisions = [d for d in store.list_all() if d.tenant_id == tenant_id]
-        if target_type:
-            decisions = [d for d in decisions if _match_str(d.target_type, target_type)]
-        if target_id:
-            decisions = [d for d in decisions if d.target_id == target_id]
-        if parsed_states is not None:
-            decisions = [d for d in decisions if any(_match_str(d.decision_state, s) for s in parsed_states)]
-        if parsed_ids is not None:
-            id_set = set(parsed_ids)
-            decisions = [d for d in decisions if d.decision_id in id_set]
-        if risk_level:
-            decisions = [d for d in decisions if _match_str(d.risk_level, risk_level)]
+    else:
+        single_target_id = (
+            parsed_target_ids[0]
+            if parsed_target_ids is not None and len(parsed_target_ids) == 1
+            else None
+        )
+        try:
+            decisions = store.list_all(
+                tenant_id=tenant_id,
+                decision_states=parsed_states,
+                decision_ids=parsed_ids,
+                target_type=target_type or None,
+                target_id=single_target_id,
+                target_ids=parsed_target_ids,
+                target_versions=parsed_target_versions,
+                target_refs=parsed_target_refs,
+                persona_id=clean_persona_id,
+                risk_level=risk_level or None,
+            )
+        except TypeError:
+            decisions = [d for d in store.list_all() if d.tenant_id == tenant_id]
+            if target_type:
+                decisions = [d for d in decisions if _match_str(d.target_type, target_type)]
+            if parsed_target_ids is not None:
+                tid_set = set(parsed_target_ids)
+                decisions = [d for d in decisions if d.target_id in tid_set]
+            if parsed_target_versions is not None:
+                tver_set = set(parsed_target_versions)
+                decisions = [d for d in decisions if str(d.target_version or "") in tver_set]
+            if parsed_target_refs is not None:
+                tref_set = set(parsed_target_refs)
+                decisions = [
+                    d for d in decisions
+                    if (str(d.target_id or ""), str(d.target_version or "")) in tref_set
+                ]
+            if clean_persona_id:
+                decisions = [d for d in decisions if str(d.persona_id or "") == clean_persona_id]
+            if parsed_states is not None:
+                decisions = [d for d in decisions if any(_match_str(d.decision_state, s) for s in parsed_states)]
+            if parsed_ids is not None:
+                id_set = set(parsed_ids)
+                decisions = [d for d in decisions if d.decision_id in id_set]
+            if risk_level:
+                decisions = [d for d in decisions if _match_str(d.risk_level, risk_level)]
+        decisions.sort(key=lambda d: d.created_at, reverse=True)
+        if limit is not None:
+            truncated = len(decisions) > limit
+            decisions = decisions[:limit]
 
-    decisions.sort(key=lambda d: d.created_at, reverse=True)
+    if limit is not None:
+        response.headers["X-Pantheon-Approvals-Truncated"] = "true" if truncated else "false"
+        response.headers["X-Pantheon-Approvals-Limit"] = str(limit)
     return [_to_response(d) for d in decisions]
 
 
