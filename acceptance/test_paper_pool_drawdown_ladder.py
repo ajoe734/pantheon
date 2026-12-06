@@ -65,7 +65,9 @@ def _summary(pool, rows, **extra):
 
 def run(summaries, policies):
     code, report = probe.run(lambda path: {"summaries": summaries},
-                             lambda pool: {"resolved": pool in policies, "policy": policies.get(pool)})
+                             lambda pool: ({"resolved": True, "policy": policies[pool]} if pool in policies else
+                                           {"resolved": False, "reason_code": "risk_policy_profile_mapping_unapproved",
+                                            "reason": "free text", "policy": {"x": 1}}))
     return code, report
 
 
@@ -87,9 +89,35 @@ def test_run_fails_naming_the_pool_and_code_without_payloads():
     assert "gross_limit" not in text and "token" not in text.lower()
 
 
-def test_unresolved_policy_is_a_failed_pool_and_unreadable_or_empty_inputs_are_77():
-    code, report = run([_summary("pool-persona-paper-a", [row()])], {})
-    assert (code, report["failed"]) == (1, {"pool-persona-paper-a": "policy_has_no_drawdown_actions"})
+UNRESOLVED = {"pool-persona-paper-u": "policy_unresolved:risk_policy_profile_mapping_unapproved"}
+
+
+def test_unresolved_pool_is_named_and_not_failed_mixed_with_pass_exits_0():
+    code, report = run([_summary("pool-persona-paper-a", [row()]), _summary("pool-persona-paper-u", [])],
+                       {"pool-persona-paper-a": policy()})
+    assert (code, report["status"], report["pools"], report["failed"]) == (0, "passed", 1, {})
+    assert report["unresolved"] == UNRESOLVED
+    assert "free text" not in json.dumps(report)
+
+
+def test_resolved_fail_plus_unresolved_exits_1():
+    code, report = run([_summary("pool-persona-paper-a", [row(limit=0.2)]), _summary("pool-persona-paper-u", [])],
+                       {"pool-persona-paper-a": policy()})
+    assert code == 1 and list(report["failed"]) == ["pool-persona-paper-a"]
+    assert report["unresolved"] == UNRESOLVED
+
+
+def test_all_unresolved_exits_77_naming_them():
+    code, report = run([_summary("pool-persona-paper-u", [])], {})
+    assert code == 77 and report["unresolved"] == UNRESOLVED and report["failed"] == {}
+
+
+def test_unresolved_reason_code_is_sanitised():
+    assert probe.unresolved_code({"reason_code": "Bad Text!"}) == "policy_unresolved:unknown"
+    assert probe.unresolved_code(None) == "policy_unresolved:unknown"
+
+
+def test_unreadable_or_empty_inputs_are_77():
     assert run([], {})[0] == 77
 
     def boom(_path):

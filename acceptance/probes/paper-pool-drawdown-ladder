@@ -12,7 +12,10 @@ For each trading persona pool (paper, capital pool id ``pool-persona-paper-*``, 
   - the newest pool_risk_snapshots row has drawdown_limit == risk_off, a known drawdown_pct and a
     ladder_state consistent with it (>= risk_off -> reduce_only; >= warn -> not normal).
 
-Exit 0 passed, 1 failed, 77 inputs unavailable (no URL/credential, or the owner reads are unreachable or empty).
+A pool whose policy resolution is not resolved cannot open or increase risk, so it is not judged: it is
+listed under ``unresolved`` as policy_unresolved:<reason_code> and counts as neither passed nor failed.
+Exit 0 at least one resolved pool judged and all pass, 1 any resolved pool fails, 77 inputs unavailable
+(no URL/credential, owner reads unreachable or empty, or no pool resolved).
 Prints per-pool status codes only: never a payload, token, credential or path.
 """
 from __future__ import annotations
@@ -130,6 +133,14 @@ def owner_reads() -> tuple[Callable[[str], Any], Callable[[str], Any]]:
                              + "/risk-policy?stage=paper", cap_token))
 
 
+def unresolved_code(resolution: Any) -> str:
+    """``policy_unresolved:<reason_code>``: the reason code only, never reason text or payload."""
+    raw = resolution.get("reason_code") if isinstance(resolution, Mapping) else None
+    code = raw if isinstance(raw, str) and 0 < len(raw) <= 80 and all(
+        c.islower() or c.isdigit() or c == "_" for c in raw) else "unknown"
+    return "policy_unresolved:" + code
+
+
 def run(read_telemetry: Callable[[str], Any], read_policy: Callable[[str], Any]) -> tuple[int, dict[str, Any]]:
     try:
         listed = read_telemetry("/api/telemetry/runtime-summaries")
@@ -138,16 +149,22 @@ def run(read_telemetry: Callable[[str], Any], read_policy: Callable[[str], Any])
         if not pools:
             return 77, {"status": "unverifiable", "code": "no_trading_persona_pool_summaries"}
         inputs: dict[str, tuple[Any, Any]] = {}
+        unresolved: dict[str, str] = {}
         for pool_id, summary in pools.items():
             resolution = read_policy(pool_id)
-            policy = resolution.get("policy") if isinstance(resolution, Mapping) and resolution.get("resolved") else None
-            inputs[pool_id] = (policy, summary.get("pool_risk_snapshots"))
+            if not (isinstance(resolution, Mapping) and resolution.get("resolved")):
+                unresolved[pool_id] = unresolved_code(resolution)
+                continue
+            inputs[pool_id] = (resolution.get("policy"), summary.get("pool_risk_snapshots"))
     except Exception:  # noqa: BLE001 - never print remote text, credentials or paths
         return 77, {"status": "unverifiable", "code": "owner_reads_unavailable"}
+    if not inputs:
+        return 77, {"status": "unverifiable", "code": "no_resolved_trading_pool", "pools": 0,
+                    "failed": {}, "unresolved": dict(sorted(unresolved.items()))}
     verdicts = judge(inputs)
     failed = {pool: code for pool, code in verdicts.items() if code}
     report = {"status": "failed" if failed else "passed", "pools": len(verdicts),
-              "failed": failed}
+              "failed": failed, "unresolved": dict(sorted(unresolved.items()))}
     return (1 if failed else 0), report
 
 
