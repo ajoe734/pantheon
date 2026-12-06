@@ -26,6 +26,7 @@ from services.foundation import (
     AuditAction,
     DeadLetterEntry,
     DeadLetterQueue,
+    DeadLetterStatus,
     EnvironmentName,
     EnvironmentScope,
     EventEnvelope,
@@ -114,6 +115,7 @@ class CrawlFrontierItem:
     job_parameters: Mapping[str, Any] = field(default_factory=dict)
     created_at: str = ""
     updated_at: str = ""
+    starting_watermark_hash: str | None = None
     schema_version: str = "crawl_frontier_item.v1"
 
     VALID_STATUSES: ClassVar[set[str]] = {"queued", "running", "done", "failed", "retry"}
@@ -171,6 +173,7 @@ class CrawlFrontierItem:
             "job_parameters": dict(self.job_parameters),
             "created_at": self.created_at,
             "updated_at": self.updated_at,
+            "starting_watermark_hash": self.starting_watermark_hash,
         }
 
     @classmethod
@@ -189,6 +192,7 @@ class CrawlFrontierItem:
             job_parameters=dict(data.get("job_parameters") or {}),
             created_at=str(data.get("created_at") or ""),
             updated_at=str(data.get("updated_at") or ""),
+            starting_watermark_hash=data.get("starting_watermark_hash"),
             schema_version=str(data.get("schema_version", "crawl_frontier_item.v1")),
         )
 
@@ -819,6 +823,104 @@ class JsonlIngestScheduleStore:
 
     _live_by_path: ClassVar[dict[str, "weakref.ReferenceType[JsonlIngestScheduleStore]"]] = {}
 
+    # One latest failure per connector hash, independent of frontier turnover.
+    # Fixed-size digests keep the snapshot <=512 KiB even for hostile errors.
+    FAILURE_REPEAT_MAX_CONNECTORS = 1024
+    FAILURE_REPEAT_MAX_BYTES = 512 * 1024
+    FAILURE_REPEAT_RETENTION_SECONDS = 30 * 86400
+
+    @property
+    def failure_repeat_path(self) -> Path:
+        return self.path.with_suffix(self.path.suffix + ".failure_repeats.json")
+
+    def _failure_repeats_unlocked(self) -> dict[str, Any]:
+        try:
+            with self.failure_repeat_path.open("rb") as handle:
+                raw = handle.read(self.FAILURE_REPEAT_MAX_BYTES + 1)
+        except FileNotFoundError:
+            return {}
+        if len(raw) > self.FAILURE_REPEAT_MAX_BYTES:
+            raise SourceEvidenceError("failure repeat snapshot exceeds byte cap")
+        return json.loads(raw)
+
+    @staticmethod
+    def _failure_key(value: Any) -> str:
+        return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+    def failure_repeat_state(self, connector_id: str) -> dict[str, Any]:
+        with exclusive_file_lock(self._lock_path, self._lock):
+            return dict(self._failure_repeats_unlocked().get(self._failure_key(connector_id), {}))
+
+    def _write_failure_repeats_unlocked(self, states: dict[str, Any]) -> None:
+        payload = json.dumps(states, sort_keys=True, separators=(",", ":")).encode()
+        if len(payload) > self.FAILURE_REPEAT_MAX_BYTES:
+            raise SourceEvidenceError("failure repeat snapshot exceeds byte cap")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.failure_repeat_path.with_suffix(".json.tmp")
+        try:
+            with temporary.open("wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, self.failure_repeat_path)
+            directory_fd = os.open(self.path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def clear_failure_repeat(self, connector_id: str) -> None:
+        with exclusive_file_lock(self._lock_path, self._lock):
+            states = self._failure_repeats_unlocked()
+            if states.pop(self._failure_key(connector_id), None) is not None:
+                self._write_failure_repeats_unlocked(states)
+
+    def note_failure_repeat(
+        self, connector_id: str, watermark: str | None, error: str, *,
+        cadence_seconds: int, backoff_seconds: int,
+    ) -> dict[str, Any]:
+        with exclusive_file_lock(self._lock_path, self._lock):
+            now = _parse_utc(_utc_now())
+            states = {key: value for key, value in self._failure_repeats_unlocked().items()
+                      if (now - _parse_utc(value["last_seen_at"])).total_seconds()
+                      < self.FAILURE_REPEAT_RETENTION_SECONDS}
+            key = self._failure_key(connector_id)
+            fingerprint = self._failure_key([connector_id, watermark, error])
+            previous = states.get(key, {})
+            count = min(2**63 - 1, int(previous.get("count", 0)) + 1) if previous.get("fingerprint") == fingerprint else 1
+            delay = min(max(1, cadence_seconds), max(0, backoff_seconds) * 2**min(count - 1, 32))
+            state = {"fingerprint": fingerprint, "watermark_hash": self._failure_key(watermark),
+                     "count": count, "last_seen_at": _utc_now(), "backoff_seconds": delay,
+                     "next_retry_at": (now + timedelta(seconds=delay)).isoformat().replace("+00:00", "Z")}
+            states.pop(key, None)
+            if len(states) >= self.FAILURE_REPEAT_MAX_CONNECTORS:
+                states.pop(min(states, key=lambda k: states[k]["last_seen_at"]))
+            states[key] = state
+            self._write_failure_repeats_unlocked(states)
+            return state
+
+    def failure_repeat_snapshot(self) -> dict[str, Any]:
+        """One locked read of every connector's repeat state, for per-sweep reuse."""
+        with exclusive_file_lock(self._lock_path, self._lock):
+            return dict(self._failure_repeats_unlocked())
+
+    def failure_retry_at_from_snapshot(
+        self, snapshot: Mapping[str, Any], connector_id: str, watermark_value: str | None,
+    ) -> str | None:
+        state = snapshot.get(self._failure_key(connector_id)) or {}
+        if state.get("watermark_hash") != self._failure_key(watermark_value):
+            return None
+        return state.get("next_retry_at")
+
+    def failure_retry_at(self, connector_id: str) -> str | None:
+        state = self.failure_repeat_state(connector_id)
+        watermark = self.get_watermark(connector_id)
+        if state.get("watermark_hash") != self._failure_key(watermark.value if watermark else None):
+            return None
+        return state.get("next_retry_at")
+
     def __init__(
         self,
         path: str | Path,
@@ -1310,6 +1412,15 @@ class JsonlIngestScheduleStore:
             self._reload_if_changed_unlocked()
             return self._runs.get(ingest_run_id)
 
+    def run_follows(self, connector_id: str, earlier_run_id: str, later_run_id: str) -> bool:
+        """Compare durable run admission order, including within one clock second."""
+        with exclusive_file_lock(self._lock_path, self._lock):
+            self._reload_if_changed_unlocked()
+            runs = self._conn_runs.get(connector_id, {})
+            earlier = runs.get(earlier_run_id)
+            later = runs.get(later_run_id)
+            return earlier is not None and later is not None and later[0] > earlier[0]
+
     def get_job(self, ingest_run_id: str) -> tuple[IngestRun | None, IngestReceipt | None]:
         with exclusive_file_lock(self._lock_path, self._lock):
             self._reload_if_changed_unlocked()
@@ -1568,13 +1679,14 @@ class JsonlIngestScheduleStore:
             self._frontier[item.frontier_id] = claimed_item
             return claimed_item
 
-    @staticmethod
-    def _claimed_frontier(item: CrawlFrontierItem) -> CrawlFrontierItem:
+    def _claimed_frontier(self, item: CrawlFrontierItem) -> CrawlFrontierItem:
+        watermark = self._watermarks.get(item.connector_id)
         return CrawlFrontierItem(
             **{
                 **item.to_dict(),
                 "status": "running",
                 "attempts": item.attempts + 1,
+                "starting_watermark_hash": self._failure_key(watermark.value if watermark else None),
                 "updated_at": _utc_now(),
             }
         )
@@ -1785,6 +1897,7 @@ class IngestionScheduler:
         environment: EnvironmentScope | None = None,
         actor_ref: ActorRef | None = None,
         max_attempts: int = 2,
+        failure_policy: Callable[[str], tuple[int, int]] | None = None,
     ) -> None:
         if max_attempts < 1:
             raise SourceEvidenceError("max_attempts must be >= 1")
@@ -1794,6 +1907,7 @@ class IngestionScheduler:
         self.environment = environment or EnvironmentScope(EnvironmentName.PAPER, timezone="UTC")
         self.actor_ref = actor_ref or ActorRef(ActorType.SERVICE, "source-ingestion-scheduler", roles=("source_ingest",))
         self.max_attempts = max_attempts
+        self.failure_policy = failure_policy
 
     def run_once(
         self,
@@ -1804,6 +1918,8 @@ class IngestionScheduler:
         trigger_type: str = "scheduled",
         frontier_id: str | None = None,
         defer_commit: bool = False,
+        failure_cadence_seconds: int = 3600,
+        failure_backoff_seconds: int = 60,
     ) -> ScheduledIngestResult:
         connector = self.manager.get_connector(connector_id)
         if connector is None:
@@ -1900,6 +2016,7 @@ class IngestionScheduler:
                     if delivery:
                         delivery.acknowledge()
                     self.store.update_watermark(watermark)
+                    self.store.clear_failure_repeat(connector_id)
                 return ScheduledIngestResult(
                     run=run,
                     watermark=watermark,
@@ -1940,6 +2057,7 @@ class IngestionScheduler:
                 "error": message,
                 "watermark": starting_watermark.value if starting_watermark else None,
                 "frontier_id": frontier_id,
+                "starting_watermark_hash": self.store._failure_key(starting_watermark.value if starting_watermark else None),
             },
         )
         audit_action = AuditAction.record(
@@ -1957,18 +2075,35 @@ class IngestionScheduler:
                 "frontier_id": frontier_id,
             },
         )
-        dlq_entry = self.dead_letter_queue.reject(
-            event,
-            reason=message,
-            tags=("source_ingestion", "scheduled_ingest", "retry_exhausted"),
-            source_ref=f"source_ingest_run:{run.ingest_run_id}",
+        # Match the original unresolved event, not the short-lived frontier/run.
+        # Historical spill bytes remain untouched, including pre-upgrade rows.
+        dlq_entry = next((entry for entry in self.dead_letter_queue.entries(tag_filter="retry_exhausted")
+                          if entry.status in {DeadLetterStatus.PENDING, DeadLetterStatus.REPLAY_FAILED,
+                                              DeadLetterStatus.SCHEMA_REJECTED}
+                          and entry.event.event_type == event.event_type
+                          and entry.event.payload.get("connector_id") == connector_id
+                          and entry.event.payload.get("watermark") == event.payload["watermark"]
+                          and entry.reason == message), None)
+        repeated = dlq_entry is not None
+        if dlq_entry is None:
+            dlq_entry = self.dead_letter_queue.reject(
+                event, reason=message,
+                tags=("source_ingestion", "scheduled_ingest", "retry_exhausted"),
+                source_ref=f"source_ingest_run:{run.ingest_run_id}",
+            )
+        if self.failure_policy is not None:
+            failure_cadence_seconds, failure_backoff_seconds = self.failure_policy(connector_id)
+        repeat_state = self.store.note_failure_repeat(
+            connector_id, event.payload["watermark"], message,
+            cadence_seconds=failure_cadence_seconds, backoff_seconds=failure_backoff_seconds,
         )
+        last_typed_failure = {**(last_typed_failure or {}), "failure_repeat": repeat_state}
         return ScheduledIngestResult(
             run=run,
             watermark=starting_watermark,
             records=(),
             dlq_entries=(dlq_entry,),
-            audit_actions=(audit_action,),
+            audit_actions=() if repeated else (audit_action,),
             frontier_id=frontier_id,
             typed_failure=last_typed_failure,
         )

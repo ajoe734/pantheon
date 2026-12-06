@@ -3983,3 +3983,153 @@ def test_weekly_community_theme_late_arrival_once_per_week_preserves_daily_pit_a
     assert compacted[1:] == [
         {"kind": cb.COMMUNITY_THEME_KIND, "symbol": "__theme__:ptt", "day": "2026-W47", "step": "2026-11-22T16:00:00Z", "content_hash": "sha256:a", "persisted": True},
     ]
+
+
+# Nonmarket empty-failure recovery contract (all pollers, independent of source id).
+def _nonmarket_polls(tmp_path, *, source='collector-macro-dbnomics', source_type='macro',
+                     days=10, first_status='partial', reason='parse_failed', first_rows=0):
+    files, entries = {}, []
+    def add(finished, run_id, count, status='complete', failure=None):
+        date = finished[:10]
+        base = f'bundles/{source}/{date}/{run_id}'
+        rows, items = [], []
+        for i in range(count):
+            row = {'id': f'{run_id}-{i}', 'url': f'https://example.test/series/{i}',
+                   'fetched_at': finished, 'published_at': finished,
+                   'text': f'DBnomics observation {i}', 'title': f'Series {i}',
+                   'series_id': f'DBNOMICS:TEST/{i}', 'value': float(i), 'lang': 'en'}
+            raw = json.dumps(row, sort_keys=True).encode()
+            sha = hashlib.sha256(raw).hexdigest()
+            items.append({'item_id': row['id'], 'url': row['url'], 'http_status': 200,
+                          'content_sha256': sha, 'bytes': len(raw), 'raw_path': f'raw/{sha}.json'})
+            files[f'{base}/raw/{sha}.json'] = raw
+            rows.append(row)
+        manifest = {'schema_version': 'collector_bundle.v1', 'source_id': source, 'run_id': run_id,
+                    'collector_version': '1.0', 'started_at': finished, 'finished_at': finished,
+                    'fetch_policy_hash': 'fixture', 'robots_decision': 'allowed',
+                    'terms_ref': 'https://example.test/terms', 'attribution': 'DBnomics',
+                    'status': status, 'items': items,
+                    'bundle_sha256': compute_bundle_sha256([i['content_sha256'] for i in items])}
+        if failure:
+            manifest['reason'] = failure
+        files[f'{base}/manifest.json'] = json.dumps(manifest).encode()
+        files[f'{base}/items.jsonl'] = '\n'.join(json.dumps(r) for r in rows).encode()
+        entries.append({'source_id': source, 'date': date, 'run_id': run_id,
+                        'finished_at': finished, 'status': status})
+    add('2026-11-24T18:20:42Z', 'run-20261124T182042Z', first_rows, first_status, reason)
+    for day in range(days):
+        date = datetime(2026, 11, 25, tzinfo=timezone.utc) + timedelta(days=day)
+        for hour in (0, 6, 12, 18):
+            poll = date.replace(hour=hour, minute=20)
+            if day == 1 and hour == 6:
+                add('2026-11-26T06:19:40Z', 'run-20261126T061940Z', 0, 'partial', 'parse_failed')
+            add(poll.isoformat().replace('+00:00', 'Z'), poll.strftime('run-%Y%m%dT%H%M%SZ'), 60)
+    files['status.json'] = json.dumps({'sources': {source: {
+        'status': 'complete', 'last_run_at': entries[-1]['finished_at'], 'cadence_seconds': 86400}}}).encode()
+    adapter = adapter_for(files, entries, tmp_path, source_id=source, source_type=source_type,
+                          platform=None, publisher='fixture', max_records=500,
+                          cadence_seconds=86400, read_budget_seconds=None,
+                          clock=lambda: datetime(2026, 12, 5, tzinfo=timezone.utc))
+    return adapter, entries
+
+
+def test_dbnomics_ten_day_backlog_crosses_both_empty_failures_in_five_pulls(tmp_path):
+    adapter, entries = _nonmarket_polls(tmp_path)
+    cursor, seen, resolved = None, [], []
+    for n in range(5):
+        result = adapter.pull(cursor=cursor)
+        assert len(result.records) <= 500
+        seen.extend(r.source_id for r in result.records if r.source_type.value == 'macro')
+        resolved.extend(r['run_id'] for r in result.observed.get('resolved_partial_bundles', []))
+        if n < 4:
+            assert result.observed.get('continuation_pending') is True
+        cursor = result.next_cursor
+    assert len(seen) == len(set(seen)) == 2400
+    assert result.complete
+    assert cursor == entries[-1]['finished_at'] + '#' + entries[-1]['run_id']
+    assert resolved == ['run-20261124T182042Z', 'run-20261126T061940Z']
+
+
+@pytest.mark.parametrize('source_type', ['macro', 'paper', 'news', 'filing'])
+def test_nonmarket_recovery_uses_type_and_producer_failure_contract(tmp_path, source_type):
+    adapter, _ = _nonmarket_polls(tmp_path, source='collector-new-poller', source_type=source_type, days=1)
+    result = adapter.pull()
+    assert result.complete and len(result.records) == 240
+    assert result.observed['resolved_partial_bundles']
+
+
+@pytest.mark.parametrize('variant', ['nonempty', 'paused', 'unknown', 'current_boundary', 'empty_successor'])
+def test_nonmarket_barriers_are_never_acknowledged(tmp_path, variant):
+    adapter, entries = _nonmarket_polls(
+        tmp_path, days=0 if variant == 'current_boundary' else 1,
+        first_status='paused' if variant == 'paused' else 'partial',
+        reason=None if variant == 'paused' else 'operator_hold' if variant == 'unknown' else 'parse_failed',
+        first_rows=1 if variant == 'nonempty' else 0)
+    if variant == 'empty_successor':
+        for entry in entries[1:]:
+            base = f"bundles/{adapter.source_id}/{entry['date']}/{entry['run_id']}"
+            m = json.loads(adapter.transport.files[f'{base}/manifest.json'])
+            m['items'] = []
+            m['bundle_sha256'] = compute_bundle_sha256([])
+            adapter.transport.files[f'{base}/manifest.json'] = json.dumps(m).encode()
+            adapter.transport.files[f'{base}/items.jsonl'] = b''
+    result = adapter.pull()
+    assert not result.complete and not result.no_new_data
+    assert 'resolved_partial_bundles' not in result.observed
+    assert result.next_cursor != entries[-1]['finished_at'] + '#' + entries[-1]['run_id']
+    assert not result.observed.get('continuation_pending')
+
+
+def test_nonmarket_capped_prefix_is_selected_by_existing_controller_before_daily_due(tmp_path):
+    from services.source_ingestion.controller_worker import select_collector_pull_connectors, next_tick_sleep_seconds
+    adapter, _ = _nonmarket_polls(tmp_path)
+    result = adapter.pull()
+    definition = get_connector_definition('collector-macro-dbnomics')
+    assert definition.default_limits['max_records'] == 500
+    actual = {'connectors': [{
+        'connector_id': adapter.connector_id, 'configured': True,
+        'connector': {'status': 'enabled', 'metadata': {'definition_id': definition.definition_id}},
+        'schedule': {'enabled': True, 'interval_seconds': 86400},
+        'fetch_binding': {'mode': 'provider_owned_adapter', 'adapter': COLLECTOR_BUNDLE_ADAPTER_TOKEN},
+        'fetch_state': {'collector_outcome': {'observed': result.observed}},
+        'freshness': {'is_due': False, 'status': 'fresh', 'latest_run': {'status': 'completed'}},
+    }]}
+    reconcile = {'results': [{'actions': [{'connector_id': adapter.connector_id, 'status': 'unchanged'}]}]}
+    assert select_collector_pull_connectors(actual, reconcile) == [adapter.connector_id]
+    assert next_tick_sleep_seconds(tick=1, startup_missed_ticks=0, interval_seconds=60, continuation_pending=True) == 1
+
+
+@pytest.mark.parametrize('variant', ['manifest', 'raw'])
+def test_nonmarket_corrupt_successor_never_acknowledges_empty_failure(tmp_path, variant):
+    from services.source_ingestion.connectors.collector_bundle import deferred_collector_acknowledgement
+    adapter, entries = _nonmarket_polls(tmp_path, days=1)
+    successor = entries[1]
+    base = f"bundles/{adapter.source_id}/{successor['date']}/{successor['run_id']}"
+    manifest = json.loads(adapter.transport.files[f'{base}/manifest.json'])
+    if variant == 'manifest':
+        manifest['bundle_sha256'] = '0' * 64
+        adapter.transport.files[f'{base}/manifest.json'] = json.dumps(manifest).encode()
+    else:
+        adapter.transport.files[f"{base}/{manifest['items'][0]['raw_path']}"] = b'corrupt'
+    with deferred_collector_acknowledgement():
+        with pytest.raises(SourceEvidenceError):
+            adapter.pull()
+    assert not list((tmp_path / 'store').rglob('resume_cursor.json'))
+
+
+@pytest.mark.parametrize('status', ['partial', 'paused'])
+def test_nonmarket_complete_prefix_stops_continuation_at_unresolved_bundle(tmp_path, status):
+    adapter, entries = _nonmarket_polls(tmp_path, first_status='complete', first_rows=60, reason=None, days=1)
+    barrier = entries[1]
+    base = f"bundles/{adapter.source_id}/{barrier['date']}/{barrier['run_id']}"
+    manifest = json.loads(adapter.transport.files[f'{base}/manifest.json'])
+    manifest.update(status=status, reason='operator_hold', items=[], bundle_sha256=compute_bundle_sha256([]))
+    adapter.transport.files[f'{base}/manifest.json'] = json.dumps(manifest).encode()
+    adapter.transport.files[f'{base}/items.jsonl'] = b''
+    barrier['status'] = status
+    # adapter_for copies the index; keep that hint consistent with the actual manifest.
+    adapter.transport.files['bundles/index.json'] = json.dumps({'bundles': entries}).encode()
+    result = adapter.pull()
+    assert len(result.records) == 60 and not result.complete
+    assert not result.observed.get('continuation_pending')
+    assert result.next_cursor <= barrier['finished_at'] + '#' + barrier['run_id'] + '|items=0'

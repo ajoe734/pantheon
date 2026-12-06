@@ -1188,3 +1188,37 @@ class PaperAccountDurableHistoryReadFailureDiagnosticTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PaperOrderHistoryReadTest(unittest.TestCase):
+    """The order read is separate from the book read and never raises."""
+
+    def setUp(self):
+        from services.execution.lean_runtime.test_paper_runtime import PaperAccountCarryTest
+        self.bindings = PaperAccountCarryTest.bindings()
+
+    def reader(self, order_result):
+        from unittest.mock import Mock
+        source = Mock()
+        source.paper_order_snapshot.side_effect = (
+            order_result if isinstance(order_result, Exception) else (lambda *_: order_result))
+        return CanonicalFillHistoryReader(None, source), source
+
+    def test_complete_read_returns_lineage_events_only_from_order_source(self):
+        reader, source = self.reader({"complete": True, "events": [{"event_id": "o1"}]})
+        out = reader.paper_order_history(self.bindings[-1], self.bindings)
+        self.assertTrue(out["complete"])
+        self.assertEqual(out["binding_lineage"], ["old", "new"])
+        source.paper_account_snapshot.assert_not_called()
+
+    def test_failures_are_named_and_never_raised(self):
+        reader, _ = self.reader({"complete": False, "reason": "paper_order_history_page_limit"})
+        self.assertEqual(reader.paper_order_history(self.bindings[-1], self.bindings)["reason"],
+                         "paper_order_history_page_limit")
+        reader, _ = self.reader(RuntimeError("boom"))
+        out = reader.paper_order_history(self.bindings[-1], self.bindings)
+        self.assertEqual((out["complete"], out["reason"], out["error_class"]),
+                         (False, "paper_order_history_read_failed", "RuntimeError"))
+        reader, _ = self.reader(TimeoutError("x"))
+        self.assertEqual(reader.paper_order_history(self.bindings[-1], self.bindings)["reason"],
+                         "paper_order_history_deadline")

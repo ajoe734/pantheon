@@ -6226,3 +6226,153 @@ class CorporateActionRuntimeSummaryProjectionTest(unittest.TestCase):
             self.assertEqual(res_legacy["positions"], [])
 
 
+
+
+class TestOrderFactsRecoverAcrossLineage(unittest.TestCase):
+    """Order facts are rebuilt from the verified lineage's durable events.
+
+    Shape-modelled on the 2026-12-05 hosted export (quantities per order, legacy
+    fills without order_quantity, 2026-11-08 style rejections that carry only
+    requested_quantity); ids are synthetic.
+    """
+
+    def setUp(self):
+        from unittest.mock import Mock
+        from services.execution.lean_runtime.test_paper_runtime import PaperAccountCarryTest
+        from services.telemetry.ingest_svc import CanonicalFillHistoryReader
+        self.fixture = PaperAccountCarryTest
+        base = self.fixture.bindings()
+        identity = {k: base[0][k] for k in ("tenant_id", "runtime_id", "capital_pool_id", "deployment_mode")}
+        self.bindings = [
+            dict(identity, binding_id="b1", status="retired"),
+            dict(identity, binding_id="b2", status="retired", metadata={
+                "replacement_kind": "forward", "replacement_parent_binding_id": "b1"}),
+            dict(identity, binding_id="b3", status="active", metadata={
+                "replacement_kind": "forward", "replacement_parent_binding_id": "b2"}),
+        ]
+        self.fills, self.orders = [], []
+        number = 0
+        # (binding, order_id, submitted_qty, filled_qty, has_order_quantity_on_fill)
+        for idx, (bid, qty, filled, legacy) in enumerate([
+                ("b1", 10, 10, True), ("b1", 5, 0, True), ("b2", 20, 20, True),
+                ("b2", 8, 6, False), ("b3", 12, 12, True)]):
+            oid = f"o{idx}"
+            created = f"2026-11-{10 + idx:02d}T01:00:00Z"
+            if filled == 0:
+                self.orders.append(self.order("order_rejection", f"rej-{oid}", bid, oid, created,
+                                              {"requested_quantity": float(qty)}))
+                continue
+            number += 1
+            self.orders.append(self.order("order_submitted", f"sub-{oid}", bid, oid, created,
+                                          {"order_quantity": qty}))
+            fill = self.fixture.fill(f"fill-{oid}", bid, number, filled, 100, 0)
+            fill["created_at"] = f"2026-11-{10 + idx:02d}T02:00:00Z"
+            fill["metadata"].update(ledger_initial_cash=1000000, order_id=oid, paper_account={
+                k: self.bindings[0][k] for k in ("tenant_id", "runtime_id", "capital_pool_id", "deployment_mode")})
+            if not legacy:
+                fill["metrics"]["order_quantity"] = qty
+                fill["metadata"]["order_submitted_at"] = created
+            self.fills.append(fill)
+        self.expected_num, self.expected_den = 10 + 20 + 6 + 12, 10 + 5 + 20 + 8 + 12
+        self.owner = Mock()
+        self.owner.get_binding.side_effect = lambda b: next(x for x in self.bindings if x["binding_id"] == b)
+        self.owner.list_by_pool.side_effect = lambda _p: self.bindings
+        self.source = Mock()
+        self.source.paper_account_snapshot.side_effect = lambda *_: {"complete": True, "events": list(self.fills)}
+        self.source.paper_order_snapshot.side_effect = lambda *_: {"complete": True, "events": list(self.orders)}
+        self.reader = CanonicalFillHistoryReader(None, self.source)
+
+    def order(self, kind, eid, bid, oid, created, metrics):
+        event = self.fixture.fill(eid, bid, 1, 1, 1, 0)
+        event.update(event_type=kind, created_at=created, metrics=dict(metrics))
+        event["metadata"] = {"order_id": oid}
+        return event
+
+    def store(self, path=None):
+        store = RuntimeSummaryProjectionStore(path)
+        store.set_paper_account_history_source(self.owner, self.reader)
+        return store
+
+    def heartbeat(self, binding="b3", at="2026-12-05T00:00:00Z", eid="hb"):
+        event = self.fixture.fill(eid, binding, 1, 1, 1, 0)
+        event.update(event_type="heartbeat", created_at=at, metrics={"heartbeat": 1})
+        event["metadata"] = {"account_facts": {"fill_count": len(self.fills)}}
+        return event
+
+    def rate(self, summary):
+        from services.telemetry.runtime_summary import period_fill_rate
+        # The BFF counts lineage facts under a lineage-normalized record.
+        record = {k: v for k, v in summary.items() if k != "binding_id"}
+        return period_fill_rate(["runtime-a"], [{**record, "runtime_id": "runtime-a"}])["fill_rate_details"]
+
+    def test_rebuilds_facts_from_every_binding_and_rate_matches_hand_computation(self):
+        summary = self.store().project_event(self.heartbeat())
+        self.assertEqual(summary["paper_account_lineage_binding_ids"], ["b1", "b2", "b3"])
+        facts = summary["order_execution_observations"]
+        self.assertEqual({f["binding_id"] for f in facts}, {"b1", "b2", "b3"})
+        details = self.rate(summary)
+        self.assertEqual((details["numerator"], details["denominator"]),
+                         (self.expected_num, self.expected_den))
+        self.assertNotIn("_paper_order_history_error", summary)
+        self.assertNotIn("_recovered_order_facts", summary)
+
+    def test_foreign_binding_and_identity_mismatch_events_are_dropped(self):
+        foreign = self.order("order_submitted", "sub-foreign", "foreign", "ox", "2026-11-20T00:00:00Z",
+                             {"order_quantity": 999})
+        other_pool = self.order("order_submitted", "sub-pool", "b2", "oy", "2026-11-20T00:00:00Z",
+                                {"order_quantity": 999})
+        other_pool["capital_pool_id"] = "pool-z"
+        paper = self.order("order_submitted", "sub-stage", "b2", "oz", "2026-11-20T00:00:00Z",
+                           {"order_quantity": 999})
+        paper["deployment_stage"] = "live"
+        self.orders += [foreign, other_pool, paper]
+        summary = self.store().project_event(self.heartbeat())
+        self.assertEqual(self.rate(summary)["denominator"], self.expected_den)
+
+    def test_order_read_failure_keeps_book_and_retained_facts(self):
+        baseline = self.store().project_event(self.heartbeat())
+        for failure in ({"complete": False, "reason": "paper_order_history_page_limit"}, RuntimeError("db down")):
+            with self.subTest(failure=failure):
+                self.source.paper_order_snapshot.side_effect = lambda *_: {"complete": True, "events": list(self.orders)}
+                store = self.store()
+                store.project_event(self.heartbeat("b3", eid="seed"))
+                current = next(iter(store._summaries.values()))
+                retained = [dict(f) for f in current["order_execution_observations"]]
+                self.source.paper_order_snapshot.side_effect = (
+                    (lambda *_: failure) if isinstance(failure, dict) else failure)
+                store._paper_account_attempts.clear()
+                summary = store.project_event(self.heartbeat("b3", eid="again"))
+                self.assertEqual(summary["order_execution_observations"], retained)
+                self.assertTrue(summary["_paper_order_history_error"].startswith("paper_order_history_"))
+                for key in ("ledger_cash", "executed_trade_count", "_paper_account"):
+                    self.assertEqual(summary[key], baseline[key])
+                self.assertNotIn("_paper_account_recovery_error", summary)
+        self.source.paper_order_snapshot.side_effect = lambda *_: {"complete": True, "events": list(self.orders)}
+
+    def test_second_recovery_is_byte_identical_and_later_fact_survives(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "summary.json"
+            store = self.store(path)
+            first = store.project_event(self.heartbeat())
+            later = self.order("order_rejection", "rej-later", "b3", "olater", "2026-12-07T23:36:00Z",
+                               {"order_quantity": 4})
+            store.project_event(dict(later, event_id="rej-later"))
+            before = json.dumps(next(iter(store._summaries.values())), sort_keys=True)
+            self.assertIn("olater", before)
+            store._paper_account_attempts.clear()
+            second = store.project_event(self.heartbeat(at="2026-12-07T23:37:00Z", eid="hb2"))
+            self.assertEqual(sum(f["order_id"] == "olater" for f in second["order_execution_observations"]), 1)
+            self.assertEqual(second["order_execution_observations"][:len(first["order_execution_observations"])],
+                             first["order_execution_observations"])
+            # Recovery on identical inputs leaves the facts byte-identical.
+            store._paper_account_attempts.clear()
+            third = store.project_event(self.heartbeat(at="2026-12-07T23:37:00Z", eid="hb2"))
+            self.assertEqual(json.dumps(third["order_execution_observations"], sort_keys=True),
+                             json.dumps(second["order_execution_observations"], sort_keys=True))
+
+    def test_rebuilt_series_obeys_quarter_bound(self):
+        old = self.order("order_submitted", "sub-old", "b1", "oold", "2026-03-01T00:00:00Z", {"order_quantity": 500})
+        self.orders.append(old)
+        summary = self.store().project_event(self.heartbeat())
+        self.assertNotIn("oold", {f["order_id"] for f in summary["order_execution_observations"]})
+        self.assertEqual(self.rate(summary)["denominator"], self.expected_den)

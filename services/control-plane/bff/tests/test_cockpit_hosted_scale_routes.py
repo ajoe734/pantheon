@@ -915,7 +915,16 @@ class HostedScaleOwnerServer(source.CountingOwnerServer):
                     outer._record("source_mgmt_list_sources", self.path)
                     sk = (query.get("source_kind") or [None])[0]
                     ls = (query.get("lifecycle_state") or [None])[0]
-                    if not sk and not ls:
+                    include_state = (query.get("include_state") or ["false"])[0] == "true"
+                    if include_state and getattr(outer, "embed_source_state", False):
+                        sources = [s for s in ds.get("sources", [])
+                                   if (not sk or s.get("source_kind") == sk)
+                                   and (not ls or s.get("lifecycle_state") == ls)]
+                        states = {s["data_source_id"]: {
+                            k: ds["details_by_id"][s["data_source_id"]][k] for k in ("desired", "observed")
+                        } for s in sources}
+                        self.send_json(200, {"sources": sources, "count": len(sources), "states": states})
+                    elif not sk and not ls:
                         self.send_raw_json(200, encoded[path])
                     else:
                         sources = list(ds.get("sources") or [])

@@ -9605,8 +9605,13 @@ def _pm12_persona_league_rows_impl(
     reuse_request_read: bool = False,
     on_records_read: Optional[Callable[[], None]] = None,
     trading_scope_only: bool = False,
+    canonical_directory_only: bool = False,
 ) -> List[Dict[str, Any]]:
-    raw_records = _list_persona_records(tenant_id, reuse_request_read=reuse_request_read)
+    if canonical_directory_only:
+        raw_records = [dict(r) for r in _fleet_persona_directory() if isinstance(r, dict)
+                       and (not tenant_id or _persona_record_tenant_id(r) == tenant_id)]
+    else:
+        raw_records = _list_persona_records(tenant_id, reuse_request_read=reuse_request_read)
     if not include_advisory:
         # Classify from canonical raw metadata before projection drops it, so
         # every league consumer shares one trading-only cohort.
@@ -19911,6 +19916,30 @@ class PersonaService:
                     "live_capital_mutation": False,
                 },
             }
+        finally:
+            _current_persona_service.reset(token)
+
+    @request_read_scope()
+    def get_quarterly_countdown(self, *, quarter: Optional[str], caller_tenant_id: str) -> Dict[str, Any]:
+        """Count the trading cohort using canonical directory and production eligibility."""
+        token = _current_persona_service.set(self)
+        try:
+            snap = self._utc_now()
+            window = _pm12_quarter_window(quarter, snap)
+            rows = _pm12_persona_league_rows_impl(
+                tenant_id=caller_tenant_id, trading_scope_only=True, canonical_directory_only=True,
+                reuse_request_read=True, include_route_policy=False, include_health=False,
+                include_allowed_actions=False, routed_strategy_counts={},
+            )
+            ranked = _pm12_quarterly_ranking_items(rows, quarter_window=window)
+            items = [{"persona_id": it["persona_id"], "quarter": it["quarter"],
+                      "eligible": it["eligible"]} for it in ranked]
+            eligible = sum(it["eligible"] is True for it in items)
+            return {"data": {"view": "countdown", "quarter": window["quarter"],
+                             "formula_version": _PM12_LEAGUE_FORMULA_VERSION,
+                             "eligible_count": eligible, "disqualified_count": len(items) - eligible,
+                             "total_count": len(items), "items": items},
+                    "meta": {**self._snapshot_meta(snap), "view": "countdown"}}
         finally:
             _current_persona_service.reset(token)
 

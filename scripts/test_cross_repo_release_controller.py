@@ -118,8 +118,8 @@ class FakeClient:
         self.dispatch_refs.append((workflow, ref))
 
     def failed_job_names(self, run_id: int) -> list[str]:
-        assert run_id == 101
-        return ["Gate 1 - npm run test"]
+        assert run_id in {101, 202}
+        return ["Gate 1 - npm run test"] if run_id == 101 else ["strict health harness"]
 
     def get_ref(self, ref: str) -> str:
         assert ref == "heads/dev" or ref in {"dev", "task/candidate"}
@@ -2398,6 +2398,142 @@ def test_staging_target_unchanged_frontend_gate_failure_rejects(tmp_path: Path) 
         )
 
     assert [workflow for workflow, _ in client.dispatches] == [GATE_WORKFLOW]
+
+
+# --- Dev: operator-live profile and a pre-switch frontend deploy failure keep the backend
+
+
+def _profile_fetch(profile: str, *, served_fe: str = FRONTEND_SHA, pair: str = PREV_PAIR_ID,
+                   backend: str = BACKEND_SHA):
+    def fetch(url: str) -> dict[str, Any]:
+        if "version" in url:
+            return {"source_commit_sha": backend}
+        return {"frontendSha": served_fe, "bffCommit": PREV_BFF_SHA, "pairId": pair, "profile": profile}
+
+    return fetch
+
+
+@pytest.mark.parametrize("profile", ["read-only", "operator-live"])
+def test_unchanged_frontend_gate_failure_keeps_backend_under_either_profile(
+    tmp_path: Path, profile: str
+) -> None:
+    path, digest = _manifest_file(tmp_path)
+    client = FakeClient(gate_conclusion="failure")
+    evidence = _coordinate(
+        client,
+        fetch_fn=_profile_fetch(profile),
+        predecessor_fe_sha=FRONTEND_SHA,
+        predecessor_bff_sha=PREV_BFF_SHA,
+        candidate_profile=profile,
+        compatibility_manifest_path=path,
+        compatibility_manifest_sha256=digest,
+    )
+    assert evidence["outcome"] == "deployed_not_accepted"
+    assert [w for w, _ in client.dispatches] == [GATE_WORKFLOW]
+
+
+def test_replay_root_47410287609_operator_live_predeploy_failure_keeps_backend(tmp_path: Path) -> None:
+    path, digest = _manifest_file(tmp_path)
+    client = FakeClient(deploy_conclusion="failure")
+    evidence = _coordinate(
+        client,
+        fetch_fn=_profile_fetch("operator-live"),
+        predecessor_fe_sha=FRONTEND_SHA,
+        predecessor_bff_sha=PREV_BFF_SHA,
+        candidate_profile="operator-live",
+        compatibility_manifest_path=path,
+        compatibility_manifest_sha256=digest,
+    )
+    assert evidence["outcome"] == "deployed_not_accepted"
+    assert [w for w, _ in client.dispatches] == [GATE_WORKFLOW, DEPLOY_WORKFLOW]
+    acceptance = evidence["acceptance"]
+    assert acceptance["accepted"] is False and acceptance["deployed"] is True
+    assert acceptance["frontend_deploy_run_id"] == "202"
+    assert acceptance["failed_frontend_deploy_jobs"] == ["strict health harness"]
+    assert evidence["frontend_deploy"]["conclusion"] == "failure"
+    assert evidence["served_verification"]["observed_fe_sha"] == FRONTEND_SHA
+
+
+def test_profile_change_is_still_rejected(tmp_path: Path) -> None:
+    path, digest = _manifest_file(tmp_path)
+    for failing in ({"gate_conclusion": "failure"}, {"deploy_conclusion": "failure"}):
+        client = FakeClient(**failing)
+        with pytest.raises(ControllerError, match="not tolerated: served frontend profile"):
+            _coordinate(
+                client,
+                fetch_fn=_profile_fetch("read-only"),
+                predecessor_fe_sha=FRONTEND_SHA,
+                predecessor_bff_sha=PREV_BFF_SHA,
+                candidate_profile="operator-live",
+                compatibility_manifest_path=path,
+                compatibility_manifest_sha256=digest,
+            )
+
+
+@pytest.mark.parametrize("case", ["fe_moved", "pair_moved", "backend_not_candidate"])
+def test_failed_deploy_with_moved_served_state_is_rejected(tmp_path: Path, case: str) -> None:
+    path, digest = _manifest_file(tmp_path)
+    state = {"deployed": False}
+    base = _profile_fetch("operator-live")
+
+    def fetch(url: str) -> dict[str, Any]:
+        if not state["deployed"]:
+            return base(url)
+        if case == "fe_moved":
+            return _profile_fetch("operator-live", served_fe="3" * 40)(url)
+        if case == "pair_moved":
+            return _profile_fetch("operator-live", pair="other-pair-identity-99999")(url)
+        return _profile_fetch("operator-live", backend="4" * 40)(url)
+
+    client = FakeClient(deploy_conclusion="failure")
+    orig = client.dispatch
+
+    def dispatch(workflow: str, inputs: dict[str, str], *, ref: str = "dev") -> None:
+        orig(workflow, inputs, ref=ref)
+        if workflow == DEPLOY_WORKFLOW:
+            state["deployed"] = True
+
+    client.dispatch = dispatch  # type: ignore[method-assign]
+    with pytest.raises(ControllerError, match="concluded failure"):
+        _coordinate(
+            client,
+            fetch_fn=fetch,
+            predecessor_fe_sha=FRONTEND_SHA,
+            predecessor_bff_sha=PREV_BFF_SHA,
+            candidate_profile="operator-live",
+            compatibility_manifest_path=path,
+            compatibility_manifest_sha256=digest,
+        )
+
+
+@pytest.mark.parametrize("environment", ["staging", "production"])
+def test_non_dev_failed_frontend_deploy_still_rejects(tmp_path: Path, environment: str) -> None:
+    path, digest = _manifest_file(tmp_path)
+    client = FakeClient(deploy_conclusion="failure")
+    with pytest.raises(ControllerError, match="concluded failure"):
+        _coordinate(
+            client,
+            fetch_fn=_profile_fetch("read-only"),
+            predecessor_fe_sha=FRONTEND_SHA,
+            predecessor_bff_sha=PREV_BFF_SHA,
+            environment=environment,
+            compatibility_manifest_path=path,
+            compatibility_manifest_sha256=digest,
+        )
+
+
+def test_changed_frontend_failed_deploy_still_rejects(tmp_path: Path) -> None:
+    path, digest = _manifest_file(tmp_path)
+    client = FakeClient(deploy_conclusion="failure")
+    with pytest.raises(ControllerError, match="concluded failure"):
+        _coordinate(
+            client,
+            fetch_fn=_profile_fetch("read-only", served_fe=PREV_FRONTEND_SHA),
+            predecessor_fe_sha=PREV_FRONTEND_SHA,
+            predecessor_bff_sha=PREV_BFF_SHA,
+            compatibility_manifest_path=path,
+            compatibility_manifest_sha256=digest,
+        )
 
 
 def test_trading_pulse_readonly_qa_step_is_supplementary_and_secret_safe() -> None:

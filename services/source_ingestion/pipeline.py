@@ -1204,7 +1204,7 @@ class IngestPipelineService:
         previous_failures = int((existing.metadata.get("failure_count") if existing else 0) or 0)
         status = health_status_for_run(result.run)
         source_error = source_error_for_result(result)
-        failure_count = previous_failures + (0 if result.run.status.value == "completed" else 1)
+        failure_count = 0 if result.run.status.value == "completed" else previous_failures + 1
         fetch_state = self.connector_store.get_fetch_state(connector.connector_id)
         config = self.connector_store.get_config(connector.connector_id)
         total_attempts = max(1, int(fetch_state.get("attempts") or 0))
@@ -1418,6 +1418,7 @@ class IngestPipelineService:
             self._corporate_action_index_committed_runs.discard(result.run.ingest_run_id)
         source_search_refresh: dict[str, Any] | None = None
         if result.run.status.value == "completed":
+            self.store.clear_failure_repeat(connector.connector_id)
             source_search_refresh = notify_search_index_refresh(
                 self.runtime.SEARCH_INGEST_NOTIFY_URL,
                 result.run.ingest_run_id,
@@ -1801,10 +1802,11 @@ class IngestPipelineService:
                     recovery_ingest_run_id=result.run.ingest_run_id,
                 )
         else:
+            repeat = (result.typed_failure or {}).get("failure_repeat", {})
             updated = self.store.fail_frontier(
                 item.frontier_id,
                 error=result_error(result),
-                backoff_seconds=self.runtime.FRONTIER_BACKOFF_SECONDS,
+                backoff_seconds=int(repeat.get("backoff_seconds", self.runtime.FRONTIER_BACKOFF_SECONDS)),
                 ingest_run_id=result.run.ingest_run_id,
             )
         return result, evidence_refs, updated, source_search_refresh
@@ -1844,7 +1846,13 @@ class IngestPipelineService:
                 continue
             event_frontier_id = str(entry.event.payload.get("frontier_id") or "").strip()
             event_connector_id = str(entry.event.payload.get("connector_id") or "").strip()
-            if event_frontier_id != frontier_id or event_connector_id != connector_id:
+            if event_connector_id != connector_id:
+                continue
+            if event_frontier_id != frontier_id and (
+                not frontier.starting_watermark_hash
+                or entry.event.payload.get("starting_watermark_hash") != frontier.starting_watermark_hash
+                or frontier.starting_watermark_hash != self.store._failure_key(entry.event.payload.get("watermark"))
+            ):
                 continue
             failed_ingest_run_id = str(entry.event.payload.get("ingest_run_id") or "").strip()
             failed_run = self.store.get_run(failed_ingest_run_id)
@@ -1857,6 +1865,16 @@ class IngestPipelineService:
                 or failed_run.status.value != "failed"
             ):
                 continue
+            # A prior successful poll at this watermark cannot settle a later
+            # failure. Legacy entries without explicit failure correlation keep
+            # exact-id recovery; a later claim alone cannot authorize their closeout.
+            if event_frontier_id != frontier_id:
+                failed_at = _parse_utc_datetime(failed_run.finished_at)
+                recovery_started_at = _parse_utc_datetime(recovery_run.started_at)
+                if failed_at is None or recovery_started_at is None or recovery_started_at < failed_at:
+                    continue
+                if not self.store.run_follows(connector_id, failed_ingest_run_id, recovery_ingest_run_id):
+                    continue
             audit = AuditAction.record(
                 actor_ref=self.scheduler.actor_ref,
                 action_type="source_ingestion.scheduled_run.recovered",
@@ -1867,6 +1885,7 @@ class IngestPipelineService:
                 payload={
                     "entry_id": entry.entry_id,
                     "frontier_id": frontier_id,
+                    "failed_frontier_id": event_frontier_id,
                     "connector_id": connector_id,
                     "failed_ingest_run_id": failed_ingest_run_id,
                     "recovery_ingest_run_id": recovery_ingest_run_id,
@@ -1876,6 +1895,7 @@ class IngestPipelineService:
                 metadata={
                     "dead_letter_entry_id": entry.entry_id,
                     "frontier_id": frontier_id,
+                    "failed_frontier_id": event_frontier_id,
                     "failed_ingest_run_id": failed_ingest_run_id,
                     "recovery_ingest_run_id": recovery_ingest_run_id,
                 },
@@ -1904,11 +1924,26 @@ class IngestPipelineService:
 
     def resolve_pending_dlq_for_completed_frontiers(self) -> list[dict[str, Any]]:
         resolved: list[dict[str, Any]] = []
+        pending_entries = [
+            entry for entry in self.unresolved_dead_letter_entries(tag_filter="retry_exhausted")
+            if entry.event.event_type == "source_ingestion.scheduled_run_failed"
+        ]
+        if not pending_entries:
+            return resolved
         pending_frontier_ids = {
             str(entry.event.payload.get("frontier_id") or "").strip()
-            for entry in self.unresolved_dead_letter_entries(tag_filter="retry_exhausted")
-            if entry.event.event_type == "source_ingestion.scheduled_run_failed"
+            for entry in pending_entries
         }
+        pending_points = {
+            (entry.event.payload.get("connector_id"), self.store._failure_key(entry.event.payload.get("watermark")))
+            for entry in pending_entries
+        }
+        # Include completed successors: a reused DLQ still names the exhausted
+        # original frontier. The persisted claim hash survives success and restart.
+        pending_frontier_ids.update(
+            item.frontier_id for item in self.store.list_frontier(status="done")
+            if (item.connector_id, item.starting_watermark_hash) in pending_points
+        )
         for event_frontier_id in sorted(pending_frontier_ids):
             if not event_frontier_id:
                 continue
@@ -1988,6 +2023,17 @@ class IngestPipelineService:
         schedules = self.schedule_config_store.list_schedules()
         offerings = self.runtime._collector_offerings(self.connector_store.list_configs())
         not_offered = {cid for cid, offering in offerings.items() if offering.get("offered") is False}
+        failure_snapshot = self.store.failure_repeat_snapshot()
+        sweep_watermarks = {
+            sched.connector_id: self.store.get_watermark(sched.connector_id)
+            for sched in schedules
+            if self.store._failure_key(sched.connector_id) in failure_snapshot
+        }
+        cooling = {sched.connector_id for sched in schedules
+                   if (retry_at := self.store.failure_retry_at_from_snapshot(
+                       failure_snapshot, sched.connector_id,
+                       getattr(sweep_watermarks.get(sched.connector_id), "value", None)))
+                   and datetime.fromisoformat(retry_at.replace("Z", "+00:00")) > now}
         enqueued: list[dict[str, Any]] = []
         ran: list[dict[str, Any]] = []
         skipped: list[str] = []
@@ -2012,6 +2058,9 @@ class IngestPipelineService:
         for sched in schedules:
             if exclusive_connector_ids and sched.connector_id not in exclusive_connector_ids:
                 excluded.append(sched.connector_id)
+                continue
+            if sched.connector_id in cooling:
+                skipped.append(sched.connector_id)
                 continue
             if sched.connector_id in not_offered:
                 if hasattr(self.runtime, "record_unoffered_collector_observed_state"):
@@ -2095,7 +2144,7 @@ class IngestPipelineService:
             limit=max_concurrency,
             now=now_iso,
             connector_ids=((exclusive_connector_ids or {c.connector.connector_id for c in self.connector_store.list_configs()})
-                           - not_offered) if not_offered else exclusive_connector_ids or None,
+                           - not_offered - cooling) if not_offered or cooling else exclusive_connector_ids or None,
         )
         for frontier in claimed:
             try:
@@ -2133,7 +2182,7 @@ class IngestPipelineService:
                 if isinstance(item, Mapping)
             }
             claimed_connector_ids = {item.connector_id for item in claimed}
-            for connector_id in sorted(exclusive_connector_ids - accounted_connector_ids - claimed_connector_ids - not_offered):
+            for connector_id in sorted(exclusive_connector_ids - accounted_connector_ids - claimed_connector_ids - not_offered - cooling):
                 failed.append({
                     "connector_id": connector_id,
                     "error": "exclusively selected connector was not runnable",

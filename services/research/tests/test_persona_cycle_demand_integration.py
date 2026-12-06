@@ -703,8 +703,8 @@ def test_open_demand_reconcile_template_search_gate_registration_and_pool_cycle_
     assert attempt_receipt["status"] == "admitted"
     assert attempt_receipt["registration"]["status"] == "approved"
     assert attempt_receipt["registration"]["demand_ref"] == demand_id
-    # the screened template is the gate's two trials (screen variant + entry variant), charged once
-    assert attempt_receipt["family_trial_count"] == 2
+    # default-screened template candidate counts as one family trial (#8483), charged once
+    assert attempt_receipt["family_trial_count"] == 1
 
     assert cycle2["decide"]["kind"] == "admit_trial", (cycle2["decide"], cycle2["orient"])
     assert cycle2["decide"]["candidate_ref"] == artifact_id
