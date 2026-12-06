@@ -1,0 +1,140 @@
+{
+  "schema_version": "pantheon.task_evidence.v1",
+  "task_id": "BFF-DATA-SOURCE-OBSERVATION-AUTHORITY-20261203",
+  "register_class": "RC6",
+  "work_package": "WP6.3 Data sources",
+  "linked_acceptance_tasks": [
+    "DISCOVERY-W1-HOSTED-ACCEPTANCE-20261110",
+    "FE-DATA-SOURCES-UNAVAILABLE-NOT-ZERO-20261120",
+    "SRCM-IMPORT-CONFIGURED-CONNECTORS-AND-REGISTRY-READ-20261120"
+  ],
+  "incident_reference": {
+    "marker": "DEC03_ROOT56_W1_SHARED_SOURCE_AUTHORITY",
+    "hosted_root_run": "47182018543",
+    "hosted_fe_sha": "c3e036c5a1b462a501679b81a518a51c3c15dd82",
+    "hosted_bff_sha": "8090f759484aee1559fc1ffd09168edc09dbe10d",
+    "affected_datasources_blob": "0d7549cec078b74bd3630f6183eb55927c0017ad",
+    "isolated_replay_path": "/tmp/pantheon-delivery-audit-20261201/root56-source-three-view.xa25222m/result.json",
+    "isolated_replay_sha256": "ddb7872e2a5b27f9078aeb2ddddac676074d4b333245138d0362a4b943c95f1c"
+  },
+  "owner": "Antigravity2",
+  "reviewer": "Codex2",
+  "delivery_state": "in_review",
+  "generated_at": "2026-12-03T23:30:00Z",
+  "base_dev_sha": "5295302070e14599e8bd99c94aed03503884ded9",
+  "updated_datasources_blob": "4977dc97e0130b2166eb160abe13f645199896b8",
+  "vm_or_ssh_accessed": false,
+  "hosted_fault_induced": false,
+  "review_reopen_response": {
+    "reopened_head_sha": "6e155fa2e8e0a44330d0847d3a8c84f0c300df85",
+    "reopened_by": "Codex2",
+    "pr_number": 8400,
+    "root_cause": "In test_summary_burst_failure_and_recovery_across_cache_window_never_caches_fabricated_health, the leader released its gate immediately after entering get_source without waiting for all 3 followers to join the same ReadSnapshots in-flight read; because ReadSnapshots never caches unavailable results, a late caller could legitimately start a second owner read (list_sources=2).",
+    "fix_summary": "Synchronized a real 4-request concurrent window in the test fixture by observing all 3 followers binding to the leader's in-flight ReadSnapshots slot before releasing the leader, asserting leader_entered, all_followers_joined, followers_joined==3, and leader_waited_ok==True, and adding an explicit failure-not-cached retry inside the 30 s window before recovery, warm burst, and post-TTL refresh. Production failure eviction in services/control-plane/bff/console_gap/datasources.py (blob 4977dc97e0130b2166eb160abe13f645199896b8) is unchanged.",
+    "dev_sync_commit": "d9b5c2550f7dd9d7abb1c60f8eb5c942e0e85991"
+  },
+  "milestones": {
+    "independent_review": {
+      "status": "pending",
+      "reviewer": "Codex2"
+    },
+    "merged_source": {
+      "status": "pending",
+      "target_branch": "dev"
+    },
+    "hosted_observation": {
+      "status": "pending_post_release_read_only_verification",
+      "plan": "After release serves the merged BFF commit, verify ordinary read-only Data Sources and Control Room rendering without inducing any production failure. Source ingestion owner #8241, collector backfill, and cockpit performance acceptance remain in their own tasks."
+    }
+  },
+  "runtime_budget": {
+    "new_caches": 0,
+    "new_recurring_jobs": 0,
+    "new_emitters": 0,
+    "new_persistent_writers": 0,
+    "new_deployment_gates": 0,
+    "storage_manifest_change_required": false,
+    "summary": "Reuses existing bounded _DATA_SOURCES_SUMMARY_CACHE (16 entries / 2 MiB cap / 30 s TTL) and bounded ThreadPoolExecutor(max_workers=min(6, len)); zero extra lookup fan-out."
+  },
+  "acceptance_coverage": {
+    "ac1_three_view_owner_503_reproduction": {
+      "summary": "Reproduced with existing BFF fixture (one-stale-source + healthy-sibling). On single Source detail 503, full list and compact Control Room summary preserve available rows, mark the affected row unavailable with reason source_observation_unavailable (unless genuinely authoritative embedded observed state exists), degrade the envelope surface, never emit healthy or healthy zero-count summary, and preserve direct detail typed 503 DEPENDENCY_UNAVAILABLE.",
+      "implementation_symbols": [
+        "_has_authoritative_observed",
+        "_unavailable_observed_state",
+        "_unavailable_allowed_actions",
+        "_partial_observation_unavailable_reason"
+      ],
+      "tests": [
+        "services/control-plane/bff/test_management_data_sources_v2.py::test_three_view_owner_detail_503_shows_unavailable_never_healthy_and_preserves_sibling",
+        "services/control-plane/bff/tests/test_bff_management_data_sources_contract.py::test_bff_management_data_sources_v2_partial_owner_failure_contract_and_auth"
+      ]
+    },
+    "ac2_shared_health_and_collector_pause_projection": {
+      "summary": "Reuses discovery_projection.project_source_health via _project_source_health across full list, successful detail (lineage_summary.health + attribution), and compact summary. Surfaces real owner-supplied Collector pause reasons (observed.reasons collector_source_paused*/collector_bundle_paused* or observed.last_run.paused_reason/collector_status=paused) while preserving operator desired_lifecycle, compact 6-key summary shape, secret redaction, read authority, and unchanged healthy/legitimately-degraded sibling controls.",
+      "implementation_symbols": [
+        "_extract_collector_pause_reasons",
+        "_project_source_health",
+        "_extract_freshness_label",
+        "_extract_reason_label",
+        "_project_v2_source_summary_item"
+      ],
+      "tests": [
+        "services/control-plane/bff/test_management_data_sources_v2.py::test_shared_health_projection_surfaces_collector_pause_reason_distinct_from_desired_lifecycle"
+      ]
+    },
+    "ac3_cache_window_burst_failure_and_recovery": {
+      "summary": "Partial observation failure returns tuple tag 'unavailable' with degraded payload so ReadSnapshots.read single-flights synchronized concurrent bursts without caching fabricated or unavailable health; an explicit retry while failing still hits the owner (never cached), recovery inside the 30 s TTL immediately reads live authoritative stale/healthy state, warm burst hits the cache with 0 extra owner calls, and post-TTL refresh reads live state within existing 16-entry / 2 MiB / 30 s limits.",
+      "tests": [
+        "services/control-plane/bff/tests/test_cockpit_data_sources_exclude_test_connectors.py::test_summary_burst_failure_and_recovery_across_cache_window_never_caches_fabricated_health",
+        "services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py::test_data_sources_summary_cache_window_single_flight_and_unavailable_not_cached"
+      ]
+    },
+    "ac4_register_and_scope_separation": {
+      "problem_register_updated": "docs/operations/problem-register.md (RC6 WP6.3 Data sources row, linked to DISCOVERY-W1-HOSTED-ACCEPTANCE-20261110)",
+      "out_of_scope_preserved": [
+        "Source ingestion owner #8241 unchanged",
+        "Existing collector backfill unchanged",
+        "Cockpit performance acceptance unchanged"
+      ]
+    }
+  },
+  "verification": [
+    {
+      "command": "for i in $(seq 1 20); do .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_cockpit_data_sources_exclude_test_connectors.py -k test_summary_burst_failure_and_recovery_across_cache_window_never_caches_fabricated_health || exit 1; done",
+      "exit_code": 0,
+      "summary": "20/20 fresh isolated post-merge runs passed (40/40 including pre-merge batch)"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_management_data_sources_v2.py services/control-plane/bff/tests/test_bff_management_data_sources_contract.py services/control-plane/bff/tests/test_cockpit_data_sources_exclude_test_connectors.py services/control-plane/bff/tests/test_bff_management_gap_003_contract_schema.py services/control-plane/bff/tests/test_management_read_budget.py services/control-plane/bff/tests/test_cockpit_hosted_scale_routes.py services/control-plane/bff/tests/test_bff_discovery_read_surfaces.py -k 'not test_alpha_factory_returns_templates_with_evaluation_metrics'",
+      "exit_code": 0,
+      "summary": "133 passed, 1 deselected, 4 warnings in 93.87s"
+    },
+    {
+      "command": ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_bff_test_architecture.py",
+      "exit_code": 0,
+      "summary": "39 passed, 3 warnings in 51.32s"
+    },
+    {
+      "command": "python3 scripts/ci_test_inventory.py check",
+      "exit_code": 0,
+      "summary": "test inventory ok"
+    },
+    {
+      "command": "python3 scripts/git/diff_budget.py --base origin/dev --head HEAD",
+      "exit_code": 0,
+      "summary": "production +353/-65 net +288; test +683/-0 net +683; docs/evidence within budget"
+    }
+  ],
+  "scoped_artifacts": [
+    "services/control-plane/bff/console_gap/datasources.py",
+    "services/control-plane/bff/test_management_data_sources_v2.py",
+    "services/control-plane/bff/tests/test_bff_management_data_sources_contract.py",
+    "services/control-plane/bff/tests/test_cockpit_data_sources_exclude_test_connectors.py",
+    "docs/operations/problem-register.md",
+    "docs/deployment/evidence/BFF-DATA-SOURCE-OBSERVATION-AUTHORITY-20261203/evidence.json"
+  ],
+  "residual_findings": [
+    "Pre-existing outside task scope: services/control-plane/bff/tests/test_bff_discovery_read_surfaces.py::test_alpha_factory_returns_templates_with_evaluation_metrics errors locally at fixture setup when PANTHEON_TAIWAN_EVAL_DATA_DIR is unset (already documented on origin/dev in ALPHA-TEMPLATE-READ-FAST-20261126 and RC2)."
+  ]
+}

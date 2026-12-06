@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -39,9 +40,17 @@ class _Memory:
 def env(tmp_path, monkeypatch):
     root = (tmp_path / "workspaces").resolve()
     (root / "persona-a").mkdir(parents=True)
+    agents = [{"id": "persona-a", **adapter_main.persona_agent_runtime_policy()}]
+
+    def fake_agent_runner(args):
+        if args[:3] == ["openclaw", "config", "get"]:
+            return subprocess.CompletedProcess(args, 0, json.dumps(agents), "")
+        return subprocess.CompletedProcess(args, 1, "", f"unexpected cli command: {args}")
+
     monkeypatch.setenv("PANTHEON_MEMORY_API_URL", "http://memory.test")
     with patch.multiple(adapter_main, _OPENCLAW_AGENT_WORKSPACE_ROOT=root,
-                        _ASSISTANT_SERVICE_TOKEN="adapter-secret", _ASSISTANT_SERVICE_AUTH_REQUIRED=True):
+                        _ASSISTANT_SERVICE_TOKEN="adapter-secret", _ASSISTANT_SERVICE_AUTH_REQUIRED=True,
+                        _gateway_state_agent_runner=fake_agent_runner):
         yield root, TestClient(adapter_main.app)
 
 
@@ -86,8 +95,11 @@ def test_a_supplied_query_replaces_the_bootstrap_default(env):
 
     with patch("integrations.openclaw.persona_memory_bridge.urllib.request.urlopen", fake_urlopen):
         body = {"persona_id": "persona-a", "workspace_ref": str(root / "persona-a")}
-        client.post(ROUTE, headers=HEADERS, json={**body, "query": "carry 2882"})
-        client.post(ROUTE, headers=HEADERS, json=body)
+        r1 = client.post(ROUTE, headers=HEADERS, json={**body, "query": "carry 2882"})
+        r2 = client.post(ROUTE, headers=HEADERS, json=body)
+    assert r1.status_code == 200, r1.text
+    assert r2.status_code == 200, r2.text
+    assert len(seen) >= 4
     assert all("query=carry+2882" in u and DEFAULT_MEMORY_QUERY.split()[0] not in u for u in seen[:2])
     assert all("query=recent+lessons" in u for u in seen[2:])
 
@@ -190,12 +202,15 @@ def test_one_scope_timing_out_is_partial_not_503(env):
 
 def test_every_scope_failing_is_503(env):
     root, client = env
+    attempted = []
 
     def fake_urlopen(request, timeout):
+        attempted.append(request.full_url)
         raise TimeoutError("timed out")
 
     with patch("integrations.openclaw.persona_memory_bridge.urllib.request.urlopen", fake_urlopen):
         response = client.post(ROUTE, headers=HEADERS, json={
             "persona_id": "persona-a", "workspace_ref": str(root / "persona-a"), "query": "momentum"})
+    assert attempted, "ordinary registered persona should reach Memory API before failing on scope timeouts"
     assert response.status_code == 503
     assert response.json()["error_code"] == "PERSONA_MEMORY_MATERIALIZATION_FAILED"

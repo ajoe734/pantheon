@@ -436,3 +436,469 @@ def test_rw01_read_surface_ports_composition_contract() -> None:
     )
     assert snapshot_response.status_code == 404, snapshot_response.text
 
+
+# --- CONSULT-ORIGINAL-CHAIR-REVIEW-READBACK-20261204 ---
+
+_CC_PERSONA = "persona-6507750312870d03a241"
+_CC_ORIGIN = "mtg-9857b34f04dac356"
+_CC_REVIEW = "mtg-59471efd53feb455"
+_CC_TICKET = "rt-action-2062525f1f69efb40a3dee02571203bc"
+_CC_FOLLOWUP = "rt-action-2bebc64659c5aa1913b5e06bea047e92"
+_CC_MT2_TICKET = "rt-action-ac71eba28b4007b1941a4c4adceab910"
+_OTHER_SUBMITTED = "rt-action-c8c0934c075a98f5d94f4bf7f44faacd"
+_QH_RETURNED = "rt-action-978778a2e816de5292558b64c31fb79e"
+_HY_ACCEPTED = "rt-action-16f4b51de06f6629684a6ab4402dbc5a"
+
+
+def _make_meeting_ticket(
+    *,
+    ticket_id: str,
+    meeting_id: str,
+    meeting_type: str,
+    subject_ref: str,
+    owner: str,
+    action_state: str,
+    revision: int,
+    review_decision: Optional[dict] = None,
+    tenant_id: str = "tenant-dev",
+) -> dict[str, Any]:
+    return {
+        "ticket_id": ticket_id,
+        "action_id": ticket_id,
+        "tenant_id": tenant_id,
+        "title": f"Original meeting work {ticket_id}",
+        "status": "closed" if action_state == "accepted" else "in_progress",
+        "action_state": action_state,
+        "revision": revision,
+        "owner": owner,
+        "assignee": owner,
+        "assignee_kind": "persona",
+        "reviewer_id": "consultation-svc",
+        "required_actor": "consultation-svc" if action_state == "submitted" else owner,
+        "review_decision": review_decision,
+        "evidence_refs": [],
+        "meeting_action": {
+            "meeting_id": meeting_id,
+            "source_action_id": f"src-{ticket_id[-8:]}",
+            "meeting_type": meeting_type,
+            "subject_ref": subject_ref,
+            "assignee_kind": "persona",
+            "deliverable": "research_note",
+            "acceptance_criterion": "Original criterion",
+            "reviewer_id": "consultation-svc",
+            "next_review": "Next same-series meeting",
+        },
+        "created_at": "2026-11-25T10:05:00Z",
+        "updated_at": "2026-12-03T10:08:00Z",
+    }
+
+
+def _real_seven_ticket_set() -> list[dict[str, Any]]:
+    return [
+        _make_meeting_ticket(
+            ticket_id=_CC_TICKET,
+            meeting_id=_CC_ORIGIN,
+            meeting_type="MT-1",
+            subject_ref=f"pool:{_CC_PERSONA}",
+            owner=_CC_PERSONA,
+            action_state="submitted",
+            revision=1,
+        ),
+        _make_meeting_ticket(
+            ticket_id=_CC_FOLLOWUP,
+            meeting_id=_CC_REVIEW,
+            meeting_type="MT-1",
+            subject_ref=f"pool:{_CC_PERSONA}",
+            owner=_CC_PERSONA,
+            action_state="submitted",
+            revision=1,
+        ),
+        _make_meeting_ticket(
+            ticket_id=_CC_MT2_TICKET,
+            meeting_id="mtg-e585f6a827ede4d4",
+            meeting_type="MT-2",
+            subject_ref=f"persona:{_CC_PERSONA}",
+            owner=_CC_PERSONA,
+            action_state="submitted",
+            revision=1,
+        ),
+        _make_meeting_ticket(
+            ticket_id=_OTHER_SUBMITTED,
+            meeting_id="mtg-other-origin",
+            meeting_type="MT-1",
+            subject_ref="pool:persona-other",
+            owner="persona-other",
+            action_state="submitted",
+            revision=1,
+        ),
+        _make_meeting_ticket(
+            ticket_id=_QH_RETURNED,
+            meeting_id="mtg-dab680d691cfab61",
+            meeting_type="MT-1",
+            subject_ref="pool:persona-2448c7053e33ea48da47",
+            owner="persona-2448c7053e33ea48da47",
+            action_state="returned",
+            revision=2,
+            review_decision={
+                "decision": "return",
+                "reason": "Need verified baseline",
+                "review_source": "mtg-1c19d48e07b2e695",
+                "submission_revision": 1,
+            },
+        ),
+        _make_meeting_ticket(
+            ticket_id=_HY_ACCEPTED,
+            meeting_id="mtg-34ee6bcfe9cf8d22",
+            meeting_type="MT-1",
+            subject_ref="pool:persona-ee7112a829d38b9135ac",
+            owner="persona-ee7112a829d38b9135ac",
+            action_state="accepted",
+            revision=4,
+            review_decision={
+                "decision": "accept",
+                "reason": "Meets criterion",
+                "review_source": "mtg-10c3352ec89c3bfd",
+                "submission_revision": 3,
+            },
+        ),
+    ]
+
+
+def test_meeting_linked_research_list_and_single_ticket_failed_chair_review_readback(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import copy
+    from services.consultation import main as consultation_main
+    from services.consultation import meeting_outputs
+    from services.consultation.store import ConsultationStore
+    from services.control_plane.bff.meetings.client import (
+        MeetingsOwnerClient,
+        MeetingsOwnerUnavailableError,
+    )
+    from services.control_plane.bff.meetings.router import create_meetings_router
+    from services.control_plane.bff.research.service import ResearchRouterService
+
+    # 1. Seed a real ConsultationStore (JSONL) with Chengchuan's issuing & reviewing meetings,
+    #    replayed from disk to prove zero migration / zero new writer.
+    consult_dir = tmp_path / "consultation"
+    writer_store = ConsultationStore(str(consult_dir))
+    writer_store.put_meeting(
+        {
+            "meeting_id": _CC_ORIGIN,
+            "tenant_id": "tenant-dev",
+            "meeting_type": "MT-1",
+            "meeting_series": {"meeting_type": "MT-1", "subject_ref": f"pool:{_CC_PERSONA}"},
+            "status": "closed",
+            "outcome": "actions_adopted",
+            "chair_persona_id": _CC_PERSONA,
+            "convened_by": {"kind": "persona", "id": _CC_PERSONA},
+            "participants": [{"persona_id": _CC_PERSONA, "role": "chair"}],
+            "created_at": "2026-11-25T10:00:00Z",
+            "closed_at": "2026-11-25T10:05:00Z",
+            "prior_actions": [],
+            "synthesis": {
+                "outcome": "actions_adopted",
+                "proposals": [],
+                "actions": [{"action_id": _CC_TICKET, "ticket_id": _CC_TICKET, "state": "open"}],
+                "action_reviews": [],
+                "rejected_actions": [],
+            },
+        }
+    )
+    writer_store.put_meeting(
+        {
+            "meeting_id": _CC_REVIEW,
+            "tenant_id": "tenant-dev",
+            "meeting_type": "MT-1",
+            "meeting_series": {"meeting_type": "MT-1", "subject_ref": f"pool:{_CC_PERSONA}"},
+            "status": "closed",
+            "outcome": "actions_adopted",
+            "chair_persona_id": _CC_PERSONA,
+            "convened_by": {"kind": "persona", "id": _CC_PERSONA},
+            "participants": [{"persona_id": _CC_PERSONA, "role": "chair"}],
+            "created_at": "2026-12-03T10:00:00Z",
+            "closed_at": "2026-12-03T10:08:00Z",
+            "prior_actions": [
+                {
+                    "action_id": _CC_TICKET,
+                    "ticket_id": _CC_TICKET,
+                    "meeting_id": _CC_ORIGIN,
+                    "state": "submitted",
+                    "revision": 1,
+                }
+            ],
+            "synthesis": {
+                "outcome": "actions_adopted",
+                "proposals": [],
+                "actions": [{"action_id": _CC_FOLLOWUP, "ticket_id": _CC_FOLLOWUP, "state": "open"}],
+                "action_reviews": [],
+                "rejected_actions": [
+                    {
+                        "action_id": _CC_TICKET,
+                        "reason": "invalid_review_criterion_or_evidence",
+                        "detail": "criterion_changed",
+                    }
+                ],
+                "dissent_memo_id": "mem-5947-dissent",
+            },
+        }
+    )
+    replayed_store = ConsultationStore(str(consult_dir))
+    monkeypatch.setenv("CONSULTATION_AUTH_REQUIRED", "true")
+    monkeypatch.setenv("CONSULTATION_SERVICE_TOKEN", "consult-svc-token")
+    monkeypatch.setattr(consultation_main, "store", replayed_store)
+    consult_tc = TestClient(consultation_main.app)
+
+    tickets_by_id = {t["ticket_id"]: t for t in _real_seven_ticket_set()}
+    monkeypatch.setattr(
+        meeting_outputs,
+        "read_action_status",
+        lambda tenant, tid, **kw: (
+            {
+                "status": "ok",
+                "ticket": {
+                    "action_id": tickets_by_id[tid]["ticket_id"],
+                    "ticket_id": tickets_by_id[tid]["ticket_id"],
+                    "meeting_id": tickets_by_id[tid]["meeting_action"]["meeting_id"],
+                    "state": tickets_by_id[tid]["action_state"],
+                    "revision": tickets_by_id[tid]["revision"],
+                    "review_decision": tickets_by_id[tid]["review_decision"],
+                },
+            }
+            if tid in tickets_by_id
+            else {"status": "unavailable", "reason": "not_found"}
+        ),
+    )
+
+    lookup_calls: list[tuple[str, list[dict[str, Any]]]] = []
+    outage_mode = {"fail": False}
+
+    def _real_consult_batch_lookup(tenant_id: str, keys: list[dict[str, Any]]) -> dict[str, Any]:
+        lookup_calls.append((tenant_id, copy.deepcopy(keys)))
+        if outage_mode["fail"]:
+            raise MeetingsOwnerUnavailableError("consultation_owner_unavailable")
+        resp = consult_tc.post(
+            "/api/consult/meetings/action-review-failures/lookup",
+            json={"items": keys},
+            headers={
+                "Authorization": "Bearer consult-svc-token",
+                "X-Pantheon-Tenant-Id": tenant_id,
+                "X-Pantheon-Service-Actor": "bff:research-tickets",
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        return resp.json()
+
+    page_rows = {"items": list(tickets_by_id.values())}
+
+    class _LinkedPort(_TicketPortDouble):
+        def list_research_ticket_page(self, **_kw):
+            return {
+                "data": copy.deepcopy(page_rows["items"]),
+                "page_info": {"next_page_token": None, "total": len(page_rows["items"])},
+            }
+
+        def get_research_ticket(self, ticket_id: str, **_kw):
+            row = tickets_by_id.get(ticket_id)
+            return copy.deepcopy(row) if row is not None else None
+
+    port = _LinkedPort({}, source="service_client")
+    service = ResearchRouterService(
+        port_getter=lambda: port,
+        utc_now=lambda: "2026-12-04T17:15:00Z",
+        snapshot_meta=lambda stamp, **kw: {"snapshot_at": stamp, **kw},
+        page_slice=lambda items, token=None, size=20: (list(items[:size]), None),
+        failed_chair_review_reader=_real_consult_batch_lookup,
+    )
+    app = create_research_test_app(port, service=service)
+    research_tc = TestClient(app)
+
+    expected_ref = {
+        "action_id": _CC_TICKET,
+        "origin_meeting_id": _CC_ORIGIN,
+        "reviewing_meeting_id": _CC_REVIEW,
+        "reviewing_meeting_href": f"/management/meetings/{_CC_REVIEW}?action={_CC_TICKET}",
+        "submitted_revision": 1,
+        "reason": "invalid_review_criterion_or_evidence",
+        "detail": "criterion_changed",
+        "reviewed_at": "2026-12-03T10:08:00Z",
+    }
+
+    # 2. Linked Research list: exactly 1 bounded batch lookup with ONLY the 4 visible submitted keys.
+    list_resp = research_tc.get(
+        "/api/v1/research/tickets?meeting_linked=true&page_size=20",
+        headers={"Authorization": OPERATOR_AUTH},
+    )
+    assert list_resp.status_code == 200, list_resp.text
+    list_body = list_resp.json()
+    assert len(lookup_calls) == 1
+    assert lookup_calls[0][0] == "tenant-dev"
+    assert {k["action_id"] for k in lookup_calls[0][1]} == {
+        _CC_TICKET,
+        _CC_FOLLOWUP,
+        _CC_MT2_TICKET,
+        _OTHER_SUBMITTED,
+    }
+    by_tid = {row["ticket_id"]: row for row in list_body["data"]}
+    assert by_tid[_CC_TICKET]["last_failed_chair_review"] == expected_ref
+    assert by_tid[_CC_TICKET]["action_state"] == "submitted"
+    assert by_tid[_CC_TICKET]["review_decision"] is None
+    for other_tid in (_CC_FOLLOWUP, _CC_MT2_TICKET, _OTHER_SUBMITTED, _QH_RETURNED, _HY_ACCEPTED):
+        assert "last_failed_chair_review" not in by_tid[other_tid]
+    assert list_body["meta"]["surfaces"]["chair_review_readback"]["status"] == "ok"
+
+    # 3. Single original ticket returns the exact same reference.
+    lookup_calls.clear()
+    single_resp = research_tc.get(
+        f"/api/v1/research/tickets/{_CC_TICKET}",
+        headers={"Authorization": OPERATOR_AUTH},
+    )
+    assert single_resp.status_code == 200, single_resp.text
+    single_body = single_resp.json()
+    assert single_body["last_failed_chair_review"] == expected_ref
+    assert single_body["action_state"] == "submitted"
+    assert len(lookup_calls) == 1
+
+    # 4. Cross-check original meeting and reviewing meeting via real Consultation + BFF meetings router:
+    #    all 4 caller paths return the byte-identical last_failed_chair_review object!
+    class _ConsultBridgeClient:
+        def __init__(self, tenant_id: str, actor_id: str):
+            self.tenant_id = tenant_id
+            self.actor_id = actor_id
+
+        def get_meeting(self, meeting_id: str):
+            r = consult_tc.get(
+                f"/api/consult/meetings/{meeting_id}",
+                headers={
+                    "Authorization": "Bearer consult-svc-token",
+                    "X-Pantheon-Tenant-Id": self.tenant_id,
+                    "X-Pantheon-Service-Actor": f"bff:{self.actor_id}",
+                },
+            )
+            assert r.status_code == 200, r.text
+            return r.json()
+
+    meetings_app = FastAPI()
+    meetings_app.include_router(
+        create_meetings_router(
+            extract_identity=lambda _auth, **_kw: SimpleNamespace(
+                operator_id="op-dev",
+                roles=["operator"],
+                tenant_id="tenant-dev",
+                claims={"sub": "op-dev", "tenant_id": "tenant-dev"},
+            ),
+            require_read_role=lambda _id: None,
+            utc_now=lambda: "2026-12-04T17:15:00Z",
+            client_factory=lambda tenant_id, actor_id: _ConsultBridgeClient(tenant_id, actor_id),
+        )
+    )
+    meetings_tc = TestClient(meetings_app)
+    origin_ref = meetings_tc.get(f"/bff/management/meetings/{_CC_ORIGIN}").json()["actions"][0]["last_failed_chair_review"]
+    review_ref = meetings_tc.get(f"/bff/management/meetings/{_CC_REVIEW}").json()["prior_actions"][0]["last_failed_chair_review"]
+    assert by_tid[_CC_TICKET]["last_failed_chair_review"] == single_body["last_failed_chair_review"] == origin_ref == review_ref == expected_ref
+
+    # 5. Empty or ineligible pages (returned/accepted only) make ZERO Consultation lookups.
+    lookup_calls.clear()
+    page_rows["items"] = []
+    assert research_tc.get(
+        "/api/v1/research/tickets?meeting_linked=true", headers={"Authorization": OPERATOR_AUTH}
+    ).status_code == 200
+    assert lookup_calls == []
+
+    page_rows["items"] = [tickets_by_id[_QH_RETURNED], tickets_by_id[_HY_ACCEPTED]]
+    inelig = research_tc.get(
+        "/api/v1/research/tickets?meeting_linked=true", headers={"Authorization": OPERATOR_AUTH}
+    )
+    assert inelig.status_code == 200
+    assert lookup_calls == []
+    assert "chair_review_readback" not in inelig.json()["meta"]["surfaces"]
+
+    # Single ineligible ticket (returned / accepted) makes ZERO Consultation lookups.
+    assert research_tc.get(
+        f"/api/v1/research/tickets/{_QH_RETURNED}", headers={"Authorization": OPERATOR_AUTH}
+    ).status_code == 200
+    assert lookup_calls == []
+
+    # 6. Older failure followed by new submitted revision (rev 2) -> no failed-review ref attached.
+    tickets_by_id[_CC_TICKET]["revision"] = 2
+    page_rows["items"] = [tickets_by_id[_CC_TICKET]]
+    rev2_list = research_tc.get(
+        "/api/v1/research/tickets?meeting_linked=true", headers={"Authorization": OPERATOR_AUTH}
+    ).json()
+    assert "last_failed_chair_review" not in rev2_list["data"][0]
+    rev2_single = research_tc.get(
+        f"/api/v1/research/tickets/{_CC_TICKET}", headers={"Authorization": OPERATOR_AUTH}
+    ).json()
+    assert "last_failed_chair_review" not in rev2_single
+    tickets_by_id[_CC_TICKET]["revision"] = 1
+
+    # 7. Consultation outage leaves tickets usable (HTTP 200) and reports unavailable surface (never claims none).
+    outage_mode["fail"] = True
+    out_list = research_tc.get(
+        "/api/v1/research/tickets?meeting_linked=true", headers={"Authorization": OPERATOR_AUTH}
+    )
+    assert out_list.status_code == 200, out_list.text
+    out_list_body = out_list.json()
+    assert out_list_body["data"][0]["ticket_id"] == _CC_TICKET
+    assert out_list_body["data"][0]["action_state"] == "submitted"
+    assert "last_failed_chair_review" not in out_list_body["data"][0]
+    assert out_list_body["meta"]["surfaces"]["chair_review_readback"]["status"] == "unavailable"
+
+    out_single = research_tc.get(
+        f"/api/v1/research/tickets/{_CC_TICKET}", headers={"Authorization": OPERATOR_AUTH}
+    )
+    assert out_single.status_code == 200, out_single.text
+    out_single_body = out_single.json()
+    assert out_single_body["ticket_id"] == _CC_TICKET
+    assert "last_failed_chair_review" not in out_single_body
+    assert out_single_body["meta"]["surfaces"]["chair_review_readback"]["status"] == "unavailable"
+
+    # 8. Default MeetingsOwnerClient path is used when failed_chair_review_reader is omitted and fails open if unconfigured.
+    monkeypatch.delenv("PANTHEON_CONSULTATION_API_URL", raising=False)
+    monkeypatch.delenv("PANTHEON_CONSULTATION_SERVICE_URL", raising=False)
+    default_service = ResearchRouterService(
+        port_getter=lambda: port,
+        utc_now=lambda: "2026-12-04T17:15:00Z",
+        snapshot_meta=lambda stamp, **kw: {"snapshot_at": stamp, **kw},
+        page_slice=lambda items, token=None, size=20: (list(items[:size]), None),
+    )
+    default_tc = TestClient(create_research_test_app(port, service=default_service))
+    unconf = default_tc.get(
+        f"/api/v1/research/tickets/{_CC_TICKET}", headers={"Authorization": OPERATOR_AUTH}
+    )
+    assert unconf.status_code == 200, unconf.text
+    assert unconf.json()["meta"]["surfaces"]["chair_review_readback"]["reason"] == "consultation_owner_unconfigured"
+
+    # 9. Ambiguous/missing binding or spoofed last_failed_chair_review on a ticket never supplies a ref or calls Consultation.
+    outage_mode["fail"] = False
+    lookup_calls.clear()
+    ambig_ticket = copy.deepcopy(tickets_by_id[_CC_TICKET])
+    ambig_ticket["meeting_action"].pop("subject_ref", None)
+    ambig_ticket["last_failed_chair_review"] = dict(expected_ref)
+    page_rows["items"] = [ambig_ticket]
+    ambig_resp = research_tc.get(
+        "/api/v1/research/tickets?meeting_linked=true", headers={"Authorization": OPERATOR_AUTH}
+    )
+    assert ambig_resp.status_code == 200, ambig_resp.text
+    assert ambig_resp.json()["data"][0]["ticket_id"] == _CC_TICKET
+    assert "last_failed_chair_review" not in ambig_resp.json()["data"][0]
+    assert lookup_calls == []
+
+    # 10. Viewer access: authorized viewer receives readback only for tickets Research returned;
+    #     Research 403/404 makes zero Consultation lookups.
+    viewer_auth = "Bearer test-viewer:viewer"
+    page_rows["items"] = [tickets_by_id[_CC_TICKET]]
+    v_list = research_tc.get(
+        "/api/v1/research/tickets?meeting_linked=true", headers={"Authorization": viewer_auth}
+    )
+    assert v_list.status_code == 200, v_list.text
+    assert v_list.json()["data"][0]["last_failed_chair_review"] == expected_ref
+    assert len(lookup_calls) == 1
+
+    lookup_calls.clear()
+    assert research_tc.get(
+        "/api/v1/research/tickets/rt-action-not-visible", headers={"Authorization": viewer_auth}
+    ).status_code == 404
+    assert lookup_calls == []
+

@@ -1,0 +1,61 @@
+{
+  "task": "PAPER-POOL-DRAWDOWN-LADDER-20261205",
+  "root_cause_class": "RC2",
+  "phase": "2 of SD_PAPER_RISK_MANAGEMENT_2026-11-24 section 5 (section 7 of the SD records the implementation decisions)",
+  "status": {
+    "merged": false,
+    "deployed": false,
+    "accepted": false,
+    "note": "Implemented and tested on the task branch only. Deployed requires hosted to serve this commit and the three pools to carry the new policy; accepted requires the probe to exit 0 on hosted after the policies are rebound and the next post-close snapshot is written. Neither has happened; nothing here claims it."
+  },
+  "defect": "Hosted pool policies had no drawdown_actions, paper_runtime never passed drawdown_pct to the evaluator, drafts and validation had no drawdown thresholds, and the snapshot nulled drawdown_limit and ladder_state, so pool health drawdown_utilisation stayed unknown and admission would still fail with risk_budget_observations_missing after 20 days.",
+  "fix": [
+    "services/capital/risk_policy.py: DEFAULT_PROFILE_OUTER_BOUNDS gains drawdown_warn 0.05 and drawdown_risk_off 0.10 (operator decision 2026-11-24; the four existing numbers are unchanged); validate_drafted_pool_risk_policy requires both thresholds (risk_policy_draft_missing_limit:drawdown_actions), warn < risk_off, positive, a fraction (5 is refused), inside the bounds; compare_risk_policies treats drawdown_actions as a max-type limit (added or lowered = reduce, removed or raised = increase); _check_drawdown never refuses a pure order_reduce; the paper activation fact check no longer demands drawdown_pct (canary and live still do); drawdown_ladder_step is the deterministic ladder (no LLM, clock or randomness); _caller_is_risk_reducing_order_gate also recognises the renamed inner gate frame",
+    "services/governance/paper_approval_scope.py: mirrored bounds and the paper gate candidate check (risk_policy_candidate_failure) now verify drawdown_actions inside the bounds",
+    "services/persona/risk_policy_draft.py: the risk officer prompt states drawdown_actions as fractions of peak equity with the unit example and the bound; the draft carries and validates it; a unit-confused draft is refused by validation and retried once by the existing retry",
+    "services/execution/lean_runtime/paper_runtime.py: ladder state stored in the existing paper performance ledger file (survives restart and binding replacement, also on the recovery path); advanced at every order gate and every valuation; drawdown_pct passed to RiskPolicyEvaluationContext; halved = opening or increasing orders sized against 0.5 x gross_limit and max_leverage (resized at submission, reason drawdown_halved_budget, refused with drawdown_halved_budget_exhausted when no lot fits); reduce_only = every opening or increasing order refused with drawdown_risk_off; pure reducing or closing orders pass in every state; evidence keeps the bound policy digest, not the halved copy's",
+    "services/telemetry/pool_risk_snapshot.py: drawdown_warn_limit recorded, ladder_state replayed from the retained rows with the same step function, peak resets when a new policy version clears reduce_only, one pool_drawdown_ladder_transition event per state change (pool, from, to, drawdown_pct, thresholds, peak_equity, as_of) emitted once and at most once per pool per trading day, drawdown_limit and drawdown_utilisation known so pool_observations carry drawdown_limit",
+    "acceptance/probes/paper-pool-drawdown-ladder: read-only in-container probe (compose service paper-signal-producer), no arguments, exit 0/1/77, prints only per-pool status codes",
+    "docs/operations/storage-manifest.json: runtime budget for the ladder state; snapshot row growth note",
+    "docs/04/pantheon_paper_risk_management_2026-11-24/SD_PAPER_RISK_MANAGEMENT_2026-11-24.md: section 7"
+  ],
+  "tests": {
+    "services/capital/test_risk_policy.py": "40 passed: bounds keys, validation refusals with readable reasons, compare direction, ladder step sequence (halved, 97.5% recovery, reduce_only needs a new policy version and resets the peak), evaluator never refuses an order_reduce on drawdown",
+    "services/persona/test_risk_policy_draft.py": "33 passed incl. prompt unit text and the unit-confused (5 / 10) draft retried once",
+    "services/telemetry/test_pool_risk_snapshot.py": "23 passed incl. ladder states, utilisation, policy-version clear, replay and out-of-order convergence with one event per change, pool health drawdown_utilisation known at 20 rows",
+    "services/execution/lean_runtime/test_paper_runtime.py": "TestPaperPoolDrawdownLadder (7): normal, halved resize with reason, halved budget exhausted, reduce_only refusal, close legs pass in every state, restart and policy-version clear, replay of the three hosted book shapes; PaperAccountCarryTest extended: ladder survives a binding replacement",
+    "scripts/test_dev_acceptance_stage.py": "78 passed with the new container probe declared",
+    "acceptance/test_paper_pool_drawdown_ladder.py": "28 passed",
+    "services/control-plane/bff (coordinator, renewal, gate real chain, trader paper book)": "fixtures updated to carry drawdown_actions; 150 + 6 + 14 + 27 + 13 passed"
+  },
+  "replay_fixture_caveat": "Acceptance 8 asks for the current hosted books as fixtures. The book shapes (Qinghe 2330 x6, Chengchuan 2317 x45, Hengyue flat) are replayed through the real EvaluateOrderRiskGate / SubmitTaiwanBrokerOrder, but the exact hosted cash, marks and equity of 2026-12-04 are not readable from a worker worktree; the test uses a 100,000 TWD budget with 2330 marked 1,000 and 2317 marked 221 and a seeded peak. Replace the three constants with the hosted capture when it is attached.",
+  "runtime_budget": {
+    "new_recurring_job": false,
+    "snapshot_row": "+drawdown_warn_limit and ladder_state filled (about +60 B per row); existing 400-trading-day cap",
+    "transition_events": "at most one per pool per trading day (snapshot rows are one per day; runtime log line is also once per day)",
+    "persisted_ladder_state": "writer PaperExecutionAlgorithm._persist_state (existing atomic ledger write); cadence only on change; about 230 B x 3 pools; 0 B/day growth; replaced in place; registered in docs/operations/storage-manifest.json"
+  },
+  "existing_pools": {
+    "paths": [
+      "rp-pool-persona-paper-06d4775a9b6a8f63b311",
+      "rp-pool-persona-paper-039ad01f8bcd2b4aa466",
+      "rp-pool-persona-paper-a81b4fd15944698341aa"
+    ],
+    "mechanism": "These v2.0 policies carry no drawdown_actions, so they no longer validate; the existing renewal pass (reconcile_paper_risk_policy_renewal) reports redraft_requested and runs repair_paper_pool_risk_policy: risk officer redraft -> validate_drafted_pool_risk_policy -> paper automatic gate -> capital write. No hand-written policy and no new job.",
+    "coordinator_command_after_deploy": "POST /bff/personas/{persona_id}/provisioning/paper-capital/risk-policy (operator identity, existing PaperPoolRiskPolicyRepairRequest body) per persona when the renewal pass has not yet picked a pool up",
+    "new_policy_versions_digests_approvals": "pending: recorded here after the redraft runs on hosted"
+  },
+  "pending_for_deployed_and_accepted": [
+    "merge, then hosted serves this commit",
+    "three pools rebound to redrafted policies carrying drawdown_actions (record the three new versions, digests and approval ids here)",
+    "next post-close snapshot written; run acceptance/probes/paper-pool-drawdown-ladder on hosted and record exit 0"
+  ],
+  "residuals": [
+    "automatic redraft on a ladder change and the weekly redraft (phase 3 PAPER-RISK-OFFICER-PERIODIC-REDRAFT)",
+    "volatility targeting (SD Q3)",
+    "canary and live (Risk Owner): warn keeps its warning-only meaning there",
+    "halved recovery adds a guard beyond Q1 text: drawdown must also be back under warn so a warn tighter than 2.5% cannot flap; recorded in SD section 7",
+    "snapshot ladder_state is replayed from daily closes; the runtime ladder also reacts intraday, so the intraday state can lead the daily row"
+  ],
+  "review_independence_exception": "reviewer Codex differs in family from owner Claude; the supervisor may substitute another different-family reviewer"
+}

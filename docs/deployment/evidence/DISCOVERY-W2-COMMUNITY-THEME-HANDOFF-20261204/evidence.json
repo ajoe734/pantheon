@@ -1,0 +1,172 @@
+{
+  "task_id": "DISCOVERY-W2-COMMUNITY-THEME-HANDOFF-20261204",
+  "owner": "Antigravity2",
+  "reviewer": "Codex",
+  "delivery_state": "source and offline verification ready for independent review; not merged, deployed, or accepted",
+  "problem_register_row": "Discovery W2 community theme handoff missing between verified social intake and L2 community_theme consumer (RC2 Discovery W2, SD §8.2/§8.5; docs/operations/problem-register.md)",
+  "ownership_and_scope_recheck": {
+    "base_commit": "3e3795c610c0f691399ecfef6e462b2076b4b4ae (origin/dev)",
+    "sole_existing_source_owner": "services/source_ingestion/connectors/collector_bundle.py",
+    "live_tasks_naming_collector_bundle": [
+      "COLLECTOR-INTAKE-RESOLVED-PARTIAL-CONTINUATION-20261202 (functional=done merged PR #8256, hosted=external_wait)",
+      "SOURCE-TW-CORPORATE-ACTION-REFERENCE-PRICES-20261202 (functional=done merged PR #8298, hosted=in_progress)"
+    ],
+    "prior_hosted_verification_references": {
+      "root_run": "47274656383",
+      "bff_sha": "0f3c8acc0115b93596de5f14e6fa1817aa5e8ed5",
+      "preprovider_social_denials": "16 current tenant-dev social samples across collector-tw-instagram-popular (1), collector-tw-ptt-stock (5), collector-tw-threads (5), and collector-youtube-finance (5) stopped with no_hypothesis:not_extractable_record_kind before any provider call; 0 retained community_theme or social_post cards",
+      "retained_non_social_cards": "2 paper and 2 news examples with 19 exact persisted quote spans against owner text"
+    }
+  },
+  "implementation_summary": {
+    "files_changed": [
+      "services/source_ingestion/connectors/collector_bundle.py",
+      "services/source_ingestion/tests/test_collector_bundle_connector.py",
+      "services/source_ingestion/tests/test_hypothesis_extraction.py",
+      "docs/operations/problem-register.md",
+      "docs/operations/storage-manifest.json",
+      "docs/deployment/evidence/DISCOVERY-W2-COMMUNITY-THEME-HANDOFF-20261204/evidence.json"
+    ],
+    "producer_boundary": "CollectorBundleAdapter._pull_ordered and _plan_governed_features/_commit_governed_features now derive closed-week (Asia/Taipei Monday..Sunday ISO week) bounded extractive community_theme SourceRecords (source_type=social, record_kind=community_theme, kind=theme_digest, origin=community_theme) per (tenant_id, platform, week) using existing community_ledger.jsonl (kind=theme_post) and community_emitted.jsonl (kind=community_theme).",
+    "preserved_boundaries": [
+      "Normalized daily tw_community_daily features and governed_feature_records() output remain unchanged.",
+      "Ordinary raw social posts keep no record_kind and remain denied pre-adapter with no_hypothesis:not_extractable_record_kind.",
+      "COLLECTOR_COMMUNITY_TEST_VOLUME = 50, source-only egress allowlist, L2 deny-all agent (no tools), daily 400-call cap, and unique deferred acknowledgement (CollectorDelivery) are unchanged.",
+      "No external provider call, no host/VM/SSH/deploy action, no collector change, no new scheduler, no new endpoint, and no new persistent store."
+    ],
+    "enforced_controls": {
+      "closed_week_availability": "Asia/Taipei ISO week close (Monday 00:00 Asia/Taipei = Sunday 16:00:00Z); available_time = max(max(_known_at(post)), week_close) <= now; never emitted while week is open or while bundle/week has partial/paused/unconsumed entries.",
+      "once_per_closed_week_emission": "Deduplicated strictly by (marker_symbol, iso_week) across _read_theme_markers, community_theme_rows_from_ledger, _FeaturePlan.is_theme_acked, _persist_theme_ledger_and_markers, and _compact_community_theme_emitted. Strictly at most 1 persisted community_theme marker and SourceRecord per (tenant_id, platform, closed ISO week); late arrivals for an already-emitted week still update daily tw_community_daily PIT features and raw social intake without re-emitting that week's theme digest or retaining dead theme_post text.",
+      "author_dominance_and_bounds": "Reuses _community_post_weights (COMMUNITY_AUTHOR_DOMINANCE_SHARE = 0.5) plus per-author cap COMMUNITY_THEME_MAX_POSTS_PER_AUTHOR = 2, max posts COMMUNITY_THEME_MAX_POSTS = 8, title <= 120 chars, excerpt <= 280 chars, body <= 4000 chars.",
+      "privacy_masking_and_retention": "Hashed authors only (aggregate:<sha256> on theme record, no raw handles in ledger or body), deterministic finance relevance + explain_redaction_matches(..., public_external_text=True) exclusion of PII/credentials/broker refs/private markers, SD §6.4 90-day text retention (COMMUNITY_THEME_RETENTION_DAYS = 90), license_scope/terms_ref/robots_decision/attribution preserved with redistribution_allowed=false and direct_execution_allowed=false.",
+      "tenant_and_platform_isolation": "Scoped per-connector state dir plus explicit (tenant_id, platform, week_id) grouping, key prefix, marker symbol, and source_id.",
+      "partial_and_unacknowledged_controls": "Partial and paused bundles excluded; deferred_collector_acknowledgement() writes nothing until acknowledge() and ignores persisted!=True ledger/marker entries."
+    }
+  },
+  "runtime_budget": {
+    "new_writers": 0,
+    "new_jobs": 0,
+    "new_schedulers": 0,
+    "new_endpoints": 0,
+    "new_stores": 0,
+    "cadence": "No new cadence; executes inside existing social collector pulls (3x 6h + 2x 24h) and emits at most 1 weekly community_theme SourceRecord per platform per closed ISO week.",
+    "measured_offline_captured_fixture": {
+      "fixture": "services/source_ingestion/tests/fixtures/collector_intake_20261128.json",
+      "collector-tw-instagram-popular": {
+        "theme_post_lines": 11,
+        "theme_post_bytes": 15487,
+        "avg_theme_post_bytes": 1407.9,
+        "theme_emitted_lines": 1,
+        "theme_emitted_bytes": 222,
+        "theme_records": 1,
+        "theme_record_json_bytes": [10144],
+        "theme_body_chars": [1206],
+        "weeks": ["2026-W48"]
+      },
+      "collector-tw-ptt-stock": {
+        "theme_post_lines": 11,
+        "theme_post_bytes": 13230,
+        "avg_theme_post_bytes": 1202.7,
+        "theme_emitted_lines": 2,
+        "theme_emitted_bytes": 432,
+        "theme_records": 2,
+        "theme_record_json_bytes": [8525, 6034],
+        "theme_body_chars": [937, 632],
+        "weeks": ["2026-W47", "2026-W48"]
+      },
+      "collector-tw-threads": {
+        "theme_post_lines": 20,
+        "theme_post_bytes": 31548,
+        "avg_theme_post_bytes": 1577.4,
+        "theme_emitted_lines": 2,
+        "theme_emitted_bytes": 440,
+        "theme_records": 2,
+        "theme_record_json_bytes": [8083, 11420],
+        "theme_body_chars": [1235, 1894],
+        "weeks": ["2026-W46", "2026-W48"]
+      }
+    },
+    "affected_existing_writers": {
+      "community_ledger.jsonl": {
+        "measured_avg_bytes_per_theme_post": 1434.9,
+        "hosted_scale_growth_per_day": "~70-215 KB/day across 5 social connectors (~10-30 unique finance-relevant posts/connector/day at COLLECTOR_COMMUNITY_TEST_VOLUME=50) before 90-day steady-state compaction",
+        "cap": "COMMUNITY_THEME_RETENTION_DAYS = 90 and COMMUNITY_THEME_MAX_LEDGER_POSTS = 2000 per connector (<= ~3.0 MB/connector, <= ~15 MB across 5 connectors)",
+        "cleanup": "Atomic compaction in _compact_community_theme_ledger runs on every social connector acknowledgement/commit when community_ledger.jsonl exists (including empty/no-new-input acknowledgements, skipping rewrite when nothing is expired/duplicated/over-cap), pruning >90-day theme_post entries and excess oldest theme_post entries while preserving daily-feature entries untouched"
+      },
+      "community_emitted.jsonl": {
+        "measured_avg_bytes_per_theme_marker": 218.8,
+        "hosted_scale_growth_per_day": "<= 5 markers/week across 5 social connectors (~1,094 B/week, ~156 B/day, ~57 KB/year)",
+        "cap": "Deduplicated once per (marker_symbol, iso_week) and capped at COMMUNITY_THEME_MAX_EMITTED_MARKERS = 520 per connector (~10 years of weekly markers, <= ~115 KB/connector, <= ~575 KB across 5 connectors)",
+        "cleanup": "Atomic write-time compaction in _compact_community_theme_emitted deduplicates by (marker_symbol, iso_week) (preferring persisted=True) and retains newest 520 community_theme markers while preserving daily-feature markers untouched"
+      },
+      "downstream_existing_stores": {
+        "stores": "collector_social_posts keyed store (20 MB/day budget, 365-day retention), source_ingest.source_evidence, distillation_job_queue.sqlite3",
+        "hosted_scale_delta": "<= 5 weekly community_theme SourceRecords/week (~6.0-11.4 KB each, ~40-60 KB/week, ~6-9 KB/day) and <= 5 L2 extraction jobs/week vs 400/day cap"
+      }
+    }
+  },
+  "review_rework": [
+    {
+      "reopened_head": "43f001b1e5ad8cb8e419fef2e7c5deb9338e0cc0",
+      "finding": "P1 (Codex): _persist_theme_ledger_and_markers gated _compact_community_theme_ledger on (fresh_theme_entries or selected_themes), leaving >90-day theme_post excerpts physically in community_ledger.jsonl on deferred empty/no-new-input acknowledgements.",
+      "fix": "Removed the (fresh_theme_entries or selected_themes) gate in CollectorBundleAdapter._persist_theme_ledger_and_markers so _compact_community_theme_ledger runs whenever community_ledger.jsonl exists on social connector acknowledgements/commits (including empty/no-new-input acknowledgements), retaining the single owner ack/cleanup, selection, daily-feature, and emitter authority; _compact_community_theme_ledger remains a no-rewrite no-op when nothing is expired/duplicated/over-cap and preserves daily rows verbatim.",
+      "regression_test": "services/source_ingestion/tests/test_collector_bundle_connector.py::test_weekly_community_theme_deferred_empty_input_ack_prunes_expired_preserves_daily"
+    },
+    {
+      "reopened_head": "d87fb949cb828c7b5fe25491301e76faf00cd526",
+      "finding": "P2 (Codex): storage-manifest.json and evidence.json promised at most one community_theme marker/SourceRecord per platform/closed ISO week (<=5/week, ~10 years for 520 markers), but collector_bundle.py deduplicated theme markers by (marker_symbol, week, step/content_hash), allowing late-arriving posts for an already-emitted week to re-emit the same source_id and write additional community_theme markers.",
+      "fix": "Enforced strictly once-per-closed-week emission keyed by (marker_symbol, iso_week) across _read_theme_markers, community_theme_rows_from_ledger, _FeaturePlan.is_theme_acked, _persist_theme_ledger_and_markers, and _compact_community_theme_emitted (plus skipping dead theme_post retention in _plan_governed_features for already-emitted weeks). Preserves daily tw_community_daily PIT revisions, raw social intake, sole deferred acknowledgement authority, and subsequent closed-week emissions; aligned storage-manifest.json, problem-register.md, and evidence.json.",
+      "regression_test": "services/source_ingestion/tests/test_collector_bundle_connector.py::test_weekly_community_theme_late_arrival_once_per_week_preserves_daily_pit_and_ack"
+    }
+  ],
+  "baseline_refresh": {
+    "reason": "DEC04_AGORA_BASELINE_REFRESH_AFTER_EXACT_CI_RED",
+    "prior_approved_head": "ee7d0806efee3da17cf93aa1f4b4cc7245c39479",
+    "prior_base_commit": "9a93a991e35404be1baeb18b7304736506ed10e5",
+    "merge_commit": "8b036e3b7367246319ecaaed6b4e0d3af010ec35",
+    "new_base_commit": "3e3795c610c0f691399ecfef6e462b2076b4b4ae",
+    "ci_failure": "PR #8437 at ee7d0806efee3da17cf93aa1f4b4cc7245c39479 failed required Test sweep shard 0 (run 47359390604 job 145148516200) on two unmodified dev fixture assertions in services/control-plane/bff/tests/test_agora_servant_revisions_and_report.py (blob 9c0fe0d6d043c18ae1250e6ec079873a90a0e848)",
+    "shared_fix_incorporated": "Merged origin/dev 3e3795c610c0f691399ecfef6e462b2076b4b4ae carrying PR #8444 (test_agora_servant_revisions_and_report.py matches origin/dev blob b4fcf52c7d6b7712da3962216635f30b1288886e with zero branch diff)",
+    "source_diff_preserved": "Zero changes to collector_bundle.py, test_collector_bundle_connector.py, test_hypothesis_extraction.py, storage-manifest.json, or the W2 row in problem-register.md relative to approved head ee7d0806efee3da17cf93aa1f4b4cc7245c39479 (production +862/-26 net +836; test +994/-0 net +994); only this frozen evidence manifest was refreshed."
+  },
+  "validation": {
+    "mode": "offline_only",
+    "batches": [
+      {
+        "command": "python3 scripts/dev/provision_python_distribution.py --check-only && .venv-pantheon/bin/python3 scripts/check_storage_manifest.py && git diff --check origin/dev..HEAD",
+        "exit_status": 0,
+        "result": "passed; provisioned interpreter verified from foreign cwd; storage manifest 389 entries, 0 failures, 4 waivers, 0 new writers; git diff --check clean"
+      },
+      {
+        "command": "timeout 120s .venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_agora_servant_revisions_and_report.py",
+        "exit_status": 0,
+        "result": "13 passed, 3 warnings in 14.39s (confirms merged #8444 Agora fixture clock fix on refreshed branch)"
+      },
+      {
+        "command": "timeout 240s .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_bundle_connector.py services/source_ingestion/tests/test_hypothesis_extraction.py",
+        "exit_status": 0,
+        "result": "344 passed, 1 skipped in 161.96s (includes 9 weekly community_theme tests in test_collector_bundle_connector.py including deferred empty-input expiry + daily-row preservation and late-arrival once-per-week + daily PIT + sole ack regression, plus 2 end-to-end tests in test_hypothesis_extraction.py)"
+      },
+      {
+        "command": "timeout 180s .venv-pantheon/bin/python3 -m pytest -q services/source_ingestion/tests/test_collector_partial_bundle_resolution.py services/source_ingestion/tests/test_collector_empty_attempt_recovery.py services/source_ingestion/tests/test_collector_outcome_truth.py services/source_ingestion/tests/test_feature_catalogue.py services/source_ingestion/tests/test_datasets_keyed_write.py services/source_ingestion/tests/test_tw_corporate_action_intake.py services/source_ingestion/tests/test_collector_market_provenance_bound.py",
+        "exit_status": 0,
+        "result": "342 passed, 3 skipped in 119.03s"
+      }
+    ]
+  },
+  "hosted_acceptance_boundary": {
+    "status": "pending independent review, merge, deployment, and hosted read-only verification",
+    "owner": "original hosted W2 acceptance owner (not executed by this offline task)",
+    "required_hosted_proof": [
+      "Deployment-dependent W2 proof after first Root serving this change: at least one verified closed-week community_theme SourceRecord emitted per active social platform with original provenance and tenant isolation.",
+      "Actual cited provider community_theme hypothesis card retained in ExtractionLedger with exact verified quote spans against stored digest text while ordinary raw social_post records remain denied pre-provider.",
+      "Source independence preserved and zero paper/live trading operations triggered by acceptance."
+    ]
+  },
+  "residual_findings": [
+    {
+      "finding": "Inherited daily-feature rows in community_ledger.jsonl and community_emitted.jsonl remain append-only without whole-file compaction/retention.",
+      "disposition": "Already tracked under RC3 WP3.1 in docs/operations/storage-manifest.json (owner source_ingestion, bound_status=unreviewed); new weekly theme_post and community_theme entries are individually bounded and compacted without altering inherited daily-feature rows."
+    }
+  ]
+}

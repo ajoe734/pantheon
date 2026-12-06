@@ -2666,6 +2666,8 @@ def test_event_order_migration_installs_valid_indexes_idempotently(postgres_dsn:
             for name, columns in (
                 ("idx_journeys_tenant_env_last_occurred_journey", "(tenant_id, environment, last_occurred_at DESC, journey_id DESC)"),
                 ("idx_journeys_tenant_env_status_last_occurred_journey", "(tenant_id, environment, status, last_occurred_at DESC, journey_id DESC)"),
+                ("idx_journeys_tenant_env_first_occurred_journey", "(tenant_id, environment, first_occurred_at DESC, journey_id DESC)"),
+                ("idx_journeys_tenant_env_status_first_occurred_journey", "(tenant_id, environment, status, first_occurred_at DESC, journey_id DESC)"),
             ):
                 valid, definition = indexes[name]
                 assert valid

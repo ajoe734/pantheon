@@ -20,6 +20,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
+import contextlib
+import contextvars
 import math
 import re
 from typing import Any, Mapping, Sequence
@@ -403,8 +405,8 @@ def assert_governed_feature_observations(
                 )
             # Observations that are not yet available (or still inside the declared lag)
             # stay invisible: the evaluator drops them, and it raises when none remain.
-            _parse_timestamp_utc(obs["available_time"], is_decision_time=False)
-            _parse_timestamp_utc(obs["event_time"], is_decision_time=False)
+            _timestamp_utc(obs["available_time"], is_decision_time=False)
+            _timestamp_utc(obs["event_time"], is_decision_time=False)
 
 
 # Design §9.2 (22 operators) + Plan §3.4 (14 time-series operators) = 36 operators.
@@ -1085,6 +1087,12 @@ def validate_factor_rule_logic(
     return result
 
 
+class FloatSeries(tuple):
+    """A tuple already known to hold only floats (the screen replay builds these once)."""
+
+    __slots__ = ()
+
+
 def _parse_timestamp_utc(value: Any, *, is_decision_time: bool = False) -> datetime:
     """Parse an ISO-8601 timestamp, date string, or datetime into an aware UTC datetime."""
     if isinstance(value, datetime):
@@ -1114,6 +1122,31 @@ def _parse_timestamp_utc(value: Any, *, is_decision_time: bool = False) -> datet
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(timezone.utc)
+
+
+_TIMESTAMP_MEMO: contextvars.ContextVar[dict | None] = contextvars.ContextVar("factor_rule_timestamp_memo", default=None)
+
+
+@contextlib.contextmanager
+def timestamp_memo(memo: dict):
+    """Reuse parsed string timestamps for the duration of one screen replay (caller owns ``memo``)."""
+    token = _TIMESTAMP_MEMO.set(memo)
+    try:
+        yield
+    finally:
+        _TIMESTAMP_MEMO.reset(token)
+
+
+def _timestamp_utc(value: Any, *, is_decision_time: bool = False) -> datetime:
+    """``_parse_timestamp_utc`` that parses a given string once while a replay memo is active."""
+    memo = _TIMESTAMP_MEMO.get()
+    if memo is None or not isinstance(value, str):
+        return _parse_timestamp_utc(value, is_decision_time=is_decision_time)
+    key = (value, is_decision_time)
+    parsed = memo.get(key)
+    if parsed is None:
+        parsed = memo[key] = _parse_timestamp_utc(value, is_decision_time=is_decision_time)
+    return parsed
 
 
 _TAIPEI_TZ = timezone(timedelta(hours=8))
@@ -1182,9 +1215,9 @@ def _filter_point_in_time_series(
             effective_avail: datetime | None = None
             event_dt: datetime | None = None
             if avail_raw is not None:
-                effective_avail = _parse_timestamp_utc(avail_raw, is_decision_time=False)
+                effective_avail = _timestamp_utc(avail_raw, is_decision_time=False)
             if event_raw is not None:
-                event_dt = _parse_timestamp_utc(event_raw, is_decision_time=False)
+                event_dt = _timestamp_utc(event_raw, is_decision_time=False)
                 lagged_dt = event_dt + lag_delta
                 if effective_avail is None or lagged_dt > effective_avail:
                     effective_avail = lagged_dt
@@ -1205,7 +1238,7 @@ def _filter_point_in_time_series(
                 raise FactorRuleValidationError(
                     f"decision_time is required when evaluating point-in-time timestamped feature input '{input_name}'"
                 )
-            avail_dt = _parse_timestamp_utc(ts_raw, is_decision_time=False)
+            avail_dt = _timestamp_utc(ts_raw, is_decision_time=False)
             if avail_dt + lag_delta <= decision_dt:
                 visible_values.append(float(raw_val))
                 session_days.append(avail_dt.astimezone(_TAIPEI_TZ).date())
@@ -1329,8 +1362,8 @@ def _latest_visible_versions(
     decision_dt = _parse_timestamp_utc(decision_time, is_decision_time=True)
     latest: dict[tuple[Any, datetime], tuple[tuple[datetime, str], Mapping[str, Any]]] = {}
     for obs in raw_series:
-        event_dt = _parse_timestamp_utc(obs["event_time"])
-        avail_dt = _parse_timestamp_utc(obs["available_time"])
+        event_dt = _timestamp_utc(obs["event_time"])
+        avail_dt = _timestamp_utc(obs["available_time"])
         row_lag = obs.get("availability_lag_days")
         lag = max(
             int(availability_lag_days),
@@ -1874,6 +1907,67 @@ def _eval_node_series(
     raise FactorRuleValidationError(f"unhandled operator '{op}'")
 
 
+_ELEMENTWISE_OPERATORS = frozenset({
+    "abs", "sign", "clip01", "log", "not", "add", "sub", "mul", "div", "ratio",
+    "signed_power", "max2", "min2", "gt", "lt", "and", "or",
+})
+_LAG_OPERATORS = frozenset({"lag", "delta", "pct_change"})
+_ROLLING_OPERATORS = frozenset({
+    "ts_mean", "ts_std", "ts_zscore", "ts_rank", "ts_min", "ts_max", "ts_sum", "ts_slope",
+    "ts_rsquare", "ts_resi", "ts_quantile", "ts_argmax", "ts_argmin", "ts_decay_linear",
+})
+
+
+def trailing_bars_required(
+    node: Mapping[str, Any],
+    parameters: Mapping[str, Any],
+    *,
+    signal_bars: int | None = None,
+) -> int | None:
+    """Upper bound on the trailing bars that determine the latest value of ``node``.
+
+    Every supported operator reads a bounded trailing window (elementwise, lag k, window d),
+    so the final value of the expression over the last N bars equals its value over the
+    whole history whenever N is at least this bound. ``None`` means no bound is known
+    (unknown operator, non-integer window, a ``signal`` ref without ``signal_bars``).
+    """
+    def _required_bars(n: Any) -> int | None:
+        if not isinstance(n, Mapping):
+            return None
+        if "const_param" in n or "const" in n:
+            return 1
+        if "ref" in n:
+            if str(n["ref"]) == "signal":
+                return signal_bars
+            return 1
+        op = str(n.get("op", ""))
+        args = list(n.get("args", ()))
+        if op not in TIME_SERIES_OPERATORS or len(args) != OPERATOR_ARITY.get(op, -1):
+            return None
+        if op in _ELEMENTWISE_OPERATORS:
+            parts = [_required_bars(a) for a in args]
+            return None if any(p is None for p in parts) else max(parts)
+        if op in _LAG_OPERATORS or op in _ROLLING_OPERATORS or op in {"ts_corr", "ts_cov"}:
+            window_arg = args[2] if op in {"ts_corr", "ts_cov"} else args[1]
+            if not isinstance(window_arg, Mapping) or "const_param" not in window_arg:
+                return None
+            try:
+                value = _resolve_scalar_param(window_arg, parameters)
+            except FactorRuleValidationError:
+                return None
+            if not _is_int(value):
+                return None
+            size = int(value)
+            series_args = args[:2] if op in {"ts_corr", "ts_cov"} else args[:1]
+            parts = [_required_bars(a) for a in series_args]
+            if any(p is None for p in parts):
+                return None
+            return max(parts) + (size if op in _LAG_OPERATORS else size - 1)
+        return None
+
+    return _required_bars(node)
+
+
 def evaluate_factor_expression(
     node: Mapping[str, Any],
     env: Mapping[str, Sequence[float]],
@@ -1883,7 +1977,8 @@ def evaluate_factor_expression(
     parsed = parse_factor_expression(
         node, allow_cross_sectional=False, allow_literal_constants=False
     )
-    tuple_env = {k: tuple(float(v) for v in seq) for k, seq in env.items()}
+    tuple_env = {k: seq if type(seq) is FloatSeries else tuple(float(v) for v in seq)
+                 for k, seq in env.items()}
     series, _ = _eval_node_series(parsed, tuple_env, parameters)
     if not series or not math.isfinite(series[-1]):
         raise FactorRuleValidationError(
@@ -1902,8 +1997,13 @@ def evaluate_factor_rule_view(
     current_direction: str | None = None,
     symbol: str | None = None,
     include_position_state: bool = False,
+    _resolved_env: Mapping[str, tuple[float, ...]] | None = None,
 ) -> dict[str, Any]:
     """Evaluate a ``factor_rule_v1`` artifact into a structured directional view.
+
+    ``_resolved_env`` is the screen replay's already point-in-time resolved input
+    environment (identical to what ``resolve_point_in_time_inputs`` returns); it only
+    replaces that resolution step.
 
     Returns ``{"action", "direction", "signal", "momentum", "strength"}``,
     preserving full compatibility with the 2026-11-07 expression layer and
@@ -1938,7 +2038,7 @@ def evaluate_factor_rule_view(
     assert_governed_feature_inputs(validated_logic)
     assert_governed_feature_observations(validated_logic, features, decision_time)
 
-    env = resolve_point_in_time_inputs(
+    env = _resolved_env if _resolved_env is not None else resolve_point_in_time_inputs(
         validated_logic,
         closes,
         features=features,
@@ -1987,7 +2087,13 @@ def evaluate_factor_rule_view(
     action = "HOLD"
     direction = "FLAT"
 
-    for i in range(n):
+    # With the final bar's holding state supplied, the position and bars held there are
+    # overwritten, so earlier bars cannot change the outcome; replay only that bar.
+    first_bar = n - 1 if (
+        current_direction in {"LONG", "SHORT", "FLAT"} and holding_bars is not None
+        and math.isfinite(signal_series[-1])
+    ) else 0
+    for i in range(first_bar, n):
         sig_i = signal_series[i]
         if not math.isfinite(sig_i):
             continue
