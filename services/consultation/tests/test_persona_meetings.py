@@ -5404,16 +5404,21 @@ def test_http_meeting_store_proxy_strips_detail_injected_failed_chair_review(mon
     monkeypatch.setattr(we, "_api_get", lambda c, path: {
         "meeting_id": "mtg-strip",
         "prior_actions": [{"action_id": "rt-1", "live_owner_status": {"status": "ok"},
-                           "last_failed_chair_review": {"meeting_id": "mtg-old", "detail": "criterion_changed"}}],
+                           "last_failed_chair_review": {"reviewing_meeting_id": "mtg-old", "detail": "criterion_changed"}}],
         "actions": [{"action_id": "rt-2", "live_owner_status": {"status": "ok"},
-                     "last_failed_chair_review": {"meeting_id": "mtg-old", "detail": "criterion_changed"}}],
+                     "last_failed_chair_review": {"reviewing_meeting_id": "mtg-old", "detail": "criterion_changed"}}],
+        "synthesis": {"actions": [{"action_id": "rt-2",
+                                   "last_failed_chair_review": {"reviewing_meeting_id": "mtg-old", "detail": "criterion_changed"}}]},
         "chair_review_readback": {"status": "ok"},
+        "prior_action_review_failures": [{"action_id": "rt-1", "detail": "criterion_changed"}],
     })
     proxy = we._HttpMeetingStoreProxy(object(), "mtg-strip", "trace-1")  # type: ignore[arg-type]
     loaded = proxy.get_meeting("mtg-strip")
     assert "chair_review_readback" not in loaded
+    assert "prior_action_review_failures" not in loaded
     assert loaded["prior_actions"] == [{"action_id": "rt-1"}]
     assert loaded["actions"] == [{"action_id": "rt-2"}]
+    assert loaded["synthesis"]["actions"] == [{"action_id": "rt-2"}]
 
 
 def test_chair_review_accepts_ticket_and_submitted_revision_without_restating_criterion():
@@ -5637,3 +5642,52 @@ def test_chair_in_round_wait_releases_lease_and_resumes_once_on_return_and_timeo
     assert any(":synthesis" in s for s in after_to_calls)
     closed2 = consultation_main.store.get_meeting(mid2)
     assert closed2["status"] == "closed" and closed2["wait_state"]["status"] == "timed_out"
+
+    # Scenario 3: Chair /evidence arrives BEFORE executor resume (meeting.new_evidence is already non-empty)
+    # and prior_actions has a stale state="open" snapshot -> resuming_wait STILL refreshes waited_tid snapshot
+    # and evidence idempotently so synthesis action_reviews accepts waited_tid without rejection.
+    waited_ready["ready"] = False
+    mid3 = _open_chair_timing_meeting(stack, new_evidence=[])
+    call_scopes.clear()
+    _tick(stack)
+    m3 = consultation_main.store.get_meeting(mid3)
+    assert m3["status"] == "waiting_for_evidence"
+    m3["prior_actions"] = [{
+        "action_id": waited_tid,
+        "ticket_id": waited_tid,
+        "meeting_id": mid3,
+        "state": "open",
+        "revision": 0,
+        "acceptance_criterion": "Cite 20-day baseline vs 5 observed points.",
+        "evidence_available": False,
+        "evidence_refs": [],
+    }]
+    consultation_main.store.put_meeting(m3)
+    # Chair records evidence via /evidence before executor resumes.
+    meetings_mod.record_chair_new_evidence(
+        store=consultation_main.store,
+        tenant_id=TENANT,
+        meeting_id=mid3,
+        chair_persona_id="persona-alpha",
+        evidence_items=[{
+            "item_id": "facts:chair-pre-resume-notice",
+            "excerpt": "Chair confirmed diagnostic return submitted for waited ticket.",
+        }],
+    )
+    waited_ready["ready"] = True
+    assert consultation_main.workflow_state.wake_waiting(tenant_id=TENANT, request_id=mid3) is True
+    calls_before_s3 = len(call_scopes)
+    res3 = _tick(stack)
+    assert res3["completed"] == 1 and res3["dead_lettered"] == 0, res3
+    s3_resumed_calls = call_scopes[calls_before_s3:]
+    assert not any(":round1" in s or ":round2" in s for s in s3_resumed_calls)
+    assert any(":round3" in s for s in s3_resumed_calls) and any(":synthesis" in s for s in s3_resumed_calls)
+    closed3 = consultation_main.store.get_meeting(mid3)
+    assert closed3["status"] == "closed" and closed3["wait_state"]["status"] == "resumed"
+    assert not (closed3["synthesis"].get("rejected_actions") or [])
+    assert closed3["synthesis"]["action_reviews"][0]["action_id"] == waited_tid
+    assert closed3["synthesis"]["action_reviews"][0]["submitted_revision"] == 1
+    assert {i["item_id"] for i in closed3["new_evidence"]} >= {
+        "facts:chair-pre-resume-notice",
+        f"research:{waited_tid}:rev1:note-wait-1",
+    }

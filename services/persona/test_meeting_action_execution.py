@@ -2518,9 +2518,35 @@ def test_long_research_note_preserves_2161_bytes_and_marks_truncation_with_conti
             expected_revision=1, offset_bytes=hint["next_offset_bytes"],
         )
 
+    # Unbound same-tenant research_artifact or unattached research_note MUST be rejected fail-closed.
+    research["artifacts"]["art-unbound-same-tenant"] = {
+        "artifact_id": "art-unbound-same-tenant",
+        "tenant_id": "tenant-a",
+        "title": "Unbound Artifact",
+        "summary": "Sensitive same-tenant artifact not attached to t_long.",
+        "checksum": "chk-unbound",
+    }
+    with pytest.raises(ValueError, match="evidence_not_attached_to_ticket"):
+        controller.owners.read_action_evidence_segment(
+            persona,
+            t_long["ticket_id"],
+            {"kind": "research_artifact", "artifact_id": "art-unbound-same-tenant", "checksum": "chk-unbound"},
+            expected_revision=2,
+            offset_bytes=0,
+        )
+    with pytest.raises(ValueError, match="evidence_not_attached_to_ticket"):
+        controller.owners.read_action_evidence_segment(
+            persona,
+            t_long["ticket_id"],
+            {"kind": "research_note", "artifact_id": "note-2161", "checksum": "chk-2161"},
+            expected_revision=2,
+            offset_bytes=0,
+        )
 
-def test_observe_meeting_actions_batch_reads_failed_chair_reviews_into_observe_and_case_file(action_system, monkeypatch):
+
+def test_observe_meeting_actions_batch_reads_failed_chair_reviews_into_observe_and_case_file(action_system, monkeypatch, tmp_path):
     from services.consultation.client import ConsultationServiceClient
+    from services.consultation.store import ConsultationStore
     from services.persona.persona_cycle_controller import _action_case_file, _project_case_file_for_prompt
 
     controller, gateway, owner, cap, research = action_system
@@ -2547,29 +2573,56 @@ def test_observe_meeting_actions_batch_reads_failed_chair_reviews_into_observe_a
             "_meeting_digest": "chk-" + nid,
         }
 
+    # Back lookup with a REAL ConsultationStore so the exact production schema
+    # (reviewing_meeting_id, reviewing_meeting_href, reviewed_at, and NO meeting_type/subject_ref)
+    # is exercised end-to-end.
+    real_consult_store = ConsultationStore(tmp_path / "consult_store")
+    real_consult_store.put_meeting({
+        "meeting_id": "mtg-59471efd53feb455",
+        "tenant_id": persona["tenant_id"],
+        "status": "closed",
+        "closed_at": "2026-12-02T10:15:00Z",
+        "created_at": "2026-12-02T10:10:00Z",
+        "meeting_series": {"meeting_type": "MT-1", "subject_ref": f"pool:{pid}"},
+        "prior_actions": [{
+            "action_id": t_failed["ticket_id"],
+            "ticket_id": t_failed["ticket_id"],
+            "meeting_id": t_failed["meeting_action"]["meeting_id"],
+            "tenant_id": persona["tenant_id"],
+            "meeting_type": "MT-1",
+            "subject_ref": f"pool:{pid}",
+            "state": "submitted",
+            "revision": 1,
+        }],
+        "synthesis": {
+            "action_reviews": [],
+            "rejected_actions": [{
+                "action_id": t_failed["ticket_id"],
+                "reason": "invalid_review_criterion_or_evidence",
+                "detail": "criterion_changed",
+            }],
+        },
+    })
+
     calls = []
 
-    def fake_lookup(self, items, **kw):
+    def real_store_lookup(self, items, **kw):
         calls.append(list(items))
+        matches = real_consult_store.lookup_failed_chair_reviews(
+            tenant_id=persona["tenant_id"],
+            queries=items,
+        )
+        # Verify real ConsultationStore output omits meeting_type and subject_ref.
+        assert matches and "meeting_type" not in matches[0] and "subject_ref" not in matches[0]
         return {
             "status": "ok",
             "checked_count": len(items),
-            "items": [{
-                "action_id": t_failed["ticket_id"],
-                "origin_meeting_id": t_failed["meeting_action"]["meeting_id"],
-                "meeting_type": "MT-1",
-                "subject_ref": f"pool:{pid}",
-                "submitted_revision": 1,
-                "review_meeting_id": "mtg-59471efd53feb455",
-                "reason": "invalid_review_criterion_or_evidence",
-                "detail": "criterion_changed",
-                "recorded_at": "2026-12-02T10:15:00Z",
-            }],
+            "items": matches,
         }
 
     controller.owners.env["PANTHEON_CONSULTATION_API_URL"] = "http://consult.test"
     controller.owners.env["CONSULTATION_SERVICE_TOKEN"] = "consult-tok"
-    monkeypatch.setattr(ConsultationServiceClient, "lookup_failed_chair_reviews", fake_lookup)
+    monkeypatch.setattr(ConsultationServiceClient, "lookup_failed_chair_reviews", real_store_lookup)
 
     observed = controller.owners.observe_meeting_actions(persona, {})
     assert len(calls) == 1
@@ -2578,17 +2631,24 @@ def test_observe_meeting_actions_batch_reads_failed_chair_reviews_into_observe_a
     assert observed["chair_review_readback"]["status"] == "ok"
     assert observed["chair_review_readback"]["matched_count"] == 1
     by_id = {r["ticket_id"]: r for r in observed["verified_results"]}
-    assert by_id[t_failed["ticket_id"]]["last_failed_chair_review"]["detail"] == "criterion_changed"
-    assert by_id[t_failed["ticket_id"]]["last_failed_chair_review"]["review_meeting_id"] == "mtg-59471efd53feb455"
+    failed_ref = by_id[t_failed["ticket_id"]]["last_failed_chair_review"]
+    assert failed_ref["detail"] == "criterion_changed"
+    assert failed_ref["reviewing_meeting_id"] == "mtg-59471efd53feb455"
+    assert failed_ref["reviewing_meeting_href"] == f"/management/meetings/mtg-59471efd53feb455?action={t_failed['ticket_id']}"
+    assert failed_ref["reviewed_at"] == "2026-12-02T10:15:00Z"
     assert "last_failed_chair_review" not in by_id[t_first["ticket_id"]]
     assert "last_failed_chair_review" not in by_id[t_acc["ticket_id"]]
 
-    # CaseFile includes it and prompt projection compacts it via observe_ref.
+    # CaseFile includes all real ConsultationStore fields and prompt projection compacts via observe_ref.
     base_case = {"groups": {"facts": {"status": "empty", "items": [], "truncated": False, "unavailable": []}}, "budgets": {}}
     observe_bundle = {"meeting_actions": observed}
     case = _action_case_file(base_case, observe_bundle)
     cf_item = next(i for i in case["groups"]["facts"]["items"] if i["source_id"] == t_failed["ticket_id"])
-    assert cf_item["subject_fields"]["last_failed_chair_review"]["detail"] == "criterion_changed"
+    cf_failed = cf_item["subject_fields"]["last_failed_chair_review"]
+    assert cf_failed["detail"] == "criterion_changed"
+    assert cf_failed["reviewing_meeting_id"] == "mtg-59471efd53feb455"
+    assert cf_failed["reviewing_meeting_href"] == f"/management/meetings/mtg-59471efd53feb455?action={t_failed['ticket_id']}"
+    assert cf_failed["reviewed_at"] == "2026-12-02T10:15:00Z"
     assert "prior_chair_review_failed:criterion_changed@mtg-59471efd53feb455" in cf_item["excerpt"]
     projected = _project_case_file_for_prompt(case, observe_bundle)
     proj_item = next(i for i in projected["groups"]["facts"]["items"] if i["source_id"] == t_failed["ticket_id"])

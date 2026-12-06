@@ -1707,7 +1707,16 @@ class _HttpMeetingStoreProxy:
                     if isinstance(a, Mapping) else a
                     for a in meeting["actions"]
                 ]
+            if isinstance(meeting.get("synthesis"), Mapping) and isinstance(meeting["synthesis"].get("actions"), list):
+                synth_copy = dict(meeting["synthesis"])
+                synth_copy["actions"] = [
+                    {k: v for k, v in a.items() if k not in _detail_only_action_keys}
+                    if isinstance(a, Mapping) else a
+                    for a in synth_copy["actions"]
+                ]
+                meeting["synthesis"] = synth_copy
             meeting.pop("chair_review_readback", None)
+            meeting.pop("prior_action_review_failures", None)
             self._cached_meeting = meeting
             return dict(meeting)
         return None

@@ -110,6 +110,7 @@ _INTERNAL_CHILD_MARKERS = frozenset({_CHILD_DELEGATION_MARKER, _CHILD_ANNOUNCE_M
 _TOOL_CALL_DISALLOWED_TARGETS = frozenset({
     PERSONA_PROPOSAL_TOOL,
     *NATIVE_SUBAGENT_TOOLS,
+    *NATIVE_TOOL_SEARCH_TOOLS,
     "exec", "process", "write", "edit", "apply_patch", "browser", "web_fetch", "web_search",
     "subagents", "agents_list",
 })
@@ -841,6 +842,7 @@ def compute_research_child_intersection(
     parent_tenant: str,
     child_tenant: str = "",
     parent_remaining_calls: int = DEFAULT_CHILD_MAX_CALLS,
+    parent_effective_tools: Optional[set[str]] = None,
     requested_tools: Optional[List[str]] = None,
     requested_max_calls: Optional[int] = None,
     requested_deadline_seconds: Optional[int] = None,
@@ -858,13 +860,17 @@ def compute_research_child_intersection(
         )
     p_tenant = str(parent_tenant or "").strip()
     c_tenant = str(child_tenant or "").strip()
-    if p_tenant and c_tenant and p_tenant != c_tenant:
+    if not p_tenant:
+        raise BrokerRefusal(403, "cross_tenant_spawn_forbidden", "parent run requires verified tenant_id")
+    if c_tenant and p_tenant != c_tenant:
         raise BrokerRefusal(403, "cross_tenant_spawn_forbidden", "child tenant differs from parent tenant")
     parent_allow = {str(t) for t in (parent_profile.get("allow") or [])}
     parent_deny = {str(t) for t in (parent_profile.get("deny") or [])}
     child_allow = {str(t) for t in (child_profile.get("allow") or [])}
     child_deny = {str(t) for t in (child_profile.get("deny") or [])}
     effective = (parent_allow & child_allow & RESEARCH_CHILD_ALLOWED_TOOLS) - parent_deny - child_deny
+    if parent_effective_tools is not None:
+        effective &= set(parent_effective_tools)
     effective = {t for t in effective if not _is_forbidden_capability(t)}
     if requested_tools is not None:
         req_set = {str(t).strip() for t in requested_tools if str(t).strip()}
@@ -891,7 +897,7 @@ def compute_research_child_intersection(
     )
     deadline_seconds = min(req_deadline, DEFAULT_CHILD_MAX_DEADLINE_SECONDS)
     return {
-        "tenant_id": p_tenant or c_tenant,
+        "tenant_id": p_tenant,
         "allowed_tools": sorted(effective),
         "max_calls": max_calls,
         "deadline_seconds": deadline_seconds,
@@ -1469,6 +1475,12 @@ class PersonaToolBroker:
                     raise BrokerRefusal(409, "child_delegation_conflict", "child_run_id already bound to different work")
                 return dict(ev["payload"])
         parent_agent = self.resolve_agent(parent_run["persona_id"])
+        parent_tenant = str(parent_run.get("tenant_id") or "").strip()
+        if not parent_tenant:
+            raise BrokerRefusal(403, "cross_tenant_spawn_forbidden", "parent run requires verified tenant_id")
+        parent_agent_tenant = str(parent_agent.get("tenant_id") or "").strip()
+        if parent_agent_tenant and parent_agent_tenant != parent_tenant:
+            raise BrokerRefusal(403, "cross_tenant_spawn_forbidden", "parent agent tenant mismatch")
         try:
             child_agent = self.resolve_agent(child_agent_id)
         except BrokerRefusal as exc:
@@ -1480,7 +1492,7 @@ class PersonaToolBroker:
         intersection = compute_research_child_intersection(
             parent_profile=parent_agent["profile"],
             child_profile=child_agent["profile"],
-            parent_tenant=str(parent_run.get("tenant_id") or ""),
+            parent_tenant=parent_tenant,
             child_tenant=str(child_agent.get("tenant_id") or ""),
             parent_remaining_calls=DEFAULT_CHILD_MAX_CALLS,
             requested_tools=requested_tools,
@@ -1784,10 +1796,22 @@ class PersonaToolBroker:
                 deny_set = {str(t) for t in (agent["profile"].get("deny") or [])}
                 if target in deny_set or "*" in deny_set:
                     raise BrokerRefusal(403, "tool_outside_profile", f"target tool {target} is denied")
-                if not self._profile_allows(agent["profile"], target) and (
-                    owner_eff_tools is None or target not in owner_eff_tools
-                ):
+                if not self._profile_allows(agent["profile"], target):
                     raise BrokerRefusal(403, "tool_outside_profile", f"target tool {target} is outside effective profile")
+                if owner_eff_tools is not None and target not in owner_eff_tools:
+                    if prefetched_owner_data is not None:
+                        pin_conflicts = self._owner_pin_conflicts(prefetched_owner_data)
+                        if target in pin_conflicts:
+                            raise BrokerRefusal(
+                                403,
+                                pin_conflicts[target],
+                                f"target tool {target} has conflicting owner pin: {pin_conflicts[target]}",
+                            )
+                    raise BrokerRefusal(
+                        403,
+                        "tool_not_authorized_by_owner",
+                        f"target tool {target} is not in current owner effective_tools",
+                    )
             if authorize_only and tool == "sessions_spawn":
                 target_agent_id = str(
                     params.get("agent_id") or params.get("target_agent_id")
@@ -1807,7 +1831,35 @@ class PersonaToolBroker:
                         "spawn_target_not_approved_research_child",
                         "sessions_spawn may only target an approved research_child agent",
                     )
-                req_tenant = str(params.get("tenant_id") or target_agent.get("tenant_id") or "").strip()
+                parent_tenant = str(run.get("tenant_id") or "").strip()
+                if not parent_tenant:
+                    raise BrokerRefusal(
+                        403,
+                        "cross_tenant_spawn_forbidden",
+                        "parent run requires verified tenant_id for sessions_spawn",
+                    )
+                parent_agent_tenant = str(agent.get("tenant_id") or "").strip()
+                if parent_agent_tenant and parent_agent_tenant != parent_tenant:
+                    raise BrokerRefusal(
+                        403,
+                        "cross_tenant_spawn_forbidden",
+                        "parent agent tenant differs from registered run tenant",
+                    )
+                target_tenant = str(target_agent.get("tenant_id") or "").strip()
+                if "tenant_id" in params and params.get("tenant_id") is not None:
+                    if not isinstance(params.get("tenant_id"), str) or not params["tenant_id"].strip():
+                        raise BrokerRefusal(
+                            403,
+                            "cross_tenant_spawn_forbidden",
+                            "requested tenant_id must be a non-empty string matching parent tenant",
+                        )
+                    req_param_tenant = params["tenant_id"].strip()
+                    if req_param_tenant != parent_tenant or (target_tenant and req_param_tenant != target_tenant):
+                        raise BrokerRefusal(
+                            403,
+                            "cross_tenant_spawn_forbidden",
+                            "requested tenant_id differs from verified parent or target agent tenant",
+                        )
                 budget = params.get("budget") if isinstance(params.get("budget"), Mapping) else {}
                 req_tools_raw = params.get("allowed_tools") or budget.get("allowed_tools")
                 req_tools = [str(t) for t in req_tools_raw] if isinstance(req_tools_raw, list) else None
@@ -1817,9 +1869,10 @@ class PersonaToolBroker:
                 child_intersection = compute_research_child_intersection(
                     parent_profile=agent["profile"],
                     child_profile=target_agent["profile"],
-                    parent_tenant=str(run.get("tenant_id") or ""),
-                    child_tenant=req_tenant,
+                    parent_tenant=parent_tenant,
+                    child_tenant=target_tenant,
                     parent_remaining_calls=max(1, DEFAULT_CHILD_MAX_CALLS),
+                    parent_effective_tools=owner_eff_tools,
                     requested_tools=req_tools,
                     requested_max_calls=raw_max_calls if type(raw_max_calls) is int else None,
                     requested_deadline_seconds=raw_deadline if type(raw_deadline) is int else None,

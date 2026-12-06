@@ -96,7 +96,12 @@ def _action_case_file(case, observe):
                 failed_review = row.get("last_failed_chair_review")
                 if isinstance(failed_review, Mapping):
                     fr_cause = str(failed_review.get("detail") or failed_review.get("reason") or "failed").strip()
-                    fr_mtg = str(failed_review.get("review_meeting_id") or failed_review.get("meeting_id") or "").strip()
+                    fr_mtg = str(
+                        failed_review.get("reviewing_meeting_id")
+                        or failed_review.get("review_meeting_id")
+                        or failed_review.get("meeting_id")
+                        or ""
+                    ).strip()
                     excerpt += f" [prior_chair_review_failed:{fr_cause}" + (f"@{fr_mtg}]" if fr_mtg else "]")
                 excerpt += f" {row['deliverable']}"
                 if ev_text:
@@ -2136,6 +2141,13 @@ class CycleOwners:
         """Named authorized read of a continuation slice from the original Research ticket/note."""
         if not isinstance(ticket_id, str) or not ticket_id.strip():
             raise ValueError("ticket_identity_mismatch")
+        if not isinstance(ref, Mapping):
+            raise ValueError("unresolved_source_reference")
+        req_kind = ref.get("kind")
+        req_aid = ref.get("artifact_id")
+        if req_kind not in {"research_note", "research_artifact"} or not isinstance(req_aid, str) or not req_aid.strip():
+            raise ValueError("unsupported_evidence_reference")
+        req_aid = req_aid.strip()
         tid = ticket_id.strip()
         ticket = self._action_payload(self._action_http(persona, "/api/research/tickets/" + quote(tid, safe="")))
         if not isinstance(ticket, Mapping) or ticket.get("tenant_id") != persona["tenant_id"] or ticket.get("ticket_id") != tid:
@@ -2147,10 +2159,32 @@ class CycleOwners:
             raise ValueError("ticket_scope_mismatch")
         if expected_revision is not None and ticket.get("revision") != expected_revision:
             raise ValueError("ticket_revision_mismatch")
+        attached_refs: list[Mapping[str, Any]] = []
+        raw_human = ticket.get("human_input")
+        for raw_list in (
+            ticket.get("evidence_refs"),
+            raw_human.get("evidence_refs") if isinstance(raw_human, Mapping) else None,
+        ):
+            if isinstance(raw_list, list):
+                attached_refs.extend(r for r in raw_list if isinstance(r, Mapping))
+        matched_ref = next(
+            (
+                r for r in attached_refs
+                if r.get("kind") == req_kind and str(r.get("artifact_id") or "").strip() == req_aid
+            ),
+            None,
+        )
+        if matched_ref is None:
+            raise ValueError("evidence_not_attached_to_ticket")
+        if ref.get("checksum") and matched_ref.get("checksum") and ref["checksum"] != matched_ref["checksum"]:
+            raise ValueError("evidence_checksum_mismatch")
+        verified_ref = dict(matched_ref)
+        if ref.get("checksum"):
+            verified_ref["checksum"] = ref["checksum"]
         bounded_max = max(1, min(int(max_bytes), MEETING_ACTION_EVIDENCE_EXCERPT_BYTES))
         segment = self._action_evidence(
             persona,
-            dict(ref),
+            verified_ref,
             tid,
             action.get("meeting_id"),
             allow_chair_string=False,
@@ -2166,7 +2200,8 @@ class CycleOwners:
         pid = persona["persona_id"]
         tenant = persona["tenant_id"]
         queries = []
-        by_key: dict[tuple[str, str, str, str, int], list[dict[str, Any]]] = {}
+        seen_query_keys: set[tuple[str, str, str, str, int]] = set()
+        by_key: dict[tuple[str, str, int], list[dict[str, Any]]] = {}
         for row in verified_results:
             if not isinstance(row, dict):
                 continue
@@ -2186,10 +2221,11 @@ class CycleOwners:
                 continue
             if sref not in {f"pool:{pid}", f"persona:{pid}"}:
                 continue
-            key = (action_id, origin_mid, mtype, sref, rev)
-            if key not in by_key:
+            qkey = (action_id, origin_mid, mtype, sref, rev)
+            if qkey not in seen_query_keys:
                 if len(queries) >= MEETING_ACTION_PAGE_SIZE:
                     break
+                seen_query_keys.add(qkey)
                 queries.append({
                     "action_id": action_id,
                     "origin_meeting_id": origin_mid,
@@ -2197,8 +2233,7 @@ class CycleOwners:
                     "subject_ref": sref,
                     "submitted_revision": rev,
                 })
-                by_key[key] = []
-            by_key[key].append(row)
+            by_key.setdefault((action_id, origin_mid, rev), []).append(row)
         if not queries:
             return None
         try:
@@ -2235,25 +2270,42 @@ class CycleOwners:
             key = (
                 str(item.get("action_id") or "").strip(),
                 str(item.get("origin_meeting_id") or "").strip(),
-                str(item.get("meeting_type") or "").strip(),
-                str(item.get("subject_ref") or "").strip(),
                 rev,
             )
             targets = by_key.get(key)
             if not targets:
                 continue
+            item_mtype = str(item.get("meeting_type") or "").strip()
+            item_sref = str(item.get("subject_ref") or "").strip()
+            matched_targets = [
+                row for row in targets
+                if (not item_mtype or str(row.get("meeting_type") or "").strip() == item_mtype)
+                and (not item_sref or str(row.get("subject_ref") or "").strip() == item_sref)
+            ]
+            if not matched_targets:
+                continue
             review_ref = {
                 k: item[k]
                 for k in (
-                    "review_meeting_id", "meeting_id", "action_id", "origin_meeting_id",
-                    "meeting_type", "subject_ref", "submitted_revision",
-                    "reason", "detail", "recorded_at",
+                    "action_id",
+                    "origin_meeting_id",
+                    "reviewing_meeting_id",
+                    "reviewing_meeting_href",
+                    "review_meeting_id",
+                    "meeting_id",
+                    "meeting_type",
+                    "subject_ref",
+                    "submitted_revision",
+                    "reason",
+                    "detail",
+                    "reviewed_at",
+                    "recorded_at",
                 )
                 if k in item and item[k] not in (None, "")
             }
             if not review_ref:
                 continue
-            for target_row in targets:
+            for target_row in matched_targets:
                 target_row["last_failed_chair_review"] = dict(review_ref)
                 matched += 1
         return {

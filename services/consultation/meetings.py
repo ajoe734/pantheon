@@ -4969,17 +4969,29 @@ def execute_persona_meeting(
     )
     if resuming_wait:
         waited_tid = str(wait_state.get("ticket_id") or "").strip()
-        if not meeting.get("new_evidence") and waited_tid:
+        if waited_tid:
             from .meeting_outputs import read_same_meeting_waited_ticket
             waited_read = read_same_meeting_waited_ticket(meeting, waited_tid)
-            if waited_read.get("status") == "ok" and waited_read.get("evidence_items"):
-                meeting = record_chair_new_evidence(
-                    store=store,
-                    tenant_id=tenant_id,
-                    meeting_id=meeting_id,
-                    chair_persona_id=chair_persona_id,
-                    evidence_items=waited_read["evidence_items"],
-                )
+            if waited_read.get("status") == "ok":
+                existing_ids = {
+                    str(i.get("item_id") or i.get("id") or "")
+                    for i in (meeting.get("new_evidence") or [])
+                    if isinstance(i, Mapping)
+                } | {
+                    str(i) for i in (meeting.get("opening_item_ids") or []) if str(i or "")
+                }
+                missing_evidence_items = [
+                    item for item in (waited_read.get("evidence_items") or [])
+                    if isinstance(item, Mapping) and str(item.get("item_id") or "") not in existing_ids
+                ]
+                if missing_evidence_items:
+                    meeting = record_chair_new_evidence(
+                        store=store,
+                        tenant_id=tenant_id,
+                        meeting_id=meeting_id,
+                        chair_persona_id=chair_persona_id,
+                        evidence_items=missing_evidence_items,
+                    )
                 prior_list = [
                     a for a in (meeting.get("prior_actions") or [])
                     if not (isinstance(a, Mapping) and str(a.get("action_id") or "") == waited_tid)

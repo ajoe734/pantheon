@@ -5910,3 +5910,208 @@ def test_p0c_native_tool_search_child_intersection_panel_isolation_and_restart_o
     assert [c["child_run_id"] for c in rec_final["completed_once"]] == ["c-run-1"]
     assert [c["child_run_id"] for c in rec_final["late"]] == ["c-run-1"]
     assert [c["child_run_id"] for c in rec_final["revoked"]] == ["c-run-2"]
+
+
+def test_p0c_security_regressions_tenant_override_owner_revocation_and_recursive_tool_call(tmp_path):
+    """Regression coverage for P0-C review findings:
+    1) sessions_spawn never lets params.tenant_id override target_agent.tenant_id and fails closed on missing parent_tenant;
+    2) tool_call enforces live owner_eff_tools (revocation + pin conflict) and blocks recursive/meta-tool targets.
+    """
+    from integrations.openclaw.persona_agent_sync import (
+        PERSONA_NATIVE_AGENT_TOOL_PROFILE,
+        PERSONA_RESEARCH_CHILD_TOOL_PROFILE,
+    )
+    from persona_tool_broker import (
+        BrokerConfig,
+        BrokerRefusal,
+        PURPOSE_DAILY_CYCLE,
+        PersonaToolBroker,
+    )
+
+    agents = {
+        "persona-alpha": {
+            "id": "persona-alpha",
+            "tenant_id": "tenant-alpha",
+            "tools": copy.deepcopy(PERSONA_NATIVE_AGENT_TOOL_PROFILE),
+        },
+        "persona-child-alpha": {
+            "id": "persona-child-alpha",
+            "tenant_id": "tenant-alpha",
+            "tools": copy.deepcopy(PERSONA_RESEARCH_CHILD_TOOL_PROFILE),
+        },
+        "persona-child-beta": {
+            "id": "persona-child-beta",
+            "tenant_id": "tenant-beta",
+            "tools": copy.deepcopy(PERSONA_RESEARCH_CHILD_TOOL_PROFILE),
+        },
+    }
+    # Owner narrows daily_cycle effective_tools (revokes persona_memory_recall & read)
+    # and reports a pin conflict on persona_mental_model_read.
+    owner_payload = {
+        "persona_id": "persona-alpha",
+        "snapshot_id": "snap-alpha-1",
+        "profile_revision": "rev-1",
+        "status": "allowed",
+        "executable": True,
+        "can_mutate_trading_state": False,
+        "effective_tools": [
+            "persona_capability_snapshot",
+            "persona_mental_model_read",
+            "tool_search",
+            "tool_describe",
+            "tool_call",
+            "sessions_spawn",
+            "sessions_yield",
+        ],
+        "tool_pins": {
+            "persona_mental_model_read": {"pin_conflict": "schema_digest_mismatch"},
+        },
+    }
+
+    broker = PersonaToolBroker(
+        BrokerConfig(enabled=True, token="tok-sec", state_path=str(tmp_path / "sec.sqlite3")),
+        agent_lookup=lambda aid: agents.get(aid),
+        memory_get=lambda *a, **k: {},
+        capability_get=lambda pid, **kw: dict(owner_payload),
+    )
+    auth = "Bearer tok-sec"
+    broker.register_run("persona-alpha", PURPOSE_DAILY_CYCLE, "sec-s1", tenant_id="tenant-alpha")
+    sk = "agent:persona-alpha:openresponses-user:sec-s1"
+
+    # (1a) Untrusted params.tenant_id="tenant-alpha" MUST NOT override target_agent.tenant_id="tenant-beta".
+    override_resp = broker.handle(
+        authorization=auth,
+        authorize_only=True,
+        body={
+            "tool": "sessions_spawn",
+            "agent_id": "persona-alpha",
+            "run_id": "run-sec-1",
+            "session_key": sk,
+            "params": {"agent_id": "persona-child-beta", "tenant_id": "tenant-alpha"},
+        },
+    )
+    assert override_resp.status_code == 403 and override_resp.body["reason"] == "cross_tenant_spawn_forbidden"
+
+    # (1b) Mismatched params.tenant_id against same-tenant target MUST also be rejected.
+    mismatch_resp = broker.handle(
+        authorization=auth,
+        authorize_only=True,
+        body={
+            "tool": "sessions_spawn",
+            "agent_id": "persona-alpha",
+            "run_id": "run-sec-1",
+            "session_key": sk,
+            "params": {"agent_id": "persona-child-alpha", "tenant_id": "tenant-beta"},
+        },
+    )
+    assert mismatch_resp.status_code == 403 and mismatch_resp.body["reason"] == "cross_tenant_spawn_forbidden"
+
+    # (1c) Missing verified parent_tenant fails closed on both sessions_spawn and register_child_delegation.
+    broker_no_cap = PersonaToolBroker(
+        BrokerConfig(enabled=True, token="tok-sec", state_path=str(tmp_path / "sec_notenant.sqlite3")),
+        agent_lookup=lambda aid: agents.get(aid),
+        memory_get=lambda *a, **k: {},
+    )
+    run_no_tenant = broker_no_cap.register_run("persona-alpha", PURPOSE_DAILY_CYCLE, "no-tenant-s1")
+    sk_nt = "agent:persona-alpha:openresponses-user:no-tenant-s1"
+    nt_resp = broker_no_cap.handle(
+        authorization=auth,
+        authorize_only=True,
+        body={
+            "tool": "sessions_spawn",
+            "agent_id": "persona-alpha",
+            "run_id": "run-nt-1",
+            "session_key": sk_nt,
+            "params": {"agent_id": "persona-child-alpha"},
+        },
+    )
+    assert nt_resp.status_code == 403 and nt_resp.body["reason"] == "cross_tenant_spawn_forbidden"
+    with pytest.raises(BrokerRefusal) as nt_deleg_exc:
+        broker_no_cap.register_child_delegation(
+            run_no_tenant["run_ref"],
+            child_agent_id="persona-child-alpha",
+            child_run_id="c-nt-1",
+            case_ref="case:nt",
+        )
+    assert nt_deleg_exc.value.status_code == 403 and nt_deleg_exc.value.reason == "cross_tenant_spawn_forbidden"
+
+    # (2a) Recursive/meta-tool dispatch via tool_call is forbidden fail-closed.
+    for meta_target in ("tool_call", "tool_search", "tool_describe"):
+        meta_resp = broker.handle(
+            authorization=auth,
+            authorize_only=True,
+            body={
+                "tool": "tool_call",
+                "agent_id": "persona-alpha",
+                "run_id": "run-sec-1",
+                "session_key": sk,
+                "params": {"name": meta_target},
+            },
+        )
+        assert meta_resp.status_code == 403 and meta_resp.body["reason"] == "forbidden_tool_target"
+
+    # (2b) Revoked or pin-conflicted tools fail identically via direct call AND via tool_call(name=...).
+    for revoked_target in ("persona_memory_recall", "read"):
+        direct_ref = broker.handle(
+            authorization=auth,
+            authorize_only=True,
+            body={
+                "tool": revoked_target,
+                "agent_id": "persona-alpha",
+                "run_id": "run-sec-1",
+                "session_key": sk,
+                "params": {},
+            },
+        )
+        indirect_ref = broker.handle(
+            authorization=auth,
+            authorize_only=True,
+            body={
+                "tool": "tool_call",
+                "agent_id": "persona-alpha",
+                "run_id": "run-sec-1",
+                "session_key": sk,
+                "params": {"name": revoked_target},
+            },
+        )
+        assert direct_ref.status_code == 403 and direct_ref.body["reason"] == "tool_not_authorized_by_owner"
+        assert indirect_ref.status_code == 403 and indirect_ref.body["reason"] == "tool_not_authorized_by_owner"
+
+    pin_direct = broker.handle(
+        authorization=auth,
+        authorize_only=True,
+        body={
+            "tool": "persona_mental_model_read",
+            "agent_id": "persona-alpha",
+            "run_id": "run-sec-1",
+            "session_key": sk,
+            "params": {},
+        },
+    )
+    pin_indirect = broker.handle(
+        authorization=auth,
+        authorize_only=True,
+        body={
+            "tool": "tool_call",
+            "agent_id": "persona-alpha",
+            "run_id": "run-sec-1",
+            "session_key": sk,
+            "params": {"name": "persona_mental_model_read"},
+        },
+    )
+    assert pin_direct.status_code == 403 and pin_direct.body["reason"] == "schema_digest_mismatch"
+    assert pin_indirect.status_code == 403 and pin_indirect.body["reason"] == "schema_digest_mismatch"
+
+    # Owner-authorized read-only target still succeeds via tool_call.
+    ok_indirect = broker.handle(
+        authorization=auth,
+        authorize_only=True,
+        body={
+            "tool": "tool_call",
+            "agent_id": "persona-alpha",
+            "run_id": "run-sec-1",
+            "session_key": sk,
+            "params": {"name": "persona_capability_snapshot"},
+        },
+    )
+    assert ok_indirect.status_code == 200 and ok_indirect.body["allowed"] is True
