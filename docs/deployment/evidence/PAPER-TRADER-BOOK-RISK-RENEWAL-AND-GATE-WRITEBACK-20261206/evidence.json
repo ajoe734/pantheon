@@ -1,0 +1,94 @@
+{
+  "task_id": "PAPER-TRADER-BOOK-RISK-RENEWAL-AND-GATE-WRITEBACK-20261206",
+  "title": "Auto-renew trader servant paper pool risk approval and write EvaluateOrderRiskGate rejections back to Agora handoffs",
+  "generated_at": "2026-12-06T13:43:00Z",
+  "delivery_state": "open",
+  "owner": {
+    "agent": "Antigravity",
+    "model_family": "antigravity"
+  },
+  "reviewer": {
+    "agent": "Codex",
+    "model_family": "codex",
+    "cross_family_verified": true
+  },
+  "root_cause_classes": [
+    "RC4 Agora servant paper book (2026-12-06 operator-authorized unblock for AGORA-PAPER-INTENT-EXECUTION-20261127 AC5 fill)"
+  ],
+  "incident_summary": {
+    "observed_at": "2026-12-04T14:17:00Z",
+    "hosted_handoff_id": "hof-t8-ac5-20261204-6dafca",
+    "hosted_signal_id": "e294ddd5",
+    "root_causes": [
+      "Skipping trader_servant_paper_book in _reconcile_paper_enrollment_once (#7967) also skipped automatic 24h apv-risk-renew renewal for active provisioned servant paper books, causing EvaluateOrderRiskGate to reject with policy_approval_expired.",
+      "Pre-broker EvaluateOrderRiskGate rejections produced no broker paper order and wrote no outcome back for agora_paper_intent_consumer, leaving accepted Agora paper execution handoffs stuck in state='accepted'."
+    ]
+  },
+  "ac1_ac2_servant_paper_book_risk_renewal": {
+    "code_changes": [
+      "services/control-plane/bff/personas/service.py: added _is_active_provisioned_trader_paper_book_record, _trader_paper_book_pool_id_for_record (generation-aware via record.result.capital_pool_id / book_generation / trader_paper_book_generation_ids), and lease-guarded _reconcile_trader_paper_book_risk_policy_renewal invoked from _reconcile_paper_enrollment_once while keeping strategy-pool enrollment skipped (0 refusals/day).",
+      "Calls coordinator.renew_paper_risk_policy_approval for due active provisioned trader_servant_paper_book records, falling back to coordinator.repair_paper_pool_risk_policy when status is redraft_requested or renewal_unresolved, and persists references.paper_risk_policy_renewal.next_check_at so healthy books cost 0 owner HTTP calls until the 8h renewal window."
+    ],
+    "test_proofs": [
+      "services/control-plane/bff/tests/test_trader_paper_book_enrollment_skip_and_refusal_cap.py::test_paper_enrollment_reconcile_never_acts_on_trader_servant_paper_book_record",
+      "services/control-plane/bff/tests/test_trader_paper_book_enrollment_skip_and_refusal_cap.py::test_reconcile_paper_enrollment_auto_renews_24h_expired_servant_paper_book_approval_and_admits_order",
+      "services/control-plane/bff/tests/test_trader_paper_book_enrollment_skip_and_refusal_cap.py::test_reconcile_paper_enrollment_uses_active_generation_pool_and_repairs_on_redraft_requested",
+      "services/control-plane/bff/tests/test_cockpit_idle_and_routes_cpu.py::test_background_ledger_decodes_only_candidate_states_each_tick"
+    ]
+  },
+  "ac3_evaluate_order_risk_gate_writeback": {
+    "code_changes": [
+      "services/execution/lean_runtime/paper_runtime.py: added optional signal_store parameter to PaperExecutionAlgorithm (wired to self._store in PaperRuntimeService.__init__), plus _agora_trader_intent_context and _record_agora_risk_gate_rejection invoked when SubmitTaiwanBrokerOrder rejects on EvaluateOrderRiskGate for Agora trader intent signals, persisting one compact decision record under key agora-intent-risk-rejected:{signal_id}.",
+      "services/execution/lean_runtime/agora_paper_intent_consumer.py: updated AgoraPaperIntentConsumer._follow to check store.get_decision_record('agora-intent-risk-rejected:' + signal_id) (with handoff_id fallback) when no broker order exists, writing state='rejected' with typed reason_code ('broker_rejected', compliant with PAPER_EXECUTION_REJECT_REASONS and governed_intent_handoff.schema.json) and risk-gate detail (<=300 chars) back to Agora."
+    ],
+    "test_proofs": [
+      "services/execution/lean_runtime/test_paper_runtime.py::TestAgoraTraderIntentRiskGateRejectionRecord::test_evaluate_order_risk_gate_rejection_records_binding_store_outcome_for_agora_trader_intent",
+      "services/execution/lean_runtime/test_paper_runtime.py::TestAgoraTraderIntentRiskGateRejectionRecord::test_evaluate_order_risk_gate_rejection_skips_agora_record_for_normal_persona_signal",
+      "services/execution/lean_runtime/test_paper_runtime.py::TestAgoraTraderIntentRiskGateRejectionRecord::test_paper_runtime_service_wires_binding_store_into_algo",
+      "services/execution/lean_runtime/test_agora_paper_intent_consumer.py::test_evaluate_order_risk_gate_rejection_writes_rejected_back_to_agora_handoff_end_to_end",
+      "services/execution/lean_runtime/test_agora_paper_intent_consumer.py::test_follow_handles_gate_rejection_without_order_reader_and_respects_existing_broker_order"
+    ]
+  },
+  "ac4_paper_only_and_no_order_route_boundaries": {
+    "paper_only_preserved": true,
+    "no_order_route_proof_preserved": true,
+    "canary_or_live_paths_touched": false,
+    "verified_by": [
+      "services/execution/lean_runtime/test_agora_paper_intent_consumer.py::test_consumer_module_has_no_live_or_canary_route",
+      "services/execution/lean_runtime/test_agora_paper_intent_consumer.py::test_nothing_on_this_path_reaches_canary_live_or_an_invalid_order",
+      "services/execution/lean_runtime/test_agora_paper_intent_consumer.py::test_evaluate_order_risk_gate_rejection_writes_rejected_back_to_agora_handoff_end_to_end"
+    ]
+  },
+  "ac5_runtime_budget": {
+    "new_recurring_jobs": 0,
+    "new_tables": 0,
+    "new_writers": 0,
+    "reused_surfaces": [
+      "Existing _reconcile_paper_enrollment_once reconcile loop (0 owner HTTP calls while references.paper_risk_policy_renewal.next_check_at is in the future; 1 renewal decision per 24h approval lifecycle per active servant book).",
+      "Existing binding-queue decision records (PendingSignalStore.put_decision_record with 30-day Redis TTL): at most 1 compact record (~350-500 bytes) per EvaluateOrderRiskGate-rejected agora_trader_intent, bounded by AGORA_PAPER_INTENT_DAILY_CAP=50/day/trader (<=25 KB/day/trader worst case); 0 records written for non-Agora signals."
+    ]
+  },
+  "ac6_problem_register": {
+    "file": "docs/operations/problem-register.md",
+    "section": "RC4 Agora row",
+    "records_servant_24h_risk_approval_expiry_gap": true,
+    "records_evaluate_order_risk_gate_handoff_writeback_gap": true
+  },
+  "validation": {
+    "commands": [
+      ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_trader_paper_book_enrollment_skip_and_refusal_cap.py services/control-plane/bff/tests/test_paper_risk_policy_renewal.py services/control-plane/bff/tests/test_trader_paper_book_provisioning.py services/control-plane/bff/tests/test_persona_provisioning_reconcile.py",
+      ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/tests/test_cockpit_idle_and_routes_cpu.py -k background_ledger",
+      ".venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_agora_paper_intent_consumer.py services/control-plane/bff/tests/test_agora_paper_intent_execution.py",
+      ".venv-pantheon/bin/python3 -m pytest -q services/execution/lean_runtime/test_paper_runtime.py -k 'RiskGate or EvaluateOrderRiskGate or TestAgoraTraderIntentRiskGateRejectionRecord'",
+      ".venv-pantheon/bin/python3 -m pytest -q services/control-plane/bff/test_persona_provisioning_coordinator.py -k 'renewal or enrollment or policy_approval_expired'"
+    ],
+    "results": [
+      "90 passed in 71.30s (exit code 0)",
+      "1 passed, 11 deselected in 10.41s (exit code 0)",
+      "85 passed in 30.73s (exit code 0)",
+      "15 passed, 185 deselected in 3.59s (exit code 0)",
+      "3 passed, 147 deselected in 9.20s (exit code 0)"
+    ]
+  },
+  "residual_findings": []
+}
