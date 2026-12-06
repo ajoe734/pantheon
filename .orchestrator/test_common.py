@@ -1378,7 +1378,45 @@ class ClaudeAuthTests(unittest.TestCase):
     def test_direct_refresh_request_matches_installed_client_shape(self) -> None:
         self.assertEqual(set(common.CLAUDE_OAUTH_REFRESH_HEADERS), {"Content-Type", "User-Agent"})
         self.assertIn("user:plugins", common.CLAUDE_OAUTH_SCOPES)
-        self.assertIn("org:create_api_key", common.CLAUDE_OAUTH_SCOPES)
+        self.assertNotIn("org:create_api_key", common.CLAUDE_OAUTH_SCOPES)
+        self.assertEqual(
+            common._claude_refresh_scopes({"scopes": ["user:projects:a", "user:profile"]})[-1],
+            "user:projects:a",
+        )
+
+    def test_claude_auth_ready_config_dir_lane_recovers_via_cli_on_429_and_5xx(self) -> None:
+        for code in (429, 503):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as tmpdir:
+                common._CLAUDE_CLI_REFRESH_LAST_ATTEMPT.clear()
+                self.addCleanup(common._CLAUDE_CLI_REFRESH_LAST_ATTEMPT.clear)
+                lane = Path(tmpdir) / "lane2"
+                lane.mkdir()
+                path = lane / ".credentials.json"
+                payload = {"claudeAiOauth": {"accessToken": "old", "refreshToken": "r", "expiresAt": 1780000000000}}
+                path.write_text(json.dumps(payload), encoding="utf-8")
+
+                def fake_cli(command, **kwargs):
+                    self.assertIn("--no-session-persistence", command)
+                    self.assertEqual(kwargs["env"]["CLAUDE_CONFIG_DIR"], str(lane))
+                    payload["claudeAiOauth"]["accessToken"] = "new"
+                    payload["claudeAiOauth"]["expiresAt"] = int(time.time() * 1000) + 3600_000
+                    path.write_text(json.dumps(payload), encoding="utf-8")
+                    return mock.Mock(returncode=0, stdout="ok", stderr="")
+
+                with (
+                    mock.patch.object(
+                        common.urllib.request, "urlopen",
+                        side_effect=HTTPError(common.CLAUDE_OAUTH_TOKEN_URL, code, "x", hdrs=None, fp=None),
+                    ),
+                    mock.patch.object(common, "run_command", side_effect=fake_cli) as run,
+                ):
+                    ready = common.claude_auth_ready(
+                        "/bin/claude",
+                        env={"HOME": tmpdir, "CLAUDE_CONFIG_DIR": str(lane)},
+                        auth_status_payload={"loggedIn": True},
+                    )
+                self.assertTrue(ready)
+                self.assertEqual(run.call_count, 1)
 
     def test_temporary_oauth_failures_preserve_retry_not_auth_rejection(self) -> None:
         oauth = {"accessToken": "expired-secret", "refreshToken": "refresh-secret", "expiresAt": 1}

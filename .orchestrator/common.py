@@ -326,10 +326,13 @@ CLAUDE_OAUTH_SCOPES = (
     "user:mcp_servers",
     "user:file_upload",
     "user:plugins",
-    "org:create_api_key",
 )
-# Field-for-field match with the installed CLI (2.1.283) refresh request: JSON
-# body, Content-Type only, no browser Origin/Referer, claude-code/<version> UA.
+# Refresh request modelled on the installed CLI (2.1.283) refresh: JSON body,
+# Content-Type only, no browser Origin/Referer. The scope list is the CLI's
+# refresh scopes (5 base + user:plugins + stored user:projects:*); org:create_api_key
+# is authorize-only and must not be sent on refresh. The CLI's own User-Agent is the
+# HTTP client default, so the UA here is a claude-code/<version> approximation and
+# the installed-CLI recovery path is the authoritative one.
 CLAUDE_OAUTH_REFRESH_HEADERS = {
     "Content-Type": "application/json",
     "User-Agent": "claude-code/2.1.283",
@@ -337,6 +340,7 @@ CLAUDE_OAUTH_REFRESH_HEADERS = {
 # Bound for CLI-driven recovery: at most one installed-client refresh per lane
 # per 30 minutes (<= 48/day). In-memory only: no new persistent writer.
 CLAUDE_CLI_REFRESH_MIN_INTERVAL_SECONDS = 1800
+CLAUDE_CLI_REFRESH_TIMEOUT_SECONDS = 45
 _CLAUDE_CLI_REFRESH_LAST_ATTEMPT: dict[str, float] = {}
 
 
@@ -1722,6 +1726,16 @@ class ClaudeAuthRetry(RuntimeError):
         }
 
 
+def _claude_refresh_scopes(oauth: Mapping[str, Any]) -> list[str]:
+    scopes = list(CLAUDE_OAUTH_SCOPES)
+    stored = oauth.get("scopes")
+    if isinstance(stored, list):
+        for item in stored:
+            if isinstance(item, str) and item.startswith("user:projects:") and item not in scopes:
+                scopes.append(item)
+    return scopes
+
+
 def _refresh_claude_via_installed_cli(
     binary: str, env: dict[str, str] | None, credentials_path: Path
 ) -> dict[str, Any] | None:
@@ -1736,7 +1750,16 @@ def _refresh_claude_via_installed_cli(
     # A stale env token would make the client skip its own file refresh.
     spawn_env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
     try:
-        run_command([binary, "-p", "Reply with: ok"], env=spawn_env, timeout=120)
+        run_command(
+            [
+                binary, "-p", "Reply with: ok",
+                "--output-format", "text",
+                "--no-session-persistence",
+                "--setting-sources", "user",
+            ],
+            env=spawn_env,
+            timeout=CLAUDE_CLI_REFRESH_TIMEOUT_SECONDS,
+        )
     except (OSError, subprocess.TimeoutExpired):
         return None
     loaded = load_claude_oauth_tokens(env)
@@ -1792,7 +1815,7 @@ def _refresh_claude_oauth_tokens_direct(
             "grant_type": "refresh_token",
             "refresh_token": refresh_token,
             "client_id": CLAUDE_OAUTH_CLIENT_ID,
-            "scope": " ".join(CLAUDE_OAUTH_SCOPES),
+            "scope": " ".join(_claude_refresh_scopes(oauth)),
         }
     ).encode("utf-8")
     request = urllib.request.Request(

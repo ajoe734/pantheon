@@ -30,7 +30,8 @@ prove either auth rejection or model capacity exhaustion.
 
 HTTP `Retry-After` supports delta seconds and HTTP dates. Missing, malformed or
 past deadlines use the existing configured health retry interval. No new
-backoff policy, credential store or queue is introduced. A stale
+credential store or queue is introduced; the one bounded retry path added for
+expired idle lanes is described in "Expired idle lane recovery" below. A stale
 account observation cannot request a probe through an endpoint whose own
 cooldown is still in force; a durable account capacity hold remains authoritative.
 Existing explicitly authorized health refresh operations retain their semantics.
@@ -46,11 +47,14 @@ unexpired; otherwise `ClaudeAuthRetry` is raised as before. This is the one
 bounded retry path added: at most one CLI recovery per lane per 30 minutes,
 in-memory (<= 48 attempts per lane per day at the steady probe cadence; a
 supervisor restart may allow one extra). Direct refresh is attempted at each
-probe (cadence unchanged). A failed or temporary refresh never writes
+probe (cadence unchanged): about 96/lane/day at the 900s healthy cadence and up
+to 1440/lane/day at the 60s failed-probe cadence. The CLI call uses
+`--no-session-persistence --output-format text --setting-sources user` and a 45s
+timeout, so it leaves no session file. A failed or temporary refresh never writes
 credentials; only a parsed non-empty access token is written. The direct request
 now matches the installed client: JSON body, `Content-Type` and `User-Agent`
-only (no Origin/Referer/Accept), full scope list incl. `user:plugins` and
-`org:create_api_key`.
+only (no Origin/Referer/Accept), CLI refresh scopes (5 base + `user:plugins` + stored `user:projects:*`;
+`org:create_api_key` is authorize-only and is not sent).
 
 ## Late delivery
 

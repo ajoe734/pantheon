@@ -7,12 +7,13 @@
     },
     "body": {
       "supervisor_before": "JSON grant_type,refresh_token,client_id,scope(5 scopes)",
-      "cli": "JSON grant_type,refresh_token,client_id,scope(full list incl user:plugins, org:create_api_key); optional expires_in",
-      "same_format": true
+      "cli": "JSON grant_type,refresh_token,client_id,scope (Qle()/t9e()/MGr: 5 base scopes + user:plugins + existing user:projects:*); org:create_api_key appears only in HGr() for /oauth/authorize, not on refresh",
+      "same_format": true,
+      "supervisor_after": "same scope set; user:projects:* taken from the stored credential scopes"
     },
     "headers": {
       "supervisor_before": "Content-Type, Accept, Origin https://claude.ai, Referer https://claude.ai/, User-Agent claude-code/2.1.117",
-      "cli": "Content-Type application/json plus HTTP client default User-Agent (claude-code/<version> function Fa()); no Origin/Referer/Accept"
+      "cli": "Content-Type application/json via axios post; HTTP client default User-Agent (axios), not Fa(); no Origin/Referer/Accept"
     },
     "client_version": {
       "supervisor_before": "2.1.117",
@@ -22,7 +23,7 @@
   },
   "why_429": "Not provable offline. Most probable: browser-style Origin/Referer plus a stale client version and a shortened scope list make the supervisor request a distinct rate-limited client fingerprint; the CLI request with the same refresh token succeeded at once. Mitigation is two-fold: request aligned to the CLI shape, and CLI-driven recovery that does not depend on the direct request.",
   "changes": [
-    "common.py: headers/scopes aligned; refresh_claude_oauth_tokens(cli_binary=) falls back to one bounded installed-CLI refresh on 429/5xx/transport",
+    "common.py: headers/scopes aligned (no org:create_api_key); refresh_claude_oauth_tokens(cli_binary=) falls back to one bounded installed-CLI refresh on 429/5xx/transport; CLI call uses --no-session-persistence --output-format text --setting-sources user, 45s timeout",
     "claude_auth_ready passes the binary",
     "docs contract updated"
   ],
@@ -31,7 +32,9 @@
     "new_persistent_writer": false,
     "new_recurring_job": false,
     "cli_recoveries_per_lane_per_day_max": 48,
-    "mechanism": "in-memory 1800s min interval per credentials path"
+    "mechanism": "in-memory 1800s min interval per credentials path",
+    "direct_refresh_attempts_per_lane_per_day": "<=96 at 900s healthy cadence is not reached (idle lane only probes while expired): at 60s failed-probe cadence up to 1440/day direct attempts; unchanged by this task",
+    "session_files": "none: --no-session-persistence"
   },
   "changed_existing_assertions": [
     {
