@@ -6,8 +6,8 @@
   "review_independence_note": "Canonical task assignment currently pairs owner=Antigravity with reviewer=Antigravity2 (same model family); flagged in residual_findings RES-P0C-002 for cross-family reviewer assignment whenever another family has capacity.",
   "base_branch": "dev",
   "base_dev_sha": "94f68faaa8b7fde6f3f5c3ccc819469e037cb632",
-  "source_head": "ce5726fcb7ebb41391cd1011901085964dfbd105",
-  "manifest_note": "source_head records the verified code+merge commit immediately preceding this manifest-only commit; PR handoff binds the exact commit containing this manifest.",
+  "source_head": "83c5f5d971f90f4a19c5807250163ee77265017f",
+  "manifest_note": "source_head records the verified code+test commit immediately preceding this manifest-only commit; PR handoff binds the exact commit containing this manifest.",
   "design_pr": 8196,
   "requirements": ["REQ-003", "REQ-013", "REQ-014", "V01", "V02", "V03", "V04", "V05", "S01"],
   "stages": {
@@ -104,8 +104,16 @@
     "B1_B4_pr8490_functional_bugs": {
       "B1": "acceptance/meeting_action_followthrough.py fails closed on missing revision/checksum and deduplicates replayed item_ids; probe reports invalid env revision as Operator:invalid_expected_ticket_revision.",
       "B2": "services/persona/persona_cycle_controller.py tracks per-cursor pending state so pool top-up exhaustion with 0 personal rows clears pending_pages.verified_results.",
-      "B3": "services/consultation/workflow_executor.py strips detail-injected live_owner_status, last_failed_chair_review, and chair_review_readback before building resumed round inputs.",
+      "B3": "services/consultation/workflow_executor.py strips detail-injected live_owner_status, last_failed_chair_review (including synthesis.actions), chair_review_readback, and prior_action_review_failures before building resumed round inputs.",
       "B4": "services/consultation/meeting_outputs.py reflects named_original failures in result status/agenda and marks named_original unavailable when the 524,288-byte context budget strips evidence."
+    },
+    "C1_C6_bb6b3be20_reopen_fixes": {
+      "C1_tenant_isolation_sessions_spawn": "services/openclaw-gateway-adapter/persona_tool_broker.py never lets untrusted params.tenant_id override target_agent.tenant_id, rejects any mismatch against parent_tenant/target_agent.tenant_id, fails closed on missing verified parent_tenant in both sessions_spawn and register_child_delegation, and intersects child allowed_tools with live owner_eff_tools.",
+      "C2_tool_call_owner_authority_and_recursion": "services/openclaw-gateway-adapter/persona_tool_broker.py disallows meta-tools (tool_call, tool_search, tool_describe) in _TOOL_CALL_DISALLOWED_TARGETS and requires tool_call targets to pass both agent profile and live owner_eff_tools checks (propagating pin-conflict reasons).",
+      "C3_a4_real_consultation_store_schema": "services/persona/persona_cycle_controller.py matches ConsultationStore.lookup_failed_chair_reviews items by (action_id, origin_meeting_id, submitted_revision), preserves reviewing_meeting_id, reviewing_meeting_href, and reviewed_at in Observe and CaseFile, and is tested against a real ConsultationStore instance.",
+      "C4_a2_wait_resume_prearrived_evidence": "services/consultation/meetings.py always refreshes waited_tid snapshot and evidence into prior_actions and prior_action_evidence on resuming_wait even when chair /evidence arrived before executor resume, idempotently recording any missing evidence items.",
+      "C5_read_action_evidence_segment_attachment": "services/persona/persona_cycle_controller.py verifies ref is attached to ticket_id's evidence_refs (or human_input.evidence_refs) before fetching, rejecting unbound same-tenant research_artifact or research_note reads with evidence_not_attached_to_ticket.",
+      "C6_executor_detail_strip": "services/consultation/workflow_executor.py also strips detail-injected prior_action_review_failures and synthesis.actions last_failed_chair_review in _HttpMeetingStoreProxy.get_meeting."
     }
   },
   "legacy_inventory_and_consumer_migration": {
@@ -134,12 +142,14 @@
     ]
   },
   "negative_samples": [
-    "tool_call targeting empty, exec, order_place, runtime_binding_update, persona_proposal_submit, sessions_spawn -> 403",
-    "sessions_spawn targeting ordinary persona, consultation deny-all agent, cross-tenant research_child, depth=2, forbidden tool, >2 concurrent children -> 403/429",
+    "tool_call targeting empty, exec, order_place, runtime_binding_update, persona_proposal_submit, sessions_spawn, recursive tool_call/tool_search/tool_describe -> 403",
+    "tool_call targeting owner-revoked persona_memory_recall/read or pin-conflicted persona_mental_model_read -> 403 tool_not_authorized_by_owner / schema_digest_mismatch (matches direct call)",
+    "sessions_spawn targeting ordinary persona, consultation deny-all agent, cross-tenant research_child (including untrusted params.tenant_id override), mismatched params.tenant_id, missing verified parent_tenant, depth=2, forbidden tool, >2 concurrent children -> 403/429",
     "cold and warm concurrent panel_interpretation calling tool_search/sessions_spawn/sessions_yield/persona_proposal_submit -> blocked (403 tool_not_allowed_for_purpose)",
     "research_child calling read/sessions_spawn/sessions_yield/persona_memory_recall/persona_proposal_submit -> blocked (403)",
     "formal consultation deny-all agent calling tool_search -> 403 not_a_persona_agent",
     "revoked child delegation receiving late announce -> revoked_ignored (adopted=false); duplicate announce -> duplicate_ignored (once-only)",
+    "read_action_evidence_segment targeting unbound same-tenant research_artifact or another ticket's research_note -> ValueError(evidence_not_attached_to_ticket)",
     "chair action_review with modified acceptance_criterion -> criterion_changed; missing both revision and criterion -> not_the_submitted_revision",
     "late evidence delivery after meeting close/cutoff -> 409 meeting_closed_evidence_not_usable",
     "in-round named_ticket missing revision or checksum -> violation named_ticket_version_or_checksum_mismatch; non-int probe env -> Operator:invalid_expected_ticket_revision",
@@ -170,12 +180,14 @@
     ]
   },
   "verification": {
-    "batch_1_sync_ooda_broker_bff_risk": "146 passed, 4 skipped, 0 failed (51.42s)",
-    "batch_2_consultation_meetings_loop_binding_rounds": "392 passed, 18 skipped, 0 failed (205.98s)",
-    "batch_3_persona_triggers_actions_controller_casefile_acceptance": "547 passed, 1 skipped, 7 subtests passed, 0 failed (287.90s)",
-    "batch_4_adapter_routes_policy_panel_materialize_probe": "112 passed, 0 failed",
+    "batch_1_sync_ooda_broker_rounds_followthrough": "359 passed, 4 skipped, 0 failed (42.36s)",
+    "batch_2_persona_actions_triggers_controller": "348 passed, 1 skipped, 0 failed (244.69s)",
+    "batch_3_consultation_meetings_action_loop": "271 passed, 18 skipped, 0 failed (181.53s)",
+    "batch_4_adapter_tests_and_bff_tools_integrations": "349 passed, 0 failed (44.03s)",
+    "batch_5_consultation_outputs_binding_recovery_routes_panel": "211 passed, 0 failed (77 + 38 + 29 + 27 + 40 across outputs/binding/recovery/routes/panel suites)",
+    "batch_6_casefile_policy_resolver_bff_meetings_client": "86 passed, 7 subtests passed, 0 failed (31 + 55)",
     "typescript_plugin_typecheck_and_tests": "npm run typecheck && npm test -> 31 passed, 0 failed (tsc --noEmit clean)",
-    "guards": "check_storage_manifest.py (389 entries, 0 failures), ci_test_inventory.py check (ok), git diff --check (exit 0), diff_budget.py (exit 0)"
+    "guards": "check_storage_manifest.py (389 entries, 0 failures), ci_test_inventory.py check (ok), git diff --check (exit 0), diff_budget.py (prod +1932/-105 net +1827, test +1455/-5 net +1450, exit 0)"
   },
   "residual_findings": [
     {
