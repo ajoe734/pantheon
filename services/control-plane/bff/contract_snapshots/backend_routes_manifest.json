@@ -1,9 +1,9 @@
 {
   "metadata": {
-    "snapshot_date": "2026-12-07",
+    "snapshot_date": "2026-11-28",
     "source": "services/control-plane/bff/main.py",
     "generator": "scripts/bff_route_manifest_backend.py",
-    "total_routes": 730,
+    "total_routes": 699,
     "status_values": [
       "implemented",
       "alias",
@@ -21,24 +21,6 @@
     {
       "method": "DELETE",
       "path": "/bff/agora/candidate-pools/{param}/members/{param}/monitor",
-      "family": "agora-core",
-      "status": "implemented"
-    },
-    {
-      "method": "DELETE",
-      "path": "/bff/agora/library/assets/{param}",
-      "family": "agora-core",
-      "status": "implemented"
-    },
-    {
-      "method": "DELETE",
-      "path": "/bff/agora/library/assets/{param}/grants/{param}",
-      "family": "agora-core",
-      "status": "implemented"
-    },
-    {
-      "method": "DELETE",
-      "path": "/bff/agora/library/collections/{param}",
       "family": "agora-core",
       "status": "implemented"
     },
@@ -249,42 +231,6 @@
     {
       "method": "GET",
       "path": "/bff/agora/journal",
-      "family": "agora-core",
-      "status": "implemented"
-    },
-    {
-      "method": "GET",
-      "path": "/bff/agora/library/assets/{param}",
-      "family": "agora-core",
-      "status": "implemented"
-    },
-    {
-      "method": "GET",
-      "path": "/bff/agora/library/collections",
-      "family": "agora-core",
-      "status": "implemented"
-    },
-    {
-      "method": "GET",
-      "path": "/bff/agora/library/installations",
-      "family": "agora-core",
-      "status": "implemented"
-    },
-    {
-      "method": "GET",
-      "path": "/bff/agora/library/installations/{param}",
-      "family": "agora-core",
-      "status": "implemented"
-    },
-    {
-      "method": "GET",
-      "path": "/bff/agora/library/releases/{param}",
-      "family": "agora-core",
-      "status": "implemented"
-    },
-    {
-      "method": "GET",
-      "path": "/bff/agora/library/search",
       "family": "agora-core",
       "status": "implemented"
     },
@@ -680,18 +626,6 @@
     },
     {
       "method": "PATCH",
-      "path": "/bff/agora/library/assets/{param}",
-      "family": "agora-core",
-      "status": "implemented"
-    },
-    {
-      "method": "PATCH",
-      "path": "/bff/agora/library/collections/{param}",
-      "family": "agora-core",
-      "status": "implemented"
-    },
-    {
-      "method": "PATCH",
       "path": "/bff/agora/servant/habits",
       "family": "agora-core",
       "status": "implemented"
@@ -843,114 +777,6 @@
     {
       "method": "POST",
       "path": "/bff/agora/journal",
-      "family": "agora-core",
-      "status": "implemented"
-    },
-    {
-      "method": "POST",
-      "path": "/bff/agora/library/assets",
-      "family": "agora-core",
-      "status": "implemented"
-    },
-    {
-      "method": "POST",
-      "path": "/bff/agora/library/assets/{param}/export",
-      "family": "agora-core",
-      "status": "implemented"
-    },
-    {
-      "method": "POST",
-      "path": "/bff/agora/library/assets/{param}/publish-preview",
-      "family": "agora-core",
-      "status": "implemented"
-    },
-    {
-      "method": "POST",
-      "path": "/bff/agora/library/assets/{param}/releases",
-      "family": "agora-core",
-      "status": "implemented"
-    },
-    {
-      "method": "POST",
-      "path": "/bff/agora/library/collections",
-      "family": "agora-core",
-      "status": "implemented"
-    },
-    {
-      "method": "POST",
-      "path": "/bff/agora/library/import",
-      "family": "agora-core",
-      "status": "implemented"
-    },
-    {
-      "method": "POST",
-      "path": "/bff/agora/library/installations/apply",
-      "family": "agora-core",
-      "status": "implemented"
-    },
-    {
-      "method": "POST",
-      "path": "/bff/agora/library/installations/preview",
-      "family": "agora-core",
-      "status": "implemented"
-    },
-    {
-      "method": "POST",
-      "path": "/bff/agora/library/installations/{param}/rollback-apply",
-      "family": "agora-core",
-      "status": "implemented"
-    },
-    {
-      "method": "POST",
-      "path": "/bff/agora/library/installations/{param}/rollback-preview",
-      "family": "agora-core",
-      "status": "implemented"
-    },
-    {
-      "method": "POST",
-      "path": "/bff/agora/library/installations/{param}/uninstall-apply",
-      "family": "agora-core",
-      "status": "implemented"
-    },
-    {
-      "method": "POST",
-      "path": "/bff/agora/library/installations/{param}/uninstall-preview",
-      "family": "agora-core",
-      "status": "implemented"
-    },
-    {
-      "method": "POST",
-      "path": "/bff/agora/library/installations/{param}/upgrade-apply",
-      "family": "agora-core",
-      "status": "implemented"
-    },
-    {
-      "method": "POST",
-      "path": "/bff/agora/library/installations/{param}/upgrade-preview",
-      "family": "agora-core",
-      "status": "implemented"
-    },
-    {
-      "method": "POST",
-      "path": "/bff/agora/library/releases/{param}/deprecate",
-      "family": "agora-core",
-      "status": "implemented"
-    },
-    {
-      "method": "POST",
-      "path": "/bff/agora/library/releases/{param}/export",
-      "family": "agora-core",
-      "status": "implemented"
-    },
-    {
-      "method": "POST",
-      "path": "/bff/agora/library/releases/{param}/revoke",
-      "family": "agora-core",
-      "status": "implemented"
-    },
-    {
-      "method": "POST",
-      "path": "/bff/agora/library/releases/{param}/unlist",
       "family": "agora-core",
       "status": "implemented"
     },
@@ -1311,12 +1137,6 @@
     {
       "method": "POST",
       "path": "/bff/agora/workshops/{param}/versions/{param}/select",
-      "family": "agora-core",
-      "status": "implemented"
-    },
-    {
-      "method": "PUT",
-      "path": "/bff/agora/library/assets/{param}/grants",
       "family": "agora-core",
       "status": "implemented"
     },
@@ -2727,12 +2547,6 @@
     {
       "method": "GET",
       "path": "/bff/management/data-sources/catalog",
-      "family": "management-console",
-      "status": "implemented"
-    },
-    {
-      "method": "GET",
-      "path": "/bff/management/data-sources/summary",
       "family": "management-console",
       "status": "implemented"
     },
