@@ -840,7 +840,7 @@ def _load(args, identity, manifest_path):
 
 def _declared_services(compose_file, docker):
     """Service names the exact Compose file declares (the existing steady-set authority input)."""
-    model = a._json(docker.call("compose", "-p", "pantheon", "-f", str(compose_file),
+    model = a._json(docker.call("compose", "-p", "pantheon", "--profile", "*", "-f", str(compose_file),
                                 "config", "--no-interpolate", "--no-env-resolution", "--format", "json"))
     services = model.get("services") if isinstance(model, dict) else None
     if not isinstance(services, dict) or not all(isinstance(name, str) for name in services):
@@ -921,9 +921,15 @@ def _roundtrip_leg_readback(outer, seal_path, target_images, target_sha, candida
     sealed = a.validate_stack(a._json(a._document_bytes(seal_path)), source_sha=candidate_sha)
     declared = _declared_services(compose_file, docker)
     base = _baseline_running(outer)
-    legacy = set(base) - declared
-    if not (set(base) - legacy).issubset(sealed["services"]):
+    # Baseline services the candidate Compose retired are absent from the seal by design. They are
+    # outside the steady set when undeclared by this Compose or no longer running; a still-running
+    # declared service missing from the seal is a truncated seal and fails closed.
+    live = a._stack_rows(docker)
+    omitted = set(base) - set(sealed["services"])
+    running = {s for s in omitted if any(c["status"] in ("running", "restarting", "paused") for c in live.get(s, []))}
+    if running & declared:
         raise a.ArtifactError("roundtrip steady stack omits baseline steady services")
+    legacy = omitted
     services = {s: dict(r) for s, r in sealed["services"].items()}
     services.update({service: _sealed_entry(target_images[service]) for service in a.SERVICES})
     a.readback_stack(_roundtrip_stack(services, target_sha), docker=_ScopedDocker(docker, legacy), check_lease=barrier.check,
@@ -1027,7 +1033,7 @@ def run(args, *, docker, http, barrier):
     # Opt-in drill: explicit --scope images, or a restore leg following a verify that sealed the
     # steady expectation. Ordinary auto-scope restore-final without a seal keeps frozen behaviour.
     roundtrip_images = (outer["schema_version"] == OUTER_SCHEMA_V2 and scope == "images" and
-                        (getattr(args, "scope", "auto") == "images" or
+                        (getattr(args, "roundtrip_steady", False) or
                          roundtrip_stack_seal.exists() or roundtrip_stack_seal.is_symlink()))
     restored = cas = stack_readback = None
     if is_restore:
@@ -1058,7 +1064,7 @@ def run(args, *, docker, http, barrier):
     _validate_owners(owners_before, owners_after, scope=scope, outer=outer, restored=restored, cas=cas)
     barrier.check()
     if args.command == "verify" and return_final:
-        if roundtrip_images and getattr(args, "scope", "auto") == "images":
+        if roundtrip_images and getattr(args, "roundtrip_steady", False):
             _seal_roundtrip_stack(outer, target_images, args.candidate_backend_sha, args.compose_file, docker,
                                   barrier, roundtrip_stack_seal)
         _publish(fe_seal, a.manifest_bytes(target_frontend))
@@ -1083,6 +1089,9 @@ def parse_args(argv=None):
     parser.add_argument("command", choices=("capture", "seal-candidate", "verify", "restore", "restore-final"))
     parser.add_argument("--target", choices=("baseline", "final", "candidate"), default="baseline")
     parser.add_argument("--scope", choices=("auto", "images", "stack"), default="auto")
+    # Explicit opt-in for the exact-artifact roundtrip steady readback; scope alone cannot signal it
+    # because compensation prepare() rewrites auto to images for every final verify.
+    parser.add_argument("--roundtrip-steady", action="store_true")
     for name in ("environment", "project-id", "vm", "candidate-id", "run-id", "attempt", "controller-sha",
                  "candidate-backend-sha", "candidate-frontend-sha", "previous-backend-sha", "previous-frontend-sha", "bff-url", "fe-url"):
         parser.add_argument("--" + name, required=True)

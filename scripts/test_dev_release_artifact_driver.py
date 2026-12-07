@@ -1120,8 +1120,10 @@ def test_sealed_final_artifact_return_roundtrip(case):
     case.args.compose_file = case.docker.candidate_compose
     case.args.target = "final"
     case.args.scope = "images"  # opt-in roundtrip: seal steady expectation at final verify
+    case.args.roundtrip_steady = True
     verify_res = execute(case, "verify")
     case.args.scope = "auto"
+    case.args.roundtrip_steady = False
     assert verify_res["image_readback_verified"] is True
     assert verify_res["frontend"]["frontend_sha"] == case.args.candidate_frontend_sha
     assert verify_res["images"] == {s: r["image_id"] for s, r in case.docker.built.items()}
@@ -1181,8 +1183,10 @@ def test_restore_target_final_matches_restore_final(case):
     case.args.compose_file = case.docker.candidate_compose
     case.args.target = "final"
     case.args.scope = "images"
+    case.args.roundtrip_steady = True
     verify_res = execute(case, "verify")
     case.args.scope = "auto"
+    case.args.roundtrip_steady = False
     case.args.fe_manifest_sha256 = verify_res["frontend"]["manifest_sha256"]
     case.args.fe_dist_sha256 = verify_res["frontend"]["dist_sha256"]
     case.args.fe_target = verify_res["frontend"]["target"]
@@ -1688,6 +1692,7 @@ def test_baseline_restore_defaults_to_whole_stack_and_images_scope_keeps_three(c
     assert all(row["baseline_image_id"] == row["observed_image_id"] for row in result["stack"]["services"].values())
     _drifted_candidate(case)
     case.args.scope = "images"
+    case.args.roundtrip_steady = True
     assert "stack" not in execute(case, "restore")
 
 
@@ -1841,6 +1846,7 @@ def test_verify_and_image_only_restore_reject_any_owner_transition(case, mode):
     elif mode == "restore_images_scope":
         _drifted_candidate(case)
         case.args.scope = "images"
+        case.args.roundtrip_steady = True
     elif mode == "restore_v1":
         _drifted_candidate(case, owners=())
         outer = json.loads(case.args.manifest.read_bytes())
@@ -2286,8 +2292,10 @@ def _prepare_roundtrip_with_memory(case, *, verify_final=True):
         case.args.compose_file = case.docker.candidate_compose
         case.args.target = "final"
         case.args.scope = "images"  # opt-in: seals the verified steady expectation
+        case.args.roundtrip_steady = True
         verify_res = execute(case, "verify")
         case.args.scope = "auto"
+        case.args.roundtrip_steady = False
     return captured, verify_res, comp
 
 
@@ -2329,6 +2337,7 @@ def test_roundtrip_healthy_control_verifies_every_steady_service_on_both_legs(ca
     case.args.compose_file = case.baseline_compose
     case.args.target = "baseline"
     case.args.scope = "images"
+    case.args.roundtrip_steady = True
     baseline_res = execute(case, "restore")
     assert baseline_res["image_readback_verified"] is True
     assert "stack" not in baseline_res
@@ -2360,6 +2369,7 @@ def test_roundtrip_healthy_control_verifies_every_steady_service_on_both_legs(ca
     case.args.compose_file = case.docker.candidate_compose
     case.args.target = "final"
     case.args.scope = "auto"
+    case.args.roundtrip_steady = False
     case.args.fe_manifest_sha256 = verify_res["frontend"]["manifest_sha256"]
     case.args.fe_dist_sha256 = verify_res["frontend"]["dist_sha256"]
     case.args.fe_target = verify_res["frontend"]["target"]
@@ -2426,6 +2436,7 @@ def test_roundtrip_baseline_leg_rejects_faulty_nonsealed_steady_service_and_name
     case.args.command = "restore"
     case.args.target = "baseline"
     case.args.scope = "images"
+    case.args.roundtrip_steady = True
     case.args.guard_channel_fd = 9
     case.args.guard_max_silence_seconds = 10
     monkeypatch.setattr(d, "parse_args", lambda _argv: case.args)
@@ -2472,6 +2483,7 @@ def test_roundtrip_final_leg_rejects_faulty_nonsealed_steady_service_and_names_i
         case.args.compose_file = case.baseline_compose
         case.args.target = "baseline"
         case.args.scope = "images"
+        case.args.roundtrip_steady = True
         assert execute(case, "restore")["image_readback_verified"] is True
 
     # Fault develops before/during same-final return.
@@ -2493,6 +2505,7 @@ def test_roundtrip_final_leg_rejects_faulty_nonsealed_steady_service_and_names_i
     case.args.command = "restore-final"
     case.args.target = "final"
     case.args.scope = "auto"
+    case.args.roundtrip_steady = False
     case.args.fe_manifest_sha256 = verify_res["frontend"]["manifest_sha256"]
     case.args.fe_dist_sha256 = verify_res["frontend"]["dist_sha256"]
     case.args.fe_target = verify_res["frontend"]["target"]
@@ -2530,6 +2543,7 @@ def test_roundtrip_steady_seal_rejects_symlink_and_omitted_baseline_service(case
     case.args.compose_file = case.baseline_compose
     case.args.target = "baseline"
     case.args.scope = "images"
+    case.args.roundtrip_steady = True
     assert execute(case, "restore")["image_readback_verified"] is True
 
     # Tampering the seal to omit a baseline steady service fails closed on restore-final.
@@ -2542,6 +2556,7 @@ def test_roundtrip_steady_seal_rejects_symlink_and_omitted_baseline_service(case
     case.args.compose_file = case.docker.candidate_compose
     case.args.target = "final"
     case.args.scope = "auto"
+    case.args.roundtrip_steady = False
     case.args.fe_manifest_sha256 = verify_res["frontend"]["manifest_sha256"]
     case.args.fe_dist_sha256 = verify_res["frontend"]["dist_sha256"]
     case.args.fe_target = verify_res["frontend"]["target"]
@@ -2567,6 +2582,7 @@ def test_roundtrip_steady_readback_names_sealed_service_degrading_after_image_ch
         case.args.compose_file = case.baseline_compose
         case.args.target = "baseline"
         case.args.scope = "images"
+        case.args.roundtrip_steady = True
         assert execute(case, "restore")["image_readback_verified"] is True
 
     orig_validate_owners = d._validate_owners
@@ -2583,12 +2599,14 @@ def test_roundtrip_steady_readback_names_sealed_service_degrading_after_image_ch
         case.args.compose_file = case.baseline_compose
         case.args.target = "baseline"
         case.args.scope = "images"
+        case.args.roundtrip_steady = True
         cmd = "restore"
     else:
         deploy_candidate_frontend(case)
         case.args.compose_file = case.docker.candidate_compose
         case.args.target = "final"
         case.args.scope = "auto"
+        case.args.roundtrip_steady = False
         case.args.fe_manifest_sha256 = verify_res["frontend"]["manifest_sha256"]
         case.args.fe_dist_sha256 = verify_res["frontend"]["dist_sha256"]
         case.args.fe_target = verify_res["frontend"]["target"]
@@ -2605,6 +2623,7 @@ def _baseline_leg(case):
     case.args.compose_file = case.baseline_compose
     case.args.target = "baseline"
     case.args.scope = "images"
+    case.args.roundtrip_steady = True
     return execute(case, "restore")
 
 
@@ -2621,6 +2640,7 @@ def test_roundtrip_pre_leg_wrong_image_drift_is_rejected_on_both_legs(case):
     case.args.compose_file = case.docker.candidate_compose
     case.args.target = "final"
     case.args.scope = "auto"
+    case.args.roundtrip_steady = False
     case.args.fe_manifest_sha256 = verify_res["frontend"]["manifest_sha256"]
     case.args.fe_dist_sha256 = verify_res["frontend"]["dist_sha256"]
     case.args.fe_target = verify_res["frontend"]["target"]
@@ -2639,6 +2659,7 @@ def test_roundtrip_unhealthy_steady_service_at_capture_cannot_seal_or_pass(case)
     case.args.compose_file = case.docker.candidate_compose
     case.args.target = "final"
     case.args.scope = "images"
+    case.args.roundtrip_steady = True
     with pytest.raises(d.a.StackMixedError) as caught:
         execute(case, "verify")
     assert caught.value.services == ("memory",)
@@ -2688,8 +2709,56 @@ def test_roundtrip_retired_undeclared_container_is_outside_steady_scope(case):
     case.args.compose_file = case.docker.candidate_compose
     case.args.target = "final"
     case.args.scope = "images"
+    case.args.roundtrip_steady = True
     assert execute(case, "verify")["image_readback_verified"] is True
     assert "minio" not in json.loads((Path(captured["manifest_path"]).parent / d.ROUNDTRIP_CANDIDATE_STACK).read_bytes())["services"]
     assert _baseline_leg(case)["image_readback_verified"] is True
     legacy["present"] = False  # absence of retired residue is also fine
     assert legacy["present"] is False
+
+
+def test_roundtrip_baseline_leg_accepts_service_retired_by_candidate_compose(case):
+    """Declared+running in baseline Compose, retired by candidate Compose: absent from seal, not a failure."""
+    _attach_steady_memory(case)
+    legacy = _attach_retired(case)
+    case.docker.declared_extra = ("minio",)
+    captured = seal(case)
+    deploy_candidate_frontend(case)
+    _drifted_candidate(case)
+    case.docker.memory["image_id"] = MEM_CAND_IMG
+    original = case.docker.call
+
+    def candidate_without_minio(*args, **kwargs):
+        out = original(*args, **kwargs)
+        if args[0] == "compose" and "config" in args and "--images" not in args and "--env-file" not in args \
+                and Path(args[args.index("-f") + 1]) == case.docker.candidate_compose:
+            model = json.loads(out)
+            model["services"].pop("minio", None)
+            return json.dumps(model)
+        return out
+
+    case.docker.call = candidate_without_minio
+    case.args.compose_file = case.docker.candidate_compose
+    case.args.target = "final"
+    case.args.scope = "images"
+    case.args.roundtrip_steady = True
+    assert execute(case, "verify")["image_readback_verified"] is True
+    seal_bytes = json.loads((Path(captured["manifest_path"]).parent / d.ROUNDTRIP_CANDIDATE_STACK).read_bytes())
+    assert "minio" not in seal_bytes["services"]
+    legacy["present"] = False  # the candidate deploy removed the retired container
+    assert _baseline_leg(case)["image_readback_verified"] is True
+
+
+def test_ordinary_release_scope_images_without_roundtrip_flag_never_reads_or_seals(case):
+    """prepare() rewrites auto to images for every final verify; only --roundtrip-steady may seal."""
+    captured, _v, _c = _prepare_roundtrip_with_memory(case, verify_final=False)
+    folder = Path(captured["manifest_path"]).parent
+    case.docker.memory["health"] = "unhealthy"
+    case.docker.memory_health_reads = 0
+    case.args.compose_file = case.docker.candidate_compose
+    case.args.target = "final"
+    case.args.scope = "images"
+    case.args.roundtrip_steady = False
+    assert execute(case, "verify")["image_readback_verified"] is True
+    assert case.docker.memory_health_reads == 0
+    assert not (folder / d.ROUNDTRIP_CANDIDATE_STACK).exists()

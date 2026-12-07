@@ -6707,7 +6707,7 @@
    "name": "roundtrip-candidate-stack.json",
    "owner": "dev release artifact driver (opt-in roundtrip drill)",
    "register_class": "RC6",
-   "size": "one validated stack manifest, <=16 KiB (about 25 services x <=600 B)",
+   "size": "one validated stack manifest, <=16 KiB (bounded by <=16 KiB; ~58 services x <=250 B measured)",
    "task": "DEV-ROUNDTRIP-STEADY-READBACK-20261204",
    "writer": "scripts/dev_release_artifact_driver.py _seal_roundtrip_stack inside the existing baseline folder, published atomically via _publish; no new scheduler or recurring writer"
   },
