@@ -53,7 +53,7 @@ Current service requirements and lock files show these versions:
 | vectorbt | 1.1.1 | 1.1.1 | 1.2.2 (2026-11-28) | Existing governed integration; candidate compatibility review, not automatic upgrade |
 | statsmodels | 0.15.0 | 0.15.0 | 0.15.0 (2026-08-27) | Version current; integration prose is stale |
 | QuantLib | 1.43 | 1.43 | 1.44 (2026-10-13) | Existing governed integration; candidate compatibility review |
-| Qlib / pyqlib | 0.9.7 | 0.9.7 | 0.9.7 (2025-08-15) | Existing adapter; activation remains gated, not a production-active general alpha engine |
+| Qlib / pyqlib | 0.9.7 | 0.9.7 | 0.9.8 (2026-10-08) | Security/migration review candidate; activation remains gated |
 | FinRL | 0.3.7 | service-specific lock requires separate verification | Not evaluated in this visualization-focused pass | Existing activation-gated research lane; not a chart renderer |
 
 The older integration prose and checklist are not consistently synchronized with current service requirements:
@@ -270,3 +270,16 @@ The existing `PERSONA-TOOL-OSS-A-20261201` inventory owns the recurring OSS week
 | QuantLib | 1.44 (2026-10-13) | [PyPI release](https://pypi.org/project/QuantLib/1.44/) |
 
 An upstream release being newer is only an inventory fact. It does not mean that Pantheon should upgrade it. Compatibility, actual Python/Node target, license, API/ABI, numerical parity, real-backend execution and hosted acceptance remain required.
+
+
+## 12. Research addendum and corrected release/task status
+
+See [04_UPSTREAM_RELEASE_AND_TASK_RECONCILIATION.md](./04_UPSTREAM_RELEASE_AND_TASK_RECONCILIATION.md) for the 2026-12-07 official release recheck and existing task/PR reconciliation.
+
+Corrections to preserve:
+- Qlib upstream has 0.9.8; the current Pantheon pin remains 0.9.7. The 0.9.8 release introduces security changes to executable recorder loading, expression parsing and trusted local imports; treat it as a migration candidate, not a blind bump.
+- QuantLib Python package 1.44 exists on PyPI with provenance, while the upstream C++ GitHub Releases page observed here still lists 1.43 as Latest. Do not conflate package distribution version and source repository release tag.
+- PERSONA-TOOL-OSS-A-20261201 PR #8239 is merged to dev. The recurring workflow is already owned; do not create another. The evidence separately records whole-dev releases as deployed-not-accepted due unrelated probes, and the first post-merge Tuesday hosted artifact is due after this audit date.
+- RESEARCH-OSS-NUMBA-0681-CANDIDATE-20261202 PRs #8243 and #8303 are merged. Candidate-specific same-input, canary and rollback tracks are marked done in its evidence; this does not imply whole-dev release acceptance.
+
+The detailed addendum distinguishes upstream releases, repo pins, actual runner versions, merged source and acceptance states. No dependency was upgraded by this research update.
