@@ -1,0 +1,183 @@
+{
+  "task_id": "AGORA-VIZ-SD-LIBRARY-PERSISTENCE-20261207",
+  "contract_freeze_id": "agora.sd-freeze.library-persistence.v1",
+  "revision": "1.0",
+  "contract_state": "SPECIFIED",
+  "delivery_state": "pending_review",
+  "scope": "documentation_only",
+  "owner": "Antigravity",
+  "reviewer": "Claude",
+  "target_repo": "pantheon",
+  "branch": "task/AGORA-VIZ-SD-LIBRARY-PERSISTENCE-20261207",
+  "depends_on": [
+    {
+      "task_id": "AGORA-VIZ-ARCH-V21-DOCS-20261207",
+      "status": "done",
+      "satisfied": true
+    }
+  ],
+  "commercial_payments_billing": "deferred",
+  "verified_source_baselines": {
+    "pantheon": {
+      "repository": "ajoe734/pantheon",
+      "commit_sha": "d541fac0b7c7268667c5cff8138fa8fa42e3a6f9",
+      "ref": "origin/dev"
+    },
+    "execute_plans": {
+      "repository": "ajoe734/execute-plans",
+      "commit_sha": "d6c109ad29975d64d5227759f92c26c6888ddc14",
+      "ref": "origin/dev"
+    },
+    "widget_registry_v1": {
+      "path": "services/control-plane/specs/agora/widget_registry.v1.json",
+      "registry_version": "widget_registry.v1",
+      "sha256": "add7f379f4ff1f3c0c0930a566a269897cd497fb22ef53bbdfecb2b1d85c34d4"
+    }
+  },
+  "deliverables": {
+    "sd_freeze_doc": {
+      "path": "docs/04/agora_visualization_pantheon_analytics_oss_audit_2026-12-07/SD_FREEZE_LIBRARY_PERSISTENCE.md",
+      "bytes": 102693,
+      "lines": 946,
+      "sha256": "081586d7df33789979c1f7bd581eccc5c253ddbb9108d246d74d033f9e071d07"
+    }
+  },
+  "acceptance_closure": {
+    "1_atomic_cas_if_match_idempotency": {
+      "status": "SPECIFIED",
+      "section": "SD_FREEZE_LIBRARY_PERSISTENCE.md §1",
+      "selected_mechanism": "Single-database PostgreSQL ACID transaction on PostgresTradingRoomStore (schema agora, deterministic lock order over trading_room_idempotency, library_quota_usage, trading_room_store_state FOR UPDATE, library_*) with copy-on-write RLock parity on in-memory TradingRoomStore; zero unresolved alternatives and zero new background reconciliation scheduler",
+      "gaps_closed": [
+        "Doc 07 §4 Gap 1: authoritative ETag/version/create-if-absent CAS inside FOR UPDATE / RLock commit boundary",
+        "Doc 07 §4 Gap 2: single-transaction atomic commit across workspace, version, proposal, revision decision, Library installation, audit, and idempotency",
+        "Doc 07 §4 Gap 3: request-hash (sha256) idempotency with persisted result replay (Idempotency-Replayed: true) and 409 idempotency_payload_mismatch; failed attempts write no receipt",
+        "Doc 07 §4 Gap 4: If-Match contract on accept_workspace_proposal distinguishing initial create (If-Match: \"tr-workspace:none\") vs replace (exact current workspace ETag + captured baseDashboardVersion)",
+        "Doc 07 §4 Gap 5: normalized agora.library_* + agora.trading_room_idempotency DDL under existing trading_room owner"
+      ]
+    },
+    "2_library_contracts_filenames_budgets": {
+      "status": "SPECIFIED",
+      "sections": [
+        "SD_FREEZE_LIBRARY_PERSISTENCE.md §2",
+        "SD_FREEZE_LIBRARY_PERSISTENCE.md §3",
+        "SD_FREEZE_LIBRARY_PERSISTENCE.md §4",
+        "SD_FREEZE_LIBRARY_PERSISTENCE.md §5"
+      ],
+      "tables_frozen": [
+        "agora.trading_room_idempotency",
+        "agora.library_assets",
+        "agora.library_asset_revisions",
+        "agora.library_releases",
+        "agora.library_access_grants",
+        "agora.library_collections",
+        "agora.library_installations",
+        "agora.library_search_index",
+        "agora.library_audit_events",
+        "agora.library_quota_usage"
+      ],
+      "api_prefix": "/bff/agora/library/*",
+      "export_package_format": "agora.library.package.v1",
+      "exclusive_new_pantheon_files": [
+        "services/control-plane/bff/agora/trading_room/library_budgets.py",
+        "services/control-plane/bff/agora/trading_room/library_models.py",
+        "services/control-plane/bff/agora/trading_room/library_store.py",
+        "services/control-plane/bff/agora/trading_room/library_service.py",
+        "services/control-plane/bff/agora/trading_room/routes/library.py",
+        "services/control-plane/bff/agora/trading_room/migrations/001_agora_library_and_idempotency.sql",
+        "services/control-plane/bff/agora/trading_room/test_workspace_atomic_cas.py",
+        "services/control-plane/bff/agora/trading_room/test_library_persistence.py"
+      ],
+      "exclusive_new_execute_plans_files": [
+        "src/lib/bff-v1/agora/library.ts",
+        "src/lib/bff-v1/agora/library.test.ts",
+        "src/agora/library/LibraryBrowserPanel.tsx",
+        "src/agora/library/LibraryAssetDetailDrawer.tsx",
+        "src/agora/library/LibrarySavePublishDialog.tsx",
+        "src/agora/library/LibraryInstallBindingDialog.tsx",
+        "src/agora/library/LibraryImportExportDialog.tsx",
+        "src/agora/library/LibraryBrowserPanel.test.tsx",
+        "src/agora/library/LibraryWorkflows.test.tsx",
+        "src/agora/library/fixtures/libraryContractFixtures.ts"
+      ],
+      "writer_budgets_frozen": {
+        "daily_mutations_per_user": 200,
+        "daily_payload_writes_per_user": 20,
+        "max_metadata_bytes_per_op": 16384,
+        "max_portable_package_bytes": 262144,
+        "max_widget_config_bytes": 131072,
+        "max_saved_assets_per_user": 50,
+        "max_retained_revisions_per_asset": 20,
+        "max_retained_payload_bytes_per_user": 33554432,
+        "max_collection_entries_per_user": 200,
+        "max_active_installations_per_user": 200,
+        "max_tenant_releases": 10000,
+        "max_idempotency_rows_per_user": 1400,
+        "tenant_aggregate_cap_bytes": 68719476736,
+        "new_schedulers": 0
+      }
+    },
+    "3_get_strategy_workspace_alias_inventory": {
+      "status": "SPECIFIED",
+      "section": "SD_FREEZE_LIBRARY_PERSISTENCE.md §6",
+      "canonical_alias": "GET /bff/agora/strategies/{strategy_id}/trading-room/workspace",
+      "canonical_action": "KEEP",
+      "canonical_prod_callers": [
+        "execute-plans:src/lib/bff-v1/agora/tradingRoom.ts:1353-1359 (getTradingRoomWorkspaceByStrategyWithMeta)",
+        "execute-plans:src/agora/pages/trading-room/TradingRoomWorkspace.tsx:732",
+        "execute-plans:src/agora/drawers/GlobalDrawers.tsx:1653",
+        "execute-plans:src/agora/drawers/GlobalDrawers.tsx:2014"
+      ],
+      "retired_alias": "GET /bff/agora/trading-room/strategies/{strategy_id}/workspace",
+      "retired_action": "TEMP_COMPAT",
+      "retired_alias_prod_caller_count": 0,
+      "retired_alias_test_and_manifest_callers": [
+        "pantheon:services/control-plane/bff/agora/trading_room/test_agora_projections_workspace_pool_identity.py:86,110",
+        "pantheon:services/control-plane/bff/contract_snapshots/backend_routes_manifest.json:527",
+        "pantheon:docs/bff/contract_snapshots/route-diff-baseline.json:1392-1394",
+        "execute-plans:e2e/agora-shell-hosted.spec.ts:742"
+      ],
+      "temp_compat_deadline": "Remove before WP-8 closes (hard ceiling: agora.library.v1 WP-8 hosted acceptance release) after migrating the 2 test sites, regenerating route snapshots, and verifying 7 consecutive calendar days of 0 non-synthetic Alias A requests in hosted dev BFF logs"
+    }
+  },
+  "verified_contract_fixtures": {
+    "accept_create_request_sha256": "57d953ec6db64b8a52e1e70d2d051d02baf99ea3d17d79be411b1fb1fda2f20f",
+    "accept_replace_request_sha256": "1c2908dbd47a7072076875372f90096950dacc7614bf33f58c46b30dc12dcc63",
+    "package_v1_valid_widget_type": "branch_accumulation_heatmap",
+    "package_v1_content_sha256": "a972930f88d29f9ae2d3aa0fd21ba261e8975217e5ebb015f1d6e48bd10f0f9b",
+    "package_v1_content_bytes": 1067,
+    "package_v1_query_param_schema_digest": "4e1ed1651cb6c609d5fa254f781d4e66676144dc346f57ee35d28d9960f72ebe",
+    "package_v1_sha256": "7b70a0a942e2fd5261a293f85ff442cb0ea867f86f501b95521c57b1fe267cd5",
+    "package_v1_bytes": 2621,
+    "live_widget_registry_validator_pass": true,
+    "live_negative_validator_codes_verified": [
+      "SENSITIVITY_DOWNGRADED",
+      "FORBIDDEN_CONTENT",
+      "INTERACTION_FORBIDDEN"
+    ]
+  },
+  "runtime_budget_impact": "Documentation-only SD freeze PR: 0 new recurring jobs, 0 new runtime writers, 0 database tables or migrations applied. Doc 06 §10 writer ceilings and storage-manifest.json registration blueprint are frozen for WP-8 implementation.",
+  "residual_findings": [
+    {
+      "id": "RES-TR-STORE-TERMINAL-DECISIONS",
+      "register_class": "RC4",
+      "disposition": "Already tracked in docs/operations/storage-manifest.json:6944-6966 (AGORA-DECISION-PROJECTION-TRADING-ROOM-WIRE-20261203); Library persistence does not write into agora.trading_room_store_state terminal decision collections."
+    },
+    {
+      "id": "RES-AGORA-IDENTITY-GROUPS-CLAIM",
+      "register_class": "WP-8-access-follow-up",
+      "disposition": "services/control-plane/bff/agora/identity/scope.py currently resolves tenant_id, user_id, and capabilities/roles without a standardized JWT groups extractor. Library grants support user and role immediately and fail closed on group grants unless a verified groups claim is present on the authenticated identity."
+    }
+  ],
+  "verification_commands": [
+    {
+      "command": "git grep exhaustive caller inventory across pantheon@d541fac0b7c7268667c5cff8138fa8fa42e3a6f9 and execute-plans@d6c109ad29975d64d5227759f92c26c6888ddc14",
+      "exit_code": 0,
+      "summary": "Verified 0 production callers of Alias A (/bff/agora/trading-room/strategies/{strategy_id}/workspace) and 4 production FE callers of Alias B (/bff/agora/strategies/{strategy_id}/trading-room/workspace)."
+    },
+    {
+      "command": "python3 live fixture validation against services/control-plane/bff/agora/widget_registry.py:_validate_widget_spec + SHA-256 digest & non-collision verification",
+      "exit_code": 0,
+      "summary": "Verified Fixture C passes live _validate_widget_spec, all SHA-256 digests match canonical JSON, all 36 cited source paths exist, 0 exclusive new filenames collide, and 0 placeholder tokens remain."
+    }
+  ]
+}
