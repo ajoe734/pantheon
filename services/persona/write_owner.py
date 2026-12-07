@@ -1050,6 +1050,8 @@ class PersistentPersonaOwner:
             raise PersonaOwnerError("persona_harness metadata is owned by harness routes")
         if "tool_profile_state" in request.metadata:
             raise PersonaOwnerError("tool_profile_state metadata is owned by governed tool-profile routes")
+        if "tool_usage_measurements" in request.metadata:
+            raise PersonaOwnerError("tool_usage_measurements metadata is owned by governed tool-measurement routes")
         created_at = _utc_now()
         record = PersonaBody(
             persona_id=persona_id,
@@ -1254,6 +1256,8 @@ class PersistentPersonaOwner:
             raise PersonaOwnerError("persona_harness metadata is owned by harness routes")
         if request.metadata and "tool_profile_state" in request.metadata:
             raise PersonaOwnerError("tool_profile_state metadata is owned by governed tool-profile routes")
+        if request.metadata and "tool_usage_measurements" in request.metadata:
+            raise PersonaOwnerError("tool_usage_measurements metadata is owned by governed tool-measurement routes")
         record = dict(current)
         patch_fields = request.model_fields_set - {"actor_id"}
         if "lifecycle_state" in patch_fields:
@@ -2085,6 +2089,7 @@ def create_app(
     action_policy_resolver: Any | None = None,
     tool_capability_request_owner: Any | None = None,
     tool_profile_revision_owner: Any | None = None,
+    tool_measurement_owner: Any | None = None,
 ) -> FastAPI:
     persistent_owner = owner or build_persona_owner()
     governance_decision_verifier = (
@@ -2145,6 +2150,16 @@ def create_app(
     )
     app.state.tool_profile_revision_owner = active_tool_profile_owner
     register_tool_profile_revision_routes(app, active_tool_profile_owner)
+    from services.persona.tool_usage_measurements import (
+        build_tool_measurement_owner,
+        register_tool_measurement_routes,
+    )
+    active_tool_measurement_owner = (
+        tool_measurement_owner
+        or build_tool_measurement_owner(persistent_owner)
+    )
+    app.state.tool_measurement_owner = active_tool_measurement_owner
+    register_tool_measurement_routes(app, active_tool_measurement_owner)
 
     @app.get("/api/personas/{persona_id}/action-capability")
     def action_capability(

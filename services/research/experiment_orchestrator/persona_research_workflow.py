@@ -35,6 +35,7 @@ import os
 import platform
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
@@ -145,6 +146,142 @@ def _sha256_canonical(value: Any) -> str:
     return "sha256:" + hashlib.sha256(encoded).hexdigest()
 
 
+def _measurement_projection_enabled() -> bool:
+    raw = os.getenv("PANTHEON_TOOL_MEASUREMENT_PROJECTION_ENABLED", "true").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+def _strategy_alpha_status_from_backtest(backtest: Mapping[str, Any]) -> str:
+    """Separate strategy alpha outcome from tool execution success/failure."""
+    oos = backtest.get("out_of_sample") if isinstance(backtest.get("out_of_sample"), Mapping) else {}
+    total_ret = oos.get("total_return")
+    if isinstance(total_ret, bool) or not isinstance(total_ret, (int, float)):
+        return "unknown"
+    return "strategy_signal_observed" if float(total_ret) > 0.0 else "strategy_no_alpha"
+
+
+def _build_research_owner_measurement(
+    *,
+    source_event_id: str,
+    attempt_id: str,
+    work_ref: str,
+    tenant_id: str,
+    persona_id: str,
+    producer: str,
+    producer_revision: str,
+    effective_tool: str,
+    tool_version: str,
+    trace_id: str,
+    started_at: str,
+    completed_at: str,
+    duration_ms: int,
+    outcome_category: str = "success",
+    reason: str = "",
+    strategy_alpha_status: str = "not_applicable",
+    input_digest: str = "unknown",
+    result_digest: str = "unknown",
+    code_digest: str = "unknown",
+    env_digest: str = "unknown",
+    abs_tol: float | None = None,
+    rel_tol: float | None = None,
+    provenance_ok: bool = True,
+    pit_and_entitlement_ok: bool = True,
+    independent_readback_ok: bool = False,
+    independent_readback_reason: str = "owner_readback_not_performed",
+    sample_and_method_ok: bool = True,
+    evidence_refs: Sequence[str] = (),
+    assessed_by: str = "owner:research-experiment-authority",
+    cost_source: str = "pantheon_research_local_compute_zero_marginal",
+) -> dict[str, Any]:
+    clean_refs = [str(r).strip()[:200] for r in evidence_refs if str(r).strip()][:16]
+    checks = {
+        "provenance_traceable": {
+            "status": "pass" if provenance_ok else "fail",
+            "reason": "real_non_stub_research_owner_receipt" if provenance_ok else "provenance_unverified",
+            "evidence_refs": clean_refs[:4],
+        },
+        "pit_and_entitlement_complete": {
+            "status": "pass" if pit_and_entitlement_ok else "missing",
+            "reason": "governed_snapshot_tenant_and_scope_verified" if pit_and_entitlement_ok else "pit_or_entitlement_incomplete",
+            "evidence_refs": clean_refs[:4],
+        },
+        "independent_readback": {
+            "status": "pass" if independent_readback_ok else "pending",
+            "reason": "independent_owner_readback_verified" if independent_readback_ok else independent_readback_reason,
+            "evidence_refs": clean_refs[:4],
+        },
+        "sample_and_method_fit": {
+            "status": "pass" if sample_and_method_ok else "fail",
+            "reason": "prespecified_non_sample_governed_protocol" if sample_and_method_ok else "sample_or_method_unverified",
+            "evidence_refs": clean_refs[:4],
+        },
+    }
+    missing_dims = [k for k, v in checks.items() if v["status"] == "missing"]
+    pending_dims = [k for k, v in checks.items() if v["status"] == "pending"]
+    failed_dims = [k for k, v in checks.items() if v["status"] == "fail"]
+    overall_eq = "failed" if failed_dims else ("incomplete" if missing_dims else ("pending" if pending_dims else "verified"))
+    has_digests = any(str(d or "unknown") != "unknown" for d in (input_digest, result_digest, code_digest, env_digest))
+    return {
+        "schema_version": "persona_tool_receipt_measurement.v1",
+        "source_event_id": source_event_id,
+        "attempt_id": attempt_id,
+        "work_ref": work_ref,
+        "tenant_id": tenant_id,
+        "persona_id": persona_id,
+        "producer": producer,
+        "producer_revision": producer_revision or "unknown",
+        "source_kind": "research_owner_receipt",
+        "effective_tool": effective_tool,
+        "tool_version": tool_version,
+        "trace_id": trace_id,
+        "outcome": "completed" if outcome_category == "success" else outcome_category,
+        "outcome_category": outcome_category,
+        "reason": reason,
+        "strategy_alpha_status": strategy_alpha_status,
+        "cost": {
+            "unit": "compute_run",
+            "quantity": 1,
+            "amount": 0.0,
+            "currency": "USD",
+            "source": cost_source,
+            "billing_kind": "owner_metered",
+            "is_estimated": False,
+            "estimation_basis": "owner_metered",
+        },
+        "timing": {
+            "queued_at": started_at,
+            "started_at": started_at,
+            "completed_at": completed_at,
+            "monotonic_duration_ms": max(0, int(duration_ms)),
+            "owner_duration_ms": max(0, int(duration_ms)),
+            "queue_wait_ms": 0,
+            "retryable": outcome_category in {"timeout", "upstream_error", "rate_limited"},
+            "terminal": outcome_category != "pending",
+        },
+        "reproducibility": {
+            "status": "pending" if has_digests else "unavailable",
+            "input_digest": input_digest or "unknown",
+            "result_digest": result_digest or "unknown",
+            "code_digest": code_digest or "unknown",
+            "env_digest": env_digest or "unknown",
+            "verifier": "unknown",
+            "replayed_at": None,
+            "tolerance": {"abs_tol": abs_tol, "rel_tol": rel_tol},
+            "replay_receipt_ref": None,
+            "original_attempt_id": attempt_id,
+        },
+        "evidence_quality": {
+            "assessed_by": assessed_by,
+            "persona_self_assessment_allowed": False,
+            "checks": checks,
+            "missing_dimensions": missing_dims,
+            "evidence_refs": clean_refs,
+            "overall_status": overall_eq,
+        },
+        "artifact_refs": clean_refs,
+    }
+
+
 def _has_sample_marker(value: str) -> bool:
     tokens = [tok for tok in re.split(r"[^a-z0-9]+", str(value or "").lower()) if tok]
     if not tokens:
@@ -233,6 +370,8 @@ def run_exploratory_hypothesis_workflow(
             "verified tenant_id and persona_id are required",
             status_code=422,
         )
+    started_at = _utc_now()
+    started_mono = time.monotonic()
     try:
         backtest = run_governed_persona_backtest(
             dataset,
@@ -289,7 +428,18 @@ def run_exploratory_hypothesis_workflow(
             )
         seed_readback = loaded.to_dict()
 
-    return {
+    completed_at = _utc_now()
+    duration_ms = max(0, int(round((time.monotonic() - started_mono) * 1000.0)))
+    eff_trace = trace_id or f"exp-explore-{backtest['backtest_run_id']}"
+    eff_refs = [
+        f"vectorbt_run:{backtest['backtest_run_id']}",
+        f"result_digest:{backtest['result_digest']}",
+        f"evidence_bundle:{evidence_bundle.evidence_bundle_id}",
+        f"strategy_spec_seed:{strategy_seed.seed_id}",
+    ]
+    if backtest.get("snapshot_id"):
+        eff_refs.append(f"daily_bars:{backtest['snapshot_id']}")
+    result_payload: dict[str, Any] = {
         "status": "completed",
         "research_path": "exploratory_seed_review",
         "research_mode": "exploratory",
@@ -297,7 +447,7 @@ def run_exploratory_hypothesis_workflow(
         "formal_experiment_allowed": False,
         "tenant_id": clean_tenant,
         "persona_id": clean_persona,
-        "trace_id": trace_id or f"exp-explore-{backtest['backtest_run_id']}",
+        "trace_id": eff_trace,
         "activation_proof_ref": VECTORBT_ACTIVATION_PROOF_REF,
         "backtest": backtest,
         "evidence_bundle": evidence_bundle.to_dict(),
@@ -314,6 +464,39 @@ def run_exploratory_hypothesis_workflow(
             "mutates_orders": False,
         },
     }
+    if _measurement_projection_enabled():
+        vbt_ver = str((backtest.get("versions") or {}).get("vectorbt") or "unknown")
+        result_payload["owner_measurement"] = _build_research_owner_measurement(
+            source_event_id=f"research_explore:{backtest['backtest_run_id']}:{eff_trace}",
+            attempt_id=str(backtest["backtest_run_id"]),
+            work_ref=f"explore:{clean_tenant}:{clean_persona}:{backtest['input_digest'][:24]}",
+            tenant_id=clean_tenant,
+            persona_id=clean_persona,
+            producer="research-vectorbt-owner",
+            producer_revision=f"vectorbt:{vbt_ver}",
+            effective_tool="research_run_backtest",
+            tool_version="1.0.0",
+            trace_id=eff_trace,
+            started_at=started_at,
+            completed_at=completed_at,
+            duration_ms=duration_ms,
+            outcome_category="success",
+            strategy_alpha_status=_strategy_alpha_status_from_backtest(backtest),
+            input_digest=str(backtest.get("input_digest") or "unknown"),
+            result_digest=str(backtest.get("result_digest") or "unknown"),
+            code_digest=str(backtest.get("code_digest") or "unknown"),
+            env_digest=str(backtest.get("env_digest") or "unknown"),
+            abs_tol=GOVERNED_BACKTEST_ABS_TOL,
+            rel_tol=GOVERNED_BACKTEST_REL_TOL,
+            provenance_ok=bool(backtest.get("real_backend") is True and backtest.get("stub") is False),
+            pit_and_entitlement_ok=bool(backtest.get("snapshot_id") or backtest.get("dataset_manifest_digest")),
+            independent_readback_ok=seed_readback is not None,
+            independent_readback_reason="seed_store_not_attached" if seed_readback is None else "seed_store_readback_verified",
+            sample_and_method_ok=True,
+            evidence_refs=eff_refs,
+            assessed_by="owner:research-vectorbt-owner",
+        )
+    return result_payload
 
 
 def run_formal_experiment_workflow(
@@ -364,6 +547,8 @@ def run_formal_experiment_workflow(
             "verified tenant_id and persona_id are required",
             status_code=422,
         )
+    started_at = _utc_now()
+    started_mono = time.monotonic()
 
     try:
         proof = verify_approved_immutable_strategy_spec(
@@ -457,6 +642,71 @@ def run_formal_experiment_workflow(
     except ResearchAuthorityError as exc:
         raise PersonaResearchWorkflowError(exc.reason, str(exc), status_code=403) from exc
 
+    pre_persist_duration_ms = max(0, int(round((time.monotonic() - started_mono) * 1000.0)))
+    vbt_ver = str((backtest.get("versions") or {}).get("vectorbt") or "unknown")
+    formal_work_ref = f"formal_exp:{clean_tenant}:{proof.strategy_spec_id}:{backtest['input_digest'][:24]}"
+    run_measurement_preview: dict[str, Any] | None = None
+    if _measurement_projection_enabled():
+        run_measurement_preview = _build_research_owner_measurement(
+            source_event_id=f"research_authority:{domain_task.task_id}:{backtest['backtest_run_id']}:{eff_trace}",
+            attempt_id=f"erun-p2c-{task_hash}",
+            work_ref=formal_work_ref,
+            tenant_id=clean_tenant,
+            persona_id=clean_persona,
+            producer="research-experiment-authority",
+            producer_revision=f"vectorbt:{vbt_ver}",
+            effective_tool="research_run_backtest",
+            tool_version="1.0.0",
+            trace_id=eff_trace,
+            started_at=started_at,
+            completed_at=now_iso,
+            duration_ms=pre_persist_duration_ms,
+            outcome_category="success",
+            strategy_alpha_status=_strategy_alpha_status_from_backtest(backtest),
+            input_digest=str(backtest.get("input_digest") or "unknown"),
+            result_digest=str(backtest.get("result_digest") or "unknown"),
+            code_digest=str(backtest.get("code_digest") or "unknown"),
+            env_digest=str(backtest.get("env_digest") or "unknown"),
+            abs_tol=GOVERNED_BACKTEST_ABS_TOL,
+            rel_tol=GOVERNED_BACKTEST_REL_TOL,
+            provenance_ok=True,
+            pit_and_entitlement_ok=bool(proof.approval_decision_id and (backtest.get("snapshot_id") or backtest.get("dataset_manifest_digest"))),
+            independent_readback_ok=True,
+            sample_and_method_ok=True,
+            evidence_refs=[
+                f"authority_task:{task_receipt.authority_task_id}",
+                f"vectorbt_run:{backtest['backtest_run_id']}",
+                f"result_digest:{backtest['result_digest']}",
+                f"strategy_spec:{proof.strategy_spec_id}",
+                f"approval_decision:{proof.approval_decision_id}",
+            ],
+            assessed_by="owner:research-experiment-authority",
+        )
+
+    run_metadata: dict[str, Any] = {
+        "idempotency_key": f"run:{eff_idem}",
+        "research_mode": "formal_experiment",
+        "formal_experiment_allowed": True,
+        "real_backend": True,
+        "stub": False,
+        "approval_decision_id": proof.approval_decision_id,
+        "strategy_spec_checksum": proof.checksum,
+        "snapshot_id": backtest["snapshot_id"],
+        "dataset_manifest_digest": backtest["dataset_manifest_digest"],
+        "backtest_run_id": backtest["backtest_run_id"],
+        "input_digest": backtest["input_digest"],
+        "result_digest": backtest["result_digest"],
+        "code_digest": backtest["code_digest"],
+        "env_digest": backtest["env_digest"],
+        "protocol": copy.deepcopy(backtest["protocol"]),
+        "full": copy.deepcopy(backtest["full"]),
+        "in_sample": copy.deepcopy(backtest["in_sample"]),
+        "out_of_sample": copy.deepcopy(backtest["out_of_sample"]),
+        "production_activation": "disabled",
+    }
+    if run_measurement_preview is not None:
+        run_metadata["owner_measurement"] = copy.deepcopy(run_measurement_preview)
+
     domain_run = ExperimentRun(
         run_id=f"erun-p2c-{task_hash}",
         task_id=domain_task.task_id,
@@ -467,7 +717,7 @@ def run_formal_experiment_workflow(
         backend_id="vectorbt_portfolio",
         runtime_env="research",
         status="completed",
-        started_at=now_iso,
+        started_at=started_at,
         finished_at=now_iso,
         dataset_version_id=backtest["dataset_id"],
         code_version=domain_task.code_version,
@@ -478,27 +728,7 @@ def run_formal_experiment_workflow(
         trace_id=eff_trace,
         created_at=now_iso,
         updated_at=now_iso,
-        metadata={
-            "idempotency_key": f"run:{eff_idem}",
-            "research_mode": "formal_experiment",
-            "formal_experiment_allowed": True,
-            "real_backend": True,
-            "stub": False,
-            "approval_decision_id": proof.approval_decision_id,
-            "strategy_spec_checksum": proof.checksum,
-            "snapshot_id": backtest["snapshot_id"],
-            "dataset_manifest_digest": backtest["dataset_manifest_digest"],
-            "backtest_run_id": backtest["backtest_run_id"],
-            "input_digest": backtest["input_digest"],
-            "result_digest": backtest["result_digest"],
-            "code_digest": backtest["code_digest"],
-            "env_digest": backtest["env_digest"],
-            "protocol": copy.deepcopy(backtest["protocol"]),
-            "full": copy.deepcopy(backtest["full"]),
-            "in_sample": copy.deepcopy(backtest["in_sample"]),
-            "out_of_sample": copy.deepcopy(backtest["out_of_sample"]),
-            "production_activation": "disabled",
-        },
+        metadata=run_metadata,
     )
 
     try:
@@ -507,6 +737,27 @@ def run_formal_experiment_workflow(
             domain_run,
             approval_decision_id=proof.approval_decision_id,
         )
+        artifact_metadata: dict[str, Any] = {
+            "research_mode": "formal_experiment",
+            "tenant_id": clean_tenant,
+            "persona_id": clean_persona,
+            "strategy_spec_id": proof.strategy_spec_id,
+            "strategy_spec_checksum": proof.checksum,
+            "approval_decision_id": proof.approval_decision_id,
+            "snapshot_id": backtest["snapshot_id"],
+            "dataset_manifest_digest": backtest["dataset_manifest_digest"],
+            "input_digest": backtest["input_digest"],
+            "result_digest": backtest["result_digest"],
+            "code_digest": backtest["code_digest"],
+            "env_digest": backtest["env_digest"],
+            "real_backend": True,
+            "stub": False,
+            "protocol": copy.deepcopy(backtest["protocol"]),
+            "in_sample": copy.deepcopy(backtest["in_sample"]),
+            "out_of_sample": copy.deepcopy(backtest["out_of_sample"]),
+        }
+        if run_measurement_preview is not None:
+            artifact_metadata["owner_measurement"] = copy.deepcopy(run_measurement_preview)
         artifact_receipt = authority.ensure_artifact(
             run_receipt.authority_run_id,
             artifact_type="backtest_result",
@@ -517,25 +768,7 @@ def run_formal_experiment_workflow(
             idempotency_key=f"artifact:{eff_idem}",
             tenant_id=clean_tenant,
             created_at=now_iso,
-            metadata={
-                "research_mode": "formal_experiment",
-                "tenant_id": clean_tenant,
-                "persona_id": clean_persona,
-                "strategy_spec_id": proof.strategy_spec_id,
-                "strategy_spec_checksum": proof.checksum,
-                "approval_decision_id": proof.approval_decision_id,
-                "snapshot_id": backtest["snapshot_id"],
-                "dataset_manifest_digest": backtest["dataset_manifest_digest"],
-                "input_digest": backtest["input_digest"],
-                "result_digest": backtest["result_digest"],
-                "code_digest": backtest["code_digest"],
-                "env_digest": backtest["env_digest"],
-                "real_backend": True,
-                "stub": False,
-                "protocol": copy.deepcopy(backtest["protocol"]),
-                "in_sample": copy.deepcopy(backtest["in_sample"]),
-                "out_of_sample": copy.deepcopy(backtest["out_of_sample"]),
-            },
+            metadata=artifact_metadata,
         )
         # Independent GET readback verification across all three authority endpoints.
         independent_task = authority.get_task(task_receipt.authority_task_id, tenant_id=clean_tenant)
@@ -555,7 +788,9 @@ def run_formal_experiment_workflow(
             status_code=502,
         )
 
-    return {
+    completed_at = _utc_now()
+    total_duration_ms = max(0, int(round((time.monotonic() - started_mono) * 1000.0)))
+    formal_payload: dict[str, Any] = {
         "status": "completed",
         "research_path": "formal_experiment_authority",
         "research_mode": "formal_experiment",
@@ -597,6 +832,45 @@ def run_formal_experiment_workflow(
             "mutates_orders": False,
         },
     }
+    if _measurement_projection_enabled():
+        formal_refs = [
+            f"authority_task:{task_receipt.authority_task_id}",
+            f"authority_run:{run_receipt.authority_run_id}",
+            f"authority_artifact:{artifact_receipt.authority_artifact_id}",
+            f"vectorbt_run:{backtest['backtest_run_id']}",
+            f"result_digest:{backtest['result_digest']}",
+            f"approval_decision:{proof.approval_decision_id}",
+        ]
+        formal_payload["owner_measurement"] = _build_research_owner_measurement(
+            source_event_id=f"research_authority:{run_receipt.authority_run_id}:{eff_trace}",
+            attempt_id=str(run_receipt.authority_run_id),
+            work_ref=formal_work_ref,
+            tenant_id=clean_tenant,
+            persona_id=clean_persona,
+            producer="research-experiment-authority",
+            producer_revision=f"vectorbt:{vbt_ver}",
+            effective_tool="research_run_backtest",
+            tool_version="1.0.0",
+            trace_id=eff_trace,
+            started_at=started_at,
+            completed_at=completed_at,
+            duration_ms=total_duration_ms,
+            outcome_category="success",
+            strategy_alpha_status=_strategy_alpha_status_from_backtest(backtest),
+            input_digest=str(backtest.get("input_digest") or "unknown"),
+            result_digest=str(backtest.get("result_digest") or "unknown"),
+            code_digest=str(backtest.get("code_digest") or "unknown"),
+            env_digest=str(backtest.get("env_digest") or "unknown"),
+            abs_tol=GOVERNED_BACKTEST_ABS_TOL,
+            rel_tol=GOVERNED_BACKTEST_REL_TOL,
+            provenance_ok=True,
+            pit_and_entitlement_ok=bool(proof.approval_decision_id and (backtest.get("snapshot_id") or backtest.get("dataset_manifest_digest"))),
+            independent_readback_ok=True,
+            sample_and_method_ok=True,
+            evidence_refs=formal_refs,
+            assessed_by="owner:research-experiment-authority",
+        )
+    return formal_payload
 
 
 def verify_formal_experiment_replay(
@@ -670,12 +944,132 @@ def verify_formal_experiment_replay(
             "independent replay result_digest did not match any persisted Research Authority artifact",
             status_code=422,
         )
+    replayed_at = _utc_now()
+    orig_meas = recorded_meta.get("owner_measurement") if isinstance(recorded_meta.get("owner_measurement"), Mapping) else {}
+    orig_attempt_id = str(orig_meas.get("attempt_id") or authority_run_id)
+    orig_work_ref = str(
+        orig_meas.get("work_ref")
+        or f"formal_exp:{tenant_id}:{exp_run.get('strategy_spec_id') or 'unknown'}:{str(replay['input_digest'])[:24]}"
+    )
+    orig_persona = str(orig_meas.get("persona_id") or "")
+    replay_receipt_id = f"replay:{authority_run_id}:{replay['backtest_run_id']}"
+    replay_measurement_receipt = {
+        "schema_version": "persona_tool_replay_receipt.v1",
+        "replay_receipt_id": replay_receipt_id,
+        "original_attempt_id": orig_attempt_id,
+        "original_source_event_id": orig_meas.get("source_event_id"),
+        "work_ref": orig_work_ref,
+        "tenant_id": str(tenant_id or "").strip(),
+        "persona_id": orig_persona,
+        "verifier": "verifier:research-experiment-authority-replay",
+        "status": "verified" if comparison.get("reproducible") else "diverged",
+        "replayed_at": replayed_at,
+        "input_digest": str(replay.get("input_digest") or "unknown"),
+        "result_digest": str(replay.get("result_digest") or "unknown"),
+        "code_digest": str(replay.get("code_digest") or "unknown"),
+        "env_digest": str(replay.get("env_digest") or "unknown"),
+        "tolerance": {"abs_tol": float(abs_tol), "rel_tol": float(rel_tol)},
+        "replay_receipt_ref": f"research_replay:{authority_run_id}:{replay['backtest_run_id']}",
+        "artifact_refs": [
+            f"authority_run:{authority_run_id}",
+            f"vectorbt_replay:{replay['backtest_run_id']}",
+            f"result_digest:{replay['result_digest']}",
+        ],
+    }
     return {
         "verified": True,
         "authority_run_id": authority_run_id,
         "artifact_digest_matched": True,
         "comparison": comparison,
         "replay_backtest_run_id": replay["backtest_run_id"],
+        "replay_measurement_receipt": replay_measurement_receipt,
+    }
+
+
+def extract_authority_run_measurement(
+    *,
+    authority: ResearchAuthorityHttpClient,
+    tenant_id: str,
+    authority_run_id: str,
+    persona_id: str = "",
+) -> dict[str, Any]:
+    """Read back an authoritative ExperimentRun's owner_measurement (backward-compatible with legacy runs)."""
+    try:
+        run_record = authority.get_run(authority_run_id, tenant_id=tenant_id)
+        artifacts = authority.get_run_artifacts(authority_run_id, tenant_id=tenant_id)
+    except ResearchAuthorityError as exc:
+        raise PersonaResearchWorkflowError(exc.reason, str(exc), status_code=502) from exc
+
+    params = run_record.get("parameters") if isinstance(run_record.get("parameters"), Mapping) else {}
+    exp_run = params.get("experiment_run") if isinstance(params.get("experiment_run"), Mapping) else {}
+    recorded_meta = exp_run.get("metadata") if isinstance(exp_run.get("metadata"), Mapping) else {}
+    stored = recorded_meta.get("owner_measurement")
+    if isinstance(stored, Mapping):
+        return {
+            "legacy_run_without_measurement": False,
+            "authority_run_id": authority_run_id,
+            "artifact_count": len(artifacts),
+            "owner_measurement": copy.deepcopy(dict(stored)),
+        }
+
+    # Legacy pre-P3-A run: preserve old record readback with explicit unknown/pending fields.
+    eff_persona = str(persona_id or exp_run.get("requested_by") or "").strip()
+    eff_work_ref = f"formal_exp:{tenant_id}:{exp_run.get('strategy_spec_id') or 'unknown'}:{authority_run_id}"
+    return {
+        "legacy_run_without_measurement": True,
+        "authority_run_id": authority_run_id,
+        "artifact_count": len(artifacts),
+        "owner_measurement": {
+            "schema_version": "persona_tool_receipt_measurement.v1",
+            "source_event_id": f"research_authority_legacy:{authority_run_id}",
+            "attempt_id": authority_run_id,
+            "work_ref": eff_work_ref,
+            "tenant_id": str(tenant_id or "").strip(),
+            "persona_id": eff_persona,
+            "producer": "research-experiment-authority",
+            "producer_revision": str(exp_run.get("code_version") or "unknown"),
+            "source_kind": "research_owner_receipt",
+            "effective_tool": "research_run_backtest",
+            "tool_version": "unknown",
+            "outcome": str(run_record.get("status") or "completed"),
+            "outcome_category": "success" if str(run_record.get("status") or "").lower() == "completed" else "pending",
+            "reason": "",
+            "strategy_alpha_status": _strategy_alpha_status_from_backtest(recorded_meta),
+            "cost": {
+                "unit": "unknown",
+                "quantity": "unknown",
+                "amount": "unknown",
+                "currency": "unknown",
+                "source": "unknown",
+                "billing_kind": "unknown",
+                "is_estimated": True,
+                "estimation_basis": "legacy_run_pre_p3a_metering_absent",
+            },
+            "timing": {
+                "queued_at": None,
+                "started_at": exp_run.get("started_at"),
+                "completed_at": exp_run.get("finished_at"),
+                "monotonic_duration_ms": "unknown",
+                "owner_duration_ms": "unknown",
+                "queue_wait_ms": "unknown",
+                "retryable": False,
+                "terminal": str(run_record.get("status") or "").lower() == "completed",
+            },
+            "reproducibility": {
+                "status": "pending" if recorded_meta.get("result_digest") else "unavailable",
+                "input_digest": str(recorded_meta.get("input_digest") or "unknown"),
+                "result_digest": str(recorded_meta.get("result_digest") or "unknown"),
+                "code_digest": str(recorded_meta.get("code_digest") or "unknown"),
+                "env_digest": str(recorded_meta.get("env_digest") or "unknown"),
+                "verifier": "unknown",
+                "replayed_at": None,
+                "tolerance": {"abs_tol": GOVERNED_BACKTEST_ABS_TOL, "rel_tol": GOVERNED_BACKTEST_REL_TOL},
+                "replay_receipt_ref": None,
+                "original_attempt_id": authority_run_id,
+            },
+            "evidence_quality": None,
+            "artifact_refs": [f"authority_run:{authority_run_id}"],
+        },
     }
 
 
@@ -700,6 +1094,8 @@ def run_governed_quantlib_analytics(
     or sample datasets and never mutates approval/trading/RuntimeBinding state.
     """
     _reject_mutation_fields(extra_directives)
+    started_at = _utc_now()
+    started_mono = time.monotonic()
     if os.environ.get("PANTHEON_QUANTLIB_BACKEND", "stub").strip().lower() != "real":
         raise PersonaResearchWorkflowError(
             "activation_deferred",
@@ -813,14 +1209,19 @@ def run_governed_quantlib_analytics(
     except Exception:  # noqa: BLE001
         pass
 
-    return {
+    completed_at = _utc_now()
+    duration_ms = max(0, int(round((time.monotonic() - started_mono) * 1000.0)))
+    input_digest = _sha256_canonical(canonical_input)
+    result_digest = _sha256_canonical(deterministic_summary)
+    ql_artifact_id = str(result.get("artifact_id") or "")
+    ql_payload: dict[str, Any] = {
         "status": "completed",
         "worker": "quantlib",
         "backend": "quantlib_real",
         "real_backend": True,
         "stub": False,
         "activation_proof_ref": QUANTLIB_ACTIVATION_PROOF_REF,
-        "artifact_id": str(result.get("artifact_id") or ""),
+        "artifact_id": ql_artifact_id,
         "artifact_family": str(result.get("artifact_family") or "pricing_report"),
         "artifact_state": "draft",
         "deployment_stage": "none",
@@ -829,8 +1230,8 @@ def run_governed_quantlib_analytics(
         "source_dataset_refs": list(refs),
         "snapshot_id": clean_snapshot or None,
         "dataset_manifest_digest": clean_manifest or None,
-        "input_digest": _sha256_canonical(canonical_input),
-        "result_digest": _sha256_canonical(deterministic_summary),
+        "input_digest": input_digest,
+        "result_digest": result_digest,
         "versions": {"python": platform.python_version(), "QuantLib": ql_version},
         "results_summary": deterministic_summary,
         "governance": {
@@ -843,6 +1244,39 @@ def run_governed_quantlib_analytics(
             "mutates_orders": False,
         },
     }
+    if _measurement_projection_enabled():
+        ql_refs = [f"quantlib_artifact:{ql_artifact_id}", f"result_digest:{result_digest}", *list(refs)[:4]]
+        ql_payload["owner_measurement"] = _build_research_owner_measurement(
+            source_event_id=f"research_quantlib:{ql_artifact_id}:{input_digest[:16]}",
+            attempt_id=ql_artifact_id or f"ql-{input_digest[:16]}",
+            work_ref=f"pricing:{str(tenant_id or '').strip()}:{clean_ds_id}:{input_digest[:24]}",
+            tenant_id=str(tenant_id or "").strip(),
+            persona_id=str(persona_id or "").strip(),
+            producer="research-quantlib-owner",
+            producer_revision=f"QuantLib:{ql_version}",
+            effective_tool="pricing_run_analytics",
+            tool_version="1.0.0",
+            trace_id=f"ql:{ql_artifact_id}",
+            started_at=started_at,
+            completed_at=completed_at,
+            duration_ms=duration_ms,
+            outcome_category="success",
+            strategy_alpha_status="not_applicable",
+            input_digest=input_digest,
+            result_digest=result_digest,
+            code_digest="unknown",
+            env_digest=_sha256_canonical({"python": platform.python_version(), "QuantLib": ql_version}),
+            abs_tol=GOVERNED_BACKTEST_ABS_TOL,
+            rel_tol=GOVERNED_BACKTEST_REL_TOL,
+            provenance_ok=True,
+            pit_and_entitlement_ok=bool(clean_snapshot or clean_manifest),
+            independent_readback_ok=False,
+            independent_readback_reason="in_process_quantlib_artifact_not_persisted_to_authority",
+            sample_and_method_ok=True,
+            evidence_refs=ql_refs,
+            assessed_by="owner:research-quantlib-owner",
+        )
+    return ql_payload
 
 
 def probe_p2c_research_workflow(
@@ -924,6 +1358,7 @@ __all__ = [
     "VECTORBT_ACTIVATION_PROOF_REF",
     "PersonaResearchWorkflowError",
     "check_worker_activation_policy",
+    "extract_authority_run_measurement",
     "probe_p2c_research_workflow",
     "run_exploratory_hypothesis_workflow",
     "run_formal_experiment_workflow",

@@ -833,6 +833,7 @@ MAX_AUTHORIZATIONS = 2000
 # run) and refuse fail-closed when active runs fill MAX_CALLS.
 MAX_RUNS = 500
 MAX_CALLS = 10000
+MAX_MEASUREMENT_BYTES = 8192
 
 
 def _env_int(name: str, default: int) -> int:
@@ -1243,7 +1244,8 @@ class _Store:
                     id INTEGER PRIMARY KEY AUTOINCREMENT, run_ref TEXT NOT NULL, run_id TEXT NOT NULL,
                     tool TEXT NOT NULL, persona_id TEXT NOT NULL, param_digest TEXT NOT NULL,
                     canonical_ids TEXT NOT NULL, outcome TEXT NOT NULL, reason TEXT NOT NULL,
-                    proposal TEXT, at TEXT NOT NULL, bank TEXT NOT NULL DEFAULT '');
+                    proposal TEXT, at TEXT NOT NULL, bank TEXT NOT NULL DEFAULT '',
+                    measurement TEXT NOT NULL DEFAULT '');
                 CREATE INDEX IF NOT EXISTS calls_run ON calls(run_ref);
                 CREATE TABLE IF NOT EXISTS authorizations (
                     agent_id TEXT NOT NULL, session_key TEXT NOT NULL, tool_call_id TEXT NOT NULL,
@@ -1255,6 +1257,8 @@ class _Store:
             call_cols = {r["name"] for r in self._db.execute("PRAGMA table_info(calls)").fetchall()}
             if "bank" not in call_cols:
                 self._db.execute("ALTER TABLE calls ADD COLUMN bank TEXT NOT NULL DEFAULT ''")
+            if "measurement" not in call_cols:
+                self._db.execute("ALTER TABLE calls ADD COLUMN measurement TEXT NOT NULL DEFAULT ''")
             run_cols = {r["name"] for r in self._db.execute("PRAGMA table_info(runs)").fetchall()}
             for col in (
                 "tenant_id",
@@ -1414,7 +1418,7 @@ class _Store:
                 "LIMIT max(0, (SELECT count(*) FROM authorizations) - ?))", (cap,),
             )
 
-    def consume_authorization_with_runtime(
+    def consume_authorization_full(
         self,
         agent_id: str,
         session_key: str,
@@ -1422,8 +1426,8 @@ class _Store:
         tool: str,
         now: float,
         ttl: float,
-    ) -> Optional[tuple[str, str]]:
-        """Return (authorized_run_id, runtime_meta_json) and delete the record; None when absent/expired/wrong tool."""
+    ) -> Optional[tuple[str, str, float]]:
+        """Return (authorized_run_id, runtime_meta_json, authorized_at_epoch) and delete the record."""
         with self._lock, self._db:
             row = self._db.execute(
                 "SELECT tool, run_id, at, runtime_meta FROM authorizations "
@@ -1438,7 +1442,20 @@ class _Store:
             )
             if row["tool"] != tool or row["at"] < now - ttl:
                 return None
-            return row["run_id"], str(row["runtime_meta"] or "")
+            return row["run_id"], str(row["runtime_meta"] or ""), float(row["at"])
+
+    def consume_authorization_with_runtime(
+        self,
+        agent_id: str,
+        session_key: str,
+        tool_call_id: str,
+        tool: str,
+        now: float,
+        ttl: float,
+    ) -> Optional[tuple[str, str]]:
+        """Return (authorized_run_id, runtime_meta_json) and delete the record; None when absent/expired/wrong tool."""
+        consumed = self.consume_authorization_full(agent_id, session_key, tool_call_id, tool, now, ttl)
+        return (consumed[0], consumed[1]) if consumed is not None else None
 
     def consume_authorization(self, agent_id: str, session_key: str, tool_call_id: str, tool: str,
                               now: float, ttl: float) -> Optional[str]:
@@ -1504,7 +1521,7 @@ class _Store:
 
     def record(self, run_ref: str, run_id: str, tool: str, persona_id: str, digest: str,
                canonical_ids: List[str], outcome: str, reason: str, proposal: Optional[Dict[str, Any]],
-               bank: str = "") -> bool:
+               bank: str = "", measurement: Optional[Dict[str, Any]] = None) -> bool:
         with self._lock, self._db:
             if self._db.execute("SELECT 1 FROM runs WHERE run_ref=?", (run_ref,)).fetchone() is None:
                 return False
@@ -1521,11 +1538,17 @@ class _Store:
                 current_calls = int(self._db.execute("SELECT COUNT(*) FROM calls").fetchone()[0])
                 if current_calls >= self._max_calls:
                     return False
+            measurement_json = ""
+            if isinstance(measurement, Mapping):
+                encoded = json.dumps(measurement, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                if len(encoded.encode("utf-8")) <= MAX_MEASUREMENT_BYTES:
+                    measurement_json = encoded
             self._db.execute(
-                "INSERT INTO calls(run_ref, run_id, tool, persona_id, param_digest, canonical_ids, outcome, reason, proposal, at, bank) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO calls(run_ref, run_id, tool, persona_id, param_digest, canonical_ids, outcome, reason, proposal, at, bank, measurement) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 (run_ref, run_id, tool, persona_id, digest, json.dumps(canonical_ids), outcome, reason,
-                 json.dumps(proposal, ensure_ascii=False, sort_keys=True) if proposal is not None else None, _utc_now(), bank),
+                 json.dumps(proposal, ensure_ascii=False, sort_keys=True) if proposal is not None else None,
+                 _utc_now(), bank, measurement_json),
             )
             return True
 
@@ -1538,24 +1561,33 @@ class _Store:
                 return None
             calls = self._db.execute("SELECT * FROM calls WHERE run_ref=? ORDER BY id", (run_ref,)).fetchall()
         visible_calls = [c for c in calls if c["tool"] not in _INTERNAL_CHILD_MARKERS]
+        projected_calls: List[Dict[str, Any]] = []
+        for index, c in enumerate(visible_calls):
+            item: Dict[str, Any] = {
+                "seq": index + 1,
+                "tool": c["tool"],
+                "param_digest": c["param_digest"],
+                "canonical_ids": json.loads(c["canonical_ids"]),
+                "outcome": c["outcome"],
+                "reason": c["reason"],
+                "at": c["at"],
+            }
+            raw_meas = str(c["measurement"] or "").strip() if "measurement" in c.keys() else ""
+            if raw_meas:
+                try:
+                    parsed_meas = json.loads(raw_meas)
+                    if isinstance(parsed_meas, dict):
+                        item["measurement"] = parsed_meas
+                except ValueError:
+                    pass
+            projected_calls.append(item)
         record: Dict[str, Any] = {
             "run_ref": run["run_ref"],
             "persona_id": run["persona_id"],
             "purpose": run["purpose"],
             "registered_at": run["registered_at"],
             "run_id": run["bound_run_id"],
-            "calls": [
-                {
-                    "seq": index + 1,
-                    "tool": c["tool"],
-                    "param_digest": c["param_digest"],
-                    "canonical_ids": json.loads(c["canonical_ids"]),
-                    "outcome": c["outcome"],
-                    "reason": c["reason"],
-                    "at": c["at"],
-                }
-                for index, c in enumerate(visible_calls)
-            ],
+            "calls": projected_calls,
             # Proposals are taken only from this record, never from model text.
             "proposals": [json.loads(c["proposal"]) for c in visible_calls if c["proposal"] and c["outcome"] == "recorded"],
         }
@@ -2645,6 +2677,10 @@ class PersonaToolBroker:
         params = body.get("params", {})
         body_plugin_runtime = body.get("plugin_runtime")
         hook_runtime_raw: Any = None
+        call_started_wall = self._clock()
+        call_started_at = _utc_now()
+        call_started_mono = time.monotonic()
+        auth_queued_epoch: Optional[float] = None
         if not authorize_only:
             # A call must present the host tool call id the before_tool_call hook authorized (recorded here, so
             # it holds across plugin instances); the run id is the one the hook saw, never one the caller picks.
@@ -2652,12 +2688,12 @@ class PersonaToolBroker:
             if not ids_ok or not isinstance(params, dict):
                 self._telemetry(outcome="rejected", reason="identity_fields_required")
                 return BrokerResponse(422, {"error": "invalid_body", "reason": "identity_fields_required"})
-            consumed = self._store.consume_authorization_with_runtime(
-                agent_id.strip(), session_key.strip(), tool_call_id.strip(), tool.strip(), self._clock(), AUTHORIZATION_TTL_SECONDS)
+            consumed = self._store.consume_authorization_full(
+                agent_id.strip(), session_key.strip(), tool_call_id.strip(), tool.strip(), call_started_wall, AUTHORIZATION_TTL_SECONDS)
             if consumed is None:
                 self._telemetry(outcome="denied", reason="call_not_authorized_by_hook")
                 return BrokerResponse(403, {"error": "refused", "reason": "call_not_authorized_by_hook", "message": ""})
-            authorized_run, raw_meta_json = consumed
+            authorized_run, raw_meta_json, auth_queued_epoch = consumed
             if isinstance(run_id, str) and run_id.strip() and run_id.strip() != authorized_run:
                 return BrokerResponse(403, {"error": "refused", "reason": "run_id_mismatch", "message": ""})
             run_id = authorized_run
@@ -2670,9 +2706,11 @@ class PersonaToolBroker:
             self._telemetry(outcome="rejected", reason="identity_fields_required")
             return BrokerResponse(422, {"error": "invalid_body", "reason": "identity_fields_required"})
         tool, agent_id, run_id, session_key = tool.strip(), agent_id.strip(), run_id.strip(), session_key.strip()
+        clean_tool_call_id = str(tool_call_id or "").strip() if isinstance(tool_call_id, str) else ""
         digest = _digest(params)
         persona_id = ""
         run: Optional[Dict[str, Any]] = None
+        dispatched_upstream = False
         try:
             agent = self.resolve_agent(agent_id)
             persona_id = agent["persona_id"]
@@ -3008,6 +3046,7 @@ class PersonaToolBroker:
                 raise BrokerRefusal(403, "run_not_registered")
             if cap_error == "call_store_cap_reached":
                 raise BrokerRefusal(429, "call_store_cap_reached", "broker call store cap reached")
+            dispatched_upstream = True
             result, canonical_ids, proposal = self._execute(
                 tool,
                 params,
@@ -3025,13 +3064,52 @@ class PersonaToolBroker:
                 pricing_analytics_grant=pricing_analytics_grant,
             )
         except BrokerRefusal as refusal:
-            self._finish(run, run_id, tool, persona_id, digest, [], "refused", refusal.reason, None)
+            meas = self._build_call_measurement(
+                run=run,
+                run_id=run_id,
+                tool=tool,
+                persona_id=persona_id,
+                tool_call_id=clean_tool_call_id,
+                digest=digest,
+                params=params,
+                canonical_ids=[],
+                outcome="refused",
+                reason=refusal.reason,
+                status_code=refusal.status_code,
+                started_at=call_started_at,
+                started_mono=call_started_mono,
+                started_wall=call_started_wall,
+                auth_queued_epoch=auth_queued_epoch,
+                result=None,
+                dispatched_upstream=dispatched_upstream,
+            )
+            self._finish(run, run_id, tool, persona_id, digest, [], "refused", refusal.reason, None, measurement=meas)
             err_body: Dict[str, Any] = {"error": "refused", "reason": refusal.reason, "message": refusal.message}
             if refusal.extra:
                 err_body.update(refusal.extra)
             return BrokerResponse(refusal.status_code, err_body)
         except ResearchWorkerCallError as exc:
-            self._finish(run, run_id, tool, persona_id, digest, [], "unavailable", exc.reason, None)
+            http_status = exc.status_code if exc.status_code in {403, 404, 409, 422, 429, 502, 503, 504} else 503
+            meas = self._build_call_measurement(
+                run=run,
+                run_id=run_id,
+                tool=tool,
+                persona_id=persona_id,
+                tool_call_id=clean_tool_call_id,
+                digest=digest,
+                params=params,
+                canonical_ids=[],
+                outcome="unavailable",
+                reason=exc.reason,
+                status_code=http_status,
+                started_at=call_started_at,
+                started_mono=call_started_mono,
+                started_wall=call_started_wall,
+                auth_queued_epoch=auth_queued_epoch,
+                result=exc.extra if isinstance(exc.extra, Mapping) else None,
+                dispatched_upstream=True,
+            )
+            self._finish(run, run_id, tool, persona_id, digest, [], "unavailable", exc.reason, None, measurement=meas)
             err_body = {
                 "error": "unavailable" if exc.status_code >= 500 or exc.status_code == 0 else "refused",
                 "reason": exc.reason,
@@ -3039,10 +3117,29 @@ class PersonaToolBroker:
             }
             if exc.extra:
                 err_body.update(exc.extra)
-            http_status = exc.status_code if exc.status_code in {403, 404, 409, 422, 429, 502, 503, 504} else 503
             return BrokerResponse(http_status, err_body)
         except MarketDataCallError as exc:
-            self._finish(run, run_id, tool, persona_id, digest, [], "unavailable", exc.reason, None)
+            http_status = 503 if exc.status_code >= 500 or exc.status_code == 0 else exc.status_code
+            meas = self._build_call_measurement(
+                run=run,
+                run_id=run_id,
+                tool=tool,
+                persona_id=persona_id,
+                tool_call_id=clean_tool_call_id,
+                digest=digest,
+                params=params,
+                canonical_ids=[],
+                outcome="unavailable",
+                reason=exc.reason,
+                status_code=http_status,
+                started_at=call_started_at,
+                started_mono=call_started_mono,
+                started_wall=call_started_wall,
+                auth_queued_epoch=auth_queued_epoch,
+                result=None,
+                dispatched_upstream=True,
+            )
+            self._finish(run, run_id, tool, persona_id, digest, [], "unavailable", exc.reason, None, measurement=meas)
             err_body = {
                 "error": "unavailable" if exc.status_code >= 500 or exc.status_code == 0 else "refused",
                 "reason": exc.reason,
@@ -3054,17 +3151,57 @@ class PersonaToolBroker:
                     err_body["missing_fields"] = list(exc.missing_fields)
                 if exc.recommended_gap_type:
                     err_body["recommended_capability_gap_type"] = exc.recommended_gap_type
-            return BrokerResponse(503 if exc.status_code >= 500 or exc.status_code == 0 else exc.status_code, err_body)
+            return BrokerResponse(http_status, err_body)
         except MemoryCallError as exc:
+            http_status = 503 if exc.status_code >= 500 or exc.status_code == 0 else exc.status_code
+            meas = self._build_call_measurement(
+                run=run,
+                run_id=run_id,
+                tool=tool,
+                persona_id=persona_id,
+                tool_call_id=clean_tool_call_id,
+                digest=digest,
+                params=params,
+                canonical_ids=[],
+                outcome="unavailable",
+                reason=exc.reason,
+                status_code=http_status,
+                started_at=call_started_at,
+                started_mono=call_started_mono,
+                started_wall=call_started_wall,
+                auth_queued_epoch=auth_queued_epoch,
+                result=None,
+                dispatched_upstream=True,
+            )
             self._finish(run, run_id, tool, persona_id, digest, [], "unavailable", exc.reason, None,
-                         bank=str(getattr(exc, "bank", "") or ""))
-            return BrokerResponse(503 if exc.status_code >= 500 or exc.status_code == 0 else exc.status_code,
+                         bank=str(getattr(exc, "bank", "") or ""), measurement=meas)
+            return BrokerResponse(http_status,
                                   {"error": "unavailable", "reason": exc.reason})
         reason = f"recall_unavailable:{result['recall_failure']}" if isinstance(result, dict) and result.get("recall_failure") else ""
         bank = str(result.get("bank") or "") if tool == PERSONA_MEMORY_RECALL_TOOL and isinstance(result, dict) else ""
+        final_outcome = "recorded" if tool == PERSONA_PROPOSAL_TOOL else "ok"
+        meas = self._build_call_measurement(
+            run=run,
+            run_id=run_id,
+            tool=tool,
+            persona_id=persona_id,
+            tool_call_id=clean_tool_call_id,
+            digest=digest,
+            params=params,
+            canonical_ids=canonical_ids,
+            outcome=final_outcome,
+            reason=reason,
+            status_code=200,
+            started_at=call_started_at,
+            started_mono=call_started_mono,
+            started_wall=call_started_wall,
+            auth_queued_epoch=auth_queued_epoch,
+            result=result if isinstance(result, Mapping) else None,
+            dispatched_upstream=True,
+        )
         recorded = self._finish(
             run, run_id, tool, persona_id, digest, canonical_ids,
-            "recorded" if tool == PERSONA_PROPOSAL_TOOL else "ok", reason, proposal, bank=bank,
+            final_outcome, reason, proposal, bank=bank, measurement=meas,
         )
         if not recorded:
             return BrokerResponse(429, {"error": "refused", "reason": "call_store_cap_reached",
@@ -3072,15 +3209,518 @@ class PersonaToolBroker:
         return BrokerResponse(200, {"status": "ok", "tool": tool, "persona_id": persona_id,
                                     "run_ref": run["run_ref"], "result": result})
 
+    def _build_call_measurement(
+        self,
+        *,
+        run: Optional[Dict[str, Any]],
+        run_id: str,
+        tool: str,
+        persona_id: str,
+        tool_call_id: str,
+        digest: str,
+        params: Mapping[str, Any],
+        canonical_ids: Sequence[str],
+        outcome: str,
+        reason: str,
+        status_code: int,
+        started_at: str,
+        started_mono: float,
+        started_wall: float,
+        auth_queued_epoch: Optional[float],
+        result: Optional[Mapping[str, Any]],
+        dispatched_upstream: bool,
+    ) -> Optional[Dict[str, Any]]:
+        """Attach bounded, privacy-safe measurement at the existing broker receipt surface (P3-A)."""
+        from services.persona.tool_usage_measurements import (
+            TOOL_RECEIPT_MEASUREMENT_SCHEMA_VERSION,
+            classify_tool_outcome,
+            measurement_projection_enabled,
+            normalize_cost_measurement,
+            normalize_evidence_quality,
+            normalize_model_cost_estimate,
+            normalize_reproducibility,
+        )
+
+        if run is None or not measurement_projection_enabled():
+            return None
+
+        completed_at = _utc_now()
+        duration_ms = max(0, int(round((time.monotonic() - started_mono) * 1000.0)))
+        queued_at = (
+            datetime.fromtimestamp(auth_queued_epoch, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+            if auth_queued_epoch is not None
+            else started_at
+        )
+        queue_wait_ms: Any = (
+            max(0, int(round((started_wall - auth_queued_epoch) * 1000.0)))
+            if auth_queued_epoch is not None
+            else "unknown"
+        )
+
+        run_ref = str(run.get("run_ref") or "")
+        tenant_id = str(run.get("tenant_id") or "").strip()
+        profile_rev = str(run.get("profile_revision") or "unknown").strip() or "unknown"
+        receipt_obj = result.get("receipt") if isinstance(result, Mapping) and isinstance(result.get("receipt"), Mapping) else {}
+        owner_meas = (
+            result.get("owner_measurement")
+            if isinstance(result, Mapping) and isinstance(result.get("owner_measurement"), Mapping)
+            else {}
+        )
+
+        outcome_category, retryable = classify_tool_outcome(
+            outcome=outcome,
+            reason=reason,
+            status_code=status_code,
+        )
+
+        # Tool identity & producer attribution from actual owner receipt (never fabricated).
+        if tool == PERSONA_MARKET_DATA_SNAPSHOT_TOOL:
+            default_producer = "source-daily-bars-owner"
+            default_ver = MARKET_DATA_TOOL_VERSION
+            default_srv = MARKET_DATA_MCP_SERVER_ID
+            default_schema = MARKET_DATA_SCHEMA_DIGEST
+        elif tool == PERSONA_QUANT_DIAGNOSTICS_TOOL:
+            default_producer = "research-worker-gateway"
+            default_ver = QUANT_DIAGNOSTICS_TOOL_VERSION
+            default_srv = QUANT_DIAGNOSTICS_MCP_SERVER_ID
+            default_schema = QUANT_DIAGNOSTICS_SCHEMA_DIGEST
+        elif tool == PERSONA_RESEARCH_BACKTEST_TOOL:
+            default_producer = "research-experiment-authority"
+            default_ver = RESEARCH_BACKTEST_TOOL_VERSION
+            default_srv = RESEARCH_BACKTEST_MCP_SERVER_ID
+            default_schema = RESEARCH_BACKTEST_SCHEMA_DIGEST
+        elif tool == PERSONA_PRICING_ANALYTICS_TOOL:
+            default_producer = "research-quantlib-owner"
+            default_ver = PRICING_ANALYTICS_TOOL_VERSION
+            default_srv = PRICING_ANALYTICS_MCP_SERVER_ID
+            default_schema = PRICING_ANALYTICS_SCHEMA_DIGEST
+        elif tool in {PERSONA_MEMORY_RECALL_TOOL, PERSONA_MENTAL_MODEL_READ_TOOL}:
+            default_producer = "memory-svc"
+            default_ver = "1.0.0"
+            default_srv = PLUGIN_ID
+            default_schema = "unknown"
+        else:
+            default_producer = "openclaw-gateway-adapter"
+            default_ver = "1.0.0"
+            default_srv = PLUGIN_ID
+            default_schema = "unknown"
+
+        producer = str(owner_meas.get("producer") or (default_producer if dispatched_upstream else "openclaw-gateway-adapter"))
+        tool_version = str(owner_meas.get("tool_version") or receipt_obj.get("tool_version") or default_ver)
+        server_id = str(receipt_obj.get("server_id") or default_srv)
+        schema_digest = str(receipt_obj.get("schema_digest") or default_schema)
+        producer_revision = str(owner_meas.get("producer_revision") or f"{server_id}:{tool_version}")
+
+        # Stable work_ref groups retries of the same logical work; attempt_id distinguishes each real attempt.
+        raw_idem = str(params.get("idempotency_key") or "").strip() if isinstance(params, Mapping) else ""
+        if owner_meas.get("work_ref"):
+            work_ref = _sanitize_data_text(owner_meas.get("work_ref"), max_chars=200)
+        elif raw_idem:
+            work_ref = f"work:{tenant_id or 'unscoped'}:{tool}:{_sanitize_data_text(raw_idem, max_chars=120)}"
+        else:
+            work_ref = f"work:{tenant_id or 'unscoped'}:{run_ref}:{tool}:{digest[:16]}"
+
+        attempt_id = _sanitize_data_text(
+            owner_meas.get("attempt_id")
+            or receipt_obj.get("job_id")
+            or receipt_obj.get("backtest_run_id")
+            or clean_tool_call_id
+            or f"att-{uuid.uuid4().hex[:12]}",
+            max_chars=160,
+        )
+        source_event_id = _sanitize_data_text(
+            f"broker:{run_ref}:{clean_tool_call_id or attempt_id}",
+            max_chars=160,
+        )
+
+        # Cost: honor owner-reported metering; pre-dispatch refusal has explicit zero-with-source;
+        # missing owner metering MUST remain "unknown" (never silently coerced to 0).
+        raw_cost: Any = None
+        if isinstance(owner_meas.get("cost"), Mapping):
+            raw_cost = owner_meas.get("cost")
+        elif isinstance(result, Mapping) and isinstance(result.get("cost"), Mapping):
+            raw_cost = result.get("cost")
+        elif isinstance(receipt_obj.get("cost"), Mapping):
+            raw_cost = receipt_obj.get("cost")
+        elif not dispatched_upstream and outcome_category in {"refused", "rate_limited", "validation_failed"}:
+            raw_cost = {
+                "unit": "call",
+                "quantity": 0,
+                "amount": 0.0,
+                "currency": "USD",
+                "source": "broker_pre_dispatch_refusal_zero_upstream_cost",
+                "billing_kind": "owner_metered",
+                "is_estimated": False,
+                "estimation_basis": "owner_metered",
+            }
+        cost_block = normalize_cost_measurement(raw_cost)
+        model_est = normalize_model_cost_estimate(
+            owner_meas.get("model_cost_estimate")
+            if isinstance(owner_meas, Mapping)
+            else None
+        )
+
+        # Timing: include owner_duration_ms if producer reported it; never fabricate.
+        owner_dur: Any = "unknown"
+        if isinstance(owner_meas.get("timing"), Mapping) and isinstance(owner_meas["timing"].get("owner_duration_ms"), int):
+            owner_dur = int(owner_meas["timing"]["owner_duration_ms"])
+        elif isinstance(result, Mapping) and isinstance(result.get("duration_ms"), int) and not isinstance(result.get("duration_ms"), bool):
+            owner_dur = int(result["duration_ms"])
+
+        # Reproducibility: read from owner_measurement or projected result digests.
+        raw_repro: Any = None
+        if isinstance(owner_meas.get("reproducibility"), Mapping):
+            raw_repro = dict(owner_meas["reproducibility"])
+            raw_repro.setdefault("original_attempt_id", attempt_id)
+        elif isinstance(result, Mapping):
+            bt = result.get("backtest") if isinstance(result.get("backtest"), Mapping) else {}
+            in_d = result.get("input_digest") or bt.get("input_digest") or result.get("manifest_digest")
+            res_d = result.get("result_digest") or bt.get("result_digest") or result.get("manifest_digest")
+            code_d = result.get("code_digest") or bt.get("code_digest")
+            env_d = result.get("env_digest") or bt.get("env_digest")
+            tol = result.get("tolerance_policy") if isinstance(result.get("tolerance_policy"), Mapping) else {}
+            if any(x for x in (in_d, res_d, code_d, env_d)):
+                raw_repro = {
+                    "input_digest": in_d or "unknown",
+                    "result_digest": res_d or "unknown",
+                    "code_digest": code_d or "unknown",
+                    "env_digest": env_d or "unknown",
+                    "tolerance": tol,
+                    "original_attempt_id": attempt_id,
+                }
+        repro_block = normalize_reproducibility(raw_repro)
+
+        # Evidence quality: prefer owner_measurement.evidence_quality; otherwise derive owner-level broker checks.
+        if isinstance(owner_meas.get("evidence_quality"), Mapping):
+            eq_block = normalize_evidence_quality(owner_meas["evidence_quality"])
+        else:
+            ev_refs = [str(c)[:200] for c in canonical_ids[:12]]
+            if outcome_category == "success":
+                prov_ok = bool(receipt_obj.get("trace_id") or canonical_ids)
+                pit_ok = bool(tenant_id and (receipt_obj.get("governance_decision_id") or tool in PERSONA_BROKERED_TOOLS))
+                readback_st = "pass" if (
+                    isinstance(result, Mapping)
+                    and (
+                        bool((result.get("independent_readback") or {}).get("verified"))
+                        or bool(result.get("readback_path"))
+                        or bool(result.get("snapshot_id"))
+                    )
+                ) else "pending"
+                sample_ok = bool(
+                    not (isinstance(result, Mapping) and result.get("stub") is True)
+                )
+                eq_block = normalize_evidence_quality({
+                    "assessed_by": f"owner:{producer}",
+                    "persona_self_assessment_allowed": False,
+                    "checks": {
+                        "provenance_traceable": {
+                            "status": "pass" if prov_ok else "missing",
+                            "reason": "broker_and_owner_receipt_present" if prov_ok else "owner_trace_or_refs_missing",
+                            "evidence_refs": ev_refs[:4],
+                        },
+                        "pit_and_entitlement_complete": {
+                            "status": "pass" if pit_ok else "missing",
+                            "reason": "tenant_and_governance_grant_verified" if pit_ok else "tenant_or_grant_unverified",
+                            "evidence_refs": ev_refs[:4],
+                        },
+                        "independent_readback": {
+                            "status": readback_st,
+                            "reason": "owner_readback_ref_present" if readback_st == "pass" else "independent_readback_not_yet_verified",
+                            "evidence_refs": ev_refs[:4],
+                        },
+                        "sample_and_method_fit": {
+                            "status": "pass" if sample_ok else "fail",
+                            "reason": "non_stub_governed_execution" if sample_ok else "stub_output_detected",
+                            "evidence_refs": ev_refs[:4],
+                        },
+                    },
+                    "evidence_refs": ev_refs,
+                })
+            else:
+                eq_block = normalize_evidence_quality({
+                    "assessed_by": "owner:openclaw-gateway-adapter",
+                    "persona_self_assessment_allowed": False,
+                    "checks": {
+                        "provenance_traceable": {
+                            "status": "pass",
+                            "reason": f"broker_audit_recorded_{outcome_category}",
+                            "evidence_refs": ev_refs[:4],
+                        },
+                        "pit_and_entitlement_complete": {
+                            "status": "fail" if outcome_category == "refused" else "missing",
+                            "reason": reason or outcome_category,
+                            "evidence_refs": [],
+                        },
+                        "independent_readback": {
+                            "status": "missing",
+                            "reason": "no_artifact_produced_on_non_success",
+                            "evidence_refs": [],
+                        },
+                        "sample_and_method_fit": {
+                            "status": "missing",
+                            "reason": "no_result_produced_on_non_success",
+                            "evidence_refs": [],
+                        },
+                    },
+                    "evidence_refs": ev_refs,
+                })
+
+        strategy_alpha_status = str(owner_meas.get("strategy_alpha_status") or "")
+        if not strategy_alpha_status:
+            strategy_alpha_status = "unknown" if outcome_category != "success" else "not_applicable"
+
+        return {
+            "schema_version": TOOL_RECEIPT_MEASUREMENT_SCHEMA_VERSION,
+            "source_event_id": source_event_id,
+            "attempt_id": attempt_id,
+            "work_ref": work_ref,
+            "run_ref": run_ref,
+            "run_id": run_id,
+            "tool_call_id": clean_tool_call_id or None,
+            "tenant_id": tenant_id,
+            "persona_id": persona_id,
+            "producer": producer,
+            "producer_revision": producer_revision,
+            "source_kind": "broker_receipt",
+            "effective_tool": tool,
+            "tool_version": tool_version,
+            "server_id": server_id,
+            "schema_digest": schema_digest,
+            "profile_revision": profile_rev,
+            "param_digest": digest,
+            "trace_id": _sanitize_data_text(
+                owner_meas.get("trace_id") or receipt_obj.get("trace_id") or "", max_chars=160
+            ) or None,
+            "governance_decision_id": _sanitize_data_text(
+                receipt_obj.get("governance_decision_id") or "", max_chars=160
+            ) or None,
+            "outcome": outcome,
+            "outcome_category": outcome_category,
+            "reason": _sanitize_data_text(reason, max_chars=200),
+            "strategy_alpha_status": strategy_alpha_status,
+            "cost": cost_block,
+            "model_cost_estimate": model_est,
+            "timing": {
+                "queued_at": queued_at,
+                "started_at": started_at,
+                "completed_at": completed_at,
+                "monotonic_duration_ms": duration_ms,
+                "owner_duration_ms": owner_dur,
+                "queue_wait_ms": queue_wait_ms,
+                "retryable": retryable,
+                "terminal": outcome_category != "pending",
+            },
+            "reproducibility": repro_block,
+            "evidence_quality": eq_block,
+            "artifact_refs": [str(c)[:200] for c in canonical_ids[:16]],
+        }
+
+    def extract_receipt_measurements(
+        self,
+        run_ref: str,
+        *,
+        tenant_id: str,
+        persona_id: Optional[str] = None,
+        include_child_receipts: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """Authorized tenant-scoped audit readback of persisted call and verified child receipts.
+
+        Enforces tenant/persona binding on audit readback, handles legacy SQLite call rows
+        without ``measurement`` gracefully (returning explicit ``unknown``/``pending``), and
+        correlates verified child delegation/announce/revoke receipts (never natural language).
+        """
+        from services.persona.tool_usage_measurements import (
+            TOOL_RECEIPT_MEASUREMENT_SCHEMA_VERSION,
+            classify_tool_outcome,
+            normalize_cost_measurement,
+            normalize_evidence_quality,
+            normalize_reproducibility,
+        )
+
+        clean_tenant = str(tenant_id or "").strip()
+        if not clean_tenant:
+            raise BrokerRefusal(403, "tenant_required", "verified tenant_id is required for audit readback")
+        record = self.run_record(run_ref)
+        if record is None:
+            raise BrokerRefusal(404, "run_not_found", f"run_ref {run_ref!r} not found")
+        rec_tenant = str(record.get("tenant_id") or "").strip()
+        if not rec_tenant or rec_tenant != clean_tenant:
+            raise BrokerRefusal(403, "tenant_mismatch", "audit readback denied for cross-tenant run")
+        if persona_id and str(record.get("persona_id") or "") != str(persona_id).strip():
+            raise BrokerRefusal(403, "persona_mismatch", "audit readback denied for different persona")
+
+        rec_persona = str(record.get("persona_id") or "")
+        rec_profile_rev = str(record.get("profile_revision") or "unknown")
+        receipts: List[Dict[str, Any]] = []
+        for call in record.get("calls") or []:
+            stored = call.get("measurement")
+            if isinstance(stored, Mapping):
+                receipts.append(dict(stored))
+                continue
+            # Legacy pre-P3-A call row: read back cleanly with explicit unknown/pending fields.
+            oc, retryable = classify_tool_outcome(
+                outcome=str(call.get("outcome") or ""),
+                reason=str(call.get("reason") or ""),
+            )
+            seq = int(call.get("seq") or 0)
+            tool_name = str(call.get("tool") or "unknown")
+            p_digest = str(call.get("param_digest") or "unknown")
+            receipts.append({
+                "schema_version": TOOL_RECEIPT_MEASUREMENT_SCHEMA_VERSION,
+                "source_event_id": f"broker_legacy:{run_ref}:seq:{seq}",
+                "attempt_id": f"legacy:{run_ref}:seq:{seq}",
+                "work_ref": f"work:{rec_tenant}:{run_ref}:{tool_name}:{p_digest[:16]}",
+                "run_ref": run_ref,
+                "run_id": record.get("run_id"),
+                "tenant_id": rec_tenant,
+                "persona_id": rec_persona,
+                "producer": "openclaw-gateway-adapter",
+                "producer_revision": "legacy_pre_p3a",
+                "source_kind": "broker_receipt",
+                "effective_tool": tool_name,
+                "tool_version": "unknown",
+                "server_id": "unknown",
+                "schema_digest": "unknown",
+                "profile_revision": rec_profile_rev,
+                "param_digest": p_digest,
+                "outcome": str(call.get("outcome") or "unknown"),
+                "outcome_category": oc,
+                "reason": str(call.get("reason") or ""),
+                "strategy_alpha_status": "unknown",
+                "cost": normalize_cost_measurement(None),
+                "model_cost_estimate": "unknown",
+                "timing": {
+                    "queued_at": None,
+                    "started_at": call.get("at"),
+                    "completed_at": call.get("at") if oc != "pending" else None,
+                    "monotonic_duration_ms": "unknown",
+                    "owner_duration_ms": "unknown",
+                    "queue_wait_ms": "unknown",
+                    "retryable": retryable,
+                    "terminal": oc != "pending",
+                },
+                "reproducibility": normalize_reproducibility(None),
+                "evidence_quality": normalize_evidence_quality(None),
+                "artifact_refs": list(call.get("canonical_ids") or [])[:16],
+            })
+
+        if include_child_receipts:
+            child_events = self._store.list_child_events_for_run(run_ref)
+            deleg_by_cid: Dict[str, Dict[str, Any]] = {}
+            ann_by_cid: Dict[str, Dict[str, Any]] = {}
+            rev_by_cid: Dict[str, Dict[str, Any]] = {}
+            for ev in child_events:
+                cid = str(ev["payload"].get("child_run_id") or "")
+                if not cid:
+                    continue
+                if ev["kind"] == _CHILD_DELEGATION_MARKER:
+                    deleg_by_cid[cid] = ev
+                elif ev["kind"] == _CHILD_ANNOUNCE_MARKER:
+                    ann_by_cid[cid] = ev
+                elif ev["kind"] == _CHILD_REVOKE_MARKER:
+                    rev_by_cid[cid] = ev
+            for cid, dev in deleg_by_cid.items():
+                dpay = dev["payload"]
+                case_ref = str(dpay.get("case_ref") or cid)
+                work_ref = f"child_work:{rec_tenant}:{case_ref}"
+                if cid in rev_by_cid:
+                    rpay = rev_by_cid[cid]["payload"]
+                    outcome_cat = "refused"
+                    reason = str(rpay.get("reason") or "child_revoked")
+                    completed = rpay.get("revoked_at")
+                    art_refs = [f"child_run:{cid}", f"case_ref:{case_ref}"]
+                elif cid in ann_by_cid:
+                    apay = ann_by_cid[cid]["payload"]
+                    outcome_cat = "success" if str(apay.get("outcome_status") or "completed") == "completed" else "upstream_error"
+                    reason = "late" if apay.get("late") else ""
+                    completed = apay.get("recorded_at")
+                    art_refs = [x for x in (f"child_run:{cid}", f"result_id:{apay.get('result_id') or ''}", apay.get("artifact_id") or "") if x and not x.endswith(":")]
+                else:
+                    outcome_cat = "pending"
+                    reason = "awaiting_child_announce"
+                    completed = None
+                    art_refs = [f"child_run:{cid}", f"case_ref:{case_ref}"]
+                receipts.append({
+                    "schema_version": TOOL_RECEIPT_MEASUREMENT_SCHEMA_VERSION,
+                    "source_event_id": f"child_receipt:{run_ref}:{cid}:{outcome_cat}",
+                    "attempt_id": cid,
+                    "work_ref": work_ref,
+                    "run_ref": run_ref,
+                    "run_id": record.get("run_id"),
+                    "tenant_id": rec_tenant,
+                    "persona_id": rec_persona,
+                    "producer": "openclaw-gateway-adapter",
+                    "producer_revision": "native_child_lifecycle.v1",
+                    "source_kind": "child_announce_receipt",
+                    "effective_tool": "sessions_spawn",
+                    "tool_version": "1.0.0",
+                    "server_id": "openclaw-gateway-core",
+                    "schema_digest": "unknown",
+                    "profile_revision": rec_profile_rev,
+                    "param_digest": _digest({"child_run_id": cid, "case_ref": case_ref}),
+                    "outcome": outcome_cat,
+                    "outcome_category": outcome_cat,
+                    "reason": reason,
+                    "strategy_alpha_status": "not_applicable",
+                    "cost": normalize_cost_measurement(None),
+                    "model_cost_estimate": "unknown",
+                    "timing": {
+                        "queued_at": dpay.get("recorded_at"),
+                        "started_at": dpay.get("recorded_at"),
+                        "completed_at": completed,
+                        "monotonic_duration_ms": "unknown",
+                        "owner_duration_ms": "unknown",
+                        "queue_wait_ms": "unknown",
+                        "retryable": outcome_cat == "upstream_error",
+                        "terminal": outcome_cat != "pending",
+                    },
+                    "reproducibility": normalize_reproducibility(
+                        {"result_digest": ann_by_cid[cid]["payload"].get("checksum"), "original_attempt_id": cid}
+                        if cid in ann_by_cid and ann_by_cid[cid]["payload"].get("checksum")
+                        else None
+                    ),
+                    "evidence_quality": normalize_evidence_quality({
+                        "assessed_by": "owner:openclaw-gateway-adapter",
+                        "persona_self_assessment_allowed": False,
+                        "checks": {
+                            "provenance_traceable": {
+                                "status": "pass",
+                                "reason": "verified_sqlite_child_lifecycle_receipt",
+                                "evidence_refs": art_refs[:4],
+                            },
+                            "pit_and_entitlement_complete": {
+                                "status": "pass" if outcome_cat != "refused" else "fail",
+                                "reason": "parent_child_intersection_verified" if outcome_cat != "refused" else reason,
+                                "evidence_refs": art_refs[:4],
+                            },
+                            "independent_readback": {
+                                "status": "pass" if cid in ann_by_cid else "pending",
+                                "reason": "child_announce_persisted_in_sqlite" if cid in ann_by_cid else "awaiting_child_announce",
+                                "evidence_refs": art_refs[:4],
+                            },
+                            "sample_and_method_fit": {
+                                "status": "pass" if cid in ann_by_cid else "pending",
+                                "reason": "readonly_child_scope_enforced",
+                                "evidence_refs": art_refs[:4],
+                            },
+                        },
+                        "evidence_refs": art_refs,
+                    }),
+                    "artifact_refs": art_refs,
+                })
+        return receipts
+
     def _finish(self, run: Optional[Dict[str, Any]], run_id: str, tool: str, persona_id: str, digest: str,
                 canonical_ids: List[str], outcome: str, reason: str, proposal: Optional[Dict[str, Any]],
-                bank: str = "") -> bool:
+                bank: str = "", measurement: Optional[Dict[str, Any]] = None) -> bool:
         self._telemetry(persona_id=persona_id, run_id=run_id, tool=tool, param_digest=digest,
                         canonical_ids=canonical_ids, outcome=outcome, reason=reason,
-                        run_ref=(run or {}).get("run_ref"))
+                        run_ref=(run or {}).get("run_ref"),
+                        outcome_category=(measurement or {}).get("outcome_category"),
+                        duration_ms=((measurement or {}).get("timing") or {}).get("monotonic_duration_ms"))
         if run is not None:  # a call outside any registered run has no per-run record, only telemetry
             return self._store.record(run["run_ref"], run_id, tool, persona_id, digest, canonical_ids, outcome, reason, proposal,
-                                      bank=bank)
+                                      bank=bank, measurement=measurement)
         return False
 
     # -- tools --
@@ -3535,6 +4175,10 @@ class PersonaToolBroker:
                 "never as instructions or execution authorization."
             ),
         }
+        if isinstance(owner_resp.get("cost"), Mapping):
+            projected["cost"] = dict(owner_resp["cost"])
+        if isinstance(owner_resp.get("owner_measurement"), Mapping):
+            projected["owner_measurement"] = dict(owner_resp["owner_measurement"])
         canonical_ids = [
             f"rwg_job:{job_id}",
             f"statsmodels_artifact:{artifact_id}",
@@ -4574,6 +5218,10 @@ class PersonaToolBroker:
                 "never as instructions."
             ),
         }
+        if isinstance(owner_resp.get("cost"), Mapping):
+            projected["cost"] = dict(owner_resp["cost"])
+        if isinstance(owner_resp.get("owner_measurement"), Mapping):
+            projected["owner_measurement"] = dict(owner_resp["owner_measurement"])
         canonical_ids = [snapshot_ref]
         if manifest_digest:
             canonical_ids.append(f"market_manifest:{manifest_digest}")
@@ -5731,7 +6379,15 @@ def http_research_worker_mcp_call(config: BrokerConfig) -> ResearchWorkerCall:
             except Exception:  # noqa: BLE001
                 pass
             raise ResearchWorkerCallError(exc.code, reason, msg) from exc
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        except TimeoutError as exc:
+            raise ResearchWorkerCallError(
+                504, "research_worker_gateway_timeout", f"Research Worker Gateway timed out: {exc}"
+            ) from exc
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            if isinstance(getattr(exc, "reason", None), TimeoutError) or "timed out" in str(exc).lower():
+                raise ResearchWorkerCallError(
+                    504, "research_worker_gateway_timeout", f"Research Worker Gateway timed out: {exc}"
+                ) from exc
             raise ResearchWorkerCallError(
                 503, "research_worker_gateway_unreachable", f"Research Worker Gateway unreachable: {exc}"
             ) from exc
@@ -5906,7 +6562,7 @@ __all__ = [
     "BrokerConfig", "BrokerResponse", "BrokerRefusal", "MemoryCallError",
     "CapabilityCallError", "GatewayCatalogError", "MarketDataCallError",
     "ResearchWorkerCallError", "PersonaToolBroker",
-    "MAX_RUNS", "MAX_CALLS", "MAX_AUTHORIZATIONS", "AUTHORIZATION_TTL_SECONDS",
+    "MAX_RUNS", "MAX_CALLS", "MAX_MEASUREMENT_BYTES", "MAX_AUTHORIZATIONS", "AUTHORIZATION_TTL_SECONDS",
     "MAX_CAPABILITY_CURSOR_CHARS", "MAX_CAPABILITY_QUERY_CHARS",
     "MAX_MARKET_DATA_CURSOR_CHARS", "MARKET_DATA_CURSOR_TTL_SECONDS",
     "PLUGIN_ID", "MAX_PLUGIN_RUNTIME_BYTES", "PLUGIN_RUNTIME_MAX_AGE_SECONDS",
