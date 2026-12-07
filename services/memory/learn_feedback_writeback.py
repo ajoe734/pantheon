@@ -1,6 +1,7 @@
 """Learn feedback writeback adapter for persona and institutional memory."""
 from __future__ import annotations
 
+import json
 from typing import Any, Dict, Iterable, List, Mapping, Optional
 from uuid import NAMESPACE_URL, uuid5
 
@@ -19,6 +20,63 @@ from .persona_memory_store import (
     PersonaMemoryType,
     PersonaRelevanceScope,
 )
+
+TOOL_EXPERIENCE_SCHEMA_VERSION = "persona_tool_experience.v1"
+MAX_TOOL_EXPERIENCE_BYTES = 8192
+_TOOL_EXPERIENCE_REQUIRED_FIELDS = (
+    "schema_version",
+    "hypothesis_class",
+    "tool_id",
+    "tool_version",
+    "profile_revision",
+    "applicable_data",
+    "observation_window",
+    "work_count",
+    "success_count",
+    "failure_count",
+    "cost_summary",
+    "latency_summary",
+    "replay_distribution",
+    "quality_distribution",
+    "confounders",
+    "recommendation",
+    "source_refs",
+)
+_TOOL_EXPERIENCE_FORBIDDEN_PRIVACY_KEYS = frozenset({
+    "raw_params",
+    "raw_parameters",
+    "params",
+    "arguments",
+    "raw_rows",
+    "rows",
+    "memory_text",
+    "prompt",
+    "response_text",
+    "authorization",
+    "bearer_token",
+    "token",
+    "access_token",
+    "secret",
+    "client_secret",
+    "credential",
+    "credentials",
+    "password",
+    "api_key",
+    "private_key",
+    "cookie",
+})
+_TOOL_EXPERIENCE_FORBIDDEN_PERMISSION_KEYS = frozenset({
+    "guardrails",
+    "allowed_tools",
+    "tool_allow",
+    "profile_patch",
+    "permission_grant",
+    "permissions",
+    "live_permissions",
+    "runtime_binding",
+    "execution_authority",
+    "auto_promote_preference",
+})
 
 
 class LearnFeedbackWritebackError(ValueError):
@@ -71,6 +129,7 @@ def write_learn_feedback(
 ) -> Dict[str, Any]:
     """Write one source event into persona and sponsor-attributed memory."""
     normalized = _normalize_payload(payload)
+    persona_only = bool(normalized.get("persona_only"))
     existing_persona_entries = persona_store.find_by_source_event(
         source_event_type=normalized["source_event_type"],
         source_event_id=normalized["source_event_id"],
@@ -87,19 +146,37 @@ def write_learn_feedback(
     for entry in [*existing_persona_entries, *existing_institutional_entries]:
         if entry.tenant_id != normalized["tenant_id"]:
             raise LearnFeedbackUnauthorizedError("Source event already belongs to a different tenant")
-    for entry in existing_institutional_entries:
-        if set(entry.contributing_persona_ids) != set(normalized["institutional_persona_ids"]):
-            raise LearnFeedbackWritebackError("Source event persona attribution cannot change on replay")
+    if persona_only:
+        for entry in existing_persona_entries:
+            if entry.persona_id != normalized["sponsor_persona_id"]:
+                raise LearnFeedbackUnauthorizedError(
+                    "Persona-private source event already belongs to a different persona"
+                )
+        if existing_institutional_entries:
+            raise LearnFeedbackWritebackError(
+                "Persona-private source event conflicts with an existing institutional entry"
+            )
+    else:
+        for entry in existing_institutional_entries:
+            if set(entry.contributing_persona_ids) != set(normalized["institutional_persona_ids"]):
+                raise LearnFeedbackWritebackError("Source event persona attribution cannot change on replay")
+
     persona_entries = _build_persona_entries(normalized)
-    institutional_entry = _build_institutional_entry(normalized)
     existing_persona = {entry.memory_id: entry for entry in existing_persona_entries}
-    existing_institutional = {entry.entry_id: entry for entry in existing_institutional_entries}
-    missing = institutional_entry.entry_id not in existing_institutional or any(
-        entry.memory_id not in existing_persona for entry in persona_entries
-    )
-    saved_institutional = existing_institutional.get(institutional_entry.entry_id)
-    if saved_institutional is None:
-        saved_institutional = institutional_store.create(institutional_entry)
+    saved_institutional_list: List[InstitutionalMemoryEntry] = []
+    if persona_only:
+        missing = any(entry.memory_id not in existing_persona for entry in persona_entries)
+    else:
+        institutional_entry = _build_institutional_entry(normalized)
+        existing_institutional = {entry.entry_id: entry for entry in existing_institutional_entries}
+        missing = institutional_entry.entry_id not in existing_institutional or any(
+            entry.memory_id not in existing_persona for entry in persona_entries
+        )
+        saved_institutional = existing_institutional.get(institutional_entry.entry_id)
+        if saved_institutional is None:
+            saved_institutional = institutional_store.create(institutional_entry)
+        saved_institutional_list = [saved_institutional]
+
     saved_persona = []
     for entry in persona_entries:
         saved = existing_persona.get(entry.memory_id)
@@ -112,31 +189,44 @@ def write_learn_feedback(
         target_str = str(target_ref).strip()
         if not target_str:
             continue
-        try:
-            institutional_store.supersede(target_str, saved_institutional.entry_id)
-        except Exception:
-            pass
-        # Also check by source_event_id
-        for prior_inst in institutional_store.find_by_source_event(
-            source_event_type=normalized["source_event_type"],
-            source_event_id=target_str,
-            active_only=True,
-        ):
-            if prior_inst.entry_id != saved_institutional.entry_id:
-                try:
-                    institutional_store.supersede(prior_inst.entry_id, saved_institutional.entry_id)
-                except Exception:
-                    pass
-        if saved_persona:
+        if saved_institutional_list:
+            saved_institutional = saved_institutional_list[0]
             try:
-                persona_store.supersede(target_str, saved_persona[0].memory_id)
+                institutional_store.supersede(target_str, saved_institutional.entry_id)
             except Exception:
                 pass
-            for prior_p in persona_store.find_by_source_event(
+            # Also check by source_event_id
+            for prior_inst in institutional_store.find_by_source_event(
                 source_event_type=normalized["source_event_type"],
                 source_event_id=target_str,
                 active_only=True,
             ):
+                if prior_inst.entry_id != saved_institutional.entry_id:
+                    try:
+                        institutional_store.supersede(prior_inst.entry_id, saved_institutional.entry_id)
+                    except Exception:
+                        pass
+        if saved_persona:
+            target_entry = persona_store.get(target_str)
+            if target_entry is not None and (
+                not persona_only
+                or (
+                    target_entry.persona_id == normalized["sponsor_persona_id"]
+                    and target_entry.tenant_id == normalized["tenant_id"]
+                )
+            ):
+                try:
+                    persona_store.supersede(target_str, saved_persona[0].memory_id)
+                except Exception:
+                    pass
+            for prior_p in persona_store.find_by_source_event(
+                source_event_type=normalized["source_event_type"],
+                source_event_id=target_str,
+                persona_id=normalized["sponsor_persona_id"] if persona_only else None,
+                active_only=True,
+            ):
+                if persona_only and prior_p.tenant_id != normalized["tenant_id"]:
+                    continue
                 if prior_p.memory_id not in [p.memory_id for p in saved_persona]:
                     try:
                         persona_store.supersede(prior_p.memory_id, saved_persona[0].memory_id)
@@ -147,7 +237,7 @@ def write_learn_feedback(
         created=missing,
         normalized=normalized,
         persona_entries=saved_persona,
-        institutional_entries=[saved_institutional],
+        institutional_entries=saved_institutional_list,
     )
 
 
@@ -257,17 +347,84 @@ def _normalize_payload(payload: Mapping[str, Any]) -> Dict[str, Any]:
     trace_id = str(payload.get("trace_id") or source_event_id).strip()
     tenant_id = str(payload.get("tenant_id")).strip() if payload.get("tenant_id") else None
 
+    raw_relevance = payload.get("relevance_scope")
+    if raw_relevance is None or str(raw_relevance).strip() == "":
+        relevance_scope = PersonaRelevanceScope.PERSONA_AND_COMMITTEE.value
+    else:
+        relevance_scope = str(raw_relevance).strip()
+        try:
+            PersonaRelevanceScope(relevance_scope)
+        except ValueError as exc:
+            raise LearnFeedbackWritebackError(
+                f"Invalid relevance_scope: {relevance_scope!r}"
+            ) from exc
+
+    raw_persona_only = payload.get("persona_only")
+    if raw_persona_only is None:
+        persona_only = relevance_scope == PersonaRelevanceScope.PERSONA_PRIVATE.value
+    elif isinstance(raw_persona_only, bool):
+        persona_only = raw_persona_only
+    else:
+        raise LearnFeedbackWritebackError("persona_only must be a boolean")
+
+    if relevance_scope == PersonaRelevanceScope.PERSONA_PRIVATE.value and not persona_only:
+        raise LearnFeedbackWritebackError(
+            "persona_private writeback cannot be published to institutional memory"
+        )
+    if persona_only and contributing_persona_ids != [sponsor_persona_id]:
+        raise LearnFeedbackUnauthorizedError(
+            "persona_private writeback must belong exclusively to sponsor_persona_id"
+        )
+
+    experience_kind = (
+        str(payload.get("experience_kind")).strip()
+        if payload.get("experience_kind") is not None and str(payload.get("experience_kind")).strip()
+        else None
+    )
+    raw_tool_experience = payload.get("tool_experience")
+    tool_experience: Optional[Dict[str, Any]] = None
+    if raw_tool_experience is not None or experience_kind == "tool_usage_experience":
+        tool_experience = _validate_tool_experience(
+            raw_tool_experience,
+            source_event_type=source_event_type,
+            write_authority=write_authority,
+            relevance_scope=relevance_scope,
+            persona_only=persona_only,
+            tenant_id=tenant_id,
+        )
+        if experience_kind is None:
+            experience_kind = "tool_usage_experience"
+
+    event_details: Dict[str, Any] = {
+        key: payload[key]
+        for key in (
+            "cue",
+            "lesson",
+            "outcome",
+            "action",
+            "reason",
+            "pool_member_id",
+            "harness_version",
+            "memo_id",
+        )
+        if key in payload
+    }
+    if experience_kind is not None:
+        event_details["experience_kind"] = experience_kind
+    if tool_experience is not None:
+        event_details["tool_experience"] = tool_experience
+
     return {
         "tenant_id": tenant_id,
         "source_event_type": source_event_type,
         "source_event_id": source_event_id,
-        "event_details": {key: payload[key] for key in (
-            "cue", "lesson", "outcome", "action", "reason", "pool_member_id", "harness_version", "memo_id",
-        ) if key in payload},
+        "event_details": event_details,
         "write_authority": write_authority,
         "sponsor_persona_id": sponsor_persona_id,
         "contributing_persona_ids": contributing_persona_ids,
         "institutional_persona_ids": institutional_persona_ids,
+        "relevance_scope": relevance_scope,
+        "persona_only": persona_only,
         "summary": summary,
         "headline": str(payload.get("headline") or f"Learn feedback from {source_event_type}"),
         "body": str(payload.get("body") or summary),
@@ -385,8 +542,9 @@ def _build_persona_entries(normalized: Mapping[str, Any]) -> List[PersonaMemoryE
                 source_event_id=normalized["source_event_id"],
                 written_at=normalized["written_at"],
                 write_authority=normalized["write_authority"],
-                relevance_scope=PersonaRelevanceScope.PERSONA_AND_COMMITTEE.value,
+                relevance_scope=normalized["relevance_scope"],
                 tenant_id=normalized.get("tenant_id"),
+                expires_at=normalized.get("expires_at"),
             )
         )
     return entries
@@ -462,10 +620,126 @@ def _result(
         "source_event_id": normalized["source_event_id"],
         "sponsor_persona_id": normalized["sponsor_persona_id"],
         "contributing_persona_ids": normalized["contributing_persona_ids"],
+        "relevance_scope": normalized["relevance_scope"],
+        "persona_only": bool(normalized.get("persona_only")),
         "persona_memory_ids": persona_ids,
         "institutional_entry_id": institutional_ids[0] if institutional_ids else None,
         "institutional_entry_ids": institutional_ids,
     }
+
+
+def _scan_tool_experience_keys(value: Any, *, path: str = "") -> tuple[List[str], List[str]]:
+    privacy_hits: List[str] = []
+    permission_hits: List[str] = []
+    if isinstance(value, Mapping):
+        for raw_key, nested in value.items():
+            clean_key = str(raw_key).strip().lower()
+            loc = f"{path}.{clean_key}" if path else clean_key
+            if clean_key in _TOOL_EXPERIENCE_FORBIDDEN_PRIVACY_KEYS:
+                privacy_hits.append(loc)
+            if clean_key in _TOOL_EXPERIENCE_FORBIDDEN_PERMISSION_KEYS:
+                permission_hits.append(loc)
+            sub_priv, sub_perm = _scan_tool_experience_keys(nested, path=loc)
+            privacy_hits.extend(sub_priv)
+            permission_hits.extend(sub_perm)
+    elif isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            sub_priv, sub_perm = _scan_tool_experience_keys(item, path=f"{path}[{idx}]")
+            privacy_hits.extend(sub_priv)
+            permission_hits.extend(sub_perm)
+    return privacy_hits, permission_hits
+
+
+def _validate_tool_experience(
+    raw: Any,
+    *,
+    source_event_type: str,
+    write_authority: str,
+    relevance_scope: str,
+    persona_only: bool,
+    tenant_id: Optional[str],
+) -> Dict[str, Any]:
+    if source_event_type != SourceEventType.HARNESS_EXPERIENCE.value:
+        raise LearnFeedbackWritebackError(
+            "tool_experience requires source_event_type='harness_experience'"
+        )
+    if write_authority != WriteAuthority.PERSONA_SVC.value:
+        raise LearnFeedbackUnauthorizedError(
+            "tool_experience requires write_authority='persona-svc'"
+        )
+    if relevance_scope != PersonaRelevanceScope.PERSONA_PRIVATE.value or not persona_only:
+        raise LearnFeedbackWritebackError(
+            "tool_experience must be written with relevance_scope='persona_private' and persona_only=true"
+        )
+    if not tenant_id:
+        raise LearnFeedbackWritebackError("tool_experience requires a non-empty tenant_id")
+    if not isinstance(raw, Mapping):
+        raise LearnFeedbackWritebackError("tool_experience must be an object")
+
+    privacy_hits, permission_hits = _scan_tool_experience_keys(raw)
+    if privacy_hits:
+        raise LearnFeedbackWritebackError(
+            f"tool_experience contains forbidden raw/secret field(s): {', '.join(privacy_hits[:5])}"
+        )
+    if permission_hits:
+        raise LearnFeedbackWritebackError(
+            f"tool_experience cannot contain permission/grant field(s): {', '.join(permission_hits[:5])}"
+        )
+
+    missing = [k for k in _TOOL_EXPERIENCE_REQUIRED_FIELDS if k not in raw or raw.get(k) is None]
+    if missing:
+        raise LearnFeedbackWritebackError(
+            f"tool_experience missing required field(s): {', '.join(missing)}"
+        )
+    if str(raw.get("schema_version") or "").strip() != TOOL_EXPERIENCE_SCHEMA_VERSION:
+        raise LearnFeedbackWritebackError(
+            f"tool_experience.schema_version must be {TOOL_EXPERIENCE_SCHEMA_VERSION!r}"
+        )
+    for text_key in ("hypothesis_class", "tool_id", "tool_version", "profile_revision", "recommendation"):
+        if not isinstance(raw.get(text_key), str) or not str(raw.get(text_key)).strip():
+            raise LearnFeedbackWritebackError(f"tool_experience.{text_key} must be a non-empty string")
+    for obj_key in (
+        "applicable_data",
+        "observation_window",
+        "cost_summary",
+        "latency_summary",
+        "replay_distribution",
+        "quality_distribution",
+    ):
+        if not isinstance(raw.get(obj_key), Mapping):
+            raise LearnFeedbackWritebackError(f"tool_experience.{obj_key} must be an object")
+    if not isinstance(raw.get("confounders"), list):
+        raise LearnFeedbackWritebackError("tool_experience.confounders must be a list")
+    source_refs = raw.get("source_refs")
+    if not isinstance(source_refs, list) or not source_refs:
+        raise LearnFeedbackWritebackError("tool_experience.source_refs must be a non-empty list")
+
+    work_count = raw.get("work_count")
+    success_count = raw.get("success_count")
+    failure_count = raw.get("failure_count")
+    for count_name, val in (
+        ("work_count", work_count),
+        ("success_count", success_count),
+        ("failure_count", failure_count),
+    ):
+        if type(val) is not int or val < 0:
+            raise LearnFeedbackWritebackError(f"tool_experience.{count_name} must be a non-negative integer")
+    if work_count < 1:
+        raise LearnFeedbackWritebackError("tool_experience.work_count must be >= 1")
+    if success_count + failure_count > work_count:
+        raise LearnFeedbackWritebackError(
+            "tool_experience success_count + failure_count cannot exceed work_count"
+        )
+
+    cleaned = json.loads(json.dumps(dict(raw), ensure_ascii=False, allow_nan=False))
+    encoded_bytes = len(
+        json.dumps(cleaned, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    )
+    if encoded_bytes > MAX_TOOL_EXPERIENCE_BYTES:
+        raise LearnFeedbackWritebackError(
+            f"tool_experience exceeds maximum size of {MAX_TOOL_EXPERIENCE_BYTES} UTF-8 bytes"
+        )
+    return cleaned
 
 
 def _required_text(value: Any, field_name: str) -> str:

@@ -197,6 +197,7 @@ _HARNESS_PERMISSION_KEYS = frozenset({
     "tool_profile_id",
     "tool_profile_state",
     "tool_usage_measurements",
+    "tool_experiences",
     "allowlist",
     "deny",
     "profile_patch",
@@ -385,11 +386,31 @@ def precheck(base: HarnessSurface, patch: PersonaPatch, script_root: Path = REPO
 
 
 def _reflection_evidence(persona: Any, ref: EvidenceReference) -> bool:
-    """Only resolve existing canonical reflections locally; other owners fail closed.
+    """Only resolve existing canonical reflections and delivered tool experiences locally; other owners fail closed.
 
-    The moment is the immutable facts snapshot reference, not caller prose.
-    Broader packet/book/memo/lesson resolution composes through EvidenceVerifier.
+    The moment is the immutable facts snapshot reference (or source_event_id / memory_id for delivered
+    persona-private tool experiences cited with kind='lesson'), not caller prose. Broader packet/book/memo/lesson
+    resolution composes through EvidenceVerifier.
     """
+    if ref.kind == "lesson":
+        state = (persona.metadata or {}).get(STATE_KEY) or {}
+        outbox = state.get("outbox") if isinstance(state, dict) else {}
+        if isinstance(outbox, dict):
+            for eid, row in outbox.items():
+                if not isinstance(row, dict) or row.get("kind") != "memory" or row.get("status") != "delivered":
+                    continue
+                payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+                receipt = row.get("receipt") if isinstance(row.get("receipt"), dict) else {}
+                if (payload.get("experience_kind") != "tool_usage_experience"
+                        or payload.get("relevance_scope") != "persona_private"
+                        or payload.get("sponsor_persona_id") != persona.persona_id
+                        or payload.get("tenant_id") != persona.tenant_id):
+                    continue
+                memory_ids = list(receipt.get("persona_memory_ids") or [])
+                valid_refs = {eid, *memory_ids, *(f"persona_memory:{m}" for m in memory_ids)}
+                if ref.ref in valid_refs and ref.moment in valid_refs:
+                    return True
+        return False
     from services.persona.trade_reflection_pipeline import reflection_schema_errors
     return ref.kind == "trade_reflection" and any(
         not reflection_schema_errors(row)
