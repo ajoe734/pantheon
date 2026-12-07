@@ -1584,3 +1584,100 @@ test("P1-B: dynamically granted tool re-verifies live authority on warm cache an
   assert.equal(followUp?.block, true);
   assert.match(followUp?.blockReason ?? "", /capability_access_revoked/);
 });
+
+test("P1-B security: cold-cache and post-restart observed Persona sessions route non-Pantheon tools through /authorize", async () => {
+  const recallSpec = { name: TOOL_RECALL, description: "Recall", parameters: TOOL_SPECS[0]!.parameters };
+  const coldCtx = {
+    agentId: "persona-alpha",
+    sessionKey: "agent:persona-alpha:openresponses-user:cold-grant-1",
+    runId: "run-cold-1",
+  };
+
+  // 1. Cold session (llm_input observed, NO prior Pantheon tool call): active grant routes through /authorize and succeeds.
+  let revoked = false;
+  const firstRun = harness({
+    respond: (call) => {
+      if (revoked) {
+        return { status: 403, body: { error: "refused", reason: "capability_access_revoked" } };
+      }
+      if (call.body.tool === "corporate_events_read") {
+        return {
+          status: 200,
+          body: {
+            allowed: true,
+            purpose: "daily_cycle",
+            allowed_tools: [...PANTHEON_TOOLS, "corporate_events_read"],
+            allowed_native_tools: ["tool_search"],
+            allow_native_read: true,
+          },
+        };
+      }
+      return { status: 403, body: { error: "refused", reason: "tool_outside_profile" } };
+    },
+  });
+  await firstRun.llmInputHook({ runId: coldCtx.runId, tools: [recallSpec] }, coldCtx);
+
+  // Calling a disallowed non-native tool on a cold observed session fails closed via /authorize without poisoning valid granted tools.
+  const coldExec = await firstRun.hook({ toolName: "exec", params: {}, toolCallId: "tc-cold-exec" }, coldCtx);
+  assert.equal(coldExec?.block, true);
+  assert.match(coldExec?.blockReason ?? "", /tool_outside_profile/);
+  assert.equal(firstRun.calls.length, 1);
+
+  // Calling a dynamically granted non-native tool as the first authorized call routes through /authorize and succeeds.
+  assert.equal(
+    await firstRun.hook({ toolName: "corporate_events_read", params: {}, toolCallId: "tc-cold-grant" }, coldCtx),
+    undefined,
+  );
+  assert.equal(firstRun.calls.length, 2);
+
+  // Missing host identity on an llm_input-observed Persona session calling a non-native tool fails closed.
+  const missingIdentity = await firstRun.hook(
+    { toolName: "corporate_events_read", params: {}, toolCallId: "tc-cold-noid" },
+    { agentId: coldCtx.agentId },
+  );
+  assert.equal(missingIdentity?.block, true);
+  assert.match(missingIdentity?.blockReason ?? "", /missing_host_identity/);
+
+  // 2. Cold session revocation (first call is revoked non-native tool, NO prior Pantheon call): MUST block, never return undefined.
+  revoked = true;
+  const coldRevokedRun = harness({
+    respond: () => ({ status: 403, body: { error: "refused", reason: "capability_access_revoked" } }),
+  });
+  const coldRevokedCtx = {
+    agentId: "persona-alpha",
+    sessionKey: "agent:persona-alpha:openresponses-user:cold-revoked-1",
+    runId: "run-cold-revoked-1",
+  };
+  await coldRevokedRun.llmInputHook({ runId: coldRevokedCtx.runId, tools: [recallSpec] }, coldRevokedCtx);
+  const coldRevokedRes = await coldRevokedRun.hook(
+    { toolName: "corporate_events_read", params: {}, toolCallId: "tc-cold-rev" },
+    coldRevokedCtx,
+  );
+  assert.equal(coldRevokedRes?.block, true);
+  assert.match(coldRevokedRes?.blockReason ?? "", /capability_access_revoked/);
+  assert.equal(coldRevokedRun.calls.length, 1);
+
+  // 3. Post-restart (brand-new plugin instance simulating Gateway restart, cold cache, same session after revoke): MUST block!
+  const restartedRun = harness({
+    respond: () => ({ status: 403, body: { error: "refused", reason: "capability_access_revoked" } }),
+  });
+  await restartedRun.llmInputHook({ runId: "run-after-restart-1", tools: [recallSpec] }, coldCtx);
+  const postRestartRes = await restartedRun.hook(
+    { toolName: "corporate_events_read", params: {}, toolCallId: "tc-restart-rev" },
+    { ...coldCtx, runId: "run-after-restart-1" },
+  );
+  assert.equal(postRestartRes?.block, true);
+  assert.match(postRestartRes?.blockReason ?? "", /capability_access_revoked/);
+  assert.equal(restartedRun.calls.length, 1);
+
+  // 4. Non-persona agent (not observed in llm_input) calling non-Pantheon tools stays untouched.
+  const mainBefore = restartedRun.calls.length;
+  assert.equal(
+    await restartedRun.hook(
+      { toolName: "corporate_events_read", params: {}, toolCallId: "tc-main-1" },
+      { agentId: "main", sessionKey: "agent:main:user:1", runId: "run-main-1" },
+    ),
+    undefined,
+  );
+  assert.equal(restartedRun.calls.length, mainBefore);
+});

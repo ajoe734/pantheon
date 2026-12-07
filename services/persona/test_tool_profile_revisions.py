@@ -14,9 +14,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-import jwt
 import pytest
 from fastapi.testclient import TestClient
+
+from services.runtime_auth_inbound import encode_jwt_hs256
 
 from integrations.openclaw.persona_agent_sync import (
     PERSONA_AGENT_TOOL_PROFILE,
@@ -113,7 +114,7 @@ def _mint_jwt(
     token_kind: str = "operator",
 ) -> str:
     now_ts = int(datetime.now(timezone.utc).timestamp())
-    return jwt.encode(
+    return encode_jwt_hs256(
         {
             "sub": sub,
             "roles": roles,
@@ -124,8 +125,7 @@ def _mint_jwt(
             "iat": now_ts - 10,
             "exp": now_ts + 3600,
         },
-        JWT_SECRET,
-        algorithm="HS256",
+        secret=JWT_SECRET,
     )
 
 
@@ -1254,4 +1254,131 @@ def test_p1b_control_plane_mount_concurrent_threads_env_freeze_controls_and_boun
     assert {"rev-1", "rev-59", "rev-60"} <= kept_ids
     assert len(synthetic_state["revoked_decisions"]) == 200
     assert len(synthetic_state["applied_decisions"]) == 200
+
+
+def test_p1b_reopen_regressions_expired_tool_strip_superseded_sync_and_unconfigured_gov_reader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression coverage for PR #8526 review fixes (3), (4), and (5)."""
+    env = _build_stack(tmp_path, monkeypatch)
+    p_client = env["persona_client"]
+    admin_hdr = {"Authorization": f"Bearer {env['admin_token']}", "X-Tenant-Id": "tenant-alpha"}
+    viewer_hdr = {"Authorization": f"Bearer {env['viewer_token']}", "X-Tenant-Id": "tenant-alpha"}
+
+    # --- Fix (3): Expired tools from base_rev must NOT leak into new_rev allowed_tools ---
+    req1 = p_client.post(
+        "/api/personas/persona-alpha/tool-capability-requests",
+        json=_valid_tcr_body(requested_op="corporate_events_read"),
+        headers={**admin_hdr, "Idempotency-Key": "reg3-req-1"},
+    ).json()
+    assert _approve_in_governance(
+        env,
+        req1,
+        grant_scope=_make_grant_scope(req1, tools=["corporate_events_read"]),
+        expires_delta_hours=1,
+    ).status_code == 200
+
+    apply1 = p_client.post(
+        "/api/personas/persona-alpha/tool-profile/apply",
+        json={
+            "request_id": req1["request_id"],
+            "decision_id": req1["governance_decision_id"],
+            "expected_base_revision": env["base_rev"],
+        },
+        headers={**admin_hdr, "Idempotency-Key": "reg3-apply-1"},
+    )
+    assert apply1.status_code == 201, apply1.text
+    r2_id = apply1.json()["revision_id"]
+    assert "corporate_events_read" in apply1.json()["allowed_tools"]
+
+    sync1 = p_client.post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        json={"revision_id": r2_id, "decision_id": req1["governance_decision_id"]},
+        headers=admin_hdr,
+    )
+    assert sync1.status_code == 200, sync1.text
+
+    # Advance clock past req1's 1h expiry, then apply req2 for tool_search on top of r2.
+    env["clock"]["now"] = NOW_T0 + timedelta(hours=2)
+    req2 = p_client.post(
+        "/api/personas/persona-alpha/tool-capability-requests",
+        json=_valid_tcr_body(requested_op="tool_search", snapshot_id=sync1.json()["snapshot_id"]),
+        headers={**admin_hdr, "Idempotency-Key": "reg3-req-2"},
+    ).json()
+    assert _approve_in_governance(
+        env,
+        req2,
+        grant_scope=_make_grant_scope(req2, tools=["tool_search"]),
+        expires_delta_hours=24,
+    ).status_code == 200
+
+    apply2 = p_client.post(
+        "/api/personas/persona-alpha/tool-profile/apply",
+        json={
+            "request_id": req2["request_id"],
+            "decision_id": req2["governance_decision_id"],
+            "expected_base_revision": r2_id,
+        },
+        headers={**admin_hdr, "Idempotency-Key": "reg3-apply-2"},
+    )
+    assert apply2.status_code == 201, apply2.text
+    r3 = apply2.json()
+    r3_id = r3["revision_id"]
+    assert "tool_search" in r3["allowed_tools"]
+    assert "tool_search" in r3["active_grants"]
+    assert "corporate_events_read" not in r3["allowed_tools"], "expired tool leaked from base_allow into new_rev"
+    assert "corporate_events_read" not in r3["active_grants"]
+    assert "corporate_events_read" in r3["approved_delta"]["removed_tools"]
+
+    sync2 = p_client.post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        json={"revision_id": r3_id, "decision_id": req2["governance_decision_id"]},
+        headers=admin_hdr,
+    )
+    assert sync2.status_code == 200, sync2.text
+
+    # --- Fix (4): Replaying /sync on a superseded revision MUST NOT downgrade active_revision ---
+    # Rewind clock briefly so req1 is still unexpired in Governance — rejection must be due to superseded state!
+    env["clock"]["now"] = NOW_T0 + timedelta(minutes=30)
+    gw_sets_before = env["gw"].set_calls
+    superseded_sync = p_client.post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        json={"revision_id": r2_id, "decision_id": req1["governance_decision_id"]},
+        headers=admin_hdr,
+    )
+    assert superseded_sync.status_code == 409, superseded_sync.text
+    assert superseded_sync.json()["detail"]["reason"] == "revision_not_activatable"
+    assert env["gw"].set_calls == gw_sets_before, "superseded sync must not touch Gateway"
+    st_after = p_client.get("/api/personas/persona-alpha/tool-profile", headers=viewer_hdr).json()
+    assert st_after["active_revision"] == r3_id
+
+    # Idempotent replay on the current active effective revision r3 still succeeds without re-syncing Gateway.
+    env["clock"]["now"] = NOW_T0 + timedelta(hours=2)
+    idem_sync = p_client.post(
+        "/api/personas/persona-alpha/tool-profile/sync",
+        json={"revision_id": r3_id, "decision_id": req2["governance_decision_id"]},
+        headers=admin_hdr,
+    )
+    assert idem_sync.status_code == 200 and idem_sync.json()["idempotent_replay"] is True
+    assert env["gw"].set_calls == gw_sets_before
+
+    # --- Fix (5): live_verify_active_grants MUST fail closed on dynamic grants when Governance reader is unconfigured ---
+    cap_with_reader = p_client.get(
+        "/api/personas/persona-alpha/action-capability?run_purpose=daily_cycle",
+        headers=viewer_hdr,
+    ).json()
+    assert "tool_search" in cap_with_reader["effective_tools"]
+
+    for var in ("GOVERNANCE_SERVICE_URL", "GOVERNANCE_API_URL", "PANTHEON_GOVERNANCE_URL"):
+        monkeypatch.delenv(var, raising=False)
+    env["profile_owner"]._governance_reader = None
+
+    cap_without_reader = p_client.get(
+        "/api/personas/persona-alpha/action-capability?run_purpose=daily_cycle",
+        headers=viewer_hdr,
+    ).json()
+    assert "tool_search" not in cap_without_reader["effective_tools"], "must fail closed when gov reader unconfigured"
+    assert "tool_search" in cap_without_reader["revoked_tools"]
+    assert PERSONA_MEMORY_RECALL_TOOL in cap_without_reader["effective_tools"]
+    assert PERSONA_PROPOSAL_TOOL in cap_without_reader["effective_tools"]
 

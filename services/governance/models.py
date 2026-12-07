@@ -121,7 +121,7 @@ class DecideRequest(ApprovalCommand):
     candidate_digest: Optional[str] = None
     proof_digest: Optional[str] = None
     expires_at: Optional[str] = None
-    grant_scope: Optional[Dict[str, Any]] = None
+    grant_scope: Optional[Dict[str, Any]] = Field(default=None, exclude=True)
 
 
 class RevokeRequest(ApprovalCommand):
