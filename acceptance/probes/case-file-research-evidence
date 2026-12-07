@@ -60,11 +60,29 @@ def _next_token(body):
     if not isinstance(body, dict):
         return None
     meta = body.get("meta") if isinstance(body.get("meta"), dict) else {}
-    for holder in (body, meta, meta.get("page") if isinstance(meta.get("page"), dict) else {},
-                   body.get("page") if isinstance(body.get("page"), dict) else {}):
-        if holder.get("next_page_token"):
-            return str(holder["next_page_token"])
+    def sub(parent, key):
+        value = parent.get(key)
+        return value if isinstance(value, dict) else {}
+
+    for holder in (sub(body, "page_info"), sub(meta, "page_info"), body, meta, sub(meta, "page"),
+                   sub(body, "page")):
+        for key in ("next_page_token", "next_cursor"):
+            if holder.get(key):
+                return str(holder[key])
     return None
+
+
+def _unavailable(body):
+    """True when a 200 BFF read says its read surface is unavailable (items=[] must not read as 'no case file')."""
+    if not isinstance(body, dict):
+        return False
+    meta = body.get("meta") if isinstance(body.get("meta"), dict) else {}
+    data = body.get("data") if isinstance(body.get("data"), dict) else {}
+    summary = data.get("summary") if isinstance(data.get("summary"), dict) else {}
+    states = [body.get("status"), meta.get("status"), summary.get("status")]
+    surfaces = meta.get("surfaces") if isinstance(meta.get("surfaces"), dict) else {}
+    states += [s.get("status") for s in surfaces.values() if isinstance(s, dict)]
+    return any(state == "unavailable" for state in states)
 
 
 def _pages(fetch, path, token_param):
@@ -73,6 +91,8 @@ def _pages(fetch, path, token_param):
         url = path + (("&" if "?" in path else "?") + token_param + "=" + urllib.parse.quote(token, safe="")
                       if token else "")
         body = fetch(url)
+        if _unavailable(body):
+            raise RuntimeError("bff_surface_unavailable:" + path.split("?")[0])
         yield from _rows(body)
         token = _next_token(body)
         if not token:
@@ -117,13 +137,21 @@ def _meeting_case_files(detail):
     items = list(data.get("case_file_items") or [])
     if isinstance(data.get("case_file"), dict):
         items.extend(_group_items(data["case_file"]))
-    return [items]
+    view = data.get("case_file_view") if isinstance(data.get("case_file_view"), dict) else {}
+    found = [items]
+    if isinstance(view.get("case_file"), dict):
+        found.append(_group_items(view["case_file"]))
+    found.extend(_group_items(c) for c in view.get("case_files") or [] if isinstance(c, dict))
+    return found
 
 
 def _packet_case_files(detail):
     data = detail.get("data") if isinstance(detail.get("data"), dict) else detail
     view = data.get("case_file_view") if isinstance(data.get("case_file_view"), dict) else {}
-    return [_group_items(c) for c in view.get("case_files") or [] if isinstance(c, dict)]
+    found = [_group_items(c) for c in view.get("case_files") or [] if isinstance(c, dict)]
+    if isinstance(view.get("case_file"), dict):
+        found.append(_group_items(view["case_file"]))
+    return found
 
 
 def run(fetch, after):

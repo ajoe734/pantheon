@@ -2787,6 +2787,36 @@ def test_case_file_research_probe_skips_without_natural_case_file_and_fails_with
     assert not e2e_only["skipped"] and not e2e_only["passed"] and e2e_only["case_files_composed_after_release"] == 1
 
 
+def test_case_file_research_probe_paginates_page_info_and_fails_closed_on_unavailable():
+    probe_module = _case_file_probe()
+    after = probe_module._instant("2026-12-08T00:00:00Z")
+    pages = {
+        None: {"items": [{"meeting_id": "mt-old", "created_at": "2026-12-03T10:00:00Z"}],
+               "page_info": {"next_page_token": "tok2", "has_more": True}},
+        "tok2": {"items": [{"meeting_id": "mt-new", "created_at": "2026-12-08T10:00:00Z"}],
+                 "page_info": {"next_page_token": None, "has_more": False}},
+    }
+
+    def fetch(path):
+        if path.startswith("/bff/meetings?"):
+            token = path.split("page_token=")[1] if "page_token=" in path else None
+            return pages[token]
+        if path.startswith("/bff/meetings/"):
+            return {"data": {"case_file_view": {"case_file": {"groups": {"evidence": {"items": [_cf_item("ko-news-9")]}}}}}}
+        return {"items": []}
+    report = probe_module.run(fetch, after)
+    assert report["passed"] and report["cited"][0]["ref"] == "mt-new"
+
+    for body in ({"items": [], "status": "unavailable"},
+                 {"items": [], "meta": {"surfaces": {"meetings": {"status": "unavailable"}}}}):
+        try:
+            probe_module.run(lambda path, b=body: b, after)
+        except RuntimeError as exc:
+            assert str(exc).startswith("bff_surface_unavailable:")
+        else:
+            raise AssertionError("unavailable surface must fail, not skip")
+
+
 def test_case_file_research_probe_is_executable_owned_and_skips_without_variables(tmp_path):
     found = {p["id"]: p for p in stage.discover_probes(_CF_PATH.parent)}
     entry = found["probe:case-file-research-evidence"]

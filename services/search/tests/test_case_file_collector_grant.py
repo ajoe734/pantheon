@@ -108,7 +108,7 @@ def test_issued_claims_are_exact_and_only_on_the_persona_search_principal():
     assert claims["entitlements"] == [
         "news-research", "social-research", "macro-research", "paper-research", "collector-research"]
     for variable, value in values.items():
-        if variable.startswith("PANTHEON_") or variable == "PERSONA_SEARCH_SERVICE_TOKEN":
+        if variable in {"PERSONA_SEARCH_SERVICE_TOKEN", "PANTHEON_SEARCH_SERVICE_TOKEN"}:
             continue
         if value.count(".") == 2:
             other = _claims(value)
