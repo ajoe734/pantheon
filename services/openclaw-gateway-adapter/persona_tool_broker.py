@@ -2779,7 +2779,15 @@ class PersonaToolBroker:
                 }
                 if raw_owner.get("kill_switch_active") is True:
                     quarantine_reason = "capability_grant_kill_switch"
-                elif deleg_tools and any(t in revoked_tools or t not in live_eff_tools for t in deleg_tools):
+                elif deleg_tools and (
+                    any(t in revoked_tools for t in deleg_tools)
+                    or any(
+                        t not in NATIVE_GOVERNED_TOOLS
+                        and t not in PERSONA_BROKERED_TOOLS
+                        and t not in live_eff_tools
+                        for t in deleg_tools
+                    )
+                ):
                     quarantine_reason = "capability_access_revoked"
             except BrokerRefusal as exc:
                 quarantine_reason = exc.reason or "capability_access_revoked"
@@ -3482,8 +3490,13 @@ class PersonaToolBroker:
                         "run_id": run_id,
                         "tool_call_id": clean_tool_call_id,
                         "canonical_ids": list(canonical_ids),
-                        "artifact_id": str(res_map.get("artifact_id") or "").strip(),
-                        "receipt_ref": str(res_map.get("receipt_ref") or res_map.get("work_ref") or "").strip(),
+                        "artifact_id": str(res_map.get("artifact_id") or res_map.get("snapshot_id") or "").strip(),
+                        "receipt_ref": str(
+                            res_map.get("receipt_ref")
+                            or res_map.get("work_ref")
+                            or res_map.get("snapshot_ref")
+                            or ""
+                        ).strip(),
                         "quarantine_reason": post_refusal.reason or "capability_access_revoked",
                         "disposition": "quarantined_no_delivery_to_revoked_persona",
                         "deliverable_to_persona": False,

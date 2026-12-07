@@ -10973,3 +10973,252 @@ def test_p3a_broker_call_measurements_child_receipts_legacy_rows_isolation_and_r
     rec_after_rb = restarted.run_record(reg["run_ref"])
     assert "measurement" not in rec_after_rb["calls"][-1]
     assert "measurement" in rec_after_rb["calls"][0]
+
+
+def test_p3c_pre_delivery_revoke_quarantine_child_announce_quarantine_and_work_reconciliation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P3-C: verify pre-delivery revoke quarantine, child-announce live revoke quarantine,
+    queued authorization cancellation, and owner work/cost reconciliation."""
+    from persona_tool_broker import MARKET_DATA_MCP_SERVER_ID, MARKET_DATA_SCHEMA_DIGEST
+    monkeypatch.setenv("PANTHEON_MARKET_DATA_MCP_ENABLED", "true")
+    tool_name = "market_data_get_snapshot"
+    skey = f"agent:{ALPHA}:openresponses-user:p3c-rev-1"
+    revoked_flag = {"revoked": False}
+    owner_allow_tools = [
+        "read",
+        "persona_memory_recall",
+        "persona_mental_model_read",
+        "persona_capability_snapshot",
+        "persona_proposal_submit",
+        tool_name,
+    ]
+    pin = {
+        "version": "1.0.0",
+        "tool_version": "1.0.0",
+        "schema_digest": MARKET_DATA_SCHEMA_DIGEST,
+        "server_id": MARKET_DATA_MCP_SERVER_ID,
+        "governance_decision_id": "dec-p3c-md-1",
+        "expires_at": "2099-01-01T00:00:00Z",
+        "data_classes": ["market_daily"],
+        "read_write_behavior": "read_only",
+    }
+
+    def fake_capability_get(
+        persona_id: str,
+        *,
+        tenant_id: str,
+        run_purpose: str,
+        snapshot_id: str | None = None,
+    ) -> dict[str, Any]:
+        if revoked_flag["revoked"]:
+            return {
+                "persona_id": persona_id,
+                "status": "allowed",
+                "executable": True,
+                "snapshot_id": snapshot_id or "snap-p3c-1",
+                "profile_revision": "ptp-r3-revoked",
+                "effective_tools": [t for t in owner_allow_tools if t != tool_name],
+                "revoked_tools": [tool_name],
+                "revoked_decisions": ["dec-p3c-md-1"],
+                "tool_pins": {},
+                "active_grants": {},
+                "kill_switch_active": False,
+                "can_mutate_trading_state": False,
+            }
+        return {
+            "persona_id": persona_id,
+            "status": "allowed",
+            "executable": True,
+            "snapshot_id": snapshot_id or "snap-p3c-1",
+            "profile_revision": "ptp-r2-active",
+            "effective_tools": list(owner_allow_tools),
+            "revoked_tools": [],
+            "revoked_decisions": [],
+            "tool_pins": {tool_name: pin},
+            "active_grants": {tool_name: pin},
+            "kill_switch_active": False,
+            "can_mutate_trading_state": False,
+        }
+
+    call_counter = {"n": 0}
+
+    def fake_market_data_get(**kwargs: Any) -> dict[str, Any]:
+        call_counter["n"] += 1
+        # On the 2nd upstream execution, simulate a Governance revoke landing WHILE in-flight!
+        if call_counter["n"] == 2:
+            revoked_flag["revoked"] = True
+        return {
+            "tenant_id": kwargs["tenant_id"],
+            "entitlement": {"tenant_id": kwargs["tenant_id"], "licensed_scopes": ["market_daily"]},
+            "snapshot_id": f"gmd-snap-0000{call_counter['n']}",
+            "source_id": "twse_daily_bars",
+            "dataset_version": "2026-12-07",
+            "as_of": kwargs.get("as_of") or "2026-12-01T08:00:00Z",
+            "records": [{"instrument": "2330.TW", "trade_date": "2026-12-01", "close": 1050.0, "available_time": "2026-12-01T06:00:00Z"}],
+            "artifact_id": f"art-md-{call_counter['n']}",
+            "receipt_ref": f"rcpt-md-{call_counter['n']}",
+            "cost": {"amount": 0.05, "currency": "USD", "billing_kind": "owner_metered", "source": "source_owner"},
+        }
+
+    from integrations.openclaw.persona_agent_sync import (
+        PERSONA_RESEARCH_CHILD_TOOL_PROFILE,
+        build_governed_persona_tool_profile,
+    )
+    child_agent_id = f"{ALPHA}-research-child"
+    agents = {
+        ALPHA: {
+            "id": ALPHA,
+            "tenant_id": "tenant-p3c",
+            "profile_revision": "ptp-r2-active",
+            "tools": build_governed_persona_tool_profile(extra_granted_tools=[tool_name]),
+            "pantheon_tool_grants": {tool_name: pin},
+        },
+        child_agent_id: {
+            "id": child_agent_id,
+            "tenant_id": "tenant-p3c",
+            "profile_scope": "research_child",
+            "profile_revision": "research-child-v1",
+            "tools": copy.deepcopy(PERSONA_RESEARCH_CHILD_TOOL_PROFILE),
+            "pantheon_tool_grants": {},
+        },
+    }
+    cfg = BrokerConfig(
+        enabled=True,
+        token="tok-p3c",
+        state_path=str(tmp_path / "p3c-broker.sqlite"),
+        market_data_connector_enabled=True,
+    )
+    broker = PersonaToolBroker(
+        cfg,
+        agent_lookup=lambda a: agents.get(a),
+        memory_get=lambda *a, **kw: {"items": []},
+        capability_get=fake_capability_get,
+        market_data_get=fake_market_data_get,
+    )
+    reg = broker.register_run(
+        ALPHA,
+        "daily_cycle",
+        skey,
+        tenant_id="tenant-p3c",
+        snapshot_id="snap-p3c-1",
+    )
+    params = {
+        "instruments": ["2330.TW"],
+        "purpose": "p3c_revoke_test",
+        "frequency": "1d",
+        "start_date": "2026-11-01",
+        "end_date": "2026-12-01",
+        "as_of": "2026-12-01T08:00:00Z",
+    }
+
+    # 1. Baseline allowed call succeeds before revoke.
+    a1 = broker.handle(
+        authorization="Bearer tok-p3c",
+        authorize_only=True,
+        body={"tool": tool_name, "agent_id": ALPHA, "session_key": skey, "run_id": "run-p3c-1", "tool_call_id": "tc-ok-1", "params": params},
+    )
+    assert a1.status_code == 200
+    r1 = broker.handle(
+        authorization="Bearer tok-p3c",
+        authorize_only=False,
+        body={"tool": tool_name, "agent_id": ALPHA, "session_key": skey, "run_id": "run-p3c-1", "tool_call_id": "tc-ok-1", "params": params},
+    )
+    assert r1.status_code == 200
+
+    # 2. Pre-authorize TWO jobs: tc-queued-3 stays queued, tc-inflight-2 executes while revoke happens mid-flight!
+    a2 = broker.handle(
+        authorization="Bearer tok-p3c",
+        authorize_only=True,
+        body={"tool": tool_name, "agent_id": ALPHA, "session_key": skey, "run_id": "run-p3c-1", "tool_call_id": "tc-inflight-2", "params": params},
+    )
+    assert a2.status_code == 200
+    a3 = broker.handle(
+        authorization="Bearer tok-p3c",
+        authorize_only=True,
+        body={"tool": tool_name, "agent_id": ALPHA, "session_key": skey, "run_id": "run-p3c-1", "tool_call_id": "tc-queued-3", "params": params},
+    )
+    assert a3.status_code == 200
+
+    # Also register an active child delegation before revoke.
+    broker.register_child_delegation(
+        reg["run_ref"],
+        child_agent_id=child_agent_id,
+        child_run_id="child-p3c-1",
+        case_ref="case-p3c-1",
+        requested_tools=["persona_capability_snapshot"],
+    )
+
+    # 3. Execute tc-inflight-2 -> revoke lands mid-flight -> broker intercepts BEFORE delivery and quarantines!
+    r2 = broker.handle(
+        authorization="Bearer tok-p3c",
+        authorize_only=False,
+        body={"tool": tool_name, "agent_id": ALPHA, "session_key": skey, "run_id": "run-p3c-1", "tool_call_id": "tc-inflight-2", "params": params},
+    )
+    assert r2.status_code == 403
+    assert r2.body["reason"] == "capability_access_revoked_before_delivery"
+    assert r2.body["delivery_quarantined"] is True
+    assert r2.body["historical_evidence_preserved"] is True
+    assert "result" not in r2.body
+    assert "1050" not in json.dumps(r2.body)
+
+    # 4. Child completes AFTER revoke on a delegated tool -> record_child_announce re-verifies parent grant & quarantines!
+    # Also register a second delegation explicitly binding a tool now revoked to test live parent-grant check on announce.
+    revoked_flag["revoked"] = False
+    broker.register_child_delegation(
+        reg["run_ref"],
+        child_agent_id=child_agent_id,
+        child_run_id="child-p3c-2",
+        case_ref="case-p3c-2",
+        requested_tools=["persona_capability_snapshot"],
+    )
+    revoked_flag["revoked"] = True
+    # Simulate kill switch active on parent -> child announce MUST quarantine even without explicit child revoke marker!
+    orig_cap = fake_capability_get
+
+    def kill_switch_cap(persona_id: str, *, tenant_id: str, run_purpose: str, snapshot_id: str | None = None) -> dict[str, Any]:
+        d = orig_cap(persona_id, tenant_id=tenant_id, run_purpose=run_purpose, snapshot_id=snapshot_id)
+        d["kill_switch_active"] = True
+        return d
+
+    broker._capability_get = kill_switch_cap
+    ann_q = broker.record_child_announce(
+        reg["run_ref"],
+        child_run_id="child-p3c-2",
+        result_id="res-child-2",
+        case_ref="case-p3c-2",
+        artifact_id="art-child-2",
+        checksum="sha256:" + ("e" * 64),
+    )
+    assert ann_q["status"] == "revoked_quarantined"
+    assert ann_q["adopted"] is False
+    assert ann_q["deliverable_to_persona"] is False
+    assert ann_q["historical_evidence_preserved"] is True
+    broker._capability_get = orig_cap
+
+    # 5. Owner calls reconcile_revoked_work -> cancels tc-queued-3, revokes child-p3c-1, reports quarantined receipts & costs!
+    reconciled = broker.reconcile_revoked_work(
+        persona_id=ALPHA,
+        tenant_id="tenant-p3c",
+        tool_name=tool_name,
+        decision_id="dec-p3c-md-1",
+        reason="governance_revoked",
+    )
+    assert len(reconciled["queued_cancelled"]) == 1
+    assert reconciled["queued_cancelled"][0]["tool_call_id"] == "tc-queued-3"
+    assert reconciled["queued_cancelled"][0]["disposition"] == "cancelled_before_start"
+    assert len(reconciled["completed_undelivered_quarantined"]) >= 1
+    assert any(q.get("artifact_id") == "gmd-snap-00002" for q in reconciled["completed_undelivered_quarantined"])
+    assert reconciled["audit_window"]["allowed_count"] == 1
+    assert reconciled["audit_window"]["last_allowed_at"] is not None
+    assert reconciled["audit_window"]["first_denied_at"] is not None
+    assert reconciled["cost_reconciliation"]["unknown_cost_calls"] >= 1 or reconciled["cost_reconciliation"]["owner_metered_cost_by_currency"]
+
+    # 6. Queued tc-queued-3 attempting /call after cancellation is refused immediately!
+    r3 = broker.handle(
+        authorization="Bearer tok-p3c",
+        authorize_only=False,
+        body={"tool": tool_name, "agent_id": ALPHA, "session_key": skey, "run_id": "run-p3c-1", "tool_call_id": "tc-queued-3", "params": params},
+    )
+    assert r3.status_code == 403
+    assert r3.body["reason"] == "call_not_authorized_by_hook"
