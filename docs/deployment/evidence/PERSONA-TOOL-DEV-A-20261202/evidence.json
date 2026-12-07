@@ -5,7 +5,8 @@
   "review_independence_note": "Assigned reviewer is Antigravity (same model family as owner Antigravity2) during current cross-family quota exhaustion (claude1/claude2 and codex1/lupinchen; see RES-P1B-001 recorded 2026-12-07T04:39:18Z). Tracked as residual finding RES-TDA-001 for Human/Ops cross-family reassignment or canonical capacity exception.",
   "base_branch": "dev",
   "base_dev_sha": "f71deaeace20cfe6b48b6b524931582d8bf04fc1",
-  "source_head": "fc6bd595ecaf8231d9a7af2b2d16a154f290f201",
+  "source_head": "f10c66707b83f903a059b81056c9e7210d337e7f",
+  "reopen_remediation_note": "Addressed all 3 reproduced findings from PR #8530 reopen (head de9aac84edad6582452e88f14aa7b20617ed4952) plus standalone probe CLI sys.path import for clean-env execution without PYTHONPATH.",
   "manifest_note": "source_head records the verified code+test+probe commit immediately preceding this evidence-manifest commit; PR handoff freezes the exact PR head containing this manifest.",
   "design_prs": [
     8268
@@ -32,7 +33,7 @@
       "NON_ENGINEERING_CAPABILITY_GAP_TYPES (existing_tool_permission, worker_activation, source_or_entitlement_gap, one_off_research_compute)",
       "TOOL_CAPABILITY_GAP_ROUTING (canonical 7-gap classification table)",
       "classify_tool_capability_gap",
-      "is_forbidden_engineering_scope_path (rejects traversal, absolute paths, capital/trading/execution/broker/governance/auth/orchestrator/state-file paths)",
+      "is_forbidden_engineering_scope_path (rejects traversal, wildcards, absolute paths, parent-directory bypasses like services/ or services/control-plane/, and all real repo capital/trading/execution/broker/trade_journey/promotion/lean/governance/permissions/auth/principal-issuer/service-token/BFF/RuntimeBinding/runtime-manager/deployment/orchestrator/deploy/env/state-file paths)",
       "grant_scope_errors (enforces exact gap-type <-> decision_kind separation across tool_use_grant, engineering_approval, worker_activation, data_entitlement; validates optional target_repo, allowed_scope, prototype_ref, existing_capability_ref while preserving P1-B compatibility)"
     ],
     ".orchestrator/development_bridge/persona_tool_gap_intake.py": [
@@ -43,11 +44,11 @@
       "deterministic_tool_gap_packet_id, deterministic_tool_gap_task_id",
       "validate_independent_owner_reviewer (Review Independence model-family check)",
       "find_prior_matching_tasks (active/archived TaskStore, bridge admissions, inbox, optional capability inventory)",
-      "validate_persona_tool_gap_intake (fail-closed checks on 7-gap eligibility, Governance engineering_approval readback, revision, recomputed digest, scope, expiry, tenant, persona, provenance, gap-specific evidence, Review Independence)",
+      "validate_persona_tool_gap_intake (fail-closed checks on caller tenant/persona scope, content_digest integrity, governance target bindings, 7-gap eligibility, Governance engineering_approval readback, revision, scope, expiry, provenance, gap-specific evidence, Review Independence)",
       "build_persona_tool_gap_packet (functional DevTaskPacket with signed tool_capability_intake binding & thin-wrapper/adapter/OSS acceptance guardrails)",
-      "submit_persona_tool_gap_to_bridge (preserves exact first-signed bytes on retries without regenerating emittedAt/signature; fails closed on conflicting digests; routes non-engineering gaps without signing or queueing)",
-      "reconcile_persona_tool_gap_revocation (stops unadmitted pending packets cleanly; preserves TaskStore & shared artifacts after admission while recording stop-procedure receipt)",
-      "project_restricted_engineering_receipt, project_receipt_from_drained_packet, read_scoped_persona_tool_gap_receipt, sync_restricted_receipt_to_owner"
+      "submit_persona_tool_gap_to_bridge (fails closed before leaf probe on expected_tenant_id/expected_persona_id mismatch; fails closed on existing leaves whenever validation is not admissible without leaking signed_packet_bytes; preserves exact first-signed bytes only on authorized matching retries; reports duplicate_failed/rejected for failed leaves without pre-admission stop markers; fails closed on conflicting digests; routes non-engineering gaps without signing or queueing)",
+      "reconcile_persona_tool_gap_revocation (supports explicit lifecycle_outcome in {revoked, expired, stale}; persists exact routing_outcome and stoppedBeforeAdmission/stoppedOutcome on disk without writing revokedBeforeAdmission=True or routing_outcome='revoked' for expired/stale; preserves TaskStore & shared artifacts after admission)",
+      "project_restricted_engineering_receipt, project_receipt_from_drained_packet, read_scoped_persona_tool_gap_receipt (preserves revoked/expired/stale/rejected/conflict across restart and projects failed/ leaves accurately), sync_restricted_receipt_to_owner"
     ],
     ".orchestrator/development_bridge/dev_bridge_dispatcher.py": [
       "_tool_capability_intake (extracts optional signed tool_capability_intake without altering existing DevTaskPacket canonical bytes)",
@@ -57,7 +58,7 @@
       "drain_task_packet_inbox (projects sanitized personaToolGapReceipt onto existing durable inbox receipt when a drained packet carries tool_capability_intake)"
     ],
     ".orchestrator/development_bridge/probe_persona_tool_gap_intake.py": [
-      "verify_tool_gap_intake_readback & main (read-only hosted acceptance probe verifying Persona request -> Governance decision -> supervisor receipt alignment; exits 77 cleanly when hosted env vars are unset)"
+      "verify_tool_gap_intake_readback & main (read-only hosted acceptance probe verifying Persona request -> Governance decision -> supervisor receipt alignment; adds repo root to sys.path for standalone clean-env CLI invocation and exits 77 cleanly when hosted env vars are unset)"
     ],
     ".orchestrator/supervisor.py": [
       "drain_assistant_dev_packet_inbox (surfaces bounded sanitized last_tool_gap_receipts in state['assistant_dev_bridge'] and tool_capability_request_ids / tool_gap_receipts in assistant_dev_packet_inbox_drained activity log event using the existing supervisor cycle)"
@@ -68,7 +69,7 @@
       "CycleOwners.observe_tool_capability_requests (read-only tenant+persona-scoped readback from Persona owner API/store + optional read-only receipt reader + restart-surviving snapshot fallback, validating exact tenant/persona/request_id/version/content_digest and preserving revoked/expired precedence)"
     ],
     ".orchestrator/development_bridge/tests/test_persona_tool_gap_intake.py": [
-      "7 service-bound E2E and unit tests exercising real Persona FastAPI + real Governance FastAPI + real CycleOwners + Ed25519 bridge + real dev_bridge_inbox drain + materialization + restart readback + probe"
+      "10 service-bound E2E and regression tests exercising real Persona FastAPI + real Governance FastAPI + real CycleOwners + Ed25519 bridge + real dev_bridge_inbox drain + materialization + restart readback + probe + all 3 PR #8530 reopen defect regressions"
     ],
     ".orchestrator/test_supervisor.py": [
       "test_drain_assistant_dev_packet_inbox_surfaces_sanitized_tool_gap_receipt"
@@ -240,43 +241,43 @@
   "verification": {
     "service_integration_and_e2e_tests": [
       {
-        "command": "env -u PANTHEON_STATUS_ROOT -u PANTHEON_COMMAND_ROOT -u PANTHEON_COMMAND_RUNTIME_SHA -u PANTHEON_TASK_STATE_EVENT_LOG -u PANTHEON_CANONICAL_TASK_STATE_IDENTITY_JSON -u BRIDGE_SIGNING_PUBLIC_KEYS_JSON TMPDIR=/tmp PYTHONPATH=.orchestrator .venv-pantheon/bin/python3 -m pytest --basetemp=/tmp/pytest-tda-bridge -q .orchestrator/development_bridge/tests/",
-        "result": "153 passed, 0 failed (exit 0; includes all 7 service-bound E2E/unit tests in test_persona_tool_gap_intake.py plus full dev_bridge, inbox, materialize, CLI, and 59-test reliability suites)",
-        "proves": "Real Persona FastAPI + real Governance FastAPI + real CycleOwners + Ed25519 bridge + real dev_bridge_inbox drain + ai_status.py materialization: 7-gap classification, TDA-01/02/04/one-off negative routing (0 engineering tasks), TDA-03 thin-wrapper intake + supervisor receipt + post-restart scoped readback + cross-tenant/cross-persona/Consultation isolation + probe pass, TDA-05 adapter/OSS gap byte-preserving retry (exact signed_bytes_sha256 & emitted_at) + conflicting digest fail-closed, revision/digest/scope/expiry/stale/tenant/provenance/review-independence guards, pre- and post-admission revocation lifecycle preservation, active task overlap reuse, and zero regression across all 146 pre-existing development_bridge tests."
+        "command": "env -u PANTHEON_STATUS_ROOT -u PANTHEON_COMMAND_ROOT -u PANTHEON_COMMAND_RUNTIME_SHA -u PANTHEON_TASK_STATE_EVENT_LOG -u PANTHEON_CANONICAL_TASK_STATE_IDENTITY_JSON -u BRIDGE_SIGNING_PUBLIC_KEYS_JSON TMPDIR=/tmp PYTHONPATH=.orchestrator .venv-pantheon/bin/python3 -m pytest --basetemp=/tmp/pytest-tda-bridge-clean -q .orchestrator/development_bridge/tests/",
+        "result": "156 passed, 0 failed (exit 0 on clean source_head f10c66707b83f903a059b81056c9e7210d337e7f; includes all 10 service-bound E2E/regression tests in test_persona_tool_gap_intake.py plus full dev_bridge, inbox, materialize, CLI, and 59-test reliability suites)",
+        "proves": "Real Persona FastAPI + real Governance FastAPI + real CycleOwners + Ed25519 bridge + real dev_bridge_inbox drain + ai_status.py materialization: 7-gap classification, TDA-01/02/04/one-off negative routing (0 engineering tasks), TDA-03 thin-wrapper intake + supervisor receipt + post-restart scoped readback + cross-tenant/cross-persona/Consultation isolation + probe pass, TDA-05 adapter/OSS gap byte-preserving retry (exact signed_bytes_sha256 & emitted_at) + conflicting digest fail-closed, existing-leaf fail-closed enforcement (tampered payload with same claimed digest, mismatched expected_tenant_id/expected_persona_id, governance_decision=None, wrong-target revoked decision, failed queue_state without revokedBeforeAdmission), exact disk persistence of expired/stale pending leaves across restart, expanded repo-wide forbidden engineering scope prefix & parent/wildcard blocking, active task overlap reuse, and zero regression across all 146 pre-existing development_bridge tests."
       }
     ],
     "unit_and_contract_regression_suites": [
       {
-        "command": "env -u PANTHEON_STATUS_ROOT -u PANTHEON_COMMAND_ROOT -u PANTHEON_COMMAND_RUNTIME_SHA -u PANTHEON_TASK_STATE_EVENT_LOG -u PANTHEON_CANONICAL_TASK_STATE_IDENTITY_JSON -u BRIDGE_SIGNING_PUBLIC_KEYS_JSON TMPDIR=/tmp PYTHONPATH=.orchestrator .venv-pantheon/bin/python3 -m pytest --basetemp=/tmp/pytest-tda-sup -q .orchestrator/test_supervisor.py -k 'tool_gap or drain_assistant_dev_packet'",
+        "command": "env -u PANTHEON_STATUS_ROOT -u PANTHEON_COMMAND_ROOT -u PANTHEON_COMMAND_RUNTIME_SHA -u PANTHEON_TASK_STATE_EVENT_LOG -u PANTHEON_CANONICAL_TASK_STATE_IDENTITY_JSON -u BRIDGE_SIGNING_PUBLIC_KEYS_JSON TMPDIR=/tmp PYTHONPATH=.orchestrator .venv-pantheon/bin/python3 -m pytest --basetemp=/tmp/pytest-tda-sup-v3 -q .orchestrator/test_supervisor.py -k 'tool_gap or drain_assistant_dev_packet'",
         "result": "1 passed, 0 failed (exit 0)"
       },
       {
-        "command": "TMPDIR=/tmp .venv-pantheon/bin/python3 -m pytest --basetemp=/tmp/pytest-tda-p1 -q services/persona/test_tool_capability_requests.py services/persona/test_tool_profile_revisions.py services/governance/test_lesson_rule_targets.py",
+        "command": "TMPDIR=/tmp .venv-pantheon/bin/python3 -m pytest --basetemp=/tmp/pytest-tda-p1-v3 -q services/persona/test_tool_capability_requests.py services/persona/test_tool_profile_revisions.py services/governance/test_lesson_rule_targets.py",
         "result": "38 passed, 0 failed (exit 0)"
       },
       {
-        "command": "TMPDIR=/tmp PYTHONPATH=\"$PWD/services/control-plane/governance\" .venv-pantheon/bin/python3 -m pytest --basetemp=/tmp/pytest-tda-govtargets -q services/governance/test_approval_targets.py -k 'not test_scheduled_paper_candidacy_inbox_decision_journey'",
+        "command": "TMPDIR=/tmp PYTHONPATH=\"$PWD/services/control-plane/governance\" .venv-pantheon/bin/python3 -m pytest --basetemp=/tmp/pytest-tda-govtargets-v3 -q services/governance/test_approval_targets.py -k 'not test_scheduled_paper_candidacy_inbox_decision_journey'",
         "result": "92 passed, 4 deselected (PG-DSN-only tests verified by CI Service suites postgres), 0 failed (exit 0)"
       },
       {
-        "command": "TMPDIR=/tmp .venv-pantheon/bin/python3 -m pytest --basetemp=/tmp/pytest-tda-harness -q services/persona/test_harness.py services/control-plane/persona/test_persona_policy_resolver.py",
+        "command": "TMPDIR=/tmp .venv-pantheon/bin/python3 -m pytest --basetemp=/tmp/pytest-tda-harness-v3 -q services/persona/test_harness.py services/control-plane/persona/test_persona_policy_resolver.py",
         "result": "86 passed, 0 failed (exit 0)"
       },
       {
-        "command": "npm_config_cache=/tmp/npm-cache-tda TMPDIR=/tmp .venv-pantheon/bin/python3 -m pytest --basetemp=/tmp/pytest-tda-pcc -q services/persona/test_persona_cycle_controller.py -k 'test_cron_dispatched_cycle_turn_through_gateway_plugin_and_broker or test_full_returned_page_prompt_deduplicates_case_bounds_prior_previews_and_preserves_history or test_tool_dev_a'",
-        "result": "3 passed, 0 failed (exit 0; full 139-test run passed 138/139 with 1 pre-existing session-fixture order flake on test_full_returned_page_prompt_deduplicates_case_bounds_prior_previews_and_preserves_history documented in RES-TDA-003, which passes standalone)"
+        "command": "npm_config_cache=/tmp/npm-cache-tda TMPDIR=/tmp .venv-pantheon/bin/python3 -m pytest --basetemp=/tmp/pytest-tda-pcc-v3 -q services/persona/test_persona_cycle_controller.py -k 'test_cron_dispatched_cycle_turn_through_gateway_plugin_and_broker or test_full_returned_page_prompt_deduplicates_case_bounds_prior_previews_and_preserves_history or test_tool_dev_a'",
+        "result": "3 passed, 0 failed (exit 0)"
       },
       {
-        "command": "TMPDIR=/tmp .venv-pantheon/bin/python3 -m pytest --basetemp=/tmp/pytest-tda-bff -q services/control-plane/bff/tests/test_persona_governance_caller_contract.py services/control-plane/bff/test_bff_approvals_decide_contract.py",
+        "command": "TMPDIR=/tmp .venv-pantheon/bin/python3 -m pytest --basetemp=/tmp/pytest-tda-bff-v3 -q services/control-plane/bff/tests/test_persona_governance_caller_contract.py services/control-plane/bff/test_bff_approvals_decide_contract.py",
         "result": "153 passed, 0 failed (exit 0)"
       },
       {
-        "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 -m pytest --basetemp=/tmp/pytest-tda-manifest -q scripts/test_check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_stage0.py validate && .venv-pantheon/bin/python3 scripts/git/diff_budget.py --base origin/dev --head HEAD && .venv-pantheon/bin/python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD",
-        "result": "passed (exit 0; storage manifest entries=390, bounded=40, failures=[]; test_check_storage_manifest 11 passed; ci_stage0 validate passed; diff_budget passed; commit trailers passed)"
+        "command": ".venv-pantheon/bin/python3 scripts/check_storage_manifest.py && .venv-pantheon/bin/python3 -m pytest --basetemp=/tmp/pytest-tda-manifest-v3 -q scripts/test_check_storage_manifest.py && .venv-pantheon/bin/python3 scripts/ci_stage0.py validate && .venv-pantheon/bin/python3 scripts/git/diff_budget.py --base origin/dev --head HEAD && .venv-pantheon/bin/python3 scripts/git/check_commit_trailers.py --range origin/dev..HEAD",
+        "result": "passed (exit 0; storage manifest entries=390, bounded=40, failures=[]; test_check_storage_manifest 11 passed; ci_stage0 validate passed; diff_budget exit 0: production +2886/-53 net +2833, test +1597/-0 net +1597; commit trailers passed)"
       },
       {
-        "command": "env -i PATH=\"$PATH\" .venv-pantheon/bin/python3 .orchestrator/development_bridge/probe_persona_tool_gap_intake.py",
-        "result": "exited 77 (status=skipped_unconfigured with missing_env names)"
+        "command": "env -i PATH=\"/usr/bin:/bin\" /usr/bin/python3 .orchestrator/development_bridge/probe_persona_tool_gap_intake.py",
+        "result": "exited 77 (status=skipped_unconfigured with missing_env names; verified standalone without PYTHONPATH or venv)"
       }
     ]
   },
@@ -284,8 +285,11 @@
     "existing_tool_permission (TDA-01), worker_activation (TDA-02), source_or_entitlement_gap (TDA-04), and one_off_research_compute -> routed_to_existing_owner with 0 signed packets and 0 engineering tasks.",
     "Governance grant_scope.decision_kind=engineering_approval on any of the 4 non-engineering gap types -> rejected by approval_targets.grant_scope_errors.",
     "Governance grant_scope.decision_kind=engineering_approval carrying non-empty granted_tools -> rejected by approval_targets.grant_scope_errors and rejected by tool_profile_revisions.py.",
-    "Tampered request payload (recomputed content_digest != recorded content_digest), revision mismatch, expired Governance expires_at, expired request.expiry, superseded Governance decision, unapproved Governance decision -> fail-closed before signing.",
-    "Disallowed target_repo, forbidden engineering scope paths (services/execution/, services/capital/, services/governance/, .orchestrator/, ../traversal, absolute paths, ai-status.json), or forbidden capability tokens -> fail-closed.",
+    "Tampered request payload (recomputed content_digest != recorded content_digest), revision mismatch, expired Governance expires_at, expired request.expiry, superseded Governance decision, unapproved Governance decision -> fail-closed before signing AND fail-closed on existing inbox leaves without leaking signed_packet_bytes.",
+    "Existing inbox leaf with mismatched expected_tenant_id/expected_persona_id, governance_decision=None, tampered payload carrying same claimed content_digest, or wrong-target revoked decision -> rejected fail-closed with packet_id=None, task_id=None, zero signed_packet_bytes leaked, and pending leaf undisturbed.",
+    "Existing inbox leaf in failed/ without revokedBeforeAdmission/stoppedBeforeAdmission -> reports status=duplicate_failed, routing_outcome=rejected, engineering_task_status=failed (never pending_engineering_pickup) both on retry and post-restart readback.",
+    "Expired and superseded (stale) pending leaves -> move pending leaf to failed/ and persist exact routing_outcome='expired'/'stale' with stoppedBeforeAdmission=True and stoppedOutcome='expired'/'stale' (never writing routing_outcome='revoked' or revokedBeforeAdmission=True); post-restart read_scoped_persona_tool_gap_receipt and stale retries preserve exact expired/stale outcome.",
+    "Disallowed target_repo, forbidden engineering scope paths (services/execution/, services/capital/, services/governance/, services/control-plane/governance/, services/control-plane/permissions/, services/control-plane/bff/, services/control-plane/internal/, services/control_plane/internal/, services/bff/, services/runtime-manager/, services/runtime_manager/, services/dev-paper-principal-issuer/, services/runtime_auth.py, services/runtime_auth_inbound.py, services/service_token_file.py, services/external_egress.py, services/trade_journey/, services/promotion/, services/paper_fleet_reconciler/, services/reconciliation-drift/, services/deployment/, services/loop-control/, lean/, deploy/, env/, .orchestrator/, parent-directory bypasses services/ and services/control-plane/, glob wildcards, ../traversal, absolute paths, ai-status.json), or forbidden capability tokens -> fail-closed.",
     "Same-family engineering owner/reviewer without explicit capacity exception -> rejected by validate_independent_owner_reviewer.",
     "Duplicate retry of identical (request_id, version, content_digest) with advanced clock -> replays exact first-signed bytes (identical signed_bytes_sha256 and emitted_at, 1 task only).",
     "Conflicting digest for existing (request_id, version) -> conflict fail-closed without overwriting existing signed packet or TaskStore row.",
@@ -359,8 +363,16 @@
       "category": "pre_existing_test_isolation",
       "severity": "low",
       "status": "open_outside_scope",
-      "summary": "Two pre-existing test-isolation sensitivities outside task scope observed during full-suite runs: (1) .orchestrator/development_bridge/tests/test_dev_bridge_reliability.py::test_full_supervisor_cycle_drains_signed_packet_with_authoritative_readback fails when run with inherited auto-worker TMPDIR=/tmp/pantheon-worker-temp/... (pruned by supervisor prune_worktrees) or inherited live PANTHEON_STATUS_ROOT; passes cleanly with TMPDIR=/tmp and unset live status root (153/153 passed). (2) services/persona/test_persona_cycle_controller.py::test_full_returned_page_prompt_deduplicates_case_bounds_prior_previews_and_preserves_history is order-sensitive to session-scoped memory_service accumulation across 100+ preceding tests; passes cleanly standalone and in focused subsets.",
-      "recommended_owner": "Development tooling & Persona test maintainers"
+      "summary": "Pre-existing test-isolation sensitivity outside task scope observed during full-suite runs: .orchestrator/development_bridge/tests/test_dev_bridge_reliability.py::test_full_supervisor_cycle_drains_signed_packet_with_authoritative_readback fails when run with inherited auto-worker TMPDIR=/tmp/pantheon-worker-temp/... or inherited live PANTHEON_STATUS_ROOT; passes cleanly with TMPDIR=/tmp and unset live status root (156/156 passed).",
+      "recommended_owner": "Development tooling maintainers"
+    },
+    {
+      "id": "RES-TDA-004",
+      "category": "pre_existing_dev_ci_regression",
+      "severity": "high",
+      "status": "open_outside_scope",
+      "summary": "Pre-existing Branch CI Gate 'Service suites (misc)' failure already present on base origin/dev commit f71deaeace20cfe6b48b6b524931582d8bf04fc1 (PR #8526 PERSONA-TOOL-P1-B-20261201, CI run 47756776988): services/persona/test_meeting_action_execution.py::test_return_feedback_budget_at_full_runnable_page fails with turn_input_budget_exceeded and services/persona/test_persona_cycle_controller.py::test_full_returned_page_prompt_deduplicates_case_bounds_prior_previews_and_preserves_history fails in full misc suite with KeyError: 'excerpt_truncated'. Outside TOOL-DEV-A scope (our observe_tool_capability_requests omits the key when empty -> 0 prompt bytes added); coordinator must attach to a problem-register class / prompt-budget follow-up so dev CI turns green for merge.",
+      "recommended_owner": "Persona prompt-budget / P1-B coordinator"
     }
   ]
 }
