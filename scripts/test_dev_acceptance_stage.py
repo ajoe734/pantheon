@@ -2823,4 +2823,42 @@ def test_case_file_research_probe_is_executable_owned_and_skips_without_variable
     assert entry["owner"] == "CASE-FILE-COLLECTOR-RESEARCH-GRANT-20261207" and entry["executable"]
     run = subprocess.run([str(_CF_PATH)], capture_output=True, text=True, timeout=30, check=False,
                          env={"PATH": os.environ["PATH"]})
-    assert run.returncode == 77 and "ACCEPTANCE_CASE_FILE_AFTER" in run.stdout
+    assert run.returncode == 77 and "ACCEPTANCE_BFF_URL" in run.stdout
+    assert "ACCEPTANCE_CASE_FILE_AFTER" not in run.stdout
+
+
+def _cf_main_run(monkeypatch, capsys, after_env):
+    module = _case_file_probe()
+    for k, v in (("ACCEPTANCE_BFF_URL", "http://bff.invalid"), ("ACCEPTANCE_VIEWER_CLIENT_ID", "id"),
+                 ("ACCEPTANCE_VIEWER_CLIENT_SECRET", "secret")):
+        monkeypatch.setenv(k, v)
+    if after_env is None:
+        monkeypatch.delenv("ACCEPTANCE_CASE_FILE_AFTER", raising=False)
+    else:
+        monkeypatch.setenv("ACCEPTANCE_CASE_FILE_AFTER", after_env)
+
+    def fake_request(request):
+        if request.full_url.endswith("/bff/auth/dev-login"):
+            return {"access_token": "t"}
+        return {"items": []}
+    monkeypatch.setattr(module, "_request", fake_request)
+    code = module.main()
+    return code, capsys.readouterr().out, module
+
+
+def test_case_file_probe_uses_fixed_instant_without_variable(monkeypatch, capsys):
+    code, out, module = _cf_main_run(monkeypatch, capsys, None)
+    report = json.loads(out)
+    assert code == 77 and report["reason"] == module.NO_CASE_FILE
+    assert report["after_source"] == "constant" and report["after"].startswith("2026-12-07T19:21:26")
+
+
+def test_case_file_probe_variable_overrides_constant(monkeypatch, capsys):
+    code, out, _ = _cf_main_run(monkeypatch, capsys, "2026-12-08T00:00:00Z")
+    report = json.loads(out)
+    assert code == 77 and report["after_source"] == "variable" and report["after"].startswith("2026-12-08T00:00:00")
+
+
+def test_case_file_probe_invalid_variable_fails(monkeypatch, capsys):
+    code, out, _ = _cf_main_run(monkeypatch, capsys, "not-a-time")
+    assert code == 1 and "ACCEPTANCE_CASE_FILE_AFTER" in out
