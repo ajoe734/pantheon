@@ -216,7 +216,7 @@ Vega-Lite is a renderer adapter, not a replacement for WidgetSpec or the Capabil
 - Run schema validation, security tests, visual tests and performance tests before release.
 - Provide a fallback or explicit unsupported state if the installed renderer cannot render a spec.
 
-The first prototype should test layered and concatenated time-series views with cross-selection using synthetic/historical test fixtures. It must not be connected to live trading actions.
+Implementation should use Vega-Lite's documented grammar and runtime for the actual required views, with contract, security, visual and performance acceptance tests. Synthetic/historical fixtures are test inputs, not a separate technology-feasibility project. It must not be connected to live trading actions.
 
 ### 4.3 ECharts Custom Series rules
 
