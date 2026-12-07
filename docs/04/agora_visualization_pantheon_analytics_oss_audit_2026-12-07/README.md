@@ -64,18 +64,25 @@ The older integration prose and checklist are not consistently synchronized with
 
 These are documentation/version-source reconciliation items. They do not, by themselves, prove a runtime defect or authorize a version upgrade.
 
-### 2.3 Lock and image alignment concerns
+### 2.3 Active Research runner vs isolated framework locks — correction
 
-The repository has service-specific lock files, but the inspected Dockerfiles do not all consume them consistently:
+A later and more authoritative OSS-A evidence packet corrected the interpretation of the framework-specific Dockerfiles and locks. They must not automatically be treated as the currently deployed Research runtime.
 
-- vectorbt Dockerfile installs services/research/vectorbt/requirements.txt, not its generated lock; the lock was generated for Python 3.12 / x86_64 while the Dockerfile base is Python 3.11.
-- statsmodels Dockerfile installs its requirements file, not the inspected generated lock; its lock was generated for Python 3.12 / x86_64 while the Dockerfile base is Python 3.11.
-- Qlib Dockerfile installs its requirements file, not the inspected generated lock; its lock was generated for Python 3.12 / x86_64 while the Dockerfile base is Python 3.11.
-- QuantLib Dockerfile consumes dependencies/locks/services-research-quantlib.txt; the lock and requirements agree on QuantLib 1.43 and NumPy 1.26.4.
+The active Research orchestrator image was read back on 2026-12-02 as Python 3.11.18, NumPy 2.4.6, vectorbt 1.1.1 and Numba 0.68.0. The active image is built through `services/research/Dockerfile` using `dependencies/locks/services-research.txt`. The isolated `services-research-vectorbt.txt` lock was a Python 3.12 candidate/framework lock, not the active runner lock.
 
-The shared dependencies/constraints-research.txt is not a substitute for each service's resolved lock. For example, the statsmodels/vectorbt/Qlib service locks resolve a newer NumPy/Pandas/SciPy family than the shared research constraints file. Different services may legitimately need different dependency sets, but each built image must be reproducible from the exact lock and Python/platform target it actually uses.
+The evidence also records a Numba 0.68.1 solver-compatible candidate, but the task packet distinguishes solver compatibility from full hosted acceptance, canary and rollback. The current task/PR and hosted verdict must be read before claiming that candidate is accepted.
 
-**Required follow-up:** align each service's Python version, resolver target, lock generation command, Docker build input, and deployed image digest. Do not upgrade packages before this is reconciled.
+Therefore the previous wording that inferred an active-runtime defect from the framework-specific vectorbt/statsmodels/Qlib Dockerfiles is withdrawn. The correct requirement is to trace each dependency through:
+1. service requirements;
+2. candidate or runtime lock;
+3. Docker build context and exact lock consumed;
+4. built image digest;
+5. hosted runtime readback;
+6. current canonical task and acceptance verdict.
+
+A lock generated for a candidate Python/platform is not deployed truth. A Dockerfile in an isolated framework directory is not proof that the active orchestrator uses that image. Conversely, a requirements file or local smoke test is not proof that a deployed image contains the same package versions.
+
+**Required follow-up:** use the existing OSS-A and Research dependency owner workflow to reconcile exact runtime and candidate states. Do not create a duplicate OSS weekly job, do not upgrade packages from this audit, and do not label any candidate accepted without the exact hosted acceptance and rollback evidence.
 
 ## 3. Visualization OSS assessment
 
@@ -235,3 +242,31 @@ Use the existing OSS-A weekly inventory and upgrade process. Do not create a par
 ---
 
 **Audit conclusion:** retain the existing OSS foundation; adopt Vega-Lite as the first controlled visualization experiment; use ECharts Custom Series for bespoke visuals where possible; do not add a second financial renderer until benchmarked; reconcile the stale manifests/docs and lock-to-image build path before any package upgrades.
+
+
+## 11. Additional binding architecture decisions (2026-12-07)
+
+The accompanying SA/SD/roadmap documents are part of this audit package:
+- `00_INDEX.md`
+- `01_SA_AGORA_DYNAMIC_VISUALIZATION_OSS.md`
+- `02_SD_AGORA_WIDGET_RUNTIME_AND_CAPABILITY_CONTRACT.md`
+- `03_IMPLEMENTATION_ROADMAP_AND_ACCEPTANCE.md`
+
+These add the Magic Ring product-boundary requirement: trader-facing users and Personas see Agora only; Pantheon service names, internal endpoints, MCP/Worker identifiers, internal task IDs and raw backend errors must not leak to the product UI. They also formalize the distinction between Agora Widget ownership and Pantheon computation/capability ownership.
+
+### Existing OSS-A work must be reused
+
+The existing `PERSONA-TOOL-OSS-A-20261201` inventory owns the recurring OSS weekly scan, Dependabot alert pagination, bounded artifact retention and storage-manifest entry. This audit does not propose a second scheduler. The existing OSS-A evidence also explicitly distinguishes inventory/solver output from real runtime readback, compatibility acceptance, canary and rollback.
+
+### Official upstream release references checked for this audit
+
+| Project | Observed release | Official evidence |
+|---|---:|---|
+| Apache ECharts | 6.1.0 | [GitHub Releases](https://github.com/apache/echarts/releases) |
+| Vega-Lite | 6.5.0 (2026-10-08) | [GitHub Releases](https://github.com/vega/vega-lite/releases) |
+| Lightweight Charts | 5.3.0 | [GitHub Releases](https://github.com/tradingview/lightweight-charts/releases) |
+| Recharts | 3.11.3 | [GitHub Releases](https://github.com/recharts/recharts/releases) |
+| vectorbt | 1.2.2 (2026-11-28) | [GitHub Releases](https://github.com/polakowo/vectorbt/releases) |
+| QuantLib | 1.44 (2026-10-13) | [PyPI release](https://pypi.org/project/QuantLib/1.44/) |
+
+An upstream release being newer is only an inventory fact. It does not mean that Pantheon should upgrade it. Compatibility, actual Python/Node target, license, API/ABI, numerical parity, real-backend execution and hosted acceptance remain required.
