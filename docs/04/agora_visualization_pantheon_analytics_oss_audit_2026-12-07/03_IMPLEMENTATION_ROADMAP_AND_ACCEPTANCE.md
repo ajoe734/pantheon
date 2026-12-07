@@ -222,3 +222,38 @@ The architecture is considered implemented only when:
 - Internal Pantheon identity remains invisible to trader-facing users.
 - All OSS dependencies are pinned, reproducible and supported by current compatibility evidence.
 - No duplicate task fleet or duplicated OSS scheduler has been introduced.
+
+
+## 8. Updated existing-work reconciliation (2026-12-07)
+
+This section is based on the current `dev` evidence and GitHub PR state checked on 2026-12-07. It is not a substitute for reading the canonical TaskStore before dispatch.
+
+| Existing work | GitHub/source state | Acceptance interpretation | Action |
+|---|---|---|---|
+| PERSONA-TOOL-OSS-A-20261201 | PR #8239 merged 2026-12-03 | OSS inventory workflow source is merged; whole dev release acceptance remains separately failed on unrelated probes in the evidence | Reuse this owner; wait for first post-merge scheduled artifact and verify by run ID; no duplicate scheduler |
+| RESEARCH-OSS-NUMBA-0681-CANDIDATE-20261202 | PR #8243 and evidence PR #8303 merged | Candidate evidence marks functional/hosted candidate tracks done; whole dev release state remains distinct and was reported deployed-not-accepted | Do not reopen or duplicate Numba bump; inspect evidence for any new runtime regression |
+| Existing vectorbt adapter | Governed adapter/worker exists; active runner evidence used vectorbt 1.1.1 | Latest upstream 1.2.2 is only a candidate; no acceptance inferred | Candidate compatibility study only after canonical task/owner check |
+| Existing statsmodels adapter | Governed adapter/worker exists; service pin 0.15.0 | Upstream pin aligns; deployed image still requires readback | No version bump; reconcile docs and actual runner |
+| Existing QuantLib adapter | Governed adapter/worker exists; service pin 1.43 | PyPI QuantLib 1.44 is a candidate; package/source tag distinction applies | Candidate compatibility study only after canonical task/owner check |
+| Existing Qlib adapter | Adapter/worker exists; service pin 0.9.7; activation gated | Upstream 0.9.8 has trust/security migration changes | Review migration and activation evidence; do not activate by version bump |
+
+### 8.1 TaskStore dispatch gate
+
+Before creating or dispatching any work package:
+- read the currently bound canonical TaskStore and supervisor status;
+- search active, blocked, review and completed tasks for the same obligation;
+- inspect Worker lease and exact PR head;
+- attach residual findings to the existing root-cause class where applicable;
+- open a new task only for a genuinely unowned obligation.
+
+GitHub PR merged state is not a substitute for TaskStore acceptance state. Do not infer a task's final state from its archive file or PR alone.
+
+## 9. Updated next sequence
+
+1. Verify the first post-merge OSS-A weekly artifact after the Tuesday 2026-12-08 09:00 Asia/Taipei run. Check the actual artifact by run ID and confirm it reads current lock/runner versions.
+2. Reconcile any OSS-A follow-up and Research Numba candidate state in canonical TaskStore; do not create duplicate tasks.
+3. If no existing owner covers it, create a scoped documentation reconciliation for stale vectorbt/statsmodels/QuantLib/Qlib integration prose.
+4. Run ECharts Custom Series benchmark and Vega-Lite prototype only through the existing Agora Dynamic UI / D1 ownership path after current task reconciliation.
+5. Consider vectorbt 1.2.2, QuantLib Python 1.44 and Qlib 0.9.8 only as separate candidate studies with the gates in section 3/4 of the addendum.
+
+No new tasks are opened by this document.
