@@ -5,7 +5,7 @@
   "base_branch": "dev",
   "problem_register": "docs/operations/problem-register.md (RC2 row)",
   "changes": [
-    "services/persona/test_tool_profile_revisions.py: NOW_T0 = datetime.now(timezone.utc).replace(microsecond=0); negative expiry/revocation assertions unchanged",
+    "services/persona/test_tool_profile_revisions.py: clock fix landed on dev via PR #8534 (44e2bc59ca16); rebased onto it, no diff remains in this PR for that file",
     "services/research/tests/test_p2c_backtest_experiment_workflow.py: PYTHONPATH (REPO_ROOT first) and cwd=REPO_ROOT on every subprocess.run"
   ],
   "production_code_changed": false,
