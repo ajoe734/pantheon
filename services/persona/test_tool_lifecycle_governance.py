@@ -1763,7 +1763,8 @@ def test_p3c_new_connector_proposal_approved_and_rejected_consultable_deny_all_a
         t_p.join(timeout=3)
         t_g.join(timeout=3)
 
-    # Probe exits 77 (skipped) when hosted env vars are absent.
+    # Probe exits 77 (skipped) when hosted env vars are absent, even when invoked
+    # directly as a script with no PYTHONPATH in a non-editable CI environment.
     proc = subprocess.run(
         [sys.executable, "services/persona/tool_lifecycle_governance.py", "--probe"],
         env={"PATH": "/usr/bin:/bin"},
@@ -1771,5 +1772,5 @@ def test_p3c_new_connector_proposal_approved_and_rejected_consultable_deny_all_a
         text=True,
         check=False,
     )
-    assert proc.returncode == 77
+    assert proc.returncode == 77, f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
     assert "missing_env" in proc.stdout
