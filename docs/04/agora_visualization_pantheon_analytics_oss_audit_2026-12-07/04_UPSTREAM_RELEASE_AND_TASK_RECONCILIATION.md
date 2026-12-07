@@ -15,7 +15,7 @@ This addendum supersedes only the affected release/status statements in the firs
 |---|---|---|---|
 | Apache ECharts | execute-plans lock: 6.1.0 | 6.1.0 shown in official releases | Keep; benchmark Custom Series |
 | Recharts | execute-plans lock: 2.15.4 | 3.11.3 latest, released Nov 29 | Do not major-upgrade without migration and visual regression evidence |
-| Vega-Lite | Not installed | 6.5.0, released Oct 8 | Prototype only behind constrained adapter |
+| Vega-Lite | Not installed | 6.5.0, released Oct 8 | Integrate only when an actual required view exceeds current ChartSpec/ECharts capability; use a constrained adapter |
 | Lightweight Charts | Not installed | 5.3.0, released Nov 10 | Benchmark only if ECharts misses a defined finance-chart target |
 | vectorbt | Active Research runner evidence: 1.1.1 | 1.2.2, released Nov 28 | Candidate compatibility study; do not upgrade based on release number alone |
 | statsmodels | Service requirements: 0.15.0 | 0.15.0, released Aug 27 | Version aligns; verify actual runner/image separately |
@@ -94,7 +94,7 @@ Source of truth for this reconciliation:
 ### 3.1 Visualization
 
 1. Keep ECharts 6.1.0 and Recharts 2.15.4 as the existing renderers.
-2. Prototype Vega-Lite 6.5.0 as a restricted declarative adapter. Do not add arbitrary expression execution, remote data URLs, scripts or external sources.
+2. Integrate Vega-Lite 6.5.0 as a restricted declarative adapter only when an actual required view cannot be expressed with the current ChartSpec/ECharts implementation. Do not add arbitrary expression execution, remote data URLs, scripts or external sources.
 3. Benchmark ECharts Custom Series for:
    - accumulation / flow heatmap;
    - volume profile or custom financial range visualization.
