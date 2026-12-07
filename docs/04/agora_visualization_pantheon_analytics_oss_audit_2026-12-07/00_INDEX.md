@@ -16,7 +16,8 @@
 | [OSS Audit](./README.md) | Current code/manifests/locks and upstream OSS findings |
 | [SA — Architecture & Ownership](./01_SA_AGORA_DYNAMIC_VISUALIZATION_OSS.md) | Product boundaries, invisible capability plane, design decisions |
 | [SD — Runtime & Contracts](./02_SD_AGORA_WIDGET_RUNTIME_AND_CAPABILITY_CONTRACT.md) | Widget/indicator/data/research contracts, execution and security lifecycle |
-| [Roadmap & Acceptance](./03_IMPLEMENTATION_ROADMAP_AND_ACCEPTANCE.md) | Work packages, dependencies, acceptance gates and non-goals |\n| [Upstream Release & Task Reconciliation](./04_UPSTREAM_RELEASE_AND_TASK_RECONCILIATION.md) | Official release updates, existing OSS-A/Numba task states and corrected adoption decisions |
+| [Roadmap & Acceptance](./03_IMPLEMENTATION_ROADMAP_AND_ACCEPTANCE.md) | Work packages, dependencies, acceptance gates and non-goals |
+| [Upstream Release & Task Reconciliation](./04_UPSTREAM_RELEASE_AND_TASK_RECONCILIATION.md) | Official release updates, existing OSS-A/Numba task states and corrected adoption decisions |
 
 ## Binding decisions
 
