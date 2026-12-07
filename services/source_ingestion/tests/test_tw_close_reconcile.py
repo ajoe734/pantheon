@@ -409,3 +409,15 @@ def test_official_cadence_accepts_when_both_receipts_are_past():
     actual, tcw = _official_stale_with_covers()
     actual["connectors"][1]["latest_source_record_receipt"]["finished_at"] = "2026-11-27T07:30:00Z"
     _run_official(actual, tcw)  # must return successfully (terminal acceptance)
+
+
+def test_official_cadence_accepts_friday_cover_on_monday_morning():
+    # TW-OFFICIAL-READBACK-PUBLISHED-SESSION-COVER-20261207: Friday close is still the latest session.
+    actual, tcw = _official_stale_with_covers()
+    cs = actual["controller_state"]
+    actual["captured_at"] = "2026-11-30T00:30:00Z"
+    controller_worker._validate_terminal_readback(
+        reconcile=tcw._collector_reconcile(TWSE, TPEX, OFFICIAL), schedule=tcw._schedule(), actual=actual,
+        expected_controller_id=cs["controller_id"], expected_sequence_no=cs["sequence_no"],
+        expected_deployment=cs["deployment"], collector_connector_ids=(TWSE, TPEX),
+        now=datetime(2026, 11, 30, 0, 30, tzinfo=timezone.utc))
