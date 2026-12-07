@@ -4,7 +4,7 @@
   "design_doc": "docs/04/pantheon_agora_servant_core_2026-11-27/SD_AGORA_SERVANT_CORE_2026-11-27.md (section 8.3, task T8)",
   "problem_register_class": "RC4 - Agora: the trading servant does not serve the human trader",
   "owner": "Claude2",
-  "reviewer": "Antigravity",
+  "reviewer": "Codex",
   "depends_on": "PAPER-TRADER-BOOK-PROVISION-20261127 (done)",
   "delivery_state": "source_tests_and_hosted_dev_ac5_proof_verified",
   "flow": [
