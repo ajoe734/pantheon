@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 """Write/check the widget registry release manifest (checksum drift guard)."""
 import json
-import os
 import sys
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
-from bff.agora import widget_registry as wr  # noqa: E402
+from services.control_plane.bff.agora import widget_registry as wr
 
 
 def main(argv):

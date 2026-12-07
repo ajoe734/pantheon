@@ -294,3 +294,95 @@ def test_schema_drift_guard_pins_checksums():
     expected = json.load(open(os.path.join(os.path.dirname(__file__), "fixtures_agora_schema_checksums.json")))
     actual = {k: hashlib.sha256(open(p, "rb").read()).hexdigest() for k, p in wr._SCHEMA_FILES.items()}
     assert actual == expected
+
+
+# ── review-round hardening negatives ───────────────────────────────────────
+def test_chart_neg_selection_requires_all_fields_encoded():
+    c = _chart(); c["selections"][0]["fields"] = ["trade_date", "not_encoded"]
+    assert "SELECTION_FIELD_UNKNOWN" in {e["code"] for e in wr.validate_chart_spec_v2(c)}
+
+
+def test_widget_neg_chart_interaction_not_allowed():
+    w = _widget(); w["chart_spec"]["interactions"] = [{"kind": "send_to_shadow", "args": {}}]
+    assert "INTERACTION_NOT_ALLOWED" in codes(wr.validate_widget_spec_v21(w))
+
+
+def test_chart_neg_forbidden_interaction_with_entry():
+    entry = wr.load_registry(V2)[0][FLOW]
+    c = _chart(); c["interactions"] = [{"kind": "place_order", "args": {}}]
+    assert any(e["code"] in ("INTERACTION_FORBIDDEN", "SCHEMA_INVALID") for e in wr.validate_chart_spec_v2(c, entry))
+
+
+def test_widget_neg_adapter_on_registry_v1():
+    w = _widget("widget_registry.v1"); w["renderer_adapter"] = "vega_lite"
+    w["dependency_pins"]["vega"] = {"vega_lite": "5", "vega": "5", "vega_interpreter": "1"}
+    assert "ADAPTER_NOT_ALLOWED" in codes(wr.validate_widget_spec_v21(w))
+
+
+@pytest.mark.parametrize("key", ["tenant_id", "user_id", "role", "authority", "grant", "token"])
+def test_widget_neg_fabricated_authority_in_query_filters(key):
+    w = _widget(); w["query"]["filters"] = {key: "x"}
+    assert "FABRICATED_AUTHORITY" in codes(wr.validate_widget_spec_v21(w))
+
+
+def test_widget_neg_raw_url_and_expression_in_query_filters():
+    w = _widget(); w["query"]["filters"] = {"a": "https://evil.example/x"}
+    assert "CHART_FORBIDDEN_EXPRESSION" in codes(wr.validate_widget_spec_v21(w))
+    w["query"]["filters"] = {"a": "datum.x > 1"}
+    assert "CHART_FORBIDDEN_EXPRESSION" in codes(wr.validate_widget_spec_v21(w))
+
+
+def test_plugin_neg_config_authority_and_url(plugin_registry):
+    w = _plugin_widget(); w["plugin"]["config"] = {"n": 3, "tenant_id": "t", "u": "https://x"}
+    c = codes(wr.validate_widget_spec_v21(w))
+    assert "FABRICATED_AUTHORITY" in c and "CHART_FORBIDDEN_EXPRESSION" in c
+
+
+def test_plugin_accepting_chart_spec_still_validates_chart(plugin_registry):
+    reg = plugin_registry
+    # re-point registry to a copy that accepts chart_spec
+    e = next(x for x in reg["entries"] if x["widget_type"] == FLOW)
+    e["plugin"]["accepts_chart_spec"] = True
+    e["allowed_chart_kinds"] = ["line", "area"]
+    with open(wr.REGISTRY_RELEASE_FILES[V2], "w") as f:
+        json.dump(reg, f)
+    w = _plugin_widget(); w["chart_spec"] = _chart()
+    w["chart_spec"]["chart"]["children"][0]["encodings"]["y"]["field"] = "secret_col"
+    assert "FIELD_NOT_REGISTERED" in codes(wr.validate_widget_spec_v21(w))
+
+
+def _raw_v2():
+    with open(wr.REGISTRY_RELEASE_FILES[V2]) as f:
+        return json.load(f)
+
+
+def _schema_codes(raw):
+    return [e for e in wr._schema_errors("registry_v2", raw)]
+
+
+def test_registry2_neg_plugin_required_iff_plugin_renderer():
+    raw = _raw_v2(); raw["entries"][0]["renderer"] = "plugin"
+    assert _schema_codes(raw)
+    raw = _raw_v2(); raw["entries"][0]["plugin"] = {"plugin_id": "a.b", "plugin_version": "1.0.0", "artifact_digest": "sha256:" + "a" * 64, "host_api_version": "1", "module_key": "a/b", "config_schema": {}, "accepts_chart_spec": False, "capabilities": {"data": [], "interactions": []}}
+    assert _schema_codes(raw)
+
+
+def test_registry2_neg_plugin_without_chart_spec_must_have_no_chart_kinds():
+    raw = _raw_v2(); e = raw["entries"][0]
+    e["renderer"] = "plugin"; e["allowed_chart_kinds"] = ["line"]
+    e["plugin"] = {"plugin_id": "a.b", "plugin_version": "1.0.0", "artifact_digest": "sha256:" + "a" * 64, "host_api_version": "1", "module_key": "a/b", "config_schema": {}, "accepts_chart_spec": False, "capabilities": {"data": [], "interactions": []}}
+    assert _schema_codes(raw)
+    e["allowed_chart_kinds"] = []
+    assert _schema_codes(raw) == []
+
+
+def test_registry2_neg_phase_restricted_to_v1_enum():
+    raw = _raw_v2(); raw["entries"][0]["phase"] = "made_up_phase"
+    assert _schema_codes(raw)
+
+
+def test_registry2_neg_drift_checks_enforce_invariants(tmp_path, monkeypatch):
+    raw = _raw_v2(); raw["entries"][0]["phase"] = "made_up_phase"
+    p = tmp_path / "v2.json"; p.write_text(json.dumps(raw))
+    monkeypatch.setitem(wr.REGISTRY_RELEASE_FILES, V2, str(p))
+    assert any("phase" in x for x in wr.check_registry_drift())

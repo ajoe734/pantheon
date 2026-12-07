@@ -28,6 +28,8 @@ _SENSITIVITY_RANK: Dict[str, int] = {
     "restricted": 3,
 }
 
+_V1_PHASES = frozenset({"any", "candidate_review", "monitoring", "position_monitoring", "post_trade_review"})
+
 _FORBIDDEN_INTERACTIONS = frozenset({
     "place_order",
     "enable_live",
@@ -408,6 +410,7 @@ def _schema_errors(key: str, instance: Any) -> List[dict]:
 
 
 _FORBIDDEN_STRING_PATTERNS = ("http://", "https://", "<script", "javascript:", "data:text/html", "datum.", "function(", "=>")
+_FORBIDDEN_AUTHORITY_KEYS = frozenset({"tenant_id", "user_id", "account_id", "role", "roles", "authority", "grant", "grants", "token", "access_token", "scope", "permissions", "actor", "principal", "session_id"})
 _FORBIDDEN_KEYS = frozenset({"expr", "expression", "callback", "formatter", "signal", "signals", "on", "$schema", "usermeta"})
 
 
@@ -416,6 +419,8 @@ def _scan_forbidden(node: Any, path: str, out: List[dict]) -> None:
         for k, v in node.items():
             if k in _FORBIDDEN_KEYS and path != "":
                 out.append(_err("CHART_FORBIDDEN_EXPRESSION", f"{path}.{k}", f"forbidden key '{k}'"))
+            if isinstance(k, str) and k.lower() in _FORBIDDEN_AUTHORITY_KEYS:
+                out.append(_err("FABRICATED_AUTHORITY", f"{path}.{k}" if path else k, f"fabricated authority key '{k}'"))
             _scan_forbidden(v, f"{path}.{k}" if path else k, out)
     elif isinstance(node, list):
         for i, v in enumerate(node):
@@ -475,10 +480,17 @@ def validate_chart_spec_v2(chart_spec: Any, entry: Optional[dict] = None) -> Lis
 
     all_fields = set().union(*[_leaf_fields(l) for l in leaves]) if leaves else set()
     for i, sel in enumerate(chart_spec.get("selections") or []):
-        if not set(sel["fields"]) & all_fields:
+        if not set(sel["fields"]) <= all_fields:
             errors.append(_err("SELECTION_FIELD_UNKNOWN", f"selections[{i}].fields", "selection fields are not encoded by any leaf"))
 
     if entry is not None:
+        allowed_int = set(entry.get("allowed_interactions") or [])
+        for i, it in enumerate(chart_spec.get("interactions") or []):
+            kind = it.get("kind", "") if isinstance(it, dict) else ""
+            if kind in _FORBIDDEN_INTERACTIONS:
+                errors.append(_err("INTERACTION_FORBIDDEN", f"chart_spec.interactions[{i}]", f"Interaction kind '{kind}' is forbidden"))
+            elif kind not in allowed_int:
+                errors.append(_err("INTERACTION_NOT_ALLOWED", f"chart_spec.interactions[{i}]", f"Interaction kind '{kind}' not allowed"))
         comp = entry.get("allowed_composition") or {}
         kinds = entry.get("allowed_chart_kinds") or []
         allowed_ops = set(entry.get("allowed_transforms") or [])
@@ -552,6 +564,9 @@ def validate_widget_spec_v21(widget: Any) -> dict:
         return result(reg_version)
 
     errors.extend(_schema_errors("widget_v2_1", widget))
+    for _k in ("query", "plugin"):
+        if isinstance(widget.get(_k), dict):
+            _scan_forbidden(widget[_k], _k, errors)
     # Nested chart_spec: report explicit chart errors (version mismatch, forbidden content).
     if "chart_spec" in widget:
         errors = [e for e in errors if not e["path"].startswith("chart_spec")]
@@ -590,7 +605,7 @@ def validate_widget_spec_v21(widget: Any) -> dict:
 
     adapter = widget.get("renderer_adapter")
     adapters = entry.get("allowed_renderer_adapters")
-    if adapter is not None and adapters is not None and adapter not in adapters:
+    if adapter is not None and adapter not in (adapters or []):
         errors.append(_err("ADAPTER_NOT_ALLOWED", "renderer_adapter", f"adapter '{adapter}' not allowed; allowed: {adapters}"))
     if adapter == "vega_lite" and "vega" not in pins:
         errors.append(_err("PIN_MISMATCH", "dependency_pins.vega", "vega_lite adapter requires dependency_pins.vega"))
@@ -618,8 +633,11 @@ def validate_widget_spec_v21(widget: Any) -> dict:
                     errors.append(_err("PLUGIN_CONFIG_INVALID", "plugin.config", e.message[:200]))
             except Exception as exc:  # malformed descriptor must not pass silently
                 errors.append(_err("PLUGIN_CONFIG_INVALID", "plugin.config", f"config_schema unusable: {exc}"))
-        if "chart_spec" in widget and not (desc or {}).get("accepts_chart_spec"):
-            errors.append(_err("PLUGIN_CHART_SPEC_NOT_DECLARED", "chart_spec", "plugin does not declare accepts_chart_spec"))
+        if "chart_spec" in widget:
+            if not (desc or {}).get("accepts_chart_spec"):
+                errors.append(_err("PLUGIN_CHART_SPEC_NOT_DECLARED", "chart_spec", "plugin does not declare accepts_chart_spec"))
+            else:
+                errors.extend(validate_chart_spec_v2(widget["chart_spec"], entry))
     else:
         if "plugin" in widget or "plugin" in pins:
             errors.append(_err("PLUGIN_NOT_ALLOWED", "plugin", "plugin pins only valid for render_mode 'plugin'"))
@@ -688,6 +706,15 @@ def check_registry_drift() -> List[str]:
     for wt, e in v2.items():
         if e.get("status") != (e.get("release") or {}).get("state"):
             problems.append(f"{wt}: status != release.state")
+    for e in raw["entries"]:
+        wt = e.get("widget_type")
+        has_plugin = "plugin" in e
+        if (e.get("renderer") == "plugin") != has_plugin:
+            problems.append(f"{wt}: plugin descriptor required iff renderer == 'plugin'")
+        if has_plugin and e["plugin"].get("accepts_chart_spec") is False and e.get("allowed_chart_kinds"):
+            problems.append(f"{wt}: allowed_chart_kinds must be empty for plugin without accepts_chart_spec")
+        if e.get("phase") not in _V1_PHASES:
+            problems.append(f"{wt}: phase '{e.get('phase')}' not in v1 enum")
     errs = _schema_errors("registry_v2", raw)
     problems.extend(f"registry schema: {e['path']}: {e['message']}" for e in errs)
     return problems
