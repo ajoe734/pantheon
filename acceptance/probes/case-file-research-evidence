@@ -1,0 +1,227 @@
+#!/usr/bin/env python3
+# acceptance-owner: CASE-FILE-COLLECTOR-RESEARCH-GRANT-20261207
+"""Read-only release probe: a natural case file cites a non-test Search research excerpt.
+
+After the dev release that serves CASE-FILE-COLLECTOR-RESEARCH-GRANT-20261207 the persona case-file Search
+reader may read collector_public_web research rows. This probe finds the case files that natural meetings
+and weekday daily cycles composed AFTER that release and passes when at least one cites a non-test
+``search_excerpt`` item. The release instant is the acceptance owner's input ACCEPTANCE_CASE_FILE_AFTER
+(ISO-8601, the success time of the dev deployment record that serves this change).
+
+Existing read-only product reads only, GET apart from the viewer login exchange:
+  * GET /bff/meetings (every page) then GET /bff/meetings/{id}: case_file_items / case_file groups;
+  * GET /bff/ooda/packets then GET /bff/ooda/packets/{id}: case_file_view.case_files[].groups.
+It never sends a Search query, never convenes a meeting and never starts a cycle. A search_excerpt whose id,
+source or text carries an e2e/test marker is not counted. Output lists counts and item ids only, never
+excerpt text, tokens or environment values.
+Logs in through /bff/auth/dev-login (ACCEPTANCE_VIEWER_CLIENT_ID/SECRET); the token stays in memory.
+Exit 0 passed, 1 failed (case files exist after the release and none cites one, or a read failed),
+77 skipped (a variable is missing, or no natural case file exists after the release yet).
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+
+REQUIRED = ("ACCEPTANCE_BFF_URL", "ACCEPTANCE_VIEWER_CLIENT_ID", "ACCEPTANCE_VIEWER_CLIENT_SECRET",
+            "ACCEPTANCE_CASE_FILE_AFTER")
+NO_CASE_FILE = "no_natural_case_file_after_release"
+TEST_MARKERS = ("e2e", "l12-e2e", "synthetic", "test-origin", "fixture")
+MAX_PAGES = 50
+TIME_KEYS = ("created_at", "started_at", "scheduled_at", "updated_at", "completed_at")
+
+
+def _instant(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return (parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+
+
+def _rows(body):
+    if not isinstance(body, dict):
+        return []
+    for candidate in (body.get("items"), body.get("data"),
+                      (body.get("data") or {}).get("items") if isinstance(body.get("data"), dict) else None):
+        if isinstance(candidate, list):
+            return [r for r in candidate if isinstance(r, dict)]
+    return []
+
+
+def _next_token(body):
+    if not isinstance(body, dict):
+        return None
+    meta = body.get("meta") if isinstance(body.get("meta"), dict) else {}
+    def sub(parent, key):
+        value = parent.get(key)
+        return value if isinstance(value, dict) else {}
+
+    for holder in (sub(body, "page_info"), sub(meta, "page_info"), body, meta, sub(meta, "page"),
+                   sub(body, "page")):
+        for key in ("next_page_token", "next_cursor"):
+            if holder.get(key):
+                return str(holder[key])
+    return None
+
+
+def _unavailable(body):
+    """True when a 200 BFF read says its read surface is unavailable (items=[] must not read as 'no case file')."""
+    if not isinstance(body, dict):
+        return False
+    meta = body.get("meta") if isinstance(body.get("meta"), dict) else {}
+    data = body.get("data") if isinstance(body.get("data"), dict) else {}
+    summary = data.get("summary") if isinstance(data.get("summary"), dict) else {}
+    states = [body.get("status"), meta.get("status"), summary.get("status")]
+    surfaces = meta.get("surfaces") if isinstance(meta.get("surfaces"), dict) else {}
+    states += [s.get("status") for s in surfaces.values() if isinstance(s, dict)]
+    return any(state == "unavailable" for state in states)
+
+
+def _pages(fetch, path, token_param):
+    token = None
+    for _ in range(MAX_PAGES):
+        url = path + (("&" if "?" in path else "?") + token_param + "=" + urllib.parse.quote(token, safe="")
+                      if token else "")
+        body = fetch(url)
+        if _unavailable(body):
+            raise RuntimeError("bff_surface_unavailable:" + path.split("?")[0])
+        yield from _rows(body)
+        token = _next_token(body)
+        if not token:
+            return
+    raise RuntimeError("pagination_exceeded:" + path)
+
+
+def _row_time(row):
+    for key in TIME_KEYS:
+        found = _instant(row.get(key))
+        if found:
+            return found
+    return None
+
+
+def _is_test(item):
+    blob = " ".join(str(item.get(k) or "") for k in ("item_id", "id", "source_id", "text", "summary", "excerpt")).lower()
+    return any(marker in blob for marker in TEST_MARKERS)
+
+
+def _excerpts(items):
+    """Item ids of non-test search_excerpt items among ``items``."""
+    out = []
+    for item in items or []:
+        if isinstance(item, dict) and (item.get("kind") == "search_excerpt"
+                                       or item.get("source_kind") == "search_excerpt") and not _is_test(item):
+            out.append(str(item.get("item_id") or item.get("id") or item.get("source_id") or "?"))
+    return out
+
+
+def _group_items(case_file):
+    items = list(case_file.get("items") or []) if isinstance(case_file, dict) else []
+    groups = case_file.get("groups") if isinstance(case_file, dict) else None
+    for group in (groups or {}).values() if isinstance(groups, dict) else []:
+        if isinstance(group, dict):
+            items.extend(group.get("items") or [])
+    return items
+
+
+def _meeting_case_files(detail):
+    data = detail.get("data") if isinstance(detail.get("data"), dict) else detail
+    items = list(data.get("case_file_items") or [])
+    if isinstance(data.get("case_file"), dict):
+        items.extend(_group_items(data["case_file"]))
+    view = data.get("case_file_view") if isinstance(data.get("case_file_view"), dict) else {}
+    found = [items]
+    if isinstance(view.get("case_file"), dict):
+        found.append(_group_items(view["case_file"]))
+    found.extend(_group_items(c) for c in view.get("case_files") or [] if isinstance(c, dict))
+    return found
+
+
+def _packet_case_files(detail):
+    data = detail.get("data") if isinstance(detail.get("data"), dict) else detail
+    view = data.get("case_file_view") if isinstance(data.get("case_file_view"), dict) else {}
+    found = [_group_items(c) for c in view.get("case_files") or [] if isinstance(c, dict)]
+    if isinstance(view.get("case_file"), dict):
+        found.append(_group_items(view["case_file"]))
+    return found
+
+
+def run(fetch, after):
+    composed, cited, per_kind = 0, [], {"meeting": 0, "daily_cycle": 0}
+    sources = (("meeting", "/bff/meetings?page_size=50", "/bff/meetings/", "page_token", _meeting_case_files),
+               ("daily_cycle", "/bff/ooda/packets?page_size=100", "/bff/ooda/packets/", "page_token",
+                _packet_case_files))
+    for kind, listing, detail_path, token_param, extract in sources:
+        for row in _pages(fetch, listing, token_param):
+            when = _row_time(row)
+            row_id = str(row.get("meeting_id") or row.get("packet_id") or row.get("id") or "").strip()
+            if not row_id or when is None or when <= after:
+                continue
+            for items in extract(fetch(detail_path + urllib.parse.quote(row_id, safe=""))):
+                if not items:
+                    continue
+                composed += 1
+                per_kind[kind] += 1
+                ids = _excerpts(items)
+                if ids:
+                    cited.append({"kind": kind, "ref": row_id, "excerpt_item_ids": sorted(ids)[:5],
+                                  "excerpt_count": len(ids)})
+    report = {"after": after.isoformat(), "case_files_composed_after_release": composed,
+              "by_kind": per_kind, "case_files_citing_non_test_excerpt": len(cited), "cited": cited[:20]}
+    report["skipped"] = composed == 0
+    if report["skipped"]:
+        report["reason"] = NO_CASE_FILE
+    report["passed"] = bool(cited)
+    return report
+
+
+def _request(request):
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310 - operator-supplied BFF URL
+            return json.loads(response.read().decode())
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"http_{exc.code}") from None
+    except Exception as exc:  # never echo URLs or bodies
+        raise RuntimeError(f"request_failed:{type(exc).__name__}") from None
+
+
+def main() -> int:
+    missing = [name for name in REQUIRED if not os.environ.get(name, "").strip()]
+    if missing:
+        print("skipped: missing " + ", ".join(missing))
+        return 77
+    after = _instant(os.environ["ACCEPTANCE_CASE_FILE_AFTER"])
+    if after is None:
+        print("failed: ACCEPTANCE_CASE_FILE_AFTER is not an ISO-8601 instant")
+        return 1
+    base = os.environ["ACCEPTANCE_BFF_URL"].rstrip("/")
+    try:
+        body = json.dumps({"grant_type": "client_credentials",
+                           "client_id": os.environ["ACCEPTANCE_VIEWER_CLIENT_ID"],
+                           "client_secret": os.environ["ACCEPTANCE_VIEWER_CLIENT_SECRET"]}).encode()
+        token = str(_request(urllib.request.Request(
+            base + "/bff/auth/dev-login", data=body, method="POST",
+            headers={"Content-Type": "application/json"})).get("access_token") or "")
+        if not token:
+            raise RuntimeError("no_access_token")
+        report = run(lambda path: _request(urllib.request.Request(
+            base + path, method="GET", headers={"Authorization": "Bearer " + token})), after)
+    except RuntimeError as exc:
+        print(f"failed: {exc}")
+        return 1
+    print(json.dumps(report, sort_keys=True))
+    if report["passed"]:
+        return 0
+    return 77 if report["skipped"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

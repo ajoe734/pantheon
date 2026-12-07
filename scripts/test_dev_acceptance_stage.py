@@ -179,6 +179,7 @@ def test_replay_root_44247825979_daily_probe_failure_does_not_fail_release():
     # Feature probes shipped in acceptance/probes skip without viewer credentials (exit 77).
     assert [r["id"] for r in results] == [
         "check:deployed-pair-identity",
+        "probe:case-file-research-evidence",
         "probe:cockpit-roster-under-concurrent-reads",
         "probe:daily-bars-volume",
         "probe:discovery-pipeline",
@@ -2725,3 +2726,101 @@ def test_paper_ledger_probe_audits_active_and_paused_current_bindings_and_reject
     finally:
         server.shutdown()
         server.server_close()
+
+
+_CF_PATH = Path(__file__).resolve().parent.parent / "acceptance" / "probes" / "case-file-research-evidence"
+
+
+def _case_file_probe():
+    from importlib.machinery import SourceFileLoader
+    from importlib.util import module_from_spec, spec_from_loader
+
+    loader = SourceFileLoader("case_file_research_evidence_probe", str(_CF_PATH))
+    module = module_from_spec(spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+def _cf_fetch(meetings, packets):
+    """Fake read-only BFF: lists plus per-id details; records every path asked."""
+    seen = []
+
+    def fetch(path):
+        seen.append(path)
+        if path.startswith("/bff/meetings?"):
+            return {"items": [{"meeting_id": m["id"], "created_at": m["at"]} for m in meetings]}
+        if path.startswith("/bff/ooda/packets?"):
+            return {"items": [{"packet_id": p["id"], "created_at": p["at"]} for p in packets]}
+        if path.startswith("/bff/meetings/"):
+            m = next(x for x in meetings if x["id"] == path.rsplit("/", 1)[1])
+            return {"data": {"case_file_items": m["items"]}}
+        p = next(x for x in packets if x["id"] == path.rsplit("/", 1)[1])
+        return {"data": {"case_file_view": {"case_files": [{"groups": {"evidence": {"items": p["items"]}}}]}}}
+    fetch.seen = seen
+    return fetch
+
+
+def _cf_item(item_id, kind="search_excerpt", text="Taiwan news excerpt"):
+    return {"item_id": item_id, "kind": kind, "text": text}
+
+
+def test_case_file_research_probe_passes_on_post_release_non_test_excerpt():
+    probe_module = _case_file_probe()
+    after = probe_module._instant("2026-12-08T00:00:00Z")
+    fetch = _cf_fetch(
+        [{"id": "mt-old", "at": "2026-12-03T10:00:00Z", "items": [_cf_item("ko-old")]}],
+        [{"id": "pk-new", "at": "2026-12-08T10:00:30Z", "items": [_cf_item("ko-news-1"), _cf_item("m-1", "memory")]}])
+    report = probe_module.run(fetch, after)
+    assert report["passed"] and not report["skipped"]
+    assert report["cited"][0]["ref"] == "pk-new" and report["cited"][0]["excerpt_item_ids"] == ["ko-news-1"]
+    assert all(not p.startswith("/api/search") for p in fetch.seen)  # no Search query is ever sent
+
+
+def test_case_file_research_probe_skips_without_natural_case_file_and_fails_without_excerpt():
+    probe_module = _case_file_probe()
+    after = probe_module._instant("2026-12-08T00:00:00Z")
+    none_yet = probe_module.run(_cf_fetch([{"id": "mt-old", "at": "2026-12-03T10:00:00Z", "items": [_cf_item("ko-old")]}], []), after)
+    assert none_yet["skipped"] and none_yet["reason"] == "no_natural_case_file_after_release" and not none_yet["passed"]
+    e2e_only = probe_module.run(_cf_fetch([], [{"id": "pk", "at": "2026-12-08T10:00:00Z",
+                                                 "items": [_cf_item("ko-1", text="urn:pantheon:l12-e2e:h12-1"),
+                                                           _cf_item("m-1", "memory")]}]), after)
+    assert not e2e_only["skipped"] and not e2e_only["passed"] and e2e_only["case_files_composed_after_release"] == 1
+
+
+def test_case_file_research_probe_paginates_page_info_and_fails_closed_on_unavailable():
+    probe_module = _case_file_probe()
+    after = probe_module._instant("2026-12-08T00:00:00Z")
+    pages = {
+        None: {"items": [{"meeting_id": "mt-old", "created_at": "2026-12-03T10:00:00Z"}],
+               "page_info": {"next_page_token": "tok2", "has_more": True}},
+        "tok2": {"items": [{"meeting_id": "mt-new", "created_at": "2026-12-08T10:00:00Z"}],
+                 "page_info": {"next_page_token": None, "has_more": False}},
+    }
+
+    def fetch(path):
+        if path.startswith("/bff/meetings?"):
+            token = path.split("page_token=")[1] if "page_token=" in path else None
+            return pages[token]
+        if path.startswith("/bff/meetings/"):
+            return {"data": {"case_file_view": {"case_file": {"groups": {"evidence": {"items": [_cf_item("ko-news-9")]}}}}}}
+        return {"items": []}
+    report = probe_module.run(fetch, after)
+    assert report["passed"] and report["cited"][0]["ref"] == "mt-new"
+
+    for body in ({"items": [], "status": "unavailable"},
+                 {"items": [], "meta": {"surfaces": {"meetings": {"status": "unavailable"}}}}):
+        try:
+            probe_module.run(lambda path, b=body: b, after)
+        except RuntimeError as exc:
+            assert str(exc).startswith("bff_surface_unavailable:")
+        else:
+            raise AssertionError("unavailable surface must fail, not skip")
+
+
+def test_case_file_research_probe_is_executable_owned_and_skips_without_variables(tmp_path):
+    found = {p["id"]: p for p in stage.discover_probes(_CF_PATH.parent)}
+    entry = found["probe:case-file-research-evidence"]
+    assert entry["owner"] == "CASE-FILE-COLLECTOR-RESEARCH-GRANT-20261207" and entry["executable"]
+    run = subprocess.run([str(_CF_PATH)], capture_output=True, text=True, timeout=30, check=False,
+                         env={"PATH": os.environ["PATH"]})
+    assert run.returncode == 77 and "ACCEPTANCE_CASE_FILE_AFTER" in run.stdout
