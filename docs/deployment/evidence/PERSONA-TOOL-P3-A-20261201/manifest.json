@@ -6,9 +6,9 @@
   "pr_number": 8534,
   "artifact_contract_revision": "Human/Ops added docs/operations/storage-manifest.json to the task artifact contract at 2026-12-07T12:07:57Z so changed persistent writers are registered per AGENTS.md Runtime Budget.",
   "base_branch": "dev",
-  "base_dev_sha": "41e154d3f1b6ff97144d2383f5c5ae7fbab08614",
-  "source_head": "2dea8e32125828fa7e631c7a3d465cccdc48017f",
-  "rebase_note": "Rebased onto origin/dev 41e154d3f1b6ff97144d2383f5c5ae7fbab08614 (PR #8535 PERSONA-TOOL-DEV-B-20261202) to resolve the append conflict in services/openclaw-gateway-adapter/test_persona_tool_broker.py, preserving both PR #8535 (_sanitize_rfc8259_json + test_tdb_01_to_05_*) and all P3-A runtime/test coverage.",
+  "base_dev_sha": "a8d7e44057345e2ce4b0cc9f3becd0cedb60dde4",
+  "source_head": "62e5451a1b5cde0f25672c5661ce6a60a39b63bc",
+  "rebase_note": "Rebased onto origin/dev a8d7e44057345e2ce4b0cc9f3becd0cedb60dde4 (incorporating PR #8535 PERSONA-TOOL-DEV-B-20261202 at 41e154d3f1b6 and evidence-only PR #8537 at a8d7e4405734) to resolve the append conflict in services/openclaw-gateway-adapter/test_persona_tool_broker.py, preserving both PR #8535 (_sanitize_rfc8259_json + test_tdb_01_to_05_*) and all P3-A runtime/test coverage.",
   "design_prs": [8196, 8268],
   "prerequisite_tasks": [
     "PERSONA-TOOL-P2-C-20261201"
@@ -102,7 +102,7 @@
     ]
   },
   "existing_implementation_inventory_and_reuse_matrix": {
-    "baseline_sha": "41e154d3f1b6ff97144d2383f5c5ae7fbab08614",
+    "baseline_sha": "a8d7e44057345e2ce4b0cc9f3becd0cedb60dde4",
     "reuse_matrix": [
       {
         "surface": "services/openclaw-gateway-adapter/persona_tool_broker.py (_Store SQLite runs/calls/authorizations + _finish + run_record)",
