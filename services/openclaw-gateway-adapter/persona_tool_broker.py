@@ -2981,6 +2981,7 @@ class PersonaToolBroker:
             "readback_path": readback_path,
             "status": _sanitize_data_text(owner_resp.get("status") or "completed", max_chars=40),
             "worker": "statsmodels",
+            "backend": _sanitize_data_text(owner_resp.get("backend") or "statsmodels_real", max_chars=64),
             "real_backend": True,
             "stub": False,
             "artifact_id": artifact_id,

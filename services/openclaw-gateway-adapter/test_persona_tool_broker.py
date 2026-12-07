@@ -7715,3 +7715,589 @@ def test_p2a_regressions_parquet_store_cursor_pins_resolved_as_of(tmp_path):
     all_dates = [row["date"] for row in r1["rows"]] + [row["date"] for row in r2["rows"]]
     assert len(all_dates) == len(set(all_dates)) == 11
     assert days[-1] not in all_dates
+
+
+# ---------------------------------------------------------------------------
+# P2-B: Isolated Research Worker Gateway MCP & PersonaToolBroker tests
+# ---------------------------------------------------------------------------
+
+
+def _p2b_sample_params(**overrides: Any) -> Dict[str, Any]:
+    import math as _math
+    import random as _random
+
+    rng = _random.Random(19)
+    x = 100.0
+    xs, ys, fac = [], [], []
+    prev_x = x
+    for i in range(60):
+        x = max(20.0, x + rng.gauss(0.12, 0.7))
+        y = 1.6 * x + 15.0 + _math.sin(i * 0.25) * 0.2 + rng.gauss(0.0, 0.12)
+        xs.append(round(x, 6))
+        ys.append(round(y, 6))
+        fac.append(round((x - prev_x) / max(prev_x, 1.0) * 100.0, 6))
+        prev_x = x
+    base: Dict[str, Any] = {
+        "worker": "statsmodels",
+        "analysis_paths": ["cointegration", "var_vecm"],
+        "source_dataset_ref": "daily_bars:gmd-20261124-twse-p2b",
+        "dataset_manifest_digest": "sha256:" + "b" * 64,
+        "snapshot_id": "gmd-20261124-twse-p2b",
+        "as_of": "2026-11-24T12:00:00Z",
+        "price_series": {"2330.TW": xs, "2317.TW": ys},
+        "factor_series": {"TAIEX_RET": fac},
+        "seed": 42,
+        "purpose": "Test TWSE pair cointegration in isolated statsmodels worker.",
+    }
+    base.update(overrides)
+    return base
+
+
+def test_p2b_quant_diagnostics_broker_governance_denials_revocation_and_quota(tmp_path, monkeypatch) -> None:
+    """CI-safe pure-Python broker governance, schema parity, deferred/stub rejection, revocation & quota suite."""
+    from datetime import datetime, timezone
+    import importlib.util
+    import sys
+    from pathlib import Path
+    from integrations.openclaw.persona_agent_sync import (
+        PERSONA_RESEARCH_CHILD_TOOL_PROFILE,
+        PERSONA_RESEARCH_READONLY_TOOL_PROFILE,
+        build_governed_persona_tool_profile,
+    )
+    from persona_tool_broker import (
+        DEFAULT_RUN_LIMITS,
+        PERSONA_QUANT_DIAGNOSTICS_TOOL,
+        PURPOSE_DAILY_CYCLE,
+        PURPOSE_PANEL_INTERPRETATION,
+        PURPOSE_RESEARCH_CHILD,
+        PURPOSE_RESEARCH_READONLY,
+        QUANT_DIAGNOSTICS_MCP_SERVER_ID,
+        QUANT_DIAGNOSTICS_SCHEMA_DIGEST,
+        QUANT_DIAGNOSTICS_TOOL_VERSION,
+        ResearchWorkerCallError,
+    )
+
+    # 1) Cross-service schema_digest exact parity with research-worker-gateway/mcp_facade.py.
+    rwg_mcp_path = Path(__file__).resolve().parents[2] / "services" / "research-worker-gateway" / "mcp_facade.py"
+    spec = importlib.util.spec_from_file_location("rwg_mcp_facade_parity", rwg_mcp_path)
+    assert spec and spec.loader
+    rwg_mcp = importlib.util.module_from_spec(spec)
+    sys.modules["rwg_mcp_facade_parity"] = rwg_mcp
+    spec.loader.exec_module(rwg_mcp)
+    assert QUANT_DIAGNOSTICS_SCHEMA_DIGEST == rwg_mcp.QUANT_DIAGNOSTICS_SCHEMA_DIGEST
+    assert QUANT_DIAGNOSTICS_MCP_SERVER_ID == rwg_mcp.MCP_SERVER_ID
+    assert QUANT_DIAGNOSTICS_TOOL_VERSION == rwg_mcp.TOOL_QUANT_DIAGNOSTICS_VERSION
+
+    granted_profile = build_governed_persona_tool_profile(extra_granted_tools=[PERSONA_QUANT_DIAGNOSTICS_TOOL])
+    base_pin = {
+        "governance_decision_id": "gov-dec-p2b-broker-1",
+        "tool_version": QUANT_DIAGNOSTICS_TOOL_VERSION,
+        "schema_digest": QUANT_DIAGNOSTICS_SCHEMA_DIGEST,
+        "server_id": QUANT_DIAGNOSTICS_MCP_SERVER_ID,
+        "data_classes": ["market_daily", "governed_research"],
+        "read_write_behavior": "read_only",
+        "expires_at": "2027-12-31T00:00:00Z",
+    }
+    state: Dict[str, Any] = {
+        "pin": dict(base_pin),
+        "owner_pin": dict(base_pin),
+        "revoked": False,
+        "effective_tools": [PERSONA_QUANT_DIAGNOSTICS_TOOL],
+        "worker_mode": "ok",
+    }
+
+    def agent_lookup(aid: str):
+        if aid == ALPHA:
+            return {
+                "id": ALPHA,
+                "tenant_id": "tenant-a",
+                "profile_revision": "ptp-alpha-p2b:1",
+                "tools": granted_profile,
+                "pantheon_tool_grants": {PERSONA_QUANT_DIAGNOSTICS_TOOL: dict(state["pin"])},
+            }
+        if aid == "persona-ungranted":
+            return {
+                "id": "persona-ungranted",
+                "tenant_id": "tenant-a",
+                "profile_revision": "ptp-ungr:1",
+                "tools": build_governed_persona_tool_profile(),
+                "pantheon_tool_grants": {},
+            }
+        if aid == "persona-ro":
+            return {
+                "id": "persona-ro",
+                "tenant_id": "tenant-a",
+                "profile_scope": PURPOSE_RESEARCH_READONLY,
+                "profile_revision": "ptp-ro:1",
+                "tools": dict(PERSONA_RESEARCH_READONLY_TOOL_PROFILE),
+                "pantheon_tool_grants": {},
+            }
+        if aid == "persona-child":
+            return {
+                "id": "persona-child",
+                "tenant_id": "tenant-a",
+                "profile_scope": PURPOSE_RESEARCH_CHILD,
+                "profile_revision": "ptp-child:1",
+                "tools": dict(PERSONA_RESEARCH_CHILD_TOOL_PROFILE),
+                "pantheon_tool_grants": {},
+            }
+        return None
+
+    def capability_get(persona_id: str, *, tenant_id: str, run_purpose: str = "daily_cycle", snapshot_id=None):
+        return {
+            "persona_id": persona_id,
+            "status": "allowed",
+            "executable": True,
+            "run_purpose": run_purpose,
+            "snapshot_id": snapshot_id or "snap-p2b",
+            "profile_revision": "ptp-alpha-p2b:1",
+            "effective_tools": [] if state["revoked"] else list(state["effective_tools"]),
+            "revoked_tools": [PERSONA_QUANT_DIAGNOSTICS_TOOL] if state["revoked"] else [],
+            "tool_pins": {PERSONA_QUANT_DIAGNOSTICS_TOOL: dict(state["owner_pin"])},
+            "source_refs": ["persona:alpha:p2b"],
+        }
+
+    call_count = [0]
+
+    def fake_rwg_call(**kwargs: Any) -> Dict[str, Any]:
+        call_count[0] += 1
+        mode = state["worker_mode"]
+        if mode == "isolation_unavailable":
+            raise ResearchWorkerCallError(503, "sandbox_isolation_unavailable", "unshare unavailable")
+        if mode == "timeout":
+            raise ResearchWorkerCallError(504, "worker_timeout", "exceeded wall timeout")
+        if mode == "stub_response":
+            return {
+                "job_id": "wjob-stub",
+                "tenant_id": kwargs["tenant_id"],
+                "real_backend": False,
+                "stub": True,
+                "workspace_cleaned": True,
+                "artifact_id": "art-stub",
+                "artifact_state": "draft",
+                "deployment_stage": "none",
+                "result_digest": "sha256:" + "1" * 64,
+                "governance": {"direct_live_influence": False},
+            }
+        if mode == "wrong_tenant":
+            return {
+                "job_id": "wjob-other",
+                "tenant_id": "tenant-other",
+                "real_backend": True,
+                "stub": False,
+                "workspace_cleaned": True,
+                "artifact_id": "art-other",
+                "artifact_state": "draft",
+                "deployment_stage": "none",
+                "result_digest": "sha256:" + "2" * 64,
+                "governance": {"direct_live_influence": False},
+            }
+        return {
+            "job_id": f"wjob-p2b-{call_count[0]}",
+            "readback_path": f"/api/research-worker-gateway/jobs/wjob-p2b-{call_count[0]}",
+            "status": "completed",
+            "worker": "statsmodels",
+            "tenant_id": kwargs["tenant_id"],
+            "real_backend": True,
+            "stub": False,
+            "workspace_cleaned": True,
+            "artifact_id": f"art-p2b-{call_count[0]}",
+            "artifact_family": "regime_report",
+            "artifact_state": "draft",
+            "deployment_stage": "none",
+            "analysis_path": "cointegration+var_vecm",
+            "seed": kwargs["arguments"]["seed"],
+            "source_dataset_ref": kwargs["arguments"]["source_dataset_ref"],
+            "input_digest": "sha256:" + "3" * 64,
+            "result_digest": "sha256:" + "4" * 64,
+            "code_digest": "sha256:" + "5" * 64,
+            "env_digest": "sha256:" + "6" * 64,
+            "results_summary": {"cointegration": {"cointegrated": True, "p_value": 0.01}},
+            "governance": {"direct_live_influence": False, "lean_consumption": "research_only_not_direct_action"},
+            "sandbox_limits": {"cpu_seconds": 30},
+            "sandbox_isolation": {"available": True},
+            "duration_ms": 42,
+            "trace_id": kwargs["trace_id"],
+        }
+
+    # Connector disabled by default -> 503 research_worker_connector_disabled.
+    disabled_cfg = BrokerConfig(
+        enabled=True,
+        token="p2b-tok",
+        state_path=str(tmp_path / "p2b-disabled.sqlite"),
+        registry_ttl_seconds=0.0,
+        research_worker_mcp_enabled=False,
+    )
+    disabled_broker = PersonaToolBroker(
+        disabled_cfg,
+        agent_lookup=agent_lookup,
+        memory_get=lambda *a, **k: {"items": []},
+        capability_get=capability_get,
+        research_worker_call=fake_rwg_call,
+    )
+    skey_dis = f"agent:{ALPHA}:openai-user:u-dis"
+    disabled_broker.register_run(ALPHA, PURPOSE_DAILY_CYCLE, "u-dis", tenant_id="tenant-a", snapshot_id="snap-p2b")
+    r_dis = disabled_broker.handle(
+        authorization="Bearer p2b-tok",
+        authorize_only=True,
+        body={
+            "tool": PERSONA_QUANT_DIAGNOSTICS_TOOL,
+            "agent_id": ALPHA,
+            "session_key": skey_dis,
+            "run_id": "run-dis",
+            "tool_call_id": "tc-dis",
+            "params": _p2b_sample_params(),
+        },
+    )
+    assert r_dis.status_code == 503
+    assert r_dis.body["reason"] == "research_worker_connector_disabled"
+
+    # Enabled broker with tight per-run quota=2.
+    now_ts = [datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc).timestamp()]
+    cfg = BrokerConfig(
+        enabled=True,
+        token="p2b-tok",
+        state_path=str(tmp_path / "p2b-enabled.sqlite"),
+        registry_ttl_seconds=0.0,
+        research_worker_mcp_enabled=True,
+        limits={**DEFAULT_RUN_LIMITS, PERSONA_QUANT_DIAGNOSTICS_TOOL: 2},
+    )
+    broker = PersonaToolBroker(
+        cfg,
+        agent_lookup=agent_lookup,
+        memory_get=lambda *a, **k: {"items": []},
+        capability_get=capability_get,
+        research_worker_call=fake_rwg_call,
+        clock=lambda: now_ts[0],
+    )
+    skey = f"agent:{ALPHA}:openai-user:u-p2b"
+    broker.register_run(ALPHA, PURPOSE_DAILY_CYCLE, "u-p2b", tenant_id="tenant-a", snapshot_id="snap-p2b")
+
+    def _auth_and_call(
+        tc_id: str,
+        params: Dict[str, Any],
+        *,
+        tool: str = PERSONA_QUANT_DIAGNOSTICS_TOOL,
+        aid: str = ALPHA,
+        sk: str = skey,
+        rid: str = "run-p2b",
+    ):
+        a = broker.handle(
+            authorization="Bearer p2b-tok",
+            authorize_only=True,
+            body={"tool": tool, "agent_id": aid, "session_key": sk, "run_id": rid, "tool_call_id": tc_id, "params": params},
+        )
+        if a.status_code != 200:
+            return a
+        return broker.handle(
+            authorization="Bearer p2b-tok",
+            body={"tool": tool, "agent_id": aid, "session_key": sk, "run_id": rid, "tool_call_id": tc_id, "params": params},
+        )
+
+    # Un-granted persona -> 403 tool_outside_profile
+    broker.register_run("persona-ungranted", PURPOSE_DAILY_CYCLE, "u-ungr", tenant_id="tenant-a", snapshot_id="snap-p2b")
+    assert (
+        _auth_and_call(
+            "tc-ungr", _p2b_sample_params(), aid="persona-ungranted", sk="agent:persona-ungranted:openai-user:u-ungr"
+        ).body["reason"]
+        == "tool_outside_profile"
+    )
+
+    # Consultation / panel_interpretation -> 403 tool_not_allowed_for_purpose
+    broker.register_run(ALPHA, PURPOSE_PANEL_INTERPRETATION, "u-panel", tenant_id="tenant-a", snapshot_id="snap-p2b")
+    assert (
+        _auth_and_call("tc-panel", _p2b_sample_params(), sk=f"agent:{ALPHA}:openai-user:u-panel").body["reason"]
+        == "tool_not_allowed_for_purpose"
+    )
+
+    # Forged params -> 403 forged_identity_parameter
+    for fk in ("tenant_id", "allow_stub", "bypass_sandbox", "server_url"):
+        r_forged = _auth_and_call(f"tc-forged-{fk}", _p2b_sample_params(**{fk: "x"}))
+        assert r_forged.status_code == 403 and r_forged.body["reason"] == "forged_identity_parameter"
+
+    # Deferred workers -> 403 activation_deferred; stub workers -> 403 stub_worker_forbidden
+    for dw in ("qlib", "vectorbt", "quantlib"):
+        r_dw = _auth_and_call(f"tc-dw-{dw}", _p2b_sample_params(worker=dw))
+        assert r_dw.status_code == 403 and r_dw.body["reason"] == "activation_deferred"
+    for sw in ("stub", "handoff_only", "manual"):
+        r_sw = _auth_and_call(f"tc-sw-{sw}", _p2b_sample_params(worker=sw))
+        assert r_sw.status_code == 403 and r_sw.body["reason"] == "stub_worker_forbidden"
+
+    # Schema digest / version / server_id mismatch
+    state["owner_pin"] = {**base_pin, "schema_digest": "sha256:" + "0" * 64}
+    assert _auth_and_call("tc-dig", _p2b_sample_params()).body["reason"] == "schema_digest_mismatch"
+    state["owner_pin"] = {**base_pin, "tool_version": "9.9.9"}
+    assert _auth_and_call("tc-ver", _p2b_sample_params()).body["reason"] == "tool_version_mismatch"
+    state["owner_pin"] = {**base_pin, "server_id": "other-mcp"}
+    assert _auth_and_call("tc-srv", _p2b_sample_params()).body["reason"] == "server_identity_mismatch"
+    state["owner_pin"] = {**base_pin, "governance_decision_id": ""}
+    assert _auth_and_call("tc-nodec", _p2b_sample_params()).body["reason"] == "owner_approval_required"
+    state["owner_pin"] = {**base_pin, "expires_at": "2020-01-01T00:00:00Z"}
+    assert _auth_and_call("tc-exp", _p2b_sample_params()).body["reason"] == "capability_expired"
+    state["owner_pin"] = {**base_pin, "data_classes": ["market_daily", "revoked"]}
+    assert _auth_and_call("tc-proh", _p2b_sample_params()).body["reason"] == "data_entitlement_denied"
+    state["owner_pin"] = dict(base_pin)
+
+    # Downstream failure modes: isolation_unavailable (503), timeout (504), stub_response (502), wrong_tenant (403)
+    for idx, (wmode, expected_status, expected_reason) in enumerate(
+        (
+            ("isolation_unavailable", 503, "sandbox_isolation_unavailable"),
+            ("timeout", 504, "worker_timeout"),
+            ("stub_response", 502, "stub_worker_forbidden"),
+            ("wrong_tenant", 403, "tenant_mismatch"),
+        ),
+        start=1,
+    ):
+        state["worker_mode"] = wmode
+        sk_ds = f"agent:{ALPHA}:openai-user:u-ds-{idx}"
+        broker.register_run(ALPHA, PURPOSE_DAILY_CYCLE, f"u-ds-{idx}", tenant_id="tenant-a", snapshot_id="snap-p2b")
+        r_ds = _auth_and_call(f"tc-ds-{idx}", _p2b_sample_params(), sk=sk_ds, rid=f"run-ds-{idx}")
+        assert r_ds.status_code == expected_status and r_ds.body["reason"] == expected_reason, (wmode, r_ds.status_code, r_ds.body)
+    state["worker_mode"] = "ok"
+
+    # Successful call via canonical dot alias + quota exhaustion check (limit=2)
+    skey_q = f"agent:{ALPHA}:openai-user:u-quota"
+    reg_q = broker.register_run(ALPHA, PURPOSE_DAILY_CYCLE, "u-quota", tenant_id="tenant-a", snapshot_id="snap-p2b")
+    ok1 = _auth_and_call("tc-ok-1", _p2b_sample_params(), tool="quant_research.run_diagnostics", sk=skey_q, rid="run-q")
+    assert ok1.status_code == 200, ok1.body
+    assert ok1.body["result"]["real_backend"] is True
+    assert ok1.body["result"]["workspace_cleaned"] is True
+    rec = broker.run_record(reg_q["run_ref"])
+    assert any(cid.startswith("rwg_job:") for c in rec["calls"] for cid in c["canonical_ids"])
+
+    ok2 = _auth_and_call("tc-ok-2", _p2b_sample_params(), sk=skey_q, rid="run-q")
+    assert ok2.status_code == 200
+    over_q = _auth_and_call("tc-ok-3", _p2b_sample_params(), sk=skey_q, rid="run-q")
+    assert over_q.status_code == 429 and over_q.body["reason"] == "run_call_limit_exceeded"
+
+    # Live revocation mid-session -> 403 capability_access_revoked
+    skey_rev = f"agent:{ALPHA}:openai-user:u-rev"
+    broker.register_run(ALPHA, PURPOSE_DAILY_CYCLE, "u-rev", tenant_id="tenant-a", snapshot_id="snap-p2b")
+    state["revoked"] = True
+    r_rev = _auth_and_call("tc-rev", _p2b_sample_params(), sk=skey_rev, rid="run-rev")
+    assert r_rev.status_code == 403 and r_rev.body["reason"] == "capability_access_revoked"
+    state["revoked"] = False
+
+    # Kill switch -> 403 capability_grant_kill_switch
+    monkeypatch.setenv("PANTHEON_PERSONA_TOOL_GRANTS_KILL_SWITCH", "true")
+    r_ks = _auth_and_call("tc-ks", _p2b_sample_params(), sk=skey_rev, rid="run-rev")
+    assert r_ks.status_code == 403 and r_ks.body["reason"] == "capability_grant_kill_switch"
+
+
+def test_p2b_quant_diagnostics_real_http_rwg_mcp_e2e_reproducibility_and_cross_tenant(tmp_path) -> None:
+    """Real PersonaToolBroker -> real HTTP uvicorn Research Worker Gateway /mcp -> real isolated statsmodels worker."""
+    pytest.importorskip("statsmodels.tsa.stattools")
+
+    import importlib.util
+    import socket
+    import sys
+    import threading
+    import time
+    import urllib.error
+    import urllib.request
+    from pathlib import Path
+    from unittest import mock
+    import uvicorn
+
+    from integrations.openclaw.persona_agent_sync import build_governed_persona_tool_profile
+    from persona_tool_broker import (
+        DEFAULT_RUN_LIMITS,
+        PERSONA_QUANT_DIAGNOSTICS_TOOL,
+        PURPOSE_DAILY_CYCLE,
+        QUANT_DIAGNOSTICS_MCP_SERVER_ID,
+        QUANT_DIAGNOSTICS_SCHEMA_DIGEST,
+        QUANT_DIAGNOSTICS_TOOL_VERSION,
+    )
+
+    repo_root = Path(__file__).resolve().parents[2]
+    rwg_dir = repo_root / "services" / "research-worker-gateway"
+    if str(rwg_dir) not in sys.path:
+        sys.path.insert(0, str(rwg_dir))
+
+    from sandbox import compare_reproducible_results, probe_sandbox_isolation
+
+    probe = probe_sandbox_isolation()
+    if not probe.available:
+        pytest.skip(f"kernel unshare -rn isolation unavailable in this runner: {probe.reason}")
+
+    rwg_data_dir = str(tmp_path / "rwg-e2e-data")
+    rwg_token = "rwg-e2e-internal-token"
+    rwg_env = {
+        "RESEARCH_WORKER_GATEWAY_DATA_DIR": rwg_data_dir,
+        "RESEARCH_WORKER_GATEWAY_MAX_ACTIVE_JOBS": "4",
+        "RESEARCH_WORKER_GATEWAY_ENABLE_PRODUCTION_ADAPTERS": "false",
+        "RESEARCH_ORCHESTRATOR_URL": "http://research-orchestrator-svc:8101",
+        "PANTHEON_OFFLINE_GATE_ENABLED": "false",
+        "PANTHEON_REPO_ROOT": str(repo_root),
+        "RESEARCH_WORKER_GATEWAY_STATSMODELS_MCP_ENABLED": "true",
+        "PANTHEON_STATSMODELS_BACKEND": "real",
+        "RESEARCH_WORKER_GATEWAY_AUTH_TOKEN": rwg_token,
+    }
+
+    sys.modules.pop("store", None)
+    with mock.patch.dict("os.environ", rwg_env):
+        spec = importlib.util.spec_from_file_location("rwg_e2e_main", rwg_dir / "main.py")
+        assert spec and spec.loader
+        rwg_mod = importlib.util.module_from_spec(spec)
+        sys.modules["rwg_e2e_main"] = rwg_mod
+        spec.loader.exec_module(rwg_mod)
+
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+
+        config = uvicorn.Config(rwg_mod.app, host="127.0.0.1", port=port, log_level="warning")
+        server = uvicorn.Server(config)
+        thread = threading.Thread(target=server.run, daemon=True)
+        thread.start()
+        try:
+            deadline = time.monotonic() + 5.0
+            while not server.started and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert server.started, "uvicorn failed to start research-worker-gateway"
+
+            granted_profile = build_governed_persona_tool_profile(extra_granted_tools=[PERSONA_QUANT_DIAGNOSTICS_TOOL])
+            pin_a = {
+                "governance_decision_id": "gov-dec-e2e-a",
+                "tool_version": QUANT_DIAGNOSTICS_TOOL_VERSION,
+                "schema_digest": QUANT_DIAGNOSTICS_SCHEMA_DIGEST,
+                "server_id": QUANT_DIAGNOSTICS_MCP_SERVER_ID,
+                "data_classes": ["market_daily", "governed_research"],
+                "read_write_behavior": "read_only",
+                "expires_at": "2027-12-31T00:00:00Z",
+            }
+            pin_b = {**pin_a, "governance_decision_id": "gov-dec-e2e-b"}
+            revoked_personas: set[str] = set()
+
+            def agent_lookup(aid: str):
+                if aid == ALPHA:
+                    return {
+                        "id": ALPHA,
+                        "tenant_id": "tenant-a",
+                        "profile_revision": "ptp-e2e-a:1",
+                        "tools": granted_profile,
+                        "pantheon_tool_grants": {PERSONA_QUANT_DIAGNOSTICS_TOOL: dict(pin_a)},
+                    }
+                if aid == BETA:
+                    return {
+                        "id": BETA,
+                        "tenant_id": "tenant-b",
+                        "profile_revision": "ptp-e2e-b:1",
+                        "tools": granted_profile,
+                        "pantheon_tool_grants": {PERSONA_QUANT_DIAGNOSTICS_TOOL: dict(pin_b)},
+                    }
+                return None
+
+            def capability_get(persona_id: str, *, tenant_id: str, run_purpose: str = "daily_cycle", snapshot_id=None):
+                pin = pin_a if persona_id == ALPHA else pin_b
+                is_rev = persona_id in revoked_personas
+                return {
+                    "persona_id": persona_id,
+                    "status": "allowed",
+                    "executable": True,
+                    "run_purpose": run_purpose,
+                    "snapshot_id": snapshot_id or f"snap-{persona_id}",
+                    "profile_revision": "ptp-e2e-a:1" if persona_id == ALPHA else "ptp-e2e-b:1",
+                    "effective_tools": [] if is_rev else [PERSONA_QUANT_DIAGNOSTICS_TOOL],
+                    "revoked_tools": [PERSONA_QUANT_DIAGNOSTICS_TOOL] if is_rev else [],
+                    "tool_pins": {PERSONA_QUANT_DIAGNOSTICS_TOOL: dict(pin)},
+                    "source_refs": [f"persona:{persona_id}:e2e"],
+                }
+
+            broker_cfg = BrokerConfig(
+                enabled=True,
+                token="broker-e2e-tok",
+                state_path=str(tmp_path / "broker-e2e.sqlite"),
+                registry_ttl_seconds=0.0,
+                research_worker_mcp_enabled=True,
+                research_worker_gateway_url=f"http://127.0.0.1:{port}",
+                research_worker_gateway_token=rwg_token,
+            )
+            broker = PersonaToolBroker(
+                broker_cfg,
+                agent_lookup=agent_lookup,
+                memory_get=lambda *a, **k: {"items": []},
+                capability_get=capability_get,
+            )
+
+            skey_a = f"agent:{ALPHA}:openai-user:u-e2e-a"
+            reg_a = broker.register_run(ALPHA, PURPOSE_DAILY_CYCLE, "u-e2e-a", tenant_id="tenant-a", snapshot_id="snap-a")
+            skey_b = f"agent:{BETA}:openai-user:u-e2e-b"
+            broker.register_run(BETA, PURPOSE_DAILY_CYCLE, "u-e2e-b", tenant_id="tenant-b", snapshot_id="snap-b")
+
+            shared_params = _p2b_sample_params(seed=42, idempotency_key="shared-key-e2e")
+
+            def _run_persona(aid: str, sk: str, rid: str, tc: str, tool_name: str):
+                a = broker.handle(
+                    authorization="Bearer broker-e2e-tok",
+                    authorize_only=True,
+                    body={"tool": tool_name, "agent_id": aid, "session_key": sk, "run_id": rid, "tool_call_id": tc, "params": shared_params},
+                )
+                assert a.status_code == 200, a.body
+                return broker.handle(
+                    authorization="Bearer broker-e2e-tok",
+                    body={"tool": tool_name, "agent_id": aid, "session_key": sk, "run_id": rid, "tool_call_id": tc, "params": shared_params},
+                )
+
+            # Persona Alpha runs via canonical dot alias over real HTTP MCP -> real isolated statsmodels.
+            resp_a = _run_persona(ALPHA, skey_a, "run-e2e-a", "tc-e2e-a1", "quant_research.run_diagnostics")
+            assert resp_a.status_code == 200, resp_a.body
+            res_a = resp_a.body["result"]
+            assert res_a["real_backend"] is True
+            assert res_a["stub"] is False
+            assert res_a["workspace_cleaned"] is True
+            assert res_a["results_summary"]["cointegration"]["cointegrated"] is True
+
+            # Independent owner GET readback over real HTTP for Tenant A succeeds; Tenant B gets 403.
+            req_a = urllib.request.Request(
+                f"http://127.0.0.1:{port}{res_a['readback_path']}",
+                headers={"X-Pantheon-Tenant-Id": "tenant-a"},
+            )
+            with urllib.request.urlopen(req_a, timeout=5) as r_get_a:
+                readback_a = json.loads(r_get_a.read().decode("utf-8"))
+            assert readback_a["result_digest"] == res_a["result_digest"]
+            assert readback_a["workspace_cleaned"] is True
+
+            req_b_for_a = urllib.request.Request(
+                f"http://127.0.0.1:{port}{res_a['readback_path']}",
+                headers={"X-Pantheon-Tenant-Id": "tenant-b"},
+            )
+            with pytest.raises(urllib.error.HTTPError) as http_exc:
+                urllib.request.urlopen(req_b_for_a, timeout=5)
+            assert http_exc.value.code == 403
+
+            # Independent Persona Beta (Tenant B) runs identical governed data + seed -> reproducible!
+            resp_b = _run_persona(BETA, skey_b, "run-e2e-b", "tc-e2e-b1", PERSONA_QUANT_DIAGNOSTICS_TOOL)
+            assert resp_b.status_code == 200, resp_b.body
+            res_b = resp_b.body["result"]
+            assert res_b["job_id"] != res_a["job_id"]
+            cmp = compare_reproducible_results(res_a, res_b, abs_tol=1e-9, rel_tol=1e-7)
+            assert cmp["reproducible"] is True, cmp
+            assert cmp["exact_result_digest_match"] is True
+
+            # Broker audit recorded canonical RWG job + statsmodels artifact IDs.
+            rec_a = broker.run_record(reg_a["run_ref"])
+            cids = [cid for c in rec_a["calls"] for cid in c["canonical_ids"]]
+            assert f"rwg_job:{res_a['job_id']}" in cids
+            assert f"statsmodels_artifact:{res_a['artifact_id']}" in cids
+
+            # Mid-session revocation immediately blocks Persona Alpha.
+            revoked_personas.add(ALPHA)
+            rev_auth = broker.handle(
+                authorization="Bearer broker-e2e-tok",
+                authorize_only=True,
+                body={
+                    "tool": PERSONA_QUANT_DIAGNOSTICS_TOOL,
+                    "agent_id": ALPHA,
+                    "session_key": skey_a,
+                    "run_id": "run-e2e-a",
+                    "tool_call_id": "tc-e2e-a2",
+                    "params": shared_params,
+                },
+            )
+            assert rev_auth.status_code == 403
+            assert rev_auth.body["reason"] == "capability_access_revoked"
+        finally:
+            server.should_exit = True
+            thread.join(timeout=5.0)

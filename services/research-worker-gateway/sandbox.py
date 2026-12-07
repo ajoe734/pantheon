@@ -197,7 +197,7 @@ def probe_sandbox_isolation() -> IsolationProbeResult:
 
     try:
         probe = subprocess.run(
-            [unshare_path, "-rn", "true"],
+            [unshare_path, "--user", "--map-current-user", "--net", "true"],
             capture_output=True,
             text=True,
             timeout=5,
@@ -223,7 +223,7 @@ def probe_sandbox_isolation() -> IsolationProbeResult:
 
     return IsolationProbeResult(
         available=True,
-        network_isolation="linux_unshare_user_netns",
+        network_isolation="linux_unshare_unprivileged_user_netns",
         rlimit_isolation=True,
         unshare_path=unshare_path,
         reason="ok",
@@ -381,7 +381,15 @@ def execute_isolated_worker(
                 env[str(k)] = str(v)
 
         py_exe = python_executable or sys.executable
-        cmd = [probe.unshare_path, "-rn", py_exe, str(entrypoint_path), *[str(a) for a in extra_args]]
+        cmd = [
+            probe.unshare_path,
+            "--user",
+            "--map-current-user",
+            "--net",
+            py_exe,
+            str(entrypoint_path),
+            *[str(a) for a in extra_args],
+        ]
         uid_procs = _count_uid_processes()
 
         def _preexec() -> None:

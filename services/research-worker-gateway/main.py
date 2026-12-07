@@ -673,6 +673,7 @@ def _project_isolated_receipt(job: Mapping[str, Any], *, idempotent_replay: bool
         "readback_path": f"/api/research-worker-gateway/jobs/{job['job_id']}",
         "status": job["status"],
         "worker": job["worker"],
+        "backend": job.get("backend") or "statsmodels_real",
         "tenant_id": job["tenant_id"],
         "persona_id": job["persona_id"],
         "run_ref": job["run_ref"],
@@ -991,6 +992,7 @@ def dispatch_isolated_statsmodels_job(
     job.update(
         {
             "status": "completed",
+            "backend": parsed.get("backend") or "statsmodels_real",
             "real_backend": True,
             "stub": False,
             "artifact_id": parsed.get("artifact_id"),

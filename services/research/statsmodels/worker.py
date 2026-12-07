@@ -201,11 +201,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         backend=backend,
     )
     effective_paths = list(analysis_paths or SUPPORTED_ANALYSIS_PATHS)
+    # Hash only governed data identity + numeric series + seed + analysis_paths so independent
+    # personas/tenants rerunning the exact same authorized dataset reproduce identical digests.
+    governed_meta_for_digest = {
+        k: dataset.metadata[k]
+        for k in ("governed", "source_dataset_ref", "snapshot_id", "manifest_digest", "as_of")
+        if k in dataset.metadata
+    }
     input_digest = _sha256_canonical(
         {
             "price_series": _canonicalize_value(dataset.price_series),
             "factor_series": _canonicalize_value(dataset.factor_series),
-            "metadata": _canonicalize_value(dataset.metadata),
+            "metadata": _canonicalize_value(governed_meta_for_digest),
             "analysis_paths": effective_paths,
             "seed": seed,
         }
