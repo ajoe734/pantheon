@@ -206,7 +206,7 @@ Use the existing OSS-A weekly inventory and upgrade process. Do not create a par
 |---|---|---|---|
 | P0 | Reconcile OSS integration docs/checklist with current requirements and lock versions for vectorbt, statsmodels, QuantLib and Qlib | Pantheon OSS / Research | Current documentation disagrees with current manifests |
 | P0 | Align vectorbt, statsmodels and Qlib Docker build inputs with the correct service locks and Python target | Pantheon Research / Build | Reproducible runtime proof is incomplete if images install unbounded requirements instead of the intended lock |
-| P1 | Prototype Vega-Lite adapter against current ChartSpec without widening executable grammar | Agora FE | Adds declarative AI-generated multi-view charts without arbitrary frontend code |
+| P1 | Integrate Vega-Lite adapter only for required views that current ChartSpec/ECharts cannot express; preserve restricted grammar | Agora FE | Reuse mature declarative visualization OSS without arbitrary frontend code |
 | P1 | Benchmark ECharts Custom Series for two representative bespoke financial visualizations | Agora FE | May cover most new chart needs without a new rendering engine |
 | P1 | Compare vectorbt 1.1.1 → 1.2.2 and QuantLib 1.43 → 1.44 in isolated workers | Pantheon Research | Current upstream releases are newer, but compatibility is unproven |
 | P2 | Evaluate TA-Lib against existing factor/indicator implementations | Pantheon Research | Avoid duplicate indicators and inconsistent formula definitions |
